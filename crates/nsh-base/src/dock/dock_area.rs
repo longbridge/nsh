@@ -1608,7 +1608,9 @@ fn dock_sizing(a: AreaCx, placement: DockPlacement) -> DockSizing {
         DockPlacement::Right => Some(DockPlacement::Left),
         _ => None,
     };
+    // An empty dock takes no room from the one across, open or not.
     let opposite = opposite
+        .filter(|&p| !a.is_dock_empty(p))
         .and_then(|p| {
             a.area.with(|area| {
                 area.dock(p)

@@ -100,3 +100,5 @@ nsh-testing = { workspace = true, features = ["agent"], optional = true }
 [target.'cfg(windows)'.dev-dependencies]
 # A GPU view's renderer (`src/gpu_view.rs`'s tests).
 nsh-gpu.workspace = true
+# Text inserted as an input method does (`src/text_input.rs`'s tests).
+windows = { workspace = true, features = ["Win32_UI_TextServices"] }

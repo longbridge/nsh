@@ -331,6 +331,9 @@ Bold, italic and strikethrough can start or end at a soft break.
 If you remove bold from the second line of a paragraph, RichEditor writes the closing `**` before the break.
 The first line stays bold when you import the Markdown again.
 
+RichEditor keeps blank lines within a paragraph when you export and reimport Markdown.
+For example, `**Plan&#10;&#10;Next**` stays one bold paragraph with a blank line between the words.
+
 Bold, italic and strikethrough keep the punctuation you select. For example, if you make
 `(file)` bold in `open(file)now`, both parentheses stay bold when you export and reimport Markdown.
 `open` and `now` stay plain.
@@ -471,7 +474,7 @@ Backspace, Delete, select all).
 
 Images are blocks, as in Tiptap: `<p>a</p><img src="a.png"><p>b</p>` keeps its image between the paragraphs. JSON, HTML
 and Markdown that have an image inside a paragraph read as the text before it, the image, and the text after it; a
-linked image loses its link. `RichImage.configure({ inline: true })`, or
+linked image loses its link. An image's `width` and `height` are read from HTML and written back by `getHTML()`. `RichImage.configure({ inline: true })`, or
 `StarterKit.configure({ image: { inline: true } })`, makes images part of the text around them. In Rust it is
 `kit::image().configure(json!({ "inline": true }))`.
 

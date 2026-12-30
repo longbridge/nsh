@@ -503,8 +503,8 @@ of the shell history (`--keystore-password` works too). Without `--keystore` the
 which Google Play rejects. [Packaging: Android](./packaging.md#android) has the requirements (Android SDK, NDK for
 Rust apps, JDK).
 
-A release bundle carries `libnsh.so` without its symbols; the complete libraries are written beside the runtime in
-`symbols/<abi>/libnsh.so`. Upload them in Play Console (the bundle's Downloads → native debug symbols) to read native
+A release bundle carries `libnsh.so` without its symbols; [Android](./android.md#packaging) says where
+the complete libraries are. Upload them in Play Console (the bundle's Downloads → native debug symbols) to read native
 crash stacks in Android vitals.
 
 To try a bundle on a device before uploading, use [bundletool](https://github.com/google/bundletool):

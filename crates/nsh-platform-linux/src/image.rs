@@ -426,6 +426,19 @@ fn images() -> &'static Images<Picture> {
     &IMAGES
 }
 
+/// How long a batch waits for the icons it shows ([`decode_icons`]): a frame
+/// at 120 Hz. A hundred of them take the decode threads a few milliseconds.
+/// A drawing that takes longer (nested deeply, or with text, whose first one
+/// loads the system's fonts) shows when it is done.
+const ICONS_WAIT: Duration = Duration::from_millis(8);
+
+/// Has `icons` decoded before the batch that shows them reaches the main
+/// thread (called on the engine's), which then finds them in memory as it
+/// mounts their views, in the frame of the text beside them.
+pub(crate) fn decode_icons(icons: Vec<Request>) {
+    images().prepare(icons, ICONS_WAIT);
+}
+
 /// Called with a load's picture (and the lease that keeps it) or error.
 type Done = Box<dyn FnOnce(Result<(Picture, Lease), String>)>;
 
@@ -2050,21 +2063,21 @@ mod tests {
                 "it is sized for the target"
             );
 
-            assert!(!crate::transition::step_for_test(&view, 0.0));
+            assert!(!crate::transition::step_for_test(&surface, &view, 0.0));
             assert!(
-                !crate::transition::step_for_test(&view, 100.0),
+                !crate::transition::step_for_test(&surface, &view, 100.0),
                 "still on its way"
             );
             assert!(view.state().frame.size.width.0 < large.size.width.0);
             assert_eq!(target_size(&view), Some(large.size));
             assert!(
-                crate::transition::step_for_test(&view, 1000.0),
+                crate::transition::step_for_test(&surface, &view, 1000.0),
                 "the move landed"
             );
             assert_eq!(view.state().frame, large);
             assert_eq!(target_size(&view), Some(large.size));
             assert!(
-                !crate::transition::step_for_test(&view, 1100.0),
+                !crate::transition::step_for_test(&surface, &view, 1100.0),
                 "it lands once"
             );
 
@@ -2818,5 +2831,159 @@ mod tests {
             budget.used() >> 20,
             memory().0
         );
+    }
+
+    /// An icon as an icon crate carries it: strokes of its own (`n`).
+    fn icon_uri(n: usize) -> String {
+        let (x, y) = (4 + n % 13, 3 + n % 17);
+        let svg = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24' \
+             fill='none' stroke='rgb({},{},90)' stroke-width='2' stroke-linecap='round'>\
+             <path d='M{x} 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2'/><circle cx='9' cy='{y}' r='4'/>\
+             <path d='m22 {y}-5 5-3-3'/></svg>",
+            n % 251,
+            n / 251 % 251,
+        );
+        format!("data:image/svg+xml,{svg}")
+    }
+
+    fn icon(n: usize) -> ImageSource {
+        ImageSource {
+            uri: icon_uri(n).into(),
+            ..Default::default()
+        }
+        .inline()
+    }
+
+    #[nsh_core::prelude::component]
+    fn IconApp() -> impl nsh_core::prelude::IntoElement {
+        use nsh_core::prelude::*;
+        let next = signal(false);
+        view()
+            .size_full()
+            .on_press(move || next.set(true))
+            .child(image(move || icon_uri(if next.get() { 901 } else { 900 })).size(px(16.0)))
+            .child("beside")
+    }
+
+    /// An icon an app carries is in the view once its load starts, before
+    /// the frame that shows the text beside it: decoded on the way there,
+    /// not on the main thread.
+    #[test]
+    fn an_icon_is_there_in_the_frame_that_mounts_it() {
+        crate::gtk_test::run(|| {
+            let surface = crate::gtk_test::surface();
+            surface.start(nsh_engine::EngineConfig::new(
+                nsh_engine::Root::of::<IconApp>(),
+            ));
+            let window = crate::gtk_test::show(&surface);
+            // What the view has as soon as it asked for source `n`.
+            let asked = |n: usize| {
+                let uri = icon(n).uri;
+                let mut there = None;
+                assert!(crate::gtk_test::wait_until(|| {
+                    let mounter = surface.mounter.borrow();
+                    let view = mounter
+                        .views
+                        .values()
+                        .find(|view| view.kind() == nsh_core::ViewKind::Image);
+                    there = view.and_then(|view| {
+                        let state = view.state();
+                        let image = state.image.as_ref()?;
+                        let source = image.source.as_ref()?;
+                        (source.uri == uri && !image.deferred)
+                            .then(|| image.image.is_some() && image.load.is_none())
+                    });
+                    there.is_some()
+                }));
+                there
+            };
+            assert_eq!(asked(900), Some(true), "a new view's");
+            let pressed = surface
+                .mounter
+                .borrow()
+                .views
+                .values()
+                .find(|view| view.state().events.contains(EventKind::Press))
+                .map(NshView::id)
+                .expect("the pressed view");
+            surface.event(pressed, EventKind::Press, EventPayload::None);
+            assert_eq!(asked(901), Some(true), "another in the same view");
+            window.destroy();
+        });
+    }
+
+    /// The icons of a batch, new ones each time: what the main thread takes
+    /// to ask for them and how long the engine's holds the batch, against
+    /// decoding them where they are asked for.
+    #[test]
+    #[ignore = "a benchmark: run in release with --ignored --nocapture"]
+    fn bench_the_icons_of_a_batch() {
+        use std::time::Instant;
+
+        let request = |n: usize, side: f32| {
+            let source = icon(n);
+            let context = Context::default();
+            Request {
+                location: context.locate(&source).unwrap(),
+                context,
+                declared: None,
+                want: Want {
+                    size: size(Points(side), Points(side)),
+                    scale: 2.0,
+                    mode: ResizeMode::Contain,
+                },
+                frames: Frames::All,
+                priority: Priority::Visible,
+                progress: None,
+            }
+        };
+        let mut from = 10_000;
+        // The first loads what later ones share.
+        decode_icons(vec![request(from, 16.0)]);
+        for side in [16.0, 24.0, 64.0] {
+            for count in [1, 20, 200] {
+                let mut runs: Vec<_> = (0..21)
+                    .map(|_| {
+                        let icons: Vec<_> = (from + 1..=from + count)
+                            .map(|n| request(n, side))
+                            .collect();
+                        let here: Vec<_> = (from + count + 1..=from + 2 * count)
+                            .map(|n| request(n, side))
+                            .collect();
+                        from += 2 * count;
+                        let started = Instant::now();
+                        decode_icons(icons.clone());
+                        let held = started.elapsed();
+                        let started = Instant::now();
+                        let there = icons
+                            .iter()
+                            .filter(|r| images().cached(r).is_some())
+                            .count();
+                        let main = started.elapsed();
+                        let started = Instant::now();
+                        for request in &here {
+                            let Location::Memory(_, bytes) = &request.location else {
+                                unreachable!("an icon is in memory");
+                            };
+                            let longest = (side * 2.0) as u32;
+                            let target = Target {
+                                natural: Natural::of(bytes),
+                                longest,
+                                frames: Frames::All,
+                            };
+                            std::hint::black_box(decode(bytes, &target).unwrap());
+                        }
+                        (held, main, started.elapsed(), there)
+                    })
+                    .collect();
+                runs.sort();
+                let (held, main, inline, there) = runs[runs.len() / 2];
+                println!(
+                    "{count} icons at {}px: batch held {held:?} ({there} there), main thread {main:?} (decoding there: {inline:?})",
+                    side * 2.0
+                );
+            }
+        }
     }
 }

@@ -118,6 +118,12 @@ trusted: every limit and check is enforced in Rust, never in JS.
   Android offers the URL the WebView's `DownloadListener` reports (after the WebView's redirects), and the request NSH
   makes for it (`WebDownloads.java`) follows a redirect only to a URL `Native.allowsWebview` grants; another fails
   `ERR_ACCESS_DENIED` before it is requested.
+- Videos and sounds are loaded by the platforms' players, which follow redirects themselves. For an app that restricts
+  its hosts, Android keeps the player on the source's host and follows redirects that leave it itself, each checked by
+  `Access::media_redirect` (`MediaSources.java`; `crates/nsh-platform-android/tests/media-redirects/run.py` checks the
+  packaged app on a device). A playlist's segments are not checked, neither the hosts it names nor their redirects.
+  AVPlayer, Media Foundation and GStreamer (GTK's and GPUI's) are given the checked URL and their redirects are not
+  checked.
 - What a refusal does: every call JS makes fails with `JsError::access_denied` (`ERR_ACCESS_DENIED`, `permission` the
   capability's key, `resource` what was asked for, `""` when the capability has none), which its promise rejects with.
   The modules check in the call, on the `System` the call gets, so the error is typed and nothing is queued:
@@ -220,12 +226,13 @@ twice before anything leaves the app: the URL (`check_url`: absolute, at most 16
 characters, never `javascript:`, `vbscript:`, `data:`, `blob:`, `file:`, `about:` or `asset:`, which run code or
 reach the app's own data rather than another app, and no scheme of one letter, which is a Windows path (`C:/…`)
 that `ShellExecuteW` would run as the program or script it names; on Windows also none of the system's own schemes for
-folders, searches and help, `REFUSED_ON_WINDOWS`, and its backend opens only a scheme whose class has the `URL Protocol`
-value, since `ShellExecuteW` reads any other as a name of the shell's; a web address needs a host) and the `openUrl` capability
+folders, searches and help, `REFUSED_ON_WINDOWS`, and its backends (Win32, GPUI) open only a scheme whose class has the
+`URL Protocol` value, since `ShellExecuteW` reads any other as a name of the shell's; a web address needs a host) and the `openUrl` capability
 (`Capabilities::open_url`: `true`, every scheme, or `{ "schemes": [...] }`; `Access::allows_open_url`), in the
 module's call (its promise rejects: a `TypeError` for the URL, `ERR_ACCESS_DENIED` for the capability) and again in
 the core for Rust callers (`false`, logged once). The embedding app's URL
-handler sees only URLs that passed both (`embedding.md` "The host channel").
+handler (on the web the `openUrl` of the page's host) sees only URLs that passed
+both (`embedding.md` "The host channel").
 
 The system's file dialogs and file manager for local paths (`nsh_core::file_dialog`: `FileDialog`,
 `open_path`, `reveal_path`, `move_to_trash`) are no gate for Rust callers: they are native code that reaches the

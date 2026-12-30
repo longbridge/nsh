@@ -551,7 +551,11 @@ fn place(popup: &Popup) {
         ),
     );
     let in_window = popup.root.ns().convertRect_toView(area, None);
-    let on_screen = popup.owner.convertRectToScreen(in_window);
+    let on_screen = whole_points(popup.owner.convertRectToScreen(in_window));
+    let area = popup
+        .root
+        .ns()
+        .convertRect_fromView(popup.owner.convertRectFromScreen(on_screen), None);
     if popup.panel.frame() != on_screen {
         popup.panel.setFrame_display(on_screen, true);
     }
@@ -564,6 +568,20 @@ fn place(popup: &Popup) {
     if !holds(&popup.host, &popup.view) {
         popup.host.addSubview(popup.view.ns());
     }
+}
+
+/// The smallest rect of whole points around `rect`. The system places windows
+/// at whole points: a panel asked for half a point would draw its overlay a
+/// pixel away from where layout has it on a 2x display.
+fn whole_points(rect: NSRect) -> NSRect {
+    let (left, bottom) = (rect.origin.x.floor(), rect.origin.y.floor());
+    NSRect::new(
+        NSPoint::new(left, bottom),
+        NSSize::new(
+            (rect.origin.x + rect.size.width).ceil() - left,
+            (rect.origin.y + rect.size.height).ceil() - bottom,
+        ),
+    )
 }
 
 /// Whether `view` is in `host`.
@@ -1558,6 +1576,23 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn a_panel_covers_whole_points() {
+        let rect = |x, y, w, h| NSRect::new(NSPoint::new(x, y), NSSize::new(w, h));
+        assert_eq!(
+            whole_points(rect(50.5, 20.0, 100.0, 40.0)),
+            rect(50.0, 20.0, 101.0, 40.0)
+        );
+        assert_eq!(
+            whole_points(rect(-10.5, -3.25, 8.0, 4.0)),
+            rect(-11.0, -4.0, 9.0, 5.0)
+        );
+        assert_eq!(
+            whole_points(rect(3.0, 4.0, 5.0, 6.0)),
+            rect(3.0, 4.0, 5.0, 6.0)
+        );
+    }
 
     /// A card's `0 12px 32px` shadow (blur reaching 1.5 × 32 = 48) leaves
     /// its overlay by 36 above and 60 below: the panel's room above stays

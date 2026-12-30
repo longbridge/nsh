@@ -173,6 +173,18 @@ pub(crate) fn split(
                 call(owner, &reloc.entry)?;
             }
         }
+        let calls = module.body_calls()?;
+        for (func, owner) in funcs.iter().enumerate() {
+            if size.contains_key(owner) {
+                let defined = func - module.imported_funcs as usize;
+                for &callee in &calls[defined] {
+                    let callee = funcs[callee as usize];
+                    if callee != *owner && callee != MAIN && callee != NONE {
+                        leaf.insert(*owner, false);
+                    }
+                }
+            }
+        }
         let small = |owner: Owner| {
             size.get(&owner).is_some_and(|s| *s < MIN_SHARED) && leaf.get(&owner) == Some(&true)
         };
@@ -802,7 +814,22 @@ fn patch_funcs(
     Ok(())
 }
 
+/// What [`body`] writes where a function index was.
+enum Patched {
+    /// A function index, as one LEB (the relocation's padding goes).
+    Func(u32),
+    /// A function index in an `i32.const`, as four bytes.
+    FuncI32(u32),
+    /// A padded table number, as the single zero byte older engines need.
+    Compact,
+}
+
 /// A function's body with its function indices patched and table zero compacted.
+///
+/// Not every function index is in the relocations: wasm-ld leaves some
+/// `call`s unrelocated, so the body's operators are read too. An index may
+/// take fewer bytes than it did, so the body is rebuilt rather than patched
+/// in place.
 fn body(
     module: &Module<'_>,
     body_relocs: &[std::ops::Range<usize>],
@@ -810,32 +837,65 @@ fn body(
     index: &dyn Fn(u32) -> anyhow::Result<u32>,
 ) -> anyhow::Result<Vec<u8>> {
     let range = &module.bodies[defined];
-    let mut bytes = module.wasm[range.clone()].to_vec();
-    let mut compact = Vec::new();
-    let mut copied = 0;
+    let literal = &module.wasm[range.clone()];
+    let mut patches: Vec<(std::ops::Range<usize>, Patched)> = Vec::new();
     for entry in &module.code_relocs[body_relocs[defined].clone()] {
         let at = module.code_start + entry.offset as usize - range.start;
         let extent = entry.ty.extent();
         ensure!(
-            at + extent <= bytes.len(),
+            at + extent <= literal.len(),
             "a relocation past its function's end"
         );
-        let immediate = &mut bytes[at..at + extent];
-        if entry.ty == RelocationType::TableNumberLeb && immediate == [0x80, 0x80, 0x80, 0x80, 0] {
-            // Engines without reference types require a single zero byte in call_indirect.
-            ensure!(at >= copied, "overlapping table number relocations");
-            compact.extend_from_slice(&bytes[copied..at]);
-            compact.push(0);
-            copied = at + extent;
-        } else {
-            patch_funcs(module, immediate, entry, index)?;
+        let immediate = &literal[at..at + extent];
+        match entry.ty {
+            RelocationType::FunctionIndexLeb => {
+                let func = module.func_of(entry)?;
+                check(read_uleb5(immediate) == func, entry)?;
+                patches.push((at..at + extent, Patched::Func(index(func)?)));
+            }
+            RelocationType::FunctionIndexI32 => {
+                let func = module.func_of(entry)?;
+                check(read_u32(immediate) == func, entry)?;
+                patches.push((at..at + extent, Patched::FuncI32(index(func)?)));
+            }
+            RelocationType::TableNumberLeb if immediate == [0x80, 0x80, 0x80, 0x80, 0] => {
+                // Engines without reference types require a single zero byte
+                // in call_indirect.
+                patches.push((at..at + extent, Patched::Compact));
+            }
+            // Addresses (with `__heap_base` too: nothing moves), table
+            // slots, types and globals stay.
+            _ => {}
         }
     }
-    if copied == 0 {
-        return Ok(bytes);
+    for (range, func) in module.body_func_refs(defined)? {
+        if patches
+            .iter()
+            .any(|(patched, _)| patched.start < range.end && range.start < patched.end)
+        {
+            // The relocation names it (and was checked above).
+            continue;
+        }
+        patches.push((range, Patched::Func(index(func)?)));
     }
-    compact.extend_from_slice(&bytes[copied..]);
-    Ok(compact)
+    patches.sort_by_key(|(range, _)| range.start);
+    let mut out = Vec::with_capacity(literal.len());
+    let mut copied = 0;
+    for (at, patch) in patches {
+        ensure!(
+            at.start >= copied,
+            "overlapping patches in a function's body"
+        );
+        out.extend_from_slice(&literal[copied..at.start]);
+        match patch {
+            Patched::Func(func) => put_uleb(&mut out, func.into()),
+            Patched::FuncI32(func) => out.extend_from_slice(&func.to_le_bytes()),
+            Patched::Compact => out.push(0),
+        }
+        copied = at.end;
+    }
+    out.extend_from_slice(&literal[copied..]);
+    Ok(out)
 }
 
 /// An element section of one active segment per run of consecutive slots.
@@ -1134,6 +1194,17 @@ impl Plan {
         for reloc in &module.data_relocs {
             if bytes[(reloc.address - base) as usize] == owner {
                 note(&reloc.entry)?;
+            }
+        }
+        // wasm-ld does not always relocate a direct call: the body still
+        // names the function it calls, so the side module imports it.
+        let calls = module.body_calls()?;
+        for &func in &own {
+            let defined = (func - module.imported_funcs) as usize;
+            for &callee in &calls[defined] {
+                if funcs[callee as usize] != owner {
+                    wanted[callee as usize] = true;
+                }
             }
         }
         let mut imports = Vec::new();
@@ -1481,14 +1552,149 @@ mod tests {
                     _ => None,
                 })
                 .collect();
-            // The following call's function index is still remapped to 0.
-            assert_eq!(
-                bodies,
-                [&[
-                    0, 0x41, 0, 0x11, 0, 0, 0x10, 0x80, 0x80, 0x80, 0x80, 0, 0x0b
-                ][..]]
-            );
+            // The following call's function index is remapped to 0, and
+            // the linker's padded LEB takes only the byte it needs.
+            assert_eq!(bodies, [&[0, 0x41, 0, 0x11, 0, 0, 0x10, 0, 0x0b][..]]);
         }
+    }
+
+    /// wasm-ld does not put every direct call in `reloc.CODE`: the WOFF
+    /// decoder's gate called the first import and another function with no
+    /// relocation at all. The side module must still import what its body
+    /// names, or its indices point past its own functions.
+    #[test]
+    fn a_call_without_a_relocation_moves_to_the_side_module() {
+        use wasmparser::{Operator, Parser, Payload, Validator};
+
+        use super::{RelocationType, put_uleb, put_uleb5};
+
+        fn section(out: &mut Vec<u8>, id: u8, contents: &[u8]) {
+            out.push(id);
+            put_uleb(out, contents.len() as u64);
+            out.extend_from_slice(contents);
+        }
+        fn name(out: &mut Vec<u8>, name: &str) {
+            put_uleb(out, name.len() as u64);
+            out.extend_from_slice(name.as_bytes());
+        }
+
+        // type 0: () -> ()
+        let mut wasm = b"\0asm\x01\0\0\0".to_vec();
+        section(&mut wasm, 1, &[1, 0x60, 0, 0]);
+
+        // Two JS imports, then three functions: main_entry (2), g0 (3) and
+        // main_helper (4).
+        let mut imports = Vec::new();
+        put_uleb(&mut imports, 2);
+        for import in ["__wbg_woff", "__wbg_other"] {
+            name(&mut imports, "__wbindgen_placeholder__");
+            name(&mut imports, import);
+            imports.extend_from_slice(&[0, 0]);
+        }
+        section(&mut wasm, 2, &imports);
+        section(&mut wasm, 3, &[3, 0, 0, 0]);
+        section(&mut wasm, 4, &[1, 0x70, 0, 1]);
+        section(&mut wasm, 5, &[1, 0, 1]);
+
+        let mut exports = Vec::new();
+        put_uleb(&mut exports, 3);
+        name(&mut exports, "main_entry");
+        exports.extend_from_slice(&[0, 2]);
+        name(&mut exports, "g0");
+        exports.extend_from_slice(&[0, 3]);
+        name(&mut exports, "memory");
+        exports.extend_from_slice(&[2, 0]);
+        section(&mut wasm, 7, &exports);
+
+        let mut code = vec![3];
+        let mut relocations = Vec::new();
+        // main_entry calls main_helper: the one relocated call.
+        let mut main_entry = vec![0, 0x10];
+        let at = main_entry.len();
+        main_entry.extend_from_slice(&[0; 5]);
+        put_uleb5(&mut main_entry[at..], 4);
+        main_entry.push(0x0b);
+        put_uleb(&mut code, main_entry.len() as u64);
+        relocations.push((RelocationType::FunctionIndexLeb, code.len() + at, 4u64));
+        code.extend_from_slice(&main_entry);
+        // g0 calls the first import and main_helper, neither relocated: this
+        // is the body the WOFF decoder's gate had.
+        let g0 = [0, 0x10, 0, 0x10, 4, 0x0b];
+        put_uleb(&mut code, g0.len() as u64);
+        code.extend_from_slice(&g0);
+        // main_helper: nop.
+        let helper = [0, 0x01, 0x0b];
+        put_uleb(&mut code, helper.len() as u64);
+        code.extend_from_slice(&helper);
+        section(&mut wasm, 10, &code);
+
+        let mut linking = Vec::new();
+        name(&mut linking, "linking");
+        linking.push(2);
+        let mut symbols = Vec::new();
+        put_uleb(&mut symbols, 5);
+        for func in 0..5 {
+            symbols.extend_from_slice(&[0, 0]);
+            put_uleb(&mut symbols, func);
+            name(&mut symbols, &format!("f{func}"));
+        }
+        linking.push(8);
+        put_uleb(&mut linking, symbols.len() as u64);
+        linking.extend_from_slice(&symbols);
+        section(&mut wasm, 0, &linking);
+
+        let mut reloc = Vec::new();
+        name(&mut reloc, "reloc.CODE");
+        // The code section's index: the custom sections come after it.
+        reloc.push(6);
+        put_uleb(&mut reloc, relocations.len() as u64);
+        for (kind, at, symbol) in relocations {
+            reloc.push(kind as u8);
+            put_uleb(&mut reloc, at as u64);
+            put_uleb(&mut reloc, symbol);
+        }
+        section(&mut wasm, 0, &reloc);
+        Validator::new().validate_all(&wasm).unwrap();
+
+        let split = super::split(&wasm, &["main_entry", "memory"], &["g0"], true).unwrap();
+        let side = split
+            .sides
+            .iter()
+            .find(|side| side.gate.as_deref() == Some("g0"))
+            .expect("the gate's side module");
+        Validator::new()
+            .validate_all(&side.bytes)
+            .expect("the side module names only functions it has");
+
+        let main = super::super::exports(&split.main).unwrap();
+        assert!(main.iter().any(|name| name == "__nsh_f0"));
+        assert!(main.iter().any(|name| name == "__nsh_f4"));
+
+        let mut imports = Vec::new();
+        for payload in Parser::new(0).parse_all(&side.bytes) {
+            if let Payload::ImportSection(reader) = payload.unwrap() {
+                for import in reader.into_imports() {
+                    let import = import.unwrap();
+                    if matches!(import.ty, wasmparser::TypeRef::Func(_)) {
+                        imports.push((import.module, import.name));
+                    }
+                }
+            }
+        }
+        assert_eq!(imports, [("main", "__nsh_f0"), ("main", "__nsh_f4")]);
+
+        let mut calls = Vec::new();
+        for payload in Parser::new(0).parse_all(&side.bytes) {
+            if let Payload::CodeSectionEntry(body) = payload.unwrap() {
+                let mut ops = body.get_operators_reader().unwrap();
+                while !ops.eof() {
+                    if let Operator::Call { function_index } = ops.read().unwrap() {
+                        calls.push(function_index);
+                    }
+                }
+            }
+        }
+        assert_eq!(calls, [0, 1]);
     }
 
     /// Two gates that only take the table slot of a function they share
@@ -1812,6 +2018,54 @@ mod tests {
         // the exports the side module imports.
         assert!(linked.main.len() > without.main.len() + 120_000);
         assert!(linked.main.len() > lazy.main.len() + 120_000);
+    }
+
+    /// The WOFF decoder's side module stays valid when wasm-bindgen runs on
+    /// the main module: its calls to JS go through the main module's
+    /// forwarding functions, never through a `__wbindgen_placeholder__`
+    /// import re-exported as it is.
+    #[test]
+    #[ignore = "needs target/wasm32-unknown-unknown/web/nsh-browser.wasm"]
+    fn the_woff_side_module_is_valid_with_wasm_bindgen() {
+        let path = std::env::var_os("NSH_TEST_RUNTIME").unwrap_or_else(|| {
+            format!(
+                "{}/../../target/wasm32-unknown-unknown/web/nsh-browser.wasm",
+                env!("CARGO_MANIFEST_DIR")
+            )
+            .into()
+        });
+        let wasm = std::fs::read(path).expect("the linkable runtime");
+        let exports = super::super::exports(&wasm).unwrap();
+        let woff = "nsh_feature_woff";
+        let main: Vec<&str> = exports
+            .iter()
+            .map(String::as_str)
+            .filter(|n| !crate::web::is_gate(n) || *n == "nsh_part_core")
+            .collect();
+        let split = super::split(&wasm, &main, &[woff], true).unwrap();
+        let side = split
+            .sides
+            .iter()
+            .find(|s| s.gate.as_deref() == Some(woff))
+            .expect("the decoder's side module");
+        wasmparser::Validator::new()
+            .validate_all(&side.bytes)
+            .expect("the decoder's side module is valid");
+
+        // A Rust app links many of the runtime's gates lazily at once.
+        let lazy: Vec<&str> = exports
+            .iter()
+            .map(String::as_str)
+            .filter(|n| crate::web::is_gate(n) && *n != "nsh_part_core")
+            .collect();
+        let split = super::split(&wasm, &main, &lazy, true).unwrap();
+        for side in &split.sides {
+            wasmparser::Validator::new()
+                .validate_all(&side.bytes)
+                .unwrap_or_else(|error| {
+                    panic!("the `{}` side module is valid: {error}", side.name)
+                });
+        }
     }
 
     /// A blank app's main module leaves `url`, `idna` and ICU's normalization

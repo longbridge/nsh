@@ -184,7 +184,7 @@ app.connect_activate(|app| {
 ```
 
 TSX 应用用 [`<Window>` 和 `Window.open`](../modules/nsh-desktop.md#windows) 打开窗口：它们运行在应用唯一的 JS 运行时中，
-因此直接共享信号和模块。对话框、面板和弹出窗口相对其父窗口是临时窗口，所有窗口由窗口管理器摆放。
+因此直接共享信号和模块。对话框、面板和弹出窗口相对其父窗口是临时窗口；Wayland 上由合成器摆放所有窗口，X11 上则应用显式位置和 EWMH 窗口提示。
 
 原生组件通过 `AppView::register_component` 注册，见[原生组件](./native-components.md#在-linux-上注册rust)。
 `set_ui_sets(sets)` 设置每个引擎提供的 UI 集合：NSH 的（`nsh_base::registry()`）和你的 crate 的（`my_app::registry()`，

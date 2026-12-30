@@ -49,6 +49,9 @@ pub(crate) struct Output {
     /// Kitty graphics commands (image transmissions and deletions) the
     /// backend writes ahead of the next Cells it draws (`crate::image`).
     pub(crate) graphics: Rc<std::cell::RefCell<Vec<u8>>>,
+    /// The Cell that carries those commands in a frame that changes none:
+    /// a picture's own, drawn again as it is.
+    pub(crate) carrier: std::cell::RefCell<Option<(u16, u16, ratatui_core::buffer::Cell)>>,
 }
 
 pub(crate) struct Monitor {

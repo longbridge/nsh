@@ -34,6 +34,7 @@ final class A11y extends View.AccessibilityDelegate {
         "android.widget.ListView", "android.view.View", "android.view.View", "android.view.View",
         "android.view.View", "android.view.View", "android.view.View", "android.view.View", "android.view.View",
         "android.view.View", "android.view.View", "android.widget.EditText", "android.view.View", "android.view.View",
+        "android.widget.SeekBar",
     };
     /** Spoken role descriptions for roles without a widget class. */
     private static final String[] ROLE_DESCRIPTIONS = {
@@ -41,7 +42,7 @@ final class A11y extends View.AccessibilityDelegate {
         "menu bar", "menu item", null, null, null, "scroll bar", null, null, "tab", "tab list", "timer", null,
         null, null, null, "row", "cell", "column header", "row group", null, "option", null, "region",
         "navigation", "tree", "tree item", "menu item", "menu item", "dialog", "alert dialog", null,
-        "tab panel", "status",
+        "tab panel", "status", null,
     };
     static final int ROLE_LINK = 2;
     private static final int ROLE_IMAGE = 4;
@@ -49,6 +50,7 @@ final class A11y extends View.AccessibilityDelegate {
     private static final int ROLE_HEADER = 9;
     private static final int ROLE_SWITCH = 22;
     static final int ROLE_ROW_GROUP = 33;
+    private static final int ROLE_SPLITTER = 48;
     /** Ids of custom actions (outside the framework's action ids). */
     private static final int CUSTOM_ACTION_BASE = 0x3f000000;
 
@@ -312,8 +314,8 @@ final class A11y extends View.AccessibilityDelegate {
             else info.getExtras().putCharSequence(A11yChanges.STATE_DESCRIPTION_KEY, stateText);
         }
         // TalkBack takes a view with these for a scroll view, and what is in it for its items (`Mounter.saidAround`).
-        if (role == ROLE_ADJUSTABLE || has("increment")) info.addAction(AccessibilityAction.ACTION_SCROLL_FORWARD);
-        if (role == ROLE_ADJUSTABLE || has("decrement")) info.addAction(AccessibilityAction.ACTION_SCROLL_BACKWARD);
+        if (role == ROLE_ADJUSTABLE || role == ROLE_SPLITTER || has("increment")) info.addAction(AccessibilityAction.ACTION_SCROLL_FORWARD);
+        if (role == ROLE_ADJUSTABLE || role == ROLE_SPLITTER || has("decrement")) info.addAction(AccessibilityAction.ACTION_SCROLL_BACKWARD);
         if (has("activate") || pressListener(host, Native.PRESS)) {
             info.addAction(AccessibilityAction.ACTION_CLICK);
             info.setClickable(true);
@@ -490,7 +492,7 @@ final class A11y extends View.AccessibilityDelegate {
      */
     boolean saysSteps() {
         return accessible == 1 && label != null && (hasValue || role == ROLE_IMAGE)
-                && (role == ROLE_ADJUSTABLE || has("increment") || has("decrement"));
+                && (role == ROLE_ADJUSTABLE || role == ROLE_SPLITTER || has("increment") || has("decrement"));
     }
 
     boolean has(String name) {

@@ -193,3 +193,5 @@ fn share() {
   the `"cancel"` action.
   See [macOS](../docs/macos.md).
 - **Windows, Linux, GPUI and the web**: NSH draws the alert or action sheet in the platform's dialog look.
+  On Windows, the dialog blocks wheel scrolling, touchpad scrolling and Ctrl + wheel zoom in the views behind it.
+  Other windows can still scroll and zoom.

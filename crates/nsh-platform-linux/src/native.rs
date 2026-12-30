@@ -1423,6 +1423,47 @@ mod tests {
         assert!(gtk_marks_egl_foreign((5, 0, 0)));
     }
 
+    /// A web view of no size is never mapped, so its first page, which waits
+    /// for a size once mapped (`web::load_when_sized`), asks for no frames
+    /// in the meantime; one given a size is mapped with it.
+    #[cfg(feature = "webview")]
+    #[test]
+    fn a_sized_native_is_mapped_only_with_a_size() {
+        run(|| {
+            let surface = surface();
+            let at = |width, height| MountItem::Frame {
+                id: 2,
+                frame: frame(0.0, 0.0, width, height),
+            };
+            apply(
+                &surface,
+                &[
+                    MountItem::Create {
+                        id: 2,
+                        kind: nsh_core::ViewKind::View,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: 2,
+                        before: None,
+                    },
+                    at(0.0, 0.0),
+                ],
+            );
+            let hosted = gtk::DrawingArea::new();
+            fill_sized(&view(&surface, 2), hosted.upcast_ref());
+            let window = show(&surface);
+            assert!(wait_until(|| view(&surface, 2).is_mapped()));
+            assert!(!hosted.is_mapped(), "no size");
+            apply(&surface, &[at(80.0, 40.0)]);
+            assert!(wait_until(|| hosted.is_mapped()));
+            assert!(wait_until(|| (hosted.width(), hosted.height()) == (80, 40)));
+            apply(&surface, &[at(0.0, 0.0)]);
+            assert!(wait_until(|| !hosted.is_mapped()), "no size again");
+            window.destroy();
+        });
+    }
+
     #[test]
     fn locates_sources() {
         let dir = AssetBase::Directory("/app/assets".into());

@@ -2,11 +2,15 @@
 //! length for. They have no limits of their own, so the text is checked
 //! before each of them reads it.
 
-use std::collections::{HashMap, HashSet};
+use std::{
+    borrow::Cow,
+    cell::LazyCell,
+    collections::{HashMap, HashSet},
+};
 
 use resvg::usvg::roxmltree::{Document, Node};
 
-use super::{Error, MAX_BYTES, MAX_DEPTH, SVG_NS, href, layers};
+use super::{Error, MAX_BYTES, MAX_DEPTH, SVG_NS, href, layers, matching};
 
 /// The attributes of one element: the XML parser compares each with all the
 /// others, by the namespaces of those with one local name.
@@ -34,6 +38,12 @@ const MAX_LOOKUPS: usize = 1 << 30;
 /// parser has copied a rule's declarations for each of its selectors.
 const MAX_RULES: u64 = 256 << 20;
 
+/// What a selector takes of them at least, a byte of one at most, and a
+/// declaration.
+const SELECTOR: u64 = 512;
+const BYTE: u64 = 128;
+const DECLARATION: u64 = 48;
+
 /// The most bytes the CSS parser may read again, about five seconds of a
 /// desktop core. simplecss 0.2 ends each declaration with an error that says
 /// where it is, for which it counts the lines from the start of the text.
@@ -51,17 +61,39 @@ const MAX_STEPS: u32 = 8 * layers::MAX_VISITS;
 /// only an entity or a `<use>` makes the parsers take much for so little. The
 /// rules of so short a stylesheet take 40 MB at most.
 pub(super) fn is_short(text: &str) -> bool {
-    text.len() <= SHORT && !text.contains("<!ENTITY") && !text.contains("use")
+    // Entities are declared before the root, which many start with.
+    let has_entities = || !text.starts_with("<svg") && text.contains("<!ENTITY");
+    text.len() <= SHORT && !has_entities() && !text.contains("use")
+}
+
+/// Whether `text` holds `word`, in any case. The word is in lower case, of
+/// three letters or more.
+pub(super) fn has_word(text: &str, word: &str) -> bool {
+    /// The places looked at at once, which the compiler makes a few
+    /// instructions of. A stylesheet may hold a whole font.
+    const PLACES: usize = 32;
+
+    let (text, word) = (text.as_bytes(), word.as_bytes());
+    let places = (text.len() + 1).saturating_sub(word.len());
+    (0..places).step_by(PLACES).any(|start| {
+        let end = places.min(start + PLACES);
+        // Whether the first three letters may be there. Two are in many other
+        // words, as in "print" and "fill".
+        let seconds = text[start + 1..=end].iter().zip(&text[start + 2..end + 2]);
+        let found = (text[start..end].iter().zip(seconds)).fold(false, |found, (a, (b, c))| {
+            let [a, b, c] = [a, b, c].map(|byte| byte | 0x20);
+            found | ((a == word[0]) & (b == word[1]) & (c == word[2]))
+        });
+        found && (start..end).any(|at| text[at..at + word.len()].eq_ignore_ascii_case(word))
+    })
 }
 
 /// Refuses XML the parser takes far more than its length for: entities that
 /// repeat much text, elements of many attributes, and many namespaces.
 pub(super) fn check_xml(text: &str) -> Result<(), Error> {
     let (root, longest) = prolog(text);
-    let declared = text
-        .find("<!ENTITY")
-        .and_then(|start| text.get(start..root));
-    let declared = declared.unwrap_or_default();
+    let start = text[..root].find("<!ENTITY");
+    let declared = start.map_or("", |start| &text[start..root]);
     // How often a reference may read a declaration: one leads to 255 more.
     let nested = if references(declared) > 0 { 256 } else { 1 };
     let repeats = if declared.is_empty() {
@@ -86,11 +118,17 @@ pub(super) fn check_xml(text: &str) -> Result<(), Error> {
         rest = &rest[at + 1..];
         // What looks like a tag in these is none.
         let hidden = [("!--", "-->"), ("![CDATA[", "]]>"), ("?", "?>")];
-        if let Some((start, end)) = hidden.iter().find(|(start, _)| rest.starts_with(start)) {
+        let is_hidden = rest.starts_with(['!', '?']);
+        let mut hidden = hidden.iter().filter(|_| is_hidden);
+        if let Some((start, end)) = hidden.find(|(start, _)| rest.starts_with(start)) {
             rest = &rest[start.len()..];
             rest = rest.find(end).map_or("", |at| &rest[at..]);
-        } else if crowded(&rest[..rest.find('<').unwrap_or(rest.len())]) {
-            return Err(Error::TooManyNodes);
+        } else {
+            let (tag, after) = rest.split_at(rest.find('<').unwrap_or(rest.len()));
+            if crowded(tag) {
+                return Err(Error::TooManyNodes);
+            }
+            rest = after;
         }
     }
     let repeated = repeats.saturating_mul(declared.matches("xmlns").count());
@@ -103,8 +141,13 @@ pub(super) fn check_xml(text: &str) -> Result<(), Error> {
 fn check_namespaces(text: &str, repeated: usize, entity: usize) -> Result<(), Error> {
     let mut prefixes = HashSet::new();
     let mut count = 0usize;
-    for (at, name) in text.match_indices("xmlns") {
-        let rest = &text[at + name.len()..];
+    let mut next = 0;
+    // Whether there is one more takes less to tell than where it is.
+    while text[next..].contains("xmlns")
+        && let Some(at) = text[next..].find("xmlns")
+    {
+        next += at + "xmlns".len();
+        let rest = &text[next..];
         // Text may hold the word too.
         if !rest.starts_with(|c: char| c == ':' || c == '=' || c.is_ascii_whitespace()) {
             continue;
@@ -222,22 +265,33 @@ fn references(text: &str) -> usize {
         .count()
 }
 
+/// All nodes of a document, and how deep each is: 0 for its root.
+pub(super) fn levels<'a>(doc: &'a Document<'_>) -> impl Iterator<Item = (Node<'a, 'a>, u32)> {
+    let (mut level, mut last) = (0, doc.root());
+    doc.descendants().map(move |node| {
+        if let Some(parent) = node.parent() {
+            // The parent is the node before this, or around that.
+            while last != parent {
+                last = last.parent().unwrap_or(parent);
+                level -= 1;
+            }
+            last = node;
+            level += 1;
+        }
+        (node, level)
+    })
+}
+
 /// Refuses the styles of a document that the CSS parser takes too much for.
-pub(super) fn check_css(doc: &Document<'_>) -> Result<(), Error> {
-    let (mut rules, mut again, mut longest) = (0u64, 0u64, 0u64);
-    let mut uses = false;
+/// Returns what it read of the stylesheets, if it had to.
+pub(super) fn check_css(doc: &Document<'_>) -> Result<Option<CssRead>, Error> {
+    let (mut again, mut longest) = (0u64, 0u64);
+    let (mut uses, mut sheets) = (false, Vec::new());
     for node in doc.descendants().filter(Node::is_element) {
         match node.tag_name().name() {
             "use" => uses = true,
             // usvg puts the texts of one together so.
-            "style" => {
-                let text = node.children().filter(Node::is_text);
-                let text: String = text.filter_map(|text| text.text()).collect();
-                let mut css = Css::new(&text);
-                css.stylesheet();
-                rules = rules.saturating_add(css.rules);
-                again = again.saturating_add(css.reread);
-            }
+            "style" => sheets.push((node, style_text(node))),
             _ => {}
         }
         if let Some(style) = node.attribute("style") {
@@ -252,15 +306,131 @@ pub(super) fn check_css(doc: &Document<'_>) -> Result<(), Error> {
             longest = longest.max(cost);
             again = again.saturating_add(cost);
         }
-        if rules > MAX_RULES || again > MAX_REREAD {
+        if again > MAX_REREAD {
             return Err(Error::TooManyNodes);
         }
     }
+    // Reading them takes longer than to tell what they take at most.
+    let read = match is_small(&sheets, again) {
+        true => None,
+        false => Some(CssRead::of(&sheets, again)?),
+    };
     // usvg makes no more elements than this.
     if uses && longest.saturating_mul(u64::from(layers::MAX_VISITS)) > MAX_REREAD {
         check_copies(doc)?;
     }
-    Ok(())
+    Ok(read)
+}
+
+/// Whether the rules of stylesheets take few enough bytes, and are read again
+/// little enough with `again`, by the most that each may take.
+fn is_small(sheets: &[(Node<'_, '_>, Cow<'_, str>)], mut again: u64) -> bool {
+    let mut rules = 0u64;
+    for (_, sheet) in sheets {
+        let (bytes, reread) = most_cost(sheet);
+        rules = rules.saturating_add(bytes);
+        again = again.saturating_add(reread);
+    }
+    rules <= MAX_RULES && again <= MAX_REREAD
+}
+
+/// The most bytes that the rules of a stylesheet take, and those read again.
+fn most_cost(sheet: &str) -> (u64, u64) {
+    let length = sheet.len() as u64;
+    // No byte makes more than one error.
+    let reread = length.saturating_mul(length);
+    if reread > MAX_REREAD {
+        return (0, reread);
+    }
+    // Each selector but the last ends so, and each declaration has a colon.
+    let selectors = count(sheet, |byte| matches!(byte, b',' | b'{')) + 1;
+    let rules = (SELECTOR * selectors)
+        .saturating_add(BYTE * length)
+        .saturating_add((DECLARATION * colons(sheet)).saturating_mul(selectors + 2));
+    (rules, reread)
+}
+
+/// What was read of the stylesheets that usvg reads, for [`matching`].
+pub(super) struct CssRead {
+    /// All but the text and the sets.
+    pub(super) css: Css<'static>,
+    /// Those of [`Css::sets`], and the two texts of the [`Name`] of each.
+    sets: Vec<Set>,
+    names: Vec<Option<[Box<str>; 2]>>,
+}
+
+impl CssRead {
+    /// Refuses stylesheets whose rules take too many bytes, or that are read
+    /// again too much with `again`.
+    fn of(sheets: &[(Node<'_, '_>, Cow<'_, str>)], mut again: u64) -> Result<Self, Error> {
+        let mut css = Css::new("");
+        css.sets = Some(Vec::new());
+        // Those usvg does not read are only read for a document that nests deeply.
+        let mut others = 0u64;
+        for (style, sheet) in sheets {
+            if matching::is_read(*style) {
+                css = css.then(sheet);
+                css.stylesheet();
+            } else {
+                let mut other = Css::new(sheet);
+                other.stylesheet();
+                others = others.saturating_add(other.rules);
+                again = again.saturating_add(other.reread);
+            }
+            if css.rules.saturating_add(others) > MAX_RULES
+                || css.reread.saturating_add(again) > MAX_REREAD
+            {
+                return Err(Error::TooManyNodes);
+            }
+        }
+        let sets = css.sets.take().unwrap_or_default();
+        let owned = |(attribute, value): Name<'_>| [attribute.into(), value.into()];
+        Ok(Self {
+            names: sets.iter().map(|(name, _)| name.map(owned)).collect(),
+            sets: sets.iter().map(|(_, set)| *set).collect(),
+            css: css.without_text(),
+        })
+    }
+
+    /// [`Css::sets`] as they were.
+    pub(super) fn sets(&self) -> Vec<(Option<Name<'_>>, Set)> {
+        let names = self.names.iter().map(|name| {
+            let [attribute, value] = name.as_ref()?;
+            Some((&**attribute, &**value))
+        });
+        names.zip(self.sets.iter().copied()).collect()
+    }
+}
+
+/// The colons of a stylesheet. It has no more declarations.
+pub(super) fn colons(sheet: &str) -> u64 {
+    count(sheet, |byte| byte == b':')
+}
+
+/// The bytes of `text` that are `counted`.
+#[inline(always)]
+pub(super) fn count(text: &str, counted: impl Fn(u8) -> bool) -> u64 {
+    // So few fit a byte, so that the compiler adds many at once.
+    let (chunks, rest) = text.as_bytes().as_chunks::<64>();
+    let of = |bytes: &[u8]| {
+        bytes
+            .iter()
+            .fold(0u8, |all, &it| all + u8::from(counted(it)))
+    };
+    let all: u64 = chunks.iter().map(|chunk| u64::from(of(chunk))).sum();
+    all + u64::from(of(rest))
+}
+
+/// The text of a `<style>`. A comment splits it; usvg joins it.
+pub(super) fn style_text<'a>(style: Node<'a, '_>) -> Cow<'a, str> {
+    let mut texts = style
+        .children()
+        .filter_map(|it| it.text().filter(|_| it.is_text()));
+    let first = texts.next().unwrap_or_default();
+    match texts.next() {
+        Some(second) => [first, second].into_iter().chain(texts).collect(),
+        None => first.into(),
+    }
 }
 
 /// What the CSS parser takes for a `style` attribute.
@@ -270,34 +440,54 @@ fn style_cost(style: &str) -> u64 {
     css.reread.saturating_add(READ * style.len() as u64)
 }
 
+/// The properties a `style` attribute sets.
+pub(super) fn style_properties(style: &str) -> u64 {
+    let mut css = Css::new(style);
+    css.declarations();
+    css.properties
+}
+
 /// Refuses the styles that uses copy, as the parser reads each again for every
-/// copy. This goes through the document as usvg does to copy them, so it ends
-/// where usvg would.
-fn check_copies<'a>(doc: &'a Document<'_>) -> Result<(), Error> {
-    // A `<use>` copies the first element with the id.
-    let mut ids: HashMap<&str, Node<'a, '_>> = HashMap::new();
-    for node in doc.descendants().filter(Node::is_element) {
-        if let Some(id) = node.attribute("id") {
-            ids.entry(id).or_insert(node);
+/// copy.
+fn check_copies(doc: &Document<'_>) -> Result<(), Error> {
+    let mut costs = HashMap::new();
+    let mut copied = 0u64;
+    each_element(doc, |node, is_copy, _| {
+        if is_copy {
+            let cost = costs
+                .entry(node.id())
+                .or_insert_with(|| node.attribute("style").map_or(0, style_cost));
+            copied = copied.saturating_add(*cost);
         }
-    }
+        (copied <= MAX_REREAD)
+            .then_some(0)
+            .ok_or(Error::TooManyNodes)
+    })
+}
+
+/// Goes through the elements as usvg does to copy what uses link to, so it ends
+/// where usvg would. `read` gets each, whether it is a copy, and the sum of
+/// what `read` returned for the elements it is in.
+pub(super) fn each_element<'a>(
+    doc: &'a Document<'_>,
+    mut read: impl FnMut(Node<'a, 'a>, bool, u64) -> Result<u64, Error>,
+) -> Result<(), Error> {
+    // A `<use>` copies the first element with the id.
+    let ids = LazyCell::new(|| {
+        let mut ids: HashMap<&str, Node<'a, '_>> = HashMap::new();
+        for node in doc.descendants().filter(Node::is_element) {
+            if let Some(id) = node.attribute("id") {
+                ids.entry(id).or_insert(node);
+            }
+        }
+        ids
+    });
     // Each is read once: an element may have many attributes, and long ones.
     let mut targets = HashMap::new();
     let mut target = |node: Node<'a, 'a>| {
         *targets.entry(node.id()).or_insert_with(|| {
             href(node, node.tag_name().name()).and_then(|id| ids.get(id).copied())
         })
-    };
-    let mut costs = HashMap::new();
-    let mut copied = 0u64;
-    let mut read = |node: Node<'a, 'a>| {
-        let cost = costs
-            .entry(node.id())
-            .or_insert_with(|| node.attribute("style").map_or(0, style_cost));
-        copied = copied.saturating_add(*cost);
-        (copied <= MAX_REREAD)
-            .then_some(())
-            .ok_or(Error::TooManyNodes)
     };
     let mut steps = 0;
     let mut step = || {
@@ -307,15 +497,15 @@ fn check_copies<'a>(doc: &'a Document<'_>) -> Result<(), Error> {
             .ok_or(Error::TooManyNodes)
     };
     // For each level: the next element, whether it is the only one, the use
-    // it is copied for, and how deep it is.
-    let mut levels = vec![(doc.root().first_child(), false, None, 0)];
-    while let Some((next, only, origin, depth)) = levels.last_mut() {
+    // it is copied for, how deep it is, and the sum for those it is in.
+    let mut levels = vec![(doc.root().first_child(), false, None, 0, 0u64)];
+    while let Some((next, only, origin, depth, above)) = levels.last_mut() {
         let Some(node) = *next else {
             levels.pop();
             continue;
         };
         *next = node.next_sibling().filter(|_| !*only);
-        let (origin, depth) = (*origin, *depth);
+        let (origin, depth, above) = (*origin, *depth, *above);
         step()?;
         if !is_known(&node) {
             continue;
@@ -324,9 +514,7 @@ fn check_copies<'a>(doc: &'a Document<'_>) -> Result<(), Error> {
             return Err(Error::TooManyNodes);
         }
         let copy = origin.is_some();
-        if copy {
-            read(node)?;
-        }
+        let inside = above.saturating_add(read(node, copy, above)?);
         match node.tag_name().name() {
             "use" => {
                 let Some(link) = target(node) else { continue };
@@ -348,27 +536,27 @@ fn check_copies<'a>(doc: &'a Document<'_>) -> Result<(), Error> {
                     }
                 }
                 if !leads_back {
-                    levels.push((Some(link), true, Some(node), depth + 2));
+                    levels.push((Some(link), true, Some(node), depth + 2, inside));
                 }
             }
             // usvg reads only these in a text.
-            "text" if copy => {
-                let mut left = vec![node];
-                while let Some(parent) = left.pop() {
+            "text" => {
+                let mut left = vec![(node, inside)];
+                while let Some((parent, above)) = left.pop() {
                     for child in parent.children() {
                         step()?;
                         let name = child.tag_name().name();
                         if is_known(&child) && matches!(name, "a" | "tspan" | "tref" | "textPath") {
-                            read(child)?;
+                            let inside = above.saturating_add(read(child, copy, above)?);
                             if name != "tref" {
-                                left.push(child);
+                                left.push((child, inside));
                             }
                         }
                     }
                 }
             }
-            "text" => {}
-            _ => levels.push((node.first_child(), false, origin, depth + 1)),
+            _ if !node.has_children() => {}
+            _ => levels.push((node.first_child(), false, origin, depth + 1, inside)),
         }
     }
     Ok(())
@@ -439,23 +627,116 @@ fn is_known(node: &Node<'_, '_>) -> bool {
         }
 }
 
+/// An attribute and its value, or one of the values of a `class` or an `id`.
+/// Without an attribute it is the name of the element.
+pub(super) type Name<'a> = (&'a str, &'a str);
+
 /// Reads CSS as simplecss 0.2 does and counts what that takes.
-struct Css<'a> {
+pub(super) struct Css<'a> {
     text: &'a str,
     at: usize,
     /// The bytes its rules take.
     rules: u64,
     /// The bytes it reads again: those before each error it makes.
     reread: u64,
+    /// The selectors.
+    pub(super) selectors: u64,
+    /// The parts of all selectors, and those for the element itself.
+    pub(super) parts: u64,
+    pub(super) first: u64,
+    /// The most descendant combinators of a selector.
+    pub(super) ancestors: u32,
+    /// Whether a selector asks for an attribute that is no class or id.
+    pub(super) attributes: bool,
+    /// Whether one looks for a word in an attribute.
+    pub(super) words: bool,
+    /// Whether one asks for the element before.
+    pub(super) before: bool,
+    /// What the element for a selector has to have.
+    name: Option<Name<'a>>,
+    /// The properties its declarations set.
+    properties: u64,
+    /// What sorting the rules takes, which is done after each stylesheet.
+    pub(super) sorting: u64,
+    /// For each selector, what an element has to have for it, and what its rule
+    /// takes. It is left out where none is given.
+    pub(super) sets: Option<Vec<(Option<Name<'a>>, Set)>>,
+}
+
+/// What rules take for an element that may match them.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Set {
+    /// The parts of their selectors.
+    pub(super) parts: u64,
+    pub(super) properties: u64,
+    /// The bytes that hold them, three times for a declaration of three.
+    pub(super) bytes: u64,
+}
+
+impl Set {
+    pub(super) fn add(&mut self, other: Self) {
+        self.parts = self.parts.saturating_add(other.parts);
+        self.properties = self.properties.saturating_add(other.properties);
+        self.bytes = self.bytes.saturating_add(other.bytes);
+    }
+
+    pub(super) fn add_times(&mut self, other: Self, times: u64) {
+        self.add(Self {
+            parts: other.parts.saturating_mul(times),
+            properties: other.properties.saturating_mul(times),
+            bytes: other.bytes.saturating_mul(times),
+        });
+    }
 }
 
 impl<'a> Css<'a> {
-    fn new(text: &'a str) -> Self {
+    pub(super) fn new(text: &'a str) -> Self {
         Self {
             text,
             at: 0,
             rules: 0,
             reread: 0,
+            selectors: 0,
+            parts: 0,
+            first: 0,
+            ancestors: 0,
+            attributes: false,
+            words: false,
+            before: false,
+            name: None,
+            properties: 0,
+            sorting: 0,
+            sets: None,
+        }
+    }
+
+    /// Goes on with the next text.
+    pub(super) fn then(self, text: &'a str) -> Self {
+        Self {
+            text,
+            at: 0,
+            ..self
+        }
+    }
+
+    /// What was counted.
+    fn without_text(self) -> Css<'static> {
+        Css {
+            text: "",
+            at: 0,
+            name: None,
+            sets: None,
+            rules: self.rules,
+            reread: self.reread,
+            selectors: self.selectors,
+            parts: self.parts,
+            first: self.first,
+            ancestors: self.ancestors,
+            attributes: self.attributes,
+            words: self.words,
+            before: self.before,
+            properties: self.properties,
+            sorting: self.sorting,
         }
     }
 
@@ -491,7 +772,8 @@ impl<'a> Css<'a> {
     fn spaces(&mut self) -> bool {
         loop {
             self.skip(is_space);
-            if !self.text.as_bytes()[self.at..].starts_with(b"/*") {
+            // Nearly always something else, which one byte tells.
+            if self.peek() != Some(b'/') || !self.text.as_bytes()[self.at..].starts_with(b"/*") {
                 return true;
             }
             if !self.comment() {
@@ -511,16 +793,27 @@ impl<'a> Css<'a> {
     fn name(&mut self) -> bool {
         let start = self.at;
         self.next_is(b'-');
-        let rest = self.text.get(self.at..).unwrap_or_default();
-        let named = |c: char| c == '_' || c.is_ascii_alphabetic() || c as u32 > 237;
-        match rest.chars().next() {
-            Some(first) if named(first) => {}
-            None if self.at > start => {}
-            _ => return self.error(start),
+        let first = self.at;
+        while let Some(byte) = self.peek() {
+            // Nearly all are ASCII, so a character is only read for the others.
+            let length = match byte {
+                b'-' | b'0'..=b'9' if self.at == first => 0,
+                b'-' | b'_' | b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' => 1,
+                0x80.. => {
+                    let rest = self.text.get(self.at..).unwrap_or_default();
+                    let next = rest.chars().next().filter(|&c| c as u32 > 237);
+                    next.map_or(0, char::len_utf8)
+                }
+                _ => 0,
+            };
+            if length == 0 {
+                break;
+            }
+            self.at += length;
         }
-        let end = rest.find(|c: char| !(named(c) || c == '-' || c.is_ascii_digit()));
-        self.at += end.unwrap_or(rest.len());
-        true
+        // A dash at the end of the text is a name.
+        let is_name = self.at > first || (first > start && self.peek().is_none());
+        is_name || self.error(start)
     }
 
     /// Reads a string in quotes.
@@ -566,7 +859,11 @@ impl<'a> Css<'a> {
                     return false;
                 }
                 if self.peek() == Some(b'(') {
-                    return self.skip_past(")");
+                    // It may hold a font or an image, so this is a search for a
+                    // byte, which is quicker than one for a text.
+                    let found = self.text.get(self.at..).and_then(|rest| rest.find(')'));
+                    self.at = found.map_or(self.text.len(), |found| self.at + found + 1);
+                    return found.is_some();
                 }
             }
         }
@@ -578,7 +875,12 @@ impl<'a> Css<'a> {
             return false;
         }
         self.next_is(b'*');
-        if !self.name() || !self.spaces() {
+        let start = self.at;
+        if !self.name() {
+            return false;
+        }
+        self.properties += matching::properties(&self.text[start..self.at]);
+        if !self.spaces() {
             return false;
         }
         if !self.next_is(b':') {
@@ -644,7 +946,7 @@ impl<'a> Css<'a> {
     }
 
     /// Reads a stylesheet.
-    fn stylesheet(&mut self) {
+    pub(super) fn stylesheet(&mut self) {
         while self.spaces() && self.at < self.text.len() {
             if !self.next_is(b'@') {
                 self.rule();
@@ -655,6 +957,8 @@ impl<'a> Css<'a> {
                 }
             }
         }
+        let time = matching::SORT * self.selectors + self.parts;
+        self.sorting = self.sorting.saturating_add(time);
     }
 
     /// Reads a selector as far as the parser does, which is to the first thing
@@ -663,6 +967,8 @@ impl<'a> Css<'a> {
         // Whether a name may come next.
         let mut open = true;
         while let Some(byte) = self.peek() {
+            self.attributes |= byte == b'[';
+            self.before |= byte == b'+';
             let read = match byte {
                 b'*' if open => {
                     self.at += 1;
@@ -672,12 +978,29 @@ impl<'a> Css<'a> {
                 b'#' | b'.' => {
                     self.at += 1;
                     open = false;
-                    self.name()
+                    let start = self.at;
+                    let read = self.name();
+                    if read {
+                        let attribute = if byte == b'#' { "id" } else { "class" };
+                        self.name = Some((attribute, &self.text[start..self.at]));
+                    }
+                    read
                 }
                 b'[' => {
                     self.at += 1;
                     open = false;
-                    self.name() && self.attribute()
+                    let start = self.at;
+                    let read = self.name();
+                    let (name, start) = (&self.text[start..self.at], self.at);
+                    let read = read && self.attribute();
+                    if read {
+                        // A class or an id tells more.
+                        let is_list = |it: &Name<'_>| matches!(it.0, "class" | "id");
+                        self.name = (self.name.filter(is_list))
+                            .or(named(name, &self.text[start..self.at - 1]))
+                            .or(self.name);
+                    }
+                    read
                 }
                 b':' => {
                     self.at += 1;
@@ -687,6 +1010,8 @@ impl<'a> Css<'a> {
                 b'>' | b'+' if !open => {
                     self.at += 1;
                     open = true;
+                    self.first = 0;
+                    self.name = None;
                     true
                 }
                 b' ' | b'\t' | b'\n' | b'\r' | b'\x0C' => {
@@ -698,16 +1023,30 @@ impl<'a> Css<'a> {
                             self.skip(is_space);
                         }
                     }
-                    open |= !matches!(self.peek(), None | Some(b'>' | b'+' | b',' | b'{'));
+                    if !matches!(self.peek(), None | Some(b'>' | b'+' | b',' | b'{')) {
+                        self.ancestors += u32::from(!open);
+                        open = true;
+                        self.first = 0;
+                        self.name = None;
+                    }
                     read
                 }
                 b'/' if self.text.as_bytes()[self.at..].starts_with(b"/*") => self.comment(),
                 b'*' | b'>' | b'+' | b'/' | b',' | b'{' => false,
-                _ => self.name() && std::mem::take(&mut open),
+                _ => {
+                    let start = self.at;
+                    let read = self.name() && std::mem::take(&mut open);
+                    if read {
+                        self.name = Some(("", &self.text[start..self.at]));
+                    }
+                    read
+                }
             };
             if !read {
                 break;
             }
+            self.parts += 1;
+            self.first += 1;
         }
     }
 
@@ -716,6 +1055,7 @@ impl<'a> Css<'a> {
         if self.next_is(b']') {
             return true;
         }
+        self.words |= self.peek() == Some(b'~');
         let _ = self.next_is(b'~') || self.next_is(b'|');
         if !self.next_is(b'=') {
             return false;
@@ -735,7 +1075,11 @@ impl<'a> Css<'a> {
             return false;
         }
         match &self.text[start..self.at] {
-            "first-child" | "link" | "visited" | "hover" | "active" | "focus" => true,
+            "first-child" => {
+                self.before = true;
+                true
+            }
+            "link" | "visited" | "hover" | "active" | "focus" => true,
             "lang" if self.next_is(b'(') => {
                 let start = self.at;
                 self.skip(|byte| byte != b')');
@@ -748,19 +1092,31 @@ impl<'a> Css<'a> {
 
     /// Reads a list of selectors and its block.
     fn rule(&mut self) {
-        /// What a selector takes at least, a byte of one at most, and a
-        /// declaration.
-        const SELECTOR: u64 = 512;
-        const BYTE: u64 = 128;
-        const DECLARATION: u64 = 48;
-
         let start = self.at;
         let mut selectors = 0;
+        let first = self.sets.as_ref().map_or(0, Vec::len);
         while selectors == 0 || self.next_is(b',') {
             // The parser reads each as a text of its own.
             let mut selector = Css::new(&self.text[self.at..]);
             selector.selector();
             self.reread = self.reread.saturating_add(selector.reread);
+            self.selectors += 1;
+            self.parts += selector.parts;
+            self.first += selector.first;
+            self.ancestors = self.ancestors.max(selector.ancestors);
+            self.attributes |= selector.attributes;
+            self.words |= selector.words;
+            self.before |= selector.before;
+            // Rules with more are refused.
+            let is_kept = |sets: &&mut Vec<_>| (sets.len() as u64) < MAX_RULES / SELECTOR;
+            if let Some(sets) = self.sets.as_mut().filter(is_kept) {
+                let parts = selector.parts;
+                let set = Set {
+                    parts,
+                    ..Set::default()
+                };
+                sets.push((selector.name, set));
+            }
             self.at += selector.at;
             self.skip(is_space);
             selectors += 1;
@@ -768,12 +1124,35 @@ impl<'a> Css<'a> {
         self.skip(|byte| byte != b'{');
         let length = (self.at - start) as u64;
         self.next_is(b'{');
+        let (start, before) = (self.at, self.properties);
         let declarations = self.declarations();
+        let properties = self.properties - before;
+        let bytes = 3 * (self.at - start) as u64;
+        for (_, set) in self.sets.iter_mut().flat_map(|sets| &mut sets[first..]) {
+            (set.properties, set.bytes) = (properties, bytes);
+        }
         self.next_is(b'}');
         self.rules = (self.rules)
             .saturating_add(SELECTOR * selectors + BYTE * length)
             .saturating_add(DECLARATION * declarations * (selectors + 2));
     }
+}
+
+/// What an element has to have for `[attribute='value']`, of which `rest` comes
+/// after the attribute; none where that is no single value.
+fn named<'a>(attribute: &'a str, rest: &'a str) -> Option<Name<'a>> {
+    let is_list = matches!(attribute, "class" | "id");
+    let value = match rest.strip_prefix('~') {
+        Some(rest) if is_list => rest,
+        _ => rest,
+    };
+    let value = value.strip_prefix('=')?;
+    // Only the quotes around it: more are of the value.
+    let value = match value.as_bytes() {
+        [b'\'' | b'"', .., _] => &value[1..value.len() - 1],
+        _ => value,
+    };
+    (!value.is_empty() && !(is_list && value.contains(' '))).then_some((attribute, value))
 }
 
 fn is_space(byte: u8) -> bool {

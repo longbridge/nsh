@@ -15,6 +15,20 @@ fn held_drags_keep_the_same_touch_and_validate_the_initial_hold() {
 }
 
 #[test]
+fn held_drags_propagate_pressed_state_and_clean_up() {
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/drag/Pressed.test.tsx");
+    let results = nsh_testing::run_file(&super::test_run(None), &file, &mut |_| {}).unwrap();
+    assert_eq!(results.len(), 5);
+    for result in results {
+        assert_eq!(
+            result.failure, None,
+            "{}: {:?}",
+            result.name, result.failure
+        );
+    }
+}
+
+#[test]
 fn manual_time_keeps_the_held_long_press_deadline() {
     let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/drag/Clock.test.tsx");
     let results = nsh_testing::run_file(&super::test_run(None), &file, &mut |_| {}).unwrap();

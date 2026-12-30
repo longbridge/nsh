@@ -341,7 +341,8 @@ unfolded foldable shows the app in any orientation: lay its pages out for both.
 
 Leave the key out to omit the attribute and keep Android's default behavior. `nsh run --target android` applies the same
 setting to the development host. A page's [`supportedOrientations`](../elements/nav-stack.md#navpage-props) still
-overrides the activity's orientation while that page is shown and restores it on exit.
+overrides the activity's orientation while that page is shown and restores it on exit, and
+[`setSupportedOrientations`](../modules/nsh-mobile.md#setsupportedorientations) overrides it for the app while it runs.
 
 ### Plain HTTP
 
@@ -1110,6 +1111,7 @@ On the Windows machine (or CI runner) that packages the app:
 | `id` | The installer's AppId, the Start menu shortcut's AppUserModelID | Groups the app's windows in the taskbar and identifies it for notifications; a newer installer with the same id upgrades the installed app. Keep it stable. |
 | `name` | `<Name>.exe`, the install directory and the Start menu entry | |
 | `version` | The installer's version and the Installed apps entry | Must be semver and grow for [self-updates](./app-updates.md). |
+| `windows.publisherDisplayName` | The publisher in the Installed apps entry | `name` by default. The [MSIX](#msix) shows the same publisher. |
 | `icon` (or `icon.windows`) | Embedded in `<Name>.exe`, written as `nsh\icon.ico` | Package on Windows: only Windows can embed the icon ([Icons](./packaging.md#icons)). |
 
 #### Build
@@ -1474,7 +1476,10 @@ When packaging an SVG, NSH keeps its aspect ratio and centers it on a 1024×1024
 generating the platform assets:
 
 - **iOS:** compiled by Xcode's `actool` into the app's asset catalog (`Assets.car`), which derives every size iOS
-  needs.
+  needs. App Store Connect requires an opaque icon with no alpha channel (ITMS-90717): `nsh package --target ios`
+  device builds strip an unused alpha channel from fully opaque PNGs and SVGs (preserving color-space chunks), and
+  reject icons that contain transparent pixels. Simulator builds (`--target ios-simulator`) and `nsh run --target ios`
+  (for both TSX and Rust apps) are not rejected and keep compiling `ios/Assets.xcassets` as before.
 - **Android:** resized to 192×192 and used as the launcher icon (`mipmap-xxxhdpi`); see adaptive icons below.
 - **macOS:** converted by `sips` to `AppIcon.icns`. `nsh run --target macos` and `nsh test --target macos` show the
   PNG in the Dock and the app switcher.

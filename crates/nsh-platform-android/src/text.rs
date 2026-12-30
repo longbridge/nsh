@@ -468,6 +468,10 @@ impl TextEngine for AndroidTextEngine {
         true
     }
 
+    fn round_input_line_height(&self, line_height: Points) -> Points {
+        round_to_whole_pixel(line_height, self.density.get())
+    }
+
     fn measure(&self, prepared: &Prepared, max_width: Option<Points>) -> Size<Points> {
         let Some(obj) = &prepared.0 else {
             return Size::new(px(0.0), px(0.0));
@@ -818,4 +822,39 @@ fn font_is_italic(font: &skrifa::FontRef<'_>) -> bool {
         || font
             .post()
             .is_ok_and(|post| post.italic_angle() != skrifa::raw::types::Fixed::ZERO)
+}
+
+/// Rounds an explicit multiline input `lineHeight` to the nearest whole device
+/// pixel (at least 1 px) so `TextLayouts` and `EditText`'s native whole-pixel
+/// line-spacing / minimum-font-metrics paths match 1:1 without per-line spans.
+pub(crate) fn round_to_whole_pixel(line_height: Points, density: f32) -> Points {
+    if !line_height.0.is_finite() || line_height.0 <= 0.0 || !density.is_finite() || density <= 0.0
+    {
+        return line_height;
+    }
+    Points((line_height.0 * density).round().max(1.0) / density)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::round_to_whole_pixel;
+    use nsh_core::Points;
+
+    #[test]
+    fn round_to_whole_pixel_snaps_positive_heights_to_device_pixels() {
+        // Already whole pixel at 1.875x (45 px) and 2.625x (63 px).
+        assert_eq!(round_to_whole_pixel(Points(24.0), 1.875), Points(24.0));
+        assert_eq!(round_to_whole_pixel(Points(24.0), 2.625), Points(24.0));
+        // Fractional heights snap to nearest whole pixel (61.2 -> 61, 59.71875 -> 60).
+        let at_255 = round_to_whole_pixel(Points(24.0), 2.55);
+        assert!((at_255.0 * 2.55 - 61.0).abs() < 1e-4, "{at_255:?}");
+        let at_2625 = round_to_whole_pixel(Points(22.75), 2.625);
+        assert!((at_2625.0 * 2.625 - 60.0).abs() < 1e-4, "{at_2625:?}");
+        // Very small positive heights never collapse to 0.
+        assert_eq!(round_to_whole_pixel(Points(0.1), 2.0), Points(0.5));
+        // Non-positive or non-finite values pass through untouched.
+        assert_eq!(round_to_whole_pixel(Points(0.0), 2.625), Points(0.0));
+        assert_eq!(round_to_whole_pixel(Points(-4.0), 2.625), Points(-4.0));
+        assert!(round_to_whole_pixel(Points(f32::NAN), 2.625).0.is_nan());
+    }
 }

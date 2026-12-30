@@ -1766,7 +1766,7 @@ fn bench_backdrop_shader_inputs() {
 /// text in it, it stays a box placed by its edges, as an image.
 #[test]
 fn a_view_in_a_text_stands_on_the_line_by_its_own_first_baseline() {
-    let mut c = Core::new(BaselineEngine, size_pt(320.0, 480.0));
+    let mut c = Core::any(BaselineEngine, size_pt(320.0, 480.0));
     let insert = |parent, child| Op::Insert {
         parent,
         child,
@@ -1825,7 +1825,7 @@ fn a_view_in_a_text_stands_on_the_line_by_its_own_first_baseline() {
         c.apply(op).unwrap();
     }
     c.commit().unwrap();
-    let baseline = |c: &mut Core<BaselineEngine>, i: usize| {
+    let baseline = |c: &mut Core<AnyEngine>, i: usize| {
         let layout = c.nodes[c.key(2).unwrap() as usize].layout.unwrap();
         let cx = c.text_cx(layout);
         let a = cx.text.attachments[i];
@@ -1840,7 +1840,7 @@ fn a_view_in_a_text_stands_on_the_line_by_its_own_first_baseline() {
     // The swatch stands on its bottom edge.
     assert_eq!(baseline(&mut c, 1), (None, Points(10.0)));
     // A style replaces the one before it: the padding goes with each.
-    let set = |c: &mut Core<BaselineEngine>, align: &'static str| {
+    let set = |c: &mut Core<AnyEngine>, align: &'static str| {
         c.apply(style_op(
             4,
             &[
@@ -1864,7 +1864,7 @@ fn a_view_in_a_text_stands_on_the_line_by_its_own_first_baseline() {
 /// standing on the line by.
 #[test]
 fn a_view_in_a_text_stands_on_the_line_where_its_padding_puts_its_text() {
-    let mut c = Core::new(BaselineEngine, size_pt(320.0, 480.0));
+    let mut c = Core::any(BaselineEngine, size_pt(320.0, 480.0));
     let insert = |parent, child| Op::Insert {
         parent,
         child,
@@ -1904,7 +1904,7 @@ fn a_view_in_a_text_stands_on_the_line_where_its_padding_puts_its_text() {
     for op in ops {
         c.apply(op).unwrap();
     }
-    let baseline = |c: &mut Core<BaselineEngine>| {
+    let baseline = |c: &mut Core<AnyEngine>| {
         c.commit().unwrap();
         let layout = c.nodes[c.key(2).unwrap() as usize].layout.unwrap();
         let cx = c.text_cx(layout);
@@ -1924,7 +1924,7 @@ fn a_view_in_a_text_stands_on_the_line_where_its_padding_puts_its_text() {
 /// absolutely positioned text, out of the flow, never gives it.
 #[test]
 fn a_hidden_or_positioned_text_gives_a_view_in_a_text_no_baseline() {
-    let mut c = Core::new(BaselineEngine, size_pt(320.0, 480.0));
+    let mut c = Core::any(BaselineEngine, size_pt(320.0, 480.0));
     let insert = |parent, child| Op::Insert {
         parent,
         child,
@@ -1987,13 +1987,13 @@ fn a_hidden_or_positioned_text_gives_a_view_in_a_text_no_baseline() {
         c.apply(op).unwrap();
     }
     c.commit().unwrap();
-    let baseline = |c: &mut Core<BaselineEngine>| {
+    let baseline = |c: &mut Core<AnyEngine>| {
         let layout = c.nodes[c.key(2).unwrap() as usize].layout.unwrap();
         let cx = c.text_cx(layout);
         let a = cx.text.attachments[0];
         cx.alignments.baseline(a.index)
     };
-    let display = |c: &mut Core<BaselineEngine>, value: &'static str| {
+    let display = |c: &mut Core<AnyEngine>, value: &'static str| {
         c.apply(style_op(
             8,
             &[
@@ -3477,6 +3477,17 @@ fn retag_in_place_preserves_order_and_avoids_shifts() {
                 .collect();
             let expected_ids: Vec<NodeId> = (0..n).map(|i| 10 + i).collect();
             assert_eq!(child_ids, expected_ids);
+            // And in native order, each below a sibling already there.
+            let mut native: Vec<NodeId> = Vec::new();
+            for item in &batch.items {
+                if let MountItem::Insert { child, before, .. } = item {
+                    let at = before.map_or(native.len(), |b| {
+                        native.iter().position(|c| *c == b).expect("not there")
+                    });
+                    native.insert(at, *child);
+                }
+            }
+            assert_eq!(native, expected_ids, "order={order_kind}");
             let parent_layout = c.nodes[parent_key as usize].layout.unwrap();
             let layout_ids: Vec<NodeId> = c
                 .layout

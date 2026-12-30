@@ -112,6 +112,12 @@ export function createEnvironment(reactive, invoke, dom, wake) {
     // nsh-js's `setTheme` (`env.rs`): the engine checks and applies it, or
     // throws its `TypeError`; what read a token follows once it took.
     setTheme(theme) { write(406, [theme]); tokens.update(value => value + 1); },
+    // nsh-js's `setSnapToWindowMargin` (`env.rs`).
+    setSnapToWindowMargin(points) {
+      if (!Number.isFinite(points) || points < 0) throw new TypeError("setSnapToWindowMargin: expected a number of points, 0 or more");
+      dom.rootProp("snapToWindowMargin", points);
+      wake();
+    },
   };
   return {
     api, insets, host: () => fields.host(), titleBar: () => fields.titleBar(),

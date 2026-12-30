@@ -15,7 +15,7 @@ use std::cell::Cell;
 
 use crate::{
     AuxClickButton, Bounds, EdgeInsets, EventKind, EventMask, GestureValues, NodeId, PanActivation,
-    Point, Points, ROOT_ID, Size, ViewKind,
+    Point, Points, ROOT_ID, Size, TabAfter, ViewKind,
     geometry::{Radians, point},
     tailwind::state::{FOCUSED, HOVERED, PRESSED},
 };
@@ -1887,9 +1887,10 @@ pub enum FocusDirection {
 /// The views under `root` (itself first) in Tab order: depth first, each
 /// before its children in the order `children` gives them, except that a
 /// shown overlay's view (`tab_after`: its [`crate::ViewProps::tab_after`])
-/// goes right after the view it names and before that view's children,
-/// not among the children of the root view it is in. So a popover's
-/// content follows its trigger, as WAI-ARIA's non-modal popups have it.
+/// goes right after the view it names and before that view's children, or
+/// after all in the list it names, not among the children of the root view
+/// it is in. So a popover's content follows its trigger, as WAI-ARIA's
+/// non-modal popups have it, and what comes after a list its last row.
 /// An overlay whose view is not met stays where it is.
 ///
 /// For the backends that order Tab themselves: they filter the views it
@@ -1899,7 +1900,7 @@ pub fn tab_order<V>(
     root: V,
     children: impl FnMut(&V) -> Vec<V>,
     id: impl FnMut(&V) -> NodeId,
-    tab_after: impl FnMut(&V) -> Option<NodeId>,
+    tab_after: impl FnMut(&V) -> Option<TabAfter>,
 ) -> Vec<V> {
     let mut walk = TabWalk {
         children,
@@ -1918,7 +1919,7 @@ struct TabWalk<V, C, I, A> {
     id: I,
     tab_after: A,
     /// The overlays met, by the view they go after, until it is.
-    waiting: rustc_hash::FxHashMap<NodeId, Vec<V>>,
+    waiting: rustc_hash::FxHashMap<TabAfter, Vec<V>>,
     out: Vec<V>,
 }
 
@@ -1926,7 +1927,7 @@ impl<V, C, I, A> TabWalk<V, C, I, A>
 where
     C: FnMut(&V) -> Vec<V>,
     I: FnMut(&V) -> NodeId,
-    A: FnMut(&V) -> Option<NodeId>,
+    A: FnMut(&V) -> Option<TabAfter>,
 {
     fn visit(&mut self, view: V) {
         let own = (self.id)(&view);
@@ -1943,12 +1944,11 @@ where
                 None => rest.push(child),
             }
         }
-        for overlay in self.waiting.remove(&own).unwrap_or_default() {
-            self.visit(overlay);
-        }
+        self.visit_waiting(TabAfter::View(own));
         for child in rest {
             self.visit(child);
         }
+        self.visit_waiting(TabAfter::List(own));
         // Not met under this view: where they are.
         for (after, placed) in placed {
             let Some(waiting) = self.waiting.get_mut(&after) else {
@@ -1961,6 +1961,13 @@ where
             if waiting.is_empty() {
                 self.waiting.remove(&after);
             }
+            self.visit(overlay);
+        }
+    }
+
+    /// The overlays met that go at `place`, in the order they were met.
+    fn visit_waiting(&mut self, place: TabAfter) {
+        for overlay in self.waiting.remove(&place).unwrap_or_default() {
             self.visit(overlay);
         }
     }
@@ -3040,23 +3047,32 @@ mod tests {
         // (id, tab_after, children): the root view holds a trigger with a
         // label, a button after it, then its overlays: one after the
         // label, one inside that one's content, one after a view that is
-        // not there, one after the root view itself.
-        let tree: &[(NodeId, Option<NodeId>, &[NodeId])] = &[
-            (1, None, &[2, 4, 5, 10, 7, 9]),
+        // not there, one after the root view itself, one after a list
+        // (the button, with two rows) and one after its first row.
+        use TabAfter::{List, View};
+        let tree: &[(NodeId, Option<TabAfter>, &[NodeId])] = &[
+            (1, None, &[2, 4, 14, 5, 10, 7, 9, 15]),
             (2, None, &[3]),
             (3, None, &[]),
-            (4, None, &[]),
-            (5, Some(3), &[6]),
+            (4, None, &[12, 13]),
+            (12, None, &[]),
+            (13, None, &[]),
+            (14, Some(List(4)), &[]),
+            (15, Some(View(12)), &[]),
+            (5, Some(View(3)), &[6]),
             (6, None, &[]),
-            (10, Some(6), &[11]),
+            (10, Some(View(6)), &[11]),
             (11, None, &[]),
-            (7, Some(99), &[8]),
+            (7, Some(View(99)), &[8]),
             (8, None, &[]),
-            (9, Some(1), &[]),
+            (9, Some(View(1)), &[]),
         ];
         let node = |id: NodeId| tree.iter().find(|n| n.0 == id).unwrap();
         let order = tab_order(1, |&id| node(id).2.to_vec(), |&id| id, |&id| node(id).1);
-        assert_eq!(order, vec![1, 9, 2, 3, 5, 6, 10, 11, 4, 7, 8]);
+        assert_eq!(
+            order,
+            vec![1, 9, 2, 3, 5, 6, 10, 11, 4, 12, 15, 13, 14, 7, 8]
+        );
     }
 
     #[test]

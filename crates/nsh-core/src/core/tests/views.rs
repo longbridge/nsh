@@ -1287,6 +1287,315 @@ fn a_placement_watch_hears_an_element_leave_with_a_released_wrapper_and_come_bac
     );
 }
 
+/// Both items stay alive inside their group while the flap is closed.
+#[component]
+fn FlappedGroup() -> impl IntoElement {
+    let refs = [element_ref(), element_ref()];
+    let open = signal(true);
+    OPEN.with(|o| o.set(Some(open)));
+    let _ = crate::element::watch_placement(
+        move || refs.to_vec(),
+        move |_, away| {
+            AWAY.with(|a| a.borrow_mut().push(away.to_vec()));
+            false
+        },
+    );
+    // Keep a parent around the group when the flap releases its own view.
+    flap().open(open).child(
+        view().child(
+            view()
+                .child(view().element_ref(&refs[0]))
+                .child(view().element_ref(&refs[1])),
+        ),
+    )
+}
+
+#[test]
+fn a_placement_watch_hears_a_closed_group_moved_straight_back_into_the_tree() {
+    let mut c = core();
+    c.mount_root(&Root::new::<FlappedGroup>(|| ()));
+    c.commit().unwrap();
+    let group = c.components.executor.watches.borrow().orders[0]
+        .container
+        .unwrap();
+    {
+        let _entered = c.components.runtime.enter();
+        OPEN.with(Cell::get).unwrap().set(false);
+    }
+    c.commit().unwrap();
+    assert!(native_parent(&c, group).is_some());
+    c.apply(Op::Insert {
+        parent: ROOT_ID,
+        child: group,
+        before: None,
+    })
+    .unwrap();
+    c.commit().unwrap();
+    AWAY.with(|a| {
+        assert_eq!(*a.borrow(), [vec![false; 2], vec![true; 2], vec![false; 2]]);
+    });
+}
+
+#[test]
+fn a_placement_watch_hears_items_return_after_their_container_is_released() {
+    let mut c = core();
+    c.mount_root(&Root::new::<FlappedGroup>(|| ()));
+    c.commit().unwrap();
+    let group = c.components.executor.watches.borrow().orders[0]
+        .container
+        .unwrap();
+    let items: Vec<_> = c.nodes[c.key(group).unwrap() as usize]
+        .children
+        .iter()
+        .map(|&key| c.nodes[key as usize].id)
+        .collect();
+    {
+        let _entered = c.components.runtime.enter();
+        OPEN.with(Cell::get).unwrap().set(false);
+    }
+    c.commit().unwrap();
+    // In a later commit, as when the script's wrapper is collected.
+    c.apply(Op::Release { id: group }).unwrap();
+    c.commit();
+    AWAY.with(|a| assert_eq!(a.borrow().last(), Some(&vec![true; 2])));
+    for child in items {
+        c.apply(Op::Insert {
+            parent: ROOT_ID,
+            child,
+            before: None,
+        })
+        .unwrap();
+    }
+    c.commit().unwrap();
+    AWAY.with(|a| assert_eq!(a.borrow().last(), Some(&vec![false; 2])));
+}
+
+/// Every marked node is among the marked children of its parent, once, and
+/// nothing else is.
+fn assert_placement_marks(c: &Core<FakeEngine>) {
+    let marked = |key: u32| c.nodes[key as usize].positional.has(Positional::PLACEMENT);
+    for (key, node) in c.nodes.iter() {
+        let mut listed = Vec::new();
+        let mut child = c.components.placement_marks.get(key as u32).first;
+        while child != NO_KEY {
+            listed.push(child);
+            child = c.components.placement_marks.get(child).next;
+        }
+        listed.sort_unstable();
+        let mut children: Vec<u32> = (node.children.iter().copied())
+            .filter(|&child| c.own_child(key as u32, child) && marked(child))
+            .collect();
+        children.sort_unstable();
+        assert_eq!(listed, children, "under node {}", node.id);
+        assert!(listed.is_empty() || marked(key as u32), "node {}", node.id);
+    }
+    for &(container, _) in c.components.executor.watches.borrow().containers.iter() {
+        assert!(c.key(container).is_ok_and(marked), "container {container}");
+    }
+}
+
+/// A panel with a group of its own beside a group that stays.
+#[component]
+fn PanelBesideGroup() -> impl IntoElement {
+    let refs = [element_ref(), element_ref()];
+    let _ = crate::element::watch_placement(
+        move || {
+            LOOKS.with(|l| l.set(l.get() + 1));
+            refs.to_vec()
+        },
+        |_, _| false,
+    );
+    view()
+        .child(
+            view()
+                .child(view().element_ref(&refs[0]))
+                .child(view().element_ref(&refs[1])),
+        )
+        .child(flapped_group())
+}
+
+#[test]
+fn a_placement_watch_hears_its_panel_while_groups_elsewhere_are_not_asked() {
+    let mut c = core();
+    c.mount_root(&Root::new::<PanelBesideGroup>(|| ()));
+    c.commit().unwrap();
+    let looks = LOOKS.with(Cell::get);
+    for shown in [false, true, false, true] {
+        {
+            let _entered = c.components.runtime.enter();
+            OPEN.with(Cell::get).unwrap().set(shown);
+        }
+        c.commit().unwrap();
+        AWAY.with(|a| assert_eq!(a.borrow().last(), Some(&vec![!shown; 2])));
+        assert_placement_marks(&c);
+    }
+    assert_eq!(LOOKS.with(Cell::get), looks);
+}
+
+/// Rows with a view each, and a group in those `GROUPED` shows.
+#[component]
+fn PanelOfRows() -> impl IntoElement {
+    let open = signal(true);
+    let grouped = signal(vec![1, 2]);
+    OPEN.with(|o| o.set(Some(open)));
+    GROUPED.with(|g| g.set(Some(grouped)));
+    flap().open(open).child(view().child(each(
+        signal((0..4).collect::<Vec<u32>>()),
+        |row| *row,
+        move |row, _| view().child(when(move || grouped.get().contains(&row.get()), row_group)),
+    )))
+}
+
+#[component]
+fn RowGroup() -> impl IntoElement {
+    let refs = [element_ref(), element_ref()];
+    let _ = crate::element::watch_placement(move || refs.to_vec(), |_, _| false);
+    view()
+        .child(view().element_ref(&refs[0]))
+        .child(view().element_ref(&refs[1]))
+}
+
+thread_local! {
+    static GROUPED: Cell<Option<Signal<Vec<u32>>>> = const { Cell::new(None) };
+}
+
+#[test]
+fn only_the_way_to_a_placement_watchs_container_stays_marked() {
+    let mut c = core();
+    c.mount_root(&Root::new::<PanelOfRows>(|| ()));
+    c.commit().unwrap();
+    let (open, grouped) = (
+        OPEN.with(Cell::get).unwrap(),
+        GROUPED.with(Cell::get).unwrap(),
+    );
+    let marked = |c: &Core<FakeEngine>| {
+        let nodes = c.nodes.iter();
+        nodes
+            .filter(|(_, node)| node.positional.has(Positional::PLACEMENT))
+            .count()
+    };
+    let set = |c: &mut Core<FakeEngine>, shown: bool, rows: Option<Vec<u32>>| {
+        {
+            let _entered = c.components.runtime.enter();
+            open.set(shown);
+            if let Some(rows) = rows {
+                grouped.set(rows);
+            }
+        }
+        c.commit();
+        assert_placement_marks(c);
+    };
+    let both = marked(&c);
+    // The group goes, and the panel is closed and opened: the marks that led
+    // to it go too.
+    set(&mut c, true, Some(vec![1]));
+    set(&mut c, false, None);
+    let one = marked(&c);
+    set(&mut c, true, None);
+    assert!(one < both, "{one} of {both}");
+    set(&mut c, true, Some(vec![]));
+    set(&mut c, false, None);
+    // The panel's place and the root, which did not move.
+    assert_eq!(marked(&c), 2);
+    set(&mut c, true, Some(vec![2, 3]));
+    assert_eq!(marked(&c), both);
+}
+
+#[test]
+fn a_placement_watch_follows_the_new_ancestors_of_a_moved_group() {
+    let mut c = core();
+    c.mount_root(&Root::new::<FlappedGroup>(|| ()));
+    c.commit().unwrap();
+    let group = c.components.executor.watches.borrow().orders[0]
+        .container
+        .unwrap();
+    let insert = |parent, child| Op::Insert {
+        parent,
+        child,
+        before: None,
+    };
+    let detach = || Op::Remove {
+        parent: ROOT_ID,
+        child: 901,
+    };
+    // The group stays in the tree. No new watch run can mark its new parent.
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 901,
+                tag: Tag::View,
+            },
+            insert(ROOT_ID, 901),
+            insert(901, group),
+        ],
+    );
+    c.commit();
+    apply(&mut c, vec![detach(), insert(ROOT_ID, 901)]);
+    c.commit();
+    AWAY.with(|a| assert_eq!(*a.borrow(), [vec![false; 2]]));
+    c.apply(detach()).unwrap();
+    c.commit();
+    AWAY.with(|a| assert_eq!(a.borrow().last(), Some(&vec![true; 2])));
+    c.apply(insert(ROOT_ID, 901)).unwrap();
+    c.commit();
+    AWAY.with(|a| assert_eq!(a.borrow().last(), Some(&vec![false; 2])));
+}
+
+#[test]
+fn a_placement_watch_follows_a_group_out_of_the_tree_and_back() {
+    let mut c = core();
+    c.mount_root(&Root::new::<FlappedGroup>(|| ()));
+    c.commit().unwrap();
+    for shown in [false, true] {
+        {
+            let _entered = c.components.runtime.enter();
+            OPEN.with(Cell::get).unwrap().set(shown);
+        }
+        c.commit().unwrap();
+        AWAY.with(|a| assert_eq!(a.borrow().last(), Some(&vec![!shown; 2])));
+        if !shown {
+            // A new row with children beside the closed group cannot carry
+            // it. Neither change should queue a walk from each container.
+            let calls = AWAY.with(|a| a.borrow().len());
+            apply(
+                &mut c,
+                vec![
+                    Op::Create {
+                        id: 901,
+                        tag: Tag::View,
+                    },
+                    Op::Create {
+                        id: 902,
+                        tag: Tag::View,
+                    },
+                    Op::Insert {
+                        parent: 901,
+                        child: 902,
+                        before: None,
+                    },
+                    Op::Insert {
+                        parent: ROOT_ID,
+                        child: 901,
+                        before: None,
+                    },
+                ],
+            );
+            assert!(c.components.placement_roots.is_empty());
+            c.commit().unwrap();
+            AWAY.with(|a| assert_eq!(a.borrow().len(), calls));
+            c.apply(Op::Remove {
+                parent: ROOT_ID,
+                child: 901,
+            })
+            .unwrap();
+            assert!(c.components.placement_roots.is_empty());
+            c.commit();
+            AWAY.with(|a| assert_eq!(a.borrow().len(), calls));
+        }
+    }
+}
+
 thread_local! {
     static STOPS: Cell<Option<[crate::element::ElementRef; 2]>> = const { Cell::new(None) };
 }
@@ -5465,8 +5774,8 @@ fn a_fills_element_takes_the_slots_ref_with_its_own_box() {
     let element = native_parent(&c, inner).expect("placed");
     let holder = native_parent(&c, element).expect("in the node around the fill");
     assert_eq!(
-        c.components.adopted.get(&element),
-        Some(&holder),
+        (c.components.adopted.get(&element)).map(|a| a.holders().collect::<Vec<_>>()),
+        Some(vec![holder]),
         "the element takes the slot's props"
     );
     assert!(c.component_event(top, EventKind::Press, &EventPayload::None));

@@ -576,12 +576,10 @@ pub(super) fn checkout_rev(dir: &Path) -> Option<String> {
     if !dir.join(".git").exists() {
         return None;
     }
-    let output = Command::new("git")
+    let output = crate::git::command()
         .arg("-C")
         .arg(dir)
         .args(["rev-parse", "HEAD"])
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
         .output()
         .ok()?;
     if !output.status.success() {

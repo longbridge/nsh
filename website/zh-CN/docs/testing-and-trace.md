@@ -443,12 +443,12 @@ Tab 和键盘焦点仍按布局判断：即使把抽屉平移到窗口外，Tab 
 | `await app.closeMenu()` | 关闭已打开的上下文菜单，不选择任何项，如同按下 Escape（iOS 上是点按系统菜单之外，Android 上是返回键）。 |
 | `await app.keyboard.press(keys)` | 按下一个带修饰键的按键，写法同 `keymap`（`"mod+k"`、`"shift+/"`、`"escape"`；`mod` 是平台的命令键），如同硬件键盘，在所有平台上都可用（手机和平板也可以接硬件键盘）：由应用的对应快捷键接收（`keymap.bind`、`onKeyCommand`），否则由获得焦点的视图接收（`onKeyDown`；在带 `onTextInput` 的视图里输入文字除外），该视图或外层视图的 `captureKeys` 规则可以截住它（在桌面和 Web 上，输入框外层的规则也可以截住功能键，以及单行输入框的 Tab），否则在桌面上选中应用菜单里带这个快捷键的项（`Menu.setApplicationMenu`，输入框有焦点时遵守它的 `when`），否则在 macOS 和 Web 上由 Tab 和 Shift+Tab 在输入框和可按压的视图之间移动键盘焦点（`onFocus`、`onBlur`、`focus:` 样式；有对话框开着时只在最新的对话框里移动，对话框关闭后焦点回到打开前所在的视图），Return 或空格按下焦点所在的视图（该视图须在最新的对话框里，或没有对话框开着；否则按键交给快捷键）；`NavStack` 推入新页面或返回弹出页面时，焦点离开不再显示的页面（它的视图收到 `onBlur`），在 Web 上（`platform: "web"`）Shift+F10 为它请求上下文菜单（`onContextMenu`，`pointerType` 为 `null`），否则由获得焦点的输入框接收字符、Backspace 或回车（在桌面和 Web 上还有 Escape：输入框通过 `onKeyPress` 上报它并失去焦点（`onBlur`），和这些平台的输入框一样；在桌面和 Web 上，位于最新对话框内的输入框保持焦点，由对话框接收这次 Escape，与原生对话框按一次 Escape 即关闭一致），否则 Escape 执行返回。 |
 | `await app.keyboard.down(keys)` / `up(keys)` | 按住修饰键（`"mod"`、`"shift"`、`"alt"`、`"ctrl"`、`"meta"`，用 `+` 连接）直到 `up`：期间的按压、拖动和悬停都带着这些键，如同 Mod 加点击或 Shift 加拖动。在 headless 测试中，获得焦点的视图还会通过 `onKeyDown` 或 `onKeyUp` 收到每次按下或松开的通知。例如，`down("ctrl")` 和 `up("ctrl")` 上报的 `key` 都是 `"Control"`，而 `modifiers.control` 分别是 `true` 和 `false`。目前在 headless、Linux 和 Windows 上可用。 |
-| `await app.dragAndHold(selector, by, options?)` / `app.drop()` | 像 `drag` 一样拖动，但手指一直按着，直到 `drop()` 在当前位置抬起，抬起时手指已停稳，和按住不动的手指一样（没拖过一半的返回手势会退回）：其间的步骤可以查看拖动中的画面（拖动预览、放置线），这些步骤经过的时间（如 `wait`）也算在手指上，抬起时触摸事件的 `timestamp` 会计入这段时间。目前在 headless、Linux 和 iOS 上可用。 |
+| `await app.dragAndHold(selector, by, options?)` / `app.drop()` | 像 `drag` 一样拖动，但手指一直按着，直到 `drop()` 在当前位置抬起，抬起时手指已停稳，和按住不动的手指一样（没拖过一半的返回手势会退回）：其间的步骤可以查看拖动中的画面（拖动预览、放置线，或 `:active` 按压样式），这些步骤经过的时间（如 `wait`）也算在手指上，抬起时触摸事件的 `timestamp` 会计入这段时间。无头测试抬起原地按住的手指时不会增加额外停留时间。目前在 headless、Linux、macOS、Windows、iOS 和 Android 上可用。 |
 | `await app.touch(pointers)` | 同时驱动多根手指，形式参照 W3C WebDriver Actions 的触摸指针。每个 `TouchPointer` 是 `{ id, actions }`；每个 tick 执行每根手指的第 n 个动作，然后经过一个显示帧（或该 tick 中最长的 `pause`）。动作可以是 `{ type: "down", target, position? }`（落在 `target` 指定的视图上，`position` 从其左上角算起，默认在中心）、`{ type: "move", position }`（移到手指落下时所在视图中的 `position`）、`{ type: "up" }`、`{ type: "cancel" }` 或 `{ type: "pause", duration? }`。监听触摸的视图会收到这些触摸（`onTouch*`、`onResponder*`、`PanResponder`），`pointerType` 为 `"touch"`，每根手指的 `id` 就是它的 `identifier`；手指在多个步骤之间保持按下，直到抬起或被取消；步骤之间经过的时间（如 `wait`）也计入它们触摸事件的 `timestamp`。原生按压、平移和滚动视图不接收这些触摸。目前仅在 headless 下可用。 |
 | `await app.dropFiles(selector, uris)` | 把本地文件（`file:` URL，如同从文件管理器拖来）或网页链接（`http:` 或 `https:` URL，如同从浏览器拖来）放到视图中央。该视图或外层最近一个监听的视图会收到 `onFileDrop`，`file:` URL 进入 `uris`，网页链接进入 `links`。传入其他 URL 会让该步骤 reject。桌面平台，目前在 headless、Linux 和 macOS 上可用。 |
 | `await app.drag(selector, { x, y }, options?)` | 手指落在视图中央，停留 100 ms，再移动 `x`、`y` 点（每帧 10 点）后抬起，由平台的输入系统处理：pan 跟随手指（`pan={{ x, y }}`、`onPanStart`，以及带松手速度的 `onPanEnd`），监听触摸的视图会收到触摸事件（`onTouchStart`、`PanResponder`），滚动视图随手指滚动，拉过顶部足够远时触发刷新（`onRefresh`），手指移开后其下的按压会被取消。手指在移动中抬起，和快速轻扫一样。在 iOS 上从屏幕边缘开始的拖动按从边缘划入处理，和从边缘轻扫一样：会触发屏幕边缘 pan（`panActivation={{ edge }}`）和系统的返回手势。在桌面和 web 上由鼠标完成，无头测试里也一样：触摸事件的 `pointerType` 是 `"mouse"`，滚动视图不随它滚动，和这些平台上一样。从可选择视图（`View selectable`、设置了 `selectable` 的 `TextView`）里开始的拖动会跨视图里的文字选择，该视图收到 `onSelectionChange`（复制会得到的文字、它的起始位置和外框）；从别处开始的拖动会清除选区。 |
 | `await app.wait(ms)` | 让应用运行 `ms` 毫秒：定时器、动画、请求。在手动时钟上，把时钟推进 `ms`（`app.clock.runFor`）。 |
-| `await app.waitFor(selector, options?)` | 有视图匹配时 resolve；传 `{ state: "gone" }` 时，等到没有视图匹配才 resolve；`timeout` 毫秒（5000）后 reject。在手动时钟上，等待时每次把时钟推进一个显示帧，最多推进 `timeout`。 |
+| `await app.waitFor(selector, options?)` | 有视图匹配时 resolve；传 `{ state: "gone" }` 时，等到没有视图匹配才 resolve；`timeout` 毫秒（5000）后 reject。等待期间，应用的其他步骤和读取会轮流执行，所以要等的内容可以由其中一步带来：`await Promise.all([app.waitFor("Saved"), app.press("Save")])`。在手动时钟上，等待时每次把时钟推进一个显示帧，最多推进 `timeout`。 |
 | `await app.waitUntil(condition, options?)` | 应用每发生一次变化就重新检查，`condition()` 返回 true 时 resolve：用于选择器表达不了的条件（`() => app.storage().note === "Milk"`）。在手动时钟上，两次检查之间把时钟推进一个显示帧，最多推进 `timeout`。 |
 | `app.shows(selector)` | 当前是否有视图匹配。 |
 | `app.count(selector)` | 当前匹配的视图个数。 |
@@ -578,7 +578,7 @@ expect(app.shows("Tab 2")).toBe(false);
 
 该点在选择器指向的视图内（对 span 来说是文本视图）。如果该点上盖着其他内容，按压会和按中心一样以 `ERR_NSH_TEST_COVERED` 失败。无头运行和 `--target` 宿主定位的方式相同。
 
-`drag` 和 `dragAndHold` 的第三个可选参数是 `DragOptions`：`{ hold?: number }`。`hold` 是落指后、开始移动前停留的总毫秒数，省略时保持 100 ms。无头和 iOS 测试支持自定义停留；其他原生 agent 会在开始新的拖动前以 `ERR_NSH_TEST_UNSUPPORTED` 拒绝不支持的自定义停留。负值、非有限值和不可表示的时长会被拒绝。需要长按后拖动时可传 `{ hold: 600 }`，并用 `try` / `finally` 保证 `drop()` 抬起同一根手指。
+`drag` 和 `dragAndHold` 的第三个可选参数是 `DragOptions`：`{ hold?: number }`。`hold` 是落指后、开始移动前停留的总毫秒数，省略时保持 100 ms。无头、macOS、iOS 和 Android 测试支持自定义停留；其他原生 agent 会在开始新的拖动前以 `ERR_NSH_TEST_UNSUPPORTED` 拒绝不支持的自定义停留。负值、非有限值和不可表示的时长会被拒绝。需要长按后拖动时可传 `{ hold: 600 }`，并用 `try` / `finally` 保证 `drop()` 抬起同一根手指。
 
 ### 无界面运行替平台做了什么
 
@@ -604,10 +604,10 @@ expect(app.shows("Tab 2")).toBe(false);
 发布到 Web 的应用从页面得到宿主：`nsh.json` 的 `web.host`，一个导出 `createHost(player)` 的模块
 （[Web](./web.md#宿主的函数)）。无界面运行时，测试每打开一个应用，都会在应用启动前，在独立的 JavaScript 上下文中加载
 这个模块（有定时器和 `console`，没有浏览器的 API，不能 import）：它的 `call` 应答应用的
-[`host.call`](../modules/nsh.md#host)，它的 `post`（没有时用 `call`）接收应用的 `host.post`，它的 `player.hostEvent` 送到 `host.on`，`host.available()` 为 `true`。
+[`host.call`](../modules/nsh.md#host)，它的 `post`（没有时用 `call`）接收应用的 `host.post`，它的 `openUrl` 接收[应用打开的链接](./web.md#应用打开的链接)，它的 `player.hostEvent` 送到 `host.on`，`host.available()` 为 `true`。
 `call` 抛出异常、Promise 被拒绝或返回值不是 JSON 时，应用的调用以它的消息被拒绝，与页面上一致；应用启动前发送的事件
 会在应用启动后送到它顶层注册的监听器。`--web-host <module>` 指定另一个模块。应用调用的函数必须列在它的 `capabilities.host` 中，
-与页面上一致。调用的超时和宿主自己的定时器都按应用的时间计算，手动时钟（`app.clock.runFor`）会推进它们。在浏览器中（`--target web`），开发页面像发布的页面一样为每个应用运行 `nsh.json` 的 `web.host`；在其他平台上（`--target`）应用没有宿主：`host.available()` 为 `false`。
+与页面上一致。调用的超时和宿主自己的定时器都按应用的时间计算，手动时钟（`app.clock.runFor`）会推进它们。`openUrl` 接收的 URL 算作已打开，即使 `app.failOpenUrls` 与它匹配；`app.openedUrls()` 同样会列出它。在浏览器中（`--target web`），开发页面像发布的页面一样为每个应用运行 `nsh.json` 的 `web.host`，只是应用打开的 URL 由测试接收，不会交给宿主的 `openUrl`；在其他平台上（`--target`）应用没有宿主：`host.available()` 为 `false`。
 
 ```tsx
 // nsh.json：{ "capabilities": { "host": ["echo"] }, "web": { "host": "./host.js" } }
@@ -633,7 +633,7 @@ test("calls reach the page's host", async () => {
 | 检查 | 成立条件 |
 |---|---|
 | `toBe(expected)` | 按 `Object.is` 的规则，值就是 `expected`：相同的原始值（`NaN` 等于 `NaN`，`0` 不等于 `-0`）或同一个对象。 |
-| `toEqual(expected)` | 与 Jest 的 `toEqual` 相同，值逐个成员地等于 `expected`：对象比较自身的可枚举属性（值为 `undefined` 的属性视为不存在），数组逐项比较，日期比较时间，正则表达式比较源码和标志，`Map` 和 `Set` 比较条目（不计顺序），`ArrayBuffer` 和类型化数组比较字节，错误比较名称和消息；`NaN` 等于 `NaN`。类的实例等于具有相同属性的普通对象。 |
+| `toEqual(expected)` | 与 Jest 的 `toEqual` 相同，值逐个成员地等于 `expected`：对象比较自身的可枚举属性（值为 `undefined` 的属性视为不存在），数组逐项比较，日期比较时间，正则表达式比较源码和标志，`Map` 和 `Set` 比较条目（不计顺序），`ArrayBuffer` 和类型化数组比较字节，错误比较名称和消息，`URL` 比较 `href`，`URLSearchParams`、`Headers` 和 `FormData` 按顺序比较条目；`NaN` 等于 `NaN`。类的实例等于具有相同属性的普通对象。 |
 | `toMatchObject(subset)` | 值具有 `subset` 的每个属性，且各自按 `toEqual` 的规则相等，其中的对象也依次匹配；不看其他属性，数组逐项匹配，项数相同。 |
 | `toContain(item)` | 数组、`Set`、类型化数组或其他可迭代对象包含 `item`（`===`），或者字符串包含它。 |
 | `toContainEqual(item)` | 数组、`Set` 或其他可迭代对象包含一项按 `toEqual` 的规则等于 `item`。 |
@@ -686,8 +686,9 @@ nsh test --target macos --headless            # 屏幕上什么都不显示：�
 时一样交给测试：由 `network` 路由应答，没有路由匹配的请求会失败，`"live"` 则放行到 host 的真实网络；`app.requests()` 列出全部请求。
 使用 `"live"` 时，socket 和 WebSocket 在 host 的网络上连接，否则和 headless 时一样被拒绝。
 `storage` 在应用启动时就已写入应用存储，`app.storage()` 从应用中读取。`open` 给出的 `locale`、`localeSettings` 列出的语言与地区设置、`reducedMotion` 和 `safeArea`（包括取默认值时），`fontScale`（没有给出时为 1）以及 `uiScale` 不随平台上报的值变化，给出的 `colorScheme` 会切换系统外观（`"light"` 也一样），没有给出的则沿用平台自己的；
-应用的剪贴板调用由测试自己的剪贴板应答（`clipboard` 是它的初始文本，`app.clipboard()` 和 `app.clipboardItem()` 读取它），机器的剪贴板保持不变；文本输入框自身的复制和
-粘贴使用系统剪贴板。`host.params` 会传给应用，`app.host.send` 发送事件，应用打开的 URL 被记录下来供 `app.openedUrls()` 读取，而不会真正打开。
+应用的剪贴板调用由测试自己的剪贴板应答（`clipboard` 是它的初始文本，`app.clipboard()` 和 `app.clipboardItem()` 读取它），机器的剪贴板保持不变。
+在 macOS 上，Native Shell 输入框和编辑器的复制、剪切和粘贴共用这份测试剪贴板。其他原生平台的输入框可能使用系统剪贴板。
+`host.params` 会传给应用，`app.host.send` 发送事件，应用打开的 URL 被记录下来供 `app.openedUrls()` 读取，而不会真正打开。
 `host.handlers` 在 headless 运行，由测试回答应用的调用。`open` 会按目标检查它的选项：iOS 和 Android 上的 `width` 与
 `height`、属于另一类设备的 `platform`（桌面或 web 上的手机平台，iOS 或 Android 上的桌面平台或另一种手机）、`host.handlers`、`modules`、`urlScheme`、`reservedRegions` 以及 `keyboardHeight` 会以
 `ERR_NSH_TEST_UNSUPPORTED` reject，这样测试要么按写的那样运行，要么说明它需要什么。桌面平台的 `platform`（例如用 `"macos"` 获得桌面的鼠标和按键）
@@ -797,6 +798,10 @@ echo 'console.log(app.texts()); await app.press("text:+1"); await app.screenshot
 - `--target`、`--trace`、`--fps`、`--display`、`--foreground` 和 `--headless` 是给测试打开的应用做准备的，不能和 `--attach` 一起用。
 
 macOS、Linux、Windows、GPUI、iOS 和 Android 的开发宿主接受附着的步骤。其他宿主（终端和浏览器）会明确报告不接受。
+
+你自己的 GPUI 应用嵌入了 `AppView`，并用 `connect_dev_server` 连上开发服务器时，也接受附着的步骤（见 [GPUI](./gpui.md)）。
+步骤作用在这个视图里：`layout()` 的坐标相对于它，`screenshot(path)` 只拍这个视图，不带窗口里的其他内容。你的应用的窗口
+大小不变，也不会被关闭。和开发宿主一样，在 macOS 和 Windows 上截图需要 `nsh-platform-gpui` 的 feature `shot`。
 
 只有本机能驱动会话。开发服务器只在回环地址上接受附着的步骤，拒绝任何网页（包括它自己的页面），还要求一个令牌。会话把令牌
 写在只有你的用户能读的文件里。网络上的其他机器、本机的其他用户和浏览器里打开的网页都无法驱动你的应用。

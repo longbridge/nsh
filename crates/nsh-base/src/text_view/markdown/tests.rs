@@ -205,7 +205,7 @@ fn emphasis_beside_cjk_text() {
 }
 
 #[test]
-fn emphasis_beside_cjk_text_in_what_a_plugin_turned_off() {
+fn cjk_text_in_what_a_plugin_turned_off() {
     struct Without(fn(&mut Constructs));
     impl MarkdownPlugin for Without {
         fn name(&self) -> &str {
@@ -215,25 +215,34 @@ fn emphasis_beside_cjk_text_in_what_a_plugin_turned_off() {
             (self.0)(&mut options.constructs);
         }
     }
-    for (text, plugin) in [
-        ("`**注意!**继续`", Without(|c| c.code_text = false)),
+    let bold = || strong(vec![t("注意!")]);
+    let url = "https://a.dev/|中文";
+    for (text, plugin, read) in [
+        ("`**注意!**继续`", Without(|c| c.code_text = false), bold()),
         (
             "~~~\n**注意!**继续\n~~~",
             Without(|c| c.code_fenced = false),
+            bold(),
         ),
         (
             "[a](**注意!**继续)",
             Without(|c| c.label_start_link = false),
+            bold(),
         ),
         (
             "https://a.dev/**注意!**继续",
             Without(|c| c.gfm_autolink_literal = false),
+            bold(),
+        ),
+        (
+            "a|b\n-|-\nhttps://a.dev/|中文",
+            Without(|c| c.gfm_table = false),
+            link(url, vec![t(url)]),
         ),
     ] {
         let doc = Parser::new().plugin(plugin).markdown(text);
-        let bold = strong(vec![t("注意!")]);
         assert!(
-            matches!(&doc.blocks[..], [Block::Paragraph { content, .. }] if content.contains(&bold)),
+            matches!(&doc.blocks[..], [Block::Paragraph { content, .. }] if content.contains(&read)),
             "{doc:?}"
         );
     }

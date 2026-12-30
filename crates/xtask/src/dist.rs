@@ -18,6 +18,7 @@
 //! dist/nsh/runtime/tui/nsh-tui-host[.exe]                     development host (the terminal, `nsh run --target tui`)
 //! dist/nsh/runtime/android/{release,dev}/                      classes.dex, lib/<abi>/libnsh.so (stripped),
 //!                                                              symbols/<abi>/libnsh.so (with symbols)
+//! dist/nsh/runtime/android/release/link/<abi>/                 the release library's link kit
 //! dist/nsh/runtime/web/{nsh-browser.wasm,nsh-dev.wasm,nsh.js,browser/}  the web runtimes (published apps' to link from, the dev host's)
 //! dist/nsh/runtime/web/nsh-syntaxes.bin                       the syntaxes they fetch to highlight code
 //! dist/nsh/embed/ios/{NativeShell,NativeShellDev}.xcframework  embedding in iOS apps
@@ -260,7 +261,7 @@ pub(crate) fn dist() -> anyhow::Result<()> {
         .into_iter()
         .filter(|_| android)
     {
-        let built = android::build(true, dev, &abis, false, None)?;
+        let built = android::build(true, dev, &abis, false, !dev, None)?;
         let dest = out.join("runtime/android").join(name);
         copy(&built.join("classes.dex"), &dest.join("classes.dex"))?;
         for abi in &abis {
@@ -270,6 +271,10 @@ pub(crate) fn dist() -> anyhow::Result<()> {
                     &dest.join(dir).join(abi).join("libnsh.so"),
                 )?;
             }
+        }
+        if !dev {
+            // What `nsh package` links an app's own library from.
+            copy_dir(&built.join("link"), &dest.join("link"))?;
         }
         let aar = out
             .join("embed/android")
@@ -1005,6 +1010,20 @@ pub(crate) fn copy(from: &Path, to: &Path) -> anyhow::Result<()> {
         fs::create_dir_all(dir)?;
     }
     fs::copy(from, to).with_context(|| format!("copy {} -> {}", from.display(), to.display()))?;
+    Ok(())
+}
+
+/// Copies the files under `from` to `to`.
+fn copy_dir(from: &Path, to: &Path) -> anyhow::Result<()> {
+    for entry in fs::read_dir(from).with_context(|| format!("read {}", from.display()))? {
+        let entry = entry?;
+        let dest = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_dir(&entry.path(), &dest)?;
+        } else {
+            copy(&entry.path(), &dest)?;
+        }
+    }
     Ok(())
 }
 

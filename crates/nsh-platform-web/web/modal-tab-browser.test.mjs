@@ -111,7 +111,17 @@ test("Tab goes through a shown overlay's content right after the view it follows
         tab(item, true, true, opener);
         tab(item, false, true, bottom);
         tab(before, false, true, top);
-        modal.remove(); overlay.remove();
+        modal.remove();
+        // After a list: past its rows, not between it and them (#8760).
+        const list=div(screen); screen.insertBefore(list, after); player.views.set(8, list);
+        const one=stop(list,'one'), two=stop(list,'two');
+        overlay._tabAfter=8; overlay._tabAfterList=true;
+        tab(trigger, false, false);
+        tab(one, false, false);
+        tab(two, false, true, first);
+        tab(first, true, true, two);
+        tab(second, false, true, after);
+        overlay.remove();
         tab(trigger, false, false);
         document.body.dataset.result='passed';
       } catch(e) { document.body.dataset.result='failed: '+e.message; }

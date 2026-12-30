@@ -53,6 +53,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
+    process::Stdio,
 };
 
 use anyhow::{Context as _, bail};
@@ -673,7 +674,7 @@ fn add_to(app: &mut App, backup: &mut Backup, added: Added) -> anyhow::Result<()
         if this.manifest.module.is_none() {
             bail!("{name} has no Rust, so no Cargo features to turn on");
         }
-        let known = cargo_toml::crate_features(&this.dir)?;
+        let known = this.features()?;
         if let Some(unknown) = added.features.iter().find(|f| !known.contains(f)) {
             bail!(
                 "`{unknown}` is not a feature of {name} (its features: {})",
@@ -1147,36 +1148,46 @@ pub(crate) fn platform_program(cwd: &Path, name: &str) -> anyhow::Result<Option<
         "Building",
         format!("platform {name} ({} v{})", r.locked.name, r.locked.version),
     );
-    let ok = rust_app::cargo_command()
+    // Cargo says where it wrote the program: `CARGO_TARGET_DIR` and its
+    // configuration move it out of the copy's own `target/`.
+    let built = rust_app::cargo_command()
         .args([
             "build",
             "--release",
             "--quiet",
+            "--message-format=json-render-diagnostics",
             "--bin",
             &bin,
             "--manifest-path",
         ])
         .arg(build.join("Cargo.toml"))
-        .status()
-        .context("running cargo (is Rust installed?)")?
-        .success();
-    if !ok {
+        .stderr(Stdio::inherit())
+        .output()
+        .context("running cargo (is Rust installed?)")?;
+    if !built.status.success() {
         bail!(
             "{} could not build the platform {name} (its binary `{bin}`)",
             r.locked.name
         );
     }
-    let program = build
-        .join("target/release")
-        .join(format!("{bin}{}", std::env::consts::EXE_SUFFIX));
-    if !program.is_file() {
-        bail!(
-            "{}: no {} after the build",
-            r.locked.name,
-            program.display()
-        );
-    }
+    let program = built_program(&built.stdout, &bin).with_context(|| {
+        format!(
+            "{}: Cargo reported no program `{bin}` after the build",
+            r.locked.name
+        )
+    })?;
     Ok(Some(program))
+}
+
+/// The program of the binary `bin` among the messages of a
+/// `cargo build --message-format=json`.
+fn built_program(messages: &[u8], bin: &str) -> Option<PathBuf> {
+    messages
+        .split(|&byte| byte == b'\n')
+        .filter_map(|line| serde_json::from_slice::<serde_json::Value>(line).ok())
+        .filter(|message| message["reason"] == "compiler-artifact")
+        .filter(|message| message["target"]["name"] == bin)
+        .find_map(|message| message["executable"].as_str().map(PathBuf::from))
 }
 
 /// Makes the manifest at `path` the root of its own workspace: the copy in

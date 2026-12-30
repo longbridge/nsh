@@ -130,69 +130,60 @@ test('scrollbarInset keeps the bar clear of bars floating over the view', () => 
   assert.equal(player.barEdge(h), 180);
 });
 
+/** A view at `frame` of `parent`. Finding what of a view is in sight reads no layout. */
+function framed(parent, frame, props) {
+  const read = () => { throw new Error('a bar must not read layout'); };
+  return Object.defineProperties({ _id: 1, _kind: 'view', _clips: false, _frame: frame, parentElement: parent, ...props }, {
+    getBoundingClientRect: { value: read },
+    clientWidth: { get: read }, clientHeight: { get: read }, offsetWidth: { get: read }, offsetHeight: { get: read },
+    offsetLeft: { get: read }, offsetTop: { get: read }, scrollLeft: { get: read }, scrollTop: { get: read },
+  });
+}
+
 test('a nested horizontal bar sits on the visible part of its view', () => {
-  const outer = {
-    clientWidth: 300, clientHeight: 200,
-    getBoundingClientRect: () => ({ left: 0, top: 0, right: 300, bottom: 200 }),
-  };
-  const inner = {
-    _horizontal: true, clientWidth: 300, clientHeight: 1000,
-    parentElement: outer,
-    getBoundingClientRect: () => ({ left: 0, top: -80, right: 300, bottom: 920 }),
-  };
-  const style = { overflow: 'auto', overflowX: 'auto', overflowY: 'auto', zoom: '' };
-  const previous = globalThis.getComputedStyle;
-  globalThis.getComputedStyle = () => style;
-  try {
-    assert.deepEqual(player.barVisible(inner), { top: 80, left: 0, bottom: 280, right: 300 });
-    assert.equal(player.barEdge(inner), 280);
-  } finally {
-    if (previous) globalThis.getComputedStyle = previous;
-    else delete globalThis.getComputedStyle;
-  }
+  const outer = framed(null, [0, 0, 300, 200], { _kind: 'scroll', _clips: true, _offset: [0, 80] });
+  const inner = framed(framed(outer, [0, 10, 300, 1000]), [0, -10, 300, 1000], { _kind: 'scroll', _clips: true, _horizontal: true });
+  assert.deepEqual(player.barVisible(inner), { top: 80, left: 0, bottom: 280, right: 300 });
+  assert.equal(player.barEdge(inner), 280);
+  assert.deepEqual(player.builtInBarShift(inner, player.barVisible(inner)), [0, -720]);
 });
 
-test('a scaled view keeps its bars on its own edge', () => {
-  const p = Object.create(Player.prototype);
+test('a bar goes by where its view is going, not by where it shows on the way', () => {
   // A 1040 x 760 panel that clips, with an 800 x 760 scroll view at its
-  // right, drawn at `scale` times `zoom`; `cut` layout pixels of the view's
-  // right are past the panel.
-  const visible = (scale, { zoom = 1, cut = 0, width = 800 } = {}) => {
-    const k = scale * zoom;
-    const rect = (left, w) => () => ({
-      left: 100 + left * k, top: 50, right: 100 + (left + w) * k, bottom: 50 + 760 * k, width: w * k, height: 760 * k,
-    });
-    const panel = { _id: 1, _clips: true, parentElement: null, getBoundingClientRect: rect(0, 240 + width - cut) };
-    const el = {
-      _id: 2, _clips: true, parentElement: panel, currentCSSZoom: zoom,
-      clientWidth: Math.round(width), clientHeight: 760,
-      // The client size says it all: no more layout is read than without a scale.
-      get offsetWidth() { throw new Error('a nested bar must not read the offset size'); },
-      get offsetHeight() { throw new Error('a nested bar must not read the offset size'); },
-      getBoundingClientRect: rect(240, width),
-    };
-    return { el, part: p.barVisible(el) };
+  // right; `cut` pixels of the view's right are past the panel. Where a
+  // sliding or zooming ancestor shows them meanwhile is never asked.
+  const part = (cut, width = 800) => {
+    const panel = framed(framed(null, [100, 50, 2000, 2000]), [0, 0, 240 + width - cut, 760], { _clips: true });
+    const el = framed(panel, [240, 0, width, 760], { _kind: 'scroll', _clips: true });
+    const visible = player.barVisible(el);
+    return [visible.right, visible.bottom, player.builtInBarShift(el, visible)[0]];
   };
-  const near = (actual, expected) => assert.ok(Math.abs(actual - expected) < 1e-6, `${actual} is not ${expected}`);
-  for (const [scale, zoom] of [[1, 1], [0.25, 1], [1.5, 1], [1, 2], [0.25, 2]]) {
-    // All of it is in sight, however small it is drawn.
-    let { el, part } = visible(scale, { zoom });
-    near(part.right, 800);
-    near(part.bottom, 760);
-    near(p.builtInBarShift(el, part)[0], 0);
-    // What the panel does cut off is measured in the view's own pixels.
-    ({ el, part } = visible(scale, { zoom, cut: 60 }));
-    near(part.right, 740);
-    near(p.builtInBarShift(el, part)[0], -60);
-  }
-  // A fractional width, which `clientWidth` rounds, is not a scale.
-  near(visible(1, { width: 800.4, cut: 60 }).part.right, 740.4);
+  assert.deepEqual(part(0), [800, 760, 0]);
+  assert.deepEqual(part(60), [740, 760, -60]);
+  // What adding up fractional frames rounds off is no cut.
+  assert.equal(part(1e-9, 800.4)[2], 0);
 });
 
-test('unnested scroll skips layout reads and nested scroll batches reads before writes without querySelectorAll', () => {
+test('the visible part is found through zoomed, pulled and mirrored content', () => {
+  const layer = (list) => {
+    list._layer = framed(list, undefined, { _id: undefined, _kind: undefined, classList: { contains: (name) => name === 'nsh-layer' } });
+    return list._layer;
+  };
+  // Twice as large and 40 further down, scrolled by 100, 60: the view at
+  // 20, 10 of the content starts at -60, 0 of the 300 x 200 viewport.
+  const zoomed = framed(null, [0, 0, 300, 200], { _kind: 'scroll', _clips: true, _offset: [100, 60], _zoom: 2, _pull: 40 });
+  const inner = framed(layer(zoomed), [20, 10, 400, 300], { _kind: 'scroll', _clips: true });
+  assert.deepEqual(player.barVisible(inner), { top: 0, left: 30, bottom: 100, right: 180 });
+  // Frames count from the right of 1000: this one is at 1000 - 50 - 400.
+  const mirrored = framed(null, [0, 0, 300, 200], { _kind: 'scroll', _clips: true, _offset: [700, 0], _mirrored: true, _mirrorWidth: 1000 });
+  assert.deepEqual(player.barVisible(framed(mirrored, [50, 0, 400, 200], { _kind: 'scroll' })), { top: 0, left: 150, bottom: 200, right: 400 });
+  assert.deepEqual(player.barVisible(framed(layer(mirrored), [50, 0, 400, 200], { _kind: 'scroll' })), { top: 0, left: 150, bottom: 200, right: 400 });
+});
+
+test('scrolling reads no layout to find what of a nested view is in sight, and reads before it writes', () => {
   const p = Object.create(Player.prototype);
   p.idiom = 'desktop';
-  p.scrolls = new Set();
+  p.barred = new Set();
   p.schedule = () => {};
   p.fadeEdges = () => {};
   p.wasm = { nsh_scroll: () => {} };
@@ -213,7 +204,7 @@ test('unnested scroll skips layout reads and nested scroll batches reads before 
       getBoundingClientRect() { throw new Error('unnested scroll must not read layout'); },
       querySelectorAll() { throw new Error('scroll must not call querySelectorAll'); },
     };
-    p.scrolls.add(topScroll);
+    p.barred.add(topScroll);
     assert.equal(p.barVisible(topScroll), null);
     assert.equal(p.barEdge(topScroll), 300);
     assert.equal(styleReads, 0);
@@ -227,31 +218,28 @@ test('unnested scroll skips layout reads and nested scroll batches reads before 
     const inner = {
       _id: 3, _kind: 'scroll', _clips: true, _horizontal: true, _indicator: true, _hasPinned: true,
       isConnected: true, currentCSSZoom: 1,
-      clientWidth: 300, clientHeight: 1000, scrollWidth: 900, scrollHeight: 1000,
+      clientWidth: 300, clientHeight: 1000, scrollHeight: 1000,
       scrollLeft: 0, scrollTop: 0,
+      _frame: [0, 0, 300, 1000],
       _bar: { firstChild: innerThumb },
       children: [{ _pinned: true, _anchor: { firstElementChild: builtInCell } }],
-      getBoundingClientRect() {
-        ops.push(['read', 'inner']);
-        return { left: 0, top: -80, right: 300, bottom: 920 };
-      },
+      getBoundingClientRect() { throw new Error('nested scroll must not read a rectangle'); },
     };
+    Object.defineProperty(inner, 'scrollWidth', { get() { ops.push(['read', 'inner']); return 900; } });
     const outer = {
       _id: 4, _kind: 'scroll', _clips: true, _indicator: true, _applied: 0,
       parentElement: root, isConnected: true, currentCSSZoom: 1,
       clientWidth: 300, clientHeight: 200, scrollWidth: 300, scrollHeight: 1000,
       scrollLeft: 0, scrollTop: 80,
+      _frame: [0, 0, 300, 200],
       _bar: { firstChild: outerThumb },
       contains: (node) => node === inner,
-      getBoundingClientRect() {
-        ops.push(['read', 'outer']);
-        return { left: 0, top: 0, right: 300, bottom: 200 };
-      },
+      getBoundingClientRect() { throw new Error('nested scroll must not read a rectangle'); },
       querySelectorAll() { throw new Error('nested scroll must not call querySelectorAll'); },
     };
     inner.parentElement = outer;
-    p.scrolls.add(outer);
-    p.scrolls.add(inner);
+    p.barred.add(outer);
+    p.barred.add(inner);
 
     p.scrolled(outer);
     clearTimeout(outer._barTimer);
@@ -262,10 +250,11 @@ test('unnested scroll skips layout reads and nested scroll batches reads before 
     assert.ok(ops.some(([k, t, v]) => k === 'write' && t === 'builtin' && v === '0px -720px'));
 
     // Completely scrolled out of sight: barEdge is null and built-in bar does not shift.
-    inner.getBoundingClientRect = () => ({ left: 0, top: 300, right: 300, bottom: 1300 });
+    inner._frame = [0, 380, 300, 1000];
     const hidden = p.barVisible(inner);
     assert.equal(p.barEdge(inner, hidden), null);
     assert.deepEqual(p.builtInBarShift(inner, hidden), [0, 0]);
+    inner.getBoundingClientRect = () => ({ left: 0, top: 300, right: 300, bottom: 1300 });
     assert.equal(p.barHit(inner, { clientX: 20, clientY: 195 }), false);
   } finally {
     if (previous) globalThis.getComputedStyle = previous;
@@ -1544,4 +1533,77 @@ test('scrollTakes checks whether an inner scroll view can move along a touch dra
   v.scrollTop = 80;
   assert.equal(p.scrollTakes([v], 0, 20), true, 'scrolled vertical view takes downward drag');
   assert.equal(p.scrollTakes([v], 20, 0), false, 'vertical scroll ignores horizontal drag');
+});
+
+test('a pager at rest on its second page has the bar of that page on its edge', () => {
+  const p = Object.create(Player.prototype);
+  p.idiom = 'desktop';
+  p.barred = new Set();
+  const pager = framed(null, [0, 0, 300, 200], { _clips: true });
+  const strip = framed(pager, [0, 0, 600, 200], { _transform: 'translateX(-300px)', _class: 'strip' });
+  const page = framed(strip, [300, 0, 300, 200], { _kind: 'scroll', _clips: true });
+  const had = globalThis.DOMMatrix;
+  let parsed = 0;
+  globalThis.DOMMatrix = class { constructor(css) { parsed++; Object.assign(this, { a: 1, b: 0, c: 0, d: 1, e: parseFloat(css.slice(11)), f: 0, is2D: true }); } };
+  try {
+    assert.deepEqual(p.barVisible(page), { top: 0, left: 0, bottom: 200, right: 300 });
+    p.barVisible(page);
+    assert.equal(parsed, 1);
+    // A bound transform shows over the style's: half way to the first page.
+    strip._animation = { transform: 'translateX(-150px)' };
+    assert.deepEqual(p.barVisible(page), { top: 0, left: 0, bottom: 200, right: 150 });
+  } finally {
+    if (had) globalThis.DOMMatrix = had;
+    else delete globalThis.DOMMatrix;
+  }
+});
+
+test('only a change to a view around a built-in bar has the bars placed again', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { p, el, cell } = list();
+  const other = new Node({ _id: 9, _animation: {} });
+  other.style.getPropertyValue = () => '';
+  other.style.setProperty = () => {};
+  other.isConnected = true;
+  p.views.set(9, other);
+  const moves = (...ops) => {
+    p.barsMoved = null;
+    for (const op of ops) p[`op_${op[0]}`](op);
+    return !!p.barsMoved;
+  };
+  assert.equal(moves(['f', 9, 0, 10, 300, 40]), false);
+  assert.equal(moves(['sticky', 0, [[1, 0, 1e9, true]]]), true);
+  assert.equal(p.barred.has(el), true);
+  // A row recycled and an animation elsewhere: not one of the bar's.
+  assert.equal(moves(['f', 9, 0, 20, 300, 40], ['f', 3, 0, 80, 300, 40], ['a', 9, 'transform', 'rotate(5deg)']), false);
+  assert.equal(moves(['f', 0, 0, 20, 300, 200]), true);
+  // A view the list goes into is around the bar from then on.
+  p.markOverBar(other);
+  assert.equal(moves(['s', 9, 'i1', '', '', 'scale(2)']), true);
+  // Another class may put the origin of its transform elsewhere; without
+  // one, a class that does not clip moves nothing: a color, as a hover sets.
+  assert.equal(moves(['s', 9, 'i2', '', '', 'scale(2)']), true);
+  assert.equal(moves(['s', 9, 'i2', '', '', '']), true);
+  assert.equal(moves(['a', 9, 'transform', '']), true);
+  assert.equal(moves(['s', 9, 'i1', '', '', '']), false);
+  // A motion writes its value each frame: the bars go once it has stopped.
+  let placed = 0;
+  p.placeBuiltInBar = () => { placed += 1; };
+  for (let i = 0; i < 20; i++) {
+    assert.equal(moves(['a', 9, 'transform', `rotate(${6 + i}deg)`]), false);
+    t.mock.timers.tick(16);
+  }
+  assert.equal(placed, 0);
+  for (let i = 0; i < 3; i++) t.mock.timers.tick(100);
+  assert.equal(placed, 1);
+  t.mock.timers.tick(1000);
+  assert.equal(placed, 1);
+  // So is the screen whose header has the bar, put in it after the bar came.
+  const screen = new Node({ _screen: { header: 9 } });
+  p.placeHeader(screen);
+  assert.equal(screen._overBar, other._overBar);
+  // Without its bar, the list is not looked at again.
+  p.op_sticky(['sticky', 0, []]);
+  assert.equal(p.barred.has(el), false);
+  assert.equal(cell(1).parentNode, el);
 });

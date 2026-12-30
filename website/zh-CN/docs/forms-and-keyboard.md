@@ -291,6 +291,7 @@ input()
 | `KeyboardType::Numeric` | `"numeric"` | 与 React Native 相同：iOS 上是小数键盘；Android 上是带正负号和小数点的数字键盘。 |
 | `KeyboardType::NumbersAndPunctuation` | `"numbers-and-punctuation"` | 数字、负号和标点（iOS 的数字与标点键盘；Android 上是带正负号和小数点的数字键盘）。在 iOS 上输入负数时使用它。 |
 | `KeyboardType::Phone` | `"phone-pad"` | 电话拨号盘。 |
+| `KeyboardType::AsciiCapable` | `"ascii-capable"` | 拉丁字母和数字，用于验证码和命令：需要组字的键盘（拼音、假名）显示英文布局。在浏览器中是文本键盘。 |
 
 在 iOS 上，`.keyboard_appearance(KeyboardAppearance::Dark)`（TSX 的 `ios={{ keyboardAppearance: "dark" }}`；或浅色、默认）让键盘使用浅色或深色外观而不随系统外观变化，适合在浅色模式下运行的深色应用。Android 的键盘始终跟随系统主题。
 
@@ -685,7 +686,7 @@ input()
 
 ### 滚动视图内：自动处理
 
-当键盘弹出、而获得焦点的输入框位于滚动视图或列表中时，NSH 会给滚动视图加上底部 inset，高度等于应用按键盘排版之后键盘仍盖住的那一段，并把输入框滚动到可见位置。应用已经把滚动视图让到键盘上方时（例如下文用 `env(keyboard-inset-height)` 加了底部内边距的页面），不再加 inset。在 iOS 上，之后用户打字或移动光标时，滚动视图会跟着光标走：[随内容增高](#自动增高的多行输入框)的输入框，正在写的那一行始终在键盘上方；比键盘上方空间还高的输入框，显示的是光标所在的那一段。这是原生完成的，不需要任何代码。长表单就是一个装满输入框的滚动视图：
+当键盘弹出、而获得焦点的输入框位于滚动视图或列表中时，NSH 会给滚动视图加上底部 inset，高度等于应用按键盘排版之后键盘仍盖住的那一段，并把输入框滚动到可见位置。应用已经把滚动视图让到键盘上方时（例如下文用 `env(keyboard-inset-height)` 加了底部内边距的页面），不再加 inset。在 iOS 和 Android 上，之后用户打字或移动光标时，滚动视图会跟着光标走：[随内容增高](#自动增高的多行输入框)的输入框，正在写的那一行始终在键盘上方；比键盘上方空间还高的输入框，显示的是光标所在的那一段。这是原生完成的，不需要任何代码。长表单就是一个装满输入框的滚动视图：
 
 ```tsx tabs
 <Scroll style={{ flex: 1 }} keyboardDismissMode="on-drag" keyboardShouldPersistTaps="handled">

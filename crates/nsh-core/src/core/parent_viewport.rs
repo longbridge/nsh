@@ -280,9 +280,12 @@ impl<M: TextEngine> Core<M> {
         }
         let id = node.id;
         let (created, layout) = (node.created, node.layout);
-        // A list that was a component's view before it took its kind has
-        // its first `Create` among the items until they go.
-        self.drop_retagged();
+        // A list that was a component's view before it took its kind may
+        // have its first `Create` among the items until they go.
+        // Other views' wait for the end of the round: it is one pass then.
+        if (self.retags.as_deref()).is_some_and(|r| r.unmade.contains_key(&id)) {
+            self.drop_retagged();
+        }
         let create = created.then(|| {
             self.mount
                 .iter()
@@ -345,6 +348,7 @@ impl<M: TextEngine> Core<M> {
                 (false, true) => dirty::VIEW | dirty::SCROLL | dirty::REFRESHING,
             };
             self.mark(key, flags);
+            self.tell_direction(key);
             self.smooth_stale |= !parent && self.smooth_windows;
         }
         if parent {

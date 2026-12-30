@@ -3,7 +3,7 @@
 use std::{cell::RefCell, io, path::PathBuf, rc::Rc};
 
 use clap::Parser;
-use nsh_platform_tui::{AppOptions, AppView, Bundle, CellSize, Limits, RunEvent, run_app};
+use nsh_platform_tui::{App, AppOptions, AppView, Bundle, CellSize, Limits, RunEvent, run_app};
 use ratatui_core::{
     backend::{Backend, TestBackend},
     terminal::Terminal,
@@ -82,6 +82,9 @@ pub fn main() -> io::Result<()> {
 
 /// Runs the host with an app's registered UI sets and optional Rust root.
 ///
+/// Without `--bundle` or `--dev-server` the host runs the root itself, if there is one: an app
+/// that is Rust alone starts with `cargo run`.
+///
 /// Next to a packaged app's `nsh` directory (`nsh package --target tui`: the executable with
 /// `nsh/app.json` beside it), the host is that app: it runs the package and leaves the command
 /// line to the app instead of reading its own options from it.
@@ -148,7 +151,8 @@ pub fn main_with_args(mut options: AppOptions, args: Args) -> io::Result<()> {
     };
     let mut view = AppView::new(options);
     view.set_dev_log_path(log_file);
-    let is_dev = args.bundle.is_none() && args.package.is_none();
+    let runs_root = root.is_some() && args.dev_server.is_none();
+    let is_dev = args.bundle.is_none() && args.package.is_none() && !runs_root;
     let failure = Rc::new(RefCell::new(None));
     let reported = failure.clone();
     view.on_app_error(move |error| {
@@ -263,6 +267,8 @@ fn run<B: Backend>(
         view.load(package::app(dir, root)?)?;
     } else if let Some(path) = &args.bundle {
         view.load(Bundle::read(path)?)?;
+    } else if let Some(root) = root.filter(|_| args.dev_server.is_none()) {
+        view.load(App::Rust(root))?;
     } else {
         view.connect_dev_server(
             args.dev_server

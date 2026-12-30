@@ -34,8 +34,9 @@ use objc2_ui_kit::{
     UIApplicationWillEnterForegroundNotification, UIApplicationWillResignActiveNotification,
     UIDevice, UIFocusAnimationCoordinator, UIFocusUpdateContext, UIFont, UIFontTextStyleBody,
     UIKeyboardAnimationCurveUserInfoKey, UIKeyboardAnimationDurationUserInfoKey,
-    UIKeyboardDidChangeFrameNotification, UIKeyboardFrameEndUserInfoKey,
-    UIKeyboardWillChangeFrameNotification, UIKeyboardWillHideNotification, UIPress, UIPressesEvent,
+    UIKeyboardDidChangeFrameNotification, UIKeyboardDidShowNotification,
+    UIKeyboardFrameEndUserInfoKey, UIKeyboardWillChangeFrameNotification,
+    UIKeyboardWillHideNotification, UIKeyboardWillShowNotification, UIPress, UIPressesEvent,
     UIResponder, UISceneActivationState, UISceneDidActivateNotification,
     UISceneDidEnterBackgroundNotification, UISceneWillDeactivateNotification,
     UISceneWillEnterForegroundNotification, UITraitCollection, UITraitEnvironment,
@@ -137,9 +138,18 @@ impl MountSink for MainThreadSink {
             model.error(error.to_string());
         }
         let on_error = self.on_error.clone();
+        let mounter = self.mounter.clone();
         let error = error.clone();
         DispatchQueue::main().exec_async(move || {
             let mtm = MainThreadMarker::new().expect("main queue runs on the main thread");
+            // An app that never shows anything gives back what the one
+            // before it left.
+            if error.is_fatal()
+                && let Some(mounter) = mounter.get(mtm).borrow_mut().as_mut()
+            {
+                mounter.give_back_left();
+                mounter.apply_orientations();
+            }
             if let Some(handler) = on_error.get(mtm).borrow().as_ref() {
                 handler(&error);
             }
@@ -197,13 +207,12 @@ pub(crate) struct RootViewIvars {
     keyboard: Cell<(Keyboard, f32)>,
     /// The keyboard's end frame, in screen coordinates, as the last frame
     /// notification said (`None` once it hides): what stands in for the
-    /// keyboard layout guide before iOS 26, and until a keyboard first shows
-    /// ([`RootView::keyboard_guide`]).
+    /// keyboard layout guide before iOS 26, and until the guide follows the
+    /// keyboard ([`RootView::keyboard_guide`]).
     keyboard_frame: Cell<Option<CGRect>>,
-    /// Whether [`RootView::keyboard_guide`] reads UIKit's keyboard layout
-    /// guide: from iOS 26 on, once a keyboard has shown
+    /// Where [`RootView::keyboard_guide`] reads the docked keyboard from
     /// ([`RootView::track_keyboard_guide`]).
-    keyboard_guide_tracked: Cell<bool>,
+    keyboard_guide: Cell<GuideSource>,
     /// What moves together with the keyboard ([`mark_keyboard`]), once one
     /// has shown.
     keyboard_marker: OnceCell<Retained<UIView>>,
@@ -346,6 +355,9 @@ define_class!(
             // Another window may be another scene, in another state.
             self.ivars().lifecycle.set(self.scene_state());
             self.observe_scene_traits();
+            if let Some(window) = self.window() {
+                self.ivars().options.asked.moved_to(&window);
+            }
             // Keys held through a window move lose their releases.
             if let Some(target) = self.target() {
                 target.keyboard().clear();
@@ -498,7 +510,7 @@ impl RootView {
             on_hot_failed: Arc::new(MainThreadBound::new(RefCell::new(None), mtm)),
             keyboard: Cell::new((Keyboard::Hidden, 250.0)),
             keyboard_frame: Cell::new(None),
-            keyboard_guide_tracked: Cell::new(false),
+            keyboard_guide: Cell::new(GuideSource::Notified),
             keyboard_marker: OnceCell::new(),
             lifecycle: Cell::new(lifecycle(mtm)),
             environment: Cell::new(None),
@@ -1045,8 +1057,10 @@ impl RootView {
         let names = unsafe {
             [
                 UIKeyboardWillChangeFrameNotification,
+                UIKeyboardWillShowNotification,
                 UIKeyboardWillHideNotification,
                 UIKeyboardDidChangeFrameNotification,
+                UIKeyboardDidShowNotification,
             ]
         };
         let mut observers = this.ivars().observers.borrow_mut();
@@ -1091,10 +1105,12 @@ impl RootView {
     fn keyboard_changed(&self, note: &NSNotification) {
         let name = note.name();
         // SAFETY: immutable UIKit constants.
-        let (completed, hiding) = unsafe {
+        let (completed, hiding, showing) = unsafe {
             (
                 name.isEqualToString(UIKeyboardDidChangeFrameNotification),
                 name.isEqualToString(UIKeyboardWillHideNotification),
+                name.isEqualToString(UIKeyboardWillShowNotification)
+                    || name.isEqualToString(UIKeyboardDidShowNotification),
             )
         };
         let start = objc2_quartz_core::CACurrentMediaTime();
@@ -1128,6 +1144,38 @@ impl RootView {
         } else if frame.is_some() {
             self.ivars().keyboard_frame.set(frame);
         }
+        // UIKit can bring a keyboard up with an empty end frame, as it does
+        // for one asked for while the interface turns: only the docked guide
+        // says where that keyboard is.
+        let unplaced = frame.is_none_or(|frame| frame.size.height <= 0.0);
+        if showing {
+            if unplaced {
+                // Until it is tracked, the notified frame, empty here, stands
+                // in for the guide: the first keyboard of the process.
+                self.track_keyboard_guide();
+            }
+            let inset = docked_guide_inset(
+                self.bounds(),
+                self.keyboard_guide(),
+                self.safeAreaInsets().bottom,
+            );
+            if unplaced && inset > 0.0 && self.ivars().keyboard.get().0.inset() != inset {
+                self.publish_keyboard(
+                    Keyboard::Shown(inset),
+                    crate::mount::KeyboardMotion {
+                        curve,
+                        duration,
+                        start,
+                        marker: Some(mark_keyboard(
+                            self,
+                            &self.ivars().keyboard_marker,
+                            self.mtm(),
+                        )),
+                    },
+                );
+            }
+            return;
+        }
         let target = if hiding {
             None
         } else {
@@ -1151,7 +1199,7 @@ impl RootView {
             self.track_keyboard_guide();
         }
         if completed {
-            if frame.is_none() || target.is_some() {
+            if unplaced || target.is_some() {
                 self.layoutIfNeeded();
                 self.reconcile_keyboard();
             } else {
@@ -1191,7 +1239,8 @@ impl RootView {
         );
     }
 
-    /// Reads the docked keyboard from UIKit's layout guide from now on.
+    /// Makes UIKit's keyboard layout guide, which [`Self::keyboard_guide`]
+    /// reads once it follows the keyboard.
     ///
     /// Not before a keyboard shows: a view with the guide has UIKit load its
     /// whole keyboard as the view enters a window, which would hold back the
@@ -1202,9 +1251,9 @@ impl RootView {
     /// breaks its interactive pop from a collapsed large title (#6855): the
     /// frame notifications stand in for it throughout.
     fn track_keyboard_guide(&self) {
-        if uses_keyboard_layout_guide(self.mtm())
-            && !self.ivars().keyboard_guide_tracked.replace(true)
-        {
+        let source = &self.ivars().keyboard_guide;
+        if uses_keyboard_layout_guide(self.mtm()) && source.get() == GuideSource::Notified {
+            source.set(GuideSource::Made);
             let _ = self.keyboardLayoutGuide();
         }
     }
@@ -1245,21 +1294,31 @@ impl RootView {
     /// the panned bounds as it is, the guide would cover the pan's height
     /// more, and each pan would ask for a larger one.
     ///
-    /// Before iOS 26, and until a keyboard first shows
-    /// ([`RootView::track_keyboard_guide`]), this is the docked keyboard's
-    /// last notified frame instead ([`notified_guide`]).
+    /// Before iOS 26, and until the guide follows the keyboard
+    /// ([`GuideSource`]), this is the docked keyboard's last notified frame
+    /// instead ([`notified_guide`]).
     fn keyboard_guide(&self) -> CGRect {
-        let bounds = self.bounds();
-        if self.ivars().keyboard_guide_tracked.get() {
-            let guide = guide_in_bounds(self.keyboardLayoutGuide().layoutFrame(), bounds);
-            return match self.window() {
-                Some(window) => guide_across_window(
-                    guide,
-                    self.convertRect_fromView(window.bounds(), Some(&window)),
-                ),
-                None => guide,
-            };
+        let source = self.ivars().keyboard_guide.get();
+        if source == GuideSource::Notified {
+            return self.notified_guide();
         }
+        let bounds = self.bounds();
+        let guide = guide_in_bounds(self.keyboardLayoutGuide().layoutFrame(), bounds);
+        let guide = match self.window() {
+            Some(window) => guide_across_window(
+                guide,
+                self.convertRect_fromView(window.bounds(), Some(&window)),
+            ),
+            None => guide,
+        };
+        let (guide, source) = read_guide(source, guide, || self.notified_guide());
+        self.ivars().keyboard_guide.set(source);
+        guide
+    }
+
+    /// [`notified_guide`] in the surface's bounds.
+    fn notified_guide(&self) -> CGRect {
+        let bounds = self.bounds();
         let frame = self.ivars().keyboard_frame.get().and_then(|frame| {
             let window = self.window()?;
             let space = window.windowScene()?.screen().coordinateSpace();
@@ -1465,6 +1524,7 @@ impl RootView {
         if self.ivars().options.handoff {
             installed.hand_off();
         }
+        installed.ask_as(self.ivars().options.asked.clone());
         *self.ivars().images.borrow_mut() = Some(installed.image_caches());
         if self.ivars().options.fps || nsh_engine::perf::enabled_by_env() {
             installed.measure();
@@ -1664,6 +1724,9 @@ pub struct SurfaceOptions {
     /// Its apps are the one this process runs ([`crate::run_app`]), not
     /// embedded in another: they share the process's cookies and HTTP cache.
     pub(crate) own_app: bool,
+    /// What its apps ask of the controllers around the view, one after the
+    /// other, on every surface of the view.
+    pub(crate) asked: crate::system::Asked,
 }
 
 impl Default for SurfaceOptions {
@@ -1684,6 +1747,7 @@ impl Default for SurfaceOptions {
             handoff: false,
             content_culling: true,
             own_app: false,
+            asked: Default::default(),
         }
     }
 }
@@ -1726,6 +1790,19 @@ impl Surface {
         mtm: MainThreadMarker,
         app: impl Into<App>,
         frame: CGRect,
+        mut options: SurfaceOptions,
+    ) -> io::Result<Surface> {
+        // Its own, also with options cloned for several surfaces.
+        options.asked = Default::default();
+        Surface::in_view(mtm, app.into(), frame, options)
+    }
+
+    /// [`Surface::new`] for an [`crate::AppView`], whose surfaces ask the
+    /// controllers around them as one.
+    pub(crate) fn in_view(
+        mtm: MainThreadMarker,
+        app: App,
+        frame: CGRect,
         options: SurfaceOptions,
     ) -> io::Result<Surface> {
         // Font and text-layout caches are process-wide: warm them while UIKit
@@ -1733,7 +1810,7 @@ impl Surface {
         std::thread::Builder::new()
             .name("nsh-prewarm".into())
             .spawn(crate::text::prewarm)?;
-        let view = RootView::new(mtm, frame, app.into(), options);
+        let view = RootView::new(mtm, frame, app, options);
         RootView::observe_keyboard(&view);
         RootView::observe_lifecycle(&view);
         crate::system::observe_memory(&view.ivars().images);
@@ -2037,6 +2114,48 @@ fn uses_keyboard_layout_guide(mtm: MainThreadMarker) -> bool {
     os_version(mtm).0 >= 26
 }
 
+/// Where the docked keyboard is read from ([`RootView::keyboard_guide`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum GuideSource {
+    /// The keyboard's notified frames ([`notified_guide`]): before iOS 26,
+    /// and until a keyboard first shows.
+    Notified,
+    /// UIKit's keyboard layout guide, made as a keyboard showed
+    /// ([`RootView::track_keyboard_guide`]). It may not follow that keyboard:
+    /// the first time a hardware keyboard's bar shows (iOS 26), it stays where
+    /// no keyboard is, and taken as the keyboard's place it would have the bar
+    /// hide. The notified frames stand in for it until it is where they say.
+    Made,
+    /// UIKit's keyboard layout guide, which has followed the keyboard.
+    Followed,
+}
+
+/// The docked keyboard as `source` says it is, of UIKit's layout `guide` and
+/// the `notified` one, and the source from now on: a guide that was made is
+/// read once it agrees with the notified frames.
+fn read_guide(
+    source: GuideSource,
+    guide: CGRect,
+    notified: impl FnOnce() -> CGRect,
+) -> (CGRect, GuideSource) {
+    match source {
+        GuideSource::Notified => (notified(), source),
+        GuideSource::Followed => (guide, source),
+        GuideSource::Made => {
+            let notified = notified();
+            // What the inset is made of, to within half a point of the
+            // conversions between coordinate spaces.
+            if (guide.origin.y - notified.origin.y).abs() <= 0.5
+                && (guide.size.height - notified.size.height).abs() <= 0.5
+            {
+                (guide, GuideSource::Followed)
+            } else {
+                (notified, source)
+            }
+        }
+    }
+}
+
 /// What the keyboard layout guide would be, in the coordinates of `bounds`,
 /// from the keyboard's last notified frame and the window (both already in
 /// those coordinates): the frame while it shows at the window's bottom
@@ -2277,6 +2396,39 @@ mod tests {
                 .inset(),
             192.0
         );
+    }
+
+    #[test]
+    fn a_guide_made_for_a_keyboard_is_read_once_it_follows_one() {
+        // An iPhone 17 (iOS 26.5) the first time the bar of a hardware
+        // keyboard shows: the guide made for it stays over the home
+        // indicator, where no keyboard is, while the notified frame has the
+        // bar. Read, it would have the bar hide as its movement completes.
+        let iphone = rect(0.0, 0.0, 402.0, 874.0);
+        let bar = rect(0.0, 806.0, 402.0, 68.0);
+        let nothing = rect(0.0, 840.0, 402.0, 34.0);
+        let inset = |guide| docked_guide_inset(iphone, guide, 34.0);
+        let (guide, source) = read_guide(GuideSource::Made, nothing, || bar);
+        assert_eq!((inset(guide), source), (68.0, GuideSource::Made));
+        // The bar hides and shows again, and the guide is where it is.
+        let hidden = notified_guide(iphone, None);
+        let (guide, source) = read_guide(source, nothing, || hidden);
+        assert_eq!((inset(guide), source), (0.0, GuideSource::Made));
+        let (guide, source) = read_guide(source, bar, || bar);
+        assert_eq!((inset(guide), source), (68.0, GuideSource::Followed));
+        // From then on the guide is read alone, also where a notification
+        // after a modal leaves out what the guide covers.
+        let keys = rect(0.0, 583.0, 402.0, 291.0);
+        let asked = std::cell::Cell::new(false);
+        let (guide, source) = read_guide(source, keys, || {
+            asked.set(true);
+            bar
+        });
+        assert_eq!((inset(guide), source), (291.0, GuideSource::Followed));
+        assert!(!asked.get());
+        // Before iOS 26 the notified frames are all there is.
+        let (guide, source) = read_guide(GuideSource::Notified, keys, || bar);
+        assert_eq!((inset(guide), source), (68.0, GuideSource::Notified));
     }
 
     /// A surface that loads another app removes the views it showed, the

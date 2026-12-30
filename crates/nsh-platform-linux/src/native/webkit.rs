@@ -195,11 +195,13 @@ pub(crate) fn api() -> Result<&'static Api, String> {
 /// why not. WebKit ends the process when it cannot (see the module).
 ///
 /// Where WebKit does not use bubblewrap (its sandbox turned off, or a
-/// Flatpak, Snap or Docker container, which WebKit leaves out) nothing is
-/// run: a failing `bwrap` there would hide pages WebKit can show, while
-/// not running it only keeps WebKit's own behavior. Neither is it where
-/// `bwrap` cannot be started at all: what WebKit does then is its own,
-/// and not the failure guarded here.
+/// Flatpak or Snap, which WebKit leaves out) nothing is run: a failing
+/// `bwrap` there would hide pages WebKit can show, while not running it
+/// only keeps WebKit's own behavior. A Docker container is not left out:
+/// WebKitGTK 2.52 starts its D-Bus proxy in bubblewrap there too, and ends
+/// the process when that fails. Nothing is run either where `bwrap` cannot
+/// be started at all: what WebKit does then is its own, and not the
+/// failure guarded here.
 fn sandbox() -> Result<(), String> {
     if !uses_bubblewrap(
         |name| std::env::var_os(name).is_some(),
@@ -225,10 +227,7 @@ fn sandbox() -> Result<(), String> {
 /// Whether WebKitGTK sandboxes its processes with bubblewrap, from the
 /// environment (`var`) and the files that mark a container (`exists`).
 fn uses_bubblewrap(var: impl Fn(&str) -> bool, exists: impl Fn(&str) -> bool) -> bool {
-    !var("WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS")
-        && !var("SNAP")
-        && !exists("/.flatpak-info")
-        && !exists("/.dockerenv")
+    !var("WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS") && !var("SNAP") && !exists("/.flatpak-info")
 }
 
 /// Why web pages cannot be shown, from bubblewrap's `stderr`.
@@ -1379,9 +1378,8 @@ mod tests {
         for var in ["WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS", "SNAP"] {
             assert!(!uses_bubblewrap(|name| name == var, none), "{var}");
         }
-        for file in ["/.flatpak-info", "/.dockerenv"] {
-            assert!(!uses_bubblewrap(none, |path| path == file), "{file}");
-        }
+        assert!(!uses_bubblewrap(none, |path| path == "/.flatpak-info"));
+        assert!(uses_bubblewrap(none, |path| path == "/.dockerenv"));
     }
 
     /// The error carries bubblewrap's reason and what to do about it.

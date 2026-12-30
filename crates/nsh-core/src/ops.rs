@@ -1957,6 +1957,11 @@ pub enum KeyboardType {
     /// keyboard (the closest it has).
     #[prop(rename = "numbers-and-punctuation")]
     NumbersAndPunctuation,
+    /// Letters and digits of the Latin alphabet (`ascii-capable`): codes,
+    /// commands. An input method that composes (Pinyin, Kana) shows its
+    /// Latin layout.
+    #[prop(rename = "ascii-capable")]
+    AsciiCapable,
     /// E-mail addresses (`email-address`).
     #[prop(rename = "email-address")]
     Email,
@@ -3435,6 +3440,13 @@ pub enum Command {
     /// core handles it; platforms never see it.
     #[doc(hidden)]
     CancelPress,
+    /// This view became the responder on a move: the presses on it and
+    /// inside it end without `onPress` or `onLongPress`, reporting
+    /// `onPressUp`. Android and iOS act on it. The desktops do so on
+    /// [`Command::SetJsResponder`] and the web once a press moves, so they
+    /// ignore it.
+    #[doc(hidden)]
+    EndPresses,
     /// Select a range of an input (UTF-16 units; equal for a caret).
     /// Platforms drop it when the same batch brought the input a value
     /// they dropped as stale (`MountItem::InputValue`'s `count`): its
@@ -4560,6 +4572,12 @@ pub enum Prop {
     /// layout, rather than laid out through (a holder of the app's JSX is).
     #[prop(js = "ownBox", internal)]
     OwnBox(bool),
+    /// Set by Rust components whose flex rows share their room equally (a
+    /// calendar's weeks): where its content gives the view's main size, it
+    /// is what its items need to flex by the same fraction, so equal shares
+    /// are each as wide as the widest item. Not a JS prop.
+    #[doc(hidden)]
+    IntrinsicFlexFraction(bool),
     /// An accessibility property.
     #[prop(nested)]
     Accessibility(AccessibilityProp),

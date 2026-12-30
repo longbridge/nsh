@@ -1212,17 +1212,21 @@ fn check_links_of<H: Host>(g: &Graph<H>) {
             assert_eq!(back, Some(&(id, i as u32)), "{id} is read by {o}");
         }
     }
-    let mut free = g.free.clone();
+    let mut free = g.free.concat();
+    let slots = free.len();
     free.sort_unstable();
     free.dedup();
-    assert_eq!(free.len(), g.free.len(), "a slot freed twice: {:?}", g.free);
+    assert_eq!(free.len(), slots, "a slot freed twice: {free:?}");
     assert_eq!(free, expected_free, "free list disagrees with Free slots");
+    let accompanied = g.nodes.iter().filter(|n| n.accompanied).count();
+    assert_eq!(accompanied, g.companions.len());
     for &owner in g.companions.keys() {
         assert!(
-            g.slot(owner).is_some_and(|n| !n.is_free()),
+            g.slot(owner).is_some_and(|n| !n.is_free() && n.accompanied),
             "companions retains freed/oob owner {owner}"
         );
     }
+    assert!(!g.holds && g.kept.is_empty(), "values are still held");
 }
 
 #[test]
@@ -2166,9 +2170,10 @@ fn read_tracks_and_dups_before_reentrant_host_free_compacts_or_reallocates() {
         on_free_value(next_alloc_id(), move || {
             f.set(true);
             dispose_owner(RHost, owner);
-            let _ = rgraph().signal(alloc_val(888), Equals::Default);
+            // The memo's slot goes to the next value.
             let new_sig = rgraph().signal(alloc_val(999), Equals::Default);
             assert_eq!(new_sig, m);
+            let _ = rgraph().signal(alloc_val(888), Equals::Default);
             rep.set(new_sig);
         });
         let got = read(RHost, m);

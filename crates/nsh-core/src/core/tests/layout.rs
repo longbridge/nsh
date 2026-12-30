@@ -1036,6 +1036,354 @@ fn a_scoped_layout_animation_closes_before_the_batch_ends() {
     );
 }
 
+/// Views of `ops`' (id, parent, height) in order; no height, its content's.
+fn stacked(views: &[(NodeId, NodeId, Option<f32>)]) -> Vec<Op> {
+    let mut ops = Vec::new();
+    for &(id, parent, height) in views {
+        ops.push(Op::Create { id, tag: Tag::View });
+        if let Some(height) = height {
+            ops.push(style_op(id, &[("height", StyleValue::Number(height))]));
+        }
+        ops.push(put(parent, id, None));
+    }
+    ops
+}
+
+fn put(parent: NodeId, child: NodeId, before: Option<NodeId>) -> Op {
+    Op::Insert {
+        parent,
+        child,
+        before,
+    }
+}
+
+fn take_out(parent: NodeId, child: NodeId) -> Op {
+    Op::Remove { parent, child }
+}
+
+fn joined(ops: [Vec<Op>; 2]) -> Vec<Op> {
+    ops.into_iter().flatten().collect()
+}
+
+fn animate(id: NodeId) -> Op {
+    Op::Command {
+        id,
+        command: Command::LayoutAnimation(crate::LayoutAnimation {
+            update: Some(crate::LayoutTransition::new(
+                crate::LayoutCurve::FittedSpring { damping_ratio: 1.0 },
+                265.0,
+            )),
+            ..Default::default()
+        }),
+    }
+}
+
+/// The views the next commit gives a frame, each with whether it animates.
+fn motions(c: &mut Core<FakeEngine>, ops: Vec<Op>) -> std::collections::BTreeMap<NodeId, bool> {
+    apply(c, ops);
+    let mut animated = false;
+    let mut out = std::collections::BTreeMap::new();
+    for item in c.commit().map(|b| b.items).unwrap_or_default() {
+        match item {
+            MountItem::LayoutAnimation(a) => animated = a.update.is_some(),
+            MountItem::Frame { id, .. } => {
+                out.insert(id, animated);
+            }
+            _ => {}
+        }
+    }
+    // Whatever the commit had, what it noted goes with it.
+    assert!(c.put_back.is_empty());
+    assert!(c.put_back_keys.0.iter().all(|&bits| bits == 0));
+    out
+}
+
+/// A region (2) of content (4) with rows 6, 8 and 10, and a view after it
+/// (12).
+fn region() -> Core<FakeEngine> {
+    let mut c = core();
+    motions(
+        &mut c,
+        stacked(&[
+            (2, 1, None),
+            (4, 2, None),
+            (6, 4, Some(10.0)),
+            (8, 4, Some(10.0)),
+            (10, 4, Some(10.0)),
+            (12, 1, Some(10.0)),
+        ]),
+    );
+    c
+}
+
+/// #8703: the rows of content put back in a region that animates were laid
+/// out last before it left.
+#[test]
+fn views_put_back_in_an_animated_region_take_their_frames_at_once() {
+    // Changed while it is out, or in the commit that puts it back.
+    for order in 0..2 {
+        let mut c = region();
+        motions(&mut c, vec![take_out(2, 4)]);
+        let change = vec![put(4, 10, Some(6))];
+        let ops = match order {
+            0 => {
+                motions(&mut c, change);
+                vec![animate(2), put(2, 4, None)]
+            }
+            _ => joined([vec![animate(2), put(2, 4, None)], change]),
+        };
+        let seen = motions(&mut c, ops);
+        assert_eq!(
+            seen,
+            [(2, true), (6, false), (8, false), (10, false), (12, true)].into(),
+            "order {order}"
+        );
+    }
+}
+
+/// JS's ops of a turn may ask for the animation after what they insert, and
+/// what they ask lasts for their commit only.
+#[test]
+fn an_animation_asked_for_after_an_insert_finds_what_it_put_back() {
+    let out = || {
+        let mut c = region();
+        motions(&mut c, vec![take_out(2, 4)]);
+        motions(&mut c, vec![put(4, 10, Some(6))]);
+        c
+    };
+    let mut c = out();
+    let seen = motions(&mut c, vec![put(2, 4, None), animate(2)]);
+    let expected = [(2, true), (6, false), (8, false), (10, false), (12, true)];
+    assert_eq!(seen, expected.into());
+
+    // Asked for a node that is gone: nothing animates, nothing stays.
+    let mut c = out();
+    for op in [put(2, 4, None), animate(98)] {
+        let _ = c.apply(op);
+    }
+    let seen = motions(&mut c, vec![]);
+    assert!(seen.values().all(|animates| !animates), "{seen:?}");
+    // A move in the next commit animates as any other.
+    let seen = motions(&mut c, vec![animate(2), put(4, 10, None)]);
+    assert_eq!(seen, [(6, true), (8, true), (10, true)].into());
+
+    // Asked for in one commit, put back in the next: as without asking.
+    let mut c = out();
+    motions(&mut c, vec![animate(2)]);
+    let seen = motions(&mut c, vec![put(2, 4, None)]);
+    assert!(seen.values().all(|animates| !animates), "{seen:?}");
+}
+
+/// A view put back and released in one commit leaves nothing to the one
+/// that takes its place in the core: rows that move into that one animate.
+#[test]
+fn a_view_put_back_and_released_is_not_the_next_one() {
+    let mut c = region();
+    motions(&mut c, stacked(&[(20, 2, Some(10.0))]));
+    motions(&mut c, vec![take_out(2, 20)]);
+    let old = c.key(20).unwrap();
+    let mut ops = vec![animate(2), put(2, 20, Some(4)), Op::Release { id: 20 }];
+    ops.push(Op::Create {
+        id: 22,
+        tag: Tag::View,
+    });
+    ops.extend([put(2, 22, Some(4)), put(22, 10, None)]);
+    let seen = motions(&mut c, ops);
+    assert_eq!(c.key(22), Ok(old), "the key is used again");
+    assert_eq!(seen.get(&10), Some(&true), "{seen:?}");
+}
+
+/// What comes back in a commit that animates its whole layout is not taken
+/// for what comes back in the next one.
+#[test]
+fn a_view_that_came_back_in_a_whole_animation_moves_in_the_next_commit() {
+    let mut c = region();
+    motions(&mut c, vec![take_out(2, 4)]);
+    motions(&mut c, vec![animate(1), animate(2), put(2, 4, None)]);
+    let seen = motions(&mut c, vec![animate(2), put(4, 10, Some(6))]);
+    assert_eq!(seen, [(6, true), (8, true), (10, true)].into());
+}
+
+/// Two views that gain a child in one commit both keep their size change
+/// from their content: the one below the region moves and grows with it,
+/// and what was in it takes its place at once.
+#[test]
+fn each_view_that_gains_a_child_places_its_content_at_once() {
+    let mut c = region();
+    motions(&mut c, stacked(&[(20, 1, None), (22, 20, Some(10.0))]));
+    let mut ops = vec![animate(2)];
+    ops.extend(stacked(&[(24, 4, Some(10.0)), (26, 20, Some(10.0))]));
+    // In front of what it had, which moves down.
+    let Some(Op::Insert { before, .. }) = ops.last_mut() else {
+        unreachable!()
+    };
+    *before = Some(22);
+    let seen = motions(&mut c, ops);
+    assert_eq!((seen[&20], seen[&22]), (true, false), "{seen:?}");
+}
+
+/// However few or many views came back in a large tree, they move in the
+/// next commit: what notes them is cleared one by one while they are fewer
+/// than its words, and at once from there on.
+#[test]
+fn views_that_came_back_in_a_large_tree_move_in_the_next_commit() {
+    let rows: Vec<NodeId> = (0..200).map(|i| 100 + 2 * i).collect();
+    for count in [1, 3, 4, 5] {
+        let mut c = region();
+        let views: Vec<_> = rows.iter().map(|&id| (id, 4, Some(10.0))).collect();
+        motions(&mut c, stacked(&views));
+        let back = &rows[rows.len() - count..];
+        motions(&mut c, back.iter().map(|&id| take_out(4, id)).collect());
+        let mut ops = vec![animate(2)];
+        ops.extend(back.iter().map(|&id| put(4, id, Some(6))));
+        let seen = motions(&mut c, ops);
+        assert!(back.iter().all(|id| !seen[id]), "{count}: {seen:?}");
+        assert_eq!(
+            c.put_back_keys.0.len(),
+            4,
+            "the words the counts are around"
+        );
+        let seen = motions(&mut c, vec![animate(2), put(4, 8, Some(back[0]))]);
+        assert!(back.iter().all(|id| seen[id]), "{count}: {seen:?}");
+    }
+}
+
+/// A view that moves to another one it follows animates its own frame
+/// alone (`follow.rs`): not when it came back in the commit, itself or with
+/// what it is in, but when only something else did.
+#[test]
+fn a_follower_that_comes_back_takes_its_frame_at_once() {
+    let follow = |id| Op::SetProp {
+        id: 20,
+        prop: Prop::Follow(Some(crate::element::FollowTarget::of_node(id))),
+    };
+    // Alone, it forgets the row it is at as it leaves: that row goes too.
+    let cases = [vec![(2, 4)], vec![(4, 20), (4, 6)], vec![(1, 12)]];
+    let animates = cases.map(|views| {
+        let mut c = region();
+        let mut ops = stacked(&[(20, 4, None)]);
+        ops.extend([
+            style_op(20, &[("position", StyleValue::Str("absolute"))]),
+            Op::SetProp {
+                id: 20,
+                prop: Prop::FollowTransition(Some(crate::LayoutTransition::new(
+                    crate::LayoutCurve::EaseOut,
+                    160.0,
+                ))),
+            },
+            follow(6),
+        ]);
+        motions(&mut c, ops);
+        let out = views.iter().map(|&(parent, id)| take_out(parent, id));
+        motions(&mut c, out.collect());
+        let back = views.iter().map(|&(parent, id)| put(parent, id, None));
+        let seen = motions(&mut c, back.chain([follow(10)]).collect());
+        seen.get(&20).copied()
+    });
+    assert_eq!(animates, [Some(false), Some(false), Some(true)]);
+}
+
+/// What only moves in the tree animates as it did: in its parent, to
+/// another, and taken out and put back in one commit.
+#[test]
+fn views_that_move_in_an_animated_region_still_animate() {
+    let reorder = vec![put(4, 10, Some(6))];
+    let again = vec![take_out(4, 10), put(4, 10, Some(6))];
+    let whole = vec![take_out(2, 4), put(2, 4, None), put(4, 10, Some(6))];
+    for ops in [reorder, again, whole] {
+        let seen = motions(&mut region(), joined([vec![animate(2)], ops]));
+        assert_eq!(seen, [(6, true), (8, true), (10, true)].into());
+    }
+    let seen = motions(&mut region(), vec![animate(2), put(2, 12, Some(4))]);
+    assert_eq!(seen.get(&12), Some(&true), "{seen:?}");
+    // Into a view made in the commit, which has no frame to come from.
+    let mut ops = vec![animate(2)];
+    ops.extend(stacked(&[(14, 2, None)]));
+    ops.extend([put(14, 10, None), put(14, 6, None)]);
+    let seen = motions(&mut region(), ops);
+    assert_eq!((seen[&10], seen[&6]), (true, true), "{seen:?}");
+    // A view that came back once moves as any other from then on.
+    let mut c = region();
+    motions(&mut c, vec![take_out(2, 4)]);
+    motions(&mut c, vec![put(2, 4, None)]);
+    let seen = motions(&mut c, vec![animate(2), put(4, 10, Some(6))]);
+    assert_eq!(seen, [(6, true), (8, true), (10, true)].into());
+}
+
+/// Kept views whose wrapper is replaced in one commit never left.
+#[test]
+fn views_keep_moving_when_their_wrapper_is_swapped() {
+    let mut c = region();
+    let mut ops = vec![animate(2)];
+    ops.extend([10, 8, 6].map(|row| take_out(4, row)));
+    ops.extend([take_out(2, 4), Op::Release { id: 4 }]);
+    ops.extend(stacked(&[(14, 2, None)]));
+    ops.extend([10, 8, 6].map(|row| put(14, row, None)));
+    let seen = motions(&mut c, ops);
+    assert_eq!((seen[&10], seen[&6]), (true, true), "{seen:?}");
+}
+
+/// Put back in a view that was itself made out of the tree: it shows for
+/// the first time since with that view.
+#[test]
+fn a_view_comes_back_in_a_view_made_since() {
+    let mut c = region();
+    motions(&mut c, vec![take_out(2, 4)]);
+    let mut ops = vec![Op::Create {
+        id: 14,
+        tag: Tag::View,
+    }];
+    ops.extend([put(14, 4, None), put(4, 10, Some(6))]);
+    motions(&mut c, ops);
+    let seen = motions(&mut c, vec![animate(2), put(2, 14, None)]);
+    for row in [6, 8, 10] {
+        assert_eq!(seen.get(&row), Some(&false), "{seen:?}");
+    }
+    assert_eq!(seen.get(&12), Some(&true), "{seen:?}");
+}
+
+/// The region comes back itself, or in a view around it (a collapsible in
+/// one that opens): nothing in what came back animates, what it pushes
+/// along does.
+#[test]
+fn a_region_that_comes_back_animates_only_what_is_around_it() {
+    for back in [2, 4] {
+        // Region 6 in 4 in 2, a view after each.
+        let mut c = core();
+        motions(
+            &mut c,
+            stacked(&[
+                (2, 1, None),
+                (4, 2, None),
+                (6, 4, None),
+                (8, 6, Some(10.0)),
+                (10, 6, Some(10.0)),
+                (12, 4, Some(10.0)),
+                (14, 2, Some(10.0)),
+                (16, 1, Some(10.0)),
+            ]),
+        );
+        let (from, before) = if back == 2 { (1, 16) } else { (2, 14) };
+        motions(&mut c, vec![take_out(from, back)]);
+        let seen = motions(
+            &mut c,
+            vec![
+                animate(6),
+                put(from, back, Some(before)),
+                put(6, 10, Some(8)),
+                style_op(8, &[("height", StyleValue::Number(30.0))]),
+            ],
+        );
+        for id in [6, 8, 10, 12] {
+            assert_eq!(seen.get(&id), Some(&false), "{id} in {back}: {seen:?}");
+        }
+        assert_eq!(seen.get(&16), Some(&true), "{back}: {seen:?}");
+        if back == 4 {
+            assert_eq!(seen.get(&14), Some(&true), "{seen:?}");
+        }
+    }
+}
+
 #[test]
 fn modals_lay_out_at_the_reported_size() {
     let mut c = core();
@@ -2027,7 +2375,7 @@ fn grid_auto_tracks_stretch_unless_aligned() {
 
 #[test]
 fn prose_respects_responsive_widths_and_inherited_font_updates() {
-    let mut c = Core::new(SizedEngine, size_pt(2000.0, 480.0));
+    let mut c = Core::any(SizedEngine, size_pt(2000.0, 480.0));
     for (id, tag, classes, parent) in [
         (2, Tag::View, "text-[20px]", ROOT_ID),
         (3, Tag::Text, "max-w-prose w-full h-[10px]", 2),

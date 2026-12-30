@@ -1194,8 +1194,10 @@ impl<M: TextEngine> Core<M> {
 
     /// A shader's `source`, program, `uniforms` or `paused`, or an effect's
     /// or transition's props: the layer is made again, and sent when it
-    /// changed; a transition whose `value` changed starts.
+    /// changed; a transition whose `value` changed starts with the commit
+    /// ([`Self::start_transitions`]).
     pub(super) fn set_shader_prop(&mut self, key: Key, prop: Prop) {
+        use crate::shader::ShaderRole as R;
         let id = self.nodes[key as usize].id;
         let Some(state) = self.nodes[key as usize]
             .rare
@@ -1235,7 +1237,15 @@ impl<M: TextEngine> Core<M> {
             Prop::MaxSampleOffset(overflow) => state.overflow = overflow.max(Points::ZERO),
             Prop::ShaderRenderScale(scale) => state.render_scale = Some(scale),
             Prop::ShaderFrameRate(hz) => state.frame_rate = hz,
-            Prop::TransitionValue(value) => state.value = value,
+            Prop::TransitionValue(value) => {
+                // It starts with the commit: the props after it in this
+                // batch say how long it runs, and through what.
+                if matches!(state.role, R::Transition | R::ScreenTransition) && state.value != value
+                {
+                    self.transition_values.push(id);
+                }
+                state.value = value;
+            }
             Prop::TransitionDuration(duration) => state.duration = duration,
             Prop::TransitionFallback(fallback) => state.fallback = fallback,
             _ => return,
@@ -1245,7 +1255,6 @@ impl<M: TextEngine> Core<M> {
             .as_deref_mut()
             .and_then(|r| r.shader.as_mut())
             .expect("shader node");
-        use crate::shader::ShaderRole as R;
         let transition = matches!(state.role, R::Transition | R::ScreenTransition);
         // A transition without a shader of its own runs its fallback.
         let program = state.shader.clone().or_else(|| {
@@ -1289,48 +1298,6 @@ impl<M: TextEngine> Core<M> {
             }
             Arc::new(layer)
         });
-        if transition && state.value != state.shown {
-            let before = std::mem::replace(&mut state.shown, state.value.clone());
-            let ms = state.duration.unwrap_or(DEFAULT_TRANSITION_MS).max(0.0);
-            let now = crate::time::Instant::now();
-            let running = state
-                .run
-                .take()
-                .filter(|(_, since, d)| now.saturating_duration_since(*since) < *d);
-            if let (Some(before), true, true) = (before, layer.is_some(), ms > 0.0) {
-                let duration =
-                    std::time::Duration::from_micros((f64::from(ms) * 1000.0).round() as u64);
-                match running {
-                    // Back to the value the run left: it turns around from
-                    // where it is, over the time it has run so far.
-                    Some((left, since, d)) if state.value.as_ref() == Some(&left) => {
-                        let elapsed = now.saturating_duration_since(since);
-                        // A clock may not reach back past the computer's
-                        // start (Windows): a longer run starts over.
-                        let since = now.checked_sub(d - elapsed).unwrap_or(now);
-                        state.run = Some((before, since, d));
-                        self.transition_starts.push(MountItem::ShaderTransition {
-                            id,
-                            duration,
-                            reverse: true,
-                        });
-                    }
-                    _ => {
-                        state.run = Some((before, now, duration));
-                        self.transition_starts.push(MountItem::ShaderTransition {
-                            id,
-                            duration,
-                            reverse: false,
-                        });
-                    }
-                }
-            }
-        }
-        let state = self.nodes[key as usize]
-            .rare
-            .as_deref_mut()
-            .and_then(|r| r.shader.as_mut())
-            .expect("shader node");
         if layer.as_ref().is_some_and(|l| {
             !l.shader.inputs().is_empty() || matches!(l.role, R::Screen | R::ScreenTransition)
         }) {
@@ -1357,6 +1324,75 @@ impl<M: TextEngine> Core<M> {
             key,
             dirty::SHADER | if slots_changed { dirty::ANIMATION } else { 0 },
         );
+    }
+
+    /// Starts the transitions whose `value` changed since the last commit,
+    /// before what changed with it: the platform pictures what showed until
+    /// then. Every prop of the commit is set by now, whatever their order.
+    pub(super) fn start_transitions(&mut self) {
+        // One clock for all of them, read only once something runs.
+        let mut clock = None;
+        let mut now = || *clock.get_or_insert_with(crate::time::Instant::now);
+        let after = self.mount.len();
+        let mut ids = std::mem::take(&mut self.transition_values);
+        for id in ids.drain(..) {
+            // It may be gone.
+            let Ok(key) = self.key(id) else {
+                continue;
+            };
+            let Some(state) = self.nodes[key as usize]
+                .rare
+                .as_deref_mut()
+                .and_then(|r| r.shader.as_mut())
+            else {
+                continue;
+            };
+            // Set back in the same batch, or noted twice.
+            if state.value == state.shown {
+                continue;
+            }
+            let before = std::mem::replace(&mut state.shown, state.value.clone());
+            let running = state
+                .run
+                .take()
+                .filter(|(_, since, d)| now().saturating_duration_since(*since) < *d);
+            let ms = state.duration.unwrap_or(DEFAULT_TRANSITION_MS).max(0.0);
+            if self.class_env.reduce_motion || state.layer.is_none() || ms <= 0.0 {
+                continue;
+            }
+            let Some(before) = before else {
+                continue;
+            };
+            let now = now();
+            let duration =
+                std::time::Duration::from_micros((f64::from(ms) * 1000.0).round() as u64);
+            let reverse = match running {
+                // Back to the value the run left: it turns around from
+                // where it is, over the time it has run so far.
+                Some((left, since, d)) if state.value.as_ref() == Some(&left) => {
+                    let elapsed = now.saturating_duration_since(since);
+                    // A clock may not reach back past the computer's
+                    // start (Windows): a longer run starts over.
+                    let since = now.checked_sub(d - elapsed).unwrap_or(now);
+                    state.run = Some((before, since, d));
+                    true
+                }
+                _ => {
+                    state.run = Some((before, now, duration));
+                    false
+                }
+            };
+            self.mount.push(MountItem::ShaderTransition {
+                id,
+                duration,
+                reverse,
+            });
+        }
+        self.transition_values = ids;
+        let starts = self.mount.len() - after;
+        if starts > 0 && after > 0 {
+            self.mount.rotate_right(starts);
+        }
     }
 
     pub(super) fn set_prop(&mut self, id: NodeId, prop: Prop) -> Result<(), ApplyError> {
@@ -1602,6 +1638,10 @@ impl<M: TextEngine> Core<M> {
                     if rtl {
                         // Whether it is read from the right.
                         flags |= dirty::VIEW_PROPS;
+                        if style::TELLS_DIRECTION {
+                            // Whether a list's cells go from the left.
+                            flags |= dirty::DIRECTION;
+                        }
                     }
                     if let Some(list) = node.list.as_mut() {
                         list.set_mirrored(horizontal && rtl);
@@ -1799,9 +1839,14 @@ impl<M: TextEngine> Core<M> {
                 }
             }
             Prop::Columns(columns) => {
+                let rtl = node.rtl;
                 if let Some(list) = node.list.as_mut()
                     && list.set_columns(columns)
                 {
+                    if rtl && style::TELLS_DIRECTION {
+                        // Whether its cells go from the left.
+                        flags |= dirty::DIRECTION;
+                    }
                     // Its cells are laid out again at the new width, even
                     // when nothing else in the turn lays anything out.
                     self.needs_layout = true;
@@ -2151,6 +2196,13 @@ impl<M: TextEngine> Core<M> {
                     self.needs_layout = true;
                 }
             }
+            Prop::IntrinsicFlexFraction(value) => {
+                if let Some(layout) = node.layout
+                    && self.layout.set_flex_fraction(layout, value)
+                {
+                    self.needs_layout = true;
+                }
+            }
             Prop::BackdropMaterial(value) => {
                 if node.rare().backdrop_material != value {
                     node.set_rare(value, |r| &mut r.backdrop_material);
@@ -2357,12 +2409,12 @@ impl<M: TextEngine> Core<M> {
                     node.props.is_some() && matches!(prop, AccessibilityProp::Label(_));
                 let props = node.props.get_or_insert_default();
                 let a = &mut props.accessibility;
-                let before = a.clone();
-                match prop {
-                    AccessibilityProp::Accessible(v) => a.accessible = v,
-                    AccessibilityProp::Label(v) => a.label = v,
-                    AccessibilityProp::Hint(v) => a.hint = v,
-                    AccessibilityProp::Description(v) => a.description = v,
+                let before = classes::accessibility_states(&a.state);
+                let changed = match prop {
+                    AccessibilityProp::Accessible(v) => put(&mut a.accessible, v),
+                    AccessibilityProp::Label(v) => put(&mut a.label, v),
+                    AccessibilityProp::Hint(v) => put(&mut a.hint, v),
+                    AccessibilityProp::Description(v) => put(&mut a.description, v),
                     AccessibilityProp::Role(v) => {
                         let summary = crate::AccessibilityRole::Summary;
                         if (a.role == summary) != (v == summary)
@@ -2372,27 +2424,27 @@ impl<M: TextEngine> Core<M> {
                             self.layout.mark_dirty(layout);
                             self.needs_layout = true;
                         }
-                        a.role = v;
+                        put(&mut a.role, v)
                     }
-                    AccessibilityProp::State(v) => a.state = v,
-                    AccessibilityProp::Value(v) => a.value = v,
-                    AccessibilityProp::Hidden(v) => a.hidden = v,
+                    AccessibilityProp::State(v) => put(&mut a.state, v),
+                    AccessibilityProp::Value(v) => put(&mut a.value, v),
+                    AccessibilityProp::Hidden(v) => put(&mut a.hidden, v),
                     AccessibilityProp::Important(accessible, hidden) => {
-                        a.accessible = accessible;
-                        a.hidden = hidden;
+                        // Both, whatever the first says.
+                        put(&mut a.accessible, accessible) | put(&mut a.hidden, hidden)
                     }
-                    AccessibilityProp::LiveRegion(v) => a.live_region = v,
-                    AccessibilityProp::Actions(v) => a.actions = v,
-                    AccessibilityProp::Level(v) => a.level = v,
-                    AccessibilityProp::Orientation(v) => a.orientation = v,
+                    AccessibilityProp::LiveRegion(v) => put(&mut a.live_region, v),
+                    AccessibilityProp::Actions(v) => put(&mut a.actions, v),
+                    AccessibilityProp::Level(v) => put(&mut a.level, v),
+                    AccessibilityProp::Orientation(v) => put(&mut a.orientation, v),
                     // Set as relations, above.
                     AccessibilityProp::ActiveDescendant(_)
                     | AccessibilityProp::Controls(_)
-                    | AccessibilityProp::DescribedBy(_) => {}
-                }
+                    | AccessibilityProp::DescribedBy(_) => false,
+                };
                 let states = classes::accessibility_states(&a.state);
-                let states_changed = states != classes::accessibility_states(&before.state);
-                if *a != before {
+                let states_changed = states != before;
+                if changed {
                     flags |= if label_only {
                         dirty::LABEL
                     } else {
@@ -2967,4 +3019,13 @@ impl<M: TextEngine> Core<M> {
         }
         Ok(())
     }
+}
+
+/// Sets `slot` to `value`; whether that changes it.
+fn put<T: PartialEq>(slot: &mut T, value: T) -> bool {
+    let changed = *slot != value;
+    if changed {
+        *slot = value;
+    }
+    changed
 }

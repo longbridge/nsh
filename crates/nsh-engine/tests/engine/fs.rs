@@ -467,9 +467,12 @@ import fs from "fs/promises";
   let read = false;
   try { await fs.readFile("over-read-limit"); } catch (e) { read = e.constructor === Error && e.message.includes("67108864"); }
   const refused = (p) => p.then(() => "written", (e) => `${e.constructor.name}:${e.code}`);
-  let write = await refused(fs.writeFile("not-created", "x".repeat(8 * 1024 * 1024 + 1))) === "RangeError:ERR_OUT_OF_RANGE";
+  const limit = 64 * 1024 * 1024;
+  let write = await refused(fs.writeFile("not-created", "x".repeat(limit + 1))) === "RangeError:ERR_OUT_OF_RANGE";
+  // Text counts in UTF-8 bytes, two for each of these characters.
+  write = write && await refused(fs.writeFile("not-created", "é".repeat(limit / 2 + 1))) === "RangeError:ERR_OUT_OF_RANGE";
   // A buffer past the limit is refused by its length, before it is copied.
-  write = write && await refused(fs.writeFile("not-created", new Uint8Array(64 * 1024 * 1024))) === "RangeError:ERR_OUT_OF_RANGE";
+  write = write && await refused(fs.writeFile("not-created", new Uint8Array(limit + 1))) === "RangeError:ERR_OUT_OF_RANGE";
   const bytes = await fs.readFile("above-native-text-limit");
   report(read && write && Object.getPrototypeOf(bytes) === Uint8Array.prototype && bytes.length === 16 * 1024 * 1024 + 1 ? "ok" : "bad");
 })().catch((e) => report(String(e)));
@@ -480,6 +483,39 @@ import fs from "fs/promises";
     );
     assert_eq!(shown(&rx, "done"), "done ok");
     assert!(!app.join("not-created").exists());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// `writeFile` takes as much as `readFile` returns, so an app can read back
+/// what it wrote. Such a write holds the VM's whole budget of file data
+/// until it settles.
+#[test]
+fn a_write_of_the_read_limit_is_read_back() {
+    let (root, app) = support_dir("largest-write");
+    let (_engine, rx) = start(
+        r#"
+import fs from "fs/promises";
+(async () => {
+  const limit = 64 * 1024 * 1024;
+  const data = new Uint8Array(limit);
+  data[0] = 1;
+  data[limit / 2] = 2;
+  data[limit - 1] = 3;
+  // Nothing settles within one turn: the second write finds no budget left.
+  const [large, small] = await Promise.allSettled([fs.writeFile("large", data), fs.writeFile("small", "x")]);
+  const budget = large.status === "fulfilled" && small.reason?.code === "ERR_NSH_QUOTA_EXCEEDED";
+  await fs.writeFile("small", "x");
+  const back = await fs.readFile("large");
+  const same = back.length === limit && back[0] === 1 && back[limit / 2] === 2 && back[limit - 1] === 3;
+  report(`${budget} ${same}`);
+})().catch((e) => report(String(e)));
+"#,
+        DATA_GRANT,
+        Some(root.clone()),
+        Default::default(),
+    );
+    assert_eq!(shown(&rx, "done"), "done true true");
+    assert_eq!(std::fs::read(app.join("small")).unwrap(), b"x");
     let _ = std::fs::remove_dir_all(root);
 }
 

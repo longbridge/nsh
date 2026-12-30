@@ -511,7 +511,8 @@ impl ElementRef {
     /// Focuses an input (showing the keyboard), or gives a view that takes
     /// presses the keyboard focus where Tab stops at it (macOS, the web),
     /// as Tab does: `focus:` styles, `on_focus`. A view `focusable(false)`,
-    /// disabled or hidden stays unfocused.
+    /// disabled or hidden stays unfocused. On iOS and Android a web view
+    /// gives its page the hardware keyboard.
     pub fn focus(&self) {
         self.send(Command::Focus);
     }
@@ -622,7 +623,8 @@ impl ElementRef {
     /// moves in the next commit: its own and its subtree's, its siblings'
     /// and those of its ancestors' siblings, which its size pushes along
     /// (and the content of those that change size). The commit's other
-    /// frames change at once, as do its insertions and removals: a region
+    /// frames change at once, as do its insertions and removals and what
+    /// comes back into the tree with them: a region
     /// that grows (a reveal) springs, while a list updating in the same
     /// commit elsewhere does not. [`super::animate_layout`] animates the
     /// whole commit instead, and wins when both are asked for.
@@ -889,8 +891,8 @@ impl ElementRef {
     /// took it. For a component whose own hit layer lies over content the
     /// app renders (a table's cells): that content's pressable views and
     /// inputs get the presses on them. The element's own `pointerEvents` do not
-    /// count; press states stay the hit layer's, hovers are passed on with
-    /// [`Self::hover_at`]. Await it in a task.
+    /// count; press states are passed on with [`Self::press_down_at`],
+    /// hovers with [`Self::hover_at`]. Await it in a task.
     pub fn press_at(&self, press: crate::PressEvent) -> Answer<bool> {
         let (answer, slot) = Answer::new();
         let pending = slot.clone();
@@ -927,6 +929,21 @@ impl ElementRef {
             slot.borrow_mut().deliver(crate::Cursor::Auto);
         }
         answer
+    }
+
+    /// Passes a pointer that is down on into the element, a mouse's or a
+    /// finger's: the views in it under `page_position` (in its root view,
+    /// as a pointer's) and the views around them up to the element show
+    /// pressed, with the layout of the last commit: their `active:` classes
+    /// and the `group-active:` classes inside them apply. Call it as the
+    /// pointer goes down and as it moves: a view it left shows pressed again
+    /// when it comes back, and one it was not over when it went down does
+    /// not. `None`: the pointer is up, or something else took it (a scroll,
+    /// a drag). For a component whose own hit layer lies over content the
+    /// app renders (a table's cells), with [`Self::press_at`] for the press
+    /// itself. The element's own `pointerEvents` do not count.
+    pub fn press_down_at(&self, page_position: Option<Point<Points>>) {
+        self.reach(|node, executor| executor.act(Action::PressDownAt(node, page_position)));
     }
 
     /// How long the element's transitions run (`transition*`: the longest

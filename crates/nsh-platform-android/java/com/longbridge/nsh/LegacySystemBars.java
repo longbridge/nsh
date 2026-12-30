@@ -38,13 +38,13 @@ final class LegacySystemBars {
     /** {@code SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR}: dark icons on both bars. */
     static final int LIGHT_BARS = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
 
-    /** The light-bar flags of {@code decor}'s window that {@code mask} covers (below API 30). */
-    static int lightBars(View decor, int mask) {
+    /** The bar flags of {@code decor}'s window that {@code mask} covers. */
+    static int flags(View decor, int mask) {
         return decor.getSystemUiVisibility() & mask;
     }
 
-    /** Sets the light-bar flags {@code mask} covers on {@code decor}'s window to {@code flags} (below API 30). */
-    static void setLightBars(View decor, int flags, int mask) {
+    /** Sets the bar flags {@code mask} covers on {@code decor}'s window to {@code flags} (below API 30). */
+    static void setFlags(View decor, int flags, int mask) {
         decor.setSystemUiVisibility(decor.getSystemUiVisibility() & ~mask | flags & mask);
     }
 

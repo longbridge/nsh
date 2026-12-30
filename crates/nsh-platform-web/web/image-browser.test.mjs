@@ -100,11 +100,12 @@ test('an @3x file is drawn at a third of its pixels by none and scale-down', { s
       };
       const show = (el, name, fit, position = '', placeholder = null) =>
         player.op_img([, el._id, name && 'asset:/' + name, fit, placeholder && 'asset:/' + placeholder, 0, 0, position, null, false]);
+      let files = 0;
       const mount = (name, fit, { w, h, position, tint, placeholder } = {}) => {
         const el = cell('div', w, h); el._events = new Set(['onLoad']); el._tint = tint;
         const img = el._img = document.createElement('img'); el.append(img);
         img.addEventListener('load', () => player.imageLoaded(el, img));
-        show(el, name, fit, position, placeholder); return el;
+        show(el, name, fit, position, placeholder); if (name) files++; return el;
       };
       const big = 'a@3x.png';
       mount(big, 'none');
@@ -134,14 +135,20 @@ test('an @3x file is drawn at a third of its pixels by none and scale-down', { s
         player.paintInputs(el);
         return el._shader.pictures[0];
       };
-      await new Promise((r) => setTimeout(r, 100));
+      const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+      // On a busy machine a file takes longer than the 100 ms the rest needs. One that never loads shows in \`loads\`.
+      const loaded = async (count) => {
+        for (let i = 0; i < 500 && loads.length < count; i++) await sleep(20);
+        await sleep(100);
+      };
+      await loaded(files);
       for (const [el, c] of pictures) {
         c.width = 100; c.height = 60;
         c.getContext('2d').drawImage(picture(el), 0, 0);
       }
       show(file, 'a.png', 'none'); show(fit, big, 'none');
       player.paintImage(canvas.getContext('2d'), fit._img, { objectFit: 'none' }, 0, 0, 100, 60, 0);
-      await new Promise((r) => setTimeout(r, 100));
+      await loaded(files + 1);
       window.loads = loads.sort().join(' ');
     </script>`);
     const { loads, places } = await withPage(pathToFileURL(join(dir, 'index.html')).href, dir, async ({ evaluate, screenshot }) => {

@@ -190,6 +190,7 @@ view()
 - **Radii** per corner: `borderTopLeftRadius`, `borderTopRightRadius`, `borderBottomRightRadius`, `borderBottomLeftRadius`, and `borderTopStartRadius` / `borderTopEndRadius` / `borderBottomStartRadius` / `borderBottomEndRadius` (top start, top end, bottom start, bottom end), which follow the [layout direction](./layout.md#right-to-left) (`.rounded_tl(..)`, ..., `.rounded_ss(..)`, `.rounded_se(..)`, `.rounded_es(..)`, `.rounded_ee(..)` in Rust, and the presets `.rounded_lg()`, `.rounded_full()`, ...).
 - **`borderCurve: "continuous"`** (`.border_curve(BorderCurve::Continuous)`, the class `corner-squircle`) draws superellipse corners, whose curvature eases into the edges, like iOS app icons: on iOS, Android, macOS, Linux and Windows, and on the web where the browser has CSS `corner-shape` (Chromium); elsewhere circular corners of the same radius. A pill (`borderRadius` of half the height) stays a pill.
 - **`overflow: "hidden"`** (`.overflow_hidden()`) clips children to the rounded shape. What it clips away is clipped in layout too: it does not reach an enclosing scroll view's content size, so a box that lays a child out wider than itself and scales it down with a `transform` (transforms do not affect layout) leaves the scroll view alone.
+- **Android [native components](./native-components.md)** clip their view to the element's box like any Android child. Setting `overflow: "visible"` (`.overflow_visible()`) lets the view draw past the box. `overflow: "hidden"` follows the rounded corners.
 
 Radii larger than half the side are clamped, so `borderRadius: 9999` (`.rounded_full()`) makes a circle or a pill.
 
@@ -277,7 +278,7 @@ Text elements do not draw gradients on iOS.
 <Text class="bg-clip-text text-transparent bg-linear-to-r from-sky-500 to-purple-600">Gradient</Text>
 ```
 
-GPUI cannot fill glyphs with a gradient: it draws the text in the gradient's first visible color, and no box behind it. Windows fills the glyphs with the top gradient layer only. In a terminal each character takes the gradient's color at its place.
+GPUI cannot fill glyphs with a gradient: it draws the text in the gradient's first visible color, and no box behind it. In a terminal each character takes the gradient's color at its place.
 
 ## Filters and blending
 

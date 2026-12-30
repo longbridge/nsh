@@ -14,7 +14,7 @@ use std::{
 use dispatch2::{DispatchQueue, MainThreadBound};
 use nsh_dev::{
     DevClient, DevEvent, HostInfo,
-    protocol::{BundleFormat, HostPlatform},
+    protocol::{BundleFormat, HostPlatform, shown_url},
 };
 use nsh_engine::{App, BYTECODE_VERSION, Bundle, Limits, Policy};
 use objc2::{
@@ -52,7 +52,11 @@ impl DevSession {
         let container = view.upgrade()?.container.clone();
         let mtm = container.mtm();
         let ui = Rc::new(RefCell::new(DevUi::default()));
-        show_status(&ui, &container, &format!("Connecting to {url}…"));
+        show_status(
+            &ui,
+            &container,
+            &format!("Connecting to {}…", shown_url(&url)),
+        );
         // A test session (`nsh test --target ios`), or a development session
         // `nsh test --attach` may drive: the view keeps the model the agent's
         // steps see, from the first bundle on (the main queue is serial, so

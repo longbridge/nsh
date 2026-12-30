@@ -1347,7 +1347,10 @@ impl Painter<'_> {
         };
         child_layer.field_group |= group;
         child_layer.lined_group |= edges.any() && bounds.bottom - bounds.top >= 3 && field_box;
-        child_layer.handle |= view.props.accessibility.role == AccessibilityRole::Adjustable;
+        child_layer.handle |= matches!(
+            view.props.accessibility.role,
+            AccessibilityRole::Adjustable | AccessibilityRole::Splitter
+        );
         child_layer.rule |= rule_box;
         child_layer.track = track;
         child_layer.parent = Some(visible);
@@ -2872,6 +2875,7 @@ fn control(view: &NshView) -> bool {
                 | AccessibilityRole::Radio
                 | AccessibilityRole::Switch
                 | AccessibilityRole::Adjustable
+                | AccessibilityRole::Splitter
                 | AccessibilityRole::Combobox
                 | AccessibilityRole::Spinbutton
                 | AccessibilityRole::Textbox
@@ -2965,7 +2969,10 @@ fn mark_state(
     let disabled = view.props.accessibility.state.disabled || flags & state::DISABLED != 0;
     let selected = banded(view);
     let field = view.input.is_some();
-    let adjustable = view.props.accessibility.role == AccessibilityRole::Adjustable;
+    let adjustable = matches!(
+        view.props.accessibility.role,
+        AccessibilityRole::Adjustable | AccessibilityRole::Splitter
+    );
     if flags & state::FOCUSED != 0 && !disabled && adjustable {
         // A focused slider's thumb is reversed, as with surfaces.
         for y in visible.y..visible.bottom() {
@@ -3191,7 +3198,10 @@ fn mark_surface(
     // included, is in the terminal's background color.
     // A focusable view showing focus its own way (a resize handle's line,
     // a slider's track) takes no marks for focus.
-    let adjustable = view.props.accessibility.role == AccessibilityRole::Adjustable;
+    let adjustable = matches!(
+        view.props.accessibility.role,
+        AccessibilityRole::Adjustable | AccessibilityRole::Splitter
+    );
     if focused && adjustable {
         // A focused slider's (a color channel's) thumb stands on the
         // focus's accent, and a color area's picked Cell (`◆`): the track

@@ -125,8 +125,29 @@ const FADE_OUT: f64 = 120.0;
 pub(crate) const STYLE_PRIORITY: u32 = gtk::STYLE_PROVIDER_PRIORITY_USER + 1;
 
 const CSS: &str = "
-window.nsh-transparent { background: none; }
-window.nsh-no-shadow, window.nsh-no-shadow.csd { box-shadow: none; }
+/* The app fills a window without a header: libadwaita's window, round at every
+   corner. GTK's own style leaves the lower ones square. */
+window.nsh-bare.csd:not(.nsh-transparent) {
+  border-radius: 12px;
+  box-shadow: 0 1px 3px 3px transparent, 0 2px 8px 2px rgba(0, 0, 0, 0.13), 0 3px 20px 10px rgba(0, 0, 0, 0.09),
+    0 6px 32px 16px rgba(0, 0, 0, 0.04), 0 0 0 1px rgba(0, 0, 0, 0.05);
+}
+window.nsh-bare.csd:not(.nsh-transparent):backdrop {
+  box-shadow: 0 1px 3px 3px rgba(0, 0, 0, 0.09), 0 2px 14px 5px rgba(0, 0, 0, 0.05), 0 4px 28px 12px rgba(0, 0, 0, 0.03),
+    0 6px 32px 16px transparent, 0 0 0 1px rgba(0, 0, 0, 0.05);
+}
+window.nsh-bare.csd.maximized:not(.nsh-transparent), window.nsh-bare.csd.fullscreen:not(.nsh-transparent) {
+  border-radius: 0; box-shadow: none;
+}
+window.nsh-bare.csd.tiled:not(.nsh-transparent), window.nsh-bare.csd.tiled-top:not(.nsh-transparent),
+window.nsh-bare.csd.tiled-left:not(.nsh-transparent), window.nsh-bare.csd.tiled-right:not(.nsh-transparent),
+window.nsh-bare.csd.tiled-bottom:not(.nsh-transparent) {
+  border-radius: 0; box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.05), 0 0 0 32px transparent;
+}
+window.nsh-transparent, window.nsh-transparent .nsh-light, window.nsh-transparent .nsh-dark { background: none; }
+window.nsh-no-shadow, window.nsh-no-shadow.csd, window.nsh-no-shadow.nsh-bare.csd:not(.nsh-transparent) { box-shadow: none; }
+/* A multiline input's factor (`text_input.rs`) is for its text, not its menus. */
+textview > popover { line-height: normal; }
 /* An alert sits over the window undimmed, as a macOS sheet does: its card's
    shadow sets it apart. An action sheet dims what is behind it. */
 .nsh-dialog-backdrop.sheet { background-color: rgba(0, 0, 0, 0.4); }
@@ -1235,12 +1256,15 @@ pub(crate) fn command(surface: &Rc<Surface>, id: NodeId, command: &Command) {
                 glib::idle_add_local_once(move || window.close());
             }
         }
-        // The status bar is a phone's; layout animations arrive as mount
-        // items.
+        // The status bar and the screen's orientations are a phone's; layout
+        // animations arrive as mount items.
         Command::StatusBar(_)
         | Command::SetStatusBar(_)
+        | Command::Orientations(_)
         | Command::LayoutAnimation(_)
         | Command::CancelPress
+        // `SetJsResponder` ends them.
+        | Command::EndPresses
         // The app's address: this platform keeps none.
         | Command::SetAppUrl(_)
         | Command::PushAppUrl(_) => {}
@@ -1263,11 +1287,14 @@ fn set_menu_tokens(tokens: &nsh_core::element::Tokens) {
 /// The batch is applied: overlays stay over views mounted on the root.
 pub(crate) fn end_batch(surface: &Surface) {
     let root = &surface.root;
-    let Some(last) = root.last_child() else {
-        return;
-    };
     SYSTEM.with(|s| {
         let s = s.borrow();
+        if s.overlays.is_empty() {
+            return;
+        }
+        let Some(last) = root.last_child() else {
+            return;
+        };
         if s.overlays.iter().any(|o| o.widget == last) {
             return;
         }

@@ -391,7 +391,7 @@ impl Fetch for Net {
             Origin::Git { url, .. } => {
                 let commit = candidate.commit.as_deref().context("a commit")?;
                 let repo = self.repository_with(url, commit)?;
-                let mut archive = Command::new("git");
+                let mut archive = crate::git::command();
                 archive
                     .arg("-C")
                     .arg(&repo)
@@ -541,7 +541,7 @@ fn cached_commit(repo: &Path, rev: &str) -> Option<String> {
 
 /// The directory of nsh's own nshm `name` ([`rust_app::OWN_NSHM`]) in a
 /// repository of nsh that `origin` is: `crates/<name>`.
-fn own_crate(name: &str, origin: &Origin) -> Option<String> {
+pub(super) fn own_crate(name: &str, origin: &Origin) -> Option<String> {
     (matches!(origin, Origin::Git { .. }) && rust_app::OWN_NSHM.contains(&name))
         .then(|| format!("crates/{name}"))
 }
@@ -738,7 +738,7 @@ fn checksum(bytes: &[u8]) -> String {
 /// kept unsigned, so fixtures and nshm plumbing don't pick up the user's
 /// signing configuration (a locked signing helper fails headless runs).
 pub(crate) fn git(dir: Option<&Path>, args: &[&str]) -> anyhow::Result<String> {
-    let mut cmd = Command::new("git");
+    let mut cmd = crate::git::command();
     if let Some(dir) = dir {
         cmd.arg("-C").arg(dir);
     }

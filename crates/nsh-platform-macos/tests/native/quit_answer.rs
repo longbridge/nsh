@@ -29,7 +29,10 @@ const CANCELLED: i32 = -128;
 fn App() -> impl IntoElement {
     let case = std::env::var("NSH_QUIT_ANSWER_CASE").unwrap();
     if case != "default" {
-        set_quit_request_options(QuitRequestOptions::default().system(true));
+        // An app that hears a script needs no option.
+        if std::env::var_os("NSH_QUIT_ANSWER_SYSTEM").is_some() {
+            set_quit_request_options(QuitRequestOptions::default().system(true));
+        }
         on_quit_request(move || {
             if case == "approves" {
                 quit();
@@ -117,10 +120,16 @@ pub(super) fn run() {
         ("default", false, 0, "at exit\nreturned\n"),
         // AppKit ends the process.
         ("approves", true, 0, "at exit\n"),
+        ("approves", false, 0, "at exit\nreturned\n"),
         // The app quits by itself later.
         ("refuses", true, CANCELLED, "at exit\nreturned\n"),
+        ("refuses", false, CANCELLED, "at exit\nreturned\n"),
     ] {
-        let mut app = Command::new(std::env::current_exe().unwrap())
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        if system {
+            command.env("NSH_QUIT_ANSWER_SYSTEM", "1");
+        }
+        let mut app = command
             .arg("--ignored")
             .env("NSH_QUIT_ANSWER_CASE", case)
             .stdout(Stdio::piped())

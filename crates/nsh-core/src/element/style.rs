@@ -922,6 +922,14 @@ pub(crate) type BoundStyle = Rc<dyn Fn(&mut StyleRefinement)>;
 /// An element's styles, in order (later declarations win). Built by the
 /// [`Styled`] methods; `.active(|s| …)` and the like hand a fresh one to
 /// their closure. Values given as signals or closures are bound parts,
+/// Paint-only `ViewStyle` fields produced by [`StyleRefinement::paint_only_patch`].
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub(crate) struct PaintPatch {
+    pub(crate) background_color: Option<Color>,
+    pub(crate) opacity: Option<f32>,
+    pub(crate) transform: Option<crate::transform::Transform>,
+}
+
 /// added after the static declarations ([`StyleRefinement::resolved`]).
 #[derive(Clone, Default)]
 pub struct StyleRefinement {
@@ -1200,6 +1208,208 @@ impl StyleRefinement {
     /// No declarations, and no bound parts.
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty() && self.bound.is_empty()
+    }
+
+    /// When `self` differs from `old` only in unconditional paint-only
+    /// `ViewStyle` declarations (`backgroundColor`, `opacity`, 2D/3D
+    /// transforms without `perspective`), returns the exact fields to write
+    /// directly onto `Node::view_style`, skipping `lower()` / `ClassList` /
+    /// Tailwind rule resolution and Taffy layout style diffing.
+    pub(crate) fn paint_only_patch(&self, old: &Self) -> Option<PaintPatch> {
+        if !self.names.is_empty() || !old.names.is_empty() {
+            return None;
+        }
+        let a = self.entries.as_slice();
+        let b = old.entries.as_slice();
+        let prefix = a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count();
+        if prefix == a.len() && prefix == b.len() {
+            return Some(PaintPatch::default());
+        }
+        let default_variant = Variant::default();
+        // Inspect the differing tail of both `old` and `self`: every differing
+        // declaration must be an unconditional paint-only property.
+        let mut old_bg = false;
+        let mut old_opacity = false;
+        let mut touched_transform = false;
+        for (v, d) in &b[prefix..] {
+            if *v != default_variant {
+                return None;
+            }
+            match d {
+                Declaration::Color(StyleKey::BackgroundColor, c) if c.light == c.dark => {
+                    old_bg = true;
+                }
+                Declaration::Value(StyleKey::BackgroundColor, PropertyValue::Color(_)) => {
+                    old_bg = true;
+                }
+                Declaration::Value(StyleKey::Opacity, PropertyValue::Number(_)) => {
+                    old_opacity = true;
+                }
+                Declaration::Transform(kind, _) if *kind != TransformKind::Perspective => {
+                    touched_transform = true;
+                }
+                Declaration::TransformNone
+                | Declaration::TranslateNone
+                | Declaration::ScaleNone
+                | Declaration::RotateNone => {
+                    touched_transform = true;
+                }
+                _ => return None,
+            }
+        }
+        let mut new_bg: Option<Color> = None;
+        let mut new_opacity: Option<f32> = None;
+        for (v, d) in &a[prefix..] {
+            if *v != default_variant {
+                return None;
+            }
+            match d {
+                Declaration::Color(StyleKey::BackgroundColor, c) if c.light == c.dark => {
+                    new_bg = Some(Color::from(c.light));
+                }
+                Declaration::Value(StyleKey::BackgroundColor, PropertyValue::Color(c)) => {
+                    new_bg = Some(c.unwrap_or(Color::TRANSPARENT));
+                }
+                Declaration::Value(StyleKey::Opacity, PropertyValue::Number(n)) => {
+                    new_opacity = Some(n.0.clamp(0.0, 1.0));
+                }
+                Declaration::Transform(kind, _) if *kind != TransformKind::Perspective => {
+                    touched_transform = true;
+                }
+                Declaration::TransformNone
+                | Declaration::TranslateNone
+                | Declaration::ScaleNone
+                | Declaration::RotateNone => {
+                    touched_transform = true;
+                }
+                _ => return None,
+            }
+        }
+        // If `old` set background/opacity in the tail and `self` removed it,
+        // fall back so defaults or earlier prefix declarations are restored.
+        if (old_bg && new_bg.is_none()) || (old_opacity && new_opacity.is_none()) {
+            return None;
+        }
+        // Ensure no entry in the shared prefix uses a state/dark variant or
+        // sets `perspective` / `Gradient` (when bg changes).
+        for (v, d) in &a[..prefix] {
+            if *v != default_variant {
+                return None;
+            }
+            if matches!(d, Declaration::Transform(TransformKind::Perspective, _)) {
+                return None;
+            }
+            if new_bg.is_some() && matches!(d, Declaration::Gradient(_) | Declaration::GradientNone)
+            {
+                return None;
+            }
+        }
+        let transform = if touched_transform {
+            // Recompute the full CSS-ordered transform from all declarations
+            // (`translate`, `rotate`, `scale`, then `rotateX/Y`, `skewX/Y`),
+            // matching `tailwind::utilities::Finish`.
+            let mut tx: Option<(bool, f32)> = None;
+            let mut ty: Option<(bool, f32)> = None;
+            let mut rotate: Option<f32> = None;
+            let mut sx: Option<f32> = None;
+            let mut sy: Option<f32> = None;
+            let mut rx: Option<f32> = None;
+            let mut ry: Option<f32> = None;
+            let mut skx: Option<f32> = None;
+            let mut sky: Option<f32> = None;
+            for (_, d) in a {
+                match *d {
+                    Declaration::Transform(TransformKind::TranslateX, v) => tx = Some((false, v.0)),
+                    Declaration::Transform(TransformKind::TranslateXFraction, v) => {
+                        tx = Some((true, v.0))
+                    }
+                    Declaration::Transform(TransformKind::TranslateY, v) => ty = Some((false, v.0)),
+                    Declaration::Transform(TransformKind::TranslateYFraction, v) => {
+                        ty = Some((true, v.0))
+                    }
+                    Declaration::Transform(TransformKind::Rotate, v) => rotate = Some(v.0),
+                    Declaration::Transform(TransformKind::Scale, v) => {
+                        sx = Some(v.0);
+                        sy = Some(v.0);
+                    }
+                    Declaration::Transform(TransformKind::ScaleX, v) => sx = Some(v.0),
+                    Declaration::Transform(TransformKind::ScaleY, v) => sy = Some(v.0),
+                    Declaration::Transform(TransformKind::RotateX, v) => rx = Some(v.0),
+                    Declaration::Transform(TransformKind::RotateY, v) => ry = Some(v.0),
+                    Declaration::Transform(TransformKind::SkewX, v) => skx = Some(v.0),
+                    Declaration::Transform(TransformKind::SkewY, v) => sky = Some(v.0),
+                    Declaration::TranslateNone => {
+                        tx = None;
+                        ty = None;
+                    }
+                    Declaration::RotateNone => rotate = None,
+                    Declaration::ScaleNone => {
+                        sx = None;
+                        sy = None;
+                    }
+                    Declaration::TransformNone => {
+                        rx = None;
+                        ry = None;
+                        skx = None;
+                        sky = None;
+                    }
+                    _ => {}
+                }
+            }
+            let mut out = crate::transform::Transform::IDENTITY;
+            if let Some((frac, v)) = tx {
+                let kind = if frac {
+                    TransformKind::TranslateXFraction
+                } else {
+                    TransformKind::TranslateX
+                };
+                out.push(kind, v)?;
+            }
+            if let Some((frac, v)) = ty {
+                let kind = if frac {
+                    TransformKind::TranslateYFraction
+                } else {
+                    TransformKind::TranslateY
+                };
+                out.push(kind, v)?;
+            }
+            if let Some(r) = rotate {
+                out.push(TransformKind::Rotate, r)?;
+            }
+            match (sx, sy) {
+                (Some(x), Some(y)) if x == y => {
+                    out.push(TransformKind::Scale, x)?;
+                }
+                (x, y) => {
+                    if let Some(x) = x {
+                        out.push(TransformKind::ScaleX, x)?;
+                    }
+                    if let Some(y) = y {
+                        out.push(TransformKind::ScaleY, y)?;
+                    }
+                }
+            }
+            if let Some(v) = rx {
+                out.push(TransformKind::RotateX, v)?;
+            }
+            if let Some(v) = ry {
+                out.push(TransformKind::RotateY, v)?;
+            }
+            if let Some(v) = skx {
+                out.push(TransformKind::SkewX, v)?;
+            }
+            if let Some(v) = sky {
+                out.push(TransformKind::SkewY, v)?;
+            }
+            Some(out)
+        } else {
+            None
+        };
+        Some(PaintPatch {
+            background_color: new_bg,
+            opacity: new_opacity,
+            transform,
+        })
     }
 
     /// The rules, as Tailwind classes compile to: one per variant, in
@@ -2209,6 +2419,13 @@ pub trait Styled: Sized {
     fn overflow_hidden(mut self) -> Self {
         self.style()
             .value(StyleKey::Overflow, PropertyValue::Bool(true));
+        self
+    }
+
+    /// Lets children draw outside; on Android, a native component's view draws past its box.
+    fn overflow_visible(mut self) -> Self {
+        self.style()
+            .value(StyleKey::Overflow, PropertyValue::Bool(false));
         self
     }
 
@@ -4935,6 +5152,12 @@ mod tests {
     }
 
     #[test]
+    fn overflow_hidden_and_visible_match_tailwind() {
+        same(s().overflow_hidden(), "overflow-hidden");
+        same(s().overflow_visible(), "overflow-visible");
+    }
+
+    #[test]
     fn a_clip_path_takes_css_or_an_inset() {
         // The clip path a style ends up with, set after another.
         fn clip(value: impl IntoReactive<ClipPathValue>) -> Option<crate::ClipPath> {
@@ -5636,7 +5859,7 @@ mod tests {
     fn styles_that_differ_in_a_value_hash_apart() {
         use std::hash::BuildHasher;
         let hash = |s: &StyleRefinement| rustc_hash::FxBuildHasher.hash_one(s);
-        let styles: [fn(f32) -> StyleRefinement; 9] = [
+        let styles: [fn(f32) -> StyleRefinement; 13] = [
             |v| s().w(px(v)),
             |v| s().h(relative(v / 100.0)),
             |v| s().p(px(v)),
@@ -5646,6 +5869,10 @@ mod tests {
             |v| s().gap(px(v)),
             |v| s().text_size(px(v)),
             |v| s().line_height(LineHeight::Multiple(v / 10.0)),
+            |v| s().row_start(v as i16),
+            |v| s().row_end(v as i16),
+            |v| s().col_start(v as i16),
+            |v| s().col_end(v as i16),
         ];
         for style in styles {
             let hashes = (1..=64)
@@ -5664,5 +5891,56 @@ mod tests {
         for (a, b) in pairs {
             assert_ne!(hash(&a), hash(&b), "{a:?}");
         }
+    }
+
+    #[test]
+    fn paint_only_patch_detects_paint_diffs_and_rejects_layout_or_variant_changes() {
+        let base = s()
+            .w(px(72.0))
+            .h(px(34.0))
+            .bg(rgba(0xffff_ffff))
+            .translate_x(px(2.0))
+            .translate_y(px(-1.0))
+            .scale(0.95)
+            .opacity(0.8);
+        let moved = s()
+            .w(px(72.0))
+            .h(px(34.0))
+            .bg(rgba(0xeef2_ffff))
+            .translate_x(px(5.0))
+            .translate_y(px(3.0))
+            .scale(1.02)
+            .opacity(0.6);
+        let patch = moved
+            .paint_only_patch(&base)
+            .expect("paint-only diff should produce a PaintPatch");
+        assert_eq!(patch.background_color, Some(Color::from(rgba(0xeef2_ffff))));
+        assert_eq!(patch.opacity, Some(0.6));
+        let t = patch.transform.expect("transform present");
+        let mut expected_t = crate::transform::Transform::IDENTITY;
+        expected_t.push(TransformKind::TranslateX, 5.0);
+        expected_t.push(TransformKind::TranslateY, 3.0);
+        expected_t.push(TransformKind::Scale, 1.02);
+        assert_eq!(t, expected_t);
+
+        // Changing a layout property must fall back to full lowering.
+        let resized = s()
+            .w(px(80.0))
+            .h(px(34.0))
+            .bg(rgba(0xffff_ffff))
+            .translate_x(px(2.0))
+            .translate_y(px(-1.0))
+            .scale(0.95)
+            .opacity(0.8);
+        assert!(resized.paint_only_patch(&base).is_none());
+
+        // Removing a paint property must fall back so defaults restore cleanly.
+        let removed_bg = s().w(px(72.0)).h(px(34.0)).opacity(0.5);
+        assert!(removed_bg.paint_only_patch(&base).is_none());
+
+        // Variant-gated paint properties must fall back.
+        let mut hovered = s().w(px(72.0));
+        hovered.extend_as(Variant::HOVER, s().opacity(0.5));
+        assert!(hovered.paint_only_patch(&s().w(px(72.0))).is_none());
     }
 }

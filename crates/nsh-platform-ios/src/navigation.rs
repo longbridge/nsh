@@ -403,7 +403,7 @@ fn scroll_under_header(root: &UIView) -> Option<Retained<UIScrollView>> {
     best.map(|(_, scroll)| scroll)
 }
 
-fn first_responder(view: &UIView) -> Option<Retained<UIView>> {
+pub(crate) fn first_responder(view: &UIView) -> Option<Retained<UIView>> {
     if view.isFirstResponder() {
         return Some(view.retain());
     }
@@ -565,6 +565,9 @@ pub(crate) struct ModalIvars {
     /// a picker, a share sheet) to close ([`hold_under_system_ui`]): a
     /// modal presented over it meanwhile would go with it once it runs.
     held: Cell<bool>,
+    /// Runs when it is gone after the user closed it natively
+    /// ([`ModalController::when_closed_natively`]).
+    closed_natively: RefCell<Option<Box<dyn Fn()>>>,
     /// The identifiers of the sheet's UIKit detents, the configured detent to
     /// report to JS, and the effective detent kind UIKit uses (for iOS 15
     /// medium/large fallback).
@@ -778,6 +781,7 @@ impl ModalController {
             dismissing: Cell::new(false),
             deferred: Cell::new(false),
             held: Cell::new(false),
+            closed_natively: RefCell::new(None),
             detents: RefCell::new(Vec::new()),
             screen: Cell::new(0.0),
             detent_metrics: Cell::new(None),
@@ -987,8 +991,19 @@ impl ModalController {
         let block = block2::RcBlock::new(move || {
             dismissed.restore_focus();
             control.dispatch_event(id, EventKind::Dismiss, EventPayload::None);
+            if let Some(done) = dismissed.ivars().closed_natively.take() {
+                done();
+            }
         });
         self.dismissViewControllerAnimated_completion(ivars.animated.get(), Some(&block));
+    }
+
+    /// Runs `done` when it is gone, if the user closed it natively
+    /// ([`ModalController::cancel`]): the app's own dismissal
+    /// ([`ModalHost::dismiss`]) tells nothing then, and may have come (and
+    /// cleared `closed`) in an earlier batch.
+    pub(crate) fn when_closed_natively(&self, done: impl Fn() + 'static) {
+        *self.ivars().closed_natively.borrow_mut() = Some(Box::new(done));
     }
 
     /// Lays the modal's content out at the size it is presented at.
@@ -1293,6 +1308,15 @@ pub(crate) fn back_swipes(nav: &UINavigationController) -> Vec<Retained<UIGestur
         .collect()
 }
 
+/// The way a drag goes back in `view`.
+fn back_direction(view: &UIView) -> nsh_core::PanDirection {
+    if view.effectiveUserInterfaceLayoutDirection() == UIUserInterfaceLayoutDirection::RightToLeft {
+        nsh_core::PanDirection::Left
+    } else {
+        nsh_core::PanDirection::Right
+    }
+}
+
 /// Whether a `panActivation` can recognize a mid-page drag in `back_dir`,
 /// so iOS 26's content pop recognizer should wait for it to fail first.
 /// Edge pans defer to back swipes instead; vertical-only pans and pans
@@ -1310,10 +1334,21 @@ fn activation_competes_with_content_pop(
     }
 }
 
-/// Whether `recognizer` is a stack's iOS 26 content pop recognizer and
-/// `other` is a descendant view's horizontal pan that should win over a
-/// mid-page swipe back.
-fn content_pop_defers_to(
+/// Which of a stack's two swipes back.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BackSwipe {
+    /// The screen edge's (`interactivePopGestureRecognizer`).
+    Edge,
+    /// iOS 26's, from anywhere in the page.
+    Content,
+}
+
+/// Whether `recognizer` is a stack's `swipe` and `other` a descendant
+/// view's pan, not one from an edge, that a drag in the swipe's direction
+/// can start: the content's swipe waits for that pan to fail, and that pan
+/// waits for the edge's, which fails at once for a drag from elsewhere.
+fn swipe_meets_pan(
+    swipe: BackSwipe,
     recognizer: &UIGestureRecognizer,
     other: &UIGestureRecognizer,
     is_plain_horizontal_pan: impl FnOnce() -> bool,
@@ -1333,18 +1368,14 @@ fn content_pop_defers_to(
     else {
         return false;
     };
-    let is_content_pop = content_back_swipe(&nav)
-        .is_some_and(|r| std::ptr::eq::<UIGestureRecognizer>(&*r, recognizer));
-    if !is_content_pop {
+    let own = match swipe {
+        BackSwipe::Edge => nav.interactivePopGestureRecognizer(),
+        BackSwipe::Content => content_back_swipe(&nav),
+    };
+    if !own.is_some_and(|r| std::ptr::eq::<UIGestureRecognizer>(&*r, recognizer)) {
         return false;
     }
-    let back_dir = if nav_view.effectiveUserInterfaceLayoutDirection()
-        == UIUserInterfaceLayoutDirection::RightToLeft
-    {
-        nsh_core::PanDirection::Left
-    } else {
-        nsh_core::PanDirection::Right
-    };
+    let back_dir = back_direction(&nav_view);
     if let Some(pan) = other.downcast_ref::<crate::touch::ActivatedPan>() {
         return activation_competes_with_content_pop(pan.activation(), back_dir);
     }
@@ -1371,6 +1402,36 @@ pub(crate) fn is_back_swipe(view: &UIView, other: &UIGestureRecognizer) -> bool 
             .iter()
             .any(|r| std::ptr::eq::<UIGestureRecognizer>(&**r, other))
         {
+            return true;
+        }
+        nav = n.navigationController();
+    }
+    false
+}
+
+/// Whether the finger on `view` may still become, or is, the swipe back from
+/// the screen's edge of a stack around it, and `activation` could take that
+/// drag: it activates once the swipe fails (at once for a finger that went
+/// down elsewhere, and as it would begin on a page with nothing to go back
+/// to or without `popOnSwipe`).
+pub(crate) fn edge_swipe_goes_first(view: &UIView, activation: nsh_core::PanActivation) -> bool {
+    if !activation_competes_with_content_pop(activation, back_direction(view)) {
+        return false;
+    }
+    let Some(controller) = controller_of(view) else {
+        return false;
+    };
+    let mut nav = match controller.clone().downcast::<UINavigationController>() {
+        Ok(nav) => Some(nav),
+        Err(_) => controller.navigationController(),
+    };
+    while let Some(n) = nav {
+        if n.interactivePopGestureRecognizer().is_some_and(|r| {
+            use objc2_ui_kit::UIGestureRecognizerState as State;
+            r.isEnabled()
+                && r.numberOfTouches() > 0
+                && matches!(r.state(), State::Possible | State::Began | State::Changed)
+        }) {
             return true;
         }
         nav = n.navigationController();
@@ -1785,7 +1846,11 @@ impl NavController {
         compensating.set(false);
     }
 
-    fn new(mtm: MainThreadMarker, stack: NodeId, mounter: SharedMounter) -> Retained<Self> {
+    pub(crate) fn new(
+        mtm: MainThreadMarker,
+        stack: NodeId,
+        mounter: SharedMounter,
+    ) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(NavIvars {
             stack,
             mounter,
@@ -1973,14 +2038,21 @@ define_class!(
             recognizer: &UIGestureRecognizer,
             other: &UIGestureRecognizer,
         ) -> bool {
-            let mtm = self.mtm();
-            content_pop_defers_to(recognizer, other, || {
-                self.ivars()
-                    .mounter
-                    .get(mtm)
-                    .try_borrow()
-                    .ok()
-                    .is_some_and(|m| m.as_ref().is_some_and(|m| m.is_horizontal_plain_pan(other)))
+            swipe_meets_pan(BackSwipe::Content, recognizer, other, || {
+                self.is_plain_horizontal_pan(other)
+            })
+        }
+
+        /// Without this the two race: a pan with a small `activeOffsetX`
+        /// recognized first and took the drags from the screen's edge.
+        #[unsafe(method(gestureRecognizer:shouldBeRequiredToFailByGestureRecognizer:))]
+        fn required_to_fail_by(
+            &self,
+            recognizer: &UIGestureRecognizer,
+            other: &UIGestureRecognizer,
+        ) -> bool {
+            swipe_meets_pan(BackSwipe::Edge, recognizer, other, || {
+                self.is_plain_horizontal_pan(other)
             })
         }
     }
@@ -2146,12 +2218,12 @@ fn make_bar_button(
 }
 
 /// An SF Symbol image, or `None` when the name is unknown.
-fn system_image(name: &str) -> Option<Retained<UIImage>> {
+pub(crate) fn system_image(name: &str) -> Option<Retained<UIImage>> {
     UIImage::systemImageNamed(&NSString::from_str(name))
 }
 
 /// Dispatches a menu / press id as the root's `Menu` event.
-fn menu_select(
+pub(crate) fn menu_select(
     mounter: &SharedMounter,
     mtm: MainThreadMarker,
     id: u32,
@@ -2966,6 +3038,15 @@ impl StackDelegate {
         }
     }
 
+    fn is_plain_horizontal_pan(&self, pan: &UIGestureRecognizer) -> bool {
+        self.ivars()
+            .mounter
+            .get(self.mtm())
+            .try_borrow()
+            .ok()
+            .is_some_and(|m| m.as_ref().is_some_and(|m| m.is_horizontal_plain_pan(pan)))
+    }
+
     fn with_mounter(&self, f: impl FnOnce(&mut crate::mount::Mounter)) {
         // Navigation callbacks can come while a batch is applied (setting
         // the view controllers): then the mounter catches up at its end.
@@ -3460,6 +3541,8 @@ pub(crate) struct ScreenHost {
     right_items: RefCell<Option<ItemsBar>>,
     /// The screen's root view, placed by the core.
     pub(crate) view: Retained<NshView>,
+    /// The page's own background color, behind it as well.
+    background: Cell<Color>,
     pub(crate) config: ScreenConfig,
     /// A pop UIKit makes of this page moves its heroes
     /// ([`crate::mount::Mounter::hero_flights`]): its `Dismiss` comes after
@@ -3468,6 +3551,23 @@ pub(crate) struct ScreenHost {
 }
 
 impl ScreenHost {
+    /// Shows the page's opaque `color` where its content does not reach yet:
+    /// UIKit sizes the controller's view at once (as the keyboard goes away),
+    /// the core the page at its next layout.
+    pub(crate) fn set_background(&self, color: Color) {
+        if self.background.replace(color) == color {
+            return;
+        }
+        if let Some(root) = self.controller.view() {
+            let shown = if color.0 & 0xff == 0xff {
+                ui_color(color)
+            } else {
+                UIColor::systemBackgroundColor()
+            };
+            root.setBackgroundColor(Some(&shown));
+        }
+    }
+
     pub(crate) fn new(mtm: MainThreadMarker, id: NodeId, control: EngineControl) -> Self {
         let controller = ScreenController::new(mtm, id, control);
         let view = NshView::new(mtm);
@@ -3477,6 +3577,7 @@ impl ScreenHost {
         }
         Self {
             controller,
+            background: Cell::new(Color::TRANSPARENT),
             view,
             config: ScreenConfig::default(),
             heroes_flying: Cell::new(false),
@@ -3932,6 +4033,7 @@ impl ModalHost {
         // Kept under system UI last time it went (`hold_under_system_ui`).
         if let Some(view) = self.controller.view() {
             view.setUserInteractionEnabled(true);
+            view.setHidden(false);
         }
         let Some(mut presenter) = controller_of(from) else {
             return log::warn!("cannot present a modal: no view controller shows the app");
@@ -3968,10 +4070,7 @@ impl ModalHost {
                 (size.height - 60.0).max(0.0),
             ));
         }
-        controller.setModalTransitionStyle(match c.animation {
-            ModalAnimation::Fade => UIModalTransitionStyle::CrossDissolve,
-            _ => UIModalTransitionStyle::CoverVertical,
-        });
+        controller.setModalTransitionStyle(transition_style(c.animation));
         controller.ivars().return_focus.set(voice_over_focus());
         if let Some(view) = controller.view() {
             let color = if sheet {
@@ -4024,6 +4123,11 @@ impl ModalHost {
         if self.presented && !self.controller.ivars().closed.get() {
             self.controller.apply_sheet(&config, Some(&self.config));
         }
+        // UIKit reads it again as the modal goes.
+        if config.animation != self.config.animation {
+            self.controller
+                .setModalTransitionStyle(transition_style(config.animation));
+        }
         self.config = config;
     }
 
@@ -4052,6 +4156,14 @@ impl ModalHost {
         // modal together). The presenter dismisses this modal and every
         // controller above it.
         dismiss_settled(self.controller.clone(), animated, block, false);
+    }
+}
+
+/// How UIKit brings a modal of `animation` in and takes it away.
+fn transition_style(animation: ModalAnimation) -> UIModalTransitionStyle {
+    match animation {
+        ModalAnimation::Fade => UIModalTransitionStyle::CrossDissolve,
+        _ => UIModalTransitionStyle::CoverVertical,
     }
 }
 
@@ -4157,7 +4269,8 @@ fn system_ui_over(controller: &UIViewController) -> bool {
 /// milliseconds.
 const HELD_LOOK_MS: u64 = 250;
 
-/// Keeps `controller` presented, its content gone and taking no touches,
+/// Keeps `controller` presented and taking no touches, a sheet with what
+/// it still shows and a full-screen modal (which has no look of its own) hidden,
 /// until the system UI over it closes, then dismisses it. Dismissed through
 /// its presenter now, it would take that UI along, and UIKit tells no one:
 /// an alert's actions, a picker's delegate, a share sheet's completion
@@ -4174,6 +4287,7 @@ fn hold_under_system_ui(
     controller.ivars().held.set(true);
     if let Some(view) = controller.view() {
         view.setUserInteractionEnabled(false);
+        view.setHidden(!controller.ivars().is_sheet.get());
     }
     let mtm = controller.mtm();
     let bound = MainThreadBound::new((controller, done), mtm);

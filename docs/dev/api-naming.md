@@ -217,6 +217,9 @@ go elsewhere under these rules rather than into them.
 - **State styles**: `active`, `hover`, `focus`, `disabled`, `selected` as `<state>:` classes and `<state>Style`
   objects (GPUI `InteractiveElement::active` / `hover`, `ButtonStyles::selected` / `disabled`). Later states win, and
   `disabled` wins over all (`state_style.rs` `resolve_style`). No per-feedback props (`activeOpacity`).
+- **Overflow**: the style keeps CSS's and React Native's `overflow` and its `visible` / `hidden`
+  words; Rust's `.overflow_visible()` builder sits beside `.overflow_hidden()`. Only an explicit
+  `visible` differs from unset, and only Android's native component clip reads it.
 - **Roles, not looks**: a choice that means something says what (`role: "cancel" | "destructive"`, as SwiftUI's
   `ButtonRole`); a look is the app's (`gpui-component`'s `ok_variant` has no `nsh-base` counterpart). An element's
   accessibility role is `role` (GPUI `.role(Role::…)`, `Button::role`), its name `accessibilityLabel`
@@ -487,6 +490,7 @@ them yet (`compatibility.md`). The frozen RN-shaped modules keep their names. A 
 | **`nsh/mobile`: `BackHandler`** | | | |
 | `BackHandler.addEventListener("hardwareBackPress", l)` → `{ remove() }` | `BackHandler.on("press", l)` → `() => void` | Listening | Removed with the component it was added in; `l` returns `true` when it handled the press. As `NavPage`'s `onBackPress` |
 | AndroidX `OnBackPressedCallback.handleOnBackStarted` / `handleOnBackProgressed` / `handleOnBackCancelled`, `BackEventCompat` | `BackHandler.on("progress", l)` → `() => void`; Rust `on_back_progress(f)`, `BackProgressEvent { phase, progress, edge }`, `BackPhase` | Listening | The four callbacks are one event's `phase` (`start`, `move`, `end`, `cancel`), as `PinchPhase` and `TouchPhase` name them; `progress` keeps `BackEventCompat`'s name, `edge` is a `PanEdge` as `panActivation`'s `edge` |
+| UIKit `application(_:supportedInterfaceOrientationsFor:)`, Android `Activity.setRequestedOrientation` | `setSupportedOrientations(orientations)` of `nsh/mobile`; Rust `set_supported_orientations(..)` | `NavPage`'s `supportedOrientations`, `setColorScheme` | The page prop's word and values, set for the app: a page shown with its own decides over it (UIKit intersects the two). `[]` gives back the ones the app declares, as `undefined` on the page does; no second name to release it |
 | **`nsh`: `Clipboard`** | | | |
 | `getString`, `setString`, `hasString` | `readText()`, `writeText(text): Promise<void>`, `write({ text, html }): Promise<void>`, `hasText()` | Where names come from | The DOM's `navigator.clipboard`; GPUI's `read_from_clipboard` / `write_to_clipboard` |
 | `getImage`, `setImage`, `hasImage`, `getFiles` | `readImage()`, `writeImage(src)`, `hasImage()`, `readFiles()` | Where names come from | |
@@ -499,6 +503,7 @@ them yet (`compatibility.md`). The frozen RN-shaped modules keep their names. A 
 | **`nsh`: `MediaSession`** | | | |
 | W3C's `navigator.mediaSession` (`metadata`, `playbackState`, `setActionHandler("play" \| "pause" \| "stop", handler \| null)`) | TSX `MediaSession` (`nsh`), Rust `media_metadata()`, `set_media_metadata(Option<MediaMetadata>)`, `media_playback_state()`, `set_media_playback_state(MediaSessionPlaybackState)`, `set_media_action_handler(MediaSessionAction, impl Fn())`, `clear_media_action_handler(MediaSessionAction)` (`nsh_core::prelude`) | Where names come from; Shapes that can grow | 2026-12-16 (#6316): TSX matches the DOM's `navigator.mediaSession` verbatim (`#[getter]` + `#[setter]` on `#[module]`), starting with `title`/`artist`/`album` and `play`/`pause`/`stop`, except that unknown `playbackState` or action strings throw `TypeError` instead of being silently ignored as WebIDL enum attributes are; Rust's prelude exposes free functions qualified with `media_`, as `app_url` / `set_app_url` and `set_badge` do |
 | TSX's `host.call(name, args, { timeout })`, `host.post(name, data)`, `host.on(event, listener)` | Rust `host_call(name, args)`, `host_call_with(name, args, HostCallOptions)`, `host_post(name, data)`, `on_host_event(event, listener)`; `HostError` with `code()` | Where names come from | 2026-11-22: a runtime module's members are free functions of the prelude named for what they are (`host_` as `app_url` qualifies `url`); `_with` takes the options as `on_key_with` does; listening is `on_<event>` scoped to the owner, as `on_key` and `on_back_press`. `HostError`'s variants are TS's codes (`Failed` is `ERR_NSH_HOST_ERROR`, `Denied` as `LaunchAtLoginError::Denied`), and `HostCallOptions::timeout` is a `Duration` whose zero waits without limit, as TS's `0` |
+| Swift `NshAppView.onOpenURL`, Java `OpenUrlHandler.openUrl(String)`, Rust `HostChannel::handle_open_url` | JS `openUrl(url)` of the web page's host (`createPlayer`'s `host`, what `createHost` returns), `boolean \| Promise<boolean>` | Where names come from | 2026-12-29: the host object's functions are named for what the app asks, as its `call` and `post` are, so this one is the app's own `openUrl` (and Java's method), without `on` or `handle`. `true` says the page opened the URL, as in Swift and Java; a promise of it too, as `call` takes one |
 | **`nsh`: `Storage`** | | | |
 | `Storage.getAllKeys()` | `Storage.keys()` | Where names come from | `getItem` / `setItem` / `removeItem` / `clear` are the DOM's `Storage`'s |
 | **Styles** | | | |
@@ -1257,5 +1262,5 @@ for now (`TestStep::PressButton` carries it to a real host; `Native::press_butto
 `PickedVideo` is `PickedImage`'s `{ file, size }` and `duration` in seconds, as `<Video>`'s `onLoad` gives it. `file` is
 a `File` whose bytes stay on disk, where Flutter's `XFile` and Expo's `ImagePicker` give a path or a URI: an app reads,
 plays and uploads a `File` without a grant for a path, and nobody has to delete it. Rust's `photos::pick_video()` gives
-`PickedVideo { file, duration }`, whose `file.size` is the size in pixels, as for a picked image. GPUI Kit has no
-counterpart.
+`PickedVideo { file, duration }`, whose `file.size` is the size in pixels, as for a picked image. `duration` is 0
+when the file does not say it, which some recordings on Android do not. GPUI Kit has no counterpart.

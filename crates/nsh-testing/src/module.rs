@@ -333,6 +333,7 @@ impl Testing {
                 server: server.map(Rc::new),
                 dialog: Rc::default(),
                 pick: Rc::default(),
+                answering: Rc::default(),
             },
             storage,
             requests,
@@ -2627,6 +2628,8 @@ struct Steps {
     dialog: Rc<RefCell<Option<DialogCallback>>>,
     /// Answers the picks the app asks for ([`App::on_pick`]).
     pick: Rc<RefCell<Option<PickCallback>>>,
+    /// Held by the step that answers them ([`Steps::answer_shown`]).
+    answering: Rc<tokio::sync::Mutex<()>>,
 }
 
 /// A test's answer to the picks (`app.onPick`).
@@ -2902,8 +2905,10 @@ impl App {
     }
 
     /// Drags as `drag` does but keeps the finger down, so the test can look
-    /// at the screen mid-drag (a drag preview, a drop line); `drop()` lifts
-    /// it. Headless, Linux and iOS; other native agents reject this step.
+    /// at the screen mid-drag (a drag preview, a drop line, or `:active`
+    /// pressed styling); `drop()` lifts it. Headless, Linux, macOS, Windows,
+    /// iOS and Android; other native agents reject with
+    /// `ERR_NSH_TEST_UNSUPPORTED`.
     pub async fn drag_and_hold(
         this: Instance<Self>,
         selector: String,
@@ -3028,10 +3033,13 @@ impl App {
     }
 
     /// Resolves once a view on screen matches `selector`; rejects
-    /// (`ETIMEDOUT`) after `timeout` milliseconds (5000). On a manual clock
-    /// the wait moves it, a display frame at a time, looking after each
-    /// frame (the timers due run on the way, as with `clock.runFor`), by
-    /// `timeout` at most: it rejects once the clock moved that far and as
+    /// (`ETIMEDOUT`) after `timeout` milliseconds (5000). The other steps
+    /// and reads on the app take their turn while it waits, so one of them
+    /// can bring what it waits for:
+    /// `Promise.all([app.waitFor("Saved"), app.press("Save")])`. On a manual
+    /// clock the wait moves it, a display frame at a time, looking after
+    /// each frame (the timers due run on the way, as with `clock.runFor`),
+    /// by `timeout` at most: it rejects once the clock moved that far and as
     /// much real time passed, which what comes from outside the app (a
     /// route's function, the network) has.
     pub async fn wait_for(
@@ -3041,12 +3049,36 @@ impl App {
     ) -> Result<(), JsError> {
         let options = options.unwrap_or_default();
         let timeout = options.timeout()?;
-        match options.state.unwrap_or_default() {
-            WaitState::Shown => {
-                step(&this, move |app| app.wait_for_within(&selector, timeout)).await
-            }
-            WaitState::Gone => step(&this, move |app| app.wait_for_gone(&selector, timeout)).await,
+        let gone = options.state.unwrap_or_default() == WaitState::Gone;
+        let (steps, manual_clock) = this.with(|a| (a.steps.clone(), a.manual_clock));
+        let name = if gone {
+            format!("waitFor({selector}, gone)")
+        } else {
+            format!("waitFor({selector})")
+        };
+        let look = async || {
+            let selector = selector.clone();
+            on_app(&steps.app, move |a| a.look_for(&selector, gone))
+                .await
+                .map_err(step_error)
+        };
+        // It looks after each step of the clock: what a native animation
+        // brings on screen comes with no change of the app's.
+        let clock_step = manual_clock.then_some(headless::WAIT_STEP);
+        // Served as one step, not a change at a time: it looks on while a
+        // route's function holds its answer.
+        let server = steps.server.as_deref();
+        let found = serve(server, steps.wait(name, timeout, clock_step, None, look))
+            .await
+            .map_err(step_error)??;
+        if !found {
+            on_app(&steps.app, move |a| {
+                a.last_look_for(&selector, gone, timeout)
+            })
+            .await
+            .map_err(step_error)?;
         }
+        steps.answer_shown().await.map_err(step_error)
     }
 
     /// Resolves once `condition` returns true, looking again after each
@@ -3063,60 +3095,26 @@ impl App {
         options: Option<WaitOptions>,
     ) -> Result<(), JsError> {
         let timeout = options.unwrap_or_default().timeout()?;
-        let started = std::time::Instant::now();
-        let app = this.with(|a| a.steps.app.clone());
-        let server = this.with(|a| a.steps.server.clone());
-        // On a manual clock: how far the wait moved it, which the timeout
-        // measures.
-        let mut moved = this.with(|a| a.manual_clock).then_some(Duration::ZERO);
-        on_app(&app, |a| {
-            a.step("waitUntil");
-            Ok(())
-        })
-        .await
-        .map_err(step_error)?;
-        loop {
-            if condition.call_async(()).await.map_err(JsError::Error)? {
-                return Ok(());
-            }
-            // The clock moves by the timeout at most; then the wait goes on
-            // for what comes from outside the app, until as much real time
-            // passed.
-            let clock_left = moved.map(|moved| timeout.saturating_sub(moved));
-            let left = timeout.saturating_sub(started.elapsed());
-            if left.is_zero() && clock_left.is_none_or(|l| l.is_zero()) {
-                let texts = on_app(&app, |a| a.texts(None)).await.map_err(step_error)?;
-                let screen = failure::screen_texts(&texts, Some(failure::SCREEN_TEXT_LIMIT));
-                return Err(JsError::Error(format!(
-                    "the condition never held in {} ms; on screen: [{screen}]",
-                    timeout.as_millis()
-                ))
-                .with_code(failure::TIMED_OUT));
-            }
-            if let Some(clock_left) = clock_left
-                && !clock_left.is_zero()
-            {
-                let by = serve(
-                    server.as_deref(),
-                    on_app(&app, move |a| a.next_frame(clock_left)),
-                )
-                .await
-                .and_then(|framed| framed)
-                .map_err(step_error)?;
-                // A paused clock (`clock.pause()`) does not move: the wait
-                // goes on in real time only.
-                moved = (!by.is_zero()).then(|| moved.unwrap_or_default() + by);
-                continue;
-            }
-            let wait = left.min(Duration::from_millis(50));
-            serve(
-                server.as_deref(),
-                on_app(&app, move |a| a.next_change(wait)),
-            )
-            .await
-            .and_then(|changed| changed)
-            .map_err(step_error)?;
+        let (steps, manual_clock) = this.with(|a| (a.steps.clone(), a.manual_clock));
+        let server = steps.server.as_deref();
+        let look = async || condition.call_async(()).await.map_err(JsError::Error);
+        // It looks again once something came, however far the clock moves.
+        let clock_step = manual_clock.then_some(timeout);
+        let held = steps
+            .wait("waitUntil".to_owned(), timeout, clock_step, server, look)
+            .await?;
+        if held {
+            return Ok(());
         }
+        let texts = on_app(&steps.app, |a| a.texts(None))
+            .await
+            .map_err(step_error)?;
+        let screen = failure::screen_texts(&texts, Some(failure::SCREEN_TEXT_LIMIT));
+        Err(JsError::Error(format!(
+            "the condition never held in {} ms; on screen: [{screen}]",
+            timeout.as_millis()
+        ))
+        .with_code(failure::TIMED_OUT))
     }
 
     /// Holds a finger on what `selector` names (or the nearest view around
@@ -3668,13 +3666,85 @@ impl Steps {
         &self,
         f: impl FnOnce(&mut dyn Driver) -> Result<(), String> + Send + 'static,
     ) -> Result<(), String> {
+        serve(self.server.as_deref(), on_app(&self.app, f)).await??;
+        self.answer_shown().await
+    }
+
+    /// Waits as `waitFor` and `waitUntil` do, in the step `name`: until
+    /// `look` finds what the test waits for (`true`), `timeout` at most
+    /// (`false`). It holds the app for one look or one change of the app at
+    /// a time, so the test's other steps and reads take their turn between
+    /// two. On a manual clock, `clock_step` is how far it moves at most
+    /// before the next look. `server` answers what the app asks during each
+    /// change; `None` when the caller serves the whole wait.
+    async fn wait(
+        &self,
+        name: String,
+        timeout: Duration,
+        clock_step: Option<Duration>,
+        server: Option<&RouteServer>,
+        mut look: impl AsyncFnMut() -> Result<bool, JsError>,
+    ) -> Result<bool, JsError> {
+        let app = &self.app;
+        on_app(app, move |a| {
+            a.step(&name);
+            Ok(())
+        })
+        .await
+        .map_err(step_error)?;
+        // The time counts from here, where the wait has the app: a step
+        // before it that still ran does not use it up.
+        let started = Instant::now();
+        // On a manual clock: how far the wait moved it, which the timeout
+        // measures.
+        let mut moved = clock_step.map(|_| Duration::ZERO);
+        loop {
+            if look().await? {
+                return Ok(true);
+            }
+            // The clock moves by the timeout at most; then the wait goes on
+            // for what comes from outside the app, until as much real time
+            // passed.
+            let clock_left = moved.map(|moved| timeout.saturating_sub(moved));
+            let left = timeout.saturating_sub(started.elapsed());
+            if left.is_zero() && clock_left.is_none_or(|l| l.is_zero()) {
+                return Ok(false);
+            }
+            if let (Some(step), Some(clock_left)) = (clock_step, clock_left)
+                && !clock_left.is_zero()
+            {
+                let step = step.min(clock_left);
+                let by = serve(server, on_app(app, move |a| a.next_frame(step)))
+                    .await
+                    .and_then(|framed| framed)
+                    .map_err(step_error)?;
+                // A paused clock (`clock.pause()`) does not move: the wait
+                // goes on in real time only.
+                moved = (!by.is_zero()).then(|| moved.unwrap_or_default() + by);
+                continue;
+            }
+            let wait = left.min(Duration::from_millis(50));
+            serve(server, on_app(app, move |a| a.next_change(wait)))
+                .await
+                .and_then(|changed| changed)
+                .map_err(step_error)?;
+        }
+    }
+
+    /// Answers the dialogs and the picks the app shows, until none is left.
+    /// One step at a time: those that end meanwhile wait for it, so each is
+    /// answered once, before any of the steps resolves.
+    async fn answer_shown(&self) -> Result<(), String> {
         let Steps {
             app,
             server,
             dialog,
             pick,
+            answering,
         } = self;
-        serve(server.as_deref(), on_app(app, f)).await??;
+        // A handler cannot await a step of its own, lock or not: what it was
+        // asked about still shows when that step ends, for it to answer.
+        let _answering = answering.lock().await;
         loop {
             let pending = on_app(app, |a| Ok(a.pending_dialog())).await?;
             let Some(shown) = pending else {

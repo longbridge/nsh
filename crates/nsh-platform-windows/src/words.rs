@@ -1,4 +1,5 @@
-//! Dictionary words in Chinese and Japanese for `nsh_core::words`. Use
+//! Simple case folding for UI Automation and dictionary words in Chinese
+//! and Japanese for `nsh_core::words`. Use
 //! Windows' ICU, warming its dictionary off the window thread on the first
 //! press in text containing an ideograph or kana.
 
@@ -20,6 +21,70 @@ type Following = unsafe extern "C" fn(*mut c_void, i32) -> i32;
 type Previous = unsafe extern "C" fn(*mut c_void) -> i32;
 type Close = unsafe extern "C" fn(*mut c_void);
 
+/// Keep the system library loaded for the lifetime of the function pointers.
+fn system_icu() -> Option<(windows::Win32::Foundation::HMODULE, bool)> {
+    [(w!("icu.dll"), false), (w!("icuuc.dll"), true)]
+        .into_iter()
+        .find_map(|(name, legacy)| {
+            // SAFETY: constant DLL names searched only in the system directory.
+            unsafe { LoadLibraryExW(name, None, LOAD_LIBRARY_SEARCH_SYSTEM32) }
+                .ok()
+                .map(|dll| (dll, legacy))
+        })
+}
+
+/// Unicode simple case folding maps one scalar to one scalar, including
+/// supplementary letters. It does not need the word-break dictionary.
+pub(crate) fn with_case_fold<R>(search: impl FnOnce(&dyn Fn(char) -> char) -> R) -> R {
+    type Fold = unsafe extern "C" fn(i32, u32) -> i32;
+    static FOLD: OnceLock<Option<(Fold, bool)>> = OnceLock::new();
+    let Some(&(fold, legacy)) = FOLD
+        .get_or_init(|| {
+            let (dll, legacy) = system_icu()?;
+            // SAFETY: u_foldCase(UChar32, uint32_t) returns UChar32 (icu.h).
+            let fold = unsafe {
+                std::mem::transmute::<Proc, Fold>(GetProcAddress(dll, s!("u_foldCase"))?)
+            };
+            Some((fold, legacy))
+        })
+        .as_ref()
+    else {
+        return search(&fallback_fold);
+    };
+    let convert = |c: char| {
+        if c.is_ascii() {
+            return c.to_ascii_lowercase();
+        }
+        if caseless(c) {
+            return c;
+        }
+        // SAFETY: a Unicode scalar and U_FOLD_CASE_DEFAULT.
+        char::from_u32(unsafe { fold(c as i32, 0) } as u32).unwrap_or(c)
+    };
+    if legacy {
+        crate::system::with_com_mta(|| search(&convert))
+    } else {
+        search(&convert)
+    }
+}
+
+/// Chinese, Japanese and what comes after the last script with cases, emoji
+/// among it: most of a text that has them needs no call into ICU.
+fn caseless(c: char) -> bool {
+    matches!(c, '\u{2E80}'..'\u{A640}' | '\u{1F000}'..)
+}
+
+fn fallback_fold(c: char) -> char {
+    // Without ICU keep single-scalar lowercase mappings. Never take just
+    // the first letter of a multi-character mapping such as dotted I.
+    let mut lower = c.to_lowercase();
+    match (lower.next(), lower.next()) {
+        (Some('ς'), None) => 'σ',
+        (Some(one), None) => one,
+        _ => c,
+    }
+}
+
 struct Icu {
     open: Open,
     following: Following,
@@ -33,13 +98,7 @@ impl Icu {
         // SAFETY: only the system ICU, kept loaded for the lifetime of the
         // function pointers. Their signatures are ICU's C API in icu.h.
         unsafe {
-            let (dll, legacy) = [(w!("icu.dll"), false), (w!("icuuc.dll"), true)]
-                .into_iter()
-                .find_map(|(name, legacy)| {
-                    LoadLibraryExW(name, None, LOAD_LIBRARY_SEARCH_SYSTEM32)
-                        .ok()
-                        .map(|dll| (dll, legacy))
-                })?;
+            let (dll, legacy) = system_icu()?;
             Some(Self {
                 open: std::mem::transmute::<Proc, Open>(GetProcAddress(dll, s!("ubrk_open"))?),
                 following: std::mem::transmute::<Proc, Following>(GetProcAddress(
@@ -155,7 +214,24 @@ pub(crate) fn wait_for_dictionary() {
 
 #[cfg(test)]
 mod tests {
-    use super::contains_spaceless;
+    use super::{caseless, contains_spaceless, fallback_fold};
+
+    #[test]
+    fn fallback_keeps_single_scalar_mappings() {
+        assert_eq!(fallback_fold('𐐀'), '𐐨');
+        assert_eq!(fallback_fold('Σ'), fallback_fold('ς'));
+        assert_ne!(fallback_fold('İ'), fallback_fold('i'));
+    }
+
+    #[test]
+    fn letters_taken_for_caseless_are() {
+        for c in ('\0'..=char::MAX).filter(|&c| caseless(c)) {
+            assert!(
+                c.to_lowercase().eq([c]) && c.to_uppercase().eq([c]),
+                "{c:?}"
+            );
+        }
+    }
 
     #[test]
     fn only_text_with_ideographs_or_kana_needs_the_dictionary() {

@@ -43,6 +43,7 @@ on:
       - "tests/compat/rust/generic-maps/**"
       - "tests/compat/rust/tagged-enum/**"
       - "tests/web/by-name/**"
+      - "tests/web/media-hosts/**"
       - "tests/web/random/**"
       - "tests/web/set-shader/**"
       - "tests/web/tree/**"
@@ -140,12 +141,17 @@ jobs:
         with:
           cache: rust-app
       - name: Clippy
-        run: cargo clippy -p gallery-native -p nsh-extra --all-targets --features nsh-extra/camera,nsh-extra/location,nsh-extra/photos,nsh-extra/push,nsh-extra/share,nsh-extra/speech --locked -- -D warnings
+        run: cargo clippy -p gallery-native -p nsh-extra -p nsh-updater --all-targets --features nsh-extra/camera,nsh-extra/location,nsh-extra/photos,nsh-extra/push,nsh-extra/share,nsh-extra/speech --locked -- -D warnings
       # Without the optional features: no naga, wgpu, syntect, RaTeX, ropey,
       # imara-diff; no `zlib` or `crypto` module.
       - name: Check macOS without optional features
         if: runner.os == 'macOS'
         run: cargo clippy -p nsh-macos-app --locked --no-default-features --features js -- -D warnings
+      # `cargo xtask dist` builds the release runners with `link-gates`, where
+      # shaders and GPU views go through nsh-engine's `shader_gates`: a method
+      # missing there compiles everywhere else and fails the release.
+      - name: Check the release runner
+        run: cargo check -p ${{ runner.os == 'macOS' && 'nsh-macos-app' || runner.os == 'Windows' && 'nsh-windows-app' || 'nsh-linux-app' }} --features link-gates --locked
       # nsh-platform-apple's C with the iOS SDK: iOS's clippy runs on Linux and
       # compiles no C.
       - name: Check the Apple backends' C for iOS
@@ -157,8 +163,9 @@ jobs:
       # in one command with the gallery, its dependencies are built with the
       # gallery's features, so nothing is built twice. nsh-extra's with
       # every module on: off the phones, their APIs and backends.
+      # nsh-updater's here because each system replaces an app in its own way.
       - name: Test the crate
-        run: cargo test -p gallery-native -p nsh-extra --features nsh-extra/camera,nsh-extra/location,nsh-extra/photos,nsh-extra/push,nsh-extra/share,nsh-extra/speech ${{ runner.os == 'macOS' && '-p nsh-platform-apple' || '' }} --locked
+        run: cargo test -p gallery-native -p nsh-extra -p nsh-updater --features nsh-extra/camera,nsh-extra/location,nsh-extra/photos,nsh-extra/push,nsh-extra/share,nsh-extra/speech ${{ runner.os == 'macOS' && '-p nsh-platform-apple' || '' }} --locked
       - name: Check the native dependency graph
         run: |
           cargo tree -p gallery-native --locked -e normal > "$RUNNER_TEMP/rust-app-dependencies.txt"
@@ -271,6 +278,11 @@ jobs:
           ./target/debug/nsh package tests/web/web-view-hosts --target web -o target/web-view-hosts-web
           CHROME=google-chrome NSH_WEB_VIEW_HOSTS_SITE="target/web-view-hosts-web/Web View Hosts" \
             node --test crates/nsh-platform-web/web/web-view-hosts-browser.test.mjs
+      - name: Publish an app whose images and videos come from the hosts nsh.json lists
+        run: |
+          ./target/debug/nsh package tests/web/media-hosts --target web -o target/media-hosts-web
+          CHROME=google-chrome NSH_MEDIA_HOSTS_SITE="target/media-hosts-web/Media Hosts" \
+            node --test crates/nsh-platform-web/web/media-hosts-browser.test.mjs
       - name: Test the Rust app and check that it builds no JS engine, bundler or WebKitGTK
         run: |
           # `nsh` describes the app's crates with the generated `describe`
@@ -375,6 +387,8 @@ jobs:
           ./target/debug/nsh test crates/nsh-platform-web/tests/selection --target web
           # One Escape in a dialog's field closes the dialog.
           ./target/debug/nsh test crates/nsh-platform-web/tests/dialog-escape --target web
+          # A host's message reaches a page that has gone idle.
+          ./target/debug/nsh test crates/nsh-platform-web/tests/host-message --target web
           # A menu over a web view closes on Escape and on a press in the page.
           ./target/debug/nsh test crates/nsh-platform-web/tests/web-overlay --target web
           # focus() on a web view gives its page the keyboard.

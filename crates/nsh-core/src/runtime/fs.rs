@@ -23,8 +23,9 @@ use crate::{
 
 /// The largest file `readFile` returns.
 const MAX_READ: usize = 64 * 1024 * 1024;
-/// The most data one `writeFile` writes.
-const MAX_WRITE: usize = 8 * 1024 * 1024;
+/// The most data one `writeFile` writes: what `readFile` returns, so an app
+/// can read back every file it writes.
+const MAX_WRITE: usize = MAX_READ;
 /// Operations one VM may have outstanding.
 const MAX_PENDING: usize = 1024;
 /// File data one VM may hold in flight: data handed to `writeFile` until it
@@ -78,7 +79,8 @@ impl Fs {
     }
 
     /// Writes UTF-8 or Uint8Array bytes, replacing an existing regular
-    /// file; at most 8 MiB.
+    /// file; at most 64 MiB, which count toward the file data in flight
+    /// until they are written.
     pub(crate) fn write_file(
         path: String,
         data: FileData,

@@ -404,6 +404,13 @@ text(move || format!("Times in {}", locale_settings().time_zone))
 
 `Date`'s local times follow the system's zone, as they always have: `time_zone` names it. `Intl` formats local time in that zone and names it the same way: `Intl.DateTimeFormat().resolvedOptions().timeZone` is `localeSettings().timeZone`, and `{ timeZone: localeSettings().timeZone }` formats in local time. In tests, the zone `open` or `app.setLocaleSettings` gives (`UTC` otherwise) is the one `localeSettings()` reports; local times, `Date`'s and `Intl`'s, stay the machine's, and `Intl` names the machine's zone.
 
+On Windows, `Date` and `Intl` follow the Windows time zone even when the process sets `TZ`. When Windows can map
+the setting to an IANA name, you can pass that name back to `Intl.DateTimeFormat` to format dates on either side
+of a daylight saving change.
+
+On all platforms, explicitly requesting a zone the app bundles in `timeZones` uses its bundled rules and display
+names, even for the local zone. Omitting `timeZone` keeps the system's local time.
+
 ## In an embedding app
 
 An app shown inside a native app follows that app's own settings when it sets them: the embedding APIs' locale and text size (`AppView::set_locale` and `set_font_scale` in Rust on [GPUI](./gpui.md), [macOS](./macos.md), [Linux](./linux.md) and [Windows](./windows.md), `locale` and `fontScale` in Swift on [iOS](./ios.md), `setLocale` and `setFontScale` in Java on [Android](./android.md)) stand in for the system's language and text size. `locale()`, `localeSettings()`'s languages (the embedding app's language first), `Intl`, `fontScale()` and text follow them at once, as they follow a system change, and the system's come back when the embedding app clears them. Use them when the native app lets its users choose a language or a text size of its own. The app's own language and text size (`setLocale`, `setFontScale`) win over the embedding app's while the app sets them.
@@ -540,7 +547,9 @@ Inside the safe area, a device can reserve parts of the surface. On iPhone Duo, 
 - `"division"`: the display divides there (a fold). Keep content clear of it: move a centered column to one side, or leave a gap down the middle.
 - `"occlusion"`: something covers it (a camera). Keep what matters out of it.
 
-Each region's `bounds` include the margin that interactive content keeps from it. The system's own controls (alerts, menus, sheets, split views) move by themselves; the list is for the app's own layout. Make small adjustments rather than a new layout, so nothing jumps as the device folds. The list is empty where the platform reports none: before iOS 27.1, on other devices, and on the other platforms. Android's folding displays (Jetpack WindowManager's display features) are a likely next source.
+On iOS each region's `bounds` include the margin that interactive content keeps from it. On Android they are the fold as the host gives it, without a margin: on a display that folds without a gap it is a line one pixel wide, so keep the app's buttons a margin of their own away from it. The system's own controls (alerts, menus, sheets, split views) move by themselves; the list is for the app's own layout. Make small adjustments rather than a new layout, so nothing jumps as the device folds. The list is empty where the platform reports none: before iOS 27.1, on other devices, and on the other platforms.
+
+Android tells of a fold only in the Jetpack library WindowManager, so an app embedded in a native app gets it through its host: the host brings the library and passes a fold that divides the display to [`NshView.setWindowFold`](./android.md#a-folding-display), and the app reads a `"division"` where the fold crosses its view. An app NSH packages on its own has no such host and gets no fold on Android.
 
 ```tsx tabs
 import { View, reservedRegions } from "nsh";
@@ -650,7 +659,8 @@ On Android it defaults to `filesDir/nsh/<app id>`. See [Files and folders](./rus
 When no path is available, such as on the web, both Rust helpers return `None` and `process.dataDir` is `null`.
 Create the directory before writing to it.
 
-A packaged desktop app writes its log lines to `logs/app.log` there: `log_file()` in Rust, `process.logFile` in TSX
+A packaged desktop app writes its log lines to `logs/app.log` there, by default in
+`~/.local/state/<id>` instead on Linux: `log_file()` in Rust, `process.logFile` in TSX
 ([Log files and levels on the desktop](./dev-server-and-debugging.md#log-files-and-levels-on-the-desktop)).
 
 ```rust

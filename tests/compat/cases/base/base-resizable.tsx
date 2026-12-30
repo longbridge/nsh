@@ -2,7 +2,7 @@
 // `ResizablePanelGroup` and `ResizablePanel` of `nsh/base`, panels whose
 // sizes a drag of the handle between them changes, with no look of their
 // own: the panels laid out from `size` (the rest shared by the others),
-// a handle per boundary of visible panels (`adjustable` for screen
+// a handle per boundary of visible panels (`splitter` for screen
 // readers, `handleAccessibilityLabel`), its indicator the app's
 // (`handleClass`, `handleStyle`) with its content (`renderHandle`, told
 // the handle's state), a drag clamped to `minSize` /

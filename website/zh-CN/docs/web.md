@@ -246,7 +246,7 @@ nsh package --target web --shared-runtime --asset-url https://cdn.example.com/ns
 
 在多段的路径上（`/sports/football`），`nsh.json` 写明站点路径时（上文的 `web.base`），页面从站点自己的路径加载它的文件；开发服务器的页面从 `/` 加载。
 
-发布到 Web 的应用与打包的原生应用运行方式相同：以发布模式运行，具有其 `nsh.json` 声明的能力（[沙箱与能力](./sandbox-and-capabilities.md)），TSX 应用由浏览器的 JavaScript 引擎执行。当能力限制了 `network` 时，页面还会带上 Content-Security-Policy `connect-src`，其中列出声明的主机（以及页面自身的源和 `--asset-url` 的源），由浏览器自己拒绝发往其他主机的请求和重定向。当能力列出了 web view 可以显示的主机时，`frame-src` 把 web view 限制在这些主机内（[`webview`](./sandbox-and-capabilities.md#webview)）。导致应用无法启动的错误会显示在页面上；之后的错误输出到浏览器控制台。
+发布到 Web 的应用与打包的原生应用运行方式相同：以发布模式运行，具有其 `nsh.json` 声明的能力（[沙箱与能力](./sandbox-and-capabilities.md)），TSX 应用由浏览器的 JavaScript 引擎执行。当能力限制了 `network` 时，页面还会带上 Content-Security-Policy `connect-src`，其中列出声明的主机（以及页面自身的源和 `--asset-url` 的源），由浏览器自己拒绝发往其他主机的请求和重定向。`img-src` 和 `media-src` 对图片、视频和声音做同样的限制，并放行 `data:` 和 `blob:` URL。声明了 [`webview`](./sandbox-and-capabilities.md#webview) 的应用没有这两项：web view 的 `html` 会继承页面的策略，而它可以显示任意主机的图片。当能力列出了 web view 可以显示的主机时，`frame-src` 把 web view 限制在这些主机内（[`webview`](./sandbox-and-capabilities.md#webview)）。导致应用无法启动的错误会显示在页面上；之后的错误输出到浏览器控制台。
 
 #### 在严格的内容安全策略下运行
 
@@ -256,7 +256,7 @@ nsh package --target web --shared-runtime --asset-url https://cdn.example.com/ns
 default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' blob: data:; base-uri 'none'
 ```
 
-`nsh package` 会打印它需要的策略：
+`nsh package` 会打印它需要的策略（应用限制了 `network` 时，`img-src` 和 `media-src` 中还有它声明的主机）：
 
 ```text
 ✓ Packaged .nsh/out/Sports, 5.1 MB
@@ -281,7 +281,7 @@ nsh run --target web               # Rust 应用，在它的目录里
 nsh run App.tsx --target web       # TSX 应用
 ```
 
-会启动开发服务器，并打印它的页面地址 `http://127.0.0.1:8790/`，在任意浏览器中打开即可。这个页面和其他开发宿主一样：运行应用的每次构建，在应用上方显示构建错误和运行时错误，并把应用的日志发送到终端。它的标签页显示 `nsh.json` 中应用的 `icon`。修改 Rust 应用的 crate 会重新构建它的运行时，已打开的页面会自动加载；TSX 的修改则就地应用（热更新）。同一网络中的手机打开 `nsh run` 在其下方打印的地址（`on this network: http://192.168.…:8790/`）即可。只要 Web 运行时存在（发行包中总是存在），`nsh dev` 也会提供同一个页面。
+会启动开发服务器，并打印它的页面地址 `http://127.0.0.1:8790/`，在任意浏览器中打开即可。这个页面和其他开发宿主一样：运行应用的每次构建，在应用上方显示构建错误和运行时错误，并把应用的日志发送到终端。它的标签页显示 `nsh.json` 中应用的 `icon`。修改 Rust 应用的 crate 会重新构建它的运行时，已打开的页面会自动加载；TSX 的修改则就地应用（热更新）。同一网络中的手机打开 `nsh run` 在其下方打印的地址（`on this network: http://192.168.…:8790/?token=…`）即可，地址要完整，其中的令牌用于放行（[网络中的设备](./dev-server-and-debugging.md#网络中的设备)）。只要 Web 运行时存在（发行包中总是存在），`nsh dev` 也会提供同一个页面。
 
 ### 连接自己的 API 服务器
 
@@ -386,7 +386,7 @@ Popover、菜单、提示、`Select` 和 `Combobox` 的列表、编辑器的联�
 
 ## 宿主的函数
 
-在 Web 上，页面就是应用的宿主：它应答 [`host`](../modules/nsh.md#host) 的 `host.call(name, args)`，接收它的 `host.post(name, args)`，并发送 `host.on` 监听的事件。`createPlayer` 的 `host` 是一个对象，它的 `call(name, args)` 返回结果或结果的 Promise；抛出异常或 Promise 被拒绝时，应用的调用以错误消息被拒绝。它可选的 `post(name, args)` 接收应用的投递；没有 `post` 时，投递交给 `call`。投递没有回答：它的结果、抛出的异常或被拒绝的 Promise 都留在页面里。`player.hostEvent(event, payload)` 发送一个带 JSON 数据的事件（数据不是 JSON 时抛出异常）。传入 `host` 后，`host.available()` 为 `true`。
+在 Web 上，页面就是应用的宿主：它应答 [`host`](../modules/nsh.md#host) 的 `host.call(name, args)`，接收它的 `host.post(name, args)`，并发送 `host.on` 监听的事件。`createPlayer` 的 `host` 是一个对象，它的 `call(name, args)` 返回结果或结果的 Promise；抛出异常或 Promise 被拒绝时，应用的调用以错误消息被拒绝。它可选的 `post(name, args)` 接收应用的投递；没有 `post` 时，投递交给 `call`。投递没有回答：它的结果、抛出的异常或被拒绝的 Promise 都留在页面里。它可选的 `openUrl(url)` 接收[应用打开的链接](#应用打开的链接)。`player.hostEvent(event, payload)` 发送一个带 JSON 数据的事件（数据不是 JSON 时抛出异常）。传入 `host` 后，`host.available()` 为 `true`。
 
 ```js
 const player = await createPlayer(container, {
@@ -442,9 +442,35 @@ export async function createHost(player) {
 
 应用运行之前发送的事件（比如 `createHost` 里发送的）会在应用启动后立即按顺序送达，应用顶层注册的 `host.on` 监听器能收到它们。监听器注册之前发送的事件不会补发给它：应用通过调用（`host.call("user.info")`）读取启动时的状态，再通过事件跟进变化。
 
-宿主模块运行在应用的页面里，与应用共用页面的 Content-Security-Policy：应用的能力限制了 `network` 时，页面的 `connect-src` 包含页面自身的源、`--asset-url` 的源、`capabilities.network` 列出的主机和 `web.connect` 列出的主机。`web.connect` 列出宿主模块自己的请求（`fetch`、`XMLHttpRequest`、`WebSocket`）访问的主机，写法与 `capabilities.network.hosts` 的模式相同（`api.example.com`、`*.example.com`、`"*"`），如上面的 `api.example.com`；应用自己的请求仍按它的 `capabilities` 检查。页面为应用的 [web view](./sandbox-and-capabilities.md#webview) 带有 `frame-src` 时，宿主模块加到页面里的 `<iframe>` 也只能显示 `capabilities.webview` 列出的主机。
+宿主模块运行在应用的页面里，与应用共用页面的 Content-Security-Policy：应用的能力限制了 `network` 时，页面的 `connect-src` 包含页面自身的源、`--asset-url` 的源、`capabilities.network` 列出的主机和 `web.connect` 列出的主机（`img-src` 和 `media-src` 包含同样的主机）。`web.connect` 列出宿主模块自己的请求（`fetch`、`XMLHttpRequest`、`WebSocket`）访问的主机，写法与 `capabilities.network.hosts` 的模式相同（`api.example.com`、`*.example.com`、`"*"`），如上面的 `api.example.com`；应用自己的请求仍按它的 `capabilities` 检查。页面为应用的 [web view](./sandbox-and-capabilities.md#webview) 带有 `frame-src` 时，宿主模块加到页面里的 `<iframe>` 也只能显示 `capabilities.webview` 列出的主机。
 
 模块按原样复制，所以它通过绝对 URL 导入其他代码。应用调用的每个函数仍需在 `host` [能力](./sandbox-and-capabilities.md)中声明。`nsh run --target web` 在开发页面上运行它，`nsh test` 会为测试打开的每个应用运行同一个模块，无界面运行或在浏览器中（`--target web`）都一样，从而一起测试应用和它的宿主（[测试](./testing-and-trace.md#页面的宿主)）。
+
+### 应用打开的链接
+
+宿主对象还可以有一个 `openUrl(url)` 函数。应用打开的 URL（[`openUrl`](../modules/nsh.md#openurl)，以及 `links="open"` 的 `TextView` 中的链接）通过应用的 `openUrl` [能力](./sandbox-and-capabilities.md#openurl)检查后，先交给这个函数，再轮到浏览器。页面自己打开了这个 URL（例如交给自己的路由）时返回 `true`，应用的 `openUrl` 随之 resolve 为 `{ opened: true }`。返回其他值时，浏览器在新标签页中打开它。没有这个函数时，所有 URL 都由浏览器打开。
+
+```js
+const player = await createPlayer(container, {
+  wasm: "./nsh.wasm",
+  host: {
+    call(name) {
+      throw new Error(`no host function ${name}`);
+    },
+    openUrl(url) {
+      const { protocol, origin } = new URL(url);
+      // 网站自己的链接在网站里打开。
+      if (protocol === "lb:" || origin === location.origin) {
+        router.open(url);
+        return true;
+      }
+      return false;
+    },
+  },
+});
+```
+
+`openUrl` 也可以返回一个 resolve 为 `true` 的 Promise，例如要先向网站的服务器发一个请求。要把 URL 留给浏览器时，请直接返回 `false`，不要返回 Promise：浏览器只允许页面在用户点击后的短时间内打开标签页，Safari 最严格。晚打开的标签页可能被拦截，应用的 `openUrl` 就会 resolve 为 `{ opened: false }`。`openUrl` 抛出异常或它的 Promise 被拒绝时，控制台会显示错误，URL 由浏览器打开。
 
 ## 浏览器作为平台
 

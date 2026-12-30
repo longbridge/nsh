@@ -1,0 +1,39 @@
+import { mount, signal, Text, View } from "nsh";
+import { Slider } from "nsh/base";
+import { Window } from "nsh/desktop";
+
+/** Controls the keyboard focuses, one that is no control, and a text. */
+function App() {
+  const value = signal(25);
+  const focused = signal("none");
+  const heard = (name: string) => ({
+    onFocusIn: () => focused.set(name),
+    onFocusOut: () => focused.set("none"),
+  });
+  return (
+    <View style={{ flex: 1, padding: 40, gap: 10 }}>
+      <Text>{`Focus: ${focused()}`}</Text>
+      <Text>{`Value: ${value()}`}</Text>
+      <View testID="button" focusable onPress={() => {}} {...heard("button")} style={{ width: 200, height: 30, backgroundColor: "#8ac" }} />
+      <View testID="chart" focusable {...heard("chart")} style={{ width: 200, height: 30, backgroundColor: "#ac8" }} />
+      <View testID="page" style={{ width: 200, height: 30 }} />
+      <View {...heard("slider")}>
+        <Slider
+          testID="slider"
+          value={value()}
+          onChange={({ value: v }) => value.set(v as number)}
+          class="w-[200px] h-6 justify-center"
+          trackClass="h-2 bg-muted"
+          indicatorClass="h-full"
+          thumbClass="h-4 w-4 rounded-full bg-primary"
+        />
+      </View>
+    </View>
+  );
+}
+
+mount(() => (
+  <Window id="main">
+    <App />
+  </Window>
+));

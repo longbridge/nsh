@@ -35,7 +35,8 @@
 //! its frames, and `postMessage()` dispatches a `message` event on the
 //! page's `window`.
 //! Top-level navigations stay within the app's `webview` capability, and so
-//! do a page's camera and microphone on macOS (`macos_media`).
+//! do a page's camera and microphone on macOS, with its frames'
+//! (`macos_media`).
 //! Events are the iOS ones: `onLoadStart` and `onNavigationStateChange`
 //! when a page starts loading, `onLoad` and `onNavigationStateChange` when
 //! it finished, `onError` when a navigation is refused (and, on Linux, when
@@ -654,23 +655,40 @@ mod imp {
         }
 
         /// Holds the page's `getUserMedia` to the app's `webview.media`
-        /// capability.
+        /// capability, and its frames' to the origins the web view may show.
         #[cfg(target_os = "macos")]
         fn answer_media(
-            &self,
+            self: &Rc<Self>,
             webview: &wry::WebView,
         ) -> Option<objc2::rc::Retained<super::macos_media::UiDelegate>> {
             use wry::WebViewExtMacOS as _;
             let mtm = objc2::MainThreadMarker::new()?;
-            let surface = self.surface.clone();
+            let access = {
+                let surface = self.surface.clone();
+                move || surface.upgrade()?.native.access.borrow().clone()
+            };
+            // The web view's `allowOrigin` and `allowNavigation` of the
+            // moment, from its props.
+            let item = Rc::downgrade(self);
             Some(super::macos_media::answer(
                 mtm,
                 &webview.webview(),
-                move |media| {
-                    surface
-                        .upgrade()
-                        .and_then(|s| s.native.access.borrow().clone())
-                        .is_some_and(|access| access.allows_web_media(media))
+                {
+                    let access = access.clone();
+                    move |media| access().is_some_and(|a| a.allows_web_media(media))
+                },
+                move |origin| {
+                    let Some((access, item)) = access().zip(item.upgrade()) else {
+                        return false;
+                    };
+                    let props = item.props.borrow();
+                    props.as_ref().is_some_and(|p| {
+                        access.allows_webview_in(
+                            origin,
+                            p.allow_origin.as_ref(),
+                            p.allow_navigation.as_ref(),
+                        )
+                    })
                 },
             ))
         }

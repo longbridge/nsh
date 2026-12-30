@@ -76,7 +76,8 @@ inside the source, as for `tooltip`, hidden until the drag (`OverlayProp::DragPr
 sets on its own overlay). Destinations are hit tested from the last layout on every move and every ~16 ms tick, which
 also steps the scroll view or list near whose edge the pointer is. Both skip what the views around it clip under the
 pointer (`Core::shows_at`): each clip counts where it is drawn, translations and sticky pinning included, and not at all
-where the core cannot tell (a scale, a rotation, an animated value, a mirrored list's rows). While a drag goes on, the
+where the core cannot tell (a scale, a rotation, an animated value, a mirrored list's rows). Both go by the box a view
+shows as under the zooms of the scroll views around it (`Core::shown`). While a drag goes on, the
 core binds Escape in its window with every combination of modifiers, over the app's, the views' and the overlays'
 bindings.
 
@@ -409,7 +410,8 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   trigger (before it, on Shift+Tab), however the menu opened: the key stops at the menu, whose popup is a window of
   its own on the desktops, and the core focuses the trigger's neighbour in its own tree order
   (`ElementRef::focus_past`: the window's or the dialog's stops, wrapping around at the ends). The core
-  sets `ViewProps::tab_after` on each shown overlay (the view it follows), and the platforms that order Tab
+  sets `ViewProps::tab_after` on each shown overlay (the view it follows, or the list whose rows all come before it:
+  the cells of a list are recycled, so none of them is named), and the platforms that order Tab
   themselves walk with `nsh_core::input::tab_order`: the headless driver, Windows and GPUI; the TUI orders Tab by
   `MountItem::TreeOrder`, which has overlays there already. The web gets it as `tabAfter` and places the overlay
   in the same walk over the DOM, where an overlay's view is the last of its root view; the browser moves the focus
@@ -423,15 +425,19 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   `Blur`, and Return presses it (`PressDown` / `PressUp` / `Press` to the span, as a click on its characters). The
   headless driver walks links (`Screen::tab_stops`), the TUI, the web (`linkStops`, the browser's ring on the link's
   elements), Android (`Mounter.moveFocus`: the text has Android's focus and `TextBox.focusedLink` is the link, drawn in
-  the highlight color as Android's own texts draw theirs) and Windows (`keyboard::focus_link`: `Keyboard` holds the
-  owning text view and link node, `DrawnText::focused_link` paints a rounded accent focus ring over the link's trimmed
-  line rects, and UI Automation exposes the link's keyboard-focusable and focused state); macOS, Linux and GPUI follow
-  in a later change, drawing their focus cue over the link's rects.
+  the highlight color as Android's own texts draw theirs), Windows (`keyboard::focus_link`: `Keyboard` holds the owning
+  text view and link node, `DrawnText::focused_link` paints a rounded accent focus ring over the link's trimmed line
+  rects, and UI Automation exposes the link's keyboard-focusable and focused state) and macOS (`links.rs`, `macos.md`
+  "Keyboard focus for views") too; Linux and GPUI follow in a later change, drawing their focus cue over the link's
+  rects. Of a link's states `set_states` takes the focus alone: its `hover:` and `active:` are the core's own, from the
+  link's events (`span_state`), whatever a platform reports.
   A ref's `focus()` on a stop moves the keyboard focus to it as Tab does (`focus:`, `onFocus`; a popup gives it back to
   its trigger), and `blur()` takes it off: `Command::Focus` / `Blur` reach the platforms for any view, and AppKit makes
   the view first responder (`input::focus_control`, past a field that edits), the browser focuses the element with
   `focusVisible` and treats it as keyboard focus whatever its heuristics say after a click (`focusPressable`), the
-  headless driver moves its focus (`focus_calls`); on a view that is not a stop it does nothing. A `blur()` takes the
+  headless driver moves its focus (`focus_calls`); on a view that is not a stop it does nothing. Each window of a desktop
+  app keeps its own focus: one coming to the front blurs nothing in the others, and keys go to the focus of the window
+  in front (headless, `Screen::focus_in` and `Screen::key_window`). A `blur()` takes the
   focus off its own view only: on a view without the focus it leaves an input editing elsewhere alone; only the
   root's (`dismiss_keyboard`) ends any editing. On macOS a web view has the focus while its page does
   (`native::focused_web`), so its `blur()` takes the keyboard back from the page, and its `focus()` makes the
@@ -733,8 +739,8 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   (`nsh/base`: a promise of `{ action }`, the chosen action's `id` (required: the app's name for it, never its label), `null` when closed without an action;
   `presentation: "actionSheet"` is a list dialog on Android; every label is the app's: NSH adds no strings of its
   own, and an iPad / Mac action sheet gets an untitled cancel action). Answers come back as the
-  root's `Dialog` event, which the core resolves. Embedding apps forward their controller's status bar to `nsh_status_bar_style()` / `_hidden()` / `_animation()`,
-  and its `supportedInterfaceOrientations` to `NshAppView.supportedInterfaceOrientations` (a page's `supportedOrientations`; `nil`: the controller's own).
+  root's `Dialog` event, which the core resolves. Embedding apps forward their controller's status bar to `nsh_status_bar_style()` / `_hidden()` / `_animation()` (the default once the app stops),
+  and its `supportedInterfaceOrientations` to `NshAppView.supportedInterfaceOrientations` (a page's `supportedOrientations`, else the app's `setSupportedOrientations`, until the app stops; `nil`: the controller's own).
 - **Right to left**: the user's language sets the root's direction (again at once when it changes);
   `direction` (`inherit` / `ltr` / `rtl`) overrides it per view. The core resolves each node's direction (inherited, also for
   subtrees built detached), sets taffy's `direction` (rows run from the right), keeps the left and right properties

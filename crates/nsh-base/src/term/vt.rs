@@ -830,6 +830,9 @@ impl Perform for State {
             ([], 'F') => self.goto(0, self.up(n)),
             ([], 'G' | '`') => self.goto(n - 1, self.y),
             ([], 'd') => self.goto(self.x, n - 1),
+            // Tab stops, every 8 columns as for `HT`: `n` on, or back.
+            ([], 'I') => self.goto((self.x / 8 + n) * 8, self.y),
+            ([], 'Z') => self.goto(self.x.div_ceil(8).saturating_sub(n) * 8, self.y),
             ([], 'H' | 'f') => self.goto(arg(params, 1, 1) - 1, n - 1),
             ([], 'J') => {
                 let (x, y) = (self.x, self.y);
@@ -1088,6 +1091,25 @@ mod tests {
         assert_eq!(screen(&t), ["ef", "xy"]);
         assert_eq!(t.line(0).text(), "abcd");
         assert_eq!(t.cursor(), Some(TerminalCursor { col: 2, row: 1 }));
+    }
+
+    #[test]
+    fn tabs_move_the_cursor_both_ways() {
+        let mut t = term(20, 1);
+        let mut col = |bytes: &[u8]| {
+            t.feed(bytes);
+            t.cursor_position().col
+        };
+        // `CSI Z` goes back to the stop before the cursor, `n` times.
+        assert_eq!(col(b"\x1b[19G\x1b[Z"), 16);
+        assert_eq!(col(b"\x1b[Z"), 8);
+        assert_eq!(col(b"\x1b[5Z"), 0);
+        // `CSI I` goes on to the next, the last column at most.
+        assert_eq!(col(b"\x1b[I"), 8);
+        assert_eq!(col(b"\x1b[99I"), 19);
+        // A pending wrap is off once the cursor moved back.
+        t.feed(b"\x1b[20Ga\x1b[Zb");
+        assert_eq!(screen(&t), ["                b  a"]);
     }
 
     #[test]

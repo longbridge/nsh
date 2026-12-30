@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::Receiver;
 use nsh_core::{
-    ApproxTextEngine, Bounds, EventKind, EventPayload, MountBatch, MountItem, MouseEvent, NodeId,
-    Points, Size, geometry::px, keymap::Modifiers,
+    ApproxTextEngine, Bounds, Command, EventKind, EventPayload, MountBatch, MountItem, MouseEvent,
+    NodeId, Points, Size, geometry::px, keymap::Modifiers,
 };
 use nsh_engine::{Bundle, Engine, EngineConfig, Environment};
 
@@ -104,13 +104,15 @@ fn start_source(
 }
 
 /// What the batches tell until the log text satisfies `done`: the log, the
-/// last frame of view `box` and its id, the last font size of the log.
+/// last frame of view `box` and its id, the last font size of the log, the
+/// window the app opened.
 #[derive(Default)]
 struct Seen {
     log: String,
     frame: Option<Bounds<Points>>,
     font: Option<f32>,
     box_id: Option<NodeId>,
+    window: Option<NodeId>,
 }
 
 fn until(rx: &Receiver<MountBatch>, seen: &mut Seen, done: impl Fn(&Seen) -> bool) {
@@ -127,6 +129,12 @@ fn until(rx: &Receiver<MountBatch>, seen: &mut Seen, done: impl Fn(&Seen) -> boo
                 MountItem::Text { text, .. } if text.text.starts_with("log ") => {
                     seen.log = text.text.clone();
                     seen.font = Some(text.spans[0].style.font_size.0);
+                }
+                MountItem::Command {
+                    id,
+                    command: Command::Desktop(command),
+                } if matches!(**command, nsh_core::desktop::DesktopCommand::OpenWindow(_)) => {
+                    seen.window = Some(*id);
                 }
                 _ => {}
             }
@@ -203,6 +211,63 @@ fn a_new_scale_lays_the_app_out_again() {
     engine.control().set_environment(environment(f32::NAN));
     until(&rx, &mut seen, |s| s.log.starts_with("log 400x800 @2 "));
     assert_eq!(seen.frame.unwrap().size.width, px(100.0));
+}
+
+const TITLE_BAR_APP: &str = r#"import { mount, Text, View } from "nsh";
+import { currentWindow, Window } from "nsh/desktop";
+
+function Bar() {
+  const win = currentWindow();
+  return (
+    <View testID="box">
+      <Text>{`log ${win.titleBar().height},${win.titleBar().left}`}</Text>
+    </View>
+  );
+}
+
+mount(() => (
+  <Window id="main" defaultSize={{ width: 400, height: 300 }} titleBar={{ style: "hidden", height: 40 }}>
+    <Bar />
+  </Window>
+));
+"#;
+
+/// The room a window's buttons take is the same on the screen at every
+/// scale, so the app reads another one after the embedding app zooms,
+/// though the platform reports none.
+#[test]
+fn a_windows_title_bar_area_follows_ui_scale() {
+    use nsh_core::{
+        desktop::WindowEvent,
+        geometry::Edges,
+        platform::{Idiom, Os},
+    };
+
+    let environment = Environment {
+        os: Os::MacOs,
+        idiom: Idiom::Desktop,
+        ..environment(1.0)
+    };
+    let (engine, rx) = start_source("title-bar", TITLE_BAR_APP, environment, false);
+    let mut seen = Seen::default();
+    until(&rx, &mut seen, |s| {
+        s.log == "log 0,0" && s.window.is_some() && s.box_id.is_some()
+    });
+    engine.control().dispatch_event(
+        seen.window.unwrap(),
+        EventKind::Window,
+        EventPayload::Window(Box::new(WindowEvent::TitleBar(Edges {
+            top: px(50.0),
+            left: px(75.0),
+            ..Default::default()
+        }))),
+    );
+    until(&rx, &mut seen, |s| s.log == "log 50,75");
+    engine.control().set_environment(Environment {
+        ui_scale: 1.25,
+        ..environment
+    });
+    until(&rx, &mut seen, |s| s.log == "log 40,60");
 }
 
 const SCREEN_INSETS_APP: &str = r#"import { mount, safeAreaInsets, Text, View } from "nsh";

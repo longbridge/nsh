@@ -525,26 +525,30 @@ impl Term {
             if term.read_only.get() || !term.focused.get() {
                 return;
             }
-            for (keys, bytes) in keys::bindings(apple_keys()) {
-                let term = term.clone();
-                on_key_with(
-                    &keys,
-                    KeyOptions {
-                        when: nsh_core::keymap::When::Always,
-                        repeat: true,
-                        for_focus: true,
-                        ..Default::default()
-                    },
-                    move |_| {
-                        let modes = term.emu.borrow().modes();
-                        let data = bytes.encode(modes);
-                        term.typed(&data);
-                        if data == "\r" {
-                            term.clear_input();
-                        }
-                    },
-                );
-            }
+            let table = keys::shared_bindings(apple_keys());
+            let term = term.clone();
+            // In one call: registered one by one, each key would cost the
+            // focus its own handler and cleanup.
+            nsh_core::element::on_keys(
+                table.iter().map(|(keys, _)| keys.as_str()),
+                KeyOptions {
+                    when: nsh_core::keymap::When::Always,
+                    repeat: true,
+                    for_focus: true,
+                    ..Default::default()
+                },
+                move |pressed| {
+                    let Some(&(_, bytes)) = table.iter().find(|(keys, _)| keys == pressed) else {
+                        return;
+                    };
+                    let modes = term.emu.borrow().modes();
+                    let data = bytes.encode(modes);
+                    term.typed(&data);
+                    if data == "\r" {
+                        term.clear_input();
+                    }
+                },
+            );
         });
     }
 }

@@ -457,13 +457,15 @@ use super::{AppCrate, BuiltOnce, HACK_KEY, Link, Nsh, RootConfig, RustApp, binar
 
 /// An app's own `libnsh.so` links as nsh's prebuilt one does: the
 /// generated Android build script passes the same cdylib link arguments
-/// as `nsh-platform-android`'s, packed relocations among them.
+/// as `nsh-platform-android`'s, packed relocations among them. The gates of
+/// the link kit are the prebuilt library's alone.
 #[test]
 fn android_runtimes_link_as_nsh_s_own() {
     let link_args = |script: &str| -> Vec<String> {
         script
             .lines()
             .filter(|line| line.contains("cargo:rustc-link-arg-cdylib="))
+            .filter(|line| !line.contains("--defsym="))
             .map(|line| line.trim().to_owned())
             .collect()
     };
@@ -1954,6 +1956,66 @@ fn a_watch_ignore_takes_its_events_out() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// A file saved while the app builds is a change for the wait after that
+/// build, which starts watching only then: the build may have read the file
+/// before the save.
+#[test]
+fn an_edit_during_a_build_is_seen_after_it() {
+    let dir = std::env::temp_dir().join(format!("nsh-edit-in-build-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("native/src")).unwrap();
+    let lib = dir.join("native/src/lib.rs");
+    std::fs::write(&lib, "fn a() {}").unwrap();
+    let app = app(&dir, &[("app_native", dir.join("native"))], None);
+    let seen = |app: &RustApp| {
+        // Past the events of what was written before the watcher.
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        app.wait_for_change(|| Ok(std::time::Instant::now() > until))
+            .unwrap()
+    };
+    app.before_build();
+    std::fs::write(&lib, "fn b() {}").unwrap();
+    assert!(seen(&app));
+    // Written again as it was, by a `build.rs` say: no edit.
+    app.before_build();
+    std::fs::write(&lib, "fn b() {}").unwrap();
+    assert!(!seen(&app));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A build that writes another content into the sources each time does not
+/// make the session build forever; an edit beside it still counts.
+#[test]
+fn what_every_build_writes_is_no_edit() {
+    use std::collections::HashMap;
+    let files = |generated: u64, lib: u64| {
+        HashMap::from([
+            (PathBuf::from("gen.rs"), generated),
+            (PathBuf::from("lib.rs"), lib),
+        ])
+    };
+    let build = |edits: &mut super::BuildEdits, before, after| {
+        edits.before = Some(before);
+        edits.edited(&after)
+    };
+    let mut edits = super::BuildEdits::default();
+    let writes = u64::from(super::BUILD_WRITES);
+    for n in 1..writes {
+        assert!(build(&mut edits, files(n - 1, 0), files(n, 0)));
+    }
+    for n in writes..writes + 3 {
+        assert!(!build(&mut edits, files(n - 1, 0), files(n, 0)));
+    }
+    assert!(build(&mut edits, files(98, 0), files(99, 1)));
+    // A file made or removed is one too.
+    let mut edits = super::BuildEdits::default();
+    assert!(build(&mut edits, HashMap::new(), files(5, 1)));
+    assert!(build(&mut edits, files(5, 1), HashMap::new()));
+    // Nothing was built.
+    assert!(!edits.edited(&files(9, 9)));
+}
+
 /// The app's Rust code keeps the web view, sound and media features by
 /// the names it spells; what it does not spell leaves them out.
 #[test]
@@ -2137,6 +2199,148 @@ fn apple_builds_set_the_deployment_target_the_user_has_not() {
     let mut cmd = Command::new("cargo");
     super::set_deployment_target(&mut cmd, Some("wasm32-unknown-unknown"), &raised, |_| false);
     assert!(cmd.get_envs().next().is_none());
+}
+
+/// Stripping a host macOS `SDKROOT` for an iOS cross-build leaves `BuiltOnce`'s
+/// fingerprint and `rerun-if-env-changed=SDKROOT` digest identical to a build
+/// with `SDKROOT` unset, while an explicit non-macOS `SDKROOT` (or a macOS
+/// build keeping its `SDKROOT`) still hashes its value and invalidates on change.
+#[test]
+fn built_once_hash_matches_effective_sdkroot_after_ios_sanitization() {
+    use std::{
+        ffi::{OsStr, OsString},
+        process::Command,
+    };
+
+    let base = std::env::temp_dir().join(format!("nsh-built-ios-sdkroot-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let ws = base.join("ws");
+    let ios_app = ws.join("ios-app");
+    std::fs::create_dir_all(&ios_app).unwrap();
+    std::fs::write(
+        ws.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"ios-app\"]\n",
+    )
+    .unwrap();
+    std::fs::write(ws.join("Cargo.lock"), "").unwrap();
+    std::fs::write(
+        ios_app.join("Cargo.toml"),
+        "[package]\nname = \"ios-app\"\n",
+    )
+    .unwrap();
+    let profile = ws.join("target").join("aarch64-apple-ios").join("release");
+    let binary = profile.join("ios-app");
+    std::fs::create_dir_all(profile.join("build").join("apple-01")).unwrap();
+    std::fs::write(&binary, b"ios binary").unwrap();
+    std::fs::write(
+        profile.join("build").join("apple-01").join("output"),
+        "cargo:rerun-if-env-changed=SDKROOT\n",
+    )
+    .unwrap();
+    let canon = |p: &Path| dunce::canonicalize(p).unwrap();
+
+    let make_once = |triple: Option<&str>, sdkroot: Option<&str>| {
+        let process_env: Vec<(OsString, OsString)> = sdkroot
+            .map(|v| (OsString::from("SDKROOT"), OsString::from(v)))
+            .into_iter()
+            .collect();
+        let mut cmd = Command::new("cargo");
+        crate::runtime::clear_macos_sdkroot_for_ios(&mut cmd, triple, |name| {
+            process_env
+                .iter()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.clone())
+        });
+        cmd.arg("build")
+            .arg("--manifest-path")
+            .arg(ws.join("Cargo.toml"))
+            .args(["-p", "ios-app"]);
+        if let Some(triple) = triple {
+            cmd.args(["--target", triple]);
+        }
+        let once = BuiltOnce::of_in_env(&ws, "ios-app", &cmd, None, &process_env).unwrap();
+        (once, process_env)
+    };
+    fn lookup<'a>(
+        process_env: &'a [(OsString, OsString)],
+    ) -> impl Fn(&OsStr) -> Option<OsString> + 'a {
+        move |name: &OsStr| {
+            process_env
+                .iter()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.clone())
+        }
+    }
+
+    let (unset, unset_env) = make_once(Some("aarch64-apple-ios"), None);
+    let (clt, clt_env) = make_once(
+        Some("aarch64-apple-ios"),
+        Some("/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk"),
+    );
+    let (xcode_macos, xcode_macos_env) = make_once(
+        Some("aarch64-apple-ios"),
+        Some(
+            "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX15.2.sdk",
+        ),
+    );
+    let (ios_sdk, ios_sdk_env) = make_once(
+        Some("aarch64-apple-ios"),
+        Some(
+            "/Applications/Xcode.app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS18.2.sdk",
+        ),
+    );
+
+    // Stripped macOS SDKROOT values produce the same fingerprint and effective
+    // `SDKROOT` (`None`) as an unset environment, so the cache hits cleanly.
+    assert_eq!(clt.fingerprint, unset.fingerprint);
+    assert_eq!(xcode_macos.fingerprint, unset.fingerprint);
+    assert_eq!(clt.var_in(OsStr::new("SDKROOT"), &lookup(&clt_env)), None);
+    assert_eq!(
+        xcode_macos.var_in(OsStr::new("SDKROOT"), &lookup(&xcode_macos_env)),
+        None
+    );
+
+    unset.record_in(&binary, std::slice::from_ref(&profile), &|k| {
+        unset.var_in(k, &lookup(&unset_env))
+    });
+    assert_eq!(
+        clt.built_in(&|k| clt.var_in(k, &lookup(&clt_env))),
+        Some(canon(&binary))
+    );
+    assert_eq!(
+        xcode_macos.built_in(&|k| xcode_macos.var_in(k, &lookup(&xcode_macos_env))),
+        Some(canon(&binary))
+    );
+
+    // An explicit iOS SDKROOT is preserved in the fingerprint and tracked env,
+    // so it misses the unset cache record instead of returning a stale binary.
+    assert_ne!(ios_sdk.fingerprint, unset.fingerprint);
+    assert_eq!(
+        ios_sdk.var_in(OsStr::new("SDKROOT"), &lookup(&ios_sdk_env)),
+        Some(OsString::from(
+            "/Applications/Xcode.app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS18.2.sdk"
+        ))
+    );
+    assert_eq!(
+        ios_sdk.built_in(&|k| ios_sdk.var_in(k, &lookup(&ios_sdk_env))),
+        None
+    );
+
+    // A native macOS build keeps its macOS SDKROOT in the fingerprint.
+    let (macos_unset, _) = make_once(None, None);
+    let (macos_clt, macos_clt_env) = make_once(
+        None,
+        Some("/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk"),
+    );
+    assert_ne!(macos_clt.fingerprint, macos_unset.fingerprint);
+    assert_eq!(
+        macos_clt.var_in(OsStr::new("SDKROOT"), &lookup(&macos_clt_env)),
+        Some(OsString::from(
+            "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk"
+        ))
+    );
+
+    std::fs::remove_dir_all(&base).unwrap();
 }
 
 #[test]
@@ -3752,6 +3956,33 @@ fn builds_go_to_cargo_target_dir_else_the_app_s_target() {
 }
 
 #[test]
+fn a_build_s_artifact_is_the_one_its_cargo_wrote() {
+    let (asked, own) = (PathBuf::from("/home/target"), PathBuf::from("/ws/target"));
+    let root = |held: &[&PathBuf], reported: Option<&PathBuf>| {
+        super::built_root(
+            asked.clone(),
+            own.clone(),
+            |root| held.iter().any(|h| *h == root),
+            |_| reported.cloned(),
+        )
+    };
+    // Cargo builds where it is asked to, and is not asked where that is.
+    let known = super::built_root(asked.clone(), own.clone(), |r| r == asked, |_| panic!());
+    assert_eq!(known, Ok(asked.clone()));
+    // One that ignores CARGO_TARGET_DIR leaves another cargo's artifact
+    // there: it is not this build's.
+    assert_eq!(root(&[&asked, &own], Some(&own)), Ok(own.clone()));
+    // One that does not, beside what such a cargo left in the workspace.
+    assert_eq!(root(&[&asked, &own], Some(&asked)), Ok(asked.clone()));
+    // Built elsewhere altogether, or where only its metadata is wrong.
+    let elsewhere = PathBuf::from("/cache/target");
+    assert_eq!(root(&[&elsewhere], Some(&elsewhere)), Ok(elsewhere.clone()));
+    assert_eq!(root(&[&own], Some(&asked)), Ok(own.clone()));
+    assert_eq!(root(&[&own], None), Ok(own.clone()));
+    assert_eq!(root(&[], Some(&asked)), Err(asked.clone()));
+}
+
+#[test]
 fn the_app_s_crates_say_where_nsh_comes_from() {
     let dir = std::env::temp_dir().join(format!("nsh-rust-versions-{}", std::process::id()));
     let checkout =
@@ -4308,7 +4539,7 @@ fn a_patched_crates_io_dependency_uses_the_patched_checkout() {
         ],
         vec!["tag", "nightly"],
     ] {
-        let output = std::process::Command::new("git")
+        let output = crate::git::command()
             .args(args)
             .current_dir(&repo)
             .output()
@@ -4381,7 +4612,7 @@ fn unresolved_git_dependencies_do_not_count_as_crates_io() {
             "fixture",
         ],
     ] {
-        let output = std::process::Command::new("git")
+        let output = crate::git::command()
             .args(args)
             .current_dir(&repo)
             .output()
@@ -4441,7 +4672,7 @@ fn git_dependencies_use_the_locked_checkout_and_patch_both_sources() {
             "fixture",
         ],
     ] {
-        let output = std::process::Command::new("git")
+        let output = crate::git::command()
             .args(args)
             .current_dir(&repo)
             .output()

@@ -26,6 +26,11 @@ public final class SafeInsetsTest {
         check("typed insets since API 30", SafeInsets.hasTypedInsets(30));
         check("typed insets on API 35", SafeInsets.hasTypedInsets(35));
 
+        check("a docked keyboard covers the navigation bar's inset too", SafeInsets.keyboard(841, 63) == 841);
+        check("a floating keyboard, whose inset is the navigation bar's, covers nothing", SafeInsets.keyboard(63, 63) == 0);
+        check("a hidden keyboard covers nothing", SafeInsets.keyboard(0, 63) == 0);
+        check("a docked keyboard covers a window with no bars at its bottom", SafeInsets.keyboard(700, 0) == 700);
+
         // API 30+: landscape with hidden status bar and left camera cutout
         // where getInsets(systemBars() | displayCutout()) drops the cutout.
         same("API 30+ landscape hidden status bar, left cutout",

@@ -1303,6 +1303,20 @@ pub enum MountItem {
         /// The properties (replace the previous ones).
         props: Box<ViewProps>,
     },
+    /// Which way views are laid out, for GTK and AppKit, which order Tab
+    /// along a row by a view's direction. Sent on Linux and macOS alone,
+    /// once a batch and after the items that make the views, and only for a
+    /// view that cannot be taken to go as the view it shows in: one with a
+    /// `direction`, what shows apart from the view it is in (a dialog, an
+    /// overlay, a `position: fixed` view), and a right-to-left list that is
+    /// not mirrored.
+    ///
+    /// Each is the view; right to left (`Some(true)`), left to right, or as
+    /// the view it shows in (`None`, again); and whether its own children go
+    /// from the left also right to left, unlike what they hold (the cells of
+    /// a list that is not mirrored).
+    #[doc(hidden)]
+    Directions(Vec<(NodeId, Option<bool>, bool)>),
     /// Change the accessibility label of a view whose [`ViewProps`] were
     /// mounted before, and nothing else: a label following app state
     /// changes alone, so the rest is not sent again.

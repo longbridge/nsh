@@ -1243,6 +1243,21 @@ pub trait MountSink: Send + 'static {
         false
     }
 
+    /// [`Self::decode_icons`] is to be called.
+    #[doc(hidden)]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn needs_icons(&self) -> bool {
+        false
+    }
+
+    /// Called on the engine's thread before the batch that shows `icons`
+    /// ([`Core::mounted_icons`]) is submitted, when it shows any: a platform
+    /// that has them decoded now shows them in the batch's frame, and not
+    /// one or more after the text beside them.
+    #[doc(hidden)]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn decode_icons(&self, _icons: Vec<nsh_core::image::Request>) {}
+
     /// Include the states views show as parts of a control
     /// ([`nsh_core::MountItem::ProjectStates`]): for a platform that marks
     /// a list's highlighted option itself, as a terminal does.
@@ -3222,7 +3237,8 @@ pub struct Engine {
     panicked: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Serializes shutdown with the embedding app's sends.
     host: HostChannel,
-    /// Interrupts running JS when the engine stops.
+    /// Interrupts running JS and cuts the turn under way short when the
+    /// engine stops.
     stop: Arc<std::sync::atomic::AtomicBool>,
     /// The app has quit listeners (`on_app_quit`, `Application.on("quit")`):
     /// a drop gives them [`QUIT_TIMEOUT`] before interrupting JS. So it does
@@ -3977,6 +3993,7 @@ impl<M: TextEngine + 'static> Driver<M> {
         // the UI scale (`Core::set_ui_scale`).
         let app_env = config.environment.at_ui_scale();
         let mut core = Core::new(text_engine.clone(), config.viewport / app_env.ui_scale);
+        core.set_stop_flag(stop.clone());
         core.set_ui_scale(app_env.ui_scale);
         // Explicit `<Window>` scenes default to `"platform"` (Windows and
         // Linux quit when the last window closes; macOS stays in the Dock),
@@ -4218,6 +4235,7 @@ impl<M: TextEngine + 'static> Driver<M> {
         let js_appearance = core.appearance();
         let state = State {
             core,
+            stop: stop.clone(),
             late_fonts,
             published_content_height: None,
             js_tokens,
@@ -5592,6 +5610,10 @@ fn register_asset_font<M: TextEngine>(
 
 struct State<M: TextEngine> {
     core: Core<M>,
+    /// Set by the dropping [`Engine`], whose thread waits for this one: the
+    /// texts left are not typeset and nothing more is shown. The app's
+    /// handlers and calls into Rust still run.
+    stop: Arc<std::sync::atomic::AtomicBool>,
     /// Fonts registered for the app that waited for the WOFF decoder and
     /// then failed, to report ([`State::report_late_fonts`]).
     late_fonts: LateFontErrors,
@@ -6513,6 +6535,10 @@ impl<M: TextEngine> State<M> {
         more
     }
 
+    fn stopping(&self) -> bool {
+        self.stop.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     fn commit(&mut self, script: Option<&Script>) -> Option<MountBatch> {
         // Timed for the performance monitor and the trace only. The paced
         // binds below keep their own clock: it bounds them.
@@ -6534,7 +6560,7 @@ impl<M: TextEngine> State<M> {
         // and what waits from earlier turns comes once a display frame: the
         // turns between two frames (timers, the main thread's messages)
         // commit only what they change.
-        let frame = std::mem::take(&mut self.frame_turn) || startup;
+        let mut frame = (std::mem::take(&mut self.frame_turn) || startup) && !self.stopping();
         if startup {
             self.core.begin_startup_mount_turn();
         } else {
@@ -6687,14 +6713,40 @@ impl<M: TextEngine> State<M> {
             if reapplied {
                 apply_environment(script, self, self.environment);
             }
-            // Only a display frame binds overscan (the loop above), so a
-            // turn between frames does not go round for it.
-            let more_paced =
-                frame && script.is_some() && paced.left() && self.core.has_paced_list_binds();
             // What waited for the app's answer to the events just taken runs
             // in the next round, once JS has handled them, and shows in this
             // batch.
             let answers = self.core.has_due_answers();
+            if self.stopping() {
+                // The rounds go on for the app, which may be saving: a
+                // call's reply leads to its next one. It makes no more rows,
+                // and does not hear what follows from texts without their
+                // sizes.
+                self.binds.clear();
+                frame = false;
+                self.events.retain(|event| {
+                    !matches!(
+                        event,
+                        JsEvent::Rows(_)
+                            | JsEvent::LayoutListener { .. }
+                            | JsEvent::Event(
+                                _,
+                                EventKind::Layout
+                                    | EventKind::TextLayout
+                                    | EventKind::ContentSizeChange
+                                    | EventKind::LoadMore
+                                    | EventKind::LoadMoreAtStart
+                                    | EventKind::ViewableItemsChange
+                                    | EventKind::Prefetch,
+                                _,
+                            )
+                    )
+                });
+            }
+            // Only a display frame binds overscan (the loop above), so a
+            // turn between frames does not go round for it.
+            let more_paced =
+                frame && script.is_some() && paced.left() && self.core.has_paced_list_binds();
             if self.binds.is_empty()
                 && self.events.is_empty()
                 && !posted
@@ -6765,6 +6817,19 @@ impl<M: TextEngine> State<M> {
 
     /// Publishes the settled turn, even when only its content height changed.
     fn submit_mount(&mut self, sink: &dyn MountSink, batch: Option<MountBatch>) -> bool {
+        // Laid out without its texts: the last frame stays.
+        if self.stopping() {
+            return false;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(batch) = &batch
+            && sink.needs_icons()
+        {
+            let icons = self.core.mounted_icons(batch);
+            if !icons.is_empty() {
+                sink.decode_icons(icons);
+            }
+        }
         if sink.needs_content_height() {
             // In the platform's points, as the batch's frames.
             let scale = self.core.ui_scale();
@@ -6985,6 +7050,7 @@ fn apply_environment<M: TextEngine>(
     }
     if scaled {
         reapply_insets(script, state, env.ui_scale);
+        reapply_title_bars(script, state, env.ui_scale);
     }
 }
 
@@ -6999,6 +7065,9 @@ struct ScreenLengths {
     roots: Vec<(NodeId, Size<Points>, EdgeInsets)>,
     /// The insets screens and modals last reported (`EventKind::Insets`).
     insets: Vec<(NodeId, EdgeInsets)>,
+    /// The title bar areas of the windows of the app's own
+    /// (`WindowEvent::TitleBar`); the main window's is the environment's.
+    title_bars: Vec<(NodeId, nsh_core::Edges<Points>)>,
     /// The area overlays are placed in ([`EngineControl::set_overlay_area`]).
     overlay_area: Option<Option<nsh_core::Bounds<Points>>>,
     /// The other roots' overlay areas and rooms.
@@ -7045,6 +7114,28 @@ fn reapply_insets<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, 
             && state.core.listens(id, EventKind::Insets)
         {
             script.dispatch_event(id, EventKind::Insets, &payload);
+        }
+    }
+}
+
+/// Re-delivers the title bar area each window of the app's own last
+/// reported, converted to the new UI scale `scale`.
+fn reapply_title_bars<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, scale: f32) {
+    // The windows closed since go here, not with each commit's deletions: a
+    // scale change is rare.
+    let core = &state.core;
+    state
+        .screen
+        .title_bars
+        .retain(|&(id, _)| core.window_open(id));
+    for &(id, raw) in &state.screen.title_bars {
+        let area = raw.map(|e| *e / scale);
+        let event = nsh_core::desktop::WindowEvent::TitleBar(area);
+        let payload = EventPayload::Window(Box::new(event));
+        if !state.core.component_event(id, EventKind::Window, &payload)
+            && let Some(script) = script
+        {
+            script.dispatch_event(id, EventKind::Window, &payload);
         }
     }
 }
@@ -7098,6 +7189,14 @@ fn to_app_points(message: &mut Message, s: f32, screen: &mut ScreenLengths) {
                 }
             }
         }
+        Message::Event(id, EventKind::Window, EventPayload::Window(event), _) => {
+            if let nsh_core::desktop::WindowEvent::TitleBar(area) = &**event {
+                match screen.title_bars.iter_mut().find(|r| r.0 == *id) {
+                    Some(entry) => entry.1 = *area,
+                    None => screen.title_bars.push((*id, *area)),
+                }
+            }
+        }
         Message::OverlayArea(area) => screen.overlay_area = Some(*area),
         Message::RootOverlayArea(id, area) => {
             match screen.root_overlays.iter_mut().find(|r| r.0 == *id) {
@@ -7146,8 +7245,8 @@ fn to_app_points(message: &mut Message, s: f32, screen: &mut ScreenLengths) {
         | Message::PressOnNative(_, page) => point(page),
         Message::ScreenHeader(_, height) => *height = height.map(|h| h / s),
         // The environment is converted as a whole ([`apply_environment`]);
-        // displays and windows are in the screen's points; animation
-        // values are the app's.
+        // displays are in the screen's points; animation values are the
+        // app's.
         _ => {}
     }
 }
@@ -10469,7 +10568,7 @@ mod engine_thread_lost_tests {
     use std::{
         sync::{
             Arc,
-            atomic::{AtomicBool, Ordering},
+            atomic::{AtomicBool, AtomicUsize, Ordering},
         },
         time::{Duration, Instant},
     };
@@ -10514,6 +10613,77 @@ mod engine_thread_lost_tests {
     #[component]
     fn Label() -> impl IntoElement {
         view().child(text("hi"))
+    }
+
+    /// Takes a while over each text, as a platform's engine does over a long
+    /// one, and counts them.
+    struct SlowText {
+        inner: ApproxTextEngine,
+        typeset: Arc<AtomicUsize>,
+    }
+
+    impl TextEngine for SlowText {
+        type Prepared = <ApproxTextEngine as TextEngine>::Prepared;
+
+        fn prepare(&self, text: &AttributedText) -> Self::Prepared {
+            if !text.text.is_empty() {
+                self.typeset.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            self.inner.prepare(text)
+        }
+
+        fn measure(&self, prepared: &Self::Prepared, max_width: Option<Points>) -> Size<Points> {
+            self.inner.measure(prepared, max_width)
+        }
+
+        fn layout(&self, prepared: &Self::Prepared, size: Size<Points>) -> TextLayout {
+            self.inner.layout(prepared, size)
+        }
+    }
+
+    struct CountingSink(Arc<AtomicUsize>);
+
+    impl MountSink for CountingSink {
+        fn submit(&self, _: MountBatch) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    const TEXTS: usize = 1000;
+
+    #[component]
+    fn ManyTexts() -> impl IntoElement {
+        view().children((0..TEXTS).map(|i| text(format!("text {i}"))))
+    }
+
+    /// The main thread waits for the engine as it drops it: the texts the
+    /// turn under way has left are not typeset, and the frame without them
+    /// is not shown.
+    #[test]
+    fn dropping_the_engine_does_not_wait_for_the_texts_left_to_typeset() {
+        let typeset = Arc::new(AtomicUsize::new(0));
+        let submitted = Arc::new(AtomicUsize::new(0));
+        let count = typeset.clone();
+        let engine = Engine::start(
+            EngineConfig::new(App::Rust(Root::of::<ManyTexts>())),
+            || SlowText {
+                inner: ApproxTextEngine,
+                typeset: count,
+            },
+            CountingSink(submitted.clone()),
+        )
+        .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while typeset.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(typeset.load(Ordering::SeqCst) > 0, "no text was typeset");
+        drop(engine);
+        let typeset = typeset.load(Ordering::SeqCst);
+        assert!(typeset < TEXTS / 2, "typeset {typeset} of {TEXTS} texts");
+        assert_eq!(submitted.load(Ordering::SeqCst), 0, "showed the frame");
     }
 
     /// A panic ends the engine thread instead of leaving it dead under a

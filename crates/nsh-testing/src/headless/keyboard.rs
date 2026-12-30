@@ -34,7 +34,8 @@ use nsh_core::{
     tailwind::state::FOCUSED,
 };
 
-use super::Headless;
+use super::{FocusBefore, Headless};
+use crate::screen::{Screen, WindowFocus};
 
 impl Headless {
     /// The steps `keyboard.down(<keys>)` / `keyboard.up(<keys>)`: holds or
@@ -528,11 +529,7 @@ impl Headless {
         });
         // The window the key is pressed in: the focused one, as the
         // desktops match their bindings.
-        let window = self
-            .windows
-            .as_ref()
-            .and_then(|w| w.focused())
-            .unwrap_or(ROOT_ID);
+        let window = self.screen.key_window();
         // A focus the newest modal covers (a popup gave it back to its
         // trigger under a dialog) has no keys of its own, as on macOS.
         let mut focus = KeyFocus::default();
@@ -710,15 +707,20 @@ impl Headless {
     /// ([`crate::screen::Screen::tab_stops`]), around from the last; with
     /// a dialog shown over the window of the focus, among the dialog's
     /// stops only ([`crate::screen::Screen::focus_scope`]), as the
-    /// platforms keep it there.
+    /// platforms keep it there. It stays in the window the keys go to.
     fn tab(&mut self, back: bool) {
-        let current = self.screen.focused().or(self.screen.key_focus());
+        let window = self.screen.key_window();
+        let current = self.screen.focus_in(window).current();
         let mut stops = self.screen.tab_stops();
+        stops.retain(|&id| self.screen.focus_window(id) == window);
         // A modal that took the focus leaves none: Tab goes to its stops,
         // the ones it keeps the keyboard to, still.
         let scope = match current {
             Some(id) => self.screen.focus_scope(self.screen.window_of(id)),
-            None => self.screen.newest_modal(),
+            None => self
+                .screen
+                .newest_modal()
+                .filter(|&modal| self.screen.focus_window(modal) == window),
         };
         if let Some(scope) = scope {
             stops.retain(|&id| self.screen.within(id, scope));
@@ -740,26 +742,34 @@ impl Headless {
         )
     }
 
-    /// The batch just applied presented modals, `before` the input or Tab
-    /// stop that had the keyboard focus before it: each modal remembers
-    /// it when it is under the modal, in its window, and the focus leaves
-    /// it, as on the platforms (a Return pressed meanwhile presses nothing
-    /// under the modal).
-    pub(super) fn modals_presented(&mut self, before: Option<NodeId>) {
+    /// The batch just applied presented modals, `before` the focus of each
+    /// window before it: each modal remembers its window's when it is under
+    /// the modal, and the focus leaves it, as on the platforms (a Return
+    /// pressed meanwhile presses nothing under the modal).
+    pub(super) fn modals_presented(&mut self, before: &[(NodeId, WindowFocus)]) {
         if !self.modals_scope_focus() {
             return;
         }
         for modal in self.screen.presenting() {
-            if self.focus_before.iter().any(|(m, _)| *m == modal) {
+            if self.focus_before.iter().any(|b| b.modal == modal) {
                 continue;
             }
-            let window = self.screen.window_of(modal);
-            let under = before.filter(|&view| {
-                !self.screen.within(view, modal) && self.screen.window_of(view) == window
+            let window = self.screen.focus_window(modal);
+            let under = before
+                .iter()
+                .find(|(root, _)| *root == window)
+                .and_then(|(_, focus)| focus.current())
+                .filter(|&view| {
+                    !self.screen.within(view, modal)
+                        && self.screen.window_of(view) == self.screen.window_of(modal)
+                });
+            self.focus_before.push(FocusBefore {
+                modal,
+                window,
+                view: under,
             });
-            self.focus_before.push((modal, under));
-            if under.is_some() && self.screen.focused().or(self.screen.key_focus()) == under {
-                self.move_focus(None);
+            if under.is_some() && self.screen.focus_in(window).current() == under {
+                self.move_focus_in(window, None);
             }
         }
     }
@@ -773,18 +783,25 @@ impl Headless {
     pub(super) fn modals_closed(&mut self) {
         let mut i = 0;
         while i < self.focus_before.len() {
-            let (modal, before) = self.focus_before[i];
+            let FocusBefore {
+                modal,
+                window,
+                view: before,
+            } = self.focus_before[i];
             if self.screen.in_tree(modal) {
                 i += 1;
                 continue;
             }
             self.focus_before.remove(i);
-            for (_, newer) in &mut self.focus_before[i..] {
-                if newer.is_some_and(|view| self.screen.within(view, modal)) {
-                    *newer = before;
+            for newer in &mut self.focus_before[i..] {
+                if newer
+                    .view
+                    .is_some_and(|view| self.screen.within(view, modal))
+                {
+                    newer.view = before;
                 }
             }
-            let current = self.screen.focused().or(self.screen.key_focus());
+            let current = self.screen.focus_in(window).current();
             let fell = current
                 .is_none_or(|view| self.screen.within(view, modal) || !self.screen.in_tree(view));
             if !fell {
@@ -801,7 +818,7 @@ impl Headless {
                         || self.screen.tab_stops().contains(&view))
             });
             if back.is_some() || current.is_some() {
-                self.move_focus(back);
+                self.move_focus_in(window, back);
             }
         }
     }
@@ -812,9 +829,16 @@ impl Headless {
     /// hears its blur and loses its `focus:` state, and with it what the
     /// focus showed (a tooltip). Nothing gets it instead.
     pub(super) fn leave_covered_pages(&mut self) {
-        let current = self.screen.focused().or(self.screen.key_focus());
-        if current.is_some_and(|id| self.screen.on_covered_page(id)) {
-            self.move_focus(None);
+        self.leave_where(Screen::on_covered_page);
+    }
+
+    /// The keyboard focus of each window leaves the view that has it when
+    /// `leaves` says so of that view.
+    fn leave_where(&mut self, leaves: impl Fn(&Screen, NodeId) -> bool) {
+        for (window, focus) in self.screen.focuses() {
+            if focus.current().is_some_and(|id| leaves(&self.screen, id)) {
+                self.move_focus_in(window, None);
+            }
         }
     }
 
@@ -823,10 +847,7 @@ impl Headless {
     /// that turns disabled: the view hears its blur. Nothing gets it
     /// instead.
     pub(super) fn leave_disabled_views(&mut self) {
-        let current = self.screen.focused().or(self.screen.key_focus());
-        if current.is_some_and(|id| self.screen.in_disabled_view(id)) {
-            self.move_focus(None);
-        }
+        self.leave_where(Screen::in_disabled_view);
     }
 
     /// The keyboard focus in a view the batch hid (`visibility: hidden` or
@@ -842,10 +863,7 @@ impl Headless {
         {
             return;
         }
-        let current = self.screen.focused().or(self.screen.key_focus());
-        if current.is_some_and(|id| self.screen.in_hidden_view(id)) {
-            self.move_focus(None);
-        }
+        self.leave_where(Screen::in_hidden_view);
     }
 
     /// The scroll views around `id`, which the keyboard focus reached,
@@ -860,17 +878,14 @@ impl Headless {
             ) else {
                 continue;
             };
-            // Between the content insets, where bars may float; the browser
-            // host keeps no room for them.
-            let inset = match self.environment.os {
-                Os::Web => Default::default(),
-                _ => scroll.behavior.content_inset,
-            };
-            let (start, len, dim, offset) = if scroll.horizontal {
+            // Between the content insets, where bars may float.
+            let inset = self.screen.scroll_room(view);
+            let (start, len, clear, whole, offset) = if scroll.horizontal {
                 (
                     target.origin.x - viewport.origin.x - inset.left,
                     target.size.width,
                     viewport.size.width - inset.left - inset.right,
+                    viewport.size.width,
                     scroll.x,
                 )
             } else {
@@ -878,10 +893,11 @@ impl Headless {
                     target.origin.y - viewport.origin.y - inset.top,
                     target.size.height,
                     viewport.size.height - inset.top - inset.bottom,
+                    viewport.size.height,
                     scroll.y,
                 )
             };
-            let delta = nsh_core::scroll::reveal_focus_delta(start, start + len, dim);
+            let delta = focus_delta(start, start + len, clear, whole);
             let (first, last) = self.screen.scroll_range(view);
             let to = (offset + delta).clamp(first, last);
             if (to - offset).abs() >= Points(0.5) {
@@ -890,8 +906,18 @@ impl Headless {
         }
     }
 
-    /// Moves the keyboard focus to `to` (an input or a view), telling
-    /// the view it leaves and the one it reaches.
+    /// Moves the keyboard focus to `to` (an input or a view) in its
+    /// window, or off what has it in the window the keys go to.
+    pub(super) fn move_focus(&mut self, to: Option<NodeId>) {
+        let window = match to {
+            Some(id) => self.screen.focus_window(id),
+            None => self.screen.key_window(),
+        };
+        self.move_focus_in(window, to);
+    }
+
+    /// Moves the keyboard focus of `window` to `to` (an input or a view in
+    /// it), telling the view it leaves and the one it reaches.
     ///
     /// The view it reaches reports its `focus:` state before the one it
     /// leaves: the engine may commit between the two messages, and the
@@ -899,19 +925,18 @@ impl Headless {
     /// a blur of a view that no longer has it as nothing, so the move is
     /// one change of `focus-within` however the commits fall (a blur
     /// first could leave the views both chains share for a commit).
-    pub(super) fn move_focus(&mut self, to: Option<NodeId>) {
-        let from = self.screen.focused().or(self.screen.key_focus());
+    pub(super) fn move_focus_in(&mut self, window: NodeId, to: Option<NodeId>) {
+        let from = self.screen.focus_in(window).current();
         if from == to {
             return;
         }
-        self.screen.set_focused(None);
-        self.screen.set_key_focus(None);
+        let (input, view) = match to {
+            Some(new) if self.screen.input(new).is_some() => (to, None),
+            _ => (None, to),
+        };
+        self.screen
+            .set_focus_in(window, WindowFocus { input, view });
         if let Some(new) = to {
-            if self.screen.input(new).is_some() {
-                self.screen.set_focused(Some(new));
-            } else {
-                self.screen.set_key_focus(Some(new));
-            }
             self.set_focused_state(new, true);
         }
         if let Some(old) = from {
@@ -925,18 +950,38 @@ impl Headless {
     }
 
     /// The app moved the focus (`focus()`, `blur()`) in `batch`, applied
-    /// with input `focused` focused before it: platforms tell the views as
-    /// when the user moves it. The screen applied the calls on inputs; a
-    /// call on a view that takes presses moves the keyboard focus to it as
+    /// with `before` the focus of each window before it: platforms tell the
+    /// views as when the user moves it. The screen applied the calls on
+    /// inputs; a call on a view that takes presses moves the keyboard focus to it as
     /// Tab does on the desktops (the batch's last call counts), on every
     /// platform: iOS makes the view first responder and Android focuses
     /// it, for a hardware keyboard, though Tab here stops only at inputs
     /// there.
-    pub(super) fn focus_calls(&mut self, batch: &MountBatch, focused: Option<NodeId>) {
-        let now = self.screen.focused();
+    pub(super) fn focus_calls(&mut self, batch: &MountBatch, before: &[(NodeId, WindowFocus)]) {
+        let mut windows: Vec<NodeId> = before.iter().map(|(root, _)| *root).collect();
+        for (root, _) in self.screen.focuses() {
+            if !windows.contains(&root) {
+                windows.push(root);
+            }
+        }
+        for window in windows {
+            let focused = before
+                .iter()
+                .find(|(root, _)| *root == window)
+                .and_then(|(_, focus)| focus.input);
+            self.focus_calls_in(window, batch, focused);
+        }
+    }
+
+    /// [`Self::focus_calls`] in one window, with input `focused` focused
+    /// before the batch.
+    fn focus_calls_in(&mut self, window: NodeId, batch: &MountBatch, focused: Option<NodeId>) {
+        let WindowFocus {
+            input: now,
+            view: mut key,
+        } = self.screen.focus_in(window);
         if now != focused {
             // As in `move_focus`: the view the focus reaches reports first.
-            let key = now.and_then(|_| self.screen.key_focus());
             if let Some(new) = now {
                 self.set_focused_state(new, true);
             }
@@ -949,8 +994,14 @@ impl Headless {
             }
             if let Some(new) = now {
                 // The pressable that had the keyboard focus loses it.
-                if let Some(key) = key {
-                    self.screen.set_key_focus(None);
+                if let Some(key) = key.take() {
+                    self.screen.set_focus_in(
+                        window,
+                        WindowFocus {
+                            input: now,
+                            view: None,
+                        },
+                    );
                     self.set_focused_state(key, false);
                     self.send(key, EventKind::Blur, EventPayload::None);
                 }
@@ -958,7 +1009,6 @@ impl Headless {
                 self.select_on_focus(new);
             }
         }
-        let mut key = self.screen.key_focus();
         let mut to = None;
         for item in &batch.items {
             let (id, command) = match item {
@@ -975,13 +1025,17 @@ impl Headless {
             };
             match command {
                 Command::Focus | Command::FocusInPlace
-                    if self.screen.input(id).is_some() && !self.screen.in_disabled_view(id) =>
+                    if self.screen.input(id).is_some()
+                        && !self.screen.in_disabled_view(id)
+                        && self.screen.focus_window(id) == window =>
                 {
                     to = None;
                     key = None;
                 }
                 Command::Focus | Command::FocusInPlace
-                    if id != ROOT_ID && self.screen.accepts_key_focus(id) =>
+                    if id != ROOT_ID
+                        && self.screen.accepts_key_focus(id)
+                        && self.screen.focus_window(id) == window =>
                 {
                     to = Some(Some(id));
                     key = Some(id);
@@ -991,7 +1045,13 @@ impl Headless {
                 Command::Blur
                     if id != ROOT_ID && key == Some(id) && !self.screen.within(id, ROOT_ID) =>
                 {
-                    self.screen.set_key_focus(None);
+                    self.screen.set_focus_in(
+                        window,
+                        WindowFocus {
+                            input: now,
+                            view: None,
+                        },
+                    );
                     self.set_focused_state(id, false);
                     to = None;
                     key = None;
@@ -1004,7 +1064,7 @@ impl Headless {
             }
         }
         if let Some(to) = to {
-            self.move_focus(to);
+            self.move_focus_in(window, to);
         }
     }
 
@@ -1086,11 +1146,7 @@ impl Headless {
     /// without delivering hardware keys to application shortcuts.
     fn soft_edit_binding(&self, keys: &str) -> Result<bool, String> {
         let stroke = Keystroke::parse(keys, self.environment.os).map_err(|e| e.to_string())?;
-        let window = self
-            .windows
-            .as_ref()
-            .and_then(|w| w.focused())
-            .unwrap_or(ROOT_ID);
+        let window = self.screen.key_window();
         let binding = self.screen.keymap().and_then(|map| {
             map.bindings().iter().rev().find(|binding| {
                 binding.for_focus
@@ -1135,6 +1191,25 @@ impl Headless {
             count: input.count,
         };
         self.report_edit(id, payload);
+    }
+}
+
+/// How far a scroll view moves along its axis for the focused span
+/// `[start, end)`, counted from the content inset before it: `clear` is what
+/// the insets leave of the `viewport`. The rule is that of
+/// `nsh_core::scroll::reveal`, which moves the desktops' views.
+fn focus_delta(start: Points, end: Points, clear: Points, viewport: Points) -> Points {
+    use nsh_core::scroll::{reveal_delta, reveal_focus_delta};
+    const ROUNDING: Points = Points(0.5);
+    let len = end - start;
+    if clear <= Points(0.0) || len <= clear + ROUNDING || len > viewport + ROUNDING {
+        reveal_focus_delta(start, end, clear)
+    } else if start < Points(0.0) {
+        // From the other end; only inwards, as a move back for the margin
+        // would hide some of it.
+        Points(0.0) - reveal_delta(clear - end, clear - start, clear).max(Points(0.0))
+    } else {
+        reveal_delta(start, end, clear).max(Points(0.0))
     }
 }
 

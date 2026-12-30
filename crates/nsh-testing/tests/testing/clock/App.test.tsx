@@ -74,6 +74,15 @@ test("waitFor moves a manual clock until what it waits for shows", async () => {
   expect(app.shows("Ticks: 10")).toBe(true);
 });
 
+test("waitFor stops the clock as an animation brings what it waits for on screen", async () => {
+  const app = await open("./App.tsx", { clock: {} });
+  await app.press("Slide");
+  expect(app.shows("Banner")).toBe(false);
+  await app.waitFor("Banner", { timeout: 8000 });
+  // The app itself renders nothing until its second tick.
+  expect(app.shows("Ticks: 1")).toBe(true);
+});
+
 test("a wait moves a manual clock by its timeout at most", async () => {
   const app = await open("./App.tsx", { clock: {} });
   await expect(() => app.waitFor("Ticks: 100", { timeout: 2000 })).rejects.toMatchObject({ code: "ETIMEDOUT" });

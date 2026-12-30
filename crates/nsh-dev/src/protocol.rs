@@ -34,6 +34,18 @@ pub const PROTOCOL_VERSION: u32 = 2;
 /// WebSocket endpoint path.
 pub const WS_PATH: &str = "/ws";
 
+/// The query parameter that carries the app's token in the URL a host on
+/// another machine connects to (`ws://<address>/ws?token=<token>`): a server
+/// that needs one refuses the handshake without it.
+pub const HOST_TOKEN_QUERY: &str = "token";
+
+/// A dev server's `url` as a host shows or logs it: without the query, whose
+/// [`HOST_TOKEN_QUERY`] a screenshot or a recording would give away.
+#[doc(hidden)]
+pub fn shown_url(url: &str) -> &str {
+    url.split_once('?').map_or(url, |(address, _)| address)
+}
+
 /// The endpoint `nsh test --attach` connects to (WebSocket), on loopback
 /// only ([`AttachRequest`]).
 pub const ATTACH_PATH: &str = "/attach";
@@ -1088,7 +1100,10 @@ pub enum TestStep {
     /// Waits until a view matches, or none does (`app.waitFor`). On a
     /// manual clock ([`TestEnvironment::clock`]) the wait moves it, a
     /// display frame at a time, looking after each frame, by `timeout_ms`
-    /// at most, and fails once as much real time passed too.
+    /// at most, and fails once as much real time passed too. With a
+    /// `timeout_ms` of 0 it is one look: `app.waitFor` takes those, with
+    /// [`TestStep::NextChange`] or [`TestStep::NextFrame`] between two, so
+    /// the test's other steps take their turn.
     WaitFor {
         /// The view.
         selector: String,
@@ -1098,15 +1113,15 @@ pub enum TestStep {
         gone: bool,
     },
     /// Waits for the next batch, `timeout_ms` at most: what polling a
-    /// condition waits for between looks (`app.waitUntil`).
+    /// condition waits for between looks (`app.waitFor`, `app.waitUntil`).
     NextChange {
         /// Milliseconds at most.
         timeout_ms: u64,
     },
     /// What polling a condition waits for between looks on a manual clock
-    /// (`app.waitUntil`): moves the clock by `ms` (a display frame), then
-    /// waits for the next batch a moment; as [`TestStep::NextChange`] on
-    /// the system's clock.
+    /// (`app.waitFor`, `app.waitUntil`): moves the clock by `ms` (a display
+    /// frame), then waits for the next batch a moment; as
+    /// [`TestStep::NextChange`] on the system's clock.
     NextFrame {
         /// Milliseconds the clock moves by.
         ms: u64,
@@ -1270,6 +1285,11 @@ pub enum SceneQuery {
     /// The scroll views around view `id`, innermost first.
     ScrollAncestors {
         /// The view.
+        id: u32,
+    },
+    /// Whether a gesture on this scroll view settles on a page or a snap point.
+    ScrollSnaps {
+        /// The scroll view.
         id: u32,
     },
     /// The views inside scroll view `id` that take a finger's drag
@@ -1766,6 +1786,13 @@ impl From<log::Level> for LogLevel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_shown_url_has_no_token() {
+        let shown = "ws://192.168.1.20:8790/ws";
+        assert_eq!(shown_url(shown), shown);
+        assert_eq!(shown_url(&format!("{shown}?{HOST_TOKEN_QUERY}=ab")), shown);
+    }
 
     #[test]
     fn legacy_bundles_have_no_scheme_claims_and_new_claims_round_trip() {

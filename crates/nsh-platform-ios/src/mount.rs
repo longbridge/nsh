@@ -6,6 +6,7 @@ use std::{
     ptr::NonNull,
     rc::Rc,
     sync::Arc,
+    time::Duration,
 };
 
 use block2::RcBlock;
@@ -673,17 +674,36 @@ struct AppliedDynamic {
     shader_args: Vec<(u16, AnimationValue)>,
 }
 
-/// A removed view that animates out (a layout animation's `delete`) before it
-/// leaves its superview. JS releases what it removes at once, so the batch
-/// that starts the animation usually deletes the whole subtree too: what is
-/// deleted in it stays, drawing as it did, until the animation ends.
+/// A removed view that animates out (a layout animation's `delete`, a modal
+/// UIKit dismisses) before it leaves its superview. JS releases what it
+/// removes at once, so the batch that starts the animation usually deletes
+/// the whole subtree too: what is deleted in it stays, drawing as it did,
+/// until the animation ends. So does a page the app takes out of a stack
+/// while it shows ([`LeavingPage`]).
 struct Leaving {
     id: NodeId,
     view: Retained<UIView>,
     /// Tells its end from that of an earlier removal of the same view.
     run: u64,
+    /// The modal it is the content of: it ends once that one is gone
+    /// ([`Mounter::drop_gone_modals`]).
+    modal: Option<Retained<crate::navigation::ModalController>>,
     /// The nodes deleted in it since, itself among them.
     deleted: Vec<(NodeId, Box<Slot>)>,
+    /// It is a page: UIKit moves it out, and the end of that is its end.
+    page: Option<LeavingPage>,
+}
+
+/// What tells the end of a removed page ([`Mounter::settle_pages`]).
+struct LeavingPage {
+    /// The stack that showed it, or the collapsed split: whose change may
+    /// wait for a running transition.
+    key: NodeId,
+    nav: Retained<crate::navigation::NavController>,
+    /// Its header's items, which show in the navigation bar.
+    items: Vec<Retained<UIView>>,
+    /// The end of a running transition settles it again.
+    waits: bool,
 }
 
 struct Slot {
@@ -924,6 +944,8 @@ pub(crate) struct Mounter {
     /// what reads its height) may still come: the content moves once it
     /// came ([`Mounter::keyboard_settled`]).
     keyboard_pending: bool,
+    /// Where the keyboard is, for the pages of web views.
+    web_keyboard: Rc<crate::web::KeyboardEdge>,
     /// Animates the frames, insertions and removals of the current batch.
     layout_animation: Option<LayoutAnimation>,
     /// How the content of a view follows its next frame
@@ -977,6 +999,11 @@ pub(crate) struct Mounter {
     /// after the batch's pushes and pops, and after any transition under
     /// way (a turn started during a push can make UIKit cancel the push).
     orientations: Option<u8>,
+    /// What it asks of the controllers around the view, with the view's
+    /// earlier apps.
+    asked: Option<crate::system::Asked>,
+    /// What the last of them left that this one has not answered yet.
+    left: crate::system::Left,
     /// Whether applying them waits for a transition to end.
     orientations_waiting: bool,
     /// Screens whose header changed in the current batch.
@@ -1086,6 +1113,15 @@ pub(crate) struct Mounter {
     mtm: MainThreadMarker,
 }
 
+/// Ends the press `recognizer` follows, if it is one, without a press.
+fn end_press(recognizer: &UIGestureRecognizer) {
+    if recognizer.downcast_ref::<PressRecognizer>().is_some() && recognizer.isEnabled() {
+        // Turning a recognizer off cancels its gesture.
+        recognizer.setEnabled(false);
+        recognizer.setEnabled(true);
+    }
+}
+
 impl Mounter {
     pub(crate) fn new(
         mtm: MainThreadMarker,
@@ -1164,6 +1200,7 @@ impl Mounter {
             avoiding: None,
             panned: None,
             keyboard_pending: false,
+            web_keyboard: Rc::default(),
             layout_animation: None,
             frame_content: None,
             carried: Vec::new(),
@@ -1190,6 +1227,8 @@ impl Mounter {
             bottom_bar_dirty: false,
             deferred_stacks: Vec::new(),
             orientations: None,
+            asked: None,
+            left: Default::default(),
             orientations_waiting: false,
             dirty_headers: Vec::new(),
             following_scroll: Vec::new(),
@@ -1231,6 +1270,43 @@ impl Mounter {
         self.handoff.get_or_insert_default();
     }
 
+    /// Asks the controllers around the view as its apps before did, with
+    /// `asked`. What the last one left applies until the first batch (or the
+    /// error that comes instead) says what this app wants, or gives it back.
+    pub(crate) fn ask_as(&mut self, asked: crate::system::Asked) {
+        self.left = asked.app_started();
+        self.asked = Some(asked);
+    }
+
+    /// Gives back what the view's app before left and this one did not ask
+    /// for in its first batch.
+    pub(crate) fn give_back_left(&mut self) {
+        if self.left == Default::default() {
+            return;
+        }
+        let left = std::mem::take(&mut self.left);
+        if left.orientations && self.orientations.is_none() {
+            self.orientations = Some(0);
+        }
+        if let Some(asked) = self.asked.clone()
+            && let Some(root) = self.ui_view(nsh_core::ROOT_ID)
+        {
+            if left.appearance {
+                Self::with_app_appearance(&root, || asked.give_back_appearance(&root));
+            }
+            if left.status_bar {
+                asked.give_back_status_bar(&root);
+            }
+        }
+    }
+
+    fn with_app_appearance(root: &UIView, apply: impl FnOnce()) {
+        match root.downcast_ref::<crate::surface::RootView>() {
+            Some(root) => root.with_app_appearance(apply),
+            None => apply(),
+        }
+    }
+
     /// Measures the surface's frames and commits with a performance
     /// monitor ([`crate::fps`]) from now on.
     pub(crate) fn measure(&mut self) {
@@ -1260,8 +1336,12 @@ impl Mounter {
     fn apply_batch(&mut self, batch: MountBatch) {
         let initial_inputs = initial_input_layouts(&batch.items);
         let previews = crate::system_context_menu::active_previews();
+        if !self.modal_attached.is_empty() {
+            self.keep_leaving_modals(&batch.items);
+        }
         let mut animation_changed = false;
         let mut backdrop_changed = false;
+        self.keep_leaving_pages(&batch.items);
         for item in batch.items {
             backdrop_changed = backdrop_changed || self.affects_backdrop(&item);
             if let Some(previews) = previews.as_ref() {
@@ -1286,6 +1366,7 @@ impl Mounter {
         self.stale_values.clear();
         self.finish_navigation();
         self.batch_motion = 0.0;
+        self.give_back_left();
         self.apply_orientations();
         if backdrop_changed {
             self.animated_backdrop = None;
@@ -1394,6 +1475,7 @@ impl Mounter {
             | MountItem::AccessibilityLabel { .. }
             | MountItem::LayoutAnimation(_)
             | MountItem::Animation(_)
+            | MountItem::Directions(_)
             | MountItem::ScreenConfig { .. }
             | MountItem::ModalConfig { .. } => {}
         }
@@ -1703,17 +1785,23 @@ impl Mounter {
     /// What the content insets of scroll view `id` keep clear at its start
     /// and its end along its axis, as UIKit adjusts them: the room kept for
     /// the keyboard and for a refresh, the app's own insets, and a large
-    /// title's bar (`None`: it is no scroll view).
+    /// title's bar (`None`: it is no scroll view). Nothing at the sides of
+    /// one that pages or snaps: its insets are room for its stops (the
+    /// actions of a row that swipes open), which nothing lies over.
     #[cfg(feature = "dev")]
     pub(crate) fn scroll_insets(&self, id: NodeId, horizontal: bool) -> Option<(CGFloat, CGFloat)> {
-        let Native::Scroll(scroll) = &self.slot(id)?.native else {
+        let slot = self.slot(id)?;
+        let Native::Scroll(scroll) = &slot.native else {
             return None;
         };
         let inset = scroll.adjustedContentInset();
-        Some(if horizontal {
-            (inset.left, inset.right)
-        } else {
+        let snaps = |b: &nsh_core::ScrollBehavior| b.paging || b.snaps();
+        Some(if !horizontal {
             (inset.top, inset.bottom)
+        } else if slot.behavior.as_deref().is_some_and(snaps) {
+            (0.0, 0.0)
+        } else {
+            (inset.left, inset.right)
         })
     }
 
@@ -1814,6 +1902,7 @@ impl Mounter {
                         id,
                         self.control.clone(),
                         self.access.clone(),
+                        self.web_keyboard.clone(),
                     ))),
                     ViewKind::Native => Native::Component(Box::new(
                         crate::component::ComponentHost::new(NshView::new(self.mtm)),
@@ -1969,7 +2058,7 @@ impl Mounter {
                 let leaving = self
                     .slot(id)
                     .and_then(|s| self.leaving_around(s.native.view()));
-                if leaving.is_some() {
+                if leaving.is_some_and(|i| self.leaving[i].id != id) && self.modal(id).is_none() {
                     // A page or a header item stays where it shows.
                     self.hosts.remove(&id);
                 } else {
@@ -2325,13 +2414,12 @@ impl Mounter {
             }
             MountItem::Events { id, events } => self.set_events(id, events),
             MountItem::Appearance { appearance } => {
-                if let Some(root) = self.slot(nsh_core::ROOT_ID) {
+                self.left.appearance = false;
+                if let Some(asked) = &self.asked
+                    && let Some(root) = self.slot(nsh_core::ROOT_ID)
+                {
                     let view = root.native.view();
-                    let apply = || crate::system::set_appearance(appearance, view);
-                    match view.downcast_ref::<crate::surface::RootView>() {
-                        Some(root) => root.with_app_appearance(apply),
-                        None => apply(),
-                    }
+                    Self::with_app_appearance(view, || asked.set_appearance(appearance, view));
                 }
             }
             MountItem::LayoutDirection { rtl } => {
@@ -2857,7 +2945,9 @@ impl Mounter {
             MountItem::Command { id, command } => self.command(id, command),
             // Hardware keyboards' shortcuts are not matched yet.
             MountItem::Keymap(keymap) => self.target.keymap().set(keymap),
-            MountItem::TreeOrder(_) | MountItem::ProjectStates { .. } => {}
+            MountItem::TreeOrder(_)
+            | MountItem::ProjectStates { .. }
+            | MountItem::Directions(_) => {}
         }
         false
     }
@@ -2945,6 +3035,8 @@ impl Mounter {
             (Command::Blur, Native::Input(input)) => {
                 input.editor_view().resignFirstResponder();
             }
+            (Command::Focus, Native::Web(web)) => web.focus(),
+            (Command::Blur, Native::Web(web)) => web.blur(),
             // `ref.focus()` / `ref.blur()` on a view that is not an input:
             // the keyboard focus moves to it as Tab does, if it is a stop.
             (Command::Focus | Command::FocusInPlace, native) if id != nsh_core::ROOT_ID => {
@@ -3010,7 +3102,10 @@ impl Mounter {
                 }
             }
             (Command::StatusBar(config), native) if id == nsh_core::ROOT_ID => {
-                crate::system::set_status_bar(config, native.view());
+                if let Some(asked) = &self.asked {
+                    asked.set_status_bar(config, native.view());
+                }
+                self.left.status_bar = false;
             }
             (Command::Dialog(dialog), native) if id == nsh_core::ROOT_ID => {
                 crate::system::show_dialog(
@@ -3043,12 +3138,31 @@ impl Mounter {
                 nsh_core::file_dialog::FileRequest::OpenDialog(dialog) => {
                     crate::picker::pick_paths(request_id, dialog, native.view(), &self.control);
                 }
+                nsh_core::file_dialog::FileRequest::OpenPath(path) => {
+                    let control = self.control.clone();
+                    crate::preview::open(&path, native.view(), move |opened| {
+                        let answer = match opened {
+                            Ok(()) => nsh_core::EventPayload::file_answer(request_id, Vec::new()),
+                            Err(error) => nsh_core::EventPayload::file_failed(request_id, error),
+                        };
+                        control.dispatch_event(
+                            nsh_core::ROOT_ID,
+                            nsh_core::EventKind::FileRequest,
+                            answer,
+                        );
+                    });
+                }
                 _ => self.control.dispatch_event(
                     nsh_core::ROOT_ID,
                     nsh_core::EventKind::FileRequest,
                     nsh_core::EventPayload::file_failed(request_id, "not supported on iOS"),
                 ),
             },
+            (Command::Desktop(command), _) if id == nsh_core::ROOT_ID => {
+                if let nsh_core::desktop::DesktopCommand::SetMenu(items) = *command {
+                    crate::main_menu::set(&self.shared, items, self.mtm);
+                }
+            }
             (Command::Notification(command), _) if id == nsh_core::ROOT_ID => {
                 let scale = self.display_scale();
                 let (images, icons) = (&mut self.images, &mut self.notification_icons);
@@ -3126,6 +3240,7 @@ impl Mounter {
                 crate::input::close_edit_menu(input.editor_view())
             }
             (Command::ClearJsResponder, _) => self.clear_js_responder(),
+            (Command::EndPresses, _) => self.end_presses(id),
             (Command::Announce(text), _) => crate::system::announce(&text),
             (Command::Haptic(haptic), _) => self.target.haptics().play(haptic, self.mtm),
             (Command::Orientations(bits), _) if id == nsh_core::ROOT_ID => {
@@ -3174,11 +3289,12 @@ impl Mounter {
                 EventKind::Clipboard,
                 crate::system::read_clipboard_image(id, has_only),
             ),
-            (Command::ReadClipboardFiles { id }, _) => self.control.dispatch_event(
-                nsh_core::ROOT_ID,
-                EventKind::Clipboard,
-                crate::system::read_clipboard_files(id),
-            ),
+            (Command::ReadClipboardFiles { id }, _) => {
+                let control = self.control.clone();
+                crate::system::read_clipboard_files(id, move |answer| {
+                    control.dispatch_event(nsh_core::ROOT_ID, EventKind::Clipboard, answer);
+                });
+            }
             (Command::AccessibilityFocus, native) => {
                 crate::system::accessibility_focus(native.accessibility_view())
             }
@@ -3497,6 +3613,7 @@ impl Mounter {
             // Hiding: what moved up comes back down with the keyboard.
             self.avoid_keyboard(&motion);
             self.pan_for_keyboard(&motion);
+            self.scroll_pages(&motion);
         } else {
             // Showing: the app may make room for the keyboard itself, in
             // the batch it answers with ([`Mounter::keyboard_settled`]). A
@@ -3518,7 +3635,28 @@ impl Mounter {
             let motion = self.keyboard_motion.clone();
             self.avoid_keyboard(&motion);
             self.pan_for_keyboard(&motion);
+            self.scroll_pages(&motion);
         }
+    }
+
+    /// The pages of web views that the keyboard covers, which do not scroll
+    /// for the user, show their focused field.
+    fn scroll_pages(&self, motion: &KeyboardMotion) {
+        let top = (self.keyboard > 0.0).then(|| self.keyboard_top()).flatten();
+        self.web_keyboard.settled(top, |page, to| {
+            let target = page.retain();
+            let block = block2::RcBlock::new(move || target.setContentOffset(to));
+            motion.aligned(page, || {
+                UIView::animateWithDuration_delay_options_animations_completion(
+                    motion.duration,
+                    0.0,
+                    motion.options(),
+                    &block,
+                    None,
+                    self.mtm,
+                )
+            });
+        });
     }
 
     /// Where the keyboard's top is, in window coordinates.
@@ -3909,12 +4047,7 @@ impl Mounter {
         let mut current = s.native.view().superview();
         while let Some(v) = current {
             for recognizer in v.gestureRecognizers().iter().flat_map(|r| r.iter()) {
-                if recognizer.downcast_ref::<PressRecognizer>().is_some() && recognizer.isEnabled()
-                {
-                    // Turning a recognizer off cancels its gesture.
-                    recognizer.setEnabled(false);
-                    recognizer.setEnabled(true);
-                }
+                end_press(&recognizer);
             }
             let scroll = v
                 .downcast_ref::<UIScrollView>()
@@ -3940,6 +4073,23 @@ impl Mounter {
                 }
             }
             current = v.superview();
+        }
+    }
+
+    /// A responder took the touches on `id` as they moved: the presses on
+    /// it and inside it end without a press.
+    fn end_presses(&self, id: NodeId) {
+        let Some(s) = self.slot(id) else { return };
+        let view = s.native.view();
+        for (_, tracker) in &self.touch_trackers {
+            for recognizer in tracker.recognizers() {
+                if recognizer
+                    .view()
+                    .is_some_and(|on| on.isDescendantOfView(view))
+                {
+                    end_press(&recognizer);
+                }
+            }
         }
     }
 
@@ -4201,6 +4351,9 @@ impl Mounter {
         s.style = style;
         s.styled = true;
         view.setHidden(s.style.hidden);
+        if let Native::Screen(screen) = &s.native {
+            screen.set_background(s.style.background_color);
+        }
         match transition {
             Some(t) => {
                 // Sublayers animate implicitly in the transaction; the
@@ -4337,16 +4490,22 @@ impl Mounter {
     /// An interaction state of `id` changed: tells the core if it reads it
     /// (the focus always: `nsh_core::input::reported_states`).
     fn report_state(&mut self, id: NodeId, bit: u16, on: bool) {
-        let Some(s) = self.slot_mut(id) else { return };
+        if let Some(states) = self.change_state(id, bit, on) {
+            self.control.set_states(id, states);
+        }
+    }
+
+    /// Notes an interaction state of `id`: the states to tell the core, if
+    /// it changed one it reads.
+    fn change_state(&mut self, id: NodeId, bit: u16, on: bool) -> Option<u16> {
+        let s = self.slot_mut(id)?;
         let states = if on { s.states | bit } else { s.states & !bit };
         if states == s.states {
-            return;
+            return None;
         }
         s.states = states;
         let reported = nsh_core::input::reported_states(s.tracked);
-        if reported & bit != 0 {
-            self.control.set_states(id, states & reported);
-        }
+        (reported & bit != 0).then_some(states & reported)
     }
 
     /// A pointer (an iPad's, a Mac's mouse) entered (`Began`), moved over
@@ -4491,9 +4650,10 @@ impl Mounter {
         view: &UIView,
         in_window: CGPoint,
     ) -> (nsh_core::Point<Points>, nsh_core::Point<Points>) {
-        let local = view.convertPoint_fromView(in_window, None);
+        let window = crate::touch::window_of(view);
+        let local = view.convertPoint_fromView(in_window, window.as_deref());
         let page = self.root_view_of(view).map_or(in_window, |root| {
-            root.convertPoint_fromView(in_window, None)
+            root.convertPoint_fromView(in_window, window.as_deref())
         });
         (
             point(Points(local.x as f32), Points(local.y as f32)),
@@ -5367,6 +5527,11 @@ impl Mounter {
         };
         match &c.native {
             Native::Screen(_) => {
+                // Moved, or back before it was gone.
+                if let Some(i) = (self.leaving.iter()).position(|l| l.id == child) {
+                    let back = self.leaving.swap_remove(i);
+                    self.drop_deleted(back.deleted);
+                }
                 if let Some(Slot {
                     native: Native::Stack(stack),
                     ..
@@ -5390,6 +5555,23 @@ impl Mounter {
         true
     }
 
+    /// The navigation controller that shows the pages of `stack`, and whose
+    /// it is: a collapsed split shows its columns' pages in its compact
+    /// stack, keyed by the split.
+    fn shown_in(
+        &self,
+        stack: NodeId,
+    ) -> Option<(NodeId, Retained<crate::navigation::NavController>)> {
+        if let Some(split) = self.collapsed_split_of(stack) {
+            let host = self.splits.get(&split)?;
+            return Some((split, host.compact.nav.clone()));
+        }
+        match &self.slot(stack)?.native {
+            Native::Stack(host) => Some((stack, host.nav.clone())),
+            _ => None,
+        }
+    }
+
     /// The counterpart of [`Mounter::insert_hosted`] for removals.
     fn remove_hosted(&mut self, id: NodeId) -> bool {
         let Some(parent) = self.hosts.remove(&id) else {
@@ -5403,22 +5585,7 @@ impl Mounter {
                     .get(&id)
                     .filter(|_| !reduce_motion())
                     .cloned();
-                // A collapsed split shows its columns' pages in its compact
-                // stack: the page leaves that one, keyed by the split.
-                let shown_in = match self.collapsed_split_of(parent) {
-                    Some(split) => self
-                        .splits
-                        .get(&split)
-                        .map(|host| (split, host.compact.nav.clone())),
-                    None => match self.slot(parent) {
-                        Some(Slot {
-                            native: Native::Stack(stack),
-                            ..
-                        }) => Some((parent, stack.nav.clone())),
-                        _ => None,
-                    },
-                };
-                let Some((key, nav)) = shown_in else {
+                let Some((key, nav)) = self.shown_in(parent) else {
                     return true;
                 };
                 let shown = nav
@@ -5740,6 +5907,7 @@ impl Mounter {
         self.leaving_screens
             .retain(|stack, _| deferred.contains(stack));
         self.shaders.release_held(|key| deferred.contains(&key));
+        self.settle_pages();
     }
 
     /// Presents and dismisses the modals whose place in the tree changed.
@@ -5963,17 +6131,19 @@ impl Mounter {
     }
 
     /// Presents the modals waiting for a transition to end
-    /// ([`Mounter::wait_for`]) and reports the taken ones hidden since
-    /// (`closing_taken`), on the main queue's next turn: the controller
-    /// that left is out of the presentation by then. One still in the way
-    /// of another transition waits again.
+    /// ([`Mounter::wait_for`]), reports the taken ones hidden since
+    /// (`closing_taken`) and drops the content of those gone, on the main
+    /// queue's next turn: the controller that left is out of the
+    /// presentation by then. One still in the way of another transition
+    /// waits again.
     fn present_waiting(shared: &SharedMounter) {
         let shared = shared.clone();
         DispatchQueue::main().exec_async(move || {
             let mtm = MainThreadMarker::new().expect("main queue");
-            if let Some(m) = shared.get(mtm).borrow_mut().as_mut()
-                && !(m.waiting_modals.is_empty() && m.closing_taken.is_empty())
-            {
+            let mut mounter = shared.get(mtm).borrow_mut();
+            let Some(m) = mounter.as_mut() else { return };
+            m.drop_gone_modals();
+            if !(m.waiting_modals.is_empty() && m.closing_taken.is_empty()) {
                 let waiting = std::mem::take(&mut m.waiting_modals);
                 m.dirty_modals.extend(waiting);
                 m.finish_navigation();
@@ -6028,7 +6198,7 @@ impl Mounter {
     /// pushing or popping and nothing is being presented: UIKit can cancel
     /// a push the screen starts turning during, which reads as the user
     /// going back.
-    fn apply_orientations(&mut self) {
+    pub(crate) fn apply_orientations(&mut self) {
         let Some(bits) = self.orientations else {
             return;
         };
@@ -6075,7 +6245,9 @@ impl Mounter {
             self.orientations_waiting = false;
         }
         self.orientations = None;
-        crate::system::set_orientations(bits, &root);
+        if let Some(asked) = &self.asked {
+            asked.set_orientations(bits, &root);
+        }
     }
 
     /// Applies the changes stack `id` deferred during a transition, on the
@@ -7115,9 +7287,21 @@ impl Mounter {
         }
     }
 
-    /// A finger went down on (or left) a pressable view.
-    pub(crate) fn press_changed(&mut self, id: NodeId, pressed: bool, at: PressAt) {
-        self.report_state(id, nsh_core::tailwind::state::PRESSED, pressed);
+    /// A finger went down on (or left) a pressable view, whose pressed look
+    /// stays for `hold` more.
+    pub(crate) fn press_changed(
+        &mut self,
+        id: NodeId,
+        pressed: bool,
+        hold: Option<Duration>,
+        at: PressAt,
+    ) {
+        let states = self.change_state(id, nsh_core::tailwind::state::PRESSED, pressed);
+        match (states, hold) {
+            (Some(states), Some(hold)) => self.control.release_states_after(id, states, hold),
+            (Some(states), None) => self.control.set_states(id, states),
+            (None, _) => {}
+        }
         let Some(s) = self.slot(id) else { return };
         let event = if pressed {
             EventKind::PressDown
@@ -7760,8 +7944,181 @@ impl Mounter {
             id,
             view,
             run,
+            modal: None,
             deleted: Vec::new(),
+            page: None,
         });
+    }
+
+    /// Keeps what `items` delete in the pages they take out of a stack while
+    /// these show: UIKit moves such a page out only once the batch is
+    /// applied, and it would go empty. Before the batch, as Rust deletes
+    /// what is in a page before the page.
+    fn keep_leaving_pages(&mut self, items: &[MountItem]) {
+        if self.hosts.is_empty() {
+            return;
+        }
+        let removed = |item: &MountItem| match *item {
+            MountItem::Remove { id } | MountItem::Delete { id } => Some(id),
+            _ => None,
+        };
+        let mut pages: Vec<Leaving> = Vec::new();
+        for id in items.iter().filter_map(removed) {
+            let Some(&stack) = self.hosts.get(&id) else {
+                continue;
+            };
+            let Some(Slot {
+                native: Native::Screen(screen),
+                ..
+            }) = self.slot(id)
+            else {
+                continue;
+            };
+            // Off screen, or a page of a stack that goes as a whole: it goes
+            // with what is around it.
+            if screen.view.window().is_none()
+                || pages.iter().any(|p| p.id == id)
+                || items.iter().filter_map(removed).any(|id| id == stack)
+                || self.leaving_around(&screen.view).is_some()
+            {
+                continue;
+            }
+            if let Some((key, nav)) = self.shown_in(stack) {
+                pages.extend(self.leaving_page(id, key, nav));
+            }
+        }
+        self.leaving.append(&mut pages);
+    }
+
+    /// Page `id`, for what is deleted in it to stay ([`LeavingPage`]).
+    fn leaving_page(
+        &self,
+        id: NodeId,
+        key: NodeId,
+        nav: Retained<crate::navigation::NavController>,
+    ) -> Option<Leaving> {
+        let items = (self.hosts.iter())
+            .filter(|&(_, &host)| host == id)
+            .filter_map(|(&item, _)| match &self.slot(item)?.native {
+                Native::HeaderItem(view) => Some(Retained::into_super(view.clone())),
+                _ => None,
+            })
+            .collect();
+        Some(Leaving {
+            id,
+            view: self.slot(id)?.native.view().retain(),
+            run: 0,
+            modal: None,
+            deleted: Vec::new(),
+            page: Some(LeavingPage {
+                key,
+                nav,
+                items,
+                waits: false,
+            }),
+        })
+    }
+
+    /// Lets go of the removed pages that UIKit has moved out, with what was
+    /// deleted in them. The others wait: for the transition that moves them,
+    /// or for the one before it to end.
+    fn settle_pages(&mut self) {
+        let mut i = 0;
+        while let Some(leaving) = self.leaving.get_mut(i) {
+            let Some(page) = &mut leaving.page else {
+                i += 1;
+                continue;
+            };
+            let coordinator = page.nav.transitionCoordinator();
+            let moves = leaving.view.window().is_some()
+                && (coordinator.is_some() || self.deferred_stacks.contains(&page.key));
+            if !moves {
+                let gone = self.leaving.swap_remove(i);
+                self.drop_deleted(gone.deleted);
+                continue;
+            }
+            i += 1;
+            // A change put off comes back here once it is made.
+            let Some(coordinator) = coordinator.filter(|_| !page.waits) else {
+                continue;
+            };
+            page.waits = true;
+            let (shared, id) = (self.shared.clone(), leaving.id);
+            let done = RcBlock::new(
+                move |_: NonNull<
+                    ProtocolObject<dyn UIViewControllerTransitionCoordinatorContext>,
+                >| { Self::page_moved(&shared, id) },
+            );
+            // Refused when the transition is already ending.
+            if !coordinator.animateAlongsideTransition_completion(None, Some(&done)) {
+                Self::page_moved(&self.shared, id);
+            }
+        }
+    }
+
+    /// A transition of the stack that removed page `id` ended: settles it on
+    /// the next main-queue turn, as [`Mounter::finish_deferred`].
+    fn page_moved(shared: &SharedMounter, id: NodeId) {
+        let shared = shared.clone();
+        DispatchQueue::main().exec_async(move || {
+            let mtm = MainThreadMarker::new().expect("main queue");
+            if let Some(m) = shared.get(mtm).borrow_mut().as_mut() {
+                for l in m.leaving.iter_mut().filter(|l| l.id == id) {
+                    if let Some(page) = &mut l.page {
+                        page.waits = false;
+                    }
+                }
+                m.settle_pages();
+            }
+        });
+    }
+
+    /// Keeps the content of the modals `items` delete while they show, until
+    /// UIKit's motion took them off the screen: JS releases a modal the app
+    /// closes at once, with all in it, and an empty sheet would slide down.
+    /// Before any item applies: what is in a modal may be deleted first.
+    fn keep_leaving_modals(&mut self, items: &[MountItem]) {
+        for item in items {
+            let MountItem::Delete { id } = *item else {
+                continue;
+            };
+            if !self.modal_attached.iter().any(|&(m, _)| m == id) {
+                continue;
+            }
+            let Some(modal) = self.modal(id) else {
+                continue;
+            };
+            if modal.config.animation == nsh_core::ModalAnimation::None || modal.gone() {
+                continue;
+            }
+            let controller = modal.controller.clone();
+            let view = Retained::into_super(modal.view.clone());
+            // One the app dismisses, or that goes with one under it, ends
+            // with that dismissal ([`Mounter::present_waiting`]).
+            let shared = self.shared.clone();
+            controller.when_closed_natively(move || Self::present_waiting(&shared));
+            self.leaving_run += 1;
+            self.leaving.push(Leaving {
+                id,
+                view,
+                run: self.leaving_run,
+                modal: Some(controller),
+                deleted: Vec::new(),
+                page: None,
+            });
+        }
+    }
+
+    /// Takes down the content kept for modals that are gone by now
+    /// ([`Mounter::keep_leaving_modals`]).
+    fn drop_gone_modals(&mut self) {
+        let gone: Vec<u64> = (self.leaving.iter())
+            .filter(|l| (l.modal.as_ref()).is_some_and(|c| c.presentingViewController().is_none()))
+            .map(|l| l.run)
+            .collect();
+        for run in gone {
+            self.disappeared(run);
+        }
     }
 
     /// The removal animation `run` finished.
@@ -7792,15 +8149,18 @@ impl Mounter {
     }
 
     /// The innermost removal that animates `view` out, itself or with a view
-    /// around it.
+    /// around it (a page's header items are in the bar, not in the page).
     fn leaving_around(&self, view: &UIView) -> Option<usize> {
         if self.leaving.is_empty() {
             return None;
         }
         let mut around = Some(view.retain());
         while let Some(v) = around {
-            if let Some(i) = self.leaving.iter().position(|l| l.view == v) {
-                return Some(i);
+            let at = self.leaving.iter().position(|l| {
+                l.view == v || (l.page.as_ref()).is_some_and(|page| page.items.contains(&v))
+            });
+            if at.is_some() {
+                return at;
             }
             around = v.superview();
         }
@@ -8491,6 +8851,11 @@ impl Drop for Mounter {
     fn drop(&mut self) {
         // The app stopped: the host's handles to its scroll views die.
         self.scrolls.clear(&self.scroll_watchers);
+        if let Some(asked) = &self.asked {
+            asked.app_stopped(self.mtm);
+        }
+        // Its application menu goes, as `setApplicationMenu(null)` does.
+        crate::main_menu::set(&self.shared, None, self.mtm);
         // The link retains its target; invalidating breaks the cycle.
         self.frame_link.invalidate();
     }
@@ -9178,6 +9543,9 @@ fn apply_dynamic(slot: &mut Slot, animator: &Animator, force: bool) -> (bool, bo
                 bg
             };
             slot.decor.set_background(view, box_bg);
+            if let Native::Web(web) = &slot.native {
+                web.set_background(bg);
+            }
             changed = true;
         }
     }
@@ -10639,6 +11007,94 @@ mod tests {
         assert_eq!(spring(LayoutCurve::Linear), LayoutCurve::Linear);
     }
 
+    /// A page the app takes out of a stack shows with what is in it, and in
+    /// the bar, until UIKit has moved it out, although Rust deletes all of it
+    /// in that batch.
+    #[test]
+    fn a_removed_page_keeps_its_content_until_it_has_left() {
+        use dispatch2::MainThreadBound;
+        use nsh_core::prelude::*;
+
+        struct NoopSink;
+        impl nsh_engine::MountSink for NoopSink {
+            fn submit(&self, _batch: MountBatch) {}
+        }
+
+        #[component]
+        fn EmptyApp() -> impl IntoElement {
+            view()
+        }
+
+        // SAFETY: the root, mounter and views are made, used and dropped on
+        // this test thread alone, never in a UIWindow.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let engine = nsh_engine::Engine::start(
+            nsh_engine::EngineConfig::new(
+                nsh_engine::App::Rust(nsh_engine::Root::of::<EmptyApp>()),
+            ),
+            crate::text::CoreTextEngine::default,
+            NoopSink,
+        )
+        .expect("engine starts");
+        let root = UIView::new(mtm);
+        let shared = SharedMounter::new(MainThreadBound::new(RefCell::new(None), mtm));
+        let mut mounter = Mounter::new(
+            mtm,
+            root.clone(),
+            &engine,
+            shared.clone(),
+            None,
+            std::sync::Arc::new(nsh_engine::Access::default()),
+            crate::component::Components::default(),
+        );
+        // The page of a stack whose view is never loaded: UIKit does that on
+        // the main thread alone.
+        let (stack, page, card, item) = (10, 12, 14, 16);
+        let create = |id, kind| MountItem::Create { id, kind };
+        let insert = |parent, child| MountItem::Insert {
+            parent,
+            child,
+            before: None,
+        };
+        mounter.apply(MountBatch {
+            items: vec![
+                create(page, ViewKind::Screen),
+                create(card, ViewKind::View),
+                create(item, ViewKind::HeaderItem),
+                insert(page, card),
+            ],
+        });
+        let ui = |id: NodeId| mounter.ui_view(id).expect("mounted");
+        let (view, inner, button) = (ui(page), ui(card), ui(item));
+        let bar = UIView::new(mtm);
+        bar.addSubview(&button);
+        mounter.hosts.insert(page, stack);
+        mounter.hosts.insert(item, page);
+        let nav = crate::navigation::NavController::new(mtm, stack, shared.clone());
+        let leaving = mounter.leaving_page(page, stack, nav);
+        mounter.leaving.extend(leaving);
+
+        // As Rust releases it: what is in it first.
+        for id in [card, item, page] {
+            mounter.apply_item(MountItem::Delete { id }, &Default::default(), None);
+        }
+        for id in [card, item, page] {
+            assert!(mounter.ui_view(id).is_none());
+        }
+        assert!(
+            !mounter.hosts.contains_key(&page),
+            "its stack is without it"
+        );
+        assert!(inner.superview().is_some(), "it keeps its content");
+        assert!(button.superview().is_some(), "and what it has in the bar");
+        assert!(!view.isUserInteractionEnabled(), "touches do not reach it");
+        // No transition moves it.
+        mounter.finish_navigation();
+        assert!(inner.superview().is_none(), "gone once the page has left");
+        assert!(button.superview().is_none());
+        assert!(mounter.leaving.is_empty());
+    }
+
     /// A view removed under a layout animation with a `delete` phase stays,
     /// with what is in it, until the animation ends, although the core
     /// deletes the subtree in the batch that removes it. Nothing reaches it
@@ -10882,6 +11338,8 @@ mod tests {
     #[test]
     #[ignore = "requires a UIKit main-thread harness"]
     fn context_menu_preview_refreshes_on_text_size_image_and_stops_on_dismiss() {
+        use std::sync::Arc;
+
         use dispatch2::MainThreadBound;
         use nsh_core::{
             AttributedText, Bounds, ImageOptions, ImageSource, MountBatch, ResizeMode,
@@ -10889,7 +11347,6 @@ mod tests {
         };
         use objc2::msg_send;
         use objc2_ui_kit::UIWindow;
-        use std::sync::Arc;
 
         struct NoopSink;
         impl nsh_engine::MountSink for NoopSink {

@@ -400,7 +400,7 @@ TS gets only `Puts ... copied.` and `copy(text: string): Promise<number>`.
 
 | Edit | What happens | State |
 | --- | --- | --- |
-| A TSX file | Hot update, about 120 ms | Edited components render again. Others keep theirs |
+| A TSX file | Hot update, about 300 ms | Edited components render again. Others keep theirs |
 | A top-level `signal(..)` or `createNavStack(..)` | Kept if its initializer is unchanged | Value kept |
 | Module-level code that changed | Runs again | A module-level `new Account(..)` makes a new instance; the old state is gone |
 | `capabilities` in `nsh.json`, a first import of a new NSH module | Full reload | Fresh |

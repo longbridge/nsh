@@ -48,8 +48,8 @@ use gtk4::{self as gtk, gdk, gio, glib, prelude::*};
 use nsh_core::{
     EventKind, EventPayload, ImageSource, PayloadValue, ROOT_ID,
     desktop::{
-        CloseReason, DesktopCommand, Key, MenuItem, MenuRole, Shortcut, TitleBarControls,
-        TitleBarOptions, TitleBarStyle,
+        CloseReason, DesktopCommand, Key, MenuItem, MenuLabels, MenuRole, Shortcut,
+        TitleBarControls, TitleBarOptions, TitleBarStyle,
     },
     geometry::{Edges, Points},
 };
@@ -87,6 +87,9 @@ pub(crate) struct Chrome {
     decoration_watch: RefCell<Option<crate::window::DecorationLayoutWatch>>,
     /// The application menu.
     menu: RefCell<Option<Arc<[MenuItem]>>>,
+    /// The labels of role items without one, in the app's language: context
+    /// menus read them as they open.
+    pub(crate) labels: RefCell<MenuLabels>,
     /// The app's context menu shown, and its items (`nsh test --target
     /// linux` chooses from it).
     #[cfg(feature = "dev")]
@@ -205,7 +208,7 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
             // Completed with the standard Edit menu and Quit item.
             *c.menu.borrow_mut() = menu.as_ref().map(|items| {
                 let mut bar = nsh_core::desktop::menu_bar(items, false);
-                nsh_core::desktop::MenuLabels::default().title_menus(&mut bar);
+                c.labels.borrow().title_menus(&mut bar);
                 bar.into()
             });
             if let Some(window) = window(surface) {
@@ -246,8 +249,10 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
         DesktopCommand::SetMenuBar(_) => {}
         // The Dock menu is macOS's.
         DesktopCommand::SetDockMenu(_) => {}
-        // This backend retains its existing GTK and role-label behavior.
-        DesktopCommand::SetMenuLabels(_) => {}
+        DesktopCommand::SetMenuLabels(labels) => {
+            c.labels.replace((**labels).clone());
+            crate::tray::relabel(surface);
+        }
         DesktopCommand::SetTray(tray) => crate::tray::set(surface, tray.as_ref()),
         DesktopCommand::RegisterGlobalShortcut { id, shortcut } => {
             crate::global_shortcut::register(surface, *id, *shortcut)
@@ -456,6 +461,7 @@ fn hide_header(surface: &Surface, window: &gtk::Window) {
             empty.set_visible(false);
             // Realizes the window again, which applies the chrome again.
             *c.empty.borrow_mut() = Some(empty.clone());
+            crate::window::leaving(surface, nsh_core::ROOT_ID);
             set_titlebar(window, Some(&empty));
         }
     }
@@ -481,8 +487,11 @@ pub(crate) fn set_titlebar(window: &gtk::Window, titlebar: Option<&gtk::Widget>)
         .surface()
         .and_downcast::<gdk::Toplevel>()
         .is_some_and(|toplevel| sized_by_tiling(toplevel.state()));
-    if mapped && tiled && window.width() > 0 && window.height() > 0 {
-        window.set_default_size(window.width(), window.height());
+    if mapped
+        && tiled
+        && let Some(frame) = crate::window::frame(window)
+    {
+        window.set_default_size(frame.width() as i32, frame.height() as i32);
     }
     if widget.is_realized() {
         widget.unrealize();
@@ -517,6 +526,7 @@ fn show_header(surface: &Surface, window: &gtk::Window) {
     if let Some(empty) = empty
         && window.titlebar().as_ref() == Some(&empty)
     {
+        crate::window::leaving(surface, nsh_core::ROOT_ID);
         set_titlebar(window, None);
     }
 }
@@ -667,7 +677,7 @@ pub(crate) fn begin_move(surface: &Surface, event: &gdk::Event) {
 /// showing them again are macOS's. Their items are left out, with a warning
 /// so the app knows why. `About` stays (the app hears it, and shows its own
 /// panel) and `Hide` minimizes the window.
-fn unsupported(role: Option<MenuRole>) -> bool {
+pub(crate) fn unsupported(role: Option<MenuRole>) -> bool {
     let skip = matches!(role, Some(MenuRole::HideOthers | MenuRole::ShowAll));
     // Once per role: menus are rebuilt and searched for shortcuts often.
     static WARNED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
@@ -810,6 +820,8 @@ struct Builder<'a> {
     surface: Weak<Surface>,
     group: &'a gio::SimpleActionGroup,
     prefix: &'a str,
+    /// The labels of role items without one.
+    roles: &'a MenuLabels,
     next: u32,
     /// The items' shortcuts: (accelerator, action).
     shortcuts: Vec<(String, gio::SimpleAction)>,
@@ -884,10 +896,9 @@ impl Builder<'_> {
                         }
                     });
                     self.group.add_action(&action);
-                    let label = if a.label.is_empty() {
-                        a.role.map_or("", MenuRole::label)
-                    } else {
-                        &a.label
+                    let label = match a.role {
+                        Some(role) if a.label.is_empty() => self.roles.label(role),
+                        _ => &a.label,
                     };
                     let detailed = format!("{}.{name}", self.prefix);
                     let item = gio::MenuItem::new(Some(&label.replace('_', "__")), Some(&detailed));
@@ -934,6 +945,7 @@ fn install_menu(surface: &Rc<Surface>, window: &gtk::Window) {
         surface: Rc::downgrade(surface),
         group: &group,
         prefix: "nsh",
+        roles: &c.labels.borrow(),
         next: 0,
         shortcuts: Vec::new(),
         labels: Vec::new(),
@@ -1106,6 +1118,7 @@ fn popup(surface: &Rc<Surface>, items: &[MenuItem], at: Option<(f32, f32)>) {
         surface: Rc::downgrade(surface),
         group: &group,
         prefix: "nshpopup",
+        roles: &surface.chrome.labels.borrow(),
         next: 0,
         shortcuts: Vec::new(),
         labels: Vec::new(),

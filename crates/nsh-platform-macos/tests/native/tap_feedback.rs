@@ -201,8 +201,8 @@ fn check(animated: bool) {
     assert!((opacity() - 1.0).abs() < 0.01);
 
     if !animated {
-        // A double-click selects without a drag event, cancelling the
-        // press. It must not get a completed tap's visual pulse.
+        // A double-click on selectable text selects and still presses the
+        // view, so it pulses like any other tap.
         EVENTS.lock().unwrap().clear();
         root.mouseDown(&mouse_at(
             &window,
@@ -216,15 +216,15 @@ fn check(animated: bool) {
             NSPoint::new(220.0, 190.0),
             2,
         ));
-        let deadline = Instant::now() + Duration::from_millis(250);
+        let mut minimum = 1.0f32;
+        let deadline = Instant::now() + Duration::from_millis(400);
         while Instant::now() < deadline {
             pump(2);
-            assert!(
-                (opacity() - 1.0).abs() < 0.01,
-                "a selecting click must not pulse"
-            );
+            minimum = minimum.min(opacity());
         }
-        assert!(!EVENTS.lock().unwrap().contains(&"press"));
+        assert_eq!(*EVENTS.lock().unwrap(), ["down", "up", "press"]);
+        assert!(minimum < 0.95, "a selecting click must pulse");
+        assert!((opacity() - 1.0).abs() < 0.01, "feedback must end");
     }
 
     // A timer that outlives its app must not retain it or touch a new tree.

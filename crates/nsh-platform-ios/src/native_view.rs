@@ -98,8 +98,8 @@ define_class!(
     struct FadeView;
 
     impl FadeView {
-        // Children may lie anywhere in the content: the holder's own size
-        // does not bound them.
+        // Children may lie anywhere: the holder's own size does not bound
+        // them.
         #[unsafe(method(pointInside:withEvent:))]
         fn point_inside(&self, _point: CGPoint, _event: Option<&UIEvent>) -> bool {
             true
@@ -251,6 +251,20 @@ impl NshScrollView {
         };
         let bounds = self.bounds();
         let size = self.contentSize();
+        if f.holder {
+            // UIKit takes a view without an area for an invisible one, and
+            // leaves all it holds out of the accessibility tree.
+            let area = CGRect::new(
+                CGPoint::ZERO,
+                CGSize::new(
+                    size.width.max(bounds.size.width),
+                    size.height.max(bounds.size.height),
+                ),
+            );
+            if f.target.frame() != area {
+                crate::decor::quiet(|| f.target.setFrame(area));
+            }
+        }
         let inset = self.adjustedContentInset();
         // UIKit's offsets run from minus the leading inset.
         let (viewport, total, offset) = if f.horizontal {
@@ -1361,6 +1375,13 @@ impl NshView {
         }
     }
 
+    /// Whether `ref.focus()` gives the page of this web view the keyboard.
+    pub(crate) fn takes_page_focus(&self) -> bool {
+        self.ivars().props.borrow().focus_stop(true)
+            && crate::keyboard::shown(self)
+            && !crate::keyboard::in_disabled_subtree(self)
+    }
+
     /// The events the app listens to.
     pub(crate) fn events(&self) -> EventMask {
         self.ivars().events.get()
@@ -1976,9 +1997,9 @@ fn traits(props: &ViewProps) -> UIAccessibilityTraits {
             AccessibilityRole::Image => UIAccessibilityTraitImage,
             AccessibilityRole::KeyboardKey => UIAccessibilityTraitKeyboardKey,
             AccessibilityRole::Text => UIAccessibilityTraitStaticText,
-            AccessibilityRole::Adjustable | AccessibilityRole::Spinbutton => {
-                UIAccessibilityTraitAdjustable
-            }
+            AccessibilityRole::Adjustable
+            | AccessibilityRole::Spinbutton
+            | AccessibilityRole::Splitter => UIAccessibilityTraitAdjustable,
             AccessibilityRole::Header | AccessibilityRole::ColumnHeader => {
                 UIAccessibilityTraitHeader
             }
@@ -2134,6 +2155,7 @@ mod tests {
             adjustable
         );
         assert_eq!(traits_of(AccessibilityRole::Adjustable, &[]), adjustable);
+        assert_eq!(traits_of(AccessibilityRole::Splitter, &[]), adjustable);
         // UIKit has no text field trait to give a text box.
         assert_eq!(traits_of(AccessibilityRole::Textbox, &[]), 0);
         // UIKit has no status trait to give a status element.

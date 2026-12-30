@@ -158,7 +158,7 @@ impl Installation {
         };
         let holds_config = fs::read(resources(root).join("assets").join(crate::CONFIG_ASSET))
             .is_ok_and(|held| held == config);
-        (holds_config && package_id(root).as_deref() == Some(id)).then_some(installation)
+        (holds_config && package_text(root, "id").as_deref() == Some(id)).then_some(installation)
     }
 
     /// A directory replaced as a whole, `executable` under it: an archive
@@ -360,7 +360,13 @@ impl Staged {
                 self.installation.remove_leftovers();
             }
             if cfg!(windows) {
+                #[cfg(windows)]
+                let id = package_text(root, "id");
                 swap_entries(root, &self.new, executable)?;
+                #[cfg(windows)]
+                if let (Some(id), Some(version)) = (id, package_text(root, "version")) {
+                    uninstall_entry::set_version(&id, root, &version);
+                }
             } else if cfg!(target_os = "macos") && self.target == *root && is_app_bundle(root) {
                 // The `.app` directory itself stays and only what it holds
                 // (`Contents`) is swapped: the bundle keeps its file identity,
@@ -448,11 +454,11 @@ fn bundle_executable(bundle: &Path) -> Option<String> {
     (!name.is_empty() && !name.contains('/')).then(|| name.to_owned())
 }
 
-/// The id in a package's `nsh/app.json`.
-fn package_id(root: &Path) -> Option<String> {
+/// The `id` or `version` in a package's `nsh/app.json`.
+fn package_text(root: &Path, key: &str) -> Option<String> {
     let text = fs::read_to_string(resources(root).join("app.json")).ok()?;
     let info: serde_json::Value = serde_json::from_str(&text).ok()?;
-    info.get("id")?.as_str().map(str::to_owned)
+    info.get(key)?.as_str().map(str::to_owned)
 }
 
 /// A package's `nsh` directory.
@@ -1202,6 +1208,92 @@ mod lock_owner {
     }
 }
 
+/// An app's entry in Settings › Apps, as the installer that `nsh package
+/// --target windows` makes wrote it: with the version it installed.
+#[cfg(windows)]
+mod uninstall_entry {
+    use std::{ffi::c_void, fs, path::Path, ptr};
+
+    const HKEY_CURRENT_USER: *mut c_void = 0x8000_0001_u32 as i32 as isize as *mut c_void;
+    const REG_SZ: u32 = 1;
+    const RRF_RT_REG_SZ: u32 = 2;
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn RegGetValueW(
+            key: *mut c_void,
+            subkey: *const u16,
+            name: *const u16,
+            flags: u32,
+            kind: *mut u32,
+            data: *mut c_void,
+            size: *mut u32,
+        ) -> i32;
+        fn RegSetKeyValueW(
+            key: *mut c_void,
+            subkey: *const u16,
+            name: *const u16,
+            kind: u32,
+            data: *const c_void,
+            size: u32,
+        ) -> i32;
+    }
+
+    fn wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain(Some(0)).collect()
+    }
+
+    /// Makes the entry of the app `id` say `version`, if it is of the app in
+    /// `root`: another copy's stays as it is.
+    pub(super) fn set_version(id: &str, root: &Path, version: &str) {
+        // Inno Setup's name for the entry of the `AppId` the script gives.
+        let key = wide(&format!(
+            r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{id}_is1"
+        ));
+        let mut location = [0u16; 1024];
+        let mut size = size_of_val(&location) as u32;
+        // SAFETY: the strings end with a NUL, and `location` has `size` bytes.
+        let code = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                key.as_ptr(),
+                wide("InstallLocation").as_ptr(),
+                RRF_RT_REG_SZ,
+                ptr::null_mut(),
+                location.as_mut_ptr().cast(),
+                &mut size,
+            )
+        };
+        if code != 0 {
+            return;
+        }
+        // With its final NUL.
+        let location = String::from_utf16_lossy(&location[..(size as usize / 2).saturating_sub(1)]);
+        let (Ok(location), Ok(root)) = (fs::canonicalize(location), fs::canonicalize(root)) else {
+            return;
+        };
+        if location != root {
+            return;
+        }
+        let version = wide(version);
+        // SAFETY: the strings end with a NUL, and `version` has the bytes given.
+        let code = unsafe {
+            RegSetKeyValueW(
+                HKEY_CURRENT_USER,
+                key.as_ptr(),
+                wide("DisplayVersion").as_ptr(),
+                REG_SZ,
+                version.as_ptr().cast(),
+                size_of_val(&version[..]) as u32,
+            )
+        };
+        if code != 0 {
+            let error = std::io::Error::from_raw_os_error(code);
+            log::warn!("Settings › Apps still shows the old version: {error}");
+        }
+    }
+}
+
 /// Replaces `root` by `new`, moved to `target` (`root`, or a new name
 /// beside it), by renames; puts the old one back if the new one cannot
 /// move.
@@ -1736,7 +1828,7 @@ fn is_real_dir(path: &Path) -> bool {
 /// which `nsh package --target windows`'s installer writes into the app's
 /// directory: an update that removed them would leave the app installed
 /// with no way to uninstall it, and its entry in Settings › Apps broken.
-fn installer_owned(name: &std::ffi::OsStr) -> bool {
+pub(crate) fn installer_owned(name: &std::ffi::OsStr) -> bool {
     let name = name.to_string_lossy().to_ascii_lowercase();
     let Some((stem, extension)) = name.rsplit_once('.') else {
         return false;
@@ -2099,7 +2191,7 @@ mod tests {
         assert!(installed.is_file());
         assert_eq!(version(&expected_root), "2.0.0");
         assert_eq!(
-            package_id(&expected_root).as_deref(),
+            package_text(&expected_root, "id").as_deref(),
             Some("com.example.endless")
         );
         if cfg!(target_os = "macos") {
@@ -2915,6 +3007,59 @@ mod tests {
         assert!(installer_owned(std::ffi::OsStr::new("UNINS001.MSG")));
         assert!(!installer_owned(std::ffi::OsStr::new("unins.exe")));
         assert!(!installer_owned(std::ffi::OsStr::new("uninstall.exe")));
+    }
+
+    /// Settings › Apps shows the version an update installed, not the one the
+    /// installer did; another copy's update leaves the entry alone.
+    #[cfg(windows)]
+    #[test]
+    fn an_update_changes_the_version_settings_shows() {
+        struct Entry(String);
+        impl Entry {
+            fn reg(&self, action: &str, args: &[&str]) -> String {
+                let out = Command::new("reg")
+                    .args([action, &self.0])
+                    .args(args)
+                    .output()
+                    .unwrap();
+                assert!(out.status.success(), "reg {action} {args:?}: {out:?}");
+                String::from_utf8_lossy(&out.stdout).into_owned()
+            }
+
+            fn set(&self, name: &str, value: &str) {
+                self.reg("add", &["/v", name, "/d", value, "/f"]);
+            }
+
+            fn shows(&self, version: &str) -> bool {
+                self.reg("query", &["/v", "DisplayVersion"])
+                    .contains(version)
+            }
+        }
+        impl Drop for Entry {
+            fn drop(&mut self) {
+                let _ = Command::new("reg").args(["delete", &self.0, "/f"]).output();
+            }
+        }
+
+        let dir = TempDir::new();
+        let id = format!("com.example.nsh-updater-{}", std::process::id());
+        let (root, exe) = package(dir.path(), "App", &id, "1.0.0");
+        let (_, copy) = package(dir.path(), "Copy", &id, "1.0.0");
+        let (new, _) = package(&dir.path().join("build"), "App", &id, "2.0.0");
+        let archive = tar_gz(dir.path(), &new, "new.tar.gz");
+        let entry = Entry(format!(
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\{id}_is1"
+        ));
+        entry.set("InstallLocation", &format!(r"{}\", root.display()));
+        entry.set("DisplayVersion", "1.0.0");
+        let install = |exe: &Path| {
+            let installation = Installation::of(exe, &id, CONFIG).unwrap();
+            installation.install(&archive).unwrap();
+        };
+        install(&copy);
+        assert!(entry.shows("1.0.0"));
+        install(&exe);
+        assert!(entry.shows("2.0.0"));
     }
 
     #[test]

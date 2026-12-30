@@ -179,7 +179,12 @@ hung-up or full output queue. Signals do only an atomic store; cleanup runs on t
 `run_app` honors the remainder of a poll that returns `Idle` early, capped by the next frame deadline, so
 spurious wakeups do not turn into a busy loop. Engine wakeups coalesce until rendering, animation deadlines are
 consumed by a frame, and the performance HUD stops scheduling after its idle update. Pending work still has an
-immediate deadline. The maximum sleep remains 16 ms; headless hosts use the same loop and sleep contract.
+immediate deadline. The engine's commits do not end that remainder (`Wake::wait`): those of one wait are drawn as one
+frame. It ends when the encoder has no picture left (`Wake::encoded`), so pictures that change together share a frame
+and one that takes longer than a frame to encode is drawn when it is ready, not up to 16 ms later. A wait after one
+that ended early is whole: pictures that change all the time get at most one early frame for each whole wait. Where the
+reader itself waits (macOS), nothing ends early. The maximum sleep remains 16 ms; headless hosts use the same loop and
+sleep contract.
 
 The host integration binary has private-PTY regressions for each stop signal, partial input, hangup with and
 without a controlling terminal, closed stdin, and shutdown with a full output queue. The default parallel
@@ -228,7 +233,8 @@ errors appear in the dismissible panel. Public `load` and `stop` disconnect the 
 reloads replace only the engine and retained tree.
 
 Apps with their own Rust UI sets get a generated `tui-host` in `.nsh/rust`, using `main_with_options` to pass
-registries and an optional Rust root. Rust roots use the development server's `Root` message; Rust edits use the
+registries and an optional Rust root. Without `--dev-server` or `--bundle` the host runs that root itself (a Rust
+app's own `main`). Rust roots use the development server's `Root` message; Rust edits use the
 CLI's existing rebuild/restart path. Embedders may select a diagnostic file with `AppView::set_dev_log_path`.
 The library neither installs a logger nor takes over terminal streams.
 
@@ -529,14 +535,22 @@ depends on `TerminalCapabilities::graphics`:
   surface's color (the terminal's background on the page). Below 256 colors the box shows the image's label in
   brackets, dim (`render.rs` `stand_in`).
 - `Graphics::KittyPlaceholders` (24-bit color only): the fitted picture, `cols × cell width` by `rows × cell
-  height` pixels (`cell_pixels`, at most 2048 a side), is PNG-encoded and transmitted once as a virtual placement
+  height` pixels (`cell_pixels`, at most 2048 a side, and fewer, but at least 256 on the longer one, where the
+  picture would be enlarged: the terminal enlarges it), is PNG-encoded and transmitted once as a virtual placement
   (`ESC _ G a=T,U=1,f=100,q=2,i=ID,c=…,r=…`, base64 in 4096-byte chunks). Each Cell of the box is U+10EEEE with its
   row and column as kitty's combining marks (`DIACRITICS`) and the 24-bit image id as its foreground, so clipping,
   scrolling, overlays and ratatui's diff work on plain Cells; a final pass (`Loader::finish`) restores the id color
   and clears attributes a later pass (a band, reverse video) set on a placeholder still showing. The commands go to
-  `perf::Output::graphics`, which `MeasuredBackend` writes ahead of the next frame's first Cell, as it wraps links. A
-  placement whose key (picture, Cells, mode, position, tint, Cell pixels) changes, or whose view goes, queues
-  `a=d,d=I` for its id.
+  `perf::Output::graphics`, which `MeasuredBackend` writes ahead of the next frame's first Cell, as it wraps links; a
+  frame that changes no Cell draws one placeholder again to carry them. A placement whose picture, mode, position or
+  tint changes stays on screen until the new picture is encoded, which goes out under the same id: the terminal
+  replaces it in place and the box's Cells do not change. So does that of a new source with its bytes in memory
+  (`ImageSource::data`: RGBA buffers, `data:` and `blob:`), so a picture that changes many times a second never shows
+  half blocks; a new source that has to load (a URL, a file) clears it at once, as on the other platforms. A pixel
+  buffer (`ImageSrc::rgba`) has nothing to load or decode: the frame that gets it shows it, or starts its encode,
+  from the app's own bytes. One picture
+  is encoded at a time for a view, the newest next. A placement whose Cells or Cell pixels change gets a new id once the new one is encoded; then, or when it is cleared, its view goes,
+  its source is removed or a new source fails, `a=d,d=I` is queued for its id.
 
 A control whose content is a picture shows its label until the picture has loaded, or where the terminal cannot
 draw it (`blank_picture`): the picture's box, which the layout kept, is blank meanwhile.

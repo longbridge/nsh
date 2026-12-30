@@ -66,7 +66,7 @@ pub(crate) struct RustData {
     /// Hosts with at least one event handler registered (the core keeps
     /// this in step with its handler lists; see
     /// [`super::Scope::has_listeners`]).
-    listened: rustc_hash::FxHashSet<crate::NodeId>,
+    pub(super) listened: rustc_hash::FxHashSet<crate::NodeId>,
     /// What components read of the core (the free functions of [`super`]).
     pub(crate) ambient: super::Ambient,
     /// The APIs views registered, by host ([`super::Scope::methods`]).
@@ -415,6 +415,15 @@ impl Runtime {
     pub(crate) fn is_listened(&self, host: crate::NodeId) -> bool {
         let _entered = self.enter();
         has_listeners(host)
+    }
+
+    /// Every host recorded as having a handler, in order.
+    #[cfg(test)]
+    pub(crate) fn listened(&self) -> Vec<crate::NodeId> {
+        let _entered = self.enter();
+        let mut hosts: Vec<_> = graph().data.listened.iter().copied().collect();
+        hosts.sort_unstable();
+        hosts
     }
 
     /// The user typed into `input`, whose text computation `value` gives.
@@ -1308,10 +1317,12 @@ fn make_effect(kind: Kind, func: Func, at: Option<&'static std::panic::Location<
 /// Runs `f` before the current owner runs again or is disposed (TS:
 /// `cleanup(fn)`). It still reads and writes the signals and [`Stored`]
 /// values the owner made, which go after it, and reads its memos' last
-/// values. Nothing follows such a write any more: no memo of the owner (so
-/// not the value of its [`linked_signal`]) and nothing outside it. With no
-/// owner it never runs; under an owner disposed while it ran
-/// ([`Owner::scope`]) it runs at once.
+/// values. So it does those of another owner that goes at the same time, as
+/// the component around it, whichever goes first; not those of an owner that
+/// goes because a cleanup's write ran an effect again. Nothing follows such a
+/// write any more: no memo of the owner (so not the value of its
+/// [`linked_signal`]) and nothing outside it. With no owner it never runs;
+/// under an owner disposed while it ran ([`Owner::scope`]) it runs at once.
 pub fn cleanup(f: impl FnOnce() + 'static) {
     cleanup_boxed(Box::new(f));
 }

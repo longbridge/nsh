@@ -10,6 +10,7 @@
 //! line from turning its indentation into block syntax.
 //! A reference for the last space or tab keeps it from being trimmed
 //! or turning a soft break into a hard break.
+//! References for consecutive soft breaks keep a blank line inside its paragraph.
 //! A URL in a link label keeps the enclosing link's destination and title.
 //! URLs in link text and image alt text keep their literal punctuation.
 //! A reference link or image uses the first matching definition in the
@@ -2615,6 +2616,12 @@ fn escape(
         }
         match c {
             '\r' | '\n' if !in_label => {
+                // Another break at line start would end the paragraph.
+                // Keep line_start set for the rest of the run. CRLF is one break.
+                if line_start && (c != '\n' || !out.ends_with('\r')) {
+                    out.push_str(line_ending_reference(c).unwrap());
+                    continue;
+                }
                 // Do not leave the opening delimiter against a soft break.
                 if out.len() == start
                     && let Some(c) = out.chars().next_back().filter(|&c| unicode_space(c))
@@ -3920,6 +3927,25 @@ mod tests {
     }
 
     #[test]
+    fn consecutive_soft_breaks_stay_in_one_paragraph() {
+        for md in [
+            "**Plan\n&#10;Next**",
+            "*one\r&#13;two*",
+            "~~one\r\n&#13;&#10;two~~",
+            "one\n&#13;&#10;two",
+            "> **one\n> &#10;&#10;two**",
+            "- *one\n  &#10;two*",
+            "&#10;&#10;first",
+            "last\n&#10;",
+            "first\\\n&#10;second",
+            "**first\r\nsecond**",
+            "**first**\n\n**second**",
+        ] {
+            assert_eq!(round_trip(md).1, format!("{md}\n"));
+        }
+    }
+
+    #[test]
     fn soft_breaks_keep_continuing_marks_and_line_escapes() {
         let schema = starter::schema();
         let f = MarkdownFormat::default();
@@ -3931,6 +3957,7 @@ mod tests {
         for (runs, expected) in [
             (vec![both("A\n"), strong("B")], "***A*\nB**"),
             (vec![strong("A"), both("\nB")], "**A\n*B***"),
+            (vec![strong("A\n"), plain("\nB")], "**A**\n&#10;B"),
             (vec![plain("A"), strong("\n\t\n"), plain("B")], "A\n&#9;\nB"),
             (
                 vec![plain("A"), strong("\nB\u{a0}\n"), plain("C")],

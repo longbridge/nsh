@@ -52,8 +52,9 @@ use windows::{
 use crate::surface::Surface;
 
 /// The extensions the dialog offers.
-const EXTENSIONS: [&str; 12] = [
-    "jpg", "jpeg", "jpe", "png", "gif", "webp", "heic", "heif", "avif", "tif", "tiff", "bmp",
+const EXTENSIONS: [&str; 16] = [
+    "jpg", "jpeg", "jpe", "jfif", "pjpeg", "pjp", "png", "gif", "webp", "heic", "heif", "avif",
+    "tif", "tiff", "bmp", "dib",
 ];
 
 /// Shows the dialog for pick `id`.
@@ -1547,7 +1548,7 @@ mod tests {
     fn dialog_extensions_cover_all_supported_image_formats() {
         let mut expected = [
             "jpg", "jpeg", "png", "gif", "webp", "heic", "heif", "avif", "tif", "tiff", "bmp",
-            "jpe",
+            "jpe", "jfif", "pjpeg", "pjp", "dib",
         ];
         let mut actual = EXTENSIONS;
         expected.sort_unstable();

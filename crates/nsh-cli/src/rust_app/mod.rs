@@ -57,10 +57,12 @@
 //! project in the app's directory would, or in `CARGO_TARGET_DIR`.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     env, fs,
     path::{Path, PathBuf},
     process::Command,
+    sync::mpsc::RecvTimeoutError,
+    time::Instant,
 };
 
 use anyhow::{Context as _, bail};
@@ -69,6 +71,7 @@ use sha2::{Digest as _, Sha256};
 
 use crate::{
     apple::{AppleMinimums, ApplePlatform},
+    debounce::Changes,
     runtime::Platform,
     ui,
     web::SetSplit,
@@ -88,7 +91,7 @@ pub(crate) use crates::*;
 pub(crate) use features::*;
 use hack::*;
 pub(crate) use prebuild::*;
-pub(crate) use vendor::{cargo_command, go_offline};
+pub(crate) use vendor::{cargo_command, go_offline, is_offline};
 pub(crate) use workspace::*;
 
 /// The function `#[native_module]` makes at the root of the app's crate
@@ -250,6 +253,42 @@ pub(crate) fn extra_link_gates() -> Vec<String> {
 /// The app of this command, if it has Rust crates of its own.
 pub(crate) fn current() -> Option<RustApp> {
     CURRENT.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// What changed while the command built the app's Rust code
+/// ([`RustApp::before_build`]).
+static BUILD_EDITS: std::sync::LazyLock<std::sync::Mutex<BuildEdits>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// A file that changed during this many builds in a row is written by them
+/// (a `build.rs` that writes into the crate's sources), not edited: without
+/// a limit, one that writes other content each time restarts the app forever.
+const BUILD_WRITES: u32 = 5;
+
+/// The app's Rust code before a build, to tell what was edited while it ran:
+/// no session watches then, and the compiler may have read a file before its
+/// edit. It compares contents, as a `build.rs` may write the same again.
+#[derive(Default)]
+struct BuildEdits {
+    before: Option<HashMap<PathBuf, u64>>,
+    /// The files the last builds changed, and in how many in a row.
+    in_a_row: HashMap<PathBuf, u32>,
+}
+
+impl BuildEdits {
+    /// Whether `after` has edits [`Self::before`] does not, once per build.
+    fn edited(&mut self, after: &HashMap<PathBuf, u64>) -> bool {
+        let Some(before) = self.before.take() else {
+            return false;
+        };
+        self.in_a_row = before
+            .keys()
+            .chain(after.keys().filter(|path| !before.contains_key(*path)))
+            .filter(|path| before.get(*path) != after.get(*path))
+            .map(|path| (path.clone(), self.in_a_row.get(path).map_or(1, |n| n + 1)))
+            .collect();
+        self.in_a_row.values().any(|&n| n < BUILD_WRITES)
+    }
 }
 
 /// Records that the development session starts again after a change
@@ -443,6 +482,16 @@ impl RustApp {
         self.watch_ignored.iter().any(|dir| path.starts_with(dir))
     }
 
+    /// Whether `event` changes the app's Rust code. Reads (inotify reports
+    /// them) change nothing.
+    pub(crate) fn is_change(&self, event: &notify::Event) -> bool {
+        !matches!(event.kind, notify::EventKind::Access(_))
+            && event
+                .paths
+                .iter()
+                .any(|p| self.is_rust(p) && !self.in_watch_ignore(p))
+    }
+
     /// Watches the app's Rust code with `watcher`.
     fn watch_with(&self, watcher: &mut impl notify::Watcher) -> anyhow::Result<()> {
         for dir in &self.watched {
@@ -453,11 +502,69 @@ impl RustApp {
         Ok(())
     }
 
+    /// Notes the app's Rust code before a session builds it, for
+    /// [`Self::edited_in_build`].
+    pub(crate) fn before_build(&self) {
+        let files = self.contents();
+        BUILD_EDITS.lock().unwrap_or_else(|e| e.into_inner()).before = Some(files);
+    }
+
+    /// Whether the app's Rust code was edited since [`Self::before_build`]:
+    /// asked once a watcher runs, so no edit is between the two.
+    pub(crate) fn edited_in_build(&self) -> bool {
+        let files = self.contents();
+        BUILD_EDITS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .edited(&files)
+    }
+
+    /// The files of the app's Rust code, each with a hash of its content.
+    fn contents(&self) -> HashMap<PathBuf, u64> {
+        use std::hash::{DefaultHasher, Hash as _, Hasher as _};
+        let target = self.target_dir().ok();
+        let mut files = HashMap::new();
+        let mut dirs = self.watched.clone();
+        while let Some(dir) = dirs.pop() {
+            for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
+                let path = entry.path();
+                let name = entry.file_name();
+                if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                    // Not what builds write, which is large.
+                    let built = name == "target" && self.watched.contains(&dir)
+                        || target.as_ref() == Some(&path);
+                    if !built && name != "node_modules" && !name.to_string_lossy().starts_with('.')
+                    {
+                        dirs.push(path);
+                    }
+                } else if self.is_rust_in(&path, target.as_deref())
+                    && !self.in_watch_ignore(&path)
+                    && let Ok(content) = fs::read(&path)
+                {
+                    let mut hasher = DefaultHasher::new();
+                    content.hash(&mut hasher);
+                    files.insert(path, hasher.finish());
+                }
+            }
+        }
+        files
+    }
+
     /// Reports `error` (a build of the code just saved failed) and waits for
     /// the app's Rust code to change again.
     pub(crate) fn wait_after(&self, error: &anyhow::Error) -> anyhow::Result<()> {
         ui::report(error);
         ui::detail(ui::dim("fix the code and save: nsh builds it again"));
+        self.wait_for_change(|| Ok(false)).map(drop)
+    }
+
+    /// Waits until the app's Rust code changed and the changes paused
+    /// ([`Changes`]): false when `stop` returned true or the user stopped
+    /// the command before.
+    fn wait_for_change(
+        &self,
+        mut stop: impl FnMut() -> anyhow::Result<bool>,
+    ) -> anyhow::Result<bool> {
         let (tx, rx) = std::sync::mpsc::channel();
         let mut watcher =
             notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
@@ -466,28 +573,23 @@ impl RustApp {
                 }
             })?;
         self.watch_with(&mut watcher)?;
+        let mut changes = Changes::default();
+        if self.edited_in_build() {
+            changes.rust(Instant::now());
+        }
         loop {
-            if ui::stop_requested() {
-                return Ok(());
+            if ui::stop_requested() || stop()? {
+                return Ok(false);
             }
-            let event = match rx.recv_timeout(std::time::Duration::from_millis(200)) {
-                Ok(event) => event,
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            if changes.take_due(Instant::now()).is_some() {
+                return Ok(true);
+            }
+            match rx.recv_timeout(changes.wait(Instant::now())) {
+                Ok(event) if self.is_change(&event) => changes.rust(Instant::now()),
+                Ok(_) | Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => {
                     bail!("stopped watching the app's Rust code");
                 }
-            };
-            // Reads (inotify reports them) change nothing.
-            if !matches!(event.kind, notify::EventKind::Access(_))
-                && event
-                    .paths
-                    .iter()
-                    .any(|p| self.is_rust(p) && !self.in_watch_ignore(p))
-            {
-                // Editors save in several writes: let them settle.
-                std::thread::sleep(std::time::Duration::from_millis(100));
-                while rx.try_recv().is_ok() {}
-                return Ok(());
             }
         }
     }

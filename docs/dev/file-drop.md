@@ -113,11 +113,13 @@ the read files in `files` or classified web links in `links` at the drop, and
   several representations, it arrives as a file only: local file URL >
   promised file > inline image data > web link; across separate items, each
   item arrives in its own field in the drag's order. (GTK takes no picture data
-  or file promises and Win32 takes inline image data and local `file:` URLs from
-  `UniformResourceLocatorW`/`A` but not `FILEDESCRIPTOR`/`FILECONTENTS`, so a
-  browser image offered only as file contents arrives as its link there; on Web
-  and Win32, the URL flavour carries no per-item association with files, so a
-  drag carrying files delivers files only.) A drag offering only web links is
+  or file promises, so a browser image offered only as file contents arrives as
+  its link there; Win32 takes promised files via `CFSTR_FILEDESCRIPTORW`/`A` +
+  `CFSTR_FILECONTENTS` — skipping `.url`-only shortcut promises when a web link
+  is also offered, as Chromium/Edge emit for dragged links — inline image data
+  and local `file:` URLs from `UniformResourceLocatorW`/`A`; on Web and Win32,
+  the URL flavour carries no per-item association with files, so a drag
+  carrying files delivers files only.) A drag offering only web links is
   accepted by a destination listening to `on_file_drop` (Copy operation), and
   `on_file_drag_enter` reports its `links` (on the Web, browsers hide drag
   data until drop, so entry leaves `links` empty and a `text/uri-list` drop

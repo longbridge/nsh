@@ -220,8 +220,13 @@ struct Meta<'a> {
 }
 
 impl<'a> Meta<'a> {
-    fn of(app: &'a LinuxApp<'a>, web_view: bool, glibc: Option<(u32, u32)>) -> Self {
-        Self {
+    fn of(
+        app: &'a LinuxApp<'a>,
+        web_view: bool,
+        glibc: Option<(u32, u32)>,
+    ) -> anyhow::Result<Self> {
+        crate::package::check_file_version(app.version)?;
+        Ok(Self {
             name: package_name(app.name),
             version: package_version(app.version),
             summary: app.store.summary.as_deref().unwrap_or(app.name),
@@ -232,7 +237,7 @@ impl<'a> Meta<'a> {
             mtime: timestamp(),
             web_view,
             glibc,
-        }
+        })
     }
 }
 
@@ -241,12 +246,10 @@ impl<'a> Meta<'a> {
 /// back.
 fn stage(dir: &Path, out: &Path, app: &LinuxApp<'_>) -> anyhow::Result<Vec<Entry>> {
     let root = out.join(format!("{}.pkgroot", crate::package::output_stem(app.name)));
-    if root.exists() {
-        fs::remove_dir_all(&root)?;
-    }
+    crate::output_dir::remove(out, &root)?;
     crate::linux_store::install_prefix(dir, &root.join("usr"), app)?;
     let files = entries(&root);
-    let _ = fs::remove_dir_all(&root);
+    let _ = crate::output_dir::remove(out, &root);
     files
 }
 
@@ -261,11 +264,10 @@ pub(crate) fn deb(
     let exe = dir.join(app.executable);
     let data = fs::read(&exe).with_context(|| format!("read {}", exe.display()))?;
     let (arch, _) = arch(&exe, &data)?;
-    let meta = Meta::of(app, web_view, crate::elf::glibc_needed(&data));
+    let meta = Meta::of(app, web_view, crate::elf::glibc_needed(&data))?;
     let files = stage(dir, out, app)?;
     let path = out.join(format!("{}_{}_{arch}.deb", meta.name, meta.version));
-    fs::write(&path, deb_bytes(&meta, arch, &files)?)
-        .with_context(|| format!("write {}", path.display()))?;
+    crate::output_dir::write(out, &path, deb_bytes(&meta, arch, &files)?)?;
     Ok(path)
 }
 
@@ -280,11 +282,10 @@ pub(crate) fn rpm(
     let exe = dir.join(app.executable);
     let data = fs::read(&exe).with_context(|| format!("read {}", exe.display()))?;
     let (_, arch) = arch(&exe, &data)?;
-    let meta = Meta::of(app, web_view, crate::elf::glibc_needed(&data));
+    let meta = Meta::of(app, web_view, crate::elf::glibc_needed(&data))?;
     let files = stage(dir, out, app)?;
     let path = out.join(format!("{}-{}-1.{arch}.rpm", meta.name, meta.version));
-    fs::write(&path, rpm_bytes(&meta, arch, app.id, &files)?)
-        .with_context(|| format!("write {}", path.display()))?;
+    crate::output_dir::write(out, &path, rpm_bytes(&meta, arch, app.id, &files)?)?;
     Ok(path)
 }
 
@@ -757,6 +758,31 @@ mod tests {
             mtime: 1_700_000_000,
             web_view: true,
             glibc: Some((2, 35)),
+        }
+    }
+
+    #[test]
+    fn a_version_stays_in_the_file_name_and_its_control_field() {
+        let store = Default::default();
+        let names = Default::default();
+        let of = |version: &str| {
+            let app = LinuxApp {
+                name: "Notes",
+                localized_names: &names,
+                id: "com.example.notes",
+                executable: "Notes",
+                version,
+                store: &store,
+            };
+            Meta::of(&app, false, None).map(|meta| deb_control(&meta, "amd64", &[]))
+        };
+        assert!(
+            of("1.2.0-beta.1")
+                .unwrap()
+                .contains("\nVersion: 1.2.0~beta.1\n")
+        );
+        for version in ["1.0\nDepends: other", "1.0/../../../x", ""] {
+            assert!(of(version).is_err(), "{version:?}");
         }
     }
 

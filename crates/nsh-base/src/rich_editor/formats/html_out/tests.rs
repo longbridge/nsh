@@ -261,6 +261,26 @@ fn null_attributes_are_left_out() {
 }
 
 #[test]
+fn an_image_keeps_its_size() {
+    for html in [
+        r#"<img src="a.png" width="120">"#,
+        r#"<img src="a.png" alt="A" title="T" width="120" height="50%">"#,
+    ] {
+        round_trip(html, html);
+    }
+    // As the app gives it in JSON: a number.
+    let doc = starter::schema()
+        .node_from_json(&json!({"type": "doc", "content": [
+            {"type": "image", "attrs": {"src": "a.png", "width": 120, "height": 80.5}},
+        ]}))
+        .unwrap();
+    assert_eq!(
+        doc_to_html(&doc),
+        r#"<img src="a.png" width="120" height="80.5">"#
+    );
+}
+
+#[test]
 fn void_elements_drop_content() {
     let mut spec = SchemaSpec::default();
     spec.nodes = vec![

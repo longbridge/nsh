@@ -325,6 +325,27 @@ fn prebuilt_android(dev: bool, abis: &[String], dex_only: bool) -> anyhow::Resul
     android_existing(built, dev)
 }
 
+/// The link kits of the prebuilt Android runtime `prebuilt`, one directory
+/// per ABI ([`crate::runner_link`]), added when the distribution has none
+/// yet; `None` for a runtime made without them.
+pub(crate) fn android_link_kits(prebuilt: &Path) -> anyhow::Result<Option<PathBuf>> {
+    let kits = prebuilt.join("link");
+    let distribution = match env::var_os("NSH_RUNTIME") {
+        Some(_) => None,
+        None => crate::component::distribution_of(prebuilt),
+    };
+    if let Some(root) = distribution
+        && !(kits.is_dir() && distribution_current("android-link-kit"))
+    {
+        // No download of what this machine could not link.
+        if !crate::runner_link::links_android() {
+            bail!("this machine has no linker for Android: install the NDK or Rust");
+        }
+        crate::component::ensure_optional(&root, "android-link-kit", &kits)?;
+    }
+    Ok(kits.is_dir().then_some(kits))
+}
+
 fn android_existing(dir: PathBuf, dev: bool) -> anyhow::Result<PathBuf> {
     if dir.join("classes.dex").exists() {
         return Ok(dir);
@@ -1098,12 +1119,41 @@ pub(crate) fn exe_suffix(triple: Option<&str>) -> &'static str {
     }
 }
 
+/// Removes a host macOS `SDKROOT` from `cmd` when cross-compiling for iOS
+/// devices or the iOS Simulator.
+///
+/// macOS shells and CI runners frequently export
+/// `SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk`. `rustc` and
+/// `cc` only skip `SDKROOT` values containing `MacOSX.platform`, so a
+/// CommandLineTools macOS SDK path is passed via `-isysroot` to iOS target
+/// compilers in the same Cargo invocation. Removing a macOS `SDKROOT` lets
+/// `rustc` and `cc` resolve the matching `iphoneos` or `iphonesimulator` SDK
+/// via `xcrun`, while keeping host build scripts and proc-macros working via
+/// macOS's default SDK lookup and preserving explicit non-macOS `SDKROOT`
+/// overrides (such as a pinned `iPhoneOS*.sdk`).
+pub(crate) fn clear_macos_sdkroot_for_ios(
+    cmd: &mut Command,
+    triple: Option<&str>,
+    env_var: impl Fn(&str) -> Option<OsString>,
+) {
+    if let Some(triple) = triple
+        && crate::apple::is_ios_sdk_triple(triple)
+        && env_var("SDKROOT")
+            .as_deref()
+            .is_some_and(crate::apple::is_macos_sdkroot)
+    {
+        cmd.env_remove("SDKROOT");
+    }
+}
+
 /// Sets up `cmd` (`cargo` with no arguments yet) to build for `triple`.
-/// A Windows (MSVC) build off Windows links with cargo-xwin, whose
-/// `cargo xwin build` takes the same arguments as `cargo build`, and links
-/// the C runtime statically so the executable needs no Visual C++
-/// redistributable on the machine it runs on.
+/// Clears a host macOS `SDKROOT` for iOS device and simulator builds
+/// ([`clear_macos_sdkroot_for_ios`]). A Windows (MSVC) build off Windows links
+/// with cargo-xwin, whose `cargo xwin build` takes the same arguments as
+/// `cargo build`, and links the C runtime statically so the executable needs no
+/// Visual C++ redistributable on the machine it runs on.
 pub(crate) fn cross_build(cmd: &mut Command, triple: Option<&str>) -> anyhow::Result<()> {
+    clear_macos_sdkroot_for_ios(cmd, triple, |name| env::var_os(name));
     if cfg!(windows) || triple != Some(WINDOWS_TRIPLE) {
         return Ok(());
     }
@@ -1928,5 +1978,79 @@ mod tests {
             cmd_env(&cmd, "AR_wasm32_unknown_unknown"),
             Some(ar_pf.into())
         );
+    }
+
+    #[test]
+    fn ios_cross_build_clears_only_macos_sdkroot() {
+        use std::{ffi::OsString, process::Command};
+
+        let sdkroot_entry = |triple: Option<&str>, sdkroot: Option<&str>| {
+            let mut cmd = Command::new("cargo");
+            super::clear_macos_sdkroot_for_ios(&mut cmd, triple, |name| {
+                (name == "SDKROOT").then(|| sdkroot.map(OsString::from))?
+            });
+            cmd.get_envs()
+                .find(|(k, _)| *k == "SDKROOT")
+                .map(|(_, v)| v.map(ToOwned::to_owned))
+        };
+
+        // CommandLineTools, Xcode, versioned, lowercase, and shorthand macOS SDKROOT
+        // values are removed for iOS device and simulator triples.
+        for triple in [
+            "aarch64-apple-ios",
+            "aarch64-apple-ios-sim",
+            "x86_64-apple-ios",
+        ] {
+            for macos_sdk in [
+                "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk",
+                "/Library/Developer/CommandLineTools/SDKs/MacOSX15.2.sdk",
+                "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk",
+                "/opt/sdks/macosx15.2.sdk",
+                "macosx",
+            ] {
+                assert_eq!(
+                    sdkroot_entry(Some(triple), Some(macos_sdk)),
+                    Some(None),
+                    "expected SDKROOT removal for {triple} with {macos_sdk}"
+                );
+            }
+            // Explicit non-macOS SDKROOT values and unset SDKROOT are untouched.
+            for preserved in [
+                Some(
+                    "/Applications/Xcode.app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS18.2.sdk",
+                ),
+                Some(
+                    "/Applications/Xcode.app/Contents/Developer/Platforms/iPhoneSimulator.platform/Developer/SDKs/iPhoneSimulator18.2.sdk",
+                ),
+                Some("/Users/macosx-ci/sdks/iPhoneOS.sdk"),
+                None,
+            ] {
+                assert_eq!(
+                    sdkroot_entry(Some(triple), preserved),
+                    None,
+                    "expected SDKROOT untouched for {triple} with {preserved:?}"
+                );
+            }
+        }
+
+        // macOS native/cross, Mac Catalyst (uses macosx SDK), and non-iOS targets
+        // keep SDKROOT untouched.
+        let clt = Some("/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk");
+        for triple in [
+            None,
+            Some("aarch64-apple-darwin"),
+            Some("x86_64-apple-darwin"),
+            Some("aarch64-apple-ios-macabi"),
+            Some("x86_64-apple-ios-macabi"),
+            Some("aarch64-linux-android"),
+            Some("x86_64-unknown-linux-gnu"),
+            Some("wasm32-unknown-unknown"),
+        ] {
+            assert_eq!(
+                sdkroot_entry(triple, clt),
+                None,
+                "expected SDKROOT untouched for {triple:?}"
+            );
+        }
     }
 }

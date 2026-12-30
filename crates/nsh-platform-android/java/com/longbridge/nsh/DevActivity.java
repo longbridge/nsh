@@ -70,6 +70,8 @@ public final class DevActivity extends Activity {
         } else {
             view = new NshView(new android.content.MutableContextWrapper(this), trace);
         }
+        // The platform test agent's own components (reserved names) for `nsh test` sessions.
+        if (getIntent().getBooleanExtra("testSession", false)) TestAgent.registerComponents(view);
         // An app on its own, not a module embedded in another app: no limits.
         view.useStandaloneLimits();
         view.ownSystemBars();
@@ -201,7 +203,7 @@ public final class DevActivity extends Activity {
             // Both bars, as above: the navigation bar's buttons are drawn
             // over the app (edge to edge), so they follow its mode too.
             int light = LegacySystemBars.LIGHT_BARS;
-            LegacySystemBars.setLightBars(activity.getWindow().getDecorView(), dark ? 0 : light, light);
+            LegacySystemBars.setFlags(activity.getWindow().getDecorView(), dark ? 0 : light, light);
         }
     }
 }

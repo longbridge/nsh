@@ -218,6 +218,13 @@ fn dom<'a>(cx: *mut JsContext) -> &'a Dom {
     unsafe { &(*crate::state::state(cx)).dom }
 }
 
+/// The most values a canvas may record ([`Limits::max_canvas_ops`]).
+///
+/// [`Limits::max_canvas_ops`]: nsh_core::js::Limits::max_canvas_ops
+pub(crate) fn max_canvas_ops(cx: *mut JsContext) -> usize {
+    dom(cx).shared.limits.max_canvas_ops
+}
+
 /// Whether a plain app root mounts in the host surface.
 pub(crate) fn inline_root(cx: *mut JsContext) -> bool {
     dom(cx).inline_root
@@ -12498,5 +12505,153 @@ mod tests {
             expected_sibling = serde_json::to_string(expected_sibling).unwrap(),
         );
         host.eval_source(&source).unwrap();
+    }
+
+    /// Functions Rust keeps of a prop's data.
+    #[derive(Clone)]
+    struct Kept(Vec<std::rc::Rc<dyn nsh_core::element::CallbackHandle>>);
+
+    impl PartialEq for Kept {
+        fn eq(&self, _: &Self) -> bool {
+            false
+        }
+    }
+
+    impl nsh_core::element::JsValue for Kept {
+        fn ts_type(_: &mut nsh_core::element::TsTypes) -> String {
+            "(() => unknown)[]".into()
+        }
+
+        fn from_js(
+            value: nsh_core::element::JsIn<'_>,
+        ) -> Result<Self, nsh_core::element::PropError> {
+            let mut kept = Vec::new();
+            for i in 0..value.array_len()?.unwrap_or(0) {
+                kept.extend(value.host().callback(value.index(i)?.get().raw()));
+            }
+            Ok(Kept(kept))
+        }
+
+        fn to_js<'a>(
+            &self,
+            host: &'a dyn nsh_core::element::JsHost,
+        ) -> Result<nsh_core::element::JsOwned<'a>, nsh_core::element::PropError> {
+            Ok(nsh_core::element::JsOwned::new(host, host.undefined()))
+        }
+    }
+
+    /// A component given functions in a prop's data.
+    #[derive(Default)]
+    struct Keeper;
+
+    #[derive(Clone, PartialEq, nsh_core::prelude::Props)]
+    struct KeeperProps {
+        #[prop(default)]
+        items: nsh_core::element::Prop<Option<Kept>>,
+    }
+
+    impl nsh_core::prelude::Component for Keeper {
+        type Props = KeeperProps;
+        type Event = nsh_core::prelude::NoEvent;
+
+        fn view(
+            _: KeeperProps,
+            _: nsh_core::prelude::Scope<Self::Event>,
+        ) -> impl nsh_core::prelude::IntoElement {
+            nsh_core::prelude::view()
+        }
+    }
+
+    fn keeper_host() -> Host {
+        let mut registry = nsh_core::element::Registry::ui_set("test/keeper");
+        registry.register::<Keeper>();
+        let host = Host::with_options(crate::HostOptions {
+            ui_sets: vec![registry],
+            ..Default::default()
+        })
+        .unwrap();
+        host.with_raw(|raw| {
+            // SAFETY: the host owns the live context for this closure.
+            let cx = unsafe { rquickjs::Ctx::from_raw(std::ptr::NonNull::new_unchecked(raw)) };
+            crate::reactive::install_globals(&cx);
+        });
+        // A component whose owner is gone, as one closed.
+        host.eval_source(
+            r#"
+            import { Keeper } from "test/keeper";
+            globalThis.closed = (props) => {
+                let node;
+                __nsh_reactive.createRoot(dispose => { node = Keeper(props); dispose(); });
+                return node;
+            };
+            "#,
+        )
+        .unwrap();
+        host
+    }
+
+    /// What Rust keeps of `ops`' props, as the core does: by node.
+    fn kept_of(ops: Vec<Op>) -> Vec<(NodeId, Kept)> {
+        let mut kept = Vec::new();
+        for op in ops {
+            if let Op::SetProp {
+                id,
+                prop: nsh_core::Prop::RustProp(_, Some(value)),
+            } = op
+            {
+                kept.extend(value.take::<Option<Kept>>().flatten().map(|v| (id, v)));
+            }
+        }
+        kept
+    }
+
+    /// What the function `handle` keeps returns, as a string; `None` once
+    /// it is gone.
+    fn call_kept(host: &Host, handle: &dyn nsh_core::element::CallbackHandle) -> Option<String> {
+        host.with_raw(|cx| {
+            let call = crate::classes::host_outside_calls(cx);
+            let f = crate::web::js::V::own(cx, crate::classes::from_raw(handle.value(&call)?));
+            let r = crate::web::js::call(cx, f.raw(), super::UNDEFINED, &[]).ok()?;
+            crate::web::js::to_string(cx, r.raw()).ok()
+        })
+    }
+
+    /// A render the core asked for before the component's node was collected
+    /// comes with a function that is gone: nothing is rendered, and the value
+    /// made for it goes too.
+    #[test]
+    fn rendering_with_a_function_that_is_gone_keeps_nothing() {
+        let host = keeper_host();
+        host.eval_source(
+            r#"
+            (() => { const node = closed({ items: [() => node] }); })();
+            "#,
+        )
+        .unwrap();
+        let kept = kept_of(host.take_ops().ops);
+        let (node, func) = (kept[0].0, kept[0].1.0[0].clone());
+        host.collect_garbage();
+        assert!(call_kept(&host, &*func).is_none(), "the node is collected");
+        let render = |call| {
+            host.deliver(nsh_core::element::JsEvent::Render {
+                host: node,
+                prop: "$data",
+                key: "a".into(),
+                value: std::rc::Rc::new(vec![1.0f64, 2.0]),
+                inline: false,
+                func: Some(func.clone()),
+                call,
+            });
+        };
+        render(true);
+        render(false);
+        host.collect_garbage();
+        let (_, before) = host.heap_usage();
+        for _ in 0..100 {
+            render(true);
+            render(false);
+        }
+        host.collect_garbage();
+        assert_eq!(host.heap_usage().1, before);
     }
 }
