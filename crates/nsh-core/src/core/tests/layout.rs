@@ -1204,6 +1204,24 @@ fn a_view_that_came_back_in_a_whole_animation_moves_in_the_next_commit() {
     assert_eq!(seen, [(6, true), (8, true), (10, true)].into());
 }
 
+/// Two views that gain a child in one commit both keep their size change
+/// from their content: the one below the region moves and grows with it,
+/// and what was in it takes its place at once.
+#[test]
+fn each_view_that_gains_a_child_places_its_content_at_once() {
+    let mut c = region();
+    motions(&mut c, stacked(&[(20, 1, None), (22, 20, Some(10.0))]));
+    let mut ops = vec![animate(2)];
+    ops.extend(stacked(&[(24, 4, Some(10.0)), (26, 20, Some(10.0))]));
+    // In front of what it had, which moves down.
+    let Some(Op::Insert { before, .. }) = ops.last_mut() else {
+        unreachable!()
+    };
+    *before = Some(22);
+    let seen = motions(&mut c, ops);
+    assert_eq!((seen[&20], seen[&22]), (true, false), "{seen:?}");
+}
+
 /// However few or many views came back in a large tree, they move in the
 /// next commit: what notes them is cleared one by one while they are fewer
 /// than its words, and at once from there on.
