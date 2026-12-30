@@ -808,11 +808,11 @@ mod gate {
     }
 
     pub(super) fn found(sys: &System) -> Option<Rc<Pending>> {
-        OPS.get().and_then(|ops| (ops.found)(sys))
+        OPS.get().map_or(off::found, |ops| ops.found)(sys)
     }
 
     pub(super) fn updating(sys: &System) -> bool {
-        OPS.get().is_some_and(|ops| (ops.updating)(sys))
+        OPS.get().map_or(off::updating, |ops| ops.updating)(sys)
     }
 }
 #[cfg(all(
