@@ -2552,6 +2552,9 @@ mod tests {
         };
         mount_in_sight(&surface, item);
         assert!(due(), "its pass is queued");
+        let held = surface.gpu.borrow_mut();
+        assert!(due(), "asked while a pass holds the views");
+        drop(held);
         crate::gpu_view::pass_for_tests(&surface);
         drawing
             .recv_timeout(Duration::from_secs(10))

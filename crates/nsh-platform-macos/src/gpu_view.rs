@@ -303,7 +303,10 @@ fn sync(surface: &Surface, sight: bool) {
 /// of its frame callbacks, which [`Surface::animating`] counts already.
 #[cfg(any(feature = "dev", test))]
 pub(crate) fn picture_due(surface: &Surface) -> bool {
-    let gpu = surface.gpu.borrow();
+    let Ok(gpu) = surface.gpu.try_borrow() else {
+        // A nested run loop still holds the views: a pass is under way.
+        return true;
+    };
     gpu.drive != Drive::Link && gpu.views.as_ref().is_some_and(GpuViews::wants_frame)
 }
 
