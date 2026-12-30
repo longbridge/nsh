@@ -13,7 +13,6 @@
 
 use std::{
     path::Path,
-    pin::Pin,
     sync::atomic::{AtomicI32, Ordering},
     time::Duration,
 };
@@ -115,9 +114,6 @@ pub(super) async fn show(sheet: ShareSheet, reply: Reply) {
     reply.send(Ok(ShareOutcome::dismissed()));
 }
 
-/// The chooser's result to come.
-type Started = Pin<Box<dyn Future<Output = Result<ActivityResult, ActivityError>> + Send>>;
-
 /// Starts the chooser for `sheet`, hearing the app the user chooses: the
 /// receiver to keep until the chooser closed, and the chooser's result
 /// to come.
@@ -125,7 +121,13 @@ fn start(
     env: &mut JNIEnv<'_>,
     sheet: &ShareSheet,
     reply: &Reply,
-) -> Result<(Receiver, Started), ShareError> {
+) -> Result<
+    (
+        Receiver,
+        impl Future<Output = Result<ActivityResult, ActivityError>> + use<>,
+    ),
+    ShareError,
+> {
     let failed = |error: nsh::jni::errors::Error| {
         ShareError::failed(format!("share: cannot show the share sheet: {error}"))
     };
@@ -210,8 +212,7 @@ fn start(
         .l()
     })()
     .map_err(failed)?;
-    let started: Started = Box::pin(activity::start_for_result(env, &chooser));
-    Ok((receiver, started))
+    Ok((receiver, activity::start_for_result(env, &chooser)))
 }
 
 /// The package of the app a chooser's broadcast names, if it names one.

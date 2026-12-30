@@ -124,6 +124,10 @@ A destination cut off by a scroll view, a `List`, `overflow-hidden` or a `clipPa
 shows; where the pointer is in it is still measured on its whole box. A view that is scaled, rotated or moved by an
 animated `transform`, and the views in it, cut nothing off for a drag.
 
+A `<Scroll>` can be [zoomed](./scroll.md#zooming), by the user's pinch or by your app (`zoomScale`, `zoomTo`). A
+destination in it takes a drag over its box at the size on screen. The pointer's place in the destination and the
+destination's size stay in unzoomed points, so they are the same at every zoom.
+
 ## Where the pointer is
 
 `onDragOver` and `onDrop` give `x` and `y`: the pointer in the destination, in logical points from the top left corner

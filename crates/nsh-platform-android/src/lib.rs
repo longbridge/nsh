@@ -40,6 +40,8 @@ pub mod notifications;
 #[cfg(feature = "js")]
 mod package;
 pub mod permissions;
+#[doc(hidden)]
+pub mod picked_video;
 pub mod picker;
 mod pixels;
 mod presenting;
