@@ -109,7 +109,7 @@ final class NavTransition extends View implements NshView.ShaderFrames {
         if (!ended) end(false);
     }
 
-    /** Its frames go; `stop`: libnsh stops its run too (not while it sends one of its frames). */
+    /** Its frames go; `stop`: libnsh stops its run too. */
     private void end(boolean stop) {
         ended = true;
         if (mounter.host.navFrames.get(key) == this) mounter.host.navFrames.remove(key);
@@ -128,8 +128,7 @@ final class NavTransition extends View implements NshView.ShaderFrames {
     public void shaderFrame(java.nio.ByteBuffer pixels, int width, int height, boolean replaces, float overflow) {
         if (ended) return;
         if (!replaces) {
-            // libnsh dropped the run as it sent this: called during its
-            // frame, which must not call back in.
+            // libnsh dropped the run before it sent this.
             end(false);
             (covering ? done : own).run();
             return;

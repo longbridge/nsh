@@ -3272,6 +3272,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_tick(
     let host = unsafe { host(handle) };
     let mut anim_updates = Vec::new();
     let mut refusals = Vec::new();
+    let mut ended = Vec::new();
     let mut gpu_events = Vec::new();
     let out = {
         let mut ui = host.ui.lock().expect("ui");
@@ -3300,7 +3301,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_tick(
             } else {
                 vec![0.0]
             };
-            let shading = ui.shaders.render(host.view.as_obj(), &mut refusals);
+            let shading = (ui.shaders).render(host.view.as_obj(), &mut refusals, &mut ended);
             out[0] = if ui.animating() || shading { 1.0 } else { 0.0 };
             out
         };
@@ -3311,6 +3312,9 @@ extern "system" fn Java_com_longbridge_nsh_Native_tick(
         }
         out
     };
+    for key in ended {
+        crate::shader::tell_ended(host.view.as_obj(), key);
+    }
     if !gpu_events.is_empty()
         && let Some(control) = host.control()
     {
