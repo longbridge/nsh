@@ -1332,6 +1332,9 @@ impl<M: TextEngine> Core<M> {
                 .as_ref()
                 .filter(|l| Arc::ptr_eq(&l.text, &cx.text) && l.content != Bounds::default())
                 .map(|l| l.content.size.width);
+            if unrounded.is_some_and(|size| cx.whole_again(|| size.width.0)) {
+                cx.laid_out = None;
+            }
             'text: {
                 let no_wrap = cx.text.no_wrap;
                 let typeset = |rounded: Points| {
@@ -1367,6 +1370,7 @@ impl<M: TextEngine> Core<M> {
                         engine.layout(&engine.prepare(&AttributedText::default()), content.size);
                     cx.laid_out = Some(LaidText {
                         content,
+                        width: content.size.width,
                         layout: layout.clone(),
                         text: cx.text.clone(),
                         shared: None,
@@ -1454,6 +1458,9 @@ impl<M: TextEngine> Core<M> {
                         key,
                         id,
                         content,
+                        // Scaled to the rounded box: more room in the one
+                        // before rounding changes nothing.
+                        Points(f32::INFINITY),
                         text,
                         text_layout,
                         report_lines,
@@ -1465,9 +1472,8 @@ impl<M: TextEngine> Core<M> {
                 // before rounding: rounding its edges to device pixels can take
                 // most of a pixel off a box as tall as its lines.
                 let box_height = unrounded.map_or(size.height, |u| size.height.max(u.height));
-                if let Some(lines) =
-                    lines_in_box(engine, cache, cx, typeset(size.width), box_height)
-                {
+                let typeset_in = typeset(size.width);
+                if let Some(lines) = lines_in_box(engine, cache, cx, typeset_in, box_height) {
                     // A box shorter than its lines (a fixed height, no or a
                     // larger `numberOfLines`): the lines that fit, the last one
                     // cut as the text says (an ellipsis by default, `text-clip`
@@ -1482,8 +1488,7 @@ impl<M: TextEngine> Core<M> {
                     let text = Arc::new(clamped);
                     cache.prepares += 1;
                     let prepared = engine.prepare_with(&text, &cx.alignments, &cx.options);
-                    let text_layout =
-                        engine.layout(&prepared, Size::new(typeset(size.width), size.height));
+                    let text_layout = engine.layout(&prepared, Size::new(typeset_in, size.height));
                     commit_text(
                         engine,
                         &self.geometry_engine,
@@ -1495,6 +1500,7 @@ impl<M: TextEngine> Core<M> {
                         key,
                         id,
                         content,
+                        typeset_in,
                         text,
                         text_layout,
                         report_lines,
@@ -1505,17 +1511,21 @@ impl<M: TextEngine> Core<M> {
                 // Its lines are reported when they are new to this text: a
                 // layout kept from before was reported when it was made, and a
                 // layout shared with another text is new to this one.
-                let (text_layout, typeset_again, shared_key) = match &cx.laid_out {
+                let (text_layout, typeset_again, shared_key, width) = match &cx.laid_out {
                     Some(l) if l.content == content => break 'text,
                     // Only moved (padding, vertical alignment): the same layout.
-                    Some(l) if l.content.size == size => (l.layout.clone(), false, l.shared),
+                    Some(l) if l.content.size == size => {
+                        (l.layout.clone(), false, l.shared, l.width)
+                    }
                     // Another width with the same lines in the same places: what
                     // a window's resize does to most text, typeset for nothing.
-                    Some(l) if keeps_lines(cx, l, size) => (l.layout.clone(), false, l.shared),
+                    Some(l) if keeps_lines(cx, l, size) => {
+                        (l.layout.clone(), false, l.shared, l.width)
+                    }
                     _ => {
                         // A box another text of the same content laid out
                         // before shows the same layout (`shares_layout`).
-                        let box_size = Size::new(typeset(size.width), size.height);
+                        let box_size = Size::new(typeset_in, size.height);
                         let shareable = shares_layout(engine, cache, cx);
                         let shared = shareable
                             .then(|| {
@@ -1546,6 +1556,19 @@ impl<M: TextEngine> Core<M> {
                             layout,
                             true,
                             shareable.then_some((cx.layout_hash, box_size)),
+                            // Without a limit on lines, as wide as on one
+                            // line it is on one: more room changes nothing.
+                            match cx.cache {
+                                Some((Some(width), measured))
+                                    if width == typeset_in.0
+                                        && cx.text.max_lines == 0
+                                        && cx.whole > 0.0
+                                        && measured.width.0 >= cx.whole =>
+                                {
+                                    Points(f32::INFINITY)
+                                }
+                                _ => typeset_in,
+                            },
                         )
                     }
                 };
@@ -1561,6 +1584,7 @@ impl<M: TextEngine> Core<M> {
                     key,
                     id,
                     content,
+                    width,
                     text,
                     text_layout,
                     report_lines && typeset_again,

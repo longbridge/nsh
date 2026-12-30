@@ -101,6 +101,11 @@ export function configureAPIs(nsh, modules, dom, active, env, page = {}) {
 
   const mobile = modules.exports.get("nsh/mobile") ?? {};
   mobile.InputAccessoryView = () => null; // Off-iOS behavior, in the app realm.
+  // No page turns the screen; a wrong list is refused as nsh-js does.
+  mobile.setSupportedOrientations = orientations => {
+    const names = ["portrait", "portrait-upside-down", "landscape", "landscape-left", "landscape-right"];
+    if (!Array.isArray(orientations) || ![...orientations].every(name => names.includes(name))) throw new TypeError("setSupportedOrientations: expected a list of orientation names");
+  };
   // A tab's icon as data, for the `TabBar` that decodes it: a view given
   // one renders nothing.
   mobile.Icon = props => {

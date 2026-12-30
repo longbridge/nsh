@@ -2125,7 +2125,8 @@ impl Editor {
     /// insertion point at `end` belongs to the next line.
     pub(crate) fn range_rect(&self, start: u32, end: u32, whole_row: bool) -> Option<RECT> {
         use windows::Win32::UI::Controls::RichEdit::{
-            ITextDocument, ITextRange2, tomAllowOffClient, tomClientCoord, tomConstants, tomStart,
+            ITextDocument, ITextRange2, TXTBIT_MULTILINE, tomAllowOffClient, tomClientCoord,
+            tomConstants, tomStart,
         };
         let doc = self.services.cast::<ITextDocument>().ok()?;
         let span = tom_range(&doc, start.try_into().ok()?, end.try_into().ok()?)?;
@@ -2150,6 +2151,14 @@ impl Editor {
             )
         }?;
         hr.ok().ok()?;
+        // On a single line GetRect can count the client's left inset twice
+        // and return a displaced subrange. Both insertion points are on
+        // this row, so use the same client pixels as EM_CHARFROMPOS.
+        // A multiline end, by contrast, can be on the next wrapped row.
+        if self.props().bits & TXTBIT_MULTILINE == 0 {
+            rect.left = self.position(start).x;
+            rect.right = self.position(end).x;
+        }
         if rect.left > rect.right {
             std::mem::swap(&mut rect.left, &mut rect.right);
         }
@@ -2205,11 +2214,11 @@ impl Editor {
         self.scroll_pos()
     }
 
-    /// Vertical bounds `(top, bottom)` of the display line containing `at`,
-    /// in RichEdit client pixels, without clipping off-screen lines.
-    pub(crate) fn point_vertical_bounds(&self, at: u32) -> Option<(i32, i32)> {
+    /// Edges of the character at `at`, including off-screen characters.
+    /// At a direction change the next insertion point can be far away.
+    pub(crate) fn character_rect(&self, at: u32) -> Option<RECT> {
         use windows::Win32::{
-            Graphics::Gdi::{TA_BOTTOM, TA_TOP},
+            Graphics::Gdi::{TA_BOTTOM, TA_RIGHT, TA_TOP},
             UI::Controls::RichEdit::{
                 ITextDocument, tomAllowOffClient, tomClientCoord, tomConstants, tomStart,
             },
@@ -2217,7 +2226,7 @@ impl Editor {
         let doc = self.services.cast::<ITextDocument>().ok()?;
         let pos = at.try_into().ok()?;
         let span = tom_range(&doc, pos, pos)?;
-        let get_y = |edge: i32| -> Option<i32> {
+        let point = |edge: i32| -> Option<POINT> {
             let flags = tomConstants(tomClientCoord.0 | tomAllowOffClient.0 | tomStart.0 | edge);
             let (mut x, mut y) = (0, 0);
             // SAFETY: temporary range on this thread's live document, with
@@ -2235,11 +2244,16 @@ impl Editor {
                 )
             }?;
             hr.ok().ok()?;
-            Some(y)
+            Some(POINT { x, y })
         };
-        let top = get_y(TA_TOP.0 as i32)?;
-        let bottom = get_y(TA_BOTTOM.0 as i32)?;
-        (bottom > top).then_some((top, bottom))
+        let a = point(TA_TOP.0 as i32)?;
+        let b = point((TA_BOTTOM.0 | TA_RIGHT.0) as i32)?;
+        (b.y > a.y).then_some(RECT {
+            left: a.x.min(b.x),
+            right: a.x.max(b.x),
+            top: a.y,
+            bottom: b.y,
+        })
     }
 
     /// The top left of the character at `at` (UTF-16; the text's length:

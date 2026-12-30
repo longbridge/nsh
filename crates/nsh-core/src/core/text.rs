@@ -537,6 +537,7 @@ impl<M: TextEngine> Core<M> {
             cx.baseline = None;
             cx.estimated_at = 0;
             cx.same_lines = None;
+            cx.whole = 0.0;
             cx.no_ahead = false;
             // A text that measures as before leaves every layout standing:
             // only the text is mounted again. Attachments are placed by its
