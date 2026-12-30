@@ -510,6 +510,15 @@ impl<M: TextEngine> Core<M> {
         // the cancel commands go out with this batch.
         self.sync_download_listeners();
         self.focus_opened_modals();
+        // Views made since this round's flush, as they waited for their
+        // frames, have only marked what they were made with. It goes out
+        // before the commands, as it does for the others: a platform builds
+        // a scroll view again for its axis, which loses a scroll applied
+        // before, zooms only within the limits it knows and focuses only
+        // what takes the focus. One of them may take it itself (`autoFocus`).
+        if !self.queue.is_empty() && (!self.commands.is_empty() || self.focus_back.is_some()) {
+            self.flush_dirty();
+        }
         // A focus given back yields to one moved out of the popup anywhere
         // in this commit (in this round, or an earlier one's items),
         // whichever came first: the app's choice outranks a popup's
@@ -596,8 +605,11 @@ impl<M: TextEngine> Core<M> {
                 continue;
             };
             // A culled view is made for it.
-            if !self.nodes[key as usize].created && !self.uncull(key) {
-                continue;
+            if !self.nodes[key as usize].created {
+                if !self.uncull(key) {
+                    continue;
+                }
+                self.flush_dirty();
             }
             let node = &self.nodes[key as usize];
             if id != crate::ROOT_ID
