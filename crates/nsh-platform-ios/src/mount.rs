@@ -976,7 +976,7 @@ pub(crate) struct Mounter {
     /// with how many name each: soft while any does (`crate::scroll_edge`).
     soft_edges: Vec<(NodeId, nsh_core::ScrollEdge, u32)>,
     /// Display link for JS frame requests and pending native backdrops.
-    frame_link: Retained<objc2_quartz_core::CADisplayLink>,
+    frame_link: crate::animation::Link,
     frame_requested: Cell<bool>,
     /// Parents of screens, header items and modals (which are not
     /// subviews of their parent).
@@ -1271,6 +1271,7 @@ impl Mounter {
             return;
         }
         let fps = crate::fps::Fps::start(self.mtm);
+        fps.suspend(self.frame_link.suspended());
         self.control.set_perf_monitor(Some(fps.monitor.clone()));
         self.fps = Some(fps);
     }
@@ -1536,7 +1537,7 @@ impl Mounter {
 
     fn wait_for_backdrop(&mut self, candidate: Option<NodeId>) {
         if self.backdrop_waiting != candidate && candidate.is_some() {
-            self.frame_link.setPaused(false);
+            self.frame_link.set_running(true);
         }
         self.backdrop_waiting = candidate;
     }
@@ -7558,17 +7559,31 @@ impl Mounter {
     /// JS waits for a display frame (`requestAnimationFrame`).
     pub(crate) fn request_frame(&self) {
         self.frame_requested.set(true);
-        self.frame_link.setPaused(false);
+        self.frame_link.set_running(true);
     }
 
     #[cfg(test)]
     pub(crate) fn frame_link_paused(&self) -> bool {
-        self.frame_link.isPaused()
+        self.frame_link.is_paused()
+    }
+
+    /// The surface's scene went to the background, or came back: none of
+    /// the surface's display links fires meanwhile
+    /// ([`crate::animation::Link::suspend`]).
+    pub(crate) fn suspend(&mut self, suspended: bool) {
+        self.animator.suspend(suspended);
+        self.frame_link.suspend(suspended);
+        self.shaders.suspend(suspended);
+        self.gpu.suspend(suspended);
+        self.text_colors.suspend(suspended);
+        if let Some(fps) = &self.fps {
+            fps.suspend(suspended);
+        }
     }
 
     /// The frame link fired.
     pub(crate) fn frame(&mut self) {
-        self.frame_link.setPaused(true);
+        self.frame_link.set_running(false);
         if self.frame_requested.replace(false) {
             self.control.frame();
         }
@@ -8724,8 +8739,6 @@ impl Drop for Mounter {
         }
         // Its application menu goes, as `setApplicationMenu(null)` does.
         crate::main_menu::set(&self.shared, None, self.mtm);
-        // The link retains its target; invalidating breaks the cycle.
-        self.frame_link.invalidate();
     }
 }
 

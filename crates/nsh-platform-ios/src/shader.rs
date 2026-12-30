@@ -54,12 +54,11 @@ use nsh_platform_apple::layer_reach::{cluster, cut, finite, fits_slack, grow, ke
 use objc2::{Message, rc::Retained, runtime::AnyObject, sel};
 use objc2_core_foundation::{CFRetained, CGFloat, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::CGImage;
-use objc2_foundation::{NSRunLoop, NSRunLoopCommonModes};
-use objc2_quartz_core::{CADisplayLink, CALayer, CAShapeLayer, kCAGravityResize};
+use objc2_quartz_core::{CALayer, CAShapeLayer, kCAGravityResize};
 use objc2_ui_kit::UIView;
 use rustc_hash::FxHashMap;
 
-use crate::{decor::quiet, target::EventTarget};
+use crate::{animation::Link, decor::quiet, target::EventTarget};
 
 /// Whether the children `view`'s shader draws are hidden at `now`: an
 /// effect's always, a transition's while it runs; never where the
@@ -93,9 +92,7 @@ pub(crate) struct Shaders {
     /// Pictures of what showed before pages and dialogs leave, taken
     /// before their views go ([`Shaders::hold`]).
     held: Vec<Held>,
-    link: Retained<CADisplayLink>,
-    /// The link is unpaused.
-    running: bool,
+    link: Link,
     /// Where backdrops shared by several readers are drawn
     /// ([`Shaders::share_backdrops`]), kept for the next.
     shared_canvas: Option<Canvas>,
@@ -132,15 +129,8 @@ struct ShaderState {
 
 impl Shaders {
     pub(crate) fn new(target: &EventTarget, mounter: &crate::mount::SharedMounter) -> Self {
-        // SAFETY: `shaderFrame:` is implemented by `EventTarget`, which
-        // outlives the link (it is invalidated in `Drop`).
-        let link =
-            unsafe { CADisplayLink::displayLinkWithTarget_selector(target, sel!(shaderFrame:)) };
-        crate::animation::full_rate(&link);
-        link.setPaused(true);
-        // SAFETY: the main run loop and standard modes. Common modes keep
-        // shaders running while a scroll view is tracking.
-        unsafe { link.addToRunLoop_forMode(&NSRunLoop::mainRunLoop(), NSRunLoopCommonModes) };
+        // SAFETY: `shaderFrame:` is implemented by `EventTarget`.
+        let link = unsafe { Link::new(target, sel!(shaderFrame:)) };
         Self {
             renderer: OnceCell::new(),
             opening: false,
@@ -149,7 +139,6 @@ impl Shaders {
             overlays: Vec::new(),
             held: Vec::new(),
             link,
-            running: false,
             shared_canvas: None,
         }
     }
@@ -770,7 +759,7 @@ impl Shaders {
     /// that came back, and pauses the link once nothing is left to do.
     pub(crate) fn frame(&mut self, control: &nsh_engine::EngineControl) {
         let Some(Some(renderer)) = self.renderer.get() else {
-            self.set_running(false);
+            self.link.set_running(false);
             return;
         };
         let now = Instant::now();
@@ -825,28 +814,25 @@ impl Shaders {
             self.overlays.iter().map(|o| o.layer.clone()).collect();
         self.overlays.retain_mut(|o| o.tick(renderer, now, &layers));
         wants |= !self.overlays.is_empty();
-        self.set_running(wants);
+        self.link.set_running(wants);
+    }
+
+    /// Its link rests while the scene is in the background
+    /// ([`Link::suspend`]).
+    pub(crate) fn suspend(&self, suspended: bool) {
+        self.link.suspend(suspended);
     }
 
     /// Runs the link if some shader view has a frame to render.
     fn wake(&mut self) {
         let wants = matches!(self.renderer.get(), Some(Some(_)))
             && (self.views.values().any(ShaderState::due) || !self.overlays.is_empty());
-        self.set_running(wants);
-    }
-
-    fn set_running(&mut self, running: bool) {
-        if running != self.running {
-            self.running = running;
-            self.link.setPaused(!running);
-        }
+        self.link.set_running(wants);
     }
 }
 
 impl Drop for Shaders {
     fn drop(&mut self) {
-        // The link retains its target; invalidating breaks the cycle.
-        self.link.invalidate();
         for state in self.views.values() {
             state.layer.removeFromSuperlayer();
         }
