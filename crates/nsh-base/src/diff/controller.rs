@@ -1799,6 +1799,7 @@ impl Dv {
                 let mut st = dv.st.borrow_mut();
                 let (model_changed, syntax_changed) = match (old, new, patch_text) {
                     (None, None, Some(text)) => {
+                        st.files.forget_ids();
                         let joined = files::join(
                             &text,
                             language.as_ref().map(|l| l.as_str()),

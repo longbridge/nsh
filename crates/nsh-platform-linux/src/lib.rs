@@ -72,6 +72,7 @@ mod transition;
 mod tray;
 mod view;
 mod window;
+mod x11;
 #[cfg(feature = "dev")]
 mod xtest;
 
