@@ -42,6 +42,10 @@ pub(super) struct UiScaleState {
     node: Option<animation::NodeId>,
     /// An app's node -> the node bound in its place.
     proxies: FxHashMap<animation::NodeId, animation::NodeId>,
+    /// The commit the last change came after (`MeasureCache::commit_seq`)
+    /// and the scroll commands it queued ([`Core::keep_scrolled`]): another
+    /// change before the next commit replaces them.
+    kept: (u64, Vec<(NodeId, Command)>),
 }
 
 impl<M: TextEngine> Core<M> {
@@ -72,7 +76,7 @@ impl<M: TextEngine> Core<M> {
         if scale == self.ui_scale {
             return;
         }
-        self.ui_scale = scale;
+        let before = std::mem::replace(&mut self.ui_scale, scale);
         self.text_engine.set_scale(scale);
         self.mount
             .push(MountItem::Animation(AnimationOp::SetInputScale { scale }));
@@ -83,7 +87,7 @@ impl<M: TextEngine> Core<M> {
             }));
         }
         self.remount();
-        self.keep_scrolled();
+        self.keep_scrolled(before / scale);
         self.resend_window_lengths();
     }
 
@@ -94,26 +98,66 @@ impl<M: TextEngine> Core<M> {
 
     /// Scroll views keep their offsets in the app's points across a change
     /// of the scale: the content at their start stays there. Lists that
-    /// follow a target of a scroll command find it again themselves.
-    fn keep_scrolled(&mut self) {
-        let scrolled: Vec<(NodeId, (f32, f32))> = self
-            .nodes
-            .iter()
-            .filter(|(_, n)| n.created && n.kind == Kind::Scroll)
-            .filter(|(_, n)| !n.list.as_ref().is_some_and(|l| l.pinned()))
-            .filter_map(|(_, n)| Some((n.id, n.scroll.as_ref()?.offset)))
-            .filter(|&(_, (x, y))| x != 0.0 || y != 0.0)
-            .collect();
-        for (id, (x, y)) in scrolled {
-            self.commands.push((
-                id,
-                Command::ScrollTo {
-                    x: Points(x),
-                    y: Points(y),
-                    animated: false,
-                },
-            ));
+    /// follow a target of a scroll command find it again themselves. The
+    /// app's own scroll commands of the turn come after, and win.
+    ///
+    /// An offset further before the content's start than the app's own
+    /// `contentInset` is one into the platform's inset (on iOS a view under
+    /// a large title rests at minus the bar's height), which the scale does
+    /// not change: that part keeps its place on the screen, `rescale` (the
+    /// scale before over the new one) times as many of the app's points.
+    fn keep_scrolled(&mut self, rescale: f32) {
+        let at = |offset: f32, lead: Points| match offset + lead.0 {
+            beyond if beyond < 0.0 => beyond * rescale - lead.0,
+            _ => offset,
+        };
+        let turn = self.measure_cache.commit_seq;
+        let (before, earlier) = std::mem::take(&mut self.ui_scaled.kept);
+        let mut kept = Vec::new();
+        let mut first = Vec::new();
+        for (_, n) in self.nodes.iter_mut() {
+            if !n.created || n.kind != Kind::Scroll || n.list.as_ref().is_some_and(|l| l.pinned()) {
+                continue;
+            }
+            let Some(scroll) = n.scroll.as_mut() else {
+                continue;
+            };
+            // Kept here too: the platform reports nothing where it does not
+            // move.
+            let inset = scroll.behavior.content_inset;
+            let (x, y) = (
+                at(scroll.offset.0, inset.left),
+                at(scroll.offset.1, inset.top),
+            );
+            scroll.offset = (x, y);
+            if x == 0.0 && y == 0.0 {
+                continue;
+            }
+            let to = Command::ScrollTo {
+                x: Points(x),
+                y: Points(y),
+                animated: false,
+            };
+            let queued = earlier
+                .iter()
+                .filter(|_| before == turn)
+                .find(|(id, _)| *id == n.id)
+                .and_then(|e| self.commands.iter_mut().find(|c| *c == e));
+            match queued {
+                Some(queued) => queued.1 = to.clone(),
+                None => {
+                    // The list's queued keys go by their place among its
+                    // commands.
+                    if let Some(list) = n.list.as_mut() {
+                        list.key_scrolls.iter_mut().for_each(|at| *at += 1);
+                    }
+                    first.push((n.id, to.clone()));
+                }
+            }
+            kept.push((n.id, to));
         }
+        self.commands.splice(0..0, first);
+        self.ui_scaled.kept = (turn, kept);
     }
 
     /// Converts the batch about to leave the core to the platform's points
