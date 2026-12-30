@@ -475,6 +475,7 @@ impl Shaders {
                 stale: false,
                 backdrop_stale: false,
                 masked: false,
+                hidden: false,
                 canvas: None,
                 backdrop_canvas: None,
             }
