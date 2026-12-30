@@ -1278,7 +1278,8 @@ fn linked_placeholders_are_selected_and_edited_together() {
     });
     typed_at_end(&mut app, ".");
     app.press_key("enter").unwrap();
-    see(&mut app, "Selected 0:3-0:7 0:12-0:16");
+    // The first linked placeholder is primary, so the event lists it last.
+    see(&mut app, "Selected 0:12-0:16 0:3-0:7");
     typed(&mut app, "x");
     see(&mut app, &value("x .x and x"));
 }
@@ -1408,7 +1409,7 @@ fn linked_snippet_choices_replace_and_undo_in_one_step() {
     typed_at_end(&mut app, ".");
     app.press_key("enter").unwrap();
     see(&mut app, &value("x .let a = 1;  b = 2; ok"));
-    see(&mut app, "Selected 0:3-0:6 0:14");
+    see(&mut app, "Selected 0:14 0:3-0:6");
     see(&mut app, "const");
     app.press_key("down").unwrap();
     app.press_key("enter").unwrap();
@@ -1417,7 +1418,7 @@ fn linked_snippet_choices_replace_and_undo_in_one_step() {
     gone(&mut app, "const");
     app.press_key("ctrl+z").unwrap();
     see(&mut app, &value("x .let a = 1;  b = 2; ok"));
-    see(&mut app, "Selected 0:3-0:6 0:14");
+    see(&mut app, "Selected 0:14 0:3-0:6");
     app.press_key("tab").unwrap();
     see(&mut app, "Selected 0:22-0:24");
 }
@@ -1539,7 +1540,7 @@ fn unmatched_snippet_choice_highlights_nothing_and_tab_preserves_text() {
     typed_at_end(&mut app, ".");
     app.press_key("enter").unwrap();
     see(&mut app, &value("x .a b end"));
-    see(&mut app, "Selected 0:3-0:4 0:5-0:6");
+    see(&mut app, "Selected 0:5-0:6 0:3-0:4");
     see(&mut app, "c");
     app.press_key("tab").unwrap();
     see(&mut app, &value("x .a b end"));
