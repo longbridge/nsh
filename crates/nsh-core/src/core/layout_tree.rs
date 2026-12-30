@@ -1690,9 +1690,90 @@ impl<C> LayoutTree<C> {
         Some(restyled)
     }
 
-    /// Whether the box of `node` has percentages of the width around it.
-    pub(crate) fn reads_width(&self, node: NodeId) -> bool {
-        self.nodes[key(node)].reads_parent.width
+    /// What laying out `node`, a view in a line of text, asks of it.
+    #[inline]
+    pub(crate) fn inline_box(&self, node: NodeId) -> InlineBox<'_> {
+        let n = &self.nodes[key(node)];
+        let margined = if n.holder {
+            &self.nodes[key(self.laid_out(node))]
+        } else {
+            n
+        };
+        InlineBox {
+            style: &n.style,
+            has_margin: margined.style.margin != Rect::zero(),
+            reads_width: n.reads_parent.width,
+        }
+    }
+
+    /// The margin of the box of `node`, a view in a line of text, in that
+    /// text's content `width`: on whole device pixels (`ratio` of them per
+    /// point), so that what its line keeps for it is where it is placed. An
+    /// `auto` one is none, as an `inline-block`'s.
+    pub(crate) fn inline_margin(
+        &self,
+        node: NodeId,
+        width: Option<f32>,
+        ratio: Size<f32>,
+    ) -> InlineMargin {
+        let shown = self.laid_out(node);
+        let inside = shown != node;
+        if self.displays_none(node) || self.displays_none(shown) {
+            return InlineMargin {
+                kept: Rect::zero(),
+                laid_x: 0.0,
+                inside,
+            };
+        }
+        let style = &self.nodes[key(shown)].style;
+        let margin = style.margin.resolve_or_zero(width, |_, _| 0.0);
+        let laid_x = margin.horizontal_axis_sum();
+        if let Some(grid) = self.grid() {
+            let kept = terminal_layout::inline_margin(grid, style, width);
+            return InlineMargin {
+                kept,
+                // Only that of the root itself is taken in points.
+                laid_x: if inside {
+                    kept.horizontal_axis_sum()
+                } else {
+                    laid_x
+                },
+                inside,
+            };
+        }
+        // Both sides together are rounded once: two half pixels take one.
+        let sides = |before: f32, after: f32, ratio: f32| {
+            let first = super::text_measure::round(before, ratio);
+            (
+                first,
+                super::text_measure::round(before + after, ratio) - first,
+            )
+        };
+        let (left, right) = sides(margin.left, margin.right, ratio.width);
+        let (top, bottom) = sides(margin.top, margin.bottom, ratio.height);
+        InlineMargin {
+            kept: Rect {
+                left,
+                right,
+                top,
+                bottom,
+            },
+            laid_x,
+            inside,
+        }
+    }
+
+    /// Keeps `margin` ([`Self::inline_margin`]) as that of `node`'s last
+    /// layout, in place of what laying it out as a root made of it: a holder
+    /// is then as large as the view it shows, without that one's margins.
+    #[inline(never)]
+    pub(crate) fn set_inline_margin(&mut self, node: NodeId, margin: InlineMargin) {
+        let mut layout = *self.unrounded_layout(node);
+        layout.margin = margin.kept;
+        if margin.inside {
+            layout.size = self.unrounded_layout(self.laid_out(node)).size;
+        }
+        self.set_unrounded(node, layout);
     }
 
     /// Whether the maximum width of the box of `node` is a percentage that
@@ -1775,6 +1856,29 @@ impl<C> LayoutTree<C> {
         n.measured = None;
         n.cache.clear_measures();
     }
+}
+
+/// The margins of a view in a line of text ([`LayoutTree::inline_margin`]).
+#[derive(Clone, Copy)]
+pub(crate) struct InlineMargin {
+    /// What its line keeps for them.
+    pub(crate) kept: Rect<f32>,
+    /// What laying it out takes of its width for them: not on whole pixels,
+    /// nor on Cells.
+    pub(crate) laid_x: f32,
+    /// They are of the view a holder shows, whose box is laid out around
+    /// them.
+    pub(crate) inside: bool,
+}
+
+/// A view in a line of text ([`LayoutTree::inline_box`]).
+pub(crate) struct InlineBox<'a> {
+    pub(crate) style: &'a Style,
+    /// Its box sets a margin. One that sets none has a zero one in its
+    /// layout too.
+    pub(crate) has_margin: bool,
+    /// It has percentages of the width around it.
+    pub(crate) reads_width: bool,
 }
 
 /// A node that is laid out with another style than its own, which is kept

@@ -429,6 +429,16 @@ pub(crate) const MOBILE_EXPORTS: &[Item] = &[
         ),
     ),
     (
+        "setSupportedOrientations",
+        Export::Function(set_supported_orientations, 1),
+        Ts::function(
+            "Sets the orientations the screen may take while no page shown sets its own\n`supportedOrientations`; `[]` gives back the ones the app declares. iOS and\nAndroid; the other platforms ignore it.",
+            &[
+                "(orientations: (\"portrait\" | \"portrait-upside-down\" | \"landscape\" | \"landscape-left\" | \"landscape-right\")[]): void",
+            ],
+        ),
+    ),
+    (
         "Icon",
         Export::Value(|cx| reactive::new_function(cx, c"Icon", icon, 1)),
         Ts::function(
@@ -439,6 +449,64 @@ pub(crate) const MOBILE_EXPORTS: &[Item] = &[
         ),
     ),
 ];
+
+/// `setSupportedOrientations(orientations)`: the app's orientations, under
+/// every page's ([`nsh_core::mobile::set_supported_orientations`]).
+unsafe extern "C" fn set_supported_orientations(
+    cx: *mut JsContext,
+    _this: JsValue,
+    argc: c_int,
+    argv: *mut JsValue,
+) -> JsValue {
+    use nsh_core::ModalConfig as M;
+    let list = arg(argc, argv, 0);
+    // SAFETY: a borrowed argument on a live context; each item read is
+    // owned and freed.
+    let bits = unsafe {
+        if qjs::JS_IsArray(list) {
+            let mut length = 0i64;
+            if qjs::JS_GetLength(cx, list, &mut length) < 0 {
+                return qjs::JS_EXCEPTION;
+            }
+            (0..length as u32).try_fold(0, |bits, i| {
+                let item = qjs::JS_GetPropertyUint32(cx, list, i);
+                let name = qjs::JS_IsString(item)
+                    .then(|| dom::string_arg(cx, item))
+                    .flatten();
+                qjs::JS_FreeValue(cx, item);
+                Some(
+                    bits | match name.as_deref()? {
+                        "portrait" => M::PORTRAIT,
+                        "portrait-upside-down" => M::PORTRAIT_UPSIDE_DOWN,
+                        "landscape" => M::LANDSCAPE_LEFT | M::LANDSCAPE_RIGHT,
+                        "landscape-left" => M::LANDSCAPE_LEFT,
+                        "landscape-right" => M::LANDSCAPE_RIGHT,
+                        _ => return None,
+                    },
+                )
+            })
+        } else {
+            None
+        }
+    };
+    let Some(bits) = bits else {
+        // SAFETY: throws on a live context.
+        return unsafe {
+            qjs::JS_ThrowTypeError(
+                cx,
+                c"setSupportedOrientations: expected a list of orientation names".as_ptr(),
+            )
+        };
+    };
+    let op = nsh_core::Op::SetProp {
+        id: nsh_core::ROOT_ID,
+        prop: nsh_core::Prop::Screen(nsh_core::ScreenProp::Orientations(bits)),
+    };
+    if let Err(err) = dom::push_op(cx, op) {
+        return err;
+    }
+    reactive::finish_value(cx, UNDEFINED)
+}
 
 /// `Icon(props)`: the tab icon `TabIcon` decodes, `{ svg?, symbol? }`
 /// read from the props once (a JSX call passes getters).
