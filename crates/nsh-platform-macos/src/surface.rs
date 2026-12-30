@@ -368,6 +368,8 @@ pub(crate) struct Surface {
     /// ([`crate::AppView::sticky_cell_walks`]).
     #[cfg(feature = "dev")]
     pub(crate) cell_walks: Cell<usize>,
+    /// The views whose scroll views' built-in bars are to be placed again.
+    pub(crate) moved_bars: RefCell<nsh_core::scroll::MovedBars>,
     /// The native animation graph.
     pub(crate) anim: RefCell<UiAnimation>,
     /// Stacks, screens and modals.
@@ -634,6 +636,7 @@ impl Surface {
             lent_views: RefCell::new(None),
             #[cfg(feature = "dev")]
             cell_walks: Cell::new(0),
+            moved_bars: RefCell::default(),
             anim: RefCell::new(UiAnimation::default()),
             nav: RefCell::default(),
             windows: RefCell::default(),
@@ -1317,6 +1320,7 @@ impl Surface {
             }
         }
         self.mounter.borrow_mut().end_batch(self);
+        crate::scroll::pin_moved_bars(self);
         self.anim.borrow().invalidate_visibility();
         if was_suppressed && self.anim_wants_frames() {
             self.anim.borrow_mut().mark_bound_dirty();
@@ -1340,14 +1344,18 @@ impl Surface {
 
     /// Writes the animated values to the views and reports finished
     /// animations.
-    pub(crate) fn write_animations(&self) {
+    pub(crate) fn write_animations(self: &Rc<Self>) {
         #[cfg(test)]
         self.animation_writes.set(self.animation_writes.get() + 1);
-        let (finished, mut moved, repick) = {
+        let (finished, mut moved, repick, wait_for_bars) = {
             let mut anim = self.anim.borrow_mut();
-            if anim.write(&self.mounter.borrow()) {
-                self.values_written.set(true);
-            }
+            let wait_for_bars = {
+                let mut bars = self.moved_bars.borrow_mut();
+                if anim.write(&self.mounter.borrow(), &mut bars) {
+                    self.values_written.set(true);
+                }
+                bars.starts_waiting()
+            };
             let mut moved = Vec::new();
             anim.write_components(
                 |id| crate::native::has_component(self, id) || crate::gpu_view::has(self, id),
@@ -1355,7 +1363,7 @@ impl Surface {
             );
             let finished = std::mem::take(&mut anim.finished);
             let repick = !finished.is_empty() && anim.take_moved();
-            (finished, moved, repick)
+            (finished, moved, repick, wait_for_bars)
         };
         // Shaders whose animated uniforms moved render from the next frame.
         crate::shader::wake(self);
@@ -1364,6 +1372,9 @@ impl Surface {
         // No surface state borrowed while the app's components run.
         crate::native::component_animated(self, moved);
         crate::scroll::pin_animated_sticky(self);
+        if wait_for_bars {
+            crate::scroll::wait_for_bars(self);
+        }
         if repick {
             crate::input::content_moved(self, None);
         }
@@ -2423,6 +2434,75 @@ mod tests {
             surface.apply(&MountBatch { items });
             assert_eq!(view.state().directions.right_to_left(), rtl);
             assert!(view.is_leaf_layer());
+        }
+    }
+
+    /// A batch that resizes a list has the built-in bars of the wider lists
+    /// in it at its edge, however many more bars there are.
+    #[test]
+    fn a_resized_list_keeps_the_bars_in_it_in_sight() {
+        use nsh_core::{Size, StickyCell};
+        let _guard = detached_views_lock();
+        let at = |x: f32, y: f32, w: f32, h: f32| {
+            Bounds::new(
+                Point::new(Points(x), Points(y)),
+                Size::new(Points(w), Points(h)),
+            )
+        };
+        let mount = |items: &mut Vec<MountItem>, id, kind, parent, frame| {
+            items.push(MountItem::Create { id, kind });
+            items.push(MountItem::Insert {
+                parent,
+                child: id,
+                before: None,
+            });
+            items.push(MountItem::Frame { id, frame });
+        };
+        // Scroll view `id` with a bar `id + 1`.
+        let list = |items: &mut Vec<MountItem>, id, parent| {
+            let frame = at(0.0, 0.0, 400.0, 50.0);
+            mount(items, id, ViewKind::Scroll, parent, frame);
+            mount(items, id + 1, ViewKind::View, id, frame);
+            let mut bar = StickyCell::default();
+            (bar.cell, bar.pinned) = (id + 1, true);
+            let cells = vec![bar];
+            items.push(MountItem::StickyCells { id, cells });
+        };
+        for others in [0, 40] {
+            let surface = detached_surface();
+            let mut items = Vec::new();
+            let frame = at(0.0, 0.0, 300.0, 200.0);
+            mount(&mut items, 100, ViewKind::Scroll, nsh_core::ROOT_ID, frame);
+            for i in 0..4 {
+                let row = at(0.0, 50.0 * i as f32, 400.0, 50.0);
+                mount(&mut items, 200 + 10 * i, ViewKind::View, 100, row);
+                list(&mut items, 201 + 10 * i, 200 + 10 * i);
+            }
+            for i in 0..others {
+                list(&mut items, 1000 + 10 * i, nsh_core::ROOT_ID);
+            }
+            surface.apply(&MountBatch { items });
+            let shifts = || -> Vec<f32> {
+                let views = &surface.mounter.borrow().views;
+                let bar = |i: u32| views[&(202 + 10 * i)].state().shift.0;
+                (0..4).map(bar).collect()
+            };
+            assert_eq!(shifts(), [-100.0; 4], "{others} others");
+            let frame = at(0.0, 0.0, 240.0, 200.0);
+            let items = vec![MountItem::Frame { id: 100, frame }];
+            surface.apply(&MountBatch { items });
+            assert_eq!(shifts(), [-160.0; 4], "{others} others, narrower");
+            // A row deleted by the same batch goes along while it fades.
+            let fading = surface.mounter.borrow().views[&202].clone();
+            let mut items = vec![MountItem::LayoutAnimation(LayoutAnimation {
+                delete: Some(LayoutTransition::new(LayoutCurve::Linear, 100.0)),
+                ..LayoutAnimation::default()
+            })];
+            items.extend([202, 201, 200].map(|id| MountItem::Delete { id }));
+            let frame = at(0.0, 0.0, 200.0, 200.0);
+            items.push(MountItem::Frame { id: 100, frame });
+            surface.apply(&MountBatch { items });
+            assert_eq!(fading.state().shift.0, -200.0, "{others} others, fading");
         }
     }
 

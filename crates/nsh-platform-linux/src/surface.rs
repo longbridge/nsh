@@ -262,6 +262,11 @@ pub(crate) struct Surface {
     pub(crate) root: NshView,
     /// Views by node id, and what mounting needs between items.
     pub(crate) mounter: RefCell<Mounter>,
+    /// The views whose scroll views' built-in bars are to be placed again.
+    pub(crate) moved_bars: RefCell<nsh_core::scroll::MovedBars>,
+    /// Counts up when the views bound values move are to be told to
+    /// `moved_bars` again: in between, each is told once, not in every frame.
+    pub(crate) bars_round: Cell<u32>,
     /// The native animation graph.
     pub(crate) anim: RefCell<UiAnimation>,
     /// Stacks, screens and modals.
@@ -468,6 +473,8 @@ impl Surface {
             key,
             root: root.clone(),
             mounter: RefCell::new(Mounter::new(root.clone())),
+            moved_bars: RefCell::default(),
+            bars_round: Cell::new(1),
             anim: RefCell::new(UiAnimation::default()),
             nav: RefCell::default(),
             windows: RefCell::default(),
@@ -1227,6 +1234,12 @@ impl Surface {
         let mut deferred: Option<(NodeId, usize, &MountItem)> = None;
         let mut dismiss_keyboard = false;
         for (idx, item) in batch.items.iter().enumerate() {
+            // Now and then in a long batch, while the CPU has the views that
+            // moved at hand: 3,000 later they are no longer in its cache. One
+            // that a later item moves again is placed again.
+            if idx % 128 == 127 {
+                crate::scroll::pin_moved_bars(self);
+            }
             self.anim.borrow_mut().apply(item);
             if let MountItem::Command {
                 id,
@@ -1308,6 +1321,7 @@ impl Surface {
             }
         }
         self.mounter.borrow_mut().end_batch(self);
+        crate::scroll::pin_moved_bars(self);
         self.anim.borrow().invalidate_visibility();
         if was_suppressed && self.anim_wants_frames() {
             self.anim.borrow_mut().mark_bound_dirty();
@@ -1327,10 +1341,11 @@ impl Surface {
 
     /// Writes the animated values to the views and reports finished
     /// animations.
-    pub(crate) fn write_animations(&self) {
+    pub(crate) fn write_animations(self: &Rc<Self>) {
         let (finished, moved) = {
             let mut anim = self.anim.borrow_mut();
-            anim.write(&self.mounter.borrow());
+            let round = self.bars_round.get();
+            anim.write(&self.mounter.borrow(), &self.moved_bars, round);
             let mut moved = Vec::new();
             anim.write_components(
                 |id| crate::native::has_component(self, id) || crate::gpu::has(self, id),
@@ -1343,6 +1358,7 @@ impl Surface {
         // No surface state borrowed while the app's components run.
         crate::native::component_animated(self, moved);
         crate::scroll::pin_animated_sticky(self);
+        crate::scroll::settle_bars(self);
         if !finished.is_empty() {
             self.control(|c| c.animations_finished(finished));
         }

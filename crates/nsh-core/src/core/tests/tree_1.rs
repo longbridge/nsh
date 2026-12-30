@@ -648,7 +648,7 @@ impl TextEngine for SplitSensitiveEngine {
 
 #[test]
 fn split_sensitive_typewriter_remeasures_on_span_boundary_changes() {
-    let mut c = Core::new(SplitSensitiveEngine::default(), size_pt(320.0, 480.0));
+    let mut c = Core::any(SplitSensitiveEngine::default(), size_pt(320.0, 480.0));
     let word = "AVAVAVAV";
     let mut ops = vec![
         Op::Create {
@@ -723,7 +723,7 @@ fn split_sensitive_typewriter_remeasures_on_span_boundary_changes() {
 
 #[test]
 fn split_sensitive_static_texts_do_not_share_measure_cache_across_span_cuts() {
-    let mut c = Core::new(SplitSensitiveEngine::default(), size_pt(320.0, 480.0));
+    let mut c = Core::any(SplitSensitiveEngine::default(), size_pt(320.0, 480.0));
     apply(
         &mut c,
         vec![
@@ -817,7 +817,7 @@ fn split_sensitive_static_texts_do_not_share_measure_cache_across_span_cuts() {
 
 #[test]
 fn draws_colors_from_text_without_shapes_across_paint_spans_keeps_separate_cache_keys() {
-    let mut c = Core::new(
+    let mut c = Core::any(
         SplitSensitiveEngine {
             draws_colors_from_text: true,
             ..Default::default()
@@ -915,13 +915,16 @@ fn draws_colors_from_text_without_shapes_across_paint_spans_keeps_separate_cache
     assert_eq!(content_of(20).unwrap().size, size_pt(74.0, 16.0));
 
     // In-place color changes on one block still take the `same_but_colors` fast path.
-    let measures_before = c.text_engine.measures.get();
+    let measures_before = c.text_engine.get::<SplitSensitiveEngine>().measures.get();
     apply(
         &mut c,
         vec![style_op(10, &[("color", StyleValue::Str("#00ff00"))])],
     );
     c.commit().unwrap();
-    assert_eq!(c.text_engine.measures.get(), measures_before);
+    assert_eq!(
+        c.text_engine.get::<SplitSensitiveEngine>().measures.get(),
+        measures_before
+    );
 }
 
 /// A GPU view named from JS gets its registered renderer's source with its

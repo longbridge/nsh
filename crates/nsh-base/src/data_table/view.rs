@@ -2195,7 +2195,7 @@ fn title(dt: Dt, def: usize, which: Region, w: Windows, custom: bool) -> impl In
     );
     let (drag_dt, header_menu_dt) = (dt.clone(), dt.clone());
     let moved = Rc::new(Cell::new(false));
-    let (down_moved, up_moved) = (moved.clone(), moved.clone());
+    let (press_moved, down_moved, up_moved) = (moved.clone(), moved.clone(), moved.clone());
     let col_dt = dt.clone();
     let el = column_parts(
         view()
@@ -2235,6 +2235,11 @@ fn title(dt: Dt, def: usize, which: Region, w: Windows, custom: bool) -> impl In
                 DataTableAlign::End => v.justify_end(),
             })
             .focusable(false)
+            // A drag that moved the column mostly ends its press: the flag
+            // it set is not the next one's.
+            .on(EventKind::PressDown, move |_: &EventPayload| {
+                press_moved.set(false)
+            })
             .on(EventKind::Press, move |p: &EventPayload| {
                 // A drag that moved the column is not a press.
                 if up_moved.replace(false) {

@@ -817,7 +817,7 @@ pub(crate) fn input_changed(view: &NshView) {
 /// passes over: of a frame's changes behind a reader, only the first is
 /// ordered against it.
 pub(crate) fn ui_changed(changed: &NshView) {
-    if tracing() {
+    if BACKDROPS.with_borrow(Vec::is_empty) || tracing() {
         return;
     }
     let unmarked: Vec<NshView> = BACKDROPS.with(|b| {

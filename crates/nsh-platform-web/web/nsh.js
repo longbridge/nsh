@@ -6551,6 +6551,7 @@ class Player {
     el._props = props;
     // A shown overlay's place in the Tab order (`overlayTab`).
     el._tabAfter = props.tabAfter ?? null;
+    el._tabAfterList = props.tabAfterList ?? false;
     if (el._tabAfter == null) this.tabAfters?.delete(el);
     else (this.tabAfters ??= new Set()).add(el);
     // A list in its parent's viewport: its cells are read in screen order.
@@ -16958,8 +16959,9 @@ class Player {
    * in its `reading-order` where the browser reads it so: not in a
    * sleeping view, `orderReading`), with overlays placed after the view
    * their `tabAfter` names when `placed`, as `nsh_core::input::tab_order`
-   * walks: right after it, before its children; one whose view is not met
-   * stays where it is. */
+   * walks: right after it, before its children, or after all in it when it
+   * is a list (`_tabAfterList`); one whose view is not met stays where it
+   * is. */
   tabStops(scope, placed) {
     const out = [];
     const waiting = new Map();
@@ -16997,11 +16999,13 @@ class Player {
         else waiting.set(after, [child]);
       }
       const own = waiting.get(el);
+      const past = own?.filter((overlay) => overlay._tabAfterList);
       if (own) {
         waiting.delete(el);
-        for (const overlay of own) visit(overlay);
+        for (const overlay of own) if (!overlay._tabAfterList) visit(overlay);
       }
       for (const child of rest) visit(child);
+      if (past) for (const overlay of past) visit(overlay);
       // Not met under this view: where they are.
       for (const [after, overlay] of overlays) {
         const list = waiting.get(after);

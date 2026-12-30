@@ -600,18 +600,17 @@ pub(crate) fn changed(view: &NshView) {
 /// focus there and the keys would act on what the user cannot see.
 /// [`changed`] sees only the view whose own style or props changed.
 pub(crate) fn release_hidden_focus(surface: &Surface) {
-    for root in std::iter::once(surface.root.clone())
-        .chain(crate::window::roots(surface).into_iter().map(|(_, r)| r))
-    {
+    let windows = crate::window::roots(surface);
+    for root in std::iter::once(&surface.root).chain(windows.iter().map(|(_, r)| r)) {
         let Some(window) = root.root() else { continue };
-        let Some(focus) = window.focus().filter(|focus| focus.is_ancestor(&root)) else {
+        let Some(focus) = window.focus().filter(|focus| focus.is_ancestor(root)) else {
             continue;
         };
         // A GTK menu open over a view (an edit menu) has the focus itself,
         // and shows whatever the view does.
         if focus
             .ancestor(gtk::Popover::static_type())
-            .is_some_and(|popover| popover.is_ancestor(&root))
+            .is_some_and(|popover| popover.is_ancestor(root))
         {
             continue;
         }
@@ -621,7 +620,7 @@ pub(crate) fn release_hidden_focus(surface: &Surface) {
             Err(focus) => focus.ancestor(NshView::static_type()).and_downcast(),
         };
         if let Some(view) = view
-            && view != root
+            && view != *root
             && !keeps_focus(&view)
         {
             // A selection the focus is in goes with it: kept, it would show
@@ -3487,7 +3486,9 @@ mod tests {
         }
         apply(surface, &items);
         view(surface, 8).set_native(&gtk::Entry::new(), frame(0.0, 0.0, 100.0, 30.0));
-        props(surface, 5, |props| props.tab_after = Some(3));
+        props(surface, 5, |props| {
+            props.tab_after = Some(nsh_core::TabAfter::View(3))
+        });
     }
 
     /// The node Tab, or Shift+Tab, moves the focus to.

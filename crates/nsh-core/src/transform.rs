@@ -93,7 +93,7 @@ pub struct TransformOp {
 }
 
 /// A `transform` list. Fixed capacity, so styles stay `Copy`.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy)]
 pub struct Transform {
     ops: [TransformOp; MAX_TRANSFORMS],
     len: u8,
@@ -105,6 +105,15 @@ pub struct Transform {
 }
 
 const _: () = assert!(MAX_TRANSFORMS <= u16::BITS as usize);
+
+impl PartialEq for Transform {
+    /// Goes by the entries there are: most lists are empty, and styles are
+    /// compared for every view a batch restyles.
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.len == other.len && self.lent == other.lent && self.ops() == other.ops()
+    }
+}
 
 impl std::fmt::Debug for Transform {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

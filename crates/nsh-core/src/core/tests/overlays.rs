@@ -733,6 +733,8 @@ fn overlays_show_in_their_root_view_above_its_children() {
 #[test]
 fn shown_overlays_go_in_the_tab_order_after_what_comes_before_them() {
     use StyleValue::Number;
+
+    use crate::TabAfter::View;
     let mut c = core();
     let sized = [("height", Number(10.0))];
     // A popover: its trigger (with a label), a backdrop overlay, then the
@@ -747,8 +749,8 @@ fn shown_overlays_go_in_the_tab_order_after_what_comes_before_them() {
     let batch = c.commit().unwrap();
     assert!(inserts(&batch).contains(&(ROOT_ID, 10, None)));
     // After the trigger's label, not the backdrop.
-    assert_eq!(tab_after_in(&batch, 10), Some(Some(6)));
-    assert_eq!(tab_after_in(&batch, 8), Some(Some(6)));
+    assert_eq!(tab_after_in(&batch, 10), Some(Some(View(6))));
+    assert_eq!(tab_after_in(&batch, 8), Some(Some(View(6))));
     // A commit that changes nothing around them mounts nothing.
     apply(&mut c, vec![style_op(14, &[("height", Number(12.0))])]);
     let batch = c.commit().unwrap();
@@ -764,7 +766,7 @@ fn shown_overlays_go_in_the_tab_order_after_what_comes_before_them() {
         }],
     );
     let batch = c.commit().unwrap();
-    assert_eq!(tab_after_in(&batch, 10), Some(Some(16)));
+    assert_eq!(tab_after_in(&batch, 10), Some(Some(View(16))));
     // Nothing before it in its parent: after the parent.
     apply(
         &mut c,
@@ -780,7 +782,7 @@ fn shown_overlays_go_in_the_tab_order_after_what_comes_before_them() {
         ],
     );
     let batch = c.commit().unwrap();
-    assert_eq!(tab_after_in(&batch, 10), Some(Some(2)));
+    assert_eq!(tab_after_in(&batch, 10), Some(Some(View(2))));
     // A menu (a list moving the focus with its own keys) keeps its place.
     apply(
         &mut c,
@@ -803,6 +805,71 @@ fn shown_overlays_go_in_the_tab_order_after_what_comes_before_them() {
     let batch = c.commit().unwrap();
     assert!(inserts(&batch).contains(&(ROOT_ID, 18, None)));
     assert_eq!(tab_after_in(&batch, 18).flatten(), None);
+}
+
+/// A list keeps cells that show no row, and recycles the others out of
+/// their rows' order: an overlay after one goes after the list, whichever
+/// cell shows its last row, and a scroll sends it nothing (#8760).
+#[test]
+fn an_overlay_after_a_list_follows_all_its_rows_in_the_tab_order() {
+    use crate::TabAfter::{List, View};
+    for parent in [false, true] {
+        let mut c = core();
+        page(&mut c, 100.0, &[3]);
+        let ops = match parent {
+            // The page's footer is not in the way.
+            true => vec![Op::Remove {
+                parent: 2,
+                child: 9,
+            }],
+            false => {
+                let own = Prop::ListViewport(crate::ListViewport::Own);
+                vec![
+                    Op::SetProp { id: 4, prop: own },
+                    style_op(4, &[("height", StyleValue::Number(300.0))]),
+                    Op::Remove {
+                        parent: 2,
+                        child: 9,
+                    },
+                ]
+            }
+        };
+        apply(&mut c, ops);
+        // The overlay is beside the view around the list.
+        add(&mut c, 20, Tag::Overlay, ROOT_ID, &[]);
+        let (mut next_id, mut cells) = (100, Vec::new());
+        let mut settle = |c: &mut Core<FakeEngine>| {
+            let mut told = Vec::new();
+            loop {
+                told.extend(c.commit().and_then(|batch| tab_after_in(&batch, 20)));
+                if render_binds(c, &mut next_id, &mut cells, 50.0) == 0 {
+                    return told;
+                }
+            }
+        };
+        assert_eq!(settle(&mut c), [Some(List(4))]);
+        // Rows go and come, and the list scrolls: nothing to tell.
+        for (at, removed, added) in [(2, 1, 0), (0, 1, 0), (1, 0, 999)] {
+            let prop = Prop::Splice(at, removed, added);
+            apply(&mut c, vec![Op::SetProp { id: 4, prop }]);
+            assert!(settle(&mut c).is_empty());
+        }
+        for y in [600.0, 640.0, 300.0, 2400.0, 0.0] {
+            let scroller = if parent { 2 } else { 4 };
+            c.set_scroll_offset(scroller, point(px(0.0), px(y)), u32::MAX);
+            assert!(settle(&mut c).is_empty());
+        }
+        let row = cell_showing(&c, 4, 0);
+        add(&mut c, 21, Tag::View, row, &[]);
+        add(&mut c, 22, Tag::Overlay, row, &[]);
+        let batch = c.commit().unwrap();
+        assert_eq!(tab_after_in(&batch, 22), Some(Some(View(21))));
+        assert_eq!(tab_after_in(&batch, 20), None);
+        // A view after the list comes between.
+        add(&mut c, 23, Tag::View, 2, &[]);
+        let batch = c.commit().unwrap();
+        assert_eq!(tab_after_in(&batch, 20), Some(Some(View(23))));
+    }
 }
 
 #[test]
@@ -4634,7 +4701,7 @@ fn shown_texts(batch: Option<MountBatch>) -> Vec<String> {
 }
 
 /// A text of node 2, `width` wide and `class`ed, in view 6, on a desktop.
-fn clamped(class: &str, width: f32, idiom: crate::platform::Idiom) -> Core<ClampingEngine> {
+fn clamped(class: &str, width: f32, idiom: crate::platform::Idiom) -> Core<AnyEngine> {
     clamped_in(class, width, idiom).0
 }
 
@@ -4643,8 +4710,8 @@ fn clamped_in(
     class: &str,
     width: f32,
     idiom: crate::platform::Idiom,
-) -> (Core<ClampingEngine>, MountBatch) {
-    let mut c = Core::new(ClampingEngine, Default::default());
+) -> (Core<AnyEngine>, MountBatch) {
+    let mut c = Core::any(ClampingEngine, Default::default());
     c.set_viewport(size_pt(400.0, 300.0));
     c.set_environment(crate::element::Environment {
         os: crate::platform::Os::Linux,
@@ -4691,7 +4758,7 @@ fn clamped_in(
 }
 
 /// The pointer comes to text 2 (or leaves it) and rests past the delay.
-fn rest_on(c: &mut Core<ClampingEngine>, clock: &crate::time::Clock, kind: EventKind) {
+fn rest_on(c: &mut Core<AnyEngine>, clock: &crate::time::Clock, kind: EventKind) {
     c.component_event(2, kind, &EventPayload::None);
     c.run_component_tasks();
     clock.advance_to(crate::time::now() + std::time::Duration::from_secs(2));
@@ -4820,7 +4887,7 @@ fn a_cut_text_with_many_children_changes_under_the_pointer() {
     let clock = crate::time::Clock::manual(std::time::SystemTime::UNIX_EPOCH);
     let _clock = clock.enter();
     let mut c = clamped("truncate", 60.0, crate::platform::Idiom::Desktop);
-    let append = |c: &mut Core<ClampingEngine>, id: NodeId| {
+    let append = |c: &mut Core<AnyEngine>, id: NodeId| {
         for op in [
             Op::CreateText {
                 id,
