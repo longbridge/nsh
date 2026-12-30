@@ -2206,7 +2206,7 @@ impl Cx {
                 .into_element()
         } else {
             text(label.clone())
-                .text_size(px(11.0))
+                .text_size(rem(11.0))
                 .text_color(move || theme().muted_foreground)
                 .into_element()
         };
@@ -2218,9 +2218,9 @@ impl Cx {
         // pointer. Slop never takes a press from a neighbor's frame.
         let slop = px(if is_desktop() { 2.0 } else { 10.0 });
         view()
-            .min_w(px(24.0))
-            .h(px(24.0))
-            .px(px(5.0))
+            .min_w(rem(24.0))
+            .h(rem(24.0))
+            .px(rem(5.0))
             .rounded(px(6.0))
             .hit_slop(Edges::all(slop))
             .items_center()
