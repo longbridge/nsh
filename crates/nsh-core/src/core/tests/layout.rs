@@ -3925,6 +3925,20 @@ fn a_percentage_maximum_in_a_layout_root_is_of_its_height() {
             );
         }
         let parent = roots[roots.len() - 1].0;
+        // A page fills its stack, with no bar over it.
+        if let [(stack, ..), (page, ..)] = *roots {
+            let bar = crate::ScreenProp::HeaderVisible(false);
+            apply(
+                &mut c,
+                vec![
+                    style_op(stack, &[("flex", N(1.0))]),
+                    Op::SetProp {
+                        id: page,
+                        prop: Prop::Screen(bar),
+                    },
+                ],
+            );
+        }
         let views: [(NodeId, NodeId, &[(&str, StyleValue)]); 4] = [
             (10, parent, &[("width", N(300.0)), ("maxHeight", max)]),
             (11, 10, &[("minHeight", N(0.0)), ("flexShrink", N(1.0))]),

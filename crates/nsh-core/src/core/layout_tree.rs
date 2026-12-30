@@ -1982,9 +1982,9 @@ fn resolve_percentages(style: &mut Style, width: f32) {
 /// shrinks out of its maximum, and leaves out the basis of one that grows and
 /// does not shrink, so a container with either is left as it was.
 ///
-/// A container whose own style gives its main size, as a layout root's does
-/// (a dialog, a page), does not take that step for a maximum: its items'
-/// percentages are of that size (#9274).
+/// A container whose own style gives its main size, as a dialog's or a page's
+/// does, does not take that step for a maximum: its items' percentages are of
+/// that size (#9274).
 ///
 /// `around` is [`View::nest`] while `node`'s parent is laid out.
 fn compute_flex_layout<C, M>(
