@@ -6686,7 +6686,12 @@ class Player {
     set("aria-pressed", p.pressed ?? toggled);
     set("aria-current", p.current);
     set("aria-invalid", p.invalid && "true");
-    set("aria-required", !el._field && REQUIRED_ROLES.has(role) && p.required && "true");
+    // Asked of the DOM only for a view that is required or has been: most
+    // never are, and this runs for each at every change.
+    if (!el._field && (p.required || el._required)) {
+      el._required = p.required;
+      set("aria-required", p.required && REQUIRED_ROLES.has(role) && "true");
+    }
     if (el._field) this.fieldAria(el, el._field);
     set("aria-level", p.level);
     const [min, max, now, text] = p.value ?? [];
@@ -6852,9 +6857,13 @@ class Player {
     setAriaAttribute(el, "aria-label", null);
     setAriaAttribute(el, "aria-description", null);
     set("aria-invalid", p.invalid && "true");
-    const fieldRequired = !p.role || p.role === "none" || REQUIRED_ROLES.has(ARIA_ROLES[p.role] ?? p.role);
-    set("aria-required", fieldRequired && p.required && "true");
-    setAriaAttribute(el, "aria-required", null);
+    // As in `updateAria`; the wrapper may hold it from before the field.
+    if (p.required || el._required) {
+      el._required = p.required;
+      const takes = !p.role || p.role === "none" || REQUIRED_ROLES.has(ARIA_ROLES[p.role] ?? p.role);
+      set("aria-required", p.required && takes && "true");
+      setAriaAttribute(el, "aria-required", null);
+    }
     // A combo box's field is the combo box: the focus stays in it while
     // its list is open, and its active descendant is the highlighted row.
     const combobox = p.role === "combobox";
