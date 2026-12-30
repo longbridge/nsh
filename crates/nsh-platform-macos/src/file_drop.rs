@@ -1736,7 +1736,7 @@ mod tests {
 
     #[test]
     fn file_reference_urls_become_the_paths_urls() {
-        let dir = std::env::temp_dir().join("nsh file drop 中");
+        let dir = std::env::temp_dir().join(format!("nsh file drop 中 {}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("a b.txt");
         std::fs::write(&file, "x").unwrap();

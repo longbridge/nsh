@@ -598,6 +598,7 @@ pub(super) fn shown_by(item: &MountItem) -> Shown {
                 | C::SendInput { .. }
                 | C::SetJsResponder { .. }
                 | C::ClearJsResponder
+                | C::EndPresses
                 | C::Announce { .. }
                 | C::ImageInfo { .. }
                 | C::AccessibilityFocus
