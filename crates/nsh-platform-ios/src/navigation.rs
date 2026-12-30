@@ -1851,7 +1851,11 @@ impl NavController {
         compensating.set(false);
     }
 
-    fn new(mtm: MainThreadMarker, stack: NodeId, mounter: SharedMounter) -> Retained<Self> {
+    pub(crate) fn new(
+        mtm: MainThreadMarker,
+        stack: NodeId,
+        mounter: SharedMounter,
+    ) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(NavIvars {
             stack,
             mounter,
