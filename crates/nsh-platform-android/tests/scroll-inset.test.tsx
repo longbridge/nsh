@@ -45,3 +45,16 @@ test("a list between two bars ends above one and sticks its header below the oth
   await app.waitFor("list=632");
   expect(from(app, "list", "row 0", "y")).toBe(96);
 });
+
+test("a title hidden by scrolling is not left halfway when the room before the content grows", async () => {
+  const app = await open("./ScrollInset.tsx");
+  await app.press("id:titled");
+  await app.press("id:end");
+  await app.waitFor("list=688");
+  expect(from(app, "list", "row 0", "y")).toBe(0);
+  // The rows move down by 56, which brings as much of the title back.
+  await app.press("id:bar");
+  await app.waitFor("list=632");
+  await app.wait(400);
+  expect(from(app, "list", "row 0", "y")).toBe(0);
+});

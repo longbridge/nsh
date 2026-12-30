@@ -1,6 +1,7 @@
-// Scroll views with a `contentInset`: a card with room on both sides, and a list between two bars. Lengths are
-// multiples of 8, whole pixels at a phone's density (2.625, 2.75).
-import { List, type ListRef, mount, Scroll, type ScrollRef, signal, Text, View } from "nsh";
+// Scroll views with a `contentInset`: a card with room on both sides, and a list between two bars, whose header sticks
+// below the first one or below a title that hides as the list scrolls. Lengths are multiples of 8, whole pixels at a
+// phone's density (2.625, 2.75).
+import { createAnimatedValue, List, type ListRef, mount, Scroll, type ScrollRef, signal, Text, View } from "nsh";
 
 const rows = Array.from({ length: 20 }, (_, i) => i);
 
@@ -17,16 +18,20 @@ function App() {
   const listAt = signal(0);
   const zooms = signal(false);
   const bar = signal(40);
+  const titled = signal(false);
+  const scroll = createAnimatedValue(0);
+  const titleEnd = scroll.diffClamp(0, 120, { snap: true }).mul(-1).add(120);
   return (
     <View style={{ padding: 40, gap: 8 }}>
       <Text>{`card=${cardAt()}`}</Text>
       <Text>{`list=${listAt()}`}</Text>
-      <View style={{ flexDirection: "row", gap: 8 }}>
+      <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
         {[-48, 0, 56].map((x) => <Button id={`to ${x}`} onPress={() => card.scrollTo({ x, animated: false })} />)}
         <Button id="zooms" onPress={() => zooms.set(true)} />
         <Button id="fifth" onPress={() => list.scrollToIndex({ index: 5, animated: false })} />
         <Button id="end" onPress={() => list.scrollToEnd({ animated: false })} />
         <Button id="bar" onPress={() => bar.set(96)} />
+        <Button id="titled" onPress={() => titled.set(true)} />
       </View>
       <Scroll
         ref={card}
@@ -45,9 +50,10 @@ function App() {
         testID="list"
         each={rows}
         stickyHeaderIndices={[0]}
-        stickyHeaderOffset={bar()}
+        stickyHeaderOffset={titled() ? titleEnd : bar()}
         contentInset={{ top: bar(), bottom: 32 }}
         onScroll={(e) => listAt.set(Math.round(e.offset.y))}
+        scrollValue={scroll}
         style={{ height: 304, backgroundColor: "#ccc" }}
       >
         {(row) => (

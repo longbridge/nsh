@@ -482,8 +482,12 @@ final class ScrollBox extends FrameLayout implements Node {
         scroller.setPadding(insetLeft, insetTop, insetRight, insetBottom + keyboardPadding);
         if (fading) scroller.invalidate();
         if (stickyCells.length > 0) pinSticky();
-        // The content moved with the room before it, which the scroll view does not tell as a scroll.
-        if (!rescaling && (insetTop != wasTop || insetLeft != wasLeft)) report();
+        // The content moved with the room before it, which the scroll view does not tell as a scroll. It rests there at
+        // once: a header that hides as the content scrolls (`diffClamp`) moved as well, and is not left halfway.
+        if (!rescaling && (insetTop != wasTop || insetLeft != wasLeft)) {
+            report();
+            mounter.scrollEnded(id);
+        }
     }
 
     /**
