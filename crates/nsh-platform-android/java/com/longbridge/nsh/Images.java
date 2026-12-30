@@ -233,6 +233,19 @@ final class Images {
     private static final long PROGRESS_INTERVAL = 100;
 
     private final Handler main = new Handler(Looper.getMainLooper());
+
+    /**
+     * Runs {@code r} on the UI thread, as an asynchronous message, as {@link NshView}'s batches run: after a view
+     * invalidates, ViewRootImpl holds ordinary messages behind a sync barrier until its next traversal, and an image
+     * loading while a page mounts waited out a frame for its bytes and another for its bitmap. All of them go this
+     * way, so they run in the order they were sent.
+     */
+    private void toUi(Runnable r) {
+        android.os.Message m = android.os.Message.obtain(main, r);
+        m.setAsynchronous(true);
+        main.sendMessage(m);
+    }
+
     private final AssetReader assets;
     /** Opens MediaStore items ({@code content://media/…}); null where there is none (a test). */
     private final android.content.ContentResolver resolver;
@@ -334,7 +347,7 @@ final class Images {
             } catch (OutOfMemoryError e) {
                 // An icon that cannot be decoded falls back to the platform drawable.
             }
-            main.post(() -> done.accept(icons));
+            toUi(() -> done.accept(icons));
         });
     }
 
@@ -427,7 +440,7 @@ final class Images {
         POOL.execute(() -> {
             String now = stamp(uri);
             if (now == null || now.equals(old)) return;
-            main.post(() -> {
+            toUi(() -> {
                 STAMPS.put(uri, now);
                 for (Callback callback : shown) callback.changed(uri);
             });
@@ -452,7 +465,7 @@ final class Images {
             uploadSoon(image);
             Image result = image;
             String message = error;
-            main.post(() -> finish(request, result, message));
+            toUi(() -> finish(request, result, message));
         });
     }
 
@@ -527,7 +540,7 @@ final class Images {
                 }
                 byte[] result = bytes;
                 String message = error;
-                main.post(() -> bytesReady(uri, started, result, message));
+                toUi(() -> bytesReady(uri, started, result, message));
             });
         }
         if (request != null) download.requests.add(request);
@@ -564,17 +577,17 @@ final class Images {
                 int[] size = new int[4];
                 try {
                     if (maybeSvg(bytes) && Native.svg(bytes, -1, 0, size, new float[2]) != null) {
-                        main.post(() -> info.done(size[2], size[3], null));
+                        toUi(() -> info.done(size[2], size[3], null));
                         return;
                     }
                     int[] pixels = bitmapSize(bytes);
-                    main.post(() -> {
+                    toUi(() -> {
                         if (pixels != null) info.done(pixels[0], pixels[1], null);
                         else info.done(0, 0, "cannot read the size of " + uri);
                     });
                 } catch (Throwable e) {
                     String error = String.valueOf(e);
-                    main.post(() -> info.done(0, 0, error));
+                    toUi(() -> info.done(0, 0, error));
                 }
             });
             return;
@@ -598,7 +611,7 @@ final class Images {
             uploadSoon(image);
             Image result = image;
             String message = error;
-            main.post(() -> finish(request, result, message));
+            toUi(() -> finish(request, result, message));
         });
     }
 
@@ -954,7 +967,7 @@ final class Images {
                     long now = android.os.SystemClock.uptimeMillis();
                     if (now - last[0] >= PROGRESS_INTERVAL || loaded == total) {
                         last[0] = now;
-                        main.post(() -> progress(download, loaded, total));
+                        toUi(() -> progress(download, loaded, total));
                     }
                 });
                 if (disk != null) disk.complete(handle, uri, status, cacheHeaders(c), bytes, hops);
