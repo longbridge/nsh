@@ -345,6 +345,13 @@ export class Values {
     const decoder = new TextDecoder();
     const bytes = (ptr, length) => new Uint8Array(memory().buffer, ptr >>> 0, length >>> 0);
     const text = (ptr, length) => decoder.decode(bytes(ptr, length));
+    // Wasm's memory as u32s, viewed again only once it grew: for a short read
+    // the view would cost more than the read.
+    let words = new Uint32Array(0);
+    const u32s = () => {
+      const { buffer } = memory();
+      return words.buffer === buffer ? words : (words = new Uint32Array(buffer));
+    };
     // Op 49 packs an array's items (or an object's fields) into `scratch`
     // for one copy into Rust's buffer (`unpack` in values.rs reads it); a
     // buffer too small gets the size asked for, and the packing is kept for
@@ -428,6 +435,21 @@ export class Values {
       view.setUint32(0, count, true);
       return at;
     };
+    // The bodies of ops 21 and 22, apart from the switch below: in it they made
+    // an empty array slower.
+    const drop = id => { if (id !== EXCEPTION) this.release(id); };
+    // Adds the `count` items from `words[at]` to the array `to` (0: a new one).
+    const takeItems = (to, at, count) => {
+      const out = to === 0 ? [] : this.get(to), ids = u32s(), end = at + count;
+      try { for (; at < end; at++) { out.push(this.get(ids[at])); this.release(ids[at]); } }
+      finally { for (; at < end; at++) drop(ids[at]); }
+      return to === 0 ? this.put(out) : 0;
+    };
+    const takeArguments = (a, b, c, count) => {
+      try {
+        return this.put(count === 1 ? [this.get(a)] : count === 2 ? [this.get(a), this.get(b)] : [this.get(a), this.get(b), this.get(c)]);
+      } finally { drop(a); drop(b); drop(c); }
+    };
     return { value: (op, a, b, c, number) => {
       // Wasm passes Rust u32 arguments as signed i32; normalize them once at
       // the boundary so high-bit handles, IDs, lengths, and pointers (> 2 GiB)
@@ -449,7 +471,14 @@ export class Values {
             return typeof v === "object" ? 7 : typeof v === "bigint" ? 9 : 8;
           }
           case 1: return typeof this.get(a) === "boolean" ? Number(this.get(a)) : NaN;
-          case 2: return typeof this.get(a) === "number" ? this.get(a) : NaN;
+          // A number, or NaN for what is none. A real NaN gives EXCEPTION, which
+          // 4294967295 and a failure also read as: asked again with `b`, 1 is
+          // that number and 2 NaN.
+          case 2: {
+            const v = this.get(a);
+            if (typeof v !== "number") return NaN;
+            return b !== 0 ? (v === v ? 1 : 2) : v === v ? v : EXCEPTION;
+          }
           case 3: { const v = this.get(a); return typeof v === "string" ? v.length : NaN; }
           // Encodes straight into Rust's buffer: NaN for what is no string,
           // its length negated when the buffer is too small. Prop names and
@@ -457,8 +486,11 @@ export class Values {
           case 4: {
             const v = this.get(a);
             if (typeof v !== "string") return NaN;
-            const to = bytes(b, c), n = v.length;
-            if (n <= 32 && n <= c) {
+            const n = v.length;
+            // No text takes fewer bytes than it has units.
+            if (n > c) return -n;
+            const to = bytes(b, c);
+            if (n <= 32) {
               let i = 0;
               for (let code; i < n && (code = v.charCodeAt(i)) < 0x80; i++) to[i] = code;
               if (i === n) return n;
@@ -487,12 +519,10 @@ export class Values {
           case 18: return this.put(number);
           case 19: return this.put(text(b, c));
           case 20: return this.put(bytes(b, c).slice());
-          // An array of the items whose handles Rust hands over.
-          case 21: {
-            const ids = new Uint32Array(memory().buffer, b, c).slice();
-            try { return this.put(Array.from(ids, id => this.get(id))); }
-            finally { for (const id of ids) if (id !== EXCEPTION) this.release(id); }
-          }
+          // Arrays of items whose handles Rust hands over: `c` of them at `b`,
+          // or the `number` of them, up to three, that `a`, `b` and `c` are.
+          case 21: return c === 0 ? this.put([]) : takeItems(a, b >>> 2, c);
+          case 22: return takeArguments(a, b, c, number);
           case 23: return this.put({});
           case 24: Object.defineProperty(this.get(a), this.get(b), { value: this.get(c), writable: true, enumerable: true, configurable: true }); return 0;
           case 25: return this.put(new Date(number));

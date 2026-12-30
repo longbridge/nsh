@@ -30,7 +30,6 @@ pub(super) struct Value<'a>(pub(super) Rc<Handle>, PhantomData<&'a ()>);
 pub(super) struct Object<'a>(Value<'a>);
 #[derive(Clone)]
 pub(super) struct Array<'a>(Value<'a>);
-pub(super) struct StringValue(String);
 #[derive(Clone, Copy)]
 pub(super) enum Type {
     Undefined,
@@ -93,8 +92,8 @@ impl<'a> Value<'a> {
             .filter(|v| v.fract() == 0.0 && *v >= i32::MIN as f64 && *v <= i32::MAX as f64)
             .map(|v| v as i32)
     }
-    pub(super) fn as_string(&self) -> Option<StringValue> {
-        self.0.as_string().map(StringValue)
+    pub(super) fn as_string(&self) -> Option<String> {
+        self.0.as_string()
     }
     pub(super) fn as_array(&self) -> Option<Array<'a>> {
         (self.0.kind() == 5).then(|| Array(self.clone()))
@@ -104,11 +103,6 @@ impl<'a> Value<'a> {
     }
     pub(super) fn node(&self) -> Option<u32> {
         self.0.node()
-    }
-}
-impl StringValue {
-    pub(super) fn to_string(&self) -> Result<String> {
-        Ok(self.0.clone())
     }
 }
 pub(super) trait FromValue<'a>: Sized {
