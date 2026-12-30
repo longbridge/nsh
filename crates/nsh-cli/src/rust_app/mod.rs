@@ -97,6 +97,10 @@ pub(crate) use workspace::*;
 /// The function `#[native_module]` makes at the root of the app's crate
 /// (`nsh-macros` `native_module.rs`): the crate's UI set.
 const ENTRY: &str = "__nsh_native_module";
+/// The hidden function `#[native_module]` makes at the crate's root for a
+/// Rust app's runners: the crate's UI set without the components it
+/// registers directly (nsh-macros `native_module.rs`).
+const RUST_ENTRY: &str = "__nsh_native_module_rust";
 /// The prefix of the hidden function `#[native_module]` makes at the
 /// crate's root for each part of its set (nsh-macros `native_module.rs`).
 const PART: &str = "__nsh_native_part_";

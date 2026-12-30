@@ -519,7 +519,7 @@ incremental = false
                  // Off Android it is empty, as nsh-platform-android is.\n\
                  #[cfg(not(target_os = \"android\"))]\nuse nsh_core as _;\n\
                  #[cfg(not(target_os = \"android\"))]\nuse nsh_base as _;\n{}{}{}",
-                self.app_sets(android),
+                self.rust_app_sets(android),
                 self.app_components(android, "nsh", "android"),
                 self.root_fn(android, root),
             ),
@@ -640,7 +640,7 @@ incremental = false
                  // Off WebAssembly it is empty, as nsh-platform-web is.\n\
                  #[cfg(not(target_arch = \"wasm32\"))]\nuse nsh_core as _;\n\
                  #[cfg(not(target_arch = \"wasm32\"))]\nuse nsh_base as _;\n{}{}",
-                set_fns(wasm, &whole),
+                set_fns(wasm, &whole, ENTRY),
                 self.root_fn(wasm, root),
             ),
         )?;
@@ -835,7 +835,7 @@ incremental = false
                  {platform}::set_ui_sets({sets});{set_components}\n        \
                  {lib}::run_rust(app_root()){tail}\n    }}\n    \
                  #[cfg(not({os}))]\n    {lib}::main(){tail}\n}}\n{}{components_fn}{}",
-                self.app_sets(&cfg),
+                self.rust_app_sets(&cfg),
                 self.root_fn(&cfg, root),
             ),
         )?;
@@ -971,7 +971,7 @@ incremental = false
                     .collect();
                 (
                     self.set_gates(wasm, described),
-                    set_fns(wasm, &whole),
+                    set_fns(wasm, &whole, ENTRY),
                     self.app_parts_gate(wasm, described),
                 )
             }
@@ -1766,7 +1766,15 @@ opt-level = \"s\"
     /// crate without the entry fails to build with a message saying what to
     /// add rather than "cannot find function", on the line of that crate.
     pub(super) fn app_sets(&self, cfg: &str) -> String {
-        set_fns(cfg, &self.crates.iter().collect::<Vec<_>>())
+        set_fns(cfg, &self.crates.iter().collect::<Vec<_>>(), ENTRY)
+    }
+
+    /// [`Self::app_sets`] for a Rust app's native runners: each crate's
+    /// [`RUST_ENTRY`]. No JS runs there to look a component up by name, and
+    /// the app's code makes each by type, so a component library adds only
+    /// the components the app uses.
+    pub(super) fn rust_app_sets(&self, cfg: &str) -> String {
+        set_fns(cfg, &self.crates.iter().collect::<Vec<_>>(), RUST_ENTRY)
     }
 
     /// `app_components()`, for the generated code of the platform `key`
@@ -1822,9 +1830,9 @@ pub(super) fn components_platform(dir: &str) -> Option<&'static str> {
         })
 }
 
-/// [`RustApp::app_sets`] for `crates`: a function per crate, and nsh's
-/// stand-in, or nothing for no crate.
-pub(super) fn set_fns(cfg: &str, crates: &[&AppCrate]) -> String {
+/// [`RustApp::app_sets`] for `crates`: a function per crate, which calls
+/// its `entry`, and nsh's stand-in, or nothing for no crate.
+pub(super) fn set_fns(cfg: &str, crates: &[&AppCrate], entry: &str) -> String {
     if crates.is_empty() {
         return String::new();
     }
@@ -1834,7 +1842,7 @@ pub(super) fn set_fns(cfg: &str, crates: &[&AppCrate]) -> String {
             "\n/// The UI set of the crate {}: the entry `#[native_module(\"…\")]` makes in it.\n\
              {cfg}fn {}() -> nsh_core::element::Registry {{\n    \
              #[allow(unused_imports)]\n    use {}::*;\n    \
-             {ENTRY}() // the crate {} ({})\n}}\n",
+             {entry}() // the crate {} ({})\n}}\n",
             krate.package,
             set_fn(krate),
             krate.name(),
@@ -1844,7 +1852,7 @@ pub(super) fn set_fns(cfg: &str, crates: &[&AppCrate]) -> String {
     }
     code.push_str(&format!(
         "\n// Without the entry: nsh's stand-in, which fails the build saying what to add.\n\
-         {cfg}#[allow(unused_imports)]\nuse nsh_core::element::__private::no_native_module as {ENTRY};\n"
+         {cfg}#[allow(unused_imports)]\nuse nsh_core::element::__private::no_native_module as {entry};\n"
     ));
     code
 }

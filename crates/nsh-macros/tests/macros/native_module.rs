@@ -47,13 +47,14 @@ fn parts(split: fn() -> Option<Split>) -> Vec<&'static str> {
         .unwrap_or_default()
 }
 
-/// A set's specifier, its `registry()`, its parts and its function as
-/// written.
+/// A set's specifier, its `registry()`, its parts, its function as written
+/// and what a Rust app's runners make of it.
 type Case = (
     &'static str,
     fn() -> Registry,
     fn() -> Option<Split>,
     fn(&mut Registry),
+    fn() -> Registry,
 );
 
 /// The [`Case`] of the set in module `$m`, imported as `$specifier`.
@@ -64,20 +65,31 @@ macro_rules! case {
             $m::registry,
             $m::__nsh_native_module_split,
             $m::whole,
+            $m::__nsh_native_module_rust,
         )
     };
 }
 
 /// Checks that `registry()` registers what the function does, and that
-/// the parts, if any, make the same set.
-fn registers_as_written((specifier, registry, split, whole): Case) {
+/// the parts, if any, make the same set, which a Rust app's runners make
+/// without the components that are parts.
+fn registers_as_written((specifier, registry, split, whole, rust): Case) {
     let mut written = Registry::ui_set(specifier);
     whole(&mut written);
     let written = registered(written);
     assert_eq!(registered(registry()), written, "{specifier}");
-    if let Some(made) = made(split) {
-        assert_eq!(registered(made), written, "{specifier}");
+    let Some(made) = made(split) else {
+        assert_eq!(registered(rust()), written, "{specifier}");
+        return;
+    };
+    assert_eq!(registered(made), written, "{specifier}");
+    let mut rest = Registry::ui_set(specifier);
+    for (name, register) in split().into_iter().flat_map(|(_, parts)| parts) {
+        if *name == "__set" {
+            register(&mut rest);
+        }
     }
+    assert_eq!(registered(rust()), registered(rest), "{specifier}");
 }
 
 #[test]
@@ -138,6 +150,28 @@ fn the_set_records_the_crate_that_defines_it() {
     );
     // A set made by hand records none.
     assert_eq!(Registry::ui_set("macros-test/ui").defining_crate(), None);
+}
+
+/// A Rust app's runners make the set without the components the function
+/// registers directly, as Rust code makes them by type: the rest of it
+/// (modules, values, files, setups) stays.
+#[test]
+fn a_rust_apps_set_leaves_the_components_out() {
+    let set = crate::__nsh_native_module_rust();
+    assert_eq!(set.native_value_names(), ["First", "Second"]);
+    assert_eq!(
+        set.defining_crate(),
+        crate::registry().defining_crate(),
+        "the set reports its crate"
+    );
+    let rust = registered(set);
+    let whole = registered(crate::registry());
+    let names = |d: &Description| -> Vec<String> {
+        d.sets[0].exports.iter().map(|c| c.name.clone()).collect()
+    };
+    assert_eq!(rust.sets[0].specifier, whole.sets[0].specifier);
+    assert_eq!(names(&whole), ["Badge", "Chip", "First", "Second"]);
+    assert_eq!(names(&rust), ["First", "Second"]);
 }
 
 mod side_effect {
@@ -589,7 +623,7 @@ fn a_split_that_registers_otherwise_is_found_when_described() {
         case!(own_info, "macros-test/own-info"),
         case!(assert_capture, "macros-test/assert-capture"),
     ];
-    for (specifier, registry, split, whole) in sets {
+    for (specifier, registry, split, whole, _) in sets {
         let mut written = Registry::ui_set(specifier);
         whole(&mut written);
         assert_eq!(registered(registry()), registered(written), "{specifier}");

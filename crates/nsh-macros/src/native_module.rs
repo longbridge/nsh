@@ -27,6 +27,13 @@ const PUBLIC: &str = "registry";
 /// `rust_app.rs`.
 const SPLIT: &str = "__nsh_native_module_split";
 
+/// The hidden entry a Rust app's runners call instead of [`ENTRY`]: the
+/// crate's set without the components it registers directly. Such a runner
+/// has no JS to look one up by name, and Rust code makes each by type, so
+/// registering them would only link the ones the app never uses; keep in
+/// sync with `rust_app.rs`.
+const RUST: &str = "__nsh_native_module_rust";
+
 /// The prefix of the hidden function of each part of a set
 /// ([`parts`]), by the part's name, which nsh's generated web runtime
 /// gates one by one (`app::__nsh_native_part_Button`), so a gate links
@@ -172,7 +179,9 @@ pub(crate) fn expand(specifier: LitStr, item: ItemFn) -> syn::Result<TokenStream
 fn parts(specifier: &LitStr, item: &ItemFn) -> TokenStream2 {
     let span = Span::call_site();
     let ui = quote!(::nsh_core::element);
+    let public = syn::Ident::new(PUBLIC, span);
     let split_entry = syn::Ident::new(SPLIT, span);
+    let rust_entry = syn::Ident::new(RUST, span);
     let listed = quote!(::core::option::Option<#ui::description::Split>);
     let Some(split) = split_body(item) else {
         return quote! {
@@ -181,6 +190,13 @@ fn parts(specifier: &LitStr, item: &ItemFn) -> TokenStream2 {
             #[doc(hidden)]
             pub fn #split_entry() -> #listed {
                 ::core::option::Option::None
+            }
+
+            /// The crate's UI set for a Rust app's runners: the whole set,
+            /// as `#[native_module]` did not split its function.
+            #[doc(hidden)]
+            pub fn #rust_entry() -> #ui::Registry {
+                #public()
             }
         };
     };
@@ -197,6 +213,7 @@ fn parts(specifier: &LitStr, item: &ItemFn) -> TokenStream2 {
     // Each part records the crate, so a set made of any of them (a web
     // runtime adds them as their gates run) reports it.
     let set_crate = set_crate();
+    let mut rest_call = None;
     let mut names: Vec<String> = Vec::new();
     let mut fns = Vec::new();
     let mut parts = Vec::new();
@@ -214,6 +231,7 @@ fn parts(specifier: &LitStr, item: &ItemFn) -> TokenStream2 {
                 #(#rest)*
             }
         });
+        rest_call = Some(quote!(#set_fn(&mut registry);));
         parts.push(("__set".to_owned(), set_fn));
     }
     for (ty, at) in &components {
@@ -251,6 +269,17 @@ fn parts(specifier: &LitStr, item: &ItemFn) -> TokenStream2 {
         pub fn #split_entry() -> #listed {
             const PARTS: &[(&str, fn(&mut #ui::Registry))] = &[#((#names, #part_fns)),*];
             ::core::option::Option::Some((#specifier, PARTS))
+        }
+
+        /// The crate's UI set for a Rust app's runners: `registry()`
+        /// without the components registered directly, which Rust code
+        /// makes by type.
+        #[doc(hidden)]
+        pub fn #rust_entry() -> #ui::Registry {
+            let mut registry = #ui::Registry::ui_set(#specifier);
+            registry.defined_by(#set_crate);
+            #rest_call
+            registry
         }
     }
 }
