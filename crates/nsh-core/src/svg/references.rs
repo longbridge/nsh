@@ -8,14 +8,14 @@
 //! only what is drawn, when it is drawn: a document can define much that it
 //! never uses.
 
-use std::{borrow::Cow, cell::Cell, collections::HashMap, ops::Range};
+use std::{collections::HashMap, ops::Range};
 
 use resvg::usvg::roxmltree::{Attribute, Document, NS_XML_URI, Node, NodeId};
 
 use super::{
     Expansion, MAX_DEPTH, SVG_NS, XLINK_NS, href,
     limits::{is_known, style_text},
-    matching::Sheets,
+    matching::{Random, Sheets},
     nesting::skip,
 };
 
@@ -155,15 +155,14 @@ pub(super) struct Link {
 pub(super) enum Styled {
     /// No resource.
     Nothing,
-    /// These resources, each once, but a filter as often as each rule does: a
-    /// value can list one again and again.
+    /// These resources, for elements that [`References::reach`] may tell.
     Drawn {
+        /// In the order of the text, each as often as it is there.
         names: Vec<SheetName>,
-        /// The most of them that one element leads to, each drawn by the one
-        /// before: 1 if a stylesheet names none for what a resource draws.
-        levels: u64,
-        /// Whether a resource may itself have one of them, as an element has.
-        on_resources: bool,
+        /// How many resources these are.
+        count: u64,
+        /// Whether a rule may have an element take what the one around it has.
+        inherits: bool,
     },
     /// Any resource, for any element.
     Unknown,
@@ -173,10 +172,24 @@ pub(super) enum Styled {
 #[derive(Clone, Copy)]
 pub(super) struct SheetName {
     /// The place in the stylesheet, after the `#`.
-    at: usize,
+    at: u32,
     pub(super) resource: u32,
     /// The number of the rule, among those of all sheets.
     pub(super) rule: u32,
+    pub(super) reach: Reach,
+}
+
+/// What a rule that names a resource may be for.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub(super) enum Reach {
+    /// Nothing: simplecss does not read it, or a later rule takes its place.
+    None,
+    /// Elements that no resource draws.
+    Outside,
+    /// Elements that a resource draws too.
+    Drawn,
+    /// Resources too.
+    Resource,
 }
 
 /// The values a child that says `inherit` gets, those usvg keeps, by
@@ -232,6 +245,10 @@ pub(super) struct Cut {
 
 /// What [`Id::known`] is for the first of [`References::cuts`].
 const CUTS: u32 = 1 << 31;
+
+/// The places a list of resources begins with. Many have more than the four that
+/// it would have, and making it longer takes as long as reading a few of them.
+const FEW: usize = 8;
 
 /// The most [`References::cuts`]. Each can take a step of the walk only, which
 /// would be too much memory; without one, a reference is counted again.
@@ -333,19 +350,23 @@ pub(super) struct References<'a, 'input> {
     doc: &'a Document<'input>,
     ids: Vec<Id<'a>>,
     /// The ids by name, once a reference needs them.
-    names: HashMap<&'a str, Named>,
+    names: HashMap<&'a str, Named, Random>,
     /// Whether an id was looked up that no element has.
     missed: bool,
     /// The resources that have an id, in document order.
     pub(super) resources: Vec<Resource<'a, 'input>>,
     has_markers: bool,
     has_patterns: bool,
+    /// The most vertices of an element that was read.
+    pub(super) most_vertices: u32,
     /// Whether what was read may miss a reference that usvg finds.
     pub(super) unsure: bool,
     /// Whether an element inherits a clip path, a mask or a filter.
     inherits: bool,
     /// Whether there is a `<use>`, once it was read.
     has_uses: bool,
+    /// Whether there is an `<feImage>` of an element, once it was read.
+    pub(super) has_images: bool,
     /// By [`NodeId`]: whether an element or one around it names a marker or a
     /// pattern, if that is known.
     painted: Vec<Option<bool>>,
@@ -381,14 +402,16 @@ impl<'a, 'input> References<'a, 'input> {
         let mut this = Self {
             doc,
             ids: Vec::new(),
-            names: HashMap::new(),
+            names: HashMap::with_hasher(Random::NONE),
             missed: false,
             resources: Vec::new(),
             has_markers: false,
             has_patterns: false,
+            most_vertices: 0,
             unsure: false,
             inherits: false,
             has_uses: false,
+            has_images: false,
             painted: Vec::new(),
             first_painted: None,
             known: Vec::new(),
@@ -434,6 +457,9 @@ impl<'a, 'input> References<'a, 'input> {
             if main && let Some(kind) = ResourceKind::of(node.tag_name().name()) {
                 self.has_markers |= kind == ResourceKind::Marker;
                 self.has_patterns |= kind == ResourceKind::Pattern;
+                if self.resources.is_empty() {
+                    self.resources.reserve(FEW);
+                }
                 self.resources.push(Resource {
                     kind,
                     node,
@@ -490,7 +516,7 @@ impl<'a, 'input> References<'a, 'input> {
             return named;
         }
         if self.names.is_empty() {
-            self.names.reserve(self.ids.len());
+            self.names = HashMap::with_capacity_and_hasher(self.ids.len(), Random::default());
             for (id, place) in self.ids.iter().zip(1..) {
                 self.names.entry(id.id).or_default().add(id, place);
             }
@@ -530,56 +556,14 @@ impl<'a, 'input> References<'a, 'input> {
 
     /// What the stylesheets may name.
     pub(super) fn styled(&mut self, styles: &[Node<'_, '_>]) -> Styled {
-        // Most sheets are small, so a list that is not made takes less than
-        // reading one: `names` holds what a sheet names, and what is left of
-        // the sheets before it.
-        let mut keys = Keys {
-            has_classes: self.has_classes(),
-            ..Keys::default()
-        };
-        let mut names: Vec<SheetName> = Vec::new();
+        let mut names = Vec::new();
         let mut inherits = false;
-        let mut rule = 0;
-        for &style in styles {
+        for (sheet, &style) in styles.iter().enumerate() {
             let text = style_text(style);
-            let mut kept = names.len();
-            if !self.sheet_names(&text, &mut names) {
+            if !self.sheet_names(&text, sheet as u32, &mut names) {
                 return Styled::Unknown;
             }
             inherits |= may_inherit(&text);
-            let mut next = kept;
-            if next == names.len() {
-                continue;
-            }
-            let is_read = each_rule(&text, |selectors, declarations| {
-                let mut is_styled = false;
-                rule += 1;
-                while let Some(&name) = names.get(next)
-                    && name.at < declarations.end
-                {
-                    next += 1;
-                    // Not in a rule that simplecss reads.
-                    if name.at < declarations.start {
-                        continue;
-                    }
-                    is_styled = true;
-                    let of = &mut self.resources[name.resource as usize];
-                    let is_known = std::mem::replace(&mut of.is_styled, true);
-                    if !is_known || of.kind == ResourceKind::Filter {
-                        names[kept] = SheetName { rule, ..name };
-                        kept += 1;
-                    }
-                }
-                !is_styled
-                    || match &text {
-                        Cow::Borrowed(text) => keys.add(&text[selectors], |key| key.into()),
-                        Cow::Owned(text) => keys.add(&text[selectors], |key| key.to_owned().into()),
-                    }
-            });
-            if !is_read {
-                return Styled::Unknown;
-            }
-            names.truncate(kept);
         }
         if self.unsure {
             return Styled::Unknown;
@@ -590,34 +574,176 @@ impl<'a, 'input> References<'a, 'input> {
             if (self.resources.iter()).any(|of| of.kind == ResourceKind::Filter) {
                 return Styled::Unknown;
             }
-            keys.has_all = true;
             let all = 0..self.resources.len() as u32;
-            names = all
-                .map(|resource| SheetName {
-                    at: 0,
-                    resource,
-                    rule,
-                })
-                .collect();
+            names = all.map(|resource| SheetName::new(0, resource, 0)).collect();
+        }
+        let mut count = 0;
+        for name in &names {
+            let of = &mut self.resources[name.resource as usize];
+            count += u64::from(!std::mem::replace(&mut of.is_styled, true));
         }
         if names.is_empty() {
             return Styled::Nothing;
         }
-        match self.styled_resources(&mut keys, &names) {
-            // usvg may draw one in itself again, but not a third time.
-            Some((styled, on_resources)) => Styled::Drawn {
-                names,
-                levels: 2 * styled + 1,
-                on_resources,
-            },
-            None => Styled::Unknown,
+        Styled::Drawn {
+            names,
+            count,
+            inherits,
         }
+    }
+
+    /// Finds the rules that the `names` of the `styles` are in, and what these
+    /// may be for. It is told by the names in the selectors, not where these are
+    /// combined, so it may be more than is so. This is for resources whose content
+    /// is counted already: others are not drawn. Returns how many resources are
+    /// named for what a resource draws, or for one.
+    pub(super) fn reach(&mut self, styles: &[Node<'_, '_>], names: &mut [SheetName]) -> u64 {
+        let found = self.found();
+        let (mut rule, mut next) = (0, 0);
+        for (sheet, &style) in styles.iter().enumerate() {
+            let start = next;
+            while names.get(next).is_some_and(|it| it.rule == sheet as u32) {
+                next += 1;
+            }
+            let names = &mut names[start..next];
+            if names.is_empty() {
+                continue;
+            }
+            for name in &mut *names {
+                name.reach = Reach::None;
+            }
+            let text = style_text(style);
+            let mut at = 0;
+            // The selectors of the rule before, its declarations, and its name with
+            // the place in these.
+            let mut before: Option<(&str, &str, usize, usize)> = None;
+            let is_read = each_rule(&text, |selectors, declarations| {
+                rule += 1;
+                while names.get(at).is_some_and(|it| it.at() < declarations.start) {
+                    at += 1;
+                }
+                let first = at;
+                while names.get(at).is_some_and(|it| it.at() < declarations.end) {
+                    at += 1;
+                }
+                if first == at {
+                    return true;
+                }
+                let selectors = &text[selectors];
+                let own = &text[declarations.clone()];
+                let place = names[first].at() - declarations.start;
+                if let Some((same, other, name, other_place)) = before.take()
+                    && same == selectors
+                    && other_place == place
+                    && replaces(own, place, other)
+                {
+                    names[name].reach = Reach::None;
+                }
+                if at == first + 1 {
+                    before = Some((selectors, own, first, place));
+                }
+                let reach = found.reach(selectors);
+                for name in &mut names[first..at] {
+                    let kind = self.resources[name.resource as usize].kind;
+                    name.reach = reach.of(kind);
+                    name.rule = rule;
+                }
+                true
+            });
+            if !is_read {
+                // Any of them may be in one value.
+                rule += 1;
+                for name in names {
+                    (name.reach, name.rule) = (Reach::Resource, rule);
+                }
+            }
+        }
+        let mut count = 0;
+        for name in names {
+            if name.reach >= Reach::Drawn {
+                let of = &mut self.resources[name.resource as usize];
+                count += u64::from(std::mem::replace(&mut of.is_styled, false));
+            }
+        }
+        count
+    }
+
+    /// What the resources whose content is counted hold.
+    fn found(&mut self) -> Found {
+        let mut found = Found::new(self.doc.descendants().len());
+        // For a time linear in the document. A small one may look at more.
+        let mut left = self.doc.descendants().len() + 256;
+        let mut around = None;
+        let mut targets = Vec::new();
+        for index in 0..self.resources.len() {
+            if !self.is_whole(index) {
+                continue;
+            }
+            let resource = self.resources[index].node;
+            // Most resources are next to each other.
+            let parent = resource.parent();
+            if std::mem::replace(&mut around, parent) != parent {
+                for node in resource.ancestors().skip(1).filter(Node::is_element) {
+                    if !found.add(node, Place::Around, &mut left) {
+                        return Found::all();
+                    }
+                }
+            }
+            targets.clear();
+            targets.push(resource);
+            let mut next = 0;
+            while let Some(&target) = targets.get(next) {
+                next += 1;
+                if next > 1 {
+                    // It is matched where it is written, and an image inherits there.
+                    for node in target.ancestors().skip(1).filter(Node::is_element) {
+                        if !found.add(node, Place::Around, &mut left) {
+                            return Found::all();
+                        }
+                    }
+                }
+                for node in target.descendants() {
+                    if !node.is_element() {
+                        left -= 1;
+                        if left == 0 {
+                            return Found::all();
+                        }
+                        continue;
+                    }
+                    let place = if ResourceKind::of(node.tag_name().name()).is_some() {
+                        Place::Resource
+                    } else {
+                        Place::Drawn
+                    };
+                    if !found.add(node, place, &mut left) {
+                        return Found::all();
+                    }
+                    let tag = node.tag_name().name();
+                    let is_image = tag == "feImage";
+                    if !is_image && tag != "use" {
+                        continue;
+                    }
+                    let named = href(node, tag).map(|id| self.named(id));
+                    let place = named.map_or(0, |of| if is_image { of.last() } else { of.first });
+                    let target = place.checked_sub(1).and_then(|place| self.target(place));
+                    if let Some(target) = target
+                        && !targets.contains(&target)
+                    {
+                        if targets.len() > 16 {
+                            return Found::all();
+                        }
+                        targets.push(target);
+                    }
+                }
+            }
+        }
+        found
     }
 
     /// Adds the resources that the stylesheet `text` may name to `names`.
     /// `false` if it has more than are looked for. It is not read as CSS: what
     /// looks like a value counts anywhere.
-    fn sheet_names(&mut self, text: &str, names: &mut Vec<SheetName>) -> bool {
+    fn sheet_names(&mut self, text: &str, sheet: u32, names: &mut Vec<SheetName>) -> bool {
         let bytes = text.as_bytes();
         let is_hash = |byte| byte == b'#';
         let mut at = 0;
@@ -632,11 +758,11 @@ impl<'a, 'input> References<'a, 'input> {
                 Mention::None => {}
                 Mention::Id(id) => {
                     if let Some(resource) = self.last(id) {
-                        names.push(SheetName {
-                            at,
-                            resource,
-                            rule: 0,
-                        });
+                        if names.is_empty() {
+                            names.reserve(FEW);
+                        }
+                        // The sheet stands for the rule until that is known.
+                        names.push(SheetName::new(at as u32, resource, sheet));
                     }
                 }
                 Mention::Long => return false,
@@ -651,137 +777,6 @@ impl<'a, 'input> References<'a, 'input> {
         let last = named.last().checked_sub(1)?;
         self.check_replaced(named);
         self.ids[last as usize].resource.checked_sub(1)
-    }
-
-    /// Whether an element that a resource draws may have a class, or one around it.
-    fn has_classes(&self) -> bool {
-        // For a time linear in the document, as resources can be nested.
-        let mut left = self.doc.descendants().len() + 256;
-        let mut may_have = |node: Node<'_, '_>| {
-            left = left.saturating_sub(1);
-            left == 0
-                || matches!(node.tag_name().name(), "use" | "feImage")
-                || node.attributes().any(|a| a.name() == "class")
-        };
-        let mut around = None;
-        self.resources.iter().any(|resource| {
-            // Most resources are next to each other.
-            let parent = resource.node.parent();
-            let is_same = std::mem::replace(&mut around, parent) == parent;
-            !is_same && parent.is_some_and(|parent| parent.ancestors().any(&mut may_have))
-                || resource.node.descendants().any(&mut may_have)
-        })
-    }
-
-    /// How many resources draw an element that has one of the `keys` or inherits by
-    /// the word, or are one themselves, and whether any is. `None` if that is not
-    /// all there is to it: such an element inherits a pattern or passes it on. If
-    /// it does a marker, all resources count, as any may have a shape that gets it.
-    /// Also `None` for what is not looked into: an `<feImage>` of such an element,
-    /// a `<use>` of a `<use>`, and more elements than take a time linear in the
-    /// document.
-    fn styled_resources(
-        &mut self,
-        keys: &mut Keys<'_>,
-        names: &[SheetName],
-    ) -> Option<(u64, bool)> {
-        // Those around a resource pass these on to what it holds.
-        let names_any = |of| {
-            let mut names = names.iter();
-            names.any(|name| self.resources[name.resource as usize].kind == of)
-        };
-        let has_patterns = names_any(ResourceKind::Pattern);
-        let is_inherited = has_patterns || names_any(ResourceKind::Marker);
-        // For a time linear in the document. A small one may look at more.
-        let left = Cell::new(self.doc.descendants().len() + 256);
-        let mut is_unstyled = |node: Node<'_, '_>| {
-            let tag = node.tag_name().name();
-            let attributes = node.attributes();
-            // A copy has all of these read again.
-            let take = |read: usize| left.set(left.get().saturating_sub(read));
-            take(1 + tag.len() / 64 + attributes.len() / 16);
-            !(keys.has_all && node.is_element())
-                && !(keys.has_tags && keys.has(tag, ""))
-                && attributes
-                    .into_iter()
-                    .all(|attribute| match attribute.name() {
-                        "class" => {
-                            take(attribute.value().len() / 64);
-                            let mut names = attribute.value().split_ascii_whitespace();
-                            names.all(|name| !keys.has(".", name))
-                        }
-                        "id" => {
-                            take(attribute.value().len() / 64);
-                            !(keys.has_ids && keys.has("#", attribute.value()))
-                        }
-                        // It may have what a rule names for one around it.
-                        "style" => {
-                            take(attribute.value().len() / 64);
-                            !may_have_inherit(attribute.value().as_bytes())
-                        }
-                        _ => attribute.value() != "inherit",
-                    })
-        };
-        let mut around = None;
-        let (mut styled, mut on_resources, mut passes_on) = (0, false, false);
-        for index in 0..self.resources.len() {
-            let resource = self.resources[index].node;
-            // Most resources are next to each other.
-            let parent = resource.parent();
-            if is_inherited
-                && parent != around
-                && !(resource.ancestors().skip(1)).all(|node| left.get() > 0 && is_unstyled(node))
-            {
-                if has_patterns || left.get() == 0 {
-                    return None;
-                }
-                passes_on = true;
-            }
-            around = parent;
-            let mut is_styled = false;
-            for node in resource.descendants() {
-                let tag = node.tag_name().name();
-                if !is_unstyled(node) {
-                    if has_patterns {
-                        return None;
-                    }
-                    is_styled = true;
-                    on_resources |= ResourceKind::of(tag).is_some();
-                }
-                let is_image = tag == "feImage";
-                if is_image && is_inherited || left.get() == 0 {
-                    return None;
-                }
-                if tag != "use" && !is_image {
-                    continue;
-                }
-                let named = href(node, tag).map(|id| self.named(id));
-                let place = named.map_or(0, |of| if is_image { of.last() } else { of.first });
-                let target = place.checked_sub(1).and_then(|place| self.target(place));
-                let Some(target) = target else {
-                    continue;
-                };
-                for node in target.descendants() {
-                    is_styled |= !is_unstyled(node);
-                    if is_image && is_styled {
-                        return None;
-                    }
-                    let tag = node.tag_name().name();
-                    if matches!(tag, "use" | "feImage") || left.get() == 0 {
-                        return None;
-                    }
-                }
-                if is_styled && has_patterns {
-                    return None;
-                }
-            }
-            styled += u64::from(is_styled);
-            passes_on |= is_styled && is_inherited;
-        }
-        if passes_on {
-            styled = self.resources.len() as u64;
-        }
-        Some((styled, on_resources))
     }
 
     /// Whether an element around `node`, where that is written, names a marker
@@ -1019,6 +1014,7 @@ impl<'a, 'input> References<'a, 'input> {
             let named = self.named(id);
             let place = match tag {
                 "feImage" => {
+                    self.has_images = true;
                     self.check_replaced(named);
                     named.last()
                 }
@@ -1034,6 +1030,7 @@ impl<'a, 'input> References<'a, 'input> {
         }
         if self.has_markers {
             element.vertices = vertex_bound(node, tag);
+            self.most_vertices = self.most_vertices.max(element.vertices);
         }
         let start = self.value_links.len();
         self.read_values(node, None);
@@ -1215,12 +1212,6 @@ pub(super) fn attribute<'a>(node: Node<'a, '_>, name: &str) -> Option<&'a str> {
         .map(|attribute| attribute.value())
 }
 
-/// The most vertices that [`vertex_bound`] gives for a shape in `doc`.
-pub(super) fn most_vertices(doc: &Document<'_>) -> u32 {
-    let vertices = (doc.descendants()).map(|node| vertex_bound(node, node.tag_name().name()));
-    vertices.max().unwrap_or(0)
-}
-
 /// An upper bound on the vertices a shape has, for counting middle markers:
 /// the length of its path data or points list, as counting characters cannot
 /// overrun the number of vertices. 0 for an element no marker is drawn on.
@@ -1395,20 +1386,22 @@ fn each_rule(sheet: &str, mut f: impl FnMut(Range<usize>, Range<usize>) -> bool)
         let is_bracket = (byte == b'(') | (byte == b')') | (byte == b'{') | (byte == b'}');
         is_quote | is_bracket | (byte == b'*') | (byte == b'@') | (byte == b'\\')
     };
-    let is_sign_at = |byte: &u8| IS_SIGN[usize::from(*byte)];
     // Where the selectors begin, and the declarations.
     let (mut start, mut open) = (0, None);
     // Where the last comment ends.
     let mut comment = 0;
     let mut at = 0;
     while at < bytes.len() {
-        let near = &bytes[at..bytes.len().min(at + 32)];
-        let Some(next) = near.iter().position(is_sign_at) else {
-            at = skip::<64>(bytes, at + near.len(), is_sign);
+        let near = &bytes[..bytes.len().min(at + 32)];
+        while at < near.len() && !IS_SIGN[usize::from(near[at])] {
+            at += 1;
+        }
+        if at == near.len() {
+            at = skip::<64>(bytes, at, is_sign);
             continue;
-        };
-        at += next + 1;
-        let byte = bytes[at - 1];
+        }
+        let byte = near[at];
+        at += 1;
         match byte {
             b'\\' => return false,
             b'\'' | b'"' if quote.is_none() => quote = Some(byte),
@@ -1484,96 +1477,229 @@ fn end_of_at_rule(rule: &[u8]) -> Option<usize> {
     None
 }
 
-/// What the selectors of rules want of the elements they are for: a class as
-/// `.a`, an id as `#a` or a tag, the last in each. A selector may want more, so
-/// others can have that too.
-#[derive(Default)]
-struct Keys<'a> {
-    keys: Vec<Cow<'a, str>>,
-    /// Whether a class matters: there is no key for one otherwise.
-    has_classes: bool,
-    is_sorted: bool,
-    /// Whether a selector without a key may match any element.
-    has_all: bool,
-    has_ids: bool,
-    has_tags: bool,
+impl SheetName {
+    fn new(at: u32, resource: u32, rule: u32) -> Self {
+        Self {
+            at,
+            resource,
+            rule,
+            reach: Reach::Resource,
+        }
+    }
+
+    fn at(&self) -> usize {
+        self.at as usize
+    }
 }
 
-impl<'a> Keys<'a> {
-    /// Adds the key of each of the `selectors`. `false` if one has none, or a sign
-    /// that is not read here.
-    fn add<'b>(&mut self, selectors: &'b str, key: impl Fn(&'b str) -> Cow<'a, str>) -> bool {
-        self.is_sorted = false;
-        let bytes = selectors.as_bytes();
-        // Where the last key is, and whether a name after a space starts one.
-        let (mut start, mut end, mut starts) = (0, 0, true);
-        // Whether a part without a key was last, and if that is a pseudo-class.
-        let (mut is_part, mut is_pseudo) = (false, false);
+/// Whether the first of the `declarations` of a rule takes the place of the
+/// `before`, the first of an earlier rule with the same selectors. The name of a
+/// resource is `at` this place in both.
+fn replaces(declarations: &str, at: usize, before: &str) -> bool {
+    let bytes = declarations.as_bytes();
+    let is_id = |&byte: &u8| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_');
+    let id = bytes[at..].iter().take_while(|&byte| is_id(byte)).count();
+    // Nothing in it may be read in another way.
+    let rest = &bytes[at + id..];
+    matches!(rest, b")" | b");")
+        && before.as_bytes().starts_with(&bytes[..at])
+        && !bytes[..at]
+            .iter()
+            .any(|byte| matches!(byte, b';' | b'/' | b'!'))
+        && !before.contains('!')
+}
+
+/// Where an element is that rules may be for.
+#[derive(Clone, Copy)]
+enum Place {
+    /// Around a resource or the target of a `<use>`.
+    Around,
+    /// In a resource.
+    Drawn,
+    /// It is a resource.
+    Resource,
+}
+
+/// The tags, classes and ids of the elements that resources draw, of the
+/// resources, and of those around them, by a hash: some may have the same.
+struct Found {
+    /// By the hash: a bit for each [`Place`] that something with it is in. Empty
+    /// if any may be anywhere.
+    places: Vec<u8>,
+    /// Whether an element inherits by the word.
+    inherits: bool,
+}
+
+/// What a rule may be for, by what its selectors ask for.
+#[derive(Clone, Copy, Default)]
+struct Reached(u8);
+
+impl Reached {
+    const ALL: Self = Self(7);
+
+    /// For a rule that names a resource of `kind`. What a resource draws inherits
+    /// a marker and a pattern from the elements around it.
+    fn of(self, kind: ResourceKind) -> Reach {
+        let is_inherited = matches!(kind, ResourceKind::Marker | ResourceKind::Pattern);
+        if self.0 & Place::Resource.bit() != 0 {
+            Reach::Resource
+        } else if self.0 & Place::Drawn.bit() != 0 || is_inherited && self.0 != 0 {
+            Reach::Drawn
+        } else {
+            Reach::Outside
+        }
+    }
+}
+
+impl Place {
+    fn bit(self) -> u8 {
+        1 << self as u8
+    }
+}
+
+impl Found {
+    /// For a document of so many nodes.
+    fn new(nodes: usize) -> Self {
+        let size = (4 * nodes).next_power_of_two().clamp(256, 1 << 16);
+        Self {
+            places: vec![0; size],
+            inherits: false,
+        }
+    }
+
+    fn all() -> Self {
+        Self {
+            places: Vec::new(),
+            inherits: true,
+        }
+    }
+
+    fn slot(&self, sign: u8, name: &[u8]) -> usize {
+        const FACTOR: u64 = 0x9e37_79b9_7f4a_7c15;
+        let (words, rest) = name.as_chunks::<8>();
+        let mix = |all: u64, word: u64| (all.rotate_left(23) ^ word).wrapping_mul(FACTOR);
+        let all = words
+            .iter()
+            .fold(sign.into(), |all, word| mix(all, u64::from_le_bytes(*word)));
+        let rest = rest.iter().fold(1, |all, &b| all << 8 | u64::from(b));
+        (mix(all, rest) >> 32) as usize & (self.places.len() - 1)
+    }
+
+    /// Adds what `node` has, for as many steps as are `left`. `false` if these are
+    /// too few.
+    fn add(&mut self, node: Node<'_, '_>, place: Place, left: &mut usize) -> bool {
+        let mut add = |sign, name: &str| {
+            let slot = self.slot(sign, name.as_bytes());
+            self.places[slot] |= place.bit();
+        };
+        let tag = node.tag_name().name();
+        add(0, tag);
+        let attributes = node.attributes();
+        let mut read = 1 + tag.len() / 64 + attributes.len() / 16;
+        let mut inherits = false;
+        for attribute in attributes {
+            let value = attribute.value();
+            match attribute.name() {
+                "class" => {
+                    value.split_ascii_whitespace().for_each(|it| add(b'.', it));
+                    read += value.len() / 64;
+                }
+                "id" => {
+                    add(b'#', value);
+                    read += value.len() / 64;
+                }
+                "style" => {
+                    inherits |= may_have_inherit(value.as_bytes());
+                    read += value.len() / 64;
+                }
+                // Who asks for what is in the resource looks for that.
+                "href" => read += value.len() / 64,
+                _ => inherits |= value == "inherit",
+            }
+        }
+        self.inherits |= inherits;
+        *left = left.saturating_sub(read);
+        *left > 0
+    }
+
+    /// What a rule with these `selectors` may be for.
+    fn reach(&self, selectors: &str) -> Reached {
+        // It may get what a rule names for one around it.
+        if self.inherits || self.places.is_empty() {
+            return Reached::ALL;
+        }
+        self.reach_of(selectors.as_bytes()).unwrap_or(Reached::ALL)
+    }
+
+    /// `None` for a sign that is not read here.
+    fn reach_of(&self, bytes: &[u8]) -> Option<Reached> {
+        let name_at = |at: usize| {
+            let is_name = |byte: &&u8| matches!(SELECTOR[usize::from(**byte)], Sign::Name);
+            let name = &bytes[at..];
+            &name[..name.iter().take_while(is_name).count()]
+        };
+        let mut all = 0;
+        // Whether there may be elements for what is before the last combinator,
+        // and where one is for the part after it, once that has begun.
+        let (mut is_around, mut part) = (true, None);
+        let mut is_after_space = false;
         let mut at = 0;
         while at <= bytes.len() {
             let byte = *bytes.get(at).unwrap_or(&b',');
-            match SELECTOR[usize::from(byte)] {
-                Sign::Name if is_part && !starts => {
-                    if !is_pseudo {
-                        return false;
-                    }
+            let sign = SELECTOR[usize::from(byte)];
+            if is_after_space && matches!(sign, Sign::Name | Sign::Key | Sign::Part) {
+                is_around &= part.take() != Some(0);
+            }
+            is_after_space &= matches!(sign, Sign::Space);
+            at += 1;
+            let places = match sign {
+                Sign::Space => {
+                    is_after_space = part.is_some();
+                    continue;
                 }
+                Sign::Name if part.is_some() => return None,
                 Sign::Name => {
-                    if starts {
-                        (start, starts, is_part) = (at, false, false);
-                    }
-                    end = at + 1;
+                    let name = name_at(at - 1);
+                    at += name.len() - 1;
+                    self.places[self.slot(0, name)]
                 }
-                // Another combinator than a space has to have a name after it.
-                Sign::Space => starts = true,
-                Sign::Combinator => (start, end, starts, is_part) = (at, 0, true, false),
-                Sign::Key => (start, end, starts, is_part) = (at, 0, false, false),
+                Sign::Key => {
+                    let name = name_at(at);
+                    at += name.len();
+                    if name.is_empty() {
+                        return None;
+                    }
+                    self.places[self.slot(byte, name)]
+                }
                 Sign::Part => {
-                    // It narrows what the key before it matches, if there is one.
-                    if starts {
-                        (start, end, starts) = (at, at, false);
+                    match byte {
+                        b'*' if part.is_some() => return None,
+                        b'[' => at += attribute_part(&bytes[at..])?,
+                        b':' if name_at(at).is_empty() => return None,
+                        b':' => at += name_at(at).len(),
+                        _ => {}
                     }
-                    (is_part, is_pseudo) = (true, byte == b':');
-                    if byte == b'[' {
-                        let Some(length) = attribute_part(&bytes[at + 1..]) else {
-                            return false;
-                        };
-                        at += length;
-                    }
+                    Reached::ALL.0
+                }
+                Sign::Combinator => {
+                    let places = part.take()?;
+                    // The one before is not around it.
+                    is_around = byte == b'+' || is_around && places != 0;
+                    continue;
                 }
                 Sign::Comma => {
-                    let Some(last) = selectors.get(start..end) else {
-                        return false;
-                    };
-                    if last.is_empty() {
-                        if !is_part {
-                            return false;
-                        }
-                        self.has_all = true;
-                    } else if self.has_classes || last.as_bytes()[0] != b'.' {
-                        self.has_ids |= last.as_bytes()[0] == b'#';
-                        self.has_tags |= !last.starts_with(['#', '.']);
-                        self.keys.push(key(last));
+                    let places = part.take()?;
+                    if is_around {
+                        all |= places;
                     }
-                    (start, end, starts, is_part) = (at + 1, 0, true, false);
+                    is_around = true;
+                    continue;
                 }
-                Sign::Other => return false,
-            }
-            at += 1;
+                Sign::Other => return None,
+            };
+            part = Some(part.unwrap_or(Reached::ALL.0) & places);
         }
-        true
-    }
-
-    /// Whether `sign` and `name` are one.
-    fn has(&mut self, sign: &str, name: &str) -> bool {
-        if self.keys.is_empty() {
-            return false;
-        }
-        if !std::mem::replace(&mut self.is_sorted, true) {
-            self.keys.sort_unstable();
-        }
-        let compare = |key: &Cow<'_, str>| key.bytes().cmp(sign.bytes().chain(name.bytes()));
-        self.keys.binary_search_by(compare).is_ok()
+        Some(Reached(all))
     }
 }
 
@@ -1873,7 +1999,7 @@ mod tests {
             let body = r#"<mask id="a"/><mask id="b"/><mask id="d)e"/>"#;
             let named = read(body, |references| {
                 let mut names = Vec::new();
-                let is_read = references.sheet_names(sheet, &mut names);
+                let is_read = references.sheet_names(sheet, 0, &mut names);
                 let id = |name: &SheetName| {
                     let node = references.resources[name.resource as usize].node;
                     node.attribute("id").unwrap()
@@ -1900,13 +2026,43 @@ mod tests {
         }
     }
 
+    /// The resources that `sheets` name in a document with these, each with what
+    /// its rule may be for.
+    fn reach(sheets: &[&str], more: &str) -> Option<String> {
+        let resources = r#"<g class="out"><mask id="a"/><mask id="b"/></g><clipPath id="c"/><pattern id="p"/><mask id="d"><path class="in"/></mask>"#;
+        let sheets: String = sheets
+            .iter()
+            .map(|sheet| format!("<style>{sheet}</style>"))
+            .collect();
+        read(&format!("{resources}{more}{sheets}"), |references| {
+            for index in 0..references.resources.len() {
+                let id = references.resources[index].id;
+                references.set_known(id, Expanded::Content, Expansion::default());
+            }
+            let nodes = references.doc.descendants();
+            let styles: Vec<_> = nodes
+                .filter(|node| node.tag_name().name() == "style")
+                .collect();
+            let mut names = match references.styled(&styles) {
+                Styled::Nothing => Vec::new(),
+                Styled::Drawn { names, .. } => names,
+                Styled::Unknown => return None,
+            };
+            references.reach(&styles, &mut names);
+            let names = names.iter().map(|name| {
+                let node = references.resources[name.resource as usize].node;
+                format!("{} {:?}", node.attribute("id").unwrap(), name.reach)
+            });
+            Some(names.collect::<Vec<_>>().join(", "))
+        })
+    }
+
     #[test]
-    fn svg_references_join_what_several_stylesheets_name() {
-        let resources = r#"<mask id="a"/><mask id="b"/><clipPath id="c"/><pattern id="p"/>"#;
+    fn svg_references_know_what_rules_are_for() {
         for (sheets, expected) in [
             (
                 &[".x{mask:url(#b)}", ".y{mask:url(#a)}.z{mask:url(#b)}"][..],
-                Some("a b"),
+                "b Outside, a Outside, b Outside",
             ),
             // Only what is in a rule counts, in each of the sheets.
             (
@@ -1915,63 +2071,111 @@ mod tests {
                     ".x{fill:red}",
                     "@media (x:y){.x{mask:url(#a)}}.y{clip-path:url(#c)}",
                 ],
-                Some("b c"),
+                "a None, b Outside, a None, c Outside",
             ),
             (
                 &["@media (x:y){.x{mask:url(#a)}}", ".x{fill:red}"],
-                Some(""),
+                "a None",
             ),
             // A comment splits the text of a sheet.
-            (&[".x{fill:red}<!-- -->.y{mask:url(#a)}"], Some("a")),
-            (&[".x{mask:url(#b)}", ".y{fill:url(#p)}"], Some("b p")),
-            (&[".x{mask:url(#b)}", "g{mask:url(#a)}"], Some("a b")),
-            (&[".x{mask:url(#b)}", "g path{mask:url(#a)}"], Some("a b *")),
-            (&["*{mask:url(#a)}"], Some("a *")),
-            (&["g :first-child{mask:url(#a)}"], Some("a *")),
-            (&["g [class='a b']{mask:url(#a)}"], Some("a *")),
-            (&["path:first-child{mask:url(#a)}"], Some("a *")),
-            (&["g:first-child, .x[y]{mask:url(#a)}"], Some("a")),
-            (&["g [x] .x:first-child{mask:url(#a)}"], Some("a")),
-            (&["[x=']']{mask:url(#a)}"], None),
+            (&[".x{fill:red}<!-- -->.in{mask:url(#a)}"], "a Drawn"),
+            // By a tag, a class, an id, or by what is around.
+            (
+                &["path{mask:url(#a)}g path{mask:url(#b)}"],
+                "a Drawn, b Drawn",
+            ),
+            (
+                &["rect{mask:url(#a)}g rect{mask:url(#b)}"],
+                "a Outside, b Outside",
+            ),
+            (
+                &["text path{mask:url(#a)}mask path{mask:url(#b)}"],
+                "a Outside, b Drawn",
+            ),
+            (
+                &["text&gt;path{mask:url(#a)}mask &gt; path{mask:url(#b)}"],
+                "a Outside, b Drawn",
+            ),
+            (
+                &["text+path{mask:url(#a)}rect,path{mask:url(#b)}"],
+                "a Drawn, b Drawn",
+            ),
+            (
+                &["mask{mask:url(#a)}#d{mask:url(#b)}"],
+                "a Resource, b Resource",
+            ),
+            (
+                &["path.in{mask:url(#a)}rect.in{mask:url(#b)}"],
+                "a Drawn, b Outside",
+            ),
+            // Any element, so resources too.
+            (&["*{mask:url(#a)}"], "a Resource"),
+            (&["g :first-child{mask:url(#a)}"], "a Resource"),
+            (&["path:first-child{mask:url(#a)}"], "a Drawn"),
+            (&["g [class='a b']{mask:url(#a)}"], "a Resource"),
+            (&[".x[y], text{mask:url(#a)}"], "a Outside"),
+            // A later rule with the same selectors takes the place of one.
+            (&["*{mask:url(#a)}*{mask:url(#b)}"], "a None, b Resource"),
+            (
+                &["*{mask:url(#a)}*{clip-path:url(#c)}"],
+                "a Resource, c Resource",
+            ),
+            (
+                &["*{mask:url(#a)!important}*{mask:url(#b)}"],
+                "a Resource, b Resource",
+            ),
+            (
+                &["*{mask:url(#a)}*{mask:url(#b) }"],
+                "a Resource, b Resource",
+            ),
+            // What a resource draws inherits a paint from what is around it.
+            (&[".out{fill:url(#p)}"], "p Drawn"),
+            (&[".out{mask:url(#a)}"], "a Outside"),
+            (&[".x{fill:url(#p)}"], "p Outside"),
+            // Signs that are not read, or may be in more than one way.
+            (&["[x=']']{mask:url(#a)}"], "a Resource"),
             // `.in` has a mask by the first, and `.x` by the second.
-            (&[".x[x,.in,y]{mask:url(#a)}"], None),
-            (&[".x[x=\"] .y[y\"]{mask:url(#a)}"], None),
-            (&["[x{mask:url(#a)}"], None),
-            (&["g:lang(x){mask:url(#a)}"], None),
-            (&["*{fill:url(#p)}"], None),
-            (&[".x{mask:url(#b)}", ".in{mask:url(#a)}"], Some("a b *")),
-            (&[".x{fill:url(#p)}", ".in{mask:url(#a)}"], None),
-            // What is inherited may be named anywhere, a pattern too.
-            (&[".x{mask:inherit}"], None),
+            (&[".x[x,.in,y]{mask:url(#a)}"], "a Resource"),
+            (&[".x[x=\"] .y[y\"]{mask:url(#a)}"], "a Resource"),
+            (&["[x{mask:url(#a)}"], "a Resource"),
+            (&["text:lang(x){mask:url(#a)}"], "a Resource"),
+            (&[".x{mask:url(#a)}}"], "a Resource"),
         ] {
-            let sheets: String = sheets
-                .iter()
-                .map(|sheet| format!("<style>{sheet}</style>"))
-                .collect();
-            let body = format!(r#"{resources}<mask id="d"><path class="in"/></mask>{sheets}"#);
-            let named = read(&body, |references| {
-                let nodes = references.doc.descendants();
-                let styles: Vec<_> = nodes
-                    .filter(|node| node.tag_name().name() == "style")
-                    .collect();
-                match references.styled(&styles) {
-                    Styled::Nothing => Some(String::new()),
-                    Styled::Drawn { names, levels, .. } => {
-                        let resource = |name: &SheetName| name.resource as usize;
-                        let nodes = names
-                            .iter()
-                            .map(|it| references.resources[resource(it)].node);
-                        let ids: std::collections::BTreeSet<_> =
-                            nodes.filter_map(|node| node.attribute("id")).collect();
-                        // With a `*` if they may be in one another.
-                        let nested = (levels > 1).then_some("*");
-                        Some(ids.into_iter().chain(nested).collect::<Vec<_>>().join(" "))
-                    }
-                    Styled::Unknown => None,
-                }
-            });
-            assert_eq!(named.as_deref(), expected, "{sheets}");
+            assert_eq!(reach(sheets, "").as_deref(), Some(expected), "{sheets:?}");
         }
+        // A copy or an image that a resource holds is drawn there.
+        for (more, expected) in [
+            (
+                r##"<mask id="e"><use href="#u"/></mask><g id="u"><rect class="x"/></g>"##,
+                "a Drawn",
+            ),
+            (
+                r##"<filter id="e"><feImage href="#u"/></filter><g id="u"><rect class="x"/></g>"##,
+                "a Drawn",
+            ),
+            (
+                r##"<filter id="e"><feImage href="#u"/></filter><g class="x"><g id="u"/></g>"##,
+                "a Outside",
+            ),
+            (r##"<g id="u"><rect class="x"/></g>"##, "a Outside"),
+            // An element that inherits by the word may have what any has.
+            (
+                r#"<mask id="e"><rect mask="inherit"/></mask>"#,
+                "a Resource",
+            ),
+            (
+                r#"<mask id="e"><rect style="mask:inherit"/></mask>"#,
+                "a Resource",
+            ),
+        ] {
+            let reach = reach(&[".x{mask:url(#a)}"], more);
+            assert_eq!(reach.as_deref(), Some(expected), "{more}");
+        }
+        // What is inherited may be named anywhere, but for a filter.
+        assert_eq!(
+            reach(&[".x{mask:inherit}"], r#"<filter id="f"/>"#).as_deref(),
+            None
+        );
     }
 
     #[test]

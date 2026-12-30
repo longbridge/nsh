@@ -413,11 +413,11 @@ impl simplecss::Element for Recorder<'_> {
 }
 
 /// A quicker hash than the default one, with a random key as that has.
-struct Random(u64, u64);
+pub(super) struct Random(u64, u64);
 
 impl Random {
     /// For a map that stays empty, as a random key takes a while to make.
-    const NONE: Self = Self(0, 1);
+    pub(super) const NONE: Self = Self(0, 1);
 }
 
 impl Default for Random {
@@ -436,7 +436,7 @@ impl BuildHasher for Random {
 }
 
 /// What was hashed so far, and the factor of a [`Random`].
-struct Mix(u64, u64);
+pub(super) struct Mix(u64, u64);
 
 impl Mix {
     fn add(&mut self, word: u64) {

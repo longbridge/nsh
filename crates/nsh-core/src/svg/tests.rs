@@ -2809,6 +2809,69 @@ fn svg_safety_text_that_resources_inherit_is_counted() {
 }
 
 #[test]
+fn svg_safety_markers_that_resources_inherit_are_counted() {
+    // A mask passes on the marker that a rule names for the group around it, and
+    // few shapes are drawn outside of it.
+    let doc = |paths: usize| {
+        let paths = r#"<path d="M0 0h9v9z"/>"#.repeat(paths);
+        let text = format!(r#"<text y="9">{}</text>"#, "a".repeat(100));
+        format!(
+            r#"{OPEN}<style>.g{{marker-start:url(#k)}}</style><g class="g"><mask id="m">{paths}</mask></g><marker id="k">{text}</marker><rect width="5" height="5" mask="url(#m)"/></svg>"#
+        )
+    };
+    assert_eq!(check(&doc(5)), Ok(true));
+    assert_eq!(check(&doc(700)), Err(Error::TooMuchText));
+}
+
+#[test]
+fn svg_safety_text_counts_the_last_of_equal_rules() {
+    let doc = |first: &str| {
+        let text = format!(r#"<text y="9">{}</text>"#, "a".repeat(1000));
+        let rects = r#"<rect width="5" height="5"/>"#.repeat(100);
+        format!(
+            r#"{OPEN}<style>rect{{{first}}}rect{{mask:url(#b)}}</style><mask id="a">{text}</mask><mask id="b"/>{rects}</svg>"#
+        )
+    };
+    let refused = Err(Error::TooMuchText);
+    // The fonts are loaded for the text all the same.
+    assert_eq!(check(&doc("mask:url(#a)")), Ok(true));
+    assert_eq!(check(&doc("mask:url(#a)!important")), refused);
+    // usvg reads the clip path that is not replaced.
+    let clipped = doc("clip-path:url(#a)").replace("mask id=\"a\"", "clipPath id=\"a\"");
+    let clipped = clipped.replacen("</mask>", "</clipPath>", 1);
+    let clipped = clipped.replace(
+        "clipPath id",
+        "clipPath clipPathUnits=\"objectBoundingBox\" id",
+    );
+    assert_eq!(check(&clipped), refused);
+    // So it does a mask after a paint that is, which is no pattern or not there.
+    for paint in ["", r#"<linearGradient id="g"/>"#] {
+        let paints = format!(r#"{paint}<pattern id="p"/>"#);
+        let doc = doc("fill:url(#g);mask:url(#a)").replace("mask:url(#b)", "fill:url(#p)");
+        let doc = doc.replace("</svg>", &format!("{paints}</svg>"));
+        assert_eq!(check(&doc), refused, "{paint}");
+    }
+}
+
+#[test]
+fn svg_safety_markers_in_an_image_are_counted() {
+    // A rule names a marker for the path that a filter draws, and only text has
+    // the filter.
+    let doc = |texts: usize| {
+        let marker = format!(
+            r#"<marker id="m"><text>{}</text></marker>"#,
+            "a".repeat(2000)
+        );
+        let texts = r#"<text class="c">a</text>"#.repeat(texts);
+        format!(
+            r##"{OPEN}<style>.c{{filter:url(#f)}}.p{{marker-end:url(#m)}}</style>{marker}<filter id="f"><feFlood/><feImage href="#t"/></filter><defs><path id="t" class="p" d="M0 0h9"/></defs>{texts}</svg>"##
+        )
+    };
+    assert_eq!(check(&doc(2)), Ok(true));
+    assert_eq!(check(&doc(60)), Err(Error::TooMuchText));
+}
+
+#[test]
 fn svg_safety_text_in_an_image_of_an_element_is_counted() {
     // The only classes are outside of the resources, in what a filter draws.
     let doc = |filtered: usize| {
@@ -2852,6 +2915,15 @@ fn svg_safety_filters_a_stylesheet_lists_are_counted() {
     };
     assert_eq!(check(&doc(5)), Ok(false));
     assert_eq!(check(&doc(5000)), Err(Error::TooManyNodes));
+    // Also in a sheet that has something its rules are not read with.
+    let text = format!(r#"<g id="t"><text y="9">{}</text></g>"#, "a".repeat(100));
+    let list = "url(#f) ".repeat(1000);
+    for unread in [r".z{font-family:'\5b8b'}", "@media{.z{fill:red}"] {
+        let doc = format!(
+            r##"{OPEN}<style>.c{{filter:{list}}}{unread}</style><filter id="f"><feImage href="#t"/></filter><defs>{text}</defs><rect class="c" width="5" height="5"/></svg>"##
+        );
+        assert_eq!(check(&doc), Err(Error::TooMuchText), "{unread}");
+    }
 }
 
 #[test]
@@ -2893,6 +2965,34 @@ fn svg_safety_stylesheets_are_looked_up_in_linear_time() {
         let mut sheets = matching::Sheets::default();
         let mut references = References::of(&doc, &mut sheets);
         references.styled(&sheets.styles);
+    }
+    // A long list of one filter, in a rule that is skipped, and masks that copy
+    // the same comments and the same long reference. The markers name each other,
+    // so what the rules are for is read.
+    let markers = r#"<marker id="k"><path d="M0 0h9v9"/></marker><marker id="l"><path d="M0 0h9v9"/></marker><marker id="n"><path d="M0 0h9v9"/></marker><marker id="o"><path d="M0 0h9v9"/></marker>"#;
+    let rules = "path{marker:url(#k)}path{marker-end:url(#l)}path{marker-mid:url(#n)}path{marker-start:url(#o)}.x{mask:url(#m0)}";
+    let list = "url(#f)".repeat(50_000);
+    let floods = "<feFlood/>".repeat(50_000);
+    let uses = uses
+        .split_inclusive("</mask>")
+        .take(10_000)
+        .collect::<String>();
+    for body in [
+        format!(
+            "<style>@media x{{.y{{filter:{list}}}}}{rules}</style><filter id=\"f\">{floods}</filter>{uses}"
+        ),
+        format!(
+            r#"<style>{rules}</style>{uses}<g id="t">{}</g>"#,
+            "<!---->".repeat(100_000)
+        ),
+        format!(
+            r##"<style>{rules}</style>{uses}<g id="t"><use href="#{}"/></g>"##,
+            "x".repeat(1_000_000)
+        ),
+    ] {
+        let _ = check(&format!(
+            "{OPEN}{markers}{body}<path d=\"M0 0h9v9\"/></svg>"
+        ));
     }
     assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
 }
