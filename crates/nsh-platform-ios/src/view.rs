@@ -8,7 +8,7 @@ use std::{
 
 use dispatch2::MainThreadBound;
 use nsh_engine::{App, AppError, AppErrorKind, Bundle, Root};
-use objc2::{MainThreadMarker, MainThreadOnly, rc::Retained};
+use objc2::{MainThreadMarker, MainThreadOnly, Message, rc::Retained};
 use objc2_core_foundation::CGRect;
 use objc2_ui_kit::{UIView, UIViewAutoresizing};
 
@@ -65,7 +65,7 @@ impl AppView {
     /// Creates an empty view; it resizes with its superview.
     pub fn new(mtm: MainThreadMarker, frame: CGRect, mut options: SurfaceOptions) -> AppView {
         // Its own, also with options cloned for several views.
-        options.orientations = Default::default();
+        options.asked = Default::default();
         let container = UIView::initWithFrame(UIView::alloc(mtm), frame);
         container.setAutoresizingMask(
             UIViewAutoresizing::FlexibleWidth | UIViewAutoresizing::FlexibleHeight,
@@ -486,7 +486,17 @@ impl Inner {
         for url in std::mem::take(&mut state.urls) {
             surface.url_scheme(url);
         }
+        let view = surface.view().retain();
+        // An app starts at its surface's first layout. In the place of one
+        // stopped just before (new options, `restartToPackage`) it starts
+        // now: what that one asked for is given back in the next turn of
+        // the main queue, which can come before the layout.
+        let replaces = state.options.asked.left() != Default::default() && view.window().is_some();
         state.surface = Some(surface);
+        drop(state);
+        if replaces {
+            view.layoutIfNeeded();
+        }
     }
 
     /// Hands `url`, a link the system opened the app with, to the running

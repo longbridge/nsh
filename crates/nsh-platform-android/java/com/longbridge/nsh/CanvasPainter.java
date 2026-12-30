@@ -312,7 +312,7 @@ final class CanvasPainter {
         if (code.length == 0) return;
         begin(scale, shadowLayers);
         int base = canvas.save();
-        // A canvas draws within its bounds (parents do not clip children).
+        // A canvas draws within its bounds (ordinary boxes do not clip children; a component box clips its view).
         canvas.clipRect(0, 0, width, height);
         canvas.scale(scale, scale);
         // Composite operations compose with the drawing only, not what is behind it.

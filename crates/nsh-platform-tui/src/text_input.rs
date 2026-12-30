@@ -244,7 +244,9 @@ impl Field {
                     self.model.select(caret, to);
                 }
                 if self.model.has_selection() {
-                    *kill = self.model.selected().to_owned();
+                    if !config.secure {
+                        *kill = self.model.selected().to_owned();
+                    }
                     changed = self.model.delete(Unit::Char, false);
                 }
             }
@@ -259,7 +261,9 @@ impl Field {
                     self.model.select(caret, to);
                 }
                 if self.model.has_selection() {
-                    *kill = self.model.selected().to_owned();
+                    if !config.secure {
+                        *kill = self.model.selected().to_owned();
+                    }
                     changed = self.model.delete(Unit::Char, false);
                 }
             }

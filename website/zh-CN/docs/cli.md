@@ -321,11 +321,15 @@ nsh package my-app --target miniprogram --out dist
 
 ## nsh upgrade
 
-把已安装的 `nsh` 更新到所在渠道的最新构建；指定渠道即切换（与 `rustup update nightly` 一致）（[安装](./installation.md#更新)）。
+把已安装的 `nsh` 更新到所在渠道的最新构建；`--stable` 或 `--nightly` 切换渠道（[安装](./installation.md#更新)）。
 
 ```sh
-nsh upgrade [stable|nightly]
+nsh upgrade             # 当前渠道的最新构建
+nsh upgrade --stable    # 最新正式版
+nsh upgrade --nightly   # 最新 nightly 构建
 ```
+
+两个渠道各自保留一份安装（包括组件），切换回来时只下载更新的内容。`nsh upgrade stable` 和 `nsh upgrade nightly` 效果相同。
 
 发布服务器或代理停止响应时，命令会报告超时。
 

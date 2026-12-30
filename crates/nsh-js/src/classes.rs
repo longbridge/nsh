@@ -1095,7 +1095,10 @@ impl JsHost for CallHost<'_> {
             JsKind::Function => "a function".to_owned(),
             JsKind::Object => match instance_of(self.cx, from_raw(v)) {
                 Some(i) => format!("a {}", i.def().name),
-                None => "an object".to_owned(),
+                None => match web::content_class(self.cx, from_raw(v)) {
+                    Some(name) => format!("a {name}"),
+                    None => "an object".to_owned(),
+                },
             },
             JsKind::Other => "a symbol or bigint".to_owned(),
         }
