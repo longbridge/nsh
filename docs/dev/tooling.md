@@ -993,10 +993,14 @@ the gesture; it lands at the scroll view's middle, and after a gesture that move
 itself, a text area, or the gesture was undone) a quarter of the way from the edge the finger moves away from, where
 it has the most room, then a quarter of the way from the other; on a page or a view with snap points that next drag
 by a finger also goes past half a page, short of which the page goes back, and a view it does not show fails the step;
-between gestures it waits only for the view to stop
-moving, `Agent::stopped`, and once it is in view for the app to settle, so a page that is never quiet, a ticking
-timer, costs one settling per step rather than one per gesture), asks the platform where it is (`Native::bounds`, where
-the view is drawn: its transforms included, a thumb centered with `translate(-50%)` pressed on its middle, as the
+so does the wheel's where a page goes back the same way, `Native::wheel_goes_back` (Windows' touchpad scrolls);
+between gestures it waits only for the view to stop moving, `Agent::stopped`, on a page or a view with snap points
+also for the wheel's scroll to come to rest, `Native::scroll_ending` (Windows, Linux and GPUI turn the page only after
+a pause), and once it is in view for the app to settle, so a page that is never quiet, a ticking
+timer, costs one settling per step rather than one per gesture; a view that rests outside a scroll view around it
+after that fails the step, as a press there would reach something else), asks the platform where it is
+(`Native::bounds`, where the view is drawn: its transforms included, a thumb centered with `translate(-50%)`
+pressed on its middle, as the
 platform's hit testing finds it; macOS maps through the views' layer transforms, which AppKit's conversions leave out; a span of a text (`Scene::span`) is pressed on its
 characters' first line, `Native::text_bounds`, the rectangles each platform highlights a selection with, and the
 platform's own hit testing gives the press to the span; a press of a view inside the one that takes it, a cell's

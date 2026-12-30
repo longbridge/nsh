@@ -530,6 +530,18 @@ impl Native for WindowsNative {
         true
     }
 
+    // What `scroll` sends is a precision touchpad's: Windows does not say
+    // when it ends, so it ends once it paused, and a snapping view settles
+    // on the nearest snap point.
+    fn wheel_goes_back(&self) -> bool {
+        true
+    }
+
+    fn scroll_ending(&self, id: NodeId) -> bool {
+        self.on_main(move |s| scroll_in_motion(s, id))
+            .unwrap_or(false)
+    }
+
     fn right_click(&self, at: Point<Points>) -> Result<(), String> {
         // The secondary button.
         self.click(at, CLICK, 1);
@@ -799,6 +811,12 @@ fn shot_target(
     }
 }
 
+/// Whether scroll view `id` has not come to rest.
+fn scroll_in_motion(surface: &Surface, id: NodeId) -> bool {
+    let view = surface.mounter.borrow().views.get(id);
+    view.is_some_and(|v| v.state().scroll.as_ref().is_some_and(|s| s.in_motion()))
+}
+
 /// How far scroll state `s` in a viewport of `viewport` points can still
 /// scroll along `horizontal`: `(back, on)` towards its start and end. A
 /// disabled scroll view has no room.
@@ -893,7 +911,9 @@ mod tests {
         ShowWindow, TranslateMessage,
     };
 
-    use super::{WindowsNative, focused_window_id, mouse_button_index, scroll_room_in};
+    use super::{
+        WindowsNative, focused_window_id, mouse_button_index, scroll_in_motion, scroll_room_in,
+    };
     use crate::window::UiThread;
 
     /// Runs `f` on a worker thread while pumping Win32 messages on the UI
@@ -1691,6 +1711,79 @@ mod tests {
                 on_worker(move || n.scroll_room(2, false)),
                 Some((Points(0.0), Points(0.0)))
             );
+
+            // SAFETY: destroying the test app host window.
+            let _ = unsafe { DestroyWindow(app.hwnd()) };
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn a_touchpad_scroll_is_ending_until_its_page_is_back() {
+        std::thread::spawn(|| {
+            crate::window::run_in_background();
+            let app = crate::app::AppView::new(None, Default::default()).unwrap();
+            let surface = app.surface();
+            let native = Arc::new(WindowsNative::new(surface.key(), surface.ui_thread()));
+            surface.root.state_mut().frame = crate::geom::rect(0.0, 0.0, 200.0, 200.0);
+            apply(
+                surface,
+                &[
+                    MountItem::Create {
+                        id: 2,
+                        kind: ViewKind::Scroll,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: 2,
+                        before: None,
+                    },
+                    MountItem::Frame {
+                        id: 2,
+                        frame: crate::geom::rect(0.0, 0.0, 200.0, 200.0),
+                    },
+                    MountItem::ScrollContent {
+                        id: 2,
+                        size: Size::new(Points(200.0), Points(1000.0)),
+                    },
+                    MountItem::ScrollBehavior {
+                        id: 2,
+                        behavior: Box::new(ScrollBehavior {
+                            paging: true,
+                            ..Default::default()
+                        }),
+                    },
+                ],
+            );
+            let view = surface.view(2).unwrap();
+            let offset = || view.state().scroll.as_ref().unwrap().y.0;
+            assert!(!scroll_in_motion(surface, 2));
+            // Less than half a page: it stands still, then goes back.
+            crate::input::wheel(
+                surface,
+                crate::input::WheelEvent {
+                    x: 100.0,
+                    y: 100.0,
+                    dx: 0.0,
+                    dy: 40.0,
+                    precise: true,
+                    modifiers: Default::default(),
+                    time: surface.clock(),
+                },
+            );
+            assert_eq!(offset(), 40.0);
+            assert!(scroll_in_motion(surface, 2));
+            let start = Instant::now();
+            loop {
+                let n = native.clone();
+                if !on_worker(move || n.scroll_ending(2)) {
+                    break;
+                }
+                assert!(start.elapsed() < Duration::from_secs(5));
+                surface.tick();
+            }
+            assert_eq!(offset(), 0.0);
 
             // SAFETY: destroying the test app host window.
             let _ = unsafe { DestroyWindow(app.hwnd()) };
