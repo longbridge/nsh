@@ -169,7 +169,7 @@ impl Process {
     }
 
     /// The file the app's log lines are written to (a packaged desktop
-    /// app's rolling log in its data directory), `null` when they go to the
+    /// app's rolling log), `null` when they go to the
     /// platform's log only.
     #[getter]
     pub(crate) fn log_file() -> Option<String> {
