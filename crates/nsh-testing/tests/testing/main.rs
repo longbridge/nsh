@@ -767,6 +767,17 @@ fn a_view_removed_under_the_pointer_or_with_the_focus_hears_no_more() {
     assert_eq!(results.len(), 2);
 }
 
+/// The file `nsh test` runs on the web too (`.github/workflows/rust-app.yml`):
+/// there the wheel that scrolls a target into view takes the mouse with it.
+#[test]
+fn a_press_at_either_end_of_a_list_reaches_the_button_its_hovered_row_shows() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/hover-at-end");
+    let results = run_file(&test_run(None), &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
+    let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+    assert_eq!(results.len(), 8);
+}
+
 #[test]
 fn a_removed_item_whose_ref_the_app_keeps_leaves_its_group_and_menu() {
     let run = TestRun {
