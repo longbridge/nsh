@@ -448,7 +448,7 @@ impl Mounter {
     /// redraw them all on every frame.
     pub(crate) fn draw_when_shown(&self, view: &NshView, damage: Damage) {
         // Already waiting: it was out of sight, and anything that could
-        // show it since (a move, a batch) has the frame revisit it. Charts
+        // show it since (`crate::sight::moved`) has the frame revisit it. Charts
         // below the fold get new values on every frame of their appear.
         // No picture waits for it: one kept would hold its whole atlas
         // until the view shows, if ever.

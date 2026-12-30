@@ -5950,8 +5950,10 @@ pub(crate) fn sync(surface: &Rc<Surface>) {
             }
             // One out of the tree keeps its pad as it is, ready for the
             // window it goes into ([`left`]).
-            if !input.pad.isHidden() && mounted(&view) {
+            let raised = input.lift.borrow().is_some();
+            if (raised || !input.pad.isHidden()) && mounted(&view) {
                 set_hidden(&input, true);
+                lifted |= raised;
             }
             at += 1;
             continue;

@@ -2741,6 +2741,41 @@ mod tests {
         assert!(!surface.mounter.borrow().misses_a_pass());
     }
 
+    /// A shared element's move clips what it holds to its moving frame: what
+    /// lies outside shows as the move ends, in a view that only grew in place.
+    #[test]
+    fn what_a_move_clipped_shows_as_it_ends() {
+        let _guard = detached_views_lock();
+        let surface = list_with_texts();
+        settle(&surface, vec![styled(20, |_| {})]);
+        assert!(!put_off(&surface, 21));
+        let grow = LayoutAnimation {
+            update: Some(LayoutTransition::new(LayoutCurve::Linear, 100.0)),
+            ..LayoutAnimation::default()
+        };
+        let items = vec![
+            MountItem::LayoutAnimation(grow),
+            MountItem::FrameContent {
+                id: 20,
+                resize: nsh_core::SharedResize::Clip,
+                size: nsh_core::Size::new(Points(100.0), Points(30.0)),
+            },
+            MountItem::Frame {
+                id: 20,
+                frame: at(0.0, 120.0, 100.0, 30.0),
+            },
+            written(21, "Under the moving box"),
+        ];
+        settle(&surface, items);
+        assert!(put_off(&surface, 21), "the move does not clip");
+        let now = objc2_quartz_core::CACurrentMediaTime();
+        for ms in [10.0, 50.0, 200.0, 300.0] {
+            surface.frame(now + ms / 1000.0, 0.05, true);
+        }
+        assert!(surface.mounter.borrow().views[&20].state().live.is_none());
+        assert!(!put_off(&surface, 21), "stays blank after the move");
+    }
+
     /// Batches of anything: [`Surface::revisit_after_batch`] looks at every
     /// view put off after each it makes no pass for, and fails if one shows.
     #[test]
