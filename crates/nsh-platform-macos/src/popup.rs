@@ -497,7 +497,12 @@ fn close(popup: &Rc<Popup>, spare: bool) {
     }
     OPEN.with_borrow_mut(|o| o.retain(|p| !Rc::ptr_eq(p, popup)));
     settle();
-    room::forget(&popup.view);
+    if popup.view.parent_view().is_some() {
+        room::forget(&popup.view);
+    } else {
+        // It left the tree, and its views go with it: they are not walked.
+        popup.view.measured().clear();
+    }
     // Back in its root view while it stays (the mark gone, overlays kept
     // in the window), or out of every view (hidden).
     if holds(&popup.host, &popup.view) {
@@ -758,6 +763,11 @@ impl room::View for NshView {
     }
 
     fn each_child(&self, f: &mut dyn FnMut(&Self)) {
+        // A leaf is in no view hierarchy: with no leaves in it there is no
+        // list to make, and most views of a menu are such.
+        if self.is_leaf_layer() && !self.has_leaves() {
+            return;
+        }
         self.child_views().iter().for_each(f);
     }
 }
@@ -1851,6 +1861,12 @@ mod tests {
         assert_eq!(looked(), 3, "a view more");
         more.unparent();
         assert_eq!(looked(), 2, "it left");
+        // Out of the tree its own mark alone goes. Shown again, it counts what
+        // its views kept, and what changed since.
+        overlay.measured().clear();
+        moved(&rows[1], -50.0);
+        assert_eq!(looked(), 2, "shown again");
+        assert_eq!(has.get()[0], 62.0);
         // Closed, its views note no change any more.
         room::forget(&overlay);
         moved(&rows[1], 0.0);

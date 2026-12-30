@@ -3851,8 +3851,7 @@ impl NshView {
     /// [`NshView::moved`] afterwards.
     pub(crate) fn state_mut(&self) -> RefMut<'_, ViewState> {
         crate::access::table::invalidate();
-        self.touch();
-        self.ivars().state.borrow_mut()
+        self.changing().state.borrow_mut()
     }
 
     /// What it was measured to draw, in a popup (`crate::popup`).
@@ -3860,11 +3859,27 @@ impl NshView {
         &self.ivars().measured
     }
 
-    /// What it draws past its frame may change.
-    fn touch(&self) {
+    /// Its ivars, as its state is about to change: what it draws past its
+    /// frame may too. In no popup, as nearly all views are, it reads its mark
+    /// alone.
+    #[inline]
+    fn changing(&self) -> &Ivars {
+        let ivars = self.ivars();
+        match ivars.measured.is_kept() {
+            true => self.touch(),
+            false => ivars,
+        }
+    }
+
+    /// [`NshView::changing`] of a view a popup measured. It gives the ivars
+    /// back, so that nothing is kept over the call where it is not made.
+    #[cold]
+    #[inline(never)]
+    fn touch(&self) -> &Ivars {
         if self.ivars().measured.touch() {
             crate::popup::touched(self);
         }
+        self.ivars()
     }
 
     /// Its state, unless it is borrowed to change.
@@ -3874,8 +3889,7 @@ impl NshView {
 
     /// Its state, to change, unless it is borrowed.
     pub(crate) fn try_state_mut(&self) -> Option<RefMut<'_, ViewState>> {
-        self.touch();
-        self.ivars().state.try_borrow_mut().ok()
+        self.changing().state.try_borrow_mut().ok()
     }
 
     /// Node id.
@@ -5649,16 +5663,23 @@ impl NshView {
                 crate::transition::moved_elsewhere();
             }
         }
-        room::children_changed(parent.clone());
+        // Asked here: with no popup open there is no view to keep for it.
+        if parent.measured().is_kept() {
+            room::children_changed(parent.clone());
+        }
     }
 
     /// Is in no parent from now on: the one it was in.
-    fn leave(&self) -> Option<NshView> {
+    fn leave(&self) -> Option<objc2::rc::Weak<ViewObj>> {
         let parent = self.ivars().parent.borrow_mut().take();
         self.ivars().left_parent();
-        let parent = parent.and_then(|p| p.load()).map(NshView)?;
-        room::children_changed(parent.clone());
-        Some(parent)
+        // One that was not measured counts for nothing in its parent.
+        if self.measured().is_kept()
+            && let Some(parent) = parent.as_ref().and_then(|p| p.load())
+        {
+            room::children_changed(NshView(parent));
+        }
+        parent
     }
 
     /// Whether it is the root view of a surface or of a window.
@@ -6677,7 +6698,7 @@ impl NshView {
         }
         if self.ivars().leaf_of.replace(0) != 0 {
             crate::surface::quiet(|| crate::text::clear_selection_layer(self));
-            if let Some(parent) = self.leave() {
+            if let Some(parent) = self.leave().and_then(|p| p.load()).map(NshView) {
                 // Left in its list until the list is next read or the
                 // batch ends ([`NshView::compact_leaves`]).
                 let gone = {
