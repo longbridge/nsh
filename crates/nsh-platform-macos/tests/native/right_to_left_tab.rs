@@ -124,7 +124,7 @@ fn Page() -> impl IntoElement {
         )
 }
 
-fn find(view: &NSView, id: &str) -> Option<Retained<NSView>> {
+pub(super) fn find(view: &NSView, id: &str) -> Option<Retained<NSView>> {
     if view
         .accessibilityIdentifier()
         .is_some_and(|v| v.to_string() == id)
@@ -135,7 +135,7 @@ fn find(view: &NSView, id: &str) -> Option<Retained<NSView>> {
 }
 
 /// The test id of the stop that has the focus.
-fn focused(window: &NSWindow) -> Option<String> {
+pub(super) fn focused(window: &NSWindow) -> Option<String> {
     let view = window.firstResponder()?.downcast::<NSView>().ok()?;
     view.accessibilityIdentifier()
         .map(|id| id.to_string())
@@ -143,7 +143,7 @@ fn focused(window: &NSWindow) -> Option<String> {
 }
 
 /// Tab (or Shift+Tab), sent to the window as AppKit sends the key.
-fn tab(window: &NSWindow, backward: bool) {
+pub(super) fn tab(window: &NSWindow, backward: bool) {
     let (flags, chars) = if backward {
         (NSEventModifierFlags::Shift, "\u{19}")
     } else {
@@ -168,12 +168,12 @@ fn tab(window: &NSWindow, backward: bool) {
     }
 }
 
-fn pump(ms: u64) {
+pub(super) fn pump(ms: u64) {
     NSRunLoop::currentRunLoop()
         .runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(ms as f64 / 1000.0));
 }
 
-fn until(what: &str, mut done: impl FnMut() -> bool) {
+pub(super) fn until(what: &str, mut done: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(5);
     while !done() {
         assert!(Instant::now() < deadline, "{what} never happened");

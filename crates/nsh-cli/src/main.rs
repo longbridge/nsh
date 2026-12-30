@@ -1658,6 +1658,7 @@ fn run(mut command: Command) -> anyhow::Result<ExitCode> {
     }
     let needs_describe = needs_describe(&app, types, target, &command);
     let describe_host = describe_host_platform(&app, &command);
+    let watches = matches!(command, Command::Run { .. } | Command::Dev { .. });
     let mut restarted = false;
     loop {
         if ui::stop_requested() {
@@ -1668,6 +1669,9 @@ fn run(mut command: Command) -> anyhow::Result<ExitCode> {
         // anew, `ios.linkerArgs` and the `Info.plist` keys with it.
         module_meta::clear_cache();
         rust_app::clear_metadata_cache();
+        if watches {
+            app.before_build();
+        }
         if needs_describe {
             match app.describe_with(describe_host) {
                 Ok((sets, splits)) => set_app_sets(sets, splits),
