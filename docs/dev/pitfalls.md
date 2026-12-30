@@ -1355,6 +1355,9 @@ Things that were found the hard way. Read the section of the area you change bef
   wgpu panics when a texture is asked of a surface whose configuration failed (it has no error sink then), and a
   window abandoned while a frame was on its way refuses its configuration: `FrameTarget::configure_window` checks
   it in error scopes and lets the window go instead (`docs/dev/gpu-views.md`).
+- **Android, `application/octet-stream` has takers that show nothing**: Google Play services take any such `content:` URI
+  for a wallet pass. `SystemUi.openPath` offers a file of no known type as that last, and answers an error where they are
+  the only ones (`ViewTypes`; the manifest's `queries` name the intent, or Android 11+ hides who takes it).
 
 ## Linux, GTK
 
