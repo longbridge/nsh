@@ -9,13 +9,14 @@
 //! as `text/layout.rs` and `parser/text.rs` of usvg 0.51 do: compare them when
 //! usvg is upgraded.
 
-use resvg::usvg::roxmltree::{Document, Node};
+use resvg::usvg::roxmltree::{Document, Node, NodeId};
 
 use super::{
     Error, SVG_NS, char_count,
     exact::{Selected, is_sheet},
     limits::style_text,
-    references::is_read,
+    matching::has_entities,
+    references::{each_rule, is_read},
 };
 
 /// The most spans times characters that a document may lay out, in all texts at
@@ -48,6 +49,9 @@ pub(super) fn lines_bound(text: Node<'_, '_>, enough: u64) -> u64 {
         && Own::of(only, &mut styles).is_laid_out()
     {
         around = only;
+    }
+    if let Some(layout) = few_lines_bound(text, around, enough, &mut styles) {
+        return layout;
     }
     let bytes = |node: Node<'_, '_>| node.range().len() as u64;
     let inner = |node: Node<'_, '_>| {
@@ -88,21 +92,71 @@ pub(super) fn lines_bound(text: Node<'_, '_>, enough: u64) -> u64 {
     if layout > enough { u64::MAX } else { layout }
 }
 
-/// Whether the first character of `node` surely begins a chunk.
-fn is_line<'a, 'input: 'a>(mut node: Node<'a, 'input>, styles: &mut Styles<'a>) -> bool {
-    while is_part(node)
-        && let Some(first) = node.first_child()
-    {
-        if first.is_text() {
-            // It surely has the position.
-            return is_seen(first.text().unwrap_or_default())
-                && node.tag_name().name() == "tspan"
-                && Own::of(node, styles).is_placed_and_laid_out();
+/// [`lines_bound`] by a few of the lines, the children of `around`, with all that
+/// is written between them. `None` if that is not surely `enough`.
+fn few_lines_bound<'a, 'input: 'a>(
+    text: Node<'a, 'input>,
+    around: Node<'a, 'input>,
+    enough: u64,
+    styles: &mut Styles<'a>,
+) -> Option<u64> {
+    let doc = text.document();
+    let nodes = text.descendants().len() as u32;
+    let all = u64::from(nodes) * text.range().len() as u64;
+    // So many parts take half of it if they are equal.
+    let each = u64::from(nodes) / (2 * all / enough.max(1) + 1);
+    // With fewer in each part, most lines would be looked at.
+    let each = u32::try_from(each).ok().filter(|&each| each >= 16)?;
+    let end = text.id().get() + nodes;
+    let mut start = (text.id().get(), text.range().start);
+    let mut layout = 0;
+    let part = |start: (u32, usize), end: (u32, usize)| {
+        layout_bound((end.0 - start.0).into(), (end.1 - start.1) as u64)
+    };
+    while start.0 + each < end {
+        let mut line = doc.get_node(NodeId::from(start.0 + each))?;
+        while line.parent()? != around {
+            line = line.parent()?;
         }
-        if !Own::of(node, styles).is_laid_out() {
-            return false;
+        while line.id().get() <= start.0 || !line.is_element() || !is_line(line, styles) {
+            line = line.next_sibling()?;
         }
-        node = first;
+        let next = (line.id().get(), line.range().start);
+        layout += part(start, next);
+        if layout > enough {
+            return None;
+        }
+        start = next;
+    }
+    layout += part(start, (end, text.range().end));
+    (layout <= enough).then_some(layout)
+}
+
+/// Whether the first character of `line` surely begins a chunk. usvg may leave out
+/// spaces before it: then what follows them has the position.
+fn is_line<'a, 'input: 'a>(line: Node<'a, 'input>, styles: &mut Styles<'a>) -> bool {
+    // Where the element ends that has a position.
+    let mut placed = 0;
+    for node in line.descendants() {
+        let id = node.id().get();
+        if node.is_text() {
+            // Even a space is in the chunk before if it has no position.
+            if id >= placed {
+                return false;
+            }
+            if is_seen(node.text().unwrap_or_default()) {
+                return true;
+            }
+        } else if node.is_element() {
+            // What may be hidden is skipped with its position.
+            let own = Own::of(node, styles);
+            if !is_part(node) || !own.is_laid_out() {
+                return false;
+            }
+            if id >= placed && own.is_placed && node.tag_name().name() == "tspan" {
+                placed = id + node.descendants().len() as u32;
+            }
+        }
     }
     false
 }
@@ -341,7 +395,7 @@ const PLAIN: [u8; 256] = {
         kinds[b] = match b as u8 {
             b'-' | b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' => NAME,
             b',' | b'.' | b'#' => VALUE,
-            b' ' => SPACE,
+            b' ' | b'\t' | b'\n' | b'\r' => SPACE,
             _ => 0,
         };
         b += 1;
@@ -434,7 +488,7 @@ impl Own {
             })
         };
         let mut own = Self::NOTHING;
-        let style = style.trim_matches(' ');
+        let style = style.trim_ascii();
         let style = style.strip_suffix(';').unwrap_or(style);
         let bytes = style.as_bytes();
         let mut at = 0;
@@ -460,7 +514,7 @@ impl Own {
             at = skip(start, NAME | SPACE | VALUE);
             let has_percent = bytes.get(at) == Some(&b'%');
             at += usize::from(has_percent);
-            let value = style[start..at].trim_end_matches(' ');
+            let value = style[start..at].trim_ascii_end();
             if value.is_empty() || has_percent && !is_percent(value) {
                 return None;
             }
@@ -475,6 +529,11 @@ impl Own {
             }
         }
         Some(own)
+    }
+
+    /// Whether text is laid out with it as without it.
+    fn hides_nothing(&self) -> bool {
+        self.is_shown && self.size != Some(false) && !self.is_same
     }
 
     /// Any that may be 0 may be the one that usvg takes.
@@ -497,10 +556,6 @@ impl Own {
             b"font" if !is_font(value) => self.size = Some(false),
             _ => {}
         }
-    }
-
-    fn is_placed_and_laid_out(&self) -> bool {
-        self.is_placed && self.is_laid_out()
     }
 
     /// Whether its text surely is laid out if that around it is.
@@ -561,7 +616,8 @@ fn is_size(value: &str) -> bool {
 /// Whether a stylesheet, or an element that may be around a `<text>`, may hide
 /// text for all that [`layout`] can tell. `has_styles` says that there may be a
 /// `<style>`.
-pub(super) fn may_hide(doc: &Document<'_>, has_styles: bool) -> bool {
+/// `style` is the only one, if that is known.
+pub(super) fn may_hide(doc: &Document<'_>, has_styles: bool, style: Option<Node<'_, '_>>) -> bool {
     let mut sheet = simplecss::StyleSheet::new();
     let mut sheets = Vec::new();
     let mut styles = Styles::default();
@@ -573,6 +629,15 @@ pub(super) fn may_hide(doc: &Document<'_>, has_styles: bool) -> bool {
         })
     };
     let mut nodes = doc.descendants();
+    // Lines of a terminal are many elements, and only a stylesheet has their font.
+    if let Some(style) = style
+        && !has_entities(doc)
+        && let text = doc.input_text()
+        && !may_have_font(&text[..style.range().start])
+        && !may_have_font(&text[style.range().end..])
+    {
+        nodes = style.descendants();
+    }
     while let Some(node) = nodes.next() {
         if !node.is_element() {
             continue;
@@ -599,6 +664,10 @@ pub(super) fn may_hide(doc: &Document<'_>, has_styles: bool) -> bool {
             _ => {}
         }
     }
+    // simplecss takes longer, and few hide any.
+    if sheets.iter().all(|sheet| hides_nothing(sheet)) {
+        return false;
+    }
     for style in &sheets {
         sheet.parse_more(style);
     }
@@ -608,9 +677,8 @@ pub(super) fn may_hide(doc: &Document<'_>, has_styles: bool) -> bool {
         for declaration in &rule.declarations {
             own.declare(declaration.name, declaration.value);
         }
-        let has_size = own.size != Some(false);
-        if !own.is_shown || !has_size || own.is_same {
-            hiding.push((&rule.selector, has_size));
+        if !own.hides_nothing() {
+            hiding.push((&rule.selector, own.size != Some(false)));
         }
     }
     if hiding.is_empty() {
@@ -630,10 +698,189 @@ pub(super) fn may_hide(doc: &Document<'_>, has_styles: bool) -> bool {
     })
 }
 
+/// Whether the rules of `sheet` surely hide no text, if they are plain.
+fn hides_nothing(sheet: &str) -> bool {
+    each_rule(sheet, |_, declarations| {
+        Own::of_plain(&sheet[declarations]).is_some_and(|own| own.hides_nothing())
+    })
+}
+
+/// Whether `text` has the word `font`, or may have it with a number for a
+/// character. It looks at many bytes at once.
+fn may_have_font(text: &str) -> bool {
+    const EACH: usize = 128;
+    let bytes = text.as_bytes();
+    let has_font = |bytes: &[u8]| {
+        bytes.windows(4).any(|word| word == b"font") || bytes.windows(2).any(|pair| pair == b"&#")
+    };
+    let mut at = 0;
+    while let Some(chunk) = bytes
+        .get(at..)
+        .and_then(<[u8]>::first_chunk::<{ EACH + 3 }>)
+    {
+        // The word by its first and last letter: few others have these.
+        let mut found = 0;
+        for at in 0..EACH {
+            let is_font = (chunk[at] == b'f') & (chunk[at + 3] == b't');
+            let is_number = (chunk[at] == b'&') & (chunk[at + 1] == b'#');
+            found |= u8::from(is_font | is_number);
+        }
+        if found != 0 && has_font(chunk) {
+            return true;
+        }
+        at += EACH;
+    }
+    has_font(&bytes[at..])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::svg::xml;
+
+    #[test]
+    fn svg_spans_find_fonts() {
+        for before in 0..140 {
+            for (word, expected) in [("font", true), ("&#x66;", true), ("fon foot f&t", false)] {
+                let text = format!("{}{word}", " ".repeat(before));
+                assert_eq!(may_have_font(&text), expected, "{before} {word}");
+                let text = format!("{text}{}", " ".repeat(140));
+                assert_eq!(may_have_font(&text), expected, "{before} {word}");
+            }
+        }
+        // One that is not in the stylesheet hides a text.
+        let style = "<style>tspan{font:9px a}</style>";
+        for (attribute, expected) in [
+            ("", false),
+            (r#" font-size="0""#, true),
+            (r#" style="f&#x6f;nt:0 a""#, true),
+            (r#" style="&fo;nt:0 a""#, true),
+        ] {
+            let doc = format!(
+                r#"<!DOCTYPE svg [<!ENTITY fo "fo">]><svg xmlns="http://www.w3.org/2000/svg">{style}<g{attribute}><text>a</text></g></svg>"#
+            );
+            let doc = if attribute.contains("&fo;") {
+                doc
+            } else {
+                doc.replace("<!ENTITY fo \"fo\">", "")
+            };
+            let doc = xml(&doc).unwrap();
+            let style = doc.root_element().first_element_child();
+            assert_eq!(may_hide(&doc, true, style), expected, "{attribute}");
+            assert_eq!(may_hide(&doc, true, None), expected, "{attribute}");
+        }
+    }
+
+    #[test]
+    fn svg_spans_know_sheets_that_hide_nothing() {
+        for (sheet, expected) in [
+            ("", true),
+            (
+                ".a{fill:#f00}\n.b {\n\tfont: 14px Menlo,\n monospace;\n padding: 0 9px;\n}",
+                true,
+            ),
+            ("@media{.a{display:none}}.b{color:red}", true),
+            (".a{fill:red}.b{display:none}", false),
+            (".a{font-size:0}", false),
+            (".a{font-size:1em}", false),
+            (".a{font:0 a}", false),
+            (".a{transform:scale(0)}", false),
+            // These are not plain.
+            (".a{/**/display:none}", false),
+            (".a{fill:url(#b)}", false),
+            (".a{fill:red", false),
+        ] {
+            assert_eq!(hides_nothing(sheet), expected, "{sheet}");
+        }
+    }
+
+    #[test]
+    fn svg_spans_know_where_a_line_begins() {
+        for (line, expected) in [
+            (r#"<tspan x="9">a</tspan>"#, true),
+            (r#"<tspan x="9"><tspan>a</tspan></tspan>"#, true),
+            (r#"<tspan><tspan x="9">a</tspan></tspan>"#, true),
+            (
+                r#"<tspan x="9"><tspan> </tspan><tspan>a</tspan></tspan>"#,
+                true,
+            ),
+            (r#"<tspan x="9"> <!-- --><a>a</a></tspan>"#, true),
+            ("<tspan>a</tspan>", false),
+            (r#"<a x="9">a</a>"#, false),
+            (r#"<tspan x="9"> </tspan>"#, false),
+            // A space without one is in the chunk before.
+            (r#"<tspan> <tspan x="9">a</tspan></tspan>"#, false),
+            (
+                r#"<tspan><tspan x="9"> </tspan> <tspan x="9">a</tspan></tspan>"#,
+                false,
+            ),
+            (
+                r#"<tspan><tspan x="9"> </tspan><tspan x="9">a</tspan></tspan>"#,
+                true,
+            ),
+            // The position is for a space, or for what is hidden.
+            (r#"<tspan><tspan x="9"> </tspan>a</tspan>"#, false),
+            (
+                r#"<tspan x="9"><tspan display="none"> </tspan>a</tspan>"#,
+                false,
+            ),
+            (r#"<tspan x="9"><tref/>a</tspan>"#, false),
+        ] {
+            let doc =
+                format!(r#"<svg xmlns="http://www.w3.org/2000/svg"><text>{line}</text></svg>"#);
+            let doc = xml(&doc).unwrap();
+            let mut nodes = doc.descendants();
+            let text = nodes.find(|node| node.tag_name().name() == "text").unwrap();
+            let node = text.first_child().unwrap();
+            assert_eq!(is_line(node, &mut Styles::default()), expected, "{line}");
+        }
+    }
+
+    #[test]
+    fn svg_spans_are_bounded_by_a_few_lines() {
+        let line = r#"<tspan x="9" y="9"><tspan>ab</tspan><tspan> </tspan></tspan>"#;
+        let bound = |body: &str, enough| {
+            let doc = format!(r#"<svg xmlns="http://www.w3.org/2000/svg">{body}</svg>"#);
+            let doc = xml(&doc).unwrap();
+            let text = doc.root_element().first_element_child().unwrap();
+            let around = if body.contains("<a>") {
+                text.first_element_child().unwrap()
+            } else {
+                text
+            };
+            let all = layout(text, false, None, |_| Ok(0)).unwrap();
+            let few = few_lines_bound(text, around, enough, &mut Styles::default());
+            assert!(few.is_none_or(|few| few >= all && few <= enough), "{few:?}");
+            few.is_some()
+        };
+        let lines = line.repeat(200);
+        assert!(bound(&format!("<text>{lines}</text>"), 3_000_000));
+        assert!(bound(
+            &format!("<text> <a>\n{lines}</a> </text>"),
+            3_000_000
+        ));
+        // Spaces that no position is for are laid out with the line before.
+        let parts = "<a>.</a>".repeat(300);
+        let spaces = " ".repeat(20_000);
+        let inner = r#"<tspan x="9">b</tspan>"#;
+        let body = format!(
+            r#"<text xml:space="preserve"><tspan x="9">{parts}</tspan><tspan>{spaces}{inner}</tspan></text>"#
+        );
+        assert!(!bound(&body, 3_000_000));
+        // Too little is enough, or it is one line.
+        assert!(!bound(&format!("<text>{lines}</text>"), 30_000));
+        assert!(!bound(
+            &format!("<text><a>{lines}</a></text>").replace(r#"x="9" y="9""#, ""),
+            3_000_000
+        ));
+        // A line of more nodes than are looked for at once.
+        let long = format!(r#"<tspan x="9">{}</tspan>"#, "<tspan>a</tspan>".repeat(300));
+        assert!(bound(
+            &format!("<text>{lines}{long}{lines}</text>"),
+            9_000_000
+        ));
+        assert!(!bound(&format!("<text>{long}{long}</text>"), 3_000));
+    }
 
     /// The chunks of `<text{attributes}>{body}</text>`, as spans times
     /// characters, after `before`. A `<tref>` has 5 characters.
@@ -644,7 +891,7 @@ mod tests {
         let doc = xml(&doc).unwrap();
         let mut nodes = doc.descendants();
         let text = nodes.find(|node| node.tag_name().name() == "text").unwrap();
-        let hides = may_hide(&doc, true);
+        let hides = may_hide(&doc, true, None);
         let layout = layout(text, hides, None, |_| Ok(5)).unwrap();
         if !hides && !body.contains("tref") {
             // With so little, it looks at each line.
@@ -710,11 +957,13 @@ mod tests {
         assert!(bound("", &format!("<text><a><tspan>{lines}</tspan></a></text>")) <= enough);
         let each = format!("<a>{line}</a>").repeat(100);
         assert!(bound("", &format!("<text>{each}</text>")) <= enough);
+        // What follows a space has the position if that is left out.
+        let spaces = lines.replace(">a ", "> ");
+        assert!(bound("", &format!("<text>{spaces}</text>")) <= enough);
         // What may not begin a chunk is in the one before.
         for body in [
             lines.replace(r#"x="1""#, r#"dx="1""#),
             lines.replace(r#"x="1""#, r#"x="1" display="none""#),
-            lines.replace(">a ", "> "),
             lines.replace("tspan", "a"),
         ] {
             assert_eq!(

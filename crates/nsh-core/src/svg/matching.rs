@@ -1438,7 +1438,7 @@ impl<'a, F: FnMut(&str) -> Option<Node<'a, 'a>>> Copies<F> {
 
 /// Whether the document declares entities, so that it may hold more than its
 /// text.
-fn has_entities(doc: &Document<'_>) -> bool {
+pub(super) fn has_entities(doc: &Document<'_>) -> bool {
     // They are declared before the root.
     let before = &doc.input_text()[..doc.root_element().range().start];
     !before.is_empty() && before.contains("<!ENTITY")
@@ -1586,7 +1586,7 @@ pub(super) struct Sheets<'a, 'input> {
     pub(super) styles: Vec<Node<'a, 'input>>,
     elements: u64,
     /// Every `<use>`, which copies some of the elements.
-    uses: Vec<Node<'a, 'input>>,
+    pub(super) uses: Vec<Node<'a, 'input>>,
 }
 
 impl<'a, 'input> Sheets<'a, 'input> {

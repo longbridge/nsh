@@ -2804,11 +2804,11 @@ fn svg_safety_many_references_of_an_element_add_up() {
     let doc = format!(r#"{OPEN}{masks}</svg>"#);
     assert_eq!(check(&doc), Ok(false));
     let mut total = Expansion {
-        again: u64::MAX - 1,
+        again: u32::MAX - 1,
         ..Expansion::default()
     };
     total.add(total).unwrap();
-    assert_eq!(total.again, u64::MAX);
+    assert_eq!(total.again, u32::MAX);
 }
 
 #[test]
@@ -2963,8 +2963,8 @@ fn svg_safety_text_counts_the_last_of_equal_rules() {
         )
     };
     let refused = Err(Error::TooMuchText);
-    // The fonts are loaded for the text all the same.
-    assert_eq!(check(&doc("mask:url(#a)")), Ok(true));
+    // The text is in a mask that nothing has, so it needs no fonts.
+    assert_eq!(check(&doc("mask:url(#a)")), Ok(false));
     assert_eq!(check(&doc("mask:url(#a)!important")), refused);
     // usvg reads the clip path that is not replaced.
     let clipped = doc("clip-path:url(#a)").replace("mask id=\"a\"", "clipPath id=\"a\"");
@@ -3320,4 +3320,110 @@ fn svg_safety_what_each_shape_keeps_is_bounded() {
         check(&pattern(r#"patternUnits="userSpaceOnUse""#)),
         Ok(false)
     );
+}
+
+#[test]
+fn svg_text_is_counted_once_where_few_elements_have_a_resource() {
+    let path = r#"<path d="M0 0h9v9z"/>"#;
+    let (many, few) = (path.repeat(3000), path.repeat(400));
+    let ours = r#"<g><path class="k j" id="k" data-k="1" fill="red" d="M0 0h9v9z"/></g>"#;
+    let mut documents = Vec::new();
+    for selector in [
+        ".k",
+        "path.k",
+        "g > .k, rect",
+        "#k",
+        "[data-k]",
+        "path[fill='red']",
+        ".k:lang(en)",
+        "ellipse",
+    ] {
+        for (kind, property) in [
+            ("mask", "mask"),
+            ("clipPath", "clip-path"),
+            ("pattern", "fill"),
+            ("marker", "marker"),
+        ] {
+            documents.push(format!(
+                r#"<style>{} {{{property}:url(#m)}}</style><{kind} id="m">{many}</{kind}>{few}{ours}"#,
+                selector.replace('>', "&gt;")
+            ));
+        }
+    }
+    let mask = format!(r#"<style>.k{{mask:url(#m)}}</style><mask id="m">{many}</mask>"#);
+    documents.extend([
+        // One mask for a group, whatever is in it.
+        format!(r#"{mask}<g class="k">{few}</g>"#),
+        // A copy of the element, and copies of others.
+        format!(
+            r##"{mask}{few}<symbol id="u">{path}{path}{ours}</symbol><use href="#u"/><g id="v">{path}{path}</g><use href="#v"/>"##
+        ),
+        // A rule for what is in the mask that adds little.
+        format!(
+            r#"<style>.k{{mask:url(#m)}}.c{{clip-path:url(#c)}}</style><clipPath id="c">{path}</clipPath><mask id="m"><g class="c">{many}</g></mask>{few}{ours}"#
+        ),
+        // usvg caches these, however many name them.
+        format!(
+            r#"<clipPath id="m">{many}</clipPath>{}"#,
+            r#"<path clip-path="url(#m)" d="M0 0h9v9z"/>"#.repeat(400)
+        ),
+        format!(
+            r#"<style>path{{clip-path:url(#m)}}</style><clipPath id="m">{}</clipPath>{few}"#,
+            many.replace("path", "line")
+        ),
+        format!(
+            r#"<pattern id="m" patternUnits="userSpaceOnUse">{many}</pattern>{}"#,
+            r#"<path fill="url(#m)" d="M0 0h9v9z"/>"#.repeat(400)
+        ),
+    ]);
+    for body in documents {
+        let text = format!(r#"<svg xmlns="http://www.w3.org/2000/svg">{body}</svg>"#);
+        let runs = exact::RUNS.get();
+        let start = &body[..body.len().min(90)];
+        assert_eq!(check_text(&xml(&text).unwrap(), None), Ok(false), "{start}");
+        assert_eq!(exact::RUNS.get(), runs, "{start}");
+    }
+    // Each of these has the mask, which is too much.
+    for body in [
+        format!("{mask}{}", ours.repeat(400)),
+        format!(
+            r##"{mask}<g id="u">{ours}</g>{}"##,
+            r##"<use href="#u"/>"##.repeat(400)
+        ),
+        format!("{}{few}", mask.replace(".k", "path")),
+        format!("{}{few}", mask.replace(".k", "[d]")),
+        // What inherits is not told by the rule that names the resource.
+        format!(
+            r#"<style>.z{{clip-path:inherit}}rect{{marker:url(#m)}}</style><marker id="m">{many}</marker>{}"#,
+            few.replace("path", "rect")
+        ),
+    ] {
+        let text = format!(r#"<svg xmlns="http://www.w3.org/2000/svg">{body}</svg>"#);
+        let result = check_text(&xml(&text).unwrap(), None);
+        assert_eq!(result, Err(Error::TooManyNodes), "{}", &body[..90]);
+    }
+}
+
+#[test]
+fn svg_safety_rules_for_what_the_walk_skips_are_counted() {
+    let text = |count: usize| format!(r#"<text y="9">{}</text>"#, "a".repeat(count));
+    let paths = r#"<path d="M0 0h1" stroke="red"/>"#.repeat(1000);
+    let marker = format!(r#"<marker id="m">{}</marker>"#, text(1000));
+    for sheet in [".d{marker-end:url(#m)}", ".d path{marker-end:url(#m)}"] {
+        // A `<defs>` between two resources is not drawn, but what is in it inherits.
+        let doc = format!(
+            r#"{OPEN}<style>{sheet}</style>{marker}<mask id="a"><defs class="d"><mask id="b">{paths}</mask></defs><rect width="9" height="9" mask="url(#b)"/></mask><rect width="9" height="9" mask="url(#a)"/></svg>"#
+        );
+        assert_eq!(check(&doc), Err(Error::TooMuchText), "{sheet}");
+    }
+    // The first copy counts the clip path that all of them share.
+    let rects = r#"<rect width="9" height="9"/>"#.repeat(10);
+    let doc = format!(
+        r##"{OPEN}<style>.x{{mask:url(#m)}}</style><mask id="m">{}</mask><clipPath id="c">{rects}</clipPath><use href="#t"/><g id="t" class="x" clip-path="url(#c)"><rect width="9" height="9"/></g></svg>"##,
+        text(40_000)
+    );
+    assert_eq!(check(&doc), Err(Error::TooMuchText));
+    // Comments are no elements, however many there are.
+    let doc = format!("{OPEN}{}{}</svg>", text(1), "<!---->".repeat(1_000_001));
+    assert_eq!(check(&doc), Ok(true));
 }

@@ -30,11 +30,19 @@ use super::{
     spans::{self, MAX_LAYOUT},
 };
 
+#[cfg(test)]
+thread_local! {
+    /// How often [`check_text`] ran, which takes as long as the count before it.
+    pub(super) static RUNS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 /// Refuses what [`super::check_text`] does, by a count that leaves out nothing
 /// and adds little. Returns whether the document lays out text.
 ///
 /// The walk passes down the values an element may inherit where it is drawn.
 pub(super) fn check_text(doc: &Document<'_>) -> Result<bool, Error> {
+    #[cfg(test)]
+    RUNS.set(RUNS.get() + 1);
     let (result, may_be_less) = count(doc, false);
     if result.is_err() && may_be_less {
         return count(doc, true).0;
@@ -384,7 +392,7 @@ impl<'a, 'input> TextScan<'a, 'input> {
             return Ok(layout.min(most));
         }
         let may_hide =
-            *(self.may_hide).get_or_insert_with(|| spans::may_hide(node.document(), true));
+            *(self.may_hide).get_or_insert_with(|| spans::may_hide(node.document(), true, None));
         let layout = spans::layout(node, may_hide, None, |tref| {
             let target = self.references.targets.get(&tref.id()).copied().flatten();
             target.map_or(Ok(0), |target| Ok(self.text_chars(target)? as u64))

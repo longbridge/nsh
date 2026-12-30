@@ -8,14 +8,14 @@
 //! only what is drawn, when it is drawn: a document can define much that it
 //! never uses.
 
-use std::{collections::HashMap, ops::Range};
+use std::{borrow::Cow, collections::HashMap, ops::Range};
 
 use resvg::usvg::roxmltree::{Attribute, Document, NS_XML_URI, Node, NodeId};
 
 use super::{
     Expansion, MAX_DEPTH, SVG_NS, XLINK_NS, href,
     limits::{is_known, style_text},
-    matching::{Random, Sheets},
+    matching::{Random, Sheets, has_entities},
     nesting::skip,
 };
 
@@ -126,18 +126,26 @@ impl Property {
 pub(super) struct Resource<'a, 'input> {
     pub(super) kind: ResourceKind,
     pub(super) node: Node<'a, 'input>,
+    /// Its place in [`References::resources`].
+    place: u32,
     /// What it is as a [`Target::Id`].
     pub(super) id: u32,
     /// Whether it is already counted, if usvg converts it once and reuses it.
     pub(super) counted: bool,
     /// What converting it once more takes, once it is `counted`.
-    pub(super) again: u64,
-    /// Whether a rule of a stylesheet names it.
-    is_styled: bool,
+    pub(super) again: u32,
+    /// The elements that each use of it adds then.
+    pub(super) made: u32,
+    /// How often the stylesheets name it.
+    pub(super) named: u32,
+    /// Whether they may name it as a marker for each vertex, not just at an end.
+    pub(super) is_middle: bool,
     /// Whether `cached` and `href` are read.
     is_read: bool,
     /// See [`ResourceKind::cached`].
     cached: bool,
+    /// See [`ResourceKind::copied`].
+    copied: bool,
     /// The resource of the same kind its `href` names, whose content it takes.
     href: Option<u32>,
 }
@@ -157,9 +165,7 @@ pub(super) enum Styled {
     Nothing,
     /// These resources, for elements that [`References::reach`] may tell.
     Drawn {
-        /// In the order of the text, each as often as it is there.
-        names: Vec<SheetName>,
-        /// How many resources these are.
+        /// How many resources these are: those that are [`named`](Resource::named).
         count: u64,
         /// Whether a rule may have an element take what the one around it has.
         inherits: bool,
@@ -177,8 +183,47 @@ pub(super) struct SheetName {
     /// The number of the rule, among those of all sheets.
     pub(super) rule: u32,
     pub(super) reach: Reach,
-    /// It is a marker that may be at each vertex, not just at an end.
-    pub(super) is_middle: bool,
+    /// What the document draws for the rule.
+    pub(super) matched: Matched,
+}
+
+/// The rules of the stylesheets that name a resource.
+pub(super) struct Rules<'t> {
+    names: Vec<SheetName>,
+    /// By the number of a rule, its selectors if they are looked at.
+    selectors: Vec<Option<&'t str>>,
+    /// How many resources those name that no later rule takes the place of.
+    pub(super) left: u64,
+}
+
+/// What the document draws for the elements that a rule may be for.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Matched {
+    pub(super) elements: u64,
+    /// The elements in these too, which inherit a paint or a marker.
+    pub(super) around: u64,
+    pub(super) vertices: u64,
+}
+
+impl Matched {
+    /// One element, whatever is in it.
+    const ONE: Self = Self {
+        elements: 1,
+        ..Self::ANY
+    };
+
+    /// An element may be drawn any number of times.
+    const ANY: Self = Self {
+        elements: u64::MAX,
+        around: u64::MAX,
+        vertices: u64::MAX,
+    };
+
+    fn add(&mut self, other: Self) {
+        self.elements = self.elements.saturating_add(other.elements);
+        self.around = self.around.saturating_add(other.around);
+        self.vertices = self.vertices.saturating_add(other.vertices);
+    }
 }
 
 /// What a rule that names a resource may be for.
@@ -195,12 +240,19 @@ pub(super) enum Reach {
 }
 
 /// How many times more a document may take than was counted.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(super) struct Rounds {
     /// The vertices of a shape.
     pub(super) vertices: u64,
     /// What is drawn, without what rules add.
     pub(super) all: u64,
+}
+
+impl Rounds {
+    const NONE: Self = Self {
+        vertices: 1,
+        all: 1,
+    };
 }
 
 /// The largest radii of the round shapes in a document with markers.
@@ -211,6 +263,37 @@ struct Radii {
     any: f64,
     /// As a percentage.
     percent: f64,
+}
+
+impl Radii {
+    /// Reads those of `node` that are not small, for the most of all.
+    fn read(&mut self, node: Node<'_, '_>) {
+        for attribute in node.attributes() {
+            let (name, value) = (attribute.name().as_bytes(), attribute.value());
+            if !matches!(name, [b'r'] | [b'r', b'x' | b'y']) || is_small(value) {
+                continue;
+            }
+            let is_circle = name.len() == 1;
+            match whole(value) {
+                Some((least, most)) if is_circle && is_near(node, least.into()) => {
+                    self.even = self.even.max(most.into());
+                }
+                Some((_, most)) => self.any = self.any.max(most.into()),
+                None => self.read_odd(node, value, is_circle),
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn read_odd(&mut self, node: Node<'_, '_>, value: &str, is_circle: bool) {
+        if let Some(percent) = value.strip_suffix('%').and_then(number) {
+            self.percent = self.percent.max(percent.abs());
+        } else if is_circle && number(value).is_some_and(|radius| is_near(node, radius)) {
+            self.even = self.even.max(most_points(value, None));
+        } else {
+            self.any = self.any.max(most_points(value, None));
+        }
+    }
 }
 
 /// The values a child that says `inherit` gets, those usvg keeps, by
@@ -266,10 +349,6 @@ pub(super) struct Cut {
 
 /// What [`Id::known`] is for the first of [`References::cuts`].
 const CUTS: u32 = 1 << 31;
-
-/// The places a list of names begins with. Many have more than the four that
-/// it would have, and making it longer takes as long as reading a few of them.
-const FEW: usize = 8;
 
 /// The most [`References::cuts`]. Each can take a step of the walk only, which
 /// would be too much memory; without one, a reference is counted again.
@@ -374,6 +453,10 @@ pub(super) struct References<'a, 'input> {
     names: HashMap<&'a str, Named, Random>,
     /// Whether an id was looked up that no element has.
     missed: bool,
+    /// In a document with stylesheets, the elements that have a `class`, of those
+    /// that were read. One may be there twice.
+    classed: Vec<NodeId>,
+    has_styles: bool,
     /// The resources that have an id, in document order.
     pub(super) resources: Vec<Resource<'a, 'input>>,
     has_markers: bool,
@@ -387,10 +470,22 @@ pub(super) struct References<'a, 'input> {
     pub(super) marks_round: bool,
     /// How many `<svg>` were read, in a document with markers.
     svgs: u32,
-    /// The radii that were read, but for small ones.
-    radii: Radii,
-    /// Whether an element inherits a clip path, a mask or a filter.
+    /// Whether a marker is drawn at middle vertices, as far as that is known. Only
+    /// then the radii matter.
+    pub(super) has_middle: bool,
+    /// The most characters of a radius that was read and is a plain number, and of a
+    /// percentage.
+    digits: u32,
+    percent_digits: u32,
+    /// The last element whose radii may not have been read, as there was no such
+    /// marker before or one is written in an odd way.
+    unread: usize,
+    /// The last element that was read, in a document with markers.
+    last_read: usize,
+    /// Whether an element inherits a value by the word.
     inherits: bool,
+    /// Whether it is a clip path, a mask or a filter.
+    inherits_group: bool,
     /// Whether there is a `<use>`, once it was read.
     has_uses: bool,
     /// Whether there is a `<tref>`, once it was read.
@@ -434,6 +529,8 @@ impl<'a, 'input> References<'a, 'input> {
             ids: Vec::new(),
             names: HashMap::with_hasher(Random::NONE),
             missed: false,
+            classed: Vec::new(),
+            has_styles: false,
             resources: Vec::new(),
             has_markers: false,
             has_patterns: false,
@@ -441,8 +538,13 @@ impl<'a, 'input> References<'a, 'input> {
             unsure: false,
             marks_round: false,
             svgs: 0,
-            radii: Radii::default(),
+            has_middle: false,
+            digits: 0,
+            percent_digits: 0,
+            unread: 0,
+            last_read: 0,
             inherits: false,
+            inherits_group: false,
             has_uses: false,
             has_trefs: false,
             has_images: false,
@@ -467,6 +569,7 @@ impl<'a, 'input> References<'a, 'input> {
                 this.add_ids(node);
             }
         }
+        this.has_styles = !sheets.styles.is_empty();
         this
     }
 
@@ -494,12 +597,16 @@ impl<'a, 'input> References<'a, 'input> {
                 self.resources.push(Resource {
                     kind,
                     node,
+                    place: self.resources.len() as u32,
                     id: first as u32,
                     counted: false,
                     again: 0,
-                    is_styled: false,
+                    made: 0,
+                    named: 0,
+                    is_middle: false,
                     is_read: false,
                     cached: false,
+                    copied: false,
                     href: None,
                 });
                 id.resource = self.resources.len() as u32;
@@ -587,11 +694,16 @@ impl<'a, 'input> References<'a, 'input> {
 
     /// What the stylesheets may name.
     pub(super) fn styled(&mut self, styles: &[Node<'_, '_>]) -> Styled {
-        let mut names = Vec::new();
+        let mut count = 0;
         let mut inherits = false;
-        for (sheet, &style) in styles.iter().enumerate() {
+        for &style in styles {
             let text = style_text(style);
-            if !self.sheet_names(&text, sheet as u32, &mut names) {
+            let is_read = self.sheet_names(&text, |of, at| {
+                count += u64::from(of.named == 0);
+                of.named += 1;
+                of.is_middle |= of.kind == ResourceKind::Marker && !is_at_end(&text, at);
+            });
+            if !is_read {
                 return Styled::Unknown;
             }
             inherits |= may_inherit(&text);
@@ -605,54 +717,47 @@ impl<'a, 'input> References<'a, 'input> {
             if (self.resources.iter()).any(|of| of.kind == ResourceKind::Filter) {
                 return Styled::Unknown;
             }
-            let all = 0..self.resources.len() as u32;
-            let name = |resource| SheetName::new(0, resource, 0, true);
-            names = all.map(name).collect();
+            for of in &mut self.resources {
+                (of.named, of.is_middle) = (1, true);
+            }
+            count = self.resources.len() as u64;
         }
-        let mut count = 0;
-        for name in &names {
-            let of = &mut self.resources[name.resource as usize];
-            count += u64::from(!std::mem::replace(&mut of.is_styled, true));
-        }
-        if names.is_empty() {
+        if count == 0 {
             return Styled::Nothing;
         }
-        Styled::Drawn {
-            names,
-            count,
-            inherits,
-        }
+        Styled::Drawn { count, inherits }
     }
 
-    /// Finds the rules that the `names` of the `styles` are in, and what these
-    /// may be for. It is told by the names in the selectors, not where these are
-    /// combined, so it may be more than is so. This is for resources whose content
-    /// is counted already: others are not drawn. Returns how many resources are
-    /// named for what a resource draws, or for one.
-    pub(super) fn reach(&mut self, styles: &[Node<'_, '_>], names: &mut [SheetName]) -> u64 {
-        let found = self.found();
-        let (mut rule, mut next) = (0, 0);
-        for (sheet, &style) in styles.iter().enumerate() {
-            let start = next;
-            while names.get(next).is_some_and(|it| it.rule == sheet as u32) {
-                next += 1;
-            }
-            let names = &mut names[start..next];
+    /// The names in the stylesheets `texts` in their order, with the rules that these
+    /// are in. Those that a later rule takes the place of are no longer
+    /// [`named`](Resource::named).
+    pub(super) fn rules<'t>(&mut self, texts: &'t [Cow<'_, str>]) -> Rules<'t> {
+        let count = self.resources.iter().map(|of| of.named as usize).sum();
+        let mut names = Vec::with_capacity(count);
+        let mut rules = Vec::with_capacity(count + 1);
+        rules.push(None);
+        for text in texts {
+            let start = names.len();
+            self.sheet_names(text, |of, at| {
+                names.push(SheetName {
+                    at: at as u32,
+                    resource: of.place,
+                    rule: 0,
+                    reach: Reach::None,
+                    matched: Matched::default(),
+                });
+            });
+            let names = &mut names[start..];
             if names.is_empty() {
                 continue;
             }
-            for name in &mut *names {
-                name.reach = Reach::None;
-            }
-            let text = style_text(style);
             let mut at = 0;
             // What follows the last of them is not read.
             let mut is_done = false;
             // The selectors of the rule before, its declarations, and its name with
             // the place in these.
             let mut before: Option<(&str, &str, usize, usize)> = None;
-            let is_read = each_rule(&text, |selectors, declarations| {
-                rule += 1;
+            let is_read = each_rule(text, |selectors, declarations| {
                 while names.get(at).is_some_and(|it| it.at() < declarations.start) {
                     at += 1;
                 }
@@ -676,114 +781,283 @@ impl<'a, 'input> References<'a, 'input> {
                 if at == first + 1 {
                     before = Some((selectors, own, first, place));
                 }
-                let reach = found.reach(selectors);
                 for name in &mut names[first..at] {
-                    let kind = self.resources[name.resource as usize].kind;
-                    name.reach = reach.of(kind);
-                    name.rule = rule;
+                    (name.reach, name.rule) = (Reach::Resource, rules.len() as u32);
                 }
+                rules.push(Some(selectors));
                 is_done = at == names.len();
                 !is_done
             });
             if !is_read && !is_done {
                 // Any of them may be in one value.
-                rule += 1;
                 for name in names {
-                    (name.reach, name.rule) = (Reach::Resource, rule);
+                    (name.reach, name.rule) = (Reach::Resource, rules.len() as u32);
                 }
+                rules.push(None);
             }
         }
-        let mut count = 0;
-        for name in names {
-            if name.reach >= Reach::Drawn {
-                let of = &mut self.resources[name.resource as usize];
-                count += u64::from(std::mem::replace(&mut of.is_styled, false));
-            }
+        for of in &mut self.resources {
+            of.named = 0;
         }
-        count
+        let mut left = 0;
+        for name in names.iter().filter(|name| name.reach != Reach::None) {
+            let of = &mut self.resources[name.resource as usize];
+            left += u64::from(of.named == 0);
+            of.named += 1;
+        }
+        Rules {
+            names,
+            selectors: rules,
+            left,
+        }
     }
 
-    /// What the resources whose content is counted hold.
-    fn found(&mut self) -> Found {
-        let mut found = Found::new(self.doc.descendants().len());
-        // For a time linear in the document. A small one may look at more.
-        let mut left = self.doc.descendants().len() + 256;
-        let mut around = None;
-        let mut targets = Vec::new();
-        for index in 0..self.resources.len() {
-            if !self.is_whole(index) {
+    /// The names of `rules`, which are of so many bytes, with what these may be for.
+    /// It is told by the names in the selectors, not
+    /// where these are combined, so it may be more than is so. This is for
+    /// resources whose content is counted already: others are not drawn. `uses` are
+    /// all `<use>` elements, and `drawn` is how many elements the document draws.
+    /// Returns also how many resources are named for what a resource draws, or for
+    /// one.
+    pub(super) fn reach(
+        &mut self,
+        rules: Rules<'_>,
+        length: usize,
+        uses: &[Node<'a, 'input>],
+        drawn: u32,
+    ) -> (Vec<SheetName>, u64) {
+        let Rules {
+            mut names,
+            selectors: rules,
+            ..
+        } = rules;
+        let mut found = Found::new(length, names.len());
+        // An element may get what a rule names for the one around it.
+        let is_told = !self.inherits_group;
+        if is_told {
+            let mut last = None;
+            for name in names.iter().filter(|name| name.reach != Reach::None) {
+                let selectors = rules[name.rule as usize];
+                if let Some(asked) = selectors
+                    && last != selectors
+                {
+                    found.ask(asked);
+                }
+                last = selectors;
+            }
+            let is_passed_on = names.iter().any(|name| {
+                let kind = self.resources[name.resource as usize].kind;
+                matches!(kind, ResourceKind::Marker | ResourceKind::Pattern)
+            });
+            self.find(&mut found, uses, is_passed_on, drawn);
+        }
+        let mut nested = 0;
+        // Of the rule that was looked at last.
+        let mut last = (0, None);
+        let mut told = (Reached::ALL, Matched::ANY);
+        for name in &mut names {
+            if name.reach == Reach::None {
                 continue;
             }
-            let resource = self.resources[index].node;
-            // Most resources are next to each other.
-            let parent = resource.parent();
-            if std::mem::replace(&mut around, parent) != parent {
-                for node in resource.ancestors().skip(1).filter(Node::is_element) {
-                    if !found.add(node, Place::Around, &mut left) {
-                        return Found::all();
-                    }
+            if last.0 != name.rule {
+                let selectors = rules[name.rule as usize].filter(|_| is_told);
+                if selectors.is_none() || last.1 != selectors {
+                    let reach = selectors.map(|selectors| found.reach(selectors));
+                    told = reach.unwrap_or((Reached::ALL, Matched::ANY));
+                }
+                last = (name.rule, selectors);
+            }
+            let of = &mut self.resources[name.resource as usize];
+            (name.reach, name.matched) = (told.0.of(of.kind), told.1);
+            if name.reach >= Reach::Drawn {
+                nested += u64::from(std::mem::take(&mut of.named) > 0);
+            }
+        }
+        (names, nested)
+    }
+
+    /// Finds the elements that have what the selectors ask for, and what of them is
+    /// in the resources whose content is counted.
+    /// `is_passed_on` says that a rule names a marker or a pattern, and `drawn` how
+    /// many elements the document draws.
+    fn find(&self, found: &mut Found, uses: &[Node<'a, 'input>], is_passed_on: bool, drawn: u32) {
+        let signs = found.signs;
+        if signs == 0 {
+            return;
+        }
+        let range = |node: Node<'_, '_>| {
+            let start = node.id().get_usize();
+            start..start + node.descendants().len()
+        };
+        // What is drawn through a reference, and what is so in a resource.
+        // Each of the copies has the shapes that one of them expands to. It may not
+        // have all elements: a resource that is cached counts for the first only.
+        let mut least = drawn;
+        let mut copied = Vec::new();
+        let has_copies = !uses.is_empty() || self.has_images;
+        for id in self.ids.iter().filter(|_| has_copies) {
+            for how in [Expanded::Drawn, Expanded::InText] {
+                let place = id.known[how as usize] as usize;
+                if place > 0
+                    && let Some(node) = self.doc.get_node(id.node)
+                {
+                    let known = self.known.get(place - 1).map_or(1, |known| known.shapes);
+                    least = least.min(known.max(1));
+                    copied.push(range(node));
                 }
             }
-            targets.clear();
-            targets.push(resource);
-            let mut next = 0;
-            while let Some(&target) = targets.get(next) {
-                next += 1;
-                if next > 1 {
-                    // It is matched where it is written, and an image inherits there.
-                    for node in target.ancestors().skip(1).filter(Node::is_element) {
-                        if !found.add(node, Place::Around, &mut left) {
-                            return Found::all();
-                        }
-                    }
+        }
+        let mut starts: Vec<_> = copied.iter().map(|it| it.start).collect();
+        let copied = Ranges::of(copied);
+        let mut copies = u64::from(drawn / least.max(1));
+        let mut whole = Vec::with_capacity(self.resources.len());
+        for index in 0..self.resources.len() {
+            if self.is_whole(index) {
+                whole.push(range(self.resources[index].node));
+            }
+        }
+        starts.extend(whole.iter().map(|it| it.start));
+        // An image can only be in a filter, and draws what is written elsewhere.
+        let mut inside = Ranges::of(whole);
+        if !copied.0.is_empty() {
+            let is_inside = |node: &&Node<'_, '_>| inside.meets(&range(**node)).0;
+            let is_in_resource = self.has_images || uses.iter().any(|node| is_inside(&node));
+            // With all of them drawn once, an element is drawn where it is written
+            // and at most once by each.
+            if !is_in_resource && !uses.iter().any(|node| copied.meets(&range(*node)).0) {
+                copies = copies.min(uses.len() as u64 + 1);
+            }
+            if is_in_resource {
+                inside = Ranges::of(inside.0.into_iter().chain(copied.0.clone()).collect());
+            }
+        }
+        let copies = Matched {
+            elements: copies,
+            ..Matched::ANY
+        };
+        let has_entities = is_passed_on && has_entities(self.doc);
+        let look = |node: Node<'_, '_>| {
+            let own = range(node);
+            let mut places = 0;
+            if ResourceKind::of(node.tag_name().name()).is_some() {
+                places |= Place::Resource.bit();
+            }
+            let (is_inside, is_around) = inside.meets(&own);
+            if is_inside {
+                places |= Place::Drawn.bit();
+            }
+            // Where it is only matters if what is in it gets the value too.
+            if is_around || !is_passed_on {
+                places |= Place::Around.bit();
+            }
+            let matched = if copied.meets(&own).0 {
+                copies
+            } else if is_passed_on {
+                self.drawn_with(node, own.len() as u64, has_entities)
+            } else {
+                Matched::ONE
+            };
+            Key { places, matched }
+        };
+        // What was found of the last element: most that have one class asked for
+        // have the others too.
+        let mut last = (None, Key::default());
+        let mut add = |node: Node<'_, '_>, sign, name: &[u8]| {
+            if let Some(key) = found.key(sign, name) {
+                if last.0 != Some(node.id()) {
+                    last = (Some(node.id()), look(node));
                 }
-                for node in target.descendants() {
-                    if !node.is_element() {
-                        left -= 1;
-                        if left == 0 {
-                            return Found::all();
-                        }
-                        continue;
+                key.places |= last.1.places;
+                key.matched.add(last.1.matched);
+            }
+        };
+        let mut add_classes = |node: Node<'_, '_>| {
+            for class in node.attributes().filter(|it| it.name() == "class") {
+                for class in class.value().as_bytes().split(u8::is_ascii_whitespace) {
+                    add(node, b'.', class);
+                }
+            }
+        };
+        if signs & sign_bit(b'.') != 0 {
+            for &id in &self.classed {
+                if let Some(node) = self.doc.get_node(id) {
+                    add_classes(node);
+                }
+            }
+            // What is around a resource, or around what is copied, may not have been
+            // read, as a `<defs>` in another resource.
+            let mut seen = Vec::new();
+            let mut last = None;
+            for &start in &starts {
+                let node = self.doc.get_node(NodeId::from(start as u32));
+                let parent = node.and_then(|node| node.parent());
+                if std::mem::replace(&mut last, parent) == parent {
+                    continue;
+                }
+                if seen.is_empty() {
+                    seen = vec![false; self.doc.descendants().len()];
+                }
+                for around in parent.iter().flat_map(|node| node.ancestors()) {
+                    if std::mem::replace(&mut seen[around.id().get_usize()], true) {
+                        break;
                     }
-                    let place = if ResourceKind::of(node.tag_name().name()).is_some() {
-                        Place::Resource
-                    } else {
-                        Place::Drawn
-                    };
-                    if !found.add(node, place, &mut left) {
-                        return Found::all();
+                    add_classes(around);
+                }
+            }
+        }
+        if signs & sign_bit(b'#') != 0 {
+            for id in &self.ids {
+                if let Some(node) = self.doc.get_node(id.node) {
+                    add(node, b'#', id.id.as_bytes());
+                }
+            }
+        }
+        if signs & sign_bit(0) != 0 {
+            for node in self.doc.descendants().filter(Node::is_element) {
+                add(node, 0, node.tag_name().name().as_bytes());
+            }
+        }
+        if signs & (sign_bit(b'[') | sign_bit(b'=')) != 0 {
+            for node in self.doc.descendants() {
+                for attribute in node.attributes() {
+                    if signs & sign_bit(b'[') != 0 {
+                        add(node, b'[', attribute.name().as_bytes());
                     }
-                    let tag = node.tag_name().name();
-                    let is_image = tag == "feImage";
-                    if !is_image && tag != "use" {
-                        continue;
-                    }
-                    let named = href(node, tag).map(|id| self.named(id));
-                    let place = named.map_or(0, |of| if is_image { of.last() } else { of.first });
-                    let target = place.checked_sub(1).and_then(|place| self.target(place));
-                    if let Some(target) = target
-                        && !targets.contains(&target)
-                    {
-                        if targets.len() > 16 {
-                            return Found::all();
-                        }
-                        targets.push(target);
+                    if signs & sign_bit(b'=') != 0 {
+                        add(node, b'=', attribute.value().as_bytes());
                     }
                 }
             }
         }
-        found
     }
 
-    /// Adds the resources that the stylesheet `text` may name to `names`.
-    /// `false` if it has more than are looked for. It is not read as CSS: what
-    /// looks like a value counts anywhere.
-    fn sheet_names(&mut self, text: &str, sheet: u32, names: &mut Vec<SheetName>) -> bool {
+    /// What is drawn with the element `node` that holds so many nodes, if no
+    /// reference copies it.
+    fn drawn_with(&self, node: Node<'_, '_>, nodes: u64, has_entities: bool) -> Matched {
+        let is_copying = self.has_uses && (nodes > 1 || node.tag_name().name() == "use");
+        Matched {
+            elements: 1,
+            around: if is_copying { u64::MAX } else { nodes },
+            // A shape has no more than the bytes it is written with, but for a short
+            // `<rect/>`, and an entity.
+            vertices: if is_copying || has_entities {
+                u64::MAX
+            } else {
+                2 * node.range().len() as u64
+            },
+        }
+    }
+
+    /// Calls `f` with each resource that the stylesheet `text` may name, and the
+    /// place after the `#`. `false` if it has more than are looked for. It is not
+    /// read as CSS: what looks like a value counts anywhere.
+    fn sheet_names(&mut self, text: &str, mut f: impl FnMut(&mut Resource<'_, '_>, usize)) -> bool {
         let bytes = text.as_bytes();
         let is_hash = |byte| byte == b'#';
         let mut at = 0;
         loop {
             // A font in the sheet has none in all its text.
+            at = skip::<128>(bytes, at, is_hash);
             at = skip::<16>(bytes, at, is_hash);
             let Some(next) = bytes[at..].iter().position(|&byte| is_hash(byte)) else {
                 break;
@@ -793,13 +1067,7 @@ impl<'a, 'input> References<'a, 'input> {
                 Mention::None => {}
                 Mention::Id(id) => {
                     if let Some(resource) = self.last(id) {
-                        if names.is_empty() {
-                            names.reserve(FEW);
-                        }
-                        // The sheet stands for the rule until that is known.
-                        let kind = self.resources[resource as usize].kind;
-                        let is_middle = kind == ResourceKind::Marker && !is_at_end(text, at);
-                        names.push(SheetName::new(at as u32, resource, sheet, is_middle));
+                        f(&mut self.resources[resource as usize], at);
                     }
                 }
                 Mention::Long => return false,
@@ -921,15 +1189,28 @@ impl<'a, 'input> References<'a, 'input> {
         !self.unsure && !(self.inherits && self.has_uses)
     }
 
-    /// What large round shapes make more than was counted.
-    pub(super) fn rounds(&self) -> Rounds {
-        let Radii { even, any, percent } = self.radii;
-        if !self.marks_round || even.max(any).max(percent) == 0.0 {
-            return Rounds {
-                vertices: 1,
-                all: 1,
-            };
+    /// What large round shapes make more than was counted: by the largest radius
+    /// if that is known, or by each of them if it `is_told` to look.
+    pub(super) fn rounds(&self, is_told: bool) -> Rounds {
+        if !self.marks_round {
+            return Rounds::NONE;
         }
+        let mut radii = Radii::default();
+        if is_told {
+            for node in self.doc.descendants() {
+                radii.read(node);
+            }
+        } else {
+            let above = |digits: u32| 10f64.powi(digits as i32);
+            radii.any = above(self.digits);
+            if self.percent_digits > 0 {
+                radii.percent = above(self.percent_digits);
+            }
+            for node in self.doc.descendants().take(self.unread + 1) {
+                radii.read(node);
+            }
+        }
+        let Radii { even, any, percent } = radii;
         let of_side = if percent > 0.0 {
             percent / 100.0 * self.most_side()
         } else {
@@ -956,30 +1237,6 @@ impl<'a, 'input> References<'a, 'input> {
         most_side(std::iter::once(self.doc.root_element()))
     }
 
-    /// Reads the radius `value` of `node`, for the most of all.
-    #[inline(always)]
-    fn read_radius(&mut self, node: Node<'_, '_>, value: &str, is_circle: bool) {
-        match digits(value) {
-            Some(radius) if is_circle && is_near(node, radius) => {
-                self.radii.even = self.radii.even.max(radius);
-            }
-            Some(radius) => self.radii.any = self.radii.any.max(radius),
-            None => self.read_odd_radius(node, value, is_circle),
-        }
-    }
-
-    #[inline(never)]
-    fn read_odd_radius(&mut self, node: Node<'_, '_>, value: &str, is_circle: bool) {
-        let radii = &mut self.radii;
-        if let Some(percent) = value.strip_suffix('%').and_then(number) {
-            radii.percent = radii.percent.max(percent.abs());
-        } else if is_circle && number(value).is_some_and(|radius| is_near(node, radius)) {
-            radii.even = radii.even.max(most_points(value, None));
-        } else {
-            radii.any = radii.any.max(most_points(value, None));
-        }
-    }
-
     /// Whether the content of the resource is known, all of it.
     pub(super) fn is_whole(&self, index: usize) -> bool {
         let Resource { id, .. } = self.resources[index];
@@ -990,6 +1247,11 @@ impl<'a, 'input> References<'a, 'input> {
     /// See [`ResourceKind::cached`].
     pub(super) fn is_cached(&mut self, index: usize) -> bool {
         self.read_resource(index).cached
+    }
+
+    /// See [`ResourceKind::copied`].
+    pub(super) fn is_copied(&mut self, index: usize) -> bool {
+        self.read_resource(index).copied
     }
 
     /// The resource of the same kind the `href` of a resource names, whose
@@ -1005,6 +1267,7 @@ impl<'a, 'input> References<'a, 'input> {
             let resource = &mut self.resources[index];
             resource.is_read = true;
             resource.cached = kind.cached(node);
+            resource.copied = kind.copied(node);
             resource.href = linked;
         }
         &self.resources[index]
@@ -1126,14 +1389,44 @@ impl<'a, 'input> References<'a, 'input> {
             return element;
         }
         let start = self.value_links.len();
+        if self.has_markers {
+            self.last_read = self.last_read.max(node.id().get_usize());
+        }
         let length = self.read_values(node, None);
         if self.has_markers {
             element.vertices = vertex_bound(tag, length);
             self.most_vertices = self.most_vertices.max(element.vertices);
-            self.svgs += u32::from(tag == "svg");
+            if element.vertices == 0 {
+                self.svgs += u32::from(tag == "svg");
+            }
         }
         element.values = Span::since(start, &self.value_links);
         element
+    }
+
+    /// Reads a radius of `node`, for the largest one.
+    #[inline(always)]
+    fn read_radius(&mut self, node: Node<'_, '_>, value: &str) {
+        if is_plain_number(value.as_bytes()) {
+            self.digits = self.digits.max(value.len() as u32);
+        } else {
+            self.read_odd_radius(node, value);
+        }
+    }
+
+    #[inline(never)]
+    fn read_odd_radius(&mut self, node: Node<'_, '_>, value: &str) {
+        let plain = |unit| {
+            let number = value.strip_suffix(unit)?;
+            is_plain_number(number.as_bytes()).then_some(number.len() as u32)
+        };
+        if let Some(digits) = plain("%") {
+            self.percent_digits = self.percent_digits.max(digits);
+        } else if let Some(digits) = plain("px") {
+            self.digits = self.digits.max(digits);
+        } else {
+            self.unread = self.unread.max(node.id().get_usize());
+        }
     }
 
     /// Adds the values of `node` that name a resource to `value_links`. Every
@@ -1143,27 +1436,50 @@ impl<'a, 'input> References<'a, 'input> {
     /// Returns the length of its path data or points.
     #[inline(always)]
     fn read_values(&mut self, node: Node<'a, 'input>, mut kept: Option<&mut Kept>) -> usize {
-        let mut styled = false;
+        let (mut styled, mut classed) = (false, false);
         let mut length = 0;
         for attribute in node.attributes() {
             let name = attribute.name();
-            if name == "style" {
-                styled = true;
-            } else if matches!(name.as_bytes(), b"d" | b"points") {
-                length = length.max(attribute.value().len());
-            } else if matches!(name.as_bytes(), [b'r'] | [b'r', b'x' | b'y']) {
-                // Most are small: it takes less to see that than to read them.
-                if self.has_markers && !is_small(attribute.value()) {
-                    self.read_radius(node, attribute.value(), name.len() == 1);
+            // As bytes, what a name is is found by its length.
+            let property = match name.as_bytes() {
+                b"d" | b"points" => {
+                    length = length.max(attribute.value().len());
+                    continue;
                 }
-            } else if let Some(property) = Property::of(name)
-                && is_read(&attribute)
-            {
+                b"r" | b"rx" | b"ry" => {
+                    if self.has_middle && self.has_markers {
+                        self.read_radius(node, attribute.value());
+                    }
+                    continue;
+                }
+                b"cx" | b"cy" => continue,
+                b"style" => {
+                    styled = true;
+                    continue;
+                }
+                b"class" => {
+                    classed = true;
+                    continue;
+                }
+                _ => Property::of(name),
+            };
+            if let Some(property) = property {
+                // Most are a color, which names nothing.
+                let is_color = attribute.value().starts_with('#') && property != Property::Filter;
+                if is_color && kept.is_none() || !is_read(&attribute) {
+                    continue;
+                }
                 let value = self.value(node, property, attribute.value(), false);
                 if let Some(kept) = kept.as_mut().and_then(|k| k.get_mut(property as usize)) {
                     kept.get_or_insert(value);
                 }
             }
+        }
+        if classed && self.has_styles {
+            if self.classed.is_empty() {
+                self.classed.reserve(64);
+            }
+            self.classed.push(node.id());
         }
         if styled {
             self.read_styles(node, kept);
@@ -1243,6 +1559,10 @@ impl<'a, 'input> References<'a, 'input> {
     }
 
     fn link(&mut self, id: &str, property: Property) {
+        if property == Property::MarkerMid && !self.has_middle {
+            self.has_middle = true;
+            self.unread = self.last_read;
+        }
         if let Some(resource) = self.resource(id, property.kind()) {
             self.links.push(Link {
                 resource,
@@ -1255,6 +1575,7 @@ impl<'a, 'input> References<'a, 'input> {
     fn inherited(&mut self, node: Node<'a, 'input>, property: Property) -> Value {
         let index = property as usize;
         self.inherits |= index < Property::INHERITED;
+        self.inherits_group |= index < Property::Fill as usize;
         let Some(parent) = node.parent_element() else {
             return Value::default();
         };
@@ -1339,18 +1660,51 @@ fn vertex_bound(tag: &str, length: usize) -> u32 {
 /// quarter, as what a quarter is can be rounded up, and the sides of a `<rect>`.
 pub(super) const ROUND_VERTICES: u32 = 12;
 
-/// Whether `value`, a radius, surely is less than 180. Up to there, [`curves`]
-/// says two for any shape.
+/// The radius up to which [`curves`] says two for any shape.
+const SMALL: u32 = 180;
+
+/// Whether `value`, a radius, surely is at most [`SMALL`].
 fn is_small(value: &str) -> bool {
-    let is_digit = u8::is_ascii_digit;
-    match value.as_bytes() {
-        [a] => is_digit(a),
-        [a, b] => is_digit(a) && (is_digit(b) || *b == b'.'),
-        [b'1', b'0'..=b'7', c] => is_digit(c),
-        [a, b'.', rest @ ..] => is_digit(a) && rest.iter().all(is_digit),
-        [a, b, b'.', rest @ ..] => is_digit(a) && is_digit(b) && rest.iter().all(is_digit),
-        _ => false,
+    whole(value).is_some_and(|(_, most)| most <= SMALL)
+}
+
+/// Whether `value` surely is less than a power of ten with so many zeros as it has
+/// characters, or no number at all: it has few, none of them of a unit or an
+/// exponent. Most radii of a document with middle markers are read by this alone.
+#[inline(always)]
+fn is_plain_number(value: &[u8]) -> bool {
+    let all = match *value {
+        [a] => a.into(),
+        [a, b] => (a | b).into(),
+        [a, b, c] => (a | b | c).into(),
+        [a, b, c, d, ..] if value.len() <= 8 => {
+            let last = value.last_chunk().copied().unwrap_or_default();
+            u32::from_le_bytes([a, b, c, d]) | u32::from_le_bytes(last)
+        }
+        _ => return false,
+    };
+    // Letters have these bits. A `%`, or a space after it, is below the point.
+    all & 0xc0c0_c0c0 == 0 && value.last().is_some_and(|&last| last >= b'.')
+}
+
+/// The whole numbers around `value`, if it is a few digits, maybe with a fraction
+/// or in `px`, as most lengths are: that takes less than to parse any.
+#[inline]
+fn whole(value: &str) -> Option<(u32, u32)> {
+    let bytes = value.as_bytes();
+    let bytes = bytes.strip_suffix(b"px").unwrap_or(bytes);
+    let mut least = 0u32;
+    for (at, byte) in bytes.iter().enumerate() {
+        let digit = byte.wrapping_sub(b'0');
+        if digit <= 9 && at < 9 {
+            least = 10 * least + u32::from(digit);
+            continue;
+        }
+        let rest = &bytes[at + 1..];
+        let is_fraction = *byte == b'.' && at + rest.len() > 0;
+        return (is_fraction && rest.iter().all(u8::is_ascii_digit)).then_some((least, least + 1));
     }
+    (!bytes.is_empty()).then_some((least, least))
 }
 
 /// An upper bound on the vertices of a round shape, which may be large. `side`
@@ -1372,7 +1726,7 @@ pub(super) fn round_vertices(node: Node<'_, '_>, side: impl FnOnce() -> f64) -> 
 /// one if it is small, and more of a large one with the sixth root. A quarter can
 /// be rounded up to a little more, and to much more if it is not `is_even`.
 fn curves(radius: f64, is_even: bool) -> u32 {
-    if radius <= if is_even { 21_000.0 } else { 180.0 } {
+    if radius <= if is_even { 21_000.0 } else { SMALL.into() } {
         return 2;
     }
     let radius = radius.min(f32::MAX.into());
@@ -1410,8 +1764,12 @@ fn is_even(node: Node<'_, '_>) -> bool {
 fn is_near(node: Node<'_, '_>, radius: f64) -> bool {
     radius.is_finite()
         && node.attributes().all(|attribute| {
-            !matches!(attribute.name().as_bytes(), [b'c', b'x' | b'y'])
-                || number(attribute.value()).is_some_and(|center| center.abs() <= 1000.0 * radius)
+            !matches!(attribute.name().as_bytes(), [b'c', b'x' | b'y']) || {
+                let value = attribute.value();
+                let most = whole(value.strip_prefix('-').unwrap_or(value));
+                let center = most.map(|(_, most)| most.into()).or_else(|| number(value));
+                center.is_some_and(|center| center.abs() <= 1000.0 * radius)
+            }
         })
 }
 
@@ -1430,7 +1788,7 @@ fn radius(node: Node<'_, '_>, side: Option<f64>) -> f64 {
         b"ellipse" => radii().0,
         b"rect" => {
             let (rx, ry) = radii();
-            if rx <= 180.0 {
+            if rx <= SMALL.into() {
                 return rx;
             }
             // Not more than half a side.
@@ -1583,14 +1941,29 @@ pub(super) fn filter_iris(value: &str) -> impl Iterator<Item = &str> {
 
 /// Whether the word `inherit` may be in `bytes`: that takes several at a time.
 fn may_have_inherit(bytes: &[u8]) -> bool {
-    let has_word = bytes.windows(33).step_by(32).any(|near| {
+    // A font in a stylesheet takes longer, so more at once of that.
+    let long = bytes.len().saturating_sub(1) / 128 * 128;
+    has_nh::<128>(&bytes[..bytes.len().min(long + 1)]) || has_nh::<32>(&bytes[long..]) || {
+        let rest = &bytes[bytes.len().saturating_sub(1) / 32 * 32..];
+        rest.windows(2).any(|pair| pair == b"nh")
+    }
+}
+
+/// Whether there is an `nh` in the pairs that start in a whole chunk of `N`.
+#[inline(always)]
+fn has_nh<const N: usize>(bytes: &[u8]) -> bool {
+    let mut at = 0;
+    while let Some(near) = bytes.get(at..at + N + 1) {
         let pairs = near.iter().zip(&near[1..]);
-        0 != pairs.fold(0, |found, (&first, &second)| {
+        let found = pairs.fold(0, |found, (&first, &second)| {
             found | u8::from((first == b'n') & (second == b'h'))
-        })
-    });
-    let rest = &bytes[bytes.len().saturating_sub(1) / 32 * 32..];
-    has_word || rest.windows(2).any(|pair| pair == b"nh")
+        });
+        if found != 0 {
+            return true;
+        }
+        at += N;
+    }
+    false
 }
 
 /// Whether what looks like a value in the stylesheet `text` may be `inherit`,
@@ -1671,7 +2044,10 @@ fn is_at_end(text: &str, at: usize) -> bool {
 /// stylesheet, without those in an at-rule, which simplecss skips. `false` if it
 /// is one that may be read in another way, with a sign in a comment, an escape, a
 /// brace in a string or in parentheses, or if `f` is.
-fn each_rule(sheet: &str, mut f: impl FnMut(Range<usize>, Range<usize>) -> bool) -> bool {
+pub(super) fn each_rule(
+    sheet: &str,
+    mut f: impl FnMut(Range<usize>, Range<usize>) -> bool,
+) -> bool {
     let bytes = sheet.as_bytes();
     let mut quote = None;
     let mut parentheses = 0;
@@ -1735,8 +2111,13 @@ fn each_rule(sheet: &str, mut f: impl FnMut(Range<usize>, Range<usize>) -> bool)
                 if parentheses != 0 || end < 1 || bytes.get(end - 1..=end) != Some(b"*/") {
                     return false;
                 }
-                if open.is_none() && bytes[start..at - 2].trim_ascii().is_empty() {
-                    start = end + 1;
+                if open.is_none() {
+                    // The next comment does not look at these spaces again.
+                    let before = &bytes[start..at - 2];
+                    start += before.len() - before.trim_ascii_start().len();
+                    if start == at - 2 {
+                        start = end + 1;
+                    }
                 }
                 at = end + 1;
                 comment = at;
@@ -1773,16 +2154,6 @@ fn end_of_at_rule(rule: &[u8]) -> Option<usize> {
 }
 
 impl SheetName {
-    fn new(at: u32, resource: u32, rule: u32, is_middle: bool) -> Self {
-        Self {
-            at,
-            resource,
-            rule,
-            reach: Reach::Resource,
-            is_middle,
-        }
-    }
-
     fn at(&self) -> usize {
         self.at as usize
     }
@@ -1816,14 +2187,63 @@ enum Place {
     Resource,
 }
 
-/// The tags, classes and ids of the elements that resources draw, of the
-/// resources, and of those around them, by a hash: some may have the same.
+/// Ranges of [`NodeId`]s, apart from each other and in order.
+struct Ranges(Vec<Range<usize>>);
+
+impl Ranges {
+    fn of(mut all: Vec<Range<usize>>) -> Self {
+        all.sort_unstable_by_key(|range| range.start);
+        // Of elements, one is in the other if they meet.
+        all.dedup_by(|next, last| next.start < last.end);
+        Self(all)
+    }
+
+    /// Whether the `range` of an element is in one of them, and whether one of them
+    /// is in it, but not all of it.
+    #[inline]
+    fn meets(&self, range: &Range<usize>) -> (bool, bool) {
+        let next = self.0.partition_point(|it| it.start <= range.start);
+        let is_inside = next > 0 && range.start < self.0[next - 1].end;
+        let is_around = self.0.get(next).is_some_and(|it| it.start < range.end);
+        (is_inside, is_around)
+    }
+}
+
+/// The tags, classes and ids that selectors ask for, with what has them.
 struct Found {
-    /// By the hash: a bit for each [`Place`] that something with it is in. Empty
-    /// if any may be anywhere.
-    places: Vec<u8>,
-    /// Whether an element inherits by the word.
-    inherits: bool,
+    /// By a hash, which some may share: the place in `keys`, 0 for none.
+    places: Vec<u32>,
+    keys: Vec<Key>,
+    /// The [`sign_bit`] of each.
+    signs: u8,
+    /// A bit for the length and the last byte of each, to tell most others.
+    lasts: u64,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Key {
+    /// A bit for each [`Place`] that an element with it is in.
+    places: u8,
+    matched: Matched,
+}
+
+impl Key {
+    const ANY: Self = Self {
+        places: Reached::ALL.0,
+        matched: Matched::ANY,
+    };
+}
+
+/// For a class, an id, an attribute, a value of one or a tag, by the sign before
+/// it.
+fn sign_bit(sign: u8) -> u8 {
+    match sign {
+        b'.' => 1,
+        b'#' => 2,
+        b'[' => 4,
+        b'=' => 8,
+        _ => 16,
+    }
 }
 
 /// What a rule may be for, by what its selectors ask for.
@@ -1854,19 +2274,15 @@ impl Place {
 }
 
 impl Found {
-    /// For a document of so many nodes.
-    fn new(nodes: usize) -> Self {
-        let size = (4 * nodes).next_power_of_two().clamp(256, 1 << 16);
+    /// For stylesheets of so many bytes that name so many resources.
+    fn new(length: usize, names: usize) -> Self {
+        let mut keys = Vec::with_capacity(names + 1);
+        keys.push(Key::default());
         Self {
-            places: vec![0; size],
-            inherits: false,
-        }
-    }
-
-    fn all() -> Self {
-        Self {
-            places: Vec::new(),
-            inherits: true,
+            places: vec![0; length.next_power_of_two().clamp(64, 1 << 16)],
+            keys,
+            signs: 0,
+            lasts: 0,
         }
     }
 
@@ -1881,122 +2297,162 @@ impl Found {
         (mix(all, rest) >> 32) as usize & (self.places.len() - 1)
     }
 
-    /// Adds what `node` has, for as many steps as are `left`. `false` if these are
-    /// too few.
-    fn add(&mut self, node: Node<'_, '_>, place: Place, left: &mut usize) -> bool {
-        let mut add = |sign, name: &str| {
-            let slot = self.slot(sign, name.as_bytes());
-            self.places[slot] |= place.bit();
-        };
-        let tag = node.tag_name().name();
-        add(0, tag);
-        let attributes = node.attributes();
-        let mut read = 1 + tag.len() / 64 + attributes.len() / 16;
-        let mut inherits = false;
-        for attribute in attributes {
-            let value = attribute.value();
-            match attribute.name() {
-                "class" => {
-                    value.split_ascii_whitespace().for_each(|it| add(b'.', it));
-                    read += value.len() / 64;
-                }
-                "id" => {
-                    add(b'#', value);
-                    read += value.len() / 64;
-                }
-                "style" => {
-                    inherits |= may_have_inherit(value.as_bytes());
-                    read += value.len() / 64;
-                }
-                // Who asks for what is in the resource looks for that.
-                "href" => read += value.len() / 64,
-                _ => inherits |= value == "inherit",
-            }
-        }
-        self.inherits |= inherits;
-        *left = left.saturating_sub(read);
-        *left > 0
+    fn last(name: &[u8]) -> u64 {
+        let last = name.last().map_or(0, |&last| usize::from(last));
+        1 << ((last + 5 * name.len()) % 64)
     }
 
-    /// What a rule with these `selectors` may be for.
-    fn reach(&self, selectors: &str) -> Reached {
-        // It may get what a rule names for one around it.
-        if self.inherits || self.places.is_empty() {
-            return Reached::ALL;
+    #[inline(always)]
+    fn key(&mut self, sign: u8, name: &[u8]) -> Option<&mut Key> {
+        if self.lasts & Self::last(name) == 0 {
+            return None;
         }
-        self.reach_of(selectors.as_bytes()).unwrap_or(Reached::ALL)
+        let place = self.places[self.slot(sign, name)];
+        (place > 0).then(|| &mut self.keys[place as usize])
     }
 
-    /// `None` for a sign that is not read here.
-    fn reach_of(&self, bytes: &[u8]) -> Option<Reached> {
-        let name_at = |at: usize| {
-            let is_name = |byte: &&u8| matches!(SELECTOR[usize::from(**byte)], Sign::Name);
-            let name = &bytes[at..];
-            &name[..name.iter().take_while(is_name).count()]
-        };
-        let mut all = 0;
-        // Whether there may be elements for what is before the last combinator,
-        // and where one is for the part after it, once that has begun.
-        let (mut is_around, mut part) = (true, None);
-        let mut is_after_space = false;
-        let mut at = 0;
-        while at <= bytes.len() {
-            let byte = *bytes.get(at).unwrap_or(&b',');
-            let sign = SELECTOR[usize::from(byte)];
-            if is_after_space && matches!(sign, Sign::Name | Sign::Key | Sign::Part) {
-                is_around &= part.take() != Some(0);
+    /// Adds what the `selectors` of a rule ask for, to look for that.
+    fn ask(&mut self, selectors: &str) {
+        let ask = |sign, name: &[u8]| {
+            let slot = self.slot(sign, name);
+            if self.places[slot] == 0 {
+                self.places[slot] = self.keys.len() as u32;
+                self.keys.push(Key::default());
             }
-            is_after_space &= matches!(sign, Sign::Space);
-            at += 1;
-            let places = match sign {
-                Sign::Space => {
-                    is_after_space = part.is_some();
-                    continue;
-                }
-                Sign::Name if part.is_some() => return None,
-                Sign::Name => {
-                    let name = name_at(at - 1);
-                    at += name.len() - 1;
-                    self.places[self.slot(0, name)]
-                }
-                Sign::Key => {
-                    let name = name_at(at);
-                    at += name.len();
-                    if name.is_empty() {
-                        return None;
-                    }
-                    self.places[self.slot(byte, name)]
-                }
-                Sign::Part => {
-                    match byte {
-                        b'*' if part.is_some() => return None,
-                        b'[' => at += attribute_part(&bytes[at..])?,
-                        b':' if name_at(at).is_empty() => return None,
-                        b':' => at += name_at(at).len(),
-                        _ => {}
-                    }
+            self.signs |= sign_bit(sign);
+            self.lasts |= Self::last(name);
+            Key::default()
+        };
+        reach_of(selectors.as_bytes(), ask);
+    }
+
+    /// What a rule with these `selectors` may be for, and how much of that is
+    /// drawn, going by one class, id or tag that each of them ends in.
+    fn reach(&self, selectors: &str) -> (Reached, Matched) {
+        let key = |sign, name: &[u8]| self.keys[self.places[self.slot(sign, name)] as usize];
+        let reached = reach_of(selectors.as_bytes(), key);
+        reached.unwrap_or((Reached::ALL, Matched::ANY))
+    }
+}
+
+/// [`Found::reach`] for what `key` tells of a class, an id or a tag. `None` for a
+/// sign that is not read here.
+fn reach_of(bytes: &[u8], mut key: impl FnMut(u8, &[u8]) -> Key) -> Option<(Reached, Matched)> {
+    let name_at = |at: usize| {
+        let is_name = |byte: &&u8| matches!(SELECTOR[usize::from(**byte)], Sign::Name);
+        let name = &bytes[at..];
+        &name[..name.iter().take_while(is_name).count()]
+    };
+    let mut all = 0;
+    // Whether there may be elements for what is before the last combinator,
+    // and where one is for the part after it, once that has begun.
+    let (mut is_around, mut part) = (true, None);
+    // How much is drawn with the part, if it is by a name.
+    let mut own = None;
+    let mut matched = Matched::default();
+    let mut is_after_space = false;
+    let mut at = 0;
+    while at <= bytes.len() {
+        let byte = *bytes.get(at).unwrap_or(&b',');
+        let sign = SELECTOR[usize::from(byte)];
+        if is_after_space && matches!(sign, Sign::Name | Sign::Key | Sign::Part) {
+            is_around &= part.take() != Some(0);
+            own = None;
+        }
+        is_after_space &= matches!(sign, Sign::Space);
+        at += 1;
+        let places = match sign {
+            Sign::Space => {
+                is_after_space = part.is_some();
+                continue;
+            }
+            Sign::Name if part.is_some() => return None,
+            Sign::Name => {
+                let name = name_at(at - 1);
+                at += name.len() - 1;
+                if matches!(bytes.get(at), Some(b'.' | b'#' | b'[')) {
+                    // What follows tells enough. Many may have the tag.
                     Reached::ALL.0
+                } else {
+                    let key = key(0, name);
+                    own = Some(key.matched);
+                    key.places
                 }
-                Sign::Combinator => {
-                    let places = part.take()?;
-                    // The one before is not around it.
-                    is_around = byte == b'+' || is_around && places != 0;
-                    continue;
+            }
+            Sign::Key => {
+                let name = name_at(at);
+                at += name.len();
+                if name.is_empty() {
+                    return None;
                 }
-                Sign::Comma => {
-                    let places = part.take()?;
-                    if is_around {
-                        all |= places;
+                let key = key(byte, name);
+                own = least(own, key.matched);
+                key.places
+            }
+            Sign::Part => {
+                match byte {
+                    b'*' if part.is_some() => return None,
+                    b':' if name_at(at).is_empty() => return None,
+                    b':' => {
+                        at += name_at(at).len();
+                        if let Some(inner) = bytes.get(at..).and_then(|it| it.strip_prefix(b"(")) {
+                            let is_plain =
+                                |byte: &&u8| matches!(SELECTOR[usize::from(**byte)], Sign::Name);
+                            let length = inner.iter().take_while(is_plain).count();
+                            if inner.get(length) != Some(&b')') {
+                                return None;
+                            }
+                            at += length + 2;
+                        }
                     }
-                    is_around = true;
-                    continue;
+                    b'[' => {
+                        let (name, start) = (name_at(at), at);
+                        at += attribute_part(&bytes[at..])?;
+                        let value = &bytes[start + name.len()..at - 1];
+                        // With another operator any value may be.
+                        let asked = match value.strip_prefix(b"=") {
+                            Some([b'"' | b'\'', value @ .., _]) => key(b'=', value),
+                            Some(value) => key(b'=', value),
+                            None if name.is_empty() => Key::ANY,
+                            None => key(b'[', name),
+                        };
+                        own = least(own, asked.matched);
+                        part = Some(part.unwrap_or(Reached::ALL.0) & asked.places);
+                        continue;
+                    }
+                    _ => {}
                 }
-                Sign::Other => return None,
-            };
-            part = Some(part.unwrap_or(Reached::ALL.0) & places);
-        }
-        Some(Reached(all))
+                Reached::ALL.0
+            }
+            Sign::Combinator => {
+                let places = part.take()?;
+                own = None;
+                // The one before is not around it.
+                is_around = byte == b'+' || is_around && places != 0;
+                continue;
+            }
+            Sign::Comma => {
+                let places = part.take()?;
+                if is_around {
+                    all |= places;
+                }
+                is_around = true;
+                matched.add(own.take().unwrap_or(Matched::ANY));
+                continue;
+            }
+            Sign::Other => return None,
+        };
+        part = Some(part.unwrap_or(Reached::ALL.0) & places);
     }
+    Some((Reached(all), matched))
+}
+
+/// The one of which less is drawn.
+fn least(one: Option<Matched>, other: Matched) -> Option<Matched> {
+    Some(
+        one.filter(|one| one.elements < other.elements)
+            .unwrap_or(other),
+    )
 }
 
 /// The length of the part of a selector that `bytes` begins with, after its `[`,
@@ -2298,12 +2754,10 @@ mod tests {
             let body = r#"<mask id="a"/><mask id="b"/><mask id="d)e"/>"#;
             let named = read(body, |references| {
                 let mut names = Vec::new();
-                let is_read = references.sheet_names(sheet, 0, &mut names);
-                let id = |name: &SheetName| {
-                    let node = references.resources[name.resource as usize].node;
-                    node.attribute("id").unwrap()
-                };
-                is_read.then(|| names.iter().map(id).collect::<Vec<_>>().join(" "))
+                let is_read = references.sheet_names(sheet, |of, _| {
+                    names.push(of.node.attribute("id").unwrap().to_owned());
+                });
+                is_read.then(|| names.join(" "))
             });
             assert_eq!(named.as_deref(), ids, "{sheet}");
         }
@@ -2355,16 +2809,26 @@ mod tests {
                 let id = references.resources[index].id;
                 references.set_known(id, Expanded::Content, Expansion::default());
             }
+            for node in references.doc.descendants() {
+                let element = references.element(node, node.tag_name().name(), false);
+                if let Target::Id(id) = element.target {
+                    references.set_known(id, Expanded::Drawn, Expansion::default());
+                }
+            }
             let nodes = references.doc.descendants();
             let styles: Vec<_> = nodes
                 .filter(|node| node.tag_name().name() == "style")
                 .collect();
-            let mut names = match references.styled(&styles) {
-                Styled::Nothing => Vec::new(),
-                Styled::Drawn { names, .. } => names,
-                Styled::Unknown => return None,
-            };
-            references.reach(&styles, &mut names);
+            if let Styled::Unknown = references.styled(&styles) {
+                return None;
+            }
+            let uses = references.doc.descendants();
+            let uses: Vec<_> = uses
+                .filter(|node| node.tag_name().name() == "use")
+                .collect();
+            let texts: Vec<_> = styles.iter().map(|&style| style_text(style)).collect();
+            let rules = references.rules(&texts);
+            let names = references.reach(rules, 0, &uses, 1).0;
             let names = names.iter().map(|name| {
                 let node = references.resources[name.resource as usize].node;
                 format!("{} {:?}", node.attribute("id").unwrap(), name.reach)
@@ -2422,13 +2886,18 @@ mod tests {
             ),
             (
                 &["path.in{mask:url(#a)}rect.in{mask:url(#b)}"],
-                "a Drawn, b Outside",
+                "a Drawn, b Drawn",
             ),
             // Any element, so resources too.
             (&["*{mask:url(#a)}"], "a Resource"),
             (&["g :first-child{mask:url(#a)}"], "a Resource"),
             (&["path:first-child{mask:url(#a)}"], "a Drawn"),
-            (&["g [class='a b']{mask:url(#a)}"], "a Resource"),
+            (&["g [class='a b']{mask:url(#a)}"], "a Outside"),
+            (
+                &["[class=in]{mask:url(#a)}path[class]{mask:url(#b)}[x]{clip-path:url(#c)}"],
+                "a Drawn, b Drawn, c Outside",
+            ),
+            (&["[id~=d]{mask:url(#a)}"], "a Resource"),
             (&[".x[y], text{mask:url(#a)}"], "a Outside"),
             // A later rule with the same selectors takes the place of one.
             (&["*{mask:url(#a)}*{mask:url(#b)}"], "a None, b Resource"),
@@ -2454,7 +2923,8 @@ mod tests {
             (&[".x[x,.in,y]{mask:url(#a)}"], "a Resource"),
             (&[".x[x=\"] .y[y\"]{mask:url(#a)}"], "a Resource"),
             (&["[x{mask:url(#a)}"], "a Resource"),
-            (&["text:lang(x){mask:url(#a)}"], "a Resource"),
+            (&["text:lang(x){mask:url(#a)}"], "a Outside"),
+            (&["text:lang('x'){mask:url(#a)}"], "a Resource"),
             // What follows the last name does not matter.
             (&[".x{mask:url(#a)}}"], "a Outside"),
             (
@@ -2550,6 +3020,7 @@ mod tests {
             (".a{b:c}/*}*/.d{e:f}", None),
             ("/**/.a{b:c}/**//**/.d{e:f}", Some(".a|b:c .d|e:f")),
             ("/**/**/.a{b:c}", Some("**/.a|b:c")),
+            (" /**/ .a/**/ {b:c}", Some(".a/**/ |b:c")),
             (".a{b:c/**/**/}", Some(".a|b:c/**/**/")),
             (".a{b:c\\}.d{e:f}}", None),
             (".a{b:'}.d{e:f'}", None),
@@ -2570,6 +3041,92 @@ mod tests {
                 "{sheet}"
             );
         }
+    }
+
+    #[test]
+    fn svg_references_read_radii() {
+        for (value, is_plain, around) in [
+            ("0", true, Some((0, 0))),
+            ("7", true, Some((7, 7))),
+            ("42", true, Some((42, 42))),
+            (".5", true, Some((0, 1))),
+            ("5.", true, Some((5, 6))),
+            ("120.5", true, Some((120, 121))),
+            ("12345678", true, Some((12_345_678, 12_345_678))),
+            ("120.12345678", false, Some((120, 121))),
+            ("4px", false, Some((4, 4))),
+            ("999999999", false, Some((999_999_999, 999_999_999))),
+            ("1234567890", false, None),
+        ] {
+            assert_eq!(is_plain_number(value.as_bytes()), is_plain, "{value}");
+            assert_eq!(whole(value), around, "{value}");
+        }
+        // Each of these may be more than its digits say, or is no number.
+        for value in [
+            "", "9%", "9% ", "1e9", "1e30", "-1e9", "5em", "\u{b2}", "9in", "px",
+        ] {
+            assert!(!is_plain_number(value.as_bytes()), "{value}");
+            assert_eq!(whole(value), None, "{value}");
+        }
+        // With a sign it is as long, and others are no number.
+        for value in ["-5", "+5", ".", "1.2.3", "1 2", "1/2"] {
+            assert!(is_plain_number(value.as_bytes()), "{value}");
+            assert_eq!(whole(value), None, "{value}");
+        }
+        // Each byte at each place.
+        for byte in 0..128u8 {
+            for length in 1..=8 {
+                for at in 0..length {
+                    let mut value = [b'7'; 8];
+                    value[at] = byte;
+                    let is_last = at == length - 1;
+                    let expected = byte < b'@' && (byte >= b'.' || !is_last);
+                    let is_plain = is_plain_number(&value[..length]);
+                    assert_eq!(is_plain, expected, "{byte} {at} {length}");
+                }
+            }
+        }
+        // Whether the marker or the radius comes first, and in what unit.
+        for (shape, vertices) in [
+            (r#"<circle marker-mid="url(#a)" r="100.5"/>"#, 1),
+            (r#"<circle r="100.5" marker-mid="url(#a)"/>"#, 1),
+            (r#"<circle r="2e4" cx="-9" marker-mid="url(#a)"/>"#, 1),
+            (r#"<ellipse rx="4000" ry="1" marker-mid="url(#a)"/>"#, 2),
+            (
+                r#"<g marker-mid="url(#a)"><ellipse rx="4000" ry="1"/></g>"#,
+                2,
+            ),
+            (
+                r#"<g marker-mid="url(#a)"><ellipse rx="1e3in" ry="1"/></g>"#,
+                3,
+            ),
+            (r#"<g marker-mid="url(#a)"><rect rx="5%"/></g>"#, 1),
+            // One that is read after another that is behind it.
+            (
+                r##"<use href="#x" marker-mid="none"/><path marker-mid="url(#a)"/><ellipse id="x" rx="4000"/>"##,
+                2,
+            ),
+        ] {
+            read(&format!(r#"<marker id="a"/>{shape}"#), |references| {
+                references.marks_round = true;
+                assert_eq!(references.rounds(true).vertices, vertices, "{shape}");
+                // Without a look at each it may be more, but not less.
+                let first = references.rounds(false).vertices;
+                assert!(
+                    first >= vertices && first <= 4 * vertices,
+                    "{shape} {first}"
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn svg_safety_comments_in_a_stylesheet_are_read_once() {
+        // Looking at the spaces for each comment took minutes in a debug build.
+        let start = std::time::Instant::now();
+        let sheet = format!("{}a{}{{b:c}}", " ".repeat(200_000), "/**/".repeat(50_000));
+        assert!(each_rule(&sheet, |_, _| true));
+        assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
     }
 
     #[test]

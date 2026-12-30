@@ -61,11 +61,11 @@ mod tests;
 
 pub use self::drawing::drawing;
 use self::{
-    limits::CssRead,
+    limits::{CssRead, style_text},
     nesting::Nesting,
     references::{
         Cut, Element, Expanded, Link, ROUND_VERTICES, Reach, References, Resource, ResourceKind,
-        Rounds, SheetName, Styled, Target, layout_cost,
+        Rounds, Rules, Styled, Target, layout_cost,
     },
     root::root_alone,
     sniff::sniff_text,
@@ -518,6 +518,11 @@ fn check_text(doc: &roxmltree::Document<'_>, css: Option<&CssRead>) -> Result<bo
     matching::check(doc, &sheets, css, |id| references.first(id))?;
     let mut scan = TextScan::of(references);
     scan.has_styles = !sheets.styles.is_empty();
+    scan.style = sheets
+        .styles
+        .first()
+        .copied()
+        .filter(|_| sheets.styles.len() == 1);
     let references = &mut scan.references;
     if references.is_plain() {
         return Ok(false);
@@ -536,7 +541,7 @@ fn check_text(doc: &roxmltree::Document<'_>, css: Option<&CssRead>) -> Result<bo
         references.styled(&sheets.styles)
     };
     if !matches!(styled, Styled::Unknown)
-        && let Some(result) = scan.bound(doc, &sheets.styles, styled)
+        && let Some(result) = scan.bound(doc, &sheets, styled)
     {
         return result;
     }
@@ -560,7 +565,10 @@ struct Expansion {
     layout: u32,
     /// What it takes if usvg caches no resource, which it does not if one draws
     /// nothing: the elements, and the text of resources as so many.
-    again: u64,
+    again: u32,
+    /// The elements that usvg makes, with those of what it does not cache each
+    /// time that it converts it.
+    made: u32,
     /// Path-like shapes and their vertex bound, expanded through `<use>`:
     /// what a marker inherited by this subtree is drawn on.
     shapes: u32,
@@ -578,7 +586,45 @@ struct MarkerTarget {
     paints: u64,
 }
 
+/// Whether an element `tag` without content is drawn where it is, and refers to
+/// nothing by an `href`: a shape, or what is unknown.
+fn is_leaf(tag: &str) -> bool {
+    !matches!(
+        tag.as_bytes(),
+        b"defs"
+            | b"clipPath"
+            | b"mask"
+            | b"pattern"
+            | b"marker"
+            | b"linearGradient"
+            | b"radialGradient"
+            | b"filter"
+            | b"style"
+            | b"title"
+            | b"desc"
+            | b"metadata"
+            | b"script"
+            | b"symbol"
+            | b"text"
+            | b"tref"
+            | b"use"
+            | b"feImage"
+    )
+}
+
 impl Expansion {
+    /// Of an element, a shape if it has `vertices`.
+    fn of(vertices: u32) -> Self {
+        Self {
+            nodes: 1,
+            again: 1,
+            made: 1,
+            shapes: u32::from(vertices > 0),
+            vertices: vertices.into(),
+            ..Self::default()
+        }
+    }
+
     fn marker_target(&self) -> MarkerTarget {
         MarkerTarget {
             shapes: self.shapes.into(),
@@ -597,11 +643,18 @@ impl Expansion {
             return Err(Error::TooManyNodes);
         }
         self.again = self.again.saturating_add(other.again);
+        self.made = self.made.saturating_add(other.made);
         // These cannot overflow: each of the nodes adds what a `u32` holds.
         self.shapes += other.shapes;
         self.vertices += other.vertices;
         self.layout = self.layout.saturating_add(other.layout);
         Ok(())
+    }
+
+    /// How much it is `again`, with laying out its text.
+    fn with_layout(&self) -> u32 {
+        let all = u64::from(self.again) + self.layout_again();
+        all.min(u32::MAX.into()) as u32
     }
 
     /// What the content of a resource adds where it is converted `multiplier`
@@ -610,12 +663,12 @@ impl Expansion {
         // Its shapes are drawn where it is used, not as marker targets of the
         // element that names it.
         let again = Expansion {
-            again: self.again.saturating_mul(multiplier).min(u32::MAX.into()),
+            again: times(self.again, multiplier),
+            made: times(self.made, multiplier),
             ..Expansion::default()
         };
         if multiplier == 1 {
             return Ok(Self {
-                again: again.again,
                 shapes: 0,
                 vertices: 0,
                 ..self
@@ -649,11 +702,17 @@ impl Expansion {
     }
 }
 
+fn times(count: u32, times: u64) -> u32 {
+    u64::from(count).saturating_mul(times).min(u32::MAX.into()) as u32
+}
+
 /// The most that converting a resource takes, of those of a kind that rules name.
 #[derive(Clone, Copy, Default)]
 struct Load {
     /// See [`Expansion::again`].
     again: u64,
+    /// See [`Expansion::made`]: what is not cached.
+    made: u64,
     layout: u64,
     /// The characters, if usvg does not cache it, and what laying them out takes.
     chars: u64,
@@ -674,9 +733,22 @@ struct Drawn {
 }
 
 impl Load {
+    /// So many of it.
+    fn times(self, times: u64) -> Self {
+        Self {
+            again: self.again.saturating_mul(times),
+            made: self.made.saturating_mul(times),
+            layout: self.layout.saturating_mul(times),
+            chars: self.chars.saturating_mul(times),
+            chars_layout: self.chars_layout.saturating_mul(times),
+            draws: Drawn::default().with(self.draws, times),
+        }
+    }
+
     fn most(self, other: Self) -> Self {
         Self {
             again: self.again.max(other.again),
+            made: self.made.max(other.made),
             layout: self.layout.max(other.layout),
             chars: self.chars.max(other.chars),
             chars_layout: self.chars_layout.max(other.chars_layout),
@@ -688,10 +760,27 @@ impl Load {
         }
     }
 
+    /// What is no more than either.
+    fn least(self, other: Self) -> Self {
+        Self {
+            again: self.again.min(other.again),
+            made: self.made.min(other.made),
+            layout: self.layout.min(other.layout),
+            chars: self.chars.min(other.chars),
+            chars_layout: self.chars_layout.min(other.chars_layout),
+            draws: Drawn {
+                elements: self.draws.elements.min(other.draws.elements),
+                paints: self.draws.paints.min(other.draws.paints),
+                markers: self.draws.markers.min(other.draws.markers),
+            },
+        }
+    }
+
     /// Both of them.
     fn with(self, other: Self) -> Self {
         Self {
             again: self.again.saturating_add(other.again),
+            made: self.made.saturating_add(other.made),
             layout: self.layout.saturating_add(other.layout),
             chars: self.chars.saturating_add(other.chars),
             chars_layout: self.chars_layout.saturating_add(other.chars_layout),
@@ -700,13 +789,12 @@ impl Load {
     }
 
     fn round(self, rounds: Rounds) -> Self {
-        let times = |all: u64| all.saturating_mul(rounds.all);
+        if rounds.vertices == 1 {
+            return self;
+        }
         Self {
-            again: times(self.again),
-            layout: times(self.layout),
-            chars: times(self.chars),
-            chars_layout: times(self.chars_layout),
             draws: self.draws.round(rounds),
+            ..self.times(rounds.all)
         }
     }
 }
@@ -716,6 +804,17 @@ impl Drawn {
         let mut all = Self::default().with(self, rounds.all);
         all.markers = all.markers.saturating_mul(rounds.vertices);
         all
+    }
+
+    /// How often it may have a resource of a [`ResourceKind`].
+    fn of(&self, kind: usize) -> u64 {
+        if kind == ResourceKind::Marker as usize {
+            self.markers
+        } else if kind == ResourceKind::Pattern as usize {
+            self.paints
+        } else {
+            self.elements
+        }
     }
 
     /// And `times` the other.
@@ -736,6 +835,7 @@ type Loads = [Load; 5];
 #[derive(Clone, Copy, Default)]
 struct Added {
     again: u64,
+    made: u64,
     chars: u64,
     chars_layout: u64,
     layouts: u64,
@@ -749,21 +849,19 @@ impl Added {
             if load.again == 0 {
                 continue;
             }
-            let times = if kind == ResourceKind::Marker as usize {
-                drawn.markers
-            } else if kind == ResourceKind::Pattern as usize {
-                drawn.paints
-            } else {
-                drawn.elements
-            };
-            let add = |all: u64, more: u64| all.saturating_add(more.saturating_mul(times));
-            self.again = add(self.again, load.again);
-            self.chars = add(self.chars, load.chars);
-            self.chars_layout = add(self.chars_layout, load.chars_layout);
-            self.layouts = add(self.layouts, load.layout);
-            draws = draws.with(load.draws, times);
+            draws = draws.with(self.add_load(load.times(drawn.of(kind))), 1);
         }
         draws
+    }
+
+    /// Adds `load`, and returns what it draws.
+    fn add_load(&mut self, load: Load) -> Drawn {
+        self.again = self.again.saturating_add(load.again);
+        self.made = self.made.saturating_add(load.made);
+        self.chars = self.chars.saturating_add(load.chars);
+        self.chars_layout = self.chars_layout.saturating_add(load.chars_layout);
+        self.layouts = self.layouts.saturating_add(load.layout);
+        load.draws
     }
 }
 
@@ -784,6 +882,8 @@ struct TextScan<'a, 'input> {
     visits: u32,
     steps: u32,
     has_styles: bool,
+    /// The stylesheet, if there is one only.
+    style: Option<roxmltree::Node<'a, 'input>>,
     /// What [`spans::layout`] says of the texts it was needed for.
     layouts: rustc_hash::FxHashMap<roxmltree::NodeId, u64>,
     /// What [`spans::may_hide`] says of the document, once a text needs it.
@@ -804,6 +904,7 @@ impl<'a, 'input> TextScan<'a, 'input> {
             visits: 0,
             steps: 0,
             has_styles: true,
+            style: None,
             layouts: Default::default(),
             may_hide: None,
             enough: MAX_LAYOUT,
@@ -817,15 +918,18 @@ impl<'a, 'input> TextScan<'a, 'input> {
     /// they add may have a clip path, a mask and filters in turn, so many levels.
     ///
     /// Most documents have so little that this holds if each rule is for all
-    /// elements. For others it reads what the rules are for.
+    /// elements, and if usvg caches nothing. For others it reads what the rules are
+    /// for, and what is cached.
     fn bound(
         &mut self,
         doc: &'a roxmltree::Document<'input>,
-        styles: &[roxmltree::Node<'_, '_>],
+        sheets: &matching::Sheets<'a, 'input>,
         styled: Styled,
     ) -> Option<Result<bool, Error>> {
         self.counts_resources = matches!(styled, Styled::Drawn { .. });
-        let mut total = match self.document(doc) {
+        // A rule may be for a marker at each vertex.
+        self.references.has_middle = self.counts_resources;
+        let total = match self.document(doc) {
             Ok(total) => total,
             // It may add up more than is drawn, which matters only here.
             Err(error) => {
@@ -833,32 +937,44 @@ impl<'a, 'input> TextScan<'a, 'input> {
                 return is_final.then_some(Err(error));
             }
         };
-        let (mut names, count, inherits) = match styled {
-            Styled::Drawn {
-                names,
-                count,
-                inherits,
-            } => (names, count, inherits),
-            _ => (Vec::new(), 0, false),
+        let (count, inherits) = match styled {
+            Styled::Drawn { count, inherits } => (count, inherits),
+            _ => (0, false),
+        };
+        let named = if count > 0 {
+            0..self.references.resources.len()
+        } else {
+            0..0
         };
         // What usvg caches is laid out once, whatever rules are for.
         let mut chars = u64::from(total.chars);
         let mut layout = u64::from(total.layout);
-        let mut last = u32::MAX;
-        for name in &names {
-            let resource = name.resource;
-            self.has_middle |= name.is_middle;
-            if std::mem::replace(&mut last, resource) == resource {
+        let mut made = u64::from(total.made);
+        let mut has_text = total.layout > 0;
+        for index in named {
+            let Resource {
+                named,
+                is_middle,
+                counted,
+                ..
+            } = self.references.resources[index];
+            if named == 0 {
                 continue;
             }
-            let index = resource as usize;
+            self.has_middle |= is_middle;
             let body = self.resource_body(index, 0).ok()?;
-            total.layout |= u32::from(body.layout > 0);
-            if body.chars > 0
-                && !self.references.resources[index].counted
-                && self.references.is_cached(index)
-            {
-                self.references.resources[index].counted = true;
+            has_text |= body.layout > 0;
+            made += u64::from(body.made);
+            if body.chars > 0 && !counted && self.references.is_cached(index) {
+                let made = if self.references.is_copied(index) {
+                    body.made
+                } else {
+                    0
+                };
+                let resource = &mut self.references.resources[index];
+                resource.counted = true;
+                resource.again = body.with_layout();
+                resource.made = made;
                 chars += u64::from(body.chars);
                 layout += u64::from(body.layout);
             }
@@ -867,55 +983,166 @@ impl<'a, 'input> TextScan<'a, 'input> {
             return None;
         }
         self.references.marks_round |= self.has_middle;
-        let rounds = self.references.rounds();
-        let is_little = |added: Added| {
-            let most = |own: u64, more: u64| own.saturating_mul(rounds.all).saturating_add(more);
-            let again = most(total.again, added.again);
-            again <= layers::MAX_VISITS.into()
-                && most(chars, added.chars) <= MAX_TEXT_CHARS as u64
-                && most(layout, added.chars_layout) <= MAX_LAYOUT
-                && again.saturating_add(added.layouts) <= exact::MAX_REPEATED
+        let most = |rounds: Rounds, own: u64, more: u64| {
+            own.saturating_mul(rounds.all).saturating_add(more)
         };
-        let mut added = Added::default();
-        let mut is_bound = is_little(added);
-        if is_bound && !names.is_empty() {
-            let drawn = self.drawn(&total, None).round(rounds);
-            // Each leads into a resource, and usvg may draw one in itself again,
-            // but not a third time.
-            let loads = self.loads(&names, Reach::Resource, rounds);
-            added = Self::spread(added.add(drawn, &loads), added, &loads, 2 * count - 1);
-            is_bound = is_little(added);
-            if !is_bound && !inherits {
-                let nested = self.references.reach(styles, &mut names);
-                let drawn = if nested > 0 {
-                    drawn
-                } else {
-                    // Only what is drawn in no resource has one.
-                    let target = total.marker_target();
-                    Drawn {
-                        elements: total.nodes.into(),
-                        paints: 2 * target.paints,
-                        markers: self.markers(target.vertices, target.shapes),
-                    }
-                    .round(rounds)
-                };
-                added = Added::default();
-                let next = added.add(drawn, &self.loads(&names, Reach::Outside, rounds));
-                if nested > 0 {
-                    let loads = self.loads(&names, Reach::Drawn, rounds);
-                    added = Self::spread(next, added, &loads, 2 * nested);
+        let is_little = |rounds: Rounds, added: Added, made: u64| {
+            made <= layers::MAX_VISITS.into()
+                && most(rounds, chars, added.chars) <= MAX_TEXT_CHARS as u64
+                && most(rounds, layout, added.chars_layout) <= MAX_LAYOUT
+                && most(rounds, total.again.into(), added.again).saturating_add(added.layouts)
+                    <= exact::MAX_REPEATED
+        };
+        // The radii take a while to read, and most do not matter.
+        let mut rounds = self.references.rounds(false);
+        for is_told in [false, true] {
+            if is_told {
+                let told = self.references.rounds(true);
+                if told == rounds {
+                    break;
                 }
-                is_bound = is_little(added);
+                rounds = told;
+            }
+            let added = self.added(&total, count, rounds);
+            // All that is made counts as made again too.
+            let made = most(rounds, total.again.into(), added.again);
+            if is_little(rounds, added, made) {
+                return Some(Ok(has_text));
             }
         }
-        is_bound.then_some(Ok(total.layout > 0))
+        let mut added = Added::default();
+        if count > 0 && !inherits {
+            let texts: Vec<_> = sheets.styles.iter().map(|&it| style_text(it)).collect();
+            let rules = self.references.rules(&texts);
+            if rules.left < count {
+                let added = self.added(&total, rules.left, rounds);
+                let made = most(rounds, total.again.into(), added.again);
+                if is_little(rounds, added, made) {
+                    // It needs fonts only if what is left has text.
+                    let mut left = self.references.resources.len();
+                    let mut has_text = total.layout > 0;
+                    while !has_text && left > 0 {
+                        left -= 1;
+                        has_text = self.references.resources[left].named > 0
+                            && self.resource_body(left, 0).ok()?.layout > 0;
+                    }
+                    return Some(Ok(has_text));
+                }
+            }
+            let length = texts.iter().map(|text| text.len()).sum();
+            (added, has_text) = self.matched(&total, rules, length, &sheets.uses, rounds);
+        } else if count > 0 {
+            return None;
+        }
+        let made = most(rounds, made, added.made);
+        is_little(rounds, added, made).then_some(Ok(has_text))
+    }
+
+    /// What the rules of the stylesheets add at most if each is for all elements and
+    /// they name so many resources.
+    fn added(&mut self, total: &Expansion, count: u64, rounds: Rounds) -> Added {
+        let mut added = Added::default();
+        if count == 0 {
+            return added;
+        }
+        // Each leads into a resource, and usvg may draw one in itself again, but not
+        // a third time.
+        let loads = self.loads(rounds);
+        let drawn = self.drawn(total, None).round(rounds);
+        let next = added.add(drawn, &loads);
+        let limit = layers::MAX_VISITS.into();
+        Self::spread(next, added, &loads, 2 * count - 1, limit)
+    }
+
+    /// What the `rules` of the stylesheets, of so many bytes, add, going by the
+    /// elements that each may be for, and whether there is text then.
+    fn matched(
+        &mut self,
+        total: &Expansion,
+        rules: Rules<'_>,
+        length: usize,
+        uses: &[roxmltree::Node<'a, 'input>],
+        rounds: Rounds,
+    ) -> (Added, bool) {
+        let (names, nested) = self.references.reach(rules, length, uses, total.nodes);
+        let is_own = names.iter().any(|name| name.reach == Reach::Resource);
+        // The most that rules for what resources draw name, and what those for
+        // others add, by kind.
+        let mut has_text = total.layout > 0;
+        let mut loads = Loads::default();
+        let mut outside = Loads::default();
+        let mut most = Loads::default();
+        let target = total.marker_target();
+        // Only what is drawn in no resource has one of these.
+        let all = Drawn {
+            elements: total.nodes.into(),
+            paints: 2 * target.paints,
+            markers: self.markers(target.vertices, target.shapes),
+        }
+        .round(rounds);
+        let mut last = (u32::MAX, Load::default());
+        // A rule, and what its filters add up to: a value can name several.
+        let mut filters = (u32::MAX, Load::default());
+        for name in names.iter().filter(|name| name.reach >= Reach::Outside) {
+            let index = name.resource as usize;
+            let kind = self.references.resources[index].kind;
+            if last.0 != name.resource {
+                last = (
+                    name.resource,
+                    self.load(index, kind, is_own, true).round(rounds),
+                );
+            }
+            let load = last.1;
+            let mut in_rule = load;
+            if kind == ResourceKind::Filter {
+                if filters.0 == name.rule {
+                    in_rule = in_rule.with(filters.1);
+                }
+                filters = (name.rule, in_rule);
+            }
+            let kind = kind as usize;
+            if name.reach >= Reach::Drawn {
+                has_text |= load.layout > 0;
+                loads[kind] = loads[kind].most(in_rule);
+                continue;
+            }
+            let of = name.matched;
+            has_text |= of.elements > 0 && load.layout > 0;
+            let of = Drawn {
+                elements: of.elements,
+                // A piece of text has more than an element.
+                paints: of
+                    .around
+                    .saturating_add(4 * u64::from(total.chars))
+                    .saturating_mul(2),
+                markers: self.markers(of.vertices, of.around),
+            }
+            .round(rounds);
+            outside[kind] = outside[kind].with(load.times(of.of(kind).min(all.of(kind))));
+            most[kind] = most[kind].most(in_rule);
+        }
+        let mut added = Added::default();
+        let mut draws = Drawn::default();
+        for (kind, load) in outside.into_iter().enumerate() {
+            // An element has one of each kind at most.
+            let load = load.least(most[kind].times(all.of(kind)));
+            draws = draws.with(added.add_load(load), 1);
+        }
+        if nested == 0 {
+            return (added, has_text);
+        }
+        let drawn = self.drawn(total, None).round(rounds);
+        draws = draws.with(added.add(drawn, &loads), 1);
+        let added = Self::spread(draws, added, &loads, 2 * nested, exact::MAX_REPEATED);
+        (added, has_text)
     }
 
     /// Adds what the `drawn` may have of `loads`, and what those draw, for so
-    /// many levels.
-    fn spread(mut drawn: Drawn, mut added: Added, loads: &Loads, levels: u64) -> Added {
+    /// many levels, or until that is over the `limit` of what is converted again.
+    fn spread(mut drawn: Drawn, mut added: Added, loads: &Loads, levels: u64, limit: u64) -> Added {
         for _ in 0..levels {
-            if drawn.elements == 0 || added.again > layers::MAX_VISITS.into() {
+            let is_over = added.again > limit || added.made > layers::MAX_VISITS.into();
+            if drawn.elements == 0 || is_over {
                 break;
             }
             drawn = added.add(drawn, loads);
@@ -931,72 +1158,61 @@ impl<'a, 'input> TextScan<'a, 'input> {
         // An element counts one there, and one that is in a resource more. The
         // shapes in an image are not among those of the filter.
         let has_shapes = resource != Some(ResourceKind::Filter);
-        let markers = if has_shapes && out.again - own == u64::from(out.nodes) {
+        let again = u64::from(out.again);
+        let markers = if has_shapes && again - own == u64::from(out.nodes) {
             self.markers(out.vertices, out.shapes.into())
         } else {
             let most = u64::from(self.references.most_vertices);
             let most = self.markers(most, 1);
-            out.again.saturating_mul(most)
+            again.saturating_mul(most)
         };
         Drawn {
-            elements: out.again,
+            elements: again,
             // Laying out text counts as more elements than it has paints.
-            paints: 2 * (out.again + 4 * u64::from(out.chars)),
+            paints: 2 * (again + 4 * u64::from(out.chars)),
             markers,
         }
     }
 
     /// How many markers rules may add to so many shapes, with all their vertices.
     fn markers(&self, vertices: u64, shapes: u64) -> u64 {
-        2 * shapes + if self.has_middle { vertices } else { 0 }
+        let middle = if self.has_middle { vertices } else { 0 };
+        shapes.saturating_mul(2).saturating_add(middle)
     }
 
-    /// The most of each kind that one rule names, of the `names` with that
-    /// [`Reach`] or more. Their content is counted.
-    fn loads(&mut self, names: &[SheetName], reach: Reach, rounds: Rounds) -> Loads {
-        let has_all = reach == Reach::Resource;
-        // Whether a rule may be for the resources themselves.
-        let is_own = has_all || names.iter().any(|name| name.reach == Reach::Resource);
+    /// The most of each kind that the stylesheets name, all their filters in one
+    /// value. Their content is counted.
+    fn loads(&mut self, rounds: Rounds) -> Loads {
         let mut most = Loads::default();
-        // A rule, and what its filters add up to: a value can name several.
-        let mut filters = (u32::MAX, Load::default());
-        let mut last = (u32::MAX, Load::default());
-        for name in names.iter().filter(|name| name.reach >= reach) {
-            let index = name.resource as usize;
-            let kind = self.references.resources[index].kind;
-            let is_filter = kind == ResourceKind::Filter;
-            // A value can name one filter again and again.
-            if last.0 != name.resource {
-                last = (name.resource, self.load(index, kind, is_own));
-            } else if !is_filter {
+        for index in 0..self.references.resources.len() {
+            let Resource { kind, named, .. } = self.references.resources[index];
+            if named == 0 {
                 continue;
             }
-            let mut load = last.1;
-            if is_filter {
-                if has_all || filters.0 == name.rule {
-                    load = load.with(filters.1);
-                }
-                filters = (name.rule, load);
-            }
-            most[kind as usize] = most[kind as usize].most(load);
+            let load = self.load(index, kind, true, false);
+            let most = &mut most[kind as usize];
+            *most = match kind {
+                ResourceKind::Filter => most.with(load.times(named.into())),
+                _ => most.most(load),
+            };
         }
-        if rounds.vertices > 1 {
-            most = most.map(|load| load.round(rounds));
-        }
-        most
+        most.map(|load| load.round(rounds))
     }
 
     /// What the resource at `index` is once more. `is_own` says that a rule may be
-    /// for a resource.
-    fn load(&mut self, index: usize, kind: ResourceKind, is_own: bool) -> Load {
+    /// for a resource, and `do_look` to find what is made each time.
+    fn load(&mut self, index: usize, kind: ResourceKind, is_own: bool, do_look: bool) -> Load {
         // It is known, so this does not fail.
         let Ok(body) = self.resource_body(index, 0) else {
             return Load::default();
         };
         let mut load = Load {
-            again: body.again,
+            again: body.again.into(),
             ..Load::default()
         };
+        if do_look && (!self.references.is_cached(index) || self.references.is_copied(index)) {
+            load.made = body.made.into();
+        }
         if body.chars > 0 {
             load.layout = body.layout_again();
             if !self.references.is_cached(index) {
@@ -1185,7 +1401,10 @@ impl<'a, 'input> TextScan<'a, 'input> {
     ) -> Result<(), Error> {
         for child in node.children() {
             if !child.is_text() {
-                out.add(self.expand(child, in_text, expanded, depth + 1)?)?;
+                let is_empty = child.is_element() && !child.has_children();
+                if !is_empty || !self.add_leaf(out, child, depth + 1)? {
+                    out.add(self.expand(child, in_text, expanded, depth + 1)?)?;
+                }
                 continue;
             }
             if depth >= MAX_DEPTH {
@@ -1203,6 +1422,43 @@ impl<'a, 'input> TextScan<'a, 'input> {
         Ok(())
     }
 
+    /// Adds `node`, which holds nothing, as [`Self::expand`] does, if that takes no
+    /// more than to count it, as for most elements. `false` if not.
+    #[inline]
+    fn add_leaf(
+        &mut self,
+        out: &mut Expansion,
+        node: roxmltree::Node<'a, 'input>,
+        depth: u32,
+    ) -> Result<bool, Error> {
+        let tag = node.tag_name().name();
+        if !is_leaf(tag) {
+            return Ok(false);
+        }
+        self.step()?;
+        self.visits += 1;
+        if depth > MAX_DEPTH || self.visits > layers::MAX_VISITS {
+            return Err(Error::TooManyNodes);
+        }
+        let element = self.element(node, tag);
+        if !element.values.range().is_empty() {
+            let mut own = Expansion::of(element.vertices);
+            let target = own.marker_target();
+            self.add_values(&mut own, element, target, depth)?;
+            out.add(own)?;
+            return Ok(true);
+        }
+        out.nodes += 1;
+        out.again = out.again.saturating_add(1);
+        out.made = out.made.saturating_add(1);
+        out.shapes += u32::from(element.vertices > 0);
+        out.vertices += u64::from(element.vertices);
+        if out.nodes > layers::MAX_VISITS {
+            return Err(Error::TooManyNodes);
+        }
+        Ok(true)
+    }
+
     fn expand_text(
         &mut self,
         node: roxmltree::Node<'a, 'input>,
@@ -1211,6 +1467,7 @@ impl<'a, 'input> TextScan<'a, 'input> {
         let mut out = Expansion {
             nodes: 1,
             again: 1,
+            made: 1,
             ..Expansion::default()
         };
         self.add_text(&mut out, node, depth + 1)?;
@@ -1267,7 +1524,8 @@ impl<'a, 'input> TextScan<'a, 'input> {
                     return Err(Error::TooManyNodes);
                 }
                 out.nodes += 1;
-                out.again += 1;
+                out.again = out.again.saturating_add(1);
+                out.made = out.made.saturating_add(1);
             } else {
                 out.add(self.expand(node, true, false, depth)?)?;
                 if let Some(within) = node.descendants().len().checked_sub(2) {
@@ -1292,9 +1550,11 @@ impl<'a, 'input> TextScan<'a, 'input> {
         }
         let may_hide = match self.may_hide {
             Some(may_hide) => may_hide,
-            None => *self
-                .may_hide
-                .insert(spans::may_hide(node.document(), self.has_styles)),
+            None => *self.may_hide.insert(spans::may_hide(
+                node.document(),
+                self.has_styles,
+                self.style,
+            )),
         };
         // So all of them are little enough together.
         self.enough /= 4;
@@ -1337,6 +1597,7 @@ impl<'a, 'input> TextScan<'a, 'input> {
             chars,
             nodes: 1,
             again: 1,
+            made: 1,
             layout: u32::from(chars > 0),
             ..Expansion::default()
         };
@@ -1359,7 +1620,8 @@ impl<'a, 'input> TextScan<'a, 'input> {
         let mut out = self.expand_ref(element.target, in_text, depth + 2)?;
         // What it is added to checks the limit.
         out.nodes += 1;
-        out.again += 1;
+        out.again = out.again.saturating_add(1);
+        out.made = out.made.saturating_add(1);
         self.add_references(&mut out, element, None, depth)?;
         Ok(out)
     }
@@ -1372,14 +1634,7 @@ impl<'a, 'input> TextScan<'a, 'input> {
         depth: u32,
     ) -> Result<Expansion, Error> {
         let element = self.element(node, tag);
-        let vertices = u64::from(element.vertices);
-        let mut out = Expansion {
-            nodes: 1,
-            again: 1,
-            shapes: u32::from(vertices > 0),
-            vertices,
-            ..Expansion::default()
-        };
+        let mut out = Expansion::of(element.vertices);
         if in_text {
             self.add_text(&mut out, node, depth + 1)?;
         } else {
@@ -1467,7 +1722,8 @@ impl<'a, 'input> TextScan<'a, 'input> {
         };
         if of.counted {
             return Ok(Expansion {
-                again: of.again.saturating_mul(conversions).min(u32::MAX.into()),
+                again: times(of.again, conversions),
+                made: times(of.made, conversions),
                 ..Expansion::default()
             });
         }
@@ -1475,15 +1731,20 @@ impl<'a, 'input> TextScan<'a, 'input> {
         // Most are drawn on a path alone, which is not round.
         let may_be_round = target.shapes != 1 || target.vertices <= ROUND_VERTICES.into();
         self.references.marks_round |= middle && may_be_round;
-        body.again += body.layout_again();
+        body.again = body.with_layout();
         // Not when a cycle ended in it: see `expand_unknown`.
         let cached = self.references.is_cached(index);
         let whole = self.references.is_whole(index);
+        let copied = self.references.is_copied(index);
         let resource = &mut self.references.resources[index];
         resource.counted = cached && whole;
         resource.again = body.again;
+        resource.made = if copied { body.made } else { 0 };
         self.counted += u32::from(resource.counted);
-        body.again = body.again.saturating_mul(conversions);
+        body.again = times(body.again, conversions);
+        if copied {
+            body.made = times(body.made, conversions);
+        }
         body.scaled(multiplier)
     }
 
