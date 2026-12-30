@@ -1567,10 +1567,14 @@ opt-level = \"s\"
 
     /// The app's crates' linker arguments and simulator entitlements are
     /// written before each build ([`RustApp::build_with`]); leave an
-    /// existing script in place so repeated builds keep its mtime.
+    /// existing script in place so repeated builds keep its mtime. The
+    /// Windows development host's links the manifest of nsh's own.
     pub(super) fn write_link_script(&self, ws: &Path, dir: &str) -> anyhow::Result<()> {
         if dir.starts_with("ios") && !ws.join(dir).join("build.rs").exists() {
             write_link_args(&ws.join(dir), &[], false)?;
+        }
+        if dir == "windows-host" {
+            write(&ws.join(dir).join("build.rs"), WINDOWS_HOST_BUILD_RS)?;
         }
         Ok(())
     }

@@ -10,6 +10,12 @@
 //! (`createManifestXmlWithExternalMt`, lld/COFF/DriverUtils.cpp), which a
 //! cross-build does not have. `link.exe` and `lld-link` both take a `.res`
 //! and neither needs a tool for it.
+//!
+//! An app with Rust of its own gets a host of its own, a binary that depends
+//! on this crate's library (`nsh-cli`'s `rust_app/workspace.rs`). A
+//! `rustc-link-arg` is for the binaries of its own package only, so that host's
+//! build script links the same `.res`, which Cargo tells it the path of
+//! (`links` in this crate's manifest) as `DEP_NSH_WINDOWS_HOST_MANIFEST_RES`.
 
 use std::{env, fs, path::PathBuf};
 
@@ -69,4 +75,5 @@ fn main() {
     let res = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("windows-manifest.res");
     fs::write(&res, manifest_res(&manifest)).expect("write windows-manifest.res");
     println!("cargo:rustc-link-arg-bins={}", res.display());
+    println!("cargo:manifest_res={}", res.display());
 }

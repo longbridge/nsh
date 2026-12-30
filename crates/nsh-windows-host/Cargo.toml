@@ -8,6 +8,9 @@ license.workspace = true
 homepage.workspace = true
 readme.workspace = true
 repository.workspace = true
+# No library: hands the manifest to the binaries that depend on this crate
+# (`build.rs`).
+links = "nsh_windows_host"
 
 [lints]
 workspace = true

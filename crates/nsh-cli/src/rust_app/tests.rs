@@ -482,6 +482,26 @@ fn android_runtimes_link_as_nsh_s_own() {
     );
 }
 
+/// An app's own Windows development host links the manifest of nsh's own
+/// (nsh#9283): the generated build script reads what `nsh-windows-host`'s
+/// hands to its dependents, by the name Cargo makes of its `links` and key.
+#[test]
+fn a_windows_host_links_the_manifest_of_nsh_s_own() {
+    let manifest = include_str!("../../../nsh-windows-host/Cargo.toml");
+    let links = manifest
+        .lines()
+        .find_map(|line| line.strip_prefix("links = "))
+        .unwrap()
+        .trim_matches('"');
+    let script = include_str!("../../../nsh-windows-host/build.rs");
+    assert!(script.contains("cargo:manifest_res="));
+    let variable = format!("DEP_{}_MANIFEST_RES", links.to_uppercase());
+    assert!(
+        super::WINDOWS_HOST_BUILD_RS.contains(&format!("env::var({variable:?})")),
+        "{variable}"
+    );
+}
+
 /// A release runner registers `nsh/base`'s core and the parts chosen,
 /// each that needs a feature only with it; all of them is the whole set.
 #[test]
@@ -5255,6 +5275,7 @@ fn the_generated_code_calls_the_entry_of_the_crate() {
             assert!(code.contains(&line), "{file}: no {line:?} in\n{code}");
         }
     }
+    assert_eq!(read("windows-host/build.rs"), super::WINDOWS_HOST_BUILD_RS);
     for dir in [
         "describe",
         "test",
