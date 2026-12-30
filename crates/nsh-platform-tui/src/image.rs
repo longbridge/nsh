@@ -402,12 +402,14 @@ impl Loader {
                 .spawn(move || {
                     // Ends with the surface, which drops the sender.
                     for (job, (tx, wake)) in &rx {
+                        let buffer = matches!(job.picture.0.rgba, Rgba::Buffer(_));
                         if tx.send(Message::Image(job.run())).is_ok() {
                             wake.notify();
                         }
                         // Pictures that change together show together: not a
-                        // frame for each.
-                        if rx.is_empty() {
+                        // frame for each. One that was loaded had a frame
+                        // when it came, and goes with the next one.
+                        if buffer && rx.is_empty() {
                             wake.encoded();
                         }
                     }
@@ -1429,7 +1431,7 @@ mod tests {
         loader.start((tx, wake.clone()), Context::default());
         // The first takes long enough for the others to be there.
         for side in [1000, 10, 10] {
-            let picture = Picture::new(1, 1, Rgba::Decoded(vec![255; 4]));
+            let picture = Picture::new(1, 1, Rgba::Buffer(ImageData::new(Vec::new())));
             assert!(loader.encode(Job {
                 view: 1,
                 key: FitKey {
