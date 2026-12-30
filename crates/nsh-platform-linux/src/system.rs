@@ -201,6 +201,12 @@ button.nsh-dialog-button.destructive:hover { background-color: #dc2626; }
   box-shadow: 0 0 0 2px alpha(#171717, 0.15);
 }
 .nsh-dialog-card entry.nsh-dialog-input placeholder { color: #737373; opacity: 1; }
+.nsh-dialog-card entry.nsh-dialog-input > text > selection,
+.nsh-dialog-card entry.nsh-dialog-input > text > selection:backdrop {
+  background-color: alpha(#007aff, 0.3); color: #0a0a0a;
+}
+.nsh-dark .nsh-dialog-card entry.nsh-dialog-input > text > selection,
+.nsh-dark .nsh-dialog-card entry.nsh-dialog-input > text > selection:backdrop { color: #fafafa; }
 .nsh-dark .nsh-dialog-card entry.nsh-dialog-input {
   border-color: #404040; background-color: #0a0a0a; color: #fafafa;
 }
@@ -1856,9 +1862,14 @@ fn show_dialog(surface: &Rc<Surface>, dialog: &AlertDialogRequest) {
                 gdk::Key::Left | gdk::Key::Up => Some(-1),
                 _ => None,
             };
-            // Let the Entry handle caret movement and selection normally.
+            // The field moves its caret with Left and Right. It has no use for
+            // Up and Down, which GTK's window would take to move the focus,
+            // to a view behind the dialog too.
             if entry_focused && arrow_step.is_some() {
-                return glib::Propagation::Proceed;
+                return match key {
+                    gdk::Key::Up | gdk::Key::Down => glib::Propagation::Stop,
+                    _ => glib::Propagation::Proceed,
+                };
             }
             // The dialog is modal: Tab cycles `[entry, sensitive_buttons...]`
             // and arrows cycle sensitive buttons, wrapping around, never to
@@ -3120,15 +3131,17 @@ mod tests {
             assert_eq!(entry.position(), 3);
 
             // Arrow keys on a focused Entry must proceed to the Entry rather than jumping to buttons.
-            for arrow in [
-                gdk::Key::Left,
-                gdk::Key::Right,
-                gdk::Key::Up,
-                gdk::Key::Down,
+            for (arrow, stopped) in [
+                (gdk::Key::Left, false),
+                (gdk::Key::Right, false),
+                // Not on to GTK's window, which moves the focus with them.
+                (gdk::Key::Up, true),
+                (gdk::Key::Down, true),
             ] {
-                assert!(
-                    !emit_dialog_key(&keys, arrow, gdk::ModifierType::empty()),
-                    "{arrow:?} should proceed to Entry"
+                assert_eq!(
+                    emit_dialog_key(&keys, arrow, gdk::ModifierType::empty()),
+                    stopped,
+                    "{arrow:?}"
                 );
                 assert!(entry_has_window_focus(&window, &entry));
             }
@@ -3139,6 +3152,16 @@ mod tests {
                     assert!(crate::gtk_test::wait_until(|| window.is_active()));
                     assert!(x.stroke(&[], crate::xtest::key_keysym(nsh_core::keymap::Key::Left)));
                     assert!(crate::gtk_test::wait_until(|| entry.position() == 2));
+                    assert!(entry_has_window_focus(&window, &entry));
+                    // Left arrives after them, so they were handled by then.
+                    for key in [
+                        nsh_core::keymap::Key::Up,
+                        nsh_core::keymap::Key::Down,
+                        nsh_core::keymap::Key::Left,
+                    ] {
+                        assert!(x.stroke(&[], crate::xtest::key_keysym(key)));
+                    }
+                    assert!(crate::gtk_test::wait_until(|| entry.position() == 1));
                     assert!(entry_has_window_focus(&window, &entry));
                 });
             }
