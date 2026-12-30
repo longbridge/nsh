@@ -1199,8 +1199,9 @@ App shortcuts run before editing, with the existing `When::Editing` policy.
 
 A `readonly` field made `focusable` takes the same focus, caret moves, selection, copy and Esc / C-g, with no caret
 drawn (`NshView::takes_field_input`). Keys that would edit, and pastes, are not its own: they keep their meaning
-outside a field (C-v pages) or are ignored, and Return and Space do not press it. A read-only editor's sink is no
-such field: the editor's own bindings move its caret.
+outside a field (C-v pages) or are ignored, and Return and Space do not press it. As around an editable field,
+`onKeyDown` and `captureKeys` of the views around it hear and take nothing. A read-only editor's sink is no such
+field: the editor's own bindings move its caret.
 
 | Keys in a field | Action |
 |---|---|
