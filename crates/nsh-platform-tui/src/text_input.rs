@@ -192,9 +192,6 @@ impl Field {
             id,
             control,
         } = cx;
-        if !config.editable && mutates_field(action) {
-            return false;
-        }
         let mut changed = false;
         let mut leave = false;
         if !matches!(action, Vertical(_)) {

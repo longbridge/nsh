@@ -47,14 +47,11 @@ impl NshView {
     /// which draws neither caret nor text: its own text is not the
     /// document, and the editor's bindings move the caret.
     pub(crate) fn takes_field_input(&self) -> bool {
-        self.kind == ViewKind::Input
-            && self.field.is_some()
-            && !self.props.accessibility.state.disabled
-            && self.input.as_ref().is_some_and(|config| {
-                config.editable
-                    || (self.props.focusable == Some(true)
-                        && !(config.caret_hidden && config.style.color.is_transparent()))
-            })
+        self.input.as_ref().is_some_and(|config| {
+            config.editable
+                || (self.props.focusable == Some(true)
+                    && !(config.caret_hidden && config.style.color.is_transparent()))
+        }) && !self.props.accessibility.state.disabled
     }
 
     pub(crate) fn new(kind: ViewKind) -> Self {
