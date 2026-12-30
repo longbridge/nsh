@@ -16405,6 +16405,87 @@ test("reduced transparency promotes >=40% solid backdrop fills on style updates 
   }
 });
 
+test("read-only inputs do not fire onSubmitEditing, blur on Enter, or dispatch onPaste", async () => {
+  const { player, sent } = fakePlayer();
+  player.wasm.nsh_key = () => -1;
+  player.wasm.nsh_key_takes_typed = () => 0;
+  let pasteCalls = 0;
+  player.wasm.nsh_paste = () => {
+    pasteCalls += 1;
+    return -1;
+  };
+  let blurred = 0;
+  const listeners = {};
+  const field = {
+    tagName: "INPUT",
+    value: "readonly",
+    readOnly: true,
+    _count: 1,
+    addEventListener: (type, listener) => (listeners[type] = listener),
+    blur: () => (blurred += 1),
+  };
+  const el = { _id: 9, _field: field, _events: new Set(["onSubmitEditing", "onPaste"]), _config: { editable: false, submit: "blurAndSubmit" } };
+  player.wireInput(el, field);
+
+  const pressEnter = () => {
+    let prevented = false;
+    listeners.keydown({
+      key: "Enter",
+      keyCode: 13,
+      isComposing: false,
+      shiftKey: false,
+      altKey: false,
+      preventDefault: () => (prevented = true),
+    });
+    return prevented;
+  };
+
+  assert.equal(pressEnter(), false);
+  assert.equal(sent.filter(([name]) => name === "onSubmitEditing").length, 0);
+  assert.equal(blurred, 0);
+
+  let fileRead = 0;
+  let pastePrevented = 0;
+  const pasteEvent = {
+    preventDefault() {
+      pastePrevented += 1;
+    },
+    clipboardData: {
+      getData: (t) => (t === "text/plain" ? "clip" : ""),
+      files: [{ name: "a.png", type: "image/png", size: 2, arrayBuffer: () => { fileRead += 1; return Promise.resolve(new Uint8Array([1, 2]).buffer); } }],
+    },
+  };
+  player.pasted(el, pasteEvent);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(pasteCalls, 0);
+  assert.equal(fileRead, 0);
+  assert.equal(pastePrevented, 0);
+
+  // Announced-only `accessibilityState={{ disabled: true }}` on an editable input
+  // still honors `pasteBehavior="report"` (`pasteInserts: false`) and dispatches `onPaste`.
+  field.readOnly = false;
+  el._config.editable = true;
+  el._config.pasteInserts = false;
+  el._props = { disabled: true };
+  player.pasted(el, pasteEvent);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(pastePrevented, 1);
+  assert.equal(pasteCalls, 1);
+  assert.equal(fileRead, 1);
+
+  // Once editable and enabled, Enter submits and blurs, and paste dispatches onPaste.
+  el._props = {};
+  el._config.pasteInserts = true;
+  assert.equal(pressEnter(), true);
+  assert.equal(sent.filter(([name]) => name === "onSubmitEditing").length, 1);
+  assert.equal(blurred, 1);
+
+  player.pasted(el, pasteEvent);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(pasteCalls, 2);
+  assert.equal(fileRead, 2);
+});
+
 test("a disabled input blocks pointer and direct focus, while accessibilityState.disabled alone does not", () => {
   const { player, sent } = fakePlayer();
   player.wasm.nsh_states = () => -1;

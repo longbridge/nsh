@@ -11674,7 +11674,7 @@ class Player {
       // commits an input method's composition never submits.
       const submit = el._config?.submit ?? "blurAndSubmit";
       const lineBreak = field.tagName === "TEXTAREA" && (submit === "newline" || e.shiftKey || e.altKey);
-      if (e.key === "Enter" && !lineBreak && !e.isComposing && e.keyCode !== 229 && !taken) {
+      if (e.key === "Enter" && !field.readOnly && !lineBreak && !e.isComposing && e.keyCode !== 229 && !taken) {
         e.preventDefault();
         this.event(el._id, "onSubmitEditing", { text: field.value, count: field._count });
         if (submit === "blurAndSubmit") field.blur();
@@ -11858,6 +11858,7 @@ class Player {
    * own paste of the text unless `pasteBehavior` is `"report"`. The browser
    * gives the clipboard only to this event, the user's paste. */
   pasted(el, e) {
+    if (el._field?.readOnly) return;
     if (el._config?.pasteInserts === false) e.preventDefault();
     if (!el._events.has("onPaste")) return;
     const data = e.clipboardData;
