@@ -3910,7 +3910,7 @@ fn a_percentage_maximum_in_a_layout_root_is_of_its_height() {
     // The `y` and the height of the box, what scrolls in it and its footer.
     let frames = |roots: &[(NodeId, Tag, NodeId)], max: StyleValue<'static>| {
         let mut c = core();
-        c.set_viewport(crate::size(Points(400.0), Points(800.0)));
+        c.set_viewport(size_pt(400.0, 800.0));
         for &(id, tag, parent) in roots {
             apply(
                 &mut c,
