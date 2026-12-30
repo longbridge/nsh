@@ -782,7 +782,7 @@ pub(crate) fn of(
     }
     let nsh = nsh_of()?;
     // nsh's own nshm are linked as nsh's crates are, never patched.
-    let module_patches = modules
+    let module_patches: Vec<Installed> = modules
         .iter()
         .filter(|(_, c)| !c.is_nsh())
         .map(|(url, c)| (url.clone(), c.package.clone(), c.dir.clone()))
@@ -793,7 +793,8 @@ pub(crate) fn of(
     let CargoModules {
         modules: found,
         app_root,
-    } = cargo_nshm_cached(dir, &crates)?;
+        ..
+    } = cargo_nshm_cached(dir, &crates, &module_patches)?;
     if !modules.is_empty() || !found.is_empty() {
         let mut named: Vec<(String, AppCrate)> = crates
             .iter()
@@ -1123,9 +1124,17 @@ pub(super) fn closing_bracket(attr: &str) -> Option<usize> {
     None
 }
 
+/// An nshm `nsh.json` lists, as the generated workspace patches it: how
+/// [`crate::nshm::patch_table`] reads where it is from, its package and the
+/// directory of its installed copy.
+pub(super) type Installed = (String, String, PathBuf);
+
 pub(super) struct CargoModules {
     pub(super) modules: Vec<(String, AppCrate)>,
     pub(super) app_root: Option<PathBuf>,
+    /// The installed copies [`stale_nshm`] relied on to accept the graph:
+    /// without one of them it has to be checked again.
+    pub(super) taken: Vec<PathBuf>,
 }
 
 /// Cached wrapper around [`cargo_nshm`]: stores the resolved Cargo-only nshm
@@ -1137,21 +1146,27 @@ pub(super) struct CargoModules {
 pub(super) fn cargo_nshm_cached(
     app_dir: &Path,
     crates: &[AppCrate],
+    installed: &[Installed],
 ) -> anyhow::Result<CargoModules> {
     if crates.is_empty() {
         return Ok(CargoModules {
             modules: Vec::new(),
             app_root: None,
+            taken: Vec::new(),
         });
     }
     let fingerprint = cargo_nshm_fingerprint(crates);
     let cache_path = app_dir.join(".nsh").join("cargo-nshm-cache.json");
     if let Some(fp) = &fingerprint
         && let Some(cached) = read_cargo_nshm_cache(&cache_path, fp)
+        && cached
+            .taken
+            .iter()
+            .all(|taken| installed.iter().any(|(_, _, dir)| dir == taken))
     {
         return Ok(cached);
     }
-    let result = cargo_nshm(crates)?;
+    let result = cargo_nshm(crates, installed)?;
     if let Some(fp) = fingerprint.or_else(|| cargo_nshm_fingerprint(crates)) {
         write_cargo_nshm_cache(&cache_path, &fp, &result);
     }
@@ -1203,6 +1218,8 @@ struct CachedCargoNshm {
     fingerprint: String,
     app_root: Option<PathBuf>,
     modules: Vec<(String, String, PathBuf, Option<String>)>,
+    #[serde(default)]
+    taken: Vec<PathBuf>,
 }
 
 fn read_cargo_nshm_cache(path: &Path, fingerprint: &str) -> Option<CargoModules> {
@@ -1223,6 +1240,7 @@ fn read_cargo_nshm_cache(path: &Path, fingerprint: &str) -> Option<CargoModules>
     Some(CargoModules {
         modules,
         app_root: cached.app_root,
+        taken: cached.taken,
     })
 }
 
@@ -1242,6 +1260,7 @@ fn write_cargo_nshm_cache(path: &Path, fingerprint: &str, result: &CargoModules)
         fingerprint: fingerprint.to_owned(),
         app_root: result.app_root.clone(),
         modules,
+        taken: result.taken.clone(),
     };
     if let Ok(text) = serde_json::to_string(&cached) {
         let _ = write(path, &text);
@@ -1255,8 +1274,13 @@ fn write_cargo_nshm_cache(path: &Path, fingerprint: &str, result: &CargoModules)
 /// how `nsh add` tells an nshm ([`specifier_of`]). Each package once, in
 /// the order of their names (then of Cargo's ids: versions and sources),
 /// linked from where Cargo takes it for the app's crates ([`Link::Cargo`]).
-pub(super) fn cargo_nshm(crates: &[AppCrate]) -> anyhow::Result<CargoModules> {
+/// `installed`: the nshm `nsh.json` lists ([`stale_nshm`]).
+pub(super) fn cargo_nshm(
+    crates: &[AppCrate],
+    installed: &[Installed],
+) -> anyhow::Result<CargoModules> {
     let mut app_root = None;
+    let mut taken: Vec<PathBuf> = Vec::new();
     let mut found: Vec<(String, String, AppCrate)> = Vec::new();
     for (i, c) in crates.iter().enumerate() {
         let manifest = c.dir.join("Cargo.toml");
@@ -1274,8 +1298,9 @@ pub(super) fn cargo_nshm(crates: &[AppCrate]) -> anyhow::Result<CargoModules> {
         }
         let metadata: serde_json::Value =
             serde_json::from_slice(&output.stdout).context("cargo metadata's output")?;
-        if let Some(message) = stale_nsh_core(&metadata, env!("CARGO_PKG_VERSION")) {
-            bail!("{message}");
+        match stale_nshm(&metadata, &manifest, installed, env!("CARGO_PKG_VERSION"))? {
+            Ok(dirs) => taken.extend(dirs),
+            Err(message) => bail!("{message}"),
         }
         // A missing root or any disagreement rules out sharing the lock.
         let root = metadata["workspace_root"].as_str().map(Path::new);
@@ -1295,7 +1320,11 @@ pub(super) fn cargo_nshm(crates: &[AppCrate]) -> anyhow::Result<CargoModules> {
         .into_iter()
         .map(|(_, label, krate)| (label, krate))
         .collect();
-    Ok(CargoModules { modules, app_root })
+    Ok(CargoModules {
+        modules,
+        app_root,
+        taken,
+    })
 }
 
 /// The Cargo workspace whose lock a new generated workspace starts from
@@ -1423,6 +1452,121 @@ pub(super) fn workspace_stale_nsh_core(workspace: &Path, triple: Option<&str>) -
     stale_nsh_core(&metadata, env!("CARGO_PKG_VERSION"))
 }
 
+/// [`stale_nsh_core`] before a build, for the graph of the app's crate at
+/// `manifest`, leaving out what the build takes to this NSH itself when it is
+/// written for an earlier one ([`write_retargeted`]): that crate and the
+/// crates using nsh it reaches by path, and the nshm of `installed`, whose
+/// copies the workspace patches in. `Err` is the message naming the others;
+/// `Ok` the installed copies that were needed to accept the graph.
+pub(super) fn stale_nshm(
+    metadata: &serde_json::Value,
+    manifest: &Path,
+    installed: &[Installed],
+    version: &str,
+) -> anyhow::Result<Result<Vec<PathBuf>, String>> {
+    let mut this = semver::Version::parse(version)?;
+    this.pre = semver::Prerelease::EMPTY;
+    let packages = metadata["packages"]
+        .as_array()
+        .context("cargo metadata packages")?;
+    let nsh_deps = |p: &serde_json::Value| -> Vec<(String, semver::VersionReq)> {
+        p["dependencies"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|d| is_nsh(d) && d["kind"].as_str() != Some("dev"))
+            .filter_map(|d| {
+                let req = semver::VersionReq::parse(d["req"].as_str()?).ok()?;
+                Some((d["name"].as_str()?.to_owned(), req))
+            })
+            .collect()
+    };
+    let at = |dir: &Path| {
+        let manifest = dunce::canonicalize(dir.join("Cargo.toml")).ok()?;
+        packages.iter().position(|p| {
+            p["manifest_path"]
+                .as_str()
+                .and_then(|m| dunce::canonicalize(m).ok())
+                .is_some_and(|m| m == manifest)
+        })
+    };
+    // As `write_retargeted` goes: from the crate through the crates using
+    // nsh it names by path, not past one that does not.
+    let mut moved = vec![false; packages.len()];
+    let mut queue: Vec<usize> = manifest.parent().and_then(at).into_iter().collect();
+    while let Some(i) = queue.pop() {
+        if std::mem::replace(&mut moved[i], true) {
+            continue;
+        }
+        queue.extend(
+            local_nsh_users(&packages[i])?
+                .iter()
+                .filter_map(|dir| at(dir)),
+        );
+    }
+    let mut taken = Vec::new();
+    for (i, package) in packages.iter().enumerate() {
+        let Some(source) = package["source"].as_str().filter(|_| !is_nsh(package)) else {
+            continue;
+        };
+        if nsh_deps(package).iter().all(|(_, req)| req.matches(&this)) {
+            continue;
+        }
+        // The same package at the same version, from the same place: the
+        // patch replaces it. At another version Cargo would link both.
+        let copy = installed.iter().find(|(id, name, dir)| {
+            let same_place = match crate::nshm::patch_table(id) {
+                Some(None) => source.starts_with("registry+") || source.starts_with("sparse+"),
+                Some(Some(url)) => source
+                    .strip_prefix("git+")
+                    .is_some_and(|s| s.split(['?', '#']).next() == Some(url)),
+                None => false,
+            };
+            same_place
+                && package["name"] == name.as_str()
+                && package_metadata(dir).is_ok_and(|p| p["version"] == package["version"])
+        });
+        if let Some((_, _, dir)) = copy {
+            moved[i] = true;
+            taken.push(dir.clone());
+        }
+    }
+    let left: Vec<&serde_json::Value> = packages
+        .iter()
+        .enumerate()
+        .filter(|(i, p)| {
+            !is_nsh(p)
+                && !(moved[*i]
+                    && !nsh_deps(p)
+                        .iter()
+                        .any(|(_, req)| crate::nshm::needs_later(req, &this)))
+        })
+        .map(|(_, p)| p)
+        .collect();
+    // nsh's own crates follow who asks for them; one asked for at another
+    // version by a package that stays is named too, as that package may not
+    // ask for nsh-core itself.
+    let asked: Vec<String> = left
+        .iter()
+        .flat_map(|p| nsh_deps(p))
+        .filter(|(_, req)| !req.matches(&this))
+        .map(|(name, _)| name)
+        .collect();
+    let kept: Vec<&serde_json::Value> = left
+        .into_iter()
+        .chain(
+            packages
+                .iter()
+                .filter(|p| is_nsh(p) && asked.iter().any(|a| p["name"] == a.as_str())),
+        )
+        .collect();
+    let stale = stale_nsh_core(&serde_json::json!({ "packages": kept }), version);
+    Ok(match stale {
+        Some(message) => Err(message),
+        None => Ok(taken),
+    })
+}
+
 /// The packages in `metadata` (an nshm the app depends on, transitively)
 /// that require an nsh-core this NSH (`version`) is not: Cargo would build
 /// both and fail minutes later on mismatched types. `None` when every
@@ -1430,20 +1574,6 @@ pub(super) fn workspace_stale_nsh_core(workspace: &Path, triple: Option<&str>) -
 pub(super) fn stale_nsh_core(metadata: &serde_json::Value, version: &str) -> Option<String> {
     let mut version = semver::Version::parse(version).ok()?;
     version.pre = semver::Prerelease::EMPTY;
-    // A requirement that rejects this nsh but accepts a later release of it
-    // (a patch or a minor up, same major) is one upgrading this nsh fixes
-    // (`nsh upgrade`); the rest need the dependencies raised.
-    let newer = |parsed: &semver::VersionReq| {
-        let mut candidate = version.clone();
-        candidate.patch += 1;
-        candidate.pre = semver::Prerelease::EMPTY;
-        candidate.build = semver::BuildMetadata::EMPTY;
-        parsed.matches(&candidate) || {
-            candidate.minor += 1;
-            candidate.patch = 0;
-            parsed.matches(&candidate)
-        }
-    };
     let mut updateable = false;
     let mut stale: Vec<String> = metadata["packages"]
         .as_array()?
@@ -1455,7 +1585,9 @@ pub(super) fn stale_nsh_core(metadata: &serde_json::Value, version: &str) -> Opt
             })?;
             let parsed = semver::VersionReq::parse(req).ok()?;
             (!parsed.matches(&version)).then(|| {
-                updateable = updateable || newer(&parsed);
+                // One that needs a later nsh is fixed by upgrading this one
+                // (`nsh upgrade`); the rest need the dependencies raised.
+                updateable = updateable || crate::nshm::needs_later(&parsed, &version);
                 format!(
                     "  {} {} requires nsh-core {req}",
                     package["name"].as_str().unwrap_or("?"),
@@ -2259,6 +2391,28 @@ pub(super) fn is_nsh(dep: &serde_json::Value) -> bool {
         .is_some_and(|name| NSH_CRATES.contains(&name))
 }
 
+/// The directories of the crates `package` builds with by path that use nsh
+/// themselves, nsh's own left out: those [`write_retargeted`] writes with it.
+fn local_nsh_users(package: &serde_json::Value) -> anyhow::Result<Vec<PathBuf>> {
+    let mut dirs = Vec::new();
+    for dep in package["dependencies"].as_array().into_iter().flatten() {
+        let Some(path) = dep["path"].as_str() else {
+            continue;
+        };
+        if dep["kind"].as_str() == Some("dev") || is_nsh(dep) {
+            continue;
+        }
+        let path = PathBuf::from(path);
+        let uses_nsh = package_metadata(&path)?["dependencies"]
+            .as_array()
+            .is_some_and(|deps| deps.iter().any(is_nsh));
+        if uses_nsh {
+            dirs.push(path);
+        }
+    }
+    Ok(dirs)
+}
+
 /// Whether the app's crates (its nshm among them) declare a crates.io
 /// requirement on nsh that the version the workspace takes nsh's crates at
 /// does not satisfy: [`VERSION`] from crates.io or a nightly, the
@@ -2281,11 +2435,22 @@ pub(super) fn retargeted(crates: &[AppCrate], nsh: &Nsh) -> anyhow::Result<bool>
     // crate and the workspace's manifest, which Cargo cannot load alone:
     // the `nsh-core` its `nsh-core.workspace` points at is not there
     // (longbridge/nsh#4142). Such a copy is not read.
-    for c in crates
+    // The crates using nsh they name by path are written with them
+    // ([`write_retargeted`]), so they count too.
+    let mut dirs: Vec<PathBuf> = crates
         .iter()
         .filter(|c| !c.is_nsh() && !is_own_nshm_copy(c))
-    {
-        let package = package_metadata(&c.dir)?;
+        .map(|c| c.dir.clone())
+        .collect();
+    let mut next = 0;
+    while let Some(dir) = dirs.get(next) {
+        let package = package_metadata(dir)?;
+        next += 1;
+        for local in local_nsh_users(&package)? {
+            if !dirs.contains(&local) {
+                dirs.push(local);
+            }
+        }
         let other = package["dependencies"]
             .as_array()
             .into_iter()

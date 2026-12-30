@@ -5667,7 +5667,7 @@ fn the_nshm_of_the_app_s_cargo_dependencies_are_found() {
         ),
     );
     let app = AppCrate::new("app".into(), dunce::canonicalize(dir.join("app")).unwrap());
-    let found = super::cargo_nshm(std::slice::from_ref(&app)).unwrap();
+    let found = super::cargo_nshm(std::slice::from_ref(&app), &[]).unwrap();
     let canonical = |name: &str| dunce::canonicalize(dir.join(name)).unwrap();
     let mut probe = AppCrate::new("probe".into(), canonical("probe"));
     probe.link = Link::Cargo(None);
@@ -5682,7 +5682,12 @@ fn the_nshm_of_the_app_s_cargo_dependencies_are_found() {
     );
     // A crate whose graph has no nshm links nothing more.
     let shared = AppCrate::new("probe".into(), canonical("probe"));
-    assert!(super::cargo_nshm(&[shared]).unwrap().modules.is_empty());
+    assert!(
+        super::cargo_nshm(&[shared], &[])
+            .unwrap()
+            .modules
+            .is_empty()
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -6483,7 +6488,7 @@ fn cargo_nshm_cache_hits_on_unchanged_manifests_and_invalidates_on_edit() {
         .to_string(),
     )
     .unwrap();
-    let hit = super::cargo_nshm_cached(&dir, std::slice::from_ref(&krate)).unwrap();
+    let hit = super::cargo_nshm_cached(&dir, std::slice::from_ref(&krate), &[]).unwrap();
     assert_eq!(hit.app_root.as_deref(), Some(krate_dir.as_path()));
     assert!(hit.modules.is_empty());
 
