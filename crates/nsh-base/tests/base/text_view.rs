@@ -5322,8 +5322,10 @@ fn StreamedItem() -> impl IntoElement {
 
 #[test]
 fn the_caret_of_an_empty_last_item_is_on_its_line() {
-    let mut app =
-        Headless::start(EngineConfig::new(nsh_testing::windowed_root::<StreamedItem>())).unwrap();
+    let mut app = Headless::start(EngineConfig::new(
+        nsh_testing::windowed_root::<StreamedItem>(),
+    ))
+    .unwrap();
     app.wait_for("id:caret").unwrap();
     let frame = |app: &Headless, selector: &str| {
         let screen = app.screen();
