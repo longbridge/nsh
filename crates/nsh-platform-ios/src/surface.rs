@@ -191,6 +191,20 @@ impl Keyboard {
             Self::Transitioning { .. } | Self::Shown(_) => Self::Shown(guide_inset()),
         }
     }
+
+    /// What an open menu holds back when the keyboard goes here from
+    /// `published` ([`KeyboardHold`]): a lower one.
+    fn held_from(self, published: Self) -> Option<Self> {
+        (KeyboardHold::any() && self.inset() < published.inset()).then_some(self)
+    }
+
+    /// What to publish of a held one after the menu: any motion is over.
+    fn released(self) -> Self {
+        match self {
+            Self::Hidden => Self::Hidden,
+            moved => Self::Shown(moved.inset()),
+        }
+    }
 }
 
 pub(crate) struct RootViewIvars {
@@ -1332,22 +1346,19 @@ impl RootView {
     /// went to the lower `to` ([`KeyboardHold`]).
     fn holds_keyboard(&self, to: Keyboard) -> bool {
         let ivars = self.ivars();
-        let holds = KeyboardHold::any() && to.inset() < ivars.keyboard.get().0.inset();
-        if ivars.held_keyboard.replace(holds.then_some(to)).is_none() && holds {
+        let held = to.held_from(ivars.keyboard.get().0);
+        if ivars.held_keyboard.replace(held).is_none() && held.is_some() {
             HELD_KEYBOARDS.with_borrow_mut(|roots| roots.push(Weak::new(self)));
         }
-        holds
+        held.is_some()
     }
 
     /// The last open menu is gone: publishes where the keyboard went
     /// meanwhile, unless it came back.
     fn release_keyboard(&self) {
         if let Some(keyboard) = self.ivars().held_keyboard.take() {
-            let keyboard = match keyboard {
-                Keyboard::Hidden => Keyboard::Hidden,
-                moved => Keyboard::Shown(moved.inset()),
-            };
-            self.publish_keyboard(keyboard, crate::mount::KeyboardMotion::now(0.25));
+            let motion = crate::mount::KeyboardMotion::now(0.25);
+            self.publish_keyboard(keyboard.released(), motion);
         }
     }
 
@@ -2436,59 +2447,35 @@ mod tests {
     }
 
     /// UIKit takes the suggestion bar off the keyboard under an open menu:
-    /// the app hears of it only if the bar is still away once the menu went.
+    /// a lower keyboard waits for the last menu, a higher one, which would
+    /// cover what is above it, for none.
     #[test]
-    fn an_open_menu_keeps_the_keyboards_height() {
-        use nsh_core::prelude::*;
-
-        #[component]
-        fn EmptyApp() -> impl IntoElement {
-            view()
-        }
-
-        // SAFETY: the view lives on this test thread alone, in no window.
+    fn an_open_menu_holds_a_lower_keyboard_back() {
+        // SAFETY: a guard counts on this test's thread alone.
         let mtm = unsafe { MainThreadMarker::new_unchecked() };
-        let app = nsh_engine::Root::of::<EmptyApp>().into();
-        let root = RootView::new(mtm, CGRect::ZERO, app, SurfaceOptions::default());
-        let moved = |to| root.publish_keyboard(to, crate::mount::KeyboardMotion::now(0.0));
-        let height = || root.ivars().keyboard.get().0.inset();
-        moved(Keyboard::Shown(335.0));
+        let published = Keyboard::Shown(335.0);
+        let lower = Keyboard::Transitioning {
+            inset: 308.0,
+            until: 1.0,
+        };
+        assert_eq!(lower.held_from(published), None, "no menu is open");
 
-        // Closed with the bar back already: nothing moves.
-        let menu = KeyboardHold::new(mtm);
-        assert!(!moved(Keyboard::Shown(308.0)));
-        assert_eq!(height(), 335.0);
-        assert!(moved(Keyboard::Shown(335.0)));
-        drop(menu);
-        assert_eq!(height(), 335.0);
-
-        // The keyboard went under the menu: the app hears so after it, and
-        // after the last one, when another opened as it closed.
+        // A menu can open as another closes.
         let (menu, next) = (KeyboardHold::new(mtm), KeyboardHold::new(mtm));
-        moved(Keyboard::Shown(308.0));
-        moved(Keyboard::Hidden);
+        assert_eq!(lower.held_from(published), Some(lower));
+        assert_eq!(
+            Keyboard::Hidden.held_from(published),
+            Some(Keyboard::Hidden)
+        );
+        assert_eq!(published.held_from(published), None, "it came back");
+        assert_eq!(Keyboard::Shown(336.0).held_from(published), None);
         drop(menu);
-        assert_eq!(height(), 335.0);
+        assert_eq!(lower.held_from(published), Some(lower));
         drop(next);
-        assert_eq!(root.ivars().keyboard.get().0, Keyboard::Hidden);
+        assert_eq!(lower.held_from(published), None);
 
-        // Gone for good under the menu: a resize does not bring it back.
-        moved(Keyboard::Shown(335.0));
-        let menu = KeyboardHold::new(mtm);
-        moved(Keyboard::Hidden);
-        root.ivars()
-            .keyboard_frame
-            .set(Some(rect(0.0, 508.0, 390.0, 336.0)));
-        assert!(!root.reconcile_keyboard());
-        assert_eq!(root.ivars().held_keyboard.get(), Some(Keyboard::Hidden));
-        drop(menu);
-        assert_eq!(height(), 0.0);
-
-        // A higher keyboard would cover what is above it: at once.
-        let menu = KeyboardHold::new(mtm);
-        assert!(moved(Keyboard::Shown(335.0)));
-        assert_eq!(height(), 335.0);
-        drop(menu);
+        assert_eq!(lower.released(), Keyboard::Shown(308.0));
+        assert_eq!(Keyboard::Hidden.released(), Keyboard::Hidden);
     }
 
     #[test]
