@@ -95,6 +95,8 @@ const TURN_TIME: Duration = Duration::from_secs(2);
 /// when the app goes to the background (`UIApplicationDidEnterBackgroundNotification`:
 /// it is in the background once all its scenes are, so every surface is)
 /// and under memory pressure (`UIApplicationDidReceiveMemoryWarningNotification`).
+/// On the first an `NSCache` also empties itself (not on Mac Catalyst), on
+/// the second it does not.
 /// Registers `images`, a new surface's; observes once per process, with
 /// its first surface.
 pub(crate) fn observe_memory(images: &SurfaceImages) {
@@ -1915,8 +1917,9 @@ mod tests {
 
     /// Posted as UIKit posts them, the background lets go of each surface's
     /// decoded images and of the shared decoded images no view holds, and
-    /// keeps fetched and encoded bytes; a memory warning lets go of those
-    /// too. What a view holds (leased) stays through both.
+    /// keeps the shared encoded bytes; a memory warning lets go of those and
+    /// of each surface's fetched bytes too. What a view holds (leased) stays
+    /// through both.
     #[test]
     fn background_and_memory_warnings_reclaim_unleased_images_and_keep_leased_ones() {
         use std::{cell::RefCell, rc::Rc, sync::mpsc};
@@ -1980,10 +1983,12 @@ mod tests {
         // posted, before it returns.
         // SAFETY: an immutable UIKit constant.
         post(unsafe { UIApplicationDidEnterBackgroundNotification });
+        // NSH leaves the fetched bytes, but on iOS the `NSCache` they are in
+        // empties itself then.
         assert_eq!(
             surface.holds("ios-system-surface"),
-            (false, true),
-            "the background lets go of a surface's decoded images and keeps its fetched bytes"
+            (false, cfg!(target_abi = "macabi")),
+            "the background lets go of a surface's decoded images, and NSH keeps its fetched bytes"
         );
         assert!(cache.contains(&"ios-system-shown"));
         assert!(!cache.contains(&"ios-system-unshown-bg"));

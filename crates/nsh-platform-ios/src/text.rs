@@ -2741,22 +2741,46 @@ mod first_baseline {
     /// does, whatever it holds, and the lines' boxes stay where they were.
     #[test]
     fn a_fixed_line_height_stands_on_the_browsers_device_pixel() {
-        // The baselines Chromium 159 gives the system font at 1x, 2x and 3x.
+        // The baselines at 1x, 2x and 3x. The Mac's system font, which Mac
+        // Catalyst has too, reaches 0.967 em up and 0.211 em down: these are
+        // Chromium 159's. That of iOS reaches 0.952 em and 0.241 em, and no
+        // Chromium lays text out with it: these are Blink's rounding of its
+        // metrics, which gives Chromium's numbers for the Mac's.
         let third = 1.0 / 3.0;
-        for (size, line_height, browser) in [
-            (11.0, 15.0, [12.0, 11.5, 11.0 + 2.0 * third]),
-            (12.0, 16.0, [12.0, 12.5, 12.0 + third]),
-            (12.0, 18.0, [13.0, 13.5, 13.0 + third]),
-            (13.0, 20.0, [15.0, 15.0, 15.0]),
-            (13.0, 21.0, [15.0, 15.5, 15.0 + third]),
-            (14.0, 20.0, [15.0, 15.0, 15.0 + third]),
-            (18.0, 28.0, [20.0, 20.5, 20.0 + 2.0 * third]),
-            (20.0, 28.0, [21.0, 21.5, 21.0 + third]),
-            // The font's own line height, rounded, which CoreText places in
-            // another way.
-            (12.0, 15.0, [12.0, 12.0, 12.0]),
-            (14.0, 17.0, [14.0, 13.5, 13.0 + 2.0 * third]),
+        for (size, line_height, mac, ios) in [
+            (
+                11.0,
+                15.0,
+                [12.0, 11.5, 11.0 + 2.0 * third],
+                [11.0, 11.5, 11.0 + third],
+            ),
+            (12.0, 16.0, [12.0, 12.5, 12.0 + third], [12.0; 3]),
+            (12.0, 18.0, [13.0, 13.5, 13.0 + third], [13.0; 3]),
+            (13.0, 20.0, [15.0; 3], [14.0, 14.5, 14.0 + 2.0 * third]),
+            (13.0, 21.0, [15.0, 15.5, 15.0 + third], [15.0; 3]),
+            (14.0, 20.0, [15.0, 15.0, 15.0 + third], [15.0; 3]),
+            (
+                18.0,
+                28.0,
+                [20.0, 20.5, 20.0 + 2.0 * third],
+                [20.0, 20.0, 20.0 + third],
+            ),
+            (20.0, 28.0, [21.0, 21.5, 21.0 + third], [21.0; 3]),
+            // The Mac font's own line height, rounded, which CoreText places
+            // in another way.
+            (12.0, 15.0, [12.0; 3], [11.0, 11.5, 11.0 + 2.0 * third]),
+            (
+                14.0,
+                17.0,
+                [14.0, 13.5, 13.0 + 2.0 * third],
+                [13.0, 13.5, 13.0 + third],
+            ),
         ] {
+            let browser = if cfg!(target_abi = "macabi") {
+                mac
+            } else {
+                ios
+            };
             let root = ResolvedTextStyle {
                 font_size: Points(size),
                 line_height: Points(line_height),
@@ -2962,12 +2986,20 @@ mod first_baseline {
     #[test]
     fn an_attachment_keeps_its_place_on_the_moved_line() {
         let engine = CoreTextEngine::on_screen(DeviceScale::new(2.0));
+        // Half a point above CoreText's whole point, in the Mac's system font
+        // and in that of iOS.
+        let (size, line_height, whole) = if cfg!(target_abi = "macabi") {
+            (12.0, 16.0, 13.0)
+        } else {
+            (13.0, 20.0, 15.0)
+        };
         let style = ResolvedTextStyle {
-            font_size: Points(12.0),
-            line_height: Points(16.0),
+            font_size: Points(size),
+            line_height: Points(line_height),
             ..Default::default()
         };
-        for (height, baseline) in [(10.0, 12.5), (12.5, 12.5), (13.0, 13.0)] {
+        let moved = whole - 0.5;
+        for (height, baseline) in [(10.0, moved), (moved, moved), (whole, whole)] {
             let mut text = AttributedText::default();
             text.push("Ask ", style);
             let mut alignments = nsh_core::AttachmentAlignments::default();
@@ -2981,7 +3013,10 @@ mod first_baseline {
             let size = engine.measure(&prepared, None);
             let layout = engine.layout(&prepared, size);
             let line = &engine.lines(&layout)[0];
-            assert_eq!((size.height.0, line.y.0, line.height.0), (16.0, 0.0, 16.0));
+            assert_eq!(
+                (size.height.0, line.y.0, line.height.0),
+                (line_height, 0.0, line_height)
+            );
             assert_eq!(line.ascender.0, baseline, "{height} pt");
             let top = engine.attachments(&layout)[0].expect("shown").y.0;
             assert_eq!(top, baseline - height, "{height} pt");
@@ -3065,7 +3100,9 @@ mod truncated_tail {
         }
 
         /// The last line's glyph box sits below the line above it and
-        /// inside the box.
+        /// inside the box. CoreText rounds a line's ascent and its descent
+        /// to whole points, cut or not, so the boxes of two lines can overlap
+        /// by half a point for each: 0.7 of 16.7 at 14 pt on iOS.
         fn fits(&self) -> bool {
             let last = self.last();
             let (top, bottom) = (last.y.0, last.y.0 + last.ascender.0 + last.descender.0);
@@ -3075,7 +3112,7 @@ mod truncated_tail {
                 .rev()
                 .nth(1)
                 .map_or(0.0, |l| l.y.0 + l.ascender.0 + l.descender.0);
-            top >= above - 0.5 && bottom <= self.size.height.0 + 0.5
+            top >= above - 1.0 && bottom <= self.size.height.0 + 0.5
         }
     }
 
