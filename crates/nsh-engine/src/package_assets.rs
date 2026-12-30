@@ -332,30 +332,26 @@ impl Disk {
     }
 
     fn ask(&mut self, path: &str) -> Option<Said> {
+        use std::{
+            ffi::OsStr,
+            os::unix::{ffi::OsStrExt as _, fs::MetadataExt as _},
+        };
         self.name.truncate(self.root);
         if !path.is_empty() {
             self.name.push(b'/');
             self.name.extend(path.as_bytes());
         }
-        let name = std::ffi::CString::new(std::mem::take(&mut self.name)).ok()?;
-        let mut meta = std::mem::MaybeUninit::<libc::stat>::uninit();
-        // SAFETY: `name` ends in NUL, and `meta` is written when the call says so.
-        let meta = unsafe {
-            (libc::lstat(name.as_ptr(), meta.as_mut_ptr()) == 0).then(|| meta.assume_init())
-        };
-        self.name = name.into_bytes();
-        let meta = meta?;
-        let kind = meta.st_mode & libc::S_IFMT;
+        let meta = fs::symlink_metadata(OsStr::from_bytes(&self.name)).ok()?;
         Some(Said {
-            dir: kind == libc::S_IFDIR,
-            file: kind == libc::S_IFREG,
+            dir: meta.is_dir(),
+            file: meta.is_file(),
             facts: [
-                meta.st_size as u64,
-                meta.st_ino as u64,
-                meta.st_mtime as u64,
-                meta.st_mtime_nsec as u64,
-                meta.st_ctime as u64,
-                meta.st_ctime_nsec as u64,
+                meta.len(),
+                meta.ino(),
+                meta.mtime() as u64,
+                meta.mtime_nsec() as u64,
+                meta.ctime() as u64,
+                meta.ctime_nsec() as u64,
             ],
         })
     }
