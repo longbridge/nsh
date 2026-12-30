@@ -10697,7 +10697,8 @@ class Player {
     const [x0, x1] = [-fw, cw];
     const [y0, y1] = [-fh, ch];
     const box = `${x0} ${x1} ${y0} ${y1}`;
-    if (el._fadeBox !== box) {
+    const newBox = el._fadeBox !== box;
+    if (newBox) {
       el._fadeBox = box;
       s.boxSizing = "border-box";
       s.left = `${x0}px`;
@@ -10726,10 +10727,8 @@ class Player {
       s[`${p}Origin`] = "padding-box";
       s[`${p}Clip`] = "border-box";
     }
-    // Apart from the image, which a change across the axis leaves the same;
-    // compared as a number, as this runs on every scroll.
-    if (newImage || el._fadeAcross !== across) {
-      el._fadeAcross = across;
+    // A change across the axis leaves the image the same, not the box.
+    if (newImage || newBox) {
       s[`${p}Size`] = h ? `${len + 2 * pad}px ${2 * across}px` : `${2 * across}px ${len + 2 * pad}px`;
     }
     const position = h ? `${start - pad}px ${-across}px` : `${-across}px ${start - pad}px`;
