@@ -278,7 +278,7 @@ impl TextView {
             .first()
             .map_or_else(|| middle(self.bounds()), |rect| middle(*rect));
         let at = PressAt {
-            in_window: self.convertPoint_toView(point, None),
+            in_window: self.convertPoint_toView(point, crate::touch::window_of(self).as_deref()),
             modifiers: 0,
             clicks: 1,
         };

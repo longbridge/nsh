@@ -222,7 +222,7 @@ build to the same file) and takes `nsh.js` from the crate.
   (`appId`: the `nsh.json` id, the page's `app.id`; a Rust app's root carries its own), without `limits`: a published
   app runs on its own, with none (`sandbox.md`); an app whose capabilities restrict `network`
   gets a CSP `connect-src` meta with `'self'` and explicit HTTP / WebSocket scheme, host and port sources
-  (`web::connect_src`, joined in one meta with the `frame-src` of the web views' hosts, `web::page_policy`; GET rules also admit their mapped `ws` / `wss` transport, and a host without a port uses
+  (`web::connect_src`, joined in one meta with the `img-src` / `media-src` of the same hosts, `web::media_src`, and the `frame-src` of the web views' hosts, `web::page_policy`; GET rules also admit their mapped `ws` / `wss` transport, and a host without a port uses
   `host:*`), as the browser follows redirects before NSH could check them. Relative URLs resolve against the page
   (`document.baseURI`, `nsh_set_base_url`) as it starts: the page's script resolves its `app` URLs (and the head's
   requests are keyed the same way), the `Player` its `assets`, `data` and `assetBase` and the app's relative
@@ -243,7 +243,7 @@ build to the same file) and takes `nsh.js` from the crate.
   (`web::publish_modules`), so the realm needs no import map (an inline script) unless the app imports a native
   module whole; the page's styles are a file and the runtime's are constructed sheets, for a strict `style-src`;
   the runtime's own images (`image_bytes`, `svgInColor`, `Clipboard.readImage`) are `blob:` / `data:` URLs, so the
-  policy `nsh package` prints adds `img-src 'self' blob: data:`;
+  policy `nsh package` prints adds `img-src 'self' blob: data:` (with the granted hosts, and a `media-src`, for an app that restricts `network`);
   transitive entry fonts load before startup and dynamic imports prepare the requested chunk's font dependencies.
   The browser loads static dependencies, module cycles and dynamic chunks itself. No bytecode or hardening
   bytecode ships in a browser package. An app with a Rust crate of
@@ -1527,6 +1527,13 @@ scroll events postpone it, and the browser's `scrollend` cancels it.
   platform module's `post` (`nsh-core` `runtime/host.rs`), which checks the name and grant in Rust and throws
   synchronously, then the core sends `Command::HostPost` (command `hostPost`) where the environment has a host;
   `nsh.js` `hostPost` hands it to the host's `post`, or its `call` without one, and drops the result and any failure.
+  `Command::OpenUrl` (command `openUrl`; the URL passed the check and the `openUrl` capability) goes to the host's
+  optional `openUrl(url)` first, the web's side of the embedding app's URL handler (`embedding.md`): `nsh.js`
+  `hostOpenUrl` answers `onOpenUrl` `{ id, opened: true }` when it returns `true` or a promise of it, and calls
+  `window.open` after any other answer, a throw or a rejection (both warned of). It asks the page once the engine call
+  that applied the batch finished (`call`), since the page may run another app in this one's place, which stops the
+  engine. It awaits nothing but a promise: a browser lets a page open a tab only shortly after the user's press. An
+  app replaced meanwhile gets no answer, and its URL is not opened.
   The page sends
   events with `player.hostEvent(event, payload)` (`onHost` `{ type: "event", event, payload }`; one `EventKind` for
   both keeps the kinds within `EventMask`'s 64 bits): the payload is serialized at once (a payload that is
@@ -1534,13 +1541,16 @@ scroll events postpone it, and the browser's `scrollend` cancels it.
   events sent before the app runs are queued and delivered in order right after `begin` starts it, so its top-level
   `host.on` listeners get them (no replay to listeners registered later); every `begin` queues again until the new app
   has started, and a start that throws (a trap) drops the queue and the events sent after it. `web/nsh.test.mjs`
-  tests `hostCall`, `hostPost` and this queue on a fake engine (`node --test crates/nsh-platform-web/web/nsh.test.mjs`).
+  tests `hostCall`, `hostPost`, `hostOpenUrl` and this queue on a fake engine
+  (`node --test crates/nsh-platform-web/web/nsh.test.mjs`).
   `Environment::host` is set when the player has a `host` (`nsh_environment`'s `host`, read at start only).
   `nsh package --target web` copies `nsh.json` `web.host` (a JS module relative to `nsh.json`, `package::WebConfig`; `package::web_host_module` requires it inside the app's
   directory once symbolic links are resolved, as `nsh test` does) as `host.<digest>.js`; the page imports it alongside the
   runtime and runs its `createHost(player)` once the player exists, before `run`, and its `host` option forwards to
   what that returns (no callable `call`: the page's "could not be loaded" error). The host module shares the page's
   CSP: an app restricting `network` gets a `connect-src` of `'self'`, the origin of `--asset-url`, its `capabilities.network` and `web.connect`
+  (`img-src` and `media-src` too, unless it declares `webview`: a web view's `srcdoc` inherits them;
+  `media-hosts-browser.test.mjs` checks the packaged app `tests/web/media-hosts` in Chrome)
   (`package::WebConfig::connect`, host patterns checked as `HostPattern`s, which keeps any CSP syntax out:
   `web::page_connect`). `web.connect` is the page's alone: the core checks the app's requests against its
   capabilities before `fetch` sees them, so only the redirect hops CSP guards widen with it. The module is copied as it
@@ -1588,7 +1598,13 @@ again, and Return and Space press it as they press a view (`focusedLinkPress`). 
 (`LINK_SELECTOR`): a plain click presses the link through its text (`linkPress`), a click with a modifier key or the
 middle button is the browser's alone; its context menu is the browser's unless its text listens for `onContextMenu` or
 the text is inside a `ContextMenu`'s trigger, as for a `Link`.
-`text-browser.test.mjs` checks that the `a` sits where the span would.
+A link's elements stay in the page as its text is drawn again (`textLinks`): in place when the runs with links hold the
+same characters (`updateRuns`), else moved into the new runs (`replaceRuns`). The browser looks once for what a press
+lands on, then sends it `pointerover`, where a `hover:` style draws the text again, and `pointerdown`: with no mouse
+move before the press (a link that scrolled under a resting mouse), an element that left the page in between would lose
+it.
+`text-browser.test.mjs` checks that the `a` sits where the span would, `click-browser.test.mjs` that such a press
+reaches the link.
 
 **The page's head.** `nsh/web` is a native module like the platform modules (`nsh_core::js::NATIVE_MODULES`): the
 QuickJS hosts serve `nsh-js`'s `web_page.rs` (`Head` renders nothing), the browser runtime its

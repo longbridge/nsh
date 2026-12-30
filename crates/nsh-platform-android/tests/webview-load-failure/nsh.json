@@ -1,0 +1,6 @@
+{
+  "name": "webview-load-failure",
+  "id": "com.longbridge.nsh.android.webviewloadfailure.tests",
+  "capabilities": { "webview": { "hosts": ["127.0.0.1"] } },
+  "android": { "usesCleartextTraffic": true }
+}

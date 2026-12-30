@@ -12,7 +12,7 @@ use crate::{geom::rect, surface::Surface, text_input, view::NshView};
 struct Field {
     surface: Rc<Surface>,
     view: NshView,
-    provider: ITextProvider,
+    provider: ITextProvider2,
 }
 
 impl Field {
@@ -691,6 +691,128 @@ fn selection_ranges(field: &Field) -> Vec<ITextRangeProvider> {
         }
         SafeArrayDestroy(array).unwrap();
         result
+    }
+}
+
+#[test]
+fn caret_follows_the_moving_end_without_changing_the_selection() {
+    let field = Field::new("a😀bc", 180., 50., false);
+    let element = simple(field.surface.key(), Some(&field.view));
+    // SAFETY: the field is mounted and all COM calls run on its thread.
+    unsafe {
+        let provider: ITextProvider2 = element
+            .GetPatternProvider(UIA_TextPattern2Id)
+            .unwrap()
+            .cast()
+            .unwrap();
+        let original: ITextProvider = element
+            .GetPatternProvider(UIA_TextPatternId)
+            .unwrap()
+            .cast()
+            .unwrap();
+        assert_eq!(
+            original
+                .DocumentRange()
+                .unwrap()
+                .GetText(-1)
+                .unwrap()
+                .to_string(),
+            "a😀bc"
+        );
+        let check = |at, expected_active: bool| {
+            let mut active = BOOL::from(!expected_active);
+            let caret = provider.GetCaretRange(&mut active).unwrap();
+            assert_eq!(active.as_bool(), expected_active);
+            assert!(caret.Compare(&field.span(at, at)).unwrap().as_bool());
+            caret
+        };
+        text_input::set_selection(&field.view, 3, 3);
+        check(3, false);
+        text_input::focus(&field.view);
+        check(3, true);
+        for (backward, at, character) in [(false, 4, "c"), (true, 1, "😀")] {
+            assert_eq!(
+                text_input::with_accessible_layout(&field.view, |editor, _, _, _| editor
+                    .set_selection_towards(1, 4, Some(backward))),
+                Some(true)
+            );
+            let caret = check(at, true);
+            caret.ExpandToEnclosingUnit(TextUnit_Character).unwrap();
+            assert_eq!(caret.GetText(-1).unwrap().to_string(), character);
+            assert!(
+                selection_ranges(&field)[0]
+                    .Compare(&field.span(1, 4))
+                    .unwrap()
+                    .as_bool()
+            );
+            check(at, true);
+        }
+        text_input::window_focus(&field.surface, false);
+        check(1, false);
+        text_input::window_focus(&field.surface, true);
+        check(1, true);
+        text_input::set_selection(&field.view, 5, 5);
+        text_input::window_focus(&field.surface, false);
+        check(5, false);
+        text_input::window_focus(&field.surface, true);
+        check(5, true);
+        text_input::blur(&field.view);
+        check(5, false);
+        assert_eq!(
+            provider
+                .GetCaretRange(std::ptr::null_mut())
+                .unwrap_err()
+                .code(),
+            E_POINTER
+        );
+        assert_eq!(
+            provider.RangeFromAnnotation(&element).unwrap_err().code(),
+            not_supported().code()
+        );
+    }
+    text_input::stopped(&field.surface);
+}
+
+#[test]
+fn a_retained_text_provider_cannot_read_a_password_or_keyboard_context_caret() {
+    let field = Field::new("", 180., 50., false);
+    let element = simple(field.surface.key(), Some(&field.view));
+    // SAFETY: live providers of the same input before and after reconfiguration.
+    unsafe {
+        let provider: ITextProvider2 = element
+            .GetPatternProvider(UIA_TextPattern2Id)
+            .unwrap()
+            .cast()
+            .unwrap();
+        let mut active = BOOL::default();
+        let caret = provider.GetCaretRange(&mut active).unwrap();
+        assert!(caret.Compare(&field.span(0, 0)).unwrap().as_bool());
+        let mut unavailable = || {
+            assert!(element.GetPatternProvider(UIA_TextPattern2Id).is_err());
+            assert!(element.GetPatternProvider(UIA_TextPatternId).is_ok());
+            assert_eq!(
+                provider.GetCaretRange(&mut active).unwrap_err().code(),
+                not_supported().code()
+            );
+        };
+        text_input::value(&field.view, "private", 0);
+        text_input::set_selection(&field.view, 2, 4);
+        text_input::config(
+            &field.surface,
+            &field.view,
+            &InputConfig {
+                secure: true,
+                ..Default::default()
+            },
+        );
+        unavailable();
+        text_input::config(&field.surface, &field.view, &InputConfig::default());
+        field.view.state_mut().props.accessibility.value = Some(nsh_core::AccessibilityValue {
+            text: Some(Arc::from("document")),
+            text_selection: Some((1, 5)),
+            ..Default::default()
+        });
+        unavailable();
     }
 }
 

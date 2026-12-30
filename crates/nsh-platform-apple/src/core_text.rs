@@ -15,7 +15,7 @@ use objc2_core_graphics::{CGColor, CGContext, CGLineCap, CGPath};
 use objc2_core_text::{
     CTFont, CTFontDescriptor, CTFontSymbolicTraits, CTFontUIFontType, CTFrame, CTFramesetter,
     CTLine, CTRun, kCTFontAttributeName, kCTFontTraitsAttribute, kCTFontWeightTrait,
-    kCTRunDelegateAttributeName,
+    kCTKernAttributeName, kCTLanguageAttributeName, kCTRunDelegateAttributeName,
 };
 
 struct CFStringKey(CFRetained<CFString>);
@@ -2436,6 +2436,166 @@ pub fn language_ranges(text: &str, language: &str) -> Vec<std::ops::Range<usize>
     ranges
 }
 
+/// The `kCTKernAttributeName` to give a whole text in `language` (a BCP 47
+/// language subtag), so that CoreText adds no space between its CJK and
+/// Latin characters; `None` where it adds none, or where the language has
+/// one.
+///
+/// Chinese and Japanese have that space, English and Korean do not, and
+/// text without the language attribute ([`language_ranges`] leaves Latin
+/// text without) follows the user's languages: an English text got the space
+/// on one side of a word only (`测120hz的`) or inside a word (`中 hz`).
+///
+/// CoreText adds no space next to a character with a kern. One too small to
+/// move a glyph keeps the font's kerning and ligatures (zero turns the
+/// kerning off), and costs no line break iterator, as the language would.
+/// Arabic letters join and stretch differently with any kern: a text with
+/// some goes without.
+///
+/// `ranges` are the text's [`language_ranges`] and `length` its length in
+/// UTF-16 units: they tell most texts that need no kern without a look at
+/// the characters.
+pub fn cjk_latin_kern(
+    text: &str,
+    language: &str,
+    ranges: &[std::ops::Range<usize>],
+    length: usize,
+) -> Option<CGFloat> {
+    kern_beside(text, language, ranges, length, user_languages_space_cjk)
+}
+
+/// Too small to move a glyph, even at the end of a long line.
+const NO_SPACE_KERN: CGFloat = 1e-9;
+
+/// [`cjk_latin_kern`] where `spaced` tells whether the user's languages have
+/// a space between CJK and Latin text.
+fn kern_beside(
+    text: &str,
+    language: &str,
+    ranges: &[std::ops::Range<usize>],
+    length: usize,
+    spaced: impl FnOnce() -> bool,
+) -> Option<CGFloat> {
+    // No range: no CJK characters.
+    if !matches!(language, "en" | "ko") || ranges.is_empty() {
+        return None;
+    }
+    // Every character has the language, whose own rules then hold.
+    let untagged = length.saturating_sub(ranges.iter().map(|range| range.len()).sum());
+    if untagged == 0 {
+        return None;
+    }
+    // Line breaks never have it. They matter only after fullwidth
+    // punctuation at the start of the text, which CoreText adjusts to them.
+    let breaks = || text.bytes().filter(|b| matches!(b, b'\n' | b'\r')).count();
+    if text.starts_with(char::is_alphanumeric) && untagged == breaks() {
+        return None;
+    }
+    // Before the characters: without the space there is nothing to look for.
+    if !spaced() {
+        return None;
+    }
+    let mut other = false;
+    for c in text.chars() {
+        // Han and ASCII first: most of a mixed text.
+        if matches!(c, '\u{4E00}'..='\u{9FFF}') {
+            continue;
+        }
+        if c.is_ascii() {
+            other |= !c.is_ascii_whitespace();
+        } else if is_arabic(c) {
+            return None;
+        } else {
+            other |= !c.is_whitespace() && !is_cjk(c) && !is_cjk_form_punctuation(c);
+        }
+    }
+    other.then_some(NO_SPACE_KERN)
+}
+
+/// The Arabic script's blocks.
+fn is_arabic(c: char) -> bool {
+    matches!(c as u32,
+        0x0600..=0x06FF
+        | 0x0750..=0x077F
+        | 0x0870..=0x08FF
+        | 0xFB50..=0xFDFF
+        | 0xFE70..=0xFEFE
+        | 0x10EC0..=0x10EFF
+        | 0x1EE00..=0x1EEFF
+    )
+}
+
+/// Whether CoreText adds a space between CJK and Latin text without the
+/// language attribute: it follows the user's languages, which CoreText reads
+/// once per process.
+fn user_languages_space_cjk() -> bool {
+    static SPACED: OnceLock<bool> = OnceLock::new();
+    *SPACED.get_or_init(|| {
+        // English has none.
+        let width = |tagged: Option<std::ops::Range<usize>>| {
+            let string = in_system_font("中a", "en", tagged.as_slice(), None);
+            // SAFETY: a valid attributed string.
+            let line = unsafe { CTLine::with_attributed_string(&string) };
+            line_width(&line)
+        };
+        width(None) - width(Some(0..2)) > 0.01
+    })
+}
+
+/// `text` in the system font, with `language` on `ranges` and `kern` on all
+/// of it.
+fn in_system_font(
+    text: &str,
+    language: &str,
+    ranges: &[std::ops::Range<usize>],
+    kern: Option<CGFloat>,
+) -> CFRetained<CFMutableAttributedString> {
+    let string = CFMutableAttributedString::new(None, 0).expect("CFAttributedStringCreateMutable");
+    let set = |range: &std::ops::Range<usize>, key: &CFString, value: &CFType| {
+        let range = CFRange {
+            location: range.start as CFIndex,
+            length: range.len() as CFIndex,
+        };
+        // SAFETY: the ranges are within the string, the values have the
+        // types CoreText documents for their keys.
+        unsafe {
+            CFMutableAttributedString::set_attribute(Some(&string), range, Some(key), Some(value));
+        }
+    };
+    let start = CFRange {
+        location: 0,
+        length: 0,
+    };
+    // SAFETY: an empty range at the start of the string.
+    unsafe {
+        CFMutableAttributedString::replace_string(
+            Some(&string),
+            start,
+            Some(&CFString::from_str(text)),
+        );
+    }
+    let whole = 0..text.encode_utf16().count();
+    // SAFETY: no language is allowed.
+    let font = unsafe { CTFont::new_ui_font_for_language(CTFontUIFontType::System, 14.0, None) };
+    if let Some(font) = font {
+        // SAFETY: an immutable CoreText constant (here and below).
+        set(&whole, unsafe { kCTFontAttributeName }, font.as_ref());
+    }
+    let language = CFString::from_str(language);
+    for range in ranges {
+        set(
+            range,
+            unsafe { kCTLanguageAttributeName },
+            language.as_ref(),
+        );
+    }
+    if let Some(kern) = kern {
+        let kern = CFNumber::new_cgfloat(kern);
+        set(&whole, unsafe { kCTKernAttributeName }, kern.as_ref());
+    }
+    string
+}
+
 /// Characters of the scripts whose glyphs or line breaking follow the
 /// language: Han, kana, Hangul and Bopomofo, with the CJK punctuation,
 /// fullwidth forms and the ideographic variation selectors.
@@ -2888,7 +3048,7 @@ mod tests {
     /// character that fits.
     #[test]
     fn a_line_cut_after_a_fullwidth_mark_fits_its_width() {
-        use objc2_core_text::{CTLineTruncationType, CTTypesetter, kCTLanguageAttributeName};
+        use objc2_core_text::{CTLineTruncationType, CTTypesetter};
 
         // A text on one line, and what it takes to cut it.
         type Rest = (CFRetained<CTTypesetter>, CFRetained<CTLine>, CFIndex);
@@ -4665,6 +4825,185 @@ mod language_ranges_tests {
         assert_eq!(tagged("fi İstanbul", "tr"), ["fi İstanbul"]);
         assert_eq!(tagged("бб", "sr"), ["бб"]);
         assert!(tagged("", "tr").is_empty());
+    }
+}
+
+#[cfg(test)]
+mod cjk_latin_kern_tests {
+    use super::*;
+
+    /// Only in English and Korean text with CJK characters, and only against
+    /// the user's languages: every other text is typeset as without it.
+    #[test]
+    fn only_text_with_an_unwanted_space_gets_the_kern() {
+        for (language, text, spaced, kern) in [
+            ("en", "测120hz", true, true),
+            ("ko", "한국 hz", true, true),
+            ("en", "测120hz", false, false),
+            ("ko", "한국 hz", false, false),
+            ("en", "120hz “a”", true, false),
+            ("zh", "测120hz", true, false),
+            ("zh", "测120hz", false, false),
+            ("ja", "測120hz", true, false),
+            ("ja", "測120hz", false, false),
+            ("tr", "测120hz", true, false),
+            // Nothing in it gets the space.
+            ("en", "中文，“排版”　中", true, false),
+            ("en", "中文😀\n中文\r\n\n中文。", true, false),
+            ("ko", "이 문서는, 새로운 방법.\n한국어", true, false),
+            // The line break narrows the comma.
+            ("en", "，+\n", true, true),
+            // Its letters would join differently.
+            ("en", "测120hz مرحبا", true, false),
+        ] {
+            let length = text.encode_utf16().count();
+            let ranges = language_ranges(text, language);
+            let got = kern_beside(text, language, &ranges, length, || spaced);
+            assert_eq!(got.is_some(), kern, "{text:?} in {language}, {spaced}");
+            // Zero would turn the font's kerning off.
+            assert!(got.is_none_or(|kern| kern > 0.0));
+        }
+    }
+
+    /// What [`cjk_latin_kern`] relies on, which CoreText does not document:
+    /// the kern takes the space even from text whose language has it. In no
+    /// need of a user's language, so a system that changes this fails here.
+    #[test]
+    fn the_kern_takes_the_space_away() {
+        for text in ["中a中", "a中", "中文120hz的"] {
+            let whole = 0..text.encode_utf16().count();
+            let width = |language, kern| {
+                let string = in_system_font(text, language, std::slice::from_ref(&whole), kern);
+                // SAFETY: a valid attributed string.
+                let line = unsafe { CTLine::with_attributed_string(&string) };
+                line_width(&line)
+            };
+            let none = width("en", None);
+            assert!(width("zh-Hans", None) - none > 1.0, "{text:?} has a space");
+            // A span's own kern replaces it: its letter spacing, or zero
+            // for its kerning turned off.
+            for kern in [NO_SPACE_KERN, 0.0, 2.0] {
+                let (kerned, none) = (width("zh-Hans", Some(kern)), width("en", Some(kern)));
+                assert!(
+                    (kerned - none).abs() < 0.01,
+                    "{text:?} with {kern}: {kerned}, not {none}"
+                );
+            }
+        }
+    }
+
+    /// The glyphs and their places are those of the text without it: the
+    /// font's kerning and ligatures, marks and emoji sequences.
+    #[test]
+    fn the_kern_moves_no_glyph() {
+        let glyphs = |text: &str, font: &str, kern: Option<CGFloat>| {
+            let string = in_system_font(text, "en", &[], kern);
+            let whole = CFRange {
+                location: 0,
+                length: 0,
+            };
+            let all = CFRange {
+                location: 0,
+                length: text.encode_utf16().count() as CFIndex,
+            };
+            // SAFETY: valid strings, a null matrix is allowed; the buffers
+            // hold every glyph of their run.
+            unsafe {
+                let font = CTFont::with_name(&CFString::from_str(font), 15.0, std::ptr::null());
+                CFMutableAttributedString::set_attribute(
+                    Some(&string),
+                    all,
+                    Some(kCTFontAttributeName),
+                    Some(font.as_ref()),
+                );
+                let runs = CTLine::with_attributed_string(&string).glyph_runs();
+                let mut found = Vec::new();
+                for i in 0..runs.count() {
+                    let run = &*runs.value_at_index(i).cast::<CTRun>();
+                    let count = run.glyph_count() as usize;
+                    let mut glyphs = vec![0; count];
+                    let mut places = vec![CGPoint::ZERO; count];
+                    if count > 0 {
+                        run.glyphs(whole, NonNull::new_unchecked(glyphs.as_mut_ptr()));
+                        run.positions(whole, NonNull::new_unchecked(places.as_mut_ptr()));
+                    }
+                    found.extend(glyphs.into_iter().zip(places));
+                }
+                found
+            }
+        };
+        for font in [
+            "Helvetica Neue",
+            "Times New Roman",
+            "Hoefler Text",
+            "Zapfino",
+        ] {
+            for text in [
+                "中AVATAR To",
+                "中office fly的",
+                "中e\u{301}a\u{308}葛\u{E0100}",
+                "中👩‍👩‍👧👍🏽🇨🇳1️⃣a",
+                "中क्षत्रिय ภาษาไทยที่ שָׁלוֹם",
+            ] {
+                let plain = glyphs(text, font, None);
+                let kerned = glyphs(text, font, Some(NO_SPACE_KERN));
+                assert_eq!(plain.len(), kerned.len(), "{text:?} in {font}");
+                for ((a, at), (b, moved)) in plain.iter().zip(&kerned) {
+                    assert_eq!(a, b, "{text:?} in {font}");
+                    assert!(
+                        (at.x - moved.x).abs() < 0.01 && (at.y - moved.y).abs() < 0.01,
+                        "{text:?} in {font}: {at:?}, {moved:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Whatever the user's languages are, every character is where it is in
+    /// a text with the language attribute throughout: no space on either side
+    /// of a word, nor inside one, and the font's kerning in place.
+    #[test]
+    fn english_and_korean_text_has_no_cjk_latin_space() {
+        // The x of every UTF-16 offset of `text`, laid out on one line.
+        let offsets = |text: &str, language, ranges: &[std::ops::Range<usize>], kern| {
+            let string = in_system_font(text, language, ranges, kern);
+            // SAFETY: a valid attributed string; the secondary offset may be null.
+            unsafe {
+                let line = CTLine::with_attributed_string(&string);
+                (0..=text.encode_utf16().count())
+                    .map(|i| line.offset_for_string_index(i as CFIndex, std::ptr::null_mut()))
+                    .collect::<Vec<_>>()
+            }
+        };
+        for language in ["en", "ko"] {
+            for text in [
+                "你可以复测120hz的效果吗？",
+                "NSH框架v1",
+                "中 hz foo",
+                "中AVATAR的To",
+                "中文，foo bar",
+                "中文， foo bar 中文 baz",
+                "。foo bar 中",
+                "「中」 foo bar",
+                "かなoffice한국 120中",
+                "打开https://example.com/a",
+            ] {
+                let whole = 0..text.encode_utf16().count();
+                let expected = offsets(text, language, std::slice::from_ref(&whole), None);
+                let got = offsets(
+                    text,
+                    language,
+                    &language_ranges(text, language),
+                    cjk_latin_kern(text, language, &language_ranges(text, language), whole.end),
+                );
+                for (i, (expected, got)) in expected.iter().zip(&got).enumerate() {
+                    assert!(
+                        (expected - got).abs() < 0.01,
+                        "{text:?} in {language} at {i}: {got}, not {expected}"
+                    );
+                }
+            }
+        }
     }
 }
 

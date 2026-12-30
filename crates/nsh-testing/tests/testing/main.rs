@@ -959,7 +959,7 @@ fn the_page_s_host_answers_the_apps_tests_open() {
         assert!(failed.is_empty(), "{file}: {failed:#?}");
         results.len()
     };
-    assert_eq!(run(Some("host.js"), "Host.test.tsx"), 10);
+    assert_eq!(run(Some("host.js"), "Host.test.tsx"), 13);
     assert_eq!(run(None, "NoHost.test.tsx"), 5);
     assert_eq!(run(Some("none.js"), "Broken.test.tsx"), 1);
 }
@@ -1479,6 +1479,7 @@ fn input_targets_report_document_values_and_do_not_edit_covering_fields() {
     assert!(failed.is_empty(), "{failed:#?}");
 }
 
+mod component_order;
 mod controlled_input;
 mod drag;
 mod drag_escape;
