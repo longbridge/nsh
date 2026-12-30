@@ -1838,8 +1838,10 @@ impl ListState {
             if (at - self.offset).abs() > PIN_SLACK {
                 // Not a platform's rounding: the user scrolled. But for a list
                 // that opens under a `contentInset`: the platform tells that
-                // it is at the start of that room, less than 0.
-                self.moved_by_scroll |= (at + self.inset.0).abs() > PIN_SLACK;
+                // it is at the start of that room, less than 0. One that was
+                // past its start (it opened at its end) was scrolled there.
+                self.moved_by_scroll |=
+                    self.offset > PIN_SLACK || (at + self.inset.0).abs() > PIN_SLACK;
                 self.kept_item = None;
             }
             self.offset = at;
@@ -4739,6 +4741,22 @@ mod tests {
         assert!(!pulled.update_window(&mut binds).start);
         pulled.reported(-70.0, 0);
         assert!(pulled.update_window(&mut binds).start);
+    }
+
+    #[test]
+    fn a_list_scrolled_from_its_end_to_its_start_at_once_loads_there() {
+        // One report, as from a wheel step or the Home key.
+        for inset in [0.0, 40.0] {
+            let mut l = list(10, 50.0, 400.0);
+            let mut binds = Vec::new();
+            l.inset = (inset, 0.0);
+            l.set_alignment(ListAlignment::Bottom);
+            l.anchor_end(0.0);
+            assert_eq!(l.offset, 100.0);
+            assert!(!l.update_window(&mut binds).start);
+            l.reported(-inset, 0);
+            assert!(l.update_window(&mut binds).start, "inset {inset}");
+        }
     }
 
     #[test]
