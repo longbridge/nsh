@@ -1002,6 +1002,11 @@ Things that were found the hard way. Read the section of the area you change bef
   it in the pool was a race: 41 redirects to the same server took 2 to 9 connections, each a TCP and TLS handshake over
   HTTPS. `Net.run` reads the redirect's body before it reports the head, up to 64 KB and for at most 100 ms, as long as
   the system waits for one it follows itself. `tests/fetch-redirects/run.py` checks it on a device or emulator.
+- **Android, macOS and iOS, the deadline of a `fetch`**: the read timeout of `HttpURLConnection` and the
+  `timeoutInterval` of `NSURLSession` also end a response that began and is quiet for that long (an event stream), and
+  neither changes once the request started. Both are off, and the network stacks time the response's head themselves
+  (`Net.Call.deadline`, `nsh_platform_apple::head_deadline`), as ureq does elsewhere. `tests/fetch-quiet/run.py` of the
+  Android platform checks it on a device or emulator, in 70 seconds.
 - **Android, opacity animations and outer box shadows**: at alpha < 1 with overlapping rendering (the default) HWUI composites the view into an offscreen buffer clipped to its bounds, cutting the outer box shadows the `Decor` draws outside them: the shadow vanishes for the whole animation and pops back when it ends. Decor-bearing views therefore report `hasOverlappingRendering() == false` while they carry outer shadows (the alpha then applies per draw op and the shadow fades with the content), at the cost of overlapping content inside such a view blending imprecisely while it fades. The alpha then reaches a `TextureView` in it directly, and the system draws an opaque one (the default) without blending, so it fades to black: `VideoBox`, like the shader and GPU views, calls `setOpaque(false)`.
 - **Android, outlines on clipped boxes**: a `Box` that clips its children and has a visible outline but no outer
   shadow leaves `clipToOutline` off and clips its children by path in `drawChildren` (`outlinePathClip`), so `Decor`

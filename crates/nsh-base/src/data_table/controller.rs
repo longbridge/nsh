@@ -157,11 +157,23 @@ pub(crate) type RowMarks = (Option<usize>, Option<usize>);
 /// by it.
 pub(crate) type ShownSort = Signal<Option<DataTableSortDirection>>;
 
-/// The table, for its views. Nearly every closure of a cell holds a copy, so
-/// a field more is paid some 2,000 times in a full window: state of its own
-/// goes behind an `Rc` that is here already.
+/// The handle of a table: its props, signals and state, shared. Most
+/// closures and memos of a cell, row and title keep one, some 1,800 in a
+/// window of 20 columns, so it is a pointer rather than the fields.
 #[derive(Clone)]
-pub(crate) struct Dt {
+pub(crate) struct Dt(Rc<Table>);
+
+impl std::ops::Deref for Dt {
+    type Target = Table;
+
+    #[inline(always)]
+    fn deref(&self) -> &Table {
+        &self.0
+    }
+}
+
+/// What a [`Dt`] points to.
+pub(crate) struct Table {
     pub(crate) props: DataTableProps,
     pub(crate) cx: Scope<DataTableEvent>,
     pub(crate) st: Rc<RefCell<State>>,
@@ -318,7 +330,7 @@ impl Dt {
     pub(crate) fn new(props: DataTableProps, cx: Scope<DataTableEvent>) -> Dt {
         let classes = props.cell_classes;
         let cell_classes = computed(move || classes.with(|list| index_cell_classes(list)));
-        let dt = Dt {
+        let dt = Dt(Rc::new(Table {
             props,
             cx,
             st: Rc::new(RefCell::new(State {
@@ -377,7 +389,7 @@ impl Dt {
             hovered_cell: Rc::default(),
             titles: Rc::default(),
             cell_classes,
-        };
+        }));
         dt.sync_columns();
         dt.sync_sort();
         dt.sync_room();
