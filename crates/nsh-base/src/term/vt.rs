@@ -264,6 +264,9 @@ struct State {
     top: usize,
     bottom: usize,
     cursor_visible: bool,
+    /// Whether the program asked for a cursor that blinks (DECSCUSR),
+    /// `None` when it left that to the terminal.
+    cursor_blink: Option<bool>,
     /// The character printed last, which REP repeats.
     last: Option<char>,
     auto_wrap: bool,
@@ -302,6 +305,7 @@ impl VtEmulator {
                 top: 0,
                 bottom: rows - 1,
                 cursor_visible: true,
+                cursor_blink: None,
                 last: None,
                 auto_wrap: true,
                 modes: TerminalModes::default(),
@@ -309,6 +313,12 @@ impl VtEmulator {
                 events: Vec::new(),
             },
         }
+    }
+
+    /// Whether the program asked for a cursor that blinks, `None` when it
+    /// did not say.
+    pub(super) fn cursor_blink(&self) -> Option<bool> {
+        self.state.cursor_blink
     }
 }
 
@@ -964,6 +974,16 @@ impl Perform for State {
             }
             ([], 's') => self.save(),
             ([], 'u') => self.restore(),
+            // DECSCUSR: a block, an underline and a bar, each blinking (odd)
+            // or steady (even), or the terminal's own. Mode 12 says it too,
+            // but terminfo's `cnorm` turns that off to show the cursor
+            // (`CSI ? 12 l CSI ? 25 h`): the cursor would stop blinking
+            // after most programs, so it is ignored, as in xterm.js.
+            ([b' '], 'q') => match arg(params, 0, 0) {
+                0 => self.cursor_blink = None,
+                style @ 1..=6 => self.cursor_blink = Some(style % 2 == 1),
+                _ => {}
+            },
             _ => {}
         }
     }
@@ -1585,6 +1605,30 @@ mod tests {
         t.feed(b"\x1b[u");
         assert_eq!(t.cursor(), saved);
         assert_eq!(t.state.style, TerminalStyle::default());
+    }
+
+    #[test]
+    fn a_program_asks_for_a_blinking_or_a_steady_cursor() {
+        let mut t = term(5, 2);
+        assert_eq!(t.cursor_blink(), None);
+        for (bytes, blink) in [
+            ("\x1b[2 q", Some(false)),
+            ("\x1b[5 q", Some(true)),
+            // No such style.
+            ("\x1b[7 q", Some(true)),
+            ("\x1b[4 q", Some(false)),
+            // Showing the cursor, as terminfo's `cvvis` and `cnorm` do.
+            ("\x1b[?12;25h", Some(false)),
+            ("\x1b[0 q", None),
+            ("\x1b[?12l\x1b[?25h", None),
+            ("\x1b[1 q", Some(true)),
+            ("\x1b[ q", None),
+            ("\x1b[6 q", Some(false)),
+            ("\x1bc", None),
+        ] {
+            t.feed(bytes.as_bytes());
+            assert_eq!(t.cursor_blink(), blink, "{bytes:?}");
+        }
     }
 
     #[test]

@@ -24,6 +24,7 @@ mod vt;
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
+    ops::{Deref, DerefMut},
     rc::Rc,
     time::Duration,
 };
@@ -63,7 +64,9 @@ pub struct TerminalProps {
     pub line_height: Prop<Points>,
     /// What screen readers say the terminal is.
     pub accessibility_label: Prop<Option<SharedString>>,
-    /// Blink the focused cursor unless the user prefers reduced motion.
+    /// Blink the focused cursor unless the user prefers reduced motion. A
+    /// program that asks for a blinking or a steady cursor (`CSI Ps SP q`)
+    /// goes before it, until it asks for the terminal's own.
     #[prop(default = true)]
     pub cursor_blink: Prop<bool>,
     /// Tailwind classes over the one-cell cursor (a foreground block
@@ -158,9 +161,46 @@ impl TerminalApi {
     }
 }
 
+/// The emulator of a terminal: NSH's own, or the app's.
+enum Emulator {
+    Own(Box<VtEmulator>),
+    App(Box<dyn TerminalEmulator>),
+}
+
+impl Emulator {
+    /// Whether the program asked for a cursor that blinks, `None` when it
+    /// did not say or the emulator is the app's, which has no way to tell.
+    fn cursor_blink(&self) -> Option<bool> {
+        match self {
+            Emulator::Own(emu) => emu.cursor_blink(),
+            Emulator::App(_) => None,
+        }
+    }
+}
+
+impl Deref for Emulator {
+    type Target = dyn TerminalEmulator;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Emulator::Own(emu) => &**emu,
+            Emulator::App(emu) => &**emu,
+        }
+    }
+}
+
+impl DerefMut for Emulator {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match self {
+            Emulator::Own(emu) => &mut **emu,
+            Emulator::App(emu) => &mut **emu,
+        }
+    }
+}
+
 #[derive(Clone)]
 struct Term {
-    emu: Rc<RefCell<Box<dyn TerminalEmulator>>>,
+    emu: Rc<RefCell<Emulator>>,
     /// The size in cells the emulator has, `None` before the first layout.
     size: Rc<Cell<Option<TerminalSize>>>,
     /// The size the latest layout gave while it waits to be applied, and
@@ -190,6 +230,9 @@ struct Term {
     sink_text: Rc<RefCell<SinkText>>,
     /// Which mouse events the program asked for, as of the last output.
     mouse_tracking: Signal<Option<TerminalMouseTracking>>,
+    /// Whether the program asked for a cursor that blinks, as of the last
+    /// output, over the `cursorBlink` prop.
+    program_blink: Signal<Option<bool>>,
     /// The user scrolled back while the program tracks the mouse: the
     /// screen it means is not (all) shown.
     scrolled_back: Signal<bool>,
@@ -380,11 +423,14 @@ impl Term {
     }
 
     fn write(&self, bytes: &[u8]) {
-        let events = {
+        let (events, blink) = {
             let mut emu = self.emu.borrow_mut();
             emu.feed(bytes);
-            emu.take_events()
+            (emu.take_events(), emu.cursor_blink())
         };
+        if self.program_blink.get_untracked() != blink {
+            self.program_blink.set(blink);
+        }
         self.rev.update(|r| *r += 1);
         for event in events {
             match event {
@@ -632,8 +678,8 @@ pub fn Terminal(props: TerminalProps, cx: Scope<TerminalEvent>) -> impl IntoElem
     let size = TerminalSize::default();
     let scrollback = props.scrollback.get_untracked() as usize;
     let emu = match use_context::<TerminalEmulatorFactory>() {
-        Some(factory) => factory.make(size, scrollback),
-        None => Box::new(VtEmulator::new(size, scrollback)),
+        Some(factory) => Emulator::App(factory.make(size, scrollback)),
+        None => Emulator::Own(Box::new(VtEmulator::new(size, scrollback))),
     };
     let tracking = emu.modes().mouse_tracking;
     let term = Term {
@@ -654,6 +700,7 @@ pub fn Terminal(props: TerminalProps, cx: Scope<TerminalEvent>) -> impl IntoElem
         rows_frame: signal(Bounds::default()),
         sink_text: Rc::default(),
         mouse_tracking: signal(tracking),
+        program_blink: signal(None),
         scrolled_back: signal(false),
     };
     cx.methods(TerminalApi { term: term.clone() });
@@ -784,7 +831,7 @@ fn row(
             let emu = term.emu.borrow();
             let first_screen = emu
                 .line_count()
-                .checked_sub(term.screen_size(emu.as_ref()).rows as usize)?;
+                .checked_sub(term.screen_size(&**emu).rows as usize)?;
             let at_cursor = emu.cursor_position();
             (at.index() == first_screen + at_cursor.row as usize).then_some(at_cursor.col)
         })
@@ -795,8 +842,7 @@ fn row(
         caret.get()?;
         composition.get().filter(|text| !text.is_empty())
     });
-    let focused = term.focused;
-    let input_rev = term.input_rev;
+    let (focused, input_rev, program_blink) = (term.focused, term.input_rev, term.program_blink);
     let cursor = computed(move || {
         // Hidden while an input method composes: a composition carries no
         // caret of its own, so no column would be where its caret is.
@@ -805,7 +851,7 @@ fn row(
         }
         term.rev.get();
         let emu = term.emu.borrow();
-        let rows = term.screen_size(emu.as_ref()).rows;
+        let rows = term.screen_size(&**emu).rows;
         let first_screen = emu.line_count().checked_sub(rows as usize)?;
         let cursor = emu.cursor()?;
         (at.index() == first_screen + cursor.row as usize).then_some(cursor)
@@ -878,7 +924,7 @@ fn row(
         ))
         .child(when(
             move || cursor.get().is_some(),
-            move || cursor_view(props, cursor, cell_width, focused, input_rev),
+            move || cursor_view(props, cursor, cell_width, focused, input_rev, program_blink),
         ))
 }
 
@@ -891,12 +937,19 @@ fn cursor_view(
     cell_width: Memo<Points>,
     focused: Signal<bool>,
     input_rev: Signal<u64>,
+    program_blink: Signal<Option<bool>>,
 ) -> impl IntoElement {
     let blink_on = signal(true);
     effect(move || {
         untracked(|| blink_on.set(true));
-        if !focused.get() || !props.cursor_blink.get() || reduce_motion() || cursor.get().is_none()
-        {
+        // The program's word goes before the app's default, not before the
+        // user's reduced motion.
+        let blinks = || {
+            program_blink
+                .get()
+                .unwrap_or_else(|| props.cursor_blink.get())
+        };
+        if !focused.get() || !blinks() || reduce_motion() || cursor.get().is_none() {
             return;
         }
         input_rev.get();
@@ -1217,7 +1270,7 @@ fn sink(
             let at = emu.cursor_position();
             let frame = term.rows_frame.get();
             let lh = lh.get();
-            let rows = term.screen_size(emu.as_ref()).rows as f32;
+            let rows = term.screen_size(&**emu).rows as f32;
             let above = (frame.size.height - lh * rows).max(Points(0.0));
             point(
                 frame.origin.x + cell_width.get() * at.col as f32,
