@@ -197,10 +197,18 @@ pub(crate) fn tree_changed(surface: &Surface) {
 /// sources targeting it for refresh.
 pub(crate) fn deleted(surface: &Surface, id: NodeId) {
     let mut rel = surface.relations.borrow_mut();
-    rel.controllers.remove(&id);
-    rel.changed.remove(&id);
-    rel.active_descendant.remove(&id);
-    rel.active_changed.remove(&id);
+    if !rel.controllers.is_empty() {
+        rel.controllers.remove(&id);
+    }
+    if !rel.changed.is_empty() {
+        rel.changed.remove(&id);
+    }
+    if !rel.active_descendant.is_empty() {
+        rel.active_descendant.remove(&id);
+    }
+    if !rel.active_changed.is_empty() {
+        rel.active_changed.remove(&id);
+    }
     if !rel.controllers.is_empty() || !rel.active_descendant.is_empty() {
         rel.rebound.insert(id);
     }
@@ -289,40 +297,125 @@ impl ActivationGroup {
     fn new(surface: &Rc<Surface>, view: &NshView) -> Self {
         use gtk::glib::subclass::prelude::*;
         let group: Self = gtk::glib::Object::new();
-        let imp = group.imp();
         assert!(
-            imp.target
+            group
+                .imp()
+                .target
                 .set((Rc::downgrade(surface), view.downgrade()))
                 .is_ok()
         );
-        if let Some(initial) = activation_group::snapshot_state(surface, view) {
-            *imp.state.borrow_mut() = initial;
-        }
-        let weak_surface = Rc::downgrade(surface);
-        let weak_group = group.downgrade();
-        view.connect_map(move |v| {
-            if let (Some(surface), Some(group)) = (weak_surface.upgrade(), weak_group.upgrade()) {
-                group.sync(&surface, v);
-            }
-        });
-        let weak_surface = Rc::downgrade(surface);
-        let weak_group = group.downgrade();
-        view.connect_unmap(move |v| {
-            if let (Some(surface), Some(group)) = (weak_surface.upgrade(), weak_group.upgrade()) {
-                group.sync(&surface, v);
-            }
-        });
         group
     }
 
-    fn sync(&self, surface: &Surface, view: &NshView) {
+    fn has_custom(&self) -> bool {
         use gtk::glib::subclass::prelude::*;
-        let Some(next) = activation_group::snapshot_state(surface, view) else {
+        self.imp().has_custom.get()
+    }
+
+    fn connect_map_handlers(
+        &self,
+        surface: &Rc<Surface>,
+        view: &NshView,
+    ) -> (gtk::glib::SignalHandlerId, gtk::glib::SignalHandlerId) {
+        let weak_surface = Rc::downgrade(surface);
+        let weak_group = self.downgrade();
+        let map_id = view.connect_map(move |v| {
+            if let (Some(surface), Some(group)) = (weak_surface.upgrade(), weak_group.upgrade()) {
+                group.sync(&surface, v);
+            }
+        });
+        let weak_surface = Rc::downgrade(surface);
+        let weak_group = self.downgrade();
+        let unmap_id = view.connect_unmap(move |v| {
+            if let (Some(surface), Some(group)) = (weak_surface.upgrade(), weak_group.upgrade()) {
+                group.sync(&surface, v);
+            }
+        });
+        (map_id, unmap_id)
+    }
+
+    fn init_custom(&self, surface: &Rc<Surface>, view: &NshView) {
+        use gtk::glib::subclass::prelude::*;
+        let Some(mut state) = activation_group::snapshot_state(surface, view) else {
             return;
         };
-        let (removed, added, toggled) = {
-            let mut cur = self.imp().state.borrow_mut();
-            let old_names = activation_group::action_names(cur.offers_activate, &cur.actions);
+        state.map_handlers = Some(self.connect_map_handlers(surface, view));
+        let imp = self.imp();
+        *imp.custom.borrow_mut() = Some(Box::new(state));
+        imp.has_custom.set(true);
+    }
+
+    fn sync(&self, surface: &Rc<Surface>, view: &NshView) {
+        use gtk::glib::subclass::prelude::*;
+        let (offers_press_or_control, listens_custom, actions_empty) = {
+            let Ok(s) = view.try_state() else {
+                return;
+            };
+            (
+                s.events.contains(EventKind::Press) || s.props.window_control.is_some(),
+                s.events.contains(EventKind::AccessibilityAction),
+                s.props.accessibility.actions.is_empty(),
+            )
+        };
+        let imp = self.imp();
+        let needs_diff = {
+            let cur_guard = imp.custom.borrow();
+            match cur_guard.as_deref() {
+                None => !actions_empty,
+                Some(cur) => {
+                    if actions_empty
+                        && cur.actions.is_empty()
+                        && !offers_press_or_control
+                        && !cur.offers_activate
+                    {
+                        false
+                    } else {
+                        let Ok(s) = view.try_state() else {
+                            return;
+                        };
+                        let names_match = activation_group::raw_names_match(
+                            &cur.raw_names,
+                            &s.props.accessibility.actions,
+                        );
+                        drop(s);
+                        if names_match
+                            && offers_press_or_control == cur.offers_press_or_control
+                            && listens_custom == cur.listens_custom
+                        {
+                            let interactable = is_interactable_inner(surface, view, false);
+                            interactable != cur.interactable
+                        } else {
+                            true
+                        }
+                    }
+                }
+            }
+        };
+        if !needs_diff {
+            return;
+        }
+        let Some(mut next) = activation_group::snapshot_state(surface, view) else {
+            return;
+        };
+        let (removed, added, toggled, disconnect_handlers) = {
+            let mut cur_slot = imp.custom.borrow_mut();
+            let (
+                old_offers_activate,
+                old_activate_enabled,
+                old_custom_enabled,
+                old_actions,
+                existing_handlers,
+            ) = match cur_slot.as_mut() {
+                Some(cur) => (
+                    cur.offers_activate,
+                    cur.activate_enabled,
+                    cur.custom_enabled,
+                    cur.actions.as_slice(),
+                    cur.map_handlers.take(),
+                ),
+                None => (true, next.activate_enabled, false, &[][..], None),
+            };
+            let old_names = activation_group::action_names(old_offers_activate, old_actions);
             let new_names = activation_group::action_names(next.offers_activate, &next.actions);
             let removed: Vec<String> = old_names
                 .iter()
@@ -338,14 +431,47 @@ impl ActivationGroup {
                 .iter()
                 .filter(|n| old_names.contains(n))
                 .filter_map(|n| {
-                    let old_on = cur.enabled.get(n.as_str()).copied()?;
-                    let new_on = next.enabled.get(n.as_str()).copied()?;
+                    let (old_on, new_on) = if n == "activate" {
+                        (old_activate_enabled, next.activate_enabled)
+                    } else {
+                        (old_custom_enabled, next.custom_enabled)
+                    };
                     (old_on != new_on).then(|| (n.clone(), new_on))
                 })
                 .collect();
-            *cur = next;
-            (removed, added, toggled)
+            let disconnect_handlers = if next.actions.is_empty() {
+                if next.offers_activate {
+                    *cur_slot = None;
+                    imp.has_custom.set(false);
+                } else {
+                    *cur_slot = Some(Box::new(next));
+                    imp.has_custom.set(true);
+                }
+                existing_handlers
+            } else {
+                next.map_handlers = existing_handlers;
+                *cur_slot = Some(Box::new(next));
+                imp.has_custom.set(true);
+                None
+            };
+            (removed, added, toggled, disconnect_handlers)
         };
+        if let Some((map_id, unmap_id)) = disconnect_handlers {
+            view.disconnect(map_id);
+            view.disconnect(unmap_id);
+        } else if imp.has_custom.get() {
+            let needs_connect = imp
+                .custom
+                .borrow()
+                .as_deref()
+                .is_some_and(|s| !s.actions.is_empty() && s.map_handlers.is_none());
+            if needs_connect {
+                let handlers = self.connect_map_handlers(surface, view);
+                if let Some(state) = imp.custom.borrow_mut().as_deref_mut() {
+                    state.map_handlers = Some(handlers);
+                }
+            }
+        }
         for name in removed {
             self.action_removed(&name);
         }
@@ -360,7 +486,7 @@ impl ActivationGroup {
 
 mod activation_group {
     use std::{
-        cell::{OnceCell, RefCell},
+        cell::{Cell, OnceCell, RefCell},
         rc::Weak,
     };
 
@@ -377,11 +503,27 @@ mod activation_group {
         pub(super) original_name: String,
     }
 
-    #[derive(Default)]
-    pub(super) struct GroupState {
+    pub(super) struct CustomState {
+        pub(super) offers_press_or_control: bool,
+        pub(super) listens_custom: bool,
+        pub(super) interactable: bool,
         pub(super) offers_activate: bool,
+        pub(super) activate_enabled: bool,
+        pub(super) custom_enabled: bool,
+        pub(super) raw_names: Vec<Arc<str>>,
         pub(super) actions: Vec<CustomAction>,
-        pub(super) enabled: FxHashMap<String, bool>,
+        pub(super) map_handlers: Option<(glib::SignalHandlerId, glib::SignalHandlerId)>,
+    }
+
+    pub(super) fn raw_names_match(
+        cached: &[Arc<str>],
+        current: &[nsh_core::AccessibilityActionDef],
+    ) -> bool {
+        cached.len() == current.len()
+            && cached
+                .iter()
+                .zip(current.iter())
+                .all(|(a, b)| Arc::ptr_eq(a, &b.name) || a.as_ref() == b.name.as_ref())
     }
 
     /// Maps an arbitrary `AccessibilityActionDef.name` to a valid GLib action
@@ -418,23 +560,28 @@ mod activation_group {
         names
     }
 
-    pub(super) fn snapshot_state(surface: &Surface, view: &NshView) -> Option<GroupState> {
-        let (offers_press_or_control, listens_custom, raw_actions) = {
+    pub(super) fn snapshot_state(surface: &Surface, view: &NshView) -> Option<CustomState> {
+        let (offers_press_or_control, listens_custom, raw_names) = {
             let s = view.try_state().ok()?;
             (
                 s.events.contains(EventKind::Press) || s.props.window_control.is_some(),
                 s.events.contains(EventKind::AccessibilityAction),
-                s.props.accessibility.actions.clone(),
+                s.props
+                    .accessibility
+                    .actions
+                    .iter()
+                    .map(|a| a.name.clone())
+                    .collect::<Vec<_>>(),
             )
         };
         let mut seen = FxHashSet::default();
-        let mut actions = Vec::with_capacity(raw_actions.len());
-        for action in raw_actions {
-            let gio_name = gio_action_name(&action.name);
+        let mut actions = Vec::with_capacity(raw_names.len());
+        for name in &raw_names {
+            let gio_name = gio_action_name(name);
             if seen.insert(gio_name.clone()) {
                 actions.push(CustomAction {
                     gio_name,
-                    original_name: action.name.as_ref().to_owned(),
+                    original_name: name.as_ref().to_owned(),
                 });
             }
         }
@@ -443,26 +590,25 @@ mod activation_group {
         let interactable = is_interactable_inner(surface, view, false);
         let activate_enabled =
             (offers_press_or_control || (has_custom_activate && listens_custom)) && interactable;
-        let mut enabled = FxHashMap::default();
-        if offers_activate {
-            enabled.insert("activate".to_owned(), activate_enabled);
-        }
-        for action in &actions {
-            if action.gio_name != "activate" {
-                enabled.insert(action.gio_name.clone(), interactable && listens_custom);
-            }
-        }
-        Some(GroupState {
+        let custom_enabled = interactable && listens_custom;
+        Some(CustomState {
+            offers_press_or_control,
+            listens_custom,
+            interactable,
             offers_activate,
+            activate_enabled,
+            custom_enabled,
+            raw_names,
             actions,
-            enabled,
+            map_handlers: None,
         })
     }
 
     #[derive(Default)]
     pub(crate) struct Group {
         pub(super) target: OnceCell<(Weak<Surface>, glib::WeakRef<NshView>)>,
-        pub(super) state: RefCell<GroupState>,
+        pub(super) has_custom: Cell<bool>,
+        pub(super) custom: RefCell<Option<Box<CustomState>>>,
     }
 
     #[glib::object_subclass]
@@ -479,22 +625,36 @@ mod activation_group {
             let (surface, view) = self.target.get()?;
             Some((surface.upgrade()?, view.upgrade()?))
         }
+
+        fn enabled(&self) -> bool {
+            self.target()
+                .is_some_and(|(surface, view)| can_activate(&surface, &view))
+        }
     }
 
     impl ActionGroupImpl for Group {
         fn list_actions(&self) -> Vec<String> {
-            let state = self.state.borrow();
-            action_names(state.offers_activate, &state.actions)
+            if !self.has_custom.get() {
+                return vec!["activate".into()];
+            }
+            let custom = self.custom.borrow();
+            match custom.as_deref() {
+                Some(state) => action_names(state.offers_activate, &state.actions),
+                None => vec!["activate".into()],
+            }
         }
         // Keep `"activate"` owned locally even when blocked: do not fall through to a parent.
         fn has_action(&self, name: &str) -> bool {
-            name == "activate"
-                || self
-                    .state
-                    .borrow()
-                    .actions
-                    .iter()
-                    .any(|a| a.gio_name == name)
+            if name == "activate" {
+                return true;
+            }
+            if !self.has_custom.get() {
+                return false;
+            }
+            self.custom
+                .borrow()
+                .as_deref()
+                .is_some_and(|state| state.actions.iter().any(|a| a.gio_name == name))
         }
         fn query_action(
             &self,
@@ -506,13 +666,14 @@ mod activation_group {
             Option<glib::Variant>,
             Option<glib::Variant>,
         )> {
+            if !self.has_custom.get() {
+                return (name == "activate").then(|| (self.enabled(), None, None, None, None));
+            }
             if name == "activate" {
-                let has_custom_activate = self
-                    .state
-                    .borrow()
-                    .actions
-                    .iter()
-                    .any(|a| a.gio_name == "activate");
+                let has_custom_activate =
+                    self.custom.borrow().as_deref().is_some_and(|state| {
+                        state.actions.iter().any(|a| a.gio_name == "activate")
+                    });
                 let enabled = self.target().is_some_and(|(surface, view)| {
                     if has_custom_activate {
                         let listens_custom_activate = view.try_state().is_ok_and(|s| {
@@ -532,11 +693,10 @@ mod activation_group {
                 return Some((enabled, None, None, None, None));
             }
             let is_known = self
-                .state
+                .custom
                 .borrow()
-                .actions
-                .iter()
-                .any(|a| a.gio_name == name);
+                .as_deref()
+                .is_some_and(|state| state.actions.iter().any(|a| a.gio_name == name));
             is_known.then(|| {
                 let enabled = self.target().is_some_and(|(surface, view)| {
                     let listens = view
@@ -555,13 +715,19 @@ mod activation_group {
             let Some((surface, view)) = self.target() else {
                 return;
             };
-            let custom_original = self
-                .state
-                .borrow()
-                .actions
-                .iter()
-                .find(|a| a.gio_name == name)
-                .map(|a| a.original_name.clone());
+            if !self.has_custom.get() {
+                if name == "activate" {
+                    activate(&surface, &view);
+                }
+                return;
+            }
+            let custom_original = self.custom.borrow().as_deref().and_then(|state| {
+                state
+                    .actions
+                    .iter()
+                    .find(|a| a.gio_name == name)
+                    .map(|a| a.original_name.clone())
+            });
             if let Some(original_name) = custom_original {
                 let (id, listens) = match view.try_state() {
                     Ok(s) => (s.id, s.events.contains(EventKind::AccessibilityAction)),
@@ -672,7 +838,9 @@ pub(crate) fn props_changed(surface: &Rc<Surface>, view: &NshView) {
             }
         }
         let active_target = s.props.accessibility.active_descendant;
-        if rel.active_descendant.get(&id).copied() != active_target {
+        if (active_target.is_some() || !rel.active_descendant.is_empty())
+            && rel.active_descendant.get(&id).copied() != active_target
+        {
             match active_target {
                 Some(target) => {
                     rel.active_descendant.insert(id, target);
@@ -709,19 +877,43 @@ pub(crate) fn props_changed(surface: &Rc<Surface>, view: &NshView) {
 /// The view's event listeners or actions changed: views with press handlers,
 /// window controls, or `accessibilityActions` expose an `nsh` action group.
 pub(crate) fn events_changed(surface: &Rc<Surface>, view: &NshView) {
-    let (needs_group, existing) = {
+    enum ActionUpdate {
+        None,
+        Install { has_actions: bool },
+        Sync(ActivationGroup),
+    }
+
+    let action = {
         let s = view.state();
-        let needs = s.events.contains(EventKind::Press)
-            || s.props.window_control.is_some()
-            || !s.props.accessibility.actions.is_empty();
-        (needs, s.access.activation.clone())
+        let has_actions = !s.props.accessibility.actions.is_empty();
+        match &s.access.activation {
+            Some(group) => {
+                if has_actions || group.has_custom() {
+                    ActionUpdate::Sync(group.clone())
+                } else {
+                    ActionUpdate::None
+                }
+            }
+            None if has_actions
+                || s.events.contains(EventKind::Press)
+                || s.props.window_control.is_some() =>
+            {
+                ActionUpdate::Install { has_actions }
+            }
+            None => ActionUpdate::None,
+        }
     };
-    if let Some(group) = existing {
-        group.sync(surface, view);
-    } else if needs_group {
-        let group = ActivationGroup::new(surface, view);
-        view.insert_action_group("nsh", Some(&group));
-        view.state_mut().access.activation = Some(group);
+    match action {
+        ActionUpdate::None => {}
+        ActionUpdate::Install { has_actions } => {
+            let group = ActivationGroup::new(surface, view);
+            if has_actions {
+                group.init_custom(surface, view);
+            }
+            view.insert_action_group("nsh", Some(&group));
+            view.state_mut().access.activation = Some(group);
+        }
+        ActionUpdate::Sync(group) => group.sync(surface, view),
     }
     update(view);
 }
@@ -2118,6 +2310,83 @@ mod phase2_tests {
                 );
                 assert!(view(&s, id).state().access.activation.is_none());
             }
+
+            // Plain pressable view stays off the custom-action path until actions are added,
+            // and returns to it once actions are cleared.
+            let mut press_events = EventMask::default();
+            press_events.set(EventKind::Press, true);
+            press_events.set(EventKind::AccessibilityAction, true);
+            apply(
+                &s,
+                &[
+                    MountItem::Create {
+                        id: 913,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Events {
+                        id: 913,
+                        events: press_events,
+                    },
+                    MountItem::Insert {
+                        parent: nsh_core::ROOT_ID,
+                        child: 913,
+                        before: None,
+                    },
+                ],
+            );
+            let plain = view(&s, 913);
+            assert!(wait_until(|| plain.is_mapped()));
+            let plain_group = plain.state().access.activation.clone().unwrap();
+            assert!(!plain_group.has_custom());
+            assert_eq!(plain_group.list_actions(), ["activate"]);
+            let plain_added = Rc::new(RefCell::new(Vec::<String>::new()));
+            let plain_removed = Rc::new(RefCell::new(Vec::<String>::new()));
+            let pa = plain_added.clone();
+            plain_group.connect_action_added(None, move |_, name| {
+                pa.borrow_mut().push(name.to_owned());
+            });
+            let pr = plain_removed.clone();
+            plain_group.connect_action_removed(None, move |_, name| {
+                pr.borrow_mut().push(name.to_owned());
+            });
+
+            let mut label_props = nsh_core::ViewProps::default();
+            label_props.accessibility.label = Some("Save".into());
+            apply(
+                &s,
+                &[MountItem::ViewProps {
+                    id: 913,
+                    props: Box::new(label_props.clone()),
+                }],
+            );
+            assert!(!plain_group.has_custom());
+
+            label_props.accessibility.actions = vec![AccessibilityActionDef {
+                name: "pin".into(),
+                label: None,
+            }];
+            apply(
+                &s,
+                &[MountItem::ViewProps {
+                    id: 913,
+                    props: Box::new(label_props.clone()),
+                }],
+            );
+            assert!(plain_group.has_custom());
+            assert_eq!(*plain_added.borrow(), vec!["pin".to_owned()]);
+            assert_eq!(plain_group.list_actions(), ["activate", "pin"]);
+
+            label_props.accessibility.actions.clear();
+            apply(
+                &s,
+                &[MountItem::ViewProps {
+                    id: 913,
+                    props: Box::new(label_props),
+                }],
+            );
+            assert!(!plain_group.has_custom());
+            assert_eq!(*plain_removed.borrow(), vec!["pin".to_owned()]);
+            assert_eq!(plain_group.list_actions(), ["activate"]);
         });
     }
 }

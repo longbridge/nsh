@@ -3901,7 +3901,7 @@ fn aux_click_up(
     y: f32,
     state: gdk::ModifierType,
     button: AuxClickButton,
-) -> bool {
+) {
     let root = event_root(surface);
     let root_id = root.state().id;
     let release_chain = pick(&root, x, y)
@@ -3918,11 +3918,10 @@ fn aux_click_up(
         live,
         |view| view.state().events.contains(EventKind::AuxClick),
     ) else {
-        return false;
+        return;
     };
     let target_id = release.target.state().id;
     let mods = modifiers(state);
-    let mut handled = false;
     for view in release.listeners {
         if !live(&view) {
             continue;
@@ -3943,9 +3942,7 @@ fn aux_click_up(
         )
         .with_press_target(release.sequence, target_id);
         surface.event(id, EventKind::AuxClick, EventPayload::AuxClick(event));
-        handled = true;
     }
-    handled
 }
 
 /// A modifier key pressed or released while the mouse rests with no

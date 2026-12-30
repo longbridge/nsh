@@ -456,9 +456,14 @@ memory (~28 MB for the Rust app) at a much higher CPU cost for animated content.
 - **`keyboardShouldPersistTaps`** is ignored: it decides what a tap does while the software keyboard is up, and there is
   none (the keyboard height is 0). On iOS with no software keyboard on screen (a hardware keyboard; Mac Catalyst
   always) it still decides whether a tap in the scroll view ends the field's editing, but the tap also acts at once.
-- **Accessibility**: `accessible={true}` grouping (children stay separate elements), app-defined `accessibilityActions`
-  and real live regions (emulated by announcements).
-  Press listeners and app-drawn window controls expose the parameterless `nsh.activate` action through AT-SPI.
+- **Accessibility**: `accessible={true}` grouping (children stay separate elements) and real live regions (emulated
+  by announcements).
+  Press listeners and app-drawn window controls expose the parameterless `nsh.activate` action through AT-SPI;
+  app-defined `accessibilityActions` are also exposed in the `nsh` `GActionGroup` and dispatched as
+  `AccessibilityAction` events. Action names containing only ASCII letters, digits, `-`, and `.` (and not starting
+  with `x-`) are exposed verbatim; any other name is hex-encoded as `x-<hex>` (for example, `move_up` becomes
+  `x-6d6f76655f7570`) while still delivering the original `actionName` in the event payload. GTK `GAction` exposes
+  only the action name, so `label` is not exposed.
   Presses use the keyboard's event order and payload, stay inside the target window's newest in-surface Nav modal,
   and leave keyboard focus alone. Alerts and action sheets block their NSH host subtree until dismissal. A shown
   native modal managed by the same surface also blocks its direct transient parent. Hidden, disabled, removed,

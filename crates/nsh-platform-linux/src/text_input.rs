@@ -1101,8 +1101,11 @@ fn attach(cx: &Ctx, editor: &Editor, input: &InputState) {
                     t.stop_signal_emission_by_name("paste-clipboard");
                 }
             });
+            // Listen to `notify::text` rather than `GtkEditable::changed`: since GTK 4.24,
+            // `GtkText` also emits `changed` on IM preedit updates (notifying `complete-text`,
+            // not `text`), which would report spurious `ChangeText` edits while composing.
             let c = cx.clone();
-            t.connect_changed(move |_| c.changed());
+            t.connect_notify_local(Some("text"), move |_, _| c.changed());
             let c = cx.clone();
             t.connect_preedit_changed(move |_, text| c.preedit_changed(text));
             let c = cx.clone();
