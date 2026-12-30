@@ -10065,7 +10065,7 @@ mod tests {
         // Drawn into its surface's own texture, and into the bitmap copied
         // into a part of a larger one: the same.
         for copied in [false, true] {
-            composition.read_layers_for_test(copied, false);
+            composition.read_layers_for_test(copied);
             let drawn = draw_into(
                 &surface,
                 &gfx,
@@ -10088,10 +10088,11 @@ mod tests {
     }
 
     /// DirectComposition gives a window-size layer's surface a texture of
-    /// its own, its size rounded up: the pass draws into it directly, under
-    /// a clip of the layer's size, so nothing beyond the layer changes
-    /// (filled green before the pass here), `Clear` included, and the layer
-    /// is drawn to its last pixel, at whole and fractional scales.
+    /// its own at its origin, its size rounded up (1904 × 1041 in 1920 ×
+    /// 1056): the pass draws into it directly, to the layer's last pixel at
+    /// whole and fractional scales. The clip it draws under then, on a
+    /// bitmap of that larger size: `Clear` and drawing change the layer's
+    /// pixels, and none beyond them.
     #[test]
     fn a_layer_in_a_larger_texture_changes_nothing_beyond_it() {
         struct Item;
@@ -10116,8 +10117,12 @@ mod tests {
         let composition = app.surface().base.borrow().clone().unwrap();
         // Not whole tiles: the texture comes larger.
         let size = (1904, 1041);
+        let texture = (1920, 1056);
         let back = target(&gfx, size);
+        let red = |p: [u8; 4]| p[2] >= 250 && p[1] <= 5 && p[0] <= 5 && p[3] >= 250;
+        let green = [0, 255, 0, 255];
         for scale in [1.0, 1.25, 1.5] {
+            // The real surface.
             let surface = Surface::new(Default::default());
             surface.resized(size, scale);
             let (w, h) = (size.0 as f32 / scale, size.1 as f32 / scale);
@@ -10135,7 +10140,7 @@ mod tests {
             // Above the item, all of the window: all of the layer.
             let cover = view(Some(&surface.root), 3, ViewKind::View, rect(0.0, 0.0, w, h));
             cover.state_mut().style.background_color = Color::rgba(255, 0, 0, 255);
-            composition.read_layers_for_test(false, true);
+            composition.read_layers_for_test(false);
             let drawn = draw_into(
                 &surface,
                 &gfx,
@@ -10149,31 +10154,69 @@ mod tests {
             .unwrap();
             assert_eq!(drawn.layers.len(), 1);
             let given = composition.last_texture_for_test().unwrap();
-            let (own, at, texture) = (given.own, given.at, given.size);
-            println!(
-                "scale {scale}: a texture of {texture:?}, the layer at {at:?}, drawn into: {own}"
-            );
+            println!("scale {scale}: {given:?}");
+            assert!(given.own && given.at == (0, 0), "scale {scale}: {given:?}");
             let (pixels, width) = composition.layer_pixels_for_test(0).unwrap();
-            let rgb = |x: u32, y: u32| {
+            let at = |x: u32, y: u32| {
                 let i = ((y * width + x) * 4) as usize;
-                (pixels[i + 2], pixels[i + 1], pixels[i])
+                [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
             };
-            let red = |p: (u8, u8, u8)| p.0 >= 250 && p.1 <= 5 && p.2 <= 5;
-            let green = |p: (u8, u8, u8)| p == (0, 255, 0);
             let last = (size.0 - 1, size.1 - 1);
-            assert!(red(rgb(0, 0)), "scale {scale}: {:?}", rgb(0, 0));
+            assert!(red(at(0, 0)), "scale {scale}: {:?}", at(0, 0));
             assert!(
-                red(rgb(last.0, last.1)),
+                red(at(last.0, last.1)),
                 "scale {scale}: the layer's last pixel {:?}",
-                rgb(last.0, last.1)
+                at(last.0, last.1)
             );
-            if own && texture.0 > size.0 {
-                assert!(green(rgb(size.0, 0)), "scale {scale}: {:?}", rgb(size.0, 0));
-                assert!(green(rgb(texture.0 - 1, last.1)));
+
+            // The clip on a bitmap of the texture's size, green all over
+            // first: cleared, and red from its middle to past its end.
+            let bitmap = target(&gfx, texture);
+            // SAFETY: COM calls on the live context and a bitmap of its
+            // own, between `BeginDraw` and `EndDraw`, the clip popped before.
+            unsafe {
+                gfx.dc.SetTarget(&bitmap);
+                gfx.dc.SetDpi(96.0 * scale, 96.0 * scale);
+                gfx.dc.BeginDraw();
+                gfx.dc.SetTransform(&Matrix3x2::identity());
+                gfx.dc.Clear(Some(&color_f(Color::rgba(0, 255, 0, 255))));
+                push_layer_clip(&gfx.dc, size, scale);
+                gfx.dc.Clear(Some(&color_f(Color::TRANSPARENT)));
+                let brush = gfx
+                    .dc
+                    .CreateSolidColorBrush(&color_f(Color::rgba(255, 0, 0, 255)), None)
+                    .unwrap();
+                gfx.dc
+                    .FillRectangle(&rect_f(w / 2.0, h / 2.0, w + 20.0, h + 20.0), &brush);
+                gfx.dc.PopAxisAlignedClip();
+                gfx.dc.EndDraw(None, None).unwrap();
+                gfx.dc.SetTarget(None);
             }
-            if own && texture.1 > size.1 {
-                assert!(green(rgb(0, size.1)), "scale {scale}: {:?}", rgb(0, size.1));
-                assert!(green(rgb(last.0, texture.1 - 1)));
+            let pixels = read(&gfx, &bitmap, texture);
+            let at = |x: u32, y: u32| {
+                let i = ((y * texture.0 + x) * 4) as usize;
+                [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+            };
+            assert_eq!(at(0, 0), [0, 0, 0, 0], "scale {scale}: cleared");
+            assert!(
+                red(at(last.0, last.1)),
+                "scale {scale}: the red's last pixel {:?}",
+                at(last.0, last.1)
+            );
+            for (x, y) in [
+                (size.0, 0),
+                (size.0, last.1),
+                (texture.0 - 1, last.1),
+                (0, size.1),
+                (last.0, size.1),
+                (last.0, texture.1 - 1),
+                (texture.0 - 1, texture.1 - 1),
+            ] {
+                assert_eq!(
+                    at(x, y),
+                    green,
+                    "scale {scale}: ({x}, {y}) beyond the layer"
+                );
             }
         }
         app.stop();

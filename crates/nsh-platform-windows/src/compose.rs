@@ -238,10 +238,6 @@ pub(crate) struct Composition {
     /// [`Composition::last_texture_for_test`].
     #[cfg(test)]
     last_texture: Cell<Option<TextureForTest>>,
-    /// Fills a texture drawn into directly before the pass does (beyond the
-    /// layer too), to see what the pass changes.
-    #[cfg(test)]
-    fill_textures: Cell<bool>,
 }
 
 /// What nsh draws above a web view: a DirectComposition surface the size
@@ -420,8 +416,6 @@ impl Composition {
             drawn: RefCell::default(),
             #[cfg(test)]
             last_texture: Cell::new(None),
-            #[cfg(test)]
-            fill_textures: Cell::new(false),
         })
     }
 
@@ -556,10 +550,6 @@ impl Composition {
                         &texture,
                         Some(&gfx::target_properties(scale, true)),
                     )?;
-                    #[cfg(test)]
-                    if self.fill_textures.get() {
-                        fill_for_test(gfx, &target);
-                    }
                     Ok((target, None))
                 } else {
                     let target = self.scratch(gfx, size, scale)?;
@@ -1072,12 +1062,10 @@ impl Composition {
     /// Keeps the pixels of each layer's bitmap from now on, as the pass
     /// leaves them, for [`Composition::layer_pixels_for_test`]; with
     /// `copied`, drawn into the scratch bitmap whatever texture the surface
-    /// is in; with `filled`, a texture drawn into directly is filled green
-    /// first, beyond the layer too.
+    /// is in.
     #[cfg(test)]
-    pub(crate) fn read_layers_for_test(&self, copied: bool, filled: bool) {
+    pub(crate) fn read_layers_for_test(&self, copied: bool) {
         self.always_copied.set(copied);
-        self.fill_textures.set(filled);
         *self.drawn.borrow_mut() = Some(Vec::new());
     }
 
@@ -1196,29 +1184,6 @@ pub(crate) struct TextureForTest {
 /// ([`Composition::layer_pixels_for_test`]).
 #[cfg(test)]
 type LayerPixels = (Vec<u8>, u32);
-
-/// Fills all of `target` green ([`Composition::read_layers_for_test`]).
-#[cfg(test)]
-fn fill_for_test(gfx: &Gfx, target: &ID2D1Bitmap1) {
-    use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
-
-    let green = D2D1_COLOR_F {
-        r: 0.0,
-        g: 1.0,
-        b: 0.0,
-        a: 1.0,
-    };
-    // SAFETY: COM calls on the live context, outside any drawing (between a
-    // pass's targets), the previous target set again after.
-    unsafe {
-        let previous = gfx.dc.GetTarget().ok();
-        gfx.dc.SetTarget(target);
-        gfx.dc.BeginDraw();
-        gfx.dc.Clear(Some(&green));
-        let _ = gfx.dc.EndDraw(None, None);
-        gfx.dc.SetTarget(previous.as_ref());
-    }
-}
 
 /// A swap chain for composition of `size` pixels, premultiplied, made with
 /// `flags` (a window's base: [`gfx::SWAP_CHAIN_FLAGS`], paced).
