@@ -21,3 +21,20 @@ test("a handled tap keeps the keyboard, through a view that takes no touches", a
   await app.drag("id:blank", { x: 0, y: 0 });
   await app.waitFor("Focused: no");
 });
+
+// A view or a text with only a long press leaves the tap to nobody: it ends
+// the editing. The long press itself is handled, and keeps it.
+for (const id of ["held", "held-text"]) {
+  test(`a tap on what takes only long presses ends the editing (${id})`, async () => {
+    const app = await open("./HandledTaps.tsx");
+    await app.type("id:field", "note");
+    await app.waitFor("Focused: yes");
+    await app.longPress(`id:${id}`);
+    await app.waitFor("Holds: 1");
+    await app.wait(500);
+    expect(app.shows("Focused: yes")).toBe(true);
+    await app.drag(`id:${id}`, { x: 0, y: 0 });
+    await app.waitFor("Focused: no");
+    expect(app.shows("Holds: 1")).toBe(true);
+  });
+}

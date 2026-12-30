@@ -3,15 +3,18 @@ import { mount, Scroll, signal, Text, View } from "nsh";
 
 /** A scroll view that keeps the keyboard for handled taps, with a field, a
  * button, a button an icon is drawn over (a view that takes no touches),
- * and empty space: whether the field keeps the focus, and the presses. */
+ * a view and a text that take only long presses, and empty space: whether
+ * the field keeps the focus, and the presses. */
 function App() {
   const focused = signal(false);
   const presses = signal(0);
+  const holds = signal(0);
   const button = { width: 120, height: 48, marginTop: 12, backgroundColor: "#dddddd" };
   return (
     <View style={{ flex: 1, paddingTop: 64, backgroundColor: "#ffffff" }}>
       <Text>{focused() ? "Focused: yes" : "Focused: no"}</Text>
       <Text>{`Presses: ${presses()}`}</Text>
+      <Text>{`Holds: ${holds()}`}</Text>
       <Scroll keyboardShouldPersistTaps="handled" style={{ flex: 1 }}>
         <Input
           testID="field"
@@ -43,6 +46,10 @@ function App() {
             <Text>×</Text>
           </View>
         </View>
+        <View testID="held" onLongPress={() => holds.set(holds() + 1)} style={button} />
+        <Text testID="held-text" onLongPress={() => holds.set(holds() + 1)} style={{ marginTop: 12 }}>
+          Hold this text
+        </Text>
         <View testID="blank" style={{ height: 200 }} />
       </Scroll>
     </View>

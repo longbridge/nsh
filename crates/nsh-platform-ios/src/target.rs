@@ -471,6 +471,16 @@ define_class!(
 
         #[unsafe(method(gestureRecognizerShouldBegin:))]
         fn should_begin(&self, recognizer: &UIGestureRecognizer) -> bool {
+            // A scroll view's keyboard tap: a long press under the finger
+            // acted, so the release is no tap.
+            if recognizer.isKindOfClass(UITapGestureRecognizer::class())
+                && self.ivars().held.get()
+                && recognizer
+                    .view()
+                    .is_some_and(|view| view.isKindOfClass(UIScrollView::class()))
+            {
+                return objc2::runtime::Bool::NO;
+            }
             if recognizer.isKindOfClass(UITapGestureRecognizer::class())
                 && self.ivars().tap_start.borrow().is_some()
             {
@@ -756,9 +766,9 @@ fn on_input(view: &UIView) -> bool {
     false
 }
 
-/// Whether something under the touch handles it: a pressable, a control
-/// or an input.
-fn handles_touches(view: &UIView) -> bool {
+/// Whether something under `touch`, on `view`, handles its tap: a view or a
+/// text span that takes taps, a control or an input.
+fn handles_tap(view: &UIView, touch: &UITouch) -> bool {
     let mut current = Some(view.retain());
     while let Some(v) = current {
         if v.isKindOfClass(UIControl::class())
@@ -768,9 +778,10 @@ fn handles_touches(view: &UIView) -> bool {
             return true;
         }
         if let Some(recognizers) = v.gestureRecognizers()
-            && recognizers
-                .iter()
-                .any(|r| r.isEnabled() && r.isKindOfClass(PressRecognizer::class()))
+            && recognizers.iter().any(|r| {
+                r.downcast_ref::<PressRecognizer>()
+                    .is_some_and(|press| press.takes_tap(touch))
+            })
         {
             return true;
         }
@@ -1230,7 +1241,7 @@ impl EventTarget {
         };
         match self.keyboard_tap(&view) {
             Some(KeyboardTaps::Never) => !on_input(&view),
-            Some(KeyboardTaps::Handled) => !handles_touches(&view),
+            Some(KeyboardTaps::Handled) => !handles_tap(&view, touch),
             Some(KeyboardTaps::Always) | None => false,
         }
     }
