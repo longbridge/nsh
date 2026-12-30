@@ -892,6 +892,8 @@ editor.run(replaceAll()); // every match, one undo step
   `findPrevNoWrap()` stop at the end. `replaceNext()` replaces the selected match and selects the next
   (`replaceNextNoWrap()` without wrapping); `replaceCurrent()` replaces it and keeps the new text selected;
   `replaceAll()` replaces every match as one change. Each returns `false` when it does nothing.
+- A regular expression such as `$` can match an empty range at the caret. Find moves past that match.
+  Replace inserts the replacement there. Empty matches have no highlight.
 - `editor.getSearchState()` gives `{ query, range }` (`null` without the plugin); `editor.getMatchHighlights()` the
   matches' ranges, in order, so "3 of 12" is the index of the selection among them. Read them on `transaction`.
 - Matches are drawn in `matchClass` (`bg-amber-400/30`) and the selected one in `activeMatchClass`
