@@ -75,19 +75,24 @@ server client, log forwarding, the error overlay: `dev.rs`). The host turns on `
   exception: its window keeps input and accessibility while its tree stacks in the host's composition.
 - **Window composition for web views** (`compose.rs`). A window without web views or composed components has one
   swap chain. The first web view makes a DirectComposition target on the window that layers each web view's visual
-  between swap-chain layers of what NSH paints before and after it, so later siblings, dialogs and the dev overlay
-  draw above web views, for any number of them. A layer's swap chain presents at once and the tree changes with
-  `Commit`, so a frame that changes the number of layers, moving what is drawn after a web view to another layer or
-  between a layer and the window's swap chain, goes on screen in two steps, neither waiting on the window's thread: a
-  layer in the tree takes the frame in its spare swap chain and visual, which the same `Commit` swaps in (made the
-  first time, let go after `SPARE_FRAMES` frames without a change); the visuals the layers had stay at the bottom, and
-  with the first layers the window's swap chain holds back its picture, until a thread's `DwmFlush` returns and the
-  window paints again. Each frame compares its count with the layers the tree shows as such (`Composition::active`,
-  set by `arrange`, not counting what is kept), its second step and those while it waits included: a change that
-  comes then starts from the tree as it is, keeps what the one before keeps, and a layer whose old visual is still kept
-  comes back on another swap chain. A spare keeps the bitmap the layer drew into, so switching back makes no new
-  target. What changes shows twice for that frame at most, never not at all (`compose_bench.rs` measures these frames
-  and counts the second steps). Windows without web views or composed components pay nothing for it;
+  between layers of what NSH paints before and after it, so later siblings, dialogs and the dev overlay draw above web
+  views, for any number of them. The layers are DirectComposition surfaces made by a surface factory on the Direct2D
+  device (the composition device has no rendering device, so it, its tree and the web views' visuals survive a device
+  loss; the factory and surfaces are made again). The pass draws a layer into the texture `BeginDraw` gives when it is
+  the surface's alone (no offset, the surface's size), else into one scratch bitmap copied there at the offset, so the
+  renderer keeps drawing in window pixels. What a frame draws into the layers shows with the `Commit` that arranges
+  the tree, so a frame that changes the number of layers or moves content between them shows at once, whole. The
+  window's own swap chain presents on its own, though: when the first layers come or the last go
+  (`Composition::layers_drawn`), its part moves into them or out of them, and that frame goes on screen in two steps,
+  neither waiting on the window's thread nor drawing again. With the first layers, the swap chain holds the frame in
+  its back buffer until a thread's `DwmFlush` returns and the window paints again, which presents it
+  (`Composition::finish_change`, unless something new was drawn by then); with the last, it presents at once and their
+  visuals stay at the bottom of the tree with their last pictures until then. Each frame compares its count with the
+  layers the tree shows as such (`Composition::active`, set by `arrange`, not counting what is kept): a change that
+  comes while another waits starts from the tree as it is, keeps what the one before keeps but for the layers that
+  show again, and the window still waits for its first layers. What changes shows twice for that frame at most, never
+  not at all (`compose_bench.rs` measures these frames and counts the second steps; `layer_changes_on_screen` reads
+  them off the screen). Windows without web views or composed components pay nothing for it;
   the composition lives as long as a web view or a composed component holds it (`Surface::compose`). A registered
   native component may bring a visual of its own the same way (`NativeComponent::composed` / `visual`, `native.rs`):
   content another device draws, such as a swap chain of the app's own. The first frame that draws its view in a

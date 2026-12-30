@@ -1,53 +1,82 @@
-//! A benchmark of the frames that change how many layers a window's
+//! Benchmarks of the frames that change how many layers a window's
 //! composition has ([`crate::compose`]). In a window of 3840 × 2160 pixels,
 //! composed items come in front of translucent content, which then goes into
 //! a layer, and go again: 0 → 1, 1 → 2, 2 → 1 and 1 → 0 layers, round after
-//! round. For each change it prints how long its frame took on the window's
-//! thread, how long the frames it caused took in all (the frame and the
-//! ones it asked for while DWM composed it), and how many frames it asked
-//! for that way (`WM_NSH_PAINT`: the second step of a change, none on a
-//! window that waits for the composition instead). It does so for changes
-//! one right after the other, then with three frames between them (a layer
-//! takes its spare swap chain again only then); then it prints the frames of
-//! a window whose layers stay as they are, and the peak memory of the
-//! process and of the graphics adapter.
+//! round, the changes one right after the other, then with three frames
+//! between them.
+//!
+//! [`layer_changes`] prints, for each change, how long its frame took on the
+//! window's thread, how long the frames it caused took in all (the frame and
+//! the ones it asked for while DWM composed it), and how many frames it asked
+//! for that way (`WM_NSH_PAINT`: the second step of a change); then the
+//! frames of a window whose layers stay as they are, and the peak memory of
+//! the process and of the graphics adapter.
+//!
+//! [`layer_changes_on_screen`] records what the screen shows, frame by frame,
+//! at points of the translucent content while the layers change (Desktop
+//! Duplication; where it is not available, such as in a remote session, the
+//! screen read after each composition, which may miss frames), and prints
+//! for each change how many frames showed content missing (the background
+//! where it is) or shown twice (darker than it is). The window moves to the
+//! top left of its monitor, above the others, no larger than the monitor:
+//! keep the pointer and other windows off it.
 //!
 //! The window shows, without taking the focus: a hidden one does not paint
 //! what it asks for. Each frame is painted as the window paints one it asked
 //! for: the `WM_PAINT` the change queued is let go first, or it would draw
 //! the frame again.
 //!
-//! Ignored by default: run it in release on a Windows desktop, on the code
+//! Ignored by default: run them in release on a Windows desktop, on the code
 //! to compare.
 //!
 //! ```text
-//! cargo test -p nsh-platform-windows --release --lib compose_bench -- --ignored --nocapture
+//! cargo test -p nsh-platform-windows --release --lib compose_bench::layer_changes -- --ignored --nocapture --exact
+//! cargo test -p nsh-platform-windows --release --lib compose_bench::layer_changes_on_screen -- --ignored --nocapture
 //! ```
 
 use std::{
     rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 use nsh_core::{Color, ViewKind};
 use windows::{
     Win32::{
+        Foundation::{POINT, RECT},
         Graphics::{
+            Direct3D::D3D_DRIVER_TYPE_UNKNOWN,
+            Direct3D11::{
+                D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_FLAG, D3D11_MAP_READ,
+                D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
+                D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11DeviceContext, ID3D11Texture2D,
+            },
             DirectComposition::IDCompositionVisual2,
             Dwm::DwmFlush,
             Dxgi::{
-                DXGI_MEMORY_SEGMENT_GROUP, DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
-                DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, IDXGIAdapter3, IDXGIDevice,
+                Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC},
+                CreateDXGIFactory1, DXGI_ERROR_WAIT_TIMEOUT, DXGI_MEMORY_SEGMENT_GROUP,
+                DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL,
+                DXGI_OUTDUPL_FRAME_INFO, IDXGIAdapter3, IDXGIDevice, IDXGIFactory1, IDXGIOutput1,
+                IDXGIOutputDuplication,
             },
-            Gdi::ValidateRect,
+            Gdi::{
+                ClientToScreen, GetDC, GetMonitorInfoW, GetPixel, MONITOR_DEFAULTTONEAREST,
+                MONITORINFO, MonitorFromWindow, ReleaseDC, ValidateRect,
+            },
         },
         System::{
+            Performance::QueryPerformanceCounter,
             ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
             Threading::GetCurrentProcess,
         },
         UI::WindowsAndMessaging::{
-            DestroyWindow, DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, SW_SHOWNOACTIVATE,
-            ShowWindow, TranslateMessage,
+            DestroyWindow, DispatchMessageW, GetClientRect, HWND_TOPMOST, MSG, PM_REMOVE,
+            PeekMessageW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SetWindowPos, ShowWindow,
+            TranslateMessage,
         },
     },
     core::Interface,
@@ -59,9 +88,10 @@ use crate::view::{Hosted, Native, NshView};
 const SIZE: (i32, i32) = (3840, 2160);
 /// Rounds measured, after one to warm up.
 const ROUNDS: usize = 40;
-/// The frames between changes in the second pass: more than the two after
-/// which a layer takes its spare swap chain again.
+/// The frames between changes in the second pass.
 const GAP: usize = 3;
+/// The changes of a round, in order ([`Scene::change`]).
+const STEPS: [&str; 4] = ["0 → 1", "1 → 2", "2 → 1", "1 → 0"];
 
 /// A composed item: a visual of its own, nothing drawn.
 struct Composed(IDCompositionVisual2);
@@ -76,70 +106,105 @@ impl Hosted for Composed {
     }
 }
 
-#[test]
-#[ignore = "a benchmark: run it in release on a Windows desktop"]
-fn layer_changes() {
-    let Ok(gfx) = crate::gfx::get() else {
-        println!("compose_bench: no graphics device");
-        return;
-    };
-    let app = crate::app::AppView::new(
-        None,
-        crate::app::AppOptions {
-            size: SIZE,
-            skip_taskbar: true,
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    // SAFETY: the benchmark's own window, shown without the focus.
-    let _ = unsafe { ShowWindow(app.hwnd(), SW_SHOWNOACTIVATE) };
-    assert!(
-        crate::window::is_paintable(app.hwnd()),
-        "the window paints what it asks for"
-    );
-    let surface = app.surface().clone();
-    // Kept for the whole run: the window keeps its composition with no
-    // composed item in it too.
-    let composition = surface.compose().unwrap();
-    let (width, height) = surface.pixel_size();
-    let scale = surface.scale();
-    let (w, h) = (width as f32 / scale, height as f32 / scale);
-    surface.root.state_mut().frame = crate::geom::rect(0.0, 0.0, w, h);
-    let view = |id: u32, frame, color: Option<Color>| {
-        let view = NshView::new(id, ViewKind::View);
-        let mut state = view.state_mut();
-        state.frame = frame;
-        if let Some(color) = color {
-            state.style.background_color = color;
+/// The benchmarks' window: a light background, a translucent blue panel
+/// and a red one over it, and two composed items, each of which comes in
+/// front of a panel (which then goes into a layer) and goes again.
+struct Scene {
+    app: Rc<crate::app::AppView>,
+    surface: Rc<crate::surface::Surface>,
+    /// Kept for the whole run: the window keeps its composition with no
+    /// composed item in it too.
+    composition: Rc<crate::compose::Composition>,
+    contents: [NshView; 2],
+    items: [NshView; 2],
+    /// The window's size in points.
+    size: (f32, f32),
+}
+
+impl Scene {
+    /// Shows the window; `fit`: at the top left of its monitor, above the
+    /// other windows, no larger than the monitor.
+    fn new(fit: bool) -> Scene {
+        let app = crate::app::AppView::new(
+            None,
+            crate::app::AppOptions {
+                size: SIZE,
+                skip_taskbar: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let hwnd = app.hwnd();
+        // SAFETY: the benchmark's own window, shown without the focus.
+        let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+        if fit {
+            let mut monitor = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            // SAFETY: plain calls on the benchmark's own window, into a
+            // local value of the size given.
+            unsafe {
+                let _ = GetMonitorInfoW(
+                    MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST),
+                    &mut monitor,
+                );
+                let area = monitor.rcMonitor;
+                let _ = SetWindowPos(
+                    hwnd,
+                    Some(HWND_TOPMOST),
+                    area.left,
+                    area.top,
+                    (area.right - area.left).min(SIZE.0),
+                    (area.bottom - area.top).min(SIZE.1),
+                    SWP_NOACTIVATE,
+                );
+            }
+            pump();
         }
-        drop(state);
-        view
-    };
-    let background = view(
-        10,
-        crate::geom::rect(0.0, 0.0, w, h),
-        Some(Color::rgba(245, 245, 245, 255)),
-    );
-    background.insert_before(&surface.root, None);
-    // Translucent, so that what shows twice for a frame would show.
-    let contents = [
-        view(
-            11,
-            crate::geom::rect(0.0, 0.0, w * 0.75, h * 0.75),
-            Some(Color::rgba(37, 99, 235, 160)),
-        ),
-        view(
-            12,
-            crate::geom::rect(w * 0.25, h * 0.25, w * 0.75, h * 0.75),
-            Some(Color::rgba(220, 38, 38, 160)),
-        ),
-    ];
-    for content in &contents {
-        content.insert_before(&surface.root, None);
-    }
-    let items: Vec<NshView> = (0..2)
-        .map(|i| {
+        assert!(
+            crate::window::is_paintable(hwnd),
+            "the window paints what it asks for"
+        );
+        let surface = app.surface().clone();
+        let composition = surface.compose().unwrap();
+        let (width, height) = surface.pixel_size();
+        let scale = surface.scale();
+        let (w, h) = (width as f32 / scale, height as f32 / scale);
+        surface.root.state_mut().frame = crate::geom::rect(0.0, 0.0, w, h);
+        let view = |id: u32, frame, color: Option<Color>| {
+            let view = NshView::new(id, ViewKind::View);
+            let mut state = view.state_mut();
+            state.frame = frame;
+            if let Some(color) = color {
+                state.style.background_color = color;
+            }
+            drop(state);
+            view
+        };
+        let background = view(
+            10,
+            crate::geom::rect(0.0, 0.0, w, h),
+            Some(Color::rgba(245, 245, 245, 255)),
+        );
+        background.insert_before(&surface.root, None);
+        // Translucent, so that what shows twice for a frame would show.
+        let contents = [
+            view(
+                11,
+                crate::geom::rect(0.0, 0.0, w * 0.75, h * 0.75),
+                Some(Color::rgba(37, 99, 235, 160)),
+            ),
+            view(
+                12,
+                crate::geom::rect(w * 0.25, h * 0.25, w * 0.75, h * 0.75),
+                Some(Color::rgba(220, 38, 38, 160)),
+            ),
+        ];
+        for content in &contents {
+            content.insert_before(&surface.root, None);
+        }
+        let items = [0, 1].map(|i| {
             let frame = crate::geom::rect(100.0 + 600.0 * i as f32, 100.0, 480.0, 270.0);
             let item = view(20 + i as u32, frame, None);
             // SAFETY: a visual on the window's own composition device.
@@ -149,51 +214,79 @@ fn layer_changes() {
                 rect: crate::geom::rect(0.0, 0.0, 480.0, 270.0),
             });
             item
-        })
-        .collect();
-    // An item goes in front of its content, which then goes into a layer.
-    let add = |i: usize| items[i].insert_before(&surface.root, Some(&contents[i]));
-    let remove = |i: usize| items[i].unparent();
-    let steps: [(&str, &dyn Fn()); 4] = [
-        ("0 → 1", &|| add(0)),
-        ("1 → 2", &|| add(1)),
-        ("2 → 1", &|| remove(1)),
-        ("1 → 0", &|| remove(0)),
-    ];
-    let hwnd = app.hwnd();
-    // A frame as the window paints one it asked for (`WM_NSH_PAINT`): the
-    // `WM_PAINT` queued by what changed would only draw it again.
-    let paint = || {
+        });
+        Scene {
+            app,
+            surface,
+            composition,
+            contents,
+            items,
+            size: (w, h),
+        }
+    }
+
+    /// Change `step` of [`STEPS`]: an item goes in front of its panel,
+    /// which then goes into a layer, or goes again.
+    fn change(&self, step: usize) {
+        match step {
+            0 | 1 => self.items[step].insert_before(&self.surface.root, Some(&self.contents[step])),
+            2 => self.items[1].unparent(),
+            _ => self.items[0].unparent(),
+        }
+    }
+
+    /// A frame as the window paints one it asked for (`WM_NSH_PAINT`): the
+    /// `WM_PAINT` queued by what changed would only draw it again.
+    fn paint(&self) {
         // SAFETY: a plain call on the benchmark's own window.
-        let _ = unsafe { ValidateRect(Some(hwnd), None) };
-        surface.paint();
+        let _ = unsafe { ValidateRect(Some(self.app.hwnd()), None) };
+        self.surface.paint();
+    }
+
+    /// A frame of the whole window with nothing changed.
+    fn again(&self) {
+        self.surface.invalidate_damage();
+        self.paint();
+    }
+
+    fn close(self) {
+        self.app.stop();
+        // SAFETY: the benchmark's own window.
+        let _ = unsafe { DestroyWindow(self.app.hwnd()) };
+        drop(self.composition);
+    }
+}
+
+#[test]
+#[ignore = "a benchmark: run it in release on a Windows desktop"]
+fn layer_changes() {
+    let Ok(gfx) = crate::gfx::get() else {
+        println!("compose_bench: no graphics device");
+        return;
     };
-    // A frame of the whole window with nothing changed.
-    let again = || {
-        surface.invalidate_damage();
-        paint();
-    };
+    let scene = Scene::new(false);
+    let (width, height) = scene.surface.pixel_size();
     let mut memory = Memory::new(&gfx);
-    paint();
+    scene.paint();
     settle();
     memory.sample();
     let at_start = memory.clone();
     let mut passes = Vec::new();
     for gap in [0, GAP] {
-        let mut changes: Vec<Vec<(Duration, Duration, usize)>> = vec![Vec::new(); steps.len()];
+        let mut changes: Vec<Vec<(Duration, Duration, usize)>> = vec![Vec::new(); STEPS.len()];
         for round in 0..=ROUNDS {
-            for (index, (_, change)) in steps.iter().enumerate() {
-                change();
+            for (step, measured) in changes.iter_mut().enumerate() {
+                scene.change(step);
                 let started = Instant::now();
-                paint();
+                scene.paint();
                 let frame = started.elapsed();
                 let (waited, asked) = settle_counting();
                 memory.sample();
                 if round > 0 {
-                    changes[index].push((frame, frame + waited, asked));
+                    measured.push((frame, frame + waited, asked));
                 }
                 for _ in 0..gap {
-                    again();
+                    scene.again();
                     settle();
                 }
             }
@@ -201,13 +294,13 @@ fn layer_changes() {
         passes.push((gap, changes));
     }
     // A window whose layers stay as they are: one layer, painted again.
-    add(0);
-    paint();
+    scene.change(0);
+    scene.paint();
     settle();
     let mut steady = Vec::with_capacity(ROUNDS);
     for _ in 0..ROUNDS {
         let started = Instant::now();
-        again();
+        scene.again();
         steady.push(started.elapsed());
         settle();
         memory.sample();
@@ -217,7 +310,7 @@ fn layer_changes() {
     );
     for (gap, changes) in &passes {
         println!("  {gap} frames between changes:");
-        for ((name, _), measured) in steps.iter().zip(changes) {
+        for (name, measured) in STEPS.iter().zip(changes) {
             let frames: Vec<Duration> = measured.iter().map(|m| m.0).collect();
             let caused: Vec<Duration> = measured.iter().map(|m| m.1).collect();
             let asked: usize = measured.iter().map(|m| m.2).sum();
@@ -239,10 +332,352 @@ fn layer_changes() {
         mb(memory.non_local),
         mb(at_start.non_local),
     );
-    app.stop();
-    // SAFETY: the benchmark's own window.
-    let _ = unsafe { DestroyWindow(app.hwnd()) };
-    drop(composition);
+    scene.close();
+}
+
+/// Where the benchmark looks on screen, in the window's points: over the
+/// blue panel alone, over both, over the red one alone, and over the
+/// background alone.
+const LOOK_AT: [(f32, f32); 4] = [(0.15, 0.6), (0.5, 0.5), (0.6, 0.9), (0.9, 0.1)];
+
+#[test]
+#[ignore = "a benchmark: run it in release on a Windows desktop, off the pointer and other windows"]
+fn layer_changes_on_screen() {
+    if crate::gfx::get().is_err() {
+        println!("compose_bench: no graphics device");
+        return;
+    }
+    let scene = Scene::new(true);
+    let hwnd = scene.app.hwnd();
+    let (w, h) = scene.size;
+    let scale = scene.surface.scale();
+    let points: Vec<(i32, i32)> = LOOK_AT
+        .iter()
+        .map(|(x, y)| {
+            let mut at = POINT {
+                x: (x * w * scale) as i32,
+                y: (y * h * scale) as i32,
+            };
+            // SAFETY: a plain call on the benchmark's own window.
+            let _ = unsafe { ClientToScreen(hwnd, &mut at) };
+            (at.x, at.y)
+        })
+        .collect();
+    let mut client = RECT::default();
+    // SAFETY: a plain call on the benchmark's own window.
+    let _ = unsafe { GetClientRect(hwnd, &mut client) };
+    scene.paint();
+    settle();
+    settle();
+    // As the screen shows it with no layers: the panels drawn once, over
+    // the background.
+    let shown = read_screen(&points);
+    let stop = Arc::new(AtomicBool::new(false));
+    let recorder = {
+        let (points, stop) = (points.clone(), stop.clone());
+        std::thread::spawn(move || record(&points, &stop))
+    };
+    // Let the recorder start before the first change.
+    settle();
+    let mut marks: Vec<(usize, usize, i64)> = Vec::new();
+    for gap in [0, GAP] {
+        for _ in 0..=ROUNDS {
+            for step in 0..STEPS.len() {
+                marks.push((gap, step, ticks()));
+                scene.change(step);
+                scene.paint();
+                settle();
+                for _ in 0..gap {
+                    scene.again();
+                    settle();
+                }
+            }
+        }
+    }
+    let end = ticks();
+    stop.store(true, Ordering::Release);
+    let recording = recorder.join().unwrap();
+    println!(
+        "compose_bench: on screen, a window of {} × {} pixels, {ROUNDS} rounds; read by {}; at {:?} it showed {:?}",
+        client.right - client.left,
+        client.bottom - client.top,
+        recording.how,
+        points,
+        shown
+    );
+    if let Some(err) = &recording.error {
+        println!("  the recording stopped: {err}");
+    }
+    let near = |a: [u8; 3], b: [u8; 3]| a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 12);
+    let background = shown[3];
+    let mut shown_wrong = 0;
+    for gap in [0, GAP] {
+        println!("  {gap} frames between changes:");
+        for (step, name) in STEPS.iter().enumerate() {
+            let (mut frames, mut missing, mut twice, mut lost) = (0, 0, 0, 0);
+            for (at, mark) in marks.iter().enumerate() {
+                if (mark.0, mark.1) != (gap, step) {
+                    continue;
+                }
+                let until = marks.get(at + 1).map_or(end, |next| next.2);
+                for shot in recording
+                    .shots
+                    .iter()
+                    .filter(|s| s.at >= mark.2 && s.at < until)
+                {
+                    frames += 1;
+                    lost += shot.missed;
+                    let panels = &shot.pixels[..3];
+                    if panels.iter().any(|p| near(*p, background)) {
+                        missing += 1;
+                    } else if panels.iter().zip(&shown).any(|(p, s)| !near(*p, *s)) {
+                        twice += 1;
+                    }
+                }
+            }
+            shown_wrong += missing;
+            println!(
+                "    {name} layers: {frames} frames read, {missing} with content missing, {twice} with content shown twice, {lost} composed frames not read"
+            );
+        }
+    }
+    println!("  frames with content missing in all: {shown_wrong}");
+    scene.close();
+}
+
+/// What a frame on screen showed at the points read.
+struct Shot {
+    /// When it was composed (or read, without Desktop Duplication): the
+    /// performance counter.
+    at: i64,
+    /// The colors at the points.
+    pixels: Vec<[u8; 3]>,
+    /// The frames composed since the one read before that were not read.
+    missed: u32,
+}
+
+/// The frames read until stopped.
+struct Recording {
+    how: &'static str,
+    shots: Vec<Shot>,
+    error: Option<windows::core::Error>,
+}
+
+/// The performance counter now.
+fn ticks() -> i64 {
+    let mut now = 0;
+    // SAFETY: a plain call into a local value.
+    let _ = unsafe { QueryPerformanceCounter(&mut now) };
+    now
+}
+
+/// Reads the screen at `points` frame by frame until `stop`: each frame the
+/// desktop composes, with Desktop Duplication; else after each composition
+/// (`DwmFlush`), with GDI, which may miss frames.
+fn record(points: &[(i32, i32)], stop: &AtomicBool) -> Recording {
+    let mut shots = Vec::new();
+    let error = match Duplication::new(points) {
+        Ok(duplication) => duplication.record(stop, &mut shots).err(),
+        Err(err) => {
+            println!(
+                "compose_bench: no Desktop Duplication ({err}): reading the screen after each composition"
+            );
+            while !stop.load(Ordering::Acquire) {
+                // SAFETY: a plain call; it returns after DWM's next
+                // composition.
+                let _ = unsafe { DwmFlush() };
+                shots.push(Shot {
+                    at: ticks(),
+                    pixels: read_screen(points),
+                    missed: 0,
+                });
+            }
+            return Recording {
+                how: "GDI after each composition",
+                shots,
+                error: None,
+            };
+        }
+    };
+    Recording {
+        how: "Desktop Duplication",
+        shots,
+        error,
+    }
+}
+
+/// The screen's colors at `points`, read with GDI.
+fn read_screen(points: &[(i32, i32)]) -> Vec<[u8; 3]> {
+    // SAFETY: the screen's device context, released before returning.
+    unsafe {
+        let screen = GetDC(None);
+        let pixels = points
+            .iter()
+            .map(|&(x, y)| {
+                let c = GetPixel(screen, x, y).0;
+                [c as u8, (c >> 8) as u8, (c >> 16) as u8]
+            })
+            .collect();
+        ReleaseDC(None, screen);
+        pixels
+    }
+}
+
+/// Desktop Duplication of the monitor the points are on, and a texture of
+/// one pixel per point to read them into.
+struct Duplication {
+    duplication: IDXGIOutputDuplication,
+    context: ID3D11DeviceContext,
+    read: ID3D11Texture2D,
+    /// The points, on the monitor.
+    points: Vec<(u32, u32)>,
+}
+
+impl Duplication {
+    fn new(points: &[(i32, i32)]) -> windows::core::Result<Duplication> {
+        // SAFETY: plain DXGI and Direct3D calls on objects made here, into
+        // local values.
+        unsafe {
+            let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
+            let mut adapter_index = 0;
+            while let Ok(adapter) = factory.EnumAdapters1(adapter_index) {
+                adapter_index += 1;
+                let mut output_index = 0;
+                while let Ok(output) = adapter.EnumOutputs(output_index) {
+                    output_index += 1;
+                    let area = output.GetDesc()?.DesktopCoordinates;
+                    let on = |&(x, y): &(i32, i32)| {
+                        x >= area.left && x < area.right && y >= area.top && y < area.bottom
+                    };
+                    if !points.iter().all(on) {
+                        continue;
+                    }
+                    let (mut device, mut context) = (None, None);
+                    D3D11CreateDevice(
+                        &adapter,
+                        D3D_DRIVER_TYPE_UNKNOWN,
+                        Default::default(),
+                        D3D11_CREATE_DEVICE_FLAG(0),
+                        None,
+                        D3D11_SDK_VERSION,
+                        Some(&mut device),
+                        None,
+                        Some(&mut context),
+                    )?;
+                    let (Some(device), Some(context)) = (device, context) else {
+                        continue;
+                    };
+                    let duplication = output.cast::<IDXGIOutput1>()?.DuplicateOutput(&device)?;
+                    let desc = D3D11_TEXTURE2D_DESC {
+                        Width: points.len() as u32,
+                        Height: 1,
+                        MipLevels: 1,
+                        ArraySize: 1,
+                        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        SampleDesc: DXGI_SAMPLE_DESC {
+                            Count: 1,
+                            Quality: 0,
+                        },
+                        Usage: D3D11_USAGE_STAGING,
+                        BindFlags: 0,
+                        CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                        MiscFlags: 0,
+                    };
+                    let mut read = None;
+                    device.CreateTexture2D(&desc, None, Some(&mut read))?;
+                    let Some(read) = read else {
+                        continue;
+                    };
+                    return Ok(Duplication {
+                        duplication,
+                        context,
+                        read,
+                        points: points
+                            .iter()
+                            .map(|&(x, y)| ((x - area.left) as u32, (y - area.top) as u32))
+                            .collect(),
+                    });
+                }
+            }
+        }
+        Err(windows::core::Error::from_hresult(
+            windows::Win32::Foundation::E_FAIL,
+        ))
+    }
+
+    /// Reads each frame the desktop composes until `stop`.
+    fn record(&self, stop: &AtomicBool, shots: &mut Vec<Shot>) -> windows::core::Result<()> {
+        while !stop.load(Ordering::Acquire) {
+            let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
+            let mut desktop = None;
+            // SAFETY: plain calls on the live duplication, into local
+            // values; each frame taken is let go.
+            match unsafe {
+                self.duplication
+                    .AcquireNextFrame(50, &mut info, &mut desktop)
+            } {
+                Err(err) if err.code() == DXGI_ERROR_WAIT_TIMEOUT => continue,
+                Err(err) => return Err(err),
+                Ok(()) => {}
+            }
+            let read = match desktop {
+                Some(desktop) if info.LastPresentTime != 0 => self.read(&desktop),
+                _ => Ok(Vec::new()),
+            };
+            // SAFETY: lets go of the frame taken above.
+            unsafe { self.duplication.ReleaseFrame()? };
+            let pixels = read?;
+            if !pixels.is_empty() {
+                shots.push(Shot {
+                    at: info.LastPresentTime,
+                    pixels,
+                    missed: info.AccumulatedFrames.saturating_sub(1),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// The colors of `desktop` (a frame taken) at the points.
+    fn read(
+        &self,
+        desktop: &windows::Win32::Graphics::Dxgi::IDXGIResource,
+    ) -> windows::core::Result<Vec<[u8; 3]>> {
+        let frame: ID3D11Texture2D = desktop.cast()?;
+        // SAFETY: plain calls on live textures of this device: one pixel
+        // each, inside the frame, into one of the texture read, mapped and
+        // unmapped here.
+        unsafe {
+            for (i, &(x, y)) in self.points.iter().enumerate() {
+                let pixel = D3D11_BOX {
+                    left: x,
+                    top: y,
+                    front: 0,
+                    right: x + 1,
+                    bottom: y + 1,
+                    back: 1,
+                };
+                self.context.CopySubresourceRegion(
+                    &self.read,
+                    0,
+                    i as u32,
+                    0,
+                    0,
+                    &frame,
+                    0,
+                    Some(&pixel),
+                );
+            }
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            self.context
+                .Map(&self.read, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+            let bytes =
+                std::slice::from_raw_parts(mapped.pData as *const u8, self.points.len() * 4);
+            let pixels = bytes.chunks(4).map(|p| [p[2], p[1], p[0]]).collect();
+            self.context.Unmap(&self.read, 0);
+            Ok(pixels)
+        }
+    }
 }
 
 /// Lets DWM compose three times, running the frames the window asks for

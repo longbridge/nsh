@@ -264,6 +264,8 @@ pub(crate) struct Composed {
 /// The layers a window's pass draws into ([`DrawCx::realize`]).
 pub(crate) struct Split<'a> {
     composition: &'a Composition,
+    /// The pass's own target (the window's back buffer).
+    target: ID2D1Bitmap1,
     /// The window's size in pixels.
     size: (u32, u32),
     /// For each layer started, how many composed items are below it.
@@ -615,17 +617,13 @@ impl<'a> DrawCx<'a> {
         }
         split.pending = false;
         let index = split.layers.len();
-        let target = split
-            .composition
-            .layer_target(self.gfx, index, split.size, self.scale);
-        let target = match target {
-            Ok(t) => t,
-            Err(err) => {
-                // Drawn on below the web view instead.
-                log::warn!("compose: no layer above the web view: {err}");
-                return;
-            }
-        };
+        let composition = split.composition;
+        if let Err(err) = composition.prepare_layer(self.gfx, index, split.size) {
+            // Drawn on below the web view instead.
+            log::warn!("compose: no layer above the web view: {err}");
+            return;
+        }
+        let own = split.target.clone();
         split.layers.push(self.composed.len());
         // Composition layers above a WebView are premultiplied transparent
         // surfaces, so any open opaque clip layers must switch to preserving
@@ -639,17 +637,25 @@ impl<'a> DrawCx<'a> {
                 self.translucent_layers += 1;
             }
         }
+        let (gfx, scale) = (self.gfx, self.scale);
         let ended = self.flatten(|dc| {
             // SAFETY: COM calls on the live context between its pushes:
-            // the draw into the previous target ends, one into the layer
-            // begins.
+            // the draw into the previous target ends (and into the layer's
+            // surface it was, after it), one into the layer begins.
             unsafe {
                 let ended = dc.EndDraw(None, None);
+                // A layer that cannot be drawn into fails the frame: what
+                // follows goes into the pass's own target meanwhile, which
+                // a failed frame does not present.
+                let (target, begun) = match composition.begin_layer(gfx, index, scale) {
+                    Ok(target) => (target, Ok(())),
+                    Err(err) => (own, Err(err)),
+                };
                 dc.SetTarget(&target);
                 dc.BeginDraw();
                 dc.SetTransform(&Matrix3x2::identity());
                 dc.Clear(Some(&color_f(Color::TRANSPARENT)));
-                ended
+                ended.and(begun)
             }
         });
         if let (Err(err), Some(split)) = (ended, &mut self.split) {
@@ -2604,6 +2610,8 @@ pub(crate) fn frame(surface: &Rc<Surface>) -> FrameResult {
     if swap.as_ref().is_some_and(|s| s.stale()) {
         *swap = None;
     }
+    // A swap chain made now holds no frame to present.
+    let made = swap.is_none();
     if swap.is_none() {
         let base = surface.base.borrow().clone();
         match gfx::SwapChain::new(&gfx, hwnd, size, base.as_deref()) {
@@ -2660,6 +2668,37 @@ pub(crate) fn frame(surface: &Rc<Surface>) -> FrameResult {
         chain.drop_target();
         surface.target_scale.set(scale);
     }
+    // Only a window with web views or composed components has a composition:
+    // without one the frame is the one swap chain, drawn and presented as
+    // always.
+    let composition = surface.composition();
+    // The second step of a change of the layers, with nothing new to draw:
+    // the frame its first step drew is in the back buffer still.
+    if let Some(c) = &composition
+        && !made
+        && !resized
+        && !scale_changed
+        && !surface.has_damage()
+        && let Some(present) = c.finish_change()
+    {
+        if present && let Err(err) = chain.present(None) {
+            log::warn!("present failed: {err}");
+            if is_device_lost(&err) {
+                *swap = None;
+                drop(swap);
+                device_lost(surface, Some(hwnd));
+                return FrameResult::Retry;
+            }
+            drop(swap);
+            surface.invalidate_damage();
+            return if is_transient_recoverable(&err) {
+                FrameResult::Retry
+            } else {
+                FrameResult::Failed
+            };
+        }
+        return FrameResult::Done;
+    }
     let target = match chain.target(&gfx, scale) {
         Ok(t) => t,
         Err(err) => {
@@ -2677,10 +2716,6 @@ pub(crate) fn frame(surface: &Rc<Surface>) -> FrameResult {
             };
         }
     };
-    // Only a window with web views or composed components has a composition:
-    // without one the frame is the one swap chain, drawn and presented as
-    // always.
-    let composition = surface.composition();
     // What changed, in pixels (`None`: everything). A window with a
     // composition, or one whose swap chain / DPI scale just changed, draws
     // whole so stale pre-resize damage rects never clip the frame.
@@ -2740,33 +2775,14 @@ pub(crate) fn frame(surface: &Rc<Surface>) -> FrameResult {
         Ok(drawn) => {
             // Whether the window's swap chain presents now: not while the
             // first layers that took part of its picture are not shown yet
-            // ([`crate::compose::Composition::present`]).
-            let window_now = match &composition {
-                Some(c) => match c.present(&gfx, drawn.layers.len(), hwnd) {
-                    Ok(now) => now,
-                    Err(err) => {
-                        log::warn!("present failed: {err}");
-                        drop(swap);
-                        if is_device_lost(&err) {
-                            device_lost(surface, Some(hwnd));
-                            return FrameResult::Retry;
-                        }
-                        surface.invalidate_damage();
-                        return if is_transient_recoverable(&err) {
-                            FrameResult::Retry
-                        } else {
-                            FrameResult::Failed
-                        };
-                    }
-                },
-                None => true,
-            };
+            // ([`crate::compose::Composition::layers_drawn`]). The frame
+            // waits in its back buffer then.
+            let window_now = composition
+                .as_ref()
+                .is_none_or(|c| c.layers_drawn(drawn.layers.len(), hwnd));
             let shown = std::time::Instant::now();
             let was_partial = changed.is_some();
-            if !window_now {
-                // Drawn whole again when it paints next.
-                surface.invalidate_damage();
-            } else if let Err(err) = chain.present(changed) {
+            if window_now && let Err(err) = chain.present(changed) {
                 log::warn!("present failed: {err}");
                 if is_device_lost(&err) {
                     *swap = None;
@@ -3150,6 +3166,8 @@ pub(crate) fn window_frame(surface: &Rc<Surface>, frame: WindowFrame<'_>) -> Fra
     if swap.as_ref().is_some_and(|s| s.stale()) {
         *swap = None;
     }
+    // A swap chain made now holds no frame to present.
+    let made = swap.is_none();
     if swap.is_none() {
         match gfx::SwapChain::new(&gfx, hwnd, size, base) {
             Ok(s) => *swap = Some(s),
@@ -3225,8 +3243,34 @@ pub(crate) fn window_frame(surface: &Rc<Surface>, frame: WindowFrame<'_>) -> Fra
             FrameResult::Failed
         };
     }
-    if (target_scale.replace(scale) - scale).abs() > f32::EPSILON {
+    let scale_changed = (target_scale.replace(scale) - scale).abs() > f32::EPSILON;
+    if scale_changed {
         chain.drop_target();
+    }
+    // As the main window's ([`frame`]).
+    if let Some(c) = composition
+        && !made
+        && !resized
+        && !scale_changed
+        && !damage.has_pending()
+        && let Some(present) = c.finish_change()
+    {
+        if present && let Err(err) = chain.present(None) {
+            log::warn!("present failed: {err}");
+            if is_device_lost(&err) {
+                *swap = None;
+                drop(swap);
+                device_lost(surface, Some(hwnd));
+                return FrameResult::Retry;
+            }
+            damage.whole();
+            return if is_transient_recoverable(&err) {
+                FrameResult::Retry
+            } else {
+                FrameResult::Failed
+            };
+        }
+        return FrameResult::Done;
     }
     let target = match chain.target(&gfx, scale) {
         Ok(t) => t,
@@ -3298,32 +3342,10 @@ pub(crate) fn window_frame(surface: &Rc<Surface>, frame: WindowFrame<'_>) -> Fra
     match drawn {
         Ok(drawn) => {
             // As the main window's ([`frame`]).
-            let window_now = match composition {
-                Some(c) => match c.present(&gfx, drawn.layers.len(), hwnd) {
-                    Ok(now) => now,
-                    Err(err) => {
-                        log::warn!("present failed: {err}");
-                        if is_device_lost(&err) {
-                            *swap = None;
-                            drop(swap);
-                            device_lost(surface, Some(hwnd));
-                            return FrameResult::Retry;
-                        }
-                        damage.whole();
-                        return if is_transient_recoverable(&err) {
-                            FrameResult::Retry
-                        } else {
-                            FrameResult::Failed
-                        };
-                    }
-                },
-                None => true,
-            };
+            let window_now = composition.is_none_or(|c| c.layers_drawn(drawn.layers.len(), hwnd));
             let shown = std::time::Instant::now();
             let was_partial = changed.is_some();
-            if !window_now {
-                damage.whole();
-            } else if let Err(err) = chain.present(changed) {
+            if window_now && let Err(err) = chain.present(changed) {
                 log::warn!("present failed: {err}");
                 if is_device_lost(&err) {
                     *swap = None;
@@ -3457,6 +3479,9 @@ struct DrawSession<'a> {
     dc: &'a ID2D1DeviceContext,
     gfx: &'a Gfx,
     active: bool,
+    /// The composition whose layer the pass may draw into last: its draw
+    /// ends after the pass's.
+    layers: Option<&'a Composition>,
 }
 
 impl<'a> DrawSession<'a> {
@@ -3486,6 +3511,7 @@ impl<'a> DrawSession<'a> {
                 dc,
                 gfx,
                 active: true,
+                layers: None,
             },
             opaque,
         )
@@ -3499,7 +3525,8 @@ impl<'a> DrawSession<'a> {
         crate::shader::signal_drawn(self.gfx);
         // SAFETY: as above.
         unsafe { self.dc.SetTarget(None) };
-        result
+        let layer = self.layers.take().map_or(Ok(()), |c| c.end_layer(self.gfx));
+        result.and(layer)
     }
 }
 
@@ -3513,6 +3540,9 @@ impl Drop for DrawSession<'_> {
             unsafe {
                 let _ = self.dc.EndDraw(None, None);
                 self.dc.SetTarget(None);
+            }
+            if let Some(c) = self.layers.take() {
+                let _ = c.end_layer(self.gfx);
             }
         }
     }
@@ -3738,13 +3768,14 @@ pub(crate) fn draw_into(
         Some(root) => crate::app_window::hwnd_of(surface, root.id()).unwrap_or_default(),
         None => surface.hwnd(),
     };
-    let (session, opaque_target) = DrawSession::begin(
+    let (mut session, opaque_target) = DrawSession::begin(
         gfx,
         target,
         scale,
         hwnd,
         areas.is_none().then_some(&background),
     );
+    session.layers = composition;
     let mut cx = DrawCx::new(gfx, scale, crate::system::dark(surface), surface.now())?;
     cx.offscreen = offscreen;
     cx.owner = hwnd;
@@ -3771,6 +3802,7 @@ pub(crate) fn draw_into(
     cx.window = Some(rect_f(0.0, 0.0, w, h));
     cx.split = composition.map(|composition| Split {
         composition,
+        target: target.clone(),
         size: pixels,
         layers: Vec::new(),
         pending: false,
@@ -9991,22 +10023,26 @@ mod tests {
         });
 
         let back = target(&gfx, size);
-        let drawn = draw_into(
-            &surface,
-            &gfx,
-            &back,
-            1.0,
-            false,
-            Some(&composition),
-            None,
-            None,
-        )
-        .unwrap();
-        assert_eq!(drawn.layers.len(), 1);
-        let layer = composition.layer_target(&gfx, 0, size, 1.0).unwrap();
-        let pixels = read(&gfx, &layer, size);
-        let red = |x: usize, y: usize| pixels[(y * 200 + x) * 4 + 2];
-        assert_eq!((red(102, 70), red(2, 20)), (255, 0));
+        // Drawn into its surface's own texture, and into the bitmap copied
+        // into a part of a larger one: the same.
+        for copied in [false, true] {
+            composition.read_layers_for_test(copied);
+            let drawn = draw_into(
+                &surface,
+                &gfx,
+                &back,
+                1.0,
+                false,
+                Some(&composition),
+                None,
+                None,
+            )
+            .unwrap();
+            assert_eq!(drawn.layers.len(), 1);
+            let pixels = composition.layer_pixels_for_test(0).unwrap();
+            let red = |x: usize, y: usize| pixels[(y * 200 + x) * 4 + 2];
+            assert_eq!((red(102, 70), red(2, 20)), (255, 0), "copied: {copied}");
+        }
         app.stop();
         // SAFETY: the test's own window.
         let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };

@@ -12,8 +12,8 @@
 //! DirectComposition target on the window, above the window's own swap
 //! chain, whose root holds, bottom to top, each web view's visual
 //! ([`Portal`], the WebView2 controller's root visual target) and after
-//! each of them a layer ([`Layer`]: a composition swap chain the size of
-//! the window, premultiplied alpha) with what nsh draws after that web
+//! each of them a layer ([`Layer`]: a DirectComposition surface the size
+//! of the window, premultiplied alpha) with what nsh draws after that web
 //! view in paint order:
 //!
 //! ```text
@@ -28,44 +28,49 @@
 //! reaches a web view it records where the view goes ([`Placement`]) and
 //! the next thing it draws switches the context to the next layer
 //! ([`crate::render::DrawCx::realize`]). A layer nothing is drawn into is
-//! neither drawn, presented nor shown. The web views' visuals are clipped
+//! neither drawn nor shown. The web views' visuals are clipped
 //! to their clipping ancestors (window pixels) and their own rounded
 //! corners, transformed like their views (any affine transform) and faded
 //! with their opacity; the root is arranged again only when the order of
 //! its visuals changed, and the whole change is one `Commit`.
 //!
-//! A layer's swap chain presents at once, while a change of the tree waits
-//! for `Commit`: in the frame the number of layers changes, what is drawn
-//! after a web view moves to another layer, or between a layer and the
-//! window's own swap chain, and it would show twice or not at all for a
-//! frame. That frame goes on screen in two steps, neither of which waits
-//! on the window's thread ([`Composition::present`]):
+//! The layers are DirectComposition surfaces: what is drawn into them shows
+//! with the `Commit` that arranges the tree, at once with it. A frame that
+//! changes how many layers there are, or what lies in which, shows whole as
+//! long as only the layers and the tree change. The window's own swap chain
+//! presents on its own, though: when the first layers come or the last go,
+//! part of its picture moves into them or out of them, and it would show
+//! twice or not at all for a frame. That frame goes on screen in two steps,
+//! neither of which waits on the window's thread nor draws again
+//! ([`Composition::layers_drawn`]):
 //!
-//! - A layer already in the tree keeps what it showed: what was drawn for
-//!   it is copied into its spare swap chain, shown by a visual of its own,
-//!   which the same `Commit` puts in its place. The spare is made the first
-//!   time and kept for the next change, until the layers stay as they are
-//!   for [`SPARE_FRAMES`] frames.
-//! - Until DirectComposition composed that `Commit` (a thread waits for it
-//!   in `DwmFlush`, then the window paints again), the visuals the layers
-//!   had stay at the bottom of the tree with their last pictures, as what
-//!   they showed may have gone into the window's swap chain; and when the
-//!   first layers come, the window's swap chain does not present the
-//!   picture without what they took.
+//! - When the first layers come, the window's swap chain does not present
+//!   the picture without what they took until DirectComposition composed the
+//!   `Commit` that shows them (a thread waits for it in `DwmFlush`, then the
+//!   window paints again). The frame waits in its back buffer: the second
+//!   step presents it, unless something new is drawn by then
+//!   ([`Composition::finish_change`]).
+//! - When the last go, the window's swap chain presents at once, and their
+//!   visuals stay at the bottom of the tree with their last pictures until
+//!   that `Commit` was composed: the second step takes them out.
 //!
-//! So for a frame some of it shows twice, and none of it goes missing.
-//! The count of layers is compared with the layers the tree shows as such
-//! (not those kept), each frame, the one of a change's second step and
-//! those while it waits included: a change that comes then starts from the
-//! tree as it is, keeps what the change before kept, and the window's swap
-//! chain still waits for its first layers. A layer whose old visual a change
-//! still keeps takes another swap chain as it comes back: the kept visual
-//! shows its last picture until it goes.
+//! So for a frame some of it shows twice, and none of it goes missing. The
+//! count of layers is compared with the layers the tree shows as such (not
+//! those kept), each frame: a change that comes while another waits starts
+//! from the tree as it is, keeps what the change before kept (but for the
+//! layers that show again), and the window's swap chain still waits for its
+//! first layers.
 //!
-//! The layers' swap chains are made on the thread's Direct3D device and
-//! made again after it is lost ([`crate::gfx::generation`]); the
-//! DirectComposition device has no rendering device of its own (no
-//! DirectComposition surfaces are used), so it survives a device loss.
+//! A layer is drawn into the texture DirectComposition gives for its
+//! surface, when that texture is the layer's alone (at no offset, of its
+//! size). When the layer is a part of a larger texture, it is drawn into a
+//! bitmap of the composition's and copied there at its offset: the renderer
+//! draws in the window's pixels throughout.
+//!
+//! The layers' surfaces are made by a surface factory on the thread's
+//! Direct2D device, made again after it is lost ([`crate::gfx::generation`]);
+//! the DirectComposition device has no rendering device of its own, so it
+//! survives a device loss with its tree, web views and portals.
 //!
 //! The target is in the window's lower composition slot, below its child
 //! windows. While a see-through window shows backdrop views
@@ -92,20 +97,22 @@ use windows::{
     Win32::{
         Foundation::{HWND, LPARAM, WPARAM},
         Graphics::{
-            Direct2D::{Common::D2D_RECT_F, ID2D1Bitmap1},
-            Direct3D11::ID3D11Resource,
+            Direct2D::{
+                Common::{D2D_RECT_F, D2D_SIZE_U},
+                ID2D1Bitmap1,
+            },
+            Direct3D11::{D3D11_BOX, ID3D11Resource},
             DirectComposition::{
                 DCompositionCreateDevice2, IDCompositionDesktopDevice, IDCompositionRectangleClip,
-                IDCompositionTarget, IDCompositionVisual, IDCompositionVisual2,
-                IDCompositionVisual3,
+                IDCompositionSurface, IDCompositionSurfaceFactory, IDCompositionTarget,
+                IDCompositionVisual, IDCompositionVisual2, IDCompositionVisual3,
             },
             Dwm::DwmFlush,
             Dxgi::{
                 Common::{
-                    DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_UNKNOWN,
-                    DXGI_SAMPLE_DESC,
+                    DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
                 },
-                CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, DXGI_PRESENT, DXGI_SCALING_STRETCH,
+                CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, DXGI_SCALING_STRETCH,
                 DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
                 DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIFactory2, IDXGISurface, IDXGISwapChain1,
             },
@@ -165,10 +172,6 @@ impl Placement {
 /// Unique monotonic identifier for each [`Composition`] device instance.
 static NEXT_COMPOSITION_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-/// How many frames the layers stay as they are before their spare swap
-/// chains are let go ([`Layer::spare`]).
-pub(crate) const SPARE_FRAMES: u32 = 60;
-
 /// The DirectComposition tree of one surface's window. Made with its first
 /// web view or composed component, or at creation for a transparent
 /// window and a child window of an NSH host's
@@ -197,13 +200,20 @@ pub(crate) struct Composition {
     /// The root's visuals as last arranged, bottom to top (with what a
     /// change keeps for now: [`Change::kept`]).
     order: RefCell<Vec<IDCompositionVisual2>>,
-    /// A change of the layers not composed yet ([`Composition::present`]).
+    /// A change of the layers not over yet ([`Composition::layers_drawn`]).
     change: RefCell<Option<Change>>,
     /// How many layers the tree shows as such: those the last
     /// [`Composition::arrange`] stacked, not what a change keeps.
     active: Cell<usize>,
-    /// Frames since the last change of the layers.
-    stable: Cell<u32>,
+    /// What makes the layers' surfaces, on the Direct2D device of the
+    /// generation it was made in ([`crate::gfx::generation`]).
+    factory: RefCell<Option<(IDCompositionSurfaceFactory, u64)>>,
+    /// The draw into a layer's surface under way: one at a time on a
+    /// device.
+    open: RefCell<Option<Open>>,
+    /// What a layer is drawn into when its surface is a part of a larger
+    /// texture (the module's documentation).
+    scratch: RefCell<Option<Scratch>>,
     /// A transparent window's swap chain, below everything else
     /// ([`Composition::set_base`]).
     base: RefCell<Option<IDCompositionVisual2>>,
@@ -215,43 +225,57 @@ pub(crate) struct Composition {
     nested_backdrops_logged: Cell<bool>,
     #[cfg(test)]
     release_count: Cell<u32>,
+    /// Draws into the scratch bitmap whatever texture a surface is in.
+    #[cfg(test)]
+    always_copied: Cell<bool>,
+    /// The pixels last drawn into each layer, when asked for
+    /// ([`Composition::read_layers_for_test`]).
+    #[cfg(test)]
+    drawn: RefCell<Option<Vec<Option<Vec<u8>>>>>,
+    /// [`Composition::last_texture_for_test`].
+    #[cfg(test)]
+    last_texture: Cell<Option<(bool, (i32, i32))>>,
 }
 
-/// What nsh draws above a web view: a composition swap chain the size of
-/// the window.
+/// What nsh draws above a web view: a DirectComposition surface the size
+/// of the window.
 struct Layer {
     visual: IDCompositionVisual2,
-    swap: Option<IDXGISwapChain1>,
-    target: Option<ID2D1Bitmap1>,
-    /// The scale of `target` (its DPI).
-    scale: f32,
+    surface: Option<IDCompositionSurface>,
     /// Size in pixels.
     size: (u32, u32),
-    /// The device generation `swap` was made in.
+    /// The device generation `surface` was made in.
     generation: u64,
-    /// A swap chain and visual of the same size, in no tree, that take what
-    /// was drawn in a frame the layers change ([`Layer::switch`]).
-    spare: Option<Spare>,
-    /// Monotonic count of swap chains allocated for this layer, for tests
-    /// verifying re-allocation without depending on COM heap address reuse.
+    /// Monotonic count of surfaces made for this layer, for tests verifying
+    /// they are made again without depending on COM heap address reuse.
     #[cfg(test)]
-    swap_allocs: u64,
+    surface_allocs: u64,
 }
 
-/// A layer's other swap chain and visual ([`Layer::spare`]), and the bitmap
-/// it was drawn into, if it was the layer's (kept for when it is again: it
-/// only wraps the swap chain's buffer).
-struct Spare {
-    visual: IDCompositionVisual2,
-    swap: IDXGISwapChain1,
-    target: Option<ID2D1Bitmap1>,
-    /// The scale of `target`.
-    scale: f32,
+/// The draw into a layer's surface under way ([`Composition::begin_layer`]).
+struct Open {
+    surface: IDCompositionSurface,
+    /// What it is drawn into: the surface's texture, or the scratch bitmap.
+    target: ID2D1Bitmap1,
+    /// When it is drawn into the scratch bitmap: the texture the surface is
+    /// a part of, and where it lies in it.
+    copy: Option<(ID3D11Resource, windows::Win32::Foundation::POINT)>,
+    /// Size in pixels.
     size: (u32, u32),
+    #[cfg(test)]
+    index: usize,
+}
+
+/// The bitmap a layer is drawn into when its surface is a part of a larger
+/// texture ([`Composition::scratch`]).
+struct Scratch {
+    bitmap: ID2D1Bitmap1,
+    size: (u32, u32),
+    scale: f32,
     generation: u64,
 }
 
-/// A change of the layers shown in two steps ([`Composition::present`]):
+/// A change of the layers shown in two steps ([`Composition::layers_drawn`]):
 /// the first one in the frame it is drawn, the second once DirectComposition
 /// composed it.
 struct Change {
@@ -264,83 +288,10 @@ struct Change {
     /// The window's own swap chain presents in the second step: the first
     /// layers took part of its picture.
     window_later: bool,
-    /// The visuals the layers had, kept at the bottom of the tree with
-    /// their last pictures until the second step: some of what they showed
-    /// may have gone into the window's swap chain.
+    /// The visuals of the layers that went, kept at the bottom of the tree
+    /// with their last pictures until the second step: what they showed went
+    /// into the window's swap chain.
     kept: Vec<IDCompositionVisual2>,
-}
-
-impl Layer {
-    /// Moves what was just drawn into the spare swap chain, shown by the
-    /// spare visual, which no tree holds yet: the visual in the tree keeps
-    /// what it showed until a `Commit` takes it out. The swap chain and
-    /// visual the layer had become its spare, and its visual is returned.
-    /// `reuse`: the spare may be taken again (no tree still shows it).
-    fn switch(
-        &mut self,
-        gfx: &Gfx,
-        device: &IDCompositionDesktopDevice,
-        reuse: bool,
-    ) -> Result<Option<IDCompositionVisual2>> {
-        let Some(drawn) = self.swap.clone() else {
-            return Ok(None);
-        };
-        let (size, generation) = (self.size, self.generation);
-        let spare = match self
-            .spare
-            .take()
-            .filter(|s| reuse && s.size == size && s.generation == generation)
-        {
-            Some(spare) => spare,
-            None => {
-                let swap = composition_swap_chain(gfx, size, DXGI_SWAP_CHAIN_FLAG(0))?;
-                // SAFETY: plain calls on the live device and objects made here.
-                let visual = unsafe {
-                    let visual = device.CreateVisual()?;
-                    visual.SetContent(&swap)?;
-                    visual
-                };
-                #[cfg(test)]
-                {
-                    self.swap_allocs += 1;
-                }
-                Spare {
-                    visual,
-                    swap,
-                    target: None,
-                    scale: 0.0,
-                    size,
-                    generation,
-                }
-            }
-        };
-        // SAFETY: COM calls on live objects of this thread; both back buffers
-        // have the same size and format, and the drawing into `drawn` ended
-        // (`EndDraw`).
-        unsafe {
-            let from: ID3D11Resource = drawn.GetBuffer(0)?;
-            let to: ID3D11Resource = spare.swap.GetBuffer(0)?;
-            gfx.d3d.GetImmediateContext()?.CopyResource(&to, &from);
-        }
-        let old = std::mem::replace(&mut self.visual, spare.visual);
-        self.swap = Some(spare.swap);
-        // The bitmap was the old swap chain's: it goes with it, and the
-        // spare's comes back, at the scale drawn now.
-        let scale = self.scale;
-        let target = spare
-            .target
-            .filter(|_| (spare.scale - scale).abs() <= f32::EPSILON);
-        let old_target = std::mem::replace(&mut self.target, target);
-        self.spare = Some(Spare {
-            visual: old.clone(),
-            swap: drawn,
-            target: old_target,
-            scale,
-            size,
-            generation,
-        });
-        Ok(Some(old))
-    }
 }
 
 /// Paints `hwnd` again once DirectComposition composed what was committed
@@ -385,7 +336,8 @@ impl Composition {
     /// windows).
     pub(crate) fn new(hwnd: HWND) -> Result<Rc<Composition>> {
         // SAFETY: plain DirectComposition calls on objects made here; no
-        // rendering device (only swap chains are composed).
+        // rendering device (the layers' surfaces come from a factory on the
+        // Direct2D device, [`Composition::prepare_layer`]).
         unsafe {
             let device: IDCompositionDesktopDevice = DCompositionCreateDevice2(None)?;
             let target = device.CreateTargetForHwnd(hwnd, false)?;
@@ -443,13 +395,21 @@ impl Composition {
             order: RefCell::default(),
             change: RefCell::default(),
             active: Cell::new(0),
-            stable: Cell::new(0),
+            factory: RefCell::default(),
+            open: RefCell::default(),
+            scratch: RefCell::default(),
             base: RefCell::default(),
             backdrops: RefCell::default(),
             backdrops_failed: Cell::new(false),
             nested_backdrops_logged: Cell::new(false),
             #[cfg(test)]
             release_count: Cell::new(0),
+            #[cfg(test)]
+            always_copied: Cell::new(false),
+            #[cfg(test)]
+            drawn: RefCell::default(),
+            #[cfg(test)]
+            last_texture: Cell::new(None),
         })
     }
 
@@ -474,82 +434,216 @@ impl Composition {
         self.parent.is_some()
     }
 
-    /// The bitmap layer `index` is drawn into this frame (made, resized or
-    /// made again as needed), at `size` pixels and `scale`.
-    pub(crate) fn layer_target(
-        &self,
-        gfx: &Gfx,
-        index: usize,
-        size: (u32, u32),
-        scale: f32,
-    ) -> Result<ID2D1Bitmap1> {
+    /// Makes layer `index` and its surface, at `size` pixels (made again at
+    /// another size or after a device loss), for the frame to draw into
+    /// ([`Composition::begin_layer`]).
+    pub(crate) fn prepare_layer(&self, gfx: &Gfx, index: usize, size: (u32, u32)) -> Result<()> {
         let mut layers = self.layers.borrow_mut();
         while layers.len() <= index {
             // SAFETY: a plain call on the live device.
             let visual = unsafe { self.device.CreateVisual()? };
             layers.push(Layer {
                 visual,
-                swap: None,
-                target: None,
-                scale: 0.0,
+                surface: None,
                 size: (0, 0),
                 generation: 0,
-                spare: None,
                 #[cfg(test)]
-                swap_allocs: 0,
+                surface_allocs: 0,
             });
         }
         let layer = &mut layers[index];
         let size = (size.0.max(1), size.1.max(1));
-        if layer.generation != gfx::generation() {
-            layer.target = None;
-            layer.swap = None;
+        let generation = gfx::generation();
+        if layer.surface.is_some() && layer.size == size && layer.generation == generation {
+            return Ok(());
         }
-        if layer.swap.is_none() {
-            let swap = composition_swap_chain(gfx, size, DXGI_SWAP_CHAIN_FLAG(0))?;
-            // SAFETY: plain calls on live objects of this thread.
-            unsafe { layer.visual.SetContent(&swap)? };
-            layer.swap = Some(swap);
-            layer.size = size;
-            layer.generation = gfx::generation();
-            #[cfg(test)]
-            {
-                layer.swap_allocs += 1;
+        let factory = self.factory(gfx)?;
+        // SAFETY: plain calls on live objects of this thread; the surface
+        // shows with the frame's `Commit`, drawn by then.
+        let surface = unsafe {
+            let surface = factory.CreateSurface(
+                size.0,
+                size.1,
+                DXGI_FORMAT_B8G8R8A8_UNORM,
+                DXGI_ALPHA_MODE_PREMULTIPLIED,
+            )?;
+            layer.visual.SetContent(&surface)?;
+            surface
+        };
+        layer.surface = Some(surface);
+        layer.size = size;
+        layer.generation = generation;
+        #[cfg(test)]
+        {
+            layer.surface_allocs += 1;
+        }
+        Ok(())
+    }
+
+    /// The surface factory on the thread's Direct2D device (made again
+    /// after a device loss).
+    fn factory(&self, gfx: &Gfx) -> Result<IDCompositionSurfaceFactory> {
+        let mut factory = self.factory.borrow_mut();
+        let generation = gfx::generation();
+        if let Some((made, made_in)) = &*factory
+            && *made_in == generation
+        {
+            return Ok(made.clone());
+        }
+        // SAFETY: a plain call on the live devices.
+        let made = unsafe { self.device.CreateSurfaceFactory(&gfx.device)? };
+        *factory = Some((made.clone(), generation));
+        Ok(made)
+    }
+
+    /// Ends the draw into a layer begun before, and begins the one into
+    /// layer `index` (made by [`Composition::prepare_layer`]): the bitmap
+    /// at `scale` to draw the whole of it into, all of its pixels (none of
+    /// the last frame's are kept). [`Composition::end_layer`] ends it,
+    /// once the drawing into that bitmap ended.
+    pub(crate) fn begin_layer(&self, gfx: &Gfx, index: usize, scale: f32) -> Result<ID2D1Bitmap1> {
+        self.end_layer(gfx)?;
+        let (surface, size) = {
+            let layers = self.layers.borrow();
+            match layers.get(index) {
+                Some(Layer {
+                    surface: Some(surface),
+                    size,
+                    ..
+                }) => (surface.clone(), *size),
+                _ => {
+                    return Err(windows::core::Error::from_hresult(
+                        windows::Win32::Foundation::E_UNEXPECTED,
+                    ));
+                }
+            }
+        };
+        let mut at = windows::Win32::Foundation::POINT::default();
+        // SAFETY: a plain call on a live surface of this device, no other
+        // being drawn into (ended above); `EndDraw` follows below or in
+        // `end_layer`.
+        let texture: IDXGISurface = unsafe { surface.BeginDraw(None, &mut at)? };
+        let drawn = (|| {
+            // SAFETY: plain calls on the texture just given, and the live
+            // context.
+            unsafe {
+                let desc = texture.GetDesc()?;
+                let own = at.x == 0 && at.y == 0 && (desc.Width, desc.Height) == size;
+                #[cfg(test)]
+                self.last_texture.set(Some((own, (at.x, at.y))));
+                #[cfg(test)]
+                let own = own && !self.always_copied.get();
+                if own {
+                    let target = gfx.dc.CreateBitmapFromDxgiSurface(
+                        &texture,
+                        Some(&gfx::target_properties(scale, true)),
+                    )?;
+                    Ok((target, None))
+                } else {
+                    let target = self.scratch(gfx, size, scale)?;
+                    Ok((target, Some((texture.cast::<ID3D11Resource>()?, at))))
+                }
+            }
+        })();
+        match drawn {
+            Ok((target, copy)) => {
+                *self.open.borrow_mut() = Some(Open {
+                    surface,
+                    target: target.clone(),
+                    copy,
+                    size,
+                    #[cfg(test)]
+                    index,
+                });
+                Ok(target)
+            }
+            Err(err) => {
+                // SAFETY: closes the draw begun above.
+                let _ = unsafe { surface.EndDraw() };
+                Err(err)
             }
         }
-        let Some(swap) = layer.swap.clone() else {
-            unreachable!("made above")
+    }
+
+    /// Ends the draw into the layer begun last, if one is (the drawing into
+    /// its bitmap ended): what was drawn into it shows with the next
+    /// `Commit`.
+    pub(crate) fn end_layer(&self, gfx: &Gfx) -> Result<()> {
+        let Some(open) = self.open.borrow_mut().take() else {
+            return Ok(());
         };
-        if layer.size != size {
-            layer.target = None;
-            // SAFETY: the layer's buffers are not referenced anymore (its
-            // target bitmap is dropped, and the device context draws into
-            // another target).
-            unsafe {
-                swap.ResizeBuffers(
-                    0,
-                    size.0,
-                    size.1,
-                    DXGI_FORMAT_UNKNOWN,
-                    DXGI_SWAP_CHAIN_FLAG(0),
-                )?
-            };
-            layer.size = size;
+        #[cfg(test)]
+        self.read_back(gfx, &open);
+        let copied = match &open.copy {
+            // SAFETY: COM calls on live objects of this thread: both hold
+            // pixels of the same format, the drawing into the bitmap ended,
+            // and the box lies in it, and at `at` in the texture.
+            Some((texture, at)) => unsafe {
+                open.target
+                    .GetSurface()
+                    .and_then(|bitmap| bitmap.cast::<ID3D11Resource>())
+                    .and_then(|from| {
+                        let area = D3D11_BOX {
+                            left: 0,
+                            top: 0,
+                            front: 0,
+                            right: open.size.0,
+                            bottom: open.size.1,
+                            back: 1,
+                        };
+                        gfx.d3d.GetImmediateContext()?.CopySubresourceRegion(
+                            texture,
+                            0,
+                            at.x as u32,
+                            at.y as u32,
+                            0,
+                            &from,
+                            0,
+                            Some(&area),
+                        );
+                        Ok(())
+                    })
+            },
+            None => Ok(()),
+        };
+        drop(open.target);
+        drop(open.copy);
+        // SAFETY: closes the draw `begin_layer` began.
+        let ended = unsafe { open.surface.EndDraw() };
+        copied.and(ended)
+    }
+
+    /// The bitmap of `size` pixels at `scale` a layer whose surface is a
+    /// part of a larger texture is drawn into, before it is copied there.
+    fn scratch(&self, gfx: &Gfx, size: (u32, u32), scale: f32) -> Result<ID2D1Bitmap1> {
+        let mut scratch = self.scratch.borrow_mut();
+        let generation = gfx::generation();
+        if let Some(s) = &*scratch
+            && s.size == size
+            && (s.scale - scale).abs() <= f32::EPSILON
+            && s.generation == generation
+        {
+            return Ok(s.bitmap.clone());
         }
-        if (layer.scale - scale).abs() > f32::EPSILON {
-            layer.target = None;
-            layer.scale = scale;
-        }
-        if let Some(t) = &layer.target {
-            return Ok(t.clone());
-        }
-        // SAFETY: COM calls on live objects; buffer 0 exists.
+        *scratch = None;
+        // SAFETY: a COM call on the live context with valid properties.
         let bitmap = unsafe {
-            let surface: IDXGISurface = swap.GetBuffer(0)?;
-            gfx.dc
-                .CreateBitmapFromDxgiSurface(&surface, Some(&gfx::target_properties(scale, true)))?
+            gfx.dc.CreateBitmap(
+                D2D_SIZE_U {
+                    width: size.0,
+                    height: size.1,
+                },
+                None,
+                0,
+                &gfx::target_properties(scale, true),
+            )?
         };
-        layer.target = Some(bitmap.clone());
+        *scratch = Some(Scratch {
+            bitmap: bitmap.clone(),
+            size,
+            scale,
+            generation,
+        });
         Ok(bitmap)
     }
 
@@ -558,68 +652,48 @@ impl Composition {
         &self.device
     }
 
-    /// Shows what was drawn into the first `used` layers of `hwnd`'s frame;
-    /// whether the window's own swap chain presents its part of the frame
-    /// now (false: once the layers show it, and `hwnd` paints again then).
+    /// The frame of `hwnd` drew the first `used` layers: whether the
+    /// window's own swap chain presents its part of the frame now (false:
+    /// once the layers show, as `hwnd` paints again:
+    /// [`Composition::finish_change`]).
     ///
-    /// With a layer more or less, the frame goes on screen in two steps
-    /// (the module's documentation): the layers in the tree switch to their
-    /// spares, and the visuals they had stay at the bottom; or, when the
-    /// first layers come, the window's swap chain waits.
-    pub(crate) fn present(&self, gfx: &Gfx, used: usize, hwnd: HWND) -> Result<bool> {
-        let mut layers = self.layers.borrow_mut();
+    /// When the first layers come or the last go, the frame goes on screen
+    /// in two steps (the module's documentation): the window's swap chain
+    /// waits, or the visuals of the layers that went stay at the bottom.
+    pub(crate) fn layers_drawn(&self, used: usize, hwnd: HWND) -> bool {
         // A change composed: this frame is its second step, arranged
-        // without what it kept (gone from the tree with this frame's
-        // `Commit`, which may not be composed yet).
-        let composed = self
-            .change
-            .borrow()
-            .as_ref()
-            .is_some_and(|c| c.composed.load(Ordering::Acquire));
-        let done = if composed { self.change.take() } else { None };
-        // A change not composed yet: whether the window's swap chain waits
-        // for it.
-        let waiting = self.change.borrow().as_ref().map(|c| c.window_later);
-        if done.is_none() && waiting.is_none() {
-            self.stable.set(self.stable.get().saturating_add(1));
+        // without what it kept.
+        if self.composed() {
+            self.change.take();
         }
         let shown = self.active.get();
-        let window_now = if shown == used {
-            if waiting.is_none() && done.is_none() && self.stable.get() > SPARE_FRAMES {
-                for layer in layers.iter_mut() {
-                    layer.spare = None;
-                }
-            }
-            !waiting.unwrap_or(false)
-        } else {
-            // The layers change, from what the tree shows now. A spare is
-            // taken again only when no tree shows it: once the change before
-            // was composed and arranged out, two frames on.
-            let reuse = waiting.is_none() && done.is_none() && self.stable.get() > 2;
-            let before = self.change.take();
-            // What the change before keeps is kept still, or goes with this
-            // frame's `Commit`: a layer that shows one of those visuals
-            // again takes another.
-            let mut kept = before.as_ref().map_or_else(Vec::new, |c| c.kept.clone());
-            let still = |visual: &IDCompositionVisual2| {
-                before
-                    .iter()
-                    .chain(&done)
-                    .flat_map(|c| &c.kept)
-                    .any(|k| k.as_raw() == visual.as_raw())
-            };
-            for (index, layer) in layers.iter_mut().enumerate().take(shown.max(used)) {
-                if index < shown && index < used {
-                    kept.extend(layer.switch(gfx, &self.device, reuse)?);
-                } else if index < shown {
-                    kept.push(layer.visual.clone());
-                } else if still(&layer.visual) {
-                    // Kept already: its last picture stays with it.
-                    layer.switch(gfx, &self.device, false)?;
-                }
-            }
-            self.stable.set(0);
-            let window_later = shown == 0 || before.is_some_and(|c| c.window_later);
+        if shown == used {
+            return self
+                .change
+                .borrow()
+                .as_ref()
+                .is_none_or(|c| !c.window_later);
+        }
+        // The layers change, from what the tree shows now. What a change
+        // before keeps is kept until this one is composed, but for the
+        // layers that show again: their pictures change in this `Commit`.
+        let layers = self.layers.borrow();
+        let before = self.change.take();
+        let window_later =
+            used > 0 && (shown == 0 || before.as_ref().is_some_and(|c| c.window_later));
+        let mut kept = before.map_or_else(Vec::new, |c| c.kept);
+        kept.retain(|k| {
+            !layers
+                .iter()
+                .take(used)
+                .any(|l| l.visual.as_raw() == k.as_raw())
+        });
+        if used == 0 {
+            // What they showed went into the window's swap chain, which
+            // presents now.
+            kept.extend(layers.iter().take(shown).map(|l| l.visual.clone()));
+        }
+        if window_later || !kept.is_empty() {
             *self.change.borrow_mut() = Some(Change {
                 composed: Arc::default(),
                 hwnd,
@@ -627,17 +701,44 @@ impl Composition {
                 window_later,
                 kept,
             });
-            !window_later
-        };
-        for layer in layers.iter().take(used) {
-            if let Some(swap) = &layer.swap {
-                // Not synchronized: the window's own swap chain paces the
-                // frames of all of them (`gfx::SwapChain::ready`).
-                // SAFETY: a COM call on a live swap chain.
-                unsafe { swap.Present(0, DXGI_PRESENT(0)).ok()? };
+        }
+        !window_later
+    }
+
+    /// The second step of a change of the layers DirectComposition
+    /// composed, in a frame with nothing new to draw: what it kept leaves
+    /// the tree, and whether the window's own swap chain presents now the
+    /// frame its first step drew (in the back buffer still). `None`: no
+    /// change was composed.
+    pub(crate) fn finish_change(&self) -> Option<bool> {
+        if !self.composed() {
+            return None;
+        }
+        let change = self.change.take()?;
+        if !change.kept.is_empty() {
+            self.order
+                .borrow_mut()
+                .retain(|v| !change.kept.iter().any(|k| k.as_raw() == v.as_raw()));
+            // SAFETY: plain calls on the live tree, on its thread.
+            unsafe {
+                for visual in &change.kept {
+                    let _ = self.root.RemoveVisual(visual);
+                }
+                if let Err(err) = self.device.Commit() {
+                    log::warn!("compose: commit failed: {err}");
+                }
             }
         }
-        Ok(window_now)
+        Some(change.window_later)
+    }
+
+    /// A change of the layers is under way and DirectComposition composed
+    /// its first step.
+    fn composed(&self) -> bool {
+        self.change
+            .borrow()
+            .as_ref()
+            .is_some_and(|c| c.composed.load(Ordering::Acquire))
     }
 
     /// Monotonic identifier unique to this DirectComposition instance.
@@ -869,19 +970,24 @@ impl Composition {
         Ok(())
     }
 
-    /// Drops what lives on the lost device (the layers' swap chains).
+    /// Drops what lives on the lost device (the layers' surfaces and what
+    /// makes them).
     pub(crate) fn device_lost(&self) {
+        if let Some(open) = self.open.borrow_mut().take() {
+            // SAFETY: closes a draw left open.
+            let _ = unsafe { open.surface.EndDraw() };
+        }
+        self.factory.borrow_mut().take();
+        self.scratch.borrow_mut().take();
         for layer in self.layers.borrow_mut().iter_mut() {
-            layer.target = None;
-            layer.swap = None;
-            layer.spare = None;
+            layer.surface = None;
             // SAFETY: a plain call on a live visual.
             let _ = unsafe { layer.visual.SetContent(None) };
         }
     }
 
-    /// Detaches the base swap chain and drops layer swap chains (e.g. while a
-    /// window is hidden or minimized) so DWM and DXGI release their back
+    /// Detaches the base swap chain and drops the layers' surfaces (e.g.
+    /// while a window is hidden or minimized) so DWM and DXGI release their
     /// buffers until the window paints again.
     pub(crate) fn release_surfaces(&self) {
         #[cfg(test)]
@@ -892,11 +998,9 @@ impl Composition {
             let _ = unsafe { base.SetContent(None) };
             changed = true;
         }
+        self.scratch.borrow_mut().take();
         for layer in self.layers.borrow_mut().iter_mut() {
-            layer.spare = None;
-            let had_target = layer.target.take().is_some();
-            let had_swap = layer.swap.take().is_some();
-            if had_target || had_swap {
+            if layer.surface.take().is_some() {
                 // SAFETY: a plain call on a live visual.
                 let _ = unsafe { layer.visual.SetContent(None) };
                 changed = true;
@@ -918,15 +1022,95 @@ impl Composition {
         self.order.borrow().len()
     }
 
-    /// Returns `(has_target, swap_alloc_id)` for overlay `layer` `index`.
+    /// Returns `(has_surface, surface_alloc_id)` for overlay layer `index`.
     #[cfg(test)]
     pub(crate) fn layer_state_for_test(&self, index: usize) -> Option<(bool, Option<u64>)> {
         let layers = self.layers.borrow();
         let layer = layers.get(index)?;
         Some((
-            layer.target.is_some(),
-            layer.swap.as_ref().map(|_| layer.swap_allocs),
+            layer.surface.is_some(),
+            layer.surface.as_ref().map(|_| layer.surface_allocs),
         ))
+    }
+
+    /// Keeps the pixels drawn into each layer from now on (BGRA,
+    /// premultiplied, rows of `width * 4` bytes), for
+    /// [`Composition::layer_pixels_for_test`]; with `copied`, drawn into the
+    /// scratch bitmap whatever texture the surface is in.
+    #[cfg(test)]
+    pub(crate) fn read_layers_for_test(&self, copied: bool) {
+        self.always_copied.set(copied);
+        *self.drawn.borrow_mut() = Some(Vec::new());
+    }
+
+    /// The pixels last drawn into layer `index`
+    /// ([`Composition::read_layers_for_test`]).
+    #[cfg(test)]
+    pub(crate) fn layer_pixels_for_test(&self, index: usize) -> Option<Vec<u8>> {
+        self.drawn.borrow().as_ref()?.get(index)?.clone()
+    }
+
+    /// Whether DirectComposition gave the surface of the layer drawn last a
+    /// texture of its own (the scratch bitmap is drawn into otherwise), and
+    /// where in it.
+    #[cfg(test)]
+    pub(crate) fn last_texture_for_test(&self) -> Option<(bool, (i32, i32))> {
+        self.last_texture.get()
+    }
+
+    /// Records what was drawn into `open`'s bitmap, when asked to.
+    #[cfg(test)]
+    fn read_back(&self, gfx: &Gfx, open: &Open) {
+        use windows::Win32::Graphics::Direct2D::{
+            D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_CPU_READ, D2D1_BITMAP_PROPERTIES1,
+            D2D1_MAP_OPTIONS_READ,
+        };
+
+        let mut drawn = self.drawn.borrow_mut();
+        let Some(drawn) = drawn.as_mut() else {
+            return;
+        };
+        let (w, h) = open.size;
+        let props = D2D1_BITMAP_PROPERTIES1 {
+            bitmapOptions: D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+            ..gfx::target_properties(1.0, true)
+        };
+        // SAFETY: COM calls on live objects; the mapped rows are read within
+        // the bitmap's pitch and height, and unmapped before returning.
+        let pixels = unsafe {
+            gfx.dc
+                .CreateBitmap(
+                    D2D_SIZE_U {
+                        width: w,
+                        height: h,
+                    },
+                    None,
+                    0,
+                    &props,
+                )
+                .and_then(|read| {
+                    let area = windows::Win32::Graphics::Direct2D::Common::D2D_RECT_U {
+                        left: 0,
+                        top: 0,
+                        right: w,
+                        bottom: h,
+                    };
+                    read.CopyFromBitmap(None, &open.target, Some(&area))?;
+                    let map = read.Map(D2D1_MAP_OPTIONS_READ)?;
+                    let mut out = Vec::with_capacity((w * h * 4) as usize);
+                    for row in 0..h as usize {
+                        let start = map.bits.add(row * map.pitch as usize);
+                        out.extend_from_slice(std::slice::from_raw_parts(start, w as usize * 4));
+                    }
+                    read.Unmap()?;
+                    Ok(out)
+                })
+                .ok()
+        };
+        if drawn.len() <= open.index {
+            drawn.resize(open.index + 1, None);
+        }
+        drawn[open.index] = pixels;
     }
 
     /// Waits for DWM to process committed DirectComposition updates.
@@ -936,8 +1120,9 @@ impl Composition {
         let _ = unsafe { self.device.WaitForCommitCompletion() };
     }
 
-    /// Detaches overlay layer `index`'s visual without dropping its swap chain
-    /// (for negative-control pixel verification of detached composition visuals).
+    /// Detaches overlay layer `index`'s visual from its surface without
+    /// dropping it (for negative-control pixel verification of detached
+    /// composition visuals).
     #[cfg(test)]
     pub(crate) fn detach_layer_visual_for_test(&self, index: usize) {
         let layers = self.layers.borrow();
@@ -952,8 +1137,7 @@ impl Composition {
 }
 
 /// A swap chain for composition of `size` pixels, premultiplied, made with
-/// `flags` (a window's base: [`gfx::SWAP_CHAIN_FLAGS`], paced; a layer's:
-/// none, presented with the base).
+/// `flags` (a window's base: [`gfx::SWAP_CHAIN_FLAGS`], paced).
 pub(crate) fn composition_swap_chain(
     gfx: &Gfx,
     size: (u32, u32),
@@ -1476,13 +1660,42 @@ mod tests {
         let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
     }
 
-    /// A frame that changes the number of layers goes on screen in two
-    /// steps: the window's swap chain gives up what the first layers took
-    /// once they show; a layer in the tree switches to its spare, the visual
-    /// it had staying at the bottom until DirectComposition composed the
-    /// change. The spare is taken again, and let go once the layers stay.
+    /// A frame of `c`'s window (`hwnd`) that draws `used` layers (nothing in
+    /// them) above as many web views, as the renderer does: whether the
+    /// window presents.
+    fn frame(gfx: &Gfx, c: &Composition, hwnd: HWND, used: usize) -> bool {
+        for index in 0..used {
+            c.prepare_layer(gfx, index, (64, 64)).unwrap();
+            drop(c.begin_layer(gfx, index, 1.0).unwrap());
+        }
+        c.end_layer(gfx).unwrap();
+        let window_now = c.layers_drawn(used, hwnd);
+        let above: Vec<usize> = (1..=used).collect();
+        c.arrange(&vec![None; used], &above);
+        window_now
+    }
+
+    /// Waits on the thread's flag alone, for the change under way to be
+    /// composed: a frame of the window's own would arrange its tree too.
+    fn composed(c: &Composition) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while c
+            .change
+            .borrow()
+            .as_ref()
+            .is_some_and(|change| !change.composed.load(Ordering::Acquire))
+        {
+            assert!(std::time::Instant::now() < deadline, "never composed");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    /// A frame that changes the number of layers shows in one `Commit` when
+    /// only layers change. When the first come, the window's swap chain
+    /// presents once they show, in a second step that draws nothing; when
+    /// the last go, their visuals stay at the bottom until then.
     #[test]
-    fn a_change_of_the_layers_shows_in_two_steps() {
+    fn a_change_of_the_layers_shows_in_two_steps_only_with_the_window() {
         let Ok(gfx) = crate::gfx::get() else {
             return;
         };
@@ -1491,89 +1704,44 @@ mod tests {
         let raw = |v: &IDCompositionVisual2| v.as_raw();
         let visual = |index: usize| c.layers.borrow()[index].visual.clone();
         let order = || c.order.borrow().iter().map(raw).collect::<Vec<_>>();
-        let frame = |used: usize| {
-            for index in 0..used {
-                drop(c.layer_target(&gfx, index, (64, 64), 1.0).unwrap());
-            }
-            let window_now = c.present(&gfx, used, hwnd).unwrap();
-            let above: Vec<usize> = (1..=used).collect();
-            c.arrange(&vec![None; used], &above);
-            window_now
-        };
-        // Waits on the thread's flag alone: a frame of the window's own
-        // would arrange its tree too.
-        let composed = || {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-            while c
-                .change
-                .borrow()
-                .as_ref()
-                .is_some_and(|change| !change.composed.load(Ordering::Acquire))
-            {
-                assert!(std::time::Instant::now() < deadline, "never composed");
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-        };
+        let frame = |used| frame(&gfx, &c, hwnd, used);
 
         assert!(!frame(1), "the window waits for the first layer");
         assert_eq!(order(), [raw(&visual(0))]);
-        composed();
-        assert!(frame(1), "then it presents");
+        composed(&c);
+        assert_eq!(c.finish_change(), Some(true), "then it presents");
         assert!(c.change.borrow().is_none());
+        assert_eq!(c.finish_change(), None, "once");
 
         let first = visual(0);
         assert!(frame(2));
-        assert_ne!(
-            raw(&visual(0)),
-            raw(&first),
-            "the layer switched to its spare"
-        );
+        assert!(c.change.borrow().is_none(), "layers alone: one step");
+        assert_eq!(order(), [raw(&first), raw(&visual(1))]);
         assert_eq!(
-            order(),
-            [raw(&first), raw(&visual(0)), raw(&visual(1))],
-            "the visual it had stays at the bottom"
+            c.layer_state_for_test(0),
+            Some((true, Some(1))),
+            "the layer keeps its surface"
         );
-        assert_eq!(c.layer_state_for_test(0).unwrap().1, Some(2));
-        composed();
-        assert!(frame(2));
-        assert_eq!(order(), [raw(&visual(0)), raw(&visual(1))]);
-
-        for _ in 0..3 {
-            frame(2);
-        }
-        let (second, removed) = (visual(0), visual(1));
         assert!(frame(1));
-        assert_eq!(raw(&visual(0)), raw(&first), "the spare is taken again");
-        assert_eq!(
-            c.layer_state_for_test(0).unwrap().1,
-            Some(2),
-            "not made again"
-        );
-        assert_eq!(order(), [raw(&second), raw(&removed), raw(&first)]);
-        composed();
-        frame(1);
+        assert!(c.change.borrow().is_none());
         assert_eq!(order(), [raw(&first)]);
 
         assert!(frame(0), "the window takes the layer's part at once");
         assert_eq!(order(), [raw(&first)], "the layer stays until then");
-        composed();
-        frame(0);
+        composed(&c);
+        assert_eq!(c.finish_change(), Some(false), "nothing to present");
         assert!(order().is_empty());
-
-        for _ in 0..=SPARE_FRAMES {
-            frame(0);
-        }
-        assert!(c.layers.borrow().iter().all(|layer| layer.spare.is_none()));
+        assert!(c.change.borrow().is_none());
         app.stop();
         // SAFETY: the test's own window.
         let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
     }
 
-    /// A change that comes in the frame of another's second step, or while
-    /// another waits for its composition, starts from the tree as it is:
-    /// the layers in it switch, what the change before keeps stays until
-    /// this one is composed, a layer whose old visual is kept comes back
-    /// with another, and the window still waits for its first layers.
+    /// A change that comes while another waits for its composition starts
+    /// from the tree as it is: the window still waits for its first layers,
+    /// and what the change before keeps stays until this one is composed,
+    /// but for the layers that show again. A frame drawn meanwhile takes the
+    /// second step's place.
     #[test]
     fn changes_back_to_back_show_in_two_steps_too() {
         let Ok(gfx) = crate::gfx::get() else {
@@ -1584,27 +1752,7 @@ mod tests {
         let raw = |v: &IDCompositionVisual2| v.as_raw();
         let visual = |index: usize| c.layers.borrow()[index].visual.clone();
         let order = || c.order.borrow().iter().map(raw).collect::<Vec<_>>();
-        let frame = |used: usize| {
-            for index in 0..used {
-                drop(c.layer_target(&gfx, index, (64, 64), 1.0).unwrap());
-            }
-            let window_now = c.present(&gfx, used, hwnd).unwrap();
-            let above: Vec<usize> = (1..=used).collect();
-            c.arrange(&vec![None; used], &above);
-            window_now
-        };
-        let composed = || {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-            while c
-                .change
-                .borrow()
-                .as_ref()
-                .is_some_and(|change| !change.composed.load(Ordering::Acquire))
-            {
-                assert!(std::time::Instant::now() < deadline, "never composed");
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-        };
+        let frame = |used| frame(&gfx, &c, hwnd, used);
         let once_each = || {
             let mut seen = order();
             let all = seen.len();
@@ -1613,51 +1761,33 @@ mod tests {
             seen.len() == all
         };
 
-        // 0 → 1, composed, and 1 → 2 in the frame of its second step.
-        assert!(!frame(1));
-        composed();
-        let first = visual(0);
-        assert!(frame(2), "the window presents: it has a layer");
-        assert_ne!(raw(&visual(0)), raw(&first), "the layer switched");
-        assert_eq!(order(), [raw(&first), raw(&visual(0)), raw(&visual(1))]);
-        composed();
-        assert!(frame(2));
-        assert_eq!(order(), [raw(&visual(0)), raw(&visual(1))]);
-
-        // 2 → 1, and back to 2 before that was composed: layer 1 comes back
-        // with another visual than the one kept.
-        let (zero, one) = (visual(0), visual(1));
-        assert!(frame(1));
-        assert_eq!(order(), [raw(&zero), raw(&one), raw(&visual(0))]);
-        assert!(frame(2));
-        assert_ne!(raw(&visual(1)), raw(&one), "not the visual kept");
-        assert!(once_each(), "no visual twice: {:?}", order());
-        assert_eq!(
-            order()[..2],
-            [raw(&zero), raw(&one)],
-            "what the change before keeps stays"
-        );
-        composed();
-        assert!(frame(2));
-        assert_eq!(order(), [raw(&visual(0)), raw(&visual(1))]);
-
-        // 1 → 0 settles: its second step changes nothing more.
-        frame(1);
-        composed();
-        frame(1);
-        assert!(frame(0));
-        composed();
-        assert!(frame(0));
-        assert!(c.change.borrow().is_none(), "no change after it");
-        assert!(order().is_empty());
-
         // 0 → 1, and 1 → 2 while it waits: the window waits on.
         assert!(!frame(1));
         assert!(!frame(2), "the window still waits for its first layers");
-        assert!(once_each(), "no visual twice: {:?}", order());
-        composed();
-        assert!(frame(2));
+        assert!(!frame(2), "a frame drawn meanwhile waits too");
+        composed(&c);
+        assert!(frame(2), "the frame after it is the second step");
+        assert!(c.change.borrow().is_none());
         assert_eq!(order(), [raw(&visual(0)), raw(&visual(1))]);
+
+        // 2 → 0, and 0 → 1 before that was composed: layer 0 shows again,
+        // layer 1 stays kept, and the window waits for layer 0.
+        let (zero, one) = (visual(0), visual(1));
+        assert!(frame(0));
+        assert_eq!(order(), [raw(&zero), raw(&one)]);
+        assert!(!frame(1));
+        assert!(once_each(), "no visual twice: {:?}", order());
+        assert_eq!(order(), [raw(&one), raw(&zero)], "kept below, layer above");
+        composed(&c);
+        assert_eq!(c.finish_change(), Some(true));
+        assert_eq!(order(), [raw(&zero)]);
+
+        // 1 → 0 settles: its second step changes nothing more.
+        assert!(frame(0));
+        composed(&c);
+        assert!(frame(0));
+        assert!(c.change.borrow().is_none(), "no change after it");
+        assert!(order().is_empty());
         app.stop();
         // SAFETY: the test's own window.
         let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
@@ -1772,85 +1902,25 @@ mod tests {
         let _ = unsafe { DestroyWindow(app.hwnd()) };
     }
 
-    /// A layer switched back to its spare draws into the spare's bitmap
-    /// again, at the same scale, rather than making one.
     #[test]
-    fn a_spare_keeps_its_bitmap() {
+    fn release_surfaces_drops_the_layer_surfaces_and_restores() {
         let Ok(gfx) = crate::gfx::get() else {
             return;
         };
         let (app, c) = see_through();
         let hwnd = app.hwnd();
-        let frame = |used: usize| {
-            for index in 0..used {
-                drop(c.layer_target(&gfx, index, (64, 64), 1.0).unwrap());
-            }
-            c.present(&gfx, used, hwnd).unwrap();
-            let above: Vec<usize> = (1..=used).collect();
-            c.arrange(&vec![None; used], &above);
-        };
-        let target = || c.layers.borrow()[0].target.as_ref().map(|t| t.as_raw());
-        let composed = || {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-            while c
-                .change
-                .borrow()
-                .as_ref()
-                .is_some_and(|change| !change.composed.load(Ordering::Acquire))
-            {
-                assert!(std::time::Instant::now() < deadline, "never composed");
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-        };
-        frame(1);
-        composed();
-        frame(1);
-        let drawn = target();
-        assert!(drawn.is_some());
-        // 1 → 2 switches layer 0; its old bitmap goes with the spare.
-        frame(2);
-        composed();
-        for _ in 0..3 {
-            frame(2);
-        }
-        // 2 → 1 takes the spare again, and its bitmap with it.
-        frame(1);
-        assert_eq!(target(), drawn, "the spare's bitmap");
-        app.stop();
-        // SAFETY: the test's own window.
-        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
-    }
-
-    #[test]
-    fn release_surfaces_drops_both_layer_target_and_swap_and_restores() {
-        let Ok(gfx) = crate::gfx::get() else {
-            return;
-        };
-        let (app, c) = see_through();
-        let target = c.layer_target(&gfx, 0, (64, 64), 1.0).unwrap();
-        drop(target);
-        {
-            let layers = c.layers.borrow();
-            assert_eq!(layers.len(), 1);
-            assert!(layers[0].target.is_some());
-            assert!(layers[0].swap.is_some());
-        }
-        // Single release must drop BOTH target and swap (no short-circuiting
-        // `||`) so the next `layer_target` creates a fresh swap chain and
-        // reattaches it via `SetContent`.
+        frame(&gfx, &c, hwnd, 1);
+        assert_eq!(c.layer_state_for_test(0), Some((true, Some(1))));
+        // The next frame makes a fresh surface and shows it (`SetContent`).
         c.release_surfaces();
-        {
-            let layers = c.layers.borrow();
-            assert!(layers[0].target.is_none());
-            assert!(layers[0].swap.is_none());
-        }
-        let restored = c.layer_target(&gfx, 0, (64, 64), 1.0).unwrap();
-        drop(restored);
-        {
-            let layers = c.layers.borrow();
-            assert!(layers[0].target.is_some());
-            assert!(layers[0].swap.is_some());
-        }
+        assert_eq!(c.layer_state_for_test(0), Some((false, None)));
+        frame(&gfx, &c, hwnd, 1);
+        assert_eq!(c.layer_state_for_test(0), Some((true, Some(2))));
+        // So does a device loss, with a new surface factory.
+        c.device_lost();
+        assert!(c.factory.borrow().is_none());
+        frame(&gfx, &c, hwnd, 1);
+        assert_eq!(c.layer_state_for_test(0), Some((true, Some(3))));
         app.stop();
         // SAFETY: the test's own window.
         let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
