@@ -241,10 +241,10 @@ impl Gestures {
     /// Those that follow moving fingers: the pan, the pinch and the
     /// rotation. Not the pan's gate, which also tells the engine when a view
     /// with `panActivation` may take the touches over.
-    fn moving(&self) -> impl Iterator<Item = Retained<UIGestureRecognizer>> + use<> {
-        let pan = self.pan.clone().map(Retained::into_super);
-        let pinch = self.pinch.clone().map(Retained::into_super);
-        let rotation = self.rotation.clone().map(Retained::into_super);
+    fn moving(&self) -> impl Iterator<Item = &UIGestureRecognizer> {
+        let pan = self.pan.as_deref().map(|g| &**g);
+        let pinch = self.pinch.as_deref().map(|g| &**g);
+        let rotation = self.rotation.as_deref().map(|g| &**g);
         [pan, pinch, rotation].into_iter().flatten()
     }
 }
@@ -4011,41 +4011,52 @@ impl Mounter {
         if !block {
             return;
         }
-        let Some(s) = self.slot(id) else { return };
-        let mut current = s.native.view().superview();
+        // Empty since the clear above; put back below.
+        let mut blocked = std::mem::take(&mut self.blocked_gestures);
+        let mut block = |gesture: &UIGestureRecognizer| {
+            if gesture.isEnabled() {
+                // Turning it off also cancels a gesture that began.
+                gesture.setEnabled(false);
+                blocked.push(gesture.retain());
+            }
+        };
+        let mut current = self.slot(id).and_then(|s| s.native.view().superview());
         while let Some(v) = current {
             for recognizer in v.gestureRecognizers().iter().flat_map(|r| r.iter()) {
                 end_press(&recognizer);
             }
-            let scroll = v.downcast_ref::<UIScrollView>().map(|scroll| {
-                // The pinch of one that zooms.
-                let pinch = scroll.pinchGestureRecognizer().map(Retained::into_super);
-                std::iter::once(Retained::into_super(scroll.panGestureRecognizer())).chain(pinch)
-            });
-            // A stack's view: its controller is the next responder.
-            let swipes = v
-                .nextResponder()
-                .and_then(|r| r.downcast::<UINavigationController>().ok())
-                .map(|nav| crate::navigation::back_swipes(&nav))
-                .unwrap_or_default();
+            let slot = self.slot(v.tag() as NodeId);
+            if let Some(scroll) = v.downcast_ref::<UIScrollView>() {
+                block(&scroll.panGestureRecognizer());
+                // Only one that zooms has a pinch.
+                if slot.is_some_and(|s| s.behavior.as_ref().is_some_and(|b| b.zooms()))
+                    && let Some(pinch) = scroll.pinchGestureRecognizer()
+                {
+                    block(&pinch);
+                }
+            }
             // The view's own gestures: a drag on a list's index inside a
             // sheet is no drag of the sheet, and a second finger on it no
             // pinch of what holds it.
-            let own = self
-                .slot(v.tag() as NodeId)
-                .map(|s| s.gestures.moving())
-                .into_iter()
-                .flatten()
-                .filter(|g| g.view().is_some_and(|on| std::ptr::eq(&*on, &*v)));
-            for gesture in scroll.into_iter().flatten().chain(own).chain(swipes) {
-                if gesture.isEnabled() {
-                    // Turning it off also cancels a gesture that began.
-                    gesture.setEnabled(false);
-                    self.blocked_gestures.push(gesture);
+            if let Some(s) = slot {
+                for gesture in s.gestures.moving() {
+                    if gesture.view().is_some_and(|on| std::ptr::eq(&*on, &*v)) {
+                        block(gesture);
+                    }
+                }
+            }
+            // A stack's view: its controller is the next responder.
+            if let Some(nav) = v
+                .nextResponder()
+                .and_then(|r| r.downcast::<UINavigationController>().ok())
+            {
+                for swipe in crate::navigation::back_swipes(&nav) {
+                    block(&swipe);
                 }
             }
             current = v.superview();
         }
+        self.blocked_gestures = blocked;
     }
 
     /// A responder took the touches on `id` as they moved: the presses on
