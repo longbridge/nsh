@@ -16,6 +16,7 @@ use serde_json::Value;
 
 use crate::{
     DragOptions,
+    failure::{TIMED_OUT, code_of, never_happened, waited_for},
     headless::{DialogAnswer, Headless},
     module::{LocaleSettingsOptions, NetworkStateOptions},
 };
@@ -65,11 +66,17 @@ pub(crate) trait Driver: Send {
         options: DragOptions,
     ) -> Result<(), String> {
         let _ = (selector, by, options);
-        Err("`dragAndHold` runs headless, on Linux and on iOS for now".into())
+        Err(crate::failure::unsupported_here(
+            "dragAndHold",
+            "it runs headless, on Linux, macOS, Windows, iOS and Android for now",
+        ))
     }
     /// Lifts the finger `drag_and_hold` left down.
     fn drop_held(&mut self) -> Result<(), String> {
-        Err("`drop` runs headless and on Linux for now".into())
+        Err(crate::failure::unsupported_here(
+            "drop",
+            "it runs headless, on Linux, macOS, Windows, iOS and Android for now",
+        ))
     }
     /// Several fingers at once, an action of each per tick (`app.touch`).
     fn touch(&mut self, pointers: &[crate::TouchPointer]) -> Result<(), String> {
@@ -107,12 +114,23 @@ pub(crate) trait Driver: Send {
         Err(crate::failure::web_only("forward"))
     }
     fn wait(&mut self, time: Duration) -> Result<(), String>;
-    fn wait_for_within(&mut self, selector: &str, timeout: Duration) -> Result<(), String>;
-    fn wait_for_gone(&mut self, selector: &str, timeout: Duration) -> Result<(), String>;
+    /// One look of `waitFor`: whether a view on screen matches `selector`
+    /// (none does, with `gone`). A failure ends the wait at once: the app
+    /// threw or left, `selector` does not parse.
+    fn look_for(&mut self, selector: &str, gone: bool) -> Result<bool, String>;
+    /// The look a `waitFor` ends with once its `timeout` is over: fails as
+    /// the wait does, with what is on screen, unless it finds what the ones
+    /// before did not.
+    fn last_look_for(
+        &mut self,
+        selector: &str,
+        gone: bool,
+        timeout: Duration,
+    ) -> Result<(), String>;
     fn next_change(&mut self, timeout: Duration) -> Result<(), String>;
-    /// What `waitUntil` waits for between looks on a manual clock: moves it
-    /// by a display frame (`timeout` at most) and applies what came; how
-    /// far it moved (zero on the system's clock, where it is
+    /// What `waitFor` and `waitUntil` wait for between looks on a manual
+    /// clock: moves it by a display frame (`timeout` at most) and applies
+    /// what came; how far it moved (zero on the system's clock, where it is
     /// [`Driver::next_change`]).
     fn next_frame(&mut self, timeout: Duration) -> Result<Duration, String>;
     fn set_viewport(&mut self, size: Size<Points>) -> Result<(), String>;
@@ -394,11 +412,16 @@ impl Driver for Headless {
     fn wait(&mut self, time: Duration) -> Result<(), String> {
         Headless::wait(self, time)
     }
-    fn wait_for_within(&mut self, selector: &str, timeout: Duration) -> Result<(), String> {
-        Headless::wait_for_within(self, selector, timeout)
+    fn look_for(&mut self, selector: &str, gone: bool) -> Result<bool, String> {
+        Headless::look_for(self, selector, gone)
     }
-    fn wait_for_gone(&mut self, selector: &str, timeout: Duration) -> Result<(), String> {
-        Headless::wait_for_gone(self, selector, timeout)
+    fn last_look_for(
+        &mut self,
+        selector: &str,
+        gone: bool,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        Headless::last_look_for(self, selector, gone, timeout)
     }
     fn next_change(&mut self, timeout: Duration) -> Result<(), String> {
         Headless::next_change(self, timeout)
@@ -654,7 +677,7 @@ pub trait Host: Send {
 }
 
 /// How long a step may take on a host before the test gives up on it: its
-/// own waits (a `waitFor`'s timeout, a quiet app) plus room for the round
+/// own waits (a `wait`'s time, a quiet app) plus room for the round
 /// trip.
 const STEP_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a host may take to move the app's clock and settle.
@@ -722,6 +745,16 @@ impl Remote {
 
     fn action(&self, step: TestStep) -> Result<(), String> {
         self.take(step).map(drop)
+    }
+
+    /// One look of a `waitFor`, a host's wait of no time: at the app's views
+    /// and the platform's own controls, and for what the app threw.
+    fn look(&self, selector: &str, gone: bool) -> Result<(), String> {
+        self.action(TestStep::WaitFor {
+            selector: selector.into(),
+            timeout_ms: 0,
+            gone,
+        })
     }
 
     fn query<T: serde::de::DeserializeOwned>(&self, step: TestStep) -> Result<T, String> {
@@ -1011,18 +1044,26 @@ impl Driver for Remote {
         }
         Ok(())
     }
-    fn wait_for_within(&mut self, selector: &str, timeout: Duration) -> Result<(), String> {
-        self.action(TestStep::WaitFor {
-            selector: selector.into(),
-            timeout_ms: ms(timeout),
-            gone: false,
-        })
+    fn look_for(&mut self, selector: &str, gone: bool) -> Result<bool, String> {
+        match self.look(selector, gone) {
+            Err(message) if code_of(&message) == Some(TIMED_OUT) => Ok(false),
+            looked => looked.map(|()| true),
+        }
     }
-    fn wait_for_gone(&mut self, selector: &str, timeout: Duration) -> Result<(), String> {
-        self.action(TestStep::WaitFor {
-            selector: selector.into(),
-            timeout_ms: ms(timeout),
-            gone: true,
+    fn last_look_for(
+        &mut self,
+        selector: &str,
+        gone: bool,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        // The host's failure names that look's time, not the wait's.
+        let what = waited_for(selector, gone);
+        self.look(selector, gone).map_err(|message| {
+            message.replacen(
+                &never_happened(&what, Duration::ZERO),
+                &never_happened(&what, timeout),
+                1,
+            )
         })
     }
     fn next_change(&mut self, timeout: Duration) -> Result<(), String> {
@@ -1375,6 +1416,53 @@ mod tests {
             false,
         );
         assert!(bad.layout_nodes().is_err());
+    }
+
+    #[test]
+    fn a_look_on_a_host_takes_no_time_and_fails_as_the_whole_wait() {
+        /// A host whose app shows "Ada", and whose window is busy.
+        struct Ada;
+
+        impl Host for Ada {
+            fn step(&self, step: TestStep, _: Duration) -> Result<Value, String> {
+                let TestStep::WaitFor {
+                    selector,
+                    timeout_ms,
+                    gone,
+                } = step
+                else {
+                    return Ok(Value::Null);
+                };
+                assert_eq!(timeout_ms, 0, "a look holds the app for no wait");
+                if (selector == "Ada") != gone {
+                    return Ok(Value::Null);
+                }
+                let what = waited_for(&selector, gone);
+                Err(format!(
+                    "{}; on screen: [\"Ada\"] (the window did not answer in 10 s)",
+                    never_happened(&what, Duration::from_millis(timeout_ms))
+                ))
+            }
+        }
+
+        let mut remote = Remote::new(Box::new(Ada), Arc::default(), true);
+        let timeout = Duration::from_secs(2);
+        for (selector, gone) in [("Ada", false), ("Bob", true)] {
+            assert_eq!(remote.look_for(selector, gone), Ok(true));
+            assert_eq!(remote.last_look_for(selector, gone, timeout), Ok(()));
+        }
+        for (selector, gone, what) in [("Bob", false, "showing"), ("Ada", true, "gone")] {
+            assert_eq!(remote.look_for(selector, gone), Ok(false));
+            let message = remote.last_look_for(selector, gone, timeout).unwrap_err();
+            assert_eq!(
+                message,
+                format!(
+                    "`{selector}` {what} never happened in 2000 ms; on screen: [\"Ada\"] \
+                     (the window did not answer in 10 s)"
+                )
+            );
+            assert_eq!(code_of(&message), Some(TIMED_OUT));
+        }
     }
 
     #[test]

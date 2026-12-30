@@ -2650,7 +2650,7 @@ pub(crate) fn to_top(view: &NshView, p: (f32, f32), transforms: bool) -> Option<
         if transforms && let Some(m) = child.state().transform() {
             p = project(&m, p)?;
         }
-        let origin = child.ns().frame().origin;
+        let origin = child.view_frame().origin;
         let (o, z) = container_offset(parent);
         p = (
             (p.0 + origin.x as f32 - o.0) * z,
@@ -3305,6 +3305,22 @@ pub(crate) fn cancel_pointer(surface: &Rc<Surface>) {
     surface.input.aux_clicks.borrow_mut().cancel_all();
     if let Some(p) = take(surface) {
         finish(surface, p, true);
+        surface.revisit_if_moved();
+    }
+}
+
+/// Cancels an active pointer session owned by `root` when its window closed
+/// before a held drag could post a release event.
+#[cfg(feature = "dev")]
+pub(crate) fn cancel_pointer_in(surface: &Rc<Surface>, root: NodeId) {
+    let press = surface
+        .input
+        .pointer
+        .borrow_mut()
+        .take_if(|p| p.root == root);
+    if let Some(press) = press {
+        surface.input.hosted_left_down.set(false);
+        finish(surface, press, true);
         surface.revisit_if_moved();
     }
 }
@@ -5244,6 +5260,41 @@ pub(crate) fn window_drag(surface: &Surface, x: f32, y: f32) -> bool {
     // Nothing decided: the strip of a hidden title bar drags the window,
     // as the system's bar would (#2274).
     in_hidden_title_bar(surface, &root, y)
+}
+
+/// Whether the press AppKit is about to hand `root` leaves the keyboard
+/// focus on the control that has it: one on a control, which takes no focus
+/// from a pointer ([`down`]), or in the focused view. AppKit offers the root
+/// the focus before the press reaches it; one elsewhere (a text to select,
+/// the page) still gives it to the root.
+pub(crate) fn press_keeps_focus(surface: &Surface, root: &NshView, event: &NSEvent) -> bool {
+    let Some(focused) = root
+        .ns()
+        .window()
+        .and_then(|window| window.firstResponder())
+        .and_then(|r| {
+            r.downcast_ref::<ViewObj>()
+                .and_then(|v| NshView::from_ns(v))
+        })
+        .filter(|view| view.ns() != root.ns() && is_key_stop(view))
+    else {
+        return false;
+    };
+    let Some(p) = crate::popup::event_point(root, event) else {
+        return false;
+    };
+    let (x, y) = (p.x as f32, p.y as f32);
+    // AppKit hands a press in that strip only to a view that takes the focus.
+    if in_hidden_title_bar(surface, root, y) {
+        return false;
+    }
+    pick(root, x, y).is_some_and(|hit| {
+        hit.native.is_none()
+            && chain(&hit.view).iter().any(|view| {
+                let events = view.state().events;
+                view.ns() == focused.ns() || has_press(events) || events.contains(EventKind::Touch)
+            })
+    })
 }
 
 /// Whether `y` (root coordinates) is in `root`'s window's hidden title bar.

@@ -46,7 +46,7 @@ WORKFLOWS = {
     "core.yml": {
         "packages": [
             "nsh-core", "nsh-macros", "nsh-js", "nsh-engine",
-            "nsh-bundler", "nsh-package", "nsh-updater", "nsh-base", "nsh-testing",
+            "nsh-bundler", "nsh-package", "nsh-base", "nsh-testing",
             "compat-app-dirs", "compat-generic-maps", "compat-tagged-enum",
         ],
         # The fonts nsh-core's, nsh-macros', nsh-bundler's and nsh-engine's
@@ -56,6 +56,8 @@ WORKFLOWS = {
             "tests/compat/cases/layout/fonts/**",
             # nsh-core's test of Android's event codes.
             "crates/nsh-platform-android/java/com/longbridge/nsh/Native.java",
+            # nsh-js's test of what the browser runtime has to export.
+            "crates/nsh-platform-web/tests/native-exports.txt",
         ],
     },
     "compat.yml": {
@@ -116,11 +118,11 @@ WORKFLOWS = {
     },
     "rust-app.yml": {
         # The macOS check also tests nsh-platform-apple; every check tests
-        # nsh-extra with its modules on.
+        # nsh-extra with its modules on, and nsh-updater.
         "packages": [
             "gallery-native", "rust-exports-native", "post-editor-native", "tasks-rs",
             "nsh-cli", "nsh-platform-web", "nsh-platform-apple", "nsh-platform-ios",
-            "nsh-extra",
+            "nsh-extra", "nsh-updater",
         ],
         # `nsh test` runs the examples' tests; the web runtime's unit tests run
         # under Node's WASI.

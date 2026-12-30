@@ -438,10 +438,7 @@ pub(crate) fn write(
         manifest(identity).into_bytes(),
     ));
     let bytes = archive(parts)?;
-    if let Some(parent) = msix.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(msix, bytes).with_context(|| format!("write {}", msix.display()))?;
+    crate::output_dir::write(msix.parent().context("msix directory")?, msix, bytes)?;
     if let Some(cert) = cert {
         sign(msix, cert)?;
     }
@@ -647,6 +644,7 @@ fn sign(msix: &Path, cert: &Path) -> anyhow::Result<()> {
         )?
     } else {
         let signed: PathBuf = msix.with_extension("signed.msix");
+        crate::output_dir::check(msix.parent().context("msix directory")?, &signed)?;
         let mut cmd = Command::new("osslsigncode");
         cmd.args(["sign", "-h", "sha256", "-pkcs12"]).arg(cert);
         if let Some(password) = &password {

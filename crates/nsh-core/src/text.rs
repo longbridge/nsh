@@ -1574,53 +1574,82 @@ impl AttributedText {
         let mut h = std::hash::DefaultHasher::new();
         self.text.hash(&mut h);
         let strut = self.paragraph_strut_or_first();
-        points_bits(strut.line_height).hash(&mut h);
-        (
-            points_bits(strut.font_size),
-            strut.font_weight,
-            strut.font_family,
-            strut.italic,
-            strut.font_variant,
-            strut.font_feature_settings,
-            strut.font_variation_settings,
-        )
-            .hash(&mut h);
-        (
-            self.align as u8,
-            self.writing_direction,
-            self.rtl,
-            self.locale,
-        )
-            .hash(&mut h);
-        (self.max_lines, self.ellipsize, self.no_wrap).hash(&mut h);
+        // Pack fixed scalar metadata into `u64` words to avoid dozens of small
+        // SipHash writes on every text update while keeping full 64-bit SipHash
+        // collision resistance.
+        let header0 = (u64::from(points_bits(strut.line_height)) << 32)
+            | u64::from(points_bits(strut.font_size));
+        let dir_bits: u64 = match self.writing_direction {
+            None => 0,
+            Some(false) => 1,
+            Some(true) => 2,
+        };
+        let extra_strut = strut.font_family.is_some()
+            || self.locale.is_some()
+            || strut.font_feature_settings != Default::default()
+            || strut.font_variation_settings != Default::default();
+        let header1 = u64::from(strut.font_weight)
+            | (u64::from(strut.italic) << 16)
+            | (u64::from(strut.font_variant.0) << 17)
+            | (u64::from(self.align as u8) << 25)
+            | (dir_bits << 28)
+            | (u64::from(self.rtl) << 30)
+            | (u64::from(self.no_wrap) << 31)
+            | (u64::from(self.ellipsize as u8) << 32)
+            | (u64::from(extra_strut) << 35);
+        let header2 = u64::from(self.max_lines);
+        h.write_u64(header0);
+        h.write_u64(header1);
+        h.write_u64(header2);
+        if extra_strut {
+            (
+                strut.font_family,
+                self.locale,
+                strut.font_feature_settings,
+                strut.font_variation_settings,
+            )
+                .hash(&mut h);
+        }
         let hash_run =
             |h: &mut std::hash::DefaultHasher, start: u32, end: u32, style: &ResolvedTextStyle| {
-                (start, end, style.font_weight).hash(h);
-                (
-                    style.font_family,
-                    style.italic,
-                    style.font_variant,
-                    style.font_feature_settings,
-                    style.font_variation_settings,
-                )
-                    .hash(h);
-                points_bits(style.font_size).hash(h);
-                points_bits(style.line_height).hash(h);
-                points_bits(style.letter_spacing).hash(h);
-                points_bits(style.baseline_shift).hash(h);
+                let extra = style.font_family.is_some()
+                    || style.font_feature_settings != Default::default()
+                    || style.font_variation_settings != Default::default();
+                let w0 = (u64::from(start) << 32) | u64::from(end);
+                let w1 = (u64::from(points_bits(style.font_size)) << 32)
+                    | u64::from(points_bits(style.line_height));
+                let w2 = (u64::from(points_bits(style.letter_spacing)) << 32)
+                    | u64::from(points_bits(style.baseline_shift));
+                let w3 = u64::from(style.font_weight)
+                    | (u64::from(style.italic) << 16)
+                    | (u64::from(style.font_variant.0) << 17)
+                    | (u64::from(extra) << 25);
+                h.write_u64(w0);
+                h.write_u64(w1);
+                h.write_u64(w2);
+                h.write_u64(w3);
+                if extra {
+                    (
+                        style.font_family,
+                        style.font_feature_settings,
+                        style.font_variation_settings,
+                    )
+                        .hash(h);
+                }
             };
         if merge_paint_spans {
             for (start, end, style) in layout_runs(&self.spans) {
                 hash_run(&mut h, start, end, style);
             }
         } else {
-            self.spans.len().hash(&mut h);
+            h.write_usize(self.spans.len());
             for span in &self.spans {
                 hash_run(&mut h, span.start, span.end, &span.style);
             }
         }
         for a in &self.attachments {
-            (a.index, points_bits(a.width), points_bits(a.height)).hash(&mut h);
+            h.write_u64((u64::from(a.index) << 32) | u64::from(points_bits(a.width)));
+            h.write_u32(points_bits(a.height));
         }
         h.finish()
     }
@@ -1774,6 +1803,19 @@ pub trait TextEngine {
             .collect()
     }
 
+    /// Prepares several texts and optionally pre-measures each at a hinted
+    /// maximum width (`widths[i]`), letting parallel engines run both shaping
+    /// and line breaking across worker threads before layout.
+    #[doc(hidden)]
+    fn prepare_batch_for_widths(
+        &self,
+        texts: &[PrepareRequest<'_>],
+        widths: &[Option<Points>],
+    ) -> Vec<Self::Prepared> {
+        let _ = widths;
+        self.prepare_batch(texts)
+    }
+
     /// Whether a layout prepares the texts it has never laid out all at
     /// once with [`Self::prepare_batch`] before measuring, rather than each
     /// on its first measurement. Worth it where preparing (shaping) is the
@@ -1815,6 +1857,14 @@ pub trait TextEngine {
     #[doc(hidden)]
     fn supports_input_font_features(&self) -> bool {
         true
+    }
+
+    /// Rounds a multiline input's explicit `lineHeight` to the platform's
+    /// native line-height step so layout measurement matches what the native
+    /// editor draws without per-line spans.
+    #[doc(hidden)]
+    fn round_input_line_height(&self, line_height: Points) -> Points {
+        line_height
     }
 
     /// Whether each line takes all that fits and [`TextEngine::measure`]'s
@@ -1969,6 +2019,14 @@ impl<T: TextEngine> TextEngine for std::rc::Rc<T> {
         (**self).prepare_batch(texts)
     }
 
+    fn prepare_batch_for_widths(
+        &self,
+        texts: &[PrepareRequest<'_>],
+        widths: &[Option<Points>],
+    ) -> Vec<Self::Prepared> {
+        (**self).prepare_batch_for_widths(texts, widths)
+    }
+
     fn prepares_in_batches(&self) -> bool {
         (**self).prepares_in_batches()
     }
@@ -1991,6 +2049,10 @@ impl<T: TextEngine> TextEngine for std::rc::Rc<T> {
 
     fn supports_input_font_features(&self) -> bool {
         (**self).supports_input_font_features()
+    }
+
+    fn round_input_line_height(&self, line_height: Points) -> Points {
+        (**self).round_input_line_height(line_height)
     }
 
     fn measure(&self, prepared: &Self::Prepared, max_width: Option<Points>) -> Size<Points> {
@@ -2804,6 +2866,9 @@ pub(crate) struct MeasureCache<P> {
     /// the same size, shows the same layout ([`MeasureCache::laid_out`]).
     laid: FxHashMap<(u64, u32, u32), SharedLayout>,
     laid_previous: FxHashMap<(u64, u32, u32), SharedLayout>,
+    /// Total UTF-8 text bytes held in [`Self::laid`], capping retained native
+    /// layout memory when long multi-script paragraphs animate.
+    laid_bytes: usize,
     pixel_ratio: f32,
     cell: Option<Size<Points>>,
     /// The commit of a burst of resizes under way (`Core::set_resizing`):
@@ -2827,7 +2892,7 @@ pub(crate) struct MeasureCache<P> {
     /// How many texts were prepared for typesetting where this cache was at
     /// hand ([`crate::WorkCounts::text_prepares`]).
     pub(crate) prepares: u64,
-    /// How many final layouts [`MeasureCache::laid_out`] gave
+    /// How many texts took a final layout from [`MeasureCache::laid_out`]
     /// ([`crate::WorkCounts::text_layout_shared`]).
     pub(crate) laid_shared: u64,
     /// Whether the text engine's work is timed (`Core::set_phase_timing`).
@@ -2998,6 +3063,7 @@ impl<P> Default for MeasureCache<P> {
             previous: FxHashMap::default(),
             laid: FxHashMap::default(),
             laid_previous: FxHashMap::default(),
+            laid_bytes: 0,
             pixel_ratio: 1.0,
             cell: None,
             resizing: None,
@@ -3032,6 +3098,10 @@ impl<P> MeasureCache<P> {
     /// typesetting each again. Only texts that left the screen cost memory
     /// here: the shown ones hold their layouts anyway.
     const LAYOUTS: usize = 2048;
+    /// UTF-8 text byte budget per generation of [`Self::laid`]: holds ~2,000
+    /// short labels while capping retained native `CTLine`/`CTRun` memory for
+    /// long multi-script paragraphs during continuous font-size or width sweeps.
+    const LAYOUT_BYTES: usize = 80_000;
     /// Retained capacity ceiling for [`Self::prepared_layouts`] between
     /// commits so a large initial mount does not keep a large scratch buffer.
     pub(crate) const PREPARED_SCRATCH_CAP: usize = 256;
@@ -3111,6 +3181,7 @@ impl<P> MeasureCache<P> {
         self.previous.clear();
         self.laid.clear();
         self.laid_previous.clear();
+        self.laid_bytes = 0;
         self.lines.clear();
         // Typesetting states hold the fonts they were made with.
         self.shared.clear();
@@ -3269,14 +3340,12 @@ impl<P> MeasureCache<P> {
             if !fits(e) {
                 return None;
             }
-            self.laid_shared += 1;
             return Some(e.layout.clone());
         }
         let e = self.laid_previous.remove(&key)?;
         if !fits(&e) {
             return None;
         }
-        self.laid_shared += 1;
         let layout = e.layout.clone();
         self.insert_laid_key(key, e);
         Some(layout)
@@ -3307,11 +3376,19 @@ impl<P> MeasureCache<P> {
     }
 
     fn insert_laid_key(&mut self, key: (u64, u32, u32), entry: SharedLayout) {
+        let weight = entry.text.text.len();
         // Taking the place of an entry of this generation fills nothing.
-        if self.laid.len() >= Self::LAYOUTS && !self.laid.contains_key(&key) {
+        if !self.laid.contains_key(&key)
+            && (self.laid.len() >= Self::LAYOUTS
+                || (self.laid_bytes >= Self::LAYOUT_BYTES && !self.laid.is_empty()))
+        {
             self.laid_previous = std::mem::take(&mut self.laid);
+            self.laid_bytes = 0;
         }
-        self.laid.insert(key, entry);
+        if let Some(prev) = self.laid.insert(key, entry) {
+            self.laid_bytes = self.laid_bytes.saturating_sub(prev.text.text.len());
+        }
+        self.laid_bytes = self.laid_bytes.saturating_add(weight);
     }
 
     #[cfg(test)]
