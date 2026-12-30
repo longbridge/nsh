@@ -335,7 +335,14 @@ impl Mounter {
                     }
                     return;
                 }
-                let old = std::mem::replace(&mut view.state_mut().frame, *frame);
+                let old = {
+                    let mut state = if view.moves_inside(frame) {
+                        view.state_mut_inside()
+                    } else {
+                        view.state_mut()
+                    };
+                    std::mem::replace(&mut state.frame, *frame)
+                };
                 if self.has_bars
                     && view.scroll_count() > 0
                     && (carried.is_some()
@@ -392,9 +399,17 @@ impl Mounter {
                 let holds_scroll = self.has_bars && view.scroll_count() > 0;
                 let turns_back = holds_scroll && view.state().leaves_target(style);
                 let was_draw_extra = view.uses_draw_extra();
-                let old = std::mem::replace(&mut view.state_mut().style, style.clone());
+                let inside = view.restyles_inside(style);
+                let old = {
+                    let mut state = if inside {
+                        view.state_mut_inside()
+                    } else {
+                        view.state_mut()
+                    };
+                    std::mem::replace(&mut state.style, style.clone())
+                };
                 crate::input::style_changed(view);
-                crate::transition::style_changed(surface, view, &old);
+                crate::transition::style_changed(surface, view, &old, inside);
                 crate::access::style_changed(surface, view, &old);
                 crate::key_focus::changed(view);
                 view.sync_overflow();

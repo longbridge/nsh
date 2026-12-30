@@ -272,12 +272,22 @@ pub(crate) fn follow_content(view: &NshView, resize: SharedResize, size: Size<Po
     view.changed();
 }
 
-/// `view`'s style changed from `old` (the new one is in its state).
-pub(crate) fn style_changed(surface: &Rc<Surface>, view: &NshView, old: &ViewStyle) {
+/// `view`'s style changed from `old` (the new one is in its state), and it
+/// draws over the same area if `inside` ([`NshView::restyles_inside`]).
+pub(crate) fn style_changed(surface: &Rc<Surface>, view: &NshView, old: &ViewStyle, inside: bool) {
     let reduce = reduce_motion(surface);
-    let restyle = transition::restyle(old, &mut view.state_mut().style, reduce);
+    let restyle = {
+        let mut state = if inside {
+            view.state_mut_inside()
+        } else {
+            view.state_mut()
+        };
+        transition::restyle(old, &mut state.style, reduce)
+    };
     let Some(restyle) = restyle else {
-        if let Some(live) = view.state_mut().live.as_deref_mut() {
+        if view.state().live.is_some()
+            && let Some(live) = view.state_mut().live.as_deref_mut()
+        {
             live.stop_style();
         }
         return;

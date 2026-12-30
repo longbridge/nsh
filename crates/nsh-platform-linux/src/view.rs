@@ -329,6 +329,21 @@ impl ViewState {
         );
     }
 
+    /// Whether `style` in place of its own leaves it drawing over the same
+    /// area: what [`crate::popup`] reads of a style.
+    fn draws_as_far(&self, style: &ViewStyle) -> bool {
+        let old = &*self.style;
+        fn shadows(style: &ViewStyle) -> &[nsh_core::BoxShadow] {
+            style.effects.as_ref().map_or(&[], |e| &e.box_shadows)
+        }
+        old.hidden == style.hidden
+            && old.overflow_hidden == style.overflow_hidden
+            && old.outline == style.outline
+            && old.transform.ops().is_empty()
+            && style.transform.ops().is_empty()
+            && shadows(old) == shadows(style)
+    }
+
     /// True if its children are clipped to its rounded bounds: by its
     /// `overflow`, its kind, or a shared element's move
     /// ([`nsh_core::transition::Live::clips_content`]).
@@ -529,6 +544,26 @@ impl ViewState {
     pub(crate) fn transform(&self) -> Option<gsk::Transform> {
         let extra = self.live.as_ref().and_then(|l| l.extra());
         self.transform_of(&self.style, self.frame.size, extra)
+    }
+
+    /// How far [`ViewState::transform`] moves it, if that only moves it in the
+    /// plane.
+    pub(crate) fn slides(&self) -> Option<(f32, f32)> {
+        if self.live.is_some() {
+            return None;
+        }
+        let size = self.frame.size;
+        let mut by = (0.0, 0.0);
+        for op in self.style.transform.animated_ops(&self.anim.transform) {
+            match op.kind {
+                TransformKind::TranslateX => by.0 += op.value,
+                TransformKind::TranslateY => by.1 += op.value,
+                TransformKind::TranslateXFraction => by.0 += op.value * size.width.0,
+                TransformKind::TranslateYFraction => by.1 += op.value * size.height.0,
+                _ => return None,
+            }
+        }
+        Some(by)
     }
 
     /// The frame it has once a running layout animation ends.
@@ -1603,6 +1638,49 @@ impl NshView {
         imp.state.borrow_mut()
     }
 
+    /// [`NshView::state_mut`] for a change that leaves what it draws past its
+    /// frame, and where its frame is, as its popup measured them.
+    pub(crate) fn state_mut_inside(&self) -> RefMut<'_, ViewState> {
+        bump_reading_order_epoch();
+        self.imp().state.borrow_mut()
+    }
+
+    /// Whether a popup measured it and `style` leaves what it draws over the
+    /// same area: most changes of a style (a hover) are of a color.
+    #[inline]
+    pub(crate) fn restyles_inside(&self, style: &ViewStyle) -> bool {
+        self.imp().measured.is_kept() && self.state().draws_as_far(style)
+    }
+
+    /// Whether a popup measured it and it only moves, to `frame`, inside the
+    /// view it is in ([`nsh_core::overlay::room::moved_inside`]).
+    #[inline]
+    pub(crate) fn moves_inside(&self, frame: &Bounds<Points>) -> bool {
+        self.imp().measured.is_kept() && self.moves_inside_parent(frame)
+    }
+
+    #[inline(never)]
+    fn moves_inside_parent(&self, frame: &Bounds<Points>) -> bool {
+        if self.state().frame.size != frame.size {
+            return false;
+        }
+        let parent = self.parent_ptr();
+        if parent.is_null() {
+            return false;
+        }
+        // SAFETY: the parent of a widget is alive, and nothing here changes
+        // the tree.
+        let parent: glib::translate::Borrowed<gtk::Widget> =
+            unsafe { glib::translate::from_glib_borrow(parent) };
+        parent.downcast_ref::<NshView>().is_some_and(|parent| {
+            nsh_core::overlay::room::moved_inside(
+                &self.imp().measured,
+                &parent.imp().measured,
+                (frame.origin.x.0, frame.origin.y.0),
+            )
+        })
+    }
+
     /// Node id.
     pub(crate) fn id(&self) -> NodeId {
         self.state().id
@@ -1911,7 +1989,9 @@ impl NshView {
         let count = self.imp().scrolls.get();
         let ids = self.imp().scroll_ids.get();
         if let Some(old) = old_parent {
-            nsh_core::overlay::room::child_left(old.clone(), self);
+            if nsh_core::overlay::room::child_left(old.clone(), self) {
+                crate::popup::overlay_changed();
+            }
             old.track_scrolls(count, ids, false);
         }
         if let Some(new) = &new_parent {

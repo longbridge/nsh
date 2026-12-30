@@ -123,6 +123,8 @@ struct Kept {
     loose: bool,
     /// An overlay's: `drawn` fits the room its popup has ([`outgrown`]).
     fits: bool,
+    /// [`outgrown`] was asked about it: a popup's overlay.
+    overlay: bool,
 }
 
 /// What a view keeps of being measured: nothing until it is in a popup, and
@@ -156,6 +158,13 @@ impl Mark {
         let first = !std::mem::replace(&mut kept.touched, true);
         self.0.set(Some(kept));
         first
+    }
+
+    /// Whether the view is in a measured popup.
+    #[inline]
+    pub fn is_kept(&self) -> bool {
+        // SAFETY: as in `touch`.
+        unsafe { &*self.0.as_ptr() }.is_some()
     }
 
     fn get(&self) -> Option<Kept> {
@@ -236,43 +245,91 @@ pub fn child_added<V: View>(parent: &V, child: &V) -> bool {
         touched: true,
         loose: false,
         fits: false,
+        overlay: false,
     });
     true
 }
 
 /// `child` left `parent`, which stays as large, as where a view hides.
-pub fn child_left<V: View>(parent: V, child: &V) {
+/// Whether it is the overlay of a popup, which is to be measured anew.
+pub fn child_left<V: View>(parent: V, child: &V) -> bool {
     let Some(kept) = child.mark().get() else {
-        return;
+        return false;
     };
     child.mark().clear();
     if kept.given.is_some() {
         child_moved(Some(parent), kept.given, None, false);
     }
+    kept.overlay
+}
+
+/// Only the origin of a view marked `mark` changes, to `at`, in the view
+/// marked `parent`. True if that one counts it for as much as before: it was
+/// noted here, and the change is no [`Mark::touch`].
+pub fn moved_inside(mark: &Mark, parent: &Mark, at: (f32, f32)) -> bool {
+    let mut kept = mark.0.take();
+    // SAFETY: as in `Mark::touch`.
+    let around = unsafe { &*parent.0.as_ptr() }.as_deref();
+    let inside = (|| {
+        let (kept, around) = (kept.as_deref_mut()?, around?);
+        let (drawn, given, all) = (kept.drawn?, kept.given?, around.drawn?);
+        // A transform is left to `settle`, and so is an overlay in another's
+        // popup, which its own follows.
+        if kept.touched || kept.overlay || drawn.rest != drawn.moved || given.rest != given.moved {
+            return None;
+        }
+        let to = Area {
+            top: Points(drawn.rest.top.0 + at.1),
+            right: Points(drawn.rest.right.0 + at.0),
+            bottom: Points(drawn.rest.bottom.0 + at.1),
+            left: Points(drawn.rest.left.0 + at.0),
+        };
+        let as_far = |all: Area| {
+            holds(all, to)
+                && (around.loose || !left_by(all, Some(around.look.own), given.rest, Some(to)))
+        };
+        // Cut off, it counts for nothing.
+        if !around.look.clips && !(as_far(all.rest) && (all.rest == all.moved || as_far(all.moved)))
+        {
+            return None;
+        }
+        kept.given = Some(Drawn::of(to));
+        Some(())
+    })()
+    .is_some();
+    mark.0.set(kept);
+    inside
+}
+
+/// Whether `b` is inside `a`.
+fn holds(a: Area, b: Area) -> bool {
+    a.top.0 <= b.top.0 && a.left.0 <= b.left.0 && b.right.0 <= a.right.0 && b.bottom.0 <= a.bottom.0
 }
 
 /// `parent` counted `from` for a view in it, which gives it `to` now
-/// (`None`: nothing), or less if `loose`.
+/// (`None`: nothing), or less if `loose`. Whether the overlay draws more, or
+/// maybe less.
 fn child_moved<V: View>(
     parent: Option<V>,
     mut from: Option<Drawn>,
     mut to: Option<Drawn>,
     mut loose: bool,
-) {
+) -> bool {
     let mut next = parent;
+    let mut overlay = false;
     while let Some(view) = next {
         let Some(kept) = view.mark().get() else {
-            return;
+            return overlay;
         };
         // Cutting it off, or not looked into: it counts for nothing in it.
         let (Some(drawn), false) = (kept.drawn, kept.look.clips) else {
-            return;
+            return overlay;
         };
         let now = to.map_or(drawn, |to| drawn.union(to));
         loose |=
             kept.loose || from.is_some_and(|from| drawn.left_by(Some(kept.look.own), from, to));
         if now == drawn && loose == kept.loose {
-            return;
+            return overlay;
         }
         let given = kept.given.map(|given| match now == drawn {
             true => given,
@@ -285,22 +342,27 @@ fn child_moved<V: View>(
             fits: false,
             ..kept
         });
+        overlay |= kept.overlay;
         if given.is_none() {
-            return;
+            return overlay;
         }
         (from, to) = (kept.given, given);
         next = view.parent();
     }
+    overlay
 }
 
 /// Looks at the views `touched` since the last time ([`Mark::touch`]), and
-/// has the views above them count what they draw now.
-pub fn settle<V: View>(touched: impl IntoIterator<Item = V>) {
+/// has the views above them count what they draw now. Whether an overlay
+/// itself changed, or may draw over another area.
+pub fn settle<V: View>(touched: impl IntoIterator<Item = V>) -> bool {
+    let mut overlays = false;
     for view in touched {
         // None once the views in it are to be measured again.
         let Some(kept) = view.mark().get().filter(|kept| kept.touched) else {
             continue;
         };
+        overlays |= kept.overlay;
         let look = view.look();
         let own = Drawn::of(look.own);
         let (drawn, loose) = match kept.drawn {
@@ -333,9 +395,11 @@ pub fn settle<V: View>(touched: impl IntoIterator<Item = V>) {
             touched: false,
             loose,
             fits: false,
+            overlay: kept.overlay,
         });
-        child_moved(view.parent(), kept.given, given, loose && given.is_some());
+        overlays |= child_moved(view.parent(), kept.given, given, loose && given.is_some());
     }
+    overlays
 }
 
 /// What overlay `view` and its shown views draw, unless that `fits` the room
@@ -350,7 +414,10 @@ pub fn outgrown<V: View>(view: &V, fits: impl Fn(Drawn) -> bool) -> Option<Drawn
     let kept = measure(view);
     let fit = |drawn: Drawn| {
         let fit = fits(drawn);
-        view.mark().update(|kept| kept.fits = fit);
+        view.mark().update(|kept| {
+            kept.fits = fit;
+            kept.overlay = true;
+        });
         fit
     };
     if fit(all(kept)) {
@@ -381,8 +448,7 @@ fn tighten<V: View>(view: &V) -> Kept {
             tighten(child);
         }
     });
-    view.mark().clear();
-    measure(view)
+    measure_as(view, view.look())
 }
 
 fn measure<V: View>(view: &V) -> Kept {
@@ -416,6 +482,7 @@ fn measure_as<V: View>(view: &V, look: Look) -> Kept {
         touched: false,
         loose,
         fits: false,
+        overlay: view.mark().get().is_some_and(|kept| kept.overlay),
     };
     view.mark().set(kept);
     kept
@@ -647,7 +714,9 @@ mod tests {
             seed ^= seed << 17;
             (seed >> 16) as usize % below
         };
+        let mut noted = 0;
         for _ in 0..40 {
+            let mut ask = true;
             let counts = Counts::default();
             let overlay = Tree::new(&counts, 100.0, (0.0, 0.0));
             let mut room = overlay.walk();
@@ -668,7 +737,19 @@ mod tests {
                             touched.push(view.clone());
                         }
                     };
-                    match next(8) {
+                    match next(9) {
+                        8 => {
+                            let (x, y) = node.at.get();
+                            let to = (x + next(5) as f32 - 2.0, y + next(5) as f32 - 2.0);
+                            let inside = view
+                                .parent()
+                                .is_some_and(|parent| moved_inside(&node.mark, &parent.0.mark, to));
+                            noted += usize::from(inside);
+                            if !inside {
+                                state();
+                            }
+                            node.at.set(to);
+                        }
                         0 => (state(), node.size.set(next(60) as f32)).1,
                         1 => (state(), node.at.set((next(300) as f32 - 150.0, 5.0))).1,
                         2 => (state(), node.scale.set(Some(next(5) as f32))).1,
@@ -697,10 +778,13 @@ mod tests {
                         }
                     }
                 }
-                settle(ADDED.take().into_iter().chain(touched.drain(..)));
+                ask |= settle(ADDED.take().into_iter().chain(touched.drain(..)));
                 let all = overlay.walk();
-                // Room that only grows, and never too much.
-                if let Some(more) = outgrown(&overlay, |drawn| room.union(drawn) == room) {
+                // Room that only grows, and never too much, and is enough as
+                // long as no overlay changed.
+                if std::mem::take(&mut ask)
+                    && let Some(more) = outgrown(&overlay, |drawn| room.union(drawn) == room)
+                {
                     assert_eq!(more, all, "step {step}");
                     room = room.union(more);
                 }
@@ -710,11 +794,13 @@ mod tests {
                     0 => {
                         room = all;
                         overlay.0.mark.less_room();
+                        ask = true;
                     }
                     1 => assert_eq!(drawn(&overlay), all, "step {step}"),
                     _ => {}
                 }
             }
         }
+        assert!(noted > 100, "{noted} moves noted in place");
     }
 }

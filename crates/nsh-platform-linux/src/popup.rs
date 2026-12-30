@@ -109,6 +109,9 @@ thread_local! {
     /// The views in popups whose state changed since they were last looked
     /// at ([`settle`]).
     static TOUCHED: RefCell<Vec<NshView>> = const { RefCell::new(Vec::new()) };
+    /// How often an overlay in a popup changed, or what its views draw past
+    /// it: a popup is placed anew only after that ([`place`]).
+    static CHANGES: Cell<u64> = const { Cell::new(0) };
     /// How many views were looked at for their popups' room.
     #[cfg(test)]
     static LOOKED: Cell<usize> = const { Cell::new(0) };
@@ -410,6 +413,8 @@ struct Popup {
     /// What its views last asked for ([`margin`]), which the display can
     /// limit.
     wanted: Cell<f32>,
+    /// The [`CHANGES`] it was placed after.
+    placed: Cell<Option<u64>>,
     /// Where it was last told it went and the size it is shown at, as the
     /// core was told.
     told: Cell<Option<Told>>,
@@ -498,6 +503,7 @@ fn tell_rooms(surface: &Surface, roots: &[(NodeId, &NshView)], enabled: bool) {
         // Limited by the display it was on ([`most_room`]).
         for popup in popups_of(root) {
             popup.wanted.set(0.0);
+            popup.placed.set(None);
             if let Some(view) = popup.view.upgrade() {
                 view.imp().measured.less_room();
             }
@@ -550,6 +556,7 @@ fn open(surface: &Rc<Surface>, root_id: NodeId, root: &NshView, view: &NshView) 
         flipped: Cell::new(None),
         margin: Cell::new((0.0, 0.0)),
         wanted: Cell::new(0.0),
+        placed: Cell::new(None),
         told: Cell::new(None),
     });
     install_input(surface, &popup);
@@ -607,6 +614,11 @@ fn close(surface: &Surface, popup: &Rc<Popup>) {
 /// Puts `popup` against its overlay's anchor, on the side the core chose,
 /// where the core put the overlay, when its anchor or size changed.
 fn place(popup: &Popup) {
+    settle();
+    let changes = CHANGES.get();
+    if popup.placed.get() == Some(changes) {
+        return;
+    }
     let Some(view) = popup.view.upgrade() else {
         return;
     };
@@ -616,6 +628,8 @@ fn place(popup: &Popup) {
     };
     let frame = s.frame;
     drop(s);
+    // Its changes are noted from here on, as it is measured below.
+    popup.placed.set(Some(changes));
     // The room never shrinks while the popup is open.
     let old = popup.margin.get().0;
     if let Some(wanted) = margin(&view, frame.size, old.max(popup.wanted.get())) {
@@ -807,7 +821,6 @@ fn mirror(
 /// moves them further (a drag preview centred on the pointer is half its width
 /// out), in steps ([`ROOM_STEP`]).
 fn margin(view: &NshView, size: Size<Points>, has: f32) -> Option<f32> {
-    settle();
     let (w, h) = (size.width.0, size.height.0);
     let reach = |area: Area| {
         let [left, top, right, bottom] = sides_of(area);
@@ -851,13 +864,20 @@ pub(crate) fn touched(view: &NshView) {
     TOUCHED.with_borrow_mut(|touched| touched.push(view.clone()));
 }
 
+/// Has every popup placed anew ([`CHANGES`]).
+pub(crate) fn overlay_changed() {
+    CHANGES.set(CHANGES.get() + 1);
+}
+
 /// Looks at what the views in popups that changed since the last time draw.
 fn settle() {
     if TOUCHED.with_borrow(Vec::is_empty) {
         return;
     }
     let mut touched = TOUCHED.take();
-    room::settle(touched.drain(..));
+    if room::settle(touched.drain(..)) {
+        overlay_changed();
+    }
     // For the next batch's.
     TOUCHED.with_borrow_mut(|next| {
         if next.is_empty() {
@@ -904,14 +924,25 @@ impl room::View for NshView {
             let [left, top, right, bottom] = sides_of(a);
             area([left + x, top + y, right + x, bottom + y])
         };
-        let moved = match s.transform() {
-            Some(t) => {
+        let slides = s.slides();
+        let moved = match slides {
+            Some((dx, dy)) => {
                 let [left, top, right, bottom] = sides_of(drawn.moved);
-                let r =
-                    t.transform_bounds(&graphene::Rect::new(left, top, right - left, bottom - top));
-                area([r.x(), r.y(), r.x() + r.width(), r.y() + r.height()])
+                area([left + dx, top + dy, right + dx, bottom + dy])
             }
-            None => drawn.moved,
+            None => match s.transform() {
+                Some(t) => {
+                    let [left, top, right, bottom] = sides_of(drawn.moved);
+                    let r = t.transform_bounds(&graphene::Rect::new(
+                        left,
+                        top,
+                        right - left,
+                        bottom - top,
+                    ));
+                    area([r.x(), r.y(), r.x() + r.width(), r.y() + r.height()])
+                }
+                None => drawn.moved,
+            },
         };
         Drawn {
             rest: at(drawn.rest),
@@ -924,11 +955,17 @@ impl room::View for NshView {
     }
 
     fn each_child(&self, f: &mut dyn FnMut(&Self)) {
-        let mut child = self.first_child();
-        while let Some(widget) = child {
-            child = widget.next_sibling();
-            if let Some(view) = widget.downcast_ref::<NshView>() {
-                f(view);
+        // SAFETY: `f` measures: it changes no tree, so every widget stays
+        // alive while it is looked at, without a reference to each.
+        unsafe {
+            let mut child = gtk::ffi::gtk_widget_get_first_child(self.as_ptr().cast());
+            while !child.is_null() {
+                let widget: glib::translate::Borrowed<gtk::Widget> =
+                    glib::translate::from_glib_borrow(child);
+                if let Some(view) = widget.downcast_ref::<NshView>() {
+                    f(view);
+                }
+                child = gtk::ffi::gtk_widget_get_next_sibling(child);
             }
         }
     }
@@ -1042,6 +1079,7 @@ fn placed(popup: &Popup) {
     if placement != popup.asked.get() && popup.rest.get() && popup.flipped.get().is_none() {
         popup.flipped.set(Some(placement));
         popup.request.set(None);
+        popup.placed.set(None);
         place(popup);
         return;
     }
@@ -1474,9 +1512,9 @@ mod tests {
             assert_eq!(looked(&[]), 10 * 3, "filled");
             assert_eq!(looked(&[]), 0, "nothing changed");
             assert_eq!(looked(&[frame(3, 5.0)]), 0, "a view beside it moved");
-            assert_eq!(looked(&[hovered(1003, true)]), 1, "a row's color");
-            assert_eq!(looked(&[hovered(1003, false)]), 1);
-            assert_eq!(looked(&[frame(1001, 5.0)]), 1, "it moved in its row");
+            assert_eq!(looked(&[hovered(1003, true)]), 0, "a row's color");
+            assert_eq!(looked(&[hovered(1003, false)]), 0);
+            assert_eq!(looked(&[frame(1001, 5.0)]), 0, "it moved in its row");
             assert_eq!(looked(&[moved_by(3.0)]), 1, "past the overlay's edge");
             // Which it alone reached: the room stays while it is open.
             assert_eq!(looked(&[moved_by(1.0)]), 1, "and back");
