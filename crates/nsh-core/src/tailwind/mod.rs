@@ -488,6 +488,9 @@ impl From<Key> for Rank {
 pub(crate) mod rank {
     use super::Key;
 
+    /// A style prop's typed styles (`trackStyle`, Rust's): over the plain
+    /// utilities, under every variant's.
+    pub(crate) const GIVEN: Key = Key::new(0);
     /// `group-*`: before the pseudo-elements and `first:` ... `even:`.
     pub(crate) const GROUP: u16 = 1;
     pub(crate) const SELECTION: Key = Key::new(10);

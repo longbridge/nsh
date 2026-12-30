@@ -167,9 +167,21 @@ pub(crate) struct Variant {
     /// [`StyleRefinement::names`].
     group: u8,
     dark: bool,
+    /// Of a style prop ([`super::Element::inline_style`]), not the
+    /// element's own: over its classes of no variant, as JS's inline style
+    /// is.
+    given: bool,
 }
 
 impl Variant {
+    /// A style prop's typed styles.
+    pub(crate) const GIVEN: Self = Self {
+        states: 0,
+        group_states: 0,
+        group: 0,
+        dark: false,
+        given: true,
+    };
     /// While hovered.
     pub(crate) const HOVER: Self = Self::states(state::HOVERED);
     /// While focused.
@@ -199,6 +211,7 @@ impl Variant {
         group_states: 0,
         group: 0,
         dark: true,
+        given: false,
     };
 
     const fn states(states: u16) -> Self {
@@ -207,7 +220,16 @@ impl Variant {
             group_states: 0,
             group: 0,
             dark: false,
+            given: false,
         }
+    }
+
+    /// Whether it applies always: in every state and appearance.
+    fn is_always(self) -> bool {
+        Self {
+            given: false,
+            ..self
+        } == Self::default()
     }
 
     /// `self` inside `outer`: both must hold.
@@ -222,6 +244,7 @@ impl Variant {
             group_states,
             group,
             dark: self.dark || outer.dark,
+            given: self.given || outer.given,
         }
     }
 
@@ -253,6 +276,9 @@ impl Variant {
         }
         if self.dark {
             r.add(rank::DARK);
+        }
+        if self.given {
+            r.add(rank::GIVEN);
         }
         r
     }
@@ -1225,14 +1251,18 @@ impl StyleRefinement {
         if prefix == a.len() && prefix == b.len() {
             return Some(PaintPatch::default());
         }
-        let default_variant = Variant::default();
+        // A style prop's declarations win over the element's own wherever
+        // they stand: the last one is the value only when they come last.
+        if !a.is_sorted_by_key(|(v, _)| v.given) || !b.is_sorted_by_key(|(v, _)| v.given) {
+            return None;
+        }
         // Inspect the differing tail of both `old` and `self`: every differing
         // declaration must be an unconditional paint-only property.
         let mut old_bg = false;
         let mut old_opacity = false;
         let mut touched_transform = false;
         for (v, d) in &b[prefix..] {
-            if *v != default_variant {
+            if !v.is_always() {
                 return None;
             }
             match d {
@@ -1260,7 +1290,7 @@ impl StyleRefinement {
         let mut new_bg: Option<Color> = None;
         let mut new_opacity: Option<f32> = None;
         for (v, d) in &a[prefix..] {
-            if *v != default_variant {
+            if !v.is_always() {
                 return None;
             }
             match d {
@@ -1293,7 +1323,7 @@ impl StyleRefinement {
         // Ensure no entry in the shared prefix uses a state/dark variant or
         // sets `perspective` / `Gradient` (when bg changes).
         for (v, d) in &a[..prefix] {
-            if *v != default_variant {
+            if !v.is_always() {
                 return None;
             }
             if matches!(d, Declaration::Transform(TransformKind::Perspective, _)) {
@@ -5909,6 +5939,31 @@ mod tests {
         expected_t.push(TransformKind::TranslateY, 3.0);
         expected_t.push(TransformKind::Scale, 1.02);
         assert_eq!(t, expected_t);
+
+        // A style prop's win over the element's own wherever they stand.
+        let given = |own: Hsla, prop: Hsla, prop_first: bool| {
+            let mut style = StyleRefinement::default();
+            if prop_first {
+                style.extend_as(Variant::GIVEN, s().bg(prop));
+            }
+            style.extend_as(Variant::default(), s().bg(own));
+            if !prop_first {
+                style.extend_as(Variant::GIVEN, s().bg(prop));
+            }
+            style
+        };
+        let (red, blue, green) = (rgba(0xff00_00ff), rgba(0x0000_ffff), rgba(0x00ff_00ff));
+        let (red, blue, green) = (Hsla::from(red), Hsla::from(blue), Hsla::from(green));
+        let patch = given(red, green, false)
+            .paint_only_patch(&given(red, blue, false))
+            .expect("the prop's color, last");
+        assert_eq!(patch.background_color, Some(Color::from(green)));
+        assert!(
+            given(green, blue, true)
+                .paint_only_patch(&given(red, blue, true))
+                .is_none(),
+            "the element's own changed under the prop's"
+        );
 
         // Changing a layout property must fall back to full lowering.
         let resized = s()

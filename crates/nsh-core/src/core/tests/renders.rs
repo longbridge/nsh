@@ -1358,6 +1358,59 @@ fn the_apps_classes_go_after_an_elements_own_styles() {
     );
 }
 
+/// Parts with classes, some for a state, and the typed styles of a style
+/// prop: set once, bound, and only later (`state_inline_style`).
+#[component]
+fn StyledParts() -> impl IntoElement {
+    use crate::element::{Style, StyleRefinement};
+    let tall = signal(false);
+    let given =
+        move || Style::from(StyleRefinement::default().h(px(if tall.get() { 30.0 } else { 20.0 })));
+    let later = move || match tall.get() {
+        true => Style::from(StyleRefinement::default().h(px(30.0))),
+        false => Style::default(),
+    };
+    let class = || Some(SharedString::from("w-[5px] h-[8px] dark:h-[9px]"));
+    view()
+        .on_press(move || tall.set(true))
+        .child(view().app_class(class()).inline_style(given()))
+        .child(view().inline_style(given).app_class(class()))
+        .child(view().state_inline_style(later).app_class(class()))
+        // The view's own typed style stays under its class.
+        .child(view().h(px(20.0)).app_class(class()))
+}
+
+#[test]
+fn a_style_props_typed_styles_win_over_the_parts_classes() {
+    let mut c = core();
+    c.mount_root(&Root::new::<StyledParts>(|| ()));
+    let batch = c.commit().unwrap();
+    let top = views::root_host(&batch);
+    let parts = c.nodes[c.key(top).unwrap() as usize].children.to_vec();
+    let mut heights = vec![0.0; parts.len()];
+    // What the platform has after `batch` too.
+    let mut after = |c: &Core<FakeEngine>, batch: &MountBatch| {
+        for (&part, height) in parts.iter().zip(&mut heights) {
+            if let Some(frame) = frame_of(batch, c.nodes[part as usize].id) {
+                assert_eq!(frame.size.width.0, 5.0, "the class's");
+                *height = frame.size.height.0;
+            }
+        }
+        heights.clone()
+    };
+    assert_eq!(after(&c, &batch), [20.0, 20.0, 8.0, 8.0]);
+    assert!(c.component_event(top, EventKind::Press, &EventPayload::None));
+    let batch = c.commit().unwrap();
+    assert_eq!(after(&c, &batch), [20.0, 30.0, 30.0, 8.0]);
+    // A class for a state or the appearance stays over them.
+    c.set_class_environment(crate::tailwind::ClassEnvironment {
+        dark: true,
+        ..Default::default()
+    });
+    let batch = c.commit().unwrap();
+    assert_eq!(after(&c, &batch), [9.0; 4]);
+}
+
 #[component]
 fn TokenChild() -> impl IntoElement {
     view().w(px(9.0)).h(px(2.0))
