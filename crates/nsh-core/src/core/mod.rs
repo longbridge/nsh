@@ -1205,9 +1205,9 @@ struct Rare {
     sticky: Option<Box<taffy::Rect<taffy::LengthPercentageAuto>>>,
     /// The element its frame follows (`View::follow`, `follow.rs`).
     follow: Option<Box<follow::Following>>,
-    /// `objectFit` (and the `object-*` classes): how its image or video
-    /// fits its box.
-    object_fit: Option<ResizeMode>,
+    /// `objectFit` (and the `object-*` classes) and `imageRendering`: how
+    /// its image or video is drawn in its box.
+    image_fit: crate::style::ImageFit,
     /// Keyboard ancestry for a portaled view: its logical parent, when the
     /// native parent it is inserted into differs (`sync_key_parents`).
     key_parent: Option<NodeId>,
@@ -1300,7 +1300,7 @@ impl Default for Rare {
             beside: NO_KEY,
             sticky: None,
             follow: None,
-            object_fit: None,
+            image_fit: crate::style::ImageFit::default(),
             key_parent: None,
             copy_text: None,
             clears_keyboard: false,

@@ -5257,10 +5257,9 @@ impl<M: TextEngine> Core<M> {
         // An element's ref names its node by its own id.
         let node = self.native_id(id);
         let has_rare = new.rare.is_some() || old.rare.is_some();
+        let empty = std::cell::OnceCell::new();
         if has_rare {
-            let empty = crate::element::builder::RareAttrs::default();
-            let nr = new.rare.as_deref().unwrap_or(&empty);
-            let or = old.rare.as_deref().unwrap_or(&empty);
+            let (nr, or) = new.rare_pair(old, &empty);
             for (old, new) in [
                 (&or.element_ref, &nr.element_ref),
                 (&or.component_ref, &nr.component_ref),
@@ -5293,9 +5292,7 @@ impl<M: TextEngine> Core<M> {
             let _ = self.apply_op(inline_style(id, new.inline.as_deref(), new.animated(), app));
         }
         if has_rare {
-            let empty = crate::element::builder::RareAttrs::default();
-            let nr = new.rare.as_deref().unwrap_or(&empty);
-            let or = old.rare.as_deref().unwrap_or(&empty);
+            let (nr, or) = new.rare_pair(old, &empty);
             // The painter's drawing goes to the canvas as it is (no copy); a
             // new recording of the same drawing is compared once, there.
             if let Some(drawing) = &nr.drawing

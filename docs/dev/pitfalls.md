@@ -288,6 +288,10 @@ Things that were found the hard way. Read the section of the area you change bef
   has a `PressRecognizer` to report its pressed state, but yields the click to the nearest ancestor with press
   handlers. `handled_deeper` counts handlers and pressable text spans; a style-only recognizer ends as failed
   after reporting its state, so it does not compete with the ancestor's recognizer.
+- **iOS, a tap quicker than a scroll view's wait** (130 ms, `SCROLL_PRESS_DELAY`) reports its press down and up together
+  as the finger lifts, so its pressed look would be gone before a frame shows it. `PressRecognizer` keeps the look for the
+  rest of `TAP_FEEDBACK` (`release_states_after`, as macOS does for a trackpad's tap); the events are not held, and a
+  finger that left the view, scrolled or only hid the keyboard ends it at once (`tests/press_feedback`).
 
 - **UIFont and CTFont are toll-free bridged**: the text engine gets system fonts with `UIFont::systemFontOfSize_weight` and uses them as
   CTFonts (verified by rendering). CoreText attributes must use CT keys (colors are CGColors), not UIKit's NSForegroundColor.
@@ -395,6 +399,21 @@ Things that were found the hard way. Read the section of the area you change bef
   (`reloadInputViews`), which `input.rs` does when one changes, after an IME composition (`keyboard_traits_changed`).
   A sink's spelling underlines and inline predictions (iOS 17) are off: UIKit would draw them at the sink, apart from
   the editor's text.
+- **WebKit scrolls a page for the keyboard before the app has answered it**: it makes room below the page and moves
+  all of it up to show the focused field, also in a `WKWebView` that does not scroll. In a web view the app then ends
+  above the keyboard the page would slide up and back. `web.rs` (`KeyboardEdge`) puts it back while the keyboard's
+  move is unanswered and remembers where WebKit wanted it; once the app's batch is applied (`keyboard_settled`), a page
+  the keyboard still covers goes there along with the keyboard, and the others stay. A page is held within its content
+  and the safe area below it, where WebKit scrolls one without a keyboard, not within the room it adds for the keyboard
+  (`in_page`). `tests/web_view` checks both and a page its script scrolls to its end (`nsh test --target ios`; touches
+  made in process do not reach a page, so the test focuses the field from the app).
+- **On iOS 26 the keyboard layout guide made as a keyboard shows does not follow that keyboard**: the first time a
+  hardware keyboard's bar shows, `keyboardLayoutGuide` stays where no keyboard is until the keyboard moves again,
+  while the frame notifications have the bar. `surface.rs` makes the guide only once a keyboard shows (a view with it
+  has UIKit load the keyboard, which held back the first frame), so it reads the notified frames until the guide
+  agrees with them (`GuideSource`). Read at once, the guide had the bar hide as its movement completed
+  (`reconcile_keyboard`), and what made room for it went back under it: `env(keyboard-inset-height)`, a page in a web
+  view.
 - **UIKit answers nobody when it drops a presentation**: over a controller that appears or leaves, or that waits for
   another presentation (Quick Look loads for about a second first), it writes a line to the log and never runs the
   completion. Nor does `presentingViewController` say so at once: it is nil until an accepted one starts.
@@ -869,7 +888,7 @@ Things that were found the hard way. Read the section of the area you change bef
 - **Android, damage of a small animation**: hwui redraws only what changed (the damage of each frame,
   `CanvasContext::computeDirtyRect`), but two things made it the whole scroll view or window on every frame of one
   sweeping progress bar. A node that does not clip to its bounds damages everything up to the nearest one that does
-  (`RenderNode::damageSelf`), and boxes draw their children unclipped, as CSS's `overflow: visible` does
+  (`RenderNode::damageSelf`), and ordinary boxes draw their children unclipped, as CSS's `overflow: visible` does
   (`setClipChildren(false)`, which sets every child's `clipToBounds`). A box therefore clips its children when all
   of them draw only inside their bounds (no outer shadow, outline, filter or elevation) and lie inside it or under its
   `overflow: hidden` (`Box.recheck`): that clips nothing. A canvas or an image does; a box does when its children
@@ -938,6 +957,12 @@ Things that were found the hard way. Read the section of the area you change bef
   gallery's Styles page) walked the window 31 times a frame, 37 ms of a Pixel 10 Pro's RenderThread while scrolling
   and 808 ms in the first frame. A view that draws nothing but its blurred backdrop (`Backdrop.onlyBlurs`) is left
   out of the backdrops behind it, which then blur what lies behind the whole stack: about 3 ms a frame.
+  Blurred views that draw something of their own are recorded, so each one more doubled the walk again, and hwui
+  lists the images (cached shadows, icons) it meets at every visit: 24 of them took half a gigabyte as a page faded
+  in (#8715). With more than 17 in windows, `Backdrop.bound` counts the visits; past 16, and three more
+  for each it draws, a backdrop draws those behind it without their blur, except the one that covers most of it, from
+  pictures kept of them (`Backdrop.drawPlain`). A scroll view behind it keeps the blurs in it up to 1024 visits: only
+  a new picture of it every frame would leave them out, which takes the UI thread longer.
   A press ripple drawn into the picture first would start its press or release animation there, in software,
   where Android 12+ skips it, and then draw on the RenderThread with animations that never started: a view drawn
   before any backdrop showed no ripple (#4281). NSH's ripples (`Ripple`) draw nothing into a backdrop's picture,
@@ -1319,11 +1344,13 @@ Things that were found the hard way. Read the section of the area you change bef
   stick to the window (`handleResumeActivity` hands the view root its own attributes back), so `VideoBox` clears it while the window is
   hidden; a player plays on in the background, so `VideoBox` pauses it as the activity stops (`NshView.stopped`), unless its
   `audioSession` says it is to be heard there; `WebView` JavaScript bridge calls arrive on a binder thread (post to the UI thread).
-- **Android, native views draw unclipped**: boxes do not clip their children, so a view whose `onDraw` calls
-  `Canvas.drawColor` fills the window, not its own bounds. A `WebView` does until its page first paints: `WebBox` clips
-  its children. Do not clip a web view's canvas in `onDraw`: where nothing of it shows, HWUI still draws it, and inside a
-  layer (`opacity`, a sliding screen) the GL renderer's RenderThread crashes on the empty clip. A view its parent clips is
-  left out instead.
+- **Android, native component views clip to their box**: ordinary boxes do not clip their children, so a view whose
+  `onDraw` calls `Canvas.drawColor` would fill the window, not its own bounds. A registered component's `ComponentBox`
+  clips its view to the box bounds like any Android parent unless the element's explicit `overflow: "visible"`
+  (`.overflow_visible()`) lets it draw past the box. A `WebView` fills its color until its page first paints: `WebBox`
+  always clips its children. Do not clip a web view's canvas in `onDraw`: where nothing of it shows, HWUI still draws it,
+  and inside a layer (`opacity`, a sliding screen) the GL renderer's RenderThread crashes on the empty clip. A view its
+  parent clips is left out instead.
 - **Android's WebView finishes a page that failed too**: `onPageFinished` comes after `onReceivedError`, for the error page
   it shows. A page refused for its certificate gets no `onReceivedError` at all, only `onReceivedSslError` (which a
   page's images and frames call as well, without saying whose the URL is) and `onPageFinished` with the refused URL over

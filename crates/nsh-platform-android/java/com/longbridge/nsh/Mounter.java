@@ -2037,9 +2037,10 @@ final class Mounter {
         return Decor.of(v);
     }
 
-    /** The background color of {@code v}'s decor changed: a native component box tells its component. */
+    /** The background color of {@code v}'s decor changed: a native component box tells its component, a web view its page. */
     private static void filled(View v) {
         if (v instanceof ComponentBox) ((ComponentBox) v).filled();
+        else if (v instanceof WebBox) ((WebBox) v).setPageBackground(Decor.of(v).fill);
     }
 
     private void style(ByteBuffer b) {
@@ -2052,7 +2053,10 @@ final class Mounter {
         int[] borderColors = {b.getInt(), b.getInt(), b.getInt(), b.getInt()};
         int borderStyle = b.getInt();
         float opacity = b.getFloat();
-        boolean overflow = b.getInt() != 0;
+        // `overflow`: 0 unset, 1 hidden, 2 explicit visible (`encode.rs`).
+        int overflowMode = b.getInt();
+        boolean overflow = overflowMode == 1;
+        boolean overflowVisible = overflowMode == 2;
         Dynamic d = new Dynamic();
         d.tx = b.getFloat();
         d.ty = b.getFloat();
@@ -2108,6 +2112,7 @@ final class Mounter {
             // would leave the ripple clipped to the stale (pre-change) shape.
             rippleMaskDirty(id);
             decor.borderStyle = borderStyle;
+            if (decor.continuous != continuous) Box.piecesStale = true;
             decor.continuous = continuous;
             decor.originX = originXFraction ? originX : originX * density;
             decor.originXFraction = originXFraction;
@@ -2144,6 +2149,7 @@ final class Mounter {
         if (v instanceof Box) {
             // Interactive glass clips its content to its shape whatever `overflow` says, as on iOS and macOS.
             ((Box) v).setStyleClip(overflow || decor != null && decor.pressesGlass());
+            if (v instanceof ComponentBox) ((ComponentBox) v).setOverflowVisible(overflowVisible);
         } else if (v instanceof ScrollBox) {
             decor.clip(v, true);
         } else if (v instanceof TextBox || v instanceof InputBox) {
@@ -4409,6 +4415,9 @@ final class Mounter {
                 } else if (v instanceof ComponentBox && v.hasFocus()) {
                     // The box or the component's own view (`NshComponent.focus`).
                     releaseFocus(v);
+                } else if (v instanceof WebBox && v.hasFocus()) {
+                    hideKeyboardIn(v);
+                    releaseFocus(v);
                 } else if (modals.get(id) != null) {
                     // Blur whatever the dialog window has focused and hide its keyboard.
                     View window = v != null ? v.getRootView() : null;
@@ -5622,7 +5631,9 @@ final class Mounter {
         // A field not shown yet waits on its own and reports that wait
         // (`inputFocusWaits`), so a newer request or a blur ends it.
         if (v instanceof InputBox) ((InputBox) v).focus();
-        else focusManaged(id);
+        else if (v instanceof WebBox) {
+            if (Focusable.page(focusProps.get(id, -1), keyEnabled(id)) && !disabled(v)) ((WebBox) v).focusPage();
+        } else focusManaged(id);
     }
 
     /**
