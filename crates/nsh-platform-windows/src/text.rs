@@ -5991,12 +5991,14 @@ impl Painter<'_> {
             }
             #[cfg(test)]
             LINES_DRAWN.with(|n| n.set(n.get() + 1));
-            // Shift the whole line by one sub-pixel delta so its left edge
-            // lands on a whole device pixel without disturbing spacing between
-            // adjacent runs on the same line (font fallbacks, weight changes,
-            // or inline spans).
-            let line_left = ox + line.info.x.0;
-            let line_ox = ox + (self.snap_x(line_left) - line_left);
+            // Keep all runs on the same offset. During zoom, rounding the moving
+            // left edge shifts the whole line by a pixel while advances scale smoothly.
+            let line_ox = if self.transform.M11.abs() == 1.0 {
+                let line_left = ox + line.info.x.0;
+                ox + (self.snap_x(line_left) - line_left)
+            } else {
+                ox
+            };
             pieces.clear();
             for run in &layout.runs[line.runs.clone()] {
                 let baseline = self.snap_y(oy + run.baseline);
@@ -11662,7 +11664,7 @@ mod tests {
         for scale in [1.0f32, 1.5] {
             let w_px = (220.0 * scale).round() as u32;
             let h_px = (40.0 * scale).round() as u32;
-            let render_at = |m31: f32, m32: f32| -> Vec<u8> {
+            let render = |m11: f32, m31: f32, m32: f32| -> Vec<u8> {
                 let props = windows::Win32::Graphics::Direct2D::D2D1_BITMAP_PROPERTIES1 {
                     pixelFormat: windows::Win32::Graphics::Direct2D::Common::D2D1_PIXEL_FORMAT {
                         format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -11694,7 +11696,7 @@ mod tests {
                         .SetTextRenderingParams(rendering_params(HWND::default(), scale).as_ref());
                     gfx.dc.BeginDraw();
                     let transform = Matrix3x2 {
-                        M11: 1.0,
+                        M11: m11,
                         M12: 0.0,
                         M21: 0.0,
                         M22: 1.0,
@@ -11755,6 +11757,7 @@ mod tests {
             // device pixels: all must snap to the same pixel and yield identical pixels.
             let exact_m31 = (8.0f32 / scale) - line_x;
             let exact_m32 = (20.0f32 / scale) - baseline;
+            let render_at = |x, y| render(1.0, x, y);
             let a = render_at(exact_m31, exact_m32);
             let b = render_at(exact_m31, exact_m32 + 0.2 / scale);
             let c = render_at(exact_m31, exact_m32 - 0.2 / scale);
@@ -11764,6 +11767,23 @@ mod tests {
             assert_eq!(a, c, "scale={scale} -0.2px Y should snap identically");
             assert_eq!(a, dx_pos, "scale={scale} +0.2px X should snap identically");
             assert_eq!(a, dx_neg, "scale={scale} -0.2px X should snap identically");
+
+            // Scale about a point 249 pt to the right of the line origin.
+            // Straddle a half-pixel boundary with less than 0.04 px of motion.
+            let ink_center = |zoom: f32| {
+                let x = 8.5 / scale + (1.00135 - zoom) * 249.0 - zoom * line_x;
+                let pixels = render(zoom, x, exact_m32);
+                let mut weight = 0.0;
+                let mut moment = 0.0;
+                for (i, pixel) in pixels.chunks_exact(4).enumerate() {
+                    let ink = f64::from(255 - pixel[0]);
+                    weight += ink;
+                    moment += ink * (i % w_px as usize) as f64;
+                }
+                moment / weight
+            };
+            let shift = ink_center(1.0013) - ink_center(1.0014);
+            assert!(shift.abs() < 0.5, "scale={scale} ink shifted {shift} px");
         }
     }
 
