@@ -518,6 +518,10 @@ Things that were found the hard way. Read the section of the area you change bef
   there, and a curve without length is a line. The ends of a curve move straight, but its handles, from an end to a
   control point, turn by the shorter way from one direction to the other. One that points back at one end swings out of
   the box on the way, so there it gets no length.
+- **Edges of a path that lie on each other run opposite ways** (macOS too): off the pixel grid Core Animation draws a
+  line between two that run alike under the even-odd rule, and on the grid it leaves specks around curves. The outer and
+  the inner edge of a border lie on each other along a side without width (`outline::ring` in `nsh-platform-apple`).
+  `renderInContext:` draws neither the line nor the specks, so only a picture of the screen shows them.
 - **iOS, a side bar's safe area reaches past the bar**: a strip the device keeps along one side of the screen (a
   foldable's vertical bar) is an inset of the window, and `UINavigationController` passes that inset to the screens it
   shows without asking whether the stack still reaches the bar, so a stack laid out in a column well clear of it gives
