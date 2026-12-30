@@ -1593,6 +1593,12 @@ impl<C> LayoutTree<C> {
         self.restore_style(restyled);
     }
 
+    /// Whether the view that the boxes of `node` show has percentages of the
+    /// width around them ([`Self::fix_percentages`]).
+    pub(crate) fn has_shares(&self, node: NodeId) -> bool {
+        has_shares(&self.nodes[key(self.laid_out(node))].style)
+    }
+
     /// Lays the box of `node` out with its percentages of a width being of
     /// what the boxes it is in leave of `width`, the one around them all,
     /// until [`Self::restore_style`]. These boxes take their width from
@@ -1677,6 +1683,13 @@ impl<C> LayoutTree<C> {
         }
         // Both sides together are rounded once: two half pixels take one.
         let sides = |before: f32, after: f32, ratio: f32| {
+            let whole = |side: f32| {
+                let side = side * ratio;
+                side == side as i32 as f32
+            };
+            if whole(before) && whole(after) {
+                return (before, after);
+            }
             let first = super::text_measure::round(before, ratio);
             (
                 first,
@@ -1702,12 +1715,16 @@ impl<C> LayoutTree<C> {
     /// is then as large as the view it shows, without that one's margins.
     #[inline(never)]
     pub(crate) fn set_inline_margin(&mut self, node: NodeId, margin: InlineMargin) {
-        let mut layout = *self.unrounded_layout(node);
-        layout.margin = margin.kept;
-        if margin.inside {
-            layout.size = self.unrounded_layout(self.laid_out(node)).size;
+        let size = if margin.inside {
+            self.unrounded_layout(self.laid_out(node)).size
+        } else {
+            self.unrounded_layout(node).size
+        };
+        let layout = &mut self.nodes[key(node)].unrounded;
+        if layout.margin != margin.kept || layout.size != size {
+            (layout.margin, layout.size) = (margin.kept, size);
+            self.mark_stale(node);
         }
-        self.set_unrounded(node, layout);
     }
 
     /// Whether the maximum width of the box of `node` is a percentage that

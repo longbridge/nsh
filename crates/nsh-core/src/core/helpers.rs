@@ -651,6 +651,10 @@ pub(super) struct LaidOut {
     pub(super) shares: bool,
     /// The margins its style sets are others than its last layout had.
     pub(super) margins_changed: bool,
+    /// The width of its text from which on it is as it was laid out now, its
+    /// margins included: that of its content. Infinite where it is cut, or
+    /// takes a share of that width.
+    pub(super) needs: f32,
 }
 
 /// How an attachment stands in its line ([`Core::attachments_in_line`]).

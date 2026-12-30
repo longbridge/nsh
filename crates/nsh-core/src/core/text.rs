@@ -994,6 +994,7 @@ impl<M: TextEngine> Core<M> {
             .map(|r| std::mem::take(&mut r.attached))
             .unwrap_or_default();
         let mut unplaced = false;
+        let (mut need, mut stay) = (0.0f32, false);
         for &a in keys {
             let id = self.nodes[a as usize].id;
             let new = !old.contains(&id);
@@ -1010,7 +1011,7 @@ impl<M: TextEngine> Core<M> {
             let dirty = self.layout.dirty(layout);
             if dirty {
                 let before = self.layout.unrounded_layout(layout).margin;
-                self.layout_attachment(a, layout, width);
+                let mut laid = self.layout_attachment(a, layout, width);
                 let now = self.layout.unrounded_layout(layout).margin;
                 if now != before {
                     unplaced |= created;
@@ -1023,14 +1024,28 @@ impl<M: TextEngine> Core<M> {
                         && self.layout.style(l).size.width.is_auto()
                     {
                         self.text_cx(l).attachment_width = None;
-                        self.layout_attachment(a, layout, None);
+                        laid = self.layout_attachment(a, layout, None);
                     }
                 }
+                need = need.max(laid.needs);
+            } else if new {
+                // Laid out for another text, or for none.
+                need = f32::INFINITY;
+            } else {
+                stay = true;
             }
             if created && (dirty || new) {
                 // Its own frame follows the text; its subtree's now.
                 self.emit_attachment_frames(a, hidden);
             }
+        }
+        if let Some(l) = block_layout {
+            let cx = self.text_cx(l);
+            cx.attachments_need = if stay {
+                need.max(cx.attachments_need)
+            } else {
+                need
+            };
         }
         // Views that left the block and were not moved natively elsewhere.
         for id in old {
@@ -1064,6 +1079,12 @@ impl<M: TextEngine> Core<M> {
         let Some(l) = self.nodes[key as usize].layout else {
             return false;
         };
+        let cx = self.text_cx(l);
+        if cx.attachments_need <= width {
+            // They fit as they are.
+            cx.attachment_width = Some(width);
+            return false;
+        }
         let fitted = self.attachments_fitted.contains(&key);
         let cx = self.text_cx(l);
         if fitted {
@@ -1086,7 +1107,7 @@ impl<M: TextEngine> Core<M> {
             .map(|r| std::mem::take(&mut r.attached))
             .unwrap_or_default();
         let ratio = self.frame_ratio();
-        let (mut resized, mut moved) = (false, false);
+        let (mut resized, mut moved, mut need) = (false, false, 0.0f32);
         for &id in &attached {
             let Ok(a) = self.key(id) else { continue };
             let Some(layout) = self.nodes[a as usize].layout else {
@@ -1095,6 +1116,7 @@ impl<M: TextEngine> Core<M> {
             let placed = |l: &taffy::Layout| (l.location, l.size);
             let before = placed(self.layout.unrounded_layout(layout));
             let laid = self.layout_attachment(a, layout, Some(width));
+            need = need.max(laid.needs);
             let now = placed(self.layout.unrounded_layout(layout));
             let size = |(at, size)| rounded_size(at, size, ratio);
             if laid.margins_changed || now != before && size(now) != size(before) {
@@ -1110,6 +1132,7 @@ impl<M: TextEngine> Core<M> {
             }
         }
         self.nodes[key as usize].set_rare(attached, |r| &mut r.attached);
+        self.text_cx(l).attachments_need = need;
         resized = resized || moved && self.baselines_moved(key, l);
         if resized {
             // Mounted also where the text comes out equal, as when a view gives
@@ -1146,13 +1169,17 @@ impl<M: TextEngine> Core<M> {
     fn layout_attachment(&mut self, key: Key, layout: LayoutId, width: Option<f32>) -> LaidOut {
         use taffy::MaybeResolve;
 
-        let (mut held, mut restyled) = (false, None);
-        if let Some(width) = width
-            && let Some(content) = self.attachment_content(key)
+        let (mut held, mut percent, mut restyled) = (false, false, None);
+        if let Some(content) = self.attachment_content(key)
             && let Some(content) = self.nodes[content as usize].layout
         {
-            held = self.layout.has_percent_maximum(content);
-            restyled = self.layout.fix_percentages(content, width);
+            percent = self.layout.has_shares(content);
+            if let Some(width) = width {
+                held = self.layout.has_percent_maximum(content);
+                if percent {
+                    restyled = self.layout.fix_percentages(content, width);
+                }
+            }
         }
         // Looked up once: every text with views in it comes here.
         let inline = self.layout.inline_box(layout);
@@ -1166,13 +1193,15 @@ impl<M: TextEngine> Core<M> {
             // maximum of 100% of its own.
             .or(width.filter(|_| held))
             .map(|w| w.max(0.0));
-        let fits = inline.style.size.width.is_auto() && (width.is_some() || max_w.is_some());
+        let auto = inline.style.size.width.is_auto();
+        let fits = auto && (width.is_some() || max_w.is_some());
         // Few have margins.
         let margins = inline.has_margin.then(|| {
             let before = self.layout.unrounded_layout(layout).margin;
             (before, self.inline_margin(layout, width))
         });
-        if !fits || !self.fit_attachment_box(layout, width, margins.map(|m| m.1), max_w) {
+        let fitted = fits && self.fit_attachment_box(layout, width, margins.map(|m| m.1), max_w);
+        if !fitted {
             // It takes all that its margins leave: those its line keeps, where
             // the layout takes them between pixels.
             let space = match margins {
@@ -1193,7 +1222,17 @@ impl<M: TextEngine> Core<M> {
             }
             None => reads_width,
         };
+        let mut needs = f32::INFINITY;
+        if auto && !shares && !percent && (fitted || width.is_none()) {
+            let margin_x = margins.map_or(0.0, |(_, now)| now.kept.horizontal_axis_sum());
+            let own = self.layout.unrounded_layout(layout).size.width + margin_x;
+            // At a maximum that may be what the text left it, it may be cut.
+            if max_w.is_none() || width.is_none_or(|w| own < w) {
+                needs = own;
+            }
+        }
         LaidOut {
+            needs,
             shares,
             margins_changed: margins.is_some_and(|(before, now)| before != now.kept),
         }
