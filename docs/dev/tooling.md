@@ -1571,7 +1571,10 @@ Builds that link nothing of the app's own (`rust_app.rs`):
   `.rmeta` extern hashes), source/dep-info file SHA-256s (normalizing `OUT_DIR`-included generated files), and
   `# env-dep:` variables, restoring blobs via `fs::copy` (APFS copy-on-write on macOS). New projects and sibling
   workspaces (`.nsh/rust` vs `.nsh/rust-describe`) reuse `nsh-core`, `nsh-base`, `nsh-platform-*`, and all 250+
-  dependencies without recompiling them while preserving `<app>/target`.
+  dependencies without recompiling them while preserving `<app>/target`. Every version of NSH and every edit of a
+  library crate adds outputs. After a build, `rustc_cache::trim` checks their size, unless none was stored since the
+  last time (then the file `trimmed` is in the cache): above 10 GB (sccache's default) it deletes the entries used
+  longest ago (a hit sets its entry's modification time), down to three quarters of that.
 
 `nsh check` does not `cargo check` nshm (only `nsh.json`'s crates outside `~/.nsh/nshms`). Not yet: a registry of TSX nshm, prebuilt
 binaries, cleaning old versions, per-target support checks and an OTA check of the shell's linked modules.
