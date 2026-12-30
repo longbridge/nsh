@@ -2278,11 +2278,10 @@ fn frames_of(props: PartedProps, days: &[&str]) -> String {
         .join(", ")
 }
 
-/// What `main` laid out before the rows became grid tracks: the app's
-/// classes that take over the rows' layout (`flex` on a row or the body,
-/// `flex-none` on an item or a month, a width of the items' own, gaps)
-/// lay the parts out as they did, in a calendar 350 wide and in one that
-/// takes its content's width.
+/// The app's classes that take over the rows' layout (`flex` on a row or
+/// the body, `flex-none` on an item or a month, a width of the items' own,
+/// gaps) lay the parts out as `main` does, in a calendar 350 wide and in
+/// one that takes its content's width.
 #[test]
 fn the_apps_classes_lay_the_parts_out_as_before() {
     let base = PartedProps {

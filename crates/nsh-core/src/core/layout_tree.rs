@@ -2099,18 +2099,20 @@ where
     }
     let insets = style.padding.resolve_or_zero(of.width, none)
         + style.border.resolve_or_zero(of.width, none);
+    // The scroll bars' gutters, as Taffy reserves them: a vertical bar's
+    // across the width, a horizontal one's across the height.
+    let gutter = |overflow| match overflow {
+        Overflow::Scroll => style.scrollbar_width,
+        _ => 0.0,
+    };
+    let (width_insets, height_insets) = (
+        insets.left + insets.right + gutter(style.overflow.y),
+        insets.top + insets.bottom + gutter(style.overflow.x),
+    );
     let (main_insets, cross_insets, cross_space) = if vertical {
-        (
-            insets.top + insets.bottom,
-            insets.left + insets.right,
-            inputs.available_space.width,
-        )
+        (height_insets, width_insets, inputs.available_space.width)
     } else {
-        (
-            insets.left + insets.right,
-            insets.top + insets.bottom,
-            inputs.available_space.height,
-        )
+        (width_insets, height_insets, inputs.available_space.height)
     };
     let shares = Shares {
         node,
@@ -4429,6 +4431,45 @@ mod tests {
             ..Style::DEFAULT
         };
         assert_eq!(size_in(row, item), (25.0, 50.0));
+    }
+
+    /// A marked row's scroll bar takes its gutter beside the items' shares.
+    #[test]
+    fn a_marked_row_keeps_its_scroll_bars_gutter() {
+        let mut tree = LayoutTree::<()>::with_capacity(0);
+        let share = |min: f32| Style {
+            flex_grow: 1.0,
+            flex_basis: Dimension::length(0.0),
+            min_size: Size {
+                width: LengthPercentageAuto::length(min),
+                height: LengthPercentageAuto::auto(),
+            },
+            ..Style::DEFAULT
+        };
+        let items = [tree.new_leaf(share(20.0)), tree.new_leaf(share(30.0))];
+        let row = Style {
+            display: Display::Flex,
+            overflow: Point {
+                x: Overflow::Hidden,
+                y: Overflow::Scroll,
+            },
+            scrollbar_width: 10.0,
+            ..Style::DEFAULT
+        };
+        let root = tree.new_with_children(row, &items);
+        assert!(tree.set_flex_fraction(root, true));
+        let space = Size {
+            width: AvailableSpace::MaxContent,
+            height: AvailableSpace::MaxContent,
+        };
+        tree.compute_layout_with_measure(root, space, |input, _, _, style, _| {
+            taffy::compute_leaf_layout(input, style, |_, _| 0.0, |_, _| Size::ZERO)
+        });
+        let width = |node| tree.unrounded_layout(node).size.width;
+        assert_eq!(
+            (width(root), width(items[0]), width(items[1])),
+            (70.0, 30.0, 30.0)
+        );
     }
 
     #[test]
