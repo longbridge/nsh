@@ -1139,16 +1139,13 @@ final class Mounter {
 
     /** What curve 5 follows (`LayoutCurve::Keyboard`). */
     final KeyboardMotion keyboardMotion = new KeyboardMotion();
-    /** The window's view that {@link #keyboardMotion} was told to, and the height its insets had since, 0 as it goes. */
+    /** The app's view while {@link #keyboardMotion} is told to it, and the height its insets had since, 0 as it goes. */
     View keyboardMotionIn;
     int keyboardComing;
     /** Whether {@link #keyboardHeight} kept to that height: the insets count again once the motion ended. */
     boolean keyboardDoubted;
 
-    /**
-     * The motion that {@code in} was told of ended, or nothing tells it of the end: it leaves its window. Another
-     * window's goes on.
-     */
+    /** The motion that {@code in} was told of ended, or nothing tells it of the end: it leaves its window. */
     void keyboardMotionEnds(View in) {
         if (in != keyboardMotionIn) return;
         keyboardMotionIn = null;
@@ -3707,12 +3704,6 @@ final class Mounter {
             if (s.preventsBack() || s.canPop()) return s;
         }
         return null;
-    }
-
-    /** Whether a dialog's window has the focus, and with it the keyboard. */
-    boolean modalFocused() {
-        for (ModalHost m : shownModals) if (m.focused()) return true;
-        return false;
     }
 
     /** A modal closed itself (`closeOnEscape`): the back button no longer goes to it. */

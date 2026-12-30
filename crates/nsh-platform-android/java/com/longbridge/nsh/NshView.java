@@ -176,11 +176,6 @@ public class NshView extends FrameLayout {
             if (handle != 0) Native.keyReset(handle);
         } else {
             focusForKeyboard();
-            // A keyboard still up is this window's from now on.
-            if (modalKeyboardHeld) {
-                modalKeyboardHeld = false;
-                publishEnvironment(getRootWindowInsets());
-            }
         }
     }
 
@@ -1168,13 +1163,12 @@ public class NshView extends FrameLayout {
 
     private float keyboard;
     /**
-     * The keyboard height a modal reported, in pixels, or 0 when none holds it. A dialog is its own window, and the
-     * system tells it alone how the keyboard it raised moves, so the modal reports it and this stands in for the
-     * activity's until the dialog closes.
+     * The keyboard height a modal reported, in pixels, or 0 when none holds it. A dialog is its own window: from
+     * Android 11 on the activity's insets never see the keyboard that window raised (before, the keyboard is in the
+     * insets of every window it covers), so the modal reports it and this stands in for the activity's until the
+     * dialog closes.
      */
     private float modalKeyboard;
-    /** This window's insets had the keyboard of a dialog, which was left to the dialog to report. */
-    private boolean modalKeyboardHeld;
     /**
      * Whether the app is in use (`lifecycle()`): 0 active, 1 inactive (visible without the focus), 2 background. Its
      * activity's state ({@link #activityLifecycle}), inactive too while none of the app's windows has the focus
@@ -1307,14 +1301,9 @@ public class NshView extends FrameLayout {
             // bottom safe area under it included).
             ime = Math.min(getHeight(), Math.max(0, keyboardBottom - gapBottom));
         }
-        // The keyboard a dialog raises is in this window's insets too, and may be there before the dialog hears of it
-        // and of its motion (Android 11 on): what makes room for it would start without the keyboard's curve.
-        if (Build.VERSION.SDK_INT >= 30 && ime > keyboard && mounter.modalFocused()) {
-            ime = keyboard;
-            modalKeyboardHeld = true;
-        }
-        // A modal holding the keyboard owns the inset: what this window's insets
-        // say meanwhile may take the app's fields back under the keys.
+        // A modal holding the keyboard owns the inset: from Android 11 on this
+        // window's own ime is zero while a dialog has the focus, and reporting
+        // that would take the app's fields back under the keys.
         boolean settle = false;
         if (modalKeyboard == 0 && ime != keyboard) {
             keyboard = ime;
@@ -1411,8 +1400,8 @@ public class NshView extends FrameLayout {
     /**
      * A modal window's keyboard height, in pixels (0 when its keyboard went away).
      *
-     * A dialog owns its own window and its own insets, and the keyboard that window raised is not the activity's to
-     * report. The modal reports it here, and the environment carries it while the dialog is up;
+     * A dialog owns its own window and its own insets, so from Android 11 on the activity never learns about the
+     * keyboard that window raised. The modal reports it here, and the environment carries it while the dialog is up;
      * {@link #keyboardFromModal}(0) hands the inset back to the activity.
      */
     void keyboardFromModal(int px) {

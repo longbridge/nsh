@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build and run the dialog keyboard regression (what makes room for the keyboard, moving with it) against the local dev runtime."""
+"""Build and run the page keyboard regression (what makes room for the keyboard, moving with it) against the local dev runtime."""
 import os
 from pathlib import Path
 import subprocess
@@ -8,7 +8,7 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[4]
 SDK = Path(os.environ.get("ANDROID_HOME") or os.environ["ANDROID_SDK_ROOT"])
 TOOLS = sorted((SDK / "build-tools").iterdir())[-1]
-OUT = ROOT / ".nsh" / "android-dialog-keyboard"
+OUT = ROOT / ".nsh" / "android-page-keyboard"
 TARGET = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target"))
 RUNTIME = TARGET / "android" / "debug-dev"
 JAVA = Path(os.environ["JAVA_HOME"]) / "bin" if "JAVA_HOME" in os.environ else None
@@ -26,7 +26,7 @@ OUT.mkdir(parents=True, exist_ok=True)
 (OUT / "classes").mkdir(exist_ok=True)
 (OUT / "dex").mkdir(exist_ok=True)
 android_jar = SDK / "platforms" / "android-35" / "android.jar"
-source = Path(__file__).resolve().parent.parent / "java" / "com" / "longbridge" / "nsh" / "DialogKeyboardRegression.java"
+source = Path(__file__).resolve().parent.parent / "java" / "com" / "longbridge" / "nsh" / "PageKeyboardRegression.java"
 run(TARGET / "debug" / "nsh", "build", Path(__file__).with_name("App.tsx"), "--out", OUT / "app")
 run(jdk("javac"), "--release", "17", "-encoding", "UTF-8", "-cp", os.pathsep.join(map(str, [android_jar, RUNTIME / "classes.jar"])), "-d", OUT / "classes", source)
 run(jdk("jar"), "cf", OUT / "tests.jar", "-C", OUT / "classes", ".")
@@ -48,9 +48,9 @@ if os.environ.get("ANDROID_SERIAL"):
     adb += ["-s", os.environ["ANDROID_SERIAL"]]
 run(*adb, "install", "-r", "-t", OUT / "test.apk")
 try:
-    result = run(*adb, "shell", "am", "instrument", "-w", "-r", "com.longbridge.nsh.keyboardchecks/com.longbridge.nsh.DialogKeyboardRegression", capture_output=True, text=True)
+    result = run(*adb, "shell", "am", "instrument", "-w", "-r", "com.longbridge.nsh.keyboardchecks/com.longbridge.nsh.PageKeyboardRegression", capture_output=True, text=True)
 finally:
     run(*adb, "uninstall", "com.longbridge.nsh.keyboardchecks")
 print(result.stdout)
-if "DialogKeyboardRegression: PASS" not in result.stdout or "INSTRUMENTATION_CODE: -1" not in result.stdout:
-    raise SystemExit("Dialog keyboard regression failed")
+if "PageKeyboardRegression: PASS" not in result.stdout or "INSTRUMENTATION_CODE: -1" not in result.stdout:
+    raise SystemExit("Page keyboard regression failed")

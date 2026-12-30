@@ -1200,13 +1200,13 @@ Things that were found the hard way. Read the section of the area you change bef
 - **Android, what follows the keyboard is put where it is, frame by frame** (`KeyboardMotion`, Android 11+). The curve and
   duration a `WindowInsetsAnimation` reports are not enough: `onPrepare` comes a frame or more before the keyboard moves,
   its first frames may both show the start, and some systems move it differently from what they report (a vivo phone with
-  Android 17 says 285 ms and takes about 430). The system tells of the motion only to the window the keyboard is over, so
-  `ModalHost` listens in its own. The activity's window under a dialog hears nothing of the motion, but does get that
-  keyboard in its insets, and first: `NshView` leaves it to the dialog to report. A keyboard shown again may move twice:
-  the system reports its height as 0 halfway up, cancels the motion and starts it over. `Mounter.keyboardHeight` keeps to
-  the height until that motion ended, and what followed the first waits for the second. A view that leaves its window hears
-  no `onEnd`: `Mounter.keyboardMotionEnds` stands in for it. `tests/dialog-keyboard/run.py`
-  compares every frame, in a sheet and in a page, on a device or emulator with a docked keyboard.
+  Android 17 says 285 ms and takes about 430). A dialog's window (`ModalHost`) has no `WindowInsetsAnimation.Callback`:
+  once a window has one, even an empty one, the system moves its keyboard on the main thread (19 to 51% more main thread
+  time per motion of a sheet's). So a sheet goes by the curve, and may be apart from its keyboard for a moment. A keyboard
+  shown again may move twice: the system reports its height as 0 halfway up, cancels the motion and starts it over.
+  `Mounter.keyboardHeight` keeps to the height until that motion ended, and what followed the first waits for the second. A
+  view that leaves its window hears no `onEnd`: `Mounter.keyboardMotionEnds` stands in for it. `tests/page-keyboard/run.py`
+  compares every frame on a device or emulator with a docked keyboard.
 - **Android, `keyboardDismissMode="interactive"`** (`KeyboardDrag.java`, Android 11+): `ScrollBox` takes the keyboard with
   `controlWindowInsetsAnimation` when the finger comes to its top edge, sets its height to the finger's on each move and
   finishes it on release. The system hands it over asynchronously, so the finger may have lifted before `onReady`, and takes

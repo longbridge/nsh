@@ -1,22 +1,21 @@
 package com.longbridge.nsh;
 
 import android.annotation.TargetApi;
-import android.view.View;
 import android.view.WindowInsets;
 import android.view.WindowInsetsAnimation;
 import java.util.List;
 
 /**
  * The keyboard's motion for Android 11+ (only loaded there, so that
- * {@code NshView} verifies without these types on older versions). The
- * system tells it to the window the keyboard is over alone: the app's, or a
- * dialog's ({@link ModalHost}).
+ * {@code NshView} verifies without these types on older versions). For the
+ * app's window alone: a dialog's ({@link ModalHost}) has a keyboard of its own,
+ * which the system moves on the main thread once anything there listens.
  */
 @TargetApi(30)
 final class KeyboardAnimation {
     private KeyboardAnimation() {}
 
-    static void install(View view, Mounter mounter) {
+    static void install(NshView view, Mounter mounter) {
         view.setWindowInsetsAnimationCallback(new WindowInsetsAnimation.Callback(
                 WindowInsetsAnimation.Callback.DISPATCH_MODE_CONTINUE_ON_SUBTREE) {
             /** The motion {@code mounter} was told of. */
@@ -34,8 +33,8 @@ final class KeyboardAnimation {
                 // last timed move's curve and duration stay: an animator
                 // given -1 throws.
                 if (animation.getDurationMillis() < 0) return;
-                mounter.host.keyboardDuration = animation.getDurationMillis();
-                mounter.keyboardMotion.prepare(animation.getInterpolator(), mounter.host.keyboardDuration);
+                view.keyboardDuration = animation.getDurationMillis();
+                mounter.keyboardMotion.prepare(animation.getInterpolator(), view.keyboardDuration);
                 moving = animation;
                 mounter.keyboardMotionIn = view;
                 mounter.keyboardComing = 0;
