@@ -1,5 +1,7 @@
 //! What the keys with no text and pastes send, as xterm sends them.
 
+use std::sync::OnceLock;
+
 use super::TerminalModes;
 
 /// The bytes of a bound key.
@@ -183,6 +185,13 @@ pub(super) fn bindings(apple: bool) -> Vec<(String, KeyBytes)> {
         out.extend(('a'..='z').map(|c| (format!("alt+{c}"), Meta(c))));
     }
     out
+}
+
+/// [`bindings`], made once: a terminal binds them each time it takes the
+/// focus.
+pub(super) fn shared_bindings(apple: bool) -> &'static [(String, KeyBytes)] {
+    static BINDINGS: [OnceLock<Vec<(String, KeyBytes)>>; 2] = [const { OnceLock::new() }; 2];
+    BINDINGS[usize::from(apple)].get_or_init(|| bindings(apple))
 }
 
 /// Bracketed paste's markers (mode 2004): the program reads what is
