@@ -43,9 +43,10 @@ pub(super) struct UiScaleState {
     /// An app's node -> the node bound in its place.
     proxies: FxHashMap<animation::NodeId, animation::NodeId>,
     /// The commit the last change came after (`MeasureCache::commit_seq`)
-    /// and the scroll commands it queued ([`Core::keep_scrolled`]): another
-    /// change before the next commit replaces them.
-    kept: (u64, Vec<(NodeId, Command)>),
+    /// and how many scroll commands it queued before all others
+    /// ([`Core::keep_scrolled`]): another change before the next commit
+    /// replaces them.
+    kept: (u64, usize),
 }
 
 impl<M: TextEngine> Core<M> {
@@ -112,9 +113,12 @@ impl<M: TextEngine> Core<M> {
             _ => offset,
         };
         let turn = self.measure_cache.commit_seq;
-        let (before, earlier) = std::mem::take(&mut self.ui_scaled.kept);
+        // Those of an earlier change of this turn are the first still.
+        let (before, count) = self.ui_scaled.kept;
+        if before == turn {
+            self.commands.drain(..count);
+        }
         let mut kept = Vec::new();
-        let mut first = Vec::new();
         for (_, n) in self.nodes.iter_mut() {
             if !n.created || n.kind != Kind::Scroll || n.list.as_ref().is_some_and(|l| l.pinned()) {
                 continue;
@@ -122,42 +126,22 @@ impl<M: TextEngine> Core<M> {
             let Some(scroll) = n.scroll.as_mut() else {
                 continue;
             };
-            // Kept here too: the platform reports nothing where it does not
-            // move.
-            let inset = scroll.behavior.content_inset;
-            let (x, y) = (
-                at(scroll.offset.0, inset.left),
-                at(scroll.offset.1, inset.top),
-            );
-            scroll.offset = (x, y);
+            let (x, y) = scroll.offset;
             if x == 0.0 && y == 0.0 {
                 continue;
             }
-            let to = Command::ScrollTo {
-                x: Points(x),
-                y: Points(y),
-                animated: false,
-            };
-            let queued = earlier
-                .iter()
-                .filter(|_| before == turn)
-                .find(|(id, _)| *id == n.id)
-                .and_then(|e| self.commands.iter_mut().find(|c| *c == e));
-            match queued {
-                Some(queued) => queued.1 = to.clone(),
-                None => {
-                    // The list's queued keys go by their place among its
-                    // commands.
-                    if let Some(list) = n.list.as_mut() {
-                        list.key_scrolls.iter_mut().for_each(|at| *at += 1);
-                    }
-                    first.push((n.id, to.clone()));
-                }
-            }
-            kept.push((n.id, to));
+            // Kept here too: the platform reports nothing where it does not
+            // move.
+            let inset = scroll.behavior.content_inset;
+            let (x, y) = (at(x, inset.left), at(y, inset.top));
+            scroll.offset = (x, y);
+            let (x, y) = (Points(x), Points(y));
+            let animated = false;
+            kept.push((n.id, Command::ScrollTo { x, y, animated }));
         }
-        self.commands.splice(0..0, first);
-        self.ui_scaled.kept = (turn, kept);
+        self.ui_scaled.kept = (turn, kept.len());
+        kept.append(&mut self.commands);
+        self.commands = kept;
     }
 
     /// Converts the batch about to leave the core to the platform's points
