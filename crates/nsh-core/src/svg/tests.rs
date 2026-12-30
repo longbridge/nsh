@@ -2551,3 +2551,47 @@ mod as_drawing {
         assert!(stored > 1 << 20, "{stored}");
     }
 }
+
+/// The text of what [`is_tiny`] tells to have few references is not walked
+/// through, which would find nothing.
+#[test]
+fn svg_text_of_tiny_documents_is_not_walked() {
+    let mut seen = [0; 2];
+    for (deep, inner, wide) in [
+        (1, 1, 1),
+        (4, 4, 0),
+        (20, 20, 9),
+        (100, 1, 0),
+        (170, 170, 0),
+        (174, 174, 0),
+        (340, 1, 0),
+        (400, 1, 0),
+    ] {
+        for refers in [false, true] {
+            let url = if refers {
+                " mask='url(#m)' fill='url(#m)'"
+            } else {
+                ""
+            };
+            let text = format!(
+                "<svg xmlns='{SVG_NS}'><mask id='m' fill='url(#m)'>{}{}</mask>{}{}{}</svg>",
+                "<g>".repeat(inner),
+                "</g>".repeat(inner),
+                format!("<g{url}>").repeat(deep),
+                "<path mask='url(#m)'/>".repeat(wide),
+                "</g>".repeat(deep),
+            );
+            let doc = xml_checked(&text).unwrap();
+            let mut sheets = matching::Sheets::default();
+            let references = References::of(&doc, &mut sheets, None);
+            assert_eq!(references.plain_resources(), Some(1));
+            let tiny = is_tiny(&doc);
+            seen[usize::from(tiny)] += 1;
+            if tiny {
+                let walked = walk_text(&doc, &sheets, references);
+                assert!(matches!(walked, Ok(false)), "{deep} {inner} {wide}");
+            }
+        }
+    }
+    assert!(seen.iter().all(|seen| *seen > 2), "{seen:?}");
+}

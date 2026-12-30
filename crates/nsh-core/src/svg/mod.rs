@@ -43,6 +43,30 @@ use resvg::{tiny_skia, usvg};
 
 use crate::geometry::{DevicePixels, Points, Size};
 
+/// Makes a function `$name` that calls `$inner` with what the processor has: of
+/// x86-64 only 16 bytes at a time are certain, and nearly all have 32, which takes
+/// half as many instructions or fewer. `$inner` has to be inlined, with all in it
+/// that goes through many bytes.
+macro_rules! with_avx2 {
+    ($name:ident, $inner:ident($($arg:ident: $type:ty),*) -> $result:ty) => {
+        #[inline(always)]
+        fn $name($($arg: $type),*) -> $result {
+            #[cfg(target_arch = "x86_64")]
+            #[target_feature(enable = "avx2")]
+            fn wide($($arg: $type),*) -> $result {
+                $inner($($arg),*)
+            }
+
+            #[cfg(target_arch = "x86_64")]
+            if is_x86_feature_detected!("avx2") {
+                // SAFETY: the processor has it.
+                return unsafe { wide($($arg),*) };
+            }
+            $inner($($arg),*)
+        }
+    };
+}
+
 mod arcs;
 mod drawing;
 #[cfg(not(target_arch = "wasm32"))]
@@ -545,6 +569,15 @@ fn check_references<'a, 'input>(
         Some(1) if sheets.styles.is_empty() && is_tiny(doc) => return Ok(false),
         _ => {}
     }
+    walk_text(doc, sheets, references)
+}
+
+/// Goes through what is drawn, with each reference to it.
+fn walk_text<'a, 'input>(
+    doc: &'a roxmltree::Document<'input>,
+    sheets: &matching::Sheets<'a, 'input>,
+    references: References<'a, 'input>,
+) -> Result<bool, Error> {
     let mut scan = TextScan {
         references,
         visiting: Vec::new(),
@@ -576,11 +609,27 @@ fn is_small(doc: &roxmltree::Document<'_>) -> bool {
 fn is_tiny(doc: &roxmltree::Document<'_>) -> bool {
     let text = doc.input_text();
     let count = doc.descendants().len();
+    // An element may inherit all references, and each leads to all elements at most.
+    let is_few = |references: usize| {
+        let visits = count.saturating_mul(count).saturating_mul(1 + references);
+        visits <= layers::MAX_VISITS as usize / 8
+    };
     // An entity could hold any number of references. Without one, a reference
-    // takes six bytes at least, and an element may inherit all of them. A
-    // resource that refers to itself is cut there.
-    let references = count * (text.len() / 6);
-    text.starts_with("<svg") && count.saturating_mul(references) <= layers::MAX_VISITS as usize / 8
+    // takes six bytes at least, one of them a `#`. A resource that refers to itself
+    // is cut there, so nothing is more than about twice as deep as there are nodes.
+    text.starts_with("<svg")
+        && is_few(0)
+        && (is_few(text.len() / 6) || (text.len() <= 64 << 10 && is_few(hashes(text))))
+}
+
+/// How many `#` are in `text`. The compiler makes a few instructions of each part.
+fn hashes(text: &str) -> usize {
+    let parts = text.as_bytes().chunks(128);
+    let count = |part: &[u8]| {
+        part.iter()
+            .fold(0, |sum, byte| sum + u8::from(*byte == b'#'))
+    };
+    parts.map(|part| usize::from(count(part))).sum()
 }
 
 /// The most steps [`check_text`] takes: nodes of any kind (comments and text

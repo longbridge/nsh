@@ -6,7 +6,7 @@ use std::{cell::OnceCell, f64::consts::PI};
 
 use resvg::usvg::{
     self,
-    roxmltree::{Document, Node},
+    roxmltree::{Attribute, Document, Node},
 };
 use svgtypes::{FontShorthand, Length, LengthUnit, PathParser, PathSegment, ViewBox};
 
@@ -29,28 +29,90 @@ const MANY_SHORT: usize = 256 << 10;
 const MANY_LONG: usize = 4 << 10;
 
 /// In data of more bytes than this, the arcs are read before the rest is looked
-/// at, if there are no more than so many.
-const LONG: usize = 8 << 10;
+/// at, as long as there are no more than so many, and one for so many bytes.
+const LONG: usize = 32 << 10;
 const FEW: usize = 8;
+const APART: usize = 512;
 
 /// The bytes that [`scan`] ends with a whole lot of.
 const LOT: usize = 64;
 
-/// Ors what `look` returns for parts of `data`, each of as many bytes as the
-/// compiler makes the most of: a number of lots, or one, and the `LAST - LOT`
-/// bytes after it. So `look` sees that many bytes and one more in a row wherever
-/// they are. Short data has zeros after it.
-#[inline(always)]
-fn scan<const LAST: usize>(data: &[u8], look: impl Fn(&[u8]) -> u8) -> u8 {
-    let Some(last) = data.last_chunk::<LAST>() else {
-        let mut last = [0; LAST];
-        last[..data.len()].copy_from_slice(data);
-        return look(&last);
-    };
-    let more = LAST - LOT;
-    let lots = (data.len() - more) / LOT * LOT;
-    look(&data[..lots + more]) | look(last)
+/// A lot, and the most bytes that are looked at together after the first of them.
+const PADDED: usize = LOT + 8;
+
+/// Path data, and if it is shorter than [`PADDED`] also with zeros after it. It is
+/// copied once for all looks at it: the processor waits for a copy to be read.
+#[derive(Clone, Copy)]
+struct Data<'a> {
+    bytes: &'a [u8],
+    padded: Option<&'a [u8; PADDED]>,
 }
+
+impl<'a> Data<'a> {
+    #[inline(always)]
+    fn new(bytes: &'a [u8], padded: &'a mut [u8; PADDED]) -> Self {
+        if bytes.len() >= PADDED {
+            return Self {
+                bytes,
+                padded: None,
+            };
+        }
+        padded[..bytes.len()].copy_from_slice(bytes);
+        Self {
+            bytes,
+            padded: Some(padded),
+        }
+    }
+
+    /// The `LONG` bytes from `at` on, which goes on by four lots. None if there are
+    /// fewer.
+    #[inline(always)]
+    fn long<const LONG: usize>(&self, at: &mut usize) -> Option<&'a [u8; LONG]> {
+        let part = self.bytes.get(*at..)?.first_chunk()?;
+        *at += 4 * LOT;
+        Some(part)
+    }
+
+    /// The `SHORT` bytes from `at` on, which goes on by a lot. The last ones reach
+    /// back for as many, or have the zeros too. None after them.
+    #[inline(always)]
+    fn short<const SHORT: usize>(&self, at: &mut usize) -> Option<&'a [u8; SHORT]> {
+        let (start, length) = (*at, self.bytes.len());
+        if start >= length {
+            return None;
+        }
+        *at += LOT;
+        match self.padded {
+            Some(padded) => padded[start.min(PADDED - SHORT)..].first_chunk(),
+            None => self.bytes[start.min(length - SHORT)..].first_chunk(),
+        }
+    }
+}
+
+/// Ors `$look` for all parts of `$data`: a number of lots, and the `$more` bytes after
+/// them, so one of the parts has that many bytes and one more in a row wherever they
+/// are.
+///
+/// It is made for four lots and for one. The compiler knows both lengths, so there is
+/// no code for a rest, which would take most of the time for short data. A closure
+/// it may leave a function of its own, which is without AVX2.
+macro_rules! scan {
+    ($data:expr, $more:literal, |$part:ident| $look:expr) => {
+        scan!($data, { 4 * LOT + $more }, { LOT + $more }, |$part| $look)
+    };
+    ($data:expr, $long:expr, $short:expr, |$part:ident| $look:expr) => {{
+        let (mut found, mut at) = (0, 0);
+        while let Some($part) = $data.long::<$long>(&mut at) {
+            found |= $look;
+        }
+        while let Some($part) = $data.short::<$short>(&mut at) {
+            found |= $look;
+        }
+        found
+    }};
+}
+
+with_avx2!(look_at_most, look_at(bytes: &[u8]) -> bool);
 
 /// What the arcs of a document tell of their radii: those in the data of a path,
 /// and of a circle, an ellipse or a rectangle with round corners.
@@ -62,18 +124,16 @@ pub(super) struct Arcs {
 }
 
 impl Arcs {
-    /// Takes the next attribute of the document, which `node` has.
+    /// Takes the next attribute of an element that has `curves`.
     #[inline(always)]
-    pub(super) fn add(&mut self, node: &Node<'_, '_>, name: &str, value: &str) {
-        match name {
-            "d" | "path" => {
-                let is_path = || matches!(node.tag_name().name(), "path" | "textPath");
-                if !self.are_large && may_be_large(value) && is_path() {
-                    self.are_large = has_large_arc(value);
-                }
+    pub(super) fn add(&mut self, curves: Curves, attribute: &Attribute<'_, '_>) {
+        match (curves, attribute.name()) {
+            (Curves::Path, "d" | "path") => {
+                let data = attribute.value();
+                self.are_large = self.are_large || (may_be_large(data) && has_large_arc(data));
             }
-            "r" | "rx" | "ry" if !is_plain_radius(value) && is_shape(node) => {
-                self.radii.add(value);
+            (Curves::Shape, "r" | "rx" | "ry") if !is_plain_radius(attribute.value()) => {
+                self.radii.add(attribute.value());
             }
             _ => {}
         }
@@ -88,8 +148,29 @@ impl Arcs {
     }
 }
 
+/// What an element has its curves from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Curves {
+    /// Path data.
+    Path,
+    /// Its radii.
+    Shape,
+}
+
+impl Curves {
+    /// None for an element that has none.
+    #[inline(always)]
+    pub(super) fn of(tag: &str) -> Option<Self> {
+        match tag {
+            "path" | "textPath" => Some(Self::Path),
+            "circle" | "ellipse" | "rect" => Some(Self::Shape),
+            _ => None,
+        }
+    }
+}
+
 fn is_shape(node: &Node<'_, '_>) -> bool {
-    matches!(node.tag_name().name(), "circle" | "ellipse" | "rect")
+    Curves::of(node.tag_name().name()) == Some(Curves::Shape)
 }
 
 /// Whether `value` is a number without a unit, of up to [`SHORT`] digits before
@@ -145,20 +226,41 @@ impl Radii {
 /// up lead farther, so more data than takes usvg a moment is looked at again.
 fn may_be_large(data: &str) -> bool {
     let data = data.as_bytes();
+    // Those of many icons have few bytes.
+    !is_brief_without_arc(data) && look_at_most(data)
+}
+
+/// Whether `data` has 8 to 32 bytes and no arc.
+#[inline(always)]
+fn is_brief_without_arc(data: &[u8]) -> bool {
+    let (Some(last), true) = (data.last_chunk::<8>(), data.len() <= 32) else {
+        return false;
+    };
+    let holds = |bytes: &[u8; 8]| find_in(bytes, b'a', 0x20) != 0;
+    let (words, _) = data.as_chunks::<8>();
+    !(words.iter().any(holds) || holds(last))
+}
+
+/// See [`may_be_large`]. All that goes through the data is inlined here, for the
+/// compiler to use what the processor has.
+#[inline(always)]
+fn look_at(bytes: &[u8]) -> bool {
+    let mut padded = [0; PADDED];
+    let data = Data::new(bytes, &mut padded);
     let (has_arc, has_exponent) = letters(data);
     if !has_arc {
         return false;
     }
     // An outline of a map is long, and may have an arc in it.
-    if data.len() > LONG && has_few_small_arcs(data) {
+    if bytes.len() > LONG && has_few_small_arcs(bytes) {
         return false;
     }
     let has_power = has_exponent && has_power(data);
     if !has_power && !has_five_digits(data) {
-        return data.len() > MANY_SHORT
+        return bytes.len() > MANY_SHORT
             && adds_up(data)
             && has_small(data)
-            && !has_small_arcs(data, 1e4);
+            && !has_small_arcs(data, Some(1e4));
     }
     // An exponent of up to 3 is no more than three more digits.
     let is_plain = match has_power {
@@ -166,101 +268,87 @@ fn may_be_large(data: &str) -> bool {
         false => !has_eight_digits_or_small(data),
     };
     if is_plain {
-        return data.len() > MANY_LONG && adds_up(data) && !has_small_arcs(data, 1e7);
+        return bytes.len() > MANY_LONG && adds_up(data) && !has_small_arcs(data, Some(1e7));
     }
-    let longest = match !has_power && !has_whole::<9, 72>(data) {
-        true => 1e7,
-        false => f64::INFINITY,
-    };
-    !has_small_arcs(data, longest)
+    !has_small_arcs(data, has_power.then_some(f64::INFINITY))
 }
 
 /// Whether there is an arc, and with one whether there is an exponent. Most data
 /// has neither.
-fn letters(data: &[u8]) -> (bool, bool) {
+#[inline(always)]
+fn letters(data: Data<'_>) -> (bool, bool) {
     // An `a` or an `e` in any case, or both: they differ in a bit.
-    let found = scan::<LOT>(data, |data| {
-        data.iter().fold(0, |found, byte| {
+    let found = scan!(data, 0, |part| {
+        part.iter().fold(0, |found, byte| {
             found | if byte & !0x24 == b'A' { *byte } else { 0 }
         })
     });
     let has_exponent = found & 0x04 != 0;
-    let has_arc = found != 0 && (!has_exponent || find(data, b'a', 0x20).is_some());
+    let has_arc = found != 0 && (!has_exponent || find(data.bytes, b'a', 0x20).is_some());
     (has_arc, has_exponent)
 }
 
 /// Whether there is an exponent that is not negative.
-fn has_power(data: &[u8]) -> bool {
-    let found = scan::<{ LOT + 1 }>(data, |data| {
-        let is_power = |at: &[u8]| (at[0] | 0x20 == b'e') & (at[1] != b'-');
-        let found = data
-            .windows(2)
+#[inline(always)]
+fn has_power(data: Data<'_>) -> bool {
+    let found = scan!(data, 1, |part| {
+        let is_power = |at: &[u8; 2]| (at[0] | 0x20 == b'e') & (at[1] != b'-');
+        let found = part
+            .array_windows::<2>()
             .fold(false, |found, at| found | is_power(at));
-        found.into()
+        u8::from(found)
     });
     found != 0
 }
 
 /// Whether there is an exponent of 4 or more.
-fn has_long_power(data: &[u8]) -> bool {
-    let found = scan::<{ LOT + 2 }>(data, |data| {
-        let is_long = |at: &[u8]| {
-            let [first, second] = [at[1], at[2]].map(|byte| byte.wrapping_sub(b'0'));
-            (at[0] | 0x20 == b'e') & (at[1] != b'-') & ((first >= 4) | (second < 10))
-        };
-        let found = data.windows(3).fold(false, |found, at| found | is_long(at));
-        found.into()
+#[inline(always)]
+fn has_long_power(data: Data<'_>) -> bool {
+    // All bits or none, which takes fewer instructions than to compare.
+    let all = |is: bool| u8::from(is).wrapping_neg();
+    let found = scan!(data, 2, |part| {
+        part.array_windows::<3>().fold(0, |found, at| {
+            // 0 for a `-`, and over 6 from the digit 4 on.
+            let first = at[1].wrapping_sub(b'-');
+            let second = all(at[2].wrapping_sub(b'0') < 10);
+            found | (all(at[0] | 0x20 == b'e') & (first.saturating_sub(6) | (second & first)))
+        })
     });
     // Nothing is after a single digit at the end.
-    let end = &data[data.len().saturating_sub(2)..];
+    let end = &data.bytes[data.bytes.len().saturating_sub(2)..];
     found != 0 || end.iter().any(|byte| byte | 0x20 == b'e')
 }
 
 /// Whether a number may be between 0 and 0.1: it has a zero after the point, or a
 /// negative exponent.
-fn has_small(data: &[u8]) -> bool {
-    let found = scan::<{ LOT + 1 }>(data, |data| {
-        let found = data
-            .windows(2)
+#[inline(always)]
+fn has_small(data: Data<'_>) -> bool {
+    let found = scan!(data, 1, |part| {
+        let found = part
+            .array_windows::<2>()
             .fold(false, |found, at| found | is_small(at));
-        found.into()
+        u8::from(found)
     });
     found != 0
 }
 
 #[inline(always)]
-fn is_small(at: &[u8]) -> bool {
+fn is_small(at: &[u8; 2]) -> bool {
     ((at[0] == b'.') & (at[1] == b'0')) | ((at[0] | 0x20 == b'e') & (at[1] == b'-'))
 }
 
 /// Whether a number has eight digits before the point, or [`has_small`] is true.
-fn has_eight_digits_or_small(data: &[u8]) -> bool {
-    /// See [`starts_whole`].
-    #[inline(never)]
-    fn may_start(data: &[u8]) -> u8 {
-        let found = data.windows(9).fold(false, |found, bytes| {
-            found | may_be_whole(bytes) | is_small(bytes)
-        });
-        found.into()
-    }
-
-    let last = &data[data.len().saturating_sub(9)..];
-    in_parts::<9, 72>(data, |part| {
-        if may_start(part) == 0 {
-            return 0;
-        }
-        let has_small = part.windows(2).any(is_small);
-        u8::from(has_small) | starts_whole::<9>(part)
-    })
-        // No whole number starts so late, and no window does in more than a lot.
-        || (data.len() > LOT && last.windows(2).any(is_small))
+#[inline(always)]
+fn has_eight_digits_or_small(data: Data<'_>) -> bool {
+    has_small(data) || has_eight_digits(data)
 }
 
 /// Whether an arc ends at a place and not at a distance, and something may lead
 /// by distances to where it starts.
-fn adds_up(data: &[u8]) -> bool {
-    let found = scan::<LOT>(data, |data| {
-        data.iter().fold(0, |found, byte| {
+#[inline(always)]
+fn adds_up(data: Data<'_>) -> bool {
+    let found = scan!(data, 0, |part| {
+        part.iter().fold(0, |found, byte| {
             let is_distance = (byte.wrapping_sub(b'a') < 25) & (*byte != b'e');
             found | u8::from(*byte == b'A') | if is_distance { 2 } else { 0 }
         })
@@ -269,69 +357,60 @@ fn adds_up(data: &[u8]) -> bool {
 }
 
 /// Whether a number has five digits before the point.
-fn has_five_digits(data: &[u8]) -> bool {
-    /// See [`starts_whole`].
-    #[inline(never)]
-    fn may_start(data: &[u8]) -> u8 {
-        let windows = data.windows(6);
-        let found = windows.fold(false, |found, bytes| found | may_be_whole(bytes));
-        found.into()
-    }
-
-    in_parts::<6, 69>(data, |part| {
-        if may_start(part) == 0 {
-            0
-        } else {
-            starts_whole::<6>(part)
-        }
-    })
-}
-
-/// Whether a number has `PLACES - 1` digits before the point. `LAST` is 63 more
-/// than `PLACES`.
-fn has_whole<const PLACES: usize, const LAST: usize>(data: &[u8]) -> bool {
-    in_parts::<PLACES, LAST>(data, starts_whole::<PLACES>)
-}
-
-/// Whether `look` finds something of up to `PLACES` bytes.
 #[inline(always)]
-fn in_parts<const PLACES: usize, const LAST: usize>(
-    data: &[u8],
-    look: impl Fn(&[u8]) -> u8,
-) -> bool {
-    const PART: usize = 4 << 10;
-
-    // Most of the long data that has some has them everywhere.
-    let mut starts = (0..data.len()).step_by(PART);
-    starts.any(|start| {
-        // With the rest of a number.
-        let end = data.len().min(start + PART + PLACES - 1);
-        scan::<LAST>(&data[start..end], &look) != 0
-    })
+fn has_five_digits(data: Data<'_>) -> bool {
+    has_digits::<6, { 4 * LOT + 5 }, { LOT + 5 }>(data)
 }
 
-/// Whether a number starts after one of the bytes, with digits up to the end of
-/// `PLACES`. On its own, or the compiler takes them one after the other.
-#[inline(never)]
-fn starts_whole<const PLACES: usize>(data: &[u8]) -> u8 {
-    let windows = data.windows(PLACES);
-    let found = windows.fold(false, |found, bytes| found | is_whole(bytes));
-    found.into()
+/// Whether a number has eight digits before the point.
+#[inline(always)]
+fn has_eight_digits(data: Data<'_>) -> bool {
+    has_digits::<9, { 4 * LOT + 8 }, { LOT + 8 }>(data)
+}
+
+/// Whether a number has `PLACES - 1` digits before the point. The others are the
+/// lengths of the parts, for as many bytes after the first of a number.
+#[inline(always)]
+fn has_digits<const PLACES: usize, const LONG: usize, const SHORT: usize>(data: Data<'_>) -> bool {
+    let found = scan!(data, LONG, SHORT, |part| {
+        // Nearly all that has none is told by this, which is faster.
+        let mut most = 0;
+        for bytes in part.array_windows::<PLACES>() {
+            most = most.max(wholeness(bytes));
+        }
+        if most >= OTHER {
+            let mut found = false;
+            for bytes in part.array_windows::<PLACES>() {
+                found |= is_whole(bytes);
+            }
+            if found {
+                return true;
+            }
+        }
+        0
+    });
+    found != 0
 }
 
 /// Whether nothing but digits is after a byte that is no digit and no point.
 #[inline(always)]
-fn is_whole(bytes: &[u8]) -> bool {
+fn is_whole<const PLACES: usize>(bytes: &[u8; PLACES]) -> bool {
     let digits = bytes[1..].iter().map(|byte| byte.wrapping_sub(b'0'));
     // Those are up to 11 more than the point.
     (bytes[0].wrapping_sub(b'.') >= 12) & (digits.fold(0, u8::max) < 10)
 }
 
-/// As [`is_whole`], but takes some letters for digits, which is faster.
+/// The first byte after the point and the digits, counted from the point.
+const OTHER: u8 = b'9' - b'.' + 1;
+
+/// At least [`OTHER`] where [`is_whole`] is true, and for some letters. This takes
+/// fewer instructions than to compare each.
 #[inline(always)]
-fn may_be_whole(bytes: &[u8]) -> bool {
+fn wholeness<const PLACES: usize>(bytes: &[u8; PLACES]) -> u8 {
+    // All digits have the bits of a 0.
     let all = bytes[1..].iter().fold(!0, |all, byte| all & byte);
-    (bytes[0].wrapping_sub(b'.') >= 12) & (all >= b'0')
+    let start = bytes[0].wrapping_sub(b'.');
+    start.min(all.saturating_sub(b'0' - OTHER))
 }
 
 /// Where the first byte is that is `wanted` with the bits `with`. This is faster
@@ -343,17 +422,23 @@ pub(super) fn find(data: &[u8], wanted: u8, with: u8) -> Option<usize> {
     found.or_else(|| find_far(far, wanted, with).map(|found| near.len() + found))
 }
 
+/// The highest bit of each byte that is `wanted` with the bits `with`. The first one
+/// is right, whatever follows it.
+#[inline(always)]
+fn find_in(bytes: &[u8; 8], wanted: u8, with: u8) -> u64 {
+    // With a 0 for what is wanted.
+    let bytes = (u64::from_le_bytes(*bytes) | u64::from_ne_bytes([with; 8]))
+        ^ u64::from_ne_bytes([wanted; 8]);
+    bytes.wrapping_sub(0x0101_0101_0101_0101) & !bytes & 0x8080_8080_8080_8080
+}
+
 /// Eight bytes at a time.
 #[inline(always)]
 fn find_near(data: &[u8], wanted: u8, with: u8) -> Option<usize> {
     let mut at = 0;
     while let Some(bytes) = data[at..].first_chunk() {
-        // With a 0 for what is wanted.
-        let bytes = (u64::from_le_bytes(*bytes) | u64::from_ne_bytes([with; 8]))
-            ^ u64::from_ne_bytes([wanted; 8]);
-        let zeros = bytes.wrapping_sub(0x0101_0101_0101_0101) & !bytes & 0x8080_8080_8080_8080;
+        let zeros = find_in(bytes, wanted, with);
         if zeros != 0 {
-            // The first one is right, whatever follows it.
             return Some(at + zeros.trailing_zeros() as usize / 8);
         }
         at += 8;
@@ -363,7 +448,7 @@ fn find_near(data: &[u8], wanted: u8, with: u8) -> Option<usize> {
 }
 
 /// Many bytes at a time, as there may be megabytes.
-#[inline(never)]
+#[inline(always)]
 fn find_far(data: &[u8], wanted: u8, with: u8) -> Option<usize> {
     let holds = |lot: &[u8]| {
         let found = lot.iter();
@@ -402,7 +487,7 @@ fn has_few_small_arcs(data: &[u8]) -> bool {
                 return false;
             };
             let end = arc[2] + arc[3];
-            if count > FEW || !is_small_arc(arc, start + end) {
+            if count > FEW + at / APART || !is_small_arc(arc, start + end) {
                 return false;
             }
             // usvg goes on from where the last curve ends, which is not quite
@@ -442,21 +527,34 @@ fn is_small_arc([rx, ry, ..]: [f64; 4], length: f64) -> bool {
 }
 
 /// Whether the arcs in `data`, whose numbers are up to `longest`, have no radius
-/// over [`MAX_RADIUS`] for certain. This reads nothing but the arcs.
-fn has_small_arcs(data: &[u8], longest: f64) -> bool {
+/// over [`MAX_RADIUS`] for certain. This reads nothing but the arcs. Without
+/// `longest`, no number has an exponent that is not negative.
+#[inline(always)]
+fn has_small_arcs(data: Data<'_>, longest: Option<f64>) -> bool {
+    let bytes = data.bytes;
     // Farther than all numbers lead together, for an arc that ends at a place
     // and not at a distance.
-    let reach = longest * data.len() as f64;
+    let mut reach = longest.map(|longest| longest * bytes.len() as f64);
     let mut at = 0;
-    while let Some(found) = find(&data[at..], b'a', 0x20) {
-        let is_relative = data[at + found] == b'a';
+    while let Some(found) = find(&bytes[at..], b'a', 0x20) {
+        let is_relative = bytes[at + found] == b'a';
         at += found + 1;
         // One may follow another without a letter.
-        while skip_spaces(data, &mut at).is_some_and(|byte| !byte.is_ascii_alphabetic()) {
-            let Some(arc) = read_arc(data, &mut at) else {
+        while skip_spaces(bytes, &mut at).is_some_and(|byte| !byte.is_ascii_alphabetic()) {
+            let Some(arc) = read_arc(bytes, &mut at) else {
                 return false;
             };
-            let length = if is_relative { arc[2] + arc[3] } else { reach };
+            let length = match (is_relative, reach) {
+                (true, _) => arc[2] + arc[3],
+                (false, Some(reach)) => reach,
+                (false, None) => {
+                    let longest = match has_eight_digits(data) {
+                        true => f64::INFINITY,
+                        false => 1e7,
+                    };
+                    *reach.insert(longest * bytes.len() as f64)
+                }
+            };
             if !is_small_arc(arc, length) {
                 return false;
             }
@@ -898,6 +996,38 @@ mod tests {
         }
     }
 
+    fn has_six_digits(data: Data<'_>) -> bool {
+        has_digits::<7, { 4 * LOT + 6 }, { LOT + 6 }>(data)
+    }
+
+    fn look<T>(bytes: impl AsRef<[u8]>, look: impl Fn(Data<'_>) -> T) -> T {
+        look(Data::new(bytes.as_ref(), &mut [0; PADDED]))
+    }
+
+    /// A processor with AVX2 and one without tell the same, wherever something is.
+    #[test]
+    fn svg_arcs_are_told_alike_by_all_processors() {
+        let mut found = [0; 2];
+        for number in ["1", "12345", "123456789", "1e9", "1e-9", ".01", "1E2"] {
+            for length in (0..200).step_by(7).chain([255, 256, 257, 264, 330, 9000]) {
+                for after in [0, 1, 7, 70] {
+                    for arc in ["a", "A", "l"] {
+                        let data = format!(
+                            "M0 0{}{arc}{number} 1 0 0 1 9 9{}",
+                            "h1".repeat(length),
+                            " ".repeat(after)
+                        );
+                        let is_large = look_at(data.as_bytes());
+                        assert_eq!(is_large, look_at_most(data.as_bytes()), "{data}");
+                        assert_eq!(is_large, may_be_large(&data), "{data}");
+                        found[usize::from(is_large)] += 1;
+                    }
+                }
+            }
+        }
+        assert!(found.iter().all(|found| *found > 100), "{found:?}");
+    }
+
     #[test]
     fn svg_arcs_of_a_path_have_a_largest_radius() {
         assert_refused(&[
@@ -1117,17 +1247,17 @@ mod tests {
                         let is_whole = before != b'.';
                         let is_small = before == b'.' && at % 10 == 0 && count >= 1;
                         assert_eq!(
-                            has_whole::<7, 70>(&data),
+                            look(&data, has_six_digits),
                             is_whole && count >= 6,
                             "{}",
                             case()
                         );
-                        assert_eq!(has_small(&data), is_small, "{}", case());
+                        assert_eq!(look(&data, has_small), is_small, "{}", case());
                         let is_long = is_whole && count >= 8;
-                        assert_eq!(has_whole::<9, 72>(&data), is_long, "{}", case());
-                        let found = has_eight_digits_or_small(&data);
+                        assert_eq!(look(&data, has_eight_digits), is_long, "{}", case());
+                        let found = look(&data, has_eight_digits_or_small);
                         assert_eq!(found, is_long || is_small, "{}", case());
-                        let found = has_five_digits(&data);
+                        let found = look(&data, has_five_digits);
                         assert_eq!(found, is_whole && count >= 5, "{}", case());
                     }
                 }
@@ -1220,9 +1350,9 @@ mod tests {
         for at in 1..2100 {
             let mut data = vec![b' '; 2200];
             data[at..at + 5].fill(b'7');
-            assert!(!has_whole::<7, 70>(&data), "{at}");
+            assert!(!look(&data, has_six_digits), "{at}");
             data[at + 5] = b'7';
-            assert!(has_whole::<7, 70>(&data), "{at}");
+            assert!(look(&data, has_six_digits), "{at}");
         }
     }
 
@@ -1243,10 +1373,10 @@ mod tests {
                 let data = " ".repeat(before) + data;
                 let data = data.as_bytes();
                 let has_exponent = data.contains(&b'e') || data.contains(&b'E');
-                assert_eq!(letters(data), (true, has_exponent), "{data:?}");
-                assert_eq!(has_power(data), power, "{data:?}");
-                assert_eq!(power && has_long_power(data), long, "{data:?}");
-                assert_eq!(has_small(data), small, "{data:?}");
+                assert_eq!(look(data, letters), (true, has_exponent), "{data:?}");
+                assert_eq!(look(data, has_power), power, "{data:?}");
+                assert_eq!(power && look(data, has_long_power), long, "{data:?}");
+                assert_eq!(look(data, has_small), small, "{data:?}");
             }
         }
     }

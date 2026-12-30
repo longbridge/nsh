@@ -66,32 +66,51 @@ pub(super) fn is_short(text: &str) -> bool {
     text.len() <= SHORT && !has_entities()
 }
 
+with_avx2!(
+    find_namespace,
+    look_for_namespace(text: &str) -> Option<usize>
+);
+
 /// Where the first "xmlns" is in `text`. This is faster than to search for it.
-fn find_namespace(text: &str) -> Option<usize> {
+#[inline(always)]
+fn look_for_namespace(text: &str) -> Option<usize> {
     const NAME: &str = "xmlns";
     // Few of them, as there may be megabytes.
     const LOT: usize = 256;
 
-    // Two letters that few other words have.
-    let is_pair = |at: &[u8]| (at[0] == b'm') & (at[1] == b'l');
+    /// Whether the name may start in the first [`LOT`] bytes.
+    #[inline(always)]
+    fn may_hold(lot: &[u8; LOT + 2]) -> bool {
+        let (mut has_x, mut has_pair) = (false, false);
+        for byte in lot.first_chunk::<LOT>().unwrap() {
+            has_x |= *byte == b'x';
+        }
+        // Path data has no `x`, which takes less to tell.
+        if has_x {
+            for [first, second] in lot[1..].array_windows() {
+                // Two letters that few other words have.
+                has_pair |= (*first == b'm') & (*second == b'l');
+            }
+        }
+        has_pair
+    }
+
     let mut at = 0;
     loop {
-        while let Some(lot) = text.as_bytes()[at..].first_chunk::<{ LOT + 1 }>()
-            && !lot
-                .windows(2)
-                .fold(false, |found, pair| found | is_pair(pair))
+        while let Some(lot) = text.as_bytes()[at..].first_chunk()
+            && !may_hold(lot)
         {
             at += LOT;
         }
-        // From the letter before on, and up to that of the next lot.
-        let start = at.saturating_sub(1);
         let end = text.len().min(at + LOT + NAME.len());
-        let part = &text.as_bytes()[start..end];
-        if let Some(found) = part
-            .windows(NAME.len())
-            .position(|it| it == NAME.as_bytes())
-        {
-            return Some(start + found);
+        let part = &text.as_bytes()[at..end];
+        let mut next = 0;
+        while let Some(found) = find(&part[next..], b'x', 0) {
+            next += found;
+            if part[next..].starts_with(NAME.as_bytes()) {
+                return Some(at + next);
+            }
+            next += 1;
         }
         if end == text.len() {
             return None;
@@ -1217,4 +1236,31 @@ fn named<'a>(attribute: &'a str, rest: &'a str) -> Option<Name<'a>> {
 
 fn is_space(byte: u8) -> bool {
     matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | b'\x0C')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn svg_namespaces_are_found_wherever_they_are() {
+        for (filler, name) in [
+            (".", "xmlns"),
+            ("x", "xmlns"),
+            ("ml", "xmlns"),
+            ("xmln", "xmlns:a"),
+            (".", "xmln"),
+            (".", "xxmlns"),
+        ] {
+            for before in 0..600 {
+                for after in [0, 1, 2, 5, 251, 252, 253, 600] {
+                    let filled = |length| filler.repeat(length)[..length].to_owned();
+                    let text = [filled(before), name.to_owned(), filled(after)].concat();
+                    let expected = text.find("xmlns");
+                    assert_eq!(look_for_namespace(&text), expected, "{text}");
+                    assert_eq!(find_namespace(&text), expected, "{text}");
+                }
+            }
+        }
+    }
 }

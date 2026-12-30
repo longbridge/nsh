@@ -12,7 +12,12 @@ use std::{collections::HashMap, ops::Range};
 
 use resvg::usvg::roxmltree::{Attribute, Document, NS_XML_URI, Node, NodeId};
 
-use super::{Expansion, SVG_NS, XLINK_NS, arcs::Arcs, href, matching::Sheets};
+use super::{
+    Expansion, SVG_NS, XLINK_NS,
+    arcs::{Arcs, Curves},
+    href,
+    matching::Sheets,
+};
 
 /// The resource elements whose content usvg lays out away from where it is
 /// written.
@@ -328,23 +333,23 @@ impl<'a, 'input> References<'a, 'input> {
             links: Vec::new(),
         };
         for node in doc.descendants() {
-            if node.is_element() {
-                sheets.add(node);
-                let tag = node.tag_name().name();
-                this.expands |= matches!(tag, "use" | "text" | "tref" | "feImage");
+            if !node.is_element() {
+                continue;
             }
-            let has_id = match &mut arcs {
-                None => node.attributes().any(|attribute| attribute.name() == "id"),
-                Some(arcs) => {
-                    let mut has_id = false;
-                    for attribute in node.attributes() {
-                        match attribute.name() {
-                            "id" => has_id = true,
-                            name => arcs.add(&node, name, attribute.value()),
-                        }
-                    }
-                    has_id
-                }
+            sheets.add(node);
+            let tag = node.tag_name().name();
+            this.expands |= matches!(tag, "use" | "text" | "tref" | "feImage");
+            let is_id = |attribute: Attribute<'_, '_>| attribute.name() == "id";
+            // Few other elements have as many attributes as a path.
+            let has_id = match arcs
+                .as_mut()
+                .and_then(|arcs| Some((arcs, Curves::of(tag)?)))
+            {
+                None => node.attributes().any(is_id),
+                Some((arcs, curves)) => node.attributes().fold(false, |has_id, attribute| {
+                    arcs.add(curves, &attribute);
+                    has_id | is_id(attribute)
+                }),
             };
             if has_id {
                 this.add_ids(node);
