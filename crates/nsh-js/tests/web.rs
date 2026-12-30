@@ -2407,6 +2407,24 @@ fn date_time_format_truncates_a_fractional_time_value() {
 }
 
 #[test]
+fn date_time_format_pads_the_minute_before_seconds() {
+    let host = Host::new().unwrap();
+    let out = run(
+        &host,
+        r#"
+        const fmt = new Intl.DateTimeFormat("en", {
+            timeZone: "UTC",
+            minute: "numeric",
+            second: "numeric",
+        });
+        const { minute, second } = fmt.resolvedOptions();
+        globalThis.out = [fmt.format(245000), minute, second];
+        "#,
+    );
+    assert_eq!(out, r#"["04:05","2-digit","2-digit"]"#);
+}
+
+#[test]
 #[ignore]
 fn bench_first_web_global() {
     let n = 50;

@@ -247,6 +247,9 @@
   Windows, where its style shows the upright one) and the web have one, UIKit's beam takes the horizontal axis, and
   Windows, whose system cursors lack it, turns the user's own I-beam a quarter turn, from the image and at the size
   Windows shows it for the window's DPI and the user's pointer settings (`cursor.rs`), again when any changes.
+  `zoom-in` / `zoom-out` are a magnifier: GTK, Android, the web and AppKit (macOS 15 and later) have one, and Windows,
+  whose schemes have nothing like it, draws one at the same size (`cursor.rs`, black with a white edge). GPUI and
+  macOS 14 show the arrow.
 - **`pointerEvents`** (the style key and the `pointer-events-*` classes) inherits `none` as CSS's `pointer-events`;
   `box-none` and `box-only`, React Native's, apply to the view alone (the views in it inherit `auto`): a view that is
   `none` by its own value or the nearest one above mounts `box-none` when a view inside it that sets another value is a
@@ -668,7 +671,7 @@ gpui-kit's `Colorize` methods are inherent methods of `Hsla` (no trait to import
 ## Android differences
 
 - **Android differences**: shadows need a background (no content shadows, e.g. text with a transparent background); odd corner
-  radii clip by path before API 33, and continuous corners clip their children through a layer (pitfalls); pull to refresh is our own (stretch overscroll stays native); `contentInset` is padding and
+  radii clip by path before API 33, and continuous corners clip their children through a layer (pitfalls); a native component's view is clipped to its box like any Android child unless the element sets `overflow: "visible"` (`.overflow_visible()`); pull to refresh is our own (stretch overscroll stays native); `contentInset` is padding and
   `decelerationRate` only shapes snapping glides.
 
 ### Android glass
