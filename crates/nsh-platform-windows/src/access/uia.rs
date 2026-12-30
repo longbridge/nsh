@@ -1454,8 +1454,11 @@ impl IRawElementProviderSimple_Impl for Element_Impl {
 
     fn GetPatternProvider(&self, pattern: UIA_PATTERN_ID) -> Result<IUnknown> {
         let t = self.target()?;
-        if pattern == UIA_TextPatternId {
-            return if t.view.state().kind == ViewKind::Input {
+        if matches!(pattern, UIA_TextPatternId | UIA_TextPattern2Id) {
+            return if t.view.state().kind == ViewKind::Input
+                && (pattern == UIA_TextPatternId
+                    || crate::text_input::supports_caret_range(&t.view))
+            {
                 Ok(text::Text {
                     key: self.key,
                     source: text::Source::View(self.id),
@@ -3067,7 +3070,7 @@ impl IRawElementProviderSimple_Impl for SystemDialogPart_Impl {
         match (self.part, pattern) {
             (DialogPart::Button(_), UIA_InvokePatternId) => Ok(self.to_object().to_interface()),
             (DialogPart::Input, UIA_ValuePatternId) => Ok(self.to_object().to_interface()),
-            (DialogPart::Input, UIA_TextPatternId) => Ok(text::Text {
+            (DialogPart::Input, UIA_TextPatternId | UIA_TextPattern2Id) => Ok(text::Text {
                 key: self.key,
                 source: text::Source::DialogInput(self.serial),
             }
@@ -3273,6 +3276,9 @@ fn control_type(c: Control) -> UIA_CONTROLTYPE_ID {
         Control::Image => UIA_ImageControlTypeId,
         Control::Text | Control::Heading | Control::Timer => UIA_TextControlTypeId,
         Control::Slider => UIA_SliderControlTypeId,
+        // W3C Core-AAM 1.2 maps focusable ARIA `separator` to UIA Thumb
+        // (supports RangeValue and keyboard focus); localized as "splitter".
+        Control::Splitter => UIA_ThumbControlTypeId,
         Control::Status => UIA_StatusBarControlTypeId,
         Control::Alert
         | Control::RadioGroup
@@ -3562,6 +3568,7 @@ mod tests {
         assert_eq!(control_type(Control::Dialog), UIA_PaneControlTypeId);
         assert_eq!(control_type(Control::AlertDialog), UIA_PaneControlTypeId);
         assert_eq!(control_type(Control::TabPanel), UIA_PaneControlTypeId);
+        assert_eq!(control_type(Control::Splitter), UIA_ThumbControlTypeId);
         assert_eq!(control_type(Control::Table), UIA_TableControlTypeId);
         assert_eq!(control_type(Control::Grid), UIA_DataGridControlTypeId);
         assert_eq!(control_type(Control::Row), UIA_DataItemControlTypeId);
@@ -5483,9 +5490,31 @@ mod tests {
             assert_eq!(sel_range.GetText(-1).unwrap().to_string(), "Report");
             let _ = SafeArrayDestroy(sel_arr);
 
+            let text2: ITextProvider2 = input_simple
+                .GetPatternProvider(UIA_TextPattern2Id)
+                .unwrap()
+                .cast()
+                .unwrap();
+            let mut active = BOOL::default();
+            let caret = text2.GetCaretRange(&mut active).unwrap();
+            assert!(active.as_bool());
+            assert!(caret.GetText(-1).unwrap().is_empty());
+            assert_eq!(
+                caret
+                    .CompareEndpoints(
+                        TextPatternRangeEndpoint_Start,
+                        &doc,
+                        TextPatternRangeEndpoint_End
+                    )
+                    .unwrap(),
+                0
+            );
+
             // Clearing the required input while Rename has focus disables Rename
             // and moves UIA focus back to the input.
             rename.SetFocus().unwrap();
+            text2.GetCaretRange(&mut active).unwrap();
+            assert!(!active.as_bool());
             assert_eq!(
                 read_prop(rename, UIA_HasKeyboardFocusPropertyId),
                 VarVal::Bool(true)
@@ -5500,6 +5529,10 @@ mod tests {
             // Filling again and invoking Rename closes the dialog and invalidates providers.
             value_pat.SetValue(&BSTR::from("Final Report")).unwrap();
             rename_invoke.Invoke().unwrap();
+            assert_eq!(
+                text2.GetCaretRange(&mut active).unwrap_err().code(),
+                not_available().code()
+            );
             let stale_input = input_simple
                 .GetPropertyValue(UIA_NamePropertyId)
                 .unwrap_err();

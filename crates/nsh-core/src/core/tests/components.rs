@@ -5957,6 +5957,95 @@ fn replaced_keyed_rows_are_measured_before_the_rows_after_them_are_placed() {
     }
 }
 
+#[derive(Clone, PartialEq, Props)]
+struct GrownRowsProps {
+    /// In the viewport of a scroll view around it, else in its own.
+    parent: bool,
+}
+
+/// Forty keyed rows of 40 points, `r0`..; rows named `n...` are taller than
+/// the estimate. A press replaces row `r5` with three of those.
+#[component]
+fn GrownRows(props: GrownRowsProps) -> impl IntoElement {
+    let rows = signal((0..40).map(|i| format!("r{i}")).collect::<Vec<_>>());
+    let list = list(
+        move || rows.with(Vec::len),
+        move |at| {
+            let tall = move || rows.with(|r| r.get(at.index()).is_some_and(|r| r.starts_with('n')));
+            view()
+                .h(move || px(if tall() { 100.0 } else { 40.0 }))
+                .child(text(move || {
+                    rows.with(|r| r.get(at.index()).cloned().unwrap_or_default())
+                }))
+        },
+    )
+    .keys(move || rows.get())
+    .estimated_item_size(px(40.0));
+    let page = view()
+        .flex_1()
+        .child(view().h(px(20.0)).on_press(move |_: &()| {
+            rows.update(|r| {
+                r.splice(5..6, ["n1", "n2", "n3"].map(String::from));
+            })
+        }));
+    if props.parent {
+        page.child(
+            scroll()
+                .flex_1()
+                .child(list.viewport(crate::ListViewport::Parent)),
+        )
+    } else {
+        page.child(list.flex_1())
+    }
+}
+
+/// A row above the viewport replaced by taller ones: the cell that takes
+/// back the new row at its index is measured without a render, and its
+/// growth past the estimate scrolls the list as the others' does. Without
+/// it, the rows being read moved down by 60 points (#8866).
+#[test]
+fn rows_replaced_by_taller_ones_above_the_viewport_leave_the_rows_being_read_in_place() {
+    // Row `r10` at the viewport's start, and 8 points below it.
+    for (parent, from_top) in [(false, 0.0), (false, 8.0), (true, 0.0), (true, 8.0)] {
+        let mut c = core();
+        c.mount_root(&crate::element::Root::new::<GrownRows>(move || {
+            GrownRowsProps { parent }
+        }));
+        while c.commit().is_some() {}
+        let of = |of: &dyn Fn(&super::super::Node) -> bool| {
+            let found = c.nodes.iter().find(|(_, n)| of(n));
+            found.map(|(k, n)| (k as Key, n.id)).expect("the node")
+        };
+        let (list, _) = of(&|n| n.list.is_some());
+        let (_, button) = of(&|n| n.events.contains(EventKind::Press));
+        let (_, scrolls) = of(&|n| n.scroll.is_some() && n.list.is_none() == parent);
+        let mut y = 400.0 - from_top;
+        c.set_scroll_offset(scrolls, point(px(0.0), px(y)), 0);
+        while c.commit().is_some() {}
+        assert!(c.component_event(button, EventKind::Press, &EventPayload::None));
+        while let Some(batch) = c.commit() {
+            for item in &batch.items {
+                if let MountItem::ScrollBy { id, dy, .. } = item
+                    && *id == scrolls
+                {
+                    y += dy.0;
+                }
+            }
+        }
+        let l = c.nodes[list as usize].list.as_ref().unwrap();
+        let at = (l.slots.iter())
+            .filter(|s| s.ready().is_some())
+            .find(|s| texts_in(&c, s.cell) == "r10")
+            .map(|s| c.nodes[s.cell as usize].frame.origin.y.0);
+        // Three rows of 100 points where one of 40 was.
+        assert_eq!(
+            (at, y),
+            (Some(660.0), 660.0 - from_top),
+            "in its parent's viewport: {parent}, {from_top} from the top"
+        );
+    }
+}
+
 /// The raw texts inside cell `cell`, joined.
 fn texts_in(c: &Core<FakeEngine>, cell: Key) -> String {
     let mut out = String::new();
@@ -9147,6 +9236,185 @@ fn a_components_root_draws_as_any_shader_element() {
             );
         }
     }
+}
+
+#[test]
+fn shader_transition_skips_when_reduce_motion_is_enabled() {
+    for element in [shader_transition, screen_transition] {
+        ROOT_SHADER.set(element);
+        let mut c = core();
+        let root = crate::element::Root::new::<RootShader>(|| ());
+        c.mount_root(&root);
+        let batch = c.commit().unwrap();
+        let [(id, _)] = layers(&batch)[..] else {
+            panic!("expected one shader layer");
+        };
+        let value = ROOT_VALUE.get().unwrap();
+
+        c.set_class_environment(crate::tailwind::ClassEnvironment {
+            reduce_motion: true,
+            ..Default::default()
+        });
+        {
+            let _entered = c.components.runtime.enter();
+            value.set(1);
+        }
+        let runs_reduced = c.commit().is_some_and(|batch| {
+            batch
+                .items
+                .iter()
+                .any(|item| matches!(item, MountItem::ShaderTransition { id: at, .. } if *at == id))
+        });
+        assert!(!runs_reduced, "reduce_motion should suppress transitions");
+
+        c.set_class_environment(crate::tailwind::ClassEnvironment {
+            reduce_motion: false,
+            ..Default::default()
+        });
+        {
+            let _entered = c.components.runtime.enter();
+            value.set(2);
+        }
+        let runs_normal = c.commit().is_some_and(|batch| {
+            batch.items.iter().any(|item| {
+                matches!(
+                    item,
+                    MountItem::ShaderTransition {
+                        id: at,
+                        reverse: false,
+                        ..
+                    } if *at == id
+                )
+            })
+        });
+        assert!(
+            runs_normal,
+            "transition should resume cleanly once reduce_motion is off"
+        );
+
+        // Changing back while reduce_motion is enabled must not emit a reversal either.
+        c.set_class_environment(crate::tailwind::ClassEnvironment {
+            reduce_motion: true,
+            ..Default::default()
+        });
+        {
+            let _entered = c.components.runtime.enter();
+            value.set(1);
+        }
+        let runs_reversal = c.commit().is_some_and(|batch| {
+            batch
+                .items
+                .iter()
+                .any(|item| matches!(item, MountItem::ShaderTransition { id: at, .. } if *at == id))
+        });
+        assert!(
+            !runs_reversal,
+            "reduce_motion should suppress transition reversals too"
+        );
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ReactiveTransitionSignals {
+    value: crate::element::Signal<u64>,
+    duration: crate::element::Signal<std::time::Duration>,
+    fallback: crate::element::Signal<crate::TransitionFallback>,
+}
+
+thread_local! {
+    static REACTIVE_TRANSITION: Cell<Option<ReactiveTransitionSignals>> = const { Cell::new(None) };
+}
+
+#[component]
+fn ReactiveTransitionHost() -> impl IntoElement {
+    let value = signal(0u64);
+    let duration = signal(std::time::Duration::from_millis(120));
+    let fallback = signal(crate::TransitionFallback::Fade);
+    REACTIVE_TRANSITION.set(Some(ReactiveTransitionSignals {
+        value,
+        duration,
+        fallback,
+    }));
+    shader_transition()
+        .value(move || crate::shader::TransitionKey::Number(value.get()))
+        .duration(move || duration.get())
+        .fallback(move || fallback.get())
+}
+
+#[test]
+fn shader_transition_duration_and_fallback_update_reactively() {
+    use std::time::Duration;
+
+    // Static values remain source-compatible alongside reactive bindings.
+    let _static_check = shader_transition()
+        .duration(Duration::from_millis(200))
+        .fallback(crate::TransitionFallback::Fade);
+
+    let mut c = core();
+    let root = crate::element::Root::new::<ReactiveTransitionHost>(|| ());
+    c.mount_root(&root);
+    let batch = c.commit().unwrap();
+    let [(id, _)] = layers(&batch)[..] else {
+        panic!("expected one fallback transition layer");
+    };
+    let ReactiveTransitionSignals {
+        value,
+        duration,
+        fallback,
+    } = REACTIVE_TRANSITION.get().unwrap();
+
+    let transition_duration = |batch: Option<MountBatch>| -> Option<Duration> {
+        batch?.items.into_iter().find_map(|item| match item {
+            MountItem::ShaderTransition {
+                id: at, duration, ..
+            } if at == id => Some(duration),
+            _ => None,
+        })
+    };
+
+    {
+        let _entered = c.components.runtime.enter();
+        value.set(1);
+    }
+    assert_eq!(
+        transition_duration(c.commit()),
+        Some(Duration::from_millis(120))
+    );
+
+    {
+        let _entered = c.components.runtime.enter();
+        duration.set(Duration::from_millis(450));
+        value.set(2);
+    }
+    assert_eq!(
+        transition_duration(c.commit()),
+        Some(Duration::from_millis(450))
+    );
+
+    {
+        let _entered = c.components.runtime.enter();
+        fallback.set(crate::TransitionFallback::Cut);
+        value.set(3);
+    }
+    assert_eq!(transition_duration(c.commit()), None);
+
+    {
+        let _entered = c.components.runtime.enter();
+        fallback.set(crate::TransitionFallback::Fade);
+        duration.set(Duration::ZERO);
+        value.set(4);
+    }
+    assert_eq!(transition_duration(c.commit()), None);
+
+    {
+        let _entered = c.components.runtime.enter();
+        duration.set(Duration::from_millis(300));
+        value.set(5);
+    }
+    assert_eq!(
+        transition_duration(c.commit()),
+        Some(Duration::from_millis(300))
+    );
 }
 
 /// JS makes the host, and gives it a style: in the batch the component is

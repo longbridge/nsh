@@ -18,7 +18,7 @@ The overlap is measured where the bar is. A split view gives each pane a bar of 
 of the traffic lights at the left, the content pane's bar starts past them and gets none, and once the sidebar hides,
 the content pane's bar meets them and steps aside. It steps aside in the same layout update that moves it there,
 whatever container moves it (a sidebar hiding, a split resized). Its place is its layout position: a pane moved with
-a `transform` counts where its layout puts it. Entering full screen (no controls) takes the padding away. The
+a `transform` counts where its layout puts it. When the controls hide in full screen, only the app's padding remains. The
 controls are those of the window the bar renders in: a `TitleBar` in a second `<Window>` follows that window's.
 
 ```tsx tabs
@@ -76,9 +76,10 @@ fn chrome() -> impl IntoElement {
 }
 ```
 
-`TitleBar` comes from [`nsh/base`](../modules/nsh-base.md), the `nsh-base` crate in Rust (`title_bar()`). The padding
-it adds is the part of the controls' width it overlaps: an app's own padding goes on a view inside it, as a padding on
-the bar itself would replace it. A window with the system's title bar (the default) reports no title bar area: the bar
+`TitleBar` comes from [`nsh/base`](../modules/nsh-base.md), the `nsh-base` crate in Rust (`title_bar()`). Set padding
+directly on `TitleBar` with `class` or `style`. Each side adds the width of the controls it overlaps. For example,
+if the controls take 77 points on the left, `class="px-4"` adds 16 more, so content starts 93 points from the left edge.
+A window with the system's title bar (the default) reports no title bar area: the bar
 adds nothing and is just a row. On platforms without windows it is a row as well.
 
 ## Props
