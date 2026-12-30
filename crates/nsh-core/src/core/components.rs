@@ -8963,6 +8963,9 @@ impl<M: TextEngine> Core<M> {
         let Some(list) = self.nodes[key as usize].list.as_mut() else {
             return false;
         };
+        if kind == EventKind::ScrollEnd {
+            list.scroll_ended();
+        }
         if !list.watches_scroll_ownership() {
             return false;
         }
