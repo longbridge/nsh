@@ -5,17 +5,22 @@
 use std::{
     cell::{Cell, RefCell},
     ffi::CStr,
+    ptr::NonNull,
     rc::Rc,
     sync::OnceLock,
 };
 
+use block2::RcBlock;
 use nsh_core::{
     EventKind, EventMask, EventPayload, JsonValue, NodeId, PayloadValue, WebProps, WebSource,
-    web_resource::AppPage,
+    web_resource::{AppPage, WebUrlScheme},
     webview::{WebViewOperation, WebViewRequest},
 };
 use nsh_engine::EngineControl;
-use nsh_platform_apple::{web_download, web_frame};
+use nsh_platform_apple::{
+    web_download, web_frame,
+    web_scheme::{self, SchemeServer},
+};
 use objc2::{
     DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
     rc::{Allocated, Retained},
@@ -23,7 +28,8 @@ use objc2::{
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{
-    NSObject, NSObjectProtocol, NSString, NSURL, NSURLErrorCancelled, NSURLErrorDomain, ns_string,
+    NSObject, NSObjectProtocol, NSString, NSTimer, NSURL, NSURLErrorCancelled, NSURLErrorDomain,
+    ns_string,
 };
 use objc2_ui_kit::{UIView, UIViewAutoresizing};
 use rustc_hash::FxHashSet;
@@ -475,6 +481,120 @@ fn js_string(s: &str) -> String {
     out
 }
 
+/// What a `WKWebView`'s configuration has of the first props of its
+/// `<webview>`: it is read only when the web view is made. (So are the URL
+/// schemes, but their server belongs to one web view.)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Kind {
+    incognito: bool,
+    zoomable: bool,
+}
+
+impl Kind {
+    fn of(p: &WebProps) -> Self {
+        Self {
+            incognito: p.incognito,
+            zoomable: p.zoomable,
+        }
+    }
+}
+
+/// Makes a `WKWebView` of `kind`, and the server of the app's URL `schemes`
+/// to keep with it. iOS starts its web content process at once, and the GPU
+/// and networking processes when no other web view keeps them running.
+fn web_view(
+    mtm: MainThreadMarker,
+    kind: Kind,
+    schemes: &[WebUrlScheme],
+) -> Option<(Retained<AnyObject>, Option<SchemeServer>)> {
+    // SAFETY: WebKit's documented API, sent dynamically.
+    unsafe {
+        let config: Retained<AnyObject> = msg_send![class(c"WKWebViewConfiguration"), new];
+        // A phone's WKWebViewConfiguration answers `false` here, and a
+        // page's `playsinline` does not help: the first frame of a video
+        // the page plays takes the screen. The iPad, the Mac and the
+        // other engines NSH embeds all play inline, so the iPhone does
+        // too; a page whose own control asks for the whole screen gets it.
+        let _: () = msg_send![&config, setAllowsInlineMediaPlayback: true];
+        // A page's own full-screen control (`element.requestFullscreen`)
+        // is off unless the configuration turns it on, and Safari has it
+        // on: without it bilibili's player and every other page that asks
+        // for the screen does nothing when its button is tapped. The
+        // runtime runs on iOS 15.0, where the property is not there yet.
+        let preferences: Retained<AnyObject> = msg_send![&config, preferences];
+        let has_fullscreen: Bool =
+            msg_send![&preferences, respondsToSelector: objc2::sel!(setElementFullscreenEnabled:)];
+        if has_fullscreen.as_bool() {
+            let _: () = msg_send![&preferences, setElementFullscreenEnabled: true];
+        }
+        if kind.incognito {
+            let store: Retained<AnyObject> =
+                msg_send![class(c"WKWebsiteDataStore"), nonPersistentDataStore];
+            let _: () = msg_send![&config, setWebsiteDataStore: &*store];
+        }
+        // `zoomable`: pinch zoom past the page's viewport limits
+        // (`user-scalable=no`, `maximum-scale`). WKWebView pinches
+        // within them anyway.
+        if kind.zoomable {
+            let _: () = msg_send![&config, setIgnoresViewportScaleLimits: Bool::YES];
+        }
+        let server = web_scheme::serve(mtm, &config, schemes);
+        let alloc: Allocated<AnyObject> = msg_send![class(c"WKWebView"), alloc];
+        let web: Option<Retained<AnyObject>> = msg_send![alloc, initWithFrame: CGRect::new(CGPoint::ZERO, CGSize::ZERO), configuration: &*config];
+        Some((web?, server))
+    }
+}
+
+/// A `WKWebView` with nothing loaded, kept ready for the surface's next
+/// `<webview>`: starting WebKit's processes takes most of the time until a
+/// page shows, and they end with the last web view.
+///
+/// It is made when a web view goes, to take its place: an app that never
+/// closes a page, or never shows one, has none.
+#[derive(Default)]
+pub(crate) struct SpareWeb(RefCell<Option<(Kind, Retained<AnyObject>)>>);
+
+impl SpareWeb {
+    /// How long after a web view went the spare is made, in seconds: past
+    /// the transition it went with.
+    const DELAY: f64 = 0.5;
+
+    /// The spare, if it is of `kind`, for the web view that takes it alone.
+    fn take(&self, kind: Kind) -> Option<Retained<AnyObject>> {
+        self.0
+            .borrow_mut()
+            .take_if(|(made, _)| *made == kind)
+            .map(|(_, web)| web)
+    }
+
+    /// Makes a spare of `kind` a moment from now, in place of one of another
+    /// kind, unless the surface is gone by then.
+    fn make_later(self: &Rc<Self>, kind: Kind) {
+        let spare = Rc::downgrade(self);
+        let make = RcBlock::new(move |_: NonNull<NSTimer>| {
+            let (Some(spare), Some(mtm)) = (spare.upgrade(), MainThreadMarker::new()) else {
+                return;
+            };
+            let ready = spare.0.borrow().as_ref().is_some_and(|(k, _)| *k == kind);
+            if !ready {
+                let web = web_view(mtm, kind, &[]);
+                spare.0.replace(web.map(|(web, _)| (kind, web)));
+            }
+        });
+        // Scheduled in the run loop's default mode: making a web view takes
+        // the main thread some milliseconds, which wait while a finger scrolls.
+        // SAFETY: the block runs on this run loop's thread, the main one.
+        unsafe {
+            NSTimer::scheduledTimerWithTimeInterval_repeats_block(Self::DELAY, false, &make);
+        }
+    }
+
+    /// Lets go of the spare and its process, under memory pressure.
+    pub(crate) fn clear(&self) {
+        self.0.take();
+    }
+}
+
 /// A web view: a `NshView` placed by the core, holding the WKWebView.
 pub(crate) struct WebHost {
     pub(crate) view: Retained<NshView>,
@@ -487,8 +607,10 @@ pub(crate) struct WebHost {
     evaluations: Rc<nsh_platform_apple::web_evaluation::Evaluations>,
     /// Serves the URL schemes of the first props while the web view is
     /// here.
-    schemes: Option<nsh_platform_apple::web_scheme::SchemeServer>,
+    schemes: Option<SchemeServer>,
     props: WebProps,
+    /// The surface's web view made ahead.
+    spare: Rc<SpareWeb>,
 }
 
 impl WebHost {
@@ -497,6 +619,7 @@ impl WebHost {
         id: NodeId,
         control: EngineControl,
         access: std::sync::Arc<nsh_engine::Access>,
+        spare: Rc<SpareWeb>,
     ) -> Self {
         let view = NshView::new(mtm);
         let evaluations = {
@@ -547,11 +670,13 @@ impl WebHost {
                 source: WebSource::Uri("".into()),
                 ..WebProps::default()
             },
+            spare,
         }
     }
 
-    /// Makes the WKWebView, keeping its website data in memory only (a
-    /// store of its own) when `incognito`, serving the app's URL schemes.
+    /// Makes the WKWebView, or takes the surface's spare one: keeping its
+    /// website data in memory only (a store of its own) when `incognito`,
+    /// serving the app's URL schemes.
     fn make(&mut self, p: &WebProps) {
         self.made = true;
         if !webkit() {
@@ -571,46 +696,28 @@ impl WebHost {
             );
             return;
         }
+        let kind = Kind::of(p);
+        let spare = if p.url_schemes.is_empty() {
+            self.spare.take(kind)
+        } else {
+            None
+        };
+        let web = match spare {
+            Some(web) => web,
+            None => {
+                let made = web_view(self.handler.mtm(), kind, &p.url_schemes);
+                let Some((web, schemes)) = made else { return };
+                self.schemes = schemes;
+                web
+            }
+        };
         let handler = &self.handler;
         // SAFETY: WebKit's documented API, sent dynamically; the handler
         // is unregistered when the host is dropped.
-        let web = unsafe {
-            let config: Retained<AnyObject> = msg_send![class(c"WKWebViewConfiguration"), new];
-            // A phone's WKWebViewConfiguration answers `false` here, and a
-            // page's `playsinline` does not help: the first frame of a video
-            // the page plays takes the screen. The iPad, the Mac and the
-            // other engines NSH embeds all play inline, so the iPhone does
-            // too; a page whose own control asks for the whole screen gets it.
-            let _: () = msg_send![&config, setAllowsInlineMediaPlayback: true];
-            // A page's own full-screen control (`element.requestFullscreen`)
-            // is off unless the configuration turns it on, and Safari has it
-            // on: without it bilibili's player and every other page that asks
-            // for the screen does nothing when its button is tapped. The
-            // runtime runs on iOS 15.0, where the property is not there yet.
-            let preferences: Retained<AnyObject> = msg_send![&config, preferences];
-            let has_fullscreen: Bool = msg_send![&preferences, respondsToSelector: objc2::sel!(setElementFullscreenEnabled:)];
-            if has_fullscreen.as_bool() {
-                let _: () = msg_send![&preferences, setElementFullscreenEnabled: true];
-            }
-            if p.incognito {
-                let store: Retained<AnyObject> =
-                    msg_send![class(c"WKWebsiteDataStore"), nonPersistentDataStore];
-                let _: () = msg_send![&config, setWebsiteDataStore: &*store];
-            }
-            // `zoomable`: pinch zoom past the page's viewport limits
-            // (`user-scalable=no`, `maximum-scale`). WKWebView pinches
-            // within them anyway; the configuration is read only when the
-            // web view is made.
-            if p.zoomable {
-                let _: () = msg_send![&config, setIgnoresViewportScaleLimits: Bool::YES];
-            }
-            self.schemes =
-                nsh_platform_apple::web_scheme::serve(handler.mtm(), &config, &p.url_schemes);
+        unsafe {
+            let config: Retained<AnyObject> = msg_send![&web, configuration];
             let content: Retained<AnyObject> = msg_send![&config, userContentController];
             let _: () = msg_send![&content, addScriptMessageHandler: &**handler, name: &*NSString::from_str("nsh")];
-            let alloc: Allocated<AnyObject> = msg_send![class(c"WKWebView"), alloc];
-            let web: Option<Retained<AnyObject>> = msg_send![alloc, initWithFrame: CGRect::new(CGPoint::ZERO, CGSize::ZERO), configuration: &*config];
-            let Some(web) = web else { return };
             let _: () = msg_send![&web, setNavigationDelegate: &**handler];
             let _: () = msg_send![&web, setUIDelegate: &**handler];
             // Safari's Web Inspector reaches the page in development hosts
@@ -626,8 +733,7 @@ impl WebHost {
             );
             ui.setFrame(self.view.bounds());
             self.view.addSubview(ui);
-            web
-        };
+        }
         self.evaluations.set_web(Some(&web));
         self.web = Some(web);
     }
@@ -829,5 +935,10 @@ impl Drop for WebHost {
                 msg_send![&content, removeScriptMessageHandlerForName: &*NSString::from_str("nsh")];
         }
         let _ = &self.handler;
+        // An app that closed one page is likely to open another. One with URL
+        // schemes of its own could not take a spare.
+        if self.props.url_schemes.is_empty() {
+            self.spare.make_later(Kind::of(&self.props));
+        }
     }
 }

@@ -46,7 +46,10 @@ use objc2_ui_kit::{
     UIWindowSceneGeometryPreferencesIOS,
 };
 
-use crate::image::{ImageCaches, Trim};
+use crate::{
+    image::{ImageCaches, Trim},
+    mount::Mounter,
+};
 
 /// A surface's image caches while its app runs, which the process's memory
 /// observer trims ([`observe_memory`]).
@@ -57,7 +60,8 @@ thread_local! {
     /// thread's), as [`observe_memory`] registered them.
     static SURFACE_IMAGES: RefCell<Vec<Weak<RefCell<Option<ImageCaches>>>>> = const { RefCell::new(Vec::new()) };
     /// The mounters of the apps running on this thread, whose shaders the
-    /// background trims ([`observe_shaders`]).
+    /// background trims and whose spare web views memory pressure ends
+    /// ([`observe_mounter`]).
     static SURFACE_MOUNTERS: RefCell<Vec<std::sync::Weak<crate::mount::MounterCell>>> = const { RefCell::new(Vec::new()) };
     /// The status bar the app asked for (one per process, like the bar).
     static STATUS_BAR: Cell<StatusBarConfig> = Cell::new(StatusBarConfig::default());
@@ -148,8 +152,12 @@ fn trim_background_caches() {
 /// remembered failures (L3), cached canvas shadows, then the decoded
 /// images and drawings no view holds (L4). The budget clears last, as in
 /// the background, so the memory it hands back includes everything freed
-/// before it.
+/// before it. The spare web views go too, as the processes WebKit itself
+/// keeps ready do.
 fn trim_on_memory_pressure() {
+    if let Some(mtm) = MainThreadMarker::new() {
+        each_mounter(mtm, Mounter::clear_spare_web);
+    }
     trim_surface_images(Trim::Pressure);
     nsh_core::image::loader::loader().clear();
     nsh_platform_apple::canvas_shadow::trim();
@@ -158,8 +166,9 @@ fn trim_on_memory_pressure() {
 
 /// Registers the mounter of an app that starts, whose shaders let go of
 /// their picture canvases when the app goes to the background
-/// ([`trim_background_caches`]).
-pub(crate) fn observe_shaders(mounter: &crate::mount::SharedMounter) {
+/// ([`trim_background_caches`]), and whose spare web view goes under memory
+/// pressure ([`trim_on_memory_pressure`]).
+pub(crate) fn observe_mounter(mounter: &crate::mount::SharedMounter) {
     SURFACE_MOUNTERS.with(|mounters| {
         let mut mounters = mounters.borrow_mut();
         mounters.retain(|m| m.strong_count() > 0);
@@ -167,10 +176,14 @@ pub(crate) fn observe_shaders(mounter: &crate::mount::SharedMounter) {
     });
 }
 
-/// Lets the shaders of this thread's apps go of their picture canvases. A
-/// mounter that is borrowed (mounting while UIKit posts) keeps them this
-/// time.
+/// Lets the shaders of this thread's apps go of their picture canvases.
 pub(crate) fn trim_shaders(mtm: MainThreadMarker) {
+    each_mounter(mtm, Mounter::trim_shaders);
+}
+
+/// Runs `trim` on the mounter of each of this thread's apps. One that is
+/// borrowed (mounting while UIKit posts) keeps what it has this time.
+fn each_mounter(mtm: MainThreadMarker, trim: impl Fn(&mut Mounter)) {
     let mounters: Vec<_> = SURFACE_MOUNTERS.with(|mounters| {
         let mut mounters = mounters.borrow_mut();
         mounters.retain(|m| m.strong_count() > 0);
@@ -183,7 +196,7 @@ pub(crate) fn trim_shaders(mtm: MainThreadMarker) {
         if let Ok(mut mounter) = mounter.get(mtm).try_borrow_mut()
             && let Some(mounter) = mounter.as_mut()
         {
-            mounter.trim_shaders();
+            trim(mounter);
         }
     }
 }

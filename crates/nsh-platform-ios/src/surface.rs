@@ -1398,7 +1398,7 @@ impl RootView {
             _ => (crate::net::network(), None),
         };
         let mounter: SharedMounter = Arc::new(MainThreadBound::new(RefCell::new(None), mtm));
-        crate::system::observe_shaders(&mounter);
+        crate::system::observe_mounter(&mounter);
         self.ivars().appearance_set.set(false);
         #[allow(unused_mut)]
         let mut config = EngineConfig {

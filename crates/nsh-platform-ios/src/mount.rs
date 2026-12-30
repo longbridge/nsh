@@ -1075,6 +1075,8 @@ pub(crate) struct Mounter {
     shaders: crate::shader::Shaders,
     /// GPU views and the display link they render on.
     gpu: crate::gpu::SurfaceGpu,
+    /// The web view kept ready for the next `<webview>`.
+    spare_web: std::rc::Rc<crate::web::SpareWeb>,
     /// Texts whose color transitions.
     text_colors: crate::interaction::TextColors,
     /// The `transitionShader`s of pages and dialogs.
@@ -1205,6 +1207,7 @@ impl Mounter {
             frame_requested: Cell::new(false),
             shaders,
             gpu,
+            spare_web: Default::default(),
             text_colors: crate::interaction::TextColors::new(&target_for_link),
             nav_shaders: rustc_hash::FxHashMap::default(),
             leaving_screens: rustc_hash::FxHashMap::default(),
@@ -1858,6 +1861,7 @@ impl Mounter {
                         id,
                         self.control.clone(),
                         self.access.clone(),
+                        self.spare_web.clone(),
                     ))),
                     ViewKind::Native => Native::Component(Box::new(
                         crate::component::ComponentHost::new(NshView::new(self.mtm)),
@@ -7606,6 +7610,12 @@ impl Mounter {
         self.shaders.trim();
     }
 
+    /// The system is short of memory: the web view kept ready goes, with
+    /// its process.
+    pub(crate) fn clear_spare_web(&mut self) {
+        self.spare_web.clear();
+    }
+
     /// The GPU device the shaders asked for opened (`None`: there is none,
     /// which the app hears: `shadersAvailable()`).
     pub(crate) fn shaders_opened(&mut self, renderer: Option<nsh_engine::shader::Renderer>) {
@@ -10770,7 +10780,7 @@ mod tests {
         )
         .expect("engine starts");
         let shared = SharedMounter::new(MainThreadBound::new(RefCell::new(None), mtm));
-        crate::system::observe_shaders(&shared);
+        crate::system::observe_mounter(&shared);
         let mut mounter = Mounter::new(
             mtm,
             UIView::new(mtm),
