@@ -1141,7 +1141,8 @@ impl Push {
     /// differs from the last one of this run (the first included).
     /// `notification`: a notification arrived while the app is in front;
     /// it shows as `setForegroundPresentation` says. `press`: the user
-    /// pressed a notification (the app comes to the front); presses that
+    /// pressed a notification, or one of its buttons (`action`, on iOS;
+    /// one may leave the app in the background); presses that
     /// came while nothing listened, the one that launched the app
     /// included, go to the next listener (at most 16). `background`: a
     /// delivery woke the app or reached it in front (on iOS one with
