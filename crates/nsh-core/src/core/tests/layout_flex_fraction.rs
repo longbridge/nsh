@@ -496,3 +496,28 @@ fn a_wrapping_row_is_no_narrower_than_its_widest_item() {
     assert_eq!(marked, lay(false, parent, row, &items));
     assert_eq!(marked.0.size.width.0, 32.0);
 }
+
+/// An item's maximum below its padding leaves it as wide as its padding,
+/// and its share no narrower: the row holds its items. (Unmarked, the row
+/// is 16 or 26 wide and the items run past it.)
+#[test]
+fn an_item_is_no_narrower_than_its_padding() {
+    let parent: Styles<'_> = &[("alignItems", Str("flex-start")), ("width", Number(15.0))];
+    let padded: Styles<'_> = &[
+        ("flex", Number(1.0)),
+        ("minWidth", Number(0.0)),
+        ("maxWidth", Number(8.0)),
+        ("paddingLeft", Number(8.0)),
+        ("paddingRight", Number(8.0)),
+    ];
+    for content in [0.0, 10.0] {
+        let items = [
+            (padded, content, 10.0),
+            (padded, content, 10.0),
+            (SHARE, content, 10.0),
+        ];
+        let (row, items) = lay(true, parent, ROW, &items);
+        let widths: Vec<_> = items.iter().map(|b| b.size.width.0).collect();
+        assert_eq!((row.size.width.0, widths), (32.0, vec![16.0, 16.0, 0.0]));
+    }
+}

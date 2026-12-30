@@ -2478,14 +2478,16 @@ impl Shares {
         let inner = basis - pb;
         let scrolls = if vertical { s.overflow.y } else { s.overflow.x }.is_scroll_container();
         // The automatic minimum: what its content cannot be narrower than.
+        // No minimum or maximum makes it narrower than its padding and
+        // border.
         let used_min = match min {
             Some(min) => min,
             None if scrolls => 0.0,
             None => measure(view, AvailableSpace::MinContent)
                 .maybe_min(pref)
-                .maybe_min(max)
-                .max(pb),
-        };
+                .maybe_min(max),
+        }
+        .max(pb);
         // The larger of its content's size and its own (§9.9.3), no more
         // than its basis where it cannot grow and no less where it cannot
         // shrink.
