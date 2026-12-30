@@ -97,13 +97,27 @@ pub use super::AssetBase;
 impl AssetBase {
     /// The file of `path` (relative, `/`-separated) on disk: in the first
     /// of [`AssetBase::Directories`] that has it, else in the first (where
-    /// reading it fails, naming that path). `None` over HTTP.
+    /// reading it fails, naming that path). The directory an extension is
+    /// unpacked in is looked in for that extension's `ext/<id>/…` alone.
+    /// `None` over HTTP.
     pub fn file(&self, path: &str) -> Option<PathBuf> {
         match self {
             AssetBase::Http(_) => None,
             AssetBase::Directory(dir) => Some(dir.join(path)),
             AssetBase::Directories(dirs) => {
-                let mut files = dirs.iter().map(|dir| dir.join(path));
+                let mut files = dirs
+                    .iter()
+                    .filter(|dir| {
+                        extension_of_dir(dir).is_none_or(|id| is_extension_file(dir, id, path))
+                    })
+                    .map(|dir| {
+                        // `join` allocates twice.
+                        let len = dir.as_os_str().len() + 1 + path.len();
+                        let mut file = PathBuf::with_capacity(len);
+                        file.push(dir);
+                        file.push(path);
+                        file
+                    });
                 let first = files.next()?;
                 if first.exists() {
                     return Some(first);
@@ -155,6 +169,36 @@ impl AssetBase {
         let file = self.file(file_path(path))?;
         (self.confines(&file) && file.is_file()).then_some(file)
     }
+}
+
+/// The id of the extension the engine unpacked in `dir`, by its place:
+/// `extensions/<id>/assets/<sha256>`. Compared from the end, as bytes: it
+/// runs for each directory of a lookup.
+fn extension_of_dir(dir: &std::path::Path) -> Option<&[u8]> {
+    let is_separator = |byte: &u8| std::path::is_separator(char::from(*byte));
+    let parent = |dir: &[u8]| {
+        let (last, dir) = dir.split_last()?;
+        is_separator(last).then_some(dir.len())
+    };
+    let dir = dir.as_os_str().as_encoded_bytes();
+    let dir = &dir[..dir.len().checked_sub(64)?];
+    let dir = dir[..parent(dir)?].strip_suffix(b"assets")?;
+    let dir = &dir[..parent(dir)?];
+    let id = dir.iter().rposition(is_separator)? + 1;
+    let root = dir[..id - 1].strip_suffix(b"extensions")?;
+    (root.is_empty() || parent(root).is_some()).then(|| &dir[id..])
+}
+
+/// Whether `path` is under `ext/<id>/` in `dir`, `..` resolved.
+fn is_extension_file(dir: &std::path::Path, id: &[u8], path: &str) -> bool {
+    let name = path.as_bytes();
+    if name.windows(2).any(|two| two == b"./" || two == b".\\") {
+        let own = dir.join("ext").join(String::from_utf8_lossy(id).as_ref());
+        return crate::access::lexical(&dir.join(path)).starts_with(crate::access::lexical(&own));
+    }
+    name.strip_prefix(b"ext/")
+        .and_then(|name| name.strip_prefix(id))
+        .is_some_and(|name| name.first() == Some(&b'/'))
 }
 
 /// Reads an `asset:/…` URI (the engine's [`Context::read_asset`]): blocking.

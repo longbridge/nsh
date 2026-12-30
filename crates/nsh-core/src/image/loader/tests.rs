@@ -594,6 +594,47 @@ fn asset_directories_take_the_first_that_has_the_file() {
     std::fs::remove_dir_all(&root).unwrap();
 }
 
+#[test]
+fn an_extension_directory_answers_its_own_names_alone() {
+    let root = std::env::temp_dir().join(format!("nsh-asset-ext-{}", std::process::id()));
+    let sha256 = "1f".repeat(32);
+    let unpacked = |id: &str| {
+        root.join("extensions")
+            .join(id)
+            .join("assets")
+            .join(&sha256)
+    };
+    let (tools, more, app) = (unpacked("tools"), unpacked("more"), root.join("app/assets"));
+    let put = |dir: &std::path::Path, path: &str| {
+        let file = dir.join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, b"x").unwrap();
+    };
+    for dir in [&tools, &more] {
+        for path in ["a.png", "only.png", "ext/tools/i.png", "ext/module/i.png"] {
+            put(dir, path);
+        }
+    }
+    put(&app, "a.png");
+    // The app's own `ext` directory, where its Rust modules are.
+    put(&app, "ext/module/i.png");
+    let base = AssetBase::Directories(vec![more, tools.clone(), app.clone()]);
+    let file = |path: &str| base.file(path).unwrap();
+    assert_eq!(file("ext/tools/i.png"), tools.join("ext/tools/i.png"));
+    assert_eq!(file("./ext/tools/i.png"), tools.join("./ext/tools/i.png"));
+    for path in [
+        "a.png",
+        "only.png",
+        "ext/module/i.png",
+        "ext/tools/../../a.png",
+        "ext/toolsmith/i.png",
+    ] {
+        assert_eq!(file(path), app.join(path), "{path}");
+    }
+    assert_eq!(AssetBase::Directories(vec![tools]).file("a.png"), None);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn bundled_files_load_whatever_fs_read_roots_are_declared() {
