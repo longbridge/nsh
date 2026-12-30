@@ -602,6 +602,24 @@ pub(crate) fn peek<T: Object, R>(cx: Ctx, v: Raw, f: impl FnOnce(&T) -> R) -> Op
     (data.as_ref() as &dyn Any).downcast_ref::<T>().map(f)
 }
 
+/// The class of `v` when it is a web object whose content none of its
+/// properties hold, as [`JsHost::describe`] names it.
+///
+/// [`JsHost::describe`]: nsh_core::element::JsHost::describe
+pub(crate) fn content_class(cx: Ctx, v: Raw) -> Option<&'static str> {
+    if is::<url::UrlData>(cx, v) {
+        Some("URL")
+    } else if is::<url::Params>(cx, v) {
+        Some("URLSearchParams")
+    } else if is::<fetch::Headers>(cx, v) {
+        Some("Headers")
+    } else if is::<blob::FormData>(cx, v) {
+        Some("FormData")
+    } else {
+        None
+    }
+}
+
 /// Whether `v` holds a `T`.
 pub(crate) fn is<T: Object>(cx: Ctx, v: Raw) -> bool {
     slot(cx, v).is_some_and(|s| {

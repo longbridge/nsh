@@ -950,7 +950,17 @@ Things that were found the hard way. Read the section of the area you change bef
   ends itself, so a blur over a `<Scroll>` that recorded it into the picture snapped a held drag past the top back
   on every frame (#7323). `ScrollBox`'s scroll views draw into a backdrop's picture without their edge effects
   (`ScrollBox.drawWithoutEdgeEffects`): the blur shows the rows unstretched, and the stretch stays on screen.
-  `tests/scroll-stretch-backdrop/run.py` checks it on a device or emulator (API 31+).
+  `tests/scroll-stretch-backdrop/run.py` checks it on a device or emulator (API 31+). Drawing a scroll view into a
+  backdrop's software picture also invokes `computeScroll()` from `View.draw` once per backdrop layer before the
+  frame's real draw, advancing `OverScroller` multiple times per VSync (and multiplying fling speed or causing
+  large single-frame jumps on OEM scrollers that step per `computeScrollOffset()` call). `ScrollBox`'s `VScroll`,
+  `HScroll` and `ZScroll` return early from `computeScroll()` while `Backdrop.recording` is true
+  (`ScrollBox.deferBackdropScroll`). Only a hardware recording consumes the scroller's invalidation.
+  `ScrollBox.flushDeferredScroll` restores it there so the frame's own draw advances the fling or snap.
+  A software picture leaves `PFLAG_INVALIDATED` alone. Invalidating again would schedule another traversal
+  even for a label change in a resting scroll view, since a descendant invalidation also makes it dirty
+  (#8876, checked in the same stretch test). `ZScroll` flushes in `dispatchDraw` because a `FrameLayout`
+  with no background keeps `PFLAG_SKIP_DRAW` and Android skips `draw(Canvas)`.
 - **Android, covered `StackBox` screens and pop transitions**: HWUI drops the display list of a RenderNode no longer
   drawn, and `setVisibility` tells every view under the one that changes, whose background `Drawable.setVisible`
   calls `invalidateSelf`. `Decor.setVisible` does not invalidate (#519), and `StackBox` slides both screens as
@@ -1296,8 +1306,10 @@ Things that were found the hard way. Read the section of the area you change bef
   hidden; a player plays on in the background, so `VideoBox` pauses it as the activity stops (`NshView.stopped`), unless its
   `audioSession` says it is to be heard there; `WebView` JavaScript bridge calls arrive on a binder thread (post to the UI thread).
 - **Android, native views draw unclipped**: boxes do not clip their children, so a view whose `onDraw` calls
-  `Canvas.drawColor` fills the window, not its own bounds. A `WebView` does until its page first paints: `WebBox.Page` clips
-  its canvas itself.
+  `Canvas.drawColor` fills the window, not its own bounds. A `WebView` does until its page first paints: `WebBox` clips
+  its children. Do not clip a web view's canvas in `onDraw`: where nothing of it shows, HWUI still draws it, and inside a
+  layer (`opacity`, a sliding screen) the GL renderer's RenderThread crashes on the empty clip. A view its parent clips is
+  left out instead.
 - **Android's WebView finishes a page that failed too**: `onPageFinished` comes after `onReceivedError`, for the error page
   it shows. A page refused for its certificate gets no `onReceivedError` at all, only `onReceivedSslError` (which a
   page's images and frames call as well, without saying whose the URL is) and `onPageFinished` with the refused URL over
@@ -1355,6 +1367,9 @@ Things that were found the hard way. Read the section of the area you change bef
   wgpu panics when a texture is asked of a surface whose configuration failed (it has no error sink then), and a
   window abandoned while a frame was on its way refuses its configuration: `FrameTarget::configure_window` checks
   it in error scopes and lets the window go instead (`docs/dev/gpu-views.md`).
+- **Android, `application/octet-stream` has takers that show nothing**: Google Play services take any such `content:` URI
+  for a wallet pass. `SystemUi.openPath` offers a file of no known type as that last, and answers an error where they are
+  the only ones (`ViewTypes`; the manifest's `queries` name the intent, or Android 11+ hides who takes it).
 
 ## Linux, GTK
 
