@@ -93,6 +93,7 @@ final class KeyDispatch {
         int action = e.getAction();
         if (action == KeyEvent.ACTION_DOWN) {
             if (e.getRepeatCount() == 0) {
+                mounter.landPops();
                 // A fresh press: any lost release state of this code is stale.
                 nativeDown.remove(e.getKeyCode());
                 nativeCancelled.remove(e.getKeyCode());
@@ -228,6 +229,7 @@ final class KeyDispatch {
 
     boolean dispatchKeyShortcutEvent(KeyEvent e) {
         if (mounter.handle() == 0 || e.getAction() != KeyEvent.ACTION_DOWN) return false;
+        if (e.getRepeatCount() == 0) mounter.landPops();
         View focus = focus();
         int node = mounter.keyNode(focus, fallback);
         boolean editing = node == 0 || (focus instanceof Box && ((Box) focus).wantsTextInput());

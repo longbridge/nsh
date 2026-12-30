@@ -3864,6 +3864,7 @@ final class Mounter {
         if (leaveWebFullScreen()) return true;
         // A selection goes first, as TextView's: back ends it and goes no further.
         if (endSelection()) return true;
+        landPops();
         if (!shownModals.isEmpty()) {
             shownModals.get(shownModals.size() - 1).backPressed();
             return true;
@@ -5385,6 +5386,11 @@ final class Mounter {
         }
     }
 
+    /** So may a key that goes down, and Back, before the app hears of them ({@link StackBox#land}). */
+    void landPops() {
+        for (int i = stacks.size() - 1; i >= 0; i--) stacks.get(i).land();
+    }
+
     /**
      * At a root (the surface, a modal), before it dispatches {@code e}: a tap that only dismisses the keyboard
      * reaches the views and JS responders as a cancel, so nothing inside (a responder, a web view) acts on it.
@@ -6198,10 +6204,11 @@ final class Mounter {
         for (TouchTracker t : touchTrackers) t.cancelAll();
     }
 
-    /** {@code page} is on its way out: a touch in it ends, for the app and for its views. */
+    /** {@code page} is on its way out: a touch in it ends, for the app and for its views, and a mouse wheel's turn. */
     void endTouchesIn(View page) {
         for (TouchTracker t : touchTrackers) t.cancelIn(page);
         endTouch(page);
+        if (within(wheelListener, page)) wheelListener = null;
     }
 
     /** See {@link Native#touch}. */

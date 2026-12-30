@@ -175,6 +175,9 @@ public final class HeroFlightRegression extends Instrumentation {
             heldWhilePageGoes(true);
             secondFingerWhilePageGoes();
             passed.add("touches while a page goes");
+            mouseWhilePageGoes(false);
+            mouseWhilePageGoes(true);
+            passed.add("a mouse while a page goes");
             explore(true);
             focusedWhilePageGoes(false);
             focusedWhilePageGoes(true);
@@ -1131,6 +1134,47 @@ public final class HeroFlightRegression extends Instrumentation {
     }
 
     /**
+     * Nor does a page on its way out hear a mouse: its wheel does nothing, though its turn began there, and a hover
+     * ends once the page is gone.
+     */
+    private void mouseWhilePageGoes(boolean byApp) throws Exception {
+        routes(LIST, DETAIL);
+        settled(DETAIL);
+        View box = host.views[DETAIL_BOX];
+        float x = box.getLeft() + 10, y = box.getTop() + 10;
+        List<Integer> heard = new ArrayList<>();
+        onMain(() -> {
+            box.setOnGenericMotionListener((view, event) -> heard.add(event.getActionMasked()));
+            box.setOnHoverListener((view, event) -> heard.add(event.getActionMasked()));
+        });
+        try {
+            onMain(() -> {
+                mouse(MotionEvent.ACTION_HOVER_ENTER, x, y);
+                mouse(MotionEvent.ACTION_SCROLL, x, y);
+                List<Integer> before = List.of(MotionEvent.ACTION_HOVER_ENTER, MotionEvent.ACTION_SCROLL);
+                require(heard.equals(before), "the box hears the mouse (" + heard + ")");
+                wheelListener(box);
+                if (byApp) setRoutes(LIST);
+                else host.stack.pop();
+                mouse(MotionEvent.ACTION_HOVER_MOVE, x, y);
+                mouse(MotionEvent.ACTION_SCROLL, x, y);
+                require(stackTransition().isRunning() && heard.equals(before), "not as its page goes (" + heard + ")");
+                require(wheelListener(null) == null, "nor the rest of the wheel's turn");
+            });
+            settled(LIST);
+            onMain(() -> require(heard.size() == 3 && heard.get(2) == MotionEvent.ACTION_HOVER_EXIT,
+                    "the hover ends with the page (" + heard + ")"));
+        } finally {
+            onMain(() -> {
+                mouse(MotionEvent.ACTION_HOVER_EXIT, x, y);
+                box.setOnGenericMotionListener(null);
+                box.setOnHoverListener(null);
+            });
+        }
+        sent();
+    }
+
+    /**
      * A page on its way out takes no keys either, whoever popped it: what has the focus in it loses it, and neither
      * Tab nor the app gives it back. So it is for a screen reader, which no longer sees the page. On the stack again,
      * the page takes both as before.
@@ -1190,6 +1234,34 @@ public final class HeroFlightRegression extends Instrumentation {
                 points, 0, 0, 1, 1, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0);
         host.owner.dispatchTouchEvent(event);
         event.recycle();
+    }
+
+    /** The mouse is at (x, y) of the surface, and its wheel turns if that is the {@code action} (main thread). */
+    private void mouse(int action, float x, float y) {
+        MotionEvent.PointerProperties[] mouse = {new MotionEvent.PointerProperties()};
+        mouse[0].toolType = MotionEvent.TOOL_TYPE_MOUSE;
+        MotionEvent.PointerCoords[] at = {new MotionEvent.PointerCoords()};
+        at[0].x = x;
+        at[0].y = y;
+        if (action == MotionEvent.ACTION_SCROLL) at[0].setAxisValue(MotionEvent.AXIS_VSCROLL, -1);
+        long now = SystemClock.uptimeMillis();
+        MotionEvent event = MotionEvent.obtain(now, now, action, 1, mouse, at, 0, 0, 1, 1, 0, 0,
+                InputDevice.SOURCE_MOUSE, 0);
+        host.owner.dispatchGenericMotionEvent(event);
+        event.recycle();
+    }
+
+    /** The view that heard the wheel's turn last and hears the rest of it; from now on {@code next}. */
+    private View wheelListener(View next) {
+        try {
+            java.lang.reflect.Field field = Mounter.class.getDeclaredField("wheelListener");
+            field.setAccessible(true);
+            View last = (View) field.get(host.mounter);
+            field.set(host.mounter, next);
+            return last;
+        } catch (ReflectiveOperationException error) {
+            throw new AssertionError(error);
+        }
     }
 
     /** Touch exploration on or off for this run: views take a screen reader's focus only while it is on. */

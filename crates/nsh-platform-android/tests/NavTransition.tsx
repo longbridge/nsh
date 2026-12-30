@@ -1,11 +1,12 @@
 // What a page hears as it comes and goes (`nav-transition.test.tsx`): a list
 // that opens a page with each animation, or a `transitionShader`, which the app
-// pops again, by its buttons or before the page has come in.
-import { mount, signal, Text, View } from "nsh";
+// pops again, by its buttons or before the page has come in. One page asks
+// before Back pops it, and can open another over it.
+import { keymap, mount, signal, Text, View } from "nsh";
 import { createNavStack, NavPage, NavStack } from "nsh/base";
 
-type Page = "default" | "fade" | "none" | "iris" | "slow";
-const pages: Page[] = ["default", "fade", "none", "iris", "slow"];
+type Page = "default" | "fade" | "none" | "iris" | "slow" | "asks";
+const pages: Page[] = ["default", "fade", "none", "iris", "slow", "asks"];
 /** How long the pages with a `transitionShader` take. */
 const SHADED: Partial<Record<Page, number>> = { iris: 1000, slow: 4000 };
 const IRIS = `
@@ -21,6 +22,7 @@ function App() {
   const heard = signal<string[]>([]);
   const hear = (event: string) => heard.update((all) => [...all, event]);
   let started = 0;
+  keymap.bind("f1", () => nav.pop());
   const button = { height: 56, justifyContent: "center" } as const;
   return (
     <View
@@ -57,7 +59,7 @@ function App() {
           ) : (
             <NavPage
               headerVisible={false}
-              animation={cut() ? "none" : SHADED[route] ? "default" : route}
+              animation={cut() ? "none" : SHADED[route] || route === "asks" ? "default" : route}
               transitionShader={SHADED[route] ? { source: IRIS, duration: SHADED[route] } : undefined}
               onTransitionStart={(e) => {
                 started = Date.now();
@@ -69,6 +71,8 @@ function App() {
                 hear(`${e.closing ? "gone" : "there"}${motion ? "" : " at once"}`);
               }}
               onDismiss={() => hear("dismissed")}
+              popOnBack={route !== "asks"}
+              onBackPress={route === "asks" ? () => nav.pop() : undefined}
             >
               <View style={{ flex: 1, backgroundColor: "#ffe082" }}>
                 <View role="button" style={button} onPress={() => nav.pop()}>
@@ -83,6 +87,9 @@ function App() {
                   }}
                 >
                   <Text>Cut</Text>
+                </View>
+                <View role="button" style={button} onPress={() => nav.push("slow")}>
+                  <Text>Over</Text>
                 </View>
               </View>
             </NavPage>

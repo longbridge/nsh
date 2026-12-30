@@ -61,12 +61,16 @@ final class StackBox extends FrameLayout implements Node {
         if (outgoing == null) return;
         // A shader draws both pages all over the stack.
         View page = navTransition == null ? outgoing : this;
-        boolean on = Mounter.within(TouchTracker.deepest(root, x, y), page);
-        boolean runs = transition != null && transition.isRunning();
-        if (on && !(runs && outgoing.getAlpha() < 0.5f)) return;
-        if (runs && (on || dismissing != null)) transition.end();
-        // It may go through a shader instead.
-        else if (dismissing != null) finishNav();
+        if (!Mounter.within(TouchTracker.deepest(root, x, y), page)) land();
+        else if (transition != null && transition.isRunning() && outgoing.getAlpha() < 0.5f) transition.end();
+    }
+
+    /** Ends the pop the user made, if one runs: the app hears that the page is gone before what the user does next. */
+    void land() {
+        if (dismissing == null) return;
+        if (transition != null && transition.isRunning()) transition.end();
+        // It goes through a shader instead.
+        else finishNav();
     }
 
     /**
@@ -626,6 +630,7 @@ final class StackBox extends FrameLayout implements Node {
     void back() {
         ScreenBox top = top();
         if (top == null || !isVisibleStack()) return;
+        land();
         if (mounter.wants(top.id, Native.BACK_REQUEST)) mounter.event(top.id, Native.BACK_REQUEST);
         if (!top.preventBack) pop();
     }
@@ -916,7 +921,10 @@ final class StackBox extends FrameLayout implements Node {
         boolean gestureEnabled = true;
         /** `popOnBack` false: the back buttons only send `onBackPress`. */
         boolean preventBack;
-        /** On its way out ({@link StackBox#closeToInput}): it takes the touches on it, and no one hears of them. */
+        /**
+         * On its way out ({@link StackBox#closeToInput}): it takes the touches on it, as a mouse's hovers and wheels,
+         * and no one hears of them.
+         */
         boolean leaves;
         /** Its importance for accessibility while it is not. */
         private int accessibility;
@@ -1211,6 +1219,11 @@ final class StackBox extends FrameLayout implements Node {
         @Override
         public boolean dispatchTouchEvent(android.view.MotionEvent e) {
             return leaves || super.dispatchTouchEvent(e);
+        }
+
+        @Override
+        public boolean dispatchGenericMotionEvent(android.view.MotionEvent e) {
+            return leaves || super.dispatchGenericMotionEvent(e);
         }
 
         @Override
