@@ -10,6 +10,9 @@
 //! message when `call` throws, rejects or returns what is not JSON.
 //! Every `Command::HostPost` goes to its `post`, or to its `call` without
 //! one, the result and failures dropped, as `nsh.js`'s `hostPost` does.
+//! Every `Command::OpenUrl` is offered to its `openUrl`, if it has one, as
+//! `nsh.js`'s `hostOpenUrl` does: a URL it takes (`true`, or a promise of
+//! it) counts as opened, and the run answers for the others.
 //! `player.hostEvent(event, payload)` sends `Host` `{ type: "event" }`;
 //! what is sent before the app's engine runs waits and reaches it in order
 //! once it does. The context has `console` (the log's target `js`, as the
@@ -28,9 +31,11 @@ use std::{
 };
 
 use crossbeam_channel::{Receiver, Sender};
-use nsh_core::{EventKind, EventPayload, JsonValue, ROOT_ID};
+use nsh_core::{EventKind, EventPayload, JsonValue, PayloadValue, ROOT_ID};
 use nsh_engine::{Clock, EngineControl};
-use rquickjs::{CatchResultExt as _, Ctx, Function, Module, Object, Value};
+use rquickjs::{CatchResultExt as _, Ctx, Function, Module, Object, Promise, Value};
+
+use crate::headless::WAIT;
 
 /// The page's host of one app: where its calls go, and where the host's
 /// replies and events go.
@@ -71,7 +76,7 @@ impl PageHost {
 
     /// The app's call `id` of the host's function `name` with `args`.
     pub(crate) fn call(&self, id: u64, name: &str, args: &JsonValue) {
-        let _ = self.calls.send(Call {
+        let _ = self.calls.send(Call::Host {
             id: Some(id),
             name: name.to_owned(),
             args: args.clone(),
@@ -80,15 +85,31 @@ impl PageHost {
 
     /// The app's post to the host's function `name` with `args`.
     pub(crate) fn post(&self, name: &str, args: &JsonValue) {
-        let _ = self.calls.send(Call {
+        let _ = self.calls.send(Call::Host {
             id: None,
             name: name.to_owned(),
             args: args.clone(),
         });
     }
+
+    /// Offers the page the `url` the app opens (request `id`); `opens` is
+    /// whether it opens when the page does not take it. Returns once the
+    /// page was asked: an answer it gave at once is on the engine's queue
+    /// then, so the step that opened the URL ends with it, as it does
+    /// without a page.
+    pub(crate) fn open_url(&self, id: u32, url: &str, opens: bool) {
+        let (asked, wait) = crossbeam_channel::bounded(1);
+        let _ = self.calls.send(Call::OpenUrl {
+            id,
+            url: url.to_owned(),
+            opens,
+            asked,
+        });
+        let _ = wait.recv_timeout(WAIT);
+    }
 }
 
-/// Where the module's replies and events go: the engine once it runs; what
+/// Where the module's answers and events go: the engine once it runs; what
 /// is sent before waits, in order, as the page holds events sent before
 /// the app runs.
 #[derive(Default)]
@@ -97,40 +118,48 @@ struct Target(Mutex<TargetState>);
 #[derive(Default)]
 struct TargetState {
     control: Option<EngineControl>,
-    pending: Vec<JsonValue>,
+    pending: Vec<(EventKind, EventPayload)>,
 }
 
 impl Target {
     fn attach(&self, control: EngineControl) {
         let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        for value in state.pending.drain(..) {
-            control.dispatch_event(ROOT_ID, EventKind::Host, EventPayload::Json(value));
+        for (event, payload) in state.pending.drain(..) {
+            control.dispatch_event(ROOT_ID, event, payload);
         }
         state.control = Some(control);
     }
 
-    fn send(&self, value: JsonValue) {
+    fn send(&self, event: EventKind, payload: EventPayload) {
         let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
         match &state.control {
-            Some(control) => {
-                control.dispatch_event(ROOT_ID, EventKind::Host, EventPayload::Json(value))
-            }
-            None => state.pending.push(value),
+            Some(control) => control.dispatch_event(ROOT_ID, event, payload),
+            None => state.pending.push((event, payload)),
         }
     }
 }
 
-/// A call the app made: `Command::HostCall`'s fields, or
-/// `Command::HostPost`'s without an id.
-struct Call {
-    id: Option<u64>,
-    name: String,
-    args: JsonValue,
+/// What the app asks of the page's host.
+enum Call {
+    /// `Command::HostCall`'s fields, or `Command::HostPost`'s without an id.
+    Host {
+        id: Option<u64>,
+        name: String,
+        args: JsonValue,
+    },
+    /// [`PageHost::open_url`]'s arguments; `asked` hears once the page was
+    /// asked.
+    OpenUrl {
+        id: u32,
+        url: String,
+        opens: bool,
+        asked: Sender<()>,
+    },
 }
 
 /// What the module's context runs before the module: the timers and the
-/// player, and how calls are answered and posts taken (as `nsh.js`
-/// `hostCall` and `hostPost`).
+/// player, and how calls are answered, posts taken and URLs opened (as
+/// `nsh.js` `hostCall`, `hostPost` and `hostOpenUrl`).
 const GLUE: &str = r#"
 (() => {
   const timers = new Map();
@@ -202,6 +231,16 @@ const GLUE: &str = r#"
       await (typeof host.post === "function" ? host.post(name, JSON.parse(args)) : host.call(name, JSON.parse(args)));
     } catch {}
   };
+  globalThis.__nshOpenUrl = async (id, url, opens) => {
+    let taken;
+    try {
+      const host = await ready;
+      taken = await host.openUrl?.(url);
+    } catch (e) {
+      console.warn(`host.openUrl: ${e?.message ?? e}`);
+    }
+    __nshOpened(id, taken === true || opens);
+  };
 })();
 "#;
 
@@ -264,19 +303,27 @@ fn run(
                 // The app closed.
                 let Ok(call) = call else { return };
                 let answered = context.with(|cx| -> Result<(), String> {
-                    let args = call.args.to_string();
-                    let called = match call.id {
-                        Some(id) => cx
+                    let called = match call {
+                        Call::Host { id: Some(id), name, args } => cx
                             .globals()
                             .get::<_, Function>("__nshCall")
-                            .and_then(|f| f.call::<_, Value>((id as f64, call.name, args))),
-                        None => cx
+                            .and_then(|f| f.call::<_, ()>((id as f64, name, args.to_string()))),
+                        Call::Host { id: None, name, args } => cx
                             .globals()
                             .get::<_, Function>("__nshPost")
-                            .and_then(|f| f.call::<_, Value>((call.name, args))),
+                            .and_then(|f| f.call::<_, ()>((name, args.to_string()))),
+                        Call::OpenUrl { id, url, opens, asked } => cx
+                            .globals()
+                            .get::<_, Function>("__nshOpenUrl")
+                            .and_then(|f| f.call::<_, Promise>((id, url, opens)))
+                            .map(|answer| {
+                                // Runs the promise jobs. An answer that waits
+                                // for the module's timers is still to come.
+                                let _ = answer.finish::<()>();
+                                let _ = asked.send(());
+                            }),
                     };
-                    called.catch(&cx).map_err(|e| e.to_string())?;
-                    Ok(())
+                    called.catch(&cx).map_err(|e| e.to_string())
                 });
                 if let Err(err) = answered {
                     log::error!(target: "js", "web.host: {err}");
@@ -303,12 +350,28 @@ fn install(
     let send = {
         let target = target.clone();
         move |json: String| match serde_json::from_str(&json) {
-            Ok(value) => target.send(value),
+            Ok(value) => target.send(EventKind::Host, EventPayload::Json(value)),
             Err(err) => log::error!(target: "js", "web.host: {err}"),
         }
     };
     globals
         .set("__nshSend", Function::new(cx.clone(), send).map_err(error)?)
+        .map_err(error)?;
+    let opened = {
+        let target = target.clone();
+        move |id: f64, opened: bool| {
+            let fields = vec![
+                ("id", PayloadValue::Number(id)),
+                ("opened", PayloadValue::Bool(opened)),
+            ];
+            target.send(EventKind::OpenUrl, EventPayload::Map(fields));
+        }
+    };
+    globals
+        .set(
+            "__nshOpened",
+            Function::new(cx.clone(), opened).map_err(error)?,
+        )
         .map_err(error)?;
     globals
         .set(

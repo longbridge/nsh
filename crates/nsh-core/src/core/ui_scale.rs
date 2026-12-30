@@ -242,6 +242,17 @@ fn line(width: Points, s: f32, ratio: f32) -> Points {
 }
 
 /// `frame` times `s`, its edges on device pixels.
+/// The frame the platform gets for `frame` (the app's points) at the UI scale
+/// `s`, on a screen of `ratio` device pixels per point
+/// ([`Core::scale_mount`]).
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn platform_frame(of: Bounds<Points>, s: f32, ratio: f32) -> Bounds<Points> {
+    if s == 1.0 {
+        return of;
+    }
+    frame(of, s, if ratio > 0.0 { ratio } else { s })
+}
+
 fn frame(frame: Bounds<Points>, s: f32, ratio: f32) -> Bounds<Points> {
     let left = aligned(frame.origin.x, s, ratio);
     let top = aligned(frame.origin.y, s, ratio);
@@ -541,6 +552,7 @@ fn scale_item(item: &mut MountItem, s: f32, ratio: f32) {
         | M::Create { .. }
         | M::TrackStates { .. }
         | M::ProjectStates { .. }
+        | M::Directions(_)
         | M::Insert { .. }
         | M::Remove { .. }
         | M::Delete { .. }

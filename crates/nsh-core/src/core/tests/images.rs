@@ -2104,3 +2104,89 @@ fn a_box_sized_by_its_content_follows_its_image() {
     );
     assert_eq!(size(&mut c), size_pt(30.0, 10.0));
 }
+
+/// The icons a commit's batch shows, by view size: small drawings in memory,
+/// for the views the batch gives a source or a size, and no others.
+#[test]
+fn a_batch_names_the_icons_it_shows() {
+    let svg = |fill: &str| -> ImageSource {
+        let svg = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='24' height='24'><rect width='24' height='24' fill='{fill}'/></svg>"
+        );
+        ImageSource {
+            uri: format!("data:image/svg+xml,{svg}")
+                .replace('#', "%23")
+                .into(),
+            ..Default::default()
+        }
+        .inline()
+    };
+    let source = |id, source: ImageSource| Op::SetProp {
+        id,
+        prop: Prop::Source(Some(source)),
+    };
+    let sized = |id, side: f32| {
+        style_op(
+            id,
+            &[
+                ("width", StyleValue::Number(side)),
+                ("height", StyleValue::Number(side)),
+            ],
+        )
+    };
+    let icons = |c: &Core<FakeEngine>, batch: &MountBatch| -> Vec<(String, f32, f32)> {
+        let icons = c.mounted_icons(batch).into_iter();
+        icons
+            .map(|r| (r.location.key(), r.want.size.width.0, r.want.scale))
+            .collect()
+    };
+    let (red, blue) = (svg("red"), svg("blue"));
+    let (red_key, blue_key) = (red.uri.to_string(), blue.uri.to_string());
+    let long = svg(&" ".repeat(5000));
+    let file = ImageSource {
+        uri: "asset:/logo.png".into(),
+        ..Default::default()
+    };
+    let mut c = core();
+    let views = [
+        (2, 16.0, red.clone()),
+        (3, 200.0, red.clone()),
+        (4, 16.0, long),
+        (5, 16.0, file),
+    ];
+    for (id, side, of) in views {
+        apply(
+            &mut c,
+            vec![
+                Op::Create {
+                    id,
+                    tag: Tag::Image,
+                },
+                sized(id, side),
+                source(id, of),
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: id,
+                    before: None,
+                },
+            ],
+        );
+    }
+    let batch = c.commit().unwrap();
+    // Not the large one, the long one or the file.
+    assert_eq!(icons(&c, &batch), [(red_key, 16.0, 1.0)]);
+    // Another drawing in a view that keeps its size.
+    apply(&mut c, vec![source(2, blue)]);
+    let batch = c.commit().unwrap();
+    assert!(frame_of(&batch, 2).is_none());
+    assert_eq!(icons(&c, &batch), [(blue_key.clone(), 16.0, 1.0)]);
+    // The same drawing, larger; then as large as the interface's zoom.
+    apply(&mut c, vec![sized(2, 20.0)]);
+    let batch = c.commit().unwrap();
+    assert_eq!(icons(&c, &batch), [(blue_key.clone(), 20.0, 1.0)]);
+    c.set_ui_scale(2.0);
+    let batch = c.commit().unwrap();
+    let shown = frame_of(&batch, 2).unwrap().size.width.0;
+    assert_eq!(icons(&c, &batch), [(blue_key, shown, 1.0)]);
+    assert_eq!(shown, 40.0);
+}

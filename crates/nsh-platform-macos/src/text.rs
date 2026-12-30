@@ -1025,9 +1025,9 @@ impl CoreTextEngine {
         // (`nsh_platform_apple::core_text::language_ranges`).
         if let Some(locale) = text.locale {
             let language = CFString::from_str(locale.as_str());
-            for range in
-                nsh_platform_apple::core_text::language_ranges(&text.text, locale.language())
-            {
+            let ranges =
+                nsh_platform_apple::core_text::language_ranges(&text.text, locale.language());
+            for range in &ranges {
                 let end = (range.end as CFIndex).min(length);
                 let location = range.start as CFIndex;
                 if location >= end {
@@ -1040,6 +1040,23 @@ impl CoreTextEngine {
                     },
                     unsafe { kCTLanguageAttributeName },
                     language.as_ref(),
+                );
+            }
+            // Before the spans: their own letter spacing, or their kerning
+            // turned off, replaces it and takes the space away as well.
+            if let Some(kern) = nsh_platform_apple::core_text::cjk_latin_kern(
+                &text.text,
+                locale.language(),
+                &ranges,
+                length as usize,
+            ) {
+                set(
+                    CFRange {
+                        location: 0,
+                        length,
+                    },
+                    unsafe { kCTKernAttributeName },
+                    CFNumber::new_cgfloat(kern).as_ref(),
                 );
             }
         }
@@ -4456,10 +4473,32 @@ fn extend_key(
     Some((movement, direction))
 }
 
-/// Copies the selection to the general pasteboard (the Edit menu's Copy).
+/// Copies the selection to the active clipboard (the Edit menu's Copy).
 /// False if there is none.
 pub(crate) fn copy(surface: &crate::surface::Surface) -> bool {
+    if let Some(clipboard) = surface.test_clipboard() {
+        let Some((text, html)) = selection_content(surface) else {
+            return false;
+        };
+        let mut item = nsh_core::element::ClipboardItem::default();
+        item.text = text;
+        item.html = html;
+        clipboard.set_item(Some(item));
+        return true;
+    }
     write_selection(surface, &objc2_app_kit::NSPasteboard::generalPasteboard())
+}
+
+fn selection_content(surface: &crate::surface::Surface) -> Option<(String, Option<String>)> {
+    // A selectable view's selection also goes as HTML, keeping its bold,
+    // italic and links in a rich text editor.
+    surface.selection.area.copy(surface).or_else(|| {
+        surface
+            .selection
+            .with_range()
+            .and_then(|v| selected_text(&v))
+            .map(|text| (text, None))
+    })
 }
 
 /// Puts the selected text on `board` (Copy, the Services menu). False if
@@ -4468,15 +4507,7 @@ pub(crate) fn write_selection(
     surface: &crate::surface::Surface,
     board: &objc2_app_kit::NSPasteboard,
 ) -> bool {
-    // A selectable view's selection also goes as HTML, keeping its bold,
-    // italic and links in a rich text editor.
-    let Some((text, html)) = surface.selection.area.copy(surface).or_else(|| {
-        surface
-            .selection
-            .with_range()
-            .and_then(|v| selected_text(&v))
-            .map(|text| (text, None))
-    }) else {
+    let Some((text, html)) = selection_content(surface) else {
         return false;
     };
     board.clearContents();
@@ -9664,6 +9695,89 @@ mod cjk_locale_shaping {
             rasterize_line("zh-CN", sample),
             rasterize_line("ja", sample)
         );
+    }
+
+    /// A span keeps its own letter spacing, or its kerning turned off; only
+    /// the text beside it takes the kern of `core_text::cjk_latin_kern`,
+    /// where the user's languages call for one.
+    #[test]
+    fn spans_keep_their_letter_spacing_in_mixed_text() {
+        let engine = CoreTextEngine::default();
+        let style = |letter_spacing| ResolvedTextStyle {
+            font_size: Points(14.0),
+            letter_spacing: Points(letter_spacing),
+            ..Default::default()
+        };
+        let mut text = AttributedText {
+            locale: nsh_core::platform::Locale::parse("en"),
+            ..Default::default()
+        };
+        text.push("中hz", style(0.0));
+        text.push("中hz", style(2.0));
+        let mut off = style(0.0);
+        off.font_feature_settings = nsh_core::FontFeatureSettings::new(&[(*b"kern", 0)]).unwrap();
+        text.push("中hz", off);
+        text.push("中hz", style(-0.5));
+        let string = engine.attributed_string(&text, &Default::default(), None);
+        let kern = |at| {
+            // SAFETY: an index within the string; no range is asked for.
+            unsafe {
+                string
+                    .attribute(at, Some(kCTKernAttributeName), std::ptr::null_mut())
+                    .map(|v| v.downcast::<CFNumber>().unwrap().as_f64().unwrap())
+            }
+        };
+        let ranges = nsh_platform_apple::core_text::language_ranges(&text.text, "en");
+        let base = nsh_platform_apple::core_text::cjk_latin_kern(&text.text, "en", &ranges, 12);
+        for (span, expected) in [base, Some(2.0), Some(0.0), Some(-0.5)]
+            .into_iter()
+            .enumerate()
+        {
+            for at in 0..3 {
+                assert_eq!(
+                    kern((span * 3 + at) as CFIndex),
+                    expected,
+                    "span {span} at {at}"
+                );
+            }
+        }
+    }
+
+    /// The width measured, the carets and the selection are those of the
+    /// line drawn, in a text with CJK and Latin characters.
+    #[test]
+    fn mixed_text_is_measured_as_it_is_drawn() {
+        let engine = CoreTextEngine::default();
+        for locale in ["en", "ko", "zh-CN", "ja"] {
+            let mut text = AttributedText {
+                locale: nsh_core::platform::Locale::parse(locale),
+                ..Default::default()
+            };
+            text.push(
+                "你可以复测120hz的 AVATAR效果",
+                ResolvedTextStyle {
+                    font_size: Points(14.0),
+                    ..Default::default()
+                },
+            );
+            let length = text.spans.last().unwrap().end;
+            let prepared = engine.prepare(&text);
+            let size = engine.measure(&prepared, None);
+            let layout = engine.layout(&prepared, size);
+            assert_eq!(engine.lines(&layout).len(), 1, "{locale}");
+            let caret = |offset| {
+                let position = TextPosition::new(offset, Default::default());
+                engine.caret_rect(&layout, position).unwrap().origin.x.0
+            };
+            let mut selection = Vec::new();
+            engine.range_rects(&layout, 0..length, &mut selection);
+            let selected = selection[0].size.width.0;
+            assert!((caret(length) - selected).abs() < 0.05, "{locale}");
+            assert!((0.0..=1.0).contains(&(size.width.0 - selected)), "{locale}");
+            // A box as narrow as the text measured holds it in one line.
+            let again = engine.measure(&prepared, Some(size.width));
+            assert_eq!(again.height, size.height, "{locale}");
+        }
     }
 }
 

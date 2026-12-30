@@ -234,6 +234,7 @@ fn item_keeps_selection_geometry(item: &MountItem) -> bool {
         item,
         MountItem::TrackStates { .. }
             | MountItem::ProjectStates { .. }
+            | MountItem::Directions(_)
             | MountItem::Events { .. }
             | MountItem::Image { .. }
             | MountItem::Refreshing { .. }
@@ -1306,6 +1307,15 @@ impl Mounter {
             MountItem::Gestures { id, values } => {
                 if let Some(view) = self.get(*id) {
                     crate::input::gestures(surface, view, *values);
+                }
+            }
+            MountItem::Directions(directions) => {
+                for &(id, rtl, from_left) in directions {
+                    if let Some(view) = self.get(id) {
+                        let mut state = view.state_mut();
+                        state.right_to_left = rtl;
+                        state.from_left = from_left;
+                    }
                 }
             }
             MountItem::ViewProps { id, props } => {

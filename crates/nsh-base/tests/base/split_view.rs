@@ -187,12 +187,12 @@ fn the_columns_resize() {
         app.wait_for("Message").unwrap();
         app.idle(Duration::from_millis(100)).unwrap();
         assert_eq!(
-            app.screen().count("role:adjustable").unwrap(),
+            app.screen().count("role:splitter").unwrap(),
             handles,
             "triple: {triple}"
         );
         app.drag(
-            "role:adjustable >> nth=0",
+            "role:splitter >> nth=0",
             point(px(60.0), px(0.0)),
             DragOptions::default(),
         )
@@ -203,12 +203,12 @@ fn the_columns_resize() {
     // At compact width one column shows: nothing to drag.
     let mut app = start(true, 400.0);
     app.idle(Duration::from_millis(100)).unwrap();
-    assert_eq!(app.screen().count("role:adjustable").unwrap(), 0);
+    assert_eq!(app.screen().count("role:splitter").unwrap(), 0);
     // Panels of the app's in a column keep their handle.
     let mut app = on_desktop(nsh_testing::windowed_root::<Panes>(), 1200.0);
-    app.wait_for("role:adjustable").unwrap();
+    app.wait_for("role:splitter").unwrap();
     app.idle(Duration::from_millis(100)).unwrap();
-    assert_eq!(app.screen().count("role:adjustable").unwrap(), 3);
+    assert_eq!(app.screen().count("role:splitter").unwrap(), 3);
 }
 
 /// The width column `title` shows at.
@@ -232,7 +232,7 @@ fn a_resized_column_keeps_its_width() {
     // The sidebar's edge, then the content's: each keeps the width it is
     // released at (they did spring back, #3943).
     app.drag(
-        "role:adjustable >> nth=0",
+        "role:splitter >> nth=0",
         point(px(80.0), px(0.0)),
         DragOptions::default(),
     )
@@ -240,7 +240,7 @@ fn a_resized_column_keeps_its_width() {
     app.idle(Duration::from_millis(100)).unwrap();
     assert_eq!(width(&app, "Mailboxes"), sidebar + 80.0);
     app.drag(
-        "role:adjustable >> nth=1",
+        "role:splitter >> nth=1",
         point(px(60.0), px(0.0)),
         DragOptions::default(),
     )
@@ -370,7 +370,7 @@ fn custom_column_widths_set_initial_sizes_and_clamp_drags() {
 
     // Drag sidebar far right -> clamped to max (300).
     app.drag(
-        "role:adjustable >> nth=0",
+        "role:splitter >> nth=0",
         point(px(200.0), px(0.0)),
         DragOptions::default(),
     )
@@ -380,7 +380,7 @@ fn custom_column_widths_set_initial_sizes_and_clamp_drags() {
 
     // Drag sidebar far left -> clamped to min (140).
     app.drag(
-        "role:adjustable >> nth=0",
+        "role:splitter >> nth=0",
         point(px(-300.0), px(0.0)),
         DragOptions::default(),
     )
@@ -390,7 +390,7 @@ fn custom_column_widths_set_initial_sizes_and_clamp_drags() {
 
     // Drag content far right -> clamped to max (360).
     app.drag(
-        "role:adjustable >> nth=1",
+        "role:splitter >> nth=1",
         point(px(250.0), px(0.0)),
         DragOptions::default(),
     )
@@ -400,7 +400,7 @@ fn custom_column_widths_set_initial_sizes_and_clamp_drags() {
 
     // Drag content far left -> clamped to min (200).
     app.drag(
-        "role:adjustable >> nth=1",
+        "role:splitter >> nth=1",
         point(px(-300.0), px(0.0)),
         DragOptions::default(),
     )
@@ -445,7 +445,7 @@ fn narrow_and_out_of_range_column_widths_clamp_predictably() {
 
     // Dragging the narrow sidebar below its min clamps at 64, not 100.
     app.drag(
-        "role:adjustable >> nth=0",
+        "role:splitter >> nth=0",
         point(px(-50.0), px(0.0)),
         DragOptions::default(),
     )
