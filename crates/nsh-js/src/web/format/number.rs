@@ -767,7 +767,17 @@ fn number_body(
                 }
                 .operands(0, true)
             });
-            if let Some((_, suffix)) = unit {
+            if let Some((power, mut suffix)) = unit {
+                // `1 Million`, `2 Millionen`: the number as shown picks the
+                // long word, not the whole one as for a unit's.
+                let shown = rounded.operands(min_fraction, f.strip_if_integer);
+                if long
+                    && plural::category(&numbers.plural_tag, shown) == Category::One
+                    && let Some((_, one)) =
+                        numbers.compact_long_one.iter().find(|(p, _)| *p == power)
+                {
+                    suffix = one;
+                }
                 push_spaced(parts, "compact", suffix);
             }
             rounded.is_zero()
@@ -1537,6 +1547,56 @@ mod tests {
         assert_eq!(fmt("en-US", 9.9999, &scientific), "1E1");
         let engineering = with(|f| f.notation = Notation::Engineering);
         assert_eq!(fmt("en-US", 123456.0, &engineering), "123.456E3");
+    }
+
+    /// The long compact word follows the plural of the number shown, as
+    /// browsers write it (CLDR's `one` and `other` compact patterns).
+    #[test]
+    fn long_compact_words_follow_the_plural_of_the_number_shown() {
+        let long = with(|f| {
+            f.notation = Notation::Compact { long: true };
+            f.rounding = Rounding::Both {
+                min_fraction: 0,
+                max_fraction: 0,
+                min_significant: 1,
+                max_significant: 2,
+                more: true,
+            };
+        });
+        for (tag, x, expected) in [
+            ("de", 1e6, "1 Million"),
+            ("de", -1e6, "-1 Million"),
+            ("de", 1.2e6, "1,2 Millionen"),
+            ("de", 2e6, "2 Millionen"),
+            ("de", 1e9, "1 Milliarde"),
+            ("de", 1e12, "1 Billion"),
+            // Rounded up into the next unit, where it is one.
+            ("de", 999_999.0, "1 Million"),
+            ("es", 1e6, "1 millón"),
+            ("es", 1.2e6, "1,2 millones"),
+            ("es", 1e9, "1 mil millones"),
+            ("es", 1e12, "1 billón"),
+            // French and Brazilian Portuguese count 1,2 as one.
+            ("fr", 1.2e6, "1,2 million"),
+            ("fr", 2e6, "2 millions"),
+            ("fr", 1e9, "1 milliard"),
+            ("fr", 1e12, "1 billion"),
+            ("it", 1e3, "1 mille"),
+            ("it", 2e3, "2 mila"),
+            ("it", 1e6, "1 milione"),
+            ("it", 1.2e6, "1,2 milioni"),
+            ("it", 1e9, "1 miliardo"),
+            ("it", 1e12, "1 mille miliardi"),
+            ("pt", 1.2e6, "1,2 milhão"),
+            ("pt", 2e6, "2 milhões"),
+            ("pt", 1e9, "1 bilhão"),
+            ("pt", 1e12, "1 trilhão"),
+            ("pt-PT", 1e6, "1 milhão"),
+            ("pt-PT", 1.2e6, "1,2 milhões"),
+            ("en", 1e6, "1 million"),
+        ] {
+            assert_eq!(fmt(tag, x, &long), expected, "{tag} {x}");
+        }
     }
 
     /// The rows of #4645: each language's default output, as Node 26

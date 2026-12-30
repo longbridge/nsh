@@ -500,7 +500,7 @@ If a selector matches several views, the step fails and the error says how to na
 | `await app.dropFiles(selector, uris)` | Drops local files (`file:` URLs, as a file manager drags them) or web links (`http:` or `https:` URLs, as a browser drags them) on the middle of the view. The view, or the nearest listening ancestor, receives `onFileDrop` with `file:` URLs in `uris` and web links in `links`. Any other URL rejects the step. Desktops, headless, on Linux and on macOS for now. |
 | `await app.drag(selector, { x, y }, options?)` | A finger lands on the middle of the view, rests for 100 ms, moves by `x`, `y` points, 10 per frame, and lifts, as the platform's input takes it: a pan follows it (`pan={{ x, y }}`, `onPanStart`, `onPanEnd` with the release velocity), the views listening to touches hear it (`onTouchStart`, `PanResponder`), a scroll view scrolls with it and, pulled far enough past its top, refreshes (`onRefresh`), and a press under it is cancelled once it moves away. It lifts while it moves, as a quick swipe does. On iOS a drag that starts at the screen's edge comes in over it, as a swipe from the edge does: it starts screen edge pans (`panActivation={{ edge }}`) and the system back swipe. On the desktops and the web it is the mouse, headless too: the touches say `pointerType: "mouse"` and no scroll view scrolls with it, as on those platforms. Started in a selectable view (`View selectable`, a `selectable` `TextView`), it selects across the view's texts, which hears `onSelectionChange` (the selected text as Copy gives it, where it starts and its box); started elsewhere, it clears the selection. |
 | `await app.wait(ms)` | Lets the app run for `ms` milliseconds: timers, animations, requests. On a manual clock, moves it by `ms` (`app.clock.runFor`). |
-| `await app.waitFor(selector, options?)` | Resolves once a view matches, or with `{ state: "gone" }` once none does; rejects after `timeout` ms (5000). On a manual clock, moves it a display frame at a time while it waits, by `timeout` at most. |
+| `await app.waitFor(selector, options?)` | Resolves once a view matches, or with `{ state: "gone" }` once none does; rejects after `timeout` ms (5000). Other steps and reads on the app take their turn meanwhile, so one of them can bring what it waits for: `await Promise.all([app.waitFor("Saved"), app.press("Save")])`. On a manual clock, moves it a display frame at a time while it waits, by `timeout` at most. |
 | `await app.waitUntil(condition, options?)` | Resolves once `condition()` returns true, looking again after each change of the app: for what no selector says (`() => app.storage().note === "Milk"`). On a manual clock, moves it a display frame between two looks, by `timeout` at most. |
 | `app.shows(selector)` | Whether a view matches now. |
 | `app.count(selector)` | How many views match now. |
@@ -682,12 +682,15 @@ An app published to the web gets its host from its page: `nsh.json` `web.host`, 
 `createHost(player)` ([Web](./web.md#the-hosts-functions)). Headless runs load that module for each app a test opens,
 before the app starts, in a JavaScript context of its own (timers and `console`, nothing of the browser's, no
 imports): its `call` answers the app's [`host.call`](../modules/nsh.md#host), its `post` (or `call` without one)
-takes the app's `host.post`, its `player.hostEvent` reaches `host.on`, and `host.available()` is `true`. A `call` that throws, rejects or returns what is not JSON rejects the
+takes the app's `host.post`, its `openUrl` takes the [links the app opens](./web.md#links-the-app-opens), its
+`player.hostEvent` reaches `host.on`, and `host.available()` is `true`. A `call` that throws, rejects or returns what is not JSON rejects the
 app's call with its message, as on the page, and events sent before the app starts reach its top-level listeners
 once it does. `--web-host <module>` names another module. The app's `capabilities.host` must list what it calls, as on
 the page. A call's timeout and the host's own timers run on the app's time, so a manual clock moves them
-(`app.clock.runFor`). In a browser (`--target web`) the development page runs `nsh.json`'s `web.host` for each app as a
-published page does; on the other platforms (`--target`) the apps have no host: `host.available()` is `false`.
+(`app.clock.runFor`). A URL its `openUrl` takes counts as opened even when `app.failOpenUrls` matches it, and
+`app.openedUrls()` lists it too. In a browser (`--target web`) the development page runs `nsh.json`'s `web.host`
+for each app as a published page does. There the test takes the URLs the app opens, so the host's `openUrl` gets
+none. On the other platforms (`--target`) the apps have no host: `host.available()` is `false`.
 
 ```tsx
 // nsh.json: { "capabilities": { "host": ["echo"] }, "web": { "host": "./host.js" } }

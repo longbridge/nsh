@@ -77,7 +77,7 @@ impl Cell {
     pub(crate) fn write_to(&self, out: &mut String) {
         match self {
             Cell::Empty => {}
-            Cell::Number(n) => out.push_str(&format_number(*n)),
+            Cell::Number(n) => write_number(*n, out),
             Cell::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
             Cell::Text(s) => out.push_str(s),
         }
@@ -955,6 +955,25 @@ mod tests {
         assert_eq!(Cell::Number(f64::NAN).text(), "");
         assert_eq!(Cell::Bool(true).text(), "true");
         assert_eq!(Cell::Empty.text(), "");
+    }
+
+    #[test]
+    fn copied_numbers_append_the_same_text_as_the_cell() {
+        for value in [
+            42.0,
+            -0.0,
+            -0.125,
+            1e15 - 1.0,
+            1e15,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ] {
+            let cell = Cell::Number(value);
+            let mut out = String::from("first\t");
+            cell.write_tsv(&mut out);
+            assert_eq!(out, format!("first\t{}", cell.text()));
+        }
     }
 
     #[test]

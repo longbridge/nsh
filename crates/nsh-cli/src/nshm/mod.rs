@@ -674,7 +674,7 @@ fn add_to(app: &mut App, backup: &mut Backup, added: Added) -> anyhow::Result<()
         if this.manifest.module.is_none() {
             bail!("{name} has no Rust, so no Cargo features to turn on");
         }
-        let known = cargo_toml::crate_features(&this.dir)?;
+        let known = this.features()?;
         if let Some(unknown) = added.features.iter().find(|f| !known.contains(f)) {
             bail!(
                 "`{unknown}` is not a feature of {name} (its features: {})",

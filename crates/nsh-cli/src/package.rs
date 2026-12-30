@@ -341,10 +341,10 @@ pub(crate) struct AppConfig {
     /// drops a value they would refuse.
     pub(crate) data_dir: Option<String>,
     /// The directory of the packaged app's log files (`"logDir":
-    /// "${homeDir}/.myapp/logs/ui"`), in place of `logs` in its data
-    /// directory. Spelled and checked like [`Self::data_dir`]; written into
-    /// `app.json` for the desktop release runners, and [`read_config`] drops
-    /// a value they would refuse.
+    /// "${homeDir}/.myapp/logs/ui"`), in place of
+    /// [`nsh_engine::logging::log_directory`]'s default. Spelled and checked
+    /// like [`Self::data_dir`]; written into `app.json` for the desktop
+    /// release runners, and [`read_config`] drops a value they would refuse.
     pub(crate) log_dir: Option<String>,
     /// Gives the app's address (`UrlScheme.setUrl`) to the system on iOS
     /// and macOS (`"handoff": true`), so Handoff continues it on the user's
@@ -1753,13 +1753,10 @@ impl AppConfig {
             return Ok(None);
         };
         let image = render_svg_icon(source)?;
-        fs::create_dir_all(dir)?;
         let path = dir.join(format!("icon-{}.png", format!("{target:?}").to_lowercase()));
-        let mut file =
-            fs::File::create(&path).with_context(|| format!("create {}", path.display()))?;
-        image
-            .write_to(&mut file, image::ImageFormat::Png)
-            .with_context(|| format!("write {}", path.display()))?;
+        crate::output_dir::write_with(dir, &path, |file| {
+            Ok(image.write_to(file, image::ImageFormat::Png)?)
+        })?;
         Ok(Some(path))
     }
 
@@ -2759,6 +2756,7 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
         // bundle, so a web app gets none.
         if !split && let Some(map) = built.source_map.take() {
             crate::sign::write_source_map(
+                options.out,
                 &source_map_path(options.out, &name, options.target),
                 &map,
             )?;
@@ -2902,7 +2900,7 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
     if options.target == PackageTarget::Ios && !lipo_archs(&runner)?.iter().any(|a| a == "arm64") {
         bail!("iOS device runner must contain arm64: {}", runner.display());
     }
-    let linked = link_ios_runner(&options, config, &built, &mut runner);
+    let linked = link_ios_runner(&options, config, &built, &mut runner)?;
 
     fs::create_dir_all(options.out)?;
     let app = options.out.join(format!("{name}.app"));
@@ -3014,7 +3012,8 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
                     None
                 } else {
                     let file = options.out.join(format!("{executable}.entitlements"));
-                    plist::Value::Dictionary(entitlements).to_file_xml(&file)?;
+                    let entitlements = plist::Value::Dictionary(entitlements);
+                    crate::output_dir::write_plist(options.out, &file, &entitlements)?;
                     Some(file)
                 }
             };
@@ -3075,7 +3074,7 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
             config.add_links_to_entitlements(&mut requested)?;
             let entitlements = profile.entitlements(&id, requested, "ios.entitlements")?;
             let path = options.out.join(format!("{executable}.entitlements"));
-            entitlements.to_file_xml(&path)?;
+            crate::output_dir::write_plist(options.out, &path, &entitlements)?;
             codesign(&app, identity, Some(&path))?;
             let ipa = options.out.join(format!("{name}.ipa"));
             make_ipa(&app, &ipa)?;
@@ -3518,7 +3517,7 @@ fn package_linux(
             ui::warn(format!("could not add the runner's linker: {e:#}"));
         }
         fs::create_dir_all(options.out)?;
-        let linked = options.out.join("nsh-linux-app.linked");
+        let linked = crate::runner_link::output(options.out, "nsh-linux-app.linked")?;
         let step = ui::Step::start("linking the runner with the parts the app imports");
         match crate::runner_link::link(crate::runner_link::Os::Linux, &kit, &gates, &linked) {
             Ok(left_out) => {
@@ -3579,7 +3578,7 @@ fn package_linux(
         dir.join(format!("{id}.metainfo.xml")),
         crate::linux_store::metainfo(&store_app),
     )?;
-    let _ = fs::remove_file(&archive);
+    crate::output_dir::remove_file(options.out, &archive)?;
     let output = Command::new("tar")
         .arg("-czf")
         .arg(&archive)
@@ -3725,7 +3724,7 @@ fn package_tui(
         resources.join("app.json"),
         tui_app_json(config, name, id, version).to_string(),
     )?;
-    let _ = fs::remove_file(&archive);
+    crate::output_dir::remove_file(options.out, &archive)?;
     let output = Command::new("tar")
         .arg("-czf")
         .arg(&archive)
@@ -3850,7 +3849,7 @@ fn package_macos(
         executable,
     } = *app;
     let mut runners = macos_runners(options.arch)?;
-    let linked = link_macos_runner(options, config, built, &mut runners);
+    let linked = link_macos_runner(options, config, built, &mut runners)?;
     let app = options.out.join(format!("{name}.app"));
     let step = ui::Step::start(format!("packaging {}", ui::path(&app)));
     crate::output_dir::remove(options.out, &app)?;
@@ -4009,9 +4008,10 @@ fn seal_macos_app(
     let path = out.join(format!("{executable}.entitlements"));
     if entitlements.is_empty() {
         // Not one an earlier package left: the signing would apply it.
-        let _ = fs::remove_file(&path);
+        crate::output_dir::remove_file(out, &path)?;
     } else {
-        plist::Value::Dictionary(entitlements.clone()).to_file_xml(&path)?;
+        let entitlements = plist::Value::Dictionary(entitlements.clone());
+        crate::output_dir::write_plist(out, &path, &entitlements)?;
         entitlements_path = Some(path);
     }
     let Some(identity) = identity else {
@@ -4260,9 +4260,7 @@ fn productbuild_args(app: &Path, installer: &str, pkg: &Path) -> Vec<OsString> {
 
 /// Builds Mac App Store package `pkg` of the signed `app`.
 fn productbuild(app: &Path, installer: &str, pkg: &Path) -> anyhow::Result<()> {
-    if pkg.exists() {
-        fs::remove_file(pkg)?;
-    }
+    crate::output_dir::remove_file(pkg.parent().context("pkg directory")?, pkg)?;
     let output = Command::new("productbuild")
         .args(productbuild_args(app, installer, pkg))
         .output()
@@ -4364,14 +4362,20 @@ fn link_macos_runner(
     config: &AppConfig,
     built: &crate::build::Built,
     runners: &mut [MacRunner],
-) -> Option<PathBuf> {
+) -> anyhow::Result<Option<PathBuf>> {
     use crate::runner_link::Os;
-    let [runner] = runners else { return None };
+    let [runner] = runners else {
+        return Ok(None);
+    };
     if runner.fat || crate::rust_app::current().is_some() {
-        return None;
+        return Ok(None);
     }
-    let uses = built.native_use.as_ref()?;
-    let kit = crate::runner_link::kit_for(&runner.path)?;
+    let Some(uses) = built.native_use.as_ref() else {
+        return Ok(None);
+    };
+    let Some(kit) = crate::runner_link::kit_for(&runner.path) else {
+        return Ok(None);
+    };
     let mut gates = crate::native_features::part_gates(
         Some(uses),
         &config.features,
@@ -4384,9 +4388,9 @@ fn link_macos_runner(
     }
     if let Err(e) = fs::create_dir_all(options.out) {
         ui::warn(format!("kept the prebuilt runner: {e}"));
-        return None;
+        return Ok(None);
     }
-    let linked = options.out.join("nsh-macos-app.linked");
+    let linked = crate::runner_link::output(options.out, "nsh-macos-app.linked")?;
     let step = ui::Step::start("linking the runner with the parts the app imports");
     match crate::runner_link::link(Os::Macos, &kit, &gates, &linked) {
         Ok(left_out) => {
@@ -4396,7 +4400,7 @@ fn link_macos_runner(
             ));
             ui::debug(format!("left out: {}", left_out.join(", ")));
             runner.path = linked.clone();
-            Some(linked)
+            Ok(Some(linked))
         }
         Err(e) => {
             step.done("kept the prebuilt runner");
@@ -4404,7 +4408,7 @@ fn link_macos_runner(
                 "the app's own runner did not link, so it has the prebuilt one, with every part: {e:#}"
             ));
             let _ = fs::remove_file(&linked);
-            None
+            Ok(None)
         }
     }
 }
@@ -4419,13 +4423,17 @@ fn link_ios_runner(
     config: &AppConfig,
     built: &crate::build::Built,
     runner: &mut PathBuf,
-) -> Option<PathBuf> {
+) -> anyhow::Result<Option<PathBuf>> {
     use crate::runner_link::Os;
     if crate::rust_app::current().is_some() {
-        return None;
+        return Ok(None);
     }
-    let uses = built.native_use.as_ref()?;
-    let kit = crate::runner_link::kit_for(runner)?;
+    let Some(uses) = built.native_use.as_ref() else {
+        return Ok(None);
+    };
+    let Some(kit) = crate::runner_link::kit_for(runner) else {
+        return Ok(None);
+    };
     let mut gates = crate::native_features::part_gates(
         Some(uses),
         &config.features,
@@ -4438,9 +4446,9 @@ fn link_ios_runner(
     }
     if let Err(e) = fs::create_dir_all(options.out) {
         ui::warn(format!("kept the prebuilt runner: {e}"));
-        return None;
+        return Ok(None);
     }
-    let linked = options.out.join("nsh-ios-app.linked");
+    let linked = crate::runner_link::output(options.out, "nsh-ios-app.linked")?;
     let step = ui::Step::start("linking the runner with the parts the app imports");
     match crate::runner_link::link(Os::Ios, &kit, &gates, &linked) {
         Ok(left_out) => {
@@ -4450,7 +4458,7 @@ fn link_ios_runner(
             ));
             ui::debug(format!("left out: {}", left_out.join(", ")));
             *runner = linked.clone();
-            Some(linked)
+            Ok(Some(linked))
         }
         Err(e) => {
             step.done("kept the prebuilt runner");
@@ -4458,7 +4466,7 @@ fn link_ios_runner(
                 "the app's own runner did not link, so it has the prebuilt one, with every part: {e:#}"
             ));
             let _ = fs::remove_file(&linked);
-            None
+            Ok(None)
         }
     }
 }
@@ -5177,8 +5185,11 @@ fn compile_assets(
     };
     let work = app.with_extension("xcassets-work");
     let out = app.parent().context("app directory")?;
-    crate::output_dir::ensure_no_symlinks(out, Path::new(work.file_name().context("app name")?))?;
     let catalog = work.join("Assets.xcassets");
+    let partial = work.join("partial.plist");
+    // A run that failed left the directory with what it holds.
+    crate::output_dir::remove(out, &catalog)?;
+    crate::output_dir::remove_file(out, &partial)?;
     fs::create_dir_all(&catalog)?;
     fs::write(
         catalog.join("Contents.json"),
@@ -5215,7 +5226,6 @@ fn compile_assets(
             })?;
         }
     }
-    let partial = work.join("partial.plist");
     let mut command = Command::new("xcrun");
     command.args(["actool", "--compile"]).arg(app).args([
         "--platform",
@@ -5421,6 +5431,7 @@ fn make_ipa(app: &Path, ipa: &Path) -> anyhow::Result<()> {
     let staging = ipa.with_extension("payload");
     let payload = staging.join("Payload");
     let out = ipa.parent().context("ipa directory")?;
+    crate::output_dir::check(out, ipa)?;
     crate::output_dir::remove(out, &staging)?;
     fs::create_dir_all(&payload)?;
     let status = Command::new("ditto")
@@ -5430,7 +5441,7 @@ fn make_ipa(app: &Path, ipa: &Path) -> anyhow::Result<()> {
     if !status.success() {
         bail!("copying the app failed");
     }
-    let _ = fs::remove_file(ipa);
+    crate::output_dir::remove_file(out, ipa)?;
     // `--keepParent`: entries start with `Payload/`; `--norsrc`: no
     // `__MACOSX/` resource forks.
     let status = Command::new("ditto")

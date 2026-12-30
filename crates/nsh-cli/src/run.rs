@@ -561,14 +561,10 @@ fn run_ios_device(
     };
     let session = DevSession::start(entry, listen, release, limits, None)?;
     let url = if listen.host.is_unspecified() {
-        crate::ios_device::dev_server_url(device, session.server())?
+        crate::ios_device::dev_server_url(device, session.server(), session.host_token())?
     } else {
-        format!(
-            "ws://{}:{}{}",
-            listen.host,
-            session.port(),
-            nsh_dev::protocol::WS_PATH
-        )
+        // The address `--host` named.
+        session.local_url()
     };
     let mut args = vec!["--dev-server".to_owned(), url];
     if trace {
