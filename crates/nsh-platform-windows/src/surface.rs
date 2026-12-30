@@ -5073,7 +5073,7 @@ mod tests {
         }
         pump();
         let composition = surface.compose().expect("window composition");
-        composition.read_layers_for_test(true);
+        composition.read_layers_for_test(true, false);
         // SAFETY: creates a visual on the live DirectComposition device.
         let visual = unsafe { composition.device().CreateVisual() }.expect("composed visual");
         let (w, h) = surface.size();

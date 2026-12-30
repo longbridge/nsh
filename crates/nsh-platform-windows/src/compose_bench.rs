@@ -14,8 +14,9 @@
 //!
 //! [`layer_changes_on_screen`] records what the screen shows, frame by frame,
 //! at points of the translucent content while the layers change (Desktop
-//! Duplication; where it is not available, such as in a remote session, the
-//! screen read after each composition, which may miss frames), and prints
+//! Duplication; where it is not available, such as in a remote session or
+//! on a software adapter, the screen copied once after each composition,
+//! which may miss frames), and prints
 //! for each change how many frames showed content missing (the background
 //! where it is) or shown twice (darker than it is). The window moves to the
 //! top left of its monitor, above the others, no larger than the monitor:
@@ -58,14 +59,16 @@ use windows::{
             Dwm::DwmFlush,
             Dxgi::{
                 Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC},
-                CreateDXGIFactory1, DXGI_ERROR_WAIT_TIMEOUT, DXGI_MEMORY_SEGMENT_GROUP,
-                DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL,
-                DXGI_OUTDUPL_FRAME_INFO, IDXGIAdapter3, IDXGIDevice, IDXGIFactory1, IDXGIOutput1,
-                IDXGIOutputDuplication,
+                CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_ERROR_WAIT_TIMEOUT,
+                DXGI_MEMORY_SEGMENT_GROUP, DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
+                DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, DXGI_OUTDUPL_FRAME_INFO, IDXGIAdapter3,
+                IDXGIDevice, IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication,
             },
             Gdi::{
-                ClientToScreen, GetDC, GetMonitorInfoW, GetPixel, MONITOR_DEFAULTTONEAREST,
-                MONITORINFO, MonitorFromWindow, ReleaseDC, ValidateRect,
+                BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, ClientToScreen, CreateCompatibleDC,
+                CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GdiFlush, GetDC,
+                GetMonitorInfoW, HBITMAP, HDC, HGDIOBJ, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+                MonitorFromWindow, ReleaseDC, SRCCOPY, SelectObject, ValidateRect,
             },
         },
         System::{
@@ -371,7 +374,11 @@ fn layer_changes_on_screen() {
     settle();
     // As the screen shows it with no layers: the panels drawn once, over
     // the background.
-    let shown = read_screen(&points);
+    let Some(shown) = Screen::new(&points).and_then(|screen| screen.read()) else {
+        println!("compose_bench: the screen cannot be read");
+        scene.close();
+        return;
+    };
     let stop = Arc::new(AtomicBool::new(false));
     let recorder = {
         let (points, stop) = (points.clone(), stop.clone());
@@ -482,15 +489,26 @@ fn record(points: &[(i32, i32)], stop: &AtomicBool) -> Recording {
             println!(
                 "compose_bench: no Desktop Duplication ({err}): reading the screen after each composition"
             );
+            let Some(screen) = Screen::new(points) else {
+                return Recording {
+                    how: "nothing: the screen cannot be read",
+                    shots,
+                    error: None,
+                };
+            };
             while !stop.load(Ordering::Acquire) {
                 // SAFETY: a plain call; it returns after DWM's next
                 // composition.
                 let _ = unsafe { DwmFlush() };
-                shots.push(Shot {
-                    at: ticks(),
-                    pixels: read_screen(points),
-                    missed: 0,
-                });
+                // Timed once read: what it shows was composed by then, so a
+                // change's frames are never put before the change.
+                if let Some(pixels) = screen.read() {
+                    shots.push(Shot {
+                        at: ticks(),
+                        pixels,
+                        missed: 0,
+                    });
+                }
             }
             return Recording {
                 how: "GDI after each composition",
@@ -506,20 +524,114 @@ fn record(points: &[(i32, i32)], stop: &AtomicBool) -> Recording {
     }
 }
 
-/// The screen's colors at `points`, read with GDI.
-fn read_screen(points: &[(i32, i32)]) -> Vec<[u8; 3]> {
-    // SAFETY: the screen's device context, released before returning.
-    unsafe {
-        let screen = GetDC(None);
-        let pixels = points
-            .iter()
-            .map(|&(x, y)| {
-                let c = GetPixel(screen, x, y).0;
-                [c as u8, (c >> 8) as u8, (c >> 16) as u8]
+/// The screen read with GDI: the smallest rectangle that holds the points,
+/// copied at once into a bitmap of its own, so that all of them come from
+/// the same frame.
+struct Screen {
+    screen: HDC,
+    memory: HDC,
+    bitmap: HBITMAP,
+    selected: HGDIOBJ,
+    /// The bitmap's rows: 32 bits a pixel, top down.
+    bits: *const u8,
+    area: RECT,
+    /// The points, in the rectangle.
+    points: Vec<(usize, usize)>,
+}
+
+impl Screen {
+    fn new(points: &[(i32, i32)]) -> Option<Screen> {
+        let left = points.iter().map(|p| p.0).min()?;
+        let top = points.iter().map(|p| p.1).min()?;
+        let right = points.iter().map(|p| p.0).max()? + 1;
+        let bottom = points.iter().map(|p| p.1).max()? + 1;
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: right - left,
+                biHeight: -(bottom - top),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        // SAFETY: the screen's device context and objects made here, let go
+        // of in `Drop` (or here, when one cannot be made).
+        unsafe {
+            let screen = GetDC(None);
+            let memory = CreateCompatibleDC(Some(screen));
+            let mut bits = std::ptr::null_mut();
+            let Ok(bitmap) =
+                CreateDIBSection(Some(memory), &info, DIB_RGB_COLORS, &mut bits, None, 0)
+            else {
+                let _ = DeleteDC(memory);
+                ReleaseDC(None, screen);
+                return None;
+            };
+            let selected = SelectObject(memory, bitmap.into());
+            Some(Screen {
+                screen,
+                memory,
+                bitmap,
+                selected,
+                bits: bits as *const u8,
+                area: RECT {
+                    left,
+                    top,
+                    right,
+                    bottom,
+                },
+                points: points
+                    .iter()
+                    .map(|&(x, y)| ((x - left) as usize, (y - top) as usize))
+                    .collect(),
             })
-            .collect();
-        ReleaseDC(None, screen);
-        pixels
+        }
+    }
+
+    /// The colors at the points, as the screen shows them now.
+    fn read(&self) -> Option<Vec<[u8; 3]>> {
+        let width = (self.area.right - self.area.left) as usize;
+        // SAFETY: one copy of the screen into the bitmap selected into
+        // `memory`, finished (`GdiFlush`) before its rows are read, inside it.
+        unsafe {
+            BitBlt(
+                self.memory,
+                0,
+                0,
+                self.area.right - self.area.left,
+                self.area.bottom - self.area.top,
+                Some(self.screen),
+                self.area.left,
+                self.area.top,
+                SRCCOPY,
+            )
+            .ok()?;
+            let _ = GdiFlush();
+            Some(
+                self.points
+                    .iter()
+                    .map(|&(x, y)| {
+                        let pixel = self.bits.add((y * width + x) * 4);
+                        [*pixel.add(2), *pixel.add(1), *pixel]
+                    })
+                    .collect(),
+            )
+        }
+    }
+}
+
+impl Drop for Screen {
+    fn drop(&mut self) {
+        // SAFETY: the objects made in `new`, the bitmap unselected first.
+        unsafe {
+            SelectObject(self.memory, self.selected);
+            let _ = DeleteObject(self.bitmap.into());
+            let _ = DeleteDC(self.memory);
+            ReleaseDC(None, self.screen);
+        }
     }
 }
 
@@ -542,6 +654,11 @@ impl Duplication {
             let mut adapter_index = 0;
             while let Ok(adapter) = factory.EnumAdapters1(adapter_index) {
                 adapter_index += 1;
+                // A software adapter (the Microsoft Basic Render Driver)
+                // duplicates an output but gives no frames from it.
+                if adapter.GetDesc1()?.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
+                    continue;
+                }
                 let mut output_index = 0;
                 while let Ok(output) = adapter.EnumOutputs(output_index) {
                     output_index += 1;
@@ -600,8 +717,9 @@ impl Duplication {
                 }
             }
         }
-        Err(windows::core::Error::from_hresult(
+        Err(windows::core::Error::new(
             windows::Win32::Foundation::E_FAIL,
+            "no hardware adapter's output shows the points",
         ))
     }
 

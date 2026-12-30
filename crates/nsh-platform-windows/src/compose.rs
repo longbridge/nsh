@@ -62,10 +62,13 @@
 //! first layers.
 //!
 //! A layer is drawn into the texture DirectComposition gives for its
-//! surface, when that texture is the layer's alone (at no offset, of its
-//! size). When the layer is a part of a larger texture, it is drawn into a
-//! bitmap of the composition's and copied there at its offset: the renderer
-//! draws in the window's pixels throughout.
+//! surface when the layer starts at its origin (a texture of the layer's
+//! own, which may be larger, its size rounded up): under a clip of the
+//! layer's size when the texture is larger, so nothing beyond it changes
+//! even if another surface shared the texture. When the layer lies elsewhere
+//! in a larger texture, it is drawn into a bitmap of the composition's and
+//! copied there at its offset: the renderer draws in the window's pixels
+//! throughout.
 //!
 //! The layers' surfaces are made by a surface factory on the thread's
 //! Direct2D device, made again after it is lost ([`crate::gfx::generation`]);
@@ -231,10 +234,14 @@ pub(crate) struct Composition {
     /// The pixels last drawn into each layer, when asked for
     /// ([`Composition::read_layers_for_test`]).
     #[cfg(test)]
-    drawn: RefCell<Option<Vec<Option<Vec<u8>>>>>,
+    drawn: RefCell<Option<Vec<Option<LayerPixels>>>>,
     /// [`Composition::last_texture_for_test`].
     #[cfg(test)]
-    last_texture: Cell<Option<(bool, (i32, i32))>>,
+    last_texture: Cell<Option<TextureForTest>>,
+    /// Fills a texture drawn into directly before the pass does (beyond the
+    /// layer too), to see what the pass changes.
+    #[cfg(test)]
+    fill_textures: Cell<bool>,
 }
 
 /// What nsh draws above a web view: a DirectComposition surface the size
@@ -262,6 +269,9 @@ struct Open {
     copy: Option<(ID3D11Resource, windows::Win32::Foundation::POINT)>,
     /// Size in pixels.
     size: (u32, u32),
+    /// Drawn into a texture larger than the layer, under a clip of its size
+    /// ([`Composition::layer_clip`]).
+    clip: bool,
     #[cfg(test)]
     index: usize,
 }
@@ -410,6 +420,8 @@ impl Composition {
             drawn: RefCell::default(),
             #[cfg(test)]
             last_texture: Cell::new(None),
+            #[cfg(test)]
+            fill_textures: Cell::new(false),
         })
     }
 
@@ -499,8 +511,10 @@ impl Composition {
     /// Ends the draw into a layer begun before, and begins the one into
     /// layer `index` (made by [`Composition::prepare_layer`]): the bitmap
     /// at `scale` to draw the whole of it into, all of its pixels (none of
-    /// the last frame's are kept). [`Composition::end_layer`] ends it,
-    /// once the drawing into that bitmap ended.
+    /// the last frame's are kept), and no more than them: when the bitmap is
+    /// larger, under the clip [`Composition::layer_clip`] gives.
+    /// [`Composition::end_layer`] ends it, once the drawing into that bitmap
+    /// ended.
     pub(crate) fn begin_layer(&self, gfx: &Gfx, index: usize, scale: f32) -> Result<ID2D1Bitmap1> {
         self.end_layer(gfx)?;
         let (surface, size) = {
@@ -528,9 +542,13 @@ impl Composition {
             // context.
             unsafe {
                 let desc = texture.GetDesc()?;
-                let own = at.x == 0 && at.y == 0 && (desc.Width, desc.Height) == size;
+                let own = at.x == 0 && at.y == 0 && desc.Width >= size.0 && desc.Height >= size.1;
                 #[cfg(test)]
-                self.last_texture.set(Some((own, (at.x, at.y))));
+                self.last_texture.set(Some(TextureForTest {
+                    own,
+                    at: (at.x, at.y),
+                    size: (desc.Width, desc.Height),
+                }));
                 #[cfg(test)]
                 let own = own && !self.always_copied.get();
                 if own {
@@ -538,6 +556,10 @@ impl Composition {
                         &texture,
                         Some(&gfx::target_properties(scale, true)),
                     )?;
+                    #[cfg(test)]
+                    if self.fill_textures.get() {
+                        fill_for_test(gfx, &target);
+                    }
                     Ok((target, None))
                 } else {
                     let target = self.scratch(gfx, size, scale)?;
@@ -547,11 +569,14 @@ impl Composition {
         })();
         match drawn {
             Ok((target, copy)) => {
+                // SAFETY: a plain call on a live bitmap.
+                let pixels = unsafe { target.GetPixelSize() };
                 *self.open.borrow_mut() = Some(Open {
                     surface,
                     target: target.clone(),
                     copy,
                     size,
+                    clip: (pixels.width, pixels.height) != size,
                     #[cfg(test)]
                     index,
                 });
@@ -563,6 +588,17 @@ impl Composition {
                 Err(err)
             }
         }
+    }
+
+    /// The size in pixels to clip the drawing into the layer begun last to,
+    /// from its origin, when its bitmap is larger: pushed under all else the
+    /// pass pushes, and popped before its `EndDraw`.
+    pub(crate) fn layer_clip(&self) -> Option<(u32, u32)> {
+        self.open
+            .borrow()
+            .as_ref()
+            .filter(|open| open.clip)
+            .map(|open| open.size)
     }
 
     /// Ends the draw into the layer begun last, if one is (the drawing into
@@ -1033,28 +1069,32 @@ impl Composition {
         ))
     }
 
-    /// Keeps the pixels drawn into each layer from now on (BGRA,
-    /// premultiplied, rows of `width * 4` bytes), for
-    /// [`Composition::layer_pixels_for_test`]; with `copied`, drawn into the
-    /// scratch bitmap whatever texture the surface is in.
+    /// Keeps the pixels of each layer's bitmap from now on, as the pass
+    /// leaves them, for [`Composition::layer_pixels_for_test`]; with
+    /// `copied`, drawn into the scratch bitmap whatever texture the surface
+    /// is in; with `filled`, a texture drawn into directly is filled green
+    /// first, beyond the layer too.
     #[cfg(test)]
-    pub(crate) fn read_layers_for_test(&self, copied: bool) {
+    pub(crate) fn read_layers_for_test(&self, copied: bool, filled: bool) {
         self.always_copied.set(copied);
+        self.fill_textures.set(filled);
         *self.drawn.borrow_mut() = Some(Vec::new());
     }
 
-    /// The pixels last drawn into layer `index`
-    /// ([`Composition::read_layers_for_test`]).
+    /// The pixels of layer `index`'s bitmap when it was drawn last (BGRA,
+    /// premultiplied, all of the bitmap: a texture may be larger than the
+    /// layer), and its width ([`Composition::read_layers_for_test`]).
     #[cfg(test)]
-    pub(crate) fn layer_pixels_for_test(&self, index: usize) -> Option<Vec<u8>> {
+    pub(crate) fn layer_pixels_for_test(&self, index: usize) -> Option<LayerPixels> {
         self.drawn.borrow().as_ref()?.get(index)?.clone()
     }
 
-    /// Whether DirectComposition gave the surface of the layer drawn last a
-    /// texture of its own (the scratch bitmap is drawn into otherwise), and
-    /// where in it.
+    /// For the surface of the layer drawn last: whether the texture
+    /// DirectComposition gave starts it at its origin (it is drawn into
+    /// directly; into the scratch bitmap otherwise), where in the texture
+    /// the surface lies, and the texture's size.
     #[cfg(test)]
-    pub(crate) fn last_texture_for_test(&self) -> Option<(bool, (i32, i32))> {
+    pub(crate) fn last_texture_for_test(&self) -> Option<TextureForTest> {
         self.last_texture.get()
     }
 
@@ -1070,7 +1110,9 @@ impl Composition {
         let Some(drawn) = drawn.as_mut() else {
             return;
         };
-        let (w, h) = open.size;
+        // SAFETY: a plain call on a live bitmap.
+        let whole = unsafe { open.target.GetPixelSize() };
+        let (w, h) = (whole.width, whole.height);
         let props = D2D1_BITMAP_PROPERTIES1 {
             bitmapOptions: D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
             ..gfx::target_properties(1.0, true)
@@ -1103,7 +1145,7 @@ impl Composition {
                         out.extend_from_slice(std::slice::from_raw_parts(start, w as usize * 4));
                     }
                     read.Unmap()?;
-                    Ok(out)
+                    Ok((out, w))
                 })
                 .ok()
         };
@@ -1133,6 +1175,48 @@ impl Composition {
                 let _ = self.device.Commit();
             }
         }
+    }
+}
+
+/// What DirectComposition gave the surface of the layer drawn last
+/// ([`Composition::last_texture_for_test`]).
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct TextureForTest {
+    /// The layer starts at the texture's origin: it is drawn into directly
+    /// (into the scratch bitmap otherwise).
+    pub(crate) own: bool,
+    /// Where in the texture the surface lies.
+    pub(crate) at: (i32, i32),
+    /// The texture's size.
+    pub(crate) size: (u32, u32),
+}
+
+/// A layer's bitmap's pixels (BGRA, premultiplied) and its width
+/// ([`Composition::layer_pixels_for_test`]).
+#[cfg(test)]
+type LayerPixels = (Vec<u8>, u32);
+
+/// Fills all of `target` green ([`Composition::read_layers_for_test`]).
+#[cfg(test)]
+fn fill_for_test(gfx: &Gfx, target: &ID2D1Bitmap1) {
+    use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
+
+    let green = D2D1_COLOR_F {
+        r: 0.0,
+        g: 1.0,
+        b: 0.0,
+        a: 1.0,
+    };
+    // SAFETY: COM calls on the live context, outside any drawing (between a
+    // pass's targets), the previous target set again after.
+    unsafe {
+        let previous = gfx.dc.GetTarget().ok();
+        gfx.dc.SetTarget(target);
+        gfx.dc.BeginDraw();
+        gfx.dc.Clear(Some(&green));
+        let _ = gfx.dc.EndDraw(None, None);
+        gfx.dc.SetTarget(previous.as_ref());
     }
 }
 

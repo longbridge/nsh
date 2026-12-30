@@ -643,6 +643,10 @@ impl<'a> DrawCx<'a> {
             // the draw into the previous target ends (and into the layer's
             // surface it was, after it), one into the layer begins.
             unsafe {
+                // A layer drawn so far: its clip is the one pushed left.
+                if composition.layer_clip().is_some() {
+                    dc.PopAxisAlignedClip();
+                }
                 let ended = dc.EndDraw(None, None);
                 // A layer that cannot be drawn into fails the frame: what
                 // follows goes into the pass's own target meanwhile, which
@@ -654,6 +658,13 @@ impl<'a> DrawCx<'a> {
                 dc.SetTarget(&target);
                 dc.BeginDraw();
                 dc.SetTransform(&Matrix3x2::identity());
+                // In a texture larger than the layer, its pixels alone,
+                // `Clear` too: under all `flatten` pushes again.
+                if begun.is_ok()
+                    && let Some(size) = composition.layer_clip()
+                {
+                    push_layer_clip(dc, size, scale);
+                }
                 dc.Clear(Some(&color_f(Color::TRANSPARENT)));
                 ended.and(begun)
             }
@@ -864,6 +875,14 @@ impl<'a> DrawCx<'a> {
             std::mem::ManuallyDrop::drop(&mut params.geometricMask);
             std::mem::ManuallyDrop::drop(&mut params.opacityBrush);
         }
+    }
+
+    /// The size in pixels of the window a pass with layers draws: its
+    /// targets may be larger (a layer's surface in a larger texture,
+    /// [`crate::compose`]), and what lies beyond the window there is none of
+    /// it.
+    pub(crate) fn window_pixels(&self) -> Option<(u32, u32)> {
+        self.split.as_ref().map(|split| split.size)
     }
 
     /// The context's current transform.
@@ -3472,6 +3491,17 @@ fn copy_prepainted(
     }
 }
 
+/// Clips what is drawn to the first `size` pixels of a target, at `scale`
+/// pixels per point and under no transform: a layer drawn into a larger
+/// texture ([`Composition::layer_clip`]). Aliased, the clip falls on pixel
+/// edges, so it holds exactly the layer's pixels at any scale.
+fn push_layer_clip(dc: &ID2D1DeviceContext, size: (u32, u32), scale: f32) {
+    let rect = rect_f(0.0, 0.0, size.0 as f32 / scale, size.1 as f32 / scale);
+    // SAFETY: a COM call between `BeginDraw` and `EndDraw` on the live
+    // context; popped before its `EndDraw`.
+    unsafe { dc.PushAxisAlignedClip(&rect, D2D1_ANTIALIAS_MODE_ALIASED) };
+}
+
 /// RAII guard for a Direct2D `SetTarget` + `BeginDraw` session: ensures
 /// `EndDraw` and `SetTarget(None)` always run on early error returns so the
 /// swap chain's back buffer is never left pinned to `gfx.dc`.
@@ -3519,9 +3549,15 @@ impl<'a> DrawSession<'a> {
 
     fn finish(mut self) -> windows::core::Result<()> {
         self.active = false;
-        // SAFETY: closes the `BeginDraw` from `begin` and unsets the target so
-        // swap chains can be resized later.
-        let result = unsafe { self.dc.EndDraw(None, None) };
+        // SAFETY: closes the `BeginDraw` from `begin` (or from the last
+        // layer's, with its clip) and unsets the target so swap chains can be
+        // resized later.
+        let result = unsafe {
+            if self.layers.is_some_and(|c| c.layer_clip().is_some()) {
+                self.dc.PopAxisAlignedClip();
+            }
+            self.dc.EndDraw(None, None)
+        };
         crate::shader::signal_drawn(self.gfx);
         // SAFETY: as above.
         unsafe { self.dc.SetTarget(None) };
@@ -3538,6 +3574,9 @@ impl Drop for DrawSession<'_> {
             // early returns so `gfx.dc` is not left mid-draw or pinning a back
             // buffer.
             unsafe {
+                if self.layers.is_some_and(|c| c.layer_clip().is_some()) {
+                    self.dc.PopAxisAlignedClip();
+                }
                 let _ = self.dc.EndDraw(None, None);
                 self.dc.SetTarget(None);
             }
@@ -10026,7 +10065,7 @@ mod tests {
         // Drawn into its surface's own texture, and into the bitmap copied
         // into a part of a larger one: the same.
         for copied in [false, true] {
-            composition.read_layers_for_test(copied);
+            composition.read_layers_for_test(copied, false);
             let drawn = draw_into(
                 &surface,
                 &gfx,
@@ -10039,9 +10078,103 @@ mod tests {
             )
             .unwrap();
             assert_eq!(drawn.layers.len(), 1);
-            let pixels = composition.layer_pixels_for_test(0).unwrap();
-            let red = |x: usize, y: usize| pixels[(y * 200 + x) * 4 + 2];
+            let (pixels, width) = composition.layer_pixels_for_test(0).unwrap();
+            let red = |x: usize, y: usize| pixels[(y * width as usize + x) * 4 + 2];
             assert_eq!((red(102, 70), red(2, 20)), (255, 0), "copied: {copied}");
+        }
+        app.stop();
+        // SAFETY: the test's own window.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
+    }
+
+    /// DirectComposition gives a window-size layer's surface a texture of
+    /// its own, its size rounded up: the pass draws into it directly, under
+    /// a clip of the layer's size, so nothing beyond the layer changes
+    /// (filled green before the pass here), `Clear` included, and the layer
+    /// is drawn to its last pixel, at whole and fractional scales.
+    #[test]
+    fn a_layer_in_a_larger_texture_changes_nothing_beyond_it() {
+        struct Item;
+        impl Hosted for Item {
+            fn draw(&self, _cx: &mut DrawCx<'_>, _size: (f32, f32)) {}
+            fn composed(&self) -> bool {
+                true
+            }
+        }
+
+        let Ok(gfx) = gfx::get() else { return };
+        let app = crate::app::AppView::new(
+            None,
+            crate::app::AppOptions {
+                size: (200, 120),
+                transparent: true,
+                skip_taskbar: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let composition = app.surface().base.borrow().clone().unwrap();
+        // Not whole tiles: the texture comes larger.
+        let size = (1904, 1041);
+        let back = target(&gfx, size);
+        for scale in [1.0, 1.25, 1.5] {
+            let surface = Surface::new(Default::default());
+            surface.resized(size, scale);
+            let (w, h) = (size.0 as f32 / scale, size.1 as f32 / scale);
+            surface.root.state_mut().frame = rect(0.0, 0.0, w, h);
+            let host = view(
+                Some(&surface.root),
+                2,
+                ViewKind::Native,
+                rect(0.0, 0.0, 20.0, 20.0),
+            );
+            host.state_mut().natives.push(crate::view::Native {
+                item: Rc::new(Item),
+                rect: rect(0.0, 0.0, 20.0, 20.0),
+            });
+            // Above the item, all of the window: all of the layer.
+            let cover = view(Some(&surface.root), 3, ViewKind::View, rect(0.0, 0.0, w, h));
+            cover.state_mut().style.background_color = Color::rgba(255, 0, 0, 255);
+            composition.read_layers_for_test(false, true);
+            let drawn = draw_into(
+                &surface,
+                &gfx,
+                &back,
+                scale,
+                false,
+                Some(&composition),
+                None,
+                None,
+            )
+            .unwrap();
+            assert_eq!(drawn.layers.len(), 1);
+            let given = composition.last_texture_for_test().unwrap();
+            let (own, at, texture) = (given.own, given.at, given.size);
+            println!(
+                "scale {scale}: a texture of {texture:?}, the layer at {at:?}, drawn into: {own}"
+            );
+            let (pixels, width) = composition.layer_pixels_for_test(0).unwrap();
+            let rgb = |x: u32, y: u32| {
+                let i = ((y * width + x) * 4) as usize;
+                (pixels[i + 2], pixels[i + 1], pixels[i])
+            };
+            let red = |p: (u8, u8, u8)| p.0 >= 250 && p.1 <= 5 && p.2 <= 5;
+            let green = |p: (u8, u8, u8)| p == (0, 255, 0);
+            let last = (size.0 - 1, size.1 - 1);
+            assert!(red(rgb(0, 0)), "scale {scale}: {:?}", rgb(0, 0));
+            assert!(
+                red(rgb(last.0, last.1)),
+                "scale {scale}: the layer's last pixel {:?}",
+                rgb(last.0, last.1)
+            );
+            if own && texture.0 > size.0 {
+                assert!(green(rgb(size.0, 0)), "scale {scale}: {:?}", rgb(size.0, 0));
+                assert!(green(rgb(texture.0 - 1, last.1)));
+            }
+            if own && texture.1 > size.1 {
+                assert!(green(rgb(0, size.1)), "scale {scale}: {:?}", rgb(0, size.1));
+                assert!(green(rgb(last.0, texture.1 - 1)));
+            }
         }
         app.stop();
         // SAFETY: the test's own window.

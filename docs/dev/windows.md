@@ -78,9 +78,12 @@ server client, log forwarding, the error overlay: `dev.rs`). The host turns on `
   between layers of what NSH paints before and after it, so later siblings, dialogs and the dev overlay draw above web
   views, for any number of them. The layers are DirectComposition surfaces made by a surface factory on the Direct2D
   device (the composition device has no rendering device, so it, its tree and the web views' visuals survive a device
-  loss; the factory and surfaces are made again). The pass draws a layer into the texture `BeginDraw` gives when it is
-  the surface's alone (no offset, the surface's size), else into one scratch bitmap copied there at the offset, so the
-  renderer keeps drawing in window pixels. What a frame draws into the layers shows with the `Commit` that arranges
+  loss; the factory and surfaces are made again). The pass draws a layer into the texture `BeginDraw` gives when the
+  layer starts at its origin (a window-size surface gets a texture of its own, its size rounded up to whole tiles), under
+  an aliased axis-aligned clip of the layer's size pushed below everything else when the texture is larger, so `Clear`
+  and drawing change nothing beyond it; when the layer lies elsewhere in a shared texture, into one scratch bitmap copied
+  there at the offset, so the renderer keeps drawing in window pixels. Backdrop reads clamp to the window's pixels, not
+  the texture's. What a frame draws into the layers shows with the `Commit` that arranges
   the tree, so a frame that changes the number of layers or moves content between them shows at once, whole. The
   window's own swap chain presents on its own, though: when the first layers come or the last go
   (`Composition::layers_drawn`), its part moves into them or out of them, and that frame goes on screen in two steps,
