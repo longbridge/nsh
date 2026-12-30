@@ -1344,9 +1344,6 @@ impl ComponentItem {
             })
     }
 
-    /// Takes the component out while `f` runs so re-entrant callbacks cannot
-    /// double-borrow `self.component`; drops it on return if [`Self::close`]
-    /// ran meanwhile.
     /// The cursor of its own a component had (`old`, 0: none) goes with the
     /// component, which may destroy it as it is dropped: it is shown no more
     /// before ([`crate::window::release_cursor`]), and the window shows what
@@ -1361,6 +1358,9 @@ impl ComponentItem {
         crate::window::release_cursor(old, 0);
     }
 
+    /// Takes the component out while `f` runs so re-entrant callbacks cannot
+    /// double-borrow `self.component`; drops it on return if [`Self::close`]
+    /// ran meanwhile.
     fn with_component<R>(&self, f: impl FnOnce(&mut dyn NativeComponent) -> R) -> Option<R> {
         let mut slot = self.component.try_borrow_mut().ok()?;
         let mut component = slot.take()?;
