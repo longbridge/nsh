@@ -3743,6 +3743,84 @@ mod tests {
         }
     }
 
+    /// [`can_use_resolved_runs`] finds the ellipsis on every way out, and does
+    /// not take the font of the first character hidden for one of the line's.
+    #[test]
+    fn the_ellipsis_is_found_whatever_the_runs() {
+        use objc2_core_text::{CTLineTruncationType, CTTypesetter};
+
+        let font = system_font_size_weight(17.0, 400);
+        let hidden = system_font_size_weight(60.0, 400);
+        for (name, resolved) in [
+            ("two fonts", true),
+            ("many runs", false),
+            ("no font", false),
+        ] {
+            let (attr, whole) = set_in("Home Total 1234 and more to hide", &font);
+            // SAFETY: ranges within the string and a CTFont for the font key.
+            let line = unsafe {
+                let set = |start, length, font: Option<&CTFont>| {
+                    let range = CFRange {
+                        location: start,
+                        length,
+                    };
+                    CFMutableAttributedString::set_attribute(
+                        Some(&attr),
+                        range,
+                        Some(kCTFontAttributeName),
+                        font.map(|font| font.as_ref()),
+                    );
+                };
+                match name {
+                    // The last character's font is the ellipsis's.
+                    "two fonts" => set(4, whole.length - 5, Some(&hidden)),
+                    "many runs" => {
+                        for at in 0..whole.length / 2 {
+                            let font = system_font_size_weight(12.0 + at as CGFloat / 8.0, 400);
+                            set(at * 2, 1, Some(&font));
+                        }
+                    }
+                    _ => CFMutableAttributedString::remove_attribute(
+                        Some(&attr),
+                        whole,
+                        Some(kCTFontAttributeName),
+                    ),
+                }
+                CTTypesetter::with_attributed_string(&attr).line(CFRange {
+                    location: 0,
+                    length: 0,
+                })
+            };
+            // SAFETY: an index within the string.
+            let token = unsafe { ellipsis_token(&attr, whole.length - 1) };
+            let mut found = 0;
+            for width in 20..=400 {
+                // SAFETY: valid lines.
+                let Some(cut) = (unsafe {
+                    line.truncated_line(width.into(), CTLineTruncationType::End, Some(&token))
+                }) else {
+                    continue;
+                };
+                // SAFETY: valid lines made of the string's characters.
+                let (shown, runs, got) = unsafe {
+                    (
+                        shown_end(&cut, whole.length),
+                        cut.glyph_runs().count(),
+                        can_use_resolved_runs(&attr, &cut),
+                    )
+                };
+                // Cut where the hidden font starts, for the two fonts.
+                let at = shown == 4 || (name != "two fonts" && shown > 0);
+                if shown == whole.length || !at || (name == "many runs" && runs <= 16) {
+                    continue;
+                }
+                found += 1;
+                assert_eq!(got, (resolved, shown), "{name}, {width} wide");
+            }
+            assert!(found > 0, "{name}: no such cut");
+        }
+    }
+
     /// A Thai letter whose tone mark starts another span: cut before that
     /// letter, CoreText reports the run before it past the end of the text.
     /// The characters the ellipsis hides are much larger than those around
@@ -5231,16 +5309,20 @@ mod language_ranges_tests {
     fn marks_are_drawn_on_their_letter() {
         for word in ["ผู้", "ที่", "ใช้"] {
             let text = format!("{word}中文");
-            let width = |ranges: &[std::ops::Range<usize>]| {
+            let width = |range: std::ops::Range<usize>| {
+                let ranges = std::slice::from_ref(&range);
                 let string = super::in_system_font(&text, "zh", ranges, None);
                 // SAFETY: a valid attributed string.
                 let line = unsafe { super::CTLine::with_attributed_string(&string) };
                 super::line_width(&line)
             };
             let mark = word.encode_utf16().count() - 1;
-            let whole = width(&[0..mark + 3]);
-            assert!(width(&[mark..mark + 3]) > whole + 1.0, "{word}: apart");
-            let got = width(&language_ranges(&text, "zh"));
+            let whole = width(0..mark + 3);
+            assert!(width(mark..mark + 3) > whole + 1.0, "{word}: apart");
+            let [range] = &language_ranges(&text, "zh")[..] else {
+                panic!("{word}: one range");
+            };
+            let got = width(range.clone());
             assert!((got - whole).abs() < 0.01, "{word}: {got}, not {whole}");
         }
     }
