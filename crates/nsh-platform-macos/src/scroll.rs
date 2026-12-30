@@ -419,6 +419,9 @@ pub(crate) struct Live {
     /// their layers moved, their `NSView` frames wait for the bounds
     /// commit ([`pin_sticky`], [`place_shifted`]).
     shifted: Shifted,
+    /// The pixels per point the content's origin was last snapped to
+    /// ([`snapped_to`]), 0 before it was.
+    grid: f64,
     /// Since when the armed commit found the view at rest (ms). Without
     /// inputs it waits at most [`REST_WAIT`] from then for the display link.
     rested_at: Option<f64>,
@@ -1372,13 +1375,38 @@ fn apply_offset(surface: &Rc<Surface>, view: &NshView) {
     if live {
         view.commit_bounds(origin.0, origin.1);
     } else {
-        let committed = view.container_bounds_origin();
-        view.set_layer_scroll(committed.0 - origin.0, committed.1 - origin.1);
+        view.set_layer_scroll(origin.0, origin.1);
         arm_commit(surface, view);
     }
     // The effects around it (and a screen effect reading the surface)
     // picture the changed viewport again.
     crate::shader::ui_changed(view);
+}
+
+/// The content of `view` shows from an origin snapped to `grid` pixels per
+/// point: its sticky cells go by the same one ([`pin_sticky`]).
+pub(crate) fn snapped_to(view: &NshView, grid: f64) {
+    if let Some(s) = view.state_mut().scroll.as_mut() {
+        s.live.grid = grid;
+    }
+}
+
+/// `at`, along either axis, on the grid the content was last snapped to.
+fn snapped(s: &ScrollState, at: f32) -> f32 {
+    if s.live.grid > 0.0 {
+        crate::view::snap_to_scale(at, s.live.grid) as f32
+    } else {
+        at
+    }
+}
+
+/// [`bounds_origin`] on the grid the content was last snapped to.
+pub(crate) fn snapped_origin(view: &NshView) -> (f32, f32) {
+    let state = view.state();
+    state.scroll.as_ref().map_or((0.0, 0.0), |s| {
+        let (x, y) = origin_of(&state, s);
+        (snapped(s, x), snapped(s, y))
+    })
 }
 
 /// Schedules the trailing bounds commit, `COMMIT_MS` after the offset
@@ -2708,7 +2736,14 @@ fn pin_sticky_with(surface: &Surface, view: &NshView, layer_owner: Option<&NshVi
         // frame on a long page. Their frames follow with the bounds.
         let layered = s.live.commit_armed;
         let inset = s.behavior.content_inset;
-        let origin = point(Points(s.x - inset.left.0), Points(s.y - inset.top.0));
+        // From where the content shows, not from the offset itself: up to
+        // half a pixel apart, which would show a line of the content past a
+        // cell's edge.
+        let shown = |at: f32| {
+            let snaps = s.zoom == 1.0;
+            Points(if snaps { snapped(s, at) } else { at })
+        };
+        let origin = point(shown(s.x - inset.left.0), shown(s.y - inset.top.0));
         // The list is shared: this runs on every scroll frame.
         (Rc::clone(&s.sticky), origin, s.horizontal, layered, lifted)
     };
