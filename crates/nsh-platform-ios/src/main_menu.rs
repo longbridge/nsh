@@ -32,7 +32,7 @@ use std::{
 
 use block2::RcBlock;
 use nsh_core::{
-    desktop::{Key, MenuAction, MenuItem, MenuRole, Shortcut},
+    desktop::{Key, MenuAction, MenuItem, MenuRole, Shortcut, StandardMenu},
     keymap::shifted,
 };
 use objc2::{
@@ -159,7 +159,8 @@ fn focused(mtm: MainThreadMarker) -> Option<Retained<UIView>> {
 
 /// `buildMenuWithBuilder:` of the app delegate: adds the app's menu to the
 /// system's main menu. A menu titled as one of the system's (File, View) adds
-/// to it, as does one that has a role's items: Edit's, or About.
+/// to it, whatever language each is in, as does one that has a role's items:
+/// Edit's, or About.
 pub(crate) fn build(builder: &ProtocolObject<dyn UIMenuBuilder>) {
     let mtm = builder.mtm();
     if !builder
@@ -199,28 +200,32 @@ pub(crate) fn build(builder: &ProtocolObject<dyn UIMenuBuilder>) {
     // SAFETY: UIKit's constants.
     let system = unsafe {
         [
-            UIMenuApplication,
-            UIMenuFile,
-            UIMenuEdit,
-            UIMenuFormat,
-            UIMenuView,
-            UIMenuWindow,
-            UIMenuHelp,
+            (UIMenuApplication, None),
+            (UIMenuFile, Some(StandardMenu::File)),
+            (UIMenuEdit, Some(StandardMenu::Edit)),
+            (UIMenuFormat, Some(StandardMenu::Format)),
+            (UIMenuView, Some(StandardMenu::View)),
+            (UIMenuWindow, Some(StandardMenu::Window)),
+            (UIMenuHelp, Some(StandardMenu::Help)),
         ]
     };
-    let [application, _, edit, _, _, window, _] = system;
-    for id in system {
+    let [(application, _), _, (edit, _), _, _, (window, _), _] = system;
+    for (id, _) in system {
         if let Some(menu) = builder.menuForIdentifier(id) {
             commands.free_shortcuts(builder, &menu);
         }
     }
     for (label, nested, elements) in menus {
-        let titled = system.into_iter().find(|id| {
-            builder
-                .menuForIdentifier(id)
-                .is_some_and(|menu| menu.title().to_string() == label)
+        let standard = StandardMenu::titled(label);
+        let titled = system.into_iter().find(|(id, menu)| {
+            builder.menuForIdentifier(id).is_some_and(|system| {
+                system.title().to_string() == label || menu.is_some() && *menu == standard
+            })
         });
-        let into = titled.or_else(|| {
+        if let Some((id, _)) = titled {
+            retitle(builder, id, label);
+        }
+        let into = titled.map(|(id, _)| id).or_else(|| {
             if label.is_empty() || has_role(nested, |role| role == MenuRole::About) {
                 Some(application)
             } else {
@@ -249,6 +254,26 @@ pub(crate) fn build(builder: &ProtocolObject<dyn UIMenuBuilder>) {
             menu.built = commands.built;
         }
     });
+}
+
+/// Gives the system's menu `id` the title the app has for it, which may be in
+/// another language: the bar reads in the app's.
+fn retitle(builder: &ProtocolObject<dyn UIMenuBuilder>, id: &UIMenuIdentifier, title: &str) {
+    let Some(menu) = builder
+        .menuForIdentifier(id)
+        .filter(|menu| menu.title().to_string() != title)
+    else {
+        return;
+    };
+    let titled = UIMenu::menuWithTitle_image_identifier_options_children(
+        &NSString::from_str(title),
+        menu.image().as_deref(),
+        Some(id),
+        menu.options(),
+        &menu.children(),
+        builder.mtm(),
+    );
+    builder.replaceMenuForIdentifier_withMenu(id, &titled);
 }
 
 /// Whether an item of `items`, or of a menu in them, has a role `is` takes.
