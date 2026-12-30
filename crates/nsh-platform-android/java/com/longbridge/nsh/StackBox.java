@@ -68,13 +68,17 @@ final class StackBox extends FrameLayout implements Node {
     }
 
     /**
-     * {@code page} starts to go: its keyboard hides with the transition, and no key reaches it any more, as no touch
-     * does ({@link #touched}). What is in it loses the focus and takes it no more.
+     * {@code page} starts to go: its keyboard hides with the transition, and no input reaches it any more. A touch in
+     * it ends ({@link #touched} keeps new ones off), what is in it loses the focus and takes it no more, and
+     * accessibility services do not see it.
      */
-    private void releaseFocusIn(ScreenBox page) {
+    private void closeToInput(ScreenBox page) {
         mounter.hideKeyboardIn(page);
+        mounter.endTouchesIn(page);
         if (page.hasFocus()) mounter.releaseFocusOf(page);
         page.setDescendantFocusability(FOCUS_BLOCK_DESCENDANTS);
+        page.accessibility = page.getImportantForAccessibility();
+        page.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
     }
 
     /** An outer box shadow draws outside the bounds, and compositing the
@@ -148,7 +152,7 @@ final class StackBox extends FrameLayout implements Node {
         ScreenBox oldTop = top();
         ScreenBox newTop = desired.isEmpty() ? null : desired.get(desired.size() - 1);
         // The page on top leaves (a pop, a replace).
-        if (oldTop != null && !desired.contains(oldTop)) releaseFocusIn(oldTop);
+        if (oldTop != null && !desired.contains(oldTop)) closeToInput(oldTop);
         for (ScreenBox s : desired) {
             if (s.getParent() != this) {
                 if (s.getParent() instanceof ViewGroup) ((ViewGroup) s.getParent()).removeView(s);
@@ -158,8 +162,10 @@ final class StackBox extends FrameLayout implements Node {
         for (ScreenBox s : desired) {
             // Order the children like the stack (top screen drawn last).
             s.bringToFront();
-            // One that was on its way out is back ({@link #releaseFocusIn}).
+            if (s.getDescendantFocusability() != FOCUS_BLOCK_DESCENDANTS) continue;
+            // It was on its way out and is back ({@link #closeToInput}).
             s.setDescendantFocusability(FOCUS_BEFORE_DESCENDANTS);
+            s.setImportantForAccessibility(s.accessibility);
         }
         boolean pushing = !shown.isEmpty() && desired.size() >= shown.size() && !shown.contains(newTop);
         List<ScreenBox> leaving = new ArrayList<>(shown);
@@ -839,7 +845,7 @@ final class StackBox extends FrameLayout implements Node {
         finishNav();
         ScreenBox upper = top();
         ScreenBox lower = shown.get(shown.size() - 2);
-        releaseFocusIn(upper);
+        closeToInput(upper);
         boolean gesture = backProgress >= 0 && upper == gestureUpper;
         boolean turning = !gesture && turnsBack(lower, upper);
         // From where the gesture or the push left the pages: a fade's alpha, a slide's offset.
@@ -898,6 +904,8 @@ final class StackBox extends FrameLayout implements Node {
         boolean gestureEnabled = true;
         /** `popOnBack` false: the back buttons only send `onBackPress`. */
         boolean preventBack;
+        /** Its importance for accessibility while it is not on its way out ({@link StackBox#closeToInput}). */
+        private int accessibility;
         private BackArrow arrow;
         /**
          * The title when the page has a `headerLeft` and a plain `title`: the

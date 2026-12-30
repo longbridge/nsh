@@ -295,6 +295,14 @@ final class TouchTracker {
         endGate();
     }
 
+    /** {@code page} is on its way out: the touches end if a finger went down in it. */
+    void cancelIn(View page) {
+        endFeedback(page);
+        boolean in = gate != null && Mounter.within(gate, page);
+        for (int i = 0; i < tracked.size() && !in; i++) in = Mounter.within(tracked.get(i).view, page);
+        if (in) cancelAll();
+    }
+
     /**
      * The view with a `panActivation` around {@code target}, the view under the first finger, that a finger going
      * down as {@code e} says may start. Of a finger that is not {@code tracked}, only an edge pan: its own native pan

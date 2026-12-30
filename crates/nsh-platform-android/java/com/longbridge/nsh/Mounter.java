@@ -1611,11 +1611,7 @@ final class Mounter {
 
     /** {@code v} is deleted and only its removal animation still shows it: nothing reaches it any more. */
     private static void retire(View v) {
-        // A touch in it ends, as when a view leaves the window.
-        long now = android.os.SystemClock.uptimeMillis();
-        android.view.MotionEvent cancel = android.view.MotionEvent.obtain(now, now, android.view.MotionEvent.ACTION_CANCEL, 0, 0, 0);
-        v.dispatchTouchEvent(cancel);
-        cancel.recycle();
+        endTouch(v);
         if (v instanceof Box) ((Box) v).pointerEvents = 1;
         else if (v instanceof TextBox) ((TextBox) v).pointerEvents = 1;
         else if (v instanceof ImageBox) ((ImageBox) v).pointerEvents = 1;
@@ -1623,6 +1619,15 @@ final class Mounter {
         else if (v instanceof ScrollBox) ((ScrollBox) v).retired = true;
         else if (v instanceof StackBox) ((StackBox) v).retired = true;
         v.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+    }
+
+    /** A touch in {@code v} ends, as when a view leaves the window. */
+    private static void endTouch(View v) {
+        long now = android.os.SystemClock.uptimeMillis();
+        android.view.MotionEvent cancel = android.view.MotionEvent.obtain(now, now,
+                android.view.MotionEvent.ACTION_CANCEL, 0, 0, 0);
+        v.dispatchTouchEvent(cancel);
+        cancel.recycle();
     }
 
     /** Fades or grows in the views a layout animation created. */
@@ -1753,7 +1758,8 @@ final class Mounter {
         // Not before libnsh has taken in the batch that runs ({@link Native#afterBatch}): it may bring the shader too.
         host.post(() -> {
             long handle = handle();
-            if (handle != 0) Native.navShaderGone(handle, id);
+            // After a reload another page may have the id by now, with a shader of its own.
+            if (handle != 0 && !navShaders.get(id)) Native.navShaderGone(handle, id);
         });
     }
 
@@ -6186,6 +6192,12 @@ final class Mounter {
     void cancelTouches() {
         letGlassGo();
         for (TouchTracker t : touchTrackers) t.cancelAll();
+    }
+
+    /** {@code page} is on its way out: a touch in it ends, for the app and for its views. */
+    void endTouchesIn(View page) {
+        for (TouchTracker t : touchTrackers) t.cancelIn(page);
+        endTouch(page);
     }
 
     /** See {@link Native#touch}. */

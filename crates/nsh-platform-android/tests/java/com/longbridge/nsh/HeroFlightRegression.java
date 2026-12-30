@@ -1,7 +1,9 @@
 package com.longbridge.nsh;
 
+import android.accessibilityservice.AccessibilityServiceInfo;
 import android.app.Activity;
 import android.app.Instrumentation;
+import android.app.UiAutomation;
 import android.content.Intent;
 import android.graphics.Bitmap;
 import android.graphics.Color;
@@ -10,8 +12,11 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.SystemClock;
+import android.view.MotionEvent;
 import android.view.PixelCopy;
 import android.view.View;
+import android.view.accessibility.AccessibilityManager;
+import android.view.accessibility.AccessibilityNodeInfo;
 import android.widget.FrameLayout;
 import java.io.File;
 import java.io.FileOutputStream;
@@ -165,10 +170,14 @@ public final class HeroFlightRegression extends Instrumentation {
                 touchedWhilePageGoes(fade, true);
             }
             touchedBesideShaderPage();
+            heldWhilePageGoes(false);
+            heldWhilePageGoes(true);
             passed.add("touches while a page goes");
+            explore(true);
             focusedWhilePageGoes(false);
             focusedWhilePageGoes(true);
-            passed.add("the keyboard's focus while a page goes");
+            explore(false);
+            passed.add("the keyboard's and a screen reader's focus while a page goes");
             twoPopsInARow();
             passed.add("two pops in a row");
             poppedDuringPush(BY_BUTTON);
@@ -1030,9 +1039,48 @@ public final class HeroFlightRegression extends Instrumentation {
         nothingSent("the end of the pop");
     }
 
+    /** A touch under way on a page that starts to go ends there: its release does nothing, in the app either. */
+    private void heldWhilePageGoes(boolean byApp) throws Exception {
+        routes(LIST, DETAIL);
+        settled(DETAIL);
+        sent();
+        View box = host.views[DETAIL_BOX];
+        List<Integer> heard = new ArrayList<>();
+        onMain(() -> {
+            stacks().add(host.stack);
+            touchListeners(true);
+            box.setOnTouchListener((view, event) -> heard.add(event.getActionMasked()));
+        });
+        try {
+            onMain(() -> {
+                float x = box.getLeft() + 10, y = box.getTop() + box.getHeight() / 2f;
+                long down = SystemClock.uptimeMillis();
+                touch(down, MotionEvent.ACTION_DOWN, x, y);
+                if (byApp) setRoutes(LIST);
+                else host.stack.pop();
+                touch(down, MotionEvent.ACTION_MOVE, x + 5, y);
+                touch(down, MotionEvent.ACTION_UP, x + 5, y);
+                require(stackTransition().isRunning(), "the page goes on");
+                require(heard.equals(List.of(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_CANCEL)),
+                        "the page's views hear a cancel, then nothing (" + heard + ")");
+                require(host.sent.equals(List.of("touches 0 " + List.of(DETAIL, DETAIL), "touches 3 []")),
+                        "so does the app (" + host.sent + ")");
+            });
+            settled(LIST);
+        } finally {
+            onMain(() -> {
+                stacks().remove(host.stack);
+                touchListeners(false);
+                box.setOnTouchListener(null);
+            });
+        }
+        sent();
+    }
+
     /**
      * A page on its way out takes no keys either, whoever popped it: what has the focus in it loses it, and neither
-     * Tab nor the app gives it back. On the stack again, the page takes the focus as before.
+     * Tab nor the app gives it back. So it is for a screen reader, which no longer sees the page. On the stack again,
+     * the page takes both as before.
      */
     private void focusedWhilePageGoes(boolean byApp) throws Exception {
         routes(LIST, DETAIL);
@@ -1042,10 +1090,14 @@ public final class HeroFlightRegression extends Instrumentation {
         try {
             onMain(() -> {
                 require(host.mounter.moveFocus(host.stack, null, true) && box.isFocused(), "Tab goes to the box");
+                require(box.isImportantForAccessibility() && box.performAccessibilityAction(
+                        AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS, null), "a screen reader goes to it");
                 if (byApp) setRoutes(LIST);
                 else host.stack.pop();
                 require(stackTransition().isRunning() && !box.isFocused(), "the box loses the focus as its page goes");
                 require(!host.mounter.moveFocus(host.stack, null, true) && !box.requestFocus(), "nothing gives it back");
+                require(!box.isAccessibilityFocused() && !box.isImportantForAccessibility(),
+                        "a screen reader's focus leaves it too, and does not see it");
             });
             settled(LIST);
         } finally {
@@ -1063,11 +1115,26 @@ public final class HeroFlightRegression extends Instrumentation {
     /** A finger goes down at (x, y) of the surface, then the gesture is cancelled (main thread). */
     private void touch(float x, float y) {
         long now = SystemClock.uptimeMillis();
-        for (int action : new int[] {android.view.MotionEvent.ACTION_DOWN, android.view.MotionEvent.ACTION_CANCEL}) {
-            android.view.MotionEvent event = android.view.MotionEvent.obtain(now, now, action, x, y, 0);
-            host.owner.dispatchTouchEvent(event);
-            event.recycle();
-        }
+        touch(now, MotionEvent.ACTION_DOWN, x, y);
+        touch(now, MotionEvent.ACTION_CANCEL, x, y);
+    }
+
+    /** The finger that went down at {@code down} (uptime ms) is at (x, y) of the surface (main thread). */
+    private void touch(long down, int action, float x, float y) {
+        MotionEvent event = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action, x, y, 0);
+        host.owner.dispatchTouchEvent(event);
+        event.recycle();
+    }
+
+    /** Touch exploration on or off for this run: views take a screen reader's focus only while it is on. */
+    private void explore(boolean on) throws Exception {
+        UiAutomation automation = getUiAutomation();
+        AccessibilityServiceInfo info = automation.getServiceInfo();
+        int flag = AccessibilityServiceInfo.FLAG_REQUEST_TOUCH_EXPLORATION_MODE;
+        info.flags = on ? info.flags | flag : info.flags & ~flag;
+        automation.setServiceInfo(info);
+        AccessibilityManager accessibility = getTargetContext().getSystemService(AccessibilityManager.class);
+        await(() -> accessibility.isTouchExplorationEnabled() == on);
     }
 
     /**
