@@ -208,7 +208,7 @@ pub(crate) fn command(
             let call = Call::Show {
                 control: control.clone(),
                 id: *id,
-                notification: Box::new(notification.clone()),
+                notification: notification.clone(),
                 sound: sound_file(notification, base),
                 icon: None,
                 surface: Rc::downgrade(surface),
