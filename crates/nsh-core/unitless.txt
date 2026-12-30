@@ -343,6 +343,7 @@ style::Color::to_f64 ->                                          # color compone
 style::FontVariationSettings::axes ->                             # axis values, in the units each axis defines
 style::LineHeight::Em.0                                          # a multiple of the element's font size
 style::LineHeight::Multiple.0                                    # a multiple of the font size
+style::LineHeight::Rems.0                                        # a multiple of the base font size
 style::PropertyValue::Easing.0                                   # easing curve coordinates (unit square)
 style::PropertyValue::Flex.0                                     # a flex grow factor
 style::PropertyValue::Flex.1                                     # a flex shrink factor

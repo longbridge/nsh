@@ -62,14 +62,14 @@ fn inline_styles_in_rem_follow_and_those_in_points_stay() {
         &[(2, ROOT_ID, ""), (3, ROOT_ID, ""), (4, ROOT_ID, "p-1")],
     );
     let ops = vec![
-        style_op(2, &[("width", Str("2rem")), ("height", Number(10.0))]),
-        style_op(3, &[("width", Str("40px")), ("height", Str("0.5rem"))]),
+        style_op(2, &[("flex", Str("0 0 2rem")), ("width", Number(10.0))]),
+        style_op(3, &[("flex", Str("0 0 40px")), ("width", Number(8.0))]),
         // Beside classes.
-        style_op(4, &[("width", Str("3rem")), ("height", Number(30.0))]),
+        style_op(4, &[("flex", Str("0 0 3rem")), ("width", Number(30.0))]),
     ];
     apply(&mut c, ops);
-    let at_16 = [(32.0, 10.0), (40.0, 8.0), (48.0, 30.0)];
-    let at_20 = [(40.0, 10.0), (40.0, 10.0), (60.0, 30.0)];
+    let at_16 = [(10.0, 32.0), (8.0, 40.0), (30.0, 48.0)];
+    let at_20 = [(10.0, 40.0), (8.0, 40.0), (30.0, 60.0)];
     let shown = |c: &Core<FakeEngine>| [2, 3, 4].map(|id| size_of(c, id));
     c.commit().unwrap();
     assert_eq!(shown(&c), at_16);
@@ -81,14 +81,14 @@ fn inline_styles_in_rem_follow_and_those_in_points_stay() {
         &mut c,
         vec![style_op(
             2,
-            &[("width", Str("1rem")), ("height", Number(10.0))],
+            &[("flex", Str("0 0 1rem")), ("width", Number(10.0))],
         )],
     );
     c.commit().unwrap();
-    assert_eq!(size_of(&c, 2), (20.0, 10.0));
+    assert_eq!(size_of(&c, 2), (10.0, 20.0));
     c.set_tokens(sized(16.0));
     c.commit().unwrap();
-    assert_eq!(size_of(&c, 2), (16.0, 10.0));
+    assert_eq!(size_of(&c, 2), (10.0, 16.0));
 }
 
 #[test]
@@ -183,15 +183,15 @@ fn inline_rem_follows_beside_a_current_color_and_in_capitals() {
     apply(
         &mut c,
         vec![
-            style_op(2, &[("width", Str("2REM")), ("boxShadow", rem)]),
-            style_op(3, &[("width", Number(40.0)), ("boxShadow", points)]),
+            style_op(2, &[("flex", Str("0 0 2REM")), ("boxShadow", rem)]),
+            style_op(3, &[("flex", Str("0 0 40px")), ("boxShadow", points)]),
         ],
     );
     c.commit().unwrap();
-    assert_eq!(size_of(&c, 2).0, 32.0);
+    assert_eq!(size_of(&c, 2).1, 32.0);
     c.set_tokens(sized(20.0));
     c.commit().unwrap();
-    assert_eq!(size_of(&c, 2).0, 40.0);
+    assert_eq!(size_of(&c, 2).1, 40.0);
     let [a, b] = [2, 3].map(|id| c.nodes[c.key(id).unwrap() as usize].view_style.clone());
     assert_eq!(a, b);
 }
@@ -227,7 +227,7 @@ fn a_theme_without_a_base_font_size_keeps_it() {
     view_with_classes(&mut c, 2, "w-10 h-4");
     c.set_tokens(sized(20.0));
     c.commit().unwrap();
-    c.set_tokens(crate::element::tokens::sample());
+    c.set_tokens(Tokens::default());
     c.commit();
     assert_eq!(size_of(&c, 2), (50.0, 20.0));
     assert_eq!(c.tokens().number("font-size"), Some(20.0));

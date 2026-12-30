@@ -553,7 +553,7 @@ steps.forEach((step, i) => setTimeout(() => {
 mount(() => (
   <View>
     <View class="h-4 w-[31px]" />
-    <View style={{ height: "1rem", width: 33 }} />
+    <View style={{ flex: "0 0 1rem", width: 33 }} />
     <Text>{status()}</Text>
   </View>
 ));

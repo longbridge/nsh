@@ -306,7 +306,7 @@ set_base_font_size(18.0);
 | Text without a font size of its own | Font sizes in points: `fontSize: 15`, `text-[15px]`, `.text_size(px(15.0))` |
 | `text-sm`, `text-lg` and the other text steps | Lengths in points: `width: 200`, `w-[200px]`, `px(200.0)` |
 | Tailwind's spacing, size and radius steps: `p-4`, `gap-2`, `h-9`, `rounded-lg` | Borders, and corner radii in points |
-| Lengths in `rem`: `w-[2rem]`, `width: "2rem"`, `rems(2.0)` | The monospaced text of code blocks and terminals |
+| Lengths in `rem`: `w-[2rem]`, `flex: "0 0 2rem"`, `rems(2.0)` | The monospaced text of code blocks and terminals |
 | The text and spacing of `nsh/base`'s `TextView` | `windowSize()`, breakpoints and `pixelRatio()` |
 
 Mounted views change where they are and keep their state. A theme without `font-size` keeps the size the app is shown at, so switching themes does not reset the user's choice; set 16 to go back to the default. NSH does not store the size: save the user's choice and set it again at launch. In Rust, set the token with `set_number`; `theme().font_size` only reads it. In a [terminal](./tui.md), where every frame is whole character cells, the base font size has no effect.
