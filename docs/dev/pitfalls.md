@@ -393,6 +393,12 @@ Things that were found the hard way. Read the section of the area you change bef
   (`reloadInputViews`), which `input.rs` does when one changes, after an IME composition (`keyboard_traits_changed`).
   A sink's spelling underlines and inline predictions (iOS 17) are off: UIKit would draw them at the sink, apart from
   the editor's text.
+- **UIKit answers nobody when it drops a presentation**: over a controller that appears or leaves, or that waits for
+  another presentation (Quick Look loads for about a second first), it writes a line to the log and never runs the
+  completion. Nor does `presentingViewController` say so at once: it is nil until an accepted one starts.
+  `presenting.rs` (`present_settled`) waits for what is in the way, watches whether its controller was taken, and
+  answers when it shows or after ten seconds. A controller over the whole screen takes the root view out of its
+  window: ask for the window before.
 - **UIKit anchors the keyboard's autocorrection prompt to the input's `firstRectForRange:`**: on iOS 26 a highlight over
   the word it will correct (`UIKeyboardImpl`'s `autocorrectPromptRectsForInput:`, drawn in the text effects window). A
   sink's own layout is a point wide, a glyph to a line, so the prompt showed lines above the editor's caret: a sink
