@@ -50,6 +50,22 @@ impl PartialEq for Cell {
 static EMPTY: Cell = Cell::Empty;
 
 impl Cell {
+    /// Puts a clone of the cell in `place`, which must be empty: what it holds
+    /// is neither read nor dropped. Each kind is written on its own:
+    /// `*place = self.clone()` builds the cell on the stack first, in parts
+    /// that are then loaded as one, which waits for them.
+    #[inline(always)]
+    fn clone_to_empty(&self, place: &mut Cell) {
+        debug_assert!(matches!(place, Cell::Empty));
+        let mut put = |cell| std::mem::forget(std::mem::replace(place, cell));
+        match self {
+            Cell::Empty => {}
+            Cell::Number(n) => put(Cell::Number(*n)),
+            Cell::Bool(b) => put(Cell::Bool(*b)),
+            Cell::Text(text) => put(Cell::Text(text.clone())),
+        }
+    }
+
     /// The text a cell shows: numbers without a trailing `.0`, booleans as
     /// words, a gap as nothing.
     pub(crate) fn text(&self) -> SharedString {
@@ -186,6 +202,9 @@ fn write_number(n: f64, out: &mut String) {
     }
     if n.fract() == 0.0 && n.abs() < 1e15 {
         let _ = write!(out, "{}", n as i64);
+    } else if n.is_infinite() {
+        // Rust writes "inf".
+        out.push_str(if n > 0.0 { "Infinity" } else { "-Infinity" });
     } else {
         let _ = write!(out, "{n}");
     }
@@ -249,13 +268,9 @@ fn write_html_escaped(text: &str, breaks: bool, out: &mut String, limit: usize) 
 }
 
 fn format_number(n: f64) -> String {
-    if n.is_nan() {
-        String::new()
-    } else if n.fract() == 0.0 && n.abs() < 1e15 {
-        format!("{}", n as i64)
-    } else {
-        format!("{n}")
-    }
+    let mut out = String::new();
+    write_number(n, &mut out);
+    out
 }
 
 /// The rows of a table: columns of cells by field name and by position.
@@ -446,6 +461,9 @@ impl DataTableRows {
 
     /// The cell of `row` (0-based among the rows given) for a column named
     /// `key` that is at `position` among the columns.
+    // Its callers draw a table, a call per cell: left to the compiler, it is
+    // a call in each of them.
+    #[inline(always)]
     pub(crate) fn cell(&self, row: usize, key: &str, position: usize) -> &Cell {
         // A named column can come from another row in a mix of objects and arrays.
         if !self.named.is_empty()
@@ -474,9 +492,15 @@ impl DataTableRows {
     #[cold]
     #[inline(never)]
     fn loose_named(&self, row: usize, named: usize, position: usize) -> &Cell {
-        find_loose(self.loose_row(row), ColumnId::named(named))
-            .or_else(|| self.indexed.get(position)?.get(row))
-            .unwrap_or_else(|| self.loose_indexed(row, position))
+        if let Some(cell) = find_loose(self.loose_row(row), ColumnId::named(named)) {
+            return cell;
+        }
+        match self.indexed.get(position) {
+            Some(column) => column
+                .get(row)
+                .unwrap_or_else(|| self.loose_indexed(row, position)),
+            None => &EMPTY,
+        }
     }
 
     /// From the column at `position`, which has no places.
@@ -706,10 +730,10 @@ impl Filling {
                     if *c >= self.data.indexed.len() {
                         self.add_indexed(*c);
                     }
-                    let cell = cell.clone();
                     match self.data.indexed[*c].get_mut(r) {
-                        Some(place) => *place = cell,
-                        None => self.put_loose(r, ColumnId::indexed(*c), cell),
+                        // A row has one cell for each position.
+                        Some(place) => cell.clone_to_empty(place),
+                        None => self.put_loose(r, ColumnId::indexed(*c), cell.clone()),
                     }
                 }
             }
@@ -719,6 +743,9 @@ impl Filling {
                         Some(&c) => c,
                         None => self.add_named(key),
                     };
+                    // Two names of one row can read as the same field, so the
+                    // place may hold a cell. Cloning before the place is found
+                    // is faster than checking it for `clone_to_empty`.
                     let cell = cell.clone();
                     match self.data.named[c].get_mut(r) {
                         Some(place) => *place = cell,
@@ -748,6 +775,7 @@ impl Filling {
         c
     }
 
+    #[inline(never)]
     fn new_column(&mut self) -> Vec<Cell> {
         let len = self.data.len;
         if len > self.places {
@@ -1035,6 +1063,8 @@ mod tests {
         assert_eq!(Cell::Number(3.0).text(), "3");
         assert_eq!(Cell::Number(-0.5).text(), "-0.5");
         assert_eq!(Cell::Number(f64::NAN).text(), "");
+        assert_eq!(Cell::Number(f64::INFINITY).text(), "Infinity");
+        assert_eq!(Cell::Number(f64::NEG_INFINITY).text(), "-Infinity");
         assert_eq!(Cell::Bool(true).text(), "true");
         assert_eq!(Cell::Empty.text(), "");
     }
@@ -1376,6 +1406,46 @@ mod tests {
         assert_eq!(mixed.cell(2, "x", 0), &Cell::Number(3.0));
         assert_eq!(mixed.cell(2, "full", 0), &Cell::Empty);
         assert_eq!(mixed.cell(0, "full", 0), &Cell::Bool(true));
+    }
+
+    #[test]
+    fn every_cell_of_a_small_table_reads_back() {
+        // The columns get their places at different rows, some of them never.
+        let (rows, columns) = (100, 90);
+        let filled = |r: usize, c: usize| match c % 3 {
+            0 => (r * 7 + c * 5).is_multiple_of(40),
+            1 => (r + c).is_multiple_of(9),
+            _ => r > c && (r * c) % 4 == 1,
+        };
+        let value = |r: usize, c: usize| Cell::Number((r * columns + c) as f64);
+        for array in [false, true] {
+            let mut data = one_column(rows);
+            for r in 0..rows {
+                let cells = (0..columns).filter(|&c| filled(r, c));
+                data.put(
+                    r,
+                    &if array {
+                        RowCells::Array(cells.map(|c| (c, value(r, c))).collect())
+                    } else {
+                        RowCells::Object(cells.map(|c| (c.to_string(), value(r, c))).collect())
+                    },
+                );
+            }
+            let data = data.finish();
+            let (places, loose) = kept(&data);
+            assert!(places > rows && loose > 0, "{places} places, {loose} loose");
+            for r in 0..rows {
+                for c in 0..columns {
+                    let expected = if filled(r, c) {
+                        value(r, c)
+                    } else {
+                        Cell::Empty
+                    };
+                    let cell = data.cell(r, &c.to_string(), c);
+                    assert_eq!(cell, &expected, "row {r}, column {c}");
+                }
+            }
+        }
     }
 
     #[test]

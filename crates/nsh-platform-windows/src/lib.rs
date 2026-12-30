@@ -80,6 +80,7 @@ mod synth;
 mod system;
 mod text;
 mod text_input;
+mod touch_keyboard;
 mod transition;
 mod tray;
 mod view;

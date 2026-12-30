@@ -443,7 +443,7 @@ CSS 的环境变量让内容避开系统界面，可用于任何视图的内边�
 
 ### reservedRegions
 
-`reservedRegions()` 列出设备在安全区内保留的区域（Rust 中为 `reserved_regions()`），是响应式的 `readonly ReservedRegion[]`。每个区域有 `kind`：`"division"` 表示屏幕在此处分隔（折叠处），`"occlusion"` 表示有东西遮挡（摄像头）；`bounds` 以界面的点为单位，已包含可交互内容需要保持的边距。平台没有报告时列表为空。见[保留区域](../docs/device-and-environment.md#reserved-regions)。
+`reservedRegions()` 列出设备在安全区内保留的区域（Rust 中为 `reserved_regions()`），是响应式的 `readonly ReservedRegion[]`。每个区域有 `kind`：`"division"` 表示屏幕在此处分隔（折叠处），`"occlusion"` 表示有东西遮挡（摄像头）；`bounds` 以界面的点为单位：在 iOS 上已包含可交互内容需要保持的边距，在 Android 上是宿主传入的折痕本身，不含边距。平台没有报告时列表为空。见[保留区域](../docs/device-and-environment.md#reserved-regions)。
 
 <a id="keyboard-and-keyboardframe"></a>
 
@@ -1970,7 +1970,7 @@ set_clipboard_image(image.url.clone());
 readFiles(): Promise<string[]>;
 ```
 
-返回在文件管理器（访达、资源管理器、Files）里复制的文件和文件夹的 `file:` URL，按原顺序，没有时为 `[]`：与[文件拖放](../elements/view.md#桌面文件拖放)给出的 URL 相同。Rust：`clipboard_files()`。解析 URL 得到路径。iOS 和 Android 的剪贴板放的是文件内容而不是路径（Android 上为 `content:` URI，包括 `writeImage` 放上的图片），这时 URL 指向应用临时目录或缓存目录里的副本。iOS 上的图片（例如在“照片”里复制的照片）是图像而不是文件，用 [`Clipboard.readImage`](#clipboard-readimage) 读取。
+返回在文件管理器（访达、资源管理器、Files）里复制的文件和文件夹的 `file:` URL，按原顺序，没有时为 `[]`：与[文件拖放](../elements/view.md#桌面文件拖放)给出的 URL 相同。Rust：`clipboard_files()`。解析 URL 得到路径。iOS 和 Android 的剪贴板放的是文件内容而不是路径（Android 上为 `content:` URI，包括 `writeImage` 放上的图片），这时 URL 指向应用临时目录或缓存目录里的副本。iOS 上的图片（例如在“照片”里复制的照片）是图像而不是文件，用 [`Clipboard.readImage`](#clipboardreadimage) 读取。
 
 ```tsx tabs
 const files = await Clipboard.readFiles();

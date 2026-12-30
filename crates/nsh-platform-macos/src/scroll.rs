@@ -68,8 +68,8 @@ use nsh_core::{
     input::scroll_target,
     scroll::{
         EdgeFade, MovedBars, ease_out, fading_edges, indicator_alpha, indicator_hold_left,
-        indicator_span_within, projected, rate, reveal_focus_delta, snap_duration, thumb_place,
-        thumb_scroll, visible_bar_shift, visible_edges,
+        indicator_span_within, projected, rate, reveal_delta, reveal_focus_delta, snap_duration,
+        thumb_place, thumb_scroll, visible_bar_shift, visible_edges,
         wheel_glide::{Glide, Notches},
     },
 };
@@ -4866,6 +4866,27 @@ fn rect_in(target: &NshView, rect: CGRect, scroll: &NshView) -> CGRect {
     )
 }
 
+/// How far a scroll view moves along an axis for the focused span
+/// `[start, end)`, counted from the content inset before it: `clear` is what
+/// the insets leave of the `viewport`. The rule is that of
+/// [`nsh_core::scroll::reveal`], which moves the other desktops' views: a span
+/// longer than `clear`, but not than the viewport, moves by the least that
+/// fills the clear part, and stays while it does.
+fn focus_delta(start: f32, end: f32, clear: f32, viewport: f32) -> f32 {
+    const ROUNDING: f32 = 0.5;
+    let len = end - start;
+    let by = |start: f32, end: f32| reveal_delta(Points(start), Points(end), Points(clear)).0;
+    if clear <= 0.0 || len <= clear + ROUNDING || len > viewport + ROUNDING {
+        reveal_focus_delta(Points(start), Points(end), Points(clear)).0
+    } else if start < 0.0 {
+        // From the other end; only inwards, as a move back for the margin
+        // would hide some of it.
+        -by(clear - end, clear - start).max(0.0)
+    } else {
+        by(start, end).max(0.0)
+    }
+}
+
 /// Scrolls the scroll views around `target` (animated) so that the
 /// rectangle `rect_in` gives in each one's viewport shows.
 fn reveal_with(surface: &Rc<Surface>, target: &NshView, rect_in: impl Fn(&NshView) -> CGRect) {
@@ -4879,7 +4900,7 @@ fn reveal_with(surface: &Rc<Surface>, target: &NshView, rect_in: impl Fn(&NshVie
             continue;
         }
         let bounds = rect_in(&view);
-        let (base, p, lims, lead, dims) = {
+        let (base, p, lims, lead, dims, whole) = {
             let state = view.state();
             let Some(s) = &state.scroll else { continue };
             let base = match s.live.phase {
@@ -4890,11 +4911,12 @@ fn reveal_with(surface: &Rc<Surface>, target: &NshView, rect_in: impl Fn(&NshVie
             // Between the content insets, where bars may float.
             let inset = s.behavior.content_inset.map(|v| v.0);
             let lead = Offset::new(inset.left, inset.top);
+            let whole = Offset::new(viewport(&state, true), viewport(&state, false));
             let dims = Offset::new(
-                viewport(&state, true) - inset.left - inset.right,
-                viewport(&state, false) - inset.top - inset.bottom,
+                whole.x - inset.left - inset.right,
+                whole.y - inset.top - inset.bottom,
             );
-            (base, pos(s), limits(&state), lead, dims)
+            (base, pos(s), limits(&state), lead, dims, whole)
         };
         // Along both axes: the limits keep a view where it does not move.
         let reveal = |start: f64, len: f64, moved: f32, horizontal: bool| {
@@ -4903,9 +4925,9 @@ fn reveal_with(surface: &Rc<Surface>, target: &NshView, rect_in: impl Fn(&NshVie
                 - moved
                 - (base.along(horizontal) - p.along(horizontal))
                 - lead.along(horizontal);
-            let end = Points(start + len as f32);
-            let dim = Points(dims.along(horizontal));
-            base.along(horizontal) + reveal_focus_delta(Points(start), end, dim).0
+            let end = start + len as f32;
+            let (dim, whole) = (dims.along(horizontal), whole.along(horizontal));
+            base.along(horizontal) + focus_delta(start, end, dim, whole)
         };
         let (o, size) = (bounds.origin, bounds.size);
         let to = clamp(
@@ -4928,6 +4950,23 @@ fn reveal_with(surface: &Rc<Surface>, target: &NshView, rect_in: impl Fn(&NshVie
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A focused view longer than what the insets leave (456 of 600 points)
+    /// scrolls in unless it covers that; one longer than the viewport stays
+    /// when some of it shows.
+    #[test]
+    fn a_focused_view_longer_than_what_the_insets_leave_scrolls_in() {
+        let by = |start: f32, len: f32| focus_delta(start, start + len, 456.0, 600.0);
+        assert_eq!(by(450.0, 470.0), 434.0);
+        assert_eq!(by(-464.0, 470.0), -434.0);
+        for start in [16.0, 6.0, 0.1, -10.0, -14.1, -20.0, -30.0] {
+            assert_eq!(by(start, 470.0), 0.0, "{start}");
+        }
+        assert_eq!(by(450.0, 600.4), 434.0);
+        assert_eq!(by(450.0, 700.0), 0.0);
+        assert_eq!(by(-694.0, 700.0), 0.0);
+        assert_eq!(by(430.0, 48.0), 38.0);
+    }
 
     /// A view at rest goes back within its limits from past either end:
     /// a `ScrollBy` that left a list 144 pt before its start comes back

@@ -760,8 +760,18 @@ pub(crate) fn view_css(s: &ViewStyle) -> (String, Option<String>) {
         let _ = write!(css, "box-shadow:{};", shadows.join(","));
     }
     let o = s.transform_origin;
-    if o.x != relative(0.5) || o.y != relative(0.5) {
-        let _ = write!(css, "transform-origin:{} {};", origin(o.x), origin(o.y));
+    if o.x != relative(0.5) || o.y != relative(0.5) || o.z.0 != 0.0 {
+        if o.z.0 != 0.0 {
+            let _ = write!(
+                css,
+                "transform-origin:{} {} {}px;",
+                origin(o.x),
+                origin(o.y),
+                o.z.0
+            );
+        } else {
+            let _ = write!(css, "transform-origin:{} {};", origin(o.x), origin(o.y));
+        }
     }
     if s.backface_hidden {
         css.push_str("backface-visibility:hidden;");
@@ -812,6 +822,9 @@ pub(crate) fn view_css(s: &ViewStyle) -> (String, Option<String>) {
         }
         if p.has(TransitionProps::FILTER) {
             props.push("filter");
+        }
+        if p.has(TransitionProps::MASK) {
+            props.extend(["mask-image", "-webkit-mask-image"]);
         }
         let easing = match t.spring {
             // It times itself: its progress over the time it settles in.
@@ -3128,6 +3141,38 @@ mod tests {
         assert!(css.contains("filter:grayscale(0.5) blur(2px);"), "{css}");
         assert!(
             css.contains("backdrop-filter:blur(8px) saturate(1.5);"),
+            "{css}"
+        );
+    }
+
+    #[test]
+    fn transform_origin_preserves_depth() {
+        let mut style = nsh_core::Style::default();
+        style
+            .set(
+                "transformOrigin",
+                nsh_core::StyleValue::Str("50% 50% -120px"),
+            )
+            .unwrap();
+        let (css, _) = view_css(&style.view);
+        assert!(css.contains("transform-origin:50% 50% -120px;"), "{css}");
+
+        let mut flat = nsh_core::Style::default();
+        flat.set("transformOrigin", nsh_core::StyleValue::Str("0% 100%"))
+            .unwrap();
+        let (css, _) = view_css(&flat.view);
+        assert!(css.contains("transform-origin:0% 100%;"), "{css}");
+    }
+
+    #[test]
+    fn mask_transition_encodes_mask_image_properties() {
+        let mut style = nsh_core::Style::default();
+        style
+            .set("transitionProperty", nsh_core::StyleValue::Str("mask"))
+            .unwrap();
+        let (css, _) = view_css(&style.view);
+        assert!(
+            css.contains("transition-property:mask-image,-webkit-mask-image;"),
             "{css}"
         );
     }
