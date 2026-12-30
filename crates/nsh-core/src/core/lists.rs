@@ -707,12 +707,7 @@ impl<M: TextEngine> Core<M> {
         let node = &mut self.nodes[key as usize];
         if let (Some(list), Some(scroll)) = (&mut node.list, &node.scroll) {
             let (x, y) = scroll.offset;
-            let jumped = scrolls_to.iter().rev().find(|(_, animated)| !animated);
-            list.land_in_place(
-                if horizontal { x } else { y },
-                anchor,
-                jumped.map(|&(offset, _)| offset),
-            );
+            list.land_in_place(if horizontal { x } else { y }, anchor, &scrolls_to);
         }
 
         // The components' own lists bind in the core, at once (their first
