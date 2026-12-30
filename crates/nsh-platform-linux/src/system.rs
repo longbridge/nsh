@@ -1308,46 +1308,39 @@ fn set_menu_tokens(tokens: &nsh_core::element::Tokens) {
 
 /// The batch is applied: overlays stay over views mounted on every root.
 pub(crate) fn end_batch(surface: &Surface) {
-    let raise: Vec<(NshView, Vec<gtk::Widget>)> = SYSTEM.with(|s| {
-        let s = s.borrow();
-        if s.overlays.is_empty() {
+    if SYSTEM.with(|s| s.borrow().overlays.is_empty()) {
+        return;
+    }
+    raise_overlays(surface);
+}
+
+/// Puts the overlays of `surface` back on top of their roots, oldest first,
+/// when a view came over one of them.
+#[inline(never)]
+fn raise_overlays(surface: &Surface) {
+    let raise: Vec<(NshView, gtk::Widget)> = SYSTEM.with(|s| {
+        let overlays = &s.borrow().overlays;
+        let ours = |o: &Overlay| std::ptr::eq(o.surface.as_ptr(), surface);
+        // Each is followed by the next one of its root, the newest by nothing.
+        let in_order = overlays.iter().enumerate().all(|(i, overlay)| {
+            !ours(overlay) || {
+                let above = overlays[i + 1..].iter().find(|o| o.root == overlay.root);
+                let above = above.map_or(std::ptr::null_mut(), |o| o.widget.as_ptr());
+                // SAFETY: the overlay is alive; the pointer is only compared.
+                unsafe { gtk::ffi::gtk_widget_get_next_sibling(overlay.widget.as_ptr()) == above }
+            }
+        });
+        if in_order {
             return Vec::new();
         }
-        let roots = std::iter::once(surface.root.clone()).chain(
-            crate::window::roots(surface)
-                .into_iter()
-                .map(|(_, root)| root),
-        );
-        let mut work = Vec::new();
-        for root in roots {
-            let overlays: Vec<gtk::Widget> = s
-                .overlays
-                .iter()
-                .filter(|o| o.root == root)
-                .map(|o| o.widget.clone())
-                .collect();
-            if overlays.is_empty() {
-                continue;
-            }
-            let mut cursor = root.last_child();
-            let mut in_order = true;
-            for expected in overlays.iter().rev() {
-                if cursor.as_ref() != Some(expected) {
-                    in_order = false;
-                    break;
-                }
-                cursor = cursor.and_then(|c| c.prev_sibling());
-            }
-            if !in_order {
-                work.push((root, overlays));
-            }
-        }
-        work
+        overlays
+            .iter()
+            .filter(|o| ours(o) && o.widget.parent().as_ref() == Some(o.root.upcast_ref()))
+            .map(|o| (o.root.clone(), o.widget.clone()))
+            .collect()
     });
-    for (root, widgets) in raise {
-        for widget in widgets {
-            widget.insert_before(&root, gtk::Widget::NONE);
-        }
+    for (root, widget) in raise {
+        widget.insert_before(&root, gtk::Widget::NONE);
     }
 }
 
@@ -1494,10 +1487,10 @@ fn remove_overlay(widget: &gtk::Widget) {
             if let Some(fade) = prev_fade {
                 fade.cancel();
             }
-            // No more input while it fades.
+            // No more input while it fades. Still sensitive: its buttons must
+            // not change to their disabled look on the way out.
             widget.set_can_target(false);
-            widget.set_sensitive(false);
-            widget.set_focusable(false);
+            widget.set_can_focus(false);
             let w = widget.clone();
             let fade_out = fade(widget, 0.0, FADE_OUT, move || {
                 let removed = SYSTEM.with(|s| {
@@ -2993,8 +2986,8 @@ mod tests {
 
             assert!(overlay.parent().is_some());
             assert!(!overlay.can_target());
-            assert!(!overlay.is_sensitive());
-            assert!(!overlay.is_focusable());
+            assert!(!overlay.can_focus());
+            assert!(overlay.is_sensitive());
             assert!(!blocks_activation(&surface.root));
 
             // Mount a new view in the same batch while fade-out is in flight.
