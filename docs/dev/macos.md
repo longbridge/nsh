@@ -306,6 +306,8 @@ before each redirect and cancels one the grant does not allow, reporting it to t
   translucent is rasterized through float bitmaps, and one in a blend mode that needs 8 bits (`hue`, `color-burn`, ...)
   a tile at a time (`nsh-platform-apple` `canvas_depth.rs`, shared with offscreen canvases). While such a canvas
   gets new drawings faster than that, its tiles are rasterized at once and corrected when it rests (`tiles.rs` `Turns`).
+  A canvas passes the memory of its float bitmaps from tile to tile and gives it back when it rests, when it goes and
+  under memory pressure (`canvas_depth.rs` `SpareFloats`).
   `NSH_CANVAS_TILES=0` turns tiles off; shorter drawings keep the `PAN_MARGIN` layer that moves with the pan.
 - **Canvas text is laid out once** (`canvas/lines.rs`): a canvas keeps the `CTLine` of each text and font it
   draws, and the fonts, as Windows and Linux keep their DirectWrite / Pango layouts. The line takes its color from

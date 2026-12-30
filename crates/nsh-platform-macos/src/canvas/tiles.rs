@@ -28,7 +28,9 @@
 //! is replayed into float bitmaps, one that needs 8 bits for its blend mode
 //! a tile at a time. While new drawings of the latter come faster than that,
 //! their tiles are rasterized at once all the same, and once more in turn
-//! when they rest ([`nsh_platform_apple::canvas_depth`]).
+//! when they rest ([`nsh_platform_apple::canvas_depth`]). The memory of the
+//! float bitmaps goes from tile to tile, and back to the system when the
+//! canvas rests or goes, or memory is short ([`SpareFloats`]).
 
 use std::{
     cell::RefCell,
@@ -57,7 +59,7 @@ use nsh_core::{
 };
 use nsh_platform_apple::{
     canvas_colors::DrawingColors,
-    canvas_depth::{Depth, depth, rasterized},
+    canvas_depth::{Depth, SpareFloats, depth},
 };
 use objc2::{MainThreadMarker, rc::Retained};
 use objc2_app_kit::NSView;
@@ -128,6 +130,12 @@ pub(super) struct TiledCanvas {
     snapshots: u64,
     /// The jobs' image parts and text lines, one set per job running.
     caches: Arc<Mutex<Vec<TileCaches>>>,
+    /// The memory of the jobs' float bitmaps, for the next ones: given back
+    /// once no tile was rasterized for [`SETTLE_MS`].
+    floats: Arc<SpareFloats>,
+    /// When the last tile was rasterized, while `floats` keeps memory
+    /// (`None`: since the last frame).
+    painted_at: Option<Instant>,
     /// How often the tiles were made to show new values (tests count it).
     #[cfg(test)]
     invalidations: u32,
@@ -228,6 +236,8 @@ impl TiledCanvas {
             snapshot: None,
             snapshots: 0,
             caches: Arc::default(),
+            floats: SpareFloats::new(),
+            painted_at: None,
             #[cfg(test)]
             invalidations: 0,
             level: None,
@@ -370,6 +380,7 @@ pub(super) struct Job {
     depth: Depth,
     snapshot: Arc<Snapshot>,
     caches: Arc<Mutex<Vec<TileCaches>>>,
+    floats: Arc<SpareFloats>,
 }
 
 /// A rasterized tile.
@@ -424,10 +435,10 @@ impl Job {
 
     fn paint(&self) -> Option<CFRetained<CGImage>> {
         let px = TILE_PX as usize;
-        rasterized(self.depth, px, px, |cx| {
+        let paint = |cx: &CGContext| {
             self.draw(cx, true);
-        })
-        .ok()
+        };
+        self.floats.rasterized(self.depth, px, px, paint).ok()
     }
 
     /// Replays the tile into `cx`, a fresh bitmap of [`TILE_PX`] pixels
@@ -714,7 +725,17 @@ impl CanvasState {
                 depth: if hurried { Depth::Byte } else { t.depth },
                 snapshot,
                 caches: t.caches.clone(),
+                floats: t.floats.clone(),
             });
+        }
+        if t.pending.is_empty() && !t.floats.is_empty() {
+            let at = *t.painted_at.get_or_insert(now);
+            let rest = (at + Duration::from_millis(SETTLE_MS)).saturating_duration_since(now);
+            if rest.is_zero() {
+                t.floats.clear();
+            } else {
+                settle_in = Some(settle_in.map_or(rest, |s: Duration| s.min(rest)));
+            }
         }
         // Whole device pixels: a tile rasterized at the zoom shows sharp.
         let pr = f64::from(pixel_ratio).max(1.0);
@@ -741,6 +762,7 @@ impl CanvasState {
             return;
         }
         t.pending.retain(|&p| p != (done.epoch, done.key));
+        t.painted_at = None;
         if let Some(image) = done.image {
             if t.depth == Depth::ByteInTurn {
                 t.turns.done(done.epoch, done.key, done.depth);
@@ -988,7 +1010,7 @@ pub(super) mod tests {
         animation::AnimationValue,
         canvas::{CanvasOp, Damage, Drawing, Num, Paint},
     };
-    use nsh_platform_apple::canvas_image::bitmap_context;
+    use nsh_platform_apple::{canvas_depth::rasterized, canvas_image::bitmap_context};
     use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
     use objc2_core_graphics::{CGBitmapContextGetData, CGContext};
     use objc2_quartz_core::CALayer;
@@ -1542,7 +1564,7 @@ pub(super) mod tests {
 
     /// `n` random paints over 900 × 700 points, panned by slots 0 and 1 and
     /// zoomed by slot 2: fills, strokes and texts in random colors (dozens
-    /// of translucent ones), under nested `save`s and clips.
+    /// of translucent ones), under nested `save`s, rotations and clips.
     pub(in crate::canvas) fn scatter(r: &mut Random, n: usize, look: Look) -> Arc<Drawing> {
         use nsh_core::{
             canvas::{CanvasGradient, Composite, FillRule, GradientShape, PathOp},
@@ -1572,7 +1594,8 @@ pub(super) mod tests {
             if depth < 4 && r.below(4) == 0 {
                 ops.push(CanvasOp::Save);
                 depth += 1;
-                match r.below(3) {
+                match r.below(4) {
+                    2 => ops.push(CanvasOp::Rotate(c(r.within(-0.4, 0.4)))),
                     0 => ops.push(CanvasOp::Translate(
                         c(r.within(-9.0, 9.0)),
                         c(r.within(-9.0, 9.0)),
@@ -1737,6 +1760,7 @@ pub(super) mod tests {
                 depth: done.depth,
                 snapshot: first.0.clone(),
                 caches: Arc::default(),
+                floats: SpareFloats::new(),
             };
             let mut all = run_at_once(jobs);
             if all[0].depth == Depth::ByteInTurn {
@@ -1864,6 +1888,86 @@ pub(super) mod tests {
         let mut drawing = (*rects(n)).clone();
         drawing.ops.insert(3, CanvasOp::Composite(mode));
         Arc::new(drawing)
+    }
+
+    #[test]
+    fn tiles_pass_on_their_floats_until_the_canvas_rests() {
+        use nsh_core::canvas::Composite;
+
+        let _trims = crate::system::TRIMS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut canvas = CanvasState::default();
+        let start = Instant::now();
+        let ms = |n: u64| start + Duration::from_millis(n);
+        let kept = |c: &CanvasState| c.tiled.as_deref().unwrap().floats.len();
+        canvas.set_drawing(blended(2000, Composite::Multiply));
+        canvas.set_args(&args(0.0, 0.0, 1.0), None);
+        let frame = canvas.tile_frame(VIEW, SCALE, start).unwrap();
+        assert!(frame.jobs.iter().all(|j| j.depth == Depth::Float));
+        for done in run_at_once(frame.jobs) {
+            canvas.tile_done(done);
+        }
+        let tiles = drain(&mut canvas, start);
+        assert!((1..=8).contains(&kept(&canvas)), "{}", kept(&canvas));
+
+        // It waits from the last tile on, though nothing else changes.
+        let frame = canvas.tile_frame(VIEW, SCALE, start).unwrap();
+        assert!(frame.jobs.is_empty() && tiles > 0);
+        assert_eq!(frame.settle_in, Some(Duration::from_millis(SETTLE_MS)));
+
+        // A drawing before that takes them, also at the time they were to
+        // go, and the wait starts again.
+        canvas.set_drawing(blended(2000, Composite::Multiply));
+        let frame = canvas.tile_frame(VIEW, SCALE, ms(SETTLE_MS - 10)).unwrap();
+        let before = kept(&canvas);
+        assert!(!frame.jobs.is_empty() && before > 0);
+        let again = canvas.tile_frame(VIEW, SCALE, ms(SETTLE_MS + 5)).unwrap();
+        assert!(again.jobs.len() < max_jobs());
+        assert_eq!(kept(&canvas), before, "given back while tiles are painted");
+        for done in run_at_once(frame.jobs.into_iter().chain(again.jobs).collect()) {
+            canvas.tile_done(done);
+        }
+        drain(&mut canvas, ms(SETTLE_MS + 5));
+        let left = |c: &mut CanvasState, at: u64| {
+            let frame = c.tile_frame(VIEW, SCALE, ms(at)).unwrap();
+            assert!(frame.jobs.is_empty());
+            (frame.settle_in, kept(c))
+        };
+        let (rest, some) = left(&mut canvas, 2 * SETTLE_MS);
+        assert_eq!(rest, Some(Duration::from_millis(5)));
+        assert!((1..=8).contains(&some));
+
+        // Then all go, and there is nothing to wait for.
+        assert_eq!(left(&mut canvas, 2 * SETTLE_MS + 5), (None, 0));
+
+        // A canvas in 8 bits keeps none.
+        canvas.set_drawing(blended(2000, Composite::Hue));
+        drain(&mut canvas, ms(3 * SETTLE_MS));
+        assert_eq!(left(&mut canvas, 3 * SETTLE_MS), (None, 0));
+    }
+
+    #[test]
+    fn floats_go_with_their_canvas() {
+        use nsh_core::canvas::Composite;
+
+        let _trims = crate::system::TRIMS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut canvas = CanvasState::default();
+        let now = Instant::now();
+        canvas.set_drawing(blended(2000, Composite::Multiply));
+        canvas.set_args(&args(0.0, 0.0, 1.0), None);
+        let mut jobs = canvas.tile_frame(VIEW, SCALE, now).unwrap().jobs;
+        canvas.tile_done(jobs.remove(0).run());
+        let floats = Arc::downgrade(&canvas.tiled.as_deref().unwrap().floats);
+        assert_eq!(floats.upgrade().unwrap().len(), 1);
+        drop(canvas);
+        // A tile still being painted holds on to them, no longer.
+        assert!(floats.upgrade().is_some());
+        let done = run_at_once(jobs);
+        assert!(done.iter().all(|d| d.image.is_some()));
+        assert!(floats.upgrade().is_none());
     }
 
     #[test]
@@ -2142,6 +2246,7 @@ pub(super) mod tests {
                 depth: Depth::Float,
                 snapshot: job.snapshot.clone(),
                 caches: Arc::default(),
+                floats: SpareFloats::new(),
             };
             job.depth = Depth::Byte;
             let [floats, bytes] = [in_floats, job].map(|job| {

@@ -41,8 +41,10 @@
 
 use std::{
     cell::Cell,
+    ffi::c_void,
     ops::Range,
-    sync::{Mutex, PoisonError},
+    ptr::NonNull,
+    sync::{Arc, Mutex, PoisonError, Weak},
 };
 
 use nsh_core::{
@@ -55,7 +57,7 @@ use nsh_core::{
 };
 use objc2_core_foundation::{CFRetained, CGFloat};
 use objc2_core_graphics::{
-    CGBitmapContextCreate, CGBitmapContextCreateImage, CGBitmapContextGetBitsPerComponent,
+    CGBitmapContextCreateImage, CGBitmapContextCreateWithData, CGBitmapContextGetBitsPerComponent,
     CGBitmapContextGetBytesPerRow, CGBitmapContextGetData, CGBitmapContextGetHeight,
     CGBitmapContextGetWidth, CGColorSpace, CGContext, CGImage, CGImageAlphaInfo,
     CGImageByteOrderInfo, CGImageComponentInfo, kCGColorSpaceSRGB,
@@ -351,20 +353,41 @@ const MIN_MARGIN: usize = 16;
 const MAX_MARGIN: usize = 128;
 
 /// A transparent bitmap context as [`bitmap_context`]'s, with 16-bit float
-/// channels, to be converted by [`narrow`].
+/// channels, to be converted by [`narrow`]. Core Graphics allocates its
+/// memory.
 fn float_context(width: usize, height: usize) -> Result<CFRetained<CGContext>, RenderFailure> {
-    // SAFETY: an extern static Core Graphics defines, read once.
-    let name = unsafe { kCGColorSpaceSRGB };
-    let space = CGColorSpace::with_name(Some(name)).ok_or("the sRGB color space is unavailable")?;
+    // SAFETY: no memory of ours.
+    unsafe { float_context_in(None, width, height) }
+}
+
+/// [`float_context`] in `pages`, which the context shares until Core
+/// Graphics is done with them.
+///
+/// # Safety
+///
+/// `pages` are zero, hold `width` × `height` pixels of 8 bytes, and are
+/// touched by nothing else while the context has its share.
+unsafe fn float_context_in(
+    pages: Option<&Arc<Pages>>,
+    width: usize,
+    height: usize,
+) -> Result<CFRetained<CGContext>, RenderFailure> {
+    let space = CGColorSpace::with_name(Some(
+        // SAFETY: an extern static Core Graphics defines, read once.
+        unsafe { kCGColorSpaceSRGB },
+    ))
+    .ok_or("the sRGB color space is unavailable")?;
     let bytes_per_row = width
         .checked_mul(8)
         .ok_or_else(|| too_large(width, height))?;
-    // SAFETY: a null data pointer makes Core Graphics allocate the bitmap;
-    // 16 bits per component and 8 bytes per pixel match the premultiplied
-    // half-float layout asked for.
-    unsafe {
-        CGBitmapContextCreate(
-            std::ptr::null_mut(),
+    let share = pages.map(|p| Arc::into_raw(p.clone()));
+    // SAFETY: 16 bits per component and 8 bytes per pixel match the
+    // premultiplied half-float layout asked for. Null data makes Core
+    // Graphics allocate the bitmap; `pages` are large enough by the caller
+    // and live until `context_gone` drops the context's share.
+    let cx = unsafe {
+        CGBitmapContextCreateWithData(
+            pages.map_or(std::ptr::null_mut(), |p| p.start.as_ptr().cast()),
             width,
             height,
             16,
@@ -373,9 +396,206 @@ fn float_context(width: usize, height: usize) -> Result<CFRetained<CGContext>, R
             CGImageAlphaInfo::PremultipliedLast.0
                 | CGImageComponentInfo::Float.0
                 | CGImageByteOrderInfo::Order16Little.0,
+            share.is_some().then_some(context_gone as _),
+            share.map_or(std::ptr::null_mut(), |s| s.cast_mut().cast()),
         )
+    };
+    if cx.is_none()
+        && let (Some(pages), Some(share)) = (pages, share)
+        // Core Graphics does not document whether it calls back then.
+        && Arc::strong_count(pages) > 1
+    {
+        // SAFETY: the share made above, which nothing took.
+        drop(unsafe { Arc::from_raw(share) });
     }
-    .ok_or_else(|| too_large(width, height))
+    cx.ok_or_else(|| too_large(width, height))
+}
+
+/// Core Graphics is done with a context of [`float_context_in`].
+unsafe extern "C-unwind" fn context_gone(share: *mut c_void, _data: *mut c_void) {
+    // SAFETY: the share made for this one call.
+    drop(unsafe { Arc::from_raw(share.cast_const().cast::<Pages>()) });
+}
+
+/// The memory of the float bitmaps a canvas's tiles were painted into, kept
+/// for its next ones. A new bitmap costs a page fault for every page it is
+/// painted on, and a canvas that moves needs hundreds a second.
+///
+/// It keeps as many as were painted at once, up to 8. Whoever owns it calls
+/// [`clear`](Self::clear) when no more are to come; [`trim`] clears all.
+/// Any thread may use it.
+pub struct SpareFloats {
+    free: Mutex<Vec<Pages>>,
+    /// The pages mapped for it and not given back yet.
+    #[cfg(test)]
+    mapped: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+/// Those of every canvas, for [`trim`] to reach: each belongs to its canvas.
+static SPARE: Mutex<Vec<Weak<SpareFloats>>> = Mutex::new(Vec::new());
+
+/// Gives back the memory every canvas keeps for its next float bitmaps:
+/// under memory pressure, or with the app's views out of sight.
+pub fn trim() {
+    let live: Vec<_> = {
+        let spare = SPARE.lock().unwrap_or_else(PoisonError::into_inner);
+        spare.iter().filter_map(Weak::upgrade).collect()
+    };
+    for floats in live {
+        floats.clear();
+    }
+}
+
+impl SpareFloats {
+    /// One that keeps nothing yet, which [`trim`] clears too.
+    pub fn new() -> Arc<Self> {
+        let floats = Arc::new(Self::empty());
+        let mut spare = SPARE.lock().unwrap_or_else(PoisonError::into_inner);
+        spare.retain(|s| s.strong_count() > 0);
+        spare.push(Arc::downgrade(&floats));
+        floats
+    }
+
+    fn empty() -> Self {
+        SpareFloats {
+            free: Mutex::default(),
+            #[cfg(test)]
+            mapped: Arc::default(),
+        }
+    }
+
+    /// The most it keeps: as many tiles as a canvas rasterizes at once. Those
+    /// of a drawing just replaced may still be painted beside them.
+    const KEPT: usize = 8;
+
+    /// [`rasterized`], a [`Depth::Float`] bitmap in memory kept here.
+    pub fn rasterized(
+        &self,
+        depth: Depth,
+        width: usize,
+        height: usize,
+        paint: impl FnOnce(&CGContext),
+    ) -> Result<CFRetained<CGImage>, RenderFailure> {
+        if depth != Depth::Float {
+            return rasterized(depth, width, height, paint);
+        }
+        let pages = Arc::new(self.take(width, height)?);
+        // A new context for every tile: a drawing may leave states saved
+        // and clips set.
+        // SAFETY: `take` gives zero pages of that size, its own; they are
+        // kept again only once the context's share is back.
+        let cx = unsafe { float_context_in(Some(&pages), width, height) }?;
+        paint(&cx);
+        let bytes = bitmap_context(width, height)?;
+        narrow(&cx, 0..height, &bytes, 0)?;
+        drop(cx);
+        // Not if something still has the context: it frees them later.
+        if let Some(pages) = Arc::into_inner(pages) {
+            let mut free = self.free();
+            if free.len() < Self::KEPT {
+                free.push(pages);
+            }
+        }
+        image(&bytes)
+    }
+
+    /// Zero pages for `width` × `height` pixels.
+    fn take(&self, width: usize, height: usize) -> Result<Pages, RenderFailure> {
+        let len = width.checked_mul(8).and_then(|row| row.checked_mul(height));
+        let len = len.ok_or_else(|| too_large(width, height))?;
+        let kept = self.free().pop();
+        if let Some(mut pages) = kept.filter(|p| p.len == len) {
+            pages.zero();
+            return Ok(pages);
+        }
+        let pages = Pages::new(len).ok_or_else(|| too_large(width, height))?;
+        #[cfg(test)]
+        let pages = pages.counted(&self.mapped);
+        Ok(pages)
+    }
+
+    /// Gives the memory back to the system.
+    pub fn clear(&self) {
+        let kept = std::mem::take(&mut *self.free());
+        // Unmapped without the lock.
+        drop(kept);
+    }
+
+    /// How many bitmaps' memory it keeps.
+    pub fn len(&self) -> usize {
+        self.free().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn free(&self) -> std::sync::MutexGuard<'_, Vec<Pages>> {
+        self.free.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Memory mapped from the system, unmapped when dropped. The allocator
+/// would keep blocks of this size after they are freed.
+struct Pages {
+    start: NonNull<u8>,
+    len: usize,
+    #[cfg(test)]
+    mapped: Option<Arc<std::sync::atomic::AtomicUsize>>,
+}
+
+// SAFETY: it owns its memory, which has no tie to a thread; what shares it
+// (`Arc`) only reads the address and the length.
+unsafe impl Send for Pages {}
+// SAFETY: as above.
+unsafe impl Sync for Pages {}
+
+impl Pages {
+    /// `len` bytes, all zero.
+    fn new(len: usize) -> Option<Self> {
+        // SAFETY: a new private mapping, which replaces nothing.
+        let start = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_ANON | libc::MAP_PRIVATE,
+                -1,
+                0,
+            )
+        };
+        (start != libc::MAP_FAILED).then_some(())?;
+        Some(Pages {
+            start: NonNull::new(start.cast())?,
+            len,
+            #[cfg(test)]
+            mapped: None,
+        })
+    }
+
+    fn zero(&mut self) {
+        // SAFETY: all of its own mapping, which nothing else uses.
+        unsafe { self.start.as_ptr().write_bytes(0, self.len) };
+    }
+
+    #[cfg(test)]
+    fn counted(mut self, mapped: &Arc<std::sync::atomic::AtomicUsize>) -> Self {
+        mapped.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.mapped = Some(mapped.clone());
+        self
+    }
+}
+
+impl Drop for Pages {
+    fn drop(&mut self) {
+        // SAFETY: its own mapping, which nothing uses anymore.
+        let result = unsafe { libc::munmap(self.start.as_ptr().cast(), self.len) };
+        debug_assert_eq!(result, 0);
+        #[cfg(test)]
+        if let Some(mapped) = &self.mapped {
+            mapped.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
 }
 
 /// Converts rows `rows` of `float` ([`float_context`]) into `bytes`
@@ -524,6 +744,7 @@ fn within_one(half: u16) -> u16 {
 mod tests {
     use nsh_core::Color;
     use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+    use objc2_core_graphics::CGColor;
 
     use super::*;
 
@@ -746,6 +967,152 @@ mod tests {
         assert_eq!(margin(&[CanvasOp::ShadowBlur(px(f32::MAX))], 2.0), 128);
     }
 
+    /// Paints over everything in `color`, and leaves a state saved and a
+    /// clip of its left half set.
+    fn untidy(color: u32) -> impl Fn(&CGContext) {
+        move |cx| {
+            let c = Some(cx);
+            let cg = crate::canvas_colors::srgb(Color(color));
+            CGContext::set_fill_color_with_color(c, Some(&cg));
+            let all = CGRect::new(CGPoint::ZERO, CGSize::new(64.0, 64.0));
+            CGContext::fill_rect(c, all);
+            CGContext::save_g_state(c);
+            CGContext::translate_ctm(c, 7.0, 3.0);
+            CGContext::clip_to_rect(c, CGRect::new(CGPoint::ZERO, CGSize::new(32.0, 64.0)));
+        }
+    }
+
+    /// One translucent square in the middle, anti-aliased.
+    fn middle(cx: &CGContext) {
+        let c = Some(cx);
+        let cg = crate::canvas_colors::srgb(Color(0x3366_9980));
+        CGContext::set_fill_color_with_color(c, Some(&cg));
+        CGContext::fill_rect(
+            c,
+            CGRect::new(CGPoint::new(10.3, 12.7), CGSize::new(40.0, 30.0)),
+        );
+    }
+
+    fn mapped(spare: &SpareFloats) -> usize {
+        spare.mapped.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[test]
+    fn a_bitmap_in_kept_memory_has_nothing_of_the_last_one() {
+        let spare = SpareFloats::empty();
+        let want = pixels(&rasterized(Depth::Float, 64, 64, middle).unwrap());
+        for round in 0..50 {
+            let color = 0x0f0f_0f0f_u32.wrapping_mul(round * 2 + 1) | 0x80;
+            spare
+                .rasterized(Depth::Float, 64, 64, untidy(color))
+                .unwrap();
+            assert_eq!((spare.len(), mapped(&spare)), (1, 1), "round {round}");
+            let image = spare.rasterized(Depth::Float, 64, 64, middle).unwrap();
+            assert!(pixels(&image) == want, "round {round}");
+        }
+        // One of another size does not fit, and takes its place.
+        spare.rasterized(Depth::Float, 32, 64, middle).unwrap();
+        assert_eq!((spare.len(), mapped(&spare)), (1, 1));
+        assert_eq!(spare.free()[0].len, 32 * 64 * 8);
+        // Nor does a larger one fit in it.
+        let image = spare.rasterized(Depth::Float, 64, 64, middle).unwrap();
+        assert!(pixels(&image) == want);
+        assert_eq!((spare.len(), mapped(&spare)), (1, 1));
+        assert_eq!(spare.free()[0].len, 64 * 64 * 8);
+        // Others need no floats.
+        spare.rasterized(Depth::Byte, 32, 64, middle).unwrap();
+        assert_eq!(spare.len(), 1);
+        spare.clear();
+        assert_eq!((spare.len(), mapped(&spare)), (0, 0));
+        assert!(pixels(&spare.rasterized(Depth::Float, 64, 64, middle).unwrap()) == want);
+        let count = spare.mapped.clone();
+        drop(spare);
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn kept_memory_is_shared_by_threads_and_at_most_8_bitmaps() {
+        let spare = SpareFloats::empty();
+        let want = pixels(&rasterized(Depth::Float, 64, 64, middle).unwrap());
+        let start = std::sync::Barrier::new(12);
+        std::thread::scope(|s| {
+            for _ in 0..12 {
+                s.spawn(|| {
+                    start.wait();
+                    for _ in 0..200 {
+                        let image = spare.rasterized(Depth::Float, 64, 64, middle).unwrap();
+                        assert!(pixels(&image) == want);
+                    }
+                });
+            }
+        });
+        assert!((1..=8).contains(&spare.len()), "{}", spare.len());
+        assert_eq!(mapped(&spare), spare.len());
+        // Cleared while others paint: nothing is left behind.
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    for _ in 0..200 {
+                        spare.rasterized(Depth::Float, 64, 64, middle).unwrap();
+                    }
+                });
+            }
+            s.spawn(|| (0..200).for_each(|_| spare.clear()));
+        });
+        spare.clear();
+        assert_eq!(mapped(&spare), 0);
+    }
+
+    #[test]
+    fn memory_a_context_still_has_is_not_kept() {
+        let spare = SpareFloats::empty();
+        let mut held = None;
+        let paint = |cx: &CGContext| {
+            // SAFETY: a live context, retained once more.
+            held = Some(unsafe { CFRetained::retain(NonNull::from(cx)) });
+        };
+        spare.rasterized(Depth::Float, 64, 64, paint).unwrap();
+        assert_eq!((spare.len(), mapped(&spare)), (0, 1));
+        // It can still be painted into.
+        middle(held.as_ref().unwrap());
+        CGContext::flush(held.as_deref());
+        drop(held);
+        assert_eq!(mapped(&spare), 0);
+    }
+
+    #[test]
+    fn trimming_clears_the_floats_of_every_canvas() {
+        let canvases = [SpareFloats::new(), SpareFloats::new()];
+        for spare in &canvases {
+            spare.rasterized(Depth::Float, 64, 64, middle).unwrap();
+            assert_eq!((spare.len(), mapped(spare)), (1, 1));
+        }
+        trim();
+        for spare in &canvases {
+            assert_eq!((spare.len(), mapped(spare)), (0, 0));
+            // It works on.
+            spare.rasterized(Depth::Float, 64, 64, middle).unwrap();
+            assert_eq!(spare.len(), 1);
+        }
+        // Those of canvases that are gone are forgotten.
+        let gone = canvases.each_ref().map(Arc::downgrade);
+        drop(canvases);
+        assert!(gone.iter().all(|g| g.upgrade().is_none()));
+        let _last = SpareFloats::new();
+        let listed = SPARE.lock().unwrap();
+        assert!(!listed.iter().any(|s| gone.iter().any(|g| g.ptr_eq(s))));
+    }
+
+    #[test]
+    fn floats_there_is_no_memory_for_are_too_large() {
+        let spare = SpareFloats::empty();
+        for (width, height) in [(usize::MAX / 4, 2), (1 << 40, 1 << 20)] {
+            let failed = spare.rasterized(Depth::Float, width, height, |_| panic!("painted"));
+            assert!(matches!(failed, Err(RenderFailure::TooLarge(_))));
+        }
+        assert_eq!((spare.len(), mapped(&spare)), (0, 0));
+    }
+
     #[test]
     fn half_floats_become_the_nearest_byte() {
         for (half, want) in [
@@ -871,6 +1238,73 @@ mod tests {
             pixels(&image(&bytes).unwrap()),
             pixels(&image(&narrowed).unwrap()),
         );
+    }
+
+    /// A `side` × `side` image of `color` (red, green, blue, alpha) in the
+    /// Display P3 space, 16 bits a channel.
+    fn p3(side: usize, color: [CGFloat; 4]) -> CFRetained<CGImage> {
+        // SAFETY: an extern static Core Graphics defines, read once.
+        let name = unsafe { objc2_core_graphics::kCGColorSpaceDisplayP3 };
+        let space = CGColorSpace::with_name(Some(name)).unwrap();
+        // SAFETY: null data makes Core Graphics allocate the bitmap; 16 bits
+        // a component and 8 bytes a pixel match the layout.
+        let cx = unsafe {
+            CGBitmapContextCreateWithData(
+                std::ptr::null_mut(),
+                side,
+                side,
+                16,
+                side * 8,
+                Some(&space),
+                CGImageAlphaInfo::PremultipliedLast.0 | CGImageByteOrderInfo::Order16Little.0,
+                None,
+                std::ptr::null_mut(),
+            )
+        }
+        .unwrap();
+        // SAFETY: four components, as the space's colors have.
+        let color = unsafe { CGColor::new(Some(&space), color.as_ptr()) }.unwrap();
+        CGContext::set_fill_color_with_color(Some(&cx), Some(&color));
+        let side = side as CGFloat;
+        CGContext::fill_rect(
+            Some(&cx),
+            CGRect::new(CGPoint::ZERO, CGSize::new(side, side)),
+        );
+        CGBitmapContextCreateImage(Some(&cx)).unwrap()
+    }
+
+    /// An image can have colors sRGB has not. 8 bits cut them where the image
+    /// is painted, before what is painted over it.
+    #[test]
+    fn colors_outside_srgb_are_cut_before_the_next_paint_as_in_8_bits() {
+        let all = CGRect::new(CGPoint::ZERO, CGSize::new(16.0, 16.0));
+        for color in [
+            [0.0, 1.0, 0.0, 1.0],
+            [1.0, 0.0, 0.0, 1.0],
+            [0.0, 1.0, 1.0, 1.0],
+            [1.0, 0.0, 1.0, 0.5],
+            [0.2, 0.9, 0.1, 0.8],
+        ] {
+            let image = p3(16, color);
+            for over in [0x0000_0080, 0xffff_ff80, 0x3366_99c0, 0xff00_0040] {
+                let paint = |cx: &CGContext| {
+                    CGContext::draw_image(Some(cx), all, Some(&image));
+                    let cg = crate::canvas_colors::srgb(Color(over));
+                    CGContext::set_fill_color_with_color(Some(cx), Some(&cg));
+                    CGContext::fill_rect(Some(cx), all);
+                };
+                let bytes = pixels(&rasterized(Depth::Byte, 16, 16, paint).unwrap());
+                let floats = pixels(&rasterized(Depth::Float, 16, 16, paint).unwrap());
+                let off = bytes.iter().zip(&floats).map(|(a, b)| a.abs_diff(*b));
+                let most = off.max().unwrap();
+                assert!(
+                    most <= 2,
+                    "{color:?} under {over:08x}: {most} levels, {:?} in floats, {:?} in bytes",
+                    &floats[..4],
+                    &bytes[..4],
+                );
+            }
+        }
     }
 
     #[test]
