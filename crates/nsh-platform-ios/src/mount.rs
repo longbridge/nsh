@@ -1337,9 +1337,7 @@ impl Mounter {
     }
 
     fn apply_batch(&mut self, batch: MountBatch) {
-        if self.resizing.as_ref().is_some_and(|motion| motion.ended()) {
-            self.resizing = None;
-        }
+        self.follow_surface();
         let initial_inputs = initial_input_layouts(&batch.items);
         let previews = crate::system_context_menu::active_previews();
         if !self.modal_attached.is_empty() {
@@ -1598,6 +1596,29 @@ impl Mounter {
     /// until it ends, they move along with it.
     pub(crate) fn resizes(&mut self, duration: f64) {
         self.resizing = Some(Box::new(KeyboardMotion::now(duration)));
+    }
+
+    /// Has this batch keep pace with the surface's own animation, which
+    /// starts when UIKit commits it: that can be frames after the layout
+    /// that [`Mounter::resizes`] tells of. Its begin time is 0 until then.
+    fn follow_surface(&mut self) {
+        if self.resizing.is_none() {
+            return;
+        }
+        let surface = self.ui_view(nsh_core::ROOT_ID).and_then(|root| {
+            // SAFETY: a plain getter.
+            unsafe { root.layer().animationForKey(ns_string!("bounds.size")) }
+        });
+        let Some(motion) = &mut self.resizing else {
+            return;
+        };
+        let waits = surface.is_some_and(|animation| {
+            motion.start = animation.beginTime();
+            motion.start == 0.0
+        });
+        if !waits && motion.ended() {
+            self.resizing = None;
+        }
     }
 
     /// Whether a new frame of view `id` moves along with the surface's
