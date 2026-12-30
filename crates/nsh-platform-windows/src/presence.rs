@@ -422,26 +422,31 @@ mod tests {
     fn only_the_sessions_display_counts() {
         use windows::{Win32::System::SystemServices::GUID_CONSOLE_DISPLAY_STATE, core::GUID};
 
-        /// A notification and its value, as Windows lays them out.
+        /// A notification and its value, as Windows lays them out: the value
+        /// begins where `POWERBROADCAST_SETTING` has `Data`, inside the size
+        /// that struct is rounded up to.
         #[repr(C)]
         struct Notification {
-            setting: POWERBROADCAST_SETTING,
-            rest: [u8; 3],
+            guid: GUID,
+            length: u32,
+            state: u32,
         }
-        let notification = |guid: GUID, state: u32, length: u32| {
-            let bytes = state.to_le_bytes();
-            Notification {
-                setting: POWERBROADCAST_SETTING {
-                    PowerSetting: guid,
-                    DataLength: length,
-                    Data: [bytes[0]],
-                },
-                rest: [bytes[1], bytes[2], bytes[3]],
-            }
+        const {
+            assert!(size_of::<Notification>() == size_of::<POWERBROADCAST_SETTING>());
+            assert!(
+                std::mem::offset_of!(Notification, state)
+                    == std::mem::offset_of!(POWERBROADCAST_SETTING, Data)
+            );
+        }
+        let notification = |guid: GUID, state: u32, length: u32| Notification {
+            guid,
+            length,
+            state,
         };
         let read = |n: &Notification| {
-            // SAFETY: the value follows the header in `n`.
-            unsafe { session_display(&n.setting) }
+            // SAFETY: `n` has the setting's fields and size, checked above,
+            // and the value where `Data` begins.
+            unsafe { session_display(&*std::ptr::from_ref(n).cast()) }
         };
         assert_eq!(
             read(&notification(GUID_SESSION_DISPLAY_STATUS, 0, 4)),
