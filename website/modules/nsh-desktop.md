@@ -197,7 +197,7 @@ Each platform shows a kind as its own windows of that role: an `NSPanel` on macO
 | Group | Attribute | Description |
 |---|---|---|
 | Chrome | `title` | Shown in the title bar, the taskbar, the window switcher and to assistive technologies. In a browser there is no window: the page's title is its [`Head`](./nsh-web.md#head)'s, shown on its tab. |
-| | `titleBar` | `{ style: "default" \| "hidden"; height?; controlsOffset?; controls?: "system" \| "app" }`: the system's title bar, or a title bar of the app's own ([below](#a-title-bar-of-your-own)). `controls: "app"` hides the system's window buttons in a hidden title bar, for an app that draws its own ([below](#window-buttons-of-your-own)); `"system"` (the default) keeps them. `controlsOffset` (`{ x, y }`) places macOS's traffic lights in a hidden title bar; on Windows it moves the caption buttons `x` in from the top right corner and `y` down, with the same inset below them, so their hover fill stays inside an inset header; it has no effect on Linux (GTK follows the desktop's button layout). |
+| | `titleBar` | `{ style: "default" \| "hidden"; height?; controlsOffset?; controls?: "system" \| "app" }`: the system's title bar, or a title bar of the app's own ([below](#a-title-bar-of-your-own)). `controls: "app"` hides the system's window buttons in a hidden title bar, for an app that draws its own ([below](#window-buttons-of-your-own)); `"system"` (the default) keeps them. `controlsOffset` (`{ x, y }`) places macOS's traffic lights in a hidden title bar; on Windows it moves the caption buttons `x` in from the top right corner and `y` down, with the same inset below them, so their hover fill stays inside an inset header, and `y` stops where the buttons are 24 points tall; it has no effect on Linux (GTK follows the desktop's button layout). |
 | | `frame` | `"default"`, or `"none"`: no title bar or border, the app draws everything. |
 | Size | `minSize`, `maxSize` | The least and largest content size the user or `sizeToContent` may give it, `{ width, height }` in points; `null` clears it. |
 | | `aspectRatio` | The shape the user's resizes keep the content at: width divided by height (`16 / 9`), so a video or a canvas fills the window as the user drags an edge or a corner. `null` clears it. It limits only the user's resizes: `setBounds`, `sizeToContent` and maximizing do not keep it, and the window keeps its current size until the user resizes it. Windows and macOS keep it (in GPUI apps, macOS only); Linux does not yet ([below](#aspect-ratio)). |
@@ -209,7 +209,7 @@ Each platform shows a kind as its own windows of that role: an `NSPanel` on macO
 | Closing | `closeOnPress` | A press of its close button or the close key closes it at once (`true`, the default); `false`: the app hears `closePress` and closes it when it decides ([Closing](#closing)). |
 | | `closeOnEscape`, `closeOnBlur` | Escape, or losing the focus, closes it. |
 | Layering | `level` | `"normal"`, `"floating"` (above normal windows), `"aboveDock"` (above the Dock and the taskbar), `"desktopIcon"` (macOS desktop icon level on every space or the bottom of the z-order on Windows), or `"screenSaver"` (above popup menus on macOS). |
-| | `taskbar` | It has a taskbar button (Windows). |
+| | `taskbar` | It has a taskbar button (Windows, and Linux under X11). |
 | | `workspaces` | `"current"` or `"all"`: the workspaces (macOS's spaces) it shows on. On macOS, only a window that does not activate the app (every `"popup"`, and `"panel"` or `"overlay"` with `activate: false`, their default) shows over another app's full screen space; a `"normal"` window or a `"dialog"` stays on the desktop's spaces. |
 | | `pointerEvents` | `"auto"`; `"none"`: clicks pass through it to what is below; or `"box-none"`: its root is like a view's `box-none`, so it takes clicks on its views and passes the rest through, as for a small panel in a larger transparent window ([below](#clicks-through-the-empty-areas)). `"none"` and `"box-none"` need the `windows` capability's `overlay`. |
 | Look | `transparent` | Its background is transparent: the app's views are all it shows. |
@@ -223,7 +223,7 @@ For screenshot selection, set `level: "screenSaver"` and list `"screenSaver"` in
 (1000). On Windows it uses the same topmost level as `"aboveDock"`. An `"overlay"` defaults to `"aboveDock"` and
 passes clicks through. Set `pointerEvents: "auto"` to receive clicks in the overlay.
 
-An attribute a platform's windows do not have is kept and has no effect there: the window manager on Linux places and stacks windows itself, so positions, levels and `taskbar` are its.
+An attribute a platform's windows do not have is kept and has no effect there: on Linux under Wayland the compositor places and stacks windows itself, while under X11 positions, levels and `taskbar` are requested through EWMH hints.
 
 ### Aspect ratio
 
@@ -1369,7 +1369,7 @@ set_tray(tray().icon(icon).title([
 
 ### A window at the icon
 
-`onClick`'s `bounds` is the icon's frame on the screen when it was clicked, in points, in the coordinates of `displays()` and `setBounds`: from the primary display's top left corner, `y` growing down. On macOS it is the status item's place in the menu bar, on Windows the icon's place in the notification area or its overflow. On Linux it is `null`, as the window manager places the app's windows there; it is `null` too whenever the system reports a click without a frame. A popup window opened from it shows next to the icon: below a menu bar at the top of the screen, above a taskbar at the bottom.
+`onClick`'s `bounds` is the icon's frame on the screen when it was clicked, in points, in the coordinates of `displays()` and `setBounds`: from the primary display's top left corner, `y` growing down. On macOS it is the status item's place in the menu bar, on Windows the icon's place in the notification area or its overflow. On Linux under X11 it is estimated from the StatusNotifierItem click (or pointer) and the monitor's panel struts; on Wayland it is `null`, as the compositor places the app's windows there; it is `null` too whenever the system reports a click without a frame. A popup window opened from it shows next to the icon: below a menu bar at the top of the screen, above a taskbar at the bottom.
 
 ```tsx
 import type { Bounds, Point, Size } from "nsh";

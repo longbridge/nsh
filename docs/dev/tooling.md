@@ -993,10 +993,14 @@ the gesture; it lands at the scroll view's middle, and after a gesture that move
 itself, a text area, or the gesture was undone) a quarter of the way from the edge the finger moves away from, where
 it has the most room, then a quarter of the way from the other; on a page or a view with snap points that next drag
 by a finger also goes past half a page, short of which the page goes back, and a view it does not show fails the step;
-between gestures it waits only for the view to stop
-moving, `Agent::stopped`, and once it is in view for the app to settle, so a page that is never quiet, a ticking
-timer, costs one settling per step rather than one per gesture), asks the platform where it is (`Native::bounds`, where
-the view is drawn: its transforms included, a thumb centered with `translate(-50%)` pressed on its middle, as the
+so does the wheel's where a page goes back the same way, `Native::wheel_goes_back` (Windows' touchpad scrolls);
+between gestures it waits only for the view to stop moving, `Agent::stopped`, on a page or a view with snap points
+also for the wheel's scroll to come to rest, `Native::scroll_ending` (Windows, Linux and GPUI turn the page only after
+a pause), and once it is in view for the app to settle, so a page that is never quiet, a ticking
+timer, costs one settling per step rather than one per gesture; a view that rests outside a scroll view around it
+after that fails the step, as a press there would reach something else), asks the platform where it is
+(`Native::bounds`, where the view is drawn: its transforms included, a thumb centered with `translate(-50%)`
+pressed on its middle, as the
 platform's hit testing finds it; macOS maps through the views' layer transforms, which AppKit's conversions leave out; a span of a text (`Scene::span`) is pressed on its
 characters' first line, `Native::text_bounds`, the rectangles each platform highlights a selection with, and the
 platform's own hit testing gives the press to the span; a press of a view inside the one that takes it, a cell's
@@ -1375,9 +1379,11 @@ program that describes them, builds the hosts and runners with them, and does ev
   dev-dependencies: `RustApp::watched`): a change to their `.rs` files, `Cargo.toml` or `assets/` ends the session
   with `rust_app::Restart` (the hosts it started are stopped with it), and the command starts again in the same
   process (`main.rs` `run`): the app is described again, the hosts are built again and start anew; JS and TSX edits
-  stay hot. A Rust change saved within the watcher's debounce after a TSX one (a checkout, a formatter) restarts too,
-  without building the TSX first: the new session builds it against the sets described anew
-  (`dev::rust_changed_until`). After a restart a failing build reports the error and waits for the next change
+  stay hot. The watch loops act once the changes pause (`debounce::Changes`): 200 ms without one for TSX, assets and
+  configuration, 1 s for Rust code, whose build is slow and may restart the app, and at most ten times that when they
+  never pause. Events queued while a build blocks the loop are read together, so they make one more build. A TSX
+  change that waits together with a Rust one is not built first: the session that starts with the new Rust code builds it
+  against the sets described anew, or the running one does when that Rust code fails to build. After a restart a failing build reports the error and waits for the next change
   (`RustApp::wait_after`).
   While a host that asks before reloading is connected (`HostInfo::reload_prompt`, `DevServer::prompting_clients`),
   a Rust change does not end the session: `DevSession::rust_changed` builds what the next one runs

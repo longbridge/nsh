@@ -90,6 +90,12 @@ attribute from `false`. With the screen locked, a hit test and every entry of `A
 the application itself. The test then reports the unavailable client read and checks the button's label
 and disabled-to-enabled transition through AppKit.
 
+A unit test that uses AppKit's views (a detached surface has them) or pasteboards starts with
+`let _appkit = crate::test_appkit::lock();`. It takes its main thread marker from `crate::test_appkit::marker()` and
+its pasteboards from `crate::test_appkit::pasteboard()`. AppKit shares state between them that only the main thread
+may use, and libtest runs each test on a thread of its own, so these tests run one at a time. Making a view or taking
+a pasteboard without the lock panics.
+
 Features: `js` (default; JS apps; without it the crate only runs Rust apps and links no QuickJS) and `dev` (the dev
 server client, log forwarding, the error overlay: `dev.rs`). The runtime needs macOS 14 (`NSView`'s display links).
 

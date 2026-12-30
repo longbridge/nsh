@@ -707,7 +707,7 @@ impl<M: TextEngine> Core<M> {
         let node = &mut self.nodes[key as usize];
         if let (Some(list), Some(scroll)) = (&mut node.list, &node.scroll) {
             let (x, y) = scroll.offset;
-            list.land_in_place(if horizontal { x } else { y }, anchor);
+            list.land_in_place(if horizontal { x } else { y }, anchor, &scrolls_to);
         }
 
         // The components' own lists bind in the core, at once (their first
@@ -718,7 +718,16 @@ impl<M: TextEngine> Core<M> {
         list.paced = paced;
         list.cost_first = !paced;
         let mut binds = Vec::new();
-        let edges = list.update_window(&mut binds);
+        let turn = self.pace.turn;
+        let scrolled = list.has_turn_scroll();
+        let edges = list.update_window_for_turn(&mut binds, turn);
+        if !self.pace.in_turn && scrolled && !binds.is_empty() && list.sight_until == turn {
+            // Standalone commits without `begin_mount_turn` cover both this
+            // scroll commit (`turn`) and the immediate follow-up commit
+            // (`turn + 1`) that lays out the newly bound cells, without
+            // re-arming on subsequent idle commits.
+            list.sight_until = turn + 1;
+        }
         if edges.end {
             self.events.push(crate::element::JsEvent::Event(
                 id,
