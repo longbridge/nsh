@@ -61,6 +61,10 @@ final class Notifications {
     private static final String MARK = "mark";
     /** The id of every notification, the app's id being its tag. */
     private static final int NOTIFICATION_ID = 1;
+    /** The drawable `nsh package` draws from an adaptive launcher icon's artwork ({@code NOTIFICATION_ICON} there). */
+    private static final String SMALL_ICON = "nsh_notification_icon";
+    /** Its resource once looked up: 0 for an app without it, -1 before. */
+    private static int smallIcon = -1;
     /** The group of silent notifications, which has no summary to alert. */
     private static final String SILENT_GROUP = "com.longbridge.nsh.silent";
 
@@ -352,6 +356,21 @@ final class Notifications {
         return mark;
     }
 
+    /**
+     * The small icon of the app's notifications. The system draws it in one color where it is opaque, and an adaptive
+     * launcher icon is opaque all over, a filled circle: `nsh package` makes one of its artwork alone. An app without
+     * it (its icon is one picture, or another build made it) shows its launcher icon, and one without an icon
+     * {@code fallback}. UI thread.
+     */
+    static int smallIcon(Context context, int fallback) {
+        if (smallIcon < 0) {
+            smallIcon = context.getResources().getIdentifier(SMALL_ICON, "drawable", context.getPackageName());
+        }
+        if (smallIcon != 0) return smallIcon;
+        int launcher = context.getApplicationInfo().icon;
+        return launcher != 0 ? launcher : fallback;
+    }
+
     @SuppressWarnings("deprecation")
     private static boolean show(Context context, String id, String title, String body, boolean silent, String sound,
             String[][] actions, Bitmap largeIcon) {
@@ -399,8 +418,7 @@ final class Notifications {
             // only for its summary makes neither, as NotificationCompat's setSilent does it.
             builder.setGroup(SILENT_GROUP).setGroupAlertBehavior(Notification.GROUP_ALERT_SUMMARY);
         }
-        int icon = context.getApplicationInfo().icon;
-        builder.setSmallIcon(icon != 0 ? icon : android.R.drawable.ic_dialog_info)
+        builder.setSmallIcon(smallIcon(context, android.R.drawable.ic_dialog_info))
                 .setContentTitle(title)
                 .setAutoCancel(true)
                 .setShowWhen(true);
@@ -410,13 +428,10 @@ final class Notifications {
         }
         if (largeIcon != null) builder.setLargeIcon(largeIcon);
         if (badge > 0) builder.setNumber(badge);
-        PendingIntent press = pressIntent(context, id, null, id.hashCode());
+        PendingIntent press = pressIntent(context, id, null);
         if (press != null) builder.setContentIntent(press);
         for (String[] action : actions) {
-            // Intents that differ only in extras share one pending intent unless their codes differ. Ids are often
-            // alike (`msg-1`, `msg-1A`), and a digest keeps their codes apart where `String.hashCode` would not.
-            byte[] key = (id + '\0' + action[0]).getBytes(StandardCharsets.UTF_8);
-            PendingIntent button = pressIntent(context, id, action[0], UUID.nameUUIDFromBytes(key).hashCode());
+            PendingIntent button = pressIntent(context, id, action[0]);
             if (button == null) break;
             builder.addAction(new Notification.Action.Builder((Icon) null, action[1], button).build());
         }
@@ -433,14 +448,17 @@ final class Notifications {
      * What a press of the notification {@code id}, or of its button {@code action}, sends: the app's launcher activity
      * with both in its extras, null for an app without one.
      */
-    private static PendingIntent pressIntent(Context context, String id, String action, int code) {
+    private static PendingIntent pressIntent(Context context, String id, String action) {
         Intent launch = context.getPackageManager().getLaunchIntentForPackage(context.getPackageName());
         if (launch == null) return null;
         launch.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
         launch.putExtra(EXTRA, id);
         launch.putExtra(MARK_EXTRA, mark(context));
         if (action != null) launch.putExtra(ACTION_EXTRA, action);
-        return PendingIntent.getActivity(context, code, launch,
+        // Intents that differ only in extras share one pending intent unless their codes differ. Ids are often alike
+        // (`row-1O`, `row-20`), and a digest keeps their codes apart where `String.hashCode` would not.
+        byte[] key = (action == null ? id : id + '\0' + action).getBytes(StandardCharsets.UTF_8);
+        return PendingIntent.getActivity(context, UUID.nameUUIDFromBytes(key).hashCode(), launch,
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
     }
 

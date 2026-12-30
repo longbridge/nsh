@@ -1110,6 +1110,7 @@ On the Windows machine (or CI runner) that packages the app:
 | `id` | The installer's AppId, the Start menu shortcut's AppUserModelID | Groups the app's windows in the taskbar and identifies it for notifications; a newer installer with the same id upgrades the installed app. Keep it stable. |
 | `name` | `<Name>.exe`, the install directory and the Start menu entry | |
 | `version` | The installer's version and the Installed apps entry | Must be semver and grow for [self-updates](./app-updates.md). |
+| `windows.publisherDisplayName` | The publisher in the Installed apps entry | `name` by default. The [MSIX](#msix) shows the same publisher. |
 | `icon` (or `icon.windows`) | Embedded in `<Name>.exe`, written as `nsh\icon.ico` | Package on Windows: only Windows can embed the icon ([Icons](./packaging.md#icons)). |
 
 #### Build
@@ -1474,7 +1475,10 @@ When packaging an SVG, NSH keeps its aspect ratio and centers it on a 1024×1024
 generating the platform assets:
 
 - **iOS:** compiled by Xcode's `actool` into the app's asset catalog (`Assets.car`), which derives every size iOS
-  needs.
+  needs. App Store Connect requires an opaque icon with no alpha channel (ITMS-90717): `nsh package --target ios`
+  device builds strip an unused alpha channel from fully opaque PNGs and SVGs (preserving color-space chunks), and
+  reject icons that contain transparent pixels. Simulator builds (`--target ios-simulator`) and `nsh run --target ios`
+  (for both TSX and Rust apps) are not rejected and keep compiling `ios/Assets.xcassets` as before.
 - **Android:** resized to 192×192 and used as the launcher icon (`mipmap-xxxhdpi`); see adaptive icons below.
 - **macOS:** converted by `sips` to `AppIcon.icns`. `nsh run --target macos` and `nsh test --target macos` show the
   PNG in the Dock and the app switcher.
@@ -1566,7 +1570,8 @@ launcher's visual effects. Keep the artwork within the central circle of 66dp: a
 
 - `foreground`: an SVG, or a square PNG ideally 432×432 or larger, with a transparent background.
 - `background`: a color (`"#rrggbb"`, `"#rrggbbaa"`), or a square SVG or PNG.
-- `monochrome` (optional): an SVG or a square PNG, the artwork in one color on transparent, which Android 13 and later tint for themed icons.
+- `monochrome` (optional): an SVG or a square PNG, the artwork in one color on transparent, which Android 13 and later tint for themed icons. Its
+  outline is also the small icon of the app's notifications, in the status bar; without it, the outline of the foreground is.
 
 Only `icon.android` takes this form.
 
@@ -1714,7 +1719,7 @@ map that turns them into yours next to the package, as `<Name>-<target>.map`; ke
 
 ## Finding the runtime
 
-A Rust app builds its own runners, and so does a TSX app's package when Cargo is on the machine: they build in the generated workspace's `runner` profile, `release` with fat LTO over one codegen unit and without the symbol table, so linking one again after a change takes minutes rather than seconds, for a smaller executable. Without symbols, a crash report or a `RUST_BACKTRACE` backtrace of a packaged app shows addresses instead of Rust function names (a panic's message and source location are still logged); set `CARGO_PROFILE_RUNNER_STRIP=false` when packaging to keep them. Android's `libnsh.so` is the exception: the APK's copy is stripped, and the whole library, symbol table included, stays in `symbols/<abi>/` for `ndk-stack` and Play Console ([Android](./android.md#packaging)). A Rust app's development session is the other exception: `nsh run --target android` rebuilds its library on every Rust change, so it links plain `release` — no LTO, many codegen units — into its own `android-rust-run/`; the `runner` profile stays what this section is about, the artifacts `nsh package` ships. For TSX apps, `nsh package` looks for the prebuilt runtime next to the CLI (`bin/../runtime` in the distribution). In a checkout of
+A Rust app builds its own runners in the generated workspace's `runner` profile — `release` with fat LTO, one codegen unit and without the symbol table: it takes minutes rather than seconds to relink after a change, for the smallest executable and full release runtime performance. Without symbols, a crash report or a `RUST_BACKTRACE` backtrace of a packaged app shows addresses instead of Rust function names (a panic's message and source location are still logged); set `CARGO_PROFILE_RUNNER_STRIP=false` when packaging to keep them. Android's `libnsh.so` is the exception: the APK's copy is stripped, and the whole library, symbol table included, stays in `symbols/<abi>/` for `ndk-stack` and Play Console ([Android](./android.md#packaging)). A Rust app's development session is the other exception: `nsh run --target android` rebuilds its library on every Rust change, so it links plain `release` — no LTO, many codegen units — into its own `android-rust-run/`; the `runner` profile stays what this section is about, the artifacts `nsh package` ships. For TSX apps, `nsh package` uses the prebuilt runtime next to the CLI (`bin/../runtime` in the distribution, relinking its link kit to drop unused `nsh/base` parts when available). In a checkout of
 NSH it uses `target/<triple>/<profile>` and `target/android/<profile>`, with the CLI's own profile (a debug CLI uses
 debug runtimes): build them with `cargo build -p nsh-ios-app --target aarch64-apple-ios-sim` (or `aarch64-apple-ios`
 for devices) and `cargo xtask android` (add `--release` for a release CLI); `nsh-macos-app` (on macOS), `nsh-linux-app` (on Linux) and `nsh-windows-app` (on Windows) are built for this

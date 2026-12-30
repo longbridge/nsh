@@ -9,6 +9,8 @@ group: interaction
 
 NSH apps make HTTP requests with `fetch`: in Rust the function of `nsh_core::prelude`, awaited in a task, and in TSX the standard global. Both run on the platform's network stack (NSURLSession on iOS, HttpURLConnection on Android, the browser's [on the web](./web.md#apps-with-rust-components)), so requests use the system's TLS, proxies and HTTP/2, and both pass the same [capability checks](#capabilities-which-hosts-an-app-may-reach). Rust's `fetch` takes a URL or an `HttpRequest` and gives the whole response (`HttpResponse`: `status()`, `ok()`, `header(name)`, `text()`, `body`). TSX's streams both ways: a response body arrives as a stream as the stack delivers it, and a request body can be a stream sent as you produce it. TSX has the Fetch API's companions too: `Headers`, `Request`, `Response`, `AbortController`, `FormData`, `Blob`, `File`, `URL`, `URLSearchParams`, `TextEncoder` / `TextDecoder` and Web Streams.
 
+On Windows, `https` requests, remote images and the [updater](./app-updates.md) go through the proxy set in Settings → Network & internet → Proxy, except to the hosts it lists as exceptions. It does not apply to `http` requests, and a setup script or automatic detection is not read. A proxy in the app's environment (`HTTPS_PROXY`, `HTTP_PROXY` or `ALL_PROXY`) is used instead when there is one.
+
 ## Getting JSON
 
 ```tsx tabs
@@ -279,6 +281,8 @@ In TSX, `AbortSignal.timeout(ms)` makes a signal that aborts after a delay, and 
 ```ts
 const response = await fetch(url, { signal: AbortSignal.timeout(10_000) });
 ```
+
+Without one, a request fails when connecting or waiting for the response to begin takes longer than about a minute. Once the response has begun it may take as long as it needs, quiet stretches included (an event stream between two events), also when the server is gone without closing the connection. If your app should give up on it, pass a signal, or cancel the task in Rust. On the web, the browser's own limits apply. On Apple platforms the system holds back the start of a `text/plain` response, or of one without a `Content-Type`, until it has about 512 bytes to check the type, and the request fails if that takes longer than the minute; a server that streams one should send `X-Content-Type-Options: nosniff`.
 
 A component that loads data should cancel when it goes away: a Rust task does on its own, and TSX aborts in [`cleanup`](./reactivity.md):
 

@@ -81,6 +81,7 @@ impl Mounter {
 
     /// The batch is applied.
     pub(crate) fn end_batch(&mut self, surface: &Rc<Surface>) {
+        crate::transition::end_batch(surface, |p| self.views.get(&p.id()) == Some(p));
         if !self.dirty_sticky.is_empty() {
             for id in self.dirty_sticky.drain() {
                 if let Some(view) = self.views.get(&id) {
@@ -146,6 +147,7 @@ impl Mounter {
                 match child.kind() {
                     ViewKind::Modal => return crate::navigation::present(surface, child),
                     ViewKind::HeaderItem => {
+                        crate::transition::moving(surface, child, Some(parent));
                         return crate::navigation::header_item(surface, parent, child);
                     }
                     ViewKind::InputAccessory => {
@@ -161,6 +163,11 @@ impl Mounter {
                     && (before.is_some_and(|b| b == child)
                         || child.next_sibling().as_ref()
                             == before.map(|b| b.upcast_ref::<gtk4::Widget>()));
+                if same_parent {
+                    crate::transition::staying(surface, child);
+                } else {
+                    crate::transition::moving(surface, child, Some(parent));
+                }
                 if !already_in_place {
                     let parent_draw_extra = parent.uses_draw_extra();
                     if !same_parent && child.parent().is_some() {
@@ -203,7 +210,17 @@ impl Mounter {
                     crate::input::removed(surface, view);
                     crate::keyboard::ime_view_removed(surface, view);
                     // A removal animation detaches the view when it ends.
-                    if !crate::transition::removing(surface, view, self.layout_animation.as_ref()) {
+                    let animates = self.layout_animation.is_some() || surface.removals.any();
+                    if !(animates
+                        && crate::transition::removing(
+                            surface,
+                            view,
+                            self.layout_animation.as_ref(),
+                        ))
+                    {
+                        if animates {
+                            crate::transition::moving(surface, view, None);
+                        }
                         self.detach(surface, view);
                     }
                     crate::access::tree_changed(surface);
@@ -221,9 +238,19 @@ impl Mounter {
                     crate::shader::deleted(surface, &view);
                     crate::gpu::deleted(surface, &view);
                     // A removal animation detaches the view when it ends.
-                    if !crate::transition::removing(surface, &view, self.layout_animation.as_ref())
+                    // One in a view that animates out leaves with it.
+                    let animates = self.layout_animation.is_some() || surface.removals.any();
+                    if !(animates
+                        && (crate::transition::leaves_later(surface, &view, |p| {
+                            self.views.get(&p.id()) == Some(p)
+                        }) || self.layout_animation.is_some()
+                            && crate::transition::removing(
+                                surface,
+                                &view,
+                                self.layout_animation.as_ref(),
+                            )))
                     {
-                        crate::transition::deleted(&view);
+                        crate::transition::deleted(surface, &view);
                         self.detach(surface, &view);
                     }
                 }
@@ -396,7 +423,11 @@ impl Mounter {
                     crate::scroll::scroll_by(surface, view, dx.0, dy.0);
                 }
             }
-            MountItem::LayoutDirection { rtl } => self.rtl = *rtl,
+            MountItem::LayoutDirection { rtl } => {
+                self.rtl = *rtl;
+                // What Tab goes by in it (`key_focus::directed`).
+                self.root.state_mut().right_to_left = Some(*rtl);
+            }
             MountItem::Overflow { id, extent } => {
                 if let Some(view) = self.get(*id) {
                     let old = std::mem::replace(&mut view.state_mut().overflow, *extent);
@@ -537,6 +568,16 @@ impl Mounter {
                 }
             }
             MountItem::Command { id, command } => self.command(surface, *id, command),
+            MountItem::Directions(directions) => {
+                for &(id, rtl, from_left) in directions {
+                    if let Some(view) = self.get(id) {
+                        crate::key_focus::told(rtl, from_left);
+                        let mut state = view.state_mut();
+                        state.right_to_left = rtl;
+                        state.from_left = from_left;
+                    }
+                }
+            }
             // The animator's (`Surface::apply`).
             MountItem::Animation(_)
             | MountItem::AnimationBindings { .. }
@@ -548,27 +589,7 @@ impl Mounter {
 
     /// Takes `view` out of its parent (a modal is dismissed).
     pub(crate) fn detach(&self, surface: &Rc<Surface>, view: &NshView) {
-        match view.kind() {
-            ViewKind::Modal => return crate::navigation::dismiss(surface, view),
-            ViewKind::HeaderItem => return crate::navigation::header_item_removed(surface, view),
-            _ => {}
-        }
-        let parent = view.parent_view();
-        let parent_draw_extra = parent.as_ref().is_some_and(NshView::uses_draw_extra);
-        if view.parent().is_some() {
-            view.unparent();
-        }
-        if let Some(parent) = parent {
-            if parent_draw_extra != parent.uses_draw_extra() {
-                parent.sync_overflow();
-                parent.moved();
-            }
-            parent.queue_allocate();
-            parent.queue_draw();
-            if parent.kind() == ViewKind::Stack {
-                crate::navigation::stack_changed(surface, &parent, None);
-            }
-        }
+        detach(surface, view);
     }
 
     fn command(&self, surface: &Rc<Surface>, id: NodeId, command: &Command) {
@@ -675,6 +696,31 @@ impl Mounter {
                 }
             }
             other => crate::system::command(surface, id, other),
+        }
+    }
+}
+
+/// [`Mounter::detach`].
+pub(crate) fn detach(surface: &Rc<Surface>, view: &NshView) {
+    match view.kind() {
+        ViewKind::Modal => return crate::navigation::dismiss(surface, view),
+        ViewKind::HeaderItem => return crate::navigation::header_item_removed(surface, view),
+        _ => {}
+    }
+    let parent = view.parent_view();
+    let parent_draw_extra = parent.as_ref().is_some_and(NshView::uses_draw_extra);
+    if view.parent().is_some() {
+        view.unparent();
+    }
+    if let Some(parent) = parent {
+        if parent_draw_extra != parent.uses_draw_extra() {
+            parent.sync_overflow();
+            parent.moved();
+        }
+        parent.queue_allocate();
+        parent.queue_draw();
+        if parent.kind() == ViewKind::Stack {
+            crate::navigation::stack_changed(surface, &parent, None);
         }
     }
 }

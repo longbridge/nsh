@@ -477,7 +477,8 @@ impl Out {
     }
 }
 
-/// `events` as the names of their props: `["onPress", ...]`.
+/// `events` as the names of their props: `["onPress", ...]`, and
+/// `"firstMove"` ([`EventMask::first_move`]).
 fn push_events(s: &mut String, events: EventMask) {
     s.push('[');
     let mut first = true;
@@ -489,6 +490,13 @@ fn push_events(s: &mut String, events: EventMask) {
             first = false;
             push_str(s, kind.prop_name());
         }
+    }
+    if events.first_move() {
+        s.push_str(if first {
+            "\"firstMove\""
+        } else {
+            ",\"firstMove\""
+        });
     }
     s.push(']');
 }
@@ -1225,6 +1233,10 @@ fn props_json(p: &ViewProps) -> String {
         Some(nsh_core::geometry::Axis::Vertical) => s.push_str(",\"screenOrder\":\"vertical\""),
         Some(nsh_core::geometry::Axis::Horizontal) => s.push_str(",\"screenOrder\":\"horizontal\""),
         None => {}
+    }
+    // A horizontal scroll view read from its right (`orderReading`).
+    if p.right_to_left {
+        s.push_str(",\"rightToLeft\":true");
     }
     s.push('}');
     s
@@ -2112,6 +2124,7 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
         }
         MountItem::Keymap(_)
         | MountItem::ProjectStates { .. }
+        | MountItem::Directions(_)
         | MountItem::Overflow { .. }
         | MountItem::AnimationBindings { .. }
         | MountItem::Animation(_) => {}
@@ -3043,6 +3056,14 @@ mod tests {
         assert!(!props_json(&props).contains("tabAfter"));
         props.tab_after = Some(6);
         assert!(props_json(&props).contains(r#","tabAfter":6"#));
+    }
+
+    #[test]
+    fn a_scroll_view_read_from_the_right_tells_the_player() {
+        let mut props = ViewProps::default();
+        assert!(!props_json(&props).contains("rightToLeft"));
+        props.right_to_left = true;
+        assert!(props_json(&props).contains(r#","rightToLeft":true"#));
     }
 
     #[test]

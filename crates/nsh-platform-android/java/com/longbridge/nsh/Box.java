@@ -249,6 +249,15 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
      */
     boolean rowsLayer;
 
+    /**
+     * Its {@code pointerEvents} and accessibility role. A table's rows are a row group that is none, or box-none: the
+     * core mounts that, with none on the views beside, once a view in a cell sets a value of its own.
+     */
+    void setPointerEvents(int value, int role) {
+        pointerEvents = value;
+        rowsLayer = (value == 1 || value == 2) && role == A11y.ROLE_ROW_GROUP;
+    }
+
     /** {@link A11y#saysSteps} of its properties: services hear what is in it from it ({@link Mounter#saidAround}). */
     boolean saysSteps;
 
@@ -287,6 +296,21 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
     static boolean explores(MotionEvent e) {
         return e.isFromSource(android.view.InputDevice.SOURCE_TOUCHSCREEN)
                 && e.getToolType(0) == MotionEvent.TOOL_TYPE_FINGER;
+    }
+
+    /**
+     * Whether hover {@code e} is a finger's that explores {@code v} in a table's rows ({@link #rowsLayer}). None and
+     * box-none do not keep it out there: they are about the pointer, which the scroll view over the rows takes. A view
+     * hidden from services (one that fades out after its removal, {@code Mounter.retire}) stays out of its way.
+     */
+    static boolean exploresRows(View v, MotionEvent e) {
+        if (!explores(e)) return false;
+        for (Object at = v; at instanceof View; at = ((View) at).getParent()) {
+            View view = (View) at;
+            if (view.getImportantForAccessibility() == IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS) return false;
+            if (view instanceof Box && ((Box) view).rowsLayer) return ((Box) view).rowsScroll() != null;
+        }
+        return false;
     }
 
     boolean clip;
@@ -906,13 +930,36 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
     }
 
     /**
+     * Moves {@code child}, one of this box's, before {@code before}, or to the end, and keeps it in the window: taken
+     * out and added again, it would lose the touch it is under (a card raised above the others as its drag starts).
+     * The views after its new place go to the front one by one, as {@code attachViewToParent}, which takes a place,
+     * wakes the scroll bars of every view in this box.
+     */
+    void moveChild(View child, View before) {
+        int count = getChildCount(), from = indexOfChild(child), to = before != null ? indexOfChild(before) : -1;
+        if (to < 0) to = count;
+        if (from < to) to--;
+        if (from == to) return;
+        bringChildToFront(child);
+        for (int i = to; i < count - 1; i++) bringChildToFront(getChildAt(to));
+        // As adding a view says to a screen reader, which reads the views in this order.
+        android.view.accessibility.AccessibilityManager manager = mounter.host.accessibility();
+        if (manager != null && manager.isEnabled()) {
+            notifySubtreeAccessibilityStateChanged(child, this, android.view.accessibility.AccessibilityEvent.CONTENT_CHANGE_TYPE_SUBTREE);
+        }
+    }
+
+    /**
      * {@code v} moved, or a view in it was hidden or shown: an empty view (a 0 × 0 box of views placed outside it)
      * invalidates nothing itself, so the pictures kept of the boxes around it ({@link Backdrop#drawKept}) are told
-     * here. A view added to it or taken out of it reports itself.
+     * here, and the view it is in draws a frame: without one, a 0 × 0 drag preview stood still until something else
+     * changed. A view added to it or taken out of it reports itself.
      */
     static void changedEmpty(View v) {
-        if (v.getWidth() > 0 && v.getHeight() > 0 || !(v.getParent() instanceof Box)) return;
-        if (BACKDROPS && Backdrop.keepsAny()) ((Box) v.getParent()).onDescendantInvalidated(v, v);
+        if (v.getWidth() > 0 && v.getHeight() > 0 || !(v.getParent() instanceof View)) return;
+        View parent = (View) v.getParent();
+        if (BACKDROPS && Backdrop.keepsAny() && parent instanceof Box) ((Box) parent).onDescendantInvalidated(v, v);
+        if (v instanceof ViewGroup && ((ViewGroup) v).getChildCount() > 0) parent.invalidate();
     }
 
     /** Lays {@code v} out, telling the boxes around it when it is empty and moved. */
@@ -1867,7 +1914,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
      *
      * A table's rows are read where a finger explores them, though they
      * take no pointer: the scroll view over them lets that hover through
-     * (ScrollBox.dispatchHoverEvent), and rowsLayer passes it to them.
+     * (ScrollBox.dispatchHoverEvent), and exploresRows to what is in them.
      */
 
     /** The last hover this box passed on, to its children or itself, was not an exit. */
@@ -1982,7 +2029,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
 
     private boolean dispatchHoverRouted(MotionEvent e) {
         boolean exit = e.getActionMasked() == MotionEvent.ACTION_HOVER_EXIT;
-        if (pointerEvents == 1 && !(rowsLayer && explores(e))) {
+        if (pointerEvents == 1 && !exploresRows(this, e)) {
             if (!hoverPassed) return false;
             hoverPassed = false;
             if (exit) return super.dispatchHoverEvent(e);
@@ -2003,7 +2050,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
     public boolean onHoverEvent(MotionEvent e) {
         int action = e.getActionMasked();
         boolean exit = action == MotionEvent.ACTION_HOVER_EXIT;
-        if (pointerEvents == 2) {
+        if (pointerEvents == 2 && !exploresRows(this, e)) {
             if (!hoverSelf) return false;
             hoverSelf = false;
             if (exit) return super.onHoverEvent(e);
@@ -2053,6 +2100,11 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
      */
     boolean took(long downTime) {
         return tookDown == downTime;
+    }
+
+    /** As {@link #took}, of the touch that began at {@code downTime} or of a finger that joined it later. */
+    boolean tookSince(long downTime) {
+        return tookDown >= downTime;
     }
 
     private boolean dispatchTouch(MotionEvent e) {
@@ -2437,7 +2489,6 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
     }
 
     private void track(MotionEvent e) {
-        if (velocity == null) return;
         MotionEvent screen = MotionEvent.obtain(e);
         screen.setLocation(e.getRawX(), e.getRawY());
         velocity.addMovement(screen);
@@ -2615,6 +2666,9 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
                 }
                 return true;
             case MotionEvent.ACTION_MOVE: {
+                // The DOWN went to a child that has since left the touch: it was removed, or a second finger made this
+                // box take over (onInterceptTouchEvent).
+                if (velocity == null) velocity = VelocityTracker.obtain();
                 track(e);
                 if (transforming && e.getPointerCount() >= 2) {
                     moveTransform(e, 1);
@@ -2648,9 +2702,10 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
                 boolean up = e.getActionMasked() == MotionEvent.ACTION_UP;
                 if (transforming) endTransform(up ? 2 : 3);
                 if (panning) {
-                    track(e);
+                    // Where a cancelled drag got to: a view taken out of its parent hears the cancel at 0, 0.
+                    float dx = up ? e.getRawX() - downRawX : panDx, dy = up ? e.getRawY() - downRawY : panDy;
+                    if (up) track(e);
                     velocity.computeCurrentVelocity(1000);
-                    float dx = e.getRawX() - downRawX, dy = e.getRawY() - downRawY;
                     // Velocity in the parent's space, like the translation.
                     mounter.pan(id, up ? 2 : 3, dx / density, dy / density,
                             velocity.getXVelocity() / density, velocity.getYVelocity() / density,

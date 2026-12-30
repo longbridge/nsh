@@ -9,6 +9,8 @@ group: interaction
 
 NSH 应用用 `fetch` 发起 HTTP 请求：在 Rust 中是 `nsh_core::prelude` 的函数，在任务中 await；在 TSX 中是标准的全局函数。两者都运行在平台的网络栈上（iOS 上是 NSURLSession，Android 上是 HttpURLConnection，[在 Web 上](./web.md#带-rust-组件的应用)是浏览器的），因此请求使用系统的 TLS、代理和 HTTP/2，并经过相同的[能力检查](#能力声明应用可以访问哪些主机)。Rust 的 `fetch` 接受 URL 或 `HttpRequest`，返回完整的响应（`HttpResponse`：`status()`、`ok()`、`header(name)`、`text()`、`body`）。TSX 的 `fetch` 双向流式传输：响应体随网络栈的交付以流的形式到达，请求体也可以是一个边生成边发送的流。TSX 还具备 Fetch API 的配套对象：`Headers`、`Request`、`Response`、`AbortController`、`FormData`、`Blob`、`File`、`URL`、`URLSearchParams`、`TextEncoder` / `TextDecoder` 以及 Web Streams。
 
+在 Windows 上，`https` 请求、远程图片和[更新器](./app-updates.md)使用“设置 → 网络和 Internet → 代理”中设置的代理，其中列为例外的主机直接连接。`http` 请求不使用这个代理，代理设置脚本和自动检测也不会被读取。应用的环境变量设置了代理（`HTTPS_PROXY`、`HTTP_PROXY` 或 `ALL_PROXY`）时，改用环境变量中的代理。
+
 ## 获取 JSON
 
 ```tsx tabs
@@ -279,6 +281,8 @@ task.cancel();
 ```ts
 const response = await fetch(url, { signal: AbortSignal.timeout(10_000) });
 ```
+
+不传时，连接服务器或等待响应开始的时间超过约一分钟，请求就会失败。响应一旦开始，就可以持续任意长的时间，中间没有数据也不会中断（例如事件流两次事件之间），即使服务器已经消失而没有关闭连接。如果应用需要在这种情况下放弃，请传入 signal，在 Rust 中则取消任务。在 Web 上，以浏览器自身的限制为准。在 Apple 平台上，对于 `text/plain` 或没有 `Content-Type` 的响应，系统会等收到约 512 字节、检查完类型后才交出响应，超过这一分钟请求就会失败；流式返回这类内容的服务器应发送 `X-Content-Type-Options: nosniff`。
 
 加载数据的组件应该在销毁时取消请求：Rust 任务会自动取消，TSX 在 [`cleanup`](./reactivity.md) 中中止：
 

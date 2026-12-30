@@ -205,7 +205,10 @@ origin, while an ordinary one translates by `clamp(offset + value - start, 0, en
   the start (item 0's side: the top, the bottom of an inverted list), for a list opened at an old item that loads
   what comes before it (a chat's newer messages). It fires when the viewport comes within
   `loadMoreAtStartThreshold` viewports of the start, once per approach: again only after the viewport left that
-  zone, or when the count changed while it stayed there (a page that did not fill the zone). Never where the list
+  zone, or when a page arrived while it stayed there (one that did not fill the zone): the count changed, or a keyed
+  change brought a new first row and left the count (an app that drops as many rows at the end:
+  `ListDiff::first_row_is_new`, asked only for a list with the listener that is long enough to leave the zone; keys
+  are searched only for a page's shape, the old first rows moved down together and as many gone at the end). Never where the list
   opens: only once the user scrolled it (an offset report that is not a pending scroll's, beyond a point of
   rounding) or a scroll command moved it (`initialScrollIndex`, `scrollToIndex`, ...; `ListState::pin`), so a list
   opening at its newest item asks for nothing, and one opening at item 2 with `initialScrollIndex` does. The page
@@ -268,7 +271,10 @@ origin, while an ordinary one translates by `clamp(offset + value - start, 0, en
   earlier commit goes until a report shows it applied (`ScrollState::target`, by the platforms' count of applied
   scrolls), along each scroll view's axis and clamped to the range the platforms scroll over (the zoomed content widened by
   `contentInset`: `-inset.leading ..= content * zoom + inset.trailing - viewport`); a scroll view already where it would go
-  gets none, even at an offset outside that range (insets UIKit adds that the core does not know). `start` / `end` are
+  gets none, even at an offset outside that range (insets UIKit adds that the core does not know). `nearest` places the
+  view in what `contentInset` leaves of the viewport, as the scroll to a view that gets the focus does
+  (`scroll::reveal_focus_delta`); not on the web, whose host keeps no room for it, nor on Android, whose offsets count
+  from after the leading inset. `start` / `end` are
   physical along `horizontal` (left / right, RTL too). It walks the frames as `measure()` does: transforms and a `zoomTo`
   not reported yet are not taken into account. Lists are passed through (their offsets are their rows', `scrollToIndex`'s); platforms
   never see the command.

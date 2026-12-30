@@ -126,18 +126,13 @@ use windows::{
             Gdi::{ANSI_CHARSET, ClientToScreen},
         },
         System::{
-            LibraryLoader::{
-                GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
-            },
+            LibraryLoader::{GetModuleHandleW, GetProcAddress},
             Registry::{
                 HKEY, HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, RRF_RT_ANY, RRF_RT_REG_BINARY,
                 RRF_RT_REG_DWORD, RegGetValueW,
             },
             SystemInformation::OSVERSIONINFOW,
             Threading::GetCurrentProcessId,
-            Time::{
-                DYNAMIC_TIME_ZONE_INFORMATION, GetDynamicTimeZoneInformation, TIME_ZONE_ID_INVALID,
-            },
         },
         UI::{
             Controls::RichEdit::{
@@ -235,7 +230,7 @@ struct Settings {
     screen_reader: bool,
     keyboard_cues: Option<bool>,
     locale: Locale,
-    /// All but the time zone, which [`update`] reads ([`time_zone`]).
+    /// All but the time zone, which [`update`] reads with [`TimeZone::windows`].
     locale_settings: LocaleSettings,
 }
 
@@ -588,7 +583,7 @@ fn update(surface: &Surface, settings: Settings) {
         .map(|(light, dark)| AdaptiveColor::new(light, dark));
     env.locale = settings.locale;
     env.locale_settings = settings.locale_settings;
-    env.locale_settings.time_zone = time_zone();
+    env.locale_settings.time_zone = TimeZone::windows().unwrap_or_default();
     env.font_scale = settings.font_scale;
     env.reduce_motion = settings.reduce_motion;
     env.rtl = settings.rtl;
@@ -603,62 +598,6 @@ fn update(surface: &Surface, settings: Settings) {
     env.lifecycle = lifecycle(surface, env.lifecycle);
     env.network = crate::network::current();
     surface.set_environment(env);
-}
-
-/// The system's time zone: the setting's Windows zone by its
-/// IANA name.
-fn time_zone() -> TimeZone {
-    let mut info = DYNAMIC_TIME_ZONE_INFORMATION::default();
-    // SAFETY: an out structure of the size the call writes.
-    if unsafe { GetDynamicTimeZoneInformation(&mut info) } == TIME_ZONE_ID_INVALID {
-        return TimeZone::UTC;
-    }
-    let key = &info.TimeZoneKeyName;
-    let len = key.iter().position(|&c| c == 0).unwrap_or(key.len());
-    iana_name(&key[..len])
-        .and_then(|name| TimeZone::parse(&name))
-        .unwrap_or_default()
-}
-
-/// The IANA name of the Windows zone `key` (`W. Europe Standard Time`:
-/// `Europe/Berlin`), from the ICU Windows ships (`icu.dll` since Windows 10
-/// 1903, `icuin.dll` before), loaded at run time so that apps start where
-/// it is missing.
-fn iana_name(key: &[u16]) -> Option<String> {
-    type ToIana = unsafe extern "C" fn(*const u16, i32, *const u8, *mut u16, i32, *mut i32) -> i32;
-    // Looked up once for the process, not once per thread that asks (each
-    // surface's own, when they run on several).
-    static TO_IANA: std::sync::OnceLock<Option<ToIana>> = std::sync::OnceLock::new();
-    let to_iana = (*TO_IANA.get_or_init(|| {
-        // SAFETY: system libraries by name, from System32 only; the
-        // function, if there, has the signature above (ICU's C API).
-        unsafe {
-            [w!("icu.dll"), w!("icuin.dll")]
-                .into_iter()
-                .find_map(|name| LoadLibraryExW(name, None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok())
-                .and_then(|icu| GetProcAddress(icu, s!("ucal_getTimeZoneIDForWindowsID")))
-                .map(|proc| std::mem::transmute::<_, ToIana>(proc))
-        }
-    }))?;
-    let mut name = [0u16; 64];
-    let mut status = 0i32;
-    // SAFETY: `key` and `name` hold the lengths given; no region (ICU's
-    // default mapping, `001`).
-    let len = unsafe {
-        to_iana(
-            key.as_ptr(),
-            key.len() as i32,
-            std::ptr::null(),
-            name.as_mut_ptr(),
-            name.len() as i32,
-            &mut status,
-        )
-    };
-    // ICU's errors are positive codes, its warnings negative.
-    if status > 0 || len <= 0 {
-        return None;
-    }
-    String::from_utf16(name.get(..len as usize)?).ok()
 }
 
 /// A `REG_DWORD` value, if it is set.
@@ -1289,9 +1228,15 @@ fn add_overlay(surface: &Rc<Surface>, serial: u64, kind: OverlayKind) {
             kind: kind.clone(),
         })
     });
+    // Leave the covered drop target now, even if the pointer rests. Keep
+    // the offer so DragOver can pick a target again after dismissal.
+    if let Some(root) = window_root(surface, window) {
+        crate::file_drop::invalidate_subtree(surface, &root);
+    }
     // Suspend any focused background text field so RichEdit/TSF has one active
     // editor in `window` while the modal dialog shows.
     crate::text_input::suspend_for_dialog(surface, window);
+    crate::input::interrupt_wheel(surface, window);
     // Its keys (Return, Escape) are the window's, not a page's.
     crate::native::take_keyboard(surface, window);
     d.activate_field(surface);
@@ -2150,6 +2095,12 @@ impl DialogField {
         );
         if let Some(e) = &editor {
             crate::text_input::configure_editor(e);
+            let family = crate::text::resolve_family(None, 400, false);
+            crate::text_input::set_lang_options(
+                e,
+                crate::text_input::latin_font_option(&family),
+                0,
+            );
             e.show_in(shown_hwnd(surface, window));
         } else {
             log::error!("windows: no RichEdit for alert dialog input");
@@ -2280,15 +2231,7 @@ impl DialogField {
     }
 
     fn selected_text(&self) -> Option<String> {
-        let (start, end) = self.selection();
-        let (start, end) = (start as usize, end as usize);
-        if start >= end {
-            return None;
-        }
-        let units = self.utf16();
-        let start = start.min(units.len());
-        let end = end.min(units.len());
-        (start < end).then(|| String::from_utf16_lossy(&units[start..end]))
+        self.editor.as_ref()?.selected_text()
     }
 
     fn replace_selection(&self, text: &str) {
@@ -4021,6 +3964,17 @@ pub(crate) fn dialog_access(surface: &Surface, serial: u64) -> Option<DialogAcce
     Some(dialog_snapshot(surface, &d))
 }
 
+/// Read the caret on demand, without querying TOM for every dialog snapshot.
+pub(crate) fn dialog_input_caret(surface: &Surface, serial: u64) -> Option<(u32, bool)> {
+    let dialog = dialog_if_active(surface.key(), serial)?;
+    let field = dialog.field.as_ref()?;
+    let at = match &field.editor {
+        Some(editor) => editor.caret_offset()?,
+        None => field.selection().1,
+    };
+    Some((at, field.active.get()))
+}
+
 /// Moves focus to the text field of active drawn dialog `serial` (UIA `SetFocus`).
 pub(crate) fn focus_dialog_input(surface: &Rc<Surface>, serial: u64) -> bool {
     let Some(d) = dialog_if_active(surface.key(), serial) else {
@@ -4223,7 +4177,14 @@ pub(crate) fn context_menu(surface: &Rc<Surface>, x: f32, y: f32) -> bool {
     true
 }
 
-/// Characters typed (`WM_CHAR`, test agent `type_text`): routes into an active
+/// Identity of the dialog receiving characters, and whether its input has
+/// focus. A modal with a focused button also blocks the field behind it.
+pub(crate) fn dialog_character_target(surface: &Surface, window: NodeId) -> Option<(u64, bool)> {
+    let d = topmost_dialog_in(surface.key(), window)?;
+    Some((d.serial, d.focus.get() == Some(DialogFocus::Input)))
+}
+
+/// Characters typed (`WM_CHAR`, `WM_UNICHAR`, test agent `type_text`): routes into an active
 /// drawn dialog's focused text field and swallows typing while any modal dialog
 /// covers the window so background inputs never receive it.
 pub(crate) fn char_input(surface: &Rc<Surface>, text: &str) -> bool {

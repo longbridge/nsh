@@ -40,6 +40,10 @@ pub(crate) struct Mounter {
     pub(crate) pending_modals: Vec<NodeId>,
     pub(crate) back_requests: usize,
     pub(crate) focus_requests: Vec<(NodeId, bool)>,
+    /// Views that track a state they are in already (a pressable one under
+    /// the pointer whose class gets a `hover:`): the core takes no state a
+    /// view does not track, so it hears it now.
+    pub(crate) state_reports: Vec<NodeId>,
     /// The views `ref.clearSelection()` was called on.
     pub(crate) clear_selection_requests: Vec<NodeId>,
     /// The views `ref.selectAll()` was called on.
@@ -88,6 +92,7 @@ impl Default for Mounter {
             pending_modals: Vec::new(),
             back_requests: 0,
             focus_requests: Vec::new(),
+            state_reports: Vec::new(),
             clear_selection_requests: Vec::new(),
             select_all_requests: Vec::new(),
             scroll_bars: Vec::new(),
@@ -242,6 +247,7 @@ impl Mounter {
         self.animator = Default::default();
         self.responder = None;
         self.focus_requests.clear();
+        self.state_reports.clear();
         self.clear_selection_requests.clear();
         self.select_all_requests.clear();
         self.scroll_bars.clear();
@@ -461,9 +467,13 @@ impl Mounter {
                 } => self.select_all_requests.push(id),
                 MountItem::TrackStates { id, states } => {
                     if let Some(view) = self.get_mut(id) {
+                        let before = nsh_core::input::reported_states(view.tracked);
                         view.tracked = states;
                         // The focus is reported whatever the view tracks.
                         view.states &= nsh_core::input::reported_states(states);
+                        if view.states & !before != 0 {
+                            self.state_reports.push(id);
+                        }
                     }
                 }
                 MountItem::ProjectStates { id, states } => {
@@ -698,6 +708,7 @@ impl Mounter {
                 // Nothing moves on its way in a terminal.
                 MountItem::Overflow { .. }
                 | MountItem::LayoutDirection { .. }
+                | MountItem::Directions(_)
                 | MountItem::FrameFrom { .. } => {}
                 other => {
                     if self.unhandled.insert(discriminant(&other)) {

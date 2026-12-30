@@ -803,7 +803,7 @@ fn set_primary(surface: &Surface, area: &NshView) {
     surface.control(|c| {
         c.selection_texts(id, model, move |texts| {
             let Some(texts) = texts else { return };
-            glib::MainContext::default().invoke(move || {
+            crate::surface::run_on_main(move || {
                 let Some(surface) = Surface::by_key(key) else {
                     return;
                 };
@@ -1009,7 +1009,7 @@ fn show(surface: &Surface, id: NodeId, area: &NshView, texts: &Texts, take_focus
     let mut drawn = Vec::with_capacity(ranges.len());
     for (i, range) in ranges {
         let view = &texts.items[i].view;
-        let range = Some((range.start, range.end));
+        let range = std::num::NonZeroU32::new(range.end).map(|end| (range.start, end));
         if std::mem::replace(&mut view.state_mut().area_selection, range) != range {
             view.queue_draw();
         }

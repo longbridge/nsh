@@ -49,6 +49,22 @@ test("a dialog's answer may come later, as a promise", async () => {
   await app.waitFor("Answer: delete");
 });
 
+test("a dialog that shows along with what waitFor waits for is answered once", async () => {
+  const app = await open("./App.tsx");
+  let asked = 0;
+  app.onDialog(async () => {
+    asked++;
+    // The wait finds its text meanwhile.
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    return "Delete";
+  });
+  // Neither step resolves before the dialog is answered.
+  const answered = () => app.shows("Answer: delete");
+  const steps = [app.waitFor("Dialogs: 1").then(answered), app.press("Delete").then(answered)];
+  expect(await Promise.all(steps)).toEqual([true, true]);
+  expect(asked).toBe(1);
+});
+
 test("a dialog without a cancel button needs an answer", async () => {
   const app = await open("./App.tsx");
   await expect(() => app.press("Update")).rejects.toThrow("needs an answer");
@@ -60,6 +76,19 @@ test("the clipboard holds what was copied", async () => {
   await app.waitFor("Pasted: seed");
   await app.press("Copy");
   expect(app.clipboard()).toBe("copied text");
+});
+
+test("the clipboard holds an image that was copied", async () => {
+  const app = await open("./App.tsx", { clipboard: "seed" });
+  await app.press("Paste image");
+  await app.waitFor("Pasted: no image");
+  await app.press("Copy image");
+  expect(app.clipboard()).toBe(null);
+  await app.press("Paste image");
+  await app.waitFor("Pasted: 1x1");
+  await app.press("Copy");
+  await app.press("Paste image");
+  await app.waitFor("Pasted: no image");
 });
 
 test("native animations run to their end", async () => {

@@ -2,6 +2,14 @@
 
 use super::*;
 
+/// Whether the platform is told which views have a direction of their own
+/// ([`MountItem::Directions`]). GTK and AppKit alone order Tab by it.
+pub(super) const TELLS_DIRECTION: bool = cfg!(any(
+    test,
+    target_os = "macos",
+    all(target_os = "linux", not(target_env = "ohos"))
+));
+
 impl<M: TextEngine> Core<M> {
     /// Pushes the effective taffy style of `key`: the JS style, adjusted
     /// for scroll containers and list cells.
@@ -137,8 +145,11 @@ impl<M: TextEngine> Core<M> {
             // hide it.
             view.clear_background_images();
         }
-        if key != self.root {
-            self.nodes[key as usize].direction = direction;
+        let node = &mut self.nodes[key as usize];
+        let input = node.kind == Kind::Input;
+        let directed = key != self.root && node.direction != direction;
+        if directed {
+            node.direction = direction;
         }
         let rtl = self.resolved_rtl(key);
         let mut pending = pending;
@@ -147,7 +158,6 @@ impl<M: TextEngine> Core<M> {
         // An input always clips: it scrolls its own text, so text taller than
         // its box (a fixed height, a `maxHeight`) stays in it and must not
         // grow the content size of a scroll view around it.
-        let input = self.nodes[key as usize].kind == Kind::Input;
         clip_overflow(&mut layout, view.overflow_hidden || input);
         self.install_style(
             key,
@@ -168,6 +178,9 @@ impl<M: TextEngine> Core<M> {
                 rtl,
             },
         );
+        if directed && TELLS_DIRECTION {
+            self.direction_set(key);
+        }
         Ok(())
     }
 
@@ -742,27 +755,81 @@ impl<M: TextEngine> Core<M> {
 
     /// Re-resolves the direction of `key` (moved, or its parent's changed)
     /// and of the nodes inheriting it.
+    #[inline]
     pub(super) fn update_direction(&mut self, key: Key) {
         let rtl = self.resolved_rtl(key);
-        if self.nodes[key as usize].rtl == rtl {
-            return;
+        if self.nodes[key as usize].rtl != rtl {
+            self.turn(key, rtl);
         }
+    }
+
+    /// Few views ever turn: apart from the check each inserted one gets.
+    #[inline(never)]
+    fn turn(&mut self, key: Key, rtl: bool) {
         self.flip_direction(key, rtl);
         self.direction_changed(key);
     }
 
+    /// Has the platform hear which way `key` is laid out, or no longer hear
+    /// of it, where that may have changed ([`Node::told_direction`]).
+    pub(super) fn tell_direction(&mut self, key: Key) {
+        if TELLS_DIRECTION {
+            let node = &self.nodes[key as usize];
+            // One not made yet says so as it is ([`Self::mount_state`]).
+            if node.created
+                && (node.prop_bits & prop_bit::TOLD_DIRECTION != 0
+                    || node.told_direction(self.directed).0.is_some())
+            {
+                self.mark(key, dirty::DIRECTION);
+            }
+        }
+    }
+
+    /// `key` got a `direction`, or has none now. From the first one on, what
+    /// shows apart from the view it is in says its direction too.
+    #[inline(never)]
+    fn direction_set(&mut self, key: Key) {
+        if !std::mem::replace(&mut self.directed, true) {
+            let apart: Vec<Key> = self.overlays.iter().chain(&self.roots).copied().collect();
+            for key in apart {
+                if self.nodes.contains(key as usize) {
+                    self.tell_direction(key);
+                }
+            }
+        }
+        if self.nodes[key as usize].created {
+            self.mark(key, dirty::DIRECTION);
+        }
+    }
+
+    #[inline]
     pub(super) fn direction_changed(&mut self, key: Key) {
         self.components
             .executor
             .watches
             .borrow_mut()
             .directions_dirty = true;
-        let children = self.nodes[key as usize].children.clone();
-        for child in children {
-            // Not one released, still listed after a deferred detach.
-            if self.nodes.contains(child as usize) {
-                self.update_direction(child);
+        let children = &self.nodes[key as usize].children;
+        if children.len() > 8 {
+            for child in children.clone() {
+                self.parent_turned(child);
             }
+            return;
+        }
+        // A few are read from the list, which turning one leaves as it is:
+        // copying it for each view of a page costs more.
+        let mut at = 0;
+        while let Some(&child) = self.nodes[key as usize].children.get(at) {
+            at += 1;
+            self.parent_turned(child);
+        }
+    }
+
+    #[inline]
+    fn parent_turned(&mut self, child: Key) {
+        // Not one released, still listed after a deferred detach.
+        if self.nodes.contains(child as usize) {
+            self.update_direction(child);
         }
     }
 
@@ -779,6 +846,9 @@ impl<M: TextEngine> Core<M> {
         node.rtl = rtl;
         // A spaced child's margin is on its end side.
         let logical = node.has_logical || node.spaced();
+        let scrolls = node.scroll.is_some()
+            || node.list.is_some()
+            || node.prop_bits & prop_bit::TOLD_DIRECTION != 0;
         let kind = node.kind;
         if let Some(base) = node
             .rare
@@ -788,9 +858,7 @@ impl<M: TextEngine> Core<M> {
             base.direction = direction;
             self.sync_layout_style(key);
         } else if let Some(l) = node.layout {
-            let mut layout = self.layout.style(l).clone();
-            layout.direction = direction;
-            self.layout.set_style(l, layout);
+            self.layout.set_direction(l, direction);
             self.needs_layout = true;
         }
         self.mark(key, dirty::VIEW);
@@ -798,7 +866,9 @@ impl<M: TextEngine> Core<M> {
             self.restyle(key);
         }
         self.parts_direction_changed(key);
-        self.scroll_direction_changed(key);
+        if scrolls {
+            self.scroll_direction_changed(key);
+        }
         match kind {
             Kind::Text => self.mark_text_block(key),
             Kind::Input => {
@@ -820,6 +890,8 @@ impl<M: TextEngine> Core<M> {
         if let Some(list) = node.list.as_mut() {
             list.set_mirrored(rtl && list.horizontal);
         }
+        let from_left = node.list.as_ref().is_some_and(|l| l.cells_from_left());
+        let told = node.prop_bits & prop_bit::TOLD_DIRECTION != 0;
         let (id, kind, layout, created) = (node.id, node.kind, node.layout, node.created);
         if let Some(scroll) = node.scroll.as_mut()
             && scroll.horizontal
@@ -849,8 +921,13 @@ impl<M: TextEngine> Core<M> {
                     self.layout.mark_dirty(layout);
                 }
                 self.needs_layout = true;
+                // It is read from its other end.
+                self.mark(key, dirty::VIEW_PROPS);
             }
             self.mark(key, dirty::SCROLL);
+        }
+        if TELLS_DIRECTION && (from_left || told) {
+            self.mark(key, dirty::DIRECTION);
         }
     }
 }

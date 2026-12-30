@@ -60,7 +60,7 @@ use crate::frames::{FrameTarget, Submission, Writes, texture_format};
 use crate::frames::{WindowFrame, write};
 #[cfg(windows)]
 pub use crate::shader_frame::SharedTexture;
-pub use crate::shader_frame::{Frame, MAX_SIDE, PixelFormat};
+pub use crate::shader_frame::{Frame, MAX_SIDE, PixelFormat, SizeChange};
 #[doc(hidden)]
 pub use crate::vulkan_guard::{ExitReason, PendingLookup, PreviousExit, VulkanGuard};
 
@@ -68,6 +68,14 @@ pub use crate::vulkan_guard::{ExitReason, PendingLookup, PreviousExit, VulkanGua
 /// `Environment::shaders` from it as it starts (`false` without the
 /// feature), and [`Renderer::new`] says whether a GPU answers.
 pub const LINKED: bool = true;
+
+/// Whether this runtime links the shader renderer (`LINKED`, or dynamically
+/// determined by the `nsh_feature_shader` Link Kit gate when `link-gates` is
+/// enabled).
+#[doc(hidden)]
+pub fn linked() -> bool {
+    LINKED
+}
 
 /// [`Renderer::new`] found no GPU adapter or device in this process: the
 /// machine's answer, the same for every surface, so engines started after
@@ -925,14 +933,17 @@ impl Renderer {
 }
 
 /// Compiles `job`'s pipeline into `cache` (on the renderer's worker) and
-/// tells the backend ([`Renderer::on_pipeline_ready`]). The error scope is
-/// this thread's: what it catches is this pipeline's alone.
+/// tells the backend ([`Renderer::on_pipeline_ready`]). The error scopes are
+/// this thread's: what they catch is this pipeline's alone.
 fn compile(device: &wgpu::Device, cache: &Cache, job: Job) {
     let Job {
         shader,
         format,
         layout,
     } = job;
+    // A driver compiler refusing what naga wrote (Windows' FXC) is an internal
+    // error, not a validation one.
+    let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
     let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("nsh shader"),
@@ -963,7 +974,8 @@ fn compile(device: &wgpu::Device, cache: &Cache, job: Job) {
         multiview_mask: None,
         cache: None,
     });
-    let pipeline = match pollster::block_on(scope.pop()) {
+    let refused = pollster::block_on(scope.pop());
+    let pipeline = match refused.or(pollster::block_on(internal.pop())) {
         Some(e) => {
             log::warn!(target: "js", "a shader the GPU refused: {e}");
             None
@@ -1093,18 +1105,6 @@ impl Clock {
         }
         self.next += step;
     }
-}
-
-/// How a call to [`ShaderView::update_size`] changed the view's geometry.
-#[doc(hidden)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SizeChange {
-    /// Same size and scale as before.
-    Unchanged,
-    /// New non-zero size or scale.
-    Resized,
-    /// Collapsed to zero pixels: frames and active transitions were retired.
-    Collapsed,
 }
 
 /// A shader view's state on the main thread: what it shows, at what size,
@@ -3281,6 +3281,37 @@ mod tests {
             rx.recv_timeout(Duration::from_millis(200)).is_err(),
             "compiled once"
         );
+    }
+
+    #[test]
+    fn a_shader_only_the_driver_compiler_refuses_is_refused() {
+        let Some(renderer) = Renderer::new(PixelFormat::Rgba) else {
+            eprintln!("no GPU: skipped");
+            return;
+        };
+        // naga takes it; FXC, Direct3D 12's compiler, finds a path without a
+        // return value (error X3507).
+        let source = "fn on(id: i32) -> bool {
+              switch id {
+                case 1: {
+                  for (var i = 0; i < 3; i++) { if (i == id) { return true; } }
+                  return false;
+                }
+                default: { if (id > 4) { return true; } return id == 0; }
+              }
+            }
+            fn shade(uv: vec2f) -> vec4f { return select(vec4f(0.0), vec4f(1.0), on(i32(uv.x * 8.0))); }";
+        let mut view = ShaderView::default();
+        view.set_size(size(px(2.0), px(2.0)), 1.0);
+        let mut fill = layer(source, &[]);
+        Arc::make_mut(&mut fill).source_revision = 1;
+        view.set_layer(Some(fill));
+        let mut refused = false;
+        view.render_with_refusal(&renderer, Instant::now(), &mut |_| refused = true);
+        assert!(renderer.wait_for_pipelines(Duration::from_secs(30)));
+        view.render_with_refusal(&renderer, Instant::now(), &mut |_| refused = true);
+        let fxc = renderer.device.adapter_info().backend == wgpu::Backend::Dx12;
+        assert_eq!(refused, fxc, "the app hears of a refusal, and only then");
     }
 
     #[test]

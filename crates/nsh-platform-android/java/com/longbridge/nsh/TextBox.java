@@ -4,6 +4,7 @@ import android.annotation.SuppressLint;
 import android.content.Context;
 import android.graphics.Canvas;
 import android.text.Layout;
+import android.text.PrecomputedText;
 import android.text.SpannableString;
 import android.text.Spanned;
 import android.text.style.ClickableSpan;
@@ -214,8 +215,18 @@ final class TextBox extends android.view.ViewGroup implements Node {
         if (drawnFor != layout) {
             drawnFor = layout;
             drawn = TextLayouts.drawLayout(layout);
+            lineXs = null;
         }
         return drawn;
+    }
+
+    /** Where {@link #drawn} has the ends of its backgrounds and underlines. */
+    private LineXs lineXs;
+
+    private LineXs lineXs() {
+        Layout drawn = drawn();
+        if (lineXs == null) lineXs = new LineXs(drawn);
+        return lineXs;
     }
 
     Layout layout() {
@@ -280,7 +291,7 @@ final class TextBox extends android.view.ViewGroup implements Node {
     /** Hovers follow pointerEvents as touches do: none passes them to the views below (`Box`'s hover routing). */
     @Override
     protected boolean dispatchHoverEvent(android.view.MotionEvent e) {
-        return pointerEvents != 1 && super.dispatchHoverEvent(e);
+        return (pointerEvents != 1 || Box.exploresRows(this, e)) && super.dispatchHoverEvent(e);
     }
 
     @Override
@@ -704,7 +715,8 @@ final class TextBox extends android.view.ViewGroup implements Node {
     private static final android.text.TextPaint RUN = new android.text.TextPaint();
 
     private float[] measureInk(int shown) {
-        float[] k = ink(layout, drawn(), shown);
+        if (decorated) return null;
+        float[] k = ink(layout, drawn(), shown, contentWidth);
         if (k == null || k[0] == k[2]) return k;
         k[0] += contentX;
         k[1] += contentY;
@@ -716,24 +728,37 @@ final class TextBox extends android.view.ViewGroup implements Node {
     /**
      * The glyphs' reach over the first {@code shown} lines of {@code layout}, drawn with {@code drawn}: each run of one
      * paint (its metric spans applied) measured by {@code Paint.getTextBounds}, which shapes as the layout did
-     * (Minikin's cache keeps what it shaped), at its position on its line. On the UI thread only: it measures with
-     * {@link #INK} and {@link #RUN}.
+     * (Minikin's cache keeps what it shaped), at its position on its line. Each line's origin is asked for only once:
+     * Android walks the line's spans again for every {@code getPrimaryHorizontal}, enough to stall input on a long
+     * styled line. {@code width}: the box's, where half a letter spacing decides whether the glyphs reach past it. On
+     * the UI thread only: it measures with {@link #INK} and {@link #RUN}. Decorations are the caller's to look for.
      */
-    static float[] ink(Layout layout, Layout drawn, int shown) {
+    static float[] ink(Layout layout, Layout drawn, int shown, float width) {
         if (android.os.Build.VERSION.SDK_INT < 29) return null;
         android.text.TextPaint base = layout.getPaint();
         if (base.getShadowLayerRadius() > 0) return null;
         CharSequence text = layout.getText();
         android.text.Spanned spanned = text instanceof android.text.Spanned ? (android.text.Spanned) text : null;
         int length = text.length();
-        if (spanned != null && (spanned.getSpans(0, length, TextLayouts.Decoration.class).length > 0
-                || spanned.getSpans(0, length, TextLayouts.Background.class).length > 0
+        if (spanned != null && (spanned.getSpans(0, length, TextLayouts.Background.class).length > 0
                 || spanned.getSpans(0, length, android.text.style.ReplacementSpan.class).length > 0)) {
             return null;
         }
         // Its lines spread past their runs' advances, to positions not measured here.
         if (TextLayouts.justified(layout)) return null;
         android.text.TextPaint tp = RUN;
+        // Letter spacing is in spans.
+        CharSequence chars = spanned == null ? text : drawn.getText();
+        boolean trims = spanned != null && android.os.Build.VERSION.SDK_INT >= 35
+                && !(chars instanceof PrecomputedText);
+        // The run `tp` is set for goes on to here, over the lines it wraps to; and half its letter spacing, which
+        // `SameLines` leaves out at a line's ends.
+        int until = 0;
+        float half = 0;
+        // Whether a right edge was taken where `getPrimaryHorizontal` puts its run, which leaves that shift out and puts
+        // a later run half the spacing of the one before it too early; and both edges with every run there.
+        boolean doubt = false;
+        float askedLeft = Float.MAX_VALUE, askedRight = -Float.MAX_VALUE;
         float left = Float.MAX_VALUE, top = Float.MAX_VALUE, right = -Float.MAX_VALUE, bottom = -Float.MAX_VALUE;
         for (int line = 0; line < shown; line++) {
             if (layout.getParagraphDirection(line) != Layout.DIR_LEFT_TO_RIGHT || layout.getLineContainsTab(line)
@@ -741,31 +766,71 @@ final class TextBox extends android.view.ViewGroup implements Node {
                 return null;
             }
             int start = layout.getLineStart(line), end = layout.getLineVisibleEnd(line);
-            if (rightToLeft(text, start, end)) return null;
+            if (start == end) continue;
+            // A text without spans is a `PlainLine`, never right to left.
+            if (spanned != null && rightToLeft(text, start, end)) return null;
             int baseline = layout.getLineBaseline(line);
+            float x = drawn.getPrimaryHorizontal(start), trimmed = 0;
             for (int at = start; at < end; ) {
-                int next = spanned == null ? end
-                        : spanned.nextSpanTransition(at, end, android.text.style.MetricAffectingSpan.class);
-                tp.set(base);
-                if (spanned != null) {
-                    for (android.text.style.MetricAffectingSpan span
-                            : spanned.getSpans(at, next, android.text.style.MetricAffectingSpan.class)) {
-                        span.updateMeasureState(tp);
+                if (at >= until) {
+                    until = spanned == null ? length
+                            : spanned.nextSpanTransition(at, length, android.text.style.MetricAffectingSpan.class);
+                    tp.set(base);
+                    if (spanned != null) {
+                        for (android.text.style.MetricAffectingSpan span
+                                : spanned.getSpans(at, until, android.text.style.MetricAffectingSpan.class)) {
+                            span.updateMeasureState(tp);
+                        }
                     }
+                    half = trims ? tp.getLetterSpacing() * tp.getTextSize() / 2 : 0;
                 }
+                int next = Math.min(until, end);
                 tp.getTextBounds(text, at, next, INK);
                 if (!INK.isEmpty()) {
-                    float x = drawn.getPrimaryHorizontal(at);
                     float y = baseline + tp.baselineShift;
-                    left = Math.min(left, x + INK.left);
-                    right = Math.max(right, x + INK.right);
+                    float l = x + INK.left, r = x + INK.right;
+                    askedLeft = Math.min(askedLeft, l - trimmed);
+                    askedRight = Math.max(askedRight, r - trimmed);
+                    // The bounds were rounded out before the shift by half a spacing. Where it alone takes them past
+                    // the box they may still fit, and only the outlines would tell, at more than the cost of all the
+                    // rest: take the edge as asked for, and then the whole text has to fit as asked for too.
+                    if (at == start && half != 0) {
+                        if (r - half <= width || r > width) {
+                            // A glyph's own bounds are whole pixels, and the line's first glyph is at x.
+                            l = x + (float) Math.ceil(INK.left - half);
+                            r -= half;
+                        } else {
+                            doubt = true;
+                        }
+                    } else if (r > width && r - trimmed <= width) {
+                        r -= trimmed;
+                        doubt = true;
+                    }
+                    left = Math.min(left, l);
+                    right = Math.max(right, r);
                     top = Math.min(top, y + INK.top);
                     bottom = Math.max(bottom, y + INK.bottom);
+                }
+                // Across whitespace too, as TextLine advances: by the measured widths, or by the run on its own.
+                if (next < end) {
+                    if (chars instanceof PrecomputedText) {
+                        x += ((PrecomputedText) chars).getWidth(at, next);
+                    } else {
+                        if (trims && at == start) {
+                            tp.setFlags(tp.getFlags() | android.graphics.Paint.TEXT_RUN_FLAG_LEFT_EDGE);
+                        }
+                        x += tp.getRunAdvance(chars, at, next, at, next, false, next);
+                    }
+                    trimmed = half;
                 }
                 at = next;
             }
         }
         if (left > right) return new float[] {0, 0, 0, 0};
+        if (doubt) {
+            left = Math.min(left, askedLeft);
+            right = Math.max(right, askedRight);
+        }
         return new float[] {left, top, right, bottom};
     }
 
@@ -1011,8 +1076,8 @@ final class TextBox extends android.view.ViewGroup implements Node {
                 if (lineStart >= end) break;
                 int a = Math.max(start, lineStart), b = Math.min(end, lineEnd);
                 if (a >= b) continue;
-                float x1 = drawn().getPrimaryHorizontal(a);
-                float x2 = b < layout.getLineEnd(line) ? drawn().getPrimaryHorizontal(b) : drawn().getLineRight(line);
+                float x1 = lineXs().x(line, a);
+                float x2 = b < layout.getLineEnd(line) ? lineXs().x(line, b) : drawn().getLineRight(line);
                 if (layout.getParagraphDirection(line) < 0 && b >= lineEnd) x2 = drawn().getLineLeft(line);
                 float baseline = layout.getLineBaseline(line);
                 backgroundRect.set(Math.min(x1, x2), baseline - bg.ascentPx - bg.topPx, Math.max(x1, x2), baseline + bg.descentPx + bg.bottomPx);
@@ -1077,8 +1142,8 @@ final class TextBox extends android.view.ViewGroup implements Node {
                 if (cut && layout.getLineTop(line) >= shownHeight) break;
                 int a = Math.max(start, lineStart), b = Math.min(end, lineEnd);
                 if (a >= b) continue;
-                float x1 = drawn().getPrimaryHorizontal(a);
-                float x2 = b < layout.getLineEnd(line) ? drawn().getPrimaryHorizontal(b) : drawn().getLineRight(line);
+                float x1 = lineXs().x(line, a);
+                float x2 = b < layout.getLineEnd(line) ? lineXs().x(line, b) : drawn().getLineRight(line);
                 if (layout.getParagraphDirection(line) < 0 && b >= lineEnd) x2 = drawn().getLineLeft(line);
                 // A shifted run's lines go with its glyphs.
                 float baseline = layout.getLineBaseline(line) - d.shiftPx;
@@ -1197,7 +1262,7 @@ final class TextBox extends android.view.ViewGroup implements Node {
                     int e = s + 1;
                     while (e < next && layout.isRtlCharAt(e) == rtl) e++;
                     // The segment's leading edge: where its direction's caret goes at its start.
-                    float origin = rtl == paragraphRtl ? drawn().getPrimaryHorizontal(s) : drawn().getSecondaryHorizontal(s);
+                    float origin = rtl == paragraphRtl ? lineXs().x(line, s) : drawn().getSecondaryHorizontal(s);
                     float[] ink = segmentInk(tp, spanned.subSequence(s, e).toString(), top, bottom, rtl);
                     for (int i = 0; i < ink.length; i += 2) {
                         if (rtl) addInk(origin - ink[i + 1], origin - ink[i]);

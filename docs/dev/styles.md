@@ -250,10 +250,13 @@
 - **`pointerEvents`** (the style key and the `pointer-events-*` classes) inherits `none` as CSS's `pointer-events`;
   `box-none` and `box-only`, React Native's, apply to the view alone (the views in it inherit `auto`): a view that is
   `none` by its own value or the nearest one above mounts `box-none` when a view inside it that sets another value is a
-  target, `none` at the top of what it blocks, and nothing below that (`classes.rs` `update_pointer_events`, run over
-  a region when a style or a class, an insert or a removal changes it; the node
-  keeps what it mounts, `class_pointer`, so only changes are sent; `pointer_none_classes` counts the views with
-  `none`, so apps without one skip it).
+  target, `none` at the top of what it blocks, and nothing below that. A popup or dialog inherits none of it from the
+  view that opens it, which its native view is not in. The native view of a popup in a dialog is in the dialog's, so a
+  dialog that is `none` itself mounts `box-none` while a popup is in it; one that is `box-only` blocks it.
+  `classes.rs` `update_pointer_events` runs over a region when a style or a class, an insert or a removal changes it;
+  the node keeps what it mounts, `class_pointer`, so only changes are sent, and what its own classes say in
+  `pointer_bits`, which the walks and hit tests read of every view they pass. `pointer_none_classes` counts the views
+  with `none`, so apps without one skip it.
 - **`currentColor`**: a border, an outline or a ring whose classes set a width and no color (`border`, `outline-2`,
   `ring`; preflight's `border: 0 solid`) is drawn in the node's text color: its inline style's, its classes', else the one
   it inherits, else black (`CurrentColor`, `Decl::CurrentColor`; such classes depend on `deps::CURRENT_COLOR`). Each node
@@ -318,7 +321,17 @@
   over the whole box, a radial one's rings out to its farthest corner: Core Animation's gradient layers and Android's
   shaders repeat nothing, so macOS and iOS take `Gradient::unrolled_stops` (the stops repeated over the line, cut at
   its ends with the colors there, at most 16384; a period of at most 1e-4 of the line is drawn once) and Android's
-  `Decor.Gradient.place` does the same; stops at percentages, at lengths along linear and radial gradients
+  `Decor.Gradient.place` does the same; Core Animation draws a gradient layer from 256 colors, however long the
+  gradient's line is, so on macOS and iOS a linear one that changes only at one hard edge has them all around it, and
+  one with more edges or a band too narrow for them is a picture of its line, stretched over the box
+  (`nsh_platform_apple::gradient_layer`; the gradient layer's own contents where the line goes straight across, else a
+  turned layer in it, which costs a layer more; it has more pixels than the layer has colors, so that a box that zooms
+  in or shrinks looks no worse, and a line of up to 128 pixels keeps the colors; gradients with the same stops and as
+  many pixels share one, because Core Animation copies each new picture at its commit, so the pixels are rounded up to a
+  multiple of 500, unless a band is under 8 pixels wide or a stop is in points, whose place on the line changes with the
+  box, and a resize mostly keeps the picture; it is made in the color space of the screen, on iOS in sRGB, so that the
+  commit need not convert it), while radial and conic ones have the 256; stops at percentages, at lengths along linear
+  and radial gradients
   (a `DefiniteLength::Absolute` position: `Gradient::resolve_stops` places them against `Gradient::line_length` of the box when it is
   drawn, so every native backend passes the view's size; Android's `Decor.Gradient.place` does the same for the
   gradients `encode.rs` sends as written, with their stop count negated; the web hands them to the browser as `px`), or
@@ -664,14 +677,19 @@ Android has no system glass material, so `glassEffect` is drawn by NSH (`Glass.j
 `RuntimeShader` exists. It builds on the backdrop blur: the view gets a `Backdrop` blurred by the material's own
 deviation (regular 10 pt, clear 3 pt) in place of `backdropFilter`'s, still recorded small and stretched by its node.
 `Glass` draws that node at the view's full size into a second `RenderNode` whose render effect is an AGSL
-`RuntimeShaderEffect` (`Glass.SOURCE`), with the stretched blur as its `backdrop` input, so the shader runs at full
-resolution: the edge band refracts and gathers what is behind towards the center, the body takes the style's tint
-(regular whitens and resaturates, clear brightens) and `glassTintColor`, and a rim and an inner highlight follow the
-shape's signed distance. `Decor.draw` draws the glass node where it would draw the plain backdrop, clipped to the
-view's shape. The glass node only refers to the backdrop node, so it is recorded again only when its size changes;
-an effect copies the shader's uniforms when it is made, so it is made again when they change (size, corner radii,
-style, tint, density). The outline is the view's box, since nothing is drawn outside it. Below API 33 the view draws
-`backdropFilter`'s blur as before.
+`RuntimeShaderEffect`, with the stretched blur as its `backdrop` input, so the shader runs at full resolution: the edge
+band refracts and gathers what is behind towards the center, the body takes the style's tint (regular whitens and
+resaturates, clear lifts it) and `glassTintColor`, and a rim and an inner highlight follow the shape's signed distance.
+`Decor.draw` draws the glass node where it would draw the plain backdrop, clipped to the view's shape. The glass node
+only refers to the backdrop node, so it is recorded again only when its size changes; an effect copies the shader's
+uniforms when it is made, so it is made again when they change (size, corner radii, style, tint, density). Regular in the
+light appearance, regular in the dark one and clear each have a body in a shader of their own (`Glass.LIGHT`, `DARK`,
+`CLEAR`), so none is slower for another. Dark regular lifts dark content a little and holds light content back instead of
+whitening, a tint keeps its own lightness over it, and it brightens while held. Clear is the same in both appearances,
+its tint too: a color darkens with the glass, an exact gray mostly does not. `GlassTint` works that tint out when the
+material is set, not per frame; the shader only lays it over the body.
+`Mounter.glassAppearance` swaps regular's shader when the appearance shown changes (`setColorScheme`, or the system's). The
+outline is the view's box, since nothing is drawn outside it. Below API 33 the view draws `backdropFilter`'s blur as before.
 
 `interactive` never changes which view takes a touch. A touch the box or a view inside it took goes to `Glass.touch`
 (`Box.dispatchTouchEvent`), which holds the glass until its UP or CANCEL. One that none of them takes is left to the
@@ -685,5 +703,5 @@ the shader's `press` (0 to 1) and `glow` (the finger, pt). The swell is the view
 as its transform places it, so the style's transform properties stay its own; the backdrop is not recorded again for
 it, so what shows through grows with the view. `press` mixes regular's body towards the held curve (nearly white over
 light content), drops the resaturation and the thickness shade, moves the rim in and adds a warm band inside the top
-edge; clear only swells and moves its rim. The springs and the curve come from recordings of iOS's interactive glass.
-Content on the glass is not softened while held, as it is on iOS.
+edge; clear brightens in both appearances, its tint with it (`CLEAR_HELD`), swells and moves its rim. The springs and the
+curve come from recordings of iOS's interactive glass. Content on the glass is not softened while held, as it is on iOS.

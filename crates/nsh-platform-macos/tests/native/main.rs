@@ -19,6 +19,8 @@ mod backdrop_text;
 #[cfg(target_os = "macos")]
 mod blur_focus;
 #[cfg(target_os = "macos")]
+mod canvas_arc_color;
+#[cfg(target_os = "macos")]
 mod canvas_bounds;
 #[cfg(target_os = "macos")]
 mod canvas_tiles;
@@ -26,6 +28,8 @@ mod canvas_tiles;
 mod caret_report;
 #[cfg(target_os = "macos")]
 mod clamped_scroll;
+#[cfg(target_os = "macos")]
+mod closed_popup_coords;
 #[cfg(target_os = "macos")]
 mod component_focus;
 #[cfg(target_os = "macos")]
@@ -151,6 +155,8 @@ mod popover_input;
 #[cfg(target_os = "macos")]
 mod popover_key_window;
 #[cfg(target_os = "macos")]
+mod popup_focus_blur;
+#[cfg(target_os = "macos")]
 mod popup_key_appearance;
 #[cfg(target_os = "macos")]
 mod popup_menu_dispatch;
@@ -174,6 +180,8 @@ mod reload_prompt;
 mod removed_focus;
 #[cfg(target_os = "macos")]
 mod rgba_pages_bench;
+#[cfg(target_os = "macos")]
+mod right_to_left_tab;
 #[cfg(target_os = "macos")]
 mod scaled_input;
 #[cfg(target_os = "macos")]
@@ -246,6 +254,8 @@ mod unbound_animation;
 #[cfg(all(target_os = "macos", feature = "dev"))]
 mod user_presses;
 #[cfg(target_os = "macos")]
+mod video_controls;
+#[cfg(target_os = "macos")]
 mod web_background;
 #[cfg(target_os = "macos")]
 mod web_file_input;
@@ -286,6 +296,8 @@ mod window_layout;
 #[cfg(target_os = "macos")]
 mod window_mode_layout;
 #[cfg(target_os = "macos")]
+mod window_placement;
+#[cfg(target_os = "macos")]
 mod window_press;
 #[cfg(all(target_os = "macos", feature = "shader"))]
 mod window_screen_effect;
@@ -301,6 +313,8 @@ fn main() {
         {
             if std::env::var_os("NSH_CARET_REPORT_CHECK_ONLY").is_some() {
                 caret_report::run();
+            } else if std::env::var_os("NSH_CLOSED_POPUP_COORDS_CHECK_ONLY").is_some() {
+                closed_popup_coords::run();
             } else if std::env::var_os("NSH_LAYOUT_ANIMATION_BENCH").is_some() {
                 layout_animation_bench::run();
             } else if std::env::var_os("NSH_RGBA_PAGES_BENCH").is_some() {
@@ -483,6 +497,8 @@ fn main() {
                 disabled_region_tab::run();
             } else if std::env::var_os("NSH_RAISED_INPUT_TAB_CHECK_ONLY").is_some() {
                 raised_input_tab::run();
+            } else if std::env::var_os("NSH_RIGHT_TO_LEFT_TAB_CHECK_ONLY").is_some() {
+                right_to_left_tab::run();
             } else if std::env::var_os("NSH_FITTING_INPUT_CHECK_ONLY").is_some() {
                 fitting_input::run();
             } else if std::env::var_os("NSH_FPS_COLLAPSE_CHECK_ONLY").is_some() {
@@ -499,6 +515,8 @@ fn main() {
                 popover_input::run();
             } else if std::env::var_os("NSH_POPOVER_KEY_WINDOW_CHECK_ONLY").is_some() {
                 popover_key_window::run();
+            } else if std::env::var_os("NSH_POPUP_FOCUS_BLUR_CHECK_ONLY").is_some() {
+                popup_focus_blur::run();
             } else if std::env::var_os("NSH_POPUP_KEY_APPEARANCE_CHECK_ONLY").is_some() {
                 popup_key_appearance::run();
             } else if std::env::var_os("NSH_OVERLAY_ABOVE_DOCK_CHECK_ONLY").is_some() {
@@ -552,6 +570,8 @@ fn main() {
                 download_redirect::run();
             } else if std::env::var_os("NSH_WEB_FRAMES_CHECK_ONLY").is_some() {
                 web_frames::run();
+            } else if std::env::var_os("NSH_VIDEO_CONTROLS_CHECK_ONLY").is_some() {
+                video_controls::run();
             } else if std::env::var_os("NSH_WEB_LOAD_WAIT_CHECK_ONLY").is_some() {
                 web_load_wait::run();
             } else if std::env::var_os("NSH_WEB_RUST_ACCESS_CHECK_ONLY").is_some() {
@@ -592,6 +612,8 @@ fn main() {
                 embedded_scroll::run();
             } else if std::env::var_os("NSH_VIEW_SCALE_CHECK_ONLY").is_some() {
                 canvas_bounds::run_scale();
+            } else if std::env::var_os("NSH_CANVAS_ARC_COLOR_CHECK_ONLY").is_some() {
+                canvas_arc_color::run();
             } else if std::env::var_os("NSH_CANVAS_BOUNDS_CHECK_ONLY").is_some() {
                 canvas_bounds::run();
             } else if std::env::var_os("NSH_CANVAS_TILES_CHECK_ONLY").is_some() {
@@ -644,6 +666,10 @@ fn main() {
                 stale_text_overflow::run();
             } else if std::env::var_os("NSH_WINDOW_CAPTURE_CHECK_ONLY").is_some() {
                 window_capture::run();
+            } else if std::env::var_os("NSH_WINDOW_PLACEMENT_CASE").is_some() {
+                window_placement::run_case();
+            } else if std::env::var_os("NSH_WINDOW_PLACEMENT_CHECK_ONLY").is_some() {
+                window_placement::run();
             } else {
                 #[cfg(feature = "updater")]
                 quit_answer::run();
@@ -675,6 +701,7 @@ fn main() {
                 window_screen_effect::run();
                 #[cfg(feature = "shader")]
                 gpu_view::run();
+                canvas_arc_color::run();
                 canvas_bounds::run();
                 canvas_bounds::run_scale();
                 canvas_tiles::run();
@@ -698,6 +725,7 @@ fn main() {
                 window_frames::run();
                 window_layout::run();
                 window_mode_layout::run();
+                window_placement::run();
                 window_bounds_animation::run();
                 window_tab_layout::run();
                 presenting::run();
@@ -710,6 +738,7 @@ fn main() {
                 mount::native_layout();
                 disabled_region_tab::run();
                 raised_input_tab::run();
+                right_to_left_tab::run();
                 input_clip::run();
                 inserted_text::run();
                 image_filter_transition::run();
@@ -739,6 +768,7 @@ fn main() {
                 pan_input::run();
                 popover_input::run();
                 popover_key_window::run();
+                popup_focus_blur::run();
                 popup_key_appearance::run();
                 overlay_above_dock::run();
                 overlay_menu_bar::run();
@@ -758,6 +788,7 @@ fn main() {
                 screen_density::run();
                 scroll_hover::run();
                 tooltip_hover::run();
+                closed_popup_coords::run();
                 cut_text::run();
                 tooltip_panel_reuse::run();
                 transition_hover::run();
@@ -765,6 +796,7 @@ fn main() {
                 download_redirect::run();
                 web_frames::run();
                 web_load_wait::run();
+                video_controls::run();
                 web_rust_access::run();
                 web_url_scheme_component::run();
                 web_url_scheme_page::run();

@@ -17,6 +17,8 @@ mod fonts;
 mod frames;
 mod helpers;
 mod hot_focus;
+#[cfg(not(target_arch = "wasm32"))]
+mod icons;
 mod input;
 mod layout;
 mod layout_cache;
@@ -34,6 +36,7 @@ mod overlay;
 mod pace;
 mod parent_viewport;
 mod phases;
+mod placement;
 mod props;
 mod relations;
 mod renders;
@@ -227,6 +230,8 @@ mod dirty {
     pub(super) const INPUT_MEASURE: u32 = 1 << 21;
     /// The screen's pending config changes its pop transition.
     pub(super) const SCREEN_ANIMATION: u32 = 1 << 22;
+    /// Tell which way it is laid out ([`crate::MountItem::Directions`]).
+    pub(super) const DIRECTION: u32 = 1 << 23;
 }
 
 /// What a node's props say in a bit each (`Node::prop_bits`).
@@ -240,6 +245,59 @@ mod prop_bit {
     /// setting any prop writes: in [`super::ScrollState`] it would be one
     /// more cache line.
     pub(super) const OWN_SMOOTH_WHEEL: u8 = 2;
+    /// The platform was told which way it is laid out
+    /// ([`crate::MountItem::Directions`]).
+    pub(super) const TOLD_DIRECTION: u8 = 4;
+}
+
+/// What a node's `pointer-events-*` classes and style say in a bit each
+/// (`Node::pointer_bits`), for the walks and hit tests that ask it of every
+/// view they pass.
+mod pointer_bit {
+    use crate::props::PointerEvents;
+
+    /// Its own value is `none`.
+    pub(super) const NONE: u8 = 1;
+    /// Its own value is `auto`.
+    pub(super) const AUTO: u8 = 2;
+    /// Its own value is `box-none`.
+    pub(super) const BOX_NONE: u8 = 4;
+    /// Its own value is `box-only`.
+    pub(super) const BOX_ONLY: u8 = 8;
+    /// It has a value of its own that is not `none`.
+    pub(super) const OTHER: u8 = AUTO | BOX_NONE | BOX_ONLY;
+    /// A popup or dialog: its native view is in the root view (or the
+    /// dialog) it shows in, not in the view that opens it, so it inherits
+    /// no value from there. Not a `position: fixed` view, which inherits as
+    /// in CSS. Set as it is made (`Core::became`).
+    pub(super) const APART: u8 = 16;
+    /// A `pointer-events-auto` is inside it, under a `pointer-events-none`,
+    /// or it is a dialog a popup opens in (scratch of
+    /// `update_pointer_events`).
+    pub(super) const AUTO_INSIDE: u8 = 32;
+
+    /// The bit of a value of its own.
+    pub(super) fn of_value(value: Option<PointerEvents>) -> u8 {
+        match value {
+            None => 0,
+            Some(PointerEvents::None) => NONE,
+            Some(PointerEvents::Auto) => AUTO,
+            Some(PointerEvents::BoxNone) => BOX_NONE,
+            Some(PointerEvents::BoxOnly) => BOX_ONLY,
+        }
+    }
+
+    /// The value of its own it has, `auto` for none and for `none`, which
+    /// depends on what is inside it.
+    pub(super) fn other(bits: u8) -> PointerEvents {
+        if bits & BOX_NONE != 0 {
+            PointerEvents::BoxNone
+        } else if bits & BOX_ONLY != 0 {
+            PointerEvents::BoxOnly
+        } else {
+            PointerEvents::Auto
+        }
+    }
 }
 
 /// A layout root other than the surface's: screens, modals and header
@@ -791,6 +849,13 @@ impl SharedDefault for TextStyle {
 }
 
 impl<T: SharedDefault + Clone> Sparse<T> {
+    fn make_mut(&mut self) -> &mut T {
+        let rc = self
+            .0
+            .get_or_insert_with(|| Rc::new(T::shared_default().clone()));
+        Rc::make_mut(rc)
+    }
+
     fn set(&mut self, value: T) {
         // Mutate in place when uniquely owned; clear to `None` or replace
         // with a new `Rc` when shared with a cached resolved style.
@@ -869,6 +934,9 @@ impl Positional {
     /// It only wraps its content: a view that passes its position on, or a
     /// render's placeholder.
     const WRAPS: Self = Self(Self::PASS.0 | Self::RENDER_PLACE.0);
+    /// A placement watch has recorded a container here or below
+    /// (`Components::placement_marks`).
+    const PLACEMENT: Self = Self(128);
 
     fn has(self, flag: Self) -> bool {
         self.0 & flag.0 != 0
@@ -975,9 +1043,8 @@ struct Node {
     /// What its view takes from the `pointer-events-*` classes around it
     /// (`classes.rs` `update_pointer_events`); an explicit prop wins.
     class_pointer: crate::props::PointerEvents,
-    /// A `pointer-events-auto` is inside it, under a `pointer-events-none`
-    /// (scratch of `update_pointer_events`).
-    pointer_auto_inside: bool,
+    /// What those classes say of it, in a bit each ([`pointer_bit`]).
+    pointer_bits: u8,
     events: EventMask,
     /// `zIndex`: native views are ordered by it (stable) among siblings.
     z_index: i32,
@@ -1409,6 +1476,7 @@ impl Node {
         if self.overlay_watched & (overlay::watch::HINT | overlay::watch::CUT) != 0 {
             events.set(EventKind::MouseEnter, true);
             events.set(EventKind::MouseLeave, true);
+            events.set_first_move(true);
         }
         // A list that follows its end listens to the scroll lifecycle
         // itself (`ListState::scroll_lifecycle`), whether JS subscribed
@@ -1504,6 +1572,33 @@ impl Node {
             .is_some_and(|overlay| overlay.native_anchor.is_some() || overlay.tab_after.is_some())
     }
 
+    /// Whether it is a horizontal scroll view laid out right to left
+    /// (`ViewProps::right_to_left`).
+    fn content_from_right(&self) -> bool {
+        self.rtl
+            && self.kind == Kind::Scroll
+            && self.scroll.as_ref().is_some_and(|scroll| scroll.horizontal)
+    }
+
+    /// What [`MountItem::Directions`] says of it: its direction (`None`: as
+    /// what it shows in), and whether its children go from the left all the
+    /// same. It is the view's own, not next to the view around it, so a view
+    /// with a `direction` has nothing to say when that one turns. What shows
+    /// apart from the view it is in has another around it on screen, so it
+    /// says its direction once some view has a `direction` (`directed`).
+    #[inline]
+    fn told_direction(&self, directed: bool) -> (Option<bool>, bool) {
+        let from_left = self.rtl && self.list.as_ref().is_some_and(|l| l.cells_from_left());
+        let own = directed
+            && (self.direction.is_some() || self.shows_apart())
+            // Nothing in them for Tab to order (a text's inline views aside).
+            && !matches!(
+                self.kind,
+                Kind::Text | Kind::RawText | Kind::Input | Kind::Image
+            );
+        ((from_left || own).then_some(self.rtl), from_left)
+    }
+
     /// The touch, accessibility and test properties as platforms take
     /// them: the `pointer-events-*` classes around it apply unless a prop
     /// says otherwise, a `disabled` view is so for screen readers too (as a
@@ -1545,6 +1640,7 @@ impl Node {
                 crate::geometry::Axis::Vertical
             });
         }
+        props.right_to_left = self.content_from_right();
         props
     }
 
@@ -1587,7 +1683,7 @@ impl Node {
             decoration: false,
             ring_inside: false,
             class_pointer: crate::props::PointerEvents::Auto,
-            pointer_auto_inside: false,
+            pointer_bits: 0,
             events: EventMask::default(),
             z_index: 0,
             rtl: false,
@@ -2118,13 +2214,16 @@ impl ApplyError {
 /// which only grows at its end until the round is over.
 #[derive(Default)]
 struct Retags {
-    /// The views whose `Create` is among the items looked at.
-    made: rustc_hash::FxHashSet<NodeId>,
+    /// The views whose `Create` is among the items looked at, and where.
+    made: rustc_hash::FxHashMap<NodeId, u32>,
     /// The items looked at.
     seen: usize,
-    /// The views that took another kind, with the number of items then:
-    /// their `Create` and `Insert` before that go.
-    retagged: rustc_hash::FxHashMap<NodeId, usize>,
+    /// The views that took another kind and left their place, or wait to be
+    /// made again, with the number of items then: their `Create` and
+    /// `Insert` before that go.
+    unmade: rustc_hash::FxHashMap<NodeId, usize>,
+    /// Where the `Create`s that go are.
+    gone: Vec<u32>,
     /// Last `(parent, pos)` looked up during in-place retags: sequential
     /// sibling retags find their index in O(1) without allocating a map.
     last_pos: Option<(Key, usize)>,
@@ -2346,6 +2445,9 @@ pub struct Core<M: TextEngine> {
     font_sized_pending: Vec<Key>,
     /// Live canvases with [`Rare::canvas_font_size`] set.
     font_sized_readers: usize,
+    /// A view got a `direction` of its own: until then every view is laid
+    /// out in the root's, and what shows apart need not say so.
+    directed: bool,
     /// Scroll views and lists that show a built-in bar.
     decorated: Vec<Key>,
     /// Sticky views came, went or moved: their ranges are worked out

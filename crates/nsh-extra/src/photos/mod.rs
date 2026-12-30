@@ -12,6 +12,10 @@
 //! user selects photos in, which needs no permission either. The app reads
 //! the photos selected with [`load_picked`] (`picker.rs`).
 //!
+//! [`pick_video`] lets the user choose a video of the library in the
+//! system's picker, which needs no permission either (iOS, `video.rs`): a
+//! [`PickedVideo`], whose bytes stay in a file.
+//!
 //! iOS reads the library with the Photos framework (`ios.rs`), after the
 //! user allows it ([`request_access`]): all of it ([`Access::Full`]) or the
 //! photos the user selected ([`Access::Limited`]), which the user changes
@@ -39,7 +43,10 @@
 mod ios;
 #[cfg(target_os = "ios")]
 mod ios_picker;
+#[cfg(target_os = "ios")]
+mod ios_video;
 mod picker;
+mod video;
 
 use std::{
     fmt,
@@ -64,6 +71,7 @@ pub use picker::{
     PhotosPickerFilter, PhotosPickerProps, load_picked, photos_picker, picker_view_available,
 };
 use tokio::sync::Notify;
+pub use video::{PickedVideo, pick_video};
 
 #[cfg(target_os = "ios")]
 use self::ios as platform;
@@ -174,7 +182,8 @@ impl PhotoRequest {
 #[non_exhaustive]
 pub struct PhotosError {
     /// A stable code the app can branch on ([`DENIED`], [`NOT_FOUND`],
-    /// [`UNAVAILABLE`]); `None` for other failures.
+    /// [`UNAVAILABLE`], Node's code of an I/O error such as `ENOSPC`);
+    /// `None` for other failures.
     pub code: Option<String>,
     /// What went wrong, in words.
     pub message: String,
@@ -276,6 +285,16 @@ pub trait PhotosBackend: Send + Sync {
     fn present_limited_picker(&self) -> PhotosFuture<Vec<String>> {
         Box::pin(std::future::ready(Err(PhotosError::unavailable(
             "the photo library has no selection to change",
+        ))))
+    }
+
+    /// Lets the user choose a video of the library, `None` when the user
+    /// cancels ([`pick_video`]); by default there is no such picker. The
+    /// module completes the file's type, name and size in bytes; the
+    /// backend gives its size in pixels.
+    fn pick_video(&self) -> PhotosFuture<Option<PickedVideo>> {
+        Box::pin(std::future::ready(Err(PhotosError::unavailable(
+            "the photo library has no picker of videos",
         ))))
     }
 }
@@ -679,6 +698,25 @@ impl Photos {
             Ok(file) => Ok(PickedImage::new(file)),
             Err(error) => Err(error.to_js()),
         }
+    }
+
+    /// Shows the system's picker with the videos of the user's library and
+    /// resolves with the one the user chose; `null` when the user cancels.
+    /// Needs no access to the library. The bytes of its `file` stay on
+    /// disk, however long the video: show it with
+    /// `<Video src={URL.createObjectURL(video.file)}>`. The file goes once
+    /// the app holds it no longer. Resolves after the picker has closed: a
+    /// video stored only in iCloud is downloaded first, and one in a format
+    /// few devices play (HEVC) is converted. Rejects with
+    /// `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` on Android, the desktops and
+    /// the web, with `ERR_ACCESS_DENIED` when the `picker` capability is not
+    /// granted, and when the video cannot be read (with `ENOSPC` when the
+    /// device has no room for it) or the picker already shows.
+    pub(crate) async fn pick_video(sys: System) -> Result<Option<PickedVideo>, JsError> {
+        granted(&sys)?;
+        crate::photos::pick_video()
+            .await
+            .map_err(|error| error.to_js())
     }
 
     /// Listens to `change`: the photo library changed (a photo added,

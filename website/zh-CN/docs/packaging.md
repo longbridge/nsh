@@ -904,6 +904,7 @@ nsh package --target windows --format msix --sign cert.pfx  # 签名后可在 St
 | `id` | 安装程序的 AppId、开始菜单快捷方式的 AppUserModelID | 用于在任务栏中归组应用的窗口，并在通知中标识应用；相同 id 的新版安装程序会升级已安装的应用。保持不变。 |
 | `name` | `<Name>.exe`、安装目录和开始菜单项 | |
 | `version` | 安装程序的版本和“已安装的应用”中的条目 | 必须是 semver，并且要递增才能[自我更新](./app-updates.md)。 |
+| `windows.publisherDisplayName` | “已安装的应用”条目中的发布者 | 默认为 `name`。[MSIX](#msix) 显示的也是它。 |
 | `icon`（或 `icon.windows`） | 嵌入 `<Name>.exe`，并写为 `nsh\icon.ico` | 在 Windows 上打包：只有 Windows 能嵌入图标（[图标](./packaging.md#icons)）。 |
 
 #### 构建
@@ -1218,7 +1219,7 @@ NSH 在 iOS 上不读取用户默认设置（温度单位取自区域设置）�
 在 `nsh.json` 中（`"icon": "icon.png"`）或通过 `--icon` 提供一张正方形 PNG（最好是 1024×1024）或 SVG。
 打包时，NSH 保持 SVG 的宽高比，将它居中绘制到 1024×1024 的 PNG 上，再生成各平台的图标资源：
 
-- **iOS：** 由 Xcode 的 `actool` 编译进应用的资源目录（`Assets.car`），iOS 所需的各种尺寸都由它生成。
+- **iOS：** 由 Xcode 的 `actool` 编译进应用的资源目录（`Assets.car`），iOS 所需的各种尺寸都由它生成。App Store Connect 要求图标完全不透明且不含 Alpha 通道（ITMS-90717）：面向真机的 `nsh package --target ios` 打包会自动剥离全不透明 PNG/SVG 中未使用的 Alpha 通道（保留色彩空间 chunk），并在图标包含透明像素时直接报错；模拟器打包（`--target ios-simulator`）以及 TSX/Rust 应用的 `nsh run --target ios` 不受限制，继续按原样编译 `ios/Assets.xcassets`。
 - **Android：** 缩放到 192×192，用作启动器图标（`mipmap-xxxhdpi`）；也可以用自适应图标，见下文。
 - **macOS：** 由 `sips` 转换为 `AppIcon.icns`。`nsh run --target macos` 和 `nsh test --target macos` 会在程序坞和应用切换器里显示这张 PNG。
 - **Linux：** 复制为 `<id>.png`，`.desktop` 文件以它作为 `Icon`。
@@ -1295,7 +1296,7 @@ Rust 代码（[nshm](./nshm.md) 或应用自己的代码）调用 `UIApplication
 
 - `foreground`：透明底的 SVG 或正方形 PNG，PNG 最好是 432×432 或更大。
 - `background`：颜色（`"#rrggbb"`、`"#rrggbbaa"`）或一张正方形的 SVG 或 PNG。
-- `monochrome`（可选）：透明底上单色图案的 SVG 或正方形 PNG，Android 13 及以上的主题图标会给它着色。
+- `monochrome`（可选）：透明底上单色图案的 SVG 或正方形 PNG，Android 13 及以上的主题图标会给它着色。它的轮廓也是应用通知在状态栏里的小图标；没有它时，用前景层的轮廓。
 
 只有 `icon.android` 接受这种写法。
 
@@ -1422,7 +1423,7 @@ Rust 应用的包就是它的 runner：用你的 crate 构建，挂载好根组�
 
 ## 查找运行时
 
-Rust 应用构建自己的 runner；机器上有 Cargo 时，TSX 应用打包也会构建自己的 runner。它们用生成工作区的 `runner` profile 构建，即 `release` 加 fat LTO、单个 codegen unit，并去掉符号表：改动后重新链接要几分钟而不是几秒，换来更小的可执行文件。去掉符号表后，打包出的应用的崩溃报告和 `RUST_BACKTRACE` 回溯只显示地址，不显示 Rust 函数名（panic 的消息和源码位置照样写入日志）；需要保留时，打包时设置 `CARGO_PROFILE_RUNNER_STRIP=false`。Android 的 `libnsh.so` 例外：APK 里的是去掉符号表的副本，带符号表的完整库留在 `symbols/<abi>/`，供 `ndk-stack` 和 Play Console 使用（见 [Android](./android.md#打包)）。Rust 应用的开发会话是另一条例外：`nsh run --target android` 每次 Rust 代码改动都要重建它的库，因此链接的是普通 `release`（没有 LTO、多个 codegen unit），产物写入独立的 `android-rust-run/` 目录；本节讲的 `runner` profile 只用于 `nsh package` 要发布的产物。对 TSX 应用，`nsh package` 会在 CLI 旁边查找预构建运行时（发行包中的 `bin/../runtime`）。在 NSH 的源码仓库中，它使用
+Rust 应用在生成工作区的 `runner` profile 中构建自己的 runner：即 `release` 加 fat LTO、单个 codegen unit，并去掉符号表：改动后重新链接要几分钟而不是几秒，换来最小的可执行文件与完整的 release 运行性能。去掉符号表后，打包出的应用的崩溃报告和 `RUST_BACKTRACE` 回溯只显示地址，不显示 Rust 函数名（panic 的消息和源码位置照样写入日志）；需要保留时，打包时设置 `CARGO_PROFILE_RUNNER_STRIP=false`。Android 的 `libnsh.so` 例外：APK 里的是去掉符号表的副本，带符号表的完整库留在 `symbols/<abi>/`，供 `ndk-stack` 和 Play Console 使用（见 [Android](./android.md#打包)）。Rust 应用的开发会话是另一条例外：`nsh run --target android` 每次 Rust 代码改动都要重建它的库，因此链接的是普通 `release`（没有 LTO、多个 codegen unit），产物写入独立的 `android-rust-run/` 目录；本节讲的 `runner` profile 只用于 `nsh package` 要发布的产物。对 TSX 应用，`nsh package` 默认直接使用 CLI 旁边的预构建运行时（发行包中的 `bin/../runtime`，存在 link kit 时会自动秒级重链并裁剪未用到的 `nsh/base` 部分）。在 NSH 的源码仓库中，它使用
 `target/<triple>/<profile>` 和 `target/android/<profile>`，profile 与 CLI 自身一致（debug 版 CLI 使用 debug 版运行时）：用
 `cargo build -p nsh-ios-app --target aarch64-apple-ios-sim`（真机用 `aarch64-apple-ios`）和 `cargo xtask android`
 构建它们（release 版 CLI 需加上 `--release`）；`nsh-macos-app`（在 macOS 上）、`nsh-linux-app`（在 Linux 上）和 `nsh-windows-app`（在 Windows 上）为本机构建，位于 `target/<profile>`（`cargo build -p nsh-macos-app`、`cargo build -p nsh-linux-app`、`cargo build -p nsh-windows-app`）；Web 运行时不论 CLI 的 profile 如何，都以 `web` profile 构建，位于 `target/wasm32-unknown-unknown/web/`。环境变量 `NSH_RUNTIME` 可以让 CLI 改用另一个目录，其结构与发行包的

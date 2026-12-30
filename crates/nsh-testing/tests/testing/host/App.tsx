@@ -1,4 +1,4 @@
-import { mount, signal, Text, View } from "nsh";
+import { Image, mount, openUrl, signal, Text, View } from "nsh";
 import { Window } from "nsh/desktop";
 import { host } from "nsh";
 
@@ -21,6 +21,13 @@ function App() {
       result.set(`threw: ${(e as Error & { code?: string }).code ?? "-"}`);
     }
   };
+  const link = (url: string) => () =>
+    openUrl(url).then(({ opened }) => result.set(`${url} ${opened ? "opened" : "did not open"}`));
+  const prefetch = () =>
+    Image.prefetch("https://example.com/a.png").then(
+      () => result.set("prefetched"),
+      (e: Error & { code?: string }) => result.set(`rejected: ${e} ${e.code ?? "-"}`),
+    );
   return (
     <View>
       <Text>{`available: ${host.available()}`}</Text>
@@ -50,6 +57,27 @@ function App() {
       </View>
       <View onPress={post("other", null)} accessibilityLabel="post other">
         <Text>post other</Text>
+      </View>
+      <View onPress={link("lb://home")} accessibilityLabel="lb home">
+        <Text>lb home</Text>
+      </View>
+      <View onPress={link("lb://quote")} accessibilityLabel="lb quote">
+        <Text>lb quote</Text>
+      </View>
+      <View onPress={link("lb://busy")} accessibilityLabel="lb busy">
+        <Text>lb busy</Text>
+      </View>
+      <View onPress={link("lb://later")} accessibilityLabel="lb later">
+        <Text>lb later</Text>
+      </View>
+      <View onPress={link("lb://fail")} accessibilityLabel="lb fail">
+        <Text>lb fail</Text>
+      </View>
+      <View onPress={link("https://example.com/")} accessibilityLabel="web page">
+        <Text>web page</Text>
+      </View>
+      <View onPress={prefetch} accessibilityLabel="prefetch">
+        <Text>prefetch</Text>
       </View>
       <Text>{`result: ${result()}`}</Text>
       <Text>{`noted: ${JSON.stringify(noted())}`}</Text>

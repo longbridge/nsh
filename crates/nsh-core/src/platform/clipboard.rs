@@ -5,7 +5,11 @@
 //! the `data:` and `file:` URIs they carry, so every backend writes them
 //! the same way.
 
-use crate::{EventPayload, PayloadValue};
+use crate::{
+    EventPayload, PayloadValue,
+    element::ClipboardImage,
+    geometry::{DevicePixels, Size},
+};
 
 /// The largest image a clipboard read gives, in encoded bytes (48 MiB).
 /// Its `data:` URI (a third larger) becomes a JS string the VM's heap holds
@@ -136,6 +140,48 @@ pub fn decode_data_uri(uri: &str) -> Option<(&str, Vec<u8>)> {
         }
     }
     Some((mime, out))
+}
+
+/// The image of `uri` (`Clipboard.writeImage`'s argument), for a clipboard
+/// that keeps it as it is, a test's. `None`, with a warning, when it is not
+/// the base64 `data:` URI of an image, which platforms put on no clipboard
+/// either, or one of a format whose size [`image_size`] does not read (TIFF).
+#[doc(hidden)]
+pub fn kept_image(uri: &str) -> Option<ClipboardImage> {
+    let bytes = decode_data_uri(uri)
+        .filter(|(mime, _)| mime.starts_with("image/"))
+        .map(|(_, bytes)| bytes);
+    let Some(image) = bytes.as_deref().and_then(Image::sniff) else {
+        log::warn!(
+            "Clipboard.writeImage: not a base64 data: URI of a PNG, JPEG, GIF, BMP or WebP image"
+        );
+        return None;
+    };
+    Some(ClipboardImage {
+        url: uri.to_owned(),
+        size: Size::new(
+            DevicePixels(image.width as i32),
+            DevicePixels(image.height as i32),
+        ),
+    })
+}
+
+/// The answer to image read `id` ([`image_answer`]) of a clipboard that holds
+/// `image` as [`kept_image`] gave it; `has_only`: only whether it holds one
+/// was asked.
+#[doc(hidden)]
+pub fn kept_image_answer(id: u32, image: Option<&ClipboardImage>, has_only: bool) -> EventPayload {
+    let mut fields = vec![
+        ("id", PayloadValue::Number(f64::from(id))),
+        ("has", PayloadValue::Bool(image.is_some())),
+    ];
+    if let Some(image) = image.filter(|_| !has_only) {
+        let size = image.size.map(|side| f64::from(side.0));
+        fields.push(("uri", PayloadValue::Str(image.url.clone())));
+        fields.push(("width", PayloadValue::Number(size.width)));
+        fields.push(("height", PayloadValue::Number(size.height)));
+    }
+    EventPayload::Map(fields)
 }
 
 /// The `file:` URL of an absolute path (`/tmp/a b.png` is
@@ -442,6 +488,33 @@ mod tests {
         assert_eq!(image_mime(b"II*\0rest"), Some("image/tiff"));
         assert_eq!(image_size(b"II*\0rest"), None);
         assert!(Image::sniff(b"plain text").is_none());
+    }
+
+    #[test]
+    fn kept_images_are_answered_as_a_platforms() {
+        let uri = data_uri("image/png", PNG);
+        let image = kept_image(&uri).unwrap();
+        let size = Size::new(DevicePixels(3), DevicePixels(2));
+        assert_eq!((&image.url, image.size), (&uri, size));
+        assert_eq!(
+            kept_image_answer(4, Some(&image), false),
+            image_answer(4, true, Image::sniff(PNG))
+        );
+        assert_eq!(
+            kept_image_answer(4, Some(&image), true),
+            image_answer(4, true, None)
+        );
+        assert_eq!(
+            kept_image_answer(4, None, false),
+            image_answer(4, false, None)
+        );
+        for uri in [
+            "https://example.com/a.png",
+            "data:image/png;base64,aGk=",
+            &data_uri("text/plain", PNG),
+        ] {
+            assert_eq!(kept_image(uri), None);
+        }
     }
 
     #[test]

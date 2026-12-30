@@ -117,9 +117,9 @@ impl Columns {
             same_keys &= old == Some(new);
             if let Some(old) = old.filter(|&old| old < self.bases.len()) {
                 next.fitted[new] = self.fitted[old];
-                // A width the user dragged survives; a width the app changed
-                // (its own spec differs) wins.
-                if self.specs[old].width == spec.width {
+                // Giving back the width onColumnResize reported keeps the
+                // column settled. A different width lets it grow again.
+                if self.specs[old].width == spec.width || self.bases[old] == spec.width {
                     next.bases[new] = clamp(spec, self.bases[old]);
                     next.settled[new] = self.settled[old];
                 }
@@ -600,6 +600,10 @@ mod tests {
         let next = c.updated(vec![growing(100.0, 1.0), growing(100.0, 1.0)], Some);
         assert_eq!(next.widths(), [150.0, 250.0]);
         assert!(next.fitted(1) && !next.fitted(0));
+        // The app writes the resized width back into the column.
+        let next = c.updated(vec![growing(150.0, 1.0), growing(100.0, 1.0)], Some);
+        assert_eq!(next.widths(), [150.0, 250.0]);
+        assert!(!next.can_auto_fit(0));
         // A width the app changes grows again from there.
         let next = c.updated(vec![growing(120.0, 1.0), growing(100.0, 1.0)], Some);
         assert_eq!(next.widths(), [210.0, 190.0]);

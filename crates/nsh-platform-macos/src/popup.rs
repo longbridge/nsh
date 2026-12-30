@@ -551,7 +551,11 @@ fn place(popup: &Popup) {
         ),
     );
     let in_window = popup.root.ns().convertRect_toView(area, None);
-    let on_screen = popup.owner.convertRectToScreen(in_window);
+    let on_screen = whole_points(popup.owner.convertRectToScreen(in_window));
+    let area = popup
+        .root
+        .ns()
+        .convertRect_fromView(popup.owner.convertRectFromScreen(on_screen), None);
     if popup.panel.frame() != on_screen {
         popup.panel.setFrame_display(on_screen, true);
     }
@@ -564,6 +568,20 @@ fn place(popup: &Popup) {
     if !holds(&popup.host, &popup.view) {
         popup.host.addSubview(popup.view.ns());
     }
+}
+
+/// The smallest rect of whole points around `rect`. The system places windows
+/// at whole points: a panel asked for half a point would draw its overlay a
+/// pixel away from where layout has it on a 2x display.
+fn whole_points(rect: NSRect) -> NSRect {
+    let (left, bottom) = (rect.origin.x.floor(), rect.origin.y.floor());
+    NSRect::new(
+        NSPoint::new(left, bottom),
+        NSSize::new(
+            (rect.origin.x + rect.size.width).ceil() - left,
+            (rect.origin.y + rect.size.height).ceil() - bottom,
+        ),
+    )
 }
 
 /// Whether `view` is in `host`.
@@ -662,6 +680,11 @@ pub(crate) fn any_open() -> bool {
     OPEN.with_borrow(|o| !o.is_empty())
 }
 
+/// Whether `window` currently owns any open overlay panel.
+pub(crate) fn has_open(window: &NSWindow) -> bool {
+    OPEN.with_borrow(|o| o.iter().any(|p| &*p.owner == window))
+}
+
 /// The overlays of `root` shown in panels, bottom to top: picked before
 /// the root's own views, which they are over.
 pub(crate) fn overlays_of(root: &NshView) -> Vec<NshView> {
@@ -758,9 +781,9 @@ fn key_changed(panel: &NSWindow, resigned: bool) {
     let found = OPEN.with_borrow(|o| {
         o.iter()
             .find(|p| is_panel(&p.panel, panel))
-            .map(|p| (p.surface, p.root_id))
+            .map(|p| (p.surface, p.root_id, p.owner.clone()))
     });
-    if let Some((key, root)) = found
+    if let Some((key, root, owner)) = found
         && let Some(surface) = Surface::with_key(key)
     {
         if !panel.isKeyWindow() {
@@ -772,12 +795,8 @@ fn key_changed(panel: &NSWindow, resigned: bool) {
                 key_resigned(&surface, root);
             }
         }
-        let target = if root == nsh_core::ROOT_ID {
-            crate::window_state::Target::Main
-        } else {
-            crate::window_state::Target::Own(root)
-        };
-        crate::window_state::report(&surface, target);
+        crate::window::report_owner(&owner, false);
+        window_moved(&surface);
     }
 }
 
@@ -855,21 +874,49 @@ pub(crate) fn root_of_window(window: &NSWindow) -> Option<NshView> {
 }
 
 /// `event`'s point in `root`'s coordinates: over `root`'s window, or over
-/// the panel of one of its overlays; `None` over another window.
+/// the panel of one of its overlays (including a panel that closed while
+/// the event was still in flight); `None` over another window.
 pub(crate) fn event_point(root: &NshView, event: &NSEvent) -> Option<NSPoint> {
     let at = event.locationInWindow();
     let window = event.window(MainThreadMarker::from(root.ns()));
     let own = root.ns().window();
     match window {
         Some(w) if own.as_deref() == Some(&*w) => Some(root.ns().convertPoint_fromView(at, None)),
-        Some(w) => OPEN.with_borrow(|o| {
-            o.iter()
-                .find(|p| &p.root == root && is_panel(&p.panel, &w))
-                .map(|p| p.host.convertPoint_fromView(at, None))
-        }),
-        // An event of no window (a monitor's): where the window is.
+        Some(w) => OPEN
+            .with_borrow(|o| {
+                o.iter()
+                    .find(|p| &p.root == root && is_panel(&p.panel, &w))
+                    .map(|p| p.host.convertPoint_fromView(at, None))
+            })
+            .or_else(|| closed_panel_point(root, &w, own.as_deref(), at)),
+        // An event of no window (a monitor's, or a wheel the tests make):
+        // where the window is.
         None => Some(root.ns().convertPoint_fromView(at, None)),
     }
+}
+
+/// Converts a point from a `PopupPanel` belonging to `root` that is no
+/// longer in [`OPEN`] (for example, closed on `mouseDown` before `mouseUp`
+/// arrived, or parked in [`SPARES`]). Never lets callers misinterpret the
+/// panel's local coordinates as points in `root`'s own window.
+fn closed_panel_point(
+    root: &NshView,
+    window: &NSWindow,
+    own: Option<&NSWindow>,
+    at: NSPoint,
+) -> Option<NSPoint> {
+    let host = window.contentView()?.downcast::<PopupHost>().ok()?;
+    if host.root().as_ref() != Some(root) {
+        return None;
+    }
+    Some(match own {
+        Some(own) => {
+            let on_screen = window.convertPointToScreen(at);
+            let in_own = own.convertPointFromScreen(on_screen);
+            root.ns().convertPoint_fromView(in_own, None)
+        }
+        None => host.convertPoint_fromView(at, None),
+    })
 }
 
 /// While panels are open, presses beyond the root views are watched, and
@@ -1529,6 +1576,23 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn a_panel_covers_whole_points() {
+        let rect = |x, y, w, h| NSRect::new(NSPoint::new(x, y), NSSize::new(w, h));
+        assert_eq!(
+            whole_points(rect(50.5, 20.0, 100.0, 40.0)),
+            rect(50.0, 20.0, 101.0, 40.0)
+        );
+        assert_eq!(
+            whole_points(rect(-10.5, -3.25, 8.0, 4.0)),
+            rect(-11.0, -4.0, 9.0, 5.0)
+        );
+        assert_eq!(
+            whole_points(rect(3.0, 4.0, 5.0, 6.0)),
+            rect(3.0, 4.0, 5.0, 6.0)
+        );
+    }
 
     /// A card's `0 12px 32px` shadow (blur reaching 1.5 × 32 = 48) leaves
     /// its overlay by 36 above and 60 below: the panel's room above stays

@@ -5,23 +5,27 @@
 //! all):
 //!
 //! `fps 120/120 frame 1.21/1.10/2.40/3.90 gap 8.33/8.33/8.40/16.70 over 0%
-//! tick 0.40/… drain 0.30/… scroll 0.20/… commits 20 js 0.30/… core 0.50/…
-//! items 42 engine 3% cpu 24% mem 92.4 MB heap 85.0 MB objects
-//! 640000 nodes 6100 ids 8192 gc 2/94.1 auto 0/0.0`: frames shown in the second over
-//! the display's rate, the UI thread's time per shown frame, the gaps
+//! tick 0.40/… drain 0.30/… scroll 0.20/… hop 0.10/… commits 20 js 0.30/…
+//! core 0.50/… items 42 engine 3% cpu 24% mem 92.4 MB heap 85.0 MB objects
+//! 640000 nodes 6100 ids 8192 gc 2/94.1 auto 0/0.0`: frames shown in the
+//! second over the display's rate, the UI thread's time per shown frame, the gaps
 //! between shown frames, the share of frames over one refresh; its phases:
 //! `tick` (native animations on the `Choreographer`), `drain` (applying the
 //! engine's batches, `Mounter.apply`) and `scroll` (scroll views' offsets:
-//! lists, sticky cells, bound values); the engine's commits with their JS
-//! and core time, mount items per commit, the engine thread's busy share,
-//! the process' CPU (percent of one core) and resident memory (milliseconds
-//! as mean/p50/p95/max).
+//! lists, sticky cells, bound values); `hop`, how long the batches waited
+//! between the engine thread handing them over and the UI thread starting
+//! on them (a wait, not work, so not in `frame`: a long `hop` is a UI thread
+//! busy with something else, a long `drain` a batch slow to apply); the
+//! engine's commits with their JS and core time, mount items per commit, the
+//! engine thread's busy share, the process' CPU (percent of one core) and
+//! resident memory (milliseconds as mean/p50/p95/max).
 //!
 //! Java does the UI thread's part while the monitor runs (`NshView`'s
-//! `measuring`): it times that work (`Native.perfWork`) and closes a frame
-//! at every display refresh, a `Choreographer` frame callback of its own
-//! (`Native.perfVsync`): a refresh in which the surface's work changed
-//! something is a shown frame. Nothing is timed while it is off.
+//! `measuring`): it times that work (`Native.perfWork`) and the batches'
+//! wait (`Native.perfHop`), and closes a frame at every display refresh, a
+//! `Choreographer` frame callback of its own (`Native.perfVsync`): a refresh
+//! in which the surface's work changed something is a shown frame. Nothing
+//! is timed while it is off.
 
 use std::{sync::Arc, time::Duration};
 
@@ -53,12 +57,13 @@ impl Work {
     }
 }
 
-/// The phases' samples since the last line.
+/// The phases' samples since the last line, and the batches' waits.
 #[derive(Default)]
 struct Phases {
     tick: Vec<Duration>,
     drain: Vec<Duration>,
     scroll: Vec<Duration>,
+    hop: Vec<Duration>,
 }
 
 /// The monitor of one surface (`Host::fps`), used on the UI thread.
@@ -90,6 +95,12 @@ impl Fps {
         }
     }
 
+    /// The UI thread started on a batch `wait` after the engine thread
+    /// handed it over.
+    pub(crate) fn hopped(&mut self, wait: Duration) {
+        self.phases.hop.push(wait);
+    }
+
     /// The display refreshed, `period` after the one before: closes the
     /// frame, and logs a line once a second.
     pub(crate) fn refreshed(&mut self, period: Duration) {
@@ -104,17 +115,18 @@ impl Fps {
             stat(&mut self.phases.tick),
             stat(&mut self.phases.drain),
             stat(&mut self.phases.scroll),
+            stat(&mut self.phases.hop),
         ];
         log::info!(target: nsh_engine::perf::LOG_TARGET, "{}", line(&self.monitor.snapshot(), &phases));
     }
 }
 
 /// One second's line (see the module documentation).
-fn line(s: &PerfSnapshot, phases: &[Stat; 3]) -> String {
+fn line(s: &PerfSnapshot, phases: &[Stat; 4]) -> String {
     let process = &s.process;
     format!(
-        "fps {:.0}/{:.0} frame {} gap {} over {:.0}% tick {} drain {} scroll {} commits {:.0} js {} core {} \
-         items {:.0} engine {:.0}% cpu {} mem {} {} gc {}/{:.1} auto {}/{:.1}",
+        "fps {:.0}/{:.0} frame {} gap {} over {:.0}% tick {} drain {} scroll {} hop {} commits {:.0} \
+         js {} core {} items {:.0} engine {:.0}% cpu {} mem {} {} gc {}/{:.1} auto {}/{:.1}",
         s.fps,
         s.refresh_rate.unwrap_or(0.0),
         ms(&s.frame),
@@ -123,6 +135,7 @@ fn line(s: &PerfSnapshot, phases: &[Stat; 3]) -> String {
         ms(&phases[0]),
         ms(&phases[1]),
         ms(&phases[2]),
+        ms(&phases[3]),
         s.commits,
         ms(&s.js),
         ms(&s.layout),

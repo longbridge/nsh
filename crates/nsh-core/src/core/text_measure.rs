@@ -674,13 +674,16 @@ pub(super) fn fitted<M: TextEngine>(
         return (Arc::new(t), prepared);
     }
     let own = prepared_of(engine, cache, cx);
+    // Rounding the edges of a box to device pixels can cost it almost a
+    // pixel. The limit below is measured, not rounded, and needs none.
+    let height_slack = Points(FIT_SLACK.0.max(1.0 / cache.pixel_ratio()));
     let (text, alignments, options) = (&cx.text, &cx.alignments, &cx.options);
     let mut prepare = |t: &AttributedText| {
         cache.prepares += 1;
         Rc::new(engine.prepare_with(t, alignments, options))
     };
     let in_box = |all: Size<Points>| {
-        all.height <= size.height + FIT_SLACK && all.width <= size.width + FIT_SLACK
+        all.height <= size.height + height_slack && all.width <= size.width + FIT_SLACK
     };
 
     // Without its limit, the text must be no taller than with it (nothing
@@ -1943,6 +1946,10 @@ pub(super) fn narrower_lines<M: TextEngine>(
     // Lines past the clamp are cut where they break at the box's width;
     // narrowing never adds a line, so a text within its clamp stays uncut.
     if clamp > 0 && lines > clamp {
+        return None;
+    }
+    // No lines once the engine stops (`UiScaled::set_stop_flag`).
+    if lines < 2 {
         return None;
     }
     let (mut lo, mut hi) = (width * ((lines - 1) as f32 / lines as f32), width);
