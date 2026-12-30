@@ -467,30 +467,43 @@ fn starts_variable(raw: &str, rest: &str) -> bool {
     if !(next.is_ascii_alphabetic() || matches!(next, '_' | '(')) {
         return false;
     }
-    let mut before = raw.chars().rev();
-    // A sign on its own is a formula (`$=$`).
-    let (Some(last), Some(previous)) = (before.next(), before.next()) else {
+    let Some(last) = raw.chars().next_back() else {
         return false;
     };
-    let open = match last {
-        '"' | '`' | '/' | ':' | ';' | ',' | '.' | '?' | '@' | '=' | '<' | '>' | '&' | '#' | '~'
-        | '(' | '[' | '{' | '_' => true,
-        // Not a superscript's (`C^*`, `H^+`).
-        '+' | '-' | '*' => !matches!(previous, '^' | '_'),
+    let before = &raw[..raw.len() - last.len_utf8()];
+    // Signs alone (`$=$`, `$:=$`) and an escaped one (`$\#$`) are formulas.
+    if before.ends_with('\\') || raw.bytes().all(|b| b.is_ascii_punctuation()) {
+        return false;
+    }
+    match last {
+        '"' | '`' | '/' | '@' | '=' | '<' | '>' | '&' | '#' | '~' | '(' | '[' | '{' | '_' => true,
+        // Not the end of a sentence in the formula (`$x=1.$Then`).
+        '.' | ',' | ':' | ';' | '?' => {
+            !before.contains(|c: char| c.is_whitespace() || matches!(c, '=' | '\\'))
+        }
+        // Not `$p-$adic`, `$C^*$algebra` or `$H^+$ion`.
+        '+' | '-' | '*' => variable_name(before) == Some(before.len()),
         // Not a prime (`f'`).
-        '\'' => !(previous.is_alphanumeric() || matches!(previous, '\'' | ')' | '}')),
-        _ => false,
-    };
-    // An environment variable's name, longer than one letter.
-    let named = |s: &str| {
-        let name = s
-            .split(|c: char| !(c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'))
-            .next()
-            .unwrap_or_default();
-        (name.len() > 1).then_some(name.len())
-    };
-    open || (next == '(' && raw.starts_with('('))
-        || (named(raw) == Some(raw.len()) && named(rest).is_some())
+        '\'' => !before.ends_with(|c: char| c.is_alphanumeric() || matches!(c, '\'' | ')' | '}')),
+        // Not `$(0,1)$(open)` or `$(n)$(see below)`.
+        ')' if next == '(' => raw.strip_prefix('(').is_some_and(|command| {
+            let word = command
+                .split(|c: char| !(c.is_ascii_lowercase() || c.is_ascii_digit()))
+                .next()
+                .unwrap_or_default();
+            word.len() > 1 && command[word.len()..].starts_with([')', ' ', '-', '_'])
+        }),
+        _ => variable_name(raw) == Some(raw.len()) && variable_name(rest).is_some(),
+    }
+}
+
+/// The length of the environment variable's name `s` starts with, longer
+/// than one letter.
+fn variable_name(s: &str) -> Option<usize> {
+    let end = s
+        .find(|c: char| !(c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'))
+        .unwrap_or(s.len());
+    (end > 1).then_some(end)
 }
 
 fn with_escaped_dollars(base: &str, escaped_dollars: &[usize]) -> String {
