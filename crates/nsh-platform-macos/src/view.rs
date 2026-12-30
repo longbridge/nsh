@@ -3621,19 +3621,11 @@ impl std::ops::Deref for NshView {
 }
 
 /// The marker used to allocate a content layer's delegate. In production it
-/// comes from the main-thread view; unit tests run on libtest workers, where
-/// the delegate (a plain `NSObject` subclass) and its detached `CALayer` are
-/// still thread-confined and safe to allocate.
+/// comes from the main-thread view; unit tests run on libtest's threads
+/// ([`crate::test_appkit`]).
 fn content_delegate_mtm(_view: &ViewObj) -> MainThreadMarker {
     #[cfg(test)]
-    {
-        if let Some(mtm) = MainThreadMarker::new() {
-            return mtm;
-        }
-        // SAFETY: the marker is used only to allocate `Drawer`, an NSObject
-        // subclass, and never to touch `view` or a shared AppKit object.
-        unsafe { MainThreadMarker::new_unchecked() }
-    }
+    return crate::test_appkit::marker();
     #[cfg(not(test))]
     MainThreadMarker::from(_view)
 }
@@ -3778,6 +3770,8 @@ impl NshView {
     }
 
     fn new_with(mtm: MainThreadMarker, id: NodeId, kind: ViewKind, lazy: bool) -> Self {
+        #[cfg(test)]
+        crate::test_appkit::assert_locked();
         let obj = mtm.alloc::<ViewObj>().set_ivars(Ivars::new(id, kind, lazy));
         // SAFETY: NSView's designated initializer.
         let obj: Retained<ViewObj> = unsafe { msg_send![super(obj), initWithFrame: NSRect::ZERO] };
@@ -7407,8 +7401,8 @@ mod tests {
     fn deleted_leaf_texts_are_reused_as_new() {
         use nsh_core::prelude::px;
         crate::access::forget_asked();
-        // SAFETY: detached views, on this thread alone.
-        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let _appkit = crate::test_appkit::lock();
+        let mtm = crate::test_appkit::marker();
         let row = NshView::mounted(mtm, 1, ViewKind::View);
         let texts: Vec<NshView> = (2..6)
             .map(|id| {
@@ -7452,8 +7446,8 @@ mod tests {
 
     #[test]
     fn a_leaf_that_is_a_view_again_shows_the_background_it_got_meanwhile() {
-        // SAFETY: the views are in no window, and this test alone uses them.
-        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let _appkit = crate::test_appkit::lock();
+        let mtm = crate::test_appkit::marker();
         let shown = |v: &NshView| {
             let color = v.ns().layer().and_then(|l| l.backgroundColor());
             color.expect("a background")
