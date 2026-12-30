@@ -1996,13 +1996,7 @@ where
         }
     }
     let mut n = view.node(node);
-    if n.marks & mark::FLEX_FRACTION != 0 {
-        if let Some(output) = flex_fraction_layout(view, node, inputs, vertical) {
-            return output;
-        }
-        n = view.node(node);
-    }
-    let (known, available) = if vertical {
+    let (known, mut available) = if vertical {
         (
             inputs.known_dimensions.height,
             inputs.available_space.height,
@@ -2010,6 +2004,20 @@ where
     } else {
         (inputs.known_dimensions.width, inputs.available_space.width)
     };
+    // A marked container's main size, where not known, comes from its items'
+    // largest flex fraction. Checked behind `known`, so a container of a
+    // known size pays nothing for the mark.
+    if known.is_none() && n.marks & mark::FLEX_FRACTION != 0 {
+        if let Some(output) = flex_fraction_layout(view, node, &mut inputs, vertical) {
+            return output;
+        }
+        n = view.node(node);
+        available = if vertical {
+            inputs.available_space.height
+        } else {
+            inputs.available_space.width
+        };
+    }
     let (mut grows, mut limited, mut understated) = (false, false, false);
     if known.is_none()
         && matches!(available, AvailableSpace::Definite(_))
@@ -2095,30 +2103,23 @@ where
     flexbox(view, node, inputs)
 }
 
-/// Lays a marked container out at its [`flex_fraction_size`] where its main
-/// size is not known yet and it has one. Out of line, with all it reads
-/// here: only the few marked containers come here, and the layout of every
-/// other one would pay for its frame and what it keeps across the call.
+/// Lays a marked container whose main size is not known yet out at its
+/// [`flex_fraction_size`] where it has one, `inputs` given that size. Out of
+/// line, with all it reads here: only the few marked containers come here,
+/// and the layout of every other one would pay for its frame and what it
+/// keeps across the call (so the caller reads `inputs` again after it).
 #[cold]
 #[inline(never)]
 fn flex_fraction_layout<C, M>(
     view: &mut View<'_, C, M>,
     node: NodeId,
-    mut inputs: LayoutInput,
+    inputs: &mut LayoutInput,
     vertical: bool,
 ) -> Option<LayoutOutput>
 where
     M: FnMut(LayoutInput, NodeId, Option<&mut C>, &Style, Aligned) -> LayoutOutput,
 {
-    let known = if vertical {
-        inputs.known_dimensions.height
-    } else {
-        inputs.known_dimensions.width
-    };
-    if known.is_some() {
-        return None;
-    }
-    let size = flex_fraction_size(view, node, &inputs, vertical)?;
+    let size = flex_fraction_size(view, node, inputs, vertical)?;
     if vertical {
         inputs.known_dimensions.height = Some(size);
         // Percentages have nothing to be of in a height the content gives.
@@ -2127,7 +2128,7 @@ where
         inputs.known_dimensions.width = Some(size);
         inputs.known_dimensions_are_definite.width = true;
     }
-    Some(flexbox(view, node, inputs))
+    Some(flexbox(view, node, *inputs))
 }
 
 /// The main size of a flex container marked to size it from its items'
