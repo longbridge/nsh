@@ -196,6 +196,31 @@ fn inline_rem_follows_beside_a_current_color_and_in_capitals() {
     assert_eq!(a, b);
 }
 
+/// A `rem` inside a transform, a gradient or a clip path of an inline style.
+#[test]
+fn inline_rem_inside_a_value_follows() {
+    use StyleValue::Str;
+    for (key, rem, points) in [
+        ("transform", "translateX(1rem)", "translateX(20px)"),
+        ("clipPath", "inset(1rem)", "inset(20px)"),
+        (
+            "backgroundImage",
+            "linear-gradient(#ff0000 1rem, #0000ff 2rem)",
+            "linear-gradient(#ff0000 20px, #0000ff 40px)",
+        ),
+    ] {
+        let mut c = core();
+        views(&mut c, &[(2, ROOT_ID, ""), (3, ROOT_ID, "")]);
+        let ops = [(2, rem), (3, points)].map(|(id, v)| style_op(id, &[(key, Str(v))]));
+        apply(&mut c, ops.into());
+        c.commit().unwrap();
+        c.set_tokens(sized(20.0));
+        c.commit().unwrap();
+        let [a, b] = [2, 3].map(|id| c.nodes[c.key(id).unwrap() as usize].view_style.clone());
+        assert_eq!(a, b, "{key}");
+    }
+}
+
 #[test]
 fn a_theme_without_a_base_font_size_keeps_it() {
     let mut c = core();
