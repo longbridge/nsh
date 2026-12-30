@@ -349,19 +349,7 @@ impl DevSession {
     }
 
     fn watch_until(&self, mut stop: impl FnMut() -> anyhow::Result<bool>) -> anyhow::Result<()> {
-        // The app's Rust code: a change builds the app's hosts again. It is
-        // watched since before they were built.
-        let rust = crate::rust_app::current();
-        let (tx, rx, _rust_watcher) = match &rust {
-            Some(app) => {
-                let watch = app.take_watch()?;
-                (watch.sender, watch.events, Some(watch.watcher))
-            }
-            None => {
-                let (tx, rx) = mpsc::channel();
-                (tx, rx, None)
-            }
-        };
+        let (tx, rx) = mpsc::channel();
         let mut watcher =
             notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
                 if let Ok(event) = event {
@@ -370,6 +358,13 @@ impl DevSession {
             })?;
         watcher.watch(&self.src_dir, RecursiveMode::Recursive)?;
         ui::debug(format!("watching {}", ui::path(&self.src_dir)));
+        // The app's Rust code: a change builds the app's hosts again.
+        let rust = crate::rust_app::current();
+        for dir in rust.iter().flat_map(|app| app.watched()) {
+            if !dir.starts_with(&self.src_dir) {
+                watcher.watch(dir, RecursiveMode::Recursive)?;
+            }
+        }
         let mut imported_dirs = HashSet::new();
         if self.app_dir != self.src_dir && imported_dirs.insert(self.app_dir.clone()) {
             watcher.watch(&self.app_dir, RecursiveMode::NonRecursive)?;
@@ -377,6 +372,9 @@ impl DevSession {
         }
         self.watch_imports(&mut watcher, &mut imported_dirs)?;
         let mut changes = Changes::default();
+        if rust.as_ref().is_some_and(|app| app.edited_in_build()) {
+            changes.rust(Instant::now());
+        }
         loop {
             if ui::stop_requested() || stop()? {
                 return Ok(());

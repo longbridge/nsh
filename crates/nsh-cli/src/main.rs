@@ -1665,7 +1665,7 @@ fn run(mut command: Command) -> anyhow::Result<ExitCode> {
         module_meta::clear_cache();
         rust_app::clear_metadata_cache();
         if watches {
-            app.watch_build()?;
+            app.before_build();
         }
         if needs_describe {
             match app.describe_with(describe_host) {
