@@ -2595,3 +2595,24 @@ fn svg_text_of_tiny_documents_is_not_walked() {
     }
     assert!(seen.iter().all(|seen| *seen > 2), "{seen:?}");
 }
+
+/// Text is told from other bytes wherever the first one is that is not ASCII.
+#[test]
+fn svg_utf8_is_told_wherever_it_is() {
+    for before in (0..20).chain(240..270).chain(500..520) {
+        for middle in [
+            &b""[..],
+            "\u{e9}".as_bytes(),
+            "\u{1f600}".as_bytes(),
+            b"\xff",
+            b"\xc3",
+            b"\x80",
+        ] {
+            for after in [0, 1, 255, 256, 300] {
+                let bytes = [&vec![b' '; before][..], middle, &vec![b'a'; after]].concat();
+                let expected = std::str::from_utf8(&bytes).is_ok();
+                assert_eq!(is_utf8(&bytes), expected, "{before} {middle:?} {after}");
+            }
+        }
+    }
+}

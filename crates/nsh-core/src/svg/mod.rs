@@ -458,23 +458,29 @@ fn text_of(bytes: &[u8]) -> Result<Cow<'_, str>, Error> {
     if bytes.len() > MAX_BYTES {
         return Err(Error::TooLarge);
     }
-    if is_ascii(bytes) {
-        // SAFETY: ASCII is UTF-8.
-        return Ok(Cow::Borrowed(unsafe {
-            std::str::from_utf8_unchecked(bytes)
-        }));
+    if !is_utf8(bytes) {
+        return Err(Error::Invalid("not UTF-8".into()));
     }
-    std::str::from_utf8(bytes)
-        .map(Cow::Borrowed)
-        .map_err(|_| Error::Invalid("not UTF-8".into()))
+    // SAFETY: it was just looked at.
+    Ok(Cow::Borrowed(unsafe {
+        std::str::from_utf8_unchecked(bytes)
+    }))
 }
 
-/// Whether `bytes` are ASCII, as nearly all pictures are. The compiler makes this
-/// several times as fast as what the standard library has.
-fn is_ascii(bytes: &[u8]) -> bool {
-    let (lots, rest) = bytes.as_chunks::<256>();
+/// Whether `bytes` are UTF-8. Nearly all pictures are ASCII, which the compiler makes
+/// this tell several times as fast as what the standard library has: that only looks
+/// at what follows.
+fn is_utf8(bytes: &[u8]) -> bool {
+    const LOT: usize = 256;
+
     let is_ascii = |bytes: &[u8]| bytes.iter().fold(0, |all, byte| all | byte) < 0x80;
-    lots.iter().all(|lot| is_ascii(lot)) && is_ascii(rest)
+    let mut rest = bytes;
+    while let Some((lot, after)) = rest.split_first_chunk::<LOT>()
+        && is_ascii(lot)
+    {
+        rest = after;
+    }
+    (rest.len() < LOT && is_ascii(rest)) || std::str::from_utf8(rest).is_ok()
 }
 
 #[cfg(test)]
