@@ -11,6 +11,7 @@ use std::{
     io::{self, Read as _, Write as _},
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    time::{Duration, Instant},
 };
 
 use nsh_package::VerifiedPackage;
@@ -373,17 +374,27 @@ fn all_hold(files: &[(PathBuf, &[u8])]) -> bool {
 /// replaced, never written through, and a process reading a file sees one of
 /// its versions whole. What a failure leaves is not marked.
 pub(crate) fn write(dir: &Path, package: &VerifiedPackage) -> Result<(), String> {
-    const TRIES: usize = 3;
+    const TRIES: usize = 20;
+    /// Enough for whatever is in the way for a moment only.
+    const LEAST_TRIES: usize = 3;
+    /// A large package is not written again and again to a full disk.
+    const LONGEST: Duration = Duration::from_secs(2);
 
-    let mut result = Ok(());
-    for _ in 0..TRIES {
-        result = write_once(dir, package);
+    let started = Instant::now();
+    let mut tries = 0;
+    loop {
+        let result = write_once(dir, package);
         // Another process writing the same may have been in the way.
         if result.is_ok() || intact(dir, &["assets"], package) {
             return Ok(());
         }
+        tries += 1;
+        if tries == TRIES || (tries >= LEAST_TRIES && started.elapsed() >= LONGEST) {
+            return result;
+        }
+        // Windows renames and replaces nothing that another process has open.
+        std::thread::sleep(Duration::from_millis(10));
     }
-    result
 }
 
 /// All assets are written here first when there are none yet.
