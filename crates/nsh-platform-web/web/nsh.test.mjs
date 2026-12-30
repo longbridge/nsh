@@ -14262,6 +14262,68 @@ test("a value is aria-value* on a range widget only", () => {
   assert.equal(slider.attrs.get("aria-valuemin"), "0");
   assert.equal(slider.attrs.get("aria-valuemax"), "100");
   assert.equal(slider.attrs.get("aria-valuetext"), "40 percent");
+  // A splitter maps to ARIA separator, keeps range attributes and orientation,
+  // and defaults aria-valuenow to 0 only while focusable without a value.
+  const splitter = element({
+    role: "splitter",
+    label: "Resize sidebar",
+    orientation: "vertical",
+    value: [100, 200, 150, null],
+  });
+  player.updateAria(splitter);
+  assert.equal(splitter.attrs.get("role"), "separator");
+  assert.equal(splitter.attrs.get("aria-label"), "Resize sidebar");
+  assert.equal(splitter.attrs.get("aria-orientation"), "vertical");
+  assert.equal(splitter.attrs.get("aria-valuemin"), "100");
+  assert.equal(splitter.attrs.get("aria-valuemax"), "200");
+  assert.equal(splitter.attrs.get("aria-valuenow"), "150");
+});
+
+test("focusable splitter without a value defaults aria-valuenow to 0 and clears it when unfocusable", () => {
+  const { player } = fakePlayer();
+  const attrs = new Map();
+  const listeners = new Map();
+  const el = {
+    _id: 2,
+    _kind: "view",
+    _props: { role: "splitter", label: "Resize", orientation: "vertical", focusable: true },
+    _frame: [0, 0, 8, 200],
+    attrs,
+    parentNode: null,
+    get tabIndex() {
+      return attrs.has("tabindex") ? Number(attrs.get("tabindex")) : -1;
+    },
+    set tabIndex(v) {
+      attrs.set("tabindex", String(v));
+    },
+    getAttribute: (name) => attrs.get(name) ?? null,
+    hasAttribute: (name) => attrs.has(name),
+    setAttribute: (name, value) => attrs.set(name, String(value)),
+    removeAttribute: (name) => attrs.delete(name),
+    addEventListener: (name, fn) => listeners.set(name, fn),
+    blur() {},
+  };
+  const prevDoc = globalThis.document;
+  globalThis.document = { activeElement: null };
+  try {
+    player.updateFocusable(el);
+    assert.equal(attrs.get("role"), "separator");
+    assert.equal(attrs.get("tabindex"), "0");
+    assert.equal(attrs.get("aria-orientation"), "vertical");
+    assert.equal(attrs.get("aria-valuenow"), "0");
+    // Explicit numeric value overrides the fallback.
+    el._props.value = [50, 300, 120, null];
+    player.updateFocusable(el);
+    assert.equal(attrs.get("aria-valuenow"), "120");
+    // Non-focusable separator without a value omits aria-valuenow.
+    el._props.value = null;
+    el._props.focusable = false;
+    player.updateFocusable(el);
+    assert.equal(attrs.has("tabindex"), false);
+    assert.equal(attrs.has("aria-valuenow"), false);
+  } finally {
+    globalThis.document = prevDoc;
+  }
 });
 
 /** A player and a fake DOM for a value that describes its view: views with

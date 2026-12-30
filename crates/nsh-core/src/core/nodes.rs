@@ -172,6 +172,7 @@ impl<M: TextEngine> Core<M> {
                         | R::Combobox
                         | R::Adjustable
                         | R::Spinbutton
+                        | R::Splitter
                 )
             })
     }

@@ -1922,11 +1922,14 @@ fn view_props(e: &mut Encoded, p: &ViewProps) {
     // Beside the accessibility state's: that one is also set by an
     // `accessibilityState` alone, which keeps no focus from an input.
     e.bool(p.disabled);
-    // A slider's thumb, dragged sideways: `Box.java` `keepsEdgeSwipe`.
+    // A slider's thumb or a vertical splitter bar, dragged sideways:
+    // `Box.java` `keepsEdgeSwipe`.
     e.bool(
-        a.role == AccessibilityRole::Adjustable
-            && a.orientation == Some(nsh_core::geometry::Axis::Horizontal)
-            && !p.disabled,
+        !p.disabled
+            && ((a.role == AccessibilityRole::Adjustable
+                && a.orientation == Some(nsh_core::geometry::Axis::Horizontal))
+                || (a.role == AccessibilityRole::Splitter
+                    && a.orientation == Some(nsh_core::geometry::Axis::Vertical))),
     );
     e.bool(p.selectable_view);
     e.bool(p.continues_text);
@@ -2025,6 +2028,7 @@ fn role_index(role: AccessibilityRole) -> i32 {
         Textbox => 45,
         TabPanel => 46,
         Status => 47,
+        Splitter => 48,
     }
 }
 
@@ -2530,6 +2534,15 @@ mod tests {
         assert_eq!(
             role_index(AccessibilityRole::Status),
             role_index(AccessibilityRole::TabPanel) + 1
+        );
+    }
+
+    /// A splitter follows the roles `A11y.java` already names.
+    #[test]
+    fn a_splitter_follows_the_roles_a11y_java_names() {
+        assert_eq!(
+            role_index(AccessibilityRole::Splitter),
+            role_index(AccessibilityRole::Status) + 1
         );
     }
 
@@ -3137,12 +3150,20 @@ mod tests {
             let ints = encoded.bytes.as_chunks::<4>().0;
             i32::from_le_bytes(ints[ints.len() - 10])
         };
-        let (slider, tabs) = (AccessibilityRole::Adjustable, AccessibilityRole::Tablist);
+        let (slider, splitter, tabs) = (
+            AccessibilityRole::Adjustable,
+            AccessibilityRole::Splitter,
+            AccessibilityRole::Tablist,
+        );
         let (sideways, upright) = (Some(Axis::Horizontal), Some(Axis::Vertical));
         assert_eq!(encoded(slider, sideways, false), 1);
         assert_eq!(encoded(slider, sideways, true), 0);
         assert_eq!(encoded(slider, upright, false), 0);
         assert_eq!(encoded(slider, None, false), 0);
+        assert_eq!(encoded(splitter, upright, false), 1);
+        assert_eq!(encoded(splitter, upright, true), 0);
+        assert_eq!(encoded(splitter, sideways, false), 0);
+        assert_eq!(encoded(splitter, None, false), 0);
         assert_eq!(encoded(tabs, sideways, false), 0);
     }
 

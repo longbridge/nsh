@@ -1065,6 +1065,7 @@ fn role_for(a: &Accessibility, kind: ViewKind, pressable: bool) -> Gtk {
         Role::Dialog => Gtk::Dialog,
         Role::AlertDialog => Gtk::AlertDialog,
         Role::TabPanel => Gtk::TabPanel,
+        Role::Splitter => Gtk::Separator,
     }
 }
 
@@ -1072,7 +1073,12 @@ fn role_for(a: &Accessibility, kind: ViewKind, pressable: bool) -> Gtk {
 fn is_range(role: Gtk) -> bool {
     matches!(
         role,
-        Gtk::Slider | Gtk::ProgressBar | Gtk::SpinButton | Gtk::Scrollbar | Gtk::Meter
+        Gtk::Slider
+            | Gtk::ProgressBar
+            | Gtk::SpinButton
+            | Gtk::Scrollbar
+            | Gtk::Meter
+            | Gtk::Separator
     )
 }
 
@@ -2990,6 +2996,7 @@ mod tests {
             (Role::Dialog, Gtk::Dialog),
             (Role::AlertDialog, Gtk::AlertDialog),
             (Role::TabPanel, Gtk::TabPanel),
+            (Role::Splitter, Gtk::Separator),
         ] {
             assert_eq!(
                 role_for(&with_role(role), ViewKind::View, false),
@@ -2997,6 +3004,7 @@ mod tests {
                 "{role:?}"
             );
         }
+        assert!(is_range(Gtk::Separator));
     }
 
     /// A button's pressed state is GTK's `Pressed`; a level is kept.

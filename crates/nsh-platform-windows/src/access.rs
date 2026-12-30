@@ -216,6 +216,9 @@ pub(crate) enum Control {
     /// A pane read as "tab panel" (ARIA's `tabpanel`, a pane in browsers
     /// and AccessKit).
     TabPanel,
+    /// `UIA_ThumbControlTypeId` read as "splitter" (W3C Core-AAM 1.2 for
+    /// focusable ARIA `separator`).
+    Splitter,
 }
 
 impl Control {
@@ -253,7 +256,11 @@ impl Control {
     fn is_range(self) -> bool {
         matches!(
             self,
-            Control::Slider | Control::ProgressBar | Control::Spinner | Control::ScrollBar
+            Control::Slider
+                | Control::ProgressBar
+                | Control::Spinner
+                | Control::ScrollBar
+                | Control::Splitter
         )
     }
 
@@ -266,6 +273,7 @@ impl Control {
                 | Control::Edit
                 | Control::SearchBox
                 | Control::Slider
+                | Control::Splitter
                 | Control::CheckBox
                 | Control::ComboBox
                 | Control::MenuItem
@@ -292,6 +300,7 @@ impl Control {
             Control::Dialog => "dialog",
             Control::AlertDialog => "alert dialog",
             Control::TabPanel => "tab panel",
+            Control::Splitter => "splitter",
             _ => return None,
         })
     }
@@ -395,6 +404,7 @@ pub(crate) fn control_for(a: &Accessibility, kind: ViewKind, pressable: bool) ->
         Role::Dialog => Control::Dialog,
         Role::AlertDialog => Control::AlertDialog,
         Role::TabPanel => Control::TabPanel,
+        Role::Splitter => Control::Splitter,
     })
 }
 
@@ -2492,12 +2502,16 @@ mod tests {
             (Role::Dialog, Control::Dialog),
             (Role::AlertDialog, Control::AlertDialog),
             (Role::TabPanel, Control::TabPanel),
+            (Role::Splitter, Control::Splitter),
         ] {
             assert_eq!(
                 control_for(&with_role(role), ViewKind::View, false),
                 Some(control)
             );
         }
+        assert!(Control::Splitter.is_range());
+        assert!(Control::Splitter.focusable());
+        assert_eq!(Control::Splitter.localized(), Some("splitter"));
         let toggle = Accessibility {
             role: Role::Button,
             state: AccessibilityState {
