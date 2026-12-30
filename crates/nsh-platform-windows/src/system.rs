@@ -594,7 +594,7 @@ fn update(surface: &Surface, settings: Settings) {
     }
     env.os_version = os_version();
     env.safe_area = Edges::default();
-    env.keyboard_height = px(0.0);
+    env.keyboard_height = px(surface.touch_keyboard.height());
     env.lifecycle = lifecycle(surface, env.lifecycle);
     env.network = crate::network::current();
     surface.set_environment(env);
