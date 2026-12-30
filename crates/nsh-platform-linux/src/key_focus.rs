@@ -3581,7 +3581,9 @@ mod tests {
                     apply(&surface, &[MountItem::Directions(directions)]);
                 }
                 if overlay {
-                    props(&surface, 7, |props| props.tab_after = Some(2));
+                    props(&surface, 7, |props| {
+                        props.tab_after = Some(nsh_core::TabAfter::View(2));
+                    });
                 }
                 let window = show(&surface);
                 let first = view(&surface, 4);

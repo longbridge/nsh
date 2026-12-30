@@ -69,6 +69,8 @@ mod surface;
 #[cfg(feature = "dev")]
 mod synth;
 mod system;
+#[cfg(test)]
+mod test_appkit;
 mod text;
 mod text_input;
 mod transition;

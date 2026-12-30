@@ -91,8 +91,10 @@ pub(crate) fn strict_equal(a: JsIn<'_>, b: JsIn<'_>) -> bool {
 /// by their time, regular expressions by source and flags, maps and sets by
 /// their entries (in any order), `ArrayBuffer`s, typed arrays and
 /// `DataView`s by their bytes, errors by name and message (and their own
-/// properties); functions only by identity. Classes are not compared: an
-/// instance equals a plain object with its properties.
+/// properties); a `URL` by its `href`, and `URLSearchParams`, `Headers`
+/// and `FormData` by their entries in order, each only with its own kind;
+/// functions only by identity. Other classes are not compared: an instance
+/// equals a plain object with its properties.
 pub(crate) fn equals(a: JsIn<'_>, b: JsIn<'_>) -> Result<bool, PropError> {
     Equality::new(false, false).eq(a, b)
 }
@@ -329,6 +331,10 @@ impl<'a> Equality<'a> {
         let mut keys = a.keys()?;
         let mut seen: HashSet<String> = keys.iter().cloned().collect();
         keys.extend(b.keys()?.into_iter().filter(|k| seen.insert(k.clone())));
+        // Only here, so that objects with properties cost no more.
+        if keys.is_empty() {
+            return self.eq_held(a, b);
+        }
         for key in keys {
             if let Some(limit) = skip_indices_below
                 && key
@@ -344,6 +350,45 @@ impl<'a> Equality<'a> {
             if !eq {
                 return Ok(false);
             }
+        }
+        Ok(true)
+    }
+
+    /// What `a` and `b`, neither with a property of its own, hold beside
+    /// them: nothing, unless one is a web object ([`web_object`]).
+    fn eq_held(&mut self, a: JsIn<'a>, b: JsIn<'a>) -> Result<bool, PropError> {
+        let (name_a, name_b) = (web_object(a), web_object(b));
+        if name_a != name_b {
+            self.record();
+            return Ok(false);
+        }
+        let Some(name) = name_a else {
+            return Ok(true);
+        };
+        if name == "URL" {
+            let (x, y) = (a.field("href")?, b.field("href")?);
+            self.path.push(PathSegment::Prop("href".into()));
+            let eq = self.eq(x.get(), y.get())?;
+            self.path.pop();
+            return Ok(eq);
+        }
+        let (Some(xs), Some(ys)) = (a.iterate()?, b.iterate()?) else {
+            self.record();
+            return Ok(false);
+        };
+        for (i, (x, y)) in xs.iter().zip(&ys).enumerate() {
+            self.path.push(PathSegment::Index(i));
+            let eq = self.eq(x.get(), y.get())?;
+            self.path.pop();
+            if !eq {
+                return Ok(false);
+            }
+        }
+        if xs.len() != ys.len() {
+            self.path.push(PathSegment::Index(xs.len().min(ys.len())));
+            self.record();
+            self.path.pop();
+            return Ok(false);
         }
         Ok(true)
     }
@@ -412,7 +457,12 @@ impl<'a> Equality<'a> {
             self.record();
             return Ok(false);
         }
-        for key in subset.keys()? {
+        let keys = subset.keys()?;
+        // A web object as the subset is matched whole.
+        if keys.is_empty() && web_object(subset).is_some() {
+            return self.eq_properties(value, subset, None);
+        }
+        for key in keys {
             let (got, want) = (value.field(&key)?, subset.field(&key)?);
             let present = got.get().kind() != JsKind::Undefined || value.keys()?.contains(&key);
             self.path.push(PathSegment::Prop(key));
@@ -428,6 +478,23 @@ impl<'a> Equality<'a> {
             }
         }
         Ok(true)
+    }
+}
+
+/// The name of the web object `v` is, when what it holds is in none of its
+/// properties: compared and shown by it.
+fn web_object(v: JsIn<'_>) -> Option<&'static str> {
+    if v.class() != Some(JsClass::Object) {
+        return None;
+    }
+    // The host names an instance of its native classes; a plain object, or
+    // one that only calls itself so, is "an object".
+    match v.describe().as_str() {
+        "a URL" => Some("URL"),
+        "a URLSearchParams" => Some("URLSearchParams"),
+        "a Headers" => Some("Headers"),
+        "a FormData" => Some("FormData"),
+        _ => None,
     }
 }
 
@@ -583,6 +650,24 @@ impl<'a> Shower<'a> {
 
     fn write_object(&mut self, v: JsIn<'a>, out: &mut String) {
         let field = |key: &str| v.field(key).ok().and_then(|f| f.get().as_string());
+        if let Some(name) = web_object(v) {
+            out.push_str(name);
+            out.push(' ');
+            if name == "URL" {
+                out.push_str(&quoted(&field("href").unwrap_or_default()));
+                return;
+            }
+            out.push('[');
+            let entries = v.iterate().ok().flatten().unwrap_or_default();
+            for (i, entry) in entries.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                self.write(entry.get(), out);
+            }
+            out.push(']');
+            return;
+        }
         match v.class().unwrap_or(JsClass::Object) {
             JsClass::Array => {
                 let len = v.array_len().ok().flatten().unwrap_or(0);
@@ -721,6 +806,48 @@ mod tests {
         if let Err(e) = host.eval_source(&source) {
             panic!("{}", e.message);
         }
+    }
+
+    #[test]
+    fn web_objects_compare_by_what_they_hold() {
+        run(r#"
+            const url = (s) => new URL(s);
+            expect(url("https://a.test/x?q=1")).toEqual(url("https://a.test/x?q=1"));
+            expect(url("https://a.test/x")).not.toEqual(url("https://a.test/y"));
+            expect(url("https://a.test/")).not.toEqual({});
+            expect({}).not.toEqual(url("https://a.test/"));
+            expect({ to: url("https://a.test/x") }).not.toMatchObject({ to: url("https://b.test/x") });
+            expect({ to: url("https://a.test/x") }).toMatchObject({ to: url("https://a.test/x") });
+            // What held before still does: own properties count, and a
+            // class that only shares the name is a plain object.
+            expect(Object.assign(url("https://a.test/"), { tag: 1 })).not.toEqual(url("https://a.test/"));
+            expect(new (class URL { a = 1; })()).toEqual({ a: 1 });
+            expect(url("https://a.test/x")).toMatchObject({ pathname: "/x" });
+
+            const query = (s) => new URLSearchParams(s);
+            expect(query("a=1&b=2")).toEqual(query("a=1&b=2"));
+            expect(query("a=1")).not.toEqual(query("a=2"));
+            expect(query("a=1")).not.toEqual(query("a=1&b=2"));
+            expect(query("a=1&b=2")).not.toEqual(query("b=2&a=1"));
+            expect({ q: query("a=1") }).not.toMatchObject({ q: query("a=2") });
+            expect([query("a=1")]).not.toContainEqual(query("a=2"));
+
+            expect(new Headers({ "x-a": "1" })).toEqual(new Headers([["X-A", "1"]]));
+            expect(new Headers({ "x-a": "1" })).not.toEqual(new Headers({ "x-a": "2" }));
+            expect(new Headers()).not.toEqual(new URLSearchParams());
+
+            const form = (v) => { const f = new FormData(); f.append("a", v); return f; };
+            expect(form("1")).toEqual(form("1"));
+            expect(form("1")).not.toEqual(form("2"));
+
+            let message = "";
+            try { expect(url("https://a.test/x")).toEqual(url("https://a.test/y")); }
+            catch (e) { message = e.message; }
+            expect(message).toContain('URL "https://a.test/y"');
+            try { expect(query("a=1")).toEqual(query("a=2")); }
+            catch (e) { message = e.message; }
+            expect(message).toContain('URLSearchParams [["a","2"]]');
+        "#);
     }
 
     #[test]

@@ -594,7 +594,7 @@ fn update(surface: &Surface, settings: Settings) {
     }
     env.os_version = os_version();
     env.safe_area = Edges::default();
-    env.keyboard_height = px(0.0);
+    env.keyboard_height = px(surface.touch_keyboard.height());
     env.lifecycle = lifecycle(surface, env.lifecycle);
     env.network = crate::network::current();
     surface.set_environment(env);
@@ -3418,6 +3418,23 @@ impl DialogItem {
     }
 }
 
+// Both drawing and UI Automation project the input through this transform.
+fn card_transform(cards: &[Bounds<Points>], opacity: f32) -> Mat4 {
+    let Some(first) = cards.first().filter(|_| opacity < 1.0) else {
+        return Mat4::new();
+    };
+    let last = cards.last().unwrap_or(first);
+    let (mx, my) = (
+        first.origin.x.0 + first.size.width.0 / 2.0,
+        (first.origin.y.0 + last.origin.y.0 + last.size.height.0) / 2.0,
+    );
+    let s = 1.0 + 0.04 * (1.0 - opacity);
+    Mat4::new()
+        .translate(mx, my)
+        .scale(s, s)
+        .translate(-mx, -my)
+}
+
 impl Hosted for DialogItem {
     fn draw(&self, cx: &mut DrawCx<'_>, size: (f32, f32)) {
         use metrics::*;
@@ -3437,22 +3454,8 @@ impl Hosted for DialogItem {
         };
         // Opening and closing scale the cards a little around their middle.
         let world = cx.transform;
-        if opacity < 1.0
-            && let Some(first) = g.cards.first()
-        {
-            let last = g.cards.last().unwrap_or(first);
-            let (mx, my) = (
-                first.origin.x.0 + first.size.width.0 / 2.0,
-                (first.origin.y.0 + last.origin.y.0 + last.size.height.0) / 2.0,
-            );
-            let s = 1.0 + 0.04 * (1.0 - opacity);
-            cx.set_transform(
-                Mat4::new()
-                    .translate(mx, my)
-                    .scale(s, s)
-                    .translate(-mx, -my)
-                    .then(&world),
-            );
+        if opacity < 1.0 {
+            cx.set_transform(card_transform(&g.cards, opacity).then(&world));
         }
         for card in &g.cards {
             draw_shadow(cx, *card, RADIUS, 8.0, if cx.dark { 0.6 } else { 0.25 });
@@ -3863,6 +3866,7 @@ pub(crate) struct DialogAccess {
     pub(crate) order: Vec<usize>,
     /// Laid-out card rectangles in window root points.
     pub(crate) cards: Vec<Bounds<Points>>,
+    opacity: f32,
     /// Laid-out title rectangle in window root points.
     pub(crate) title_rect: Option<Bounds<Points>>,
     /// Laid-out message rectangle in window root points.
@@ -3872,6 +3876,10 @@ pub(crate) struct DialogAccess {
 }
 
 impl DialogAccess {
+    pub(crate) fn card_transform(&self) -> Mat4 {
+        card_transform(&self.cards, self.opacity)
+    }
+
     pub(crate) fn button_enabled(&self, index: usize) -> bool {
         self.enabled.get(index).copied().unwrap_or(false)
     }
@@ -3940,6 +3948,7 @@ fn dialog_snapshot(surface: &Surface, d: &DialogItem) -> DialogAccess {
         focus: d.focus.get(),
         order: focus_order(d.styles.len(), d.cancel, d.sheet),
         cards: geometry.cards,
+        opacity: d.opacity.get(),
         title_rect: geometry.title,
         message_rect: geometry.message,
         buttons: geometry.buttons,
@@ -3957,6 +3966,20 @@ pub(crate) fn active_dialog(surface: &Surface, window: NodeId) -> Option<DialogA
 pub(crate) fn dialog_access(surface: &Surface, serial: u64) -> Option<DialogAccess> {
     let d = dialog_if_active(surface.key(), serial)?;
     Some(dialog_snapshot(surface, &d))
+}
+
+/// Reuse the live single-line layout, including its horizontal scroll offset.
+/// The dialog may have moved since the last paint (e.g. after a resize).
+pub(crate) fn with_dialog_input_layout<R>(
+    surface: &Surface,
+    serial: u64,
+    read: impl FnOnce(&Editor, Bounds<Points>, (i32, i32), f32) -> R,
+) -> Option<R> {
+    let dialog = dialog_if_active(surface.key(), serial)?;
+    let field = dialog.field.as_ref()?;
+    let editor = field.editor.as_ref()?;
+    let content = dialog.sync_field_geometry(surface)?;
+    Some(read(editor, content, field.origin.get(), field.scale.get()))
 }
 
 /// Read the caret on demand, without querying TOM for every dialog snapshot.
