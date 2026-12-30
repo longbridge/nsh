@@ -117,6 +117,8 @@ mod layout_animation_bench;
 #[cfg(target_os = "macos")]
 mod link_tab_stops;
 #[cfg(target_os = "macos")]
+mod list_fast_fling;
+#[cfg(target_os = "macos")]
 mod mask_corners;
 #[cfg(target_os = "macos")]
 mod menu_backspace;
@@ -321,6 +323,10 @@ fn main() {
                 layout_animation_bench::run();
             } else if std::env::var_os("NSH_RGBA_PAGES_BENCH").is_some() {
                 rgba_pages_bench::run();
+            } else if std::env::var_os("NSH_LIST_FAST_FLING_BENCH").is_some()
+                || std::env::var_os("NSH_LIST_FAST_FLING_CHECK_ONLY").is_some()
+            {
+                list_fast_fling::run();
             } else if std::env::var_os("NSH_WINDOW_ESCAPE_CHECK_ONLY").is_some() {
                 window_escape::run();
             } else if std::env::var_os("NSH_TAP_FEEDBACK_CHECK_ONLY").is_some() {

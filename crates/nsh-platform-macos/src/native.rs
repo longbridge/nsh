@@ -738,8 +738,8 @@ thread_local! {
     static WEB_SPARE_SCHEDULED: Cell<bool> = const { Cell::new(false) };
 }
 
-/// A `WKWebView` made ahead ([`make_spare_web`]): its configuration has the
-/// shared process pool and the default website data store, and no URL
+/// A `WKWebView` made ahead ([`make_spare_web`]): its configuration is
+/// [`web_configuration`]'s, with the default website data store and no URL
 /// scheme handlers or message handler; nothing is loaded in it.
 struct SpareWeb {
     config: Retained<AnyObject>,
@@ -965,6 +965,25 @@ pub(crate) fn page_host(object: &AnyObject) -> Option<(Rc<Surface>, NshView)> {
     Some((emitter.surface.upgrade()?, view))
 }
 
+/// The configuration every web view starts from, the spare one too: the warmed
+/// process pool, if there is one, and what no prop decides.
+fn web_configuration() -> Option<Retained<AnyObject>> {
+    // SAFETY: WebKit's documented API, sent dynamically.
+    unsafe {
+        let config: Retained<AnyObject> = msg_send![class(c"WKWebViewConfiguration")?, new];
+        if let Some(pool) = WEB_POOL.with(|p| p.borrow().clone()) {
+            let _: () = msg_send![&config, setProcessPool: &*pool];
+        }
+        // A page's own full-screen control (`element.requestFullscreen`)
+        // is off unless the configuration turns it on, and Safari has
+        // it on: without it every page that asks for the screen does
+        // nothing when its button is clicked.
+        let preferences: Retained<AnyObject> = msg_send![&config, preferences];
+        let _: () = msg_send![&preferences, setElementFullscreenEnabled: true];
+        Some(config)
+    }
+}
+
 /// Makes a spare `WKWebView` ([`SpareWeb`]) unless there is one.
 fn make_spare_web() {
     if WEB_SPARE.with(|s| s.borrow().is_some()) || !webkit() {
@@ -973,10 +992,7 @@ fn make_spare_web() {
     // SAFETY: WebKit's documented API, sent dynamically.
     let spare = unsafe {
         (|| {
-            let config: Retained<AnyObject> = msg_send![class(c"WKWebViewConfiguration")?, new];
-            if let Some(pool) = WEB_POOL.with(|p| p.borrow().clone()) {
-                let _: () = msg_send![&config, setProcessPool: &*pool];
-            }
+            let config = web_configuration()?;
             let alloc: Allocated<AnyObject> = msg_send![web_view_class()?, alloc];
             let web: Retained<AnyObject> =
                 msg_send![alloc, initWithFrame: NSRect::ZERO, configuration: &*config];
@@ -3134,16 +3150,7 @@ impl WebHost {
         // unregistered when the host is dropped.
         let config = unsafe {
             (|| {
-                let config: Retained<AnyObject> = msg_send![class(c"WKWebViewConfiguration")?, new];
-                if let Some(pool) = WEB_POOL.with(|p| p.borrow().clone()) {
-                    let _: () = msg_send![&config, setProcessPool: &*pool];
-                }
-                // A page's own full-screen control (`element.requestFullscreen`)
-                // is off unless the configuration turns it on, and Safari has
-                // it on: without it every page that asks for the screen does
-                // nothing when its button is clicked.
-                let preferences: Retained<AnyObject> = msg_send![&config, preferences];
-                let _: () = msg_send![&preferences, setElementFullscreenEnabled: true];
+                let config = web_configuration()?;
                 if p.incognito {
                     let store: Retained<AnyObject> =
                         msg_send![class(c"WKWebsiteDataStore")?, nonPersistentDataStore];
