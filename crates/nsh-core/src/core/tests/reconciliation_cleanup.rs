@@ -417,7 +417,7 @@ fn cleanup_keeps_slots_and_adopted_bindings_and_retires_replaced_targets() {
     c.commit().unwrap();
     let old = named(&c, "slotted-input");
     let adopted_host = c
-        .adopted_hosts(old)
+        .adopted_hosts(old, old)
         .0
         .expect("slot's handlers target its app element");
     let shown = SLOT_SHOWN.with(Cell::get).unwrap();
@@ -428,7 +428,7 @@ fn cleanup_keeps_slots_and_adopted_bindings_and_retires_replaced_targets() {
         }
         c.commit();
         assert_eq!(named(&c, "slotted-input"), old);
-        assert_eq!(c.adopted_hosts(old).0, Some(adopted_host));
+        assert_eq!(c.adopted_hosts(old, old).0, Some(adopted_host));
         assert!(c.component_event(old, EventKind::Press, &EventPayload::None));
     }
     assert_eq!(
@@ -456,7 +456,7 @@ fn cleanup_keeps_slots_and_adopted_bindings_and_retires_replaced_targets() {
     let new = named(&c, "slotted-input");
     assert_ne!(old, new);
     assert!(c.key(old).is_err());
-    assert_eq!(c.adopted_hosts(new).0, Some(adopted_host));
+    assert_eq!(c.adopted_hosts(new, new).0, Some(adopted_host));
     assert!(!c.component_event(old, EventKind::Press, &EventPayload::None));
     assert!(c.component_event(new, EventKind::Press, &EventPayload::None));
     assert_eq!(
@@ -478,7 +478,7 @@ fn cleanup_keeps_slots_and_adopted_bindings_and_retires_replaced_targets() {
             c.key(new).is_ok(),
             "unplacing a slot does not delete the app's input"
         );
-        assert_eq!(c.adopted_hosts(new).0, None);
+        assert_eq!(c.adopted_hosts(new, new).0, None);
         let hits = HITS.with(Cell::get);
         c.component_event(new, EventKind::Press, &EventPayload::None);
         assert_eq!(
@@ -492,7 +492,7 @@ fn cleanup_keeps_slots_and_adopted_bindings_and_retires_replaced_targets() {
         }
         c.commit();
         assert_eq!(named(&c, "slotted-input"), new);
-        assert_eq!(c.adopted_hosts(new).0, Some(adopted_host));
+        assert_eq!(c.adopted_hosts(new, new).0, Some(adopted_host));
         assert!(c.component_event(new, EventKind::Press, &EventPayload::None));
         assert_eq!(HITS.with(Cell::get), hits + 1);
     }
@@ -1203,7 +1203,7 @@ fn slot_responders_follow_retarget_and_clear_on_unplace() {
     // Single child: slot responder adopts `slot-only`.
     let only = named(&c, "slot-only");
     let host = c
-        .adopted_hosts(only)
+        .adopted_hosts(only, only)
         .0
         .expect("single slot child is adopted");
     assert!(c.responder_el(host, only).is_some());

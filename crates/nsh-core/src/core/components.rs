@@ -3458,6 +3458,10 @@ impl<M: TextEngine> Core<M> {
     /// Runs a call JS made into Rust, in order with the ops before it: its
     /// result settles promise `call` (in the events, in order with them).
     pub(super) fn run_rust(&mut self, op: RustOp) {
+        // It may use the ref of a slot's element.
+        if !self.components.slots_waiting.is_empty() {
+            self.settle_slots();
+        }
         let posts = self.components.posts.clone();
         posts.in_op(|| self.run_rust_op(op));
     }

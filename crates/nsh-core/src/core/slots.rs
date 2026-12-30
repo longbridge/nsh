@@ -433,18 +433,20 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
-    /// The slots whose props app element `id` has (a host's by the id its view
-    /// makes the node under).
+    /// The slots whose props app element `id` has, `base` its
+    /// [`Core::base_of`]: a host has them by the id its view makes the node
+    /// under.
     #[inline]
-    fn adopted(&self, id: NodeId) -> Option<&Adopted> {
+    fn adopted(&self, id: NodeId, base: NodeId) -> Option<&Adopted> {
         let adopted = &self.components.adopted;
         if adopted.is_empty() {
             return None;
         }
-        adopted.get(&id).or_else(|| {
-            let base = self.base_of(id);
-            if base == id { None } else { adopted.get(&base) }
-        })
+        let on = adopted.get(&id);
+        if on.is_some() || base == id {
+            return on;
+        }
+        adopted.get(&base)
     }
 
     /// The component whose slot holder `holder` is, its props on a target.
@@ -454,17 +456,20 @@ impl<M: TextEngine> Core<M> {
 
     /// Whether app element `id` has the props of a slot of component `host`.
     pub(super) fn is_adopted_by(&self, id: NodeId, host: NodeId) -> bool {
-        self.adopted(id)
+        self.adopted(id, self.base_of(id))
             .is_some_and(|on| on.holders().any(|h| self.slot_host(&h) == Some(host)))
     }
 
     /// The components whose slots' props app element `id` has, innermost
-    /// first: the first, and the others of a slot passed on.
+    /// first: the first, and the others of a slot passed on. `base` as in
+    /// [`Self::adopted`].
+    #[inline]
     pub(super) fn adopted_hosts(
         &self,
         id: NodeId,
+        base: NodeId,
     ) -> (Option<NodeId>, impl Iterator<Item = NodeId>) {
-        let on = self.adopted(id);
+        let on = self.adopted(id, base);
         let outer = on.map_or(&[][..], |on| &on.outer);
         (
             on.map(|on| on.host),
@@ -472,11 +477,12 @@ impl<M: TextEngine> Core<M> {
         )
     }
 
-    /// The component whose slot's props app element `id` has that hears an
-    /// event there first, and whether [`Self::slots_within`] has more, as they
+    /// The component whose slot's props app element `id` (a host by its
+    /// [`Core::base_of`]) has that hears an event there first, and whether [`Self::slots_within`] has more, as they
     /// are before a listener runs.
+    #[inline]
     pub(super) fn slot_hearing(&self, id: NodeId) -> (Option<NodeId>, bool) {
-        match self.adopted(id) {
+        match self.adopted(id, id) {
             None => (None, false),
             Some(on) => match on.outer.last() {
                 None => (Some(on.host), false),
@@ -490,7 +496,7 @@ impl<M: TextEngine> Core<M> {
     #[cold]
     pub(super) fn slots_within(&self, id: NodeId) -> Vec<NodeId> {
         let holders = self
-            .adopted(id)
+            .adopted(id, id)
             .into_iter()
             .flat_map(|on| on.holders().rev().skip(1));
         holders.filter_map(|h| self.slot_host(&h)).collect()
@@ -844,8 +850,8 @@ impl<M: TextEngine> Core<M> {
         true
     }
 
-    /// A commit starts: the holders left without their one element take the
-    /// parts that waited for it.
+    /// A commit starts, or JS calls a component between two: the holders left
+    /// without their one element take the parts that waited for it.
     pub(super) fn settle_slots(&mut self) {
         for holder in std::mem::take(&mut self.components.slots_waiting) {
             self.settle_slot(holder);

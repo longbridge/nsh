@@ -1827,6 +1827,32 @@ fn a_slot_passed_on_has_the_ref_of_every_component_it_goes_through() {
     c.commit();
     assert_eq!(refs(&c), [Some(6); 2]);
 
+    // Rust code JS calls in the turn it changes the slot finds them too.
+    let insert = Op::Insert {
+        parent: 4,
+        child: 8,
+        before: None,
+    };
+    let seen = std::rc::Rc::new(Cell::new([None; 2]));
+    let see = seen.clone();
+    let run = move |_: &mut _| {
+        see.set(ANCHORS.with(Cell::get).map(|r| r.and_then(|r| r.node())));
+        Err("seen".into())
+    };
+    let holder = native_parent(&c, 4);
+    let call = Op::Rust(crate::element::RustOp {
+        call: 1,
+        run: crate::element::RustCall::Op(Box::new(run)),
+    });
+    let remove = Op::Remove {
+        parent: 4,
+        child: 8,
+    };
+    apply(&mut c, vec![insert, call, remove]);
+    c.commit();
+    assert_eq!(seen.get(), [Some(4), Some(holder)]);
+    assert_eq!(refs(&c), [Some(6); 2]);
+
     // Both go, and are placed again.
     let placed = PLACED.with(Cell::get).expect("placed");
     for on in [false, true] {

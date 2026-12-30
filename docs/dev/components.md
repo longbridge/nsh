@@ -1026,7 +1026,10 @@ reaches it and it would hold the first values (an image's pixels) for as long as
   through a styled popover to the one it is built on opens it. The element keeps the holders whose part it takes
   (`slots::Adopted`), innermost first: the deeper component's values win over those of the one passing the slot on,
   which win over the app's; each one's ref is on the element, and all their listeners run, the deepest component's
-  first. A change in any of the holders moves the parts of all those around it (`Core::retarget_slot`).
+  first. A change in any of the holders moves the parts of all those around it (`Core::retarget_slot`). A holder whose
+  element JS takes away between two commits gets its part as the next one starts (`Core::settle_slots`), as mostly
+  another element is there by then or the holder goes too. A holder passed on stays its own component's slot while it is
+  empty (`Core::is_passed_to`), so that one hears when the app fills it again.
 - Rows: the JS face makes a `List` of the app's data and row renderer and hands it to the host as the slot of the
   `Items` prop. The view places it like a slot and sends its layout (`ListConfig`: estimated size, columns,
   direction, padding, gaps; its bound parts as `Patch::Layout`). Each item cell of that list gets the component's row

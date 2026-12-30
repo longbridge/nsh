@@ -193,7 +193,7 @@ impl<M: TextEngine> Core<M> {
     fn touch_hosts(&self, id: NodeId) -> ([Option<NodeId>; 2], Vec<NodeId>) {
         if self.is_host(id) {
             let own = self.base_of(id);
-            let (slot, outer) = self.adopted_hosts(id);
+            let (slot, outer) = self.adopted_hosts(id, own);
             let slot = slot.filter(|&host| host != own);
             return (
                 [Some(own), slot],
@@ -206,7 +206,7 @@ impl<M: TextEngine> Core<M> {
         let (slot, mut more) = match self.components.slot_hosts.get(&id) {
             Some(&slot) => (Some(slot), Vec::new()),
             None => {
-                let (slot, outer) = self.adopted_hosts(id);
+                let (slot, outer) = self.adopted_hosts(id, id);
                 (slot, outer.collect())
             }
         };
