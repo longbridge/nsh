@@ -1200,7 +1200,7 @@ fn only_the_same_lines_at_the_left_keep_their_layout() {
             text: cx.text.clone(),
             shared: None,
         };
-        keeps_lines(&cx, &laid, size_pt(to, height))
+        keeps_lines(&cx, &laid, Points(to), Points(height))
     };
     let text = |align, writing_direction, text: &str| AttributedText {
         text: text.into(),

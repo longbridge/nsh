@@ -1755,8 +1755,9 @@ struct TextContext<P> {
     /// The widths known to break its lines as the last measurement did
     /// ([`TextEngine::breaks_lines_greedily`]).
     same_lines: Option<SameLines>,
-    /// The width it takes with no width to break its lines at, once measured
-    /// so (up to a pixel more when another text measured it); zero until then.
+    /// The width it takes with no width to break its lines at, not rounded to
+    /// device pixels, once something asked for it. Until then what is known to
+    /// be less than it, negated: zero for nothing ([`Core::learn_whole`]).
     whole: f32,
     /// Measuring ahead found a line taking another word: a long text finds
     /// one nearly every time, and would be typeset twice per width.
@@ -1831,7 +1832,13 @@ struct SameLines {
     narrowest: f32,
     widest: f32,
     size: Size<Points>,
+    /// Its widest line, which `narrowest` is rounded up from to a device
+    /// pixel: lines typeset in a width between the two are these as well.
+    line: f32,
 }
+
+/// What insets leave of a width in `f32`: two widths closer than this are one.
+const SUBPIXEL_SLACK: f32 = 1.0e-3;
 
 /// How far past a growing width a text is measured, so that the next widths
 /// of a window's resize need no typesetting ([`measure_text`]).
@@ -1917,8 +1924,8 @@ fn wrap_over(node: &Node, inherited: Wrap) -> Wrap {
 struct LaidText {
     content: Bounds<Points>,
     /// The width its lines were typeset in ([`typeset_width`]), up to a pixel
-    /// less or more than that of `content`; infinite when no width would show
-    /// more of it.
+    /// less or more than that of `content`; infinite when it is scaled to its
+    /// box, as no width shows more of it.
     width: Points,
     layout: TextLayout,
     text: Arc<AttributedText>,
@@ -2003,16 +2010,30 @@ impl<P> TextContext<P> {
         }
     }
 
-    /// Whether its last layout was typeset in less than its whole width and
-    /// a content box `width` wide, not rounded to device pixels, has room for
-    /// it: cut or wrapped by a fraction of a pixel, it can have the frame of
-    /// the whole text already.
+    /// Whether a content box `width` wide, not rounded to device pixels, may
+    /// show more of it than its last layout: typeset in less than its whole
+    /// width, so cut or wrapped by a fraction of a pixel, it can have the frame
+    /// of the whole text already. True too where that width is not known yet
+    /// and the box has got wider ([`Core::learn_whole`]).
     #[inline]
-    fn whole_again(&self, width: impl FnOnce() -> f32) -> bool {
-        // What insets leave of a width in `f32`.
-        const SLACK: f32 = 1.0e-3;
-        matches!(&self.laid_out, Some(l) if l.width.0 + SLACK < self.whole)
-            && width() + SLACK >= self.whole
+    fn may_show_more(&self, width: impl FnOnce() -> f32) -> bool {
+        let Some(laid) = &self.laid_out else {
+            return false;
+        };
+        let typeset = laid.width.0 + SUBPIXEL_SLACK;
+        if self.whole > 0.0 {
+            typeset < self.whole && {
+                let width = width() + SUBPIXEL_SLACK;
+                // Measured in whole points, it can take up to a point less.
+                width >= self.whole
+                    || self.whole.fract() == 0.0
+                        && width > self.whole - 1.0
+                        && width > typeset + SUBPIXEL_SLACK
+            }
+        } else {
+            let width = width();
+            typeset < width && -self.whole < width
+        }
     }
 
     /// Remount metadata in the same box, keeping any fitted font sizes.

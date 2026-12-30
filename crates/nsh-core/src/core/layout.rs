@@ -1332,7 +1332,7 @@ impl<M: TextEngine> Core<M> {
                 .as_ref()
                 .filter(|l| Arc::ptr_eq(&l.text, &cx.text) && l.content != Bounds::default())
                 .map(|l| l.content.size.width);
-            if unrounded.is_some_and(|size| cx.whole_again(|| size.width.0)) {
+            if cx.whole > 0.0 && unrounded.is_some_and(|size| cx.may_show_more(|| size.width.0)) {
                 cx.laid_out = None;
             }
             'text: {
@@ -1519,10 +1519,21 @@ impl<M: TextEngine> Core<M> {
                     }
                     // Another width with the same lines in the same places: what
                     // a window's resize does to most text, typeset for nothing.
-                    Some(l) if keeps_lines(cx, l, size) => {
+                    Some(l) if keeps_lines(cx, l, typeset_in, size.height) => {
                         (l.layout.clone(), false, l.shared, l.width)
                     }
                     _ => {
+                        // Without a limit on lines, as wide as on one line it
+                        // is on one: a wider box shows no more of it.
+                        if let Some((Some(width), measured)) = cx.cache
+                            && width == typeset_in.0
+                            && cx.text.max_lines == 0
+                            && cx.whole > width
+                            && measured.width.0 >= cx.whole
+                            && !has_line_breaks(&cx.text.text)
+                        {
+                            cx.whole = width;
+                        }
                         // A box another text of the same content laid out
                         // before shows the same layout (`shares_layout`).
                         let box_size = Size::new(typeset_in, size.height);
@@ -1556,19 +1567,7 @@ impl<M: TextEngine> Core<M> {
                             layout,
                             true,
                             shareable.then_some((cx.layout_hash, box_size)),
-                            // Without a limit on lines, as wide as on one
-                            // line it is on one: more room changes nothing.
-                            match cx.cache {
-                                Some((Some(width), measured))
-                                    if width == typeset_in.0
-                                        && cx.text.max_lines == 0
-                                        && cx.whole > 0.0
-                                        && measured.width.0 >= cx.whole =>
-                                {
-                                    Points(f32::INFINITY)
-                                }
-                                _ => typeset_in,
-                            },
+                            typeset_in,
                         )
                     }
                 };

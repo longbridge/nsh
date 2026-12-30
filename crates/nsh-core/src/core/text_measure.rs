@@ -1720,8 +1720,13 @@ pub(super) fn single_line<M: TextEngine>(
     cx: &TextContext<M::Prepared>,
     size: Size<Points>,
 ) -> bool {
-    !cx.text.text.contains(['\n', '\r', '\u{2028}', '\u{2029}'])
+    !has_line_breaks(&cx.text.text)
         && line_height(engine, cache, &cx.text).is_some_and(|line| size.height.0 < line.0 * 1.5)
+}
+
+/// Whether `text` starts a new line somewhere whatever its width.
+pub(super) fn has_line_breaks(text: &str) -> bool {
+    text.contains(['\n', '\r', '\u{2028}', '\u{2029}'])
 }
 
 /// Whether `text`'s estimated width ([`estimate_line`]) is at most
@@ -1761,9 +1766,6 @@ pub(super) fn measure_text<M: TextEngine>(
         let size = match cache.get(cx.layout_hash, typed) {
             Some(size) => {
                 cache.hits += 1;
-                if typed.is_none() {
-                    cx.whole = size.width.0;
-                }
                 size
             }
             None => {
@@ -1787,9 +1789,6 @@ pub(super) fn measure_text<M: TextEngine>(
     let size = match cache.get(cx.layout_hash, typed) {
         Some(size) => {
             cache.hits += 1;
-            if typed.is_none() {
-                cx.whole = size.width.0;
-            }
             size
         }
         None => {
@@ -1829,11 +1828,12 @@ pub(super) fn measure_text<M: TextEngine>(
             let ahead = ahead.and_then(|width| {
                 let wider = Points(width + SAME_LINES_AHEAD);
                 measures += 1;
-                let size = on_pixels(engine.measure(prepared, Some(wider)));
+                let exact = engine.measure(prepared, Some(wider));
+                let size = on_pixels(exact);
                 cx.no_ahead = size.width.0 > width;
-                (size.width.0 <= width).then_some((wider.0, size))
+                (size.width.0 <= width).then_some((wider.0, size, exact.width.0))
             });
-            let (measured, size) = match ahead {
+            let (measured, size, line) = match ahead {
                 Some(found) => found,
                 None => {
                     measures += 1;
@@ -1841,7 +1841,8 @@ pub(super) fn measure_text<M: TextEngine>(
                     if typed.is_none() {
                         cx.whole = size.width.0;
                     }
-                    (max_width.unwrap_or(f32::INFINITY), on_pixels(size))
+                    let widest = max_width.unwrap_or(f32::INFINITY);
+                    (widest, on_pixels(size), size.width.0)
                 }
             };
             cache.measures += measures;
@@ -1854,6 +1855,7 @@ pub(super) fn measure_text<M: TextEngine>(
                     narrowest: size.width.0,
                     widest: measured,
                     size,
+                    line,
                 });
             }
             size
@@ -1863,9 +1865,6 @@ pub(super) fn measure_text<M: TextEngine>(
     size
 }
 
-/// Whether `laid`, the layout of `cx`'s text, stands for a box of `size`:
-/// both widths break its lines the same ([`SameLines`]) and its lines start
-/// at the box's left, wherever its right is.
 /// The width `text-pretty` breaks a text's lines at in a box `width` wide:
 /// narrower when its last line would hold less than a quarter of it (a
 /// word or two left alone below a paragraph), as narrow as it takes for
@@ -1991,14 +1990,24 @@ pub(super) fn narrower_lines<M: TextEngine>(
     })
 }
 
-pub(super) fn keeps_lines<P>(cx: &TextContext<P>, laid: &LaidText, size: Size<Points>) -> bool {
+/// Whether `laid`, the layout of `cx`'s text, stands for a box `height` tall
+/// that its lines are typeset `width` wide in: both widths break its lines the
+/// same ([`SameLines`]) and its lines start at the box's left, wherever its
+/// right is. Not asked of the widths of the boxes: one a fraction of a pixel
+/// too narrow for a line rounds to the width of one that holds it.
+pub(super) fn keeps_lines<P>(
+    cx: &TextContext<P>,
+    laid: &LaidText,
+    width: Points,
+    height: Points,
+) -> bool {
     let Some(same) = cx.same_lines else {
         return false;
     };
-    let widths = same.narrowest..=same.widest;
-    laid.content.size.height == size.height
-        && widths.contains(&laid.content.size.width.0)
-        && widths.contains(&size.width.0)
+    let widths = same.line..=same.widest;
+    laid.content.size.height == height
+        && widths.contains(&laid.width.0)
+        && widths.contains(&width.0)
         && Arc::ptr_eq(&laid.text, &cx.text)
         && lines_start_left(&cx.text)
 }
@@ -2008,14 +2017,21 @@ pub(super) fn keeps_lines<P>(cx: &TextContext<P>, laid: &LaidText, size: Size<Po
 /// with a character of a right-to-left script does not count.
 pub(super) fn lines_start_left(text: &AttributedText) -> bool {
     match text.align {
-        TextAlign::Left => !text.text.chars().any(is_right_to_left),
+        TextAlign::Left => !has_right_to_left(&text.text),
         TextAlign::Auto => {
-            !text.rtl
-                && text.writing_direction != Some(true)
-                && !text.text.chars().any(is_right_to_left)
+            !text.rtl && text.writing_direction != Some(true) && !has_right_to_left(&text.text)
         }
         TextAlign::Center | TextAlign::Right | TextAlign::Justify => false,
     }
+}
+
+/// Whether `text` has a character of a right-to-left script. Its bytes tell
+/// that most texts have none, many at a time: such a character starts with one
+/// of these.
+pub(super) fn has_right_to_left(text: &str) -> bool {
+    text.bytes().fold(false, |may, byte| {
+        may | matches!(byte, 0xD6..=0xE0 | 0xEF..)
+    }) && text.chars().any(is_right_to_left)
 }
 
 /// Whether `c` is in a block of a right-to-left script.
@@ -2030,5 +2046,101 @@ pub(super) fn definite(size: Size<Points>) -> taffy::Size<AvailableSpace> {
     taffy::Size {
         width: AvailableSpace::Definite(size.width.0),
         height: AvailableSpace::Definite(size.height.0),
+    }
+}
+
+impl<M: TextEngine> Core<M> {
+    /// Learns the width text `key` takes on one line ([`TextContext::whole`])
+    /// as its box gets wider, now `width`, in a frame that stays, and returns
+    /// whether it may show more now. Most texts are never asked: a box that
+    /// takes another frame has its text laid out in it.
+    ///
+    /// Measured once a content, not each time: a text estimated to be far
+    /// wider than its box is not, until the box is a good deal wider.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn learn_whole(&mut self, key: Key, layout: LayoutId, width: f32) -> bool {
+        // How far off an estimate can be for letters as narrow as `i` and `l`,
+        // and how much wider the box gets before a text is estimated again.
+        const NARROW_LETTERS: f32 = 3.0;
+        const WIDER: f32 = 1.2;
+        let engine = &self.text_engine;
+        let cache = &mut self.measure_cache;
+        let Some(LeafContext::Text(cx)) = self.layout.get_node_context_mut(layout) else {
+            return false;
+        };
+        if !self.nodes[key as usize].created || cx.deferred {
+            return false;
+        }
+        // One line whatever its width, or in whole Cells: never cut by a
+        // fraction of a pixel.
+        if cx.text.no_wrap || cx.text.text.is_empty() || cache.on_grid() {
+            cx.whole = f32::NEG_INFINITY;
+            return false;
+        }
+        if !estimate_fits(&cx.text, width * NARROW_LETTERS) {
+            cx.whole = -width * WIDER;
+            return false;
+        }
+        // On one line already.
+        let typeset = cx.laid_out.as_ref().map_or(0.0, |laid| laid.width.0);
+        if let Some((_, size)) = cx.cache
+            && cx.text.max_lines == 0
+            && size.width.0 > 0.0
+            && size.width.0 <= typeset
+            && single_line(engine, cache, cx, size)
+        {
+            // What was measured is rounded up to a device pixel.
+            let exact = cx.same_lines.filter(|same| same.size == size);
+            cx.whole = exact.map_or(size.width.0, |same| same.line);
+            return false;
+        }
+        // An equal text was measured so, and fits: at most a pixel less than
+        // what is kept.
+        if let Some(size) = cache.get(cx.layout_hash, None)
+            && size.width.0 > 0.0
+            && size.width.0 <= typeset
+        {
+            cx.whole = size.width.0;
+            return false;
+        }
+        // Far from the screen during a resize: its layout waits for the end.
+        if cache
+            .resizing
+            .is_some_and(|commit| cx.near_screen != commit)
+        {
+            cx.held = true;
+            return false;
+        }
+        // Kept for equal texts as if measured in an endless width: what is
+        // kept for no width is rounded up to a device pixel.
+        let endless = Some(Points(f32::INFINITY));
+        let size = match cache.get(cx.layout_hash, endless) {
+            Some(size) => {
+                cache.hits += 1;
+                size
+            }
+            None => {
+                let started = cache.timing.then(crate::time::Instant::now);
+                if cx.prepared.is_none() {
+                    cache.record_prepared(layout);
+                }
+                let prepared = prepared_of(engine, cache, cx);
+                // Some engines round what they measure up to a whole point.
+                let size = Size::new(engine.measure_advance(&prepared), Points::ZERO);
+                cache.measures += 1;
+                if let Some(started) = started {
+                    cache.typeset += started.elapsed();
+                }
+                cache.insert(cx.layout_hash, endless, size);
+                size
+            }
+        };
+        cx.whole = if size.width.0 > 0.0 {
+            size.width.0
+        } else {
+            f32::NEG_INFINITY
+        };
+        cx.may_show_more(|| width)
     }
 }

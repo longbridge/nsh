@@ -259,13 +259,19 @@ impl<M: TextEngine> Core<M> {
         if kind == Kind::Text {
             // Its padding or border can change where its lines go in a frame
             // that stays (a box of a fixed width), which `set_frame` leaves,
-            // and a box that rounds to the same frame can have room for all
+            // and a box that rounds to the same frame can have room for more
             // of it now.
-            if let Some(LeafContext::Text(cx)) = self.layout.get_node_context(layout)
-                && (cx.content_box != content_box(&l)
-                    || cx.whole_again(|| content_box(&unrounded).size.width.0))
-            {
-                self.queue_text(key);
+            if let Some(LeafContext::Text(cx)) = self.layout.get_node_context(layout) {
+                let content = content_box(&l);
+                let width = || content_box(&unrounded).size.width.0;
+                let moved = cx.content_box != content;
+                if cx.content_box.size.width == content.size.width
+                    && cx.may_show_more(width)
+                    && (cx.whole > 0.0 || self.learn_whole(key, layout, width()))
+                    || moved
+                {
+                    self.queue_text(key);
+                }
             }
             let rare = self.nodes[key as usize].rare();
             let attached = !rare.attached.is_empty();
