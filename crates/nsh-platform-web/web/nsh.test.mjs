@@ -500,6 +500,14 @@ test("a field's maxlength lets in what fits by characters, an emoji counting onc
   field.selectionStart = field.selectionEnd = 3000;
   player.beforeInput(field, { inputType: "insertCompositionText", data: "中" });
   assert.equal(field.maxLength, 3000);
+  // Large u32 limits or surrogate pairs near i32::MAX stay within signed
+  // 32-bit WebIDL `long` so browsers do not throw IndexSizeError.
+  player.op_in(["in", 1, { multiline: false, maxLength: 0xffffffff }, null]);
+  assert.equal(field.maxLength, 0x7fffffff);
+  player.op_in(["in", 1, { multiline: false, maxLength: 0x7fffffff }, null]);
+  field.value = "😀";
+  player.fieldLimit(field);
+  assert.equal(field.maxLength, 0x7fffffff);
   // No maxLength, no limit.
   player.op_in(["in", 1, { multiline: false }, null]);
   assert.equal(field.maxLength, undefined);

@@ -11761,7 +11761,9 @@ class Player {
    * after each edit. An input method's composition, whose text the page
    * cannot cut, stays within `maxLength` characters that way: a character
    * of one unit leaves the limit as it was, one of two (an emoji) raises it
-   * by one. */
+   * by one. Clamped to the signed 32-bit WebIDL `long` ceiling so large
+   * `u32` limits (or surrogate pairs near `i32::MAX`) never wrap negative
+   * and throw `IndexSizeError`. */
   fieldLimit(field) {
     const max = field._maxLength;
     if (max == null) {
@@ -11769,7 +11771,7 @@ class Player {
       return;
     }
     const value = field.value;
-    field.maxLength = value.length + Math.max(0, max - charLength(value));
+    field.maxLength = Math.min(0x7fffffff, value.length + Math.max(0, max - charLength(value)));
   }
 
   /** Before the user's insertion of known text (typing, a paste, a drop, the
@@ -11788,7 +11790,7 @@ class Player {
     const start = field.selectionStart ?? value.length;
     const end = field.selectionEnd ?? start;
     const kept = value.slice(0, start) + value.slice(end);
-    field.maxLength = kept.length + clipChars(text, max - charLength(kept)).length;
+    field.maxLength = Math.min(0x7fffffff, kept.length + clipChars(text, max - charLength(kept)).length);
   }
 
   textChanged(el, field) {
