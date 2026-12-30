@@ -11,7 +11,7 @@
 
 use std::{
     cell::RefCell,
-    hash::{BuildHasher, DefaultHasher, Hash, Hasher},
+    hash::{BuildHasher, Hash, Hasher},
     rc::Rc,
     sync::{Arc, OnceLock},
 };
@@ -340,16 +340,25 @@ impl HashColumns {
     fn field(&self, id: ColumnId, cell: &Cell) -> u64 {
         // Mix the key and its value together before combining fields.
         // Swapping two values in the same row must change its hash.
-        let mut h = DefaultHasher::new();
-        let at = (id.0 >> 1) as usize;
-        if id.0 & 1 == 0 {
-            (0u8, self.names[at]).hash(&mut h);
-        } else {
-            (1u8, at).hash(&mut h);
-        }
+        let mut h = FxHasher::default();
         hash_cell(Some(cell), &mut h);
-        h.finish()
+        let at = (id.0 >> 1) as usize;
+        let key = if id.0 & 1 == 0 {
+            self.names[at]
+        } else {
+            mix(!(at as u64))
+        };
+        mix(h.finish() ^ key)
     }
+}
+
+/// Spreads every bit of `x` over the whole number. [`FxHasher`] alone is
+/// close to linear, and sums of it would hide values that trade places.
+fn mix(mut x: u64) -> u64 {
+    const K: u64 = 0xd6e8_feb8_6659_fd93;
+    x = (x ^ (x >> 32)).wrapping_mul(K);
+    x = (x ^ (x >> 32)).wrapping_mul(K);
+    x ^ (x >> 32)
 }
 
 impl LooseCells {
@@ -591,7 +600,7 @@ impl PartialEq for DataTableRows {
     }
 }
 
-fn hash_cell(cell: Option<&Cell>, h: &mut impl Hasher) {
+fn hash_cell(cell: Option<&Cell>, h: &mut FxHasher) {
     match cell {
         None | Some(Cell::Empty) => 0u8.hash(h),
         Some(Cell::Number(n)) => (1u8, n.to_bits()).hash(h),
