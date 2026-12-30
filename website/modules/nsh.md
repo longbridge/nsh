@@ -2044,8 +2044,10 @@ readFiles(): Promise<string[]>;
 
 Resolves with the `file:` URLs of the files and folders copied in a file manager (Finder, Explorer, Files), in their
 order, or `[]`: the same URLs a [file drop](../elements/view.md#desktop-file-drops) gives. Rust: `clipboard_files()`.
-Parse a URL to get its path. On Android they are the files an app put on the clipboard as `content:` URIs (the image
-`writeImage` put there among them), copied into the app's cache.
+Parse a URL to get its path. On iOS and Android, which put a file's contents on the clipboard rather than its path (on
+Android as `content:` URIs, the image `writeImage` put there among them), the URLs are of copies in the app's temporary
+or cache directory. On iOS a picture, such as a photo copied in Photos, is an image rather than a file: read it with
+[`Clipboard.readImage`](#clipboard-readimage).
 
 ```tsx tabs
 const files = await Clipboard.readFiles();
@@ -3614,7 +3616,7 @@ on_key_with("mod+enter", KeyOptions { when: When::Always, ..KeyOptions::default(
 on_key_with("mod+e", KeyOptions { when: When::NotEditing, ..KeyOptions::default() }, move |_| archive());
 ```
 
-On iOS and Android, a key an input method is composing with (choosing a candidate, committing) stays the input method's. On the GPUI backend, a native component with the keyboard focus counts as a text input, since it may be a text editor. It sees each key first: a key it handles itself never reaches the bindings, and the bindings that fire while text is edited get the keys it lets through.
+On iOS, Android and Linux, a key an input method is composing with (choosing a candidate, committing) stays the input method's. On the GPUI backend, a native component with the keyboard focus counts as a text input, since it may be a text editor. It sees each key first: a key it handles itself never reaches the bindings, and the bindings that fire while text is edited get the keys it lets through.
 
 ### Which binding runs
 

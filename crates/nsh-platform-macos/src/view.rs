@@ -5126,6 +5126,7 @@ impl NshView {
     /// The view's bounds, in its own coordinates: [`NshView::view_frame`]'s
     /// size for a leaf layer, whose `NSView` is never sized, and AppKit's
     /// for a real `NSView`.
+    #[cfg(feature = "dev")]
     pub(crate) fn view_bounds(&self) -> NSRect {
         if self.is_leaf_layer() {
             NSRect::new(NSPoint::ZERO, self.view_frame().size)

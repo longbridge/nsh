@@ -116,9 +116,14 @@ pub fn TitleBar(props: TitleBarProps, _cx: Scope<NoEvent>) -> impl IntoElement {
         // A bar below the controls (the lower group of a split) keeps
         // clear of nothing, wherever it is across the window.
         if !meets_controls(area, top, height) {
-            return (Points::ZERO, Points::ZERO);
+            return EdgeInsets::default();
         }
-        title_bar_insets(area, left, width, window)
+        let (left, right) = title_bar_insets(area, left, width, window);
+        EdgeInsets {
+            left,
+            right,
+            ..Default::default()
+        }
     });
     view()
         .element_ref(&me)
@@ -126,8 +131,7 @@ pub fn TitleBar(props: TitleBarProps, _cx: Scope<NoEvent>) -> impl IntoElement {
         .items_center()
         .flex_shrink(0.0)
         .min_h(move || Length::from(area.get().top))
-        .pl(move || Length::from(insets.get().0))
-        .pr(move || Length::from(insets.get().1))
+        .inset_padding(move || insets.get())
         .window_drag(true)
         .child(props.children)
 }

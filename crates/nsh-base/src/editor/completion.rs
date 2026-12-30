@@ -464,11 +464,6 @@ struct Menu {
     incomplete: bool,
     /// A provisional list stays visible during a newer request.
     request_text: Rc<Buffer>,
-    /// Where the caret was when the request that produced this menu was sent.
-    request_pos: EditorPosition,
-    /// UTF-16 length of `request_pos.line` when that request was sent, used to
-    /// carry an explicit `item.range.end` across characters typed since.
-    request_line_utf16: u32,
     /// The items the query matches, best first.
     hits: Vec<Hit>,
     /// Which hit is selected.
@@ -496,10 +491,6 @@ struct Session {
     requested_from: usize,
     /// The trigger carried forward on incomplete answers.
     character: Option<String>,
-    /// Where the caret was when request `id` was issued.
-    requested_caret: EditorPosition,
-    /// UTF-16 length of `requested_caret.line` when request `id` was issued.
-    requested_line_utf16: u32,
     menu: Option<Menu>,
 }
 
@@ -1189,10 +1180,6 @@ impl Ed {
             let id = inner.last_id;
             let caret = st.primary_head();
             let version = st.buffer.version();
-            let requested_caret = st.position(caret);
-            let requested_line_utf16 = st
-                .position(st.buffer.line_end(st.buffer.line_of(caret)))
-                .column;
             match &mut inner.session {
                 Some(s) if again => {
                     s.id = id;
@@ -1200,8 +1187,6 @@ impl Ed {
                     character.clone_from(&s.character);
                     s.requested_text = Rc::new(st.buffer.snapshot());
                     s.requested_from = s.changes.len();
-                    s.requested_caret = requested_caret;
-                    s.requested_line_utf16 = requested_line_utf16;
                 }
                 _ => {
                     inner.session = Some(Session {
@@ -1213,8 +1198,6 @@ impl Ed {
                         changes: Vec::new(),
                         requested_from: 0,
                         character: character.clone(),
-                        requested_caret,
-                        requested_line_utf16,
                         menu: None,
                     });
                 }
@@ -1222,7 +1205,7 @@ impl Ed {
             EditorCompletionRequest {
                 id,
                 offset: utf16_offset(&st.buffer, caret),
-                position: requested_caret,
+                position: st.position(caret),
                 query: st.buffer.slice(query_start..caret),
                 query_start: utf16_offset(&st.buffer, query_start),
                 trigger,
@@ -1272,17 +1255,13 @@ impl Ed {
                 Some(s) if s.id == id => {
                     let fresh = s.version == st.buffer.version() && holds(&st, s.query_start);
                     let edited = s.requested_text.version() != st.buffer.version();
-                    let again = (s.query_start, s.trigger);
-                    let req = (s.requested_caret, s.requested_line_utf16);
-                    Some((fresh, edited, again, req))
+                    Some((fresh, edited, s.query_start, s.trigger))
                 }
                 // Another request since, or a session that ended.
                 _ => None,
             }
         };
-        let Some((fresh, edited, (query_start, trigger), (request_pos, request_line_utf16))) =
-            state
-        else {
+        let Some((fresh, edited, query_start, trigger)) = state else {
             return;
         };
         if !fresh || !self.focused.get_untracked() {
@@ -1305,8 +1284,6 @@ impl Ed {
                 request_text: s.requested_text.clone(),
                 items,
                 incomplete,
-                request_pos,
-                request_line_utf16,
                 hits: Vec::new(),
                 selected: 0,
                 kinds: false,
@@ -1452,28 +1429,18 @@ impl Ed {
             }
             let caret = st.primary_head();
             let range = match item.range {
-                Some(r) if !extra.is_empty() => {
-                    let original = checked_range(&menu.request_text, r)?;
+                Some(r) => {
+                    // Other carets can type on the same line. Carry the range
+                    // through the edits since this menu's request.
+                    let original = if extra.is_empty() {
+                        let a = menu.request_text.offset_of(r.start);
+                        let b = menu.request_text.offset_of(r.end);
+                        a.min(b)..a.max(b)
+                    } else {
+                        checked_range(&menu.request_text, r)?
+                    };
                     map_offset(&s.changes, original.start, Bias::Left)
                         ..map_offset(&s.changes, original.end, Bias::Right)
-                }
-                Some(mut r) => {
-                    // An explicit replacement range was built for the text at
-                    // request time: carry its end across edits typed in the
-                    // query while the list stayed open or the request was in
-                    // flight.
-                    if r.end.line == menu.request_pos.line
-                        && r.end.column >= menu.request_pos.column
-                        && (r.end.line as usize) < st.buffer.line_count()
-                    {
-                        let cur_line_utf16 =
-                            st.position(st.buffer.line_end(r.end.line as usize)).column;
-                        let delta = cur_line_utf16 as i64 - menu.request_line_utf16 as i64;
-                        r.end.column =
-                            (r.end.column as i64 + delta).max(r.start.column as i64) as u32;
-                    }
-                    let (a, b) = (st.offset_of(r.start), st.offset_of(r.end));
-                    a.min(b)..a.max(b)
                 }
                 None => s.query_start..caret,
             };

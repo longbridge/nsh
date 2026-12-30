@@ -93,6 +93,15 @@ function App() {
       const runs = schema.parseMarkdown(md).content?.[0].content;
       return `${md === "**Plan**\nNext\n"} ${runs?.[0]?.marks?.[0]?.type} ${runs?.[1]?.text === "\nNext"}`;
     });
+    step("Blank line in a paragraph", () => {
+      const editor = createRichEditor({ schema });
+      editor.run(insertText("Plan\n\nNext"));
+      editor.run(selectAll());
+      editor.run(setMark("bold"));
+      const blocks = schema.parseMarkdown(editor.getMarkdown()).content;
+      const run = blocks?.[0].content?.[0];
+      return `${blocks?.length} ${run?.text === "Plan\n\nNext"} ${run?.marks?.[0]?.type}`;
+    });
     step("Marked punctuation", () => {
       const editor = createRichEditor({ schema, content: "点击“保存”继续" });
       editor.run(setTextSelection(3, 7));
