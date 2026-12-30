@@ -3530,7 +3530,7 @@ pub(crate) fn link_menu(
     native(CONTEXT_MENU_COMPONENT)
         .absolute()
         .pointer_events(PointerEvents::None)
-        .prop("links", || JsonValue::Bool(true))
+        .prop("links", JsonValue::Bool(true))
         .prop("items", move || {
             items.with(|items| match items {
                 Some(items) => menu_json(items),
@@ -3541,7 +3541,9 @@ pub(crate) fn link_menu(
             })
         })
         .map(|v| match held {
-            None => v.size_0(),
+            // Over the view, not at a corner: a scroll view makes only what
+            // is near the part it shows.
+            None => v.inset_0(),
             Some((url, at)) => v
                 .inset_0()
                 .prop("title", move || {
@@ -3551,7 +3553,7 @@ pub(crate) fn link_menu(
                     "at",
                     move || serde_json::json!({ "x": at.x.0, "y": at.y.0 }),
                 )
-                .prop("open", || JsonValue::Bool(true)),
+                .prop("open", JsonValue::Bool(true)),
         })
         .on_native_event(move |event: &NativeEvent| match &*event.name {
             "select" | "selectOpen" => {

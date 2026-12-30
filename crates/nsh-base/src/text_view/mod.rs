@@ -9,6 +9,7 @@ mod extension;
 mod formula;
 pub(crate) mod highlight;
 mod html;
+mod link_menus;
 pub(crate) mod markdown;
 #[cfg(feature = "math")]
 mod math;

@@ -5489,7 +5489,23 @@ fn link_menus_on_android_open_the_context_menu_where_the_link_is_held() {
     app.tell(menu, "close", nsh_core::JsonValue::Null);
     assert_eq!(app.app.screen().opened_urls(), ["https://other.test/new"]);
 
+    // The app's items change in the open menu; without any it closes, and
+    // items there again do not open it.
     app.app.long_press("another").unwrap();
+    let menu = app.link_menu().unwrap();
+    app.app.press("own items").unwrap();
+    app.app.settle();
+    assert_eq!(app.link_menu(), Some(menu), "new items keep it open");
+    assert_ne!(app.prop(menu, "items"), Some(default_link_items()));
+    app.app.press("no items").unwrap();
+    app.app.settle();
+    assert!(app.menus().is_empty());
+    app.app.press("own items").unwrap();
+    app.app.settle();
+    assert!(app.menus().is_empty(), "only a hold opens it");
+
+    app.app.long_press("another").unwrap();
+    assert!(app.link_menu().is_some());
     app.app.press("unmount").unwrap();
     app.app.settle();
     assert!(app.menus().is_empty(), "the menu goes with its view");
@@ -5558,10 +5574,8 @@ fn link_menus_take_the_apps_items_and_none_on_every_platform() {
 
         app.app.press("no items").unwrap();
         app.app.settle();
-        match os {
-            Os::Ios => assert_eq!(app.prop(menu, "items"), Some(serde_json::json!([]))),
-            _ => assert!(!app.span_events("the docs").contains(EventKind::LongPress)),
-        }
+        assert!(app.menus().is_empty(), "{os:?}");
+        assert!(!app.span_events("the docs").contains(EventKind::LongPress));
     }
 
     let mut app = desktop::<LinksToHold>();
@@ -5692,9 +5706,39 @@ fn a_held_link_opens_its_own_menu_inside_a_context_menu() {
             !app.app.screen().texts().contains(&"Drawn reply"),
             "{os:?}: the link takes the hold"
         );
-        assert_eq!(links(&app), 2, "{os:?}: each view has its links' menu");
+        // iOS: one ready in each view. Android: the held link's alone, the
+        // one opened before is gone.
+        let made = if os == Os::Ios { 2 } else { 1 };
+        assert_eq!(links(&app), made, "{os:?}");
         app.app.long_press("Drawn bubble").unwrap();
         app.app.wait_for("Drawn reply").unwrap();
+    }
+}
+
+/// [`PlacedParagraphs`] with a link, whose menu is no block.
+#[component]
+fn PlacedLinks() -> impl IntoElement {
+    text_view()
+        .markdown("Alpha\n\nBravo\n\nLast [Charlie](https://charlie.test)")
+        .classes(TextViewClasses {
+            paragraph: Some("text-[#ff0000] first:text-[#00ff00] last:text-[#0000ff]".into()),
+            ..Default::default()
+        })
+}
+
+#[test]
+fn a_menu_of_links_takes_no_place_among_the_blocks() {
+    for os in [Os::Linux, Os::Ios, Os::Android] {
+        let mut app = phone::<PlacedLinks>(os);
+        app.app.wait_for("Alpha").unwrap();
+        if os == Os::Android {
+            app.app.long_press("Charlie").unwrap();
+        }
+        assert_eq!(app.link_menu().is_some(), os != Os::Linux, "{os:?}");
+        let color = |selector: &str| app.app.screen().span_style(selector).unwrap().color;
+        assert_eq!(color("text:Alpha"), Color(0x00ff_00ff), "{os:?}");
+        assert_eq!(color("text:Bravo"), Color(0xff00_00ff), "{os:?}");
+        assert_eq!(color("text:/Last/"), Color(0x0000_ffff), "{os:?}");
     }
 }
 
