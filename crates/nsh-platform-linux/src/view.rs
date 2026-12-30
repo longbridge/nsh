@@ -1536,7 +1536,7 @@ impl NshView {
 
     /// The widget it is in, without a reference to it.
     #[inline]
-    fn parent_ptr(&self) -> *mut gtk::ffi::GtkWidget {
+    pub(crate) fn parent_ptr(&self) -> *mut gtk::ffi::GtkWidget {
         // SAFETY: a widget.
         unsafe { gtk::ffi::gtk_widget_get_parent(self.as_ptr().cast()) }
     }
@@ -1989,10 +1989,10 @@ impl NshView {
         let count = self.imp().scrolls.get();
         let ids = self.imp().scroll_ids.get();
         if let Some(old) = old_parent {
-            if nsh_core::overlay::room::child_left(old.clone(), self) {
+            old.track_scrolls(count, ids, false);
+            if nsh_core::overlay::room::child_left(old, self) {
                 crate::popup::overlay_changed();
             }
-            old.track_scrolls(count, ids, false);
         }
         if let Some(new) = &new_parent {
             if nsh_core::overlay::room::child_added(new, self) {

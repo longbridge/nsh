@@ -801,11 +801,13 @@ pub(crate) fn detach(surface: &Rc<Surface>, view: &NshView) {
         ViewKind::HeaderItem => return crate::navigation::header_item_removed(surface, view),
         _ => {}
     }
+    // Deleted after the view it was in, which let go of it.
+    if view.parent_ptr().is_null() {
+        return;
+    }
     let parent = view.parent_view();
     let parent_draw_extra = parent.as_ref().is_some_and(NshView::uses_draw_extra);
-    if view.parent().is_some() {
-        view.unparent();
-    }
+    view.unparent();
     if let Some(parent) = parent {
         if parent_draw_extra != parent.uses_draw_extra() {
             parent.sync_overflow();

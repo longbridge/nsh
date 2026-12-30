@@ -211,6 +211,10 @@ pub(crate) fn removing(
 /// A keyframe `animation` repeats for good, and its frame callback would
 /// keep the display frames going for the deleted view.
 pub(crate) fn deleted(surface: &Rc<Surface>, view: &NshView) {
+    // Read first: a change would have a popup that measured it look again.
+    if view.state().live.is_none() {
+        return;
+    }
     let Some(live) = view.state_mut().live.take() else {
         return;
     };

@@ -1480,6 +1480,37 @@ mod tests {
         MountItem::ViewStyle { id, style }
     }
 
+    /// Closing deletes every view at once: none is noted to be looked at
+    /// again, which would also keep it alive until then.
+    #[test]
+    fn deleted_views_are_not_looked_at_again() {
+        gtk_test::run(|| {
+            for parents_first in [true, false] {
+                let (surface, window, _) = with_popup();
+                fill(&surface, 1);
+                let popup = popups_of(&surface.root).pop().expect("the popup");
+                place(&popup);
+                let row = gtk_test::view(&surface, 1000);
+                assert!(room::View::mark(&row).is_kept());
+                let row = {
+                    let weak = row.downgrade();
+                    drop(row);
+                    weak
+                };
+                let mut ids = [2, 1000, 1001, 1002];
+                if !parents_first {
+                    ids.reverse();
+                }
+                gtk_test::apply(&surface, &ids.map(|id| MountItem::Delete { id }));
+                assert!(TOUCHED.with_borrow(Vec::is_empty), "{parents_first}");
+                assert!(row.upgrade().is_none(), "{parents_first}");
+                sync(&surface);
+                assert!(popups_of(&surface.root).is_empty(), "{parents_first}");
+                window.destroy();
+            }
+        });
+    }
+
     /// Every batch places the open popups: it looks at the views that
     /// changed in one, and where one draws over another area now, at those
     /// above it, whose other views keep theirs.

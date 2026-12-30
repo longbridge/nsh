@@ -156,8 +156,13 @@ pub(crate) fn tree_changed(surface: &Surface) {
 /// controllers targeting it for refresh.
 pub(crate) fn deleted(surface: &Surface, id: NodeId) {
     let mut rel = surface.relations.borrow_mut();
-    rel.controllers.remove(&id);
-    rel.changed.remove(&id);
+    // Asked for every deleted view: an empty set still hashes the id.
+    if !rel.changed.is_empty() {
+        rel.changed.remove(&id);
+    }
+    if !rel.controllers.is_empty() {
+        rel.controllers.remove(&id);
+    }
     if !rel.controllers.is_empty() {
         rel.rebound.insert(id);
     }
