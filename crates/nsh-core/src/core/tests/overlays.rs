@@ -2402,6 +2402,206 @@ fn an_open_overlay_follows_an_attachment_that_moves_between_text_blocks() {
     assert_eq!(popup_after_scroll(&mut c, 2, 0.0, 80.0), (20.0, 88.0));
 }
 
+/// The `onPosition` events overlay 90 was told since the last ones taken.
+fn told_positions(c: &mut Core<FakeEngine>) -> usize {
+    let mut events = Vec::new();
+    c.take_events(&mut events);
+    let told = |event: &crate::element::JsEvent| {
+        matches!(
+            event,
+            crate::element::JsEvent::Event(90, EventKind::Position, _)
+        )
+    };
+    events.iter().filter(|event| told(event)).count()
+}
+
+#[test]
+fn an_overlay_opened_with_the_first_sticky_view_is_told_one_place() {
+    use StyleValue::{Number, Str};
+    let mut c = core();
+    add(
+        &mut c,
+        2,
+        Tag::Scroll,
+        ROOT_ID,
+        &[("height", Number(400.0))],
+    );
+    add(&mut c, 3, Tag::View, 2, &[("height", Number(100.0))]);
+    let heading = [("height", Number(40.0))];
+    add(&mut c, 6, Tag::View, 2, &heading);
+    add(&mut c, 12, Tag::View, 2, &[("height", Number(2000.0))]);
+    c.set_scroll_offset(2, point(px(0.0), px(110.0)), u32::MAX);
+    c.commit();
+    told_positions(&mut c);
+    // Nothing stuck until now; the heading does in the turn its popup opens.
+    let sticky = [
+        ("position", Str("sticky")),
+        ("top", Number(0.0)),
+        ("height", Number(40.0)),
+    ];
+    apply(&mut c, vec![style_op(6, &sticky)]);
+    let create = Op::Create {
+        id: 90,
+        tag: Tag::Overlay,
+    };
+    let listen = Op::Listen {
+        id: 90,
+        event: EventKind::Position,
+        enabled: true,
+    };
+    apply(&mut c, vec![create, listen]);
+    let size = [("width", Number(30.0)), ("height", Number(16.0))];
+    add(&mut c, 92, Tag::View, 90, &size);
+    let anchor = crate::OverlayProp::Anchor(crate::overlay::OverlayAnchor::Node(6));
+    let margin = crate::OverlayProp::Margin(px(0.0));
+    let (parent, child, before) = (ROOT_ID, 90, None);
+    apply(
+        &mut c,
+        vec![
+            overlay_prop(90, anchor),
+            overlay_prop(90, margin),
+            Op::Insert {
+                parent,
+                child,
+                before,
+            },
+        ],
+    );
+    c.commit();
+    assert_eq!(shown_at(&c, 90).origin.y, px(40.0));
+    assert_eq!(told_positions(&mut c), 1);
+}
+
+#[test]
+fn an_overlay_follows_a_view_that_stops_sticking_as_the_popup_is_laid_out() {
+    use StyleValue::{Number, Str};
+    let mut c = sectioned_page();
+    popup_below(&mut c, crate::overlay::OverlayAnchor::Node(8));
+    assert_eq!(popup_after_scroll(&mut c, 2, 0.0, 110.0), (20.0, 64.0));
+    let relative = [
+        ("position", Str("relative")),
+        ("top", Number(0.0)),
+        ("height", Number(40.0)),
+        ("paddingLeft", Number(20.0)),
+        ("paddingTop", Number(10.0)),
+    ];
+    apply(
+        &mut c,
+        vec![
+            style_op(6, &relative),
+            style_op(92, &[("height", Number(18.0))]),
+        ],
+    );
+    c.commit();
+    assert_eq!(shown_at(&c, 90).origin.y, px(20.0 + 100.0 - 110.0 + 34.0));
+}
+
+#[test]
+fn an_overlay_beside_a_view_takes_the_sideways_shift_of_its_edges() {
+    use StyleValue::{Number, Str};
+
+    use crate::overlay::OverlayAnchor;
+    let mut c = core();
+    // A view that scrolls sideways, 100 down, with one 80 wide in it that
+    // stays at the left, and a row 30 down outside it.
+    add(&mut c, 14, Tag::View, ROOT_ID, &at(0.0, 30.0, 10.0, 10.0));
+    let scroll = at(0.0, 100.0, 300.0, 50.0);
+    add(&mut c, 2, Tag::Scroll, ROOT_ID, &scroll);
+    let horizontal = Prop::Horizontal(true);
+    apply(
+        &mut c,
+        vec![Op::SetProp {
+            id: 2,
+            prop: horizontal,
+        }],
+    );
+    let edges = [
+        ("position", Str("sticky")),
+        ("left", Number(0.0)),
+        ("width", Number(80.0)),
+        ("height", Number(50.0)),
+    ];
+    add(&mut c, 4, Tag::View, 2, &edges);
+    let rest = [("width", Number(1000.0)), ("flexShrink", Number(0.0))];
+    add(&mut c, 6, Tag::View, 2, &rest);
+    let beside = OverlayAnchor::Beside { node: 14, edges: 4 };
+    popup_below(&mut c, beside);
+    let right = crate::OverlayProp::Placement(crate::overlay::Placement::Right);
+    apply(&mut c, vec![overlay_prop(90, right)]);
+    c.commit();
+    assert_eq!(popup_after_scroll(&mut c, 2, 0.0, 0.0), (80.0, 30.0));
+    assert_eq!(popup_after_scroll(&mut c, 2, 60.0, 0.0), (80.0, 30.0));
+}
+
+#[test]
+fn a_built_in_bar_does_not_make_overlays_look_for_sticky_views() {
+    let (mut c, _) = super::built_in_scrollbars::scroll_view(true, None);
+    popup_below(&mut c, crate::overlay::OverlayAnchor::Node(4));
+    c.commit();
+    let scroll = c.key(2).unwrap() as usize;
+    let sent = &c.nodes[scroll].scroll.as_ref().unwrap().page_sticky;
+    assert!(!sent.is_empty(), "the bar stays over the viewport");
+    assert_eq!(c.pinning_scrolls, 0);
+    assert!(c.anchor_paths.borrow().is_empty());
+}
+
+#[test]
+fn an_overlay_follows_a_row_the_page_holds_across_a_sideways_scroll_view() {
+    use StyleValue::Number;
+    let mut c = core();
+    // A page that scrolls down, a header of 100, a view that scrolls
+    // sideways in it, and in that a list in the page's viewport.
+    add(
+        &mut c,
+        2,
+        Tag::Scroll,
+        ROOT_ID,
+        &[("height", Number(400.0))],
+    );
+    add(&mut c, 3, Tag::View, 2, &[("height", Number(100.0))]);
+    add(&mut c, 4, Tag::Scroll, 2, &[("height", Number(1000.0))]);
+    apply(
+        &mut c,
+        vec![
+            Op::SetProp {
+                id: 4,
+                prop: Prop::Horizontal(true),
+            },
+            Op::Create {
+                id: 5,
+                tag: Tag::List,
+            },
+            style_op(5, &[("width", Number(320.0)), ("flexShrink", Number(0.0))]),
+        ],
+    );
+    let list = [
+        Prop::ListViewport(crate::ListViewport::Parent),
+        Prop::EstimatedItemSize(px(50.0)),
+        Prop::Count(20),
+        Prop::StickyIndices(vec![0, 10]),
+    ];
+    let (parent, child, before) = (4, 5, None);
+    apply(&mut c, list.map(|prop| Op::SetProp { id: 5, prop }).into());
+    apply(
+        &mut c,
+        vec![Op::Insert {
+            parent,
+            child,
+            before,
+        }],
+    );
+    c.commit();
+    let (mut next_id, mut cells) = (100, rustc_hash::FxHashMap::default());
+    render_lists_binds(&mut c, &mut next_id, &mut cells, 50.0);
+    c.commit();
+    let cell = cells[&5][bound_slot(&c, 5, 0) as usize];
+    popup_below(&mut c, crate::overlay::OverlayAnchor::Node(cell));
+    // Row 0 is 100 down and held at the page's top from there.
+    assert_eq!(popup_after_scroll(&mut c, 2, 0.0, 60.0).1, 90.0);
+    assert_eq!(popup_after_scroll(&mut c, 2, 0.0, 200.0).1, 50.0);
+    assert_eq!(popup_after_scroll(&mut c, 2, 0.0, 60.0).1, 90.0);
+}
+
 /// Views moved at random between scroll views and sticky views, some of them
 /// made sticky and not: `overlay_origin` checks, in tests, the sticky views it
 /// kept against those around its anchor.
@@ -2445,25 +2645,8 @@ fn an_open_overlay_keeps_no_stale_sticky_ancestors() {
         for _ in 0..60 {
             let view = VIEWS[random(5) as usize];
             match random(6) {
-                // Taken out and put back, in one commit or two.
-                0 => {
-                    let child = if random(2) == 0 { TRIGGER } else { view };
-                    let parent = parents[&child];
-                    apply(&mut c, vec![Op::Remove { parent, child }]);
-                    if random(2) == 0 {
-                        c.commit();
-                    }
-                    let before = None;
-                    apply(
-                        &mut c,
-                        vec![Op::Insert {
-                            parent,
-                            child,
-                            before,
-                        }],
-                    );
-                }
-                1 | 2 => {
+                // Moved, or taken out first and put in by the next commit.
+                0..=2 => {
                     let child = if random(2) == 0 { TRIGGER } else { view };
                     let parent = [ROOT_ID, 2, 4, 20, 22, 24, 26, 28][random(8) as usize];
                     let mut around = Some(parent);
@@ -2472,7 +2655,14 @@ fn an_open_overlay_keeps_no_stale_sticky_ancestors() {
                     }
                     // Not into itself.
                     if around.is_none() {
-                        parents.insert(child, parent);
+                        let last = parents.insert(child, parent).unwrap();
+                        if random(2) == 0 {
+                            let parent = last;
+                            apply(&mut c, vec![Op::Remove { parent, child }]);
+                            if random(2) == 0 {
+                                c.commit();
+                            }
+                        }
                         let before = None;
                         apply(
                             &mut c,
@@ -2494,8 +2684,11 @@ fn an_open_overlay_keeps_no_stale_sticky_ancestors() {
                     apply(&mut c, vec![style_op(view, &style)]);
                 }
                 4 => {
+                    // The popup too, laid out in the commit of the next steps.
                     let height = Number(40.0 + random(60) as f32);
-                    apply(&mut c, vec![style_op(TRIGGER, &[("height", height)])]);
+                    for id in [TRIGGER, 92] {
+                        apply(&mut c, vec![style_op(id, &[("height", height)])]);
+                    }
                 }
                 _ => {
                     let scroll = [2, 4][random(2) as usize];
@@ -2508,8 +2701,10 @@ fn an_open_overlay_keeps_no_stale_sticky_ancestors() {
                 c.commit();
                 let anchor = c.key(TRIGGER).unwrap();
                 let mut around = Vec::new();
-                c.pin_ancestors(anchor, &mut around);
-                held += usize::from(!around.is_empty());
+                c.anchor_path(anchor, |key, may_stick| {
+                    around.extend(may_stick.then_some(key));
+                });
+                held += usize::from(c.pinned_shift(&around).is_some());
             }
         }
     }
@@ -2944,7 +3139,8 @@ fn bench_scroll_beside_an_open_overlay() {
 
 /// What a commit costs with a popup open that lays out a view beside the list
 /// or scroll view its trigger is in, lays out what the popup shows, puts a view
-/// in the page in place of another, or opens and closes the popup.
+/// in the page in place of another, moves where rows stick, makes the popup
+/// anew, or opens and closes it.
 ///
 /// `cargo test --release -p nsh-core --lib bench_commits_under_an_open_overlay
 /// -- --ignored --nocapture`
@@ -3006,6 +3202,18 @@ fn bench_commits_under_an_open_overlay() {
         }
         bench_steps(&format!("{name}, popup layout"), &mut c, |c, i| {
             lay_out(c, 92, i);
+        });
+        // The list's rows stick 1 further down and back.
+        if c.nodes[c.key(2).unwrap() as usize].list.is_some() {
+            bench_steps(&format!("{name}, other ranges"), &mut c, |c, i| {
+                let prop = Prop::StickyOffset(Points((i % 2) as f32));
+                apply(c, vec![Op::SetProp { id: 2, prop }]);
+                std::hint::black_box(c.commit());
+            });
+        }
+        bench_steps(&format!("{name}, new popup"), &mut c, |c, _| {
+            apply(c, vec![Op::Release { id: 92 }, Op::Release { id: 90 }]);
+            popup_below(c, crate::overlay::OverlayAnchor::Node(80));
         });
         bench_steps(&format!("{name}, open or close"), &mut c, |c, i| {
             let (parent, child) = (ROOT_ID, 90);

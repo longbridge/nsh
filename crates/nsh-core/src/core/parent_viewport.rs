@@ -137,6 +137,12 @@ impl Landing {
     }
 }
 
+/// Whether a scroll view's sticky ranges hold a view or row in place: its
+/// built-in bar, which stays over the viewport, is not one.
+pub(super) fn holds_any(ranges: &[StickyRange]) -> bool {
+    ranges.iter().any(|range| !range.pinned)
+}
+
 impl<M: TextEngine> Core<M> {
     /// Whether scroll view `id`, at rest at `offset` (`onScrollEnd`), is
     /// where the last `ScrollTo` sent it, or where the user took it. `None`
@@ -579,14 +585,13 @@ impl<M: TextEngine> Core<M> {
                     pinned: r.pinned,
                 })
                 .collect();
-            let pins = usize::from(!all.is_empty());
+            let holds = usize::from(holds_any(&all));
             let sent = &mut (self.nodes[view as usize].scroll.as_mut())
                 .expect("scroll")
                 .page_sticky;
-            let pinned = usize::from(!sent.is_empty());
+            let held = usize::from(holds_any(sent));
             *sent = all;
-            self.pinning_scrolls = self.pinning_scrolls + pins - pinned;
-            self.pins_changed();
+            self.pinning_scrolls = self.pinning_scrolls + holds - held;
             self.mount.push(MountItem::StickyCells { id, cells });
         }
     }

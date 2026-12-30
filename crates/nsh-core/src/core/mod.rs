@@ -2411,19 +2411,18 @@ pub struct Core<M: TextEngine> {
     sticky_nodes: Vec<Key>,
     /// The scroll views their ranges were last sent to.
     sticky_scrollers: Vec<Key>,
-    /// How many scroll views have sticky ranges
-    /// ([`ScrollState::page_sticky`]): while none has, no view is held in
-    /// place and overlays do not look for what holds their anchors.
+    /// How many scroll views hold views or rows in place
+    /// ([`parent_viewport::holds_any`]): while none does, overlays do not look
+    /// for what holds their anchors.
     pinning_scrolls: usize,
-    /// Moves on when what holds an overlay's anchor in place may be others
-    /// than before ([`Core::pins_changed`]): a view of `anchor_paths` left
-    /// its parent or became one of another kind, a scroll view was sent
-    /// other sticky ranges, or a header item started or stopped being a root
-    /// view of its own. Not for a view put in the tree: what is around an
-    /// anchor already in it stays the same.
-    pins_epoch: u64,
-    /// The anchors whose sticky views were looked up in this `pins_epoch`,
-    /// and the views around them ([`Core::pin_ancestors`]).
+    /// Moves on when the views around an overlay's anchor, or which of them
+    /// may stick, may be others than before
+    /// ([`Core::anchor_path_changed`]). A view put in the tree does not move
+    /// it, as what is around an anchor already there stays the same, nor do
+    /// sticky ranges, which are read as an overlay is placed.
+    anchor_paths_epoch: u64,
+    /// The anchors looked up in this epoch and the views around them
+    /// ([`Core::anchor_path`]).
     anchor_paths: std::cell::RefCell<rustc_hash::FxHashSet<Key>>,
     /// What makes the views' bars when the app draws them with the
     /// built-in one ([`Core::set_builtin_scrollbars`]).

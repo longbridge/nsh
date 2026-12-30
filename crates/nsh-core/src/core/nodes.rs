@@ -512,10 +512,7 @@ impl<M: TextEngine> Core<M> {
             retags.retagged.insert(id, self.mount.len());
         }
         self.invalidate_parent_column(key);
-        self.left_parent(key);
-        if let Some(scroll) = self.nodes[key as usize].scroll.as_ref() {
-            self.pinning_scrolls -= usize::from(!scroll.page_sticky.is_empty());
-        }
+        self.anchor_path_changed(key);
         // The kind's own state and layout.
         let fresh = Node::new(id, kind, &self.base_inherited);
         let node = &mut self.nodes[key as usize];

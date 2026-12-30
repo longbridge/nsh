@@ -42,7 +42,10 @@ fn app_theme() -> (ScrollbarSource, crate::element::AnyValue) {
 
 /// A core whose sets make bars: a scroll view 2 of 300 by 200 with a
 /// child 4 of 1000 points, its `scrollbar` `setting`.
-fn scroll_view(builtin: bool, setting: Option<ScrollbarSetting>) -> (Core<FakeEngine>, MountBatch) {
+pub(super) fn scroll_view(
+    builtin: bool,
+    setting: Option<ScrollbarSetting>,
+) -> (Core<FakeEngine>, MountBatch) {
     let mut c = core();
     let mut registry = Registry::new();
     registry.scrollbars_from(bars);

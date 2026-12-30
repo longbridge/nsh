@@ -12,7 +12,7 @@
 //! room it is placed in (the root view's safe area less its `margin`: its
 //! percentage sizes and insets are against that room), and placed against
 //! its anchor when it has one ([`crate::overlay::place`]), where any sticky
-//! view or row around it holds it ([`Core::pin_ancestors`]); it follows the
+//! view or row around it holds it ([`Core::anchor_shift`]); it follows the
 //! anchor as it moves ([`Core::place_overlays`], after the lists and scroll
 //! offsets of the commit). The core also routes what dismissing
 //! takes: presses outside (`onPressOutside`: the overlays watching them,
@@ -169,13 +169,13 @@ pub(super) fn escape_binding(window: NodeId) -> u32 {
     ESCAPE_BINDING - (window - crate::ROOT_ID)
 }
 
-/// The sticky views and rows around one anchor view, kept until
-/// [`Core::pins_epoch`] moves on.
+/// The views and rows around one anchor view, or itself, that may stick, kept
+/// until [`Core::anchor_paths_epoch`] moves on.
 #[derive(Debug)]
 struct AnchorPins {
     anchor: Key,
     epoch: u64,
-    ancestors: Vec<Key>,
+    may_stick: Vec<Key>,
 }
 
 impl Default for AnchorPins {
@@ -183,7 +183,7 @@ impl Default for AnchorPins {
         Self {
             anchor: NO_KEY,
             epoch: 0,
-            ancestors: Vec::new(),
+            may_stick: Vec::new(),
         }
     }
 }
@@ -3172,31 +3172,41 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// How far the sticky views and rows around view `id` hold it, for
-    /// overlay `key`, which keeps them in `slot`.
+    /// overlay `key`, which keeps those that may in `slot`.
     fn held_by(&self, key: Key, slot: usize, id: NodeId) -> Option<Point<Points>> {
         let anchor = self.key(id).ok()?;
         let pins = &mut self.overlay(key)?.anchor_pins.borrow_mut()[slot];
-        if pins.anchor != anchor || pins.epoch != self.pins_epoch {
+        if pins.anchor != anchor || pins.epoch != self.anchor_paths_epoch {
             pins.anchor = anchor;
-            pins.epoch = self.pins_epoch;
-            self.pin_ancestors(anchor, &mut pins.ancestors);
+            pins.epoch = self.anchor_paths_epoch;
+            pins.may_stick.clear();
+            let mut paths = self.anchor_paths.borrow_mut();
+            self.anchor_path(anchor, |key, may_stick| {
+                paths.insert(key);
+                if may_stick {
+                    pins.may_stick.push(key);
+                }
+            });
         }
         // Not in the benchmarks, which are release builds.
         #[cfg(all(test, debug_assertions))]
         {
-            let mut now = Vec::new();
-            self.pin_ancestors(anchor, &mut now);
-            assert_eq!(pins.ancestors, now, "the epoch missed a change");
+            let (mut now, paths) = (Vec::new(), self.anchor_paths.borrow());
+            self.anchor_path(anchor, |key, may_stick| {
+                assert!(paths.contains(&key), "{key} is not noted");
+                now.extend(may_stick.then_some(key));
+            });
+            assert_eq!(pins.may_stick, now, "a change was missed");
         }
-        (!pins.ancestors.is_empty()).then(|| self.pinned_shift(&pins.ancestors))
+        self.pinned_shift(&pins.may_stick)
     }
 
-    /// Checks that `pinning_scrolls` counts the scroll views with sticky
-    /// ranges.
+    /// Checks that `pinning_scrolls` counts the scroll views that hold views.
     #[cfg(all(test, debug_assertions))]
     fn check_pinning_scrolls(&self) {
         let pins = |node: &super::Node| {
-            (node.scroll.as_ref()).is_some_and(|scroll| !scroll.page_sticky.is_empty())
+            (node.scroll.as_ref())
+                .is_some_and(|scroll| super::parent_viewport::holds_any(&scroll.page_sticky))
         };
         let count = self.nodes.iter().filter(|(_, node)| pins(node)).count();
         assert_eq!(self.pinning_scrolls, count);
@@ -3464,10 +3474,9 @@ impl<M: TextEngine> Core<M> {
         let node = &self.nodes[key as usize];
         let (id, listens) = (node.id, node.events.contains(EventKind::Position));
         let state = self.overlay_mut(key).expect("overlay");
-        // Sticky ranges are updated after layout. Report the placement
-        // against those ranges when the overlay is placed again.
-        let defer_position = during_layout && shift.is_some();
-        if !defer_position && state.placed != Some((placed, bounds)) {
+        // The lists and sticky ranges are updated after the layout, and the
+        // overlay is placed again then: it is told of that place alone.
+        if !during_layout && state.placed != Some((placed, bounds)) {
             state.placed = Some((placed, bounds));
             if listens {
                 state.told = Some(placed.available);

@@ -508,11 +508,19 @@ impl<M: TextEngine> Core<M> {
     /// The scroll view and published range that can hold `key` in place.
     fn pin_range(&self, key: Key) -> Option<(&Node, &ScrollState, &StickyRange)> {
         let node = &self.nodes[key as usize];
-        if node.kind != Kind::Cell && node.rare().sticky.is_none() {
-            return None;
-        }
-        let (view, _) = self.sticky_scroller(key)?;
-        let view = &self.nodes[view as usize];
+        let view = if node.kind == Kind::Cell {
+            // Its list's, or the one the list scrolls with, which may be
+            // outside one that scrolls the other way.
+            let list = self.nodes.get(node.parent as usize)?.list.as_ref()?;
+            match (list.parent, &list.outer) {
+                (false, _) => node.parent,
+                (true, outer) => outer.as_ref().filter(|outer| outer.scrolls)?.view,
+            }
+        } else {
+            node.rare().sticky.as_ref()?;
+            self.sticky_scroller(key)?.0
+        };
+        let view = self.nodes.get(view as usize)?;
         let scroll = view.scroll.as_deref()?;
         let range = scroll.page_sticky.iter().find(|r| r.cell == node.id)?;
         Some((view, scroll, range))
@@ -522,9 +530,17 @@ impl<M: TextEngine> Core<M> {
     /// from where it is laid out. An animated inset or a mirrored horizontal
     /// list makes this shift unknown.
     fn pin_shift(&self, key: Key) -> Option<(f32, f32)> {
-        let Some((view, scroll, range)) = self.pin_range(key) else {
-            return Some((0.0, 0.0));
-        };
+        match self.pin_range(key) {
+            Some(range) => self.shift_in(range),
+            None => Some((0.0, 0.0)),
+        }
+    }
+
+    /// [`Self::pin_shift`] in the range [`Self::pin_range`] found.
+    fn shift_in(
+        &self,
+        (view, scroll, range): (&Node, &ScrollState, &StickyRange),
+    ) -> Option<(f32, f32)> {
         let horizontal = scroll.horizontal;
         if range.offset.is_some() || (horizontal && view.list.as_ref().is_some_and(|l| l.mirrored))
         {
@@ -1181,40 +1197,51 @@ impl<M: TextEngine> Core<M> {
         self.shown(self.key(id).ok()?).map(|(bounds, _)| bounds)
     }
 
-    /// Collects the views and rows with published sticky ranges that can
-    /// hold `key` in its root view, and notes the views on the way, `key`
-    /// too, in `anchor_paths`.
-    pub(super) fn pin_ancestors(&self, mut key: Key, ancestors: &mut Vec<Key>) {
-        ancestors.clear();
-        let mut paths = self.anchor_paths.borrow_mut();
+    /// Calls `f` with `key` and the views around it up to its root view, and
+    /// whether a scroll view may hold the view in place: list rows, and views
+    /// styled sticky.
+    pub(super) fn anchor_path(&self, mut key: Key, mut f: impl FnMut(Key, bool)) {
         loop {
             let node = &self.nodes[key as usize];
-            paths.insert(key);
-            let may_stick = node.kind == Kind::Cell
-                || (node.rare.as_ref()).is_some_and(|rare| rare.sticky.is_some());
-            if may_stick && self.pin_range(key).is_some() {
-                ancestors.push(key);
-            }
-            if node.parent == NO_KEY || node.is_overlay() || self.own_root_view(key) {
-                break;
+            let last = node.parent == NO_KEY || node.is_overlay() || self.own_root_view(key);
+            let may_stick = !last
+                && (node.kind == Kind::Cell
+                    || (node.rare.as_ref()).is_some_and(|rare| rare.sticky.is_some()));
+            f(key, may_stick);
+            if last {
+                return;
             }
             key = node.parent;
         }
     }
 
-    /// What holds an anchor in place may be others than before: overlays look
-    /// it up again.
-    pub(super) fn pins_changed(&mut self) {
-        self.pins_epoch += 1;
+    /// Something about `key` changed that says what is around an anchor in it
+    /// or may hold it: its parent, its kind, whether it is styled sticky.
+    /// Overlays look again if it is on the way up from one of their anchors.
+    pub(super) fn anchor_path_changed(&mut self, key: Key) {
+        if self.anchor_paths.get_mut().contains(&key) {
+            self.forget_anchor_paths();
+        }
+    }
+
+    /// Overlays look for what may hold their anchors in place again.
+    pub(super) fn forget_anchor_paths(&mut self) {
+        self.anchor_paths_epoch += 1;
         self.anchor_paths.get_mut().clear();
     }
 
-    /// How far sticky views and rows `ancestors`, each around the one before,
-    /// move what is in the first of them in its root view.
-    pub(super) fn pinned_shift(&self, ancestors: &[Key]) -> Point<Points> {
-        let mut shift = Point::default();
-        for &key in ancestors {
-            if let Some((x, y)) = self.pin_shift(key)
+    /// How far the scroll views around them hold the rows and views `may_stick`,
+    /// innermost first, from where they are laid out, in their root view;
+    /// `None` when none has a sticky range. A shift [`Self::pin_shift`] does
+    /// not know is left out.
+    pub(super) fn pinned_shift(&self, may_stick: &[Key]) -> Option<Point<Points>> {
+        let mut shift = None;
+        for &key in may_stick {
+            let Some(range) = self.pin_range(key) else {
+                continue;
+            };
+            let shift = shift.get_or_insert_with(Point::<Points>::default);
+            if let Some((x, y)) = self.shift_in(range)
                 && (x, y) != (0.0, 0.0)
             {
                 let scale = self.page_origin(key).scale;
