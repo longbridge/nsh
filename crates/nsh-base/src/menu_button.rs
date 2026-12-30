@@ -430,7 +430,7 @@ fn desktop_entries(
 mod tests {
     use serde_json::json;
 
-    use super::{Entry, MenuButtonItem, desktop_entries, menu_json};
+    use super::{Entry, MenuButtonItem, desktop_entries, desktop_items, menu_json};
 
     #[test]
     fn items_reach_ios_with_sections_submenus_and_states() {
