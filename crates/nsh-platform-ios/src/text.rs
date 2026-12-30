@@ -992,9 +992,9 @@ impl CoreTextEngine {
         // (`nsh_platform_apple::core_text::language_ranges`).
         if let Some(locale) = text.locale {
             let language = CFString::from_str(locale.as_str());
-            for range in
-                nsh_platform_apple::core_text::language_ranges(&text.text, locale.language())
-            {
+            let ranges =
+                nsh_platform_apple::core_text::language_ranges(&text.text, locale.language());
+            for range in &ranges {
                 let end = (range.end as CFIndex).min(length);
                 let location = range.start as CFIndex;
                 if location >= end {
@@ -1007,6 +1007,23 @@ impl CoreTextEngine {
                     },
                     unsafe { kCTLanguageAttributeName },
                     language.as_ref(),
+                );
+            }
+            // Before the spans: their own letter spacing, or their kerning
+            // turned off, replaces it and takes the space away as well.
+            if let Some(kern) = nsh_platform_apple::core_text::cjk_latin_kern(
+                &text.text,
+                locale.language(),
+                &ranges,
+                length as usize,
+            ) {
+                set(
+                    CFRange {
+                        location: 0,
+                        length,
+                    },
+                    unsafe { kCTKernAttributeName },
+                    CFNumber::new_cgfloat(kern).as_ref(),
                 );
             }
         }

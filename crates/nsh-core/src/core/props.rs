@@ -1297,7 +1297,9 @@ impl<M: TextEngine> Core<M> {
                 .run
                 .take()
                 .filter(|(_, since, d)| now.saturating_duration_since(*since) < *d);
-            if let (Some(before), true, true) = (before, layer.is_some(), ms > 0.0) {
+            if !self.class_env.reduce_motion
+                && let (Some(before), true, true) = (before, layer.is_some(), ms > 0.0)
+            {
                 let duration =
                     std::time::Duration::from_micros((f64::from(ms) * 1000.0).round() as u64);
                 match running {

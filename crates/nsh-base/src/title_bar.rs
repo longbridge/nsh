@@ -75,16 +75,23 @@ pub fn TitleBar(props: TitleBarProps, _cx: Scope<NoEvent>) -> impl IntoElement {
         Points::ZERO,
         Points::ZERO,
     ));
-    let insets = signal((Points::ZERO, Points::ZERO));
+    let insets = signal(EdgeInsets::default());
     let window = current_window();
     let area = computed(move || window.title_bar());
     let sync_insets = move |place: (Points, Points, Points, Points, Points),
                             area: Edges<Points>| {
         let (left, width, top, height, window) = place;
+        // A bar below the controls (the lower group of a split) keeps
+        // clear of nothing, wherever it is across the window.
         let next = if !meets_controls(area, top, height) {
-            (Points::ZERO, Points::ZERO)
+            EdgeInsets::default()
         } else {
-            title_bar_insets(area, left, width, window)
+            let (left, right) = title_bar_insets(area, left, width, window);
+            EdgeInsets {
+                left,
+                right,
+                ..Default::default()
+            }
         };
         if insets.get_untracked() != next {
             insets.set(next);
@@ -133,8 +140,7 @@ pub fn TitleBar(props: TitleBarProps, _cx: Scope<NoEvent>) -> impl IntoElement {
         .items_center()
         .flex_shrink(0.0)
         .min_h(move || Length::from(area.get().top))
-        .pl(move || Length::from(insets.get().0))
-        .pr(move || Length::from(insets.get().1))
+        .inset_padding(move || insets.get())
         .window_drag(true)
         .child(props.children)
 }

@@ -225,7 +225,7 @@ define_class!(
         #[unsafe(method(caretRectForPosition:))]
         fn caret_rect(&self, position: Option<&objc2::runtime::AnyObject>) -> CGRect {
             if self.ivars().caret_hidden.get() {
-                return CGRect::ZERO;
+                return composing_sink_rect(self.as_ref(), self.ivars()).unwrap_or(CGRect::ZERO);
             }
             // SAFETY: calling the superclass implementation.
             unsafe { msg_send![super(self), caretRectForPosition: position] }
@@ -915,7 +915,7 @@ define_class!(
         #[unsafe(method(caretRectForPosition:))]
         fn caret_rect(&self, position: Option<&objc2::runtime::AnyObject>) -> CGRect {
             if self.ivars().caret_hidden.get() {
-                return CGRect::ZERO;
+                return composing_sink_rect(self.as_ref(), self.ivars()).unwrap_or(CGRect::ZERO);
             }
             // SAFETY: calling the superclass implementation.
             unsafe { msg_send![super(self), caretRectForPosition: position] }
@@ -3234,6 +3234,7 @@ fn traits(view: &AnyObject, config: &InputConfig) {
         // React Native's `numeric`: digits and a decimal separator.
         KeyboardType::Decimal | KeyboardType::Numeric => UIKeyboardType::DecimalPad,
         KeyboardType::NumbersAndPunctuation => UIKeyboardType::NumbersAndPunctuation,
+        KeyboardType::AsciiCapable => UIKeyboardType::ASCIICapable,
         KeyboardType::Email => UIKeyboardType::EmailAddress,
         KeyboardType::Phone => UIKeyboardType::PhonePad,
         KeyboardType::Url => UIKeyboardType::URL,
@@ -3938,10 +3939,22 @@ const NULL_RECT: CGRect = CGRect::new(
 /// a point wide. UIKit anchors the keyboard's autocorrection prompt to it
 /// (on iOS 26 a highlight over the word it will correct), which would show
 /// lines above the editor's caret; the keyboard's bar still offers the
-/// correction. An input method's marked text keeps its rect, by which its
-/// candidates are placed.
+/// correction. While an input method composes it is the sink itself
+/// ([`composing_sink_rect`]).
 fn sink_text_rect(view: &UIView, ivars: &InputIvars) -> Option<CGRect> {
-    hides_text_rect(ivars.sink.get(), marked_text(view).is_some()).then_some(NULL_RECT)
+    if hides_text_rect(ivars.sink.get(), marked_text(view).is_some()) {
+        return Some(NULL_RECT);
+    }
+    composing_sink_rect(view, ivars)
+}
+
+/// Where a sink's marked text and caret are to an input method, which puts
+/// its candidates by them (above them, with a hardware keyboard on an
+/// iPad): the whole sink, which the editor keeps at its own caret. In the
+/// sink's own layout every letter is a line, and the text scrolls up by one
+/// with each: the candidates would climb the screen as the word grows.
+fn composing_sink_rect(view: &UIView, ivars: &InputIvars) -> Option<CGRect> {
+    (ivars.sink.get() && marked_text(view).is_some()).then(|| view.bounds())
 }
 
 /// Whether an input gives no rect for its text: a sink, unless an input

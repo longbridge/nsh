@@ -152,7 +152,7 @@ fn find_divider(
     for item in batches.iter().flat_map(|b| &b.items) {
         match item {
             MountItem::ViewProps { id, props }
-                if props.accessibility.role == nsh_core::AccessibilityRole::Adjustable =>
+                if props.accessibility.role == nsh_core::AccessibilityRole::Splitter =>
             {
                 handles.insert(*id);
             }

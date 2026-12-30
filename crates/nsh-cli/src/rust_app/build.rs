@@ -1194,6 +1194,19 @@ impl BuiltOnce {
         cmd: &Command,
         home: Option<&Path>,
     ) -> Option<Self> {
+        let process_env: Vec<_> = env::vars_os().collect();
+        Self::of_in_env(workspace, package, cmd, home, &process_env)
+    }
+
+    /// [`Self::of_in`] with an explicit snapshot of the parent process
+    /// environment `process_env`.
+    pub(super) fn of_in_env(
+        workspace: &Path,
+        package: &str,
+        cmd: &Command,
+        home: Option<&Path>,
+        process_env: &[(std::ffi::OsString, std::ffi::OsString)],
+    ) -> Option<Self> {
         use sha2::Digest as _;
         let installed =
             nsh_bundler::nshm::installed_dir().and_then(|d| dunce::canonicalize(d).ok());
@@ -1382,12 +1395,17 @@ impl BuiltOnce {
         let mut envs: Vec<_> = cmd.get_envs().collect();
         envs.sort();
         for (key, value) in envs {
-            hash.update(b"\0");
-            hash.update(key.as_encoded_bytes());
-            hash.update(b"=");
-            hash.update(value.map(portable).unwrap_or_default().as_bytes());
+            // `env_remove` yields `None`; skipping it matches a process where
+            // the variable was never set, while still suppressing the parent
+            // process's value below and in [`Self::var`].
+            if let Some(value) = value {
+                hash.update(b"\0");
+                hash.update(key.as_encoded_bytes());
+                hash.update(b"=");
+                hash.update(portable(value).as_bytes());
+            }
         }
-        for (key, value) in env::vars_os() {
+        for (key, value) in process_env {
             let key_text = key.to_string_lossy();
             let read = key_text.starts_with("CARGO_")
                 || key_text.starts_with("RUST")
@@ -1397,7 +1415,7 @@ impl BuiltOnce {
                 hash.update(b"\0");
                 hash.update(key.as_encoded_bytes());
                 hash.update(b"=");
-                hash.update(portable(&value).as_bytes());
+                hash.update(portable(value).as_bytes());
             }
         }
         let fingerprint = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
@@ -1424,9 +1442,18 @@ impl BuiltOnce {
     /// The value of `name` in Cargo's environment: the command's, else
     /// this process's.
     pub(super) fn var(&self, name: &std::ffi::OsStr) -> Option<std::ffi::OsString> {
+        self.var_in(name, &|key| env::var_os(key))
+    }
+
+    /// [`Self::var`] with `process_env` in place of this process's environment.
+    pub(super) fn var_in(
+        &self,
+        name: &std::ffi::OsStr,
+        process_env: &dyn Fn(&std::ffi::OsStr) -> Option<std::ffi::OsString>,
+    ) -> Option<std::ffi::OsString> {
         match self.envs.iter().find(|(k, _)| k == name) {
             Some((_, value)) => value.clone(),
-            None => env::var_os(name),
+            None => process_env(name),
         }
     }
 
