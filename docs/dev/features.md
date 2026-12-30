@@ -31,7 +31,8 @@ The prebuilt runners have everything, and on macOS (arm64), iOS (arm64 device & 
 (x86_64) `xtask dist` builds a link kit (`runner_link.rs`, `link-gates`) that relinks the prebuilt runner with only the
 `nsh/base` parts, `nsh-extra` modules (`nsh_part_extra_*`), standard JS modules (`zlib`, `crypto` via `nsh_std_zlib` /
 `nsh_std_crypto`), and optional engine features (`shader` via `nsh_feature_shader`, `websocket` via
-`nsh_feature_websocket`, `updater` via `nsh_feature_updater`) the app imports (or explicitly keeps in `nsh.json` `"features"`) in under a second (passing
+`nsh_feature_websocket`, `updater` via `nsh_feature_updater`) the app imports (or explicitly keeps in `nsh.json`
+`"features"`, as an app does for its extensions' imports, which are not read) in under a second (passing
 `-dead_strip_dylibs` on Apple targets to drop unused system frameworks). TSX apps whose only Rust crate is NSH's own
 `nsh-extra` also package through this sub-second Link Kit when the installed runner's kit contains the requested
 `nsh_part_extra_*` gates. The Apple runners are compiled without LLVM's global merging (`NO_MERGED_GLOBALS` in

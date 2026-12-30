@@ -43,6 +43,13 @@ mod webview;
 
 pub use extensions::{ExtensionInfo, ExtensionState};
 pub use fs::grant_user_files;
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    feature = "updater",
+    feature = "updater-gate"
+))]
+#[doc(hidden)]
+pub use updater::install_native_updater;
 pub use updater::{
     AndroidInstallOutcome, AndroidUpdater, PackageVersion, UpdatePrompt, UpdatePromptOptions,
     UpdaterHost, UpdaterSink, UpdaterTransport, prompt_for_update, set_android_updater,
@@ -55,14 +62,6 @@ pub use updater::{
 ))]
 #[doc(hidden)]
 pub use websocket::install_native_websocket;
-
-#[cfg(all(
-    not(target_arch = "wasm32"),
-    feature = "updater",
-    feature = "updater-gate"
-))]
-#[doc(hidden)]
-pub use updater::install_native_updater;
 
 /// Whether this build has `nsh/updater` (the `updater` feature), so
 /// [`UpdaterHost::host_profile`] exists. `nsh-engine` checks it at compile

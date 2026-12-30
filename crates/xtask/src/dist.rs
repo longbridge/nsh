@@ -640,10 +640,11 @@ fn windows_runner(root: &Path, release: &Path, runtime: &Path) -> anyhow::Result
 }
 
 /// Keeps LLVM from placing the variables of unrelated code in one symbol
-/// (`__MergedGlobals`), which it does for Mach-O. `-dead_strip` keeps a symbol
-/// whole, so one variable in use kept what the others point at: the lazily
-/// compiled patterns of formulas and shader keywords, and with them the regex
-/// engines, stayed in runners linked without either.
+/// (`__MergedGlobals`), which it does in the Apple runners (the 64-bit Linux
+/// and Android ones have none). `-dead_strip` keeps a symbol whole, so one
+/// variable in use kept what the others point at: the lazily compiled patterns
+/// of formulas and shader keywords, and with them the regex engines, stayed in
+/// runners linked without either.
 const NO_MERGED_GLOBALS: &str = "llvm-args=-enable-global-merge=false";
 
 /// The macOS release runner. On Apple silicon it is linked from the one

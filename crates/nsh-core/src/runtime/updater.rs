@@ -808,11 +808,17 @@ mod gate {
     }
 
     pub(super) fn found(sys: &System) -> Option<Rc<Pending>> {
-        OPS.get().map_or(off::found, |ops| ops.found)(sys)
+        match OPS.get() {
+            Some(ops) => (ops.found)(sys),
+            None => off::found(sys),
+        }
     }
 
     pub(super) fn updating(sys: &System) -> bool {
-        OPS.get().map_or(off::updating, |ops| ops.updating)(sys)
+        match OPS.get() {
+            Some(ops) => (ops.updating)(sys),
+            None => off::updating(sys),
+        }
     }
 }
 #[cfg(all(
@@ -3809,6 +3815,8 @@ mod native {
 
         /// `promptForUpdate`, as the VM of `sys` calls it.
         async fn prompt_in(sys: System, options: UpdatePromptOptions) {
+            #[cfg(feature = "updater-gate")]
+            crate::runtime::install_native_updater();
             let prompts = sys.locals.get();
             prompt::run(sys, prompts, options).await;
         }
@@ -6289,7 +6297,9 @@ mod off {
         };
         if super::super::fs::blocking(move || Ok(host.config().is_some())).await? {
             return Err(JsError::Error(
-                "this runtime was built without the NSH platform crate's feature `updater`".into(),
+                "this runtime has no updater: keep it with `\"features\": [\"updater\"]` in `nsh.json`, \
+                 or build with the NSH platform crate's feature `updater`"
+                    .into(),
             )
             .with_code(codes::UNAVAILABLE));
         }
