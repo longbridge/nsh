@@ -55,6 +55,8 @@ NSH_TOOLTIP_PANEL_REUSE_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test nat
 NSH_USER_PRESSES_CHECK_ONLY=1 cargo test -p nsh-platform-macos --features dev --test native -- --ignored
 # An overlay opening leaves the keyboard focus where it is (tests/native/overlay_open_focus.rs):
 NSH_OVERLAY_OPEN_FOCUS_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored
+# A panel attached to a hidden window shows only when the window does (tests/hidden_overlay.rs):
+cargo test -p nsh-platform-macos --test hidden_overlay
 # Tab goes through the links in a text, whose texts stay layers (tests/native/link_tab_stops.rs):
 NSH_LINK_TAB_STOPS_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored
 # Popup focus, nested state reports, shared host windows and loss before gain (needs an active desktop):
