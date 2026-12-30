@@ -442,6 +442,15 @@ pub(crate) fn deliver(cx: *mut JsContext, event: JsEvent) -> Result<(), JsValue>
             call,
         } => {
             let host_js = crate::classes::host_outside_calls(cx);
+            // A function given in data, called as a prop's: the render
+            // event names it in place of the prop's.
+            let data_func = match func {
+                Some(ref func) if call => match func.value(&host_js) {
+                    Some(f) => Some(Owned(cx, crate::classes::from_raw(f))),
+                    None => return Ok(()),
+                },
+                _ => None,
+            };
             let value_spread = value.spread();
             let converted = catch_unwind(AssertUnwindSafe(|| {
                 value.render_js(&host_js).map(|v| v.into_raw())
@@ -462,15 +471,6 @@ pub(crate) fn deliver(cx: *mut JsContext, event: JsEvent) -> Result<(), JsValue>
                     );
                     return Ok(());
                 }
-            };
-            // A function given in data, called as a prop's: the render
-            // event names it in place of the prop's.
-            let data_func = match func {
-                Some(ref func) if call => match func.value(&host_js) {
-                    Some(f) => Some(crate::classes::from_raw(f)),
-                    None => return Ok(()),
-                },
-                _ => None,
             };
             let func = func.filter(|_| !call);
             if let Some(func) = func {
@@ -496,7 +496,7 @@ pub(crate) fn deliver(cx: *mut JsContext, event: JsEvent) -> Result<(), JsValue>
                 qjs::JS_SetPropertyStr(cx, data, c"spread".as_ptr(), spread);
                 qjs::JS_SetPropertyStr(cx, data, c"inline".as_ptr(), inline_js);
                 if let Some(f) = data_func {
-                    qjs::JS_SetPropertyStr(cx, data, c"func".as_ptr(), f);
+                    qjs::JS_SetPropertyStr(cx, data, c"func".as_ptr(), f.take());
                 }
             }
             component_event(cx, host, RENDER, data)
