@@ -1271,7 +1271,12 @@ impl<M: TextEngine> Core<M> {
         };
         let cx = self.text_cx(l);
         (cx.attachments_fit, cx.attachments_need) = (fit, need);
-        cx.attachment_width = room;
+        cx.attachment_width = if resized && space != Some(width) {
+            // To be fitted to what the text then has.
+            f32::NAN
+        } else {
+            room
+        };
         resized = resized || moved && self.baselines_moved(key, l);
         if resized {
             // Mounted also where the text comes out equal, as when a view gives
