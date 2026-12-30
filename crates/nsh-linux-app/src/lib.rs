@@ -153,7 +153,7 @@ fn setup(
 }
 
 /// Installs the runners' logger (`nsh_engine::logging`): `RUST_LOG`'s
-/// levels or the default ones, the rolling file in the app's data
+/// levels or the default ones, the rolling file in the app's log
 /// directory, and standard error. An app that installed its own logger
 /// (from its native module, which runs first) keeps it, and its level.
 #[cfg(target_os = "linux")]

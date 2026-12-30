@@ -4138,9 +4138,7 @@ fn a_labelled_resize_handle_is_a_divider_not_its_label() {
     ));
     ops.push(Op::SetProp {
         id: 5,
-        prop: Prop::Accessibility(AccessibilityProp::Role(
-            crate::AccessibilityRole::Adjustable,
-        )),
+        prop: Prop::Accessibility(AccessibilityProp::Role(crate::AccessibilityRole::Splitter)),
     });
     ops.push(Op::SetProp {
         id: 5,
@@ -4239,9 +4237,7 @@ fn an_absolute_box_stretches_between_two_insets() {
     ));
     ops.push(Op::SetProp {
         id: 20,
-        prop: Prop::Accessibility(AccessibilityProp::Role(
-            crate::AccessibilityRole::Adjustable,
-        )),
+        prop: Prop::Accessibility(AccessibilityProp::Role(crate::AccessibilityRole::Splitter)),
     });
     ops.extend(text(21, 20, "│"));
     let batch = laid_out(ops);

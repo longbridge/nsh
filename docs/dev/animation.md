@@ -154,6 +154,14 @@
   `LayoutTransition::spring` (`duration` and `springDamping` unused), in `configureNext` and `ViewRef.animateLayout`
   alike (`js/animation.rs`); without them `type: "spring"` is `LayoutCurve::FittedSpring { damping_ratio }`, a
   spring fitted to the given duration (React Native's `springDamping`).
+- **A layout animation interrupted by another** (the same region toggled again halfway): the new one starts from the
+  frame the view shows, never from where the old one was going. Its speed there goes on only on the desktops, and
+  only into a physical spring without a delay (`Live::move_frame`, `Momentum`: each edge is its own spring released
+  with the speed it had, so the move may run on before it turns, and lasts until every edge has settled); every other
+  curve is a function of time from rest and starts at rest. Android (`Mounter.frame`: a new `ValueAnimator` from the
+  current rectangle) and the web (`op_f`: a new Web Animation from the computed frame) start at rest with every
+  curve; iOS gives UIKit a spring with no initial velocity, and how it blends with the move under way is UIKit's.
+  What must keep its speed everywhere is a value of the graph.
 - **A view that follows another** (`View::follow(target)`, `core/follow.rs`; `nsh/base`'s `Tabs` indicator): its frame
   along its parent's main axis is the target's, placed by the core after layout, with no layout of its own and no
   JS. Following another element runs its `follow_transition` as a layout animation of its own frame alone (a scope of
@@ -319,7 +327,7 @@ maps to what:
 | gpui-base | NSH |
 |---|---|
 | `transition()` / `Transition` (keyed target value, duration, delay, easing, reversal from the sampled value) | Style transitions (`transition*`, Tailwind `transition-*`), which start from what is on screen; `AnimatedValue::timing` for values |
-| `spring()` / `Spring` (velocity kept across a target change) | `spring` (a new spring or decay without a velocity continues with the value's current velocity) |
+| `spring()` / `Spring` (velocity kept across a target change) | `spring` (a new spring or decay without a velocity continues with the value's current velocity, a `timing`'s included: its curve's slope at its last frame, worked out once as it is taken over and not on its frames, `Running::timing_velocity`) |
 | `Keyframes<T>` / `Keyframe` / `animate_keyframes` | `keyframes` (`AnimatedValue::keyframes`, `Animation::keyframes`, `Animated.keyframes`, motions' tracks) |
 | `Discrete<T>` | A keyframe segment with `Easing::Steps(1, …)` (`JumpEnd` switches at the end of the segment, `JumpStart` at its start) |
 | `Timing` (iterations, `PlaybackDirection`, `SignedDuration` delay) | `KeyframeTiming` (iterations or endless, the four directions, a delay). Negative delays (starting part-way) are not supported |

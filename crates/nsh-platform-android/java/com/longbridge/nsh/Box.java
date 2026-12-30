@@ -964,11 +964,14 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
     /**
      * {@code v} moved, or a view in it was hidden or shown: an empty view (a 0 × 0 box of views placed outside it)
      * invalidates nothing itself, so the pictures kept of the boxes around it ({@link Backdrop#drawKept}) are told
-     * here. A view added to it or taken out of it reports itself.
+     * here, and the view it is in draws a frame: without one, a 0 × 0 drag preview stood still until something else
+     * changed. A view added to it or taken out of it reports itself.
      */
     static void changedEmpty(View v) {
-        if (v.getWidth() > 0 && v.getHeight() > 0 || !(v.getParent() instanceof Box)) return;
-        if (BACKDROPS && Backdrop.keepsAny()) ((Box) v.getParent()).onDescendantInvalidated(v, v);
+        if (v.getWidth() > 0 && v.getHeight() > 0 || !(v.getParent() instanceof View)) return;
+        View parent = (View) v.getParent();
+        if (BACKDROPS && Backdrop.keepsAny() && parent instanceof Box) ((Box) parent).onDescendantInvalidated(v, v);
+        if (v instanceof ViewGroup && ((ViewGroup) v).getChildCount() > 0) parent.invalidate();
     }
 
     /** Lays {@code v} out, telling the boxes around it when it is empty and moved. */

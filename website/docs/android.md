@@ -607,7 +607,8 @@ Run `nsh dev App.tsx` on your computer. For an emulator or a USB device, forward
 adb reverse tcp:8790 tcp:8790
 ```
 
-Otherwise use the LAN address `nsh dev` prints. Assets come from the dev server over plain HTTP, so `nsh-dev.aar`
+Otherwise use the LAN address `nsh dev --server-only` prints, with its token (`ws://192.168.1.20:8790/ws?token=…`),
+which stays the same for the app. Assets come from the dev server over plain HTTP, so `nsh-dev.aar`
 declares `android:usesCleartextTraffic="true"`, which the manifest merger applies to the app (a network security
 config of the app may override it). The release `nsh.aar` does not.
 
@@ -630,6 +631,8 @@ config of the app may override it). The release `nsh.aar` does not.
   `env(safe-area-inset-*)` padding / `safeAreaInsets()` (`safe_area()` in Rust).
 - **Hidden system bars.** The status and navigation bars the host hid stay hidden while a dialog or an alert of the
   app's is open. An app that sets [`statusBar`](../modules/nsh-base.md#status-bar) decides on the status bar itself.
+- **The status bar after the app.** The host has its own status bar back once `destroy()` returns, or once an app that
+  sets none runs in the view. To set another one as you remove the view, do it after `destroy()`.
 - **Configuration changes.** An activity recreated on rotation or a theme change destroys the view, and the app starts
   again from scratch. To keep it running, declare the changes the activity handles itself; packaged NSH apps use:
 

@@ -10,7 +10,9 @@ import android.os.ParcelFileDescriptor;
 import android.provider.OpenableColumns;
 import android.webkit.MimeTypeMap;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileNotFoundException;
+import java.io.IOException;
 
 /**
  * Hands the app's own files to other apps as {@code content:} URIs: the
@@ -82,7 +84,17 @@ public final class FilesProvider extends ContentProvider {
         String extension = dot < 0 ? "" : name.substring(dot + 1);
         String mime = MimeTypeMap.getSingleton()
                 .getMimeTypeFromExtension(extension.toLowerCase());
-        return mime != null ? mime : "application/octet-stream";
+        return mime != null ? mime : ViewTypes.UNKNOWN;
+    }
+
+    /** Whether {@code file} starts as text ({@link ViewTypes#isText}). */
+    static boolean isText(File file) {
+        byte[] head = new byte[8192];
+        try (FileInputStream in = new FileInputStream(file)) {
+            return ViewTypes.isText(head, Math.max(0, in.read(head)));
+        } catch (IOException e) {
+            return false;
+        }
     }
 
     @Override
@@ -120,7 +132,7 @@ public final class FilesProvider extends ContentProvider {
     @Override
     public String getType(Uri uri) {
         File file = fileFor(uri);
-        return file == null ? "application/octet-stream" : typeOf(getContext(), file);
+        return file == null ? ViewTypes.UNKNOWN : typeOf(getContext(), file);
     }
 
     @Override
