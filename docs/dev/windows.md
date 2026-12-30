@@ -182,7 +182,8 @@ server client, log forwarding, the error overlay: `dev.rs`). The host turns on `
 - **Memory while unseen**: once no window of the thread can be seen (hidden, minimized), `gfx::trim` drops the
   device caches, drops unleased decoded images from the core image budget (`nsh_core::image::budget().clear()`,
   matching macOS and Linux while keeping leased views' decoded pixels), and trims the device; a standalone app
-  (`run_app`) also compacts the process heaps and empties its working set (`app::release_process_memory`): a
+  (`run_app`) also compacts the process heap, has Windows optimize the others (`HeapOptimizeResources`; walking them
+  from here would race with the libraries that own them) and empties its working set (`app::release_process_memory`): a
   minimized app holds about 1 MB of physical memory instead of its whole working set, and what it touches again
   returns from the standby list. An embedded view leaves the process to its host.
 - **Frames**: a ticker thread waits for each composition (`DwmFlush`) and posts `WM_NSH_TICK` (one at a time) while
