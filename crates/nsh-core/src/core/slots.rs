@@ -79,6 +79,10 @@ pub(super) struct SlotTarget {
     own: Attrs,
     /// The events the component listens to on it.
     events: EventMask,
+    /// JS took the slot's element away, and the holder, its node now, is
+    /// given the part as the next commit starts ([`Core::settle_slots`]):
+    /// mostly another element comes by then, or the holder goes too.
+    waits: bool,
 }
 
 /// An app's element that takes the props of the slots it is in.
@@ -203,6 +207,22 @@ struct Parts<'a> {
     targets: &'a FxHashMap<NodeId, SlotTarget>,
 }
 
+/// Whether the component's `own` part decides `prop` alone, over the app's:
+/// `None` for what the two combine in another way ([`merged`]).
+fn decides(own: &Attrs, prop: &Prop) -> Option<bool> {
+    use AccessibilityProp as A;
+    let rare = own.rare.as_deref();
+    Some(match prop {
+        Prop::Accessibility(A::Label(_)) => own.label.is_some(),
+        Prop::Accessibility(A::Role(_)) => own.role != AccessibilityRole::None,
+        Prop::Accessibility(A::Hint(_)) => rare.is_some_and(|r| r.hint.is_some()),
+        Prop::Accessibility(A::Description(_)) => rare.is_some_and(|r| r.description.is_some()),
+        Prop::Accessibility(A::Value(_)) => rare.is_some_and(|r| r.value.is_some()),
+        Prop::PointerEvents(_) => own.pointer_events != PointerEvents::default(),
+        _ => return None,
+    })
+}
+
 impl<'a> Parts<'a> {
     #[inline(always)]
     fn of(inner: NodeId, outer: &'a [NodeId], targets: &'a FxHashMap<NodeId, SlotTarget>) -> Self {
@@ -223,10 +243,25 @@ impl<'a> Parts<'a> {
         }
     }
 
-    fn all_over(&self, js: &Attrs) -> Attrs {
+    fn each(&self) -> impl Iterator<Item = &'a Attrs> {
         let outer = self.outer.iter().filter_map(|h| self.targets.get(h));
-        let parts = self.inner.into_iter().chain(outer.map(|t| &t.own));
-        without_refs(parts.fold(js.clone(), |attrs, own| merged(&attrs, own)))
+        self.inner.into_iter().chain(outer.map(|t| &t.own))
+    }
+
+    /// Whether one of them [`decides`] `prop`.
+    fn decide(&self, prop: &Prop) -> Option<bool> {
+        let mut any = false;
+        for own in self.each() {
+            any |= decides(own, prop)?;
+        }
+        Some(any)
+    }
+
+    fn all_over(&self, js: &Attrs) -> Attrs {
+        without_refs(
+            self.each()
+                .fold(js.clone(), |attrs, own| merged(&attrs, own)),
+        )
     }
 }
 
@@ -606,6 +641,7 @@ impl<M: TextEngine> Core<M> {
         self.apply_attrs(holder, &holder_new, &holder_old);
         if self.components.slot_targets.contains_key(&holder) {
             self.retarget_one(holder, inst);
+            self.settle_slot(holder);
         } else if own == Attrs::default() {
             return;
         } else {
@@ -668,6 +704,7 @@ impl<M: TextEngine> Core<M> {
     ) -> EventMask {
         if self.components.slot_targets.contains_key(&holder) {
             self.retarget_one(holder, Some(&mut *inst));
+            self.settle_slot(holder);
         } else if el.handlers.is_empty() && el.responder.is_none() {
             return EventMask::default();
         } else {
@@ -745,6 +782,7 @@ impl<M: TextEngine> Core<M> {
             node,
             own: Attrs::default(),
             events: EventMask::default(),
+            waits: false,
         };
         self.components.slot_targets.insert(holder, target);
     }
@@ -773,7 +811,9 @@ impl<M: TextEngine> Core<M> {
             return;
         }
         self.leave_slot_target(holder);
-        self.join_slot_target(holder, new);
+        if new != holder || !self.holder_waits(holder) {
+            self.join_slot_target(holder, new);
+        }
         // Its handlers follow it.
         let handlers = match inst {
             Some(inst) => Some(inst),
@@ -784,6 +824,39 @@ impl<M: TextEngine> Core<M> {
             inst.responders.rename(old, new);
         } else {
             self.components.record_released_node(host, old);
+        }
+    }
+
+    /// The part of slot `holder`, on no node, is to go on the holder itself:
+    /// true when that waits for the next commit, as it does for what JS
+    /// changes between two.
+    fn holder_waits(&mut self, holder: NodeId) -> bool {
+        let components = &mut self.components;
+        if components.committing {
+            return false;
+        }
+        let Some(target) = components.slot_targets.get_mut(&holder) else {
+            return false;
+        };
+        target.node = holder;
+        target.waits = true;
+        components.slots_waiting.push(holder);
+        true
+    }
+
+    /// A commit starts: the holders left without their one element take the
+    /// parts that waited for it.
+    pub(super) fn settle_slots(&mut self) {
+        for holder in std::mem::take(&mut self.components.slots_waiting) {
+            self.settle_slot(holder);
+        }
+    }
+
+    /// Slot `holder` takes its part now, if it waited for it.
+    fn settle_slot(&mut self, holder: NodeId) {
+        let target = self.components.slot_targets.get(&holder);
+        if target.is_some_and(|t| t.waits) {
+            self.join_slot_target(holder, holder);
         }
     }
 
@@ -842,6 +915,7 @@ impl<M: TextEngine> Core<M> {
             return;
         };
         target.node = node;
+        target.waits = false;
         let (host, events) = (target.host, target.events);
         if node == holder {
             let own = target.own.clone();
@@ -903,6 +977,9 @@ impl<M: TextEngine> Core<M> {
         let Some(target) = self.components.slot_targets.get(&holder) else {
             return;
         };
+        if target.waits {
+            return;
+        }
         let (node, events) = (target.node, target.events);
         let (js, js_events) = match self.components.adopted.entry(node) {
             Entry::Occupied(mut on) if !on.get().outer.is_empty() => {
@@ -995,6 +1072,11 @@ impl<M: TextEngine> Core<M> {
                     prop => (prop, None),
                 };
                 let parts = Parts::of(adopted.inner, &adopted.outer, targets);
+                // One the app or a component gives alone needs no combination.
+                if let Some(decided) = parts.decide(&prop) {
+                    absorb(&mut adopted.js, &prop);
+                    return (!decided).then_some(Op::SetProp { id, prop });
+                }
                 let before = parts.over(&adopted.js);
                 if !absorb(&mut adopted.js, &prop) {
                     return Some(Op::SetProp { id, prop });
@@ -1028,7 +1110,9 @@ impl<M: TextEngine> Core<M> {
                 continue;
             };
             let host = target.host;
-            self.join_slot_target(holder, holder);
+            if !self.holder_waits(holder) {
+                self.join_slot_target(holder, holder);
+            }
             if let Some(inst) = self.components.instances.get_mut(&host) {
                 inst.handlers.rename(id, holder);
                 inst.responders.rename(id, holder);

@@ -1586,6 +1586,10 @@ pub(super) struct Components {
     /// must not take it away (as `Fill::placement_version` for fills).
     pub(super) slot_placements: FxHashMap<NodeId, u32>,
     pub(super) slot_placement_generation: u32,
+    /// The slot nodes whose props wait for the next commit
+    /// ([`Core::settle_slots`]), and whether one runs: nothing waits then.
+    pub(super) slots_waiting: Vec<NodeId>,
+    pub(super) committing: bool,
     /// The app's elements slots' props go to -> the slot nodes, and what
     /// they combine with.
     pub(super) adopted: FxHashMap<NodeId, super::slots::Adopted>,
@@ -1893,6 +1897,8 @@ impl Default for Components {
             slot_names: FxHashMap::default(),
             slot_hosts: FxHashMap::default(),
             slot_targets: FxHashMap::default(),
+            slots_waiting: Vec::new(),
+            committing: false,
             slot_placements: FxHashMap::default(),
             slot_placement_generation: 0,
             adopted: FxHashMap::default(),
@@ -2974,7 +2980,9 @@ impl<M: TextEngine> Core<M> {
                 if self.is_host(parent) && self.components.slot_names.contains_key(&child) =>
             {
                 let outer = self.outer_holder(child);
-                self.unslot(child);
+                if !self.is_passed_to(parent, child) {
+                    self.unslot(child);
+                }
                 self.detach_id(child);
                 self.left_holder(outer);
                 Ok(None)
@@ -6555,6 +6563,9 @@ impl<M: TextEngine> Core<M> {
     /// component's children with no native removal (deleting a view
     /// detaches it, as a plain element's does).
     pub(super) fn forget_nested(&mut self, nested: NodeId, child: NodeId) {
+        if self.is_passed_to(nested, child) {
+            return;
+        }
         if self.components.slot_names.remove(&child).is_some() {
             self.unslot(child);
             return;
@@ -6577,6 +6588,14 @@ impl<M: TextEngine> Core<M> {
         {
             self.forget_nested(deeper, child);
         }
+    }
+
+    /// Whether slot node `child` is another component's than `nested`'s, whose
+    /// view passes it on to it. Emptied, it leaves that one's view and stays
+    /// a slot of its own component, which hears when the app fills it again.
+    fn is_passed_to(&self, nested: NodeId, child: NodeId) -> bool {
+        let host = self.components.slot_hosts.get(&child);
+        host.is_some_and(|host| *host != nested)
     }
 
     /// The content `out` of the nested component hosted by `nested`, in

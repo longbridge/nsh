@@ -1853,6 +1853,274 @@ fn FillsPassedOn() -> impl IntoElement {
     )
 }
 
+/// A slot passed on that the app empties shows again once it is filled,
+/// with the component's part.
+#[test]
+fn a_slot_passed_on_shows_again_once_it_is_filled_again() {
+    fn check<C: Component>() {
+        let mut c = mount_host::<C>();
+        apply(&mut c, fill_trigger());
+        c.commit().unwrap();
+        for _ in 0..2 {
+            let (parent, child) = (4, 6);
+            apply(&mut c, vec![Op::Remove { parent, child }]);
+            c.commit();
+            assert!(!is_trigger(&c, 6));
+            let before = None;
+            apply(
+                &mut c,
+                vec![Op::Insert {
+                    parent,
+                    child,
+                    before,
+                }],
+            );
+            c.commit();
+            assert!(c.nodes[c.key(4).unwrap() as usize].parent != NO_KEY);
+            assert!(is_trigger(&c, 6));
+        }
+    }
+    check::<Disclosure>();
+    check::<PassedOn>();
+    check::<PassedOnHeard>();
+}
+
+/// What a slot's element or its holders show of the parts they take.
+type Shown = Vec<(crate::ViewProps, EventMask, bool)>;
+
+/// `op` again, of those the test below makes.
+fn again(op: &Op) -> Op {
+    match *op {
+        Op::Create { id, tag } => Op::Create { id, tag },
+        Op::Release { id } => Op::Release { id },
+        Op::Remove { parent, child } => Op::Remove { parent, child },
+        Op::Insert {
+            parent,
+            child,
+            before,
+        } => Op::Insert {
+            parent,
+            child,
+            before,
+        },
+        Op::Listen { id, event, enabled } => Op::Listen { id, event, enabled },
+        Op::SetProp { id, ref prop } => Op::SetProp {
+            id,
+            prop: prop.clone(),
+        },
+        _ => unreachable!("no other op"),
+    }
+}
+
+/// Whatever JS does to the elements in a slot between two commits, they and
+/// the holders around them end as they do when each step is committed: a
+/// holder whose element goes waits for the commit to take the component's
+/// part. And as when the app passes them with the props they have then,
+/// each prop combined with the component's or going past it.
+#[test]
+fn a_slots_props_do_not_depend_on_what_was_committed_between() {
+    fn check<C: Component>() {
+        for seed in 0..150u64 {
+            let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+            let mut random = |below: u64| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 20) % below
+            };
+            let [mut batched, mut stepped] = [(); 2].map(|()| {
+                let mut c = mount_host::<C>();
+                apply(&mut c, fill_trigger());
+                c.commit();
+                c
+            });
+            // JS's children of the holder, and what it set on each element.
+            let mut children = vec![6];
+            let mut set: Vec<(NodeId, Op)> = fill_trigger()
+                .into_iter()
+                .filter(|op| matches!(op, Op::SetProp { id: 6, .. } | Op::Listen { id: 6, .. }))
+                .map(|op| (6, op))
+                .collect();
+            let mut made = vec![6];
+            for _ in 0..12 {
+                let id = [6, 8][random(2) as usize];
+                let mut ops = Vec::new();
+                let here = children.iter().position(|c| *c == id);
+                match random(6) {
+                    0 | 1 => {
+                        if !made.contains(&id) {
+                            made.push(id);
+                            ops.push(app_view(id));
+                        }
+                        if let Some(at) = here {
+                            children.remove(at);
+                            ops.push(Op::Remove {
+                                parent: 4,
+                                child: id,
+                            });
+                        } else {
+                            children.push(id);
+                            ops.push(Op::Insert {
+                                parent: 4,
+                                child: id,
+                                before: None,
+                            });
+                        }
+                    }
+                    2 if made.contains(&id) => {
+                        if let Some(at) = here {
+                            children.remove(at);
+                            ops.push(Op::Remove {
+                                parent: 4,
+                                child: id,
+                            });
+                        }
+                        made.retain(|m| *m != id);
+                        set.retain(|(on, _)| *on != id);
+                        ops.push(Op::Release { id });
+                    }
+                    3 if here.is_some() => {
+                        for c in [&mut batched, &mut stepped] {
+                            c.component_event(id, EventKind::Press, &EventPayload::None);
+                        }
+                    }
+                    _ if made.contains(&id) => {
+                        let some = random(3) > 0;
+                        let text = some.then(|| format!("{}", random(9)));
+                        let op = if random(8) == 0 {
+                            Op::Listen {
+                                id,
+                                event: EventKind::Press,
+                                enabled: some,
+                            }
+                        } else {
+                            Op::SetProp {
+                                id,
+                                prop: app_prop(random(9), some, text),
+                            }
+                        };
+                        set.push((id, again(&op)));
+                        ops.push(op);
+                    }
+                    _ => {}
+                }
+                apply(&mut batched, ops.iter().map(again).collect());
+                apply(&mut stepped, ops);
+                stepped.commit();
+            }
+            batched.commit();
+            let shown = |c: &Core<FakeEngine>| -> Shown {
+                let mut ids = vec![4];
+                // An empty slot is in no view.
+                if c.nodes[c.key(4).unwrap() as usize].parent != NO_KEY {
+                    ids.push(native_parent(c, 4));
+                }
+                ids.extend(&made);
+                ids.iter()
+                    .map(|id| {
+                        let states = c.nodes[c.key(*id).unwrap() as usize].states;
+                        let disabled = states & crate::tailwind::state::DISABLED != 0;
+                        (props_of(c, *id), events_of(c, *id), disabled)
+                    })
+                    .collect()
+            };
+            let end = shown(&batched);
+            assert_eq!(end, shown(&stepped), "seed {seed}");
+
+            let mut fresh = mount_host::<C>();
+            let mut ops: Vec<Op> = fill_trigger().drain(..2).collect();
+            ops.extend(made.iter().copied().map(app_view));
+            ops.extend(set.iter().map(|(_, op)| again(op)));
+            ops.extend(children.iter().map(|id| Op::Insert {
+                parent: 4,
+                child: *id,
+                before: None,
+            }));
+            ops.push(Op::Insert {
+                parent: 2,
+                child: 4,
+                before: None,
+            });
+            apply(&mut fresh, ops);
+            fresh.commit();
+            // The presses are not repeated.
+            let but_open = |mut shown: Shown| {
+                for (props, ..) in &mut shown {
+                    let open = &mut props.accessibility.state.expanded;
+                    *open = open.map(|_| false);
+                }
+                shown
+            };
+            assert_eq!(but_open(end), but_open(shown(&fresh)), "seed {seed}");
+        }
+    }
+    check::<Disclosure>();
+    check::<PassedOn>();
+    check::<PassedOnHeard>();
+}
+
+/// Prop `at` of those an app's element shares with a component, set or not.
+fn app_prop(at: u64, some: bool, text: Option<String>) -> Prop {
+    use crate::{AccessibilityProp as A, AccessibilityRole, AccessibilityState};
+    match at {
+        0 => Prop::Accessibility(A::Label(text.map(Into::into))),
+        1 => Prop::Accessibility(A::Hint(text.map(Into::into))),
+        2 => Prop::Accessibility(A::Description(text.map(Into::into))),
+        3 => Prop::Accessibility(A::Role(if some {
+            AccessibilityRole::Image
+        } else {
+            AccessibilityRole::None
+        })),
+        4 => Prop::PointerEvents(if some {
+            crate::PointerEvents::BoxOnly
+        } else {
+            crate::PointerEvents::default()
+        }),
+        5 => Prop::Accessibility(A::State(AccessibilityState {
+            selected: some,
+            ..AccessibilityState::default()
+        })),
+        6 => Prop::Native(crate::NativeProp::Disabled(some)),
+        7 => Prop::Focusable(some.then_some(false)),
+        _ => Prop::Accessibility(A::Accessible(some.then_some(true))),
+    }
+}
+
+/// The app replaces its element in one turn: the
+/// holder never gets what the component gives the element.
+#[test]
+fn a_replaced_slot_element_leaves_its_props_off_the_holder() {
+    let mut c = mount_host::<Disclosure>();
+    apply(&mut c, fill_trigger());
+    c.commit().unwrap();
+    let on_holder = |batch: Option<MountBatch>| {
+        batch.is_some_and(|b| {
+            b.items.iter().any(|i| {
+                matches!(
+                    i,
+                    MountItem::Events { id: 4, .. } | MountItem::ViewProps { id: 4, .. }
+                )
+            })
+        })
+    };
+    let remove = |parent, child| Op::Remove { parent, child };
+    let insert = |child| Op::Insert {
+        parent: 4,
+        child,
+        before: None,
+    };
+    let release = Op::Release { id: 6 };
+    let replace = vec![remove(4, 6), release, app_view(8), insert(8)];
+    apply(&mut c, replace);
+    assert!(is_trigger(&c, 8) && !is_trigger(&c, 4));
+    assert!(!on_holder(c.commit()));
+
+    // Beside another element the holder has it once committed.
+    apply(&mut c, vec![app_view(6), insert(6)]);
+    c.commit();
+    assert!(is_trigger(&c, 4) && !is_trigger(&c, 6) && !is_trigger(&c, 8));
+}
+
 /// So it is for what a Rust app passes: both components and the app hear
 /// its element.
 #[test]
