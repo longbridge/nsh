@@ -1510,6 +1510,77 @@ fn reveal_follows_unreported_scrolls() {
     assert_eq!(scrolls_of_scroll_view(&mut c), Vec::<f32>::new());
 }
 
+/// `scrollTo` moves a strip along its axis alone: a `reveal` that follows it,
+/// in the same commit or before the platform reported it, still counts the
+/// room the strip keeps above its content.
+#[test]
+fn reveal_counts_the_room_beside_the_content_of_a_strip_scrolled_before_it() {
+    let mut c = scroll_around_view(400.0, 116.0);
+    let height = ("height", StyleValue::Number(116.0));
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 8,
+                tag: Tag::Scroll,
+            },
+            Op::SetProp {
+                id: 8,
+                prop: Prop::Horizontal(true),
+            },
+            Op::SetProp {
+                id: 8,
+                prop: Prop::Scroll(ScrollProp::ContentInset(EdgeInsets {
+                    top: px(16.0),
+                    ..EdgeInsets::default()
+                })),
+            },
+            style_op(8, &[height]),
+            Op::Create {
+                id: 10,
+                tag: Tag::View,
+            },
+            style_op(10, &[("width", StyleValue::Number(900.0)), height]),
+            Op::Insert {
+                parent: 8,
+                child: 10,
+                before: None,
+            },
+            Op::Insert {
+                parent: 6,
+                child: 8,
+                before: None,
+            },
+        ],
+    );
+    c.commit().unwrap();
+    c.set_scroll_offset(8, point(px(0.0), px(-16.0)), u32::MAX);
+    let reveal = || Op::Command {
+        id: 10,
+        command: Command::Reveal(crate::RevealOptions {
+            vertical: crate::ScrollAlignment::Nearest,
+            animated: false,
+            ..Default::default()
+        }),
+    };
+    c.apply(Op::Command {
+        id: 8,
+        command: Command::ScrollTo {
+            x: px(80.0),
+            y: px(0.0),
+            animated: false,
+        },
+    })
+    .unwrap();
+    c.apply(reveal()).unwrap();
+    // The strip is 420 down the page. What it shows ends 16 below its 116,
+    // and the viewport is 300 high.
+    assert_eq!(scrolls_of_scroll_view(&mut c), vec![252.0]);
+    c.set_scroll_offset(2, point(px(0.0), px(0.0)), u32::MAX);
+    c.apply(reveal()).unwrap();
+    assert_eq!(scrolls_of_scroll_view(&mut c), vec![252.0]);
+}
+
 /// A zoomed scroll view scrolls over its zoomed content: `reveal` of a view
 /// near the content's end goes as far as the platform scrolls, not as far
 /// as the content would at scale 1.
