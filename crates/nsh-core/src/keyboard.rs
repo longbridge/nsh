@@ -158,6 +158,11 @@ pub enum KeyCapture {
     /// Other keys are not captured. A chat screen's selectable transcript
     /// uses it so the first key typed goes to the message field.
     Text,
+    /// Every key but Tab and Shift+Tab alone, which move the focus as from
+    /// any control: `ShortcutInput`'s, which would otherwise keep a keyboard
+    /// user in.
+    #[doc(hidden)]
+    AllButTab,
 }
 
 impl KeyCapture {
@@ -174,7 +179,7 @@ impl KeyCapture {
     pub fn is_none(&self) -> bool {
         match self {
             KeyCapture::None => true,
-            KeyCapture::All | KeyCapture::Text => false,
+            KeyCapture::All | KeyCapture::AllButTab | KeyCapture::Text => false,
             KeyCapture::Keys(keys) => keys.is_empty(),
         }
     }
@@ -186,15 +191,23 @@ impl KeyCapture {
     }
 
     /// Matches the backend's canonical shortcut stroke. A key with no
-    /// representable stroke matches only [`Self::All`].
+    /// representable stroke matches only [`Self::All`] and
+    /// [`Self::AllButTab`].
     #[doc(hidden)]
     pub fn captures_key(&self, keystroke: Option<&Keystroke>) -> bool {
         match self {
             KeyCapture::None | KeyCapture::Text => false,
             KeyCapture::All => true,
+            KeyCapture::AllButTab => !keystroke.is_some_and(moves_focus),
             KeyCapture::Keys(keys) => keystroke.is_some_and(|keystroke| keys.contains(keystroke)),
         }
     }
+}
+
+/// Whether `stroke` is Tab or Shift+Tab alone, which move the focus.
+fn moves_focus(stroke: &Keystroke) -> bool {
+    let m = &stroke.modifiers;
+    stroke.key == crate::keymap::Key::Tab && !m.ctrl && !m.alt && !m.cmd
 }
 
 /// Whether a focused native text input lets the key of canonical shortcut
@@ -213,11 +226,9 @@ pub fn input_passes_key(stroke: Option<&Keystroke>, multiline: bool, composing: 
     if composing {
         return false;
     }
-    let m = &stroke.modifiers;
     match stroke.key {
         Key::F(_) => true,
-        Key::Tab => !multiline && !m.ctrl && !m.alt && !m.cmd,
-        _ => false,
+        _ => !multiline && moves_focus(stroke),
     }
 }
 
@@ -330,5 +341,18 @@ mod tests {
         assert!(KeyCapture::Text.types_into_input());
         assert!(!KeyCapture::keys([stroke("a")]).captures_key(None));
         assert!(!KeyCapture::None.captures_key(None));
+    }
+
+    #[test]
+    fn all_but_tab_lets_only_a_plain_tab_go() {
+        let rule = KeyCapture::AllButTab;
+        assert!(!rule.is_none() && !rule.types_into_input());
+        for key in ["tab", "shift+tab"] {
+            assert!(!rule.captures_key(Some(&stroke(key))), "{key}");
+        }
+        for key in ["ctrl+tab", "alt+tab", "cmd+shift+tab", "a", "escape", "f11"] {
+            assert!(rule.captures_key(Some(&stroke(key))), "{key}");
+        }
+        assert!(rule.captures_key(None));
     }
 }

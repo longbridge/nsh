@@ -3699,7 +3699,7 @@ impl<M: TextEngine + 'static> LocalEngine<M> {
     /// `stroke` is the adapter's own canonical shortcut stroke for this
     /// transition (what its existing shortcut matcher uses); capture
     /// matching uses it as is, never the event's `key` or `code`. `None`: a
-    /// key no shortcut names, which only `KeyCapture::All` captures.
+    /// key no shortcut names, which only a rule for every key captures.
     /// `payload` should be [`EventPayload::Key`]; any other payload is
     /// routed unchanged and the answer is false.
     #[doc(hidden)]
