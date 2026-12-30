@@ -1739,6 +1739,9 @@ impl Headless {
                 self.animator.scrolled(id, point(x, y), &mut self.screen);
             }
         }
+        for id in self.screen.take_rested() {
+            self.animator.scroll_ended(id, &mut self.screen);
+        }
         for modal in self.screen.take_presented() {
             self.send(modal, EventKind::Show, EventPayload::None);
         }
@@ -6271,6 +6274,52 @@ mod tests {
             at(&mut app, then, phone(then, scrolled));
             app.press("Header").unwrap();
             at(&mut app, scrolled, scrolled);
+        }
+    }
+
+    /// A title that hides as the page under it scrolls, and a page with room
+    /// above its content that grows from 40 to 60 points.
+    #[component]
+    fn HidingTitle() -> impl IntoElement {
+        let grown = signal(false);
+        let offset = animated_value(0.0);
+        let hidden = offset.diff_clamp_with(0.0, 56.0, DiffClamp::snapping());
+        let above = move || nsh_core::EdgeInsets {
+            top: px(if grown.get() { 60.0 } else { 40.0 }),
+            ..Default::default()
+        };
+        view()
+            .flex_1()
+            .child(text("Grow").on_press(move || grown.set(true)))
+            .child(text("Title").bind_translate_y(&hidden.mul(-1.0)))
+            .child(
+                scroll()
+                    .test_id("page")
+                    .flex_1()
+                    .content_inset(above)
+                    .scroll_value(&offset)
+                    .child(view().h(px(5000.0))),
+            )
+    }
+
+    #[test]
+    fn a_hidden_title_stays_hidden_as_the_content_inset_grows() {
+        for os in [Os::MacOs, Os::Ios, Os::Android] {
+            let mut config = EngineConfig::new(crate::windowed_root::<HidingTitle>());
+            config.environment.os = os;
+            let mut app = Headless::start(config).unwrap();
+            app.first_render().unwrap();
+            let Pick::One(title) = app.screen().view(&Selector::parse("Title").unwrap()) else {
+                panic!("one title");
+            };
+            let top = |app: &Headless| app.screen().drawn_bounds_in_root(title).unwrap().top();
+            let shown = top(&app);
+            app.scroll("id:page", px(240.0)).unwrap();
+            app.settle();
+            assert_eq!(top(&app), shown - px(56.0), "{os:?}");
+            app.press("Grow").unwrap();
+            app.settle();
+            assert_eq!(top(&app), shown - px(56.0), "{os:?}");
         }
     }
 

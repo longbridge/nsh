@@ -231,6 +231,9 @@ pub struct Screen {
     /// content's new end), whose offset the engine is told
     /// ([`Screen::take_scrolled`]), as a platform reports it.
     scrolled: Vec<NodeId>,
+    /// Scroll views that came to rest where a `contentInset` put them
+    /// ([`Screen::take_rested`]), as Android tells of its own.
+    rested: Vec<NodeId>,
     /// Scroll views whose content, viewport or `contentInset` the batch
     /// being applied changed ([`Screen::pull_back`]).
     resized: Vec<NodeId>,
@@ -5217,8 +5220,8 @@ impl Screen {
     /// `was`. A view at its start stays there, as every view is across its
     /// axis; any other, a pulled one included, stays as far from it as it
     /// was, its content moving with the room before it, or keeps its offset,
-    /// as UIKit's do. The phones report the new offset; the others tell it
-    /// with the next scroll.
+    /// as UIKit's do. The phones report the new offset, Android that the view
+    /// rests there; the others tell it with the next scroll.
     fn room_changed(&mut self, id: NodeId, was: EdgeInsets) {
         let room = self.scroll_room(id);
         let os = self.os;
@@ -5236,6 +5239,9 @@ impl Screen {
         }
         if (scroll.x, scroll.y) != before && matches!(os, Some(Os::Ios | Os::Android)) {
             self.moved(id);
+            if os == Some(Os::Android) {
+                self.rested.push(id);
+            }
         }
     }
 
@@ -5274,6 +5280,12 @@ impl Screen {
     /// The scroll views the core's items moved since the last call.
     pub(crate) fn take_scrolled(&mut self) -> Vec<NodeId> {
         std::mem::take(&mut self.scrolled)
+    }
+
+    /// The scroll views that came to rest where a `contentInset` put them
+    /// since the last call.
+    pub(crate) fn take_rested(&mut self) -> Vec<NodeId> {
+        std::mem::take(&mut self.rested)
     }
 }
 
