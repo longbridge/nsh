@@ -622,7 +622,7 @@ fn gather_name(view: &NSView, out: &mut String) {
 struct AxState {
     element: bool,
     hidden: bool,
-    role: Option<u8>,
+    role: Option<Ax>,
     help: Option<String>,
     label: Option<String>,
     /// The value and its description, as one comparable pair: a range's
@@ -1598,7 +1598,7 @@ fn apply(view: &NSView, spec: &Spec, was: &AxState) -> AxState {
     // The role group: a different role is a different kind of element.
     if was.element != element
         || was.hidden != spec.hidden
-        || was.role != Some(spec.role as u8)
+        || was.role != Some(spec.role)
         || was.help != help
     {
         table::invalidate();
@@ -1665,7 +1665,7 @@ fn apply(view: &NSView, spec: &Spec, was: &AxState) -> AxState {
     AxState {
         element,
         hidden: spec.hidden,
-        role: Some(spec.role as u8),
+        role: Some(spec.role),
         help,
         label,
         value: (value_kind(&spec.value), description),
@@ -3026,7 +3026,7 @@ mod tests {
         let hidden = AxState {
             element: false,
             hidden: true,
-            role: Some(Ax::Group as u8),
+            role: Some(Ax::Group),
             ..Default::default()
         };
         let shown = AxState {
