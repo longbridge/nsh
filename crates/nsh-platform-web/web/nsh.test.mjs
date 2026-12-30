@@ -14890,6 +14890,75 @@ test("a range widget keeps aria-value* and no description; an input's field hold
   }
 });
 
+test("a spinbutton input places its role and range on its field and keeps them across refreshes", () => {
+  const { player, valueNodes, view, settle, restore } = describingPlayer();
+  try {
+    const field = view(4, {});
+    field.tagName = "INPUT";
+    const spin = view(2, { role: "spinbutton", label: "Quantity", value: [1, 99, 12, "12 items"] });
+    spin._field = field;
+    player.updateAria(spin);
+    settle();
+    assert.equal(spin.attrs.has("role"), false);
+    for (const name of ["aria-valuemin", "aria-valuemax", "aria-valuenow", "aria-valuetext", "aria-label"]) {
+      assert.equal(spin.attrs.has(name), false, `wrapper should not hold ${name}`);
+    }
+    assert.equal(field.attrs.get("role"), "spinbutton");
+    assert.equal(field.attrs.get("aria-label"), "Quantity");
+    assert.equal(field.attrs.get("aria-valuemin"), "1");
+    assert.equal(field.attrs.get("aria-valuemax"), "99");
+    assert.equal(field.attrs.get("aria-valuenow"), "12");
+    assert.equal(field.attrs.get("aria-valuetext"), "12 items");
+    assert.equal(valueNodes().length, 0);
+
+    // Reapplying fieldAria (e.g. on style/config refresh) preserves spinbutton role and range.
+    player.fieldAria(spin, field);
+    assert.equal(field.attrs.get("role"), "spinbutton");
+    assert.equal(field.attrs.get("aria-valuemin"), "1");
+    assert.equal(field.attrs.get("aria-valuemax"), "99");
+    assert.equal(field.attrs.get("aria-valuenow"), "12");
+    assert.equal(field.attrs.get("aria-valuetext"), "12 items");
+
+    // Props arriving before the field move cleanly onto the field once attached.
+    const late = view(6, { role: "spinbutton", label: "Port", value: [1, 65535, 8080, null] });
+    player.updateAria(late);
+    assert.equal(late.attrs.get("role"), "spinbutton");
+    assert.equal(late.attrs.get("aria-valuenow"), "8080");
+    const lateField = view(8, {});
+    lateField.tagName = "INPUT";
+    late._field = lateField;
+    player.fieldAria(late, lateField);
+    assert.equal(late.attrs.has("role"), false);
+    assert.equal(late.attrs.has("aria-valuemin"), false);
+    assert.equal(late.attrs.has("aria-valuemax"), false);
+    assert.equal(late.attrs.has("aria-valuenow"), false);
+    assert.equal(lateField.attrs.get("role"), "spinbutton");
+    assert.equal(lateField.attrs.get("aria-label"), "Port");
+    assert.equal(lateField.attrs.get("aria-valuemin"), "1");
+    assert.equal(lateField.attrs.get("aria-valuemax"), "65535");
+    assert.equal(lateField.attrs.get("aria-valuenow"), "8080");
+    assert.equal(lateField.attrs.has("aria-valuetext"), false);
+
+    // Changing away from spinbutton clears the range attributes from the field.
+    spin._props = { role: "textbox", label: "Quantity", value: [1, 99, 12, "12 items"] };
+    player.updateAria(spin);
+    assert.equal(field.attrs.get("role"), "textbox");
+    for (const name of ["aria-valuemin", "aria-valuemax", "aria-valuenow", "aria-valuetext"]) {
+      assert.equal(field.attrs.has(name), false, `textbox field should not hold ${name}`);
+    }
+
+    // A non-input spinbutton view without a field keeps role and range on itself.
+    const plain = view(10, { role: "spinbutton", label: "Step", value: [0, 10, 5, null] });
+    player.updateAria(plain);
+    assert.equal(plain.attrs.get("role"), "spinbutton");
+    assert.equal(plain.attrs.get("aria-valuemin"), "0");
+    assert.equal(plain.attrs.get("aria-valuemax"), "10");
+    assert.equal(plain.attrs.get("aria-valuenow"), "5");
+  } finally {
+    restore();
+  }
+});
+
 test("an insert above a container leaving in the same batch leaves its modals gone", () => {
   // Views with just a parent: `contains` walks up as the DOM's does.
   const node = (parentNode) => ({
