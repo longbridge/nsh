@@ -178,11 +178,6 @@ pub(crate) fn deleted(surface: &Rc<Surface>, view: &NshView) {
     }
 }
 
-/// The frame a running layout animation of `view` is heading to, if any.
-pub(crate) fn frame_target(view: &NshView) -> Option<Bounds<Points>> {
-    view.state().live.as_ref()?.frame_target()
-}
-
 /// `view`'s frame changed from `old` (the new one is in its state).
 pub(crate) fn frame_changed(
     surface: &Rc<Surface>,
@@ -240,13 +235,16 @@ const SUPPORTED_PROPS: nsh_core::TransitionProps =
 /// `view`'s style changed from `old` (the new one is in its state).
 pub(crate) fn style_changed(surface: &Rc<Surface>, view: &NshView, old: &ViewStyle) {
     let reduce = reduce_motion(surface);
-    let restyle =
-        transition::restyle_supported(old, &mut view.state_mut().style, reduce, SUPPORTED_PROPS);
-    let Some(restyle) = restyle else {
-        if let Some(live) = view.state_mut().live.as_deref_mut() {
-            live.stop_style();
-        }
-        return;
+    let restyle = {
+        let mut s = view.state_mut();
+        let restyle = transition::restyle_supported(old, &mut s.style, reduce, SUPPORTED_PROPS);
+        let Some(restyle) = restyle else {
+            if let Some(live) = s.live.as_deref_mut() {
+                live.stop_style();
+            }
+            return;
+        };
+        restyle
     };
     animate(surface, view, |live| live.restyle(restyle));
 }
