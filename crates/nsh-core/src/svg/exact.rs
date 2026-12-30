@@ -26,11 +26,19 @@ use super::{
     references::{ResourceKind, Span, attribute, filter_iris, func_iri, is_read, layout_cost},
 };
 
+#[cfg(test)]
+thread_local! {
+    /// How often [`check_text`] ran, which takes as long as the count before it.
+    pub(super) static RUNS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 /// Refuses what [`super::check_text`] does, by a count that leaves out nothing
 /// and adds little. Returns whether the document lays out text.
 ///
 /// The walk passes down the values an element may inherit where it is drawn.
 pub(super) fn check_text(doc: &Document<'_>) -> Result<bool, Error> {
+    #[cfg(test)]
+    RUNS.set(RUNS.get() + 1);
     // `<use>` and `<tref>` resolve an id to the first element that carries it.
     let mut ids: HashMap<&str, Node<'_, '_>> = HashMap::new();
     for node in doc.descendants().filter(Node::is_element) {
