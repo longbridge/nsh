@@ -167,7 +167,9 @@ final class HeroFlight {
     /** Takes {@code to} from the stack to {@code view}, as the flight draws it; false unless a hero holds it. */
     private boolean toStack(View view, Matrix to) {
         for (View v = view; v != stack; v = (View) v.getParent()) {
-            for (Hero h : heroes) {
+            // By index: asked before every frame for a page under glass, and for each view up to the hero.
+            for (int i = 0; i < heroes.size(); i++) {
+                Hero h = heroes.get(i);
                 RenderNode content = v == h.hero ? h.heroContent : v == h.source ? h.sourceContent : null;
                 if (content == null) continue;
                 to.preTranslate(h.frame.getTranslationX(), h.frame.getTranslationY() + content.getTranslationY());

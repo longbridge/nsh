@@ -36,6 +36,7 @@ final class WebLayer {
         // Turned edge on, nothing of it shows.
         if (!HeroFlight.into(root, web, intoWeb)) return false;
         window.set(0, 0, root.getWidth(), root.getHeight());
+        // Of a page turned in perspective this is all that lies before the camera, also where the horizon shows.
         intoWeb.mapRect(window);
         int w = web.getWidth(), h = web.getHeight();
         if (holds(part.left, part.right, window.left, window.right, w)
