@@ -451,3 +451,27 @@ fn a_column_measures_its_items_at_their_width() {
         assert_eq!(heights, vec![20.0, 20.0]);
     }
 }
+
+/// A column's items are measured within their own minimum and maximum
+/// widths: an item wider than the column down to its maximum, and one held
+/// wider than the column by its minimum.
+#[test]
+fn a_column_measures_its_items_within_their_minimum_and_maximum() {
+    let column: Styles<'_> = &[("width", Number(50.0))];
+    let capped: Styles<'_> = &[
+        ("flex", Number(1.0)),
+        ("minHeight", Number(0.0)),
+        ("width", Number(100.0)),
+        ("maxWidth", Number(50.0)),
+    ];
+    let held: Styles<'_> = &[
+        ("flex", Number(1.0)),
+        ("minHeight", Number(0.0)),
+        ("minWidth", Number(90.0)),
+    ];
+    for (item, height) in [(capped, 40.0), (held, 20.0)] {
+        let marked = lay_wrapping(true, column, item);
+        assert_eq!(marked, lay_wrapping(false, column, item));
+        assert_eq!(marked.0.size.height.0, height);
+    }
+}
