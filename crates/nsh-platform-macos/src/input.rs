@@ -5341,6 +5341,8 @@ pub(crate) fn file_drop_target(surface: &Surface, x: f32, y: f32) -> Option<NshV
 
 #[cfg(test)]
 mod tests {
+    use crate::test_appkit::lock as detached_views_lock;
+
     #[test]
     fn a_cancelled_pan_reports_cancellation_with_its_final_values() {
         let payload = pan_event(
@@ -5597,8 +5599,8 @@ mod tests {
         };
         use nsh_engine::Environment;
 
-        // SAFETY: detached hierarchy with no windows or event monitors, on this thread.
-        let mtm = unsafe { objc2::MainThreadMarker::new_unchecked() };
+        let _appkit = crate::test_appkit::lock();
+        let mtm = crate::test_appkit::marker();
         let surface = crate::surface::Surface::detached_for_tests(mtm, Environment::default());
         let apply = |items: &[MountItem]| {
             let mut m = surface.mounter.borrow_mut();
@@ -5756,8 +5758,8 @@ mod tests {
         };
         use nsh_engine::Environment;
 
-        // SAFETY: detached hierarchy with no windows or event monitors, on this thread.
-        let mtm = unsafe { objc2::MainThreadMarker::new_unchecked() };
+        let _appkit = crate::test_appkit::lock();
+        let mtm = crate::test_appkit::marker();
         let env = Environment {
             title_bar: Edges {
                 top: Points(48.0),
@@ -5868,13 +5870,6 @@ mod tests {
         assert_eq!(aux_other_button(12), Some(AuxClickButton::Other(12)));
     }
 
-    fn detached_views_lock() -> std::sync::MutexGuard<'static, ()> {
-        static DETACHED_VIEWS: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        DETACHED_VIEWS
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
     /// Two lists side by side, the wheel turning without a pause: over the
     /// right one, a shake of the hand, then over the left one.
     #[test]
@@ -5884,8 +5879,7 @@ mod tests {
         use objc2_core_graphics::{CGEvent, CGScrollEventUnit};
 
         let _guard = detached_views_lock();
-        // SAFETY: detached hierarchy with no windows or event monitors, on this thread.
-        let mtm = unsafe { objc2::MainThreadMarker::new_unchecked() };
+        let mtm = crate::test_appkit::marker();
         let surface = crate::surface::Surface::detached_for_tests(mtm, Environment::default());
         let rect = |x, w| {
             Bounds::new(
@@ -5947,8 +5941,7 @@ mod tests {
         const VISIBLE_ID: u32 = 20;
         const OFFSCREEN_ID: u32 = 30;
 
-        // SAFETY: detached hierarchy with no windows or event monitors, on this thread.
-        let mtm = unsafe { objc2::MainThreadMarker::new_unchecked() };
+        let mtm = crate::test_appkit::marker();
         let surface = crate::surface::Surface::detached_for_tests(mtm, Environment::default());
         surface.root.set_test_top_shown(true);
         surface.root.ns().setFrame(CGRect::new(
@@ -6137,8 +6130,7 @@ mod tests {
         const ROW_ID: u32 = 20;
 
         let _guard = detached_views_lock();
-        // SAFETY: detached hierarchy with no windows or event monitors, on this thread.
-        let mtm = unsafe { objc2::MainThreadMarker::new_unchecked() };
+        let mtm = crate::test_appkit::marker();
         let surface = crate::surface::Surface::detached_for_tests(mtm, Environment::default());
         let frame = Bounds::new(Point::default(), Size::new(Points(300.0), Points(200.0)));
         surface.root.state_mut().frame = frame;
@@ -6204,8 +6196,7 @@ mod tests {
         const BUTTON_ID: u32 = 20;
         const ROW_ID: u32 = 21;
 
-        // SAFETY: detached hierarchy with no windows or event monitors, on this thread.
-        let mtm = unsafe { objc2::MainThreadMarker::new_unchecked() };
+        let mtm = crate::test_appkit::marker();
         let surface = crate::surface::Surface::detached_for_tests(mtm, Environment::default());
         surface.root.set_test_top_shown(true);
         surface.root.ns().setFrame(CGRect::new(

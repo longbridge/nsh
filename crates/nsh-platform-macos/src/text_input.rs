@@ -7324,8 +7324,8 @@ mod tests {
 
     #[test]
     fn marked_text_uses_the_color_of_a_dark_input() {
-        // SAFETY: detached views with no window, used on this thread only.
-        let mtm = unsafe { objc2::MainThreadMarker::new_unchecked() };
+        let _appkit = crate::test_appkit::lock();
+        let mtm = crate::test_appkit::marker();
         let frame = ns_rect(0.0, 0.0, 200.0, 30.0);
         // SAFETY: NSTextView's initializer, for the app's two editors and the system's own.
         let (area, line, system): (
@@ -7692,8 +7692,8 @@ mod tests {
     #[test]
     fn the_lines_of_a_multiline_input_are_a_line_height_apart() {
         use objc2_app_kit::NSTextElementProvider as _;
-        // SAFETY: a detached view with no window, used on this thread only.
-        let mtm = unsafe { objc2::MainThreadMarker::new_unchecked() };
+        let _appkit = crate::test_appkit::lock();
+        let mtm = crate::test_appkit::marker();
         let frame = ns_rect(0.0, 0.0, 200.0, 30.0);
         let text = NSTextView::initWithFrame(NSTextView::alloc(mtm), frame);
         without_input_context(&text, c"MultilineInputWithoutInputContext");
@@ -7832,21 +7832,20 @@ mod tests {
 
     #[test]
     fn paste_validation_for_listener_accepts_any_type_only_when_listening() {
+        let _appkit = crate::test_appkit::lock();
         let mut paste_events = nsh_core::EventMask::default();
         paste_events.set(EventKind::Paste, true);
 
         let mut other_events = nsh_core::EventMask::default();
         other_events.set(EventKind::ChangeText, true);
 
-        let custom = NSPasteboard::pasteboardWithUniqueName();
-        custom.clearContents();
+        let custom = crate::test_appkit::pasteboard();
         custom.setData_forType(
             Some(&objc2_foundation::NSData::with_bytes(br#"{"text":"hi"}"#)),
             &NSString::from_str("com.example.custom-content"),
         );
 
-        let empty = NSPasteboard::pasteboardWithUniqueName();
-        empty.clearContents();
+        let empty = crate::test_appkit::pasteboard();
 
         assert!(pastes_for_events(paste_events, &custom));
         assert!(!pastes_for_events(paste_events, &empty));
@@ -7863,8 +7862,8 @@ mod tests {
     fn reparenting_input_keeps_in_tree_pad_visible_and_hides_lifted_pad() {
         use nsh_core::MountItem;
         use nsh_engine::Environment;
-        // SAFETY: detached hierarchy with no windows or event monitors, on this thread.
-        let mtm = unsafe { objc2::MainThreadMarker::new_unchecked() };
+        let _appkit = crate::test_appkit::lock();
+        let mtm = crate::test_appkit::marker();
         let surface = crate::surface::Surface::detached_for_tests(mtm, Environment::default());
         let apply = |items: &[MountItem]| {
             let mut mounter = surface.mounter.borrow_mut();
