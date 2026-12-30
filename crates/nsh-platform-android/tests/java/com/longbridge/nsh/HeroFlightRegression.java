@@ -1613,7 +1613,7 @@ public final class HeroFlightRegression extends Instrumentation {
                 host.stack.reconcile();
                 deleteBatch(HERO_A);
                 require(hero.getParent() == at.parent, "the deleted hero stays while its page leaves");
-                host.mounter.destroyComponents();
+                host.mounter.destroyComponents(false);
                 require(hero.getParent() == null, "the deleted hero goes with the app");
             });
             settled(LIST);

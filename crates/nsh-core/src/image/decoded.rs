@@ -513,6 +513,34 @@ impl<V: Clone + Send + Sync + 'static> Images<V> {
         )
     }
 
+    /// Has `requests`' images decoded on the decode threads, waiting `wait`
+    /// at most: a view that asks for one then has it here and now. One that
+    /// takes longer goes on, and reaches who asks for it as any other. For
+    /// a thread that may wait, which a UI thread may not.
+    #[doc(hidden)]
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn prepare(&self, requests: Vec<Request>, wait: std::time::Duration) {
+        let until = std::time::Instant::now() + wait;
+        let (tx, decoded) = std::sync::mpsc::channel();
+        let tickets: Vec<Ticket> = requests
+            .into_iter()
+            .filter(|request| self.cached(request).is_none())
+            .map(|request| {
+                let tx = tx.clone();
+                let done = move |_| {
+                    let _ = tx.send(());
+                };
+                self.load_keyed(request, Box::new(done))
+            })
+            .collect();
+        drop(tx);
+        for ticket in tickets {
+            let left = until.saturating_duration_since(std::time::Instant::now());
+            let _ = decoded.recv_timeout(left);
+            ticket.detach();
+        }
+    }
+
     /// Checks an unbundled file against `current_source` on a dedicated stat
     /// thread (never taking a download slot). With `on_change`, decodes the
     /// new version when the file changed and calls `on_change` with it and its

@@ -229,7 +229,7 @@ impl RustApp {
         } else {
             apply_fast_linker(&mut cmd);
         }
-        apply_rustc_cache(&mut cmd);
+        let cache_dir = apply_rustc_cache(&mut cmd);
         if let Some(profile) = profile {
             cmd.args(["--profile", profile]);
         } else if release {
@@ -294,7 +294,11 @@ impl RustApp {
         } else {
             Vec::new()
         };
-        if let Err(error) = ui::cargo(&mut cmd, what) {
+        let built = ui::cargo(&mut cmd, what);
+        if let Some(dir) = cache_dir {
+            crate::rustc_cache::trim(&dir, crate::rustc_cache::LIMIT);
+        }
+        if let Err(error) = built {
             put_back(&aside);
             // An nshm built for another nsh fails on mismatched types deep
             // in its build: say which one instead.
@@ -1170,6 +1174,19 @@ impl BuiltOnce {
         cmd: &Command,
         home: Option<&Path>,
     ) -> Option<Self> {
+        let process_env: Vec<_> = env::vars_os().collect();
+        Self::of_in_env(workspace, package, cmd, home, &process_env)
+    }
+
+    /// [`Self::of_in`] with an explicit snapshot of the parent process
+    /// environment `process_env`.
+    pub(super) fn of_in_env(
+        workspace: &Path,
+        package: &str,
+        cmd: &Command,
+        home: Option<&Path>,
+        process_env: &[(std::ffi::OsString, std::ffi::OsString)],
+    ) -> Option<Self> {
         use sha2::Digest as _;
         let installed =
             nsh_bundler::nshm::installed_dir().and_then(|d| dunce::canonicalize(d).ok());
@@ -1358,12 +1375,17 @@ impl BuiltOnce {
         let mut envs: Vec<_> = cmd.get_envs().collect();
         envs.sort();
         for (key, value) in envs {
-            hash.update(b"\0");
-            hash.update(key.as_encoded_bytes());
-            hash.update(b"=");
-            hash.update(value.map(portable).unwrap_or_default().as_bytes());
+            // `env_remove` yields `None`; skipping it matches a process where
+            // the variable was never set, while still suppressing the parent
+            // process's value below and in [`Self::var`].
+            if let Some(value) = value {
+                hash.update(b"\0");
+                hash.update(key.as_encoded_bytes());
+                hash.update(b"=");
+                hash.update(portable(value).as_bytes());
+            }
         }
-        for (key, value) in env::vars_os() {
+        for (key, value) in process_env {
             let key_text = key.to_string_lossy();
             let read = key_text.starts_with("CARGO_")
                 || key_text.starts_with("RUST")
@@ -1373,7 +1395,7 @@ impl BuiltOnce {
                 hash.update(b"\0");
                 hash.update(key.as_encoded_bytes());
                 hash.update(b"=");
-                hash.update(portable(&value).as_bytes());
+                hash.update(portable(value).as_bytes());
             }
         }
         let fingerprint = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
@@ -1400,9 +1422,18 @@ impl BuiltOnce {
     /// The value of `name` in Cargo's environment: the command's, else
     /// this process's.
     pub(super) fn var(&self, name: &std::ffi::OsStr) -> Option<std::ffi::OsString> {
+        self.var_in(name, &|key| env::var_os(key))
+    }
+
+    /// [`Self::var`] with `process_env` in place of this process's environment.
+    pub(super) fn var_in(
+        &self,
+        name: &std::ffi::OsStr,
+        process_env: &dyn Fn(&std::ffi::OsStr) -> Option<std::ffi::OsString>,
+    ) -> Option<std::ffi::OsString> {
         match self.envs.iter().find(|(k, _)| k == name) {
             Some((_, value)) => value.clone(),
-            None => env::var_os(name),
+            None => process_env(name),
         }
     }
 
@@ -2289,23 +2320,23 @@ fn cargo_has_shared_deps_cache(program: &std::ffi::OsStr) -> bool {
 /// (`RUSTC_WRAPPER=<current_exe>`) when the user has not configured their own
 /// `RUSTC_WRAPPER`, disabled caching via `NSH_RUSTC_CACHE=0`, or uses
 /// `huacnlee/cargo` (which already provides native global `shared-deps`
-/// caching; set `NSH_RUSTC_CACHE=1` to force-enable).
-pub(super) fn apply_rustc_cache(cmd: &mut Command) {
+/// caching; set `NSH_RUSTC_CACHE=1` to force-enable). Returns the cache's
+/// directory where it did.
+pub(super) fn apply_rustc_cache(cmd: &mut Command) -> Option<PathBuf> {
     if env::var_os("RUSTC_WRAPPER").is_some()
         || env::var_os("NSH_RUSTC_CACHE").is_some_and(|v| v == "0")
     {
-        return;
+        return None;
     }
     let forced = env::var_os("NSH_RUSTC_CACHE").is_some_and(|v| v == "1");
     if !forced && cargo_has_shared_deps_cache(cmd.get_program()) {
-        return;
+        return None;
     }
-    if let Ok(exe) = env::current_exe()
-        && let Some(dir) = crate::rustc_cache::cache_dir()
-    {
-        cmd.env("RUSTC_WRAPPER", exe)
-            .env(crate::rustc_cache::ACTIVE_ENV, dir);
-    }
+    let exe = env::current_exe().ok()?;
+    let dir = crate::rustc_cache::cache_dir()?;
+    cmd.env("RUSTC_WRAPPER", exe)
+        .env(crate::rustc_cache::ACTIVE_ENV, &dir);
+    Some(dir)
 }
 
 /// Configures a faster native linker (`wild`, `mold`, `ld.lld` on Linux;
