@@ -5168,7 +5168,7 @@ final class Mounter {
                     || (buttons & android.view.MotionEvent.BUTTON_PRIMARY) != 0) {
                 return false;
             }
-            for (View v = TouchTracker.deepest(root, e.getX(), e.getY()); v != null; ) {
+            for (View v = TouchTracker.target(root, e.getX(), e.getY()); v != null; ) {
                 if (v instanceof InputBox || v instanceof android.widget.EditText || v instanceof WebBox) return false;
                 if (v instanceof Node) {
                     int id = ((Node) v).nodeId();
@@ -5228,7 +5228,7 @@ final class Mounter {
         float dx = e.getAxisValue(android.view.MotionEvent.AXIS_HSCROLL);
         float dy = -e.getAxisValue(android.view.MotionEvent.AXIS_VSCROLL);
         if (dx == 0 && dy == 0) return false;
-        View under = TouchTracker.deepest(root, e.getX(), e.getY());
+        View under = TouchTracker.target(root, e.getX(), e.getY());
         int count = 0;
         for (View v = under; v != null; v = outer(v, root)) if (v instanceof Node) count++;
         int[] ids = new int[count], kinds = new int[count];
@@ -5371,6 +5371,7 @@ final class Mounter {
     void accessibilityLongPress(int id, View v) {
         long handle = handle();
         if (handle == 0) return;
+        landPops();
         float[] at = menuAnchor(v);
         Native.press(handle, id, Native.LONG_PRESS, at[0], at[1], at[2], at[3], 0, 0);
     }
@@ -5386,7 +5387,7 @@ final class Mounter {
         }
     }
 
-    /** So may a key that goes down, and Back, before the app hears of them ({@link StackBox#land}). */
+    /** So do a key that goes down, Back and what a screen reader's user does, before the app hears of them. */
     void landPops() {
         for (int i = stacks.size() - 1; i >= 0; i--) stacks.get(i).land();
     }
@@ -6420,6 +6421,8 @@ final class Mounter {
      * no app to tell, and the native side takes a live handle only.
      */
     void event(int id, int kind, String text, int count, float x, float y) {
+        // No finger and no key has landed them before a screen reader's press.
+        if (kind == Native.PRESS || kind == Native.ACCESSIBILITY_ACTION) landPops();
         if (sends != null) sends.accept("event " + id + " " + kind);
         long handle = handle();
         if (handle == 0) return;

@@ -178,6 +178,8 @@ public final class HeroFlightRegression extends Instrumentation {
             mouseWhilePageGoes(false);
             mouseWhilePageGoes(true);
             passed.add("a mouse while a page goes");
+            pressedBelowWhilePageGoes();
+            passed.add("a screen reader's press below while a page goes");
             explore(true);
             focusedWhilePageGoes(false);
             focusedWhilePageGoes(true);
@@ -1134,8 +1136,8 @@ public final class HeroFlightRegression extends Instrumentation {
     }
 
     /**
-     * Nor does a page on its way out hear a mouse: its wheel does nothing, though its turn began there, and a hover
-     * ends once the page is gone.
+     * Nor does a page on its way out hear a mouse: its wheel does nothing, though its turn began there, nor does a
+     * right click, and a hover ends once the page is gone.
      */
     private void mouseWhilePageGoes(boolean byApp) throws Exception {
         routes(LIST, DETAIL);
@@ -1146,6 +1148,7 @@ public final class HeroFlightRegression extends Instrumentation {
         onMain(() -> {
             box.setOnGenericMotionListener((view, event) -> heard.add(event.getActionMasked()));
             box.setOnHoverListener((view, event) -> heard.add(event.getActionMasked()));
+            batch(EVENTS, DETAIL, 0, 1 << (Native.CONTEXT_MENU - 32), 0, 0);
         });
         try {
             onMain(() -> {
@@ -1153,6 +1156,7 @@ public final class HeroFlightRegression extends Instrumentation {
                 mouse(MotionEvent.ACTION_SCROLL, x, y);
                 List<Integer> before = List.of(MotionEvent.ACTION_HOVER_ENTER, MotionEvent.ACTION_SCROLL);
                 require(heard.equals(before), "the box hears the mouse (" + heard + ")");
+                require(rightClick(x, y), "the page is asked for its menu");
                 wheelListener(box);
                 if (byApp) setRoutes(LIST);
                 else host.stack.pop();
@@ -1160,6 +1164,7 @@ public final class HeroFlightRegression extends Instrumentation {
                 mouse(MotionEvent.ACTION_SCROLL, x, y);
                 require(stackTransition().isRunning() && heard.equals(before), "not as its page goes (" + heard + ")");
                 require(wheelListener(null) == null, "nor the rest of the wheel's turn");
+                require(!rightClick(x, y), "nor is the page asked for its menu");
             });
             settled(LIST);
             onMain(() -> require(heard.size() == 3 && heard.get(2) == MotionEvent.ACTION_HOVER_EXIT,
@@ -1169,6 +1174,34 @@ public final class HeroFlightRegression extends Instrumentation {
                 mouse(MotionEvent.ACTION_HOVER_EXIT, x, y);
                 box.setOnGenericMotionListener(null);
                 box.setOnHoverListener(null);
+                batch(EVENTS, DETAIL, 0, 0, 0, 0);
+            });
+        }
+        sent();
+    }
+
+    /** A screen reader's press on the page below lands the user's pop first, as a touch does. */
+    private void pressedBelowWhilePageGoes() throws Exception {
+        routes(LIST, DETAIL);
+        settled(DETAIL);
+        sent();
+        onMain(() -> {
+            stacks().add(host.stack);
+            batch(EVENTS, SOURCE_A, 1 << Native.PRESS, 0, 0, 0);
+        });
+        try {
+            onMain(() -> {
+                host.stack.pop();
+                require(host.views[SOURCE_A].performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, null),
+                        "the view is pressed");
+                require(host.sent.equals(List.of(dismissed(DETAIL), "event " + SOURCE_A + " " + Native.PRESS)),
+                        "the app hears of the press after the pop (" + host.sent + ")");
+            });
+            settled(LIST);
+        } finally {
+            onMain(() -> {
+                stacks().remove(host.stack);
+                batch(EVENTS, SOURCE_A, 0, 0, 0, 0);
             });
         }
         sent();
@@ -1238,6 +1271,20 @@ public final class HeroFlightRegression extends Instrumentation {
 
     /** The mouse is at (x, y) of the surface, and its wheel turns if that is the {@code action} (main thread). */
     private void mouse(int action, float x, float y) {
+        MotionEvent event = mouseEvent(action, x, y, 0);
+        host.owner.dispatchGenericMotionEvent(event);
+        event.recycle();
+    }
+
+    /** Whether a right click at (x, y) of the surface asks a view for its menu (main thread). */
+    private boolean rightClick(float x, float y) {
+        MotionEvent event = mouseEvent(MotionEvent.ACTION_DOWN, x, y, MotionEvent.BUTTON_SECONDARY);
+        boolean asks = host.mounter.contextClick(host.owner, event);
+        event.recycle();
+        return asks;
+    }
+
+    private static MotionEvent mouseEvent(int action, float x, float y, int buttons) {
         MotionEvent.PointerProperties[] mouse = {new MotionEvent.PointerProperties()};
         mouse[0].toolType = MotionEvent.TOOL_TYPE_MOUSE;
         MotionEvent.PointerCoords[] at = {new MotionEvent.PointerCoords()};
@@ -1245,10 +1292,7 @@ public final class HeroFlightRegression extends Instrumentation {
         at[0].y = y;
         if (action == MotionEvent.ACTION_SCROLL) at[0].setAxisValue(MotionEvent.AXIS_VSCROLL, -1);
         long now = SystemClock.uptimeMillis();
-        MotionEvent event = MotionEvent.obtain(now, now, action, 1, mouse, at, 0, 0, 1, 1, 0, 0,
-                InputDevice.SOURCE_MOUSE, 0);
-        host.owner.dispatchGenericMotionEvent(event);
-        event.recycle();
+        return MotionEvent.obtain(now, now, action, 1, mouse, at, 0, buttons, 1, 1, 0, 0, InputDevice.SOURCE_MOUSE, 0);
     }
 
     /** The view that heard the wheel's turn last and hears the rest of it; from now on {@code next}. */
@@ -3794,7 +3838,7 @@ public final class HeroFlightRegression extends Instrumentation {
         ScrollBox scroll;
         final StackBox.ScreenBox[] screens = new StackBox.ScreenBox[DETAIL + 1];
         final View[] views = new View[INNER_HERO + 1];
-        /** What the mounter sent the engine: hero signals, dismissals and touches ({@link Mounter#sends}). */
+        /** What the mounter sent the engine: hero signals, dismissals, presses and touches ({@link Mounter#sends}). */
         final List<String> sent = new ArrayList<>();
         /** The pages whose transition it told the engine ended: they listen, or the app deleted them meanwhile. */
         final List<Integer> ended = new ArrayList<>();
@@ -3821,7 +3865,7 @@ public final class HeroFlightRegression extends Instrumentation {
                 int id = Integer.parseInt(parts[1]), kind = Integer.parseInt(parts[2]);
                 if (kind == Native.TRANSITION_END) ended.add(id);
                 // A video's load, error and end: what it tells the app on its own time.
-                if (kind == Native.DISMISS || (id == VIDEO
+                if (kind == Native.DISMISS || kind == Native.PRESS || (id == VIDEO
                         && (kind == Native.LOAD || kind == Native.ERROR || kind == Native.END))) {
                     sent.add(what);
                 }

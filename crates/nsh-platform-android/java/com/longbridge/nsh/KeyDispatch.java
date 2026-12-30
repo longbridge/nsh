@@ -283,7 +283,7 @@ final class KeyDispatch {
      */
     private ScrollBox scrollable(boolean across, int sign) {
         ScrollBox other = null;
-        View v = TouchTracker.deepest(root, root.getWidth() / 2f, root.getHeight() / 2f);
+        View v = TouchTracker.target(root, root.getWidth() / 2f, root.getHeight() / 2f);
         while (v != null) {
             if (v instanceof ScrollBox) {
                 ScrollBox box = (ScrollBox) v;

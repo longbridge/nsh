@@ -262,10 +262,10 @@ the stack's own animation). One animator moves a stack's pages at a time: a pop 
 back from where it got, and the heroes fly from where they are. A page the user pops is dismissed once its motion is
 over, except one whose heroes the core moves (a page with a `transitionShader`, any before Android 10): the core moves
 them as the app takes the page out, so that page is dismissed as it starts to go. A page on its way out takes no input:
-a touch in it ends, it takes neither new ones nor a mouse's hovers and wheels nor keys, and accessibility services do
-not see it (`StackBox.closeToInput`). While a shader draws both pages, a touch in the stack reaches neither. A touch
-anywhere else, a key that goes down and Back land the user's pop first, so the app hears of the pop before what they
-do (`StackBox.land`).
+a touch in it ends, it hears of no new ones, no mouse, no drop and no keys, and accessibility services do not see it
+(`StackBox.closeToInput`, `TouchTracker.target`). While a shader draws both pages, a touch in the stack reaches neither.
+A touch anywhere else, a key that goes down, Back and a screen reader's press land the user's pop first, so the app
+hears of the pop before what they do (`StackBox.land`).
 On iOS, the navigation delegate's `willShow` flies them above both pages alongside UIKit's transition (the finger,
 then UIKit's own curve), and the page's `Dismiss` follows once it completes.
 The pages hear `onTransitionStart` / `onTransitionEnd` / `onGestureCancel` (payload `navigation::transition_payload`)

@@ -101,7 +101,7 @@ final class TouchTracker {
                 Tracked t = mounter.touchListeners == 0 ? null : hit(e.getX(i), e.getY(i));
                 if (t == null) {
                     if (action == MotionEvent.ACTION_DOWN && mounter.hasPanActivations()) {
-                        findGate(deepest(root, e.getX(), e.getY()), false, e);
+                        findGate(target(root, e.getX(), e.getY()), false, e);
                     }
                     return observing;
                 }
@@ -166,8 +166,7 @@ final class TouchTracker {
         int action = e.getActionMasked();
         if (action == MotionEvent.ACTION_DOWN) {
             cancelFeedback();
-            View target = deepest(root, e.getX(), e.getY());
-            for (View v = target; v != null; ) {
+            for (View v = target(root, e.getX(), e.getY()); v != null; ) {
                 if (v instanceof Node) {
                     int id = ((Node) v).nodeId();
                     // The first real handler owns its feedback, as a text's
@@ -656,11 +655,9 @@ final class TouchTracker {
 
     /** The node view under ({@code x}, {@code y}) of the root and the nodes around it listening to touches. */
     private Tracked hit(float x, float y) {
-        View target = deepest(root, x, y);
-        if (target == null || target instanceof StackBox.ScreenBox && ((StackBox.ScreenBox) target).leaves) return null;
         ArrayList<Integer> path = new ArrayList<>();
         View node = null;
-        for (View v = target; v != null; ) {
+        for (View v = target(root, x, y); v != null; ) {
             if (v instanceof Node) {
                 int id = ((Node) v).nodeId();
                 if (node == null) node = v;
@@ -689,6 +686,15 @@ final class TouchTracker {
         if (v instanceof StackBox) return ((StackBox) v).retired ? 1 : 0;
         if (v instanceof StackBox.ScreenBox) return ((StackBox.ScreenBox) v).leaves ? 3 : 0;
         return 0;
+    }
+
+    /**
+     * The innermost node view that hears of what the user does at ({@code x}, {@code y}) of {@code root}, the ones
+     * around it after it. None on a page on its way out: that takes it ({@link #deepest}) and tells no one.
+     */
+    static View target(View root, float x, float y) {
+        View v = deepest(root, x, y);
+        return v instanceof StackBox.ScreenBox && ((StackBox.ScreenBox) v).leaves ? null : v;
     }
 
     /** The innermost node view that can take a touch at ({@code x}, {@code y}) of {@code v}. */
