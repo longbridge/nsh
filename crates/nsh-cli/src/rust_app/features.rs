@@ -2,9 +2,15 @@
 
 use super::*;
 
-/// Builds this command's development hosts optimized ([`RELEASE_HOSTS`]).
+/// Builds this command's development hosts and headless runner optimized
+/// ([`RELEASE_HOSTS`]).
 pub(crate) fn set_release_hosts() {
     RELEASE_HOSTS.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether this command builds them optimized ([`RELEASE_HOSTS`]).
+pub(super) fn release_hosts() -> bool {
+    RELEASE_HOSTS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// What `nsh package` names and versions the app (`--id`, `--name`,

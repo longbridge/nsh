@@ -1602,6 +1602,17 @@ pub(crate) fn is_behind_modal(surface: &Surface, view: &NSView) -> bool {
         .is_some_and(|modal| !crate::view::is_descendant(view, modal.ns()))
 }
 
+/// Whether a modal covers `view`: one is over it in its window. A view in
+/// an overlay's own panel ([`crate::popup`]) is over the window's modals.
+pub(crate) fn is_covered(surface: &Surface, view: &NshView) -> bool {
+    let Some(window) = view.ns().window() else {
+        return false;
+    };
+    let root = crate::input::root_in(surface, &window);
+    root.ns().window().as_deref() == Some(&*window)
+        && modal_over(surface, &root).is_some_and(|modal| !view.is_within(modal.ns()))
+}
+
 /// Goes back (the newest modal, the innermost stack or the app's
 /// `onBackPress`): whether something took it. The mouse's back button
 /// calls it too.

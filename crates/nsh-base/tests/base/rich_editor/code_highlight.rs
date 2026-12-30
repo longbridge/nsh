@@ -271,3 +271,156 @@ fn the_detected_language_comes_before_the_default_one() {
     let (keyword, string) = settled_pair(&mut app, "let x", "\"s\"", STAYS_PLAIN);
     assert_eq!(keyword, string);
 }
+
+/// An editor alone: what the harness writes out of a long document would push
+/// its other texts out of the window.
+#[component]
+fn Alone(props: HarnessProps) -> impl IntoElement {
+    let session = props.session.clone().expect("a session");
+    view().child(text("Ready")).child(
+        view()
+            .test_id("editor")
+            .w(px(600.0))
+            .h(px(400.0))
+            .child(rich_editor().editor(session).size_full()),
+    )
+}
+
+/// An editor of `session` alone, with its content shown.
+fn start_alone(session: &EditorSession) -> Headless {
+    let shown = session.clone();
+    let config = EngineConfig::new(nsh_testing::windowed_root_with::<Alone>(move || {
+        HarnessProps {
+            session: Some(shown.clone()),
+        }
+    }));
+    let mut app = Headless::start(config).expect("the engine starts");
+    see(&mut app, "Ready");
+    app
+}
+
+/// Functions named after `name`: too much code to highlight at once.
+fn functions(name: &str) -> String {
+    (0..2000)
+        .map(|i| format!("fn {name}_{i}() {{ let ok = {i}; }}\n"))
+        .collect()
+}
+
+/// Code highlighted off the engine thread gets its colors though its text is
+/// made again meanwhile (the document changes while an input method composes).
+#[test]
+fn code_whose_text_is_made_again_while_it_is_highlighted_is_highlighted() {
+    let doc = json!({"type": "doc", "content": [
+        {"type": "paragraph", "content": [{"type": "text", "text": "ab"}]},
+        {"type": "codeBlock", "attrs": {"language": "rust"},
+         "content": [{"type": "text", "text": "struct"}]},
+    ]});
+    let session = session(doc);
+    let mut app = start_alone(&session);
+    let plain = color(&mut app, "ab");
+    assert_ne!(settled_color(&mut app, "struct", plain, HIGHLIGHTED), plain);
+    app.type_text("id:editor", "").unwrap();
+    compose(&mut app, true, "x");
+    let insert = |text: &str, at: usize| {
+        let mut tr = session.state().tr();
+        tr.insert_text(text, Some(at), Some(at));
+        session.dispatch(tr).unwrap();
+    };
+    // Too much to highlight at once.
+    insert(&functions("again"), 5);
+    for _ in 0..3 {
+        std::thread::sleep(Duration::from_millis(2));
+        insert("c", 1);
+    }
+    let last = "fn again_1999";
+    assert_ne!(settled_color(&mut app, last, plain, HIGHLIGHTED), plain);
+}
+
+/// Typing goes on in long code whose colors are not made yet: they are those
+/// of the code it ends as.
+#[test]
+fn code_typed_in_before_its_colors_come_ends_with_its_own() {
+    let doc = json!({"type": "doc", "content": [
+        {"type": "paragraph", "content": [{"type": "text", "text": "ab"}]},
+        {"type": "codeBlock", "attrs": {"language": "rust"},
+         "content": [{"type": "text", "text": functions("typed")}]},
+    ]});
+    let session = session(doc);
+    let mut app = start_alone(&session);
+    let plain = color(&mut app, "ab");
+    // `fn typed_0` becomes a comment, a character at a time. The code starts
+    // after the paragraph's 4 positions and its own opening.
+    for (at, c) in ["/", "/", " "].into_iter().enumerate() {
+        let mut tr = session.state().tr();
+        tr.insert_text(c, Some(5 + at), Some(5 + at));
+        session.dispatch(tr).unwrap();
+        app.idle(Duration::from_millis(1)).unwrap();
+    }
+    let keyword = settled_color(&mut app, "fn typed_1999", plain, HIGHLIGHTED);
+    assert_ne!(keyword, plain);
+    let comment = color(&mut app, "fn typed_0()");
+    assert_ne!(comment, keyword, "the first line is a comment by now");
+}
+
+/// The colors of plain text, of `fn`, a keyword of Rust alone, and `return`, one of Python
+/// too, which stands before functions named after `name`: in `language`, which becomes `then`
+/// once they are highlighted, or right away.
+fn keywords_after(
+    name: &str,
+    language: &str,
+    then: Option<&str>,
+    highlighted: bool,
+) -> [nsh_core::Color; 3] {
+    let code = format!("return {name}\n{}", functions(name));
+    let doc = json!({"type": "doc", "content": [
+        {"type": "paragraph", "content": [{"type": "text", "text": "ab"}]},
+        {"type": "codeBlock", "attrs": {"language": "rust"},
+         "content": [{"type": "text", "text": "struct"}]},
+        {"type": "codeBlock", "attrs": {"language": language},
+         "content": [{"type": "text", "text": code}]},
+    ]});
+    let session = session(doc);
+    let mut app = start_alone(&session);
+    let plain = color(&mut app, "ab");
+    if highlighted {
+        let keyword = settled_color(&mut app, "return", plain, HIGHLIGHTED);
+        assert_ne!(keyword, plain);
+    }
+    if let Some(then) = then {
+        let mut tr = session.state().tr();
+        // The paragraph takes 4 positions, the first code block 8.
+        tr.set_node_attribute(12, "language", json!(then)).unwrap();
+        session.dispatch(tr).unwrap();
+        app.idle(Duration::from_millis(1)).unwrap();
+    }
+    // None are shown until the new language's come.
+    settled_color(&mut app, "return", plain, HIGHLIGHTED);
+    // What still comes of the language before, in real time.
+    for _ in 0..6 {
+        std::thread::sleep(Duration::from_millis(50));
+        app.idle(Duration::from_millis(10)).unwrap();
+    }
+    [
+        plain,
+        color(&mut app, &format!("fn {name}_0()")),
+        color(&mut app, "return"),
+    ]
+}
+
+/// Long code takes the colors of the language it is given, not those of the
+/// one it had, whether that one's came already or are on their way.
+#[test]
+fn code_given_another_language_takes_its_colors() {
+    // Other code each time: what starts as code highlighted before in a
+    // language has its colors at once.
+    let [plain, function, back] = keywords_after("two", "rust", None, true);
+    assert_ne!(function, plain, "`fn` in Rust");
+    assert_ne!(back, plain, "`return` in Rust");
+    let python = keywords_after("one", "python", None, false);
+    assert_eq!(python[1], plain, "`fn` in Python");
+    assert_ne!(python[2], plain, "`return` in Python");
+    let then = Some("python");
+    assert_eq!(keywords_after("three", "rust", then, true), python, "after");
+    let midway = keywords_after("four", "rust", then, false);
+    assert_eq!(midway, python, "midway");
+}

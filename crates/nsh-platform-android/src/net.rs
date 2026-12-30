@@ -14,6 +14,7 @@ use jni::{
     signature::{Primitive, ReturnType},
     sys::{jboolean, jint, jlong},
 };
+use nsh_core::ImageData;
 use nsh_engine::{
     FetchEvent, FetchEvents, FetchTask, HttpBody, HttpCache, HttpHead, HttpRequest, Network,
 };
@@ -24,6 +25,14 @@ use crate::java::{java, with_env};
 /// Where the requests in flight report, by key.
 static PENDING: Mutex<Option<FxHashMap<i64, FetchEvents>>> = Mutex::new(None);
 static NEXT: AtomicI64 = AtomicI64::new(1);
+
+/// Bodies Java asks for in parts as it sends them ([`HttpBody::Shared`]), by
+/// the key of their request: a Java array of a whole one would have to fit
+/// the app's heap, which a video does not.
+static BODIES: Mutex<Option<FxHashMap<i64, ImageData>>> = Mutex::new(None);
+
+/// A shared body up to this long goes to Java as one array: one part.
+const BODY_PART: usize = 64 * 1024;
 
 pub(crate) fn network() -> Arc<dyn Network> {
     static NETWORK: OnceLock<Arc<JavaNetwork>> = OnceLock::new();
@@ -43,7 +52,16 @@ fn report(key: i64, event: FetchEvent) {
     }
     if done {
         map.remove(&key);
+        drop(pending);
+        forget_body(key);
     }
+}
+
+/// Request `key` sends no more of its body.
+fn forget_body(key: i64) {
+    let body = (BODIES.lock().expect("bodies").as_mut()).and_then(|map| map.remove(&key));
+    // Dropped after the lock: it may unmap a file.
+    drop(body);
 }
 
 /// Calls static `Net` method `method` with `args` (references that live
@@ -103,6 +121,7 @@ impl FetchTask for Task {
             map.remove(&self.key);
         }
         let key = self.key;
+        forget_body(key);
         with_env(|env| call_net(env, java().net_cancel, &[JValue::Long(key).as_jni()]));
     }
 }
@@ -123,7 +142,17 @@ impl Network for JavaNetwork {
             );
             return Box::new(Task { key });
         }
-        with_env(|env| {
+        // The length of a body Java asks for in parts, or -1.
+        let mut length = -1;
+        if let HttpBody::Shared(bytes) = &request.body
+            && bytes.len() > BODY_PART
+        {
+            length = bytes.len() as i64;
+            (BODIES.lock().expect("bodies"))
+                .get_or_insert_with(FxHashMap::default)
+                .insert(key, bytes.clone());
+        }
+        let started = with_env(|env| {
             let j = java();
             let method = env.new_string(&request.method)?;
             let url = env.new_string(&request.url)?;
@@ -138,8 +167,8 @@ impl Network for JavaNetwork {
                 env.set_object_array_element(&headers, (i * 2) as i32, k)?;
                 env.set_object_array_element(&headers, (i * 2 + 1) as i32, v)?;
             }
-            let body = match &request.body {
-                HttpBody::Bytes(bytes) if !bytes.is_empty() => {
+            let body = match request.body.as_bytes() {
+                Some(bytes) if !bytes.is_empty() && length < 0 => {
                     JObject::from(env.byte_array_from_slice(bytes)?)
                 }
                 _ => JObject::null(),
@@ -157,13 +186,21 @@ impl Network for JavaNetwork {
                         JValue::Object(&url).as_jni(),
                         JValue::Object(&headers).as_jni(),
                         JValue::Object(&body).as_jni(),
+                        JValue::Long(length).as_jni(),
                         JValue::Bool(streamed.into()).as_jni(),
                         JValue::Bool(request.follow_redirects.into()).as_jni(),
                     ],
                 )
             }
-            .map(|_| ())
+            .map(|_| true)
         });
+        // Java has no request to report on (`with_env` logged why).
+        if !started {
+            report(
+                key,
+                FetchEvent::Failed("the request could not start".into()),
+            );
+        }
         Box::new(Task { key })
     }
 }
@@ -175,11 +212,13 @@ extern "system" fn Java_com_longbridge_nsh_Net_nativeHead(
     _: JClass<'_>,
     key: jlong,
     status: jint,
+    status_text: JString<'_>,
     url: JString<'_>,
     redirected: jboolean,
     headers: JObjectArray<'_>,
 ) {
     let head = (|| -> jni::errors::Result<HttpHead> {
+        let status_text = String::from(env.get_string(&status_text)?);
         let url = String::from(env.get_string(&url)?);
         let count = env.get_array_length(&headers)?;
         let mut pairs = Vec::with_capacity(count as usize / 2);
@@ -193,7 +232,7 @@ extern "system" fn Java_com_longbridge_nsh_Net_nativeHead(
         }
         Ok(HttpHead {
             status: status as u16,
-            status_text: String::new(),
+            status_text,
             url,
             redirected: redirected != 0,
             headers: pairs,
@@ -251,4 +290,30 @@ extern "system" fn Java_com_longbridge_nsh_Net_nativeBodyWanted(
     key: jlong,
 ) {
     report(key, FetchEvent::BodyWanted);
+}
+
+/// `Net.nativeBodyPart`: copies the bytes at `at` of the request's shared
+/// body into `into`, as many as fit. How many, or -1 without the body: the
+/// request was cancelled.
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_longbridge_nsh_Net_nativeBodyPart(
+    env: JNIEnv<'_>,
+    _: JClass<'_>,
+    key: jlong,
+    at: jlong,
+    into: JByteArray<'_>,
+) -> jint {
+    // Held while copying, without the lock: a cancel does not wait for it.
+    let body = (BODIES.lock().expect("bodies").as_ref()).and_then(|map| map.get(&key).cloned());
+    let Some(body) = body else { return -1 };
+    let rest = body.get(at as usize..).unwrap_or_default();
+    let copied = (|| -> jni::errors::Result<usize> {
+        let fits = env.get_array_length(&into)? as usize;
+        let part = &rest[..rest.len().min(fits)];
+        // SAFETY: `i8` and `u8` have the same size and alignment.
+        let part = unsafe { std::slice::from_raw_parts(part.as_ptr().cast::<i8>(), part.len()) };
+        env.set_byte_array_region(&into, 0, part)?;
+        Ok(part.len())
+    })();
+    copied.map_or(-1, |n| n as jint)
 }

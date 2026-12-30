@@ -1115,6 +1115,88 @@ fn a_follower_follows_a_target_inside_other_views() {
     assert_eq!(frame_of(&batch, 8), Some(rect(65.0, 28.0, 20.0, 2.0)));
 }
 
+/// The row of tabs (2) in a card (12) as large as it: what follows a tab
+/// is placed after the walk that gives the views around it their areas.
+#[test]
+fn a_follower_placed_out_of_its_parent_grows_the_areas_around() {
+    use StyleValue::{Number, Str};
+    let in_card = |c: &mut Core<FakeEngine>, follower: &[(&str, StyleValue<'_>)]| {
+        follow_row(c, false);
+        apply(
+            c,
+            vec![
+                Op::Create {
+                    id: 12,
+                    tag: Tag::View,
+                },
+                style_op(12, &[("width", Number(130.0))]),
+                Op::Remove {
+                    parent: ROOT_ID,
+                    child: 2,
+                },
+                Op::Insert {
+                    parent: 12,
+                    child: 2,
+                    before: None,
+                },
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: 12,
+                    before: None,
+                },
+                style_op(8, follower),
+            ],
+        );
+    };
+    let line = |bottom: f32| {
+        [
+            ("position", Str("absolute")),
+            ("bottom", Number(bottom)),
+            ("height", Number(2.0)),
+        ]
+    };
+
+    // A line 2 below the row, from its first layout.
+    let mut c = core();
+    in_card(&mut c, &line(-4.0));
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 8), Some(rect(60.0, 32.0, 70.0, 2.0)));
+    let area = Some(Some(rect(0.0, 0.0, 130.0, 34.0)));
+    assert_eq!(overflow(&batch, 2), area);
+    assert_eq!(overflow(&batch, 12), area);
+    // Back in the row, it leaves none behind.
+    apply(&mut c, vec![style_op(8, &line(0.0))]);
+    let batch = c.commit().unwrap();
+    assert_eq!(overflow(&batch, 2), Some(None));
+    assert_eq!(overflow(&batch, 12), Some(None));
+
+    // A line reaching 10 past the tab it follows, with no layout: past the
+    // first it stays in the row, past the last it leaves it.
+    let mut c = core();
+    let mut wide = line(0.0).to_vec();
+    wide.push(("marginRight", Number(-10.0)));
+    in_card(&mut c, &wide);
+    let follow = |id| Op::SetProp {
+        id: 8,
+        prop: Prop::Follow(Some(crate::element::FollowTarget::of_node(id))),
+    };
+    apply(&mut c, vec![follow(4)]);
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 8), Some(rect(10.0, 28.0, 60.0, 2.0)));
+    assert_eq!(overflow(&batch, 2), None);
+    assert_eq!(overflow(&batch, 12), None);
+    apply(&mut c, vec![follow(6)]);
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 8), Some(rect(60.0, 28.0, 80.0, 2.0)));
+    let area = Some(Some(rect(0.0, 0.0, 140.0, 30.0)));
+    assert_eq!(overflow(&batch, 2), area);
+    assert_eq!(overflow(&batch, 12), area);
+    apply(&mut c, vec![follow(4)]);
+    let batch = c.commit().unwrap();
+    assert_eq!(overflow(&batch, 2), Some(None));
+    assert_eq!(overflow(&batch, 12), Some(None));
+}
+
 #[test]
 fn nothing_follows_while_no_view_follows_an_element() {
     // The pass a follower takes (`Core::place_followers`) returns at once
@@ -3395,6 +3477,17 @@ fn retag_in_place_preserves_order_and_avoids_shifts() {
                 .collect();
             let expected_ids: Vec<NodeId> = (0..n).map(|i| 10 + i).collect();
             assert_eq!(child_ids, expected_ids);
+            // And in native order, each below a sibling already there.
+            let mut native: Vec<NodeId> = Vec::new();
+            for item in &batch.items {
+                if let MountItem::Insert { child, before, .. } = item {
+                    let at = before.map_or(native.len(), |b| {
+                        native.iter().position(|c| *c == b).expect("not there")
+                    });
+                    native.insert(at, *child);
+                }
+            }
+            assert_eq!(native, expected_ids, "order={order_kind}");
             let parent_layout = c.nodes[parent_key as usize].layout.unwrap();
             let layout_ids: Vec<NodeId> = c
                 .layout

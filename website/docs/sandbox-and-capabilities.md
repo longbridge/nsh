@@ -167,6 +167,8 @@ runtime does not know: they are not granted there.
 
 Covers `fetch` (including every redirect), WebSockets, remote images (`<Image>`, `placeholder`, canvas images,
 `Image.getSize` / `Image.prefetch`), video and sound sources and raw TCP sockets (`net.connect`).
+Of the native platforms, only Android checks
+[redirects of videos and sounds](#redirects-of-videos-and-sounds).
 
 | Key | Type | Description |
 |---|---|---|
@@ -235,6 +237,7 @@ So `hosts` limits what a web view shows; it does not stop a page from sending da
 `about:blank` and inline HTML (`html`) need only web views to be granted at all: `"webview": { "hosts": [] }`
 allows them without allowing any remote page. A `baseUrl` gives inline HTML that URL's origin in the native
 web views, so the base URL needs the grant a page there would: its host in `hosts`.
+A `javascript:` address is never loaded, also in an app without `"capabilities"`.
 Pages of a URL scheme the app serves itself need no host either: a web view may show those of the scheme your app
 [opened in it](./web-view-and-video.md#pages-the-app-ships).
 
@@ -464,6 +467,24 @@ fetch GET https://evil.example.org/x is not granted: add `evil.example.org` to c
 
 Redirects are followed by NSH, not by the platform's HTTP stack, so every hop is checked against the capabilities. (A
 streamed request body is not sent twice, so a `307` / `308` redirect of a streamed upload fails.)
+
+#### Redirects of videos and sounds
+
+NSH checks the URL you give a `<Video>` or an `AudioPlayer` on every platform. The system's player then loads it, and
+what happens to a redirect depends on the platform:
+
+| Platform | A redirect to a host `network` does not grant |
+|---|---|
+| Android | Fails with `onError` (the player's `error` event); the other host is not asked. |
+| iOS, macOS, Windows, Linux | **Not checked**: the system's player follows it. |
+
+- On iOS, macOS, Windows and Linux, grant only media hosts whose redirects you trust.
+- On Android, a redirect to a granted host is followed before the media plays, and it takes a little longer to start.
+  While the media plays, a redirect to any other host fails, a granted one too.
+- An HLS stream's playlist may name segments on any host, and segments may redirect to any host. No native platform
+  checks those: Android checks the redirects of the playlist's own URL only.
+- On the web the browser loads media, under the published page's Content-Security-Policy ([Web](./web.md#deploy-it)).
+- An app that does not restrict `network` plays as the platform does, with no extra request.
 
 ### Where capabilities travel
 

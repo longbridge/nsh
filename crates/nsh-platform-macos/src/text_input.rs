@@ -90,8 +90,8 @@ use objc2_app_kit::{
     NSTextFieldCell, NSTextFieldDelegate, NSTextInputClient, NSTextLayoutFragment,
     NSTextLayoutManager, NSTextLayoutManagerDelegate, NSTextLocation, NSTextStorage,
     NSTextStorageDelegate, NSTextStorageEditActions, NSTextView, NSTextViewDelegate,
-    NSUnderlineColorAttributeName, NSUnderlineStyleAttributeName, NSValidatedUserInterfaceItem,
-    NSView, NSWritingDirection,
+    NSUnderlineColorAttributeName, NSUnderlineStyleAttributeName, NSUserInterfaceLayoutDirection,
+    NSValidatedUserInterfaceItem, NSView, NSWritingDirection,
 };
 use objc2_core_foundation::{CGAffineTransform, CGFloat, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{CGContext, CGPath};
@@ -102,6 +102,7 @@ use objc2_foundation::{
     NSUndoManagerDidRedoChangeNotification, NSUndoManagerDidUndoChangeNotification, NSValue,
 };
 use objc2_quartz_core::{CALayer, CAShapeLayer};
+use rustc_hash::FxHashMap;
 
 use crate::{
     links::Stop,
@@ -1310,6 +1311,99 @@ impl Ctx {
     }
 }
 
+/// What AppKit asks of the views of ours while it sorts a window's stops.
+struct Sorting {
+    /// The direction the app is laid out in.
+    app: NSUserInterfaceLayoutDirection,
+    /// The answers it got: it asks for each pair of the stops in a view.
+    placed: FxHashMap<*const NSView, NSUserInterfaceLayoutDirection>,
+    /// The direction each view of ours looked at is laid out in, so that
+    /// the ones around the rows of a deep page are gone through once.
+    laid_out: FxHashMap<*const NSView, NSUserInterfaceLayoutDirection>,
+}
+
+thread_local! {
+    /// Set while AppKit sorts ([`recalculate`]).
+    static SORTING: RefCell<Option<Sorting>> = const { RefCell::new(None) };
+}
+
+/// Has AppKit sort `window`'s key view loop: by position, and along a row in
+/// the `userInterfaceLayoutDirection` of the view the stops are in, for which
+/// ours then give [`sorting_direction`]. Also where all of them are laid out
+/// in AppKit's own direction: AppKit's getter goes up to the window for each
+/// answer, which is dearer.
+fn recalculate(surface: &Surface, window: &objc2_app_kit::NSWindow) {
+    SORTING.set(Some(Sorting {
+        app: direction(surface.mounter.try_borrow().is_ok_and(|m| m.rtl)),
+        placed: FxHashMap::default(),
+        laid_out: FxHashMap::default(),
+    }));
+    window.recalculateKeyViewLoop();
+    SORTING.set(None);
+}
+
+fn direction(rtl: bool) -> NSUserInterfaceLayoutDirection {
+    if rtl {
+        NSUserInterfaceLayoutDirection::RightToLeft
+    } else {
+        NSUserInterfaceLayoutDirection::LeftToRight
+    }
+}
+
+/// While AppKit sorts the stops, the direction the children of `view` (a view
+/// of ours or its container) are placed in: the one they are laid out in, but
+/// for a list's cells, which go from the left unless it is mirrored. `None`
+/// at any other time: Auto Layout reads a view's direction too, for what a
+/// native component pins to it.
+pub(crate) fn sorting_direction(view: &NSView) -> Option<NSUserInterfaceLayoutDirection> {
+    SORTING.with_borrow_mut(|sorting| {
+        let sorting = sorting.as_mut()?;
+        if let Some(placed) = sorting.placed.get(&std::ptr::from_ref(view)) {
+            return Some(*placed);
+        }
+        let mut native = Retained::from(view);
+        let ours = loop {
+            match NshView::from_ns(&native) {
+                Some(ours) => break ours,
+                None => native = crate::view::superview(&native)?,
+            }
+        };
+        let from_left = ours.try_state()?.directions.children_from_left();
+        let placed = if from_left {
+            NSUserInterfaceLayoutDirection::LeftToRight
+        } else {
+            sorting.laid_out(ours)?
+        };
+        sorting.placed.insert(std::ptr::from_ref(view), placed);
+        Some(placed)
+    })
+}
+
+impl Sorting {
+    /// The direction `view` is laid out in: that of the nearest view around
+    /// it that says so (`MountItem::Directions`), itself first, else the
+    /// app's.
+    fn laid_out(&mut self, view: NshView) -> Option<NSUserInterfaceLayoutDirection> {
+        let mut passed = Vec::new();
+        let mut at = Some(view);
+        let laid_out = loop {
+            let Some(view) = at else { break self.app };
+            let key = std::ptr::from_ref(view.ns());
+            if let Some(laid_out) = self.laid_out.get(&key) {
+                break *laid_out;
+            }
+            passed.push(key);
+            if let Some(rtl) = view.try_state()?.directions.right_to_left() {
+                break direction(rtl);
+            }
+            at = view.parent_view();
+        };
+        self.laid_out
+            .extend(passed.into_iter().map(|key| (key, laid_out)));
+        Some(laid_out)
+    }
+}
+
 /// AppKit has a separate key view loop for each window. Join a popover's
 /// panel to its owner's loop for this Tab only, leaving AppKit's links
 /// alone. Each pair replaces one forward link and its reverse.
@@ -1322,7 +1416,7 @@ impl KeyLoop {
     fn new(surface: &Surface, window: &objc2_app_kit::NSWindow) -> Self {
         // A window that recalculates its loop does so only in its own
         // `selectNextKeyView:`: the views' links are empty until then.
-        window.recalculateKeyViewLoop();
+        recalculate(surface, window);
         let mut order = Self::default();
         if !crate::popup::any_open() {
             return order;
@@ -1335,7 +1429,7 @@ impl KeyLoop {
             if let Some(other) = view.ns().window()
                 && &*other != window
             {
-                other.recalculateKeyViewLoop();
+                recalculate(surface, &other);
             }
         }
         // Insert from the last back so panels with the same predecessor
@@ -2086,6 +2180,7 @@ macro_rules! define_text_view {
         $(#[$($attr:tt)*])*
         struct $name:ident;
         surface = $surface:path;
+        context = $context:path;
 
         unsafe impl NSObjectProtocol for $protocol_for:ident {}
 
@@ -2114,10 +2209,61 @@ macro_rules! define_text_view {
                 /// the focus (a chat's messages above its composer).
                 #[unsafe(method(copy:))]
                 fn copy(&self, sender: Option<&AnyObject>) {
-                    if !copies_selection_around(self, $surface(self)) {
+                    if !copy_input(self, $surface(self), false) {
                         // SAFETY: NSTextView's own method.
                         let _: () = unsafe { msg_send![super(self), copy: sender] };
                     }
+                }
+
+                #[unsafe(method(cut:))]
+                fn cut(&self, sender: Option<&AnyObject>) {
+                    if !copy_input(self, $surface(self), true) {
+                        // SAFETY: NSTextView's own method.
+                        let _: () = unsafe { msg_send![super(self), cut: sender] };
+                    }
+                }
+
+                #[unsafe(method(paste:))]
+                fn paste(&self, sender: Option<&AnyObject>) {
+                    if native_paste(self, $context(self), false) {
+                        // SAFETY: NSTextView's own method.
+                        let _: () = unsafe { msg_send![super(self), paste: sender] };
+                    }
+                }
+
+                #[unsafe(method(pasteAsPlainText:))]
+                fn paste_as_plain_text(&self, sender: Option<&AnyObject>) {
+                    if native_paste(self, $context(self), true) {
+                        // SAFETY: NSTextView's own method.
+                        let _: () = unsafe { msg_send![super(self), pasteAsPlainText: sender] };
+                    }
+                }
+
+                #[unsafe(method(validateUserInterfaceItem:))]
+                fn validate(&self, item: &ProtocolObject<dyn NSValidatedUserInterfaceItem>) -> objc2::runtime::Bool {
+                    let action = item.action();
+                    let plain = action == Some(sel!(pasteAsPlainText:));
+                    if (plain || action == Some(sel!(paste:)))
+                        && let Some(cx) = $context(self)
+                    {
+                        // Even validating Paste can consult the general pasteboard.
+                        if let Some(clipboard) = cx.surface.upgrade().and_then(|s| s.test_clipboard()) {
+                            let enabled = self.isEditable() && match clipboard.item() {
+                                Some(item) => !item.text.is_empty()
+                                    || (!plain && item.html.is_some_and(|html| !html.is_empty())),
+                                None => !plain && clipboard.image().is_some(),
+                            };
+                            return objc2::runtime::Bool::new(enabled);
+                        }
+                        if !plain && cx.pastes_more() {
+                            return objc2::runtime::Bool::YES;
+                        }
+                    }
+                    if action == Some(sel!(copy:)) && copy_falls_through(self, $surface(self).as_deref()) {
+                        return objc2::runtime::Bool::YES;
+                    }
+                    // SAFETY: NSTextView's own method.
+                    unsafe { msg_send![super(self), validateUserInterfaceItem: item] }
                 }
 
                 /// The Edit menu's Select All: in an editor's keyboard sink
@@ -2198,6 +2344,7 @@ define_text_view!(
     #[name = "NshTextView"]
     struct TextArea;
     surface = area_surface;
+    context = area_ctx;
 
     unsafe impl NSObjectProtocol for TextArea {}
 
@@ -2475,41 +2622,6 @@ define_text_view!(
             }
         }
 
-        /// A paste (Edit > Paste, Command+V, the context menu): reported,
-        /// and its text pasted as `pasteBehavior` says.
-        #[unsafe(method(paste:))]
-        fn paste(&self, sender: Option<&AnyObject>) {
-            if text_area_pasting(self, &NSPasteboard::generalPasteboard()) {
-                // SAFETY: NSTextView's own method.
-                let _: () = unsafe { msg_send![super(self), paste: sender] };
-            }
-        }
-
-        #[unsafe(method(pasteAsPlainText:))]
-        fn paste_as_plain_text(&self, sender: Option<&AnyObject>) {
-            if text_area_pasting(self, &NSPasteboard::generalPasteboard()) {
-                // SAFETY: NSTextView's own method.
-                let _: () = unsafe { msg_send![super(self), pasteAsPlainText: sender] };
-            }
-        }
-
-        /// Paste is offered for any pasteboard type while the app listens;
-        /// Copy for text selected around the input.
-        #[unsafe(method(validateUserInterfaceItem:))]
-        fn validate(&self, item: &ProtocolObject<dyn NSValidatedUserInterfaceItem>,
-        ) -> objc2::runtime::Bool {
-            if item.action() == Some(sel!(paste:)) && self.ivars().get().is_some_and(Ctx::pastes_more) {
-                return objc2::runtime::Bool::YES;
-            }
-            if item.action() == Some(sel!(copy:))
-                && copy_falls_through(self, area_surface(self).as_deref())
-            {
-                return objc2::runtime::Bool::YES;
-            }
-            // SAFETY: NSTextView's own method.
-            unsafe { msg_send![super(self), validateUserInterfaceItem: item] }
-        }
-
         // A sink's text, selection and frame are its editor's
         // ([`crate::access::SinkText`], nsh#5292): its own are the
         // keyboard's context, a point wide at the caret.
@@ -2778,12 +2890,101 @@ pub(crate) fn selects_around(surface: &Surface, root: &NshView) -> bool {
     edited_in(root).is_some_and(|text_view| copy_falls_through(&text_view, Some(surface)))
 }
 
-/// A copy in `text_view` (an input's editor): copies the text selected
-/// around it, if [`copy_falls_through`]. False if the editor copies its
-/// own.
-fn copies_selection_around(text_view: &NSTextView, surface: Option<Rc<Surface>>) -> bool {
-    let surface = surface.as_deref();
-    copy_falls_through(text_view, surface) && surface.is_some_and(crate::text::copy)
+/// True when Copy or Cut must not go on to AppKit, even for an empty
+/// selection. Only Copy can take the selection around the focused input.
+fn copy_input(text_view: &NSTextView, surface: Option<Rc<Surface>>, cut: bool) -> bool {
+    let Some(surface) = surface else { return false };
+    if !cut && copy_falls_through(text_view, Some(&surface)) && crate::text::copy(&surface) {
+        return true;
+    }
+    let Some(clipboard) = surface.test_clipboard() else {
+        return false;
+    };
+    let range = text_view.selectedRange();
+    if range.length != 0 && (!cut || text_view.isEditable()) {
+        clipboard.set_text(Some(
+            text_view.string().substringWithRange(range).to_string(),
+        ));
+        if cut {
+            // Delete through the text system so the delegate and undo manager see the edit.
+            // SAFETY: NSTextView implements the standard delete: action.
+            unsafe { text_view.delete(None) };
+        }
+    }
+    true
+}
+
+/// Whether AppKit should finish the paste from the general pasteboard.
+/// A test supplies both the reported event and the native insertion.
+fn native_paste(text_view: &NSTextView, cx: Option<Ctx>, plain: bool) -> bool {
+    let Some(cx) = cx else { return true };
+    if test_paste_from_clipboard(text_view, &cx, plain) {
+        return false;
+    }
+    cx.pasting(&NSPasteboard::generalPasteboard())
+}
+
+/// A test owns the action even when the clipboard is empty or the field is read-only.
+fn test_paste_from_clipboard(text_view: &NSTextView, cx: &Ctx, plain: bool) -> bool {
+    let Some(clipboard) = cx.surface.upgrade().and_then(|s| s.test_clipboard()) else {
+        return false;
+    };
+    if !text_view.isEditable() {
+        return true;
+    }
+    let mut paste = nsh_core::PasteEvent::default();
+    if let Some(item) = clipboard.item() {
+        paste.text = item.text;
+        if !plain {
+            paste.html = item.html.unwrap_or_default();
+        }
+    } else if !plain
+        && let Some(image) = clipboard.image()
+        && let Some((_, bytes)) = nsh_core::platform::clipboard::decode_data_uri(&image.url)
+    {
+        paste.files.push(nsh_core::PastedFile::image(bytes));
+    }
+    if !paste.is_empty() {
+        paste_from(text_view, cx, &paste);
+    }
+    true
+}
+
+/// AppKit owns the password editor, so its actions bypass our NSTextView
+/// overrides. Keep Copy and Cut private and only insert the test's text.
+#[cfg(feature = "dev")]
+pub(crate) fn secure_clipboard(responder: &NSResponder, action: Sel) -> bool {
+    let is_paste = action == sel!(paste:) || action == sel!(pasteAsPlainText:);
+    if !is_paste && action != sel!(copy:) && action != sel!(cut:) {
+        return false;
+    }
+    if let Some(field) = responder.downcast_ref::<SecureField>() {
+        return field
+            .ivars()
+            .get()
+            .and_then(|cx| cx.surface.upgrade())
+            .is_some_and(|s| s.test_clipboard().is_some());
+    }
+    let Some(editor) = responder.downcast_ref::<NSTextView>() else {
+        return false;
+    };
+    let Some(delegate) = editor.delegate() else {
+        return false;
+    };
+    let object: &AnyObject = ProtocolObject::as_ref(&*delegate);
+    let Some(cx) = object
+        .downcast_ref::<SecureField>()
+        .and_then(|field| field.ivars().get())
+    else {
+        return false;
+    };
+    if is_paste {
+        test_paste_from_clipboard(editor, cx, true)
+    } else {
+        cx.surface
+            .upgrade()
+            .is_some_and(|s| s.test_clipboard().is_some())
+    }
 }
 
 /// A Select All in `text_view`, an editor's keyboard sink ([`is_idle_sink`]):
@@ -2805,7 +3006,7 @@ pub(crate) fn test_paste(
     window: &objc2_app_kit::NSWindow,
     content: &nsh_core::PasteEvent,
 ) -> Result<(), String> {
-    with_focused(window, |text_view, cx| paste_from(text_view, &cx, content))?
+    with_focused(window, |text_view, cx| paste_from(text_view, &cx, content))
 }
 
 /// Runs `f` with the text view that edits the focused input and its
@@ -2878,13 +3079,8 @@ pub(crate) fn test_compose(window: &objc2_app_kit::NSWindow, text: &str) -> Resu
     })
 }
 
-/// [`test_paste`]'s paste into `text_view`, the editor of `cx`.
-#[cfg(feature = "dev")]
-fn paste_from(
-    text_view: &NSTextView,
-    cx: &Ctx,
-    content: &nsh_core::PasteEvent,
-) -> Result<(), String> {
+/// Both explicit test pastes and clipboard actions use this private pasteboard.
+fn paste_from(text_view: &NSTextView, cx: &Ctx, content: &nsh_core::PasteEvent) {
     use objc2_app_kit::{NSPasteboardItem, NSPasteboardTypeString, NSPasteboardWriting};
     let board = NSPasteboard::pasteboardWithUniqueName();
     board.clearContents();
@@ -2937,12 +3133,10 @@ fn paste_from(
     }
     // SAFETY: NSPasteboard's method; the test's pasteboard is not used again.
     let _: () = unsafe { msg_send![&board, releaseGlobally] };
-    Ok(())
 }
 
-/// A paste into text area `area`: [`Ctx::pasting`].
-fn text_area_pasting(area: &TextArea, pasteboard: &NSPasteboard) -> bool {
-    area.ivars().get().is_none_or(|cx| cx.pasting(pasteboard))
+fn area_ctx(area: &TextArea) -> Option<Ctx> {
+    area.ivars().get().cloned()
 }
 
 define_text_view!(
@@ -2955,6 +3149,7 @@ define_text_view!(
     #[name = "NshFieldEditor"]
     struct FieldEditor;
     surface = editor_surface;
+    context = field_ctx;
 
     unsafe impl NSObjectProtocol for FieldEditor {}
 
@@ -3030,41 +3225,6 @@ define_text_view!(
             if let Some(cx) = field_ctx(self) {
                 cx.shows_anew();
             }
-        }
-
-        /// A paste (Edit > Paste, Command+V, the context menu): reported,
-        /// and its text pasted as `pasteBehavior` says.
-        #[unsafe(method(paste:))]
-        fn paste(&self, sender: Option<&AnyObject>) {
-            if field_editor_pasting(self, &NSPasteboard::generalPasteboard()) {
-                // SAFETY: NSTextView's own method.
-                let _: () = unsafe { msg_send![super(self), paste: sender] };
-            }
-        }
-
-        #[unsafe(method(pasteAsPlainText:))]
-        fn paste_as_plain_text(&self, sender: Option<&AnyObject>) {
-            if field_editor_pasting(self, &NSPasteboard::generalPasteboard()) {
-                // SAFETY: NSTextView's own method.
-                let _: () = unsafe { msg_send![super(self), pasteAsPlainText: sender] };
-            }
-        }
-
-        /// Paste is offered for any pasteboard type while the app listens;
-        /// Copy for text selected around the input.
-        #[unsafe(method(validateUserInterfaceItem:))]
-        fn validate(&self, item: &ProtocolObject<dyn NSValidatedUserInterfaceItem>,
-        ) -> objc2::runtime::Bool {
-            if item.action() == Some(sel!(paste:)) && field_ctx(self).is_some_and(|cx| cx.pastes_more()) {
-                return objc2::runtime::Bool::YES;
-            }
-            if item.action() == Some(sel!(copy:))
-                && copy_falls_through(self, editor_surface(self).as_deref())
-            {
-                return objc2::runtime::Bool::YES;
-            }
-            // SAFETY: NSTextView's own method.
-            unsafe { msg_send![super(self), validateUserInterfaceItem: item] }
         }
 
         #[unsafe(method(isAccessibilitySelectorAllowed:))]
@@ -3180,11 +3340,6 @@ fn confirm_actions(
         out.push(Retained::from(confirm));
     }
     NSArray::from_retained_slice(&out)
-}
-
-/// A paste into the field `editor` edits: [`Ctx::pasting`].
-fn field_editor_pasting(editor: &FieldEditor, pasteboard: &NSPasteboard) -> bool {
-    field_ctx(editor).is_none_or(|cx| cx.pasting(pasteboard))
 }
 
 /// Defines a single-line field cell (`NSTextFieldCell` or
@@ -4091,8 +4246,17 @@ define_class!(
         /// The paragraph's text ([`draw_glyphs`]).
         #[unsafe(method(drawAtPoint:inContext:))]
         fn draw_at(&self, point: CGPoint, context: &CGContext) {
-            let antialiased = self.input().is_some_and(|cx| cx.antialiased());
+            let view = self.input();
+            let antialiased = view
+                .as_ref()
+                .and_then(|view| view.ivars().get())
+                .is_some_and(Ctx::antialiased);
             draw_glyphs(antialiased, Some(context), || {
+                if let Some(view) = &view
+                    && self.draw_visible_lines(view, point, context)
+                {
+                    return;
+                }
                 // SAFETY: the fragment's own drawing, in the context it is given.
                 unsafe { msg_send![super(self), drawAtPoint: point, inContext: context] }
             });
@@ -4114,11 +4278,69 @@ impl TextFragment {
 
     /// The input whose text view lays the fragment out. Views draw on the
     /// main thread; anywhere else the fragment draws as TextKit's own.
-    fn input(&self) -> Option<Ctx> {
+    fn input(&self) -> Option<Retained<TextArea>> {
         let mtm = MainThreadMarker::new()?;
         let view = self.textLayoutManager()?.textContainer()?.textView(mtm)?;
-        view.downcast_ref::<TextArea>()?.ivars().get().cloned()
+        view.downcast().ok()
     }
+
+    fn draw_visible_lines(&self, view: &NSTextView, point: CGPoint, context: &CGContext) -> bool {
+        let clip = CGContext::clip_bounding_box(Some(context));
+        let height = self.layoutFragmentFrame().size.height;
+        if clip.is_empty()
+            || height <= 2.0 * clip.size.height
+            || view.isRichText()
+            || view.hasMarkedText()
+            || view.isContinuousSpellCheckingEnabled()
+            || view.isAutomaticSpellingCorrectionEnabled()
+            || view.selectedRange().length != 0
+            || view.selectedRanges().count() != 1
+        {
+            return false;
+        }
+        let Some(font) = view.font() else {
+            return false;
+        };
+        let overhang = font.boundingRectForFont().size.height;
+        let top = clip.min().y - point.y - overhang;
+        let bottom = clip.max().y - point.y + overhang;
+        if top <= 0.0 && bottom >= height {
+            return false;
+        }
+        let lines = self.textLineFragments();
+        let count = lines.count();
+        if count == 0 {
+            return false;
+        }
+        let first = first_line_at(count, top, |i| {
+            lines.objectAtIndex(i).typographicBounds().max().y
+        });
+        for i in first..count {
+            let line = lines.objectAtIndex(i);
+            let origin = line.typographicBounds().origin;
+            if origin.y > bottom {
+                break;
+            }
+            line.drawAtPoint_inContext(
+                CGPoint::new(point.x + origin.x, point.y + origin.y),
+                context,
+            );
+        }
+        true
+    }
+}
+
+fn first_line_at(count: usize, y: CGFloat, bottom: impl Fn(usize) -> CGFloat) -> usize {
+    let (mut start, mut end) = (0, count);
+    while start < end {
+        let mid = start + (end - start) / 2;
+        if bottom(mid) < y {
+            start = mid + 1;
+        } else {
+            end = mid;
+        }
+    }
+    start
 }
 
 define_class!(
@@ -4423,6 +4645,13 @@ impl InputState {
             }
         }
         Some(view)
+    }
+
+    /// Whether a modal covers the input ([`crate::navigation::is_covered`]).
+    fn covered(&self) -> bool {
+        self.cx
+            .get()
+            .is_some_and(|(surface, view, _)| crate::navigation::is_covered(&surface, &view))
     }
 
     /// Focuses the editor (`focus()`, `autoFocus`, a mounted focus),
@@ -4959,7 +5188,7 @@ pub(crate) fn config(surface: &Rc<Surface>, view: &NshView, config: &InputConfig
             view: text,
             storage,
         } => {
-            let line = LineBox::new(config.style.line_height.0 as CGFloat, natural_height(&font));
+            let line = LineBox::in_view(text, &font, config.style.line_height.0 as CGFloat);
             let style = paragraph(line, align, direction);
             // Ordinary typing needs no storage delegate until an undo record
             // can contain a paragraph style older than the current one.
@@ -5141,11 +5370,6 @@ fn alignment(align: TextAlign) -> NSTextAlignment {
     }
 }
 
-/// The height the text system gives a line of `font`.
-fn natural_height(font: &objc2_app_kit::NSFont) -> CGFloat {
-    objc2_app_kit::NSLayoutManager::new().defaultLineHeightForFont(font)
-}
-
 /// How a text view's lines take a configured line height. AppKit's caret
 /// is as tall as a line fragment, and a fragment with a minimum line height
 /// holds its extra space above the text: a caret that reaches well above
@@ -5165,6 +5389,22 @@ struct LineBox {
 }
 
 impl LineBox {
+    /// Lines of `line_height` (0: the font's) in `text`, set in `font`.
+    /// TextKit would add the font's line gap below each of them, on top of
+    /// the line height, so `text` leaves it out. A font without a gap keeps
+    /// the setting: the system font's text would move by a point.
+    fn in_view(text: &NSTextView, font: &NSFont, line_height: CGFloat) -> LineBox {
+        let gap = line_height <= 0.0 || font.leading() == 0.0;
+        if let Some(manager) = text.textLayoutManager()
+            && manager.usesFontLeading() != gap
+        {
+            manager.setUsesFontLeading(gap);
+        }
+        let layout = objc2_app_kit::NSLayoutManager::new();
+        layout.setUsesFontLeading(gap);
+        LineBox::new(line_height, layout.defaultLineHeightForFont(font))
+    }
+
     /// Lines of `line_height` (0: the font's) in a font whose lines are
     /// `natural` tall. A line height below the font's clips the fragment.
     fn new(line_height: CGFloat, natural: CGFloat) -> LineBox {
@@ -5550,7 +5790,9 @@ fn auto_focus(surface: &Rc<Surface>, input: &Rc<InputState>) {
         if crate::window::awaiting_first_frame(surface, &window) {
             return true;
         }
-        input.focus_editor(false);
+        if !input.covered() {
+            input.focus_editor(false);
+        }
         false
     });
 }
@@ -6133,7 +6375,7 @@ fn map_of(view: &NshView, host: &NshView) -> Option<[[f64; 3]; 3]> {
                 ],
             );
         }
-        let frame = at.ns().frame();
+        let frame = at.view_frame();
         total = mul(
             &total,
             &[
@@ -6407,10 +6649,13 @@ pub(crate) fn accessibility_element(view: &NshView) -> Retained<NSView> {
     }
 }
 
-/// `focus()`.
+/// `focus()`. A field a modal covers does not take it: what the user types
+/// would go into a field they cannot see or press.
 pub(crate) fn focus(view: &NshView) {
     let input = view.state().input.clone();
-    if let Some(input) = input {
+    if let Some(input) = input
+        && !input.covered()
+    {
         input.focus_editor(false);
     }
 }
@@ -6919,6 +7164,10 @@ pub(crate) fn paste(view: &NshView) {
     let Some(editor) = input.editor.borrow().editing() else {
         return;
     };
+    #[cfg(feature = "dev")]
+    if secure_clipboard(&editor, sel!(paste:)) {
+        return;
+    }
     // SAFETY: NSText's action method, with no sender.
     let _: () = unsafe { msg_send![&*editor, paste: None::<&AnyObject>] };
 }
@@ -7017,6 +7266,17 @@ fn input_text(string: &NSString, range: NSRange) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clipped_paragraph_starts_at_the_first_line_touching_the_clip() {
+        let bottoms = [17.0, 38.5, 59.0, 84.0];
+        let first = |y| first_line_at(bottoms.len(), y, |i| bottoms[i]);
+        assert_eq!(first(-1.0), 0);
+        assert_eq!(first(38.5), 1);
+        assert_eq!(first(38.6), 2);
+        assert_eq!(first(84.0), 3);
+        assert_eq!(first(85.0), 4);
+    }
 
     fn styled(
         text: &str,
@@ -7415,6 +7675,43 @@ mod tests {
         assert_eq!(line.fragment, 16.0);
         assert_eq!(line.spacing, 0.0);
         assert_eq!(line.inset, 0.0);
+    }
+
+    /// As the core measures them, or an input as tall as its text scrolls:
+    /// also in a font with a line gap (Hiragino Sans: 7 points at 14).
+    #[test]
+    fn the_lines_of_a_multiline_input_are_a_line_height_apart() {
+        use objc2_app_kit::NSTextElementProvider as _;
+        // SAFETY: a detached view with no window, used on this thread only.
+        let mtm = unsafe { objc2::MainThreadMarker::new_unchecked() };
+        let frame = ns_rect(0.0, 0.0, 200.0, 30.0);
+        let text = NSTextView::initWithFrame(NSTextView::alloc(mtm), frame);
+        without_input_context(&text, c"MultilineInputWithoutInputContext");
+        text.setString(&NSString::from_str("One\nTwo\nThree"));
+        // SAFETY: the view's own storage, which it keeps through the test.
+        let storage = unsafe { text.textStorage() }.expect("its text");
+        let manager = text.textLayoutManager().expect("TextKit 2");
+        let content = manager.textContentManager().expect("its content");
+        for family in [None, Some("Hiragino Sans"), Some("Times New Roman")] {
+            for (font_size, line_height) in [(14.0, 20.0), (16.0, 28.0)] {
+                let font = crate::text::ns_font(&nsh_core::ResolvedTextStyle {
+                    font_size: Points(font_size),
+                    font_family: family.map(nsh_core::FontFamily::new),
+                    ..Default::default()
+                });
+                let line = LineBox::in_view(&text, &font, line_height);
+                let style = paragraph(line, NSTextAlignment::Left, NSWritingDirection::Natural);
+                text.setFont(Some(&font));
+                apply_paragraph(&text, &storage, &style);
+                text.setTextContainerInset(CGSize::new(0.0, line.inset));
+                manager.ensureLayoutForRange(&content.documentRange());
+                let height = text_layout_height(&text);
+                assert!(
+                    (height - 3.0 * line_height).abs() < 0.01,
+                    "three lines of {family:?} at {font_size}/{line_height} are {height} tall"
+                );
+            }
+        }
     }
 
     #[test]

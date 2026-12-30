@@ -42,6 +42,8 @@ pub mod wheel_glide;
 
 use std::f32::consts::PI;
 
+use rustc_hash::{FxHashMap, FxHashSet};
+
 use crate::{
     Bounds, Command, EventKind, EventPayload, NodeId, Point, Points, ScrollBehavior, Size,
     StickyCell,
@@ -260,6 +262,9 @@ pub struct ScrollState {
     /// A horizontal list laid out right to left: children are placed
     /// mirrored (offsets stay left to right).
     pub mirrored: bool,
+    /// Where its built-in bar was last placed ([`visible_bar_shift`]).
+    #[doc(hidden)]
+    pub bar_shift: Point<Points>,
     /// Gestures, glides and the indicator.
     pub live: Live,
 }
@@ -278,6 +283,7 @@ impl Default for ScrollState {
             applied: 0,
             sticky: Vec::new(),
             mirrored: false,
+            bar_shift: Point::default(),
             live: Live::default(),
         }
     }
@@ -576,6 +582,7 @@ pub fn thumb_scroll(d: Points, range: Points, travel: Points) -> Points {
 
 /// The visible part's right and bottom edges in a view of `size`, or
 /// `None` when none of it is visible.
+#[inline]
 pub fn visible_edges(size: Size<Points>, visible: Bounds<Points>) -> Option<(Points, Points)> {
     let left = visible.origin.x.0.max(0.0);
     let top = visible.origin.y.0.max(0.0);
@@ -588,6 +595,7 @@ pub fn visible_edges(size: Size<Points>, visible: Bounds<Points>) -> Option<(Poi
 /// large as its scroll view) so its trailing edge sits on the visible part's
 /// bottom (`horizontal`) or right edge. Zero when unclipped or completely
 /// outside the visible region.
+#[inline]
 pub fn visible_bar_shift(
     size: Size<Points>,
     visible: Bounds<Points>,
@@ -600,6 +608,159 @@ pub fn visible_bar_shift(
         point(Points(0.0), bottom - size.height)
     } else {
         point(right - size.width, Points(0.0))
+    }
+}
+
+/// The views around (or at) scroll views that moved: their built-in bars are
+/// placed again, once the batch is applied or the motion of a bound value has
+/// stopped. A backend adds only views that hold a scroll view, and none is
+/// kept before the first built-in bar, so a change anywhere else costs nothing.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct MovedBars {
+    /// The scroll views with a built-in bar.
+    bars: FxHashSet<NodeId>,
+    batch: Vec<NodeId>,
+    /// Moved by a bound value, and whether since the timer last fired.
+    bound: Vec<(NodeId, bool)>,
+    /// Where each is in `bound`.
+    bound_at: FxHashMap<NodeId, usize>,
+    /// Where in `bound` the next is expected: every frame of a motion writes
+    /// the same views in the same order.
+    next: usize,
+    waiting: bool,
+}
+
+impl MovedBars {
+    /// How often it is asked which bound values have stopped, ms.
+    pub const SETTLE_MS: u64 = 100;
+
+    /// Scroll view `id` gets `cells`, a built-in bar maybe among them.
+    pub fn cells(&mut self, id: NodeId, cells: &[StickyCell]) {
+        if cells.iter().any(|c| c.pinned) {
+            self.bars.insert(id);
+        } else {
+            self.deleted(id);
+        }
+    }
+
+    /// Scroll view `id` is gone, or has no such bar any more.
+    pub fn deleted(&mut self, id: NodeId) {
+        if self.bars.remove(&id) && self.bars.is_empty() {
+            self.bound.clear();
+            self.bound_at.clear();
+        }
+    }
+
+    /// The scroll views with a built-in bar, when they are so few that
+    /// looking at each costs less than looking for them under `moved` views.
+    pub fn few(&self, moved: usize) -> Option<&FxHashSet<NodeId>> {
+        (self.bars.len() <= 2 * moved).then_some(&self.bars)
+    }
+
+    /// The batch being applied moves view `id`.
+    #[inline]
+    pub fn moved(&mut self, id: NodeId) {
+        if !self.bars.is_empty() {
+            self.batch.push(id);
+        }
+    }
+
+    /// The views the batch moved, some maybe more than once.
+    #[inline]
+    pub fn take(&mut self) -> Vec<NodeId> {
+        std::mem::take(&mut self.batch)
+    }
+
+    /// Those views' bars are placed: their list is kept for the next batch.
+    #[inline]
+    pub fn placed(&mut self, mut moved: Vec<NodeId>) {
+        if self.batch.is_empty() {
+            moved.clear();
+            self.batch = moved;
+        }
+    }
+
+    /// A bound value, which every frame of a motion writes, moves view `id`.
+    #[inline]
+    pub fn bound_moved(&mut self, id: NodeId) {
+        match self.bound.get_mut(self.next) {
+            Some((expected, moving)) if *expected == id => {
+                *moving = true;
+                self.next += 1;
+            }
+            _ => self.bound_moved_anew(id),
+        }
+    }
+
+    fn bound_moved_anew(&mut self, id: NodeId) {
+        if self.bars.is_empty() {
+            return;
+        }
+        let at = *self.bound_at.entry(id).or_insert(self.bound.len());
+        match self.bound.get_mut(at) {
+            Some((_, moving)) => *moving = true,
+            None => self.bound.push((id, true)),
+        }
+        self.next = at + 1;
+    }
+
+    /// Whether to start a timer of [`Self::SETTLE_MS`] that calls
+    /// [`Self::settled`]: bound values moved views and none runs. Asked after
+    /// each frame's writes.
+    #[inline]
+    pub fn starts_waiting(&mut self) -> bool {
+        self.next = 0;
+        !self.bound.is_empty() && !std::mem::replace(&mut self.waiting, true)
+    }
+
+    /// The timer fired: the views bound values moved that have stood still
+    /// since it last did. Those still moving need another.
+    pub fn settled(&mut self) -> Vec<NodeId> {
+        self.waiting = false;
+        let mut still = Vec::new();
+        self.bound.retain_mut(|(id, moving)| {
+            let moved = std::mem::take(moving);
+            if !moved {
+                still.push(*id);
+            }
+            moved
+        });
+        if !still.is_empty() {
+            let ids = self.bound.iter().enumerate();
+            self.bound_at = ids.map(|(at, (id, _))| (*id, at)).collect();
+        }
+        still
+    }
+
+    /// Leaves in `views`, those with the ids `moved`, the ones that none of
+    /// the others is around.
+    pub fn outermost<V: PartialEq>(
+        moved: &[NodeId],
+        views: &mut Vec<V>,
+        id: impl Fn(&V) -> NodeId,
+        parent: impl Fn(&V) -> Option<V>,
+    ) {
+        if moved.len() < 2 {
+            return;
+        }
+        let moved: FxHashSet<NodeId> = moved.iter().copied().collect();
+        // The rows of a list have one parent, asked once.
+        let mut last: Option<(V, bool)> = None;
+        views.retain(|view| {
+            let Some(p) = parent(view) else { return true };
+            if let Some((_, inside)) = last.as_ref().filter(|(l, _)| *l == p) {
+                return !inside;
+            }
+            let mut inside = moved.contains(&id(&p));
+            let mut around = parent(&p);
+            while let (false, Some(v)) = (inside, &around) {
+                inside = moved.contains(&id(v));
+                around = parent(v);
+            }
+            last = Some((p, inside));
+            !inside
+        });
     }
 }
 
@@ -682,6 +843,13 @@ pub fn spokes(progress: Percentage, spin: Radians) -> impl Iterator<Item = (Radi
 /// list recycles its cells, so in the view tree they stay in the order
 /// they were made, not their rows'. `origin` is a child's frame origin;
 /// the sort is stable.
+///
+/// Content read from the right (`ViewProps::right_to_left`) starts at its
+/// right edge: `origin` gives `-(edge + 196_608.0)` as `x`. An edge is a
+/// rounded left plus a rounded width, so those of two views one above the
+/// other can be a hair apart; that far from zero (3 << 16) an `f32` holds
+/// 64ths of a point, so they come out the same (an edge on a device pixel is
+/// not midway between two of those, at 1.25, 1.5, 3 or any such scale).
 pub fn reading_order<T>(axis: Axis, children: &mut [T], origin: impl Fn(&T) -> Point<Points>) {
     if children.len() < 2 {
         return;
@@ -2969,6 +3137,18 @@ mod tests {
         let mut columns = grid;
         reading_order(Axis::Horizontal, &mut columns, at);
         assert_eq!(columns.map(|c| c.0), [2, 1, 0, 3]);
+        // From the right, by the right edges, the first two a hair apart.
+        let mut row = [
+            (0, (80.0, 0.0, 40.0)),
+            (1, (100.0, 0.0, 60.0)),
+            (2, (200.66667, 40.0, 99.333336)),
+            (3, (220.33333, 0.0, 79.66668)),
+        ];
+        reading_order(Axis::Horizontal, &mut row, |c| {
+            let (x, y, width): (f32, f32, f32) = c.1;
+            point(Points(-(x + width + 196_608.0)), Points(y))
+        });
+        assert_eq!(row.map(|c| c.0), [3, 2, 1, 0]);
     }
 
     fn scroll_state(content: (f32, f32), horizontal: bool) -> ScrollState {
@@ -3514,6 +3694,81 @@ mod tests {
         // Out of sight: no bar.
         let hidden = Bounds::new(pt(0.0, 2100.0), sz(300.0, 400.0));
         assert!(s.thumb_within(size, hidden).is_none());
+    }
+
+    #[test]
+    fn moved_bars_wait_for_bound_values_to_stop() {
+        let sorted = |mut ids: Vec<NodeId>| {
+            ids.sort_unstable();
+            ids
+        };
+        let mut bars = MovedBars::default();
+        bars.moved(1);
+        bars.bound_moved(1);
+        assert!(bars.take().is_empty() && !bars.starts_waiting(), "no bar");
+        let bar = StickyCell {
+            pinned: true,
+            ..StickyCell::default()
+        };
+        bars.cells(8, &[bar]);
+        assert!(bars.few(0).is_none());
+        assert_eq!(bars.few(1).unwrap().len(), 1);
+        bars.moved(1);
+        bars.bound_moved(2);
+        bars.bound_moved(4);
+        assert!(bars.starts_waiting());
+        bars.bound_moved(2);
+        assert!(!bars.starts_waiting(), "one timer");
+        // A batch meanwhile places only what it moved.
+        assert_eq!(sorted(bars.take()), [1]);
+        assert!(bars.settled().is_empty(), "both moved since");
+        assert!(bars.starts_waiting(), "it is asked again");
+        // One that goes on for ever keeps no other waiting.
+        bars.bound_moved(4);
+        assert_eq!(sorted(bars.settled()), [2]);
+        assert!(bars.starts_waiting());
+        assert_eq!(sorted(bars.settled()), [4]);
+        assert!(!bars.starts_waiting());
+        bars.bound_moved(3);
+        assert!(bars.starts_waiting(), "a new motion");
+        // Written in any order, and one more than before.
+        for id in [5, 6, 3, 6, 5, 7] {
+            bars.bound_moved(id);
+        }
+        assert!(bars.settled().is_empty());
+        for id in [6, 7] {
+            bars.bound_moved(id);
+        }
+        assert_eq!(sorted(bars.settled()), [3, 5]);
+        bars.bound_moved(7);
+        assert_eq!(sorted(bars.settled()), [6]);
+        assert_eq!(sorted(bars.settled()), [7]);
+        bars.bound_moved(7);
+        bars.deleted(8);
+        bars.moved(1);
+        bars.bound_moved(7);
+        assert!(bars.take().is_empty(), "its only bar went");
+        assert!(!bars.starts_waiting(), "no timer without a bar");
+    }
+
+    #[test]
+    fn moved_bars_go_with_the_outermost_view() {
+        // 2 and 4 in 1, 6 in 4, 10 in 8.
+        let parent = |v: &NodeId| match v {
+            2 | 4 => Some(1),
+            6 => Some(4),
+            10 => Some(8),
+            _ => None,
+        };
+        let left = |ids: &[NodeId]| {
+            let mut views = ids.to_vec();
+            MovedBars::outermost(ids, &mut views, |v| *v, parent);
+            views
+        };
+        assert_eq!(left(&[2]), [2]);
+        assert_eq!(left(&[2, 4, 10]), [2, 4, 10], "rows and another branch");
+        assert_eq!(left(&[2, 6, 4]), [2, 4]);
+        assert_eq!(left(&[6, 2, 1, 4, 10, 8]), [1, 8]);
     }
 
     #[test]

@@ -48,7 +48,7 @@ use std::{
 };
 
 use nsh_core::{
-    Color, EventKind, EventPayload, ImageSource, PayloadValue, ROOT_ID,
+    Color, Command, EventKind, EventPayload, ImageSource, MountItem, PayloadValue, ROOT_ID,
     desktop::{
         DesktopCommand, Key, MenuAction, MenuItem, MenuLabels, MenuRole, Shortcut, WindowControl,
         WindowKind, WindowRequest, menu_icon,
@@ -206,6 +206,9 @@ pub(crate) struct Chrome {
     /// The application menu shown: the app's, completed with the standard
     /// menus ([`nsh_core::desktop::menu_bar`]), titled in the current labels.
     menu: RefCell<Option<Arc<[MenuItem]>>>,
+    /// The batch being applied sets the application menu after the window it
+    /// opens: `Some(true)` with a menu, `Some(false)` to none.
+    menu_coming: Cell<Option<bool>>,
     /// The menu bars shown: one per window that shows the application menu
     /// ([`shows_bar`]).
     bars: RefCell<Vec<Bar>>,
@@ -1167,7 +1170,7 @@ pub(crate) fn invisible_frame(hwnd: HWND) -> crate::window_state::Margins {
 
 /// The visible border the system draws along a window's top edge, in
 /// pixels (Windows 11; 0 where there is none).
-fn top_border(hwnd: HWND) -> i32 {
+pub(crate) fn top_border(hwnd: HWND) -> i32 {
     use windows::Win32::Graphics::Dwm::{
         DWMWA_VISIBLE_FRAME_BORDER_THICKNESS, DwmGetWindowAttribute,
     };
@@ -2814,6 +2817,38 @@ fn shows_bar(surface: &Surface, hwnd: HWND) -> bool {
     eligible && !custom_caption(hwnd) && !crate::window::is_full_screen(hwnd)
 }
 
+/// Whether a window of `kind` opening with `attrs` gets the menu bar
+/// ([`shows_bar`]): the application has a menu, or gets one with the batch
+/// that opens the window ([`batch_opens_window`]).
+pub(crate) fn opens_with_bar(
+    surface: &Surface,
+    kind: WindowKind,
+    attrs: &crate::shell::Attrs,
+) -> bool {
+    let c = &surface.chrome;
+    let coming = c.menu_coming.take();
+    kind == WindowKind::Normal
+        && !attrs.custom_caption()
+        && coming.unwrap_or_else(|| c.menu.borrow().is_some())
+}
+
+/// A window opens with item `at` of `items`, a batch: whether the batch sets
+/// the application menu after it ([`opens_with_bar`]), as an effect of the
+/// component that opens the window does.
+pub(crate) fn batch_opens_window(surface: &Surface, items: &[MountItem], at: usize) {
+    let menu = items[at + 1..].iter().rev().find_map(|item| match item {
+        MountItem::Command {
+            command: Command::Desktop(command),
+            ..
+        } => match &**command {
+            DesktopCommand::SetMenu(menu) => Some(menu.is_some()),
+            _ => None,
+        },
+        _ => None,
+    });
+    surface.chrome.menu_coming.set(menu);
+}
+
 /// Shows the application menu as the menu bar of every window that shows
 /// it ([`shows_bar`]).
 fn show_menu_bar(surface: &Surface) {
@@ -2850,6 +2885,7 @@ fn update_bar(surface: &Surface, hwnd: HWND) {
     if old.is_none() && shown.is_none() {
         return;
     }
+    let first = old.is_none();
     // The old bar's loads end now: they set items of a menu about to go.
     if let Some(old) = &mut old {
         old.icons.loads.clear();
@@ -2883,6 +2919,13 @@ fn update_bar(surface: &Surface, hwnd: HWND) {
     };
     drop(old);
     if let Some(menu) = bar {
+        // The surface's own window is the hidden host.
+        if first && hwnd != surface.hwnd() && crate::window::is_unredirected(hwnd) {
+            log::warn!(
+                "window: the menu bar shows empty: the window opened before the app had a \
+                 menu, or with a hidden title bar or a backdrop"
+            );
+        }
         let bitmaps = Rc::default();
         let loads = load_icons(surface, hwnd, icons, &bitmaps);
         c.bars.borrow_mut().push(Bar {

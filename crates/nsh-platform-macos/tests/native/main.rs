@@ -19,6 +19,8 @@ mod backdrop_text;
 #[cfg(target_os = "macos")]
 mod blur_focus;
 #[cfg(target_os = "macos")]
+mod canvas_arc_color;
+#[cfg(target_os = "macos")]
 mod canvas_bounds;
 #[cfg(target_os = "macos")]
 mod canvas_tiles;
@@ -181,6 +183,8 @@ mod removed_focus;
 #[cfg(target_os = "macos")]
 mod rgba_pages_bench;
 #[cfg(target_os = "macos")]
+mod right_to_left_tab;
+#[cfg(target_os = "macos")]
 mod scaled_input;
 #[cfg(target_os = "macos")]
 mod screen_density;
@@ -252,6 +256,8 @@ mod unbound_animation;
 #[cfg(all(target_os = "macos", feature = "dev"))]
 mod user_presses;
 #[cfg(target_os = "macos")]
+mod video_controls;
+#[cfg(target_os = "macos")]
 mod web_background;
 #[cfg(target_os = "macos")]
 mod web_file_input;
@@ -291,6 +297,8 @@ mod window_hover;
 mod window_layout;
 #[cfg(target_os = "macos")]
 mod window_mode_layout;
+#[cfg(target_os = "macos")]
+mod window_placement;
 #[cfg(target_os = "macos")]
 mod window_press;
 #[cfg(all(target_os = "macos", feature = "shader"))]
@@ -493,6 +501,8 @@ fn main() {
                 disabled_region_tab::run();
             } else if std::env::var_os("NSH_RAISED_INPUT_TAB_CHECK_ONLY").is_some() {
                 raised_input_tab::run();
+            } else if std::env::var_os("NSH_RIGHT_TO_LEFT_TAB_CHECK_ONLY").is_some() {
+                right_to_left_tab::run();
             } else if std::env::var_os("NSH_FITTING_INPUT_CHECK_ONLY").is_some() {
                 fitting_input::run();
             } else if std::env::var_os("NSH_FPS_COLLAPSE_CHECK_ONLY").is_some() {
@@ -564,6 +574,8 @@ fn main() {
                 download_redirect::run();
             } else if std::env::var_os("NSH_WEB_FRAMES_CHECK_ONLY").is_some() {
                 web_frames::run();
+            } else if std::env::var_os("NSH_VIDEO_CONTROLS_CHECK_ONLY").is_some() {
+                video_controls::run();
             } else if std::env::var_os("NSH_WEB_LOAD_WAIT_CHECK_ONLY").is_some() {
                 web_load_wait::run();
             } else if std::env::var_os("NSH_WEB_RUST_ACCESS_CHECK_ONLY").is_some() {
@@ -604,6 +616,8 @@ fn main() {
                 embedded_scroll::run();
             } else if std::env::var_os("NSH_VIEW_SCALE_CHECK_ONLY").is_some() {
                 canvas_bounds::run_scale();
+            } else if std::env::var_os("NSH_CANVAS_ARC_COLOR_CHECK_ONLY").is_some() {
+                canvas_arc_color::run();
             } else if std::env::var_os("NSH_CANVAS_BOUNDS_CHECK_ONLY").is_some() {
                 canvas_bounds::run();
             } else if std::env::var_os("NSH_CANVAS_TILES_CHECK_ONLY").is_some() {
@@ -656,6 +670,10 @@ fn main() {
                 stale_text_overflow::run();
             } else if std::env::var_os("NSH_WINDOW_CAPTURE_CHECK_ONLY").is_some() {
                 window_capture::run();
+            } else if std::env::var_os("NSH_WINDOW_PLACEMENT_CASE").is_some() {
+                window_placement::run_case();
+            } else if std::env::var_os("NSH_WINDOW_PLACEMENT_CHECK_ONLY").is_some() {
+                window_placement::run();
             } else {
                 #[cfg(feature = "updater")]
                 quit_answer::run();
@@ -687,6 +705,7 @@ fn main() {
                 window_screen_effect::run();
                 #[cfg(feature = "shader")]
                 gpu_view::run();
+                canvas_arc_color::run();
                 canvas_bounds::run();
                 canvas_bounds::run_scale();
                 canvas_tiles::run();
@@ -710,6 +729,7 @@ fn main() {
                 window_frames::run();
                 window_layout::run();
                 window_mode_layout::run();
+                window_placement::run();
                 window_bounds_animation::run();
                 window_tab_layout::run();
                 presenting::run();
@@ -723,6 +743,7 @@ fn main() {
                 mount::native_layout();
                 disabled_region_tab::run();
                 raised_input_tab::run();
+                right_to_left_tab::run();
                 input_clip::run();
                 inserted_text::run();
                 image_filter_transition::run();
@@ -780,6 +801,7 @@ fn main() {
                 download_redirect::run();
                 web_frames::run();
                 web_load_wait::run();
+                video_controls::run();
                 web_rust_access::run();
                 web_url_scheme_component::run();
                 web_url_scheme_page::run();
