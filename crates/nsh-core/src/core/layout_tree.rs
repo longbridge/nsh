@@ -1798,22 +1798,39 @@ impl<C> LayoutTree<C> {
     /// or a box around it that it takes its width from, is as wide as its
     /// content. In a grid, whose columns seldom are, it is taken not to be.
     pub(crate) fn width_from_content(&self, node: NodeId) -> bool {
+        // A root with no width of its own (a view in a line of text, a popup)
+        // is laid out to fit its content.
+        self.sized_by_content(node, true, false)
+    }
+
+    /// Whether what is in the box of `node` changes nothing in its width.
+    pub(crate) fn width_from_outside(&self, node: NodeId) -> bool {
+        !self.sized_by_content(node, true, true)
+    }
+
+    /// Whether the box of `node`, or one it takes its width from, is as wide as
+    /// its content; `root` and `grid` where that is a root with no width of its
+    /// own or an item of a grid.
+    fn sized_by_content(&self, node: NodeId, root: bool, grid: bool) -> bool {
         let mut n = &self.nodes[key(node)];
-        loop {
-            if is_length(n.style.size.width.into_raw()) {
-                return false;
-            }
-            // A root with no width of its own (a view in a line of text, a
-            // popup) is laid out to fit its content.
+        while !is_length(n.style.size.width.into_raw()) {
             let Some(parent) = n.parent.get() else {
-                return true;
+                return root;
             };
             let parent = &self.nodes[key(parent)];
-            if hugs(&n.style, &parent.style) {
+            if grid && parent.style.display == Display::Grid {
+                return true;
+            }
+            // Stretched also where nothing is said of it.
+            let stretched = !is_row(parent.style.flex_direction)
+                && !n.style.position.is_out_of_flow()
+                && is_stretch(n.style.align_self.unwrap_or(parent.style.align_items));
+            if !stretched && hugs(&n.style, &parent.style) {
                 return true;
             }
             n = parent;
         }
+        false
     }
 
     /// Whether the maximum width of the box of `node` is a percentage that

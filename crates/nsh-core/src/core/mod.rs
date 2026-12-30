@@ -248,6 +248,9 @@ mod prop_bit {
     /// The platform was told which way it is laid out
     /// ([`crate::MountItem::Directions`]).
     pub(super) const TOLD_DIRECTION: u8 = 4;
+    /// A text whose attachments were fitted to its width in this commit
+    /// ([`super::Core::was_fitted`]).
+    pub(super) const FITTED: u8 = 16;
 }
 
 /// What a node's `pointer-events-*` classes and style say in a bit each
@@ -1777,7 +1780,7 @@ struct TextContext<P> {
     /// or baseline in layout came from a deferred estimate or omission
     /// (`cull.rs`); `0` when not estimated. Measured for real once its view is
     /// made, and only anchors scroll views when estimated in an earlier commit.
-    estimated_at: u64,
+    estimated_at: u32,
     /// Last final layout sent to the platform and the content box it was
     /// made for (where in the view the text goes).
     laid_out: Option<LaidText>,
@@ -1801,7 +1804,12 @@ struct TextContext<P> {
     attachments_fit: bool,
     /// The width from which on its attachments are as they are laid out now
     /// ([`LaidOut::needs`]): they need not be fitted to one that is no less.
+    /// Where [`Self::attachments_limited`] the width of the widest of them.
     attachments_need: f32,
+    /// They were just laid out in all that the text's own maximum leaves it,
+    /// which cuts them, and it is not laid out with them yet: they stay as they
+    /// are if it has room for the widest of them ([`Core::fit_attachments`]).
+    attachments_limited: bool,
     /// New test metadata must be mounted even when the glyphs are unchanged.
     metadata_changed: bool,
     /// `text-pretty`: a short last line takes words from the lines above
@@ -1973,6 +1981,7 @@ impl<P> TextContext<P> {
             attached_width: f32::NAN,
             attachments_fit: false,
             attachments_need: f32::INFINITY,
+            attachments_limited: false,
             metadata_changed: false,
             pretty: None,
         }
@@ -2006,7 +2015,12 @@ impl<P> TextContext<P> {
             attachment_width: self.attachment_width,
             attached_width: self.attached_width,
             attachments_fit: self.attachments_fit,
-            attachments_need: self.attachments_need,
+            attachments_need: if self.attachments_limited {
+                f32::INFINITY
+            } else {
+                self.attachments_need
+            },
+            attachments_limited: false,
             metadata_changed: false,
             pretty: self.pretty.as_ref().map(|_| Box::new(Pretty::new())),
         }
@@ -2017,7 +2031,7 @@ impl<P> TextContext<P> {
     #[inline]
     pub(super) fn mark_estimated(&mut self, commit_seq: u64) {
         if self.estimated_at == 0 {
-            self.estimated_at = commit_seq.max(1);
+            self.estimated_at = (commit_seq as u32).max(1);
         }
     }
 
@@ -2437,7 +2451,8 @@ pub struct Core<M: TextEngine> {
     attachments_resized: bool,
     /// The text blocks whose attachments were fitted to their width in
     /// this commit: once each, as a text sized by its content takes
-    /// another width from attachments sized by its width.
+    /// another width from attachments sized by its width. Each has
+    /// [`prop_bit::FITTED`].
     attachments_fitted: Vec<Key>,
     /// The `@container` views, with the content width their descendants'
     /// `@md:` classes were last resolved at (`Core::sync_containers`).

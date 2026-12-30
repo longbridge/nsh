@@ -1082,7 +1082,7 @@ impl<M: TextEngine> Core<M> {
             // Only an estimate committed in an earlier batch was shown on
             // screen; a brand-new text held back and realized in the same
             // commit must not anchor against Round 1's transient estimate.
-            if estimated_at < commit_seq {
+            if u64::from(estimated_at) < commit_seq {
                 self.resize_settling = true;
             }
         }
