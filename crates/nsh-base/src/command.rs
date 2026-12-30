@@ -1139,14 +1139,28 @@ pub fn Command(props: CommandProps, cx: Scope<CommandEvent>) -> impl IntoElement
     })
     .on_viewable_items_change(move |v: &ViewableItems| palette.viewable(v))
     .element_ref(&palette.list);
+    // The listbox is the view with the keyboard's focus, which screen
+    // readers name: the root without a search field, else the list the
+    // field controls.
+    let listbox = |here: bool| match here {
+        true => AccessibilityRole::Listbox,
+        false => AccessibilityRole::None,
+    };
+    let busy = move |here: bool| AccessibilityState {
+        busy: here && props.loading.get(),
+        ..AccessibilityState::default()
+    };
     let list = scroll()
-        .role(AccessibilityRole::Listbox)
+        .role(move || listbox(props.searchable.get()))
         .element_ref(&palette.listbox)
-        .optional_label(props.accessibility_label)
-        .accessibility_state(move || AccessibilityState {
-            busy: props.loading.get(),
-            ..AccessibilityState::default()
+        .optional_label(move || {
+            props
+                .searchable
+                .get()
+                .then(|| props.accessibility_label.get())
+                .flatten()
         })
+        .accessibility_state(move || busy(props.searchable.get()))
         .flex_shrink(1.0)
         .min_h(px(0.0))
         // A command runs on the first tap while the software keyboard is up
@@ -1163,6 +1177,13 @@ pub fn Command(props: CommandProps, cx: Scope<CommandEvent>) -> impl IntoElement
     );
     view()
         .element_ref(&root)
+        .role(move || listbox(!props.searchable.get()))
+        .optional_label(move || {
+            (!props.searchable.get())
+                .then(|| props.accessibility_label.get())
+                .flatten()
+        })
+        .accessibility_state(move || busy(!props.searchable.get()))
         .focusable(move || !props.searchable.get())
         .on_focus(move || {
             if !props.searchable.get_untracked() {

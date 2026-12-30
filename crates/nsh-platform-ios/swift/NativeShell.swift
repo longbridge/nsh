@@ -473,7 +473,7 @@ public final class NshAppView: UIView {
         nsh_status_bar_animation()
     }
 
-    /// The orientations the page shown asked for, `nil` for the controller's own.
+    /// The orientations the page shown, or the app, asked for; `nil` for the controller's own.
     public static var supportedInterfaceOrientations: UIInterfaceOrientationMask? {
         let mask = nsh_supported_orientations()
         return mask.isEmpty ? nil : mask
