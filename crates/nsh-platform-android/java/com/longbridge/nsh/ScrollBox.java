@@ -266,6 +266,7 @@ final class ScrollBox extends FrameLayout implements Node {
         }
         // The new one has no edge effect yet, and a zoomed one never.
         stretching = false;
+        deferredScroll = false;
         scroller = zooms ? new ZScroll(getContext()) : horizontal ? new HScroll(getContext()) : new VScroll(getContext());
         scroller.setOverScrollMode(bounces ? OVER_SCROLL_IF_CONTENT_SCROLLS : OVER_SCROLL_NEVER);
         scroller.setPadding(insetLeft, insetTop, insetRight, insetBottom + keyboardPadding);
@@ -549,13 +550,44 @@ final class ScrollBox extends FrameLayout implements Node {
     }
 
     /**
+     * Whether a backdrop is recording the window ({@link Backdrop#recording}). A recording draws this view
+     * before the frame's own draw; stepping {@code computeScroll()} during it would advance a fling once per
+     * backdrop layer in the same frame and mutate scroll offsets mid-pre-draw.
+     */
+    private static boolean recordingBackdrop() {
+        // Backdrop needs API 31; checking first keeps older systems from loading it.
+        return Build.VERSION.SDK_INT >= 31 && Backdrop.recording;
+    }
+
+    /** {@code computeScroll()} was skipped for a backdrop recording and must run on the frame's own draw. */
+    private boolean deferredScroll;
+
+    /**
+     * Skips {@code computeScroll()} while a backdrop is recording ({@link #recordingBackdrop}), deferring
+     * an active scroll or dirty view to the frame's own draw ({@link #flushDeferredScroll}).
+     */
+    private boolean deferBackdropScroll(View view, boolean active) {
+        if (!recordingBackdrop()) return false;
+        if (active || view.isDirty()) deferredScroll = true;
+        return true;
+    }
+
+    /** Only recording a render node consumes the invalidation needed for the frame's own draw. */
+    private void flushDeferredScroll(View view, Canvas canvas) {
+        if (!deferredScroll) return;
+        deferredScroll = false;
+        // A software picture leaves PFLAG_INVALIDATED set. Invalidating again when only a
+        // descendant changed (which also sets isDirty) would schedule a second traversal.
+        if (canvas.isHardwareAccelerated()) view.invalidate();
+    }
+
+    /**
      * Whether `canvas` is a backdrop's picture ({@link Backdrop#recording} in software). Android 12's stretch
      * ({@link android.widget.EdgeEffect}) draws only into a render node's canvas: drawn anywhere else it ends
      * itself, so a blur over the scroll view recording it each frame would snap a held overscroll back (#7323).
      */
     private static boolean inPicture(Canvas canvas) {
-        // Backdrop needs API 31; checking first keeps older systems from loading it.
-        return Build.VERSION.SDK_INT >= 31 && Backdrop.recording && !canvas.isHardwareAccelerated();
+        return recordingBackdrop() && !canvas.isHardwareAccelerated();
     }
 
     /**
@@ -832,6 +864,20 @@ final class ScrollBox extends FrameLayout implements Node {
             return rowsUnder() != null;
         }
 
+        /**
+         * What a view in here asks to show (a field its caret as it moves, a view the focus it got) comes above the
+         * bottom padding, which the keyboard is over: ScrollView counts what is under it as in sight. As there, what
+         * fills the room and goes on at both ends stays: a note tapped in its middle must not go to its first line.
+         */
+        @Override
+        protected int computeScrollDeltaToGetChildRectOnScreen(Rect rect) {
+            int padding = getPaddingBottom();
+            if (padding == 0) return super.computeScrollDeltaToGetChildRectOnScreen(rect);
+            if (keyboardPadding > 0) padding += mounter.revealMargin();
+            int top = getScrollY(), bottom = top + getHeight() - padding;
+            return rect.top <= top && rect.bottom >= bottom ? 0 : toShow(rect, top, bottom);
+        }
+
         /** The rows it scrolls, drawn under it, come before its own children (none that is read, in a table). */
         @Override
         public void addChildrenForAccessibility(java.util.ArrayList<View> out) {
@@ -978,6 +1024,7 @@ final class ScrollBox extends FrameLayout implements Node {
 
         @Override
         public void computeScroll() {
+            if (deferBackdropScroll(this, glide.running())) return;
             super.computeScroll();
             int y = glide.step(getScrollY());
             if (y != Integer.MIN_VALUE) {
@@ -1017,6 +1064,7 @@ final class ScrollBox extends FrameLayout implements Node {
                 super.draw(canvas);
                 drawing = false;
             }
+            flushDeferredScroll(this, canvas);
             frames++;
         }
 
@@ -1114,6 +1162,7 @@ final class ScrollBox extends FrameLayout implements Node {
 
         @Override
         public void computeScroll() {
+            if (deferBackdropScroll(this, glide.running())) return;
             super.computeScroll();
             int x = glide.step(getScrollX());
             if (x != Integer.MIN_VALUE) {
@@ -1150,6 +1199,7 @@ final class ScrollBox extends FrameLayout implements Node {
                 super.draw(canvas);
                 drawing = false;
             }
+            flushDeferredScroll(this, canvas);
             frames++;
         }
 
@@ -1411,13 +1461,10 @@ final class ScrollBox extends FrameLayout implements Node {
     }
 
     /**
-     * Scrolls a descendant into the area above the bottom padding (the
-     * keyboard). `requestRectangleOnScreen` cannot: ScrollView ignores its
-     * padding when it decides whether a rectangle is visible.
-     */
-    /**
-     * Scrolls {@code v} (and {@code margin} px around it) into view, over
-     * {@code motion}: an animator from 0 to 1 the caller starts. The view is
+     * Scrolls {@code v} (and {@code margin} px around it) into view, above
+     * the bottom padding (the keyboard), over
+     * {@code motion}: an animator from 0 to 1 the caller starts. An input
+     * taller than that area shows its caret. The view is
      * as tall as its layout puts it, {@code growth} px more than now while
      * a layout animation still moves it there. False when there is nothing
      * to scroll (the animator is left alone).
@@ -1427,7 +1474,12 @@ final class ScrollBox extends FrameLayout implements Node {
         scroller.offsetDescendantRectToMyCoords(v, r);
         int top = scroller.getScrollY();
         int bottom = top + scroller.getHeight() + growth - scroller.getPaddingBottom();
-        int dy = r.bottom > bottom ? Math.min(r.bottom - bottom, r.top - top) : Math.min(0, r.top - top);
+        if (r.height() > bottom - top && v instanceof InputBox && ((InputBox) v).caretIn(r)) {
+            // Taller than what the keyboard leaves: the part the user writes in.
+            r.inset(0, -margin);
+            scroller.offsetDescendantRectToMyCoords(v, r);
+        }
+        int dy = toShow(r, top, bottom);
         if (dy == 0) return false;
         if (!(scroller instanceof ScrollView)) {
             scroller.scrollBy(0, dy);
@@ -1436,6 +1488,11 @@ final class ScrollBox extends FrameLayout implements Node {
         int x = scroller.getScrollX();
         motion.addUpdateListener(a -> scroller.scrollTo(x, top + Math.round(dy * (float) a.getAnimatedValue())));
         return true;
+    }
+
+    /** How far to scroll what shows {@code top} to {@code bottom} to show {@code r}: its top, if it is taller. */
+    private static int toShow(Rect r, int top, int bottom) {
+        return r.bottom > bottom ? Math.min(r.bottom - bottom, r.top - top) : Math.min(0, r.top - top);
     }
 
     /** Saved pixel target in the new density, until content and viewport are laid out. */
@@ -1542,7 +1599,7 @@ final class ScrollBox extends FrameLayout implements Node {
         private boolean bounded;
         /** An animated scroll ({@link #scrollTo}), not a fling. */
         private boolean smooth;
-        /** The bounded curve's end and direction. */
+        /** The bounded curve's end and direction; no direction for an animated scroll. */
         private int max, dir;
 
         Glide(Context context) {
@@ -1579,6 +1636,8 @@ final class ScrollBox extends FrameLayout implements Node {
         void scrollTo(int from, int to) {
             bounded = true;
             smooth = true;
+            // It heads for its target, not for the end of the fling before it (absorb)
+            dir = 0;
             shift = 0;
             last = 0;
             curve.startScroll(from, 0, to - from, 0, SMOOTH_SCROLL_MS);
@@ -2013,6 +2072,7 @@ final class ScrollBox extends FrameLayout implements Node {
         @Override
         protected void dispatchDraw(Canvas canvas) {
             drawFaded(this, canvas, horizontal ? maxX() : maxY(), () -> super.dispatchDraw(canvas));
+            flushDeferredScroll(this, canvas);
         }
 
         @Override
@@ -2344,6 +2404,7 @@ final class ScrollBox extends FrameLayout implements Node {
 
         @Override
         public void computeScroll() {
+            if (deferBackdropScroll(this, !glide.isFinished())) return;
             if (glide.computeScrollOffset()) {
                 scrollTo(glide.getCurrX(), glide.getCurrY());
                 postInvalidateOnAnimation();

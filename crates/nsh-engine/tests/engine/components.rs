@@ -2736,7 +2736,7 @@ mount(() => (
       multiline
       style={{ placeholderColor: "#00ff00", selectionColor: "#0000ff" }}
     />
-    <Input class="placeholder:text-white selection:bg-black" />
+    <Input class="placeholder:text-white selection:bg-black" keyboardType="ascii-capable" />
     <Text style={{ userSelect: "text", selectionColor: "#ff0000" }}>Pick me</Text>
   </>
 ));
@@ -2768,7 +2768,7 @@ fn inputs_and_selectable_text_carry_their_traits() {
                 KeyboardType::NumbersAndPunctuation,
                 KeyboardAppearance::Default
             ),
-            (KeyboardType::Default, KeyboardAppearance::Default),
+            (KeyboardType::AsciiCapable, KeyboardAppearance::Default),
         ]
     );
     let c = &inputs[1];
@@ -6185,6 +6185,107 @@ function App() {
 
 mount(App);
 "##;
+
+const REVEALED_ROWS: &str = r##"import { mount, signal, View, type ViewRef } from "nsh";
+import { Collapsible } from "nsh/base";
+
+const open = signal(true);
+const rows = signal(["a", "b"]);
+const content = (
+  <View testID="content">
+    <Each of={rows()} key={(row) => row}>
+      {(row) => <View testID={row()} style={{ height: 20 }} />}
+    </Each>
+  </View>
+);
+let region: ViewRef | undefined;
+const toggle = () => { TOGGLE };
+mount(() => (
+  <View>
+    <View testID="toggle" onPress={toggle} />
+    <View testID="prepend" onPress={() => rows.set(["new", ...rows()])} />
+    REGION
+    <View testID="after" style={{ height: 20 }} />
+  </View>
+));
+"##;
+
+/// #8703, from TSX: rows that moved while a region was closed show at their
+/// new places as it opens, with what follows it still moving along. The
+/// content goes back into the tree before a component's `animate_layout`
+/// command runs, as it does before an `animateLayout` that comes after the
+/// signal's `set`.
+#[test]
+fn rows_changed_while_a_region_was_closed_show_at_their_new_places() {
+    const COLLAPSIBLE: &str = "<Collapsible reveal open={open()} content={content} />";
+    const OWN: &str =
+        "<View ref={(view) => { region = view; }}><If when={open()}>{content}</If></View>";
+    for (toggle, region) in [
+        ("open.set(!open());", COLLAPSIBLE),
+        ("region?.animateLayout(); open.set(!open());", OWN),
+        // Out of a handler, whose writes wait for its end.
+        (
+            "setTimeout(() => { open.set(!open()); region?.animateLayout(); }, 0);",
+            OWN,
+        ),
+    ] {
+        let app = (REVEALED_ROWS.replace("TOGGLE", toggle)).replace("REGION", region);
+        let (engine, rx) = start(&app);
+        let first = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("first frame");
+        let by_test_id = |test_id: &str| {
+            let view = first.items.iter().find_map(|i| match i {
+                MountItem::ViewProps { id, props } if props.test_id.as_deref() == Some(test_id) => {
+                    Some(*id)
+                }
+                _ => None,
+            });
+            view.expect(test_id)
+        };
+        let press = |test_id: &str| {
+            let view = by_test_id(test_id);
+            (engine.control()).dispatch_event(view, EventKind::Press, EventPayload::None);
+        };
+        press("toggle");
+        let has =
+            |batch: &MountBatch, wanted: fn(&MountItem) -> bool| batch.items.iter().any(wanted);
+        let closed = until(&rx, |b| has(b, |i| matches!(i, MountItem::Remove { .. })));
+        assert!(has(closed.last().unwrap(), |i| matches!(
+            i,
+            MountItem::Remove { .. }
+        )));
+        press("prepend");
+        press("toggle");
+        // The top of each frame, and whether it animates.
+        let mut frames = std::collections::HashMap::new();
+        until(&rx, |batch| {
+            let mut animates = false;
+            for item in &batch.items {
+                match item {
+                    MountItem::LayoutAnimation(a) => animates = a.update.is_some(),
+                    MountItem::Frame { id, frame } => {
+                        frames.insert(*id, (frame.origin.y.0, animates));
+                    }
+                    _ => {}
+                }
+            }
+            frames.contains_key(&by_test_id("a"))
+        });
+        assert_eq!(
+            frames.get(&by_test_id("a")),
+            Some(&(20.0, false)),
+            "{toggle}"
+        );
+        assert_eq!(
+            frames.get(&by_test_id("b")),
+            Some(&(40.0, false)),
+            "{toggle}"
+        );
+        let after = frames.get(&by_test_id("after"));
+        assert_eq!(after, Some(&(60.0, true)), "{toggle}: it is pushed along");
+    }
+}
 
 /// `nsh/base`'s `Collapsible`: its children always, its `content` after
 /// them only while the app's `open` holds, made once and kept, so what is in

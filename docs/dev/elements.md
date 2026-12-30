@@ -409,7 +409,8 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   trigger (before it, on Shift+Tab), however the menu opened: the key stops at the menu, whose popup is a window of
   its own on the desktops, and the core focuses the trigger's neighbour in its own tree order
   (`ElementRef::focus_past`: the window's or the dialog's stops, wrapping around at the ends). The core
-  sets `ViewProps::tab_after` on each shown overlay (the view it follows), and the platforms that order Tab
+  sets `ViewProps::tab_after` on each shown overlay (the view it follows, or the list whose rows all come before it:
+  the cells of a list are recycled, so none of them is named), and the platforms that order Tab
   themselves walk with `nsh_core::input::tab_order`: the headless driver, Windows and GPUI; the TUI orders Tab by
   `MountItem::TreeOrder`, which has overlays there already. The web gets it as `tabAfter` and places the overlay
   in the same walk over the DOM, where an overlay's view is the last of its root view; the browser moves the focus
@@ -431,7 +432,9 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   its trigger), and `blur()` takes it off: `Command::Focus` / `Blur` reach the platforms for any view, and AppKit makes
   the view first responder (`input::focus_control`, past a field that edits), the browser focuses the element with
   `focusVisible` and treats it as keyboard focus whatever its heuristics say after a click (`focusPressable`), the
-  headless driver moves its focus (`focus_calls`); on a view that is not a stop it does nothing. A `blur()` takes the
+  headless driver moves its focus (`focus_calls`); on a view that is not a stop it does nothing. Each window of a desktop
+  app keeps its own focus: one coming to the front blurs nothing in the others, and keys go to the focus of the window
+  in front (headless, `Screen::focus_in` and `Screen::key_window`). A `blur()` takes the
   focus off its own view only: on a view without the focus it leaves an input editing elsewhere alone; only the
   root's (`dismiss_keyboard`) ends any editing. On macOS a web view has the focus while its page does
   (`native::focused_web`), so its `blur()` takes the keyboard back from the page, and its `focus()` makes the
@@ -734,7 +737,7 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   `presentation: "actionSheet"` is a list dialog on Android; every label is the app's: NSH adds no strings of its
   own, and an iPad / Mac action sheet gets an untitled cancel action). Answers come back as the
   root's `Dialog` event, which the core resolves. Embedding apps forward their controller's status bar to `nsh_status_bar_style()` / `_hidden()` / `_animation()`,
-  and its `supportedInterfaceOrientations` to `NshAppView.supportedInterfaceOrientations` (a page's `supportedOrientations`; `nil`: the controller's own).
+  and its `supportedInterfaceOrientations` to `NshAppView.supportedInterfaceOrientations` (a page's `supportedOrientations`, until the app stops; `nil`: the controller's own).
 - **Right to left**: the user's language sets the root's direction (again at once when it changes);
   `direction` (`inherit` / `ltr` / `rtl`) overrides it per view. The core resolves each node's direction (inherited, also for
   subtrees built detached), sets taffy's `direction` (rows run from the right), keeps the left and right properties

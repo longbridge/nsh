@@ -61,6 +61,8 @@ use std::{
     env, fs,
     path::{Path, PathBuf},
     process::Command,
+    sync::mpsc::RecvTimeoutError,
+    time::Instant,
 };
 
 use anyhow::{Context as _, bail};
@@ -69,6 +71,7 @@ use sha2::{Digest as _, Sha256};
 
 use crate::{
     apple::{AppleMinimums, ApplePlatform},
+    debounce::Changes,
     runtime::Platform,
     ui,
     web::SetSplit,
@@ -88,7 +91,7 @@ pub(crate) use crates::*;
 pub(crate) use features::*;
 use hack::*;
 pub(crate) use prebuild::*;
-pub(crate) use vendor::{cargo_command, go_offline};
+pub(crate) use vendor::{cargo_command, go_offline, is_offline};
 pub(crate) use workspace::*;
 
 /// The function `#[native_module]` makes at the root of the app's crate
@@ -443,6 +446,16 @@ impl RustApp {
         self.watch_ignored.iter().any(|dir| path.starts_with(dir))
     }
 
+    /// Whether `event` changes the app's Rust code. Reads (inotify reports
+    /// them) change nothing.
+    pub(crate) fn is_change(&self, event: &notify::Event) -> bool {
+        !matches!(event.kind, notify::EventKind::Access(_))
+            && event
+                .paths
+                .iter()
+                .any(|p| self.is_rust(p) && !self.in_watch_ignore(p))
+    }
+
     /// Watches the app's Rust code with `watcher`.
     fn watch_with(&self, watcher: &mut impl notify::Watcher) -> anyhow::Result<()> {
         for dir in &self.watched {
@@ -458,6 +471,16 @@ impl RustApp {
     pub(crate) fn wait_after(&self, error: &anyhow::Error) -> anyhow::Result<()> {
         ui::report(error);
         ui::detail(ui::dim("fix the code and save: nsh builds it again"));
+        self.wait_for_change(|| Ok(false)).map(drop)
+    }
+
+    /// Waits until the app's Rust code changed and the changes paused
+    /// ([`Changes`]): false when `stop` returned true or the user stopped
+    /// the command before.
+    fn wait_for_change(
+        &self,
+        mut stop: impl FnMut() -> anyhow::Result<bool>,
+    ) -> anyhow::Result<bool> {
         let (tx, rx) = std::sync::mpsc::channel();
         let mut watcher =
             notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
@@ -466,28 +489,20 @@ impl RustApp {
                 }
             })?;
         self.watch_with(&mut watcher)?;
+        let mut changes = Changes::default();
         loop {
-            if ui::stop_requested() {
-                return Ok(());
+            if ui::stop_requested() || stop()? {
+                return Ok(false);
             }
-            let event = match rx.recv_timeout(std::time::Duration::from_millis(200)) {
-                Ok(event) => event,
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            if changes.take_due(Instant::now()).is_some() {
+                return Ok(true);
+            }
+            match rx.recv_timeout(changes.wait(Instant::now())) {
+                Ok(event) if self.is_change(&event) => changes.rust(Instant::now()),
+                Ok(_) | Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => {
                     bail!("stopped watching the app's Rust code");
                 }
-            };
-            // Reads (inotify reports them) change nothing.
-            if !matches!(event.kind, notify::EventKind::Access(_))
-                && event
-                    .paths
-                    .iter()
-                    .any(|p| self.is_rust(p) && !self.in_watch_ignore(p))
-            {
-                // Editors save in several writes: let them settle.
-                std::thread::sleep(std::time::Duration::from_millis(100));
-                while rx.try_recv().is_ok() {}
-                return Ok(());
             }
         }
     }

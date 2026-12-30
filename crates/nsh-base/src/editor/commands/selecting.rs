@@ -1,13 +1,12 @@
-//! Commands that only select: the previous occurrence of the selected text,
+//! Commands that only select: another occurrence of the selected text,
 //! and a selection split into its lines.
 
 use super::{super::types::Selection, Editing, Outcome};
 
 impl Editing<'_> {
-    /// The mirror of `select_next_occurrence`: adds the occurrence before
-    /// the primary selection (wrapping to the text's end) as the primary
-    /// one; a caret selects its word first.
-    pub(super) fn select_previous_occurrence(&mut self) -> Outcome {
+    /// Adds the next or previous occurrence as the primary selection,
+    /// wrapping at the ends of the text. A caret selects its word first.
+    pub(super) fn select_occurrence(&mut self, forward: bool) -> Outcome {
         let primary = self.selections.primary();
         if primary.is_empty() {
             let Some(word) = self.word_at(primary) else {
@@ -17,22 +16,32 @@ impl Editing<'_> {
             all[self.selections.primary_index()] = word;
             return self.set_selections(all, self.selections.primary_index());
         }
-        let needle = self.buffer.slice(primary.range());
         let text = self.buffer.text();
-        let selected = |start: usize| {
-            self.selections
-                .all()
-                .iter()
-                .any(|s| s.start() == start && s.end() == start + needle.len())
+        let needle = &text[primary.range()];
+        let all = self.selections.all();
+        let index = self.selections.primary_index();
+        // Search the gaps between selections. Filtering overlapping matches
+        // out of match_indices would miss a match starting inside a skipped one.
+        let mut gaps = (index + 1..=all.len())
+            .chain(0..=index)
+            // A match can contain a caret, so only nonempty selections bound a gap.
+            .filter(|&i| i == 0 || !all[i - 1].is_empty())
+            .map(|i| {
+                let start = if i == 0 { 0 } else { all[i - 1].end() };
+                let end = all[i..]
+                    .iter()
+                    .find(|s| !s.is_empty())
+                    .map_or(text.len(), Selection::start);
+                (start, &text[start..end])
+            })
+            .filter(|(_, gap)| gap.len() >= needle.len());
+        let found = if forward {
+            gaps.find_map(|(at, gap)| Some(at + gap.find(needle)?))
+        } else {
+            gaps.rev()
+                .find_map(|(at, gap)| Some(at + gap.rfind(needle)?))
         };
-        let (start, end) = (primary.start(), primary.end());
-        let before = text[..start]
-            .rmatch_indices(needle.as_str())
-            .map(|(i, _)| i);
-        let wrapped = text[end..]
-            .rmatch_indices(needle.as_str())
-            .map(|(i, _)| end + i);
-        let Some(found) = before.chain(wrapped).find(|&at| !selected(at)) else {
+        let Some(found) = found else {
             return Outcome::Nothing;
         };
         let mut selections = self.selections.clone();

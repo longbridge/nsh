@@ -17,7 +17,7 @@ const GAP = 6;
  * `Tray` of `nsh/desktop`: the app's icon in the system tray with a
  * tooltip, a click and a menu. A click opens a panel next to the icon,
  * placed from the frame the click reports (macOS, Windows); where the
- * system reports no frame (Linux), it brings the gallery forward.
+ * system reports no frame (Linux on Wayland), it brings the gallery forward.
  */
 export function TrayDemo() {
   // The window this demo shows in, kept for the menu's handler.

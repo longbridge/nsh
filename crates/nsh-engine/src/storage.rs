@@ -114,6 +114,35 @@ fn support_dir_in(os: &str, env: impl Fn(&str) -> Option<PathBuf>) -> Option<Pat
     }
 }
 
+/// The system's directory for what apps keep between runs that is not the
+/// user's data, such as their logs: `$XDG_STATE_HOME` (`~/.local/state`) on
+/// Linux, [`support_dir`] on the systems without one of its own and in a
+/// Flatpak older than 1.13, which sets no `$XDG_STATE_HOME` and drops what
+/// is written to the default. `None` without a home directory.
+pub(crate) fn state_dir() -> Option<PathBuf> {
+    state_dir_in(std::env::consts::OS, |name| {
+        std::env::var_os(name).map(PathBuf::from)
+    })
+}
+
+/// [`state_dir`] on `os` (`std::env::consts::OS`) with the environment
+/// `env`.
+fn state_dir_in(os: &str, env: impl Fn(&str) -> Option<PathBuf>) -> Option<PathBuf> {
+    if os != "linux" {
+        return support_dir_in(os, env);
+    }
+    // The XDG specification has relative paths ignored, as empty ones are.
+    if let Some(dir) = env("XDG_STATE_HOME").filter(|dir| dir.is_absolute()) {
+        return Some(dir);
+    }
+    if env("FLATPAK_ID").is_some() {
+        return support_dir_in(os, env);
+    }
+    env("HOME")
+        .filter(|home| !home.as_os_str().is_empty())
+        .map(|home| home.join(".local/state"))
+}
+
 /// The data directory `nsh.json` `"dataDir"` names (`template`), which the
 /// desktop runners give the engine ([`crate::EngineConfig::data_dir`]): an
 /// absolute path, or `${homeDir}` followed by one under this user's home
@@ -1030,6 +1059,59 @@ mod tests {
         // Android's files directory is the platform's to give.
         assert_eq!(support_dir_in("android", home), None);
         assert_eq!(support_dir_in("linux", env(&[])), None);
+    }
+
+    // Unix only: `/state` is no absolute path on Windows.
+    #[cfg(unix)]
+    #[test]
+    fn state_directories_are_their_own_on_linux_only() {
+        let vars = |state: Option<&'static str>, home: Option<&'static str>| {
+            move |name: &str| {
+                match name {
+                    "XDG_STATE_HOME" => state,
+                    "XDG_DATA_HOME" => Some("/data"),
+                    "HOME" => home,
+                    "APPDATA" => Some("/appdata"),
+                    _ => None,
+                }
+                .map(PathBuf::from)
+            }
+        };
+        let home = Some("/home/a");
+        let default = Some(PathBuf::from("/home/a/.local/state"));
+        assert_eq!(
+            state_dir_in("linux", vars(Some("/state"), home)),
+            Some(PathBuf::from("/state"))
+        );
+        assert_eq!(state_dir_in("linux", vars(None, home)), default);
+        // Empty and relative values count as unset.
+        assert_eq!(state_dir_in("linux", vars(Some(""), home)), default);
+        assert_eq!(state_dir_in("linux", vars(Some("state"), home)), default);
+        assert_eq!(state_dir_in("linux", vars(None, None)), None);
+        assert_eq!(state_dir_in("linux", vars(None, Some(""))), None);
+        // A Flatpak names its own, or (before 1.13) keeps only its data.
+        let flatpak = |state| {
+            move |name: &str| match name {
+                "FLATPAK_ID" => Some(PathBuf::from("com.example.notes")),
+                _ => vars(state, home)(name),
+            }
+        };
+        assert_eq!(
+            state_dir_in("linux", flatpak(Some("/state"))),
+            Some(PathBuf::from("/state"))
+        );
+        assert_eq!(
+            state_dir_in("linux", flatpak(None)),
+            Some(PathBuf::from("/data"))
+        );
+        // The others keep what they had, whatever the variable says.
+        for os in ["macos", "ios", "windows", "android"] {
+            assert_eq!(
+                state_dir_in(os, vars(Some("/state"), home)),
+                support_dir_in(os, vars(None, home)),
+                "{os}"
+            );
+        }
     }
 
     #[test]

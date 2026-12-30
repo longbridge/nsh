@@ -196,7 +196,10 @@ belong to the visible text area. It takes no pointer (`pointer_events(None)`, wh
 mobile platforms honor on inputs too): over the caret it would take the touches of the selection's end handle. It lies over the scroll views, not in them, placed in the
 editor's box (`Ed::in_editor`) and held inside it: the platforms scroll the scroll views around a focused field to
 show it, which the editor does itself for its caret, and doing it again moved the text under the caret by a margin,
-animated, when the editor took the focus. It holds only what was just typed: each `onChange` is
+animated, when the editor took the focus. While the text scrolls it stays where it is, from the second move on, and
+goes to the caret when the scroll ends, the caret moves or an input method starts to compose (`sink_place.rs`, which
+`RichEditor`'s sink uses too): in its parent it moves, unlike the text, and on macOS a view that moves has AppKit lay
+out the whole window and update its tracking areas on that frame. It holds only what was just typed: each `onChange` is
 compared with what it held around the place in it the caret stands for, and the difference becomes Backspaces,
 forward deletions (one per grapheme deleted) and typed text at every selection (`sink_changed`, `sink_text.rs`), which is how autocorrection and
 input methods that replace their text work. The caret stands for the sink's end until the platform moves the sink's
