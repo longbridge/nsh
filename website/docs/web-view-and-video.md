@@ -95,7 +95,7 @@ In Rust each prop is a builder method in snake case (`injected_java_script`, `ja
 | `allowNavigation` | `string[]` | | Narrows the hosts this web view may show and navigate to, with the same host patterns as `webview.hosts` (`*`, `*.example.com`, a host name). A page outside them is refused before its request is made ([on Windows](./sandbox-and-capabilities.md#webview) its `GET` may still be sent) and reported to `onError` with `code` `ERR_ACCESS_DENIED` and its `url`. On Android, where a granted site sends a form's `POST` on (307, 308), it is refused after the request and the view is left empty. It never widens the app's grant, an empty list refuses every web page, and a pattern that does not read is refused with a message. Other schemes (`about:blank`, the app's files and URL schemes) keep the app's own rules. It has no effect on the web. |
 | `injectedJavaScript` | `string` | | Runs after each page loads. |
 | `injectedJavaScriptBeforeContentLoaded` | `string` | | Runs before each page's own scripts. Share names with the page through `window` (`window.bridge = {…}`): on Android and Windows a top-level `const`, `let` or `class` stays local to the script. Before Android 9, or with an old Android System WebView, a page loaded from a URL can run it after its first scripts. |
-| `javaScriptEnabled` | `boolean` | `true` | Pages run scripts. Off, a page's own scripts do not run; the app's (`injectedJavaScript`, `injectJavaScript`) still do on iOS, macOS and Linux, and do not on Android and the web ([below](#running-only-the-apps-scripts)). |
+| `javaScriptEnabled` | `boolean` | `true` | Pages run scripts. Off, a page's own scripts do not run; the app's (`injectedJavaScript`, `injectJavaScript`) still do on iOS, macOS and Linux, and do not on Android and the web; Windows has not been checked ([below](#running-only-the-apps-scripts)). |
 | `scrollable` | `boolean` | `true` | The user can scroll the page. Off, the page still receives its touches, so its own drag handlers (sliders, sortable lists) work, and its scripts still scroll it. Inside a `Scroll`, a drag the page does not use (for its own scroll areas, or claimed with `preventDefault` or `touch-action: none`) scrolls the `Scroll`, as on iOS. |
 | `userAgent` | `string` | | The browser's user agent string. |
 | `incognito` | `boolean` | `false` | The pages' website data lives only as long as the web view, as each platform keeps it ([below](#website-data)). Read when the web view is made. |
@@ -318,7 +318,7 @@ web_view("https://example.com")
 
 ### Running only the app's scripts
 
-`javaScriptEnabled={false}` (`.java_script_enabled(false)`) stops a page's own scripts. Whether the app's still run is up to the platform's web engine: on iOS, macOS and Linux `injectedJavaScript` and `injectJavaScript` do, on Android and the web no script does.
+`javaScriptEnabled={false}` (`.java_script_enabled(false)`) stops a page's own scripts. Whether the app's still run is up to the platform's web engine: on iOS, macOS and Linux `injectedJavaScript` and `injectJavaScript` do, on Android and the web no script does. Windows has not been checked.
 
 To stop a page's own scripts and keep the app's on Android and the web too, leave `javaScriptEnabled` on and forbid the page's in its HTML, with a Content-Security-Policy ahead of everything it is to hold for. Run the app's from `injectedJavaScriptBeforeContentLoaded`:
 
