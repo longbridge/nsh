@@ -4116,6 +4116,8 @@ mod component_host;
 
 mod host_children;
 
+mod children_order;
+
 mod each_placeholder;
 
 mod canvas_draw;

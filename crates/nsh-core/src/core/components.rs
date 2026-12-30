@@ -370,10 +370,6 @@ impl JsChildren {
         self.items.len()
     }
 
-    pub(super) fn first(&self) -> Option<&NodeId> {
-        self.items.front()
-    }
-
     pub(super) fn get(&self, index: usize) -> Option<NodeId> {
         self.items.get(index).copied()
     }
@@ -5618,14 +5614,14 @@ impl<M: TextEngine> Core<M> {
         let new = new.into_iter().map(|el| NewChild::Made(None, el)).collect();
         let (mut out, placeholder) = self.match_children(parent, old, new, host, inst);
         // A region's nodes go before what follows it.
-        self.set_region_anchors(&out, inst, Anchor::End);
+        self.set_region_anchors(&out, host, inst, Anchor::End);
         let nested = parent != host && self.is_host(parent);
         if nested {
             if let Some(at) = placeholder {
-                let anchor = self.anchor_after(&out[at + 1..], inst, Anchor::End);
+                let anchor = self.anchor_after(&out[at + 1..], host, inst, Anchor::End);
                 self.place_children(&mut out, at, inst, Placement::Nested(parent, anchor));
             }
-            self.place_filled(&mut out, inst, Anchor::End, |anchor| {
+            self.place_filled(&mut out, host, inst, Anchor::End, |anchor| {
                 Placement::Nested(parent, anchor)
             });
             self.fill_nested(parent, &out, host, inst);
@@ -5633,10 +5629,10 @@ impl<M: TextEngine> Core<M> {
             return out;
         }
         if let Some(at) = placeholder {
-            let anchor = self.anchor_after(&out[at + 1..], inst, Anchor::End);
+            let anchor = self.anchor_after(&out[at + 1..], host, inst, Anchor::End);
             self.place_children(&mut out, at, inst, Placement::At(parent, anchor));
         }
-        self.place_filled(&mut out, inst, Anchor::End, |anchor| {
+        self.place_filled(&mut out, host, inst, Anchor::End, |anchor| {
             Placement::At(parent, anchor)
         });
         // The native children in the view's order: the JS children in the
@@ -6751,6 +6747,7 @@ impl<M: TextEngine> Core<M> {
     pub(super) fn place_filled(
         &self,
         out: &mut [Expanded],
+        host: NodeId,
         inst: &mut Instance,
         end: Anchor,
         place: impl Fn(Anchor) -> Placement,
@@ -6760,7 +6757,7 @@ impl<M: TextEngine> Core<M> {
         }
         for i in 0..out.len() {
             let at = match out[i].part {
-                Part::Filled(_) => place(self.anchor_after(&out[i + 1..], inst, end)),
+                Part::Filled(_) => place(self.anchor_after(&out[i + 1..], host, inst, end)),
                 _ => Placement::None,
             };
             let e = &mut out[i];

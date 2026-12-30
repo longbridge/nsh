@@ -1522,6 +1522,7 @@ mod controlled_input;
 mod drag;
 mod drag_escape;
 mod list_reclaim;
+mod pagination_children;
 mod region_twice;
 mod scroll_ownership;
 mod scrollbar;
