@@ -781,10 +781,21 @@ fn find_command(forward: bool, wrap: bool) -> BoxCommand {
 /// The match the selection is exactly on.
 fn selected_match(state: &EditorState, search: &SearchState) -> Option<SearchResult> {
     let selection = state.selection();
-    if (selection.empty() && !search.query.regexp)
-        || search
-            .range
-            .is_some_and(|(from, to)| selection.from() < from || selection.to() > to)
+    if selection.empty() {
+        // The plugin found the empty matches too: no search for one here.
+        let at = selection.from();
+        let i = search
+            .matches
+            .partition_point(|m| (m.from, m.to) < (at, at));
+        return search
+            .matches
+            .get(i)
+            .filter(|m| m.from == at && m.to == at)
+            .cloned();
+    }
+    if search
+        .range
+        .is_some_and(|(from, to)| selection.from() < from || selection.to() > to)
     {
         return None;
     }
@@ -1278,6 +1289,22 @@ mod tests {
         assert_eq!((text(&s), selected(&s)), ("a🌳|b🌳".into(), (7, 9)));
         assert!(run(&mut s, &undo));
         assert_eq!(text(&s), "a🌳|b");
+    }
+
+    /// The empty rest of a match is none of its own, as for `replaceAll`.
+    #[test]
+    fn replace_inserts_nothing_after_a_match_that_may_be_empty() {
+        let mut s = state(&["xx"], SearchOptions::default());
+        set(
+            &mut s,
+            SearchQuery::new("x*").regexp(true).replace("!"),
+            None,
+        );
+        select(&mut s, 3);
+        assert!(!run(&mut s, &*replace_current()));
+        assert_eq!(text(&s), "xx");
+        assert!(run(&mut s, &*replace_all()));
+        assert_eq!(text(&s), "!");
     }
 
     #[test]
