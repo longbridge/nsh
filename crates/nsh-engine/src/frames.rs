@@ -87,8 +87,9 @@ const STAGING_MAX_FREE: usize = 8;
 ///
 /// `wgpu::Queue::write_buffer` allocates a fresh `StagingBuffer` (`AGXBuffer` /
 /// `IOGPUResourceCreate` on Metal) on every call. Reusing `MAP_WRITE | COPY_SRC`
-/// buffers recycled via `CommandEncoder::map_buffer_on_submit` keeps uniform
-/// uploads allocation-free in steady state once in-flight slots warm up.
+/// buffers recycled via `CommandEncoder::map_buffer_on_submit` avoids steady-state
+/// allocations for up to [`STAGING_MAX_FREE`] concurrent in-flight uploads once
+/// warmed up, while still recycling the pool under larger bursts.
 pub(crate) struct StagingPool {
     device: wgpu::Device,
     free: Vec<wgpu::Buffer>,

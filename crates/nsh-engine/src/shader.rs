@@ -1628,6 +1628,10 @@ impl ShaderView {
         window: Option<std::ptr::NonNull<std::ffi::c_void>>,
     ) -> bool {
         self.dirty = true;
+        // Recreate bindings across window/read-back transitions so a late
+        // presenter write cannot leave `written_uniform_revision` out of sync
+        // with the bound uniform buffer.
+        self.bindings = None;
         match window {
             // SAFETY: as the caller promises.
             Some(window) => unsafe {
