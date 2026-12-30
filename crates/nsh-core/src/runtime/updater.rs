@@ -809,6 +809,21 @@ mod native {
         sys.locals.get::<Found>().1.get() == Some(Kind::Update)
     }
 
+    /// Restores a winding-down transfer handle to `found.3` if the future
+    /// awaiting it is aborted or dropped before it finishes.
+    struct KeepWindingDown<'a> {
+        found: &'a Found,
+        ended: Option<tokio::sync::oneshot::Receiver<()>>,
+    }
+
+    impl Drop for KeepWindingDown<'_> {
+        fn drop(&mut self) {
+            if let Some(ended) = self.ended.take() {
+                *self.found.3.borrow_mut() = Some(ended);
+            }
+        }
+    }
+
     /// Waits for the transfer of a download its signal cancelled to end:
     /// until then it may still write or delete the files an install reads.
     #[cfg(any(
@@ -819,8 +834,13 @@ mod native {
     ))]
     async fn wound_down(found: &Found) {
         let winding_down = found.3.borrow_mut().take();
-        if let Some(winding_down) = winding_down {
-            let _ = winding_down.await;
+        if let Some(ended) = winding_down {
+            let mut keep = KeepWindingDown {
+                found,
+                ended: Some(ended),
+            };
+            let _ = keep.ended.as_mut().expect("winding down receiver").await;
+            keep.ended = None;
         }
     }
 
@@ -1578,6 +1598,9 @@ mod native {
         let mut failures = 0u32;
         let mut furthest = 0u64;
         loop {
+            if cancel.aborted() {
+                return Err("download cancelled".to_owned());
+            }
             let mut reached = 0u64;
             let result = download_once(
                 target,
@@ -1776,14 +1799,20 @@ mod native {
         // stalled body notices only at the host's timeout) holds the
         // partial file's lock: wait for it before starting again.
         let winding_down = found.3.borrow_mut().take();
-        if let Some(mut winding_down) = winding_down {
+        if let Some(ended) = winding_down {
+            let mut keep = KeepWindingDown {
+                found,
+                ended: Some(ended),
+            };
             tokio::select! {
-                _ = &mut winding_down => {}
-                () = signal.wait() => {
-                    *found.3.borrow_mut() = Some(winding_down);
-                    return Err(aborted());
+                _ = keep.ended.as_mut().expect("winding down receiver") => {
+                    keep.ended = None;
                 }
+                () = signal.wait() => return Err(aborted()),
             }
+        }
+        if signal.aborted() {
+            return Err(aborted());
         }
         let host = pending.host.clone();
         let dir = pending.dir.clone();
@@ -1815,6 +1844,9 @@ mod native {
             let progress =
                 |received, total| !cancel.aborted() && tx.send((received, total)).is_ok();
             let result = (|| {
+                if cancel.aborted() {
+                    return Err("download cancelled".to_owned());
+                }
                 cleanup_stale_downloads(&dir, &part_name, &dest_name, &in_use);
                 // The patch from the running version first, the archive when
                 // it cannot make the new app.
@@ -1870,6 +1902,30 @@ mod native {
             }
             result
         }));
+        // Aborts the blocking transfer and records `ended` in `found.3` if
+        // this future is aborted or dropped before `work` finishes.
+        // Declared after `work` and `rx` so `cancel.abort()` runs before
+        // `rx` drops and `tx.send()` fails on the blocking thread.
+        struct InFlight<'a> {
+            found: &'a Found,
+            cancel: AbortSignal,
+            ended: Option<tokio::sync::oneshot::Receiver<()>>,
+        }
+
+        impl Drop for InFlight<'_> {
+            fn drop(&mut self) {
+                if let Some(ended) = self.ended.take() {
+                    self.cancel.abort();
+                    *self.found.3.borrow_mut() = Some(ended);
+                }
+            }
+        }
+
+        let mut in_flight = InFlight {
+            found,
+            cancel: signal.clone(),
+            ended: Some(ended_rx),
+        };
         let post = |received: u64, total: Option<u64>| {
             if let Some(on_progress) = &on_progress {
                 on_progress(UpdateProgress {
@@ -1883,11 +1939,13 @@ mod native {
                 // A transfer that ended wins over a signal aborting
                 // meanwhile; an abort over progress still queued.
                 biased;
-                result = &mut work => break result,
+                result = &mut work => {
+                    in_flight.ended = None;
+                    break result;
+                }
                 () = signal.wait() => {
                     // The transfer stops at its next piece, retry or the
                     // host's stall timeout, and deletes its partial file.
-                    *found.3.borrow_mut() = Some(ended_rx);
                     return Err(aborted());
                 }
                 Some((received, total)) = rx.recv() => post(received, total),
@@ -1995,6 +2053,10 @@ mod native {
                 size: Some(delta.size),
             };
             download_with_retry(&target, RetryPolicy::DEFAULT, cancel, progress, |_| Ok(()))?;
+            if cancel.aborted() {
+                let _ = fs::remove_file(&patch);
+                return Err("download cancelled".to_owned());
+            }
             let base = fs::read(&base_path).map_err(|e| e.to_string())?;
             let out_path = dir.join(format!("delta-{key}.tar"));
             let applied = (|| {
@@ -4540,6 +4602,246 @@ mod native {
                     .as_deref(),
                 Some(&*dest)
             );
+        }
+
+        /// Sends the first 4 bytes, signals `stalled` once, and blocks until
+        /// `release` fires; every subsequent request delivers the requested
+        /// slice cleanly. Records `(url, from)` for every request.
+        struct BlockingStallHost {
+            payload: Vec<u8>,
+            stalled: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+            release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+            requests: std::sync::Mutex<Vec<(String, u64)>>,
+        }
+
+        impl UpdaterHost for BlockingStallHost {
+            fn config(&self) -> Option<Vec<u8>> {
+                None
+            }
+
+            fn get(&self, url: &str, from: u64, sink: UpdaterSink<'_>) -> Result<(), String> {
+                self.requests.lock().unwrap().push((url.to_owned(), from));
+                let total = Some(self.payload.len() as u64);
+                if let Some(stalled) = self.stalled.lock().unwrap().take() {
+                    sink(0, &self.payload[..4], total)?;
+                    let _ = stalled.send(());
+                    let _ = self.release.lock().unwrap().recv();
+                    return Err("download stalled".into());
+                }
+                sink(from, &self.payload[from as usize..], total)
+            }
+        }
+
+        #[cfg(any(
+            all(target_os = "linux", not(target_env = "ohos")),
+            target_os = "macos",
+            windows
+        ))]
+        #[test]
+        fn dropping_a_held_download_aborts_the_transfer_and_waits_for_it() {
+            use std::{
+                future::Future,
+                task::{Context, Poll, Waker},
+            };
+
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap();
+
+            let dir = TempDir::new("drop-held");
+            let payload = b"0123456789abcdef";
+            let sha256 = nsh_updater::sha256(payload);
+            let root = dir.path().join("app");
+            let exe = root.join("App");
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::write(&exe, b"1.0.0").unwrap();
+
+            let (stalled_tx, stalled_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let host = Arc::new(BlockingStallHost {
+                payload: payload.to_vec(),
+                stalled: std::sync::Mutex::new(Some(stalled_tx)),
+                release: std::sync::Mutex::new(release_rx),
+                requests: Default::default(),
+            });
+
+            let mut available = Available::default();
+            available.version = "2.0.0".into();
+            available.url = "https://x.dev/app.tar.gz".into();
+            available.sha256 = Some(sha256.clone());
+            available.size = Some(payload.len() as u64);
+
+            let updates = dir.path().join("updates");
+            std::fs::create_dir_all(&updates).unwrap();
+            let delta_part = updates.join("delta-stale.patch.part");
+            std::fs::write(&delta_part, b"stale-patch").unwrap();
+
+            let sys = System::default();
+            let found = sys.locals.get::<Found>();
+            let pending = Rc::new(Pending {
+                host: host.clone(),
+                available,
+                dir: updates.clone(),
+                archive: RefCell::new(None),
+                installation: nsh_updater::install::Installation::directory(&root, &exe).unwrap(),
+            });
+            *found.0.borrow_mut() = Some(pending.clone());
+
+            // 1. Dropping `download_held` while the blocking transfer is stalled
+            //    (as when the prompt closes or Cancel is pressed) must abort the
+            //    transfer and record `ended_rx` in `found.3`.
+            rt.block_on(async {
+                tokio::select! {
+                    _ = download_held(sys.clone(), pending.clone(), None) => {
+                        panic!("stalled download finished unexpectedly");
+                    }
+                    _ = stalled_rx => {}
+                }
+            });
+            assert!(!updating(&sys));
+            assert!(
+                found.3.borrow().is_some(),
+                "dropping download_held must record winding_down receiver in found.3"
+            );
+            let part = updates.join(format!("download-{sha256}.part"));
+            assert!(part.exists());
+
+            // 2. Dropping a subsequent `download_held` while it is suspended
+            //    waiting on `winding_down` must restore `found.3` instead of
+            //    dropping the barrier.
+            {
+                let mut cx = Context::from_waker(Waker::noop());
+                let mut second = std::pin::pin!(download_held(sys.clone(), pending.clone(), None));
+                assert!(matches!(second.as_mut().poll(&mut cx), Poll::Pending));
+                assert!(found.3.borrow().is_none());
+            }
+            assert!(
+                found.3.borrow().is_some(),
+                "dropping download_held while waiting on winding_down must restore found.3"
+            );
+            assert_eq!(host.requests.lock().unwrap().len(), 1);
+
+            // 3. Dropping `wound_down` while waiting must likewise restore `found.3`.
+            {
+                let mut cx = Context::from_waker(Waker::noop());
+                let mut waiting = std::pin::pin!(wound_down(&found));
+                assert!(matches!(waiting.as_mut().poll(&mut cx), Poll::Pending));
+                assert!(found.3.borrow().is_none());
+            }
+            assert!(
+                found.3.borrow().is_some(),
+                "dropping wound_down must restore found.3"
+            );
+
+            // 4. The next download waits for the cancelled transfer to wind down,
+            //    does not race on the `.part` lock, and starts fresh from byte 0
+            //    after the cancelled transfer removes `.part` and `delta-*.patch.part`.
+            rt.block_on(async {
+                let mut third = std::pin::pin!(download_held(sys.clone(), pending.clone(), None));
+                {
+                    let mut cx = Context::from_waker(Waker::noop());
+                    assert!(matches!(third.as_mut().poll(&mut cx), Poll::Pending));
+                }
+                assert_eq!(host.requests.lock().unwrap().len(), 1);
+                release_tx.send(()).unwrap();
+                third.await.unwrap();
+            });
+
+            assert_eq!(
+                *host.requests.lock().unwrap(),
+                [
+                    ("https://x.dev/app.tar.gz".to_owned(), 0),
+                    ("https://x.dev/app.tar.gz".to_owned(), 0),
+                ]
+            );
+            assert!(!part.exists());
+            assert!(!delta_part.exists());
+            let dest = updates.join(format!("download-{sha256}"));
+            assert_eq!(std::fs::read(&dest).unwrap(), payload);
+        }
+
+        #[cfg(any(
+            all(target_os = "linux", not(target_env = "ohos")),
+            target_os = "macos",
+            windows
+        ))]
+        #[test]
+        fn dropping_a_held_delta_download_stops_without_full_fallback() {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap();
+
+            let dir = TempDir::new("drop-held-delta");
+            let payload = b"0123456789abcdef";
+            let sha256 = nsh_updater::sha256(payload);
+            let root = dir.path().join("app");
+            let exe = root.join("App");
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::write(&exe, b"1.0.0").unwrap();
+
+            let installation = nsh_updater::install::Installation::directory(&root, &exe).unwrap();
+            let base = installation.delta_base(Vec::new()).unwrap();
+
+            let (stalled_tx, stalled_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let host = Arc::new(BlockingStallHost {
+                payload: payload.to_vec(),
+                stalled: std::sync::Mutex::new(Some(stalled_tx)),
+                release: std::sync::Mutex::new(release_rx),
+                requests: Default::default(),
+            });
+
+            let mut available = Available::default();
+            available.version = "2.0.0".into();
+            available.url = "https://x.dev/app.tar.gz".into();
+            available.sha256 = Some(sha256.clone());
+            available.size = Some(payload.len() as u64);
+            let delta: nsh_updater::Delta = serde_json::from_value(serde_json::json!({
+                "from": "1.0.0",
+                "base": base,
+                "url": "https://x.dev/app.patch",
+                "sha256": sha256,
+                "size": payload.len() as u64,
+                "result": sha256,
+            }))
+            .unwrap();
+            available.delta = Some(delta);
+
+            let updates = dir.path().join("updates");
+            let sys = System::default();
+            let found = sys.locals.get::<Found>();
+            let pending = Rc::new(Pending {
+                host: host.clone(),
+                available,
+                dir: updates.clone(),
+                archive: RefCell::new(None),
+                installation,
+            });
+
+            rt.block_on(async {
+                tokio::select! {
+                    _ = download_held(sys.clone(), pending.clone(), None) => {
+                        panic!("stalled delta download finished unexpectedly");
+                    }
+                    _ = stalled_rx => {}
+                }
+            });
+            assert!(found.3.borrow().is_some());
+
+            release_tx.send(()).unwrap();
+            rt.block_on(wound_down(&found));
+
+            // Must stop after the delta transfer aborts: no fallback request
+            // to the full archive URL, and no leftover `.patch.part` or `.base`.
+            assert_eq!(
+                *host.requests.lock().unwrap(),
+                [("https://x.dev/app.patch".to_owned(), 0)]
+            );
+            let key = part_key(&sha256);
+            assert!(!updates.join(format!("delta-{key}.patch.part")).exists());
+            assert!(!updates.join(format!("delta-{key}.base")).exists());
         }
 
         #[test]

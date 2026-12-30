@@ -6,6 +6,8 @@
 //! ([`set_update_presenter`]) on the desktops; elsewhere the system's alert
 //! asks.
 
+use std::{cell::Cell, rc::Rc};
+
 use nsh_core::{
     desktop::{SizeToContent, TitleBarOptions, TitleBarStyle, WindowAttributes},
     element::desktop::{current_window, open_window, window},
@@ -142,6 +144,7 @@ fn prompt_view(prompt: UpdatePrompt) -> impl IntoElement {
     let owner = Owner::current();
     let stage = signal(Stage::Ask);
     let automatic = signal(prompt.automatic);
+    let download_task: Rc<Cell<Option<Spawned<()>>>> = Rc::new(Cell::new(None));
     let close = {
         let window = window.clone();
         move || window.close()
@@ -162,6 +165,7 @@ fn prompt_view(prompt: UpdatePrompt) -> impl IntoElement {
     let install = {
         let prompt = prompt.clone();
         let close = close.clone();
+        let download_task = download_task.clone();
         move || {
             if !prompt.can_install {
                 let opened = prompt.open_url();
@@ -172,17 +176,34 @@ fn prompt_view(prompt: UpdatePrompt) -> impl IntoElement {
                 });
                 return;
             }
+            if stage.get_untracked() != Stage::Ask {
+                return;
+            }
             stage.set(Stage::Downloading(0, None));
             let downloaded = prompt
                 .download(move |received, total| stage.set(Stage::Downloading(received, total)));
-            owner.run(|| {
+            let active = download_task.clone();
+            let task = owner.run(|| {
                 spawn(async move {
-                    match downloaded.await {
+                    let result = downloaded.await;
+                    active.set(None);
+                    match result {
                         Ok(()) => stage.set(Stage::Ready),
                         Err(e) => stage.set(Stage::Failed(e)),
                     }
-                });
+                })
             });
+            download_task.set(Some(task));
+        }
+    };
+    let cancel_download = {
+        let download_task = download_task.clone();
+        let close = close.clone();
+        move || {
+            if let Some(task) = download_task.take() {
+                task.cancel();
+            }
+            close();
         }
     };
     let skip = {
@@ -247,7 +268,7 @@ fn prompt_view(prompt: UpdatePrompt) -> impl IntoElement {
                                     .text_xs()
                                     .text_color(move || theme().muted_foreground),
                             )
-                            .child(action("Cancel", false, close.clone())),
+                            .child(action("Cancel", false, cancel_download.clone())),
                     )
                     .into_element()
             }
