@@ -4415,10 +4415,10 @@ fn texts_mounted(batch: &MountBatch) -> usize {
     batch.items.iter().filter(text).count()
 }
 
-/// A resize in steps below a pixel mounts a text again only with another
-/// frame, whatever its alignment, its limit or how the engine breaks lines.
+/// A resize in steps below a pixel typesets and mounts a text again only with
+/// another frame, whatever its alignment, its limit or how the engine breaks lines.
 #[test]
-fn a_resize_below_a_pixel_mounts_text_only_with_another_frame() {
+fn a_resize_below_a_pixel_typesets_text_only_with_another_frame() {
     use StyleValue::{Number, Str};
     let words = "aaaa bbbb cccc dddd eeee ffff gggg hhhh";
     let cases: &[(&str, &[(&str, StyleValue<'_>)])] = &[
@@ -4431,6 +4431,8 @@ fn a_resize_below_a_pixel_mounts_text_only_with_another_frame() {
         (words, &[]),
         (words, &[("textAlign", Str("center"))]),
         (words, &[("textAlign", Str("justify"))]),
+        // As many lines as its limit.
+        ("aaaa bbbb cccc dddd", &[("numberOfLines", Number(2.0))]),
         // Cut in every box, and by the height of the text.
         (words, &[("numberOfLines", Number(1.0))]),
         (words, &[("height", Number(20.0))]),
@@ -4441,6 +4443,7 @@ fn a_resize_below_a_pixel_mounts_text_only_with_another_frame() {
                 greedy,
                 ..WordsEngine::default()
             };
+            let layouts = engine.layouts.clone();
             // As wide as its box.
             let mut style = style.to_vec();
             style.extend([("flexGrow", Number(1.0)), ("flexBasis", Number(0.0))]);
@@ -4448,11 +4451,14 @@ fn a_resize_below_a_pixel_mounts_text_only_with_another_frame() {
             let (mut frames, mut kept) = (0, 0);
             for step in 1..=100 {
                 c.apply(box_width(100.0 + step as f32 * 0.1)).unwrap();
+                let before = layouts.get();
                 let Some(batch) = c.commit() else {
+                    assert_eq!(layouts.get(), before);
                     kept += 1;
                     continue;
                 };
                 let framed = usize::from(frame_of(&batch, 3).is_some());
+                assert!(framed > 0 || layouts.get() == before);
                 frames += framed;
                 kept += 1 - framed;
                 assert!(
