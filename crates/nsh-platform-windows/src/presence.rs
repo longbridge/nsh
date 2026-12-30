@@ -8,8 +8,10 @@
 //! - the session has no display: another user switched in, or a remote
 //!   session was disconnected (`WTS_CONSOLE_DISCONNECT`,
 //!   `WTS_REMOTE_DISCONNECT`, until the matching connect);
-//! - the display is off (`GUID_CONSOLE_DISPLAY_STATE`'s power setting
-//!   notification; dimmed still shows);
+//! - the session's display is off (`GUID_SESSION_DISPLAY_STATUS`' power
+//!   setting notification; dimmed still shows). `GUID_CONSOLE_DISPLAY_STATE`
+//!   is the physical console's: off for a whole remote session to a machine
+//!   whose own display sleeps;
 //! - the shell cloaks the window: on another virtual desktop (the shell
 //!   cloaks the windows of the desktops not shown), read with `DWMWA_CLOAKED`
 //!   whenever the state is worked out, and worked out again on
@@ -44,7 +46,7 @@ use windows::{
                 WTSQuerySessionInformationW, WTSRegisterSessionNotification, WTSSessionInfoEx,
                 WTSUnRegisterSessionNotification,
             },
-            SystemServices::GUID_CONSOLE_DISPLAY_STATE,
+            SystemServices::GUID_SESSION_DISPLAY_STATUS,
             Threading::GetCurrentProcessId,
         },
         UI::{
@@ -62,7 +64,7 @@ use windows::{
 
 use crate::surface::Surface;
 
-/// `GUID_CONSOLE_DISPLAY_STATE`'s value for a display that is off (1 is
+/// `GUID_SESSION_DISPLAY_STATUS`' value for a display that is off (1 is
 /// on, 2 dimmed).
 const DISPLAY_OFF: u32 = 0;
 
@@ -104,7 +106,7 @@ impl Screen {
     }
 
     /// The state after the display's power setting became `state`
-    /// (`GUID_CONSOLE_DISPLAY_STATE`).
+    /// (`GUID_SESSION_DISPLAY_STATUS`).
     pub(crate) fn display_changed(self, state: u32) -> Self {
         Self {
             display_off: state == DISPLAY_OFF,
@@ -182,7 +184,7 @@ pub(crate) fn watch(hwnd: HWND) -> Watch {
             session: WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION).is_ok(),
             power: RegisterPowerSettingNotification(
                 HANDLE(hwnd.0),
-                &GUID_CONSOLE_DISPLAY_STATE,
+                &GUID_SESSION_DISPLAY_STATUS,
                 DEVICE_NOTIFY_WINDOW_HANDLE,
             )
             .ok(),
@@ -256,18 +258,31 @@ pub(crate) fn power_setting_changed(surface: &Surface, setting: LPARAM) {
     if setting.0 == 0 {
         return;
     }
-    // SAFETY: the message's setting, alive while it is handled; its value
-    // is read only when it is as long as the display state's `u32`.
-    let state = unsafe {
-        let setting = &*(setting.0 as *const POWERBROADCAST_SETTING);
-        if setting.PowerSetting != GUID_CONSOLE_DISPLAY_STATE
-            || (setting.DataLength as usize) < std::mem::size_of::<u32>()
-        {
-            return;
-        }
-        std::ptr::read_unaligned(setting.Data.as_ptr() as *const u32)
+    // SAFETY: the message's setting, alive while it is handled, its
+    // `DataLength` bytes of data after it.
+    let Some(state) = (unsafe { session_display(&*(setting.0 as *const POWERBROADCAST_SETTING)) })
+    else {
+        return;
     };
     changed(surface, |s| s.display_changed(state));
+}
+
+/// The state of the session's display a power setting notification
+/// carries; none for another setting, the physical console's display
+/// (`GUID_CONSOLE_DISPLAY_STATE`) among them.
+///
+/// # Safety
+///
+/// `setting` is followed by its `DataLength` bytes of data.
+unsafe fn session_display(setting: &POWERBROADCAST_SETTING) -> Option<u32> {
+    if setting.PowerSetting != GUID_SESSION_DISPLAY_STATUS
+        || (setting.DataLength as usize) < std::mem::size_of::<u32>()
+    {
+        return None;
+    }
+    // SAFETY: the caller's: the value is read only when it is as long as
+    // the display state's `u32`.
+    Some(unsafe { std::ptr::read_unaligned(setting.Data.as_ptr() as *const u32) })
 }
 
 /// Applies `change` to the thread's screen, then `surface`'s state follows.
@@ -399,6 +414,45 @@ mod tests {
             }
             assert_eq!(seen, [expected; 2]);
         }
+    }
+
+    /// The session's display is the one the window is seen on: a remote
+    /// session goes on while the physical console's display sleeps.
+    #[test]
+    fn only_the_sessions_display_counts() {
+        use windows::{Win32::System::SystemServices::GUID_CONSOLE_DISPLAY_STATE, core::GUID};
+
+        /// A notification and its value, as Windows lays them out.
+        #[repr(C)]
+        struct Notification {
+            setting: POWERBROADCAST_SETTING,
+            rest: [u8; 3],
+        }
+        let notification = |guid: GUID, state: u32, length: u32| {
+            let bytes = state.to_le_bytes();
+            Notification {
+                setting: POWERBROADCAST_SETTING {
+                    PowerSetting: guid,
+                    DataLength: length,
+                    Data: [bytes[0]],
+                },
+                rest: [bytes[1], bytes[2], bytes[3]],
+            }
+        };
+        let read = |n: &Notification| {
+            // SAFETY: the value follows the header in `n`.
+            unsafe { session_display(&n.setting) }
+        };
+        assert_eq!(
+            read(&notification(GUID_SESSION_DISPLAY_STATUS, 0, 4)),
+            Some(0)
+        );
+        assert_eq!(
+            read(&notification(GUID_SESSION_DISPLAY_STATUS, 2, 4)),
+            Some(2)
+        );
+        assert_eq!(read(&notification(GUID_CONSOLE_DISPLAY_STATE, 0, 4)), None);
+        assert_eq!(read(&notification(GUID_SESSION_DISPLAY_STATUS, 0, 1)), None);
     }
 
     #[test]

@@ -5549,8 +5549,8 @@ fn a_fills_element_takes_the_slots_ref_with_its_own_box() {
     let element = native_parent(&c, inner).expect("placed");
     let holder = native_parent(&c, element).expect("in the node around the fill");
     assert_eq!(
-        c.components.adopted.get(&element),
-        Some(&holder),
+        (c.components.adopted.get(&element)).map(|a| a.holders().collect::<Vec<_>>()),
+        Some(vec![holder]),
         "the element takes the slot's props"
     );
     assert!(c.component_event(top, EventKind::Press, &EventPayload::None));

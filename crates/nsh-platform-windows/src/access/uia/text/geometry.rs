@@ -12,7 +12,7 @@ use windows::Win32::{
 
 use super::{
     super::{Area, client_origin, intersect, placement, scale_in, window, window_of},
-    Target, TextUnit_Character, is_start, next_start, prev_start,
+    Target, scalar_start,
 };
 use crate::{geom::Mat4, richedit::Editor, text_input};
 
@@ -146,6 +146,15 @@ fn inverse_bounds(screen: &Mat4, (x, y, w, h): Area) -> Option<RECT> {
     Some(out)
 }
 
+// RichEdit measures scalars on the current row. A selection endpoint or
+// a clipping edge can fall within a user-perceived character.
+fn previous_scalar(text: &[u16], at: u32) -> u32 {
+    (0..at)
+        .rev()
+        .find(|&i| scalar_start(text, i as usize))
+        .unwrap_or(0)
+}
+
 impl Layout<'_> {
     fn hit(&self, x: i32, y: i32) -> Option<u32> {
         let v = self.viewport;
@@ -154,7 +163,7 @@ impl Layout<'_> {
             .character_at(x.clamp(v.left, v.right - 1), y.clamp(v.top, v.bottom - 1))?
             .min(self.text.len() as u32);
         // Never expose the extra paragraph mark or half a surrogate.
-        Some(if is_start(TextUnit_Character, self.text, at as usize) {
+        Some(if scalar_start(self.text, at as usize) {
             at
         } else {
             at - 1
@@ -245,13 +254,15 @@ impl Layout<'_> {
             })
         };
         if start > row.start {
-            let prev = prev_start(TextUnit_Character, self.text, start as usize) as u32;
+            let prev = previous_scalar(self.text, start);
             if shows(prev, start) {
                 start = prev;
             }
         }
         if end < row.end {
-            let next = next_start(TextUnit_Character, self.text, end as usize) as u32;
+            let next = (end + 1..=row.end)
+                .find(|&i| scalar_start(self.text, i as usize))
+                .unwrap_or(row.end);
             if shows(end, next) {
                 end = next;
             }
@@ -377,7 +388,7 @@ pub(super) fn scroll_into_view(t: &Target, text: &[u16], span: Range<u32>, align
         let mut current = initial;
         if multiline {
             let target_offset = if span.start < span.end && !align_to_top {
-                prev_start(TextUnit_Character, text, span.end as usize) as u32
+                previous_scalar(text, span.end)
             } else {
                 span.start
             };
