@@ -2244,6 +2244,78 @@ fn distinct_colors(runs: &[(String, String)]) -> usize {
 }
 
 #[test]
+fn changing_a_patch_language_keeps_the_line_selection() {
+    const PATCH: &str = concat!(
+        "diff --git a/main.rs b/main.rs\n--- a/main.rs\n+++ b/main.rs\n",
+        "@@ -1 +1 @@\n-fn before() {}\n+fn after() {}\n",
+        "diff --git a/notes.txt b/notes.txt\n--- a/notes.txt\n+++ b/notes.txt\n",
+        "@@ -10 +42 @@\n-let value = 1;\n+let value = 2;\n",
+        "@@ -20,0 +53 @@\n+let other = 3;\n",
+    );
+    const OTHER: &str = "--- a/main.rs\n+++ b/main.rs\n@@ -1 +1 @@\n-old\n+changed\n";
+
+    #[component]
+    fn PatchLanguage() -> impl IntoElement {
+        let step = signal(0usize);
+        let selected = signal(String::from("-"));
+        view()
+            .child(
+                view().w(px(800.0)).h(px(300.0)).child(
+                    diff_view()
+                        .layout(DiffLayout::Unified)
+                        .inline(DiffInline::None)
+                        .patch(move || {
+                            SharedString::from(if step.get() < 3 { PATCH } else { OTHER })
+                        })
+                        .language(move || (step.get() == 1).then(|| SharedString::from("rs")))
+                        .on_line_selection_change(move |r: &Option<DiffLineRange>| {
+                            selected.set(range_text(*r));
+                        })
+                        .size_full(),
+                ),
+            )
+            .child(text(move || format!("Selected {}", selected.get())))
+            .child(
+                view()
+                    .test_id("next")
+                    .w(px(20.0))
+                    .h(px(20.0))
+                    .on_press(move || step.update(|s| *s += 1)),
+            )
+    }
+
+    let config = EngineConfig {
+        viewport: Size::new(px(800.0), px(400.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<PatchLanguage>())
+    };
+    let mut app = Headless::start(config).expect("the engine starts");
+    see(&mut app, "let value = 2;");
+    app.press("text:42").unwrap();
+    see(&mut app, "Selected New 1-1");
+    // Only the second file changes language when overriding both with Rust.
+    for rust in [true, false] {
+        app.press("id:next").unwrap();
+        app.wait_until(
+            "both sides follow the language override and return to their files' languages",
+            Duration::from_secs(5),
+            |s| {
+                syntax_runs(s, "fn after() {}").is_some_and(|runs| distinct_colors(&runs) >= 2)
+                    && ["let value = 1;", "let value = 2;", "let other = 3;"]
+                        .iter()
+                        .all(|line| {
+                            syntax_runs(s, line)
+                                .is_some_and(|runs| (distinct_colors(&runs) >= 2) == rust)
+                        })
+            },
+        )
+        .unwrap();
+        see(&mut app, "Selected New 1-1");
+    }
+    app.press("id:next").unwrap();
+    see(&mut app, "Selected none");
+}
+
+#[test]
 fn syntax_colors_follow_a_switch_between_a_patch_and_two_texts_with_a_language() {
     // One line changed, the same in the patch, in Rust and in Python. Each
     // step waits for the line to show its colors again after the switch, and

@@ -3656,6 +3656,7 @@ mod audio;
 struct WordsEngine {
     greedy: bool,
     measures: Cell<u32>,
+    layouts: Rc<Cell<u32>>,
 }
 
 impl TextEngine for WordsEngine {
@@ -3692,6 +3693,7 @@ impl TextEngine for WordsEngine {
     }
 
     fn layout(&self, _: &String, _: Size<Points>) -> TextLayout {
+        self.layouts.set(self.layouts.get() + 1);
         TextLayout(Arc::new(()))
     }
 }
