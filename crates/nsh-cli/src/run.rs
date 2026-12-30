@@ -4545,6 +4545,228 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// A transparent primary icon does not stop the iOS development host from
+    /// compiling `ios/Assets.xcassets` (colors, images and alternate icons),
+    /// while `nsh package --target ios` still refuses it up front.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires Xcode"]
+    fn ios_dev_host_keeps_asset_catalog_with_transparent_icon() {
+        use std::fs;
+
+        let dir = std::env::temp_dir().join(format!(
+            "nsh-host-catalog-transparent-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let app = dir.join("NshDev.app");
+        let work = dir.join("work");
+        fs::create_dir_all(&app).unwrap();
+        fs::create_dir_all(&work).unwrap();
+
+        let catalog = dir.join("Assets.xcassets");
+        crate::package::tests::write_icon_set(&catalog, "Sunset", [240, 110, 20]);
+        let color = catalog.join("Brand.colorset");
+        fs::create_dir_all(&color).unwrap();
+        fs::write(
+            color.join("Contents.json"),
+            r#"{"colors":[{"idiom":"universal","color":{"color-space":"srgb","components":{"red":"0.2","green":"0.4","blue":"0.8","alpha":"1"}}}],"info":{"author":"xcode","version":1}}"#,
+        )
+        .unwrap();
+        let hero = catalog.join("Hero.imageset");
+        fs::create_dir_all(&hero).unwrap();
+        image::RgbaImage::from_pixel(32, 32, image::Rgba([10, 200, 100, 255]))
+            .save(hero.join("hero.png"))
+            .unwrap();
+        fs::write(
+            hero.join("Contents.json"),
+            r#"{"images":[{"filename":"hero.png","idiom":"universal","scale":"1x"}],"info":{"author":"xcode","version":1}}"#,
+        )
+        .unwrap();
+
+        let transparent_png = dir.join("transparent.png");
+        let mut img = image::RgbaImage::from_pixel(1024, 1024, image::Rgba([20, 120, 220, 255]));
+        img.put_pixel(0, 0, image::Rgba([0, 0, 0, 0]));
+        img.save(&transparent_png).unwrap();
+
+        let transparent_svg = dir.join("transparent.svg");
+        fs::write(
+            &transparent_svg,
+            br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+                <circle cx="32" cy="32" r="24" fill="#112233"/>
+            </svg>"##,
+        )
+        .unwrap();
+
+        let base_info = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>MinimumOSVersion</key><string>16.0</string>
+</dict></plist>"#;
+
+        for icon_path in [&transparent_png, &transparent_svg] {
+            let mut config = crate::package::AppConfig::default();
+            config.icon = Some(crate::package::AppIcon::All(icon_path.clone()));
+            config.ios.asset_catalog = Some(catalog.clone());
+
+            // Development host (`nsh run --target ios`) compiles `Assets.car`
+            // and retains colorsets, imagesets and alternate icons.
+            let (plist_xml, changed) = super::as_the_app(
+                base_info.to_owned(),
+                &config,
+                "com.example.notes",
+                &plist::Dictionary::new(),
+                &app,
+                &work,
+            )
+            .unwrap();
+            assert!(changed);
+            assert!(app.join("Assets.car").is_file());
+            let plist_val = plist::Value::from_reader_xml(plist_xml.as_bytes()).unwrap();
+            let icons = plist_val.as_dictionary().unwrap()["CFBundleIcons"]
+                .as_dictionary()
+                .unwrap();
+            assert!(
+                icons["CFBundleAlternateIcons"]
+                    .as_dictionary()
+                    .unwrap()
+                    .contains_key("Sunset")
+            );
+            let output = std::process::Command::new("xcrun")
+                .args(["assetutil", "--info"])
+                .arg(app.join("Assets.car"))
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            let assets: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout).unwrap();
+            let names: Vec<_> = assets
+                .iter()
+                .filter_map(|item| item.get("Name").and_then(serde_json::Value::as_str))
+                .collect();
+            for expected in ["Brand", "Hero", "Sunset"] {
+                assert!(names.contains(&expected), "missing {expected} in {names:?}");
+            }
+
+            // Simulator builds (`nsh package --target ios-simulator` and Rust
+            // apps running `nsh run --target ios`) also accept transparent icons.
+            let mut sim_config = crate::package::AppConfig::default();
+            sim_config.icon = Some(crate::package::AppIcon::All(icon_path.clone()));
+            let _sim_staged = crate::package::prepare_package_icon(
+                &mut sim_config,
+                crate::package::PackageTarget::IosSimulator,
+                &dir.join(".nsh-sim"),
+            )
+            .unwrap();
+
+            // `nsh package --target ios` (device builds) still fails fast on
+            // the same transparent icon.
+            let err = crate::package::prepare_package_icon(
+                &mut config,
+                crate::package::PackageTarget::Ios,
+                &dir.join(".nsh-pkg"),
+            )
+            .err()
+            .unwrap()
+            .to_string();
+            assert!(err.contains("ITMS-90717"), "{err}");
+        }
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A Rust app running `nsh run --target ios` goes through
+    /// `package_for_run` with `PackageTarget::IosSimulator`: a transparent
+    /// icon must pass icon preparation rather than stopping with ITMS-90717,
+    /// while a device build (`PackageTarget::Ios`) still refuses it up front.
+    #[test]
+    fn rust_app_ios_run_allows_transparent_icon() {
+        use std::fs;
+
+        let dir = std::env::temp_dir().join(format!(
+            "nsh-rust-run-ios-transparent-icon-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let entry = dir.join("nsh.json");
+        let out = dir.join("out");
+
+        let transparent_png = dir.join("transparent.png");
+        let mut img = image::RgbaImage::from_pixel(16, 16, image::Rgba([20, 120, 220, 255]));
+        img.put_pixel(0, 0, image::Rgba([0, 0, 0, 0]));
+        img.save(&transparent_png).unwrap();
+
+        let transparent_svg = dir.join("transparent.svg");
+        fs::write(
+            &transparent_svg,
+            br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+                <circle cx="32" cy="32" r="24" fill="#112233"/>
+            </svg>"##,
+        )
+        .unwrap();
+
+        for icon_name in ["transparent.png", "transparent.svg"] {
+            // Omitting `id` stops packaging in `release_name_and_id` right
+            // after `prepare_package_icon`, without invoking Cargo or needing
+            // a simulator runner binary.
+            fs::write(
+                &entry,
+                serde_json::json!({
+                    "name": "Demo",
+                    "rust": ".",
+                    "root": "demo::App",
+                    "icon": icon_name,
+                })
+                .to_string(),
+            )
+            .unwrap();
+
+            let sim_config = crate::package::read_config(&entry).unwrap();
+            let sim_err = super::package_for_run(
+                &entry,
+                crate::package::PackageTarget::IosSimulator,
+                &out,
+                sim_config,
+                &[],
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(
+                sim_err.contains("needs an `id`") && !sim_err.contains("ITMS-90717"),
+                "Rust iOS simulator run should pass icon preparation for {icon_name}, got: {sim_err}"
+            );
+
+            let device_config = crate::package::read_config(&entry).unwrap();
+            let device_err = crate::package::package(crate::package::PackageOptions {
+                entry: &entry,
+                target: crate::package::PackageTarget::Ios,
+                out: &out,
+                config: device_config,
+                id: None,
+                sign: None,
+                profiles: &[],
+                installer_sign: None,
+                keystore: None,
+                abis: &[],
+                format: crate::android::Format::Apk,
+                arch: None,
+                run: false,
+                device: None,
+                asset_url: None,
+                shared_runtime: false,
+                development: false,
+            })
+            .unwrap_err()
+            .to_string();
+            assert!(
+                device_err.contains("ITMS-90717"),
+                "iOS device package should reject transparent {icon_name}, got: {device_err}"
+            );
+        }
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn android_host_stamp_tracks_the_apps_label_and_icon() {
         let dir =

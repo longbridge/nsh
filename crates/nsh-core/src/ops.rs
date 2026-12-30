@@ -3440,6 +3440,13 @@ pub enum Command {
     /// core handles it; platforms never see it.
     #[doc(hidden)]
     CancelPress,
+    /// This view became the responder on a move: the presses on it and
+    /// inside it end without `onPress` or `onLongPress`, reporting
+    /// `onPressUp`. Android and iOS act on it. The desktops do so on
+    /// [`Command::SetJsResponder`] and the web once a press moves, so they
+    /// ignore it.
+    #[doc(hidden)]
+    EndPresses,
     /// Select a range of an input (UTF-16 units; equal for a caret).
     /// Platforms drop it when the same batch brought the input a value
     /// they dropped as stale (`MountItem::InputValue`'s `count`): its

@@ -15,7 +15,7 @@ use objc2_core_graphics::{CGColor, CGContext, CGLineCap, CGPath};
 use objc2_core_text::{
     CTFont, CTFontDescriptor, CTFontSymbolicTraits, CTFontUIFontType, CTFrame, CTFramesetter,
     CTLine, CTRun, kCTFontAttributeName, kCTFontTraitsAttribute, kCTFontWeightTrait,
-    kCTRunDelegateAttributeName,
+    kCTKernAttributeName, kCTLanguageAttributeName, kCTRunDelegateAttributeName,
 };
 
 struct CFStringKey(CFRetained<CFString>);
@@ -620,11 +620,7 @@ pub fn line_underlines(line: &CTLine) -> Vec<Option<RunUnderline>> {
             if thickness <= 0.0 {
                 thickness = underline_thickness(&font);
             }
-            let shift = attributes
-                .get(objc2_core_text::kCTBaselineOffsetAttributeName)
-                .and_then(|n| n.downcast::<objc2_core_foundation::CFNumber>().ok())
-                .and_then(|n| n.as_cgfloat())
-                .unwrap_or(0.0);
+            let shift = baseline_shift(attributes);
             let below = if offset.is_nan() {
                 underline_below(&font, thickness)
             } else {
@@ -1601,9 +1597,12 @@ pub unsafe fn truncated_line_growth(
     shown: &CTLine,
     cache: Option<&mut Option<Box<TruncationGrowthCache>>>,
 ) -> (CGFloat, CGFloat) {
-    // Most truncated lines keep only fonts the set line has.
+    // Most truncated lines keep only fonts the set line has. A line of a frame
+    // is as tall as the paragraph's `lineHeight`, so its runs tell too.
     // SAFETY: valid lines.
-    if !unsafe { reaches_past(shown, set) } {
+    if unsafe {
+        !reaches_past(shown, set) || !metrics_reach_past(line_bounds(shown), run_bounds(set))
+    } {
         return (0.0, 0.0);
     }
     // SAFETY: valid lines and source.
@@ -1768,6 +1767,48 @@ unsafe fn line_bounds(line: &CTLine) -> (CGFloat, CGFloat, CGFloat) {
     // SAFETY: valid line and out pointers.
     unsafe { line.typographic_bounds(&mut ascent, &mut descent, &mut leading) };
     (ascent, descent, leading)
+}
+
+/// How far a run with these attributes is raised above the baseline. A line's
+/// typographic bounds include it, a run's do not.
+fn baseline_shift(attributes: &CFDictionary<CFString, CFType>) -> CGFloat {
+    // SAFETY: an immutable CoreText key.
+    attributes
+        .get(unsafe { objc2_core_text::kCTBaselineOffsetAttributeName })
+        .and_then(|n| n.downcast::<objc2_core_foundation::CFNumber>().ok())
+        .and_then(|n| n.as_cgfloat())
+        .unwrap_or(0.0)
+}
+
+/// How far `line`'s runs reach above and below its baseline, and their largest
+/// leading: by their fonts' own metrics, also where a frame set `line` to a
+/// fixed `lineHeight`.
+///
+/// # Safety
+///
+/// `line` must be a valid CoreText line.
+unsafe fn run_bounds(line: &CTLine) -> (CGFloat, CGFloat, CGFloat) {
+    let mut largest: (CGFloat, CGFloat, CGFloat) = (0.0, 0.0, 0.0);
+    // SAFETY: the line's own run array (of CTRuns) and valid out pointers.
+    unsafe {
+        let runs = line.glyph_runs();
+        for i in 0..runs.count() {
+            let run = &*runs.value_at_index(i).cast::<CTRun>();
+            let (mut ascent, mut descent, mut leading) = (0.0, 0.0, 0.0);
+            let whole = CFRange {
+                location: 0,
+                length: 0,
+            };
+            run.typographic_bounds(whole, &mut ascent, &mut descent, &mut leading);
+            let shift = baseline_shift(run.attributes().cast_unchecked());
+            largest = (
+                largest.0.max(ascent + shift),
+                largest.1.max(descent - shift),
+                largest.2.max(leading),
+            );
+        }
+    }
+    largest
 }
 
 fn metrics_reach_past(
@@ -2080,6 +2121,17 @@ unsafe fn line_slot(source: &CFAttributedString, line: &CTLine) -> LineSlot {
     }
 }
 
+/// CoreText gets a fixed `lineHeight` this much smaller, and the rest of it as
+/// space below each line. A line that is exactly as tall by itself (the rounded
+/// ascent and descent of the system font at 16/18) it would leave its font's
+/// own metrics, whose descent can reach half a point below the line, and drop
+/// from the end of a box as tall as the lines. A hair less, and it fits every
+/// line to the height.
+///
+/// Without the space the hair would be room at the end of that box, where
+/// CoreText would break one more line, only to drop it.
+pub const LINE_HEIGHT_SLACK: CGFloat = 1e-7;
+
 /// Whether `line_height` equals `font`'s natural rounded integer height
 /// (`round(ascent) + round(descent)`). When `MinimumLineHeight` equals a
 /// font's natural rounded line height, CoreText skips expanding `CTLine`
@@ -2102,15 +2154,15 @@ pub fn is_near_natural_line_height(font: &CTFont, line_height: CGFloat) -> bool 
 /// When `max_line_height <= line_height`, every non-final line steps by exact
 /// `line_height`. When `max_line_height > line_height` (a tall inline
 /// attachment raised `MaximumLineHeight`), lines taller than `line_height`
-/// step by CoreText's quantized metrics rather than raw `ascent + descent +
-/// leading`, so each line's top is derived from CoreText's actual
-/// `origins_y` and typographic `bounds`.
+/// step by CoreText's quantized metrics rather than raw `ascent + descent`,
+/// so each line's top is derived from CoreText's actual `origins_y` and the
+/// lines' ascents and descents in `bounds`.
 pub fn fixed_line_tops(
     height: CGFloat,
     line_height: CGFloat,
     max_line_height: CGFloat,
     origins_y: &[CGFloat],
-    bounds: &[(CGFloat, CGFloat, CGFloat)],
+    bounds: &[(CGFloat, CGFloat)],
 ) -> Vec<CGFloat> {
     let n = origins_y.len().min(bounds.len());
     if n == 0 {
@@ -2124,8 +2176,8 @@ pub fn fixed_line_tops(
     let mut tops = vec![0.0; n];
     tops[0] = height;
     for i in 1..n {
-        let (an, dn, ln) = bounds[i];
-        if an + dn + ln >= line_height - 0.01 {
+        let (an, dn) = bounds[i];
+        if an + dn >= line_height - 0.01 {
             // Outside the natural-height fast path, CoreText places line `i`'s
             // baseline `round(an)` below its top edge.
             tops[i] = origins_y[i] + an.round();
@@ -2133,15 +2185,15 @@ pub fn fixed_line_tops(
             // Line `i` took the natural-height fast path (integer `line_height`
             // and integer placed ascent), so derive its top from line `i - 1`'s
             // baseline and CoreText's quantized (or clamped) descent.
-            let (ap, dp, lp) = bounds[i - 1];
+            let (ap, dp) = bounds[i - 1];
             let prev_top = tops[i - 1];
-            if ap + dp + lp < line_height - 0.01 {
+            if ap + dp < line_height - 0.01 {
                 tops[i] = prev_top - line_height;
             } else {
                 let up_prev = prev_top - origins_y[i - 1];
-                let down_q = (dp.round() + lp.round()).max(line_height - up_prev);
-                let down_c = (dp + lp).max(line_height - up_prev);
-                let down_prev = if ((ap + dp + lp) - max_line_height).abs() < 1e-2
+                let down_q = dp.round().max(line_height - up_prev);
+                let down_c = dp.max(line_height - up_prev);
+                let down_prev = if ((ap + dp) - max_line_height).abs() < 1e-2
                     && (ap - up_prev).abs() < 1e-2
                     && (down_c - down_q).abs() > 1e-3
                 {
@@ -2171,12 +2223,11 @@ pub fn fixed_line_tops(
 pub fn placed_line_ascent(
     ascent: CGFloat,
     descent: CGFloat,
-    leading: CGFloat,
     line_top: CGFloat,
     origin_y: CGFloat,
     line_height: CGFloat,
 ) -> CGFloat {
-    if ascent + descent + leading >= line_height - 0.01 {
+    if ascent + descent >= line_height - 0.01 {
         ascent.round()
     } else {
         (line_top - origin_y).max(ascent.round())
@@ -2242,10 +2293,55 @@ impl DeviceScale {
     }
 }
 
-/// A line's ascent, descent and leading (`CTLineGetTypographicBounds`).
-pub fn line_metrics(line: &CTLine) -> (CGFloat, CGFloat, CGFloat) {
+/// A line's ascent and descent (`CTLineGetTypographicBounds`).
+pub fn line_metrics(line: &CTLine) -> (CGFloat, CGFloat) {
     // SAFETY: a valid line.
-    unsafe { line_bounds(line) }
+    let (ascent, descent, _) = unsafe { line_bounds(line) };
+    (ascent, descent)
+}
+
+/// The box of a laid out line, as `TextEngine::lines` reports it.
+#[derive(Debug, Clone, Copy, Default)]
+#[non_exhaustive]
+pub struct LineExtent {
+    /// How far it reaches above its baseline.
+    pub ascent: CGFloat,
+    /// How far it reaches below its baseline.
+    pub descent: CGFloat,
+    /// The space below that which belongs to it: the font's line gap, unless
+    /// the line is of a fixed height.
+    pub leading: CGFloat,
+    pub width: CGFloat,
+}
+
+impl LineExtent {
+    /// The box of `line` under a fixed `line_height` (0 without one), with its
+    /// top `strut_ascent` above the baseline where the line was moved onto its
+    /// paragraph's strut.
+    pub fn of(line: &CTLine, strut_ascent: Option<CGFloat>, line_height: CGFloat) -> Self {
+        let (mut ascent, mut descent, mut leading) = (0.0, 0.0, 0.0);
+        // SAFETY: a valid line and out pointers.
+        let width = unsafe { line.typographic_bounds(&mut ascent, &mut descent, &mut leading) };
+        // CoreText reports the gap, which the paragraph style leaves out.
+        if line_height > 0.0 {
+            leading = 0.0;
+        }
+        if let Some(strut) = strut_ascent {
+            let total = (ascent + descent).max(line_height);
+            ascent = strut;
+            descent = (total - strut).max(0.0);
+        }
+        Self {
+            ascent,
+            descent,
+            leading,
+            width,
+        }
+    }
+
+    pub fn height(&self) -> CGFloat {
+        self.ascent + self.descent + self.leading
+    }
 }
 
 /// Height CoreText omitted from the last line of `frame` (laid out in a
@@ -2263,7 +2359,6 @@ unsafe fn last_line_height_deficit_in_frame(
     measured_height: CGFloat,
     line_height: CGFloat,
     max_line_height: CGFloat,
-    uniform_step: bool,
 ) -> CGFloat {
     // SAFETY: caller guarantees `frame` is a live `CTFrame`.
     unsafe {
@@ -2273,13 +2368,9 @@ unsafe fn last_line_height_deficit_in_frame(
             return 0.0;
         }
         let last = &*lines.value_at_index(count - 1).cast::<CTLine>();
-        let (mut last_a, mut last_d, mut last_l) = (0.0, 0.0, 0.0);
-        last.typographic_bounds(&mut last_a, &mut last_d, &mut last_l);
-        if last_a + last_d + last_l >= line_height - 0.01 {
+        let (last_a, last_d) = line_metrics(last);
+        if last_a + last_d >= line_height - 0.01 {
             return 0.0;
-        }
-        if uniform_step {
-            return (count as CGFloat * line_height - measured_height).max(0.0);
         }
         let mut origins = vec![CGPoint::new(0.0, 0.0); count as usize];
         if let Some(ptr) = NonNull::new(origins.as_mut_ptr()) {
@@ -2292,14 +2383,9 @@ unsafe fn last_line_height_deficit_in_frame(
             );
         }
         let origins_y: Vec<CGFloat> = origins.iter().map(|p| p.y).collect();
-        let mut bounds = Vec::with_capacity(count as usize);
-        for i in 0..count - 1 {
-            let line = &*lines.value_at_index(i).cast::<CTLine>();
-            let (mut a, mut d, mut l) = (0.0, 0.0, 0.0);
-            line.typographic_bounds(&mut a, &mut d, &mut l);
-            bounds.push((a, d, l));
-        }
-        bounds.push((last_a, last_d, last_l));
+        let bounds: Vec<_> = (0..count)
+            .map(|i| line_metrics(&*lines.value_at_index(i).cast::<CTLine>()))
+            .collect();
         let tops = fixed_line_tops(
             frame_height,
             line_height,
@@ -2317,8 +2403,7 @@ unsafe fn last_line_height_deficit_in_frame(
 /// with a smaller descent than the base font.
 ///
 /// When `measured_frame` is `Some((frame, frame_height))`, inspects that
-/// already-typeset `CTFrame` directly without building another frame (and in
-/// O(1) with no allocations when `max_line_height <= line_height`). Falls
+/// already-typeset `CTFrame` directly without building another frame. Falls
 /// back to building a `CTFrame` from `framesetter` only when no measuring
 /// frame was built (for example, `numberOfLines`-truncated text).
 ///
@@ -2342,13 +2427,6 @@ pub unsafe fn measure_last_line_deficit(
     if size.height < line_height {
         return line_height - size.height;
     }
-    let uniform_step = max_line_height <= line_height + 1e-4;
-    if uniform_step {
-        let nearest = (size.height / line_height).round() * line_height;
-        if (size.height - nearest).abs() < 1e-2 {
-            return 0.0;
-        }
-    }
     if let Some((frame, frame_height)) = measured_frame {
         // SAFETY: caller guarantees `frame` is a live `CTFrame` at `frame_height`.
         return unsafe {
@@ -2358,7 +2436,6 @@ pub unsafe fn measure_last_line_deficit(
                 size.height,
                 line_height,
                 max_line_height,
-                uniform_step,
             )
         };
     }
@@ -2385,7 +2462,6 @@ pub unsafe fn measure_last_line_deficit(
             size.height,
             line_height,
             max_line_height,
-            uniform_step,
         )
     }
 }
@@ -2507,6 +2583,166 @@ pub fn language_ranges(text: &str, language: &str) -> Vec<std::ops::Range<usize>
         }
     }
     ranges
+}
+
+/// The `kCTKernAttributeName` to give a whole text in `language` (a BCP 47
+/// language subtag), so that CoreText adds no space between its CJK and
+/// Latin characters; `None` where it adds none, or where the language has
+/// one.
+///
+/// Chinese and Japanese have that space, English and Korean do not, and
+/// text without the language attribute ([`language_ranges`] leaves Latin
+/// text without) follows the user's languages: an English text got the space
+/// on one side of a word only (`测120hz的`) or inside a word (`中 hz`).
+///
+/// CoreText adds no space next to a character with a kern. One too small to
+/// move a glyph keeps the font's kerning and ligatures (zero turns the
+/// kerning off), and costs no line break iterator, as the language would.
+/// Arabic letters join and stretch differently with any kern: a text with
+/// some goes without.
+///
+/// `ranges` are the text's [`language_ranges`] and `length` its length in
+/// UTF-16 units: they tell most texts that need no kern without a look at
+/// the characters.
+pub fn cjk_latin_kern(
+    text: &str,
+    language: &str,
+    ranges: &[std::ops::Range<usize>],
+    length: usize,
+) -> Option<CGFloat> {
+    kern_beside(text, language, ranges, length, user_languages_space_cjk)
+}
+
+/// Too small to move a glyph, even at the end of a long line.
+const NO_SPACE_KERN: CGFloat = 1e-9;
+
+/// [`cjk_latin_kern`] where `spaced` tells whether the user's languages have
+/// a space between CJK and Latin text.
+fn kern_beside(
+    text: &str,
+    language: &str,
+    ranges: &[std::ops::Range<usize>],
+    length: usize,
+    spaced: impl FnOnce() -> bool,
+) -> Option<CGFloat> {
+    // No range: no CJK characters.
+    if !matches!(language, "en" | "ko") || ranges.is_empty() {
+        return None;
+    }
+    // Every character has the language, whose own rules then hold.
+    let untagged = length.saturating_sub(ranges.iter().map(|range| range.len()).sum());
+    if untagged == 0 {
+        return None;
+    }
+    // Line breaks never have it. They matter only after fullwidth
+    // punctuation at the start of the text, which CoreText adjusts to them.
+    let breaks = || text.bytes().filter(|b| matches!(b, b'\n' | b'\r')).count();
+    if text.starts_with(char::is_alphanumeric) && untagged == breaks() {
+        return None;
+    }
+    // Before the characters: without the space there is nothing to look for.
+    if !spaced() {
+        return None;
+    }
+    let mut other = false;
+    for c in text.chars() {
+        // Han and ASCII first: most of a mixed text.
+        if matches!(c, '\u{4E00}'..='\u{9FFF}') {
+            continue;
+        }
+        if c.is_ascii() {
+            other |= !c.is_ascii_whitespace();
+        } else if is_arabic(c) {
+            return None;
+        } else {
+            other |= !c.is_whitespace() && !is_cjk(c) && !is_cjk_form_punctuation(c);
+        }
+    }
+    other.then_some(NO_SPACE_KERN)
+}
+
+/// The Arabic script's blocks.
+fn is_arabic(c: char) -> bool {
+    matches!(c as u32,
+        0x0600..=0x06FF
+        | 0x0750..=0x077F
+        | 0x0870..=0x08FF
+        | 0xFB50..=0xFDFF
+        | 0xFE70..=0xFEFE
+        | 0x10EC0..=0x10EFF
+        | 0x1EE00..=0x1EEFF
+    )
+}
+
+/// Whether CoreText adds a space between CJK and Latin text without the
+/// language attribute: it follows the user's languages, which CoreText reads
+/// once per process.
+fn user_languages_space_cjk() -> bool {
+    static SPACED: OnceLock<bool> = OnceLock::new();
+    *SPACED.get_or_init(|| {
+        // English has none.
+        let width = |tagged: Option<std::ops::Range<usize>>| {
+            let string = in_system_font("中a", "en", tagged.as_slice(), None);
+            // SAFETY: a valid attributed string.
+            let line = unsafe { CTLine::with_attributed_string(&string) };
+            line_width(&line)
+        };
+        width(None) - width(Some(0..2)) > 0.01
+    })
+}
+
+/// `text` in the system font, with `language` on `ranges` and `kern` on all
+/// of it.
+fn in_system_font(
+    text: &str,
+    language: &str,
+    ranges: &[std::ops::Range<usize>],
+    kern: Option<CGFloat>,
+) -> CFRetained<CFMutableAttributedString> {
+    let string = CFMutableAttributedString::new(None, 0).expect("CFAttributedStringCreateMutable");
+    let set = |range: &std::ops::Range<usize>, key: &CFString, value: &CFType| {
+        let range = CFRange {
+            location: range.start as CFIndex,
+            length: range.len() as CFIndex,
+        };
+        // SAFETY: the ranges are within the string, the values have the
+        // types CoreText documents for their keys.
+        unsafe {
+            CFMutableAttributedString::set_attribute(Some(&string), range, Some(key), Some(value));
+        }
+    };
+    let start = CFRange {
+        location: 0,
+        length: 0,
+    };
+    // SAFETY: an empty range at the start of the string.
+    unsafe {
+        CFMutableAttributedString::replace_string(
+            Some(&string),
+            start,
+            Some(&CFString::from_str(text)),
+        );
+    }
+    let whole = 0..text.encode_utf16().count();
+    // SAFETY: no language is allowed.
+    let font = unsafe { CTFont::new_ui_font_for_language(CTFontUIFontType::System, 14.0, None) };
+    if let Some(font) = font {
+        // SAFETY: an immutable CoreText constant (here and below).
+        set(&whole, unsafe { kCTFontAttributeName }, font.as_ref());
+    }
+    let language = CFString::from_str(language);
+    for range in ranges {
+        set(
+            range,
+            unsafe { kCTLanguageAttributeName },
+            language.as_ref(),
+        );
+    }
+    if let Some(kern) = kern {
+        let kern = CFNumber::new_cgfloat(kern);
+        set(&whole, unsafe { kCTKernAttributeName }, kern.as_ref());
+    }
+    string
 }
 
 /// Characters of the scripts whose glyphs or line breaking follow the
@@ -2968,7 +3204,7 @@ mod tests {
     /// character that fits.
     #[test]
     fn a_line_cut_after_a_fullwidth_mark_fits_its_width() {
-        use objc2_core_text::{CTLineTruncationType, CTTypesetter, kCTLanguageAttributeName};
+        use objc2_core_text::{CTLineTruncationType, CTTypesetter};
 
         // A text on one line, and what it takes to cut it.
         type Rest = (CFRetained<CTTypesetter>, CFRetained<CTLine>, CFIndex);
@@ -4204,6 +4440,60 @@ mod tests {
         }
     }
 
+    /// A raised word reaches less far below the baseline than its font, a
+    /// lowered one less far above: the end that a head ellipsis keeps can reach
+    /// further than the line it replaces.
+    #[test]
+    fn a_kept_end_reaches_past_a_shifted_start() {
+        use objc2_core_foundation::CFNumber;
+        use objc2_core_text::{CTLineTruncationType, kCTBaselineOffsetAttributeName};
+
+        let big = system_font_size_weight(40.0, 400);
+        let small = system_font_size_weight(17.0, 400);
+        for shift in [20.0, -30.0] {
+            let (attr, whole) = set_in("Shifted start, then a plain end", &small);
+            let start = CFRange {
+                location: 0,
+                length: 7,
+            };
+            let offset = CFNumber::new_cgfloat(shift);
+            // SAFETY: a valid attributed string, ranges and attributes.
+            unsafe {
+                let attributes: [(_, &CFType); 2] = [
+                    (kCTFontAttributeName, &big),
+                    (kCTBaselineOffsetAttributeName, &offset),
+                ];
+                for (key, value) in attributes {
+                    CFMutableAttributedString::set_attribute(
+                        Some(&attr),
+                        start,
+                        Some(key),
+                        Some(value),
+                    );
+                }
+                let source: &CFAttributedString = &attr;
+                let framesetter = CTFramesetter::with_attributed_string(source);
+                let typesetter = framesetter.typesetter();
+                let set = typesetter.line(start);
+                let token = ellipsis_token(source, whole.length - 1);
+                let shown = typesetter
+                    .line(whole)
+                    .truncated_line(100.0, CTLineTruncationType::Start, Some(&token))
+                    .expect("a truncated line");
+                let growth = truncated_line_growth(&framesetter, source, &set, &shown, None);
+                assert_eq!(
+                    growth,
+                    reference_truncated_line_growth(source, &set, &shown),
+                    "raised by {shift}"
+                );
+                assert!(
+                    growth.0.max(growth.1) > 3.0,
+                    "raised by {shift}: {growth:?}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn fixed_line_height_head_truncation_with_overflowing_start_does_not_grow() {
         use std::ffi::c_void;
@@ -4513,22 +4803,19 @@ mod tests {
     fn placed_line_ascent_distinguishes_expanded_and_natural_fast_path_lines() {
         // Expanded fixed-height line (small 12.6pt span inside 22.75pt line
         // height): CoreText reports quantized ascent 16.0, total 22.75.
-        assert_eq!(placed_line_ascent(16.0, 6.75, 0.0, 23.0, 7.0, 22.75), 16.0);
+        assert_eq!(placed_line_ascent(16.0, 6.75, 23.0, 7.0, 22.75), 16.0);
         // Natural-height fast path (pure CJK 13pt / 16pt): CoreText leaves
         // typographic bounds at PingFang's raw 11.18 + 1.82 = 13.0 while
         // placing the baseline 13.0pt below the line top (line_top 15 - oy 2).
-        assert_eq!(placed_line_ascent(11.18, 1.82, 0.0, 15.0, 2.0, 16.0), 13.0);
+        assert_eq!(placed_line_ascent(11.18, 1.82, 15.0, 2.0, 16.0), 13.0);
         // Natural-height fast path (22pt / 26pt ASCII: raw 21.27 + 4.64 = 25.91):
         // quantized ascent uses round(21.27) = 21.0, matching line_top - oy.
-        assert_eq!(placed_line_ascent(21.27, 4.64, 0.0, 26.0, 5.0, 26.0), 21.0);
+        assert_eq!(placed_line_ascent(21.27, 4.64, 26.0, 5.0, 26.0), 21.0);
         // Unexpanded taller font (e.g. PingFang 13.78 + 4.42 = 18.20 in 18pt,
         // or 30pt span 29.004 + 6.328 in 26pt): CoreText places the baseline
         // round(ascent) below the line top.
-        assert_eq!(placed_line_ascent(13.78, 4.42, 0.0, 19.0, 5.0, 18.0), 14.0);
-        assert_eq!(
-            placed_line_ascent(29.004, 6.328, 0.0, 61.0, 32.0, 26.0),
-            29.0
-        );
+        assert_eq!(placed_line_ascent(13.78, 4.42, 19.0, 5.0, 18.0), 14.0);
+        assert_eq!(placed_line_ascent(29.004, 6.328, 61.0, 32.0, 26.0), 29.0);
     }
 
     #[test]
@@ -4540,12 +4827,7 @@ mod tests {
                 16.0,
                 16.0,
                 &[50.0, 34.0, 18.0, 2.0],
-                &[
-                    (12.57, 2.74, 0.0),
-                    (12.57, 2.74, 0.0),
-                    (12.57, 2.74, 0.0),
-                    (11.18, 1.82, 0.0),
-                ],
+                &[(12.57, 2.74), (12.57, 2.74), (12.57, 2.74), (11.18, 1.82),],
             ),
             vec![63.0, 47.0, 31.0, 15.0]
         );
@@ -4557,7 +4839,7 @@ mod tests {
                 16.0,
                 20.5,
                 &[20.0, 3.0],
-                &[(16.4, 4.1, 0.0), (12.57, 2.74, 0.0)],
+                &[(16.4, 4.1), (12.57, 2.74)],
             ),
             vec![36.0, 16.0]
         );
@@ -4569,7 +4851,7 @@ mod tests {
                 26.0,
                 36.0,
                 &[31.0, 4.0],
-                &[(29.004, 6.328, 0.0), (18.919, 3.081, 0.0)],
+                &[(29.004, 6.328), (18.919, 3.081)],
             ),
             vec![60.0, 25.0]
         );
@@ -4580,7 +4862,7 @@ mod tests {
             26.0,
             30.2,
             &[31.0, 4.8],
-            &[(25.0, 5.2, 0.0), (21.27, 4.64, 0.0)],
+            &[(25.0, 5.2), (21.27, 4.64)],
         );
         assert!((clamped_tops[1] - 25.8).abs() < 1e-6, "{clamped_tops:?}");
     }
@@ -4948,6 +5230,185 @@ mod language_ranges_tests {
         assert_eq!(tagged("fi İstanbul", "tr"), ["fi İstanbul"]);
         assert_eq!(tagged("бб", "sr"), ["бб"]);
         assert!(tagged("", "tr").is_empty());
+    }
+}
+
+#[cfg(test)]
+mod cjk_latin_kern_tests {
+    use super::*;
+
+    /// Only in English and Korean text with CJK characters, and only against
+    /// the user's languages: every other text is typeset as without it.
+    #[test]
+    fn only_text_with_an_unwanted_space_gets_the_kern() {
+        for (language, text, spaced, kern) in [
+            ("en", "测120hz", true, true),
+            ("ko", "한국 hz", true, true),
+            ("en", "测120hz", false, false),
+            ("ko", "한국 hz", false, false),
+            ("en", "120hz “a”", true, false),
+            ("zh", "测120hz", true, false),
+            ("zh", "测120hz", false, false),
+            ("ja", "測120hz", true, false),
+            ("ja", "測120hz", false, false),
+            ("tr", "测120hz", true, false),
+            // Nothing in it gets the space.
+            ("en", "中文，“排版”　中", true, false),
+            ("en", "中文😀\n中文\r\n\n中文。", true, false),
+            ("ko", "이 문서는, 새로운 방법.\n한국어", true, false),
+            // The line break narrows the comma.
+            ("en", "，+\n", true, true),
+            // Its letters would join differently.
+            ("en", "测120hz مرحبا", true, false),
+        ] {
+            let length = text.encode_utf16().count();
+            let ranges = language_ranges(text, language);
+            let got = kern_beside(text, language, &ranges, length, || spaced);
+            assert_eq!(got.is_some(), kern, "{text:?} in {language}, {spaced}");
+            // Zero would turn the font's kerning off.
+            assert!(got.is_none_or(|kern| kern > 0.0));
+        }
+    }
+
+    /// What [`cjk_latin_kern`] relies on, which CoreText does not document:
+    /// the kern takes the space even from text whose language has it. In no
+    /// need of a user's language, so a system that changes this fails here.
+    #[test]
+    fn the_kern_takes_the_space_away() {
+        for text in ["中a中", "a中", "中文120hz的"] {
+            let whole = 0..text.encode_utf16().count();
+            let width = |language, kern| {
+                let string = in_system_font(text, language, std::slice::from_ref(&whole), kern);
+                // SAFETY: a valid attributed string.
+                let line = unsafe { CTLine::with_attributed_string(&string) };
+                line_width(&line)
+            };
+            let none = width("en", None);
+            assert!(width("zh-Hans", None) - none > 1.0, "{text:?} has a space");
+            // A span's own kern replaces it: its letter spacing, or zero
+            // for its kerning turned off.
+            for kern in [NO_SPACE_KERN, 0.0, 2.0] {
+                let (kerned, none) = (width("zh-Hans", Some(kern)), width("en", Some(kern)));
+                assert!(
+                    (kerned - none).abs() < 0.01,
+                    "{text:?} with {kern}: {kerned}, not {none}"
+                );
+            }
+        }
+    }
+
+    /// The glyphs and their places are those of the text without it: the
+    /// font's kerning and ligatures, marks and emoji sequences.
+    #[test]
+    fn the_kern_moves_no_glyph() {
+        let glyphs = |text: &str, font: &str, kern: Option<CGFloat>| {
+            let string = in_system_font(text, "en", &[], kern);
+            let whole = CFRange {
+                location: 0,
+                length: 0,
+            };
+            let all = CFRange {
+                location: 0,
+                length: text.encode_utf16().count() as CFIndex,
+            };
+            // SAFETY: valid strings, a null matrix is allowed; the buffers
+            // hold every glyph of their run.
+            unsafe {
+                let font = CTFont::with_name(&CFString::from_str(font), 15.0, std::ptr::null());
+                CFMutableAttributedString::set_attribute(
+                    Some(&string),
+                    all,
+                    Some(kCTFontAttributeName),
+                    Some(font.as_ref()),
+                );
+                let runs = CTLine::with_attributed_string(&string).glyph_runs();
+                let mut found = Vec::new();
+                for i in 0..runs.count() {
+                    let run = &*runs.value_at_index(i).cast::<CTRun>();
+                    let count = run.glyph_count() as usize;
+                    let mut glyphs = vec![0; count];
+                    let mut places = vec![CGPoint::ZERO; count];
+                    if count > 0 {
+                        run.glyphs(whole, NonNull::new_unchecked(glyphs.as_mut_ptr()));
+                        run.positions(whole, NonNull::new_unchecked(places.as_mut_ptr()));
+                    }
+                    found.extend(glyphs.into_iter().zip(places));
+                }
+                found
+            }
+        };
+        for font in [
+            "Helvetica Neue",
+            "Times New Roman",
+            "Hoefler Text",
+            "Zapfino",
+        ] {
+            for text in [
+                "中AVATAR To",
+                "中office fly的",
+                "中e\u{301}a\u{308}葛\u{E0100}",
+                "中👩‍👩‍👧👍🏽🇨🇳1️⃣a",
+                "中क्षत्रिय ภาษาไทยที่ שָׁלוֹם",
+            ] {
+                let plain = glyphs(text, font, None);
+                let kerned = glyphs(text, font, Some(NO_SPACE_KERN));
+                assert_eq!(plain.len(), kerned.len(), "{text:?} in {font}");
+                for ((a, at), (b, moved)) in plain.iter().zip(&kerned) {
+                    assert_eq!(a, b, "{text:?} in {font}");
+                    assert!(
+                        (at.x - moved.x).abs() < 0.01 && (at.y - moved.y).abs() < 0.01,
+                        "{text:?} in {font}: {at:?}, {moved:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Whatever the user's languages are, every character is where it is in
+    /// a text with the language attribute throughout: no space on either side
+    /// of a word, nor inside one, and the font's kerning in place.
+    #[test]
+    fn english_and_korean_text_has_no_cjk_latin_space() {
+        // The x of every UTF-16 offset of `text`, laid out on one line.
+        let offsets = |text: &str, language, ranges: &[std::ops::Range<usize>], kern| {
+            let string = in_system_font(text, language, ranges, kern);
+            // SAFETY: a valid attributed string; the secondary offset may be null.
+            unsafe {
+                let line = CTLine::with_attributed_string(&string);
+                (0..=text.encode_utf16().count())
+                    .map(|i| line.offset_for_string_index(i as CFIndex, std::ptr::null_mut()))
+                    .collect::<Vec<_>>()
+            }
+        };
+        for language in ["en", "ko"] {
+            for text in [
+                "你可以复测120hz的效果吗？",
+                "NSH框架v1",
+                "中 hz foo",
+                "中AVATAR的To",
+                "中文，foo bar",
+                "中文， foo bar 中文 baz",
+                "。foo bar 中",
+                "「中」 foo bar",
+                "かなoffice한국 120中",
+                "打开https://example.com/a",
+            ] {
+                let whole = 0..text.encode_utf16().count();
+                let expected = offsets(text, language, std::slice::from_ref(&whole), None);
+                let got = offsets(
+                    text,
+                    language,
+                    &language_ranges(text, language),
+                    cjk_latin_kern(text, language, &language_ranges(text, language), whole.end),
+                );
+                for (i, (expected, got)) in expected.iter().zip(&got).enumerate() {
+                    assert!(
+                        (expected - got).abs() < 0.01,
+                        "{text:?} in {language} at {i}: {got}, not {expected}"
+                    );
+                }
+            }
+        }
     }
 }
 
