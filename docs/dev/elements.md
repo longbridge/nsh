@@ -591,8 +591,8 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   `aria-haspopup`, the terminal marks a disclosure `▸` / `▾` and a popup trigger not; elsewhere it is not exposed yet),
   `invalid` (`aria-invalid`: the content does not pass the app's checks, a rejected field; `aria-invalid:` classes
   style it; a slot's element keeps the app's beside the component's states),
-  `required` (`aria-required`: user input or selection is required before submission; `aria-required:` classes
-  style it; a slot's element keeps the app's beside the component's states);
+  `required` (`aria-required`: user input or selection is required before submission; a slot's element keeps the app's
+  beside the component's states);
   `accessibilityLevel` (`aria-level`: a heading's level, a tree item's depth). Per platform: macOS a toggle is
   `AXCheckBox` / `AXToggle` with its pressed value, `region` / `navigation` are `AXGroup` with WebKit's landmark
   subroles, a tree is a list of static-text items (as options: AppKit's outline rows need its rows and columns) with
