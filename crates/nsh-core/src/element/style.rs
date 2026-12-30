@@ -1109,10 +1109,12 @@ impl StyleRefinement {
         if let Length::Definite(DefiniteLength::Absolute(AbsoluteLength::Rems(n))) = length {
             // In points when it is applied: it follows the base font size.
             for key in keys {
-                match key.length_value(length) {
-                    Ok(_) => self.push(Declaration::Rem(*key, Bits(n.0))),
-                    Err(_) => debug_assert!(false, "an invalid typed value of `{}`", key.name()),
-                }
+                debug_assert!(
+                    key.length_value(length).is_ok(),
+                    "an invalid typed value of `{}`",
+                    key.name()
+                );
+                self.push(Declaration::Rem(*key, Bits(n.0)));
             }
             return;
         }

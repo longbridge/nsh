@@ -5,6 +5,8 @@
 //! and the lists of `box-shadow`, `filter` and gradients. Lengths are
 //! points: `px` and bare numbers are points, `rem` is 16 points.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use crate::{
     canvas::FillRule,
     effects::{ClipInset, ClipPath},
@@ -89,16 +91,23 @@ pub(crate) fn length(s: &str) -> Option<f32> {
         return number(n).map(|n| n * 4.0 / 3.0).filter(|n| n.is_finite());
     }
     if let Some(n) = strip_unit(s, "rem") {
+        REM_READ.store(true, Ordering::Relaxed);
         return number(n).map(|n| n * REM).filter(|n| n.is_finite());
     }
     number(s)
 }
 
-/// Whether `s` may have a length in `rem` (in any ASCII case).
+/// Whether [`length`] ever read a length in `rem`: until then
+/// [`mentions_rem`] has nothing to look for.
+static REM_READ: AtomicBool = AtomicBool::new(false);
+
+/// Whether `s`, which was just parsed, may have a length in `rem` (in any
+/// ASCII case).
 pub(crate) fn mentions_rem(s: &str) -> bool {
-    s.as_bytes()
-        .windows(3)
-        .any(|w| w[1] | 0x20 == b'e' && w.eq_ignore_ascii_case(b"rem"))
+    REM_READ.load(Ordering::Relaxed)
+        && s.as_bytes()
+            .windows(3)
+            .any(|w| w[1] | 0x20 == b'e' && w.eq_ignore_ascii_case(b"rem"))
 }
 
 /// A length (in points) or a percentage (a fraction).
