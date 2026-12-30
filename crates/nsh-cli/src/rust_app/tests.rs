@@ -466,14 +466,16 @@ fn android_runtimes_link_as_nsh_s_own() {
             .lines()
             .filter(|line| line.contains("cargo:rustc-link-arg-cdylib="))
             .filter(|line| !line.contains("--defsym="))
-            // Only the libraries `nsh package` builds with Cargo have it:
-            // the link kit's arguments are the platform crate's, and folding
-            // would make each package of a TSX app slower.
-            .filter(|line| !line.contains("--icf=") && !line.contains("-Wl,-O2"))
             .map(|line| line.trim().to_owned())
             .collect()
     };
-    let generated = link_args(super::ANDROID_BUILD_RS);
+    // Only the libraries `nsh package` builds with Cargo fold code: the link
+    // kit's arguments are the platform crate's, and folding would make each
+    // package of a TSX app slower.
+    let (always, folded) = super::ANDROID_BUILD_RS
+        .split_once("if std::env::var_os(\"NSH_FOLD_IDENTICAL_CODE\").is_some() {")
+        .expect("the guard of the arguments that fold code");
+    let generated = link_args(always);
     assert_eq!(
         generated,
         link_args(include_str!("../../../nsh-platform-android/build.rs"))
@@ -484,7 +486,13 @@ fn android_runtimes_link_as_nsh_s_own() {
             .any(|arg| arg.contains("-Wl,--pack-dyn-relocs=android\")")),
         "{generated:?}"
     );
-    assert!(super::ANDROID_BUILD_RS.contains("-Wl,--icf=all"));
+    assert_eq!(
+        link_args(folded),
+        [
+            r#"println!("cargo:rustc-link-arg-cdylib=-Wl,--icf=all");"#,
+            r#"println!("cargo:rustc-link-arg-cdylib=-Wl,-O2");"#,
+        ]
+    );
 }
 
 /// A release runner registers `nsh/base`'s core and the parts chosen,

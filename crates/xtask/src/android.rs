@@ -634,8 +634,8 @@ fn up_to_date(file: &Path, sources: &[PathBuf]) -> bool {
 }
 
 /// Compiles the Java runtime (`sources`) to `out/classes.dex`; for `release`
-/// without the names of local variables, which only a debugger reads (the
-/// line numbers of stack traces stay).
+/// in d8's release mode, whose code is smaller (the line numbers of stack
+/// traces stay).
 fn java(
     sdk: &Sdk,
     android_jar: &Path,

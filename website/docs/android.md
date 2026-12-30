@@ -75,6 +75,9 @@ complete library to `ndk-stack` or upload it to Play Console as native debug sym
 | TSX with Rust crates | `.nsh/rust/android-release/symbols/<abi>/libnsh.so` |
 | Rust | `.nsh/rust/android-rust-release/symbols/<abi>/libnsh.so` |
 
+In an app with Rust crates, functions of equal machine code are stored once, so a frame can carry the name of another
+function with the same code.
+
 ## Upload to Google Play
 
 `nsh publish android` uploads an Android App Bundle (`.aab`) to a Google Play track, internal testing unless `--track`
