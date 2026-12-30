@@ -1059,8 +1059,8 @@ mod tests {
             1.0,
         )
         .expect("a mouse event");
-        // SAFETY: a detached hierarchy with no windows, on this thread.
-        let mtm = unsafe { objc2::MainThreadMarker::new_unchecked() };
+        let _appkit = crate::test_appkit::lock();
+        let mtm = crate::test_appkit::marker();
         let surface = Surface::detached_for_tests(mtm, nsh_engine::Environment::default());
         assert_eq!(key_event(&surface, &key, Phase::Down).timestamp, 12_500.0);
         assert_eq!(crate::input::event_time(&surface, &mouse), 12_500.0);
