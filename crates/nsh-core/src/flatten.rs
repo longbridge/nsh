@@ -148,6 +148,8 @@ pub struct Flattener {
     apart: Option<Vec<NodeId>>,
     /// [`Plan::promoted`] of the batch before, kept for its allocation.
     promoted: Vec<NodeId>,
+    /// So is [`Plan::pages`].
+    pages: Vec<NodeId>,
 }
 
 impl Flattener {
@@ -199,13 +201,10 @@ impl Flattener {
             self.promote(id, &mut out);
         }
         self.promoted = promoted;
-        for id in pages {
-            let stack = self.nodes.get(&id).and_then(|page| page.parent);
-            if stack.is_some_and(|id| self.nodes.get(&id).is_none_or(|stack| !stack.deleting)) {
-                self.detach(id);
-                out.push(MountItem::Remove { id });
-            }
+        for &id in &pages {
+            self.take_out(id, &mut out);
         }
+        self.pages = pages;
         let mut items = items.into_iter();
         while let Some(item) = items.next() {
             self.apply(item, items.as_slice(), &flat, &passing, &mut out);
@@ -219,7 +218,8 @@ impl Flattener {
         let mut promoted = std::mem::take(&mut self.promoted);
         promoted.clear();
         let mut passing: FxHashSet<NodeId> = FxHashSet::default();
-        let mut pages = Vec::new();
+        let mut pages = std::mem::take(&mut self.pages);
+        pages.clear();
         let mut mentions: FxHashMap<NodeId, Mention> = FxHashMap::default();
         let mut buttons: FxHashSet<NodeId> = FxHashSet::default();
         let nodes = &mut self.nodes;
@@ -339,9 +339,19 @@ impl Flattener {
                 before,
             } => self.insert(parent, child, before, out),
             MountItem::Remove { id } => {
-                let page = |n: &Node| n.kind == ViewKind::Screen;
-                // A page the batch deletes is out already.
-                if self.detach(id) || !self.nodes.get(&id).is_some_and(page) {
+                let mut out_already = false;
+                if let Some(node) = self.nodes.get_mut(&id) {
+                    match node.parent.take() {
+                        Some(parent) => {
+                            if let Some(p) = self.nodes.get_mut(&parent) {
+                                p.forget_child(id);
+                            }
+                        }
+                        // A page the batch deletes is out already.
+                        None => out_already = node.kind == ViewKind::Screen,
+                    }
+                }
+                if !out_already {
                     self.remove_views(id, out);
                 }
             }
@@ -468,15 +478,32 @@ impl Flattener {
         }
     }
 
-    /// Detach `id` from its logical parent's children; false when it has none.
-    fn detach(&mut self, id: NodeId) -> bool {
+    /// Takes page `id`, which the batch deletes, out of its stack unless that
+    /// goes too (module docs).
+    fn take_out(&mut self, id: NodeId, out: &mut Vec<MountItem>) {
+        let Some(at) = self.nodes.get(&id).and_then(|page| page.parent) else {
+            return;
+        };
+        if let Some(stack) = self.nodes.get_mut(&at) {
+            if stack.deleting {
+                return;
+            }
+            stack.forget_child(id);
+        }
+        if let Some(page) = self.nodes.get_mut(&id) {
+            page.parent = None;
+        }
+        out.push(MountItem::Remove { id });
+    }
+
+    /// Detach `id` from its logical parent's children.
+    fn detach(&mut self, id: NodeId) {
         let Some(parent) = self.nodes.get_mut(&id).and_then(|n| n.parent.take()) else {
-            return false;
+            return;
         };
         if let Some(p) = self.nodes.get_mut(&parent) {
             p.forget_child(id);
         }
-        true
     }
 
     fn remove_views(&mut self, id: NodeId, out: &mut Vec<MountItem>) {
