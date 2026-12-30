@@ -524,6 +524,16 @@ pub(crate) fn tsconfig_extends_nsh(dir: &Path) -> bool {
     fs::read_to_string(dir.join("tsconfig.json")).is_ok_and(|text| text.contains(TSCONFIG_BASE))
 }
 
+/// Whether an earlier command wrote the declarations of the app whose entry
+/// is `entry`: its `.nsh/tsconfig.json`, written after `.nsh/types`
+/// ([`write_types_for`]).
+pub(crate) fn has_types(entry: &Path) -> bool {
+    dunce::canonicalize(entry)
+        .ok()
+        .and_then(|entry| entry.parent().map(|dir| dir.join(TSCONFIG_BASE).is_file()))
+        .unwrap_or(false)
+}
+
 /// Removes the files under `dir` (inside `types`) that are not among
 /// `definitions`, and directories left empty.
 fn remove_stale(types: &Path, dir: &Path, definitions: &[(String, String)]) {

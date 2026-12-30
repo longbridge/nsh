@@ -331,9 +331,14 @@ impl<M: TextEngine> Core<M> {
             return;
         }
         let laid_out = self.layout.unrounded_layout(layout).size;
-        // Whole points of the screen; 25 at 1.2, `30.000002` in `f32`, is 30.
+        // Whole points of the screen that hold the content, rounded once:
+        // 25.1 at 2.0 is 51, and 25 at 1.2, `30.000002` in `f32`, is 30.
+        let scale = self.ui_scale;
         let whole = |length: f32| {
-            let drawn = length * self.ui_scale;
+            if scale == 1.0 {
+                return Points(length.ceil());
+            }
+            let drawn = length * scale;
             Points((drawn - drawn * 4.0 * f32::EPSILON).ceil())
         };
         let size = crate::geometry::size(whole(laid_out.width), whole(laid_out.height));
@@ -350,6 +355,48 @@ impl<M: TextEngine> Core<M> {
                 },
             ))),
         ));
+    }
+
+    /// Whether window `id`, one of the app's own, is open: what the core
+    /// keeps of it goes with its root (the engine's reports of it too).
+    #[doc(hidden)]
+    pub fn window_open(&self, id: NodeId) -> bool {
+        self.windows.contains_key(&id)
+    }
+
+    /// Sends each window again what it was given in the app's points, whose
+    /// size changed with the UI scale ([`Core::set_ui_scale`]): the height
+    /// and the controls' place in the app's own title bar, and, with the
+    /// layout that follows, the size of the content it fits. Nothing else
+    /// would send them: they are the same to the app.
+    pub(super) fn resend_window_lengths(&mut self) {
+        use crate::desktop::{DesktopCommand, WindowAttributes};
+        let mut ids: Vec<NodeId> = self.windows.keys().copied().collect();
+        ids.sort_unstable();
+        for id in ids {
+            let Some(record) = self.windows.get_mut(&id) else {
+                continue;
+            };
+            if record.fits() != (false, false) {
+                record.fitted = None;
+            }
+            let Some(bar) = record
+                .sent
+                .title_bar
+                .filter(|bar| bar.height.is_some() || bar.controls_offset.is_some())
+            else {
+                continue;
+            };
+            self.commands.push((
+                id,
+                Command::Desktop(Box::new(DesktopCommand::SetAttributes(Box::new(
+                    WindowAttributes {
+                        title_bar: Some(bar),
+                        ..WindowAttributes::default()
+                    },
+                )))),
+            ));
+        }
     }
 
     /// The size of modal `key`'s root view: what the platform reported

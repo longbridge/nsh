@@ -229,7 +229,7 @@ impl RustApp {
         } else {
             apply_fast_linker(&mut cmd);
         }
-        apply_rustc_cache(&mut cmd);
+        let cache_dir = apply_rustc_cache(&mut cmd);
         if let Some(profile) = profile {
             cmd.args(["--profile", profile]);
         } else if release {
@@ -294,7 +294,11 @@ impl RustApp {
         } else {
             Vec::new()
         };
-        if let Err(error) = ui::cargo(&mut cmd, what) {
+        let built = ui::cargo(&mut cmd, what);
+        if let Some(dir) = cache_dir {
+            crate::rustc_cache::trim(&dir, crate::rustc_cache::LIMIT);
+        }
+        if let Err(error) = built {
             put_back(&aside);
             // An nshm built for another nsh fails on mismatched types deep
             // in its build: say which one instead.
@@ -579,35 +583,11 @@ impl RustApp {
     /// Waits until `stop` returns true (or the user stops the command);
     /// a change to the app's Rust code ends it with [`Restart`] (a Rust
     /// app's `nsh run`: `nsh` builds the app again and runs it anew).
-    pub(crate) fn watch(
-        &self,
-        mut stop: impl FnMut() -> anyhow::Result<bool>,
-    ) -> anyhow::Result<()> {
-        let (tx, rx) = std::sync::mpsc::channel();
-        let mut watcher =
-            notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-                if let Ok(event) = event {
-                    let _ = tx.send(event);
-                }
-            })?;
-        self.watch_with(&mut watcher)?;
-        loop {
-            if ui::stop_requested() || stop()? {
-                return Ok(());
-            }
-            let Ok(event) = rx.recv_timeout(std::time::Duration::from_millis(200)) else {
-                continue;
-            };
-            // Reads (inotify reports them) change nothing.
-            if !matches!(event.kind, notify::EventKind::Access(_))
-                && event
-                    .paths
-                    .iter()
-                    .any(|p| self.is_rust(p) && !self.in_watch_ignore(p))
-            {
-                return Err(Restart.into());
-            }
+    pub(crate) fn watch(&self, stop: impl FnMut() -> anyhow::Result<bool>) -> anyhow::Result<()> {
+        if self.wait_for_change(stop)? {
+            return Err(Restart.into());
         }
+        Ok(())
     }
 
     /// The Android runtime of the app: the prebuilt runtime's `classes.dex`
@@ -2340,23 +2320,23 @@ fn cargo_has_shared_deps_cache(program: &std::ffi::OsStr) -> bool {
 /// (`RUSTC_WRAPPER=<current_exe>`) when the user has not configured their own
 /// `RUSTC_WRAPPER`, disabled caching via `NSH_RUSTC_CACHE=0`, or uses
 /// `huacnlee/cargo` (which already provides native global `shared-deps`
-/// caching; set `NSH_RUSTC_CACHE=1` to force-enable).
-pub(super) fn apply_rustc_cache(cmd: &mut Command) {
+/// caching; set `NSH_RUSTC_CACHE=1` to force-enable). Returns the cache's
+/// directory where it did.
+pub(super) fn apply_rustc_cache(cmd: &mut Command) -> Option<PathBuf> {
     if env::var_os("RUSTC_WRAPPER").is_some()
         || env::var_os("NSH_RUSTC_CACHE").is_some_and(|v| v == "0")
     {
-        return;
+        return None;
     }
     let forced = env::var_os("NSH_RUSTC_CACHE").is_some_and(|v| v == "1");
     if !forced && cargo_has_shared_deps_cache(cmd.get_program()) {
-        return;
+        return None;
     }
-    if let Ok(exe) = env::current_exe()
-        && let Some(dir) = crate::rustc_cache::cache_dir()
-    {
-        cmd.env("RUSTC_WRAPPER", exe)
-            .env(crate::rustc_cache::ACTIVE_ENV, dir);
-    }
+    let exe = env::current_exe().ok()?;
+    let dir = crate::rustc_cache::cache_dir()?;
+    cmd.env("RUSTC_WRAPPER", exe)
+        .env(crate::rustc_cache::ACTIVE_ENV, &dir);
+    Some(dir)
 }
 
 /// Configures a faster native linker (`wild`, `mold`, `ld.lld` on Linux;

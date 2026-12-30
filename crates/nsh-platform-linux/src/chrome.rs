@@ -461,6 +461,7 @@ fn hide_header(surface: &Surface, window: &gtk::Window) {
             empty.set_visible(false);
             // Realizes the window again, which applies the chrome again.
             *c.empty.borrow_mut() = Some(empty.clone());
+            crate::window::leaving(surface, nsh_core::ROOT_ID);
             set_titlebar(window, Some(&empty));
         }
     }
@@ -525,6 +526,7 @@ fn show_header(surface: &Surface, window: &gtk::Window) {
     if let Some(empty) = empty
         && window.titlebar().as_ref() == Some(&empty)
     {
+        crate::window::leaving(surface, nsh_core::ROOT_ID);
         set_titlebar(window, None);
     }
 }

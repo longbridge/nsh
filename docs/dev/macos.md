@@ -799,6 +799,7 @@ those transforms in `bounds`. A view's bounds are its `NSView`'s frame in
 window coordinates, turned into points from the content's top left; a press is a mouse move, down and up posted to the
 application's queue (`synth.rs`), so it takes the path real ones take (and becomes `NSApp.currentEvent`).
 The exception is a press into a web view while the app is inactive (see below).
+The FPS panel lets the agent's presses through to the app. Manual clicks still toggle it.
 A scroll is a trackpad gesture (began, changed
 events 16 ms apart of at most 20 points, ended), handed to the window, and the root's `hitTest:` sees it as the
 current event (it keeps it from pages with `scrollable={false}`); typing posts key events through the application,
