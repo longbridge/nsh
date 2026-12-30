@@ -103,7 +103,7 @@ pub(crate) fn adjust_from<T>(marks: &mut [Mark<T>], from: usize, changes: &[Chan
     let rest = &mut marks[from..];
     // Building an index costs more than replaying a few changes or
     // updating a few remaining marks, in particular on each keystroke.
-    if changes.len() >= 8
+    if changes.len() >= 12
         && rest.len() >= 16
         && let Some(index) = change_index(changes)
     {
