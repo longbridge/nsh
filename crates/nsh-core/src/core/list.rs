@@ -1655,7 +1655,7 @@ impl ListState {
         let at = replay(offset, &self.pending) + self.splice_anchor;
         self.moved_to(at, self.settled());
         if !self.pending.is_empty() {
-            self.land_in_place(offset, 0.0);
+            self.land_in_place(offset, 0.0, None);
         }
     }
 
@@ -1664,13 +1664,17 @@ impl ListState {
     /// moves nothing, so none may tell of the landing. The platform's last
     /// report tells where that is (`offset` is where an animation goes),
     /// with the scrolls sent since and the `anchor` to be sent, no further
-    /// than a platform scrolls.
-    pub(super) fn land_in_place(&mut self, reported: f32, anchor: f32) {
+    /// than a platform scrolls. `jumped`: where the last instant scroll of
+    /// this commit, not sent yet, takes the list first.
+    pub(super) fn land_in_place(&mut self, reported: f32, anchor: f32, jumped: Option<f32>) {
         // The view around a list in its parent's viewport scrolls, not it.
         if !self.parent
             && self.viewport > 0.0
             && let Some(pin) = self.pin.filter(|pin| pin.animating)
-            && (self.clamped(self.shown_offset(reported) + anchor) - pin.at).abs() <= PIN_SLACK
+            && {
+                let shown = jumped.unwrap_or_else(|| self.shown_offset(reported) + anchor);
+                (self.clamped(shown) - pin.at).abs() <= PIN_SLACK
+            }
             && self.viewport_measured()
         {
             self.pin = None;
