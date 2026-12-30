@@ -982,13 +982,14 @@ mod tests {
         let images: Vec<_> = menu.children().iter().map(|child| child.image()).collect();
         for image in [&images[0], &images[2]] {
             let image = image.as_ref().expect("an icon");
-            assert_eq!(
-                (image.size().width, image.size().height),
-                (ICON, ICON / 2.0)
-            );
-            assert_eq!(image.renderingMode(), UIImageRenderingMode::AlwaysTemplate);
+            // SAFETY: plain getters of an image this test holds.
+            let (size, mode) = unsafe { (image.size(), image.renderingMode()) };
+            assert_eq!((size.width, size.height), (ICON, ICON / 2.0));
+            assert_eq!(mode, UIImageRenderingMode::AlwaysTemplate);
         }
-        assert!(images[1].as_ref().expect("the symbol").isSymbolImage());
+        let symbol = images[1].as_ref().expect("the symbol");
+        // SAFETY: as above.
+        assert!(unsafe { symbol.isSymbolImage() });
         assert!(images[3].is_none());
     }
 }
