@@ -2007,9 +2007,20 @@ fn drive_on_link(surface: &Rc<Surface>) {
     });
 }
 
+/// The GPU device opened (`device`; else there is none), for unit tests
+/// that run no main queue; whether there is one.
+#[cfg(test)]
+pub(crate) fn open_for_tests(surface: &Rc<Surface>, device: bool) -> bool {
+    opened(
+        surface,
+        device.then(|| Renderer::new(PixelFormat::Rgba)).flatten(),
+    );
+    surface.shaders.renderer().is_some()
+}
+
 /// One pass over the views off the display link, then what renders them
 /// next.
-fn pass(surface: &Rc<Surface>) {
+pub(crate) fn pass(surface: &Rc<Surface>) {
     frame(surface);
     match next_drive(surface) {
         Drive::Link => drive_on_link(surface),
@@ -2070,6 +2081,44 @@ fn needs(surface: &Surface) -> Need {
         .map(need)
         .max()
         .unwrap_or(Need::None)
+}
+
+/// Whether a shader in sight waits for a picture while nothing on the
+/// display link says so: its device opens, its pipeline compiles, or its
+/// frame is queued or with the GPU ([`Drive`]). Each of those ends by
+/// itself. On the link the views are one of its frame callbacks, which
+/// [`Surface::animating`] counts already.
+///
+/// A window that is covered still counts: a test pictures it all the same,
+/// and these frames need no display link, which stops for it.
+#[cfg(any(feature = "dev", test))]
+pub(crate) fn picture_due(surface: &Surface) -> bool {
+    let shaders = &surface.shaders;
+    if shaders.drive.get() == Drive::Link || shaders.missing() {
+        return false;
+    }
+    // Only views with something left are in the list: none, without
+    // shaders or once they rest.
+    shaders
+        .views
+        .borrow()
+        .iter()
+        .any(|view| need(view) != Need::None && in_sight(surface, view))
+}
+
+/// Whether `view`'s shader may show: it is in sight (a screen's draws over
+/// its window's root, wherever it is itself), in a window that is neither
+/// ordered out nor in the Dock.
+#[cfg(any(feature = "dev", test))]
+fn in_sight(surface: &Surface, view: &NshView) -> bool {
+    let Some(role) = view.state().shader.as_ref().map(|s| s.role) else {
+        return false;
+    };
+    (is_screen(role) || view.shown())
+        && host(surface, view, role)
+            .ns()
+            .window()
+            .is_none_or(|w| w.isVisible() && !w.isMiniaturized())
 }
 
 /// What `view` has left ([`ShaderState::need`]).
