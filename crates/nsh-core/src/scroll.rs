@@ -2933,7 +2933,8 @@ pub fn reveal_delta(start: Points, end: Points, viewport: Points) -> Points {
 /// in part anyway, and moving it would move what the pointer is on (a web
 /// view the height of its page, focused by a click near its end or by its
 /// context menu). A backend gives both as they are between the view's content
-/// insets, where bars may float.
+/// insets, where bars may float; [`reveal`] has the rule for a span that is
+/// longer than what those leave but not than the whole viewport.
 pub fn reveal_focus_delta(start: Points, end: Points, viewport: Points) -> Points {
     Points(reveal_focus_by(start.0, end.0, viewport.0))
 }
@@ -2965,6 +2966,25 @@ fn reveal_focus_by(start: f32, end: f32, viewport: f32) -> f32 {
     }
 }
 
+/// [`reveal_focus_by`] for a span counted from the content inset before it:
+/// `clear` is what the insets leave of the `viewport`. A span longer than
+/// that, but not than the viewport, moves by the least that fills the clear
+/// part, and stays while it does. So the end that shows already, which a click
+/// may have focused it by, stays in sight. The macOS and the headless backend
+/// have the same rule.
+fn reveal_focus_within(start: f32, end: f32, clear: f32, viewport: f32) -> f32 {
+    let len = end - start;
+    if clear <= 0.0 || len <= clear + ROUNDING || len > viewport + ROUNDING {
+        reveal_focus_by(start, end, clear)
+    } else if start < 0.0 {
+        // From the other end: the span's end goes to that of the clear part.
+        // Only inwards: a move back for the margin would hide some of it.
+        -reveal_by(clear - end, clear - start, clear).max(0.0)
+    } else {
+        reveal_by(start, end, clear).max(0.0)
+    }
+}
+
 /// Scrolls the view (animated) so that the span of `len` points at
 /// `start` along its main axis (viewport coordinates, as measured now)
 /// shows between the content insets, as iOS and Android do for the focused
@@ -2980,15 +3000,16 @@ pub fn reveal(host: &impl ScrollHost, start: Points, len: Points) -> Points {
         return Points(0.0);
     }
     let (start, len) = (start.0, len.0);
-    let Some((base, pos, lead, dim, min, max)) = host.scroll(|s, size| {
+    let Some((base, pos, lead, clear, viewport, min, max)) = host.scroll(|s, size| {
         let (min, max) = s.limits(size);
-        (s.goal(), s.offset(), s.lead(), s.clear(size), min, max)
+        let (clear, viewport) = (s.clear(size), s.viewport(size));
+        (s.goal(), s.offset(), s.lead(), clear, viewport, min, max)
     }) else {
         return Points(0.0);
     };
     // Pending animations count from where they are headed.
     let start = start - (base - pos) - lead;
-    let delta = reveal_focus_by(start, start + len, dim);
+    let delta = reveal_focus_within(start, start + len, clear, viewport);
     let to = (base + delta).clamp(min, max.max(min));
     if (to - base).abs() < 0.5 {
         return Points(0.0);
@@ -4419,6 +4440,63 @@ mod tests {
             assert_eq!(by(horizontal, 40.0), -36.0);
             assert_eq!(by(horizontal, -126.0), 0.0);
             assert_eq!(by(horizontal, -100.0), 26.0);
+        }
+    }
+
+    /// A focused view longer than what the insets leave, but not than the
+    /// viewport, scrolls in unless it covers what they leave: showing in
+    /// part is no reason to stay, as it is for one longer than the viewport.
+    /// The end that shows already stays in sight: it may have been clicked.
+    #[test]
+    fn a_reveal_brings_in_a_view_longer_than_what_the_insets_leave() {
+        let by = |horizontal: bool, start: f32, len: f32| {
+            let size = if horizontal {
+                (10_000.0, 600.0)
+            } else {
+                (600.0, 10_000.0)
+            };
+            let mut s = scroll_state(size, horizontal);
+            (s.x, s.y) = if horizontal {
+                (Points(2000.0), Points(0.0))
+            } else {
+                (Points(0.0), Points(2000.0))
+            };
+            s.behavior.content_inset = EdgeInsets {
+                top: Points(64.0),
+                left: Points(64.0),
+                bottom: Points(80.0),
+                right: Points(80.0),
+            };
+            let host = TestHost::new(s);
+            host.viewport.set(sz(600.0, 600.0));
+            reveal(&host, Points(start), Points(len)).0
+        };
+        for horizontal in [false, true] {
+            // From 64 to 520 is clear. A few points show past either end.
+            assert_eq!(by(horizontal, 514.0, 470.0), 434.0);
+            assert_eq!(by(horizontal, -400.0, 470.0), -434.0);
+            // Where that put it, it stays; also where it covers what is clear.
+            assert_eq!(by(horizontal, 80.0, 470.0), 0.0);
+            assert_eq!(by(horizontal, 34.0, 470.0), 0.0);
+            assert_eq!(by(horizontal, 64.0, 470.0), 0.0);
+            assert_eq!(by(horizontal, 50.0, 470.0), 0.0);
+            // To a rounding: its end is where the clear part's is when it is
+            // the last view and the content is at its end.
+            assert_eq!(by(horizontal, 49.9, 470.0), 0.0);
+            assert_eq!(by(horizontal, 64.1, 470.0), 0.0);
+            // With less than the margin past an edge it does not go back for
+            // it, which would take some of it out of sight.
+            assert_eq!(by(horizontal, 70.0, 470.0), 0.0);
+            assert_eq!(by(horizontal, 44.0, 470.0), 0.0);
+            // As long as the viewport, to a rounding.
+            for len in [600.0, 600.4] {
+                assert_eq!(by(horizontal, 514.0, len), 434.0);
+                assert_eq!(by(horizontal, 0.0, len), 0.0);
+            }
+            // Longer than the viewport: it stays when some of it shows.
+            assert_eq!(by(horizontal, 514.0, 700.0), 0.0);
+            assert_eq!(by(horizontal, -630.0, 700.0), 0.0);
+            assert_eq!(by(horizontal, 530.0, 700.0), 450.0);
         }
     }
 
