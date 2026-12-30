@@ -94,6 +94,13 @@ pub(crate) fn length(s: &str) -> Option<f32> {
     number(s)
 }
 
+/// Whether `s` may have a length in `rem` (in any ASCII case).
+pub(crate) fn mentions_rem(s: &str) -> bool {
+    s.as_bytes()
+        .windows(3)
+        .any(|w| w[1] | 0x20 == b'e' && w.eq_ignore_ascii_case(b"rem"))
+}
+
 /// A length (in points) or a percentage (a fraction).
 pub(crate) fn length_or_percent(s: &str) -> Option<DefiniteLength> {
     match s.trim().strip_suffix('%') {

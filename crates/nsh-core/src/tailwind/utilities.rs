@@ -186,6 +186,10 @@ pub(crate) enum Decl {
     /// A length in CSS's `ch` (the advance of the font's `0`):
     /// `max-w-prose`, `65ch`.
     Ch(StyleKey, f32),
+    /// A Rust style's length in `rem` (`rems(1.5)`, `text_sm`'s size): in
+    /// points once applied, so it follows the base font size. The value
+    /// is the one at the default size.
+    Rem(StyleKey, f32, PropertyValue),
 }
 
 impl Decl {
@@ -223,6 +227,7 @@ impl Decl {
         important: bool,
         current: Color,
         ch: f32,
+        rem_scale: f32,
         style: &mut Style,
         props: &mut ClassProps,
         parts: Option<&mut Parts>,
@@ -257,7 +262,7 @@ impl Decl {
                 }
             }
             Decl::Style(decl) => {
-                let _ = decl.apply(style);
+                let _ = decl.apply_at(style, rem_scale);
             }
             Decl::Part(part) => parts
                 .expect("parts allocated for part decl")
@@ -298,6 +303,14 @@ impl Decl {
             }
             Decl::Ch(key, n) => {
                 let _ = style.set_key(*key, StyleValue::Number(n * ch));
+            }
+            Decl::Rem(key, _, value) if rem_scale == 1.0 => {
+                let _ = style.apply_value(*key, value);
+            }
+            Decl::Rem(key, n, _) => {
+                if let Ok(value) = key.length_value(px(n * REM_SIZE.0 * rem_scale).into()) {
+                    let _ = style.apply_value(*key, &value);
+                }
             }
             Decl::Adaptive(key, values) => {
                 let _ = style.apply_value(*key, &values[usize::from(dark)]);
@@ -391,6 +404,7 @@ impl Decl {
                 PropertyValue::Deferred(..) | PropertyValue::CurrentColor,
             )) => deps::CURRENT_COLOR,
             Decl::Ch(..) => deps::CH,
+            Decl::Rem(..) | Decl::Style(StyleDecl::Set(_, PropertyValue::Rem(..))) => deps::REM,
             _ => 0,
         }
     }
@@ -1014,7 +1028,7 @@ fn theme_length(theme: &Theme, value: &str) -> Option<f32> {
     let value = value.trim();
     if let Some(n) = css::strip_unit(value, "rem") {
         return css::number(n)
-            .map(|n| n * theme.rem)
+            .map(|n| n * theme.rem_points())
             .filter(|n| n.is_finite());
     }
     css::length(value)
@@ -1191,7 +1205,7 @@ impl<'a> CalcParser<'a> {
 fn length_value(theme: &Theme, v: &str, neg: bool, auto: bool) -> Option<Length> {
     let sign = if neg { -1.0 } else { 1.0 };
     if let Some(n) = steps(v) {
-        return Some(px(sign * n * theme.spacing).into());
+        return Some(px(sign * n * theme.spacing * theme.rem_scale).into());
     }
     Some(match v {
         "px" => px(sign).into(),
@@ -1531,8 +1545,8 @@ pub(crate) fn parse(theme: &Theme, utility: &str) -> Option<Vec<Decl>> {
         let decoded = arbitrary(&format!("[{value}]"))?.into_owned();
         return one(arb(K::FontVariationSettings, &decoded)?);
     }
-    if theme.rem != REM_SIZE.0 && utility.contains('[') && utility.contains("rem") {
-        let normalized = rem_lengths(utility, theme.rem);
+    if theme.rem_points() != REM_SIZE.0 && utility.contains('[') && utility.contains("rem") {
+        let normalized = rem_lengths(utility, theme.rem_points());
         if normalized != utility {
             return parse(theme, &normalized);
         }
@@ -1585,7 +1599,8 @@ fn valid(decls: Vec<Decl>) -> Option<Vec<Decl>> {
         PropertyValue::LineHeight(
             LineHeight::Points(crate::geometry::Points(n))
             | LineHeight::Multiple(n)
-            | LineHeight::Em(n),
+            | LineHeight::Em(n)
+            | LineHeight::Rems(n),
         ) => *n < 0.0,
         _ => false,
     };
@@ -1640,7 +1655,7 @@ fn valid(decls: Vec<Decl>) -> Option<Vec<Decl>> {
 
 /// Normalize arbitrary CSS lengths before shared CSS parsers consume them.
 /// Quoted font names and strings retain their literal contents.
-fn rem_lengths(value: &str, rem: f32) -> String {
+pub(crate) fn rem_lengths(value: &str, rem: f32) -> String {
     let bytes = value.as_bytes();
     let mut out = String::with_capacity(value.len());
     let mut at = 0;
@@ -3322,7 +3337,7 @@ fn size(theme: &Theme, v: &str, key: StyleKey, width: bool) -> Option<Vec<Decl>>
     }
     if matches!(key, K::MaxWidth | K::Width | K::MinWidth) {
         if let Some(w) = theme.containers.get(v) {
-            return one(setn(key, *w));
+            return one(setn(key, *w * theme.rem_scale));
         }
         // Tailwind's `--max-width-prose: 65ch`, of the node's font.
         if v == "prose" && key == K::MaxWidth {
@@ -3338,7 +3353,10 @@ fn radius(theme: &Theme, v: &str, keys: &[StyleKey]) -> Option<Vec<Decl>> {
         "none" => 0.0,
         "full" => 9999.0,
         v => match theme.radius.get(v) {
-            Some(r) => theme.tokens().step("radius", v).unwrap_or(*r),
+            Some(r) => theme
+                .tokens()
+                .step("radius", v)
+                .unwrap_or(*r * theme.rem_scale),
             None => class_length(theme, &arbitrary(v)?)?,
         },
     };
@@ -3469,7 +3487,7 @@ fn text(theme: &Theme, v: &str, _neg: bool) -> Option<Vec<Decl>> {
         // the line height; either left out is the step's, as in CSS when
         // only `--text-sm` is set (its line height a multiple of the size).
         let tokens = theme.tokens();
-        let size = tokens.step("text", base).unwrap_or(size);
+        let size = tokens.step("text", base).unwrap_or(size * theme.rem_scale);
         let mut out = vec![setn(K::FontSize, size)];
         match line {
             Some(_) => out.push(line_height()?),

@@ -1,0 +1,171 @@
+//! The theme's base font size (the token `font-size`): the size of one
+//! `rem`. Text at the default size and lengths in `rem` follow it, lengths
+//! in points do not, as `Theme::font_size` does in GPUI Kit.
+
+use super::*;
+use crate::{
+    element::{Root, Tokens, rems},
+    geometry::px,
+    prelude::{IntoElement, ParentElement, Styled, component, text, view},
+};
+
+/// [`crate::element::tokens::sample`] at the base font size `size`.
+fn sized(size: f32) -> Tokens {
+    let mut tokens = crate::element::tokens::sample();
+    tokens.set_number("font-size", size);
+    tokens
+}
+
+/// The width and the height of view `id`.
+fn size_of(c: &Core<FakeEngine>, id: NodeId) -> (f32, f32) {
+    let frame = c.nodes[c.key(id).unwrap() as usize].frame;
+    (frame.size.width.0, frame.size.height.0)
+}
+
+/// The font size text `id` is drawn at.
+fn font_size(c: &Core<FakeEngine>, id: NodeId) -> f32 {
+    c.font_size_at(c.key(id).unwrap())
+}
+
+/// What `classes` make a view's size at the base font sizes 16, 20 and 16
+/// again.
+#[track_caller]
+fn class_sizes(classes: &str, at_16: (f32, f32), at_20: (f32, f32)) {
+    let mut c = core();
+    view_with_classes(&mut c, 2, classes);
+    c.commit().unwrap();
+    assert_eq!(size_of(&c, 2), at_16, "{classes} at 16");
+    for (size, expected) in [(20.0, at_20), (16.0, at_16)] {
+        c.set_tokens(sized(size));
+        c.commit();
+        assert_eq!(size_of(&c, 2), expected, "{classes} at {size}");
+    }
+}
+
+#[test]
+fn classes_in_rem_follow_and_those_in_points_stay() {
+    class_sizes("w-10 h-4", (40.0, 16.0), (50.0, 20.0));
+    class_sizes("w-[2rem] h-[calc(1rem+4px)]", (32.0, 20.0), (40.0, 24.0));
+    class_sizes("w-[30px] h-[7px]", (30.0, 7.0), (30.0, 7.0));
+    class_sizes("max-w-3xs w-full h-px", (256.0, 1.0), (320.0, 1.0));
+    // The window's breakpoints stay: `sm` is 640 points, the window 320.
+    class_sizes("w-1 h-1 sm:w-2", (4.0, 4.0), (5.0, 5.0));
+    class_sizes("w-1 h-1 min-[20rem]:w-2", (8.0, 4.0), (10.0, 5.0));
+}
+
+#[test]
+fn inline_styles_in_rem_follow_and_those_in_points_stay() {
+    use StyleValue::{Number, Str};
+    let mut c = core();
+    views(
+        &mut c,
+        &[(2, ROOT_ID, ""), (3, ROOT_ID, ""), (4, ROOT_ID, "p-1")],
+    );
+    let ops = vec![
+        style_op(2, &[("width", Str("2rem")), ("height", Number(10.0))]),
+        style_op(3, &[("width", Str("40px")), ("height", Str("0.5rem"))]),
+        // Beside classes.
+        style_op(4, &[("width", Str("3rem")), ("height", Number(30.0))]),
+    ];
+    apply(&mut c, ops);
+    let at_16 = [(32.0, 10.0), (40.0, 8.0), (48.0, 30.0)];
+    let at_20 = [(40.0, 10.0), (40.0, 10.0), (60.0, 30.0)];
+    let shown = |c: &Core<FakeEngine>| [2, 3, 4].map(|id| size_of(c, id));
+    c.commit().unwrap();
+    assert_eq!(shown(&c), at_16);
+    c.set_tokens(sized(20.0));
+    c.commit().unwrap();
+    assert_eq!(shown(&c), at_20);
+    // One set at that size.
+    apply(
+        &mut c,
+        vec![style_op(
+            2,
+            &[("width", Str("1rem")), ("height", Number(10.0))],
+        )],
+    );
+    c.commit().unwrap();
+    assert_eq!(size_of(&c, 2), (20.0, 10.0));
+    c.set_tokens(sized(16.0));
+    c.commit().unwrap();
+    assert_eq!(size_of(&c, 2), (16.0, 10.0));
+}
+
+#[test]
+fn text_without_a_size_follows_and_a_size_in_points_stays() {
+    let mut c = core();
+    apply(&mut c, boxed_text(2, "default"));
+    c.commit().unwrap();
+    assert_eq!(font_size(&c, 2), 14.0);
+    c.set_tokens(sized(20.0));
+    c.commit().unwrap();
+    assert_eq!(font_size(&c, 2), 17.5);
+    apply(
+        &mut c,
+        vec![style_op(2, &[("fontSize", StyleValue::Number(14.0))])],
+    );
+    c.commit();
+    assert_eq!(font_size(&c, 2), 14.0);
+    apply(&mut c, vec![class_op(2, "text-sm"), style_op(2, &[])]);
+    c.commit();
+    assert_eq!(font_size(&c, 2), 17.5);
+}
+
+#[component]
+fn Presets() -> impl IntoElement {
+    view()
+        .w(rems(2.0))
+        .h(px(24.0))
+        .child(text("preset").text_sm())
+        .child(text("points").text_size(px(13.0)))
+}
+
+#[test]
+fn rust_styles_in_rem_follow_and_those_in_points_stay() {
+    let mut c = core();
+    c.mount_root(&Root::of::<Presets>());
+    c.commit().unwrap();
+    let ids: Vec<NodeId> = c.nodes.iter().map(|(_, n)| n.id).collect();
+    let has = |c: &Core<FakeEngine>, size| ids.iter().any(|&id| size_of(c, id) == size);
+    let fonts = |c: &Core<FakeEngine>, n| ids.iter().any(|&id| font_size(c, id) == n);
+    assert!(has(&c, (32.0, 24.0)) && fonts(&c, 14.0) && fonts(&c, 13.0));
+    c.set_tokens(sized(20.0));
+    c.commit().unwrap();
+    assert!(has(&c, (40.0, 24.0)) && fonts(&c, 17.5) && fonts(&c, 13.0));
+    c.set_tokens(sized(16.0));
+    c.commit().unwrap();
+    assert!(has(&c, (32.0, 24.0)) && fonts(&c, 14.0) && fonts(&c, 13.0));
+}
+
+#[test]
+fn a_theme_without_a_base_font_size_keeps_it() {
+    let mut c = core();
+    view_with_classes(&mut c, 2, "w-10 h-4");
+    c.set_tokens(sized(20.0));
+    c.commit().unwrap();
+    c.set_tokens(crate::element::tokens::sample());
+    c.commit();
+    assert_eq!(size_of(&c, 2), (50.0, 20.0));
+    assert_eq!(c.tokens().number("font-size"), Some(20.0));
+    // One that is no size counts as the default.
+    for size in [0.0, -4.0, f32::NAN, f32::INFINITY] {
+        c.set_tokens(sized(size));
+        c.commit();
+        assert_eq!(size_of(&c, 2), (40.0, 16.0), "{size}");
+    }
+    // An embedding app's size goes over the app's, and leaves with it.
+    c.set_host_tokens(Some(sized(24.0)));
+    c.commit();
+    assert_eq!(size_of(&c, 2), (60.0, 24.0));
+}
+
+/// A terminal's frames are whole character cells.
+#[test]
+fn a_terminal_takes_no_base_font_size() {
+    let mut c = core();
+    c.set_tokens(sized(20.0));
+    c.cell_changed(Some(Size::new(px(8.0), px(16.0))), false);
+    view_with_classes(&mut c, 2, "w-10 h-4");
+    c.commit().unwrap();
+    assert_eq!(size_of(&c, 2), (40.0, 16.0));
+}

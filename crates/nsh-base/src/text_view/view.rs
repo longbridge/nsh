@@ -10,7 +10,7 @@ use nsh_core::{
         InContext, Reactive, Renderer, StyleRefinement,
         desktop::{MenuItem, popup_menu_at},
     },
-    geometry::{DefiniteLength, Edges, Length},
+    geometry::{DefiniteLength, Edges, Length, REM_SIZE, Rems},
     keymap::Modifiers,
     prelude::*,
 };
@@ -684,9 +684,9 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
     view()
         .when_some(text_menu, |v, menu| v.on_context_menu(menu))
         .flex_col()
-        .gap(px(BLOCK_GAP))
-        .text_size(px(BODY_SIZE))
-        .line_height(px(BODY_SIZE * BODY_LINE))
+        .gap(rem(BLOCK_GAP))
+        .text_size(rem(BODY_SIZE))
+        .line_height(rem(BODY_SIZE * BODY_LINE))
         .text_color(move || theme().foreground)
         // Selectable: its texts share one selection, block to block (inside
         // a `selectable` view, the outer one's).
@@ -835,23 +835,23 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
             // A terminal's blank row before them, as before a block.
             let footnotes = view()
                 .flex_col()
-                .gap(px(4.0))
-                .text_size(px(SMALL_SIZE))
-                .line_height(px(SMALL_SIZE * 1.6))
+                .gap(rem(4.0))
+                .text_size(rem(SMALL_SIZE))
+                .line_height(rem(SMALL_SIZE * 1.6))
                 .text_color(move || theme().muted_foreground);
             let gap = is_terminal().then(|| view().h(crate::terminal::cell_height()));
             Some(
                 cx.part(footnotes.child(gap), Part::Footnotes)
                     .children(notes.iter().map(|note| {
                         let key = format!("f{}", note.index);
-                        cx.part(view().flex_row().gap(px(6.0)), Part::Footnote)
+                        cx.part(view().flex_row().gap(rem(6.0)), Part::Footnote)
                             .child(cx.part(
                                 cx.chrome(text(format!("{}.", note.index))),
                                 Part::FootnoteLabel,
                             ))
                             .child(cx.with_line(SMALL_SIZE * 1.6, || {
                                 cx.blocks(
-                                    view().flex_col().flex_1().gap(px(4.0)),
+                                    view().flex_col().flex_1().gap(rem(4.0)),
                                     &note.children,
                                     &key,
                                     false,
@@ -1247,12 +1247,12 @@ impl Cx {
                         aligned(self.paragraph(content, key, tail), *align)
                     })
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_size(px(h.size))
-                    .line_height(px(h.size * h.line))
+                    .text_size(rem(h.size))
+                    .line_height(rem(h.size * h.line))
                     .letter_spacing(px(h.size * h.tracking))
                     // A terminal's blank row before it is the one every
                     // block after another takes (`block`).
-                    .mt(px(h.margin_top(before)))
+                    .mt(rem(h.margin_top(before)))
                     .role(AccessibilityRole::Header)
                     .accessibility_level(u32::from(*level));
                 self.parts(el, &[Part::Heading, part]).into_element()
@@ -1261,7 +1261,7 @@ impl Cx {
                 children,
                 alert: None,
             } => {
-                let column = view().flex_col().gap(px(BLOCK_GAP));
+                let column = view().flex_col().gap(rem(BLOCK_GAP));
                 // A terminal's quote is a bar of `▎` in the accent down its
                 // left side, a Cell before its text, which is muted, as a
                 // Markdown source's `>`: a one-sided border has no Cell of
@@ -1278,7 +1278,7 @@ impl Cx {
                             .text_color(move || theme().foreground.opacity(0.8))
                             .border_s(px(2.0))
                             .border_color(strong_border)
-                            .ps(px(BODY_SIZE * 0.9)),
+                            .ps(rem(BODY_SIZE * 0.9)),
                         children,
                         key,
                         tail,
@@ -1336,7 +1336,7 @@ impl Cx {
                                     .flex_row()
                                     .justify_center()
                                     .min_w(relative(1.0))
-                                    .py(px(BODY_SIZE * 0.25))
+                                    .py(rem(BODY_SIZE * 0.25))
                                     .child(
                                         text("").when(self.selectable, |t| t.select_text()).child(
                                             view()
@@ -1380,7 +1380,7 @@ impl Cx {
                         .border_t_1()
                         .border_color(strong_border)
                         // 1.6em in all with the gap.
-                        .my(px(BODY_SIZE * 1.6 - BLOCK_GAP)),
+                        .my(rem(BODY_SIZE * 1.6 - BLOCK_GAP)),
                     Part::Rule,
                 )
                 .into_element(),
@@ -1441,7 +1441,7 @@ impl Cx {
         } else {
             Part::UnorderedList
         };
-        self.parts(view().flex_col().gap(px(ITEM_GAP)), &[Part::List, kind])
+        self.parts(view().flex_col().gap(rem(ITEM_GAP)), &[Part::List, kind])
     }
 
     fn list_rows(
@@ -1563,8 +1563,8 @@ impl Cx {
                 let marker = self
                     .chrome(view())
                     .flex_none()
-                    .size(px(TASK_BOX))
-                    .mt(px((BODY_SIZE * BODY_LINE - TASK_BOX) / 2.0))
+                    .size(rem(TASK_BOX))
+                    .mt(rem((BODY_SIZE * BODY_LINE - TASK_BOX) / 2.0))
                     .rounded(px(4.0))
                     .border(px(1.5))
                     .items_center()
@@ -1584,8 +1584,8 @@ impl Cx {
                         .border_color(move || theme().primary)
                         .child(
                             text("✓")
-                                .text_size(px(11.0))
-                                .line_height(px(13.0))
+                                .text_size(rem(11.0))
+                                .line_height(rem(13.0))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(move || theme().primary_foreground),
                         )
@@ -1613,8 +1613,8 @@ impl Cx {
                     .absolute()
                     .top(px(0.0))
                     .end(relative(1.0))
-                    .w(px(marker_box))
-                    .pe(px(MARKER_GAP))
+                    .w(rem(marker_box))
+                    .pe(rem(MARKER_GAP))
                     .text_end()
                     .pointer_events(PointerEvents::None)
                     .text_color(move || theme().muted_foreground);
@@ -1626,7 +1626,7 @@ impl Cx {
         let content = view()
             .flex_col()
             .flex_1()
-            .gap(px(if loose { BLOCK_GAP } else { ITEM_GAP }))
+            .gap(rem(if loose { BLOCK_GAP } else { ITEM_GAP }))
             .when(done, |v| {
                 v.text_color(move || theme().muted_foreground)
                     .line_through()
@@ -1643,11 +1643,13 @@ impl Cx {
                 if terminal {
                     v
                 } else if task {
-                    v.gap(px(8.0)).ps(px(1.5))
+                    v.gap(rem(8.0)).ps(px(1.5))
                 } else {
                     match indent {
-                        ListIndent::Static(indent) => v.ps(px(indent)),
-                        ListIndent::Reactive(indent) => v.ps(move || px(indent.get())),
+                        ListIndent::Static(indent) => v.ps(rem(indent)),
+                        ListIndent::Reactive(indent) => {
+                            v.ps(move || Length::from(rem(indent.get())))
+                        }
                     }
                 }
             });
@@ -1786,8 +1788,8 @@ impl Cx {
                 vec![
                     view()
                         .flex_col()
-                        .gap(px(ITEM_GAP))
-                        .ps(px(list_indent(ordered, start, items.len())))
+                        .gap(rem(ITEM_GAP))
+                        .ps(rem(list_indent(ordered, start, items.len())))
                         .children(rows)
                         .child(probe)
                         .into_element(),
@@ -1846,8 +1848,8 @@ impl Cx {
         let icon = self
             .chrome(view())
             .flex_none()
-            .size(px(ALERT_ICON))
-            .mt(px((BODY_SIZE * BODY_LINE - ALERT_ICON) / 2.0))
+            .size(rem(ALERT_ICON))
+            .mt(rem((BODY_SIZE * BODY_LINE - ALERT_ICON) / 2.0))
             .rounded_full()
             .border(px(1.5))
             .border_color(tint)
@@ -1855,17 +1857,17 @@ impl Cx {
             .justify_center()
             .child(
                 text(glyph)
-                    .text_size(px(10.0))
-                    .line_height(px(12.0))
+                    .text_size(rem(10.0))
+                    .line_height(rem(12.0))
                     .font_weight(FontWeight::BOLD)
                     .text_color(tint),
             );
-        let column = view().flex_col().flex_1().gap(px(BLOCK_GAP));
+        let column = view().flex_col().flex_1().gap(rem(BLOCK_GAP));
         let row = view()
             .flex_row()
-            .gap(px(10.0))
-            .py(px(12.0))
-            .px(px(16.0))
+            .gap(rem(10.0))
+            .py(rem(12.0))
+            .px(rem(16.0))
             .rounded(px(8.0))
             .border_1()
             .border_color(move || tint().opacity(0.3))
@@ -2204,7 +2206,7 @@ impl Cx {
                 .into_element()
         } else {
             text(label.clone())
-                .text_size(px(11.0))
+                .text_size(rem(11.0))
                 .text_color(move || theme().muted_foreground)
                 .into_element()
         };
@@ -2216,9 +2218,9 @@ impl Cx {
         // pointer. Slop never takes a press from a neighbor's frame.
         let slop = px(if is_desktop() { 2.0 } else { 10.0 });
         view()
-            .min_w(px(24.0))
-            .h(px(24.0))
-            .px(px(5.0))
+            .min_w(rem(24.0))
+            .h(rem(24.0))
+            .px(rem(5.0))
             .rounded(px(6.0))
             .hit_slop(Edges::all(slop))
             .items_center()
@@ -2280,7 +2282,8 @@ impl Cx {
                 (column_floor(cells.clone()), column_width(cells))
             })
             .unzip();
-        let tracks = grid_tracks(&floors, &widths);
+        let min_width = rems(floors.iter().sum());
+        let tracks = move || grid_tracks(&floors, &widths, theme().font_size);
         let mut grid = Vec::with_capacity((columns + 1) * (last_row + 1));
         // Row 0 is the header's, when there is one.
         let headless = usize::from(table.head.is_empty());
@@ -2303,12 +2306,7 @@ impl Cx {
             self.chrome(view())
                 .child(r.render(format!("table:{key}"), table.clone()))
         });
-        self.grid_frame(
-            tracks,
-            Length::from(rems(floors.iter().sum())),
-            actions,
-            grid,
-        )
+        self.grid_frame(tracks, Length::from(min_width), actions, grid)
     }
 
     /// Keep the grid and the cells of completed Markdown rows mounted while
@@ -2403,7 +2401,8 @@ impl Cx {
                 view()
                     .grid()
                     .grid_template_columns(move || {
-                        floors.with(|f| widths.with(|w| grid_tracks(f, w)))
+                        let rem = theme().font_size;
+                        floors.with(|f| widths.with(|w| grid_tracks(f, w, rem)))
                     })
                     .child(rows)
             },
@@ -2578,8 +2577,8 @@ impl Cx {
             // Start and end lines: a span would replace the start.
             .col_start(i16::try_from(c + 1).unwrap_or(i16::MAX))
             .col_end(i16::try_from(c + 1 + span).unwrap_or(i16::MAX))
-            .py(px(8.0))
-            .px(px(12.0))
+            .py(rem(8.0))
+            .px(rem(12.0))
             .border_r_1()
             .border_b_1()
             .border_color(move || theme().border)
@@ -2615,8 +2614,8 @@ impl Cx {
     fn table_frame(&self, grid: View, actions: Option<View>) -> AnyElement {
         let table = view()
             .flex_col()
-            .text_size(px(TABLE_SIZE))
-            .line_height(px(TABLE_SIZE * TABLE_LINE));
+            .text_size(rem(TABLE_SIZE))
+            .line_height(rem(TABLE_SIZE * TABLE_LINE));
         self.part(table, Part::Table)
             .child(actions)
             .child(
@@ -2666,9 +2665,9 @@ impl Cx {
         let key = key.to_owned();
         let body = move || {
             cx.task.set(first_task);
-            cx.blocks(view().flex_col().gap(px(BLOCK_GAP)), &children, &key, tail)
+            cx.blocks(view().flex_col().gap(rem(BLOCK_GAP)), &children, &key, tail)
         };
-        self.part(view().flex_col().gap(px(ITEM_GAP * 2.0)), Part::Details)
+        self.part(view().flex_col().gap(rem(ITEM_GAP * 2.0)), Part::Details)
             .child(summary)
             .child(when(move || shown.get(), body))
             .into_element()
@@ -2685,7 +2684,7 @@ impl Cx {
         }
         let el = if !node.children.is_empty() {
             self.blocks(
-                view().flex_col().gap(px(BLOCK_GAP)),
+                view().flex_col().gap(rem(BLOCK_GAP)),
                 &node.children,
                 key,
                 tail,
@@ -2796,7 +2795,7 @@ impl Cx {
                 .into_element(),
             // As a browser's `smaller`: 13 of the body's 15.
             Inline::Small { content } => self
-                .part(self.span(content, key).text_size(px(13.0)), Part::Small)
+                .part(self.span(content, key).text_size(rem(13.0)), Part::Small)
                 .into_element(),
             Inline::Code { code } => self
                 .part(code_span(text(code.clone())), Part::Code)
@@ -3072,12 +3071,16 @@ impl Cx {
         let natural = move || natural.and_then(|size| size.get());
         // Until then: on its own nothing, or a square of the size it asks
         // for; in a line most of the line, or as tall as the line.
+        let blank_line = match flow {
+            ImageFlow::Block => 0.0,
+            ImageFlow::Inline(line) => untracked(|| scaled(line)),
+        };
         let (blank, blank_ratio) = match (flow, width) {
             (ImageFlow::Block, _) => (px(0.0), 1.0),
-            (ImageFlow::Inline(line), Some(ImageLength::Points(w))) if w > px(0.0) => {
-                (px(0.0), w / px(line))
+            (ImageFlow::Inline(_), Some(ImageLength::Points(w))) if w > px(0.0) => {
+                (px(0.0), w / px(blank_line))
             }
-            (ImageFlow::Inline(line), _) => (px(line * 0.75), 1.0),
+            (ImageFlow::Inline(_), _) => (px(blank_line * 0.75), 1.0),
         };
         let aspect = move || match natural() {
             Some(s) if s.width > px(0.0) && s.height > px(0.0) => s.width / s.height,
@@ -3126,9 +3129,9 @@ impl Cx {
                 // How far it moves down follows from the height it asks for.
                 // One narrowed to the text's width is lower than that and
                 // sits nearer to the bottom of its line, which is all its own.
-                let shift = move |height| inline_image_shift(height, line);
+                let shift = move |height| inline_image_shift(height, scaled(line));
                 let el = match (width, height) {
-                    (_, Some(ImageLength::Points(h))) => el.translate_y(shift(h)),
+                    (_, Some(ImageLength::Points(h))) => el.translate_y(move || shift(h)),
                     (Some(ImageLength::Points(w)), _) => {
                         el.translate_y(move || shift(w / aspect()))
                     }
@@ -3137,8 +3140,9 @@ impl Cx {
                     }
                     // As tall as it is laid out.
                     (Some(ImageLength::Fraction(_)), _) => {
-                        let tall = signal(px(line));
+                        let tall = signal(px(blank_line));
                         el.on_layout(move |b: &Bounds<Points>| {
+                            let line = untracked(|| scaled(line));
                             tall.set(b.size.height.min(px(line)));
                         })
                         .translate_y(move || shift(tall.get()))
@@ -3431,6 +3435,19 @@ fn mono_font() -> SharedString {
 
 /// The text's size.
 const BODY_SIZE: f32 = 15.0;
+
+/// `points` at the default base font size: text and the spacing around it
+/// follow the theme's (`Theme::font_size`).
+fn rem(points: f32) -> Rems {
+    rems(points / REM_SIZE.0)
+}
+
+/// `points` at the default base font size as they are at the theme's, for
+/// what is worked out in points (reading it subscribes).
+fn scaled(points: f32) -> f32 {
+    points * (theme().font_size / REM_SIZE)
+}
+
 /// The text's line height, a multiple of its size.
 const BODY_LINE: f32 = 1.7;
 /// The size of code.
@@ -3622,7 +3639,7 @@ fn regular_table_shape(block: &Block) -> Option<(usize, Vec<ColumnAlign>)> {
 /// again in a later layout round of the same commit) would move every
 /// column and re-place every cell of every row. These tracks change only
 /// when the estimates do.
-fn grid_tracks(floors: &[f32], widths: &[f32]) -> SharedString {
+fn grid_tracks(floors: &[f32], widths: &[f32], rem: Points) -> SharedString {
     if floors.is_empty() {
         return SharedString::from("");
     }
@@ -3636,8 +3653,7 @@ fn grid_tracks(floors: &[f32], widths: &[f32]) -> SharedString {
         .iter()
         .zip(widths)
         .map(|(f, w)| {
-            let floor =
-                (((*f * nsh_core::geometry::REM_SIZE.0 - share).max(0.0)) * 100.0).floor() / 100.0;
+            let floor = (((*f * rem.0 - share).max(0.0)) * 100.0).floor() / 100.0;
             format!("minmax({floor:.2}px, {:.2}fr)", w.max(*f).max(1.0))
         })
         .collect::<Vec<_>>()
@@ -4243,7 +4259,7 @@ mod tests {
         // Flexible shares, so measuring a cell again cannot move a column;
         // 1 pt is reserved across the floors for `TableGrid`'s left border.
         assert_eq!(
-            grid_tracks(&[10.0, 4.0], &[24.0, 0.5]),
+            grid_tracks(&[10.0, 4.0], &[24.0, 0.5], REM_SIZE),
             "minmax(159.50px, 24.00fr) minmax(63.50px, 4.00fr)"
         );
     }

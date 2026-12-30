@@ -1480,9 +1480,6 @@ pub(super) struct Components {
     specs: FxHashMap<&'static str, Arc<ComponentSpec>>,
     /// The design tokens drawn with.
     pub(super) tokens: Arc<Tokens>,
-    /// [`Tokens::base_font_scale`] of [`Self::tokens`], which the engine
-    /// reads on every commit.
-    base_font_scale: f32,
     /// The app's tokens (a UI set's defaults, `nsh.json`'s theme, a Rust
     /// app's root): drawn with while the embedding app sets none
     /// ([`Core::set_host_tokens`]).
@@ -1853,7 +1850,6 @@ impl Default for Components {
             registry: Registry::default(),
             specs: FxHashMap::default(),
             tokens: Arc::new(Tokens::default()),
-            base_font_scale: 1.0,
             app_tokens: Arc::new(Tokens::default()),
             host_tokens: None,
             instances: FxHashMap::default(),
@@ -2284,7 +2280,9 @@ impl<M: TextEngine> Core<M> {
     /// The app's design tokens; it is drawn with them unless the
     /// embedding app set its own ([`Core::set_host_tokens`]).
     pub fn set_tokens(&mut self, tokens: Tokens) {
-        self.components.app_tokens = Arc::new(tokens);
+        // As a theme without a base font size does in GPUI Kit.
+        self.components.app_tokens =
+            Arc::new(tokens).keeping_base_font_size(&self.components.app_tokens);
         self.tokens_changed();
     }
 
@@ -2488,15 +2486,6 @@ impl<M: TextEngine> Core<M> {
         &self.components.tokens
     }
 
-    /// How much larger than its default the theme's base font size is
-    /// (its `font-size` token over 16 points; 1.0 without one). The engine
-    /// draws the whole interface that much larger, times the embedding
-    /// app's UI scale ([`crate::platform::Environment::ui_scale`]).
-    #[doc(hidden)]
-    pub fn base_font_scale(&self) -> f32 {
-        self.components.base_font_scale
-    }
-
     /// The tokens drawn with now: a signal of the surface, so only the
     /// bindings that read them run again, and only when they changed.
     fn tokens_changed(&mut self) {
@@ -2511,7 +2500,6 @@ impl<M: TextEngine> Core<M> {
         }
         {
             let _entered = self.components.runtime.enter();
-            self.components.base_font_scale = tokens.base_font_scale();
             self.components.tokens = tokens;
             self.components
                 .runtime
@@ -2528,8 +2516,8 @@ impl<M: TextEngine> Core<M> {
             .tokens
             .font(crate::element::FONT_SANS)
             .map(|f| crate::style::FontFamily::new(f));
-        self.set_default_font(font);
         self.class_tokens_changed();
+        self.set_default_font(font);
     }
 
     /// Mounts a Rust app's root component as the content of the root view;
@@ -5367,7 +5355,10 @@ impl<M: TextEngine> Core<M> {
             && !style.is_bound()
             && user.is_none()
             && old.1.is_none()
-            && old.0.as_ref().is_some_and(|c| c.deps() == 0)
+            && old
+                .0
+                .as_ref()
+                .is_some_and(|c| c.deps() & !crate::tailwind::deps::REM == 0)
             && self.layout.grid().is_none()
             && let Ok(key) = self.key(id)
             && let Some(patch) = self.can_paint_patch(key, style, old_style)

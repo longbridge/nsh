@@ -2791,6 +2791,8 @@ pub enum LineHeight {
     /// A multiple of the element's own font size, which nested texts take
     /// as points (`"1.5em"`, `"150%"`).
     Em(f32),
+    /// Rems (`"1.25rem"`): multiples of the theme's base font size.
+    Rems(f32),
 }
 
 impl From<Points> for LineHeight {
@@ -2801,13 +2803,16 @@ impl From<Points> for LineHeight {
 
 impl From<crate::geometry::Rems> for LineHeight {
     fn from(rems: crate::geometry::Rems) -> Self {
-        LineHeight::Points(rems.to_points(crate::geometry::REM_SIZE))
+        LineHeight::Rems(rems.0)
     }
 }
 
 impl From<crate::geometry::AbsoluteLength> for LineHeight {
     fn from(length: crate::geometry::AbsoluteLength) -> Self {
-        LineHeight::Points(length.to_points(crate::geometry::REM_SIZE))
+        match length {
+            crate::geometry::AbsoluteLength::Points(p) => p.into(),
+            crate::geometry::AbsoluteLength::Rems(r) => r.into(),
+        }
     }
 }
 
@@ -2871,6 +2876,10 @@ pub enum PropertyValue {
     /// A value that writes `currentColor` inside it, parsed with a
     /// stand-in color, and its text, parsed again with the node's color.
     Deferred(Box<str>, Box<PropertyValue>),
+    /// A value written with lengths in `rem`: its text, parsed again at
+    /// the base font size when that is not the default, and its value at
+    /// the default.
+    Rem(Box<str>, Box<PropertyValue>),
     /// `borderStyle`, `outlineStyle`: the style and whether it hides the
     /// line (`none`).
     BorderStyle(BorderStyle, bool),
@@ -3030,7 +3039,7 @@ impl std::hash::Hash for PropertyValue {
             V::OptBool(b) => b.hash(state),
             V::Bool(b) => b.hash(state),
             V::Color(c) => c.hash(state),
-            V::Deferred(s, _) => s.hash(state),
+            V::Deferred(s, _) | V::Rem(s, _) => s.hash(state),
             V::BorderStyle(s, b) => (discriminant(s), b).hash(state),
             V::ObjectFit(f) => f.as_ref().map(discriminant).hash(state),
             V::ObjectPosition(p) => {
@@ -3041,8 +3050,10 @@ impl std::hash::Hash for PropertyValue {
             V::FontWeight(w) => w.hash(state),
             V::LineHeight(l) => {
                 discriminant(l).hash(state);
-                if let LineHeight::Points(Points(v)) | LineHeight::Multiple(v) | LineHeight::Em(v) =
-                    l
+                if let LineHeight::Points(Points(v))
+                | LineHeight::Multiple(v)
+                | LineHeight::Em(v)
+                | LineHeight::Rems(v) = l
                 {
                     OrderedFloat(*v).hash(state);
                 }
@@ -3132,6 +3143,17 @@ pub enum StyleDecl {
 }
 
 impl StyleDecl {
+    /// [`StyleDecl::apply`] at a base font size `rem_scale` times the
+    /// default: lengths in `rem` are that many times as long.
+    pub(crate) fn apply_at(&self, style: &mut Style, rem_scale: f32) -> Result<(), StyleError> {
+        match self {
+            StyleDecl::Set(key, PropertyValue::Rem(text, _)) if rem_scale != 1.0 => {
+                style.apply_value(*key, &key.parse_at(text, REM_SIZE * rem_scale)?)
+            }
+            decl => decl.apply(style),
+        }
+    }
+
     /// Applies the declaration to `style`.
     pub fn apply(&self, style: &mut Style) -> Result<(), StyleError> {
         match self {
@@ -3201,7 +3223,7 @@ impl StylePatch {
         if matches!(value, StyleValue::Null) && self.has_shorthand_of(key) {
             return Ok(());
         }
-        let parsed = key.parse_value(value)?;
+        let parsed = key.parse_kept(value)?;
         style.apply_value(key, &parsed)?;
         if key == StyleKey::Display && matches!(value, StyleValue::Str("flex")) {
             // A CSS flex container is a row unless a direction is set
@@ -3308,6 +3330,25 @@ impl StylePatch {
             // Declarations were checked when they were recorded.
             let _ = decl.apply(style);
         }
+    }
+
+    /// [`StylePatch::apply`] at a base font size `rem_scale` times the
+    /// default.
+    pub(crate) fn apply_at(&self, style: &mut Style, rem_scale: f32) {
+        if rem_scale == 1.0 {
+            return self.apply(style);
+        }
+        for decl in &self.decls {
+            let _ = decl.apply_at(style, rem_scale);
+        }
+    }
+
+    /// Whether a declaration has lengths in `rem`, which follow the base
+    /// font size.
+    pub(crate) fn reads_rem(&self) -> bool {
+        self.decls
+            .iter()
+            .any(|d| matches!(d, StyleDecl::Set(_, PropertyValue::Rem(..))))
     }
 
     /// Applies the values the style gives properties that nothing sets
@@ -3977,6 +4018,25 @@ impl StyleKey {
             StyleValue::Null => Ok(PropertyValue::Default),
             value => self.parse_inner(value),
         }
+    }
+
+    /// [`StyleKey::parse_value`] for a value a style keeps: one with
+    /// lengths in `rem` keeps its text, to follow the base font size.
+    pub(crate) fn parse_kept(self, value: StyleValue<'_>) -> Result<PropertyValue, StyleError> {
+        let parsed = self.parse_value(value)?;
+        Ok(match value {
+            StyleValue::Str(s)
+                if css::mentions_rem(s) && !matches!(parsed, PropertyValue::Deferred(..)) =>
+            {
+                PropertyValue::Rem(s.into(), Box::new(parsed))
+            }
+            _ => parsed,
+        })
+    }
+
+    /// [`PropertyValue::Rem`]'s `text` at the base font size `rem`.
+    pub(crate) fn parse_at(self, text: &str, rem: Points) -> Result<PropertyValue, StyleError> {
+        self.parse_inner(StyleValue::Str(&crate::tailwind::rem_lengths(text, rem.0)))
     }
 
     /// `n` as this property's value, as a number in a TSX style is
@@ -4952,6 +5012,7 @@ impl Style {
         }
         match value {
             V::Default => return self.apply_value(key, &key.default_value()),
+            V::Rem(_, value) => return self.apply_value(key, value),
             V::Deferred(text, probe) => {
                 self.apply_value(key, probe)?;
                 self.pending.current_values.push((key, text.clone()));
@@ -5249,6 +5310,7 @@ impl Style {
                     LineHeight::Points(p) => (Some(p), None, None),
                     LineHeight::Multiple(n) => (None, Some(n), None),
                     LineHeight::Em(n) => (None, None, Some(n)),
+                    LineHeight::Rems(n) => (Some(REM_SIZE * n), None, None),
                 };
             }
             (K::FontFamily, V::FontFamily(v)) => self.text.font_family = *v,

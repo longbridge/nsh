@@ -72,7 +72,7 @@ impl<M: TextEngine> Core<M> {
         if scale == self.ui_scale {
             return;
         }
-        let before = std::mem::replace(&mut self.ui_scale, scale);
+        self.ui_scale = scale;
         self.text_engine.set_scale(scale);
         self.mount
             .push(MountItem::Animation(AnimationOp::SetInputScale { scale }));
@@ -83,7 +83,7 @@ impl<M: TextEngine> Core<M> {
             }));
         }
         self.remount();
-        self.keep_scrolled(before / scale);
+        self.keep_scrolled();
         self.resend_window_lengths();
     }
 
@@ -94,47 +94,26 @@ impl<M: TextEngine> Core<M> {
 
     /// Scroll views keep their offsets in the app's points across a change
     /// of the scale: the content at their start stays there. Lists that
-    /// follow a target of a scroll command find it again themselves. The
-    /// app's own scroll commands of the turn come after, and win.
-    ///
-    /// An offset further before the content's start than the app's own
-    /// `contentInset` is one into the platform's inset (on iOS a view under
-    /// a large title rests at minus the bar's height), which the scale does
-    /// not change: that part keeps its place on the screen, `rescale` (the
-    /// scale before over the new one) times as many of the app's points.
-    fn keep_scrolled(&mut self, rescale: f32) {
-        let kept = |offset: f32, lead: Points| match offset + lead.0 {
-            beyond if beyond < 0.0 => beyond * rescale - lead.0,
-            _ => offset,
-        };
+    /// follow a target of a scroll command find it again themselves.
+    fn keep_scrolled(&mut self) {
         let scrolled: Vec<(NodeId, (f32, f32))> = self
             .nodes
-            .iter_mut()
+            .iter()
             .filter(|(_, n)| n.created && n.kind == Kind::Scroll)
             .filter(|(_, n)| !n.list.as_ref().is_some_and(|l| l.pinned()))
-            .filter_map(|(_, n)| {
-                let scroll = n.scroll.as_mut()?;
-                // The platform reports nothing where it does not move.
-                let inset = scroll.behavior.content_inset;
-                scroll.offset = (
-                    kept(scroll.offset.0, inset.left),
-                    kept(scroll.offset.1, inset.top),
-                );
-                Some((n.id, scroll.offset))
-            })
+            .filter_map(|(_, n)| Some((n.id, n.scroll.as_ref()?.offset)))
             .filter(|&(_, (x, y))| x != 0.0 || y != 0.0)
             .collect();
-        self.commands.splice(
-            0..0,
-            scrolled.into_iter().map(|(id, (x, y))| {
-                let to = Command::ScrollTo {
+        for (id, (x, y)) in scrolled {
+            self.commands.push((
+                id,
+                Command::ScrollTo {
                     x: Points(x),
                     y: Points(y),
                     animated: false,
-                };
-                (id, to)
-            }),
-        );
+                },
+            ));
+        }
     }
 
     /// Converts the batch about to leave the core to the platform's points

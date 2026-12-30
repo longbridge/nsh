@@ -25,6 +25,11 @@ pub struct Theme {
     pub(crate) spacing: f32,
     /// Points per `rem` (arbitrary values in `rem`).
     pub(crate) rem: f32,
+    /// The base font size over its default ([`crate::geometry::REM_SIZE`]):
+    /// what a length in `rem` and the steps Tailwind has in `rem` (spacing,
+    /// sizes, text, radii) are multiplied by, breakpoints and container
+    /// queries not.
+    pub(crate) rem_scale: f32,
     /// Flat color names: `red-500`, `black`, `brand`.
     pub(crate) colors: FxHashMap<Box<str>, Color>,
     /// Breakpoints (`sm:`), ascending.
@@ -358,6 +363,7 @@ impl Default for Theme {
         Theme {
             spacing: 0.25 * rem,
             rem,
+            rem_scale: 1.0,
             colors,
             breakpoints: vec![
                 ("sm".into(), 40.0 * rem, true),
@@ -747,6 +753,11 @@ impl Theme {
                 other => ignored.push(format!("unknown key `{other}`")),
             }
         }
+    }
+
+    /// Points per `rem` now: the theme's at the base font size.
+    pub(crate) fn rem_points(&self) -> f32 {
+        self.rem * self.rem_scale
     }
 
     /// A color by name (`red-500`, `brand`).

@@ -187,6 +187,8 @@ impl<M: TextEngine> Core<M> {
             self.fonts_changed();
         }
         if self.layout.set_grid(grid) {
+            // A terminal takes no base font size.
+            self.class_tokens_changed();
             self.dirty_overlays();
             self.needs_layout = true;
         }
