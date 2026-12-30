@@ -18975,25 +18975,16 @@ class Player {
   }
 
   /** Whether press target `press` is still eligible to complete a press:
-   * connected, live, enabled (on the target itself, matching `pickPress`),
-   * visible, and accepting pointer events along its ancestor chain. */
+   * in the tree, enabled (on the target itself, matching `pickPress`),
+   * visible, and accepting pointer events along its ancestor chain
+   * (`pointerEvents="none"` is `nsh-inert`). */
   canReleasePress(press) {
     const dom = press?._view ?? press;
     if (!dom || dom.isConnected === false) return false;
     if (press._props?.disabled || dom._props?.disabled) return false;
     if (dom.closest?.("[inert], .nsh-inert")) return false;
-    for (let v = dom; v && v !== this.root; v = v.parentElement ?? v.parentNode) {
-      if (v._removing || v._dying || v._removedFrom || v._leaving || v._popping) return false;
-      if (v.inert || v.hasAttribute?.("inert")) return false;
-      if (v._props?.pointerEvents === "none") return false;
-      if (v.hidden || v.classList?.contains("nsh-hidden") || v.classList?.contains("nsh-inert")
-          || (v._class && CLASSES.hidden.has(v._class))
-          || v.style?.visibility === "hidden" || v.style?.display === "none"
-          || v.style?.pointerEvents === "none") {
-        return false;
-      }
-    }
-    return true;
+    if (!(dom.checkVisibility?.({ visibilityProperty: true }) ?? true)) return false;
+    return !this.leavingTree(dom);
   }
 
   pressIn(p) {

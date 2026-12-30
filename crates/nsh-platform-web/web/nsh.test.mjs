@@ -16422,11 +16422,22 @@ test("pointerUp suppresses onPress and onLongPress when target becomes disabled,
           _tracked: 0,
           _class: null,
           isConnected: true,
-          parentElement: parent,
+          parentNode: parent,
           style: {},
           classList: { contains: (c) => classes.has(c), add: (c) => classes.add(c), remove: (c) => classes.delete(c) },
           getBoundingClientRect: () => ({ left: 100, top: 100, right: 200, bottom: 140 }),
-          closest: () => null,
+          // What the browser finds in the tree and in the computed styles.
+          closest() {
+            for (let v = this; v && v !== player.root; v = v.parentNode) if (v.inert || v._props.pointerEvents === "none") return v;
+            return null;
+          },
+          checkVisibility() {
+            for (let v = this; v && v !== player.root; v = v.parentNode) {
+              if (v.style.display === "none" || v.style.visibility === "hidden"
+                  || v.classList.contains("nsh-hidden") || CLASSES.hidden.has(v._class)) return false;
+            }
+            return true;
+          },
         };
       };
 
