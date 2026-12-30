@@ -16461,17 +16461,34 @@ test("pointerUp suppresses onPress and onLongPress when target becomes disabled,
 
       assert.deepEqual(runShort(() => {}), ["onPressIn", "onPressOut", "onPress"]);
       assert.deepEqual(runShort((b, c) => { b._props.pointerEvents = "box-none"; c._props.pointerEvents = "box-none"; }), ["onPressIn", "onPressOut", "onPress"]);
+      // Ancestor disabled (from the start or toggled mid-press) and ancestor `box-only`
+      // still complete the press, matching `pickPress` on `main`.
+      assert.deepEqual(runShort((_b, c) => { c._props.disabled = true; }), ["onPressIn", "onPressOut", "onPress"]);
+      assert.deepEqual(runCase((_b, c) => { c._props.disabled = true; }), ["onPressIn", "onLongPress", "onPressOut"]);
+      assert.deepEqual(runShort((_b, c) => { c._props.pointerEvents = "box-only"; }), ["onPressIn", "onPressOut", "onPress"]);
+      {
+        sent.length = 0;
+        const disabledParent = makeView(10, [], player.root);
+        disabledParent._props.disabled = true;
+        const childButton = makeView(11, ["onPressIn", "onPressOut", "onPress"], disabledParent);
+        player.viewOf = () => childButton;
+        player.ancestors = () => [childButton, disabledParent];
+        const e = { pointerId: 3, pointerType: "mouse", button: 0, buttons: 1, clientX: 150, clientY: 120, target: childButton };
+        player.pointerDown(e);
+        player.pointerUp({ ...e, buttons: 0 }, false);
+        assert.deepEqual(sent.map(([name]) => name), ["onPressIn", "onPressOut", "onPress"]);
+      }
 
-      // Any disabling, hiding, inerting, box-only ancestor, or detachment suppresses onPress and onLongPress, while still reporting onPressOut.
+      // Disabling the target itself, hiding, inerting, pointerEvents="none", or detachment
+      // suppresses onPress and onLongPress, while still reporting onPressOut.
       const suppressed = [
         ["self disabled", (b) => { b._props.disabled = true; }],
-        ["ancestor disabled", (_b, c) => { c._props.disabled = true; }],
         ["self nsh-hidden", (b) => { b.classList.add("nsh-hidden"); }],
         ["ancestor style hidden class", (_b, c) => { c._class = "nsh-test-hidden-cls"; }],
         ["ancestor visibility hidden", (_b, c) => { c.style.visibility = "hidden"; }],
         ["self display none", (b) => { b.style.display = "none"; }],
         ["self pointerEvents none", (b) => { b._props.pointerEvents = "none"; }],
-        ["ancestor pointerEvents box-only", (_b, c) => { c._props.pointerEvents = "box-only"; }],
+        ["ancestor pointerEvents none", (_b, c) => { c._props.pointerEvents = "none"; }],
         ["ancestor inert", (_b, c) => { c.inert = true; }],
         ["self detached", (b) => { b.isConnected = false; }],
         ["ancestor removing", (_b, c) => { c._removing = true; }],

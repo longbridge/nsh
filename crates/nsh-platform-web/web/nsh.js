@@ -18975,18 +18975,17 @@ class Player {
   }
 
   /** Whether press target `press` is still eligible to complete a press:
-   * connected, live, enabled, visible, and accepting pointer events along
-   * its ancestor chain (matching Linux `can_release_press`). */
+   * connected, live, enabled (on the target itself, matching `pickPress`),
+   * visible, and accepting pointer events along its ancestor chain. */
   canReleasePress(press) {
     const dom = press?._view ?? press;
     if (!dom || dom.isConnected === false) return false;
-    if (press._props?.disabled || dom.closest?.("[inert], .nsh-inert")) return false;
+    if (press._props?.disabled || dom._props?.disabled) return false;
+    if (dom.closest?.("[inert], .nsh-inert")) return false;
     for (let v = dom; v && v !== this.root; v = v.parentElement ?? v.parentNode) {
       if (v._removing || v._dying || v._removedFrom || v._leaving || v._popping) return false;
       if (v.inert || v.hasAttribute?.("inert")) return false;
-      const p = v._props;
-      if (p?.disabled || p?.pointerEvents === "none") return false;
-      if (v !== dom && p?.pointerEvents === "box-only") return false;
+      if (v._props?.pointerEvents === "none") return false;
       if (v.hidden || v.classList?.contains("nsh-hidden") || v.classList?.contains("nsh-inert")
           || (v._class && CLASSES.hidden.has(v._class))
           || v.style?.visibility === "hidden" || v.style?.display === "none"
