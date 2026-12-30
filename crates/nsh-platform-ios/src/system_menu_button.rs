@@ -37,7 +37,10 @@ use objc2_ui_kit::{
     UIScrollView, UITargetedPreview, UIView, UIWindow,
 };
 
-use crate::component::{ComponentContext, ComponentFactory, NativeComponent};
+use crate::{
+    component::{ComponentContext, ComponentFactory, NativeComponent},
+    surface::KeyboardHold,
+};
 
 /// One entry of the menu as the props give it (`ContextMenu`'s system menu
 /// reads the same items: `system_context_menu.rs`).
@@ -467,6 +470,8 @@ struct Shown {
     /// opening on: given to the button at once, UIKit closes the open
     /// menu's submenu.
     next: RefCell<Option<Retained<UIMenu>>>,
+    /// Keeps the button by its menu when the keyboard gets lower under it.
+    keyboard: Cell<Option<KeyboardHold>>,
 }
 
 define_class!(
@@ -580,6 +585,7 @@ define_class!(
             animator: Option<&ProtocolObject<dyn UIContextMenuInteractionAnimating>>,
         ) {
             self.ivars().up.set(true);
+            self.ivars().keyboard.set(Some(KeyboardHold::new(self.mtm())));
             // SAFETY: calling the superclass implementation (UIControl's
             // delegate method, declared for subclasses to override).
             let () = unsafe {
@@ -600,6 +606,11 @@ define_class!(
             animator: Option<&ProtocolObject<dyn UIContextMenuInteractionAnimating>>,
         ) {
             self.ivars().up.set(false);
+            // Until the menu is gone: the keyboard is whole again by then.
+            let keyboard = Cell::new(self.ivars().keyboard.take());
+            if let Some(animator) = animator {
+                animator.addCompletion(&RcBlock::new(move || drop(keyboard.take())));
+            }
             // SAFETY: as above.
             let () = unsafe {
                 msg_send![

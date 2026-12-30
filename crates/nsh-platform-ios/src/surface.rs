@@ -204,6 +204,9 @@ pub(crate) struct RootViewIvars {
     on_hot_failed: SharedHandler,
     /// Keyboard state and its published animation duration in milliseconds.
     keyboard: Cell<(Keyboard, f32)>,
+    /// Where the keyboard went while a menu held the published one
+    /// ([`KeyboardHold`]): published once the menu is gone.
+    held_keyboard: Cell<Option<Keyboard>>,
     /// The keyboard's end frame, in screen coordinates, as the last frame
     /// notification said (`None` once it hides): what stands in for the
     /// keyboard layout guide before iOS 26, and until a keyboard first shows
@@ -509,6 +512,7 @@ impl RootView {
             on_error: Arc::new(MainThreadBound::new(RefCell::new(None), mtm)),
             on_hot_failed: Arc::new(MainThreadBound::new(RefCell::new(None), mtm)),
             keyboard: Cell::new((Keyboard::Hidden, 250.0)),
+            held_keyboard: Cell::new(None),
             keyboard_frame: Cell::new(None),
             keyboard_guide_tracked: Cell::new(false),
             keyboard_marker: OnceCell::new(),
@@ -1258,7 +1262,9 @@ impl RootView {
     }
 
     fn reconcile_keyboard(&self) -> bool {
-        let (keyboard, duration) = self.ivars().keyboard.get();
+        let (published, duration) = self.ivars().keyboard.get();
+        // Where it is, though an open menu holds that back.
+        let keyboard = self.ivars().held_keyboard.get().unwrap_or(published);
         let now = objc2_quartz_core::CACurrentMediaTime();
         if keyboard.moving(now) {
             return false;
@@ -1270,8 +1276,9 @@ impl RootView {
                 self.safeAreaInsets().bottom,
             )
         });
-        if settled.inset() == keyboard.inset() {
+        if settled.inset() == published.inset() {
             self.ivars().keyboard.set((settled, duration));
+            self.ivars().held_keyboard.set(None);
             return false;
         }
         self.publish_keyboard(
@@ -1282,8 +1289,7 @@ impl RootView {
                 start: now,
                 marker: None,
             },
-        );
-        true
+        )
     }
 
     /// Where the docked keyboard's layout guide is, in the surface's bounds,
@@ -1322,7 +1328,35 @@ impl RootView {
         notified_guide(bounds, frame)
     }
 
-    fn publish_keyboard(&self, keyboard: Keyboard, motion: crate::mount::KeyboardMotion) {
+    /// Whether an open menu keeps the published keyboard as it is though it
+    /// went to the lower `to` ([`KeyboardHold`]).
+    fn holds_keyboard(&self, to: Keyboard) -> bool {
+        let ivars = self.ivars();
+        let holds = KeyboardHold::any() && to.inset() < ivars.keyboard.get().0.inset();
+        if ivars.held_keyboard.replace(holds.then_some(to)).is_none() && holds {
+            HELD_KEYBOARDS.with_borrow_mut(|roots| roots.push(Weak::new(self)));
+        }
+        holds
+    }
+
+    /// The last open menu is gone: publishes where the keyboard went
+    /// meanwhile, unless it came back.
+    fn release_keyboard(&self) {
+        if let Some(keyboard) = self.ivars().held_keyboard.take() {
+            let keyboard = match keyboard {
+                Keyboard::Hidden => Keyboard::Hidden,
+                moved => Keyboard::Shown(moved.inset()),
+            };
+            self.publish_keyboard(keyboard, crate::mount::KeyboardMotion::now(0.25));
+        }
+    }
+
+    /// Tells the app and the mounter where the keyboard is; false when an
+    /// open menu holds that back.
+    fn publish_keyboard(&self, keyboard: Keyboard, motion: crate::mount::KeyboardMotion) -> bool {
+        if self.holds_keyboard(keyboard) {
+            return false;
+        }
         // UIKit gives seconds; the environment holds milliseconds.
         self.ivars()
             .keyboard
@@ -1335,7 +1369,7 @@ impl RootView {
             .as_ref()
             .map(|r| r.mounter.clone())
         else {
-            return;
+            return true;
         };
         // Focusing an input while a batch is applied can post this
         // synchronously: then run it on the next main-queue turn.
@@ -1378,6 +1412,7 @@ impl RootView {
                 });
             });
         }
+        true
     }
 
     fn start(&self, mut app: App, viewport: Size<Points>) {
@@ -1554,6 +1589,45 @@ impl RootView {
         }
         for view in self.subviews() {
             view.removeFromSuperview();
+        }
+    }
+}
+
+thread_local! {
+    /// How many [`KeyboardHold`]s there are.
+    static KEYBOARD_HOLDS: Cell<usize> = const { Cell::new(0) };
+    /// The surfaces whose keyboard they hold.
+    static HELD_KEYBOARDS: RefCell<Vec<Weak<RootView>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// While it lives, a keyboard that gets lower stays as high as it was to the
+/// app: an open menu has one. UIKit takes the keyboard's suggestion bar away
+/// under a menu and brings it back after, and what is laid out above the
+/// keyboard, the menu's own button among it, would leave the menu and come
+/// back. The keyboard and the menu are the process's, so this counts for
+/// every surface.
+pub(crate) struct KeyboardHold(std::marker::PhantomData<*const ()>);
+
+impl KeyboardHold {
+    pub(crate) fn new(_: MainThreadMarker) -> Self {
+        KEYBOARD_HOLDS.set(KEYBOARD_HOLDS.get() + 1);
+        Self(std::marker::PhantomData)
+    }
+
+    fn any() -> bool {
+        KEYBOARD_HOLDS.get() > 0
+    }
+}
+
+impl Drop for KeyboardHold {
+    fn drop(&mut self) {
+        KEYBOARD_HOLDS.set(KEYBOARD_HOLDS.get() - 1);
+        if !Self::any() {
+            for root in HELD_KEYBOARDS.take() {
+                if let Some(root) = root.load() {
+                    root.release_keyboard();
+                }
+            }
         }
     }
 }
@@ -2359,6 +2433,62 @@ mod tests {
             assert_eq!(root.subviews().len(), 1);
             marker.removeFromSuperview();
         }
+    }
+
+    /// UIKit takes the suggestion bar off the keyboard under an open menu:
+    /// the app hears of it only if the bar is still away once the menu went.
+    #[test]
+    fn an_open_menu_keeps_the_keyboards_height() {
+        use nsh_core::prelude::*;
+
+        #[component]
+        fn EmptyApp() -> impl IntoElement {
+            view()
+        }
+
+        // SAFETY: the view lives on this test thread alone, in no window.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let app = nsh_engine::Root::of::<EmptyApp>().into();
+        let root = RootView::new(mtm, CGRect::ZERO, app, SurfaceOptions::default());
+        let moved = |to| root.publish_keyboard(to, crate::mount::KeyboardMotion::now(0.0));
+        let height = || root.ivars().keyboard.get().0.inset();
+        moved(Keyboard::Shown(335.0));
+
+        // Closed with the bar back already: nothing moves.
+        let menu = KeyboardHold::new(mtm);
+        assert!(!moved(Keyboard::Shown(308.0)));
+        assert_eq!(height(), 335.0);
+        assert!(moved(Keyboard::Shown(335.0)));
+        drop(menu);
+        assert_eq!(height(), 335.0);
+
+        // The keyboard went under the menu: the app hears so after it, and
+        // after the last one, when another opened as it closed.
+        let (menu, next) = (KeyboardHold::new(mtm), KeyboardHold::new(mtm));
+        moved(Keyboard::Shown(308.0));
+        moved(Keyboard::Hidden);
+        drop(menu);
+        assert_eq!(height(), 335.0);
+        drop(next);
+        assert_eq!(root.ivars().keyboard.get().0, Keyboard::Hidden);
+
+        // Gone for good under the menu: a resize does not bring it back.
+        moved(Keyboard::Shown(335.0));
+        let menu = KeyboardHold::new(mtm);
+        moved(Keyboard::Hidden);
+        root.ivars()
+            .keyboard_frame
+            .set(Some(rect(0.0, 508.0, 390.0, 336.0)));
+        assert!(!root.reconcile_keyboard());
+        assert_eq!(root.ivars().held_keyboard.get(), Some(Keyboard::Hidden));
+        drop(menu);
+        assert_eq!(height(), 0.0);
+
+        // A higher keyboard would cover what is above it: at once.
+        let menu = KeyboardHold::new(mtm);
+        assert!(moved(Keyboard::Shown(335.0)));
+        assert_eq!(height(), 335.0);
+        drop(menu);
     }
 
     #[test]
