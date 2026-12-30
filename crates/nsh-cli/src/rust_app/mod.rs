@@ -61,7 +61,7 @@ use std::{
     env, fs,
     path::{Path, PathBuf},
     process::Command,
-    sync::mpsc::RecvTimeoutError,
+    sync::mpsc::{Receiver, Sender, channel},
     time::Instant,
 };
 
@@ -255,6 +255,18 @@ pub(crate) fn current() -> Option<RustApp> {
     CURRENT.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
+/// The events of the app's Rust code while the command builds it
+/// ([`RustApp::watch_build`]).
+static BUILD_WATCH: std::sync::Mutex<Option<RustWatch>> = std::sync::Mutex::new(None);
+
+/// File events of the app's Rust code, from when this was made.
+pub(crate) struct RustWatch {
+    /// For what else the session watches: its events come in the same order.
+    pub(crate) sender: Sender<notify::Event>,
+    pub(crate) events: Receiver<notify::Event>,
+    pub(crate) watcher: notify::RecommendedWatcher,
+}
+
 /// Records that the development session starts again after a change
 /// ([`RESTARTED`]).
 pub(crate) fn set_restarted() {
@@ -434,12 +446,6 @@ impl RustApp {
         &self.crates
     }
 
-    /// The directories of the app's Rust code (watched in development): its
-    /// crates' and those of the local crates they depend on.
-    pub(crate) fn watched(&self) -> &[PathBuf] {
-        &self.watched
-    }
-
     /// Whether `path` is inside a directory `nsh.json`'s `"watch"` skips:
     /// its edits are not the app's.
     pub(crate) fn in_watch_ignore(&self, path: &Path) -> bool {
@@ -456,14 +462,39 @@ impl RustApp {
                 .any(|p| self.is_rust(p) && !self.in_watch_ignore(p))
     }
 
-    /// Watches the app's Rust code with `watcher`.
-    fn watch_with(&self, watcher: &mut impl notify::Watcher) -> anyhow::Result<()> {
+    /// Watches the app's Rust code from now on, before a build reads it: a
+    /// file changed after the compiler read it is then seen by the session
+    /// that starts with that build, or the wait after it failed.
+    pub(crate) fn watch_build(&self) -> anyhow::Result<()> {
+        let watch = self.new_watch()?;
+        *BUILD_WATCH.lock().unwrap_or_else(|e| e.into_inner()) = Some(watch);
+        Ok(())
+    }
+
+    /// The watch [`Self::watch_build`] started, or one that starts now.
+    pub(crate) fn take_watch(&self) -> anyhow::Result<RustWatch> {
+        let watch = BUILD_WATCH.lock().unwrap_or_else(|e| e.into_inner()).take();
+        watch.map_or_else(|| self.new_watch(), Ok)
+    }
+
+    fn new_watch(&self) -> anyhow::Result<RustWatch> {
+        let (sender, events) = channel();
+        let tx = sender.clone();
+        let mut watcher =
+            notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+                if let Ok(event) = event {
+                    let _ = tx.send(event);
+                }
+            })?;
         for dir in &self.watched {
-            watcher
-                .watch(dir, notify::RecursiveMode::Recursive)
+            notify::Watcher::watch(&mut watcher, dir, notify::RecursiveMode::Recursive)
                 .with_context(|| format!("watch {}", dir.display()))?;
         }
-        Ok(())
+        Ok(RustWatch {
+            sender,
+            events,
+            watcher,
+        })
     }
 
     /// Reports `error` (a build of the code just saved failed) and waits for
@@ -481,14 +512,7 @@ impl RustApp {
         &self,
         mut stop: impl FnMut() -> anyhow::Result<bool>,
     ) -> anyhow::Result<bool> {
-        let (tx, rx) = std::sync::mpsc::channel();
-        let mut watcher =
-            notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-                if let Ok(event) = event {
-                    let _ = tx.send(event);
-                }
-            })?;
-        self.watch_with(&mut watcher)?;
+        let watch = self.take_watch()?;
         let mut changes = Changes::default();
         loop {
             if ui::stop_requested() || stop()? {
@@ -497,12 +521,11 @@ impl RustApp {
             if changes.take_due(Instant::now()).is_some() {
                 return Ok(true);
             }
-            match rx.recv_timeout(changes.wait(Instant::now())) {
-                Ok(event) if self.is_change(&event) => changes.rust(Instant::now()),
-                Ok(_) | Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => {
-                    bail!("stopped watching the app's Rust code");
-                }
+            let Ok(event) = watch.events.recv_timeout(changes.wait(Instant::now())) else {
+                continue;
+            };
+            if self.is_change(&event) {
+                changes.rust(Instant::now());
             }
         }
     }

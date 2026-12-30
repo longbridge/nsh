@@ -1956,6 +1956,36 @@ fn a_watch_ignore_takes_its_events_out() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// A file saved while the app builds is a change for the wait after that
+/// build, which starts watching only then: the build may have read the file
+/// before the save.
+#[test]
+fn a_change_during_a_build_is_seen_after_it() {
+    let dir = std::env::temp_dir().join(format!("nsh-watch-build-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("native/src")).unwrap();
+    // FSEvents reports real paths.
+    let dir = std::fs::canonicalize(&dir).unwrap();
+    let native = dir.join("native");
+    let app = app(&dir, &[("app_native", native.clone())], None);
+    app.watch_build().unwrap();
+    std::fs::write(native.join("src/lib.rs"), "fn saved_during_the_build() {}").unwrap();
+    // The build goes on after the save.
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    assert!(
+        app.wait_for_change(|| Ok(std::time::Instant::now() > until))
+            .unwrap()
+    );
+    // Seen once: the next wait has nothing.
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    assert!(
+        !app.wait_for_change(|| Ok(std::time::Instant::now() > until))
+            .unwrap()
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// The app's Rust code keeps the web view, sound and media features by
 /// the names it spells; what it does not spell leaves them out.
 #[test]
