@@ -2053,7 +2053,10 @@ final class Mounter {
         int[] borderColors = {b.getInt(), b.getInt(), b.getInt(), b.getInt()};
         int borderStyle = b.getInt();
         float opacity = b.getFloat();
-        boolean overflow = b.getInt() != 0;
+        // `overflow`: 0 unset, 1 hidden, 2 explicit visible (`encode.rs`).
+        int overflowMode = b.getInt();
+        boolean overflow = overflowMode == 1;
+        boolean overflowVisible = overflowMode == 2;
         Dynamic d = new Dynamic();
         d.tx = b.getFloat();
         d.ty = b.getFloat();
@@ -2146,6 +2149,7 @@ final class Mounter {
         if (v instanceof Box) {
             // Interactive glass clips its content to its shape whatever `overflow` says, as on iOS and macOS.
             ((Box) v).setStyleClip(overflow || decor != null && decor.pressesGlass());
+            if (v instanceof ComponentBox) ((ComponentBox) v).setOverflowVisible(overflowVisible);
         } else if (v instanceof ScrollBox) {
             decor.clip(v, true);
         } else if (v instanceof TextBox || v instanceof InputBox) {
