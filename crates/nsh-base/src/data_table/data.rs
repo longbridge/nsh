@@ -202,6 +202,9 @@ fn write_number(n: f64, out: &mut String) {
     }
     if n.fract() == 0.0 && n.abs() < 1e15 {
         let _ = write!(out, "{}", n as i64);
+    } else if n.is_infinite() {
+        // Rust writes "inf".
+        out.push_str(if n > 0.0 { "Infinity" } else { "-Infinity" });
     } else {
         let _ = write!(out, "{n}");
     }
@@ -265,13 +268,9 @@ fn write_html_escaped(text: &str, breaks: bool, out: &mut String, limit: usize) 
 }
 
 fn format_number(n: f64) -> String {
-    if n.is_nan() {
-        String::new()
-    } else if n.fract() == 0.0 && n.abs() < 1e15 {
-        format!("{}", n as i64)
-    } else {
-        format!("{n}")
-    }
+    let mut out = String::new();
+    write_number(n, &mut out);
+    out
 }
 
 /// The rows of a table: columns of cells by field name and by position.
@@ -1064,6 +1063,8 @@ mod tests {
         assert_eq!(Cell::Number(3.0).text(), "3");
         assert_eq!(Cell::Number(-0.5).text(), "-0.5");
         assert_eq!(Cell::Number(f64::NAN).text(), "");
+        assert_eq!(Cell::Number(f64::INFINITY).text(), "Infinity");
+        assert_eq!(Cell::Number(f64::NEG_INFINITY).text(), "-Infinity");
         assert_eq!(Cell::Bool(true).text(), "true");
         assert_eq!(Cell::Empty.text(), "");
     }
