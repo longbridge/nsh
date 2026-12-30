@@ -258,6 +258,8 @@ mod video_controls;
 #[cfg(target_os = "macos")]
 mod web_background;
 #[cfg(target_os = "macos")]
+mod web_dialogs;
+#[cfg(target_os = "macos")]
 mod web_file_input;
 #[cfg(target_os = "macos")]
 mod web_focus;
@@ -421,6 +423,8 @@ fn main() {
             } else if std::env::var_os("NSH_FILE_PANELS_CHECK_ONLY").is_some() {
                 window_press::run();
                 file_panels::run();
+            } else if std::env::var_os("NSH_WEB_DIALOGS_CHECK_ONLY").is_some() {
+                web_dialogs::run();
             } else if std::env::var_os("NSH_WEB_FILE_INPUT_CHECK_ONLY").is_some() {
                 window_press::run();
                 web_file_input::run();
@@ -715,6 +719,7 @@ fn main() {
                 menu_copy::run();
                 editor_selection_copy::run();
                 file_panels::run();
+                web_dialogs::run();
                 web_file_input::run();
                 tray_owner::run();
                 tray_access::run();

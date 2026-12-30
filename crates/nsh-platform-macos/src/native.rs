@@ -67,7 +67,7 @@ use nsh_core::{
     webview::{WebViewOperation, WebViewRequest},
 };
 use nsh_engine::{Access, App, EngineControl};
-use nsh_platform_apple::{web_download, web_frame};
+use nsh_platform_apple::{web_dialog::WebDialog, web_download, web_frame};
 use objc2::{
     DefinedClass, Encode, Encoding, MainThreadMarker, MainThreadOnly, define_class, msg_send,
     rc::{Allocated, Retained},
@@ -1216,16 +1216,16 @@ fn apply_command(surface: &Rc<Surface>, view: &NshView, command: &Command) {
                     if let Command::Load(load) = command {
                         web.opened(&load.src);
                     }
-                    (w, web.handler.ivars().evaluations.clone())
+                    (w, web.handler.clone())
                 }),
                 _ => None,
             };
-            if let Some((web, evaluations)) = found {
+            if let Some((web, handler)) = found {
                 if matches!(
                     command,
                     Command::Reload | Command::GoBack | Command::GoForward | Command::Load(_)
                 ) {
-                    evaluations.navigated();
+                    handler.leave_page();
                 }
                 web_command(&web, command);
             }
@@ -2608,6 +2608,41 @@ define_class!(
             decide.call((if granted { 1 } else { 2 },));
         }
 
+        /// `alert()`: the page goes on once the user closed it.
+        #[unsafe(method(webView:runJavaScriptAlertPanelWithMessage:initiatedByFrame:completionHandler:))]
+        fn run_alert(
+            &self,
+            _web: &AnyObject,
+            message: &NSString,
+            frame: &AnyObject,
+            complete: &block2::Block<dyn Fn()>,
+        ) {
+            self.show_dialog(WebDialog::alert(complete), message, None, frame);
+        }
+
+        #[unsafe(method(webView:runJavaScriptConfirmPanelWithMessage:initiatedByFrame:completionHandler:))]
+        fn run_confirm(
+            &self,
+            _web: &AnyObject,
+            message: &NSString,
+            frame: &AnyObject,
+            complete: &block2::Block<dyn Fn(Bool)>,
+        ) {
+            self.show_dialog(WebDialog::confirm(complete), message, None, frame);
+        }
+
+        #[unsafe(method(webView:runJavaScriptTextInputPanelWithPrompt:defaultText:initiatedByFrame:completionHandler:))]
+        fn run_prompt(
+            &self,
+            _web: &AnyObject,
+            message: &NSString,
+            text: Option<&NSString>,
+            frame: &AnyObject,
+            complete: &block2::Block<dyn Fn(*mut NSString)>,
+        ) {
+            self.show_dialog(WebDialog::prompt(complete), message, text, frame);
+        }
+
         /// `<input type="file">`: the open panel, the files the user chose
         /// to the page. Without this method WebKit shows nothing.
         #[unsafe(method(webView:runOpenPanelWithParameters:initiatedByFrame:completionHandler:))]
@@ -2668,7 +2703,7 @@ define_class!(
 
         #[unsafe(method(webView:didStartProvisionalNavigation:))]
         fn did_start(&self, web: &AnyObject, navigation: Option<&AnyObject>) {
-            self.ivars().evaluations.navigated();
+            self.leave_page();
             self.ivars().loading.set(true);
             self.ivars().navigation.set(navigation.map(download_key));
             self.emit(EventKind::LoadStart, || navigation_state(web, true));
@@ -2677,8 +2712,15 @@ define_class!(
             });
         }
 
+        #[unsafe(method(webView:didCommitNavigation:))]
+        fn did_commit(&self, _web: &AnyObject, _navigation: Option<&AnyObject>) {
+            // The page left could still ask until now.
+            self.close_dialogs();
+        }
+
         #[unsafe(method(webViewWebContentProcessDidTerminate:))]
         fn process_terminated(&self, _web: &AnyObject) {
+            self.close_dialogs();
             self.ivars().evaluations.process_terminated();
             self.ivars().loading.set(false);
             // The app keeps running; the page comes back on its next reload.
@@ -2726,6 +2768,47 @@ define_class!(
 );
 
 impl WebHandler {
+    /// Shows a page's `dialog`; cancelled for a web view out of sight or that
+    /// the app took out.
+    fn show_dialog(
+        &self,
+        dialog: WebDialog,
+        message: &NSString,
+        text: Option<&NSString>,
+        frame: &AnyObject,
+    ) {
+        let emitter = &self.ivars().emitter;
+        let Some(request) = dialog.request(message, text, frame) else {
+            return;
+        };
+        let (Some(surface), Some(view)) = (emitter.surface.upgrade(), emitter.view.load()) else {
+            return;
+        };
+        // While a batch holds the mounter, its end closes the dialogs of what
+        // it took out.
+        let gone = NshView::from_ns(&view).is_none_or(|view| {
+            (surface.mounter.try_borrow()).is_ok_and(|mounter| !mounter.has(&view))
+        });
+        if gone {
+            return;
+        }
+        crate::system::show_web_dialog(&surface, emitter.id, &view, &request, dialog);
+    }
+
+    /// Takes the page's dialogs away, cancelled.
+    fn close_dialogs(&self) {
+        let emitter = &self.ivars().emitter;
+        if let Some(surface) = emitter.surface.upgrade() {
+            crate::system::close_web_dialogs(&surface, emitter.id);
+        }
+    }
+
+    /// Another page comes: what this one asked for ends.
+    fn leave_page(&self) {
+        self.close_dialogs();
+        self.ivars().evaluations.navigated();
+    }
+
     fn new(
         mtm: MainThreadMarker,
         emitter: Emitter,
@@ -3375,6 +3458,10 @@ impl WebHost {
                 *self.handler.ivars().app_page.borrow_mut() =
                     AppPage::shown(&p.source, &p.url_schemes);
                 self.handler.ivars().evaluations.navigated();
+                // Not in the batch, which holds the native views' state:
+                // AppKit moves the focus as a sheet ends.
+                let handler = self.handler.clone();
+                crate::surface::after_batch(move || handler.close_dialogs());
                 self.handler.ivars().loading.set(true);
             }
             match &p.source {
@@ -3420,6 +3507,7 @@ impl Drop for WebHost {
         // alive until WebKit confirms it stopped, so the core can clean
         // its staging directory afterwards.
         self.handler.cancel_downloads();
+        self.handler.close_dialogs();
         self.handler.ivars().evaluations.dispose();
         // SAFETY: breaks the cycle web view → content controller → handler
         // and stops the page.

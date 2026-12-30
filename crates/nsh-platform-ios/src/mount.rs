@@ -1858,6 +1858,8 @@ impl Mounter {
                         id,
                         self.control.clone(),
                         self.access.clone(),
+                        self.dialogs.clone(),
+                        &self.target,
                     ))),
                     ViewKind::Native => Native::Component(Box::new(
                         crate::component::ComponentHost::new(NshView::new(self.mtm)),
@@ -5801,6 +5803,7 @@ impl Mounter {
                     self.dirty_modals.push(id);
                 }
             }
+            crate::system::close_removed(&self.dialogs, |id| !self.in_tree(id));
         }
         // Taken along by a dismissal and hidden (or deleted) since: closed
         // once it ends.
@@ -5945,6 +5948,13 @@ impl Mounter {
             }
         }
         false
+    }
+
+    /// Whether the app still has the web view `id` that shows `web`: one it
+    /// took out may show on as its removal animates.
+    pub(crate) fn has_web(&self, id: NodeId, web: &UIView) -> bool {
+        matches!(self.slot(id).map(|s| &s.native), Some(Native::Web(host)) if host.shows(web))
+            && self.in_tree(id)
     }
 
     fn modal(&self, id: NodeId) -> Option<&ModalHost> {

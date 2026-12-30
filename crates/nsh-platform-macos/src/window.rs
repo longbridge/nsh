@@ -663,6 +663,14 @@ pub(crate) fn panel_window(surface: &Surface) -> Option<Retained<NSWindow>> {
     }
 }
 
+/// Whether `window` is on the user's desktop, if only behind others: neither
+/// closed, hidden nor minimized. A sheet begun on one that is not brings it
+/// back.
+pub(crate) fn in_place(window: &NSWindow) -> bool {
+    let sight = Sight::of(window, &NSApplication::sharedApplication(window.mtm()));
+    sight.shown && !sight.minimized
+}
+
 /// What the user sees of a window.
 #[derive(Debug, Clone, Copy)]
 struct Sight {
