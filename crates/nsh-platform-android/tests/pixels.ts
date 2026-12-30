@@ -26,9 +26,8 @@ function pngPixels(png: Uint8Array, last: (w: number) => number) {
   return { w, h, px, buf };
 }
 
-/** The color in the middle of each view, by its `testID`. The view that fills the window has the `testID` `root`. */
-export async function middles(app: App, ids: string[]) {
-  const at = ids.map((id) => app.layout("id:" + id)!).map((f) => ({ x: f.x + f.width / 2, y: f.y + f.height / 2 }));
+/** The colors at `at` in window points, from a fresh screenshot. */
+async function colorsAt(app: App, at: { x: number; y: number }[]) {
   const scale = (w: number) => w / app.layout("id:root")!.width;
   const { w, px, buf } = pngPixels(await app.screenshot(), (w) => Math.round(Math.max(...at.map((p) => p.y)) * scale(w)));
   const s = scale(w);
@@ -36,4 +35,16 @@ export async function middles(app: App, ids: string[]) {
     const i = (Math.round(y * s) * w + Math.round(x * s)) * px;
     return [buf[i], buf[i + 1], buf[i + 2]];
   });
+}
+
+/** The color at an offset from the top left of each view, by its `testID`. */
+export async function samples(app: App, specs: { id: string; dx: number; dy: number }[]) {
+  const frames = specs.map((spec) => app.layout("id:" + spec.id)!);
+  return colorsAt(app, specs.map((spec, i) => ({ x: frames[i].x + spec.dx, y: frames[i].y + spec.dy })));
+}
+
+/** The color in the middle of each view, by its `testID`. The view that fills the window has the `testID` `root`. */
+export async function middles(app: App, ids: string[]) {
+  const frames = ids.map((id) => app.layout("id:" + id)!);
+  return colorsAt(app, frames.map((f) => ({ x: f.x + f.width / 2, y: f.y + f.height / 2 })));
 }

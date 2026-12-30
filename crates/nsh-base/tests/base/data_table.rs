@@ -216,7 +216,7 @@ fn voiceover_reaches_the_cells_and_titles() {
 /// Android's host reads a row group that takes no pointer in the scroll
 /// view over it (`Box.rowsLayer`), so a screen reader reads the rows in view
 /// before it scrolls on; the box over them is then no element. Elsewhere
-/// the layers have no accessibility of their own.
+/// the rows' layer has no accessibility of its own.
 #[test]
 fn android_reads_the_rows_in_the_scroll_view_over_them() {
     for os in [Os::Android, Os::MacOs] {
@@ -238,8 +238,10 @@ fn android_reads_the_rows_in_the_scroll_view_over_them() {
                 let MountItem::ViewProps { props, .. } = item else {
                     continue;
                 };
-                if props.accessibility.role == AccessibilityRole::RowGroup {
-                    assert_eq!(props.pointer_events, PointerEvents::None);
+                // The desktops' hit layer is one too, which takes the pointer.
+                if props.accessibility.role == AccessibilityRole::RowGroup
+                    && props.pointer_events == PointerEvents::None
+                {
                     *into_groups.lock().unwrap() += 1;
                 }
                 if props.accessibility.accessible == Some(false) {
@@ -5146,4 +5148,85 @@ fn a_popup_a_cell_opens_takes_presses_beside_a_view_with_pointer_events_of_its_o
         app.press("id:inside").unwrap();
         app.wait_for("Pressed inside").unwrap();
     }
+}
+
+/// A named table sorted by its first column, both columns sortable.
+#[component]
+fn NamedSort() -> impl IntoElement {
+    let sortable = |key: &str, title: &str| {
+        let mut c = column(key);
+        c.title = Some(title.to_owned().into());
+        c.sortable = true;
+        c
+    };
+    let sort = signal(None::<DataTableSort>);
+    data_table()
+        .accessibility_label("Scores")
+        .h(px(200.0))
+        .columns(vec![sortable("name", "Name"), sortable("score", "Score")])
+        .data(
+            DataTableRows::new(2)
+                .texts("name", ["Ada", "Grace"])
+                .numbers("score", [91.0, 87.0]),
+        )
+        .sort(move || sort.get())
+        .on_sort_change(move |s: &Option<DataTableSort>| sort.set(s.clone()))
+}
+
+/// The label and the value of every node of `role` in the one grid there is,
+/// in tree order.
+fn said(app: &Headless, role: AccessibilityRole) -> Vec<(String, String)> {
+    let grid = app.screen().accessibility(Some("role:grid")).unwrap();
+    let mut rest = vec![grid.expect("the table")];
+    let mut found = Vec::new();
+    while let Some(node) = rest.pop() {
+        if node.role == Some(role) {
+            let value = node.value.clone().unwrap_or_default();
+            found.push((node.label.clone().unwrap_or_default(), value));
+        }
+        rest.extend(node.children.into_iter().rev());
+    }
+    found
+}
+
+/// The hit layer, the table's stop of Tab, is a row group with the table's
+/// name, in the one grid there is (#8659).
+#[test]
+fn the_hit_layer_is_a_row_group_with_the_tables_name() {
+    let mut app = desktop(EngineConfig::new(nsh_testing::windowed_root::<NamedSort>()));
+    app.wait_for("Ada").unwrap();
+    assert_eq!(app.screen().count("role:grid[Scores]"), Ok(1));
+    let groups = said(&app, AccessibilityRole::RowGroup);
+    assert_eq!(groups, [("Scores".to_owned(), String::new())]);
+}
+
+/// A sort button says its column and direction; the columns' handles, which
+/// only a pointer drags, say nothing (#8790).
+#[test]
+fn sort_buttons_say_their_column_and_direction_and_handles_nothing() {
+    let mut app = desktop(EngineConfig::new(nsh_testing::windowed_root::<NamedSort>()));
+    app.wait_for("Ada").unwrap();
+    app.wait_for("id:resize:name").unwrap();
+    assert!(said(&app, AccessibilityRole::Splitter).is_empty());
+    let titles = said(&app, AccessibilityRole::ColumnHeader);
+    let titles: Vec<_> = titles.iter().map(|(label, _)| label.as_str()).collect();
+    assert_eq!(titles, ["Name", "Score"], "without the button's name");
+    let expected = |direction: &str| {
+        vec![
+            ("Sort by Name".to_owned(), direction.to_owned()),
+            ("Sort by Score".to_owned(), String::new()),
+        ]
+    };
+    assert_eq!(said(&app, AccessibilityRole::Button), expected(""));
+    for direction in ["ascending", "descending"] {
+        app.press("id:sort:name").unwrap();
+        app.wait(std::time::Duration::from_millis(50)).unwrap();
+        assert_eq!(said(&app, AccessibilityRole::Button), expected(direction));
+    }
+    // The next column takes the direction from the first.
+    app.press("id:sort:score").unwrap();
+    app.wait(std::time::Duration::from_millis(50)).unwrap();
+    let moved = [("Sort by Name", ""), ("Sort by Score", "ascending")];
+    let moved = moved.map(|(label, value)| (label.to_owned(), value.to_owned()));
+    assert_eq!(said(&app, AccessibilityRole::Button), moved);
 }
