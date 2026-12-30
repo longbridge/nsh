@@ -4545,23 +4545,33 @@
 					if (typeof render !== "function") return;
 					return reactive.root((dispose) => {
 						const signal = typeof func === "function" ? reactive.signal(value) : void 0;
-						const holder = dom.rt.element(isInline ? "text" : "view");
-						dom.rt.prop(holder, "componentRender", `${prop}\x1f${key}`);
+						const newHolder = () => {
+							const holder = dom.rt.element(isInline ? "text" : "view");
+							dom.rt.prop(holder, "componentRender", `${prop}\x1f${key}`);
+							return holder;
+						};
+						const place = (holder, value) => {
+							dom.rt.append(current.node, holder);
+							let entries = current.renders.get(prop);
+							if (!entries) current.renders.set(prop, entries = /* @__PURE__ */ new Map());
+							entries.set(key, {
+								holder,
+								dispose,
+								value,
+								inline: isInline
+							});
+						};
+						const holder = newHolder();
 						try {
 							dom.rt.insert(holder, reactive.untracked(() => signal ? render(propsOf(signal)) : spread ? render(...value) : render(value)));
-							dom.rt.append(current.node, holder);
+							place(holder, signal);
 						} catch (error) {
 							dispose();
+							try {
+								place(newHolder());
+							} catch {}
 							throw error;
 						}
-						let entries = current.renders.get(prop);
-						if (!entries) current.renders.set(prop, entries = /* @__PURE__ */ new Map());
-						entries.set(key, {
-							holder,
-							dispose,
-							value: signal,
-							inline: isInline
-						});
 					});
 				}));
 			},
