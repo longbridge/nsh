@@ -5,6 +5,7 @@ mod check;
 mod check_json;
 #[cfg(unix)]
 mod git_hook;
+mod next_steps;
 #[cfg(unix)]
 mod nshm;
 #[cfg(unix)]
