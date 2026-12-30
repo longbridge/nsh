@@ -4369,7 +4369,7 @@ final class Mounter {
     }
 
     /** Whether {@code inner} is {@code outer} or inside it. */
-    private static boolean within(View inner, View outer) {
+    static boolean within(View inner, View outer) {
         for (Object at = inner; at instanceof View; at = ((View) at).getParent()) {
             if (at == outer) return true;
         }
@@ -4565,6 +4565,11 @@ final class Mounter {
                 break;
             }
             case 15: clearJsResponder(); break;
+            case 77:
+                if (v == null) break;
+                endPresses(v);
+                for (TouchTracker t : touchTrackers) t.endFeedback(v);
+                break;
             case 16: {
                 int start = b.getInt(), end = b.getInt();
                 if (v instanceof InputBox && !staleValues.contains(id)) ((InputBox) v).select(start, end);
@@ -6118,6 +6123,21 @@ final class Mounter {
     /** Scroll views an activated pan gate blocks. */
     private final java.util.ArrayList<ScrollBox> gatedScrolls = new java.util.ArrayList<>();
     private View activeGate;
+
+    /**
+     * A responder took the touches on {@code v} as they moved ({@code EndPresses}): the presses on it and inside it
+     * end without a press, as on the desktops.
+     */
+    private static void endPresses(View v) {
+        Pressable press = v instanceof TextBox ? ((TextBox) v).press
+                : v instanceof ImageBox ? ((ImageBox) v).press
+                : v instanceof InputBox ? ((InputBox) v).press : null;
+        if (press != null) press.cancel();
+        if (v instanceof Box) ((Box) v).cancelPress();
+        if (!(v instanceof ViewGroup)) return;
+        ViewGroup g = (ViewGroup) v;
+        for (int i = g.getChildCount() - 1; i >= 0; i--) endPresses(g.getChildAt(i));
+    }
 
     private void clearJsResponder() {
         for (ScrollBox s : blockedScrolls) s.jsBlocked = false;
