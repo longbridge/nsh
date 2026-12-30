@@ -1049,12 +1049,12 @@ impl Screen {
                 view.effects = style.effects.clone();
             }
             MountItem::ScrollBehavior { id, behavior } => {
-                let (start, _) = self.scroll_range(*id);
+                let was = self.scroll_room(*id);
                 if let Some(scroll) = self.scroll_mut(*id) {
                     scroll.locked = !behavior.enabled;
                     scroll.behavior = (**behavior).clone();
                 }
-                self.start_moved(*id, start);
+                self.room_changed(*id, was);
                 self.resized.push(*id);
             }
             MountItem::Events { id, events } => self.nodes.entry(*id).or_default().events = *events,
@@ -5179,6 +5179,15 @@ impl Screen {
         out
     }
 
+    /// The room scroll view `id` keeps around its content: its
+    /// `contentInset`, none in the browser host.
+    pub(crate) fn scroll_room(&self, id: NodeId) -> EdgeInsets {
+        match self.nodes.get(&id).and_then(|view| view.scroll.as_ref()) {
+            Some(scroll) if self.os != Some(Os::Web) => scroll.behavior.content_inset,
+            _ => EdgeInsets::default(),
+        }
+    }
+
     /// The first and last offsets scroll view `id` rests at along its axis:
     /// from the room `contentInset` keeps before its content to where the
     /// content's end and the room after it are in the frame (unbounded while
@@ -5190,45 +5199,42 @@ impl Screen {
         let Some(scroll) = &view.scroll else {
             return Default::default();
         };
-        let (inset, frame) = (scroll.behavior.content_inset, view.frame.size);
+        let (room, frame) = (self.scroll_room(id), view.frame.size);
         let (before, after, viewport, content) = if scroll.horizontal {
             let content = scroll.content.map(|c| c.width);
-            (inset.left, inset.right, frame.width, content)
+            (room.left, room.right, frame.width, content)
         } else {
             let content = scroll.content.map(|c| c.height);
-            (inset.top, inset.bottom, frame.height, content)
+            (room.top, room.bottom, frame.height, content)
         };
-        let (start, room) = match self.os {
-            // The browser host keeps none.
-            Some(Os::Web) => (Points::ZERO, Points::ZERO),
-            // Not `-before`: that is `-0` without a `contentInset`.
-            _ => (Points::ZERO - before, after),
-        };
-        let end = content.map_or(Points(f32::INFINITY), |c| c + room - viewport);
+        // Not `-before`: that is `-0` without a `contentInset`.
+        let start = Points::ZERO - before;
+        let end = content.map_or(Points(f32::INFINITY), |c| c + after - viewport);
         (start, end.max(start))
     }
 
-    /// Scroll view `id`'s `contentInset` changed, its first offset having
-    /// been `was`. One at its start stays there; any other, a pulled one
-    /// included, stays as far from it as it was, its content moving with the
-    /// room before it, or keeps its offset, as UIKit's do. The phones report
-    /// the new offset; the others tell it with the next scroll.
-    fn start_moved(&mut self, id: NodeId, was: Points) {
-        let (start, _) = self.scroll_range(id);
+    /// The room around scroll view `id`'s content changed, having been
+    /// `was`. A view at its start stays there, as every view is across its
+    /// axis; any other, a pulled one included, stays as far from it as it
+    /// was, its content moving with the room before it, or keeps its offset,
+    /// as UIKit's do. The phones report the new offset; the others tell it
+    /// with the next scroll.
+    fn room_changed(&mut self, id: NodeId, was: EdgeInsets) {
+        let room = self.scroll_room(id);
         let os = self.os;
-        let Some(scroll) = self.scroll_mut(id).filter(|_| start != was) else {
+        let Some(scroll) = self.scroll_mut(id) else {
             return;
         };
-        let at = if scroll.horizontal {
-            &mut scroll.x
-        } else {
-            &mut scroll.y
-        };
-        if os == Some(Os::Ios) && *at != was {
-            return;
+        let before = (scroll.x, scroll.y);
+        for (at, was, room) in [
+            (&mut scroll.x, was.left, room.left),
+            (&mut scroll.y, was.top, room.top),
+        ] {
+            if os != Some(Os::Ios) || *at == -was {
+                *at += was - room;
+            }
         }
-        *at += start - was;
-        if matches!(os, Some(Os::Ios | Os::Android)) {
+        if (scroll.x, scroll.y) != before && matches!(os, Some(Os::Ios | Os::Android)) {
             self.moved(id);
         }
     }

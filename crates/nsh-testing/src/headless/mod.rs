@@ -6107,7 +6107,7 @@ mod tests {
     }
 
     /// A card with room on both sides to be pushed into, and a list with
-    /// room above its rows that refreshes when pulled.
+    /// room above and beside its rows that refreshes when pulled.
     #[component]
     fn Insets() -> impl IntoElement {
         let (card, list) = (signal(0.0_f32), signal(0.0_f32));
@@ -6118,6 +6118,7 @@ mod tests {
             ..Default::default()
         };
         let above = nsh_core::EdgeInsets {
+            left: px(24.0),
             top: px(40.0),
             ..Default::default()
         };
@@ -6170,14 +6171,13 @@ mod tests {
             app.first_render().unwrap();
             app
         };
-        // How far below the top of its list the first row is.
+        // How far the first row is from the corner of its list.
         let first_row = |app: &Headless| {
-            let top = |selector: &str| match app.screen().view(&Selector::parse(selector).unwrap())
-            {
-                Pick::One(id) => app.screen().bounds_in_root(id).unwrap().top(),
+            let at = |selector: &str| match app.screen().view(&Selector::parse(selector).unwrap()) {
+                Pick::One(id) => app.screen().bounds_in_root(id).unwrap().origin,
                 _ => panic!("one {selector}"),
             };
-            top("Row 0") - top("id:list")
+            at("Row 0") - at("id:list")
         };
         for os in [Os::MacOs, Os::Ios, Os::Android] {
             let mut app = start(os);
@@ -6185,7 +6185,7 @@ mod tests {
             // count from.
             assert_eq!(offset(&app, "id:card"), px(-80.0), "{os:?}");
             assert_eq!(offset(&app, "id:list"), px(-40.0), "{os:?}");
-            assert_eq!(first_row(&app), px(40.0), "{os:?}");
+            assert_eq!(first_row(&app), point(px(24.0), px(40.0)), "{os:?}");
             app.scroll("id:card", px(80.0)).unwrap();
             app.wait_for("Card at 0").unwrap();
             app.scroll("id:card", px(1000.0)).unwrap();
@@ -6206,7 +6206,7 @@ mod tests {
         }
         // The browser host keeps no such room.
         let mut app = start(Os::Web);
-        assert_eq!(first_row(&app), Points::ZERO);
+        assert_eq!(first_row(&app), Point::default());
         let error = app.scroll("id:card", px(80.0)).unwrap_err();
         assert!(
             error.contains("cannot scroll by 80: it is at 0 of 0"),
