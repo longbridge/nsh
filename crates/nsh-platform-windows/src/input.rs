@@ -1332,8 +1332,9 @@ pub(crate) fn css_cursor(cursor: nsh_core::Cursor) -> Option<Cursor> {
         C::Grab => Cursor::Hand,
         C::Grabbing => Cursor::Move,
         C::NotAllowed => Cursor::NotAllowed,
-        // Nor zoom cursors.
-        C::ZoomIn | C::ZoomOut => Cursor::Crosshair,
+        // Nor zoom cursors: the hand says a press does something, where a
+        // crosshair would say to pick a point.
+        C::ZoomIn | C::ZoomOut => Cursor::Hand,
         // Nor single-arrow or barred resize cursors: each resize cursor
         // shows its axis's double arrow.
         C::ColResize | C::EwResize | C::EResize | C::WResize => Cursor::ResizeEw,
@@ -6148,6 +6149,8 @@ mod tests {
         assert_eq!(css_cursor(C::NwseResize), Some(Cursor::ResizeNwse));
         assert_eq!(css_cursor(C::NeswResize), Some(Cursor::ResizeNesw));
         assert_eq!(css_cursor(C::VerticalText), Some(Cursor::VerticalText));
+        assert_eq!(css_cursor(C::ZoomIn), Some(Cursor::Hand));
+        assert_eq!(css_cursor(C::ZoomOut), Some(Cursor::Hand));
     }
 
     #[test]
