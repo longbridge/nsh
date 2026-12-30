@@ -43,6 +43,11 @@ impl<K: Eq + Hash, V: Clone, const LIMIT: usize> Generations<K, V, LIMIT> {
         value
     }
 
+    /// Whether it holds the value of `key`.
+    pub fn contains(&self, key: &K) -> bool {
+        self.young.contains_key(key) || self.old.contains_key(key)
+    }
+
     /// Drops every value.
     pub fn clear(&mut self) {
         self.young.clear();

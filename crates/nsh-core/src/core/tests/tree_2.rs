@@ -3477,6 +3477,17 @@ fn retag_in_place_preserves_order_and_avoids_shifts() {
                 .collect();
             let expected_ids: Vec<NodeId> = (0..n).map(|i| 10 + i).collect();
             assert_eq!(child_ids, expected_ids);
+            // And in native order, each below a sibling already there.
+            let mut native: Vec<NodeId> = Vec::new();
+            for item in &batch.items {
+                if let MountItem::Insert { child, before, .. } = item {
+                    let at = before.map_or(native.len(), |b| {
+                        native.iter().position(|c| *c == b).expect("not there")
+                    });
+                    native.insert(at, *child);
+                }
+            }
+            assert_eq!(native, expected_ids, "order={order_kind}");
             let parent_layout = c.nodes[parent_key as usize].layout.unwrap();
             let layout_ids: Vec<NodeId> = c
                 .layout

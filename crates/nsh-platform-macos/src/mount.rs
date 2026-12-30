@@ -14,7 +14,11 @@ use nsh_core::{
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::{sight::Sights, surface::Surface, view::NshView};
+use crate::{
+    sight::Sights,
+    surface::Surface,
+    view::{Directions, NshView},
+};
 
 /// The views of a surface.
 pub(crate) struct Mounter {
@@ -234,6 +238,7 @@ fn item_keeps_selection_geometry(item: &MountItem) -> bool {
         item,
         MountItem::TrackStates { .. }
             | MountItem::ProjectStates { .. }
+            | MountItem::Directions(_)
             | MountItem::Events { .. }
             | MountItem::Image { .. }
             | MountItem::Refreshing { .. }
@@ -731,6 +736,7 @@ impl Mounter {
     /// The batch is applied.
     pub(crate) fn end_batch(&mut self, surface: &Rc<Surface>) {
         self.batching.set(false);
+        crate::transition::end_batch(surface, |p| self.views.get(&p.id()) == Some(p));
         self.report_moved_blurs(surface);
         self.unfocused.get_mut().clear();
         crate::view::CELL_IDS.with_borrow_mut(|ids| ids.clear());
@@ -885,6 +891,7 @@ impl Mounter {
                 match child.kind() {
                     ViewKind::Modal => return crate::navigation::present(surface, child),
                     ViewKind::HeaderItem => {
+                        crate::transition::moving(surface, child, Some(parent));
                         return crate::navigation::header_item(surface, parent, child);
                     }
                     ViewKind::InputAccessory => {
@@ -895,6 +902,7 @@ impl Mounter {
                 let before = before
                     .and_then(|b| self.views.get(&b))
                     .filter(|b| b.parent_view().as_ref() == Some(parent));
+                crate::transition::moving(surface, child, Some(parent));
                 // A move within the parent keeps the focus it holds.
                 if child.parent_view().as_ref() == Some(parent)
                     && child.restack_focused(parent, before)
@@ -927,7 +935,17 @@ impl Mounter {
                         self.unfocused.borrow_mut().push((focused, false));
                     }
                     // A removal animation detaches the view when it ends.
-                    if !crate::transition::removing(surface, view, self.layout_animation.as_ref()) {
+                    let animates = self.layout_animation.is_some() || surface.removals.any();
+                    if !(animates
+                        && crate::transition::removing(
+                            surface,
+                            view,
+                            self.layout_animation.as_ref(),
+                        ))
+                    {
+                        if animates {
+                            crate::transition::moving(surface, view, None);
+                        }
                         self.detach(surface, view);
                     }
                 }
@@ -947,18 +965,22 @@ impl Mounter {
                     // the subtree leaves the window with its root, in one
                     // `removeFromSuperview`, not one per view while still
                     // in the window. A modal or a header item is shown
-                    // elsewhere and its detach takes it down.
-                    let inside = !matches!(view.kind(), ViewKind::Modal | ViewKind::HeaderItem)
-                        && view
-                            .parent_view()
-                            .is_some_and(|p| self.deleting.contains(&p.id()));
+                    // elsewhere and its detach takes it down. One in a view
+                    // that animates out stays in it too, whatever the batch
+                    // deletes with it.
+                    let parent = (!matches!(view.kind(), ViewKind::Modal | ViewKind::HeaderItem))
+                        .then(|| view.parent_view())
+                        .flatten();
+                    let inside = (parent.as_ref()).is_some_and(|p| self.deleting.contains(&p.id()))
+                        || crate::transition::leaves_with_ancestor(surface, &view, parent, |p| {
+                            self.views.get(&p.id()) == Some(p)
+                        });
                     // Inside, it leaves with its root.
                     if !inside && let Some(focused) = crate::input::removed(surface, &view) {
                         self.unfocused.borrow_mut().push((focused, false));
                     }
                     if inside {
-                        // Its running layout animation ends with it.
-                        crate::transition::deleted(&view);
+                        crate::transition::deleted_inside(&view);
                     } else if !crate::transition::removing(
                         surface,
                         &view,
@@ -966,7 +988,7 @@ impl Mounter {
                     ) {
                         // No removal animation, which detaches the view
                         // when it ends.
-                        crate::transition::deleted(&view);
+                        crate::transition::deleted(surface, &view);
                         self.detach(surface, &view);
                     }
                     // After the detach: a dialog closing through its shader
@@ -1308,6 +1330,13 @@ impl Mounter {
                     crate::input::gestures(surface, view, *values);
                 }
             }
+            MountItem::Directions(directions) => {
+                for &(id, rtl, from_left) in directions {
+                    if let Some(view) = self.get(id) {
+                        view.state_mut().directions = Directions::new(rtl, from_left);
+                    }
+                }
+            }
             MountItem::ViewProps { id, props } => {
                 let Some(view) = self.get(*id) else { return };
                 let next =
@@ -1388,20 +1417,7 @@ impl Mounter {
 
     /// Takes `view` out of its parent (a modal is dismissed).
     pub(crate) fn detach(&self, surface: &Rc<Surface>, view: &NshView) {
-        match view.kind() {
-            ViewKind::Modal => return crate::navigation::dismiss(surface, view),
-            ViewKind::HeaderItem => return crate::navigation::header_item_removed(surface, view),
-            _ => {}
-        }
-        let parent = view.parent_view();
-        if view.has_parent() {
-            view.unparent();
-        }
-        if let Some(parent) = parent
-            && parent.kind() == ViewKind::Stack
-        {
-            crate::navigation::stack_changed(surface, &parent, None);
-        }
+        detach(surface, view);
     }
 
     fn command(&mut self, surface: &Rc<Surface>, id: NodeId, command: &Command) {
@@ -1693,6 +1709,24 @@ fn text_background_changed(old: &nsh_core::ViewStyle, new: &nsh_core::ViewStyle)
         Some((s.background_color, &e.background_images[..]))
     }
     clipped(old) != clipped(new)
+}
+
+/// [`Mounter::detach`].
+pub(crate) fn detach(surface: &Rc<Surface>, view: &NshView) {
+    match view.kind() {
+        ViewKind::Modal => return crate::navigation::dismiss(surface, view),
+        ViewKind::HeaderItem => return crate::navigation::header_item_removed(surface, view),
+        _ => {}
+    }
+    let parent = view.parent_view();
+    if view.has_parent() {
+        view.unparent();
+    }
+    if let Some(parent) = parent
+        && parent.kind() == ViewKind::Stack
+    {
+        crate::navigation::stack_changed(surface, &parent, None);
+    }
 }
 
 #[cfg(test)]

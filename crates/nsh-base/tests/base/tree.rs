@@ -25,8 +25,11 @@ use std::{
 
 use nsh_base::{TreeApi, TreeEntry, TreeItem, TreeItemPress, button, tree};
 use nsh_core::{
-    Command, EventKind, EventPayload, MountItem, NodeId, Size, ViewKind, element::Root,
-    platform::Os, prelude::*,
+    Command, EventKind, EventPayload, LayoutAnimation, LayoutTransition, MountItem, NodeId, Size,
+    ViewKind,
+    element::{Root, Spring},
+    platform::Os,
+    prelude::*,
 };
 use nsh_engine::EngineConfig;
 use nsh_testing::Headless;
@@ -1636,4 +1639,88 @@ fn focus_api_and_stray_focus_are_ignored_while_disabled() {
     app.idle(Duration::from_millis(50)).unwrap();
     assert_eq!(log(&app), "");
     see(&mut app, "selected:none");
+}
+
+/// A folder closed and opened again, its rows moved by the tree's reveal or
+/// by a layout animation of the app: the cells its children take back waited
+/// out of sight in between, and show them at their places at once, while the
+/// rows after them slide.
+#[test]
+fn rows_that_come_back_appear_at_their_places() {
+    #[derive(Clone, PartialEq, Props)]
+    struct FolderProps {
+        reveal: bool,
+    }
+
+    #[component]
+    fn Folder(props: FolderProps) -> impl IntoElement {
+        let reveal = props.reveal;
+        let open = signal(false);
+        tree()
+            .items(move || {
+                let children = (0..5).map(|i| TreeItem::new(format!("in{i}"), format!("in{i}")));
+                let after = (0..5).map(|i| TreeItem::new(format!("after{i}"), format!("after{i}")));
+                let folder = children.fold(TreeItem::new("folder", "folder"), TreeItem::child);
+                std::iter::once(folder).chain(after).collect::<Vec<_>>()
+            })
+            .reveal(reveal)
+            .expanded(move || Some(open.get().then(|| "folder".into()).into_iter().collect()))
+            .on_expanded_change(move |ids: &Vec<SharedString>| {
+                if !reveal {
+                    animate_layout(LayoutAnimation {
+                        update: Some(LayoutTransition::spring(Spring::new(180.0))),
+                        ..LayoutAnimation::default()
+                    });
+                }
+                open.set(!ids.is_empty());
+            })
+            .w(px(300.0))
+            .h(px(400.0))
+    }
+
+    #[derive(Default)]
+    struct Moves {
+        at: HashMap<NodeId, f32>,
+        slid: usize,
+        from_out_of_sight: usize,
+    }
+
+    for reveal in [true, false] {
+        let mut app = launch(nsh_testing::windowed_root_with::<Folder>(move || {
+            FolderProps { reveal }
+        }));
+        app.wait_for("role:treeitem[folder]").unwrap();
+        let moves = Arc::new(Mutex::new(Moves::default()));
+        let seen = moves.clone();
+        app.observe(move |_, batch| {
+            let moves = &mut *seen.lock().unwrap();
+            let mut animated = false;
+            for item in &batch.items {
+                match item {
+                    MountItem::LayoutAnimation(a) => animated = a.update.is_some(),
+                    MountItem::Frame { id, frame } => {
+                        let to = frame.origin.y.0;
+                        let from = moves.at.insert(*id, to);
+                        if animated && to >= 0.0 && from.is_some_and(|from| from != to) {
+                            moves.slid += 1;
+                            moves.from_out_of_sight += usize::from(from < Some(0.0));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+        for _ in 0..2 {
+            app.press("role:treeitem[folder]").unwrap();
+            app.wait_for("role:treeitem[in4]").unwrap();
+            single_press_pause(&mut app);
+            app.press("role:treeitem[folder]").unwrap();
+            app.wait_for_gone("role:treeitem[in4]", Duration::from_secs(5))
+                .unwrap();
+            single_press_pause(&mut app);
+        }
+        let moves = moves.lock().unwrap();
+        assert!(moves.slid > 0, "reveal {reveal}: the rows after it slide");
+        assert_eq!(moves.from_out_of_sight, 0, "reveal {reveal}");
+    }
 }

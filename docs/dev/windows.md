@@ -297,7 +297,11 @@ when the pixel scale changes.
   takes the keys it uses (they come as `VK_PROCESSKEY`), so a return that commits a composition submits nothing; one
   that comes anyway with a composition pending only completes it (`CPS_COMPLETE`), and the commit is reported as the
   IME's are. Escape is reported and goes on.
-  Characters come as `WM_CHAR`; control characters (Ctrl+Backspace's 0x7F, Return's `\r`, Tab) are dropped there.
+  `window/characters.rs` accepts UTF-16 code units from `WM_CHAR` and Unicode scalars from `WM_UNICHAR`.
+  A `UNICODE_NOCHAR` probe returns true without typing. The high half of a surrogate pair waits in the
+  receiving window only until its next character, native focus loss or an IME composition message.
+  Both halves must address the same live view or focused dialog input. Incomplete pairs are discarded.
+  Both paths use the same text handlers, which drop control characters (Ctrl+Backspace's 0x7F, Return's `\r`, Tab).
   Typing, editing keys, IME messages, edit-menu `Menu` / `Shift+F10`, keymap editing / composing checks, keyboard
   scroll suppression and caret activation all apply only to a focused field in the window receiving the input
   (`Surface::input_root`, or the IME message's window).
@@ -308,7 +312,8 @@ when the pixel scale changes.
   field, a focusable custom view (`keyboard::is_stop`), or an eligible visible inline text link (`TextLink::focus_stop`
   via `text::visible_link_stops`, immediately after its owning text view in document order, excluding links hidden or
   truncated away by `numberOfLines`) — (a scroll view's content as it is on screen,
-  `nsh_core::scroll::reading_order`: a list's recycled cells are not in their rows' order) within
+  `nsh_core::scroll::reading_order`: a list's recycled cells are not in their rows' order; from the right
+  where it is laid out right to left, `ViewProps::right_to_left`) within
   `navigation::focus_scope` (the newest dialog of the window the input is in, else the surface); a field's text is
   selected as in Windows' dialogs, a custom view reports its focus and scrolls into view, and a focused inline link
   scrolls its own box into view (`scroll::reveal_rect`), draws a rounded accent focus ring over its trimmed line
@@ -324,6 +329,15 @@ under non-Latin layouts (Cyrillic, Greek), so Ctrl+C is the same key on all of t
 `onKeyPress` reports what UIKit's does: the typed text (`"Enter"` for a line break, and for a return that submits),
 `"Backspace"` for a deletion (in an empty field too) and `"Escape"`. Pasted text (Ctrl+V, UI Automation's
 `SetValue`) and undone edits report nothing.
+
+RichEdit can report a selection change outside a window message, leaving it queued on `NOTES_LATER`.
+Before a right click, Shift+F10, the Menu key or UI Automation opens a field's context menu,
+NSH flushes the focused field's pending notifications in that window so `onContextMenu` sees the latest selection.
+
+Copy and Cut in an input or drawn alert field read the selected UTF-16 range through RichEdit's Text Object
+Model. NSH uses the story length to leave out the implicit final paragraph mark. If the range read fails
+or returns too little text, NSH takes the same slice from the full text. Cut deletes the selection only after
+the clipboard write succeeds.
 
 **App shortcuts** (`nsh`'s `keymap`, `keymap.rs`): `input::key` matches every key down against the mounted table
 (`Keymap::find`) right after the window's shortcuts (`Surface::shortcuts`: full screen, the dev host's reload) and
@@ -461,6 +475,17 @@ show without activating and nothing brings them to the foreground, so the keyboa
 in. The window that would have the keyboard is kept in `window.rs` ("Running in the background"): its fields show
 their caret, the agent's keys go to it, and `WindowState.focused` and `closeOnBlur` follow it. `lifecycle()` stays
 `inactive`.
+
+`nsh test` also passes `--display` (the display `nsh test --display` names, 1-based, else `secondary`) and
+`--keep-window-size` (`AppOptions::display`, `WindowDisplay`, `AppOptions::keep_size`). `Screens::resolve`
+(`window_state/screens.rs`) maps `WindowDisplay::Index` to the 0-based monitor list (primary at index `0`) and
+`WindowDisplay::Secondary` to the first non-primary monitor that does not overlap the primary monitor's bounds, falling
+back to the primary monitor when none exists. Both `place_main_window` (`app.rs`) and `<Window>` placement
+(`app_window.rs`) center windows without an explicit position, display, parent-centered dialog owner or restored
+placement on the resolved host display, using `place_at` (`PLACING` guard) so cross-DPI moves are not double-scaled by
+`WM_DPICHANGED`. With `keep_size`, `opening_rect_in`, `open_in_work_area`, `shell::set_content_size` and
+`WM_GETMINMAXINFO` (`ptMaxTrackSize`) preserve the requested content size even when it exceeds the target display's work
+area, keeping the top-left corner inside the work area when centering.
 
 ```sh
 target\debug\nsh test examples\gallery --target windows
@@ -763,11 +788,28 @@ measured and are not used: they bring back that latency (48 ms) for the same fra
   committed text goes to the field/IME), and a key the system sends to a hosted web view or a native component's
   window never reaches these events.
 - **Accessibility** (UI Automation): an input's Text pattern uses RichEdit's
-  displayed rows for point queries, visible ranges and bounding rectangles.
+  displayed rows for point queries, visible ranges, bounding rectangles and
+  `TextUnit_Line`. Character movement and expansion follow the same clusters
+  as `nsh_core::text_edit`. The input caches their boundaries on first use
+  with its UTF-16 snapshot. Range offsets and `GetText` limits stay in UTF-16
+  units. Case-insensitive `FindText` searches the requested range by Unicode
+  scalar using the system ICU's simple case folding. It keeps a prefix table
+  for the query and returns the original UTF-16 span, including the last
+  overlapping match for a backward search. Without ICU it falls back to
+  single-scalar lowercase mappings and treats both Greek sigmas alike.
+  Line movement and expansion query the current RichEdit
+  layout by UTF-16 offset and row number, including rows outside the viewport.
+  A caret or endpoint can reach the end of the text. A non-empty range stops
+  on the last row with text. Paragraphs and fields without a matching native
+  layout use hard breaks.
+  `ITextProvider2::GetCaretRange` returns a collapsed range at the active end
+  of the selection in a plain input or a drawn alert's field. RichEdit's
+  selection flags distinguish a backward selection from a forward one.
+  The field keeps its position when inactive. Secure inputs and editor
+  keyboard sinks do not advertise TextPattern2.
   `ScrollIntoView` scrolls ranges into view (top- or bottom-aligned) without
-  changing focus or selection.
-  Logical line navigation still follows paragraph breaks. Rectangles respect
-  the input and its clipping ancestors, without testing other windows for
+  changing focus or selection. Rectangles respect the input and its clipping
+  ancestors, without testing other windows for
   occlusion. A secure field exposes no text. An editor's keyboard sink exposes
   the editor document and selection, without geometry for the document.
   Alerts drawn by NSH (`AlertDialog` / action sheets in `system.rs`) are exposed
@@ -815,7 +857,10 @@ measured and are not used: they bring back that latency (48 ms) for the same fra
   with `Menu.popup`), nor on dialogs, panels, popups and overlays; an embedded surface (a child window) only shows context menus, its host owns the window. The
   dark menu bar relies on uxtheme's undocumented messages and ordinals (as Windows' own apps and Notepad++ do).
 - **Precision touchpads**: Windows sends its own inertia as more wheel deltas, so a glide cannot be stopped by
-  touching the pad.
+  touching the pad. Opening a drawn alert or action sheet ends the window's
+  touchpad gesture and Ctrl + wheel pinch and releases its wheel targets.
+  While the dialog shows, wheel messages to that window stay off the views
+  behind it. The next step after dismissal picks a target under the pointer.
 - **Packaged apps** are a directory with `<name>.exe` and a `.zip` (`embedding.md`); nothing is installed.
 
 ### Programmatic window frame and level
@@ -917,22 +962,56 @@ window. The embedding UI thread must initialize OLE, as for other embedded COM
 features (`OleInitialize`); the standalone runner already does so. Registration
 ends when the last destination disappears or the surface stops.
 
+The OLE destination uses its own window's root even during a nested input
+dispatch. A drawn alert or action sheet ends the hover in that window and
+blocks drops there until dismissal. The offer stays live so the next
+`DragOver` can enter again. If the source opens a dialog or the destination
+goes away during `GetData`, the drop is rejected.
+
 `DragEnter` reads and retains the `CF_HDROP` filename list (not file contents)
 for `onFileDragEnter`, keeping `QueryGetData` eligibility when `CF_HDROP` fails
 to render at entry and reporting no URL while `CF_HDROP` is offered (unless
-`CF_HDROP` yields no readable path and an inline image format is also offered).
-Moves between destinations reuse the retained offer. `onFileDragOver` and the
-drop's `modifiers` come from the callbacks' `grfKeyState` (`MK_ALT` shares its
-bit with the mouse messages' `MK_XBUTTON1`), the Windows key from
-`GetAsyncKeyState`. When `CF_HDROP` is not
-offered at entry, or yields no readable local file at drop, `DragEnter` and
-`Drop` check `UniformResourceLocatorW` (`CFSTR_INETURLW`, NUL-terminated
-UTF-16) with fallback to `UniformResourceLocator` (`CFSTR_INETURLA`,
-NUL-terminated ANSI), bounded to `MAX_URL_LEN` characters plus NUL. Local
-`file:` URLs (empty or `localhost` host only; remote UNC/SMB hosts are rejected)
-are canonicalized to absolute `file:` URIs and delivered in `uris` alongside
-`CF_HDROP` drags. When no readable local file is offered, encoded image formats
-(`PNG`, `image/png`, `JPEG`, `image/jpeg`, `image/gif`, `image/webp` over
+`CF_HDROP` yields no readable path and promised files or an inline image format
+are also offered). Moves between destinations reuse the retained offer.
+`onFileDragOver` and the drop's `modifiers` come from the callbacks'
+`grfKeyState` (`MK_ALT` shares its bit with the mouse messages' `MK_XBUTTON1`),
+the Windows key from `GetAsyncKeyState`. When `CF_HDROP` is not offered at
+entry, or yields no readable local file at drop, `DragEnter` and `Drop` check
+`UniformResourceLocatorW` (`CFSTR_INETURLW`, NUL-terminated UTF-16) with
+fallback to `UniformResourceLocator` (`CFSTR_INETURLA`, NUL-terminated ANSI),
+bounded to `MAX_URL_LEN` characters plus NUL. Local `file:` URLs (empty or
+`localhost` host only; remote UNC/SMB hosts are rejected) are canonicalized to
+absolute `file:` URIs and delivered in `uris` alongside `CF_HDROP` drags. When
+no readable local file is offered, OLE virtual/promised files advertised via
+`CFSTR_FILEDESCRIPTORW` (with `CFSTR_FILEDESCRIPTORA` fallback) and
+`CFSTR_FILECONTENTS` take precedence over inline images and web links:
+`DragEnter` probes descriptor and contents availability via `QueryGetData` only
+(checking `lindex` `0` and `-1` across `TYMED_ISTREAM`, `TYMED_HGLOBAL` and
+`TYMED_FILE`, never calling `GetData` for `CFSTR_FILECONTENTS`), reporting
+empty `uris` and `mimeTypes` on entry. When the drag also offers a valid web
+link (`http:`/`https:` via `UniformResourceLocatorW`/`A`), `DragEnter` and
+`Drop` inspect `CFSTR_FILEDESCRIPTORW`/`A` metadata (never `CFSTR_FILECONTENTS`)
+and ignore promised groups consisting solely of `.url` Internet Shortcuts (as
+Chromium/Edge attach to dragged links) so browser links continue arriving in
+`links` (and inline images paired with a `.url` shortcut still win over the
+link). On `Drop`, all COM reads (`IDataObject::GetData`, `IStream::Read`,
+`GlobalLock`/`GlobalUnlock`, `ReleaseStgMedium`) run synchronously on the UI
+thread (without `IDataObjectAsyncCapability`, so slow on-demand sources such as
+mail attachments or large archive entries keep the window blocked while their
+bytes are read): descriptors are bounds-checked against `GlobalSize` with
+checked arithmetic and capped at `FilePickRequest::new(true, 0).limit`,
+directory entries (`FD_ATTRIBUTES` with `FILE_ATTRIBUTE_DIRECTORY`) are
+skipped, `cFileName` is sanitized to a safe basename, single-item
+(`cItems == 1`) requests fall back from `lindex = 0` to `-1`, and a total drop
+budget of `MAX_PICKED_FILE_BYTES` (512 MiB) applies across all promised files
+in the drop (`FD_FILESIZE` exceeding the remaining budget records
+`PickedStatus::TooLarge` without requesting `CFSTR_FILECONTENTS`, and
+stream/`HGLOBAL`/`TYMED_FILE` reads enforce the remaining budget without
+unbounded copies before delivering `EventPayload::FileContents` via
+`finish_files`). If promised files are corrupt, empty/all-directories, or all
+fail to read, the drop falls back to inline image data, then to unreadable local
+URIs or a valid web link. For inline images, encoded image formats (`PNG`,
+`image/png`, `JPEG`, `image/jpeg`, `image/gif`, `image/webp` over
 `TYMED_HGLOBAL` or `TYMED_ISTREAM`) and `CF_DIBV5` / `CF_DIB` (`TYMED_HGLOBAL`,
 converted to PNG via WIC off the UI thread) are accepted and delivered in
 `files` as `EventPayload::FileContents`, bounded to `MAX_PICKED_FILE_BYTES`;
@@ -941,19 +1020,19 @@ availability (`QueryGetData`) for image formats without reading their data, and
 takes precedence over `http:`/`https:` web links filtered through
 `nsh_core::platform::web_link` (plain-text formats are ignored, and an
 unreadable or rejected URL does not accept the drag). When an inline image
-format cannot be decoded on drop, a valid web link on the same drag is used as
-a fallback. An unreadable single-file `CF_HDROP` or `file:` URL paired with
-inline image data names the dropped image after that file's stem; otherwise it
-is named `image-1.<ext>`. Normal drags with readable files and no image format
-do not probe disk. NSH does not read `FILEDESCRIPTOR`/`FILECONTENTS` on Windows.
-Enter and over callbacks convert screen pixels to client points and use
-retained view hit testing, stopping at a modal root. Eligible targets
-advertise Copy. Drop releases every storage medium with `ReleaseStgMedium`;
-local-only drags keep `EventPayload::FileDrop` / `EventPayload::FileDropAt`,
-while drags with links or image contents send `EventPayload::FileContents` (with
-`pagePosition` on drop). Leave, drop, disablement and deletion clear the active
-destination. Applications decide what to do with the URLs or image bytes;
-receiving a drop does not itself open or transfer a file.
+format cannot be decoded or converted to PNG on drop, unreadable local URIs or a
+valid web link on the same drag are preserved as fallbacks. An unreadable
+single-file `CF_HDROP` or `file:` URL paired with inline image data names the
+dropped image after that file's stem; otherwise it is named `image-1.<ext>`.
+Normal drags with readable files and no promised or image format do not probe
+disk. Enter and over callbacks convert screen pixels to client points and use
+retained view hit testing, stopping at a modal root. Eligible targets advertise
+Copy. Drop releases every storage medium with `ReleaseStgMedium`; local-only
+drags keep `EventPayload::FileDrop` / `EventPayload::FileDropAt`, while drags
+with promised files, links or image contents send `EventPayload::FileContents`
+(with `pagePosition` on drop). Leave, drop, disablement and deletion clear the
+active destination. Applications decide what to do with the URLs or dropped file
+bytes; receiving a drop does not itself open or transfer a file.
 
 This implementation still needs compilation and Explorer drag verification on
 Windows, including target switching, cancellation, modal isolation, directories

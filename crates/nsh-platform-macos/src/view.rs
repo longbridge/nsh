@@ -57,8 +57,8 @@ use objc2::{
 use objc2_app_kit::{
     NSAccessibility, NSAccessibilityUnignoredChildren, NSApplication, NSDragOperation,
     NSDraggingDestination, NSDraggingInfo, NSEvent, NSEventType, NSResponder, NSTextInputClient,
-    NSTextInputContext, NSTrackingArea, NSTrackingAreaOptions, NSView,
-    NSViewLayerContentsRedrawPolicy, NSWindowOrderingMode,
+    NSTextInputContext, NSTrackingArea, NSTrackingAreaOptions, NSUserInterfaceLayoutDirection,
+    NSView, NSViewLayerContentsRedrawPolicy, NSWindowOrderingMode,
 };
 use objc2_core_foundation::{CGAffineTransform, CGFloat, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::CGContext;
@@ -160,6 +160,35 @@ static DEFAULT_PROPS: LazyLock<ViewProps> = LazyLock::new(ViewProps::default);
 /// native animation targets the view.
 static DEFAULT_ANIM: LazyLock<AnimValues> = LazyLock::new(AnimValues::default);
 
+/// What `MountItem::Directions` says of a view, in one byte: every view has it.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Directions(u8);
+
+impl Directions {
+    const SAYS: u8 = 1;
+    const RIGHT_TO_LEFT: u8 = 1 << 1;
+    const FROM_LEFT: u8 = 1 << 2;
+
+    pub(crate) fn new(right_to_left: Option<bool>, from_left: bool) -> Self {
+        let laid_out = match right_to_left {
+            None => 0,
+            Some(false) => Self::SAYS,
+            Some(true) => Self::SAYS | Self::RIGHT_TO_LEFT,
+        };
+        Self(laid_out | if from_left { Self::FROM_LEFT } else { 0 })
+    }
+
+    /// Which way the view is laid out, where it says so.
+    pub(crate) fn right_to_left(self) -> Option<bool> {
+        (self.0 & Self::SAYS != 0).then_some(self.0 & Self::RIGHT_TO_LEFT != 0)
+    }
+
+    /// Its children go from the left all the same.
+    pub(crate) fn children_from_left(self) -> bool {
+        self.0 & Self::FROM_LEFT != 0
+    }
+}
+
 /// Everything the mounter set on one view.
 ///
 /// Every view allocates one inside its AppKit `NshView`, so optional or
@@ -181,6 +210,9 @@ pub(crate) struct ViewState {
     pub(crate) events: EventMask,
     /// Touch, accessibility and test properties (`None` while default).
     pub(crate) props: Option<Box<ViewProps>>,
+    /// Which way it is laid out (`MountItem::Directions`): Tab goes by it
+    /// (`text_input::sorting_direction`).
+    pub(crate) directions: Directions,
     /// States to report (`TrackStates`), and the current ones.
     pub(crate) tracked: u16,
     /// Current interaction states (pressed, hovered, focused).
@@ -224,6 +256,9 @@ pub(crate) struct ViewState {
     pub(crate) overflow: Option<Box<Bounds<Points>>>,
     /// Running layout / style transitions and keyframes.
     pub(crate) live: Option<Box<crate::transition::Live>>,
+    /// The number of what it leaves the tree with, or of when it was found
+    /// not to leave ([`crate::transition::Removals`]).
+    pub(crate) leaves_with: std::cell::Cell<u32>,
     /// The layers decoration added ([`crate::decor`]), allocated on first use.
     pub(crate) decor: Option<Box<crate::decor::Decor>>,
     /// What accessibility last gave AppKit, allocated on first use.
@@ -245,6 +280,7 @@ impl ViewState {
             anim: None,
             events: EventMask::default(),
             props: None,
+            directions: Directions::default(),
             tracked: 0,
             states: 0,
             shift: (0.0, 0.0),
@@ -260,6 +296,7 @@ impl ViewState {
             natives: None,
             overflow: None,
             live: None,
+            leaves_with: Default::default(),
             decor: None,
             access: None,
         }
@@ -1183,6 +1220,14 @@ define_class!(
             true
         }
 
+        #[unsafe(method(userInterfaceLayoutDirection))]
+        fn user_interface_layout_direction(&self) -> NSUserInterfaceLayoutDirection {
+            crate::text_input::sorting_direction(self).unwrap_or_else(|| {
+                // SAFETY: NSView's own getter, on the main thread.
+                unsafe { msg_send![super(self), userInterfaceLayoutDirection] }
+            })
+        }
+
         #[unsafe(method(wantsUpdateLayer))]
         fn wants_update_layer(&self) -> bool {
             // Text and canvas content is drawn in a layer of its own
@@ -1341,10 +1386,17 @@ define_class!(
             // where `input::enter` or `window::blocked`'s beep must not run, while
             // views in a window under a modal dialog still refuse first responder.
             let view = NshView(self.retain());
-            (self.is_window_root() || crate::input::is_key_stop(&view))
+            let root = self.is_window_root();
+            (root || crate::input::is_key_stop(&view))
                 && self
                     .root_surface(Self::unblocked_content_surface)
-                    .is_some_and(|s| !(crate::text_input::editing(&s) && clicking(self.mtm())))
+                    .is_some_and(|s| {
+                        !(crate::text_input::editing(&s) && clicking(self.mtm()))
+                            && !(root
+                                && arriving_press(self.mtm()).is_some_and(|event| {
+                                    crate::input::press_keeps_focus(&s, &view, &event)
+                                }))
+                    })
         }
 
         #[unsafe(method(becomeFirstResponder))]
@@ -2706,6 +2758,9 @@ impl ViewObj {
     }
 
     fn pointer(&self, event: &NSEvent) {
+        if is_mouse_down(event) {
+            ARRIVED.set(event.timestamp());
+        }
         #[cfg(feature = "dev")]
         {
             let surface = self.surface().or_else(|| self.ivars().upgrade_window());
@@ -2793,6 +2848,14 @@ define_class!(
         #[unsafe(method(isFlipped))]
         fn is_flipped(&self) -> bool {
             true
+        }
+
+        #[unsafe(method(userInterfaceLayoutDirection))]
+        fn user_interface_layout_direction(&self) -> NSUserInterfaceLayoutDirection {
+            crate::text_input::sorting_direction(self).unwrap_or_else(|| {
+                // SAFETY: NSView's own getter, on the main thread.
+                unsafe { msg_send![super(self), userInterfaceLayoutDirection] }
+            })
         }
 
         #[unsafe(method(wantsUpdateLayer))]
@@ -3184,6 +3247,28 @@ fn clicking(mtm: MainThreadMarker) -> bool {
                     | NSEventType::OtherMouseDown
             )
         })
+}
+
+fn is_mouse_down(event: &NSEvent) -> bool {
+    matches!(
+        event.r#type(),
+        NSEventType::LeftMouseDown | NSEventType::RightMouseDown | NSEventType::OtherMouseDown
+    )
+}
+
+thread_local! {
+    /// When the last press a view of ours was handed happened.
+    static ARRIVED: Cell<f64> = const { Cell::new(-1.0) };
+}
+
+/// The mouse press AppKit handles and has not handed to a view yet. It stays
+/// the application's current event afterwards, while windows are drawn and
+/// the app moves the focus.
+fn arriving_press(mtm: MainThreadMarker) -> Option<Retained<NSEvent>> {
+    SCRIPTED
+        .with_borrow(|e| e.clone())
+        .or_else(|| objc2_app_kit::NSApplication::sharedApplication(mtm).currentEvent())
+        .filter(|e| is_mouse_down(e) && e.timestamp() != ARRIVED.get())
 }
 
 /// Whether the event AppKit handles (or the test agent hands the window)
@@ -4461,6 +4546,9 @@ impl NshView {
                         b.removeFromSuperlayer();
                     });
                     self.ivars().box_paint.take();
+                    // The box drew what changed since: its view's layer has
+                    // the background from before it was a leaf.
+                    crate::decor::apply_after_leaf(self);
                 }
                 return;
             }
@@ -5065,6 +5153,18 @@ impl NshView {
         }
     }
 
+    /// The view's bounds, in its own coordinates: [`NshView::view_frame`]'s
+    /// size for a leaf layer, whose `NSView` is never sized, and AppKit's
+    /// for a real `NSView`.
+    #[cfg(feature = "dev")]
+    pub(crate) fn view_bounds(&self) -> NSRect {
+        if self.is_leaf_layer() {
+            NSRect::new(NSPoint::ZERO, self.view_frame().size)
+        } else {
+            self.ns().bounds()
+        }
+    }
+
     /// Places the view at its frame (with its parent's mirroring and its
     /// shift) and sets its layer's transform, opacity and visibility.
     pub(crate) fn place(&self) {
@@ -5328,8 +5428,13 @@ impl NshView {
             last: id,
             inside: true,
         });
-        if was.last != id && was.last != NodeId::MAX {
-            crate::access::moved();
+        if was.last != id {
+            if was.last != NodeId::MAX {
+                crate::access::moved();
+            }
+            if self.state().leaves_with.get() != 0 {
+                crate::transition::moved_elsewhere();
+            }
         }
     }
 
@@ -6973,6 +7078,22 @@ mod tests {
     }
 
     #[test]
+    fn directions_say_what_they_were_made_of() {
+        for right_to_left in [None, Some(false), Some(true)] {
+            for from_left in [false, true] {
+                let directions = Directions::new(right_to_left, from_left);
+                assert_eq!(directions.right_to_left(), right_to_left);
+                assert_eq!(directions.children_from_left(), from_left);
+            }
+        }
+        let none = Directions::default();
+        assert_eq!(
+            (none.right_to_left(), none.children_from_left()),
+            (None, false)
+        );
+    }
+
+    #[test]
     fn view_state_and_ivars_stay_compact() {
         use std::mem::size_of;
 
@@ -7084,6 +7205,37 @@ mod tests {
         assert!(text.ivars().content.borrow().is_none());
         text.recycle(&mut spare, 0);
         assert!(spare.is_empty(), "no more than the limit");
+    }
+
+    #[test]
+    fn a_leaf_that_is_a_view_again_shows_the_background_it_got_meanwhile() {
+        // SAFETY: the views are in no window, and this test alone uses them.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let shown = |v: &NshView| {
+            let color = v.ns().layer().and_then(|l| l.backgroundColor());
+            color.expect("a background")
+        };
+        let background = |v: &NshView, color: nsh_core::Color| {
+            v.state_mut().style_box_mut().background_color = color;
+        };
+        let parent = NshView::new(mtm, 1, ViewKind::View);
+        // Made with a layer, as one that heard a press once.
+        let cell = NshView::new(mtm, 2, ViewKind::View);
+        background(&cell, nsh_core::Color::rgba(255, 0, 0, 255));
+        cell.restyle();
+        let red = shown(&cell);
+        cell.insert_before(&parent, None);
+        assert!(cell.is_leaf_layer());
+        background(&cell, nsh_core::Color::rgba(0, 0, 255, 255));
+        assert!(cell.apply_leaf_bg(), "its box alone is painted");
+
+        parent.materialize_leaves();
+        assert!(!cell.is_leaf_layer());
+        let other = NshView::new(mtm, 3, ViewKind::View);
+        background(&other, nsh_core::Color::rgba(0, 0, 255, 255));
+        other.restyle();
+        assert!(shown(&cell) == shown(&other));
+        assert!(shown(&cell) != red);
     }
 
     #[test]
