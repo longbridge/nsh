@@ -304,7 +304,8 @@ The other targets build none of its Rust: here `nsh run --target web` and `nsh p
 web runtime. `nsh.lock` is the same on every target. `nsh run`, `nsh dev` and `nsh package` link the nshm for the
 target they build, and `nsh test` for the one it runs on (this machine's OS when headless). `nsh check`, `nsh build`,
 `nsh publish` and `nsh dev --server-only` serve every target and link every nshm, so the app's TSX is checked against
-its declarations, and `.nsh/types` keeps them when a command for another target runs.
+its declarations, and `.nsh/types` keeps them when a command for another target runs. In a fresh checkout, where nothing
+is written yet, that command writes the declarations of what it links.
 
 On a target that leaves the nshm out, its module is not there. A static `import` of it fails the build, unless
 `"resolve"` `"alias"` gives the specifier a stand-in, as above: only the targets without the nshm use it, and the

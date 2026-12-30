@@ -91,9 +91,12 @@ One job per system does all its workflow has to do there (Linux's and Windows' `
 in windows run one after another with the command line `cargo test` linked. Jobs side by side each set up the machine
 and built NSH's crates again, 3 to 7 minutes a job, while the runners they took were what everyone waited for. The steps
 that were jobs of their own run `if: !cancelled()`, so a failing lint does not hide a failing window test. The job takes
-about as long as the longest one (Rust application's `web`). Core, Compat and Windows' gnullvm tests build with
+about as long as the longest one (Rust application's `web`). Compat and Windows' gnullvm tests build with
 `CARGO_PROFILE_DEV_OPT_LEVEL=1`, since their tests run longer than they compile; debug assertions and overflow checks
-stay on.
+stay on. Core's do not: at opt-level 1, compiling its test crates takes several times what the faster tests save, and
+half as much memory again. Memory is also why `nsh-core`'s tests create a core with `Core::any`, except with
+`FakeEngine`, `ApproxTextEngine` or a benchmark's own engine: each engine type given to `Core::new` compiles the whole
+core once more.
 CI builds with huacnlee/cargo, as developers do: `.github/actions/cargo` installs a pinned release after the toolchain
 and caches the dependencies' builds (`~/.cargo/targets/shared-deps`) with the registry, one cache per job, saved by
 `main` and restored by pull requests. GitHub keeps 10 GB of caches for the repository and drops the least recently used

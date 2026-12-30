@@ -13,7 +13,9 @@ use std::{
 };
 
 use block2::RcBlock;
-use dispatch2::{DispatchQueue, MainThreadBound};
+use dispatch2::{
+    DispatchQueue, DispatchQueueGlobalPriority, GlobalQueueIdentifier, MainThreadBound,
+};
 use nsh_core::{
     AlertDialogRequest, DialogButtonStyle, EventKind, EventPayload, PayloadValue, StatusBarConfig,
     StatusBarStyle,
@@ -1315,6 +1317,19 @@ fn items(board: &objc2_ui_kit::UIPasteboard) -> Vec<Item> {
 }
 
 impl Item {
+    /// This item's data of the type `kind`, as `board` holds it.
+    fn data(
+        &self,
+        board: &objc2_ui_kit::UIPasteboard,
+        kind: &NSString,
+    ) -> Option<Retained<NSData>> {
+        // SAFETY: UIPasteboard's documented getter (iOS 3), read on the
+        // user's paste.
+        let data: Option<Retained<NSArray<NSData>>> =
+            unsafe { msg_send![board, dataForPasteboardType: kind, inItemSet: &*self.set] };
+        data?.firstObject()
+    }
+
     /// The type of the file this item is, if it is one: an item that is no
     /// text, link or image gives its first file type (a document copied in
     /// Files offers `com.adobe.pdf` or `org.openxmlformats.spreadsheetml.sheet`,
@@ -1355,11 +1370,7 @@ fn pasted_files(board: &objc2_ui_kit::UIPasteboard, max_size: Option<u64>) -> Ve
         .into_iter()
         .filter_map(|item| {
             let kind = item.file_type()?;
-            // SAFETY: UIPasteboard's documented getter (iOS 3), read on the
-            // user's paste.
-            let data: Option<Retained<NSArray<NSData>>> =
-                unsafe { msg_send![board, dataForPasteboardType: &*kind, inItemSet: &*item.set] };
-            let data = data?.firstObject()?;
+            let data = item.data(board, &kind)?;
             let (mime, extension) = crate::file_drop::mime_and_extension(&kind);
             let name =
                 crate::file_drop::pasted_name(item.suggested.as_deref(), extension.as_deref());
@@ -1394,11 +1405,7 @@ pub(crate) fn pasted_text(board: &objc2_ui_kit::UIPasteboard) -> Option<Retained
                 .types
                 .iter()
                 .find(|kind| crate::file_drop::conforms(kind, "public.plain-text"))?;
-            // SAFETY: UIPasteboard's documented getter (iOS 3), read on the
-            // user's paste.
-            let data: Option<Retained<NSArray<NSData>>> =
-                unsafe { msg_send![board, dataForPasteboardType: &*kind, inItemSet: &*item.set] };
-            let bytes = data?.firstObject()?.to_vec();
+            let bytes = item.data(board, &kind)?.to_vec();
             Some(
                 archived_string(&bytes)
                     .unwrap_or_else(|| NSString::from_str(&decode_text(&bytes, None))),
@@ -1529,9 +1536,63 @@ fn decode_text(bytes: &[u8], encoding: Option<&str>) -> String {
         .to_owned()
 }
 
-/// `Clipboard.readFiles`: the `file:` URLs on the general pasteboard
-/// (files copied in the Finder, on Mac Catalyst).
-pub(crate) fn read_clipboard_files(id: u32) -> EventPayload {
+/// A file a pasteboard held as data, read from it.
+struct HeldFile {
+    name: String,
+    data: Retained<NSData>,
+}
+
+// SAFETY: `data` is the immutable object the pasteboard made for this read;
+// nothing else here keeps it, and Foundation's immutable objects may be used
+// and released on any thread.
+unsafe impl Send for HeldFile {}
+
+/// The files `board` holds as data ([`Item::file_type`]: a document copied in
+/// Files; images are `readImage`'s), in the items' order.
+fn held_files(board: &objc2_ui_kit::UIPasteboard) -> Vec<HeldFile> {
+    items(board)
+        .into_iter()
+        .filter_map(|item| {
+            let kind = item.file_type()?;
+            let data = item.data(board, &kind)?;
+            let (_, extension) = crate::file_drop::mime_and_extension(&kind);
+            let name =
+                crate::file_drop::pasted_name(item.suggested.as_deref(), extension.as_deref());
+            Some(HeldFile { name, data })
+        })
+        .collect()
+}
+
+/// Writes `held` into the app's temporary directory: the copies' `file:` URLs,
+/// in their order, without those that could not be written. Not on the main
+/// thread: a video takes a while.
+fn write_files(held: &[HeldFile]) -> Vec<String> {
+    let Some(dir) = crate::file_drop::drop_directory() else {
+        return Vec::new();
+    };
+    held.iter()
+        .enumerate()
+        .filter_map(|(index, file)| {
+            // Files of one name do not collide.
+            let item_dir = dir.join(index.to_string());
+            std::fs::create_dir_all(&item_dir).ok()?;
+            let path = NSString::from_str(&item_dir.join(&file.name).to_string_lossy());
+            if !file.data.writeToFile_atomically(&path, false) {
+                log::warn!("a file on the pasteboard could not be copied");
+                return None;
+            }
+            let url = objc2_foundation::NSURL::fileURLWithPath(&path);
+            Some(url.absoluteString()?.to_string())
+        })
+        .collect()
+}
+
+/// `Clipboard.readFiles`, request `id`: gives `answer` the `file:` URLs on the
+/// general pasteboard (files copied in the Finder, on Mac Catalyst), else
+/// those of copies of the files it holds as data. The pasteboard is read here,
+/// on the main thread; the copies are written, and `answer` called, on a
+/// background queue.
+pub(crate) fn read_clipboard_files(id: u32, answer: impl FnOnce(EventPayload) + Send + 'static) {
     let board = objc2_ui_kit::UIPasteboard::generalPasteboard();
     // SAFETY: plain getters.
     let urls = unsafe { board.hasURLs().then(|| board.URLs()).flatten() };
@@ -1544,7 +1605,19 @@ pub(crate) fn read_clipboard_files(id: u32) -> EventPayload {
                 .collect()
         })
         .unwrap_or_default();
-    clipboard::files_answer(id, &files)
+    let held = if files.is_empty() {
+        held_files(&board)
+    } else {
+        Vec::new()
+    };
+    if held.is_empty() {
+        answer(clipboard::files_answer(id, &files));
+        return;
+    }
+    DispatchQueue::global_queue(GlobalQueueIdentifier::Priority(
+        DispatchQueueGlobalPriority::Default,
+    ))
+    .exec_async(move || answer(clipboard::files_answer(id, &write_files(&held))));
 }
 
 /// `announce`: VoiceOver reads `text`.
@@ -1579,6 +1652,42 @@ mod tests {
     use super::{
         AskedOrientations, alert_tint, alert_tint_color, observe_memory, page_orientations,
     };
+
+    /// The files a pasteboard held as data are copied in their order, each
+    /// into a directory of its own, so that two of one name are both there.
+    #[test]
+    fn files_held_as_data_are_copied_in_order() {
+        use objc2_foundation::{NSData, NSString, NSURL};
+
+        let files: [(&str, &[u8]); 3] = [
+            ("report.pdf", b"%PDF-1.4 first"),
+            ("notes.csv", b"a,b\n1,2\n"),
+            ("notes.csv", b"c,d\n3,4\n"),
+        ];
+        let held: Vec<super::HeldFile> = files
+            .iter()
+            .map(|(name, bytes)| super::HeldFile {
+                name: (*name).to_owned(),
+                data: NSData::with_bytes(bytes),
+            })
+            .collect();
+        let paths: Vec<std::path::PathBuf> = super::write_files(&held)
+            .iter()
+            .map(|url| {
+                let url = NSURL::URLWithString(&NSString::from_str(url)).expect("a file URL");
+                url.path().expect("a path").to_string().into()
+            })
+            .collect();
+        assert_eq!(paths.len(), files.len());
+        for (path, (name, bytes)) in paths.iter().zip(files) {
+            assert!(path.ends_with(name), "{path:?}");
+            assert_eq!(std::fs::read(path).expect("the copy"), bytes);
+        }
+        assert_ne!(paths[1], paths[2]);
+        if let Some(drop) = paths[0].parent().and_then(|item| item.parent()) {
+            let _ = std::fs::remove_dir_all(drop);
+        }
+    }
 
     /// Each view's orientations are its own: the last to ask decides, and
     /// one that goes leaves the others' in force, or the host's.

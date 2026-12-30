@@ -9,9 +9,10 @@ use nsh_core::{
     animation::{AnimValues, Animator},
     canvas::Damage,
     geometry::Point,
+    scroll::MovedBars,
 };
 
-use crate::mount::Mounter;
+use crate::{mount::Mounter, view::Moved};
 
 /// The surface's [`Animator`], writing into this backend's views.
 #[derive(Default)]
@@ -74,10 +75,11 @@ impl UiAnimation {
         std::mem::replace(&mut self.moved, false)
     }
 
-    /// Writes every dirty bound property's current value into its view.
+    /// Writes every dirty bound property's current value into its view;
+    /// `bars` gets the views it moves that hold scroll views.
     /// Whether one of the views that changed is an input or holds one, whose
     /// pad may have to follow (`crate::text_input::sync`).
-    pub(crate) fn write(&mut self, mounter: &Mounter) -> bool {
+    pub(crate) fn write(&mut self, mounter: &Mounter, bars: &mut MovedBars) -> bool {
         let mut any_moved = false;
         let mut over_inputs = false;
         self.animator.write_dirty(
@@ -92,10 +94,18 @@ impl UiAnimation {
                 };
                 match update {
                     Update::None => {}
-                    Update::Move { redraw } | Update::Restyle { redraw } => {
-                        if matches!(update, Update::Move { .. }) {
+                    Update::Move { redraw, .. } | Update::Restyle { redraw } => {
+                        if let Update::Move { recolor, .. } = update {
                             any_moved = true;
-                            view.moved();
+                            let changed = if recolor {
+                                Moved::Any
+                            } else {
+                                Moved::Transform
+                            };
+                            view.moved_among(&mounter.views, changed);
+                            if view.scroll_count() > 0 {
+                                bars.bound_moved(view.id());
+                            }
                         } else {
                             view.restyle();
                         }
@@ -131,9 +141,9 @@ impl UiAnimation {
 enum Update {
     /// They did not change.
     None,
-    /// The transform changed: the view is placed again (with its opacity)
-    /// and decorated again.
-    Move { redraw: bool },
+    /// The transform changed: the view is placed again (with its opacity),
+    /// and decorated again if a color of its box changed too (`recolor`).
+    Move { redraw: bool, recolor: bool },
     /// Opacity, background or border changed: its layers take them.
     Restyle { redraw: bool },
 }
@@ -147,7 +157,8 @@ impl Update {
     fn between(old: &AnimValues, new: &AnimValues) -> Update {
         let redraw = old.color != new.color;
         if old.transform != new.transform {
-            Update::Move { redraw }
+            let recolor = old.background != new.background || old.border_color != new.border_color;
+            Update::Move { redraw, recolor }
         } else if old != new {
             Update::Restyle { redraw }
         } else {
@@ -203,7 +214,10 @@ mod tests {
         });
         assert_eq!(
             Update::between(&recolored, &moved),
-            Update::Move { redraw: false }
+            Update::Move {
+                redraw: false,
+                recolor: false
+            }
         );
         let both = values(|v| {
             v.color = Some(Color(0x000000ff));
@@ -211,7 +225,21 @@ mod tests {
         });
         assert_eq!(
             Update::between(&recolored, &both),
-            Update::Move { redraw: true }
+            Update::Move {
+                redraw: true,
+                recolor: false
+            }
+        );
+        let filled = values(|v| {
+            v.background = Some(Color(0x000000ff));
+            v.transform[0] = Some(4.0);
+        });
+        assert_eq!(
+            Update::between(&old, &filled),
+            Update::Move {
+                redraw: false,
+                recolor: true
+            }
         );
     }
 }
