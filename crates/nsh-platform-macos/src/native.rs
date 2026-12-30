@@ -78,8 +78,9 @@ use objc2_app_kit::{
 };
 use objc2_core_foundation::CGSize;
 use objc2_foundation::{
-    NSArray, NSNotification, NSNotificationCenter, NSObject, NSObjectProtocol, NSOperationQueue,
-    NSPoint, NSRect, NSString, NSURL, NSURLErrorCancelled, NSURLErrorDomain, ns_string,
+    NSArray, NSBundle, NSNotification, NSNotificationCenter, NSObject, NSObjectProtocol,
+    NSOperationQueue, NSPoint, NSRect, NSString, NSURL, NSURLErrorCancelled, NSURLErrorDomain,
+    ns_string,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -965,12 +966,70 @@ pub(crate) fn page_host(object: &AnyObject) -> Option<(Rc<Surface>, NshView)> {
     Some((emitter.surface.upgrade()?, view))
 }
 
+/// Fallback Safari version token when Safari.app's bundle version cannot be
+/// read.
+const DEFAULT_SAFARI_VERSION: &str = "18.4";
+const SAFARI_ENGINE_TOKEN: &str = "Safari/605.1.15";
+
+fn parse_safari_version(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || !trimmed
+            .split('.')
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+fn safari_version_from_bundle() -> Option<String> {
+    for path in [
+        "/Applications/Safari.app",
+        "/System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app",
+    ] {
+        let Some(bundle) = NSBundle::bundleWithPath(&NSString::from_str(path)) else {
+            continue;
+        };
+        let Some(info) = bundle.infoDictionary() else {
+            continue;
+        };
+        let Some(value) = info.objectForKey(ns_string!("CFBundleShortVersionString")) else {
+            continue;
+        };
+        if let Ok(text) = value.downcast::<NSString>()
+            && let Some(version) = parse_safari_version(&text.to_string())
+        {
+            return Some(version);
+        }
+    }
+    None
+}
+
+/// Standard macOS Safari application token appended to `WKWebView`'s default
+/// user agent (`Version/<safari> Safari/605.1.15`). Without it, a bare
+/// `WKWebView` ends at `AppleWebKit/605.1.15 (KHTML, like Gecko)`, which sites
+/// checking for a browser version token reject as an unsupported browser.
+/// Explicit `userAgent` props still override it via `setCustomUserAgent:`.
+fn default_safari_user_agent_suffix() -> &'static str {
+    static SUFFIX: OnceLock<String> = OnceLock::new();
+    SUFFIX.get_or_init(|| {
+        let version =
+            safari_version_from_bundle().unwrap_or_else(|| DEFAULT_SAFARI_VERSION.to_owned());
+        format!("Version/{version} {SAFARI_ENGINE_TOKEN}")
+    })
+}
+
 /// The configuration every web view starts from, the spare one too: the warmed
 /// process pool, if there is one, and what no prop decides.
 fn web_configuration() -> Option<Retained<AnyObject>> {
     // SAFETY: WebKit's documented API, sent dynamically.
     unsafe {
         let config: Retained<AnyObject> = msg_send![class(c"WKWebViewConfiguration")?, new];
+        let _: () = msg_send![
+            &config,
+            setApplicationNameForUserAgent: &*NSString::from_str(default_safari_user_agent_suffix())
+        ];
         if let Some(pool) = WEB_POOL.with(|p| p.borrow().clone()) {
             let _: () = msg_send![&config, setProcessPool: &*pool];
         }
@@ -3983,5 +4042,19 @@ mod tests {
         assert!(ignore_navigation_error(webkit_domain, 102, true));
         assert!(!ignore_navigation_error(webkit_domain, 102, false));
         assert!(!ignore_navigation_error(webkit_domain, 101, true));
+    }
+
+    #[test]
+    fn default_safari_user_agent_suffix_carries_version_and_safari_token() {
+        assert_eq!(parse_safari_version("18.4"), Some("18.4".into()));
+        assert_eq!(parse_safari_version(" 27.3.1\n"), Some("27.3.1".into()));
+        assert_eq!(parse_safari_version(""), None);
+        assert_eq!(parse_safari_version("18."), None);
+        assert_eq!(parse_safari_version(".4"), None);
+        assert_eq!(parse_safari_version("18..4"), None);
+        assert_eq!(parse_safari_version("beta"), None);
+        let suffix = default_safari_user_agent_suffix();
+        assert!(suffix.starts_with("Version/"), "{suffix}");
+        assert!(suffix.ends_with(" Safari/605.1.15"), "{suffix}");
     }
 }
