@@ -365,7 +365,7 @@ impl<M: TextEngine> Core<M> {
         (siblings.order)
             .extend(children.filter(|k| self.nodes[*k as usize].created && !raised.contains(k)));
         if ranked {
-            self.sort_by_stack_rank(&mut siblings.order[from..]);
+            siblings.order[from..].sort_by_key(|&k| self.nodes[k as usize].stack_rank());
         }
         let cells = siblings.order.len();
         siblings.order.extend(&raised);

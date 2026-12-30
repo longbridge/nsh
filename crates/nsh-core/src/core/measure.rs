@@ -734,14 +734,14 @@ impl<M: TextEngine> Core<M> {
 
         if node.ranked_ordered() {
             if !all_same_rank {
-                self.sort_by_stack_rank(slice);
+                slice.sort_by_key(|&c| self.nodes[c as usize].stack_rank());
             }
             return slice.iter().rev().copied().find_map(f);
         }
 
         // `ranked_children` is unordered: sort by rank first; if every rank is
         // distinct, sibling order cannot affect the result.
-        self.sort_by_stack_rank(slice);
+        slice.sort_by_key(|&c| self.nodes[c as usize].stack_rank());
         let has_tie = slice.windows(2).any(|w| {
             self.nodes[w[0] as usize].stack_rank() == self.nodes[w[1] as usize].stack_rank()
         });
@@ -758,16 +758,8 @@ impl<M: TextEngine> Core<M> {
                 ordered.push(c);
             }
         }
-        self.sort_by_stack_rank(&mut ordered);
+        ordered.sort_by_key(|&c| self.nodes[c as usize].stack_rank());
         ordered.into_iter().rev().find_map(f)
-    }
-
-    /// Sorts `keys` by [`Node::stack_rank`], equal ones staying in order. Out
-    /// of line: a sort is about 20 KB of code for each closure it is given,
-    /// and [`Self::find_hit_child`] is made for every caller's.
-    #[inline(never)]
-    pub(super) fn sort_by_stack_rank(&self, keys: &mut [Key]) {
-        keys.sort_by_key(|&k| self.nodes[k as usize].stack_rank());
     }
 
     fn hit_column_for(&self, key: Key) -> Arc<HitColumn> {
@@ -806,9 +798,9 @@ impl<M: TextEngine> Core<M> {
                     neg.push(c);
                 }
             }
-            self.sort_by_stack_rank(&mut pos);
+            pos.sort_by_key(|&c| self.nodes[c as usize].stack_rank());
             pos.reverse();
-            self.sort_by_stack_rank(&mut neg);
+            neg.sort_by_key(|&c| self.nodes[c as usize].stack_rank());
             neg.reverse();
             (Some(pos), Some(neg))
         } else {
