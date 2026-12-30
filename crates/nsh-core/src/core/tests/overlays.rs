@@ -2477,6 +2477,51 @@ fn an_overlay_opened_with_the_first_sticky_view_is_told_one_place() {
     assert_eq!(told_positions(&mut c), 1);
 }
 
+/// Laid out in the commit that makes its anchor's heading stick, or let go,
+/// the popup is where the heading is held then, and told of that place alone.
+#[test]
+fn an_overlay_laid_out_as_its_anchor_starts_to_stick_goes_where_it_is_held() {
+    use StyleValue::Number;
+    for listens in [false, true] {
+        let mut c = sectioned_page();
+        popup_below(&mut c, crate::overlay::OverlayAnchor::Node(10));
+        if listens {
+            apply(
+                &mut c,
+                vec![Op::Listen {
+                    id: 90,
+                    event: EventKind::Position,
+                    enabled: true,
+                }],
+            );
+        }
+        assert_eq!(popup_after_scroll(&mut c, 2, 0.0, 80.0), (20.0, 74.0));
+        for (i, (above, y)) in [(70.0, 64.0), (100.0, 74.0), (70.0, 64.0)]
+            .into_iter()
+            .enumerate()
+        {
+            told_positions(&mut c);
+            let height = [("height", Number(20.0 + i as f32))];
+            apply(
+                &mut c,
+                vec![
+                    style_op(3, &[("height", Number(above))]),
+                    style_op(92, &height),
+                ],
+            );
+            c.commit();
+            assert_eq!(
+                shown_at(&c, 90).origin,
+                point(px(20.0), px(y)),
+                "{listens} {i}"
+            );
+            assert_eq!(told_positions(&mut c), usize::from(listens), "{i}");
+            let at = c.overlay(c.key(90).unwrap()).unwrap().native_anchor;
+            assert_eq!(at.unwrap().bounds.bottom(), px(y), "{listens} {i}");
+        }
+    }
+}
+
 #[test]
 fn an_overlay_by_a_view_that_does_not_stick_is_told_its_place_before_its_content() {
     let listen = |id, event| Op::Listen {

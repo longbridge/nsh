@@ -215,6 +215,23 @@ pub(super) fn valid(r: &Bounds<Points>) -> bool {
         || r.size.height.0.is_nan())
 }
 
+/// Where node `n` is in its parent, zero before it has a frame.
+#[inline(always)]
+fn own_origin(n: &Node) -> (f32, f32) {
+    if n.layout.is_some() && valid(&n.frame) {
+        (n.frame.origin.x.0, n.frame.origin.y.0)
+    } else {
+        unplaced_origin()
+    }
+}
+
+/// Out of the way of the nodes that have a frame.
+#[cold]
+#[inline(never)]
+fn unplaced_origin() -> (f32, f32) {
+    (0.0, 0.0)
+}
+
 /// The core's nodes, with the page origins measured from them.
 ///
 /// [`Core::measure`] walks up a view's ancestors, adding frames and the
@@ -278,14 +295,15 @@ impl Nodes {
             .and_then(|root| root.overlay.as_deref_mut())
     }
 
-    /// Sets the frame of node `key`. Its page origin is remembered with that
-    /// of any node in it, so when it is not, no remembered one is stale.
-    pub(super) fn set_frame(&mut self, key: Key, frame: Bounds<Points>) {
-        let epoch = self.epoch;
-        if (self.pages.get_mut().get(key as usize)).is_some_and(|page| page.epoch == epoch) {
+    /// Sets the frame of node `key` to another; the one before. Its page
+    /// origin is remembered with that of any node in it, so when it is not, no
+    /// remembered one is stale.
+    pub(super) fn replace_frame(&mut self, key: Key, frame: Bounds<Points>) -> Bounds<Points> {
+        let node = &mut self.slab[key as usize];
+        if (self.pages.get_mut().get(key as usize)).is_some_and(|page| page.epoch == self.epoch) {
             self.epoch += 1;
         }
-        self.slab[key as usize].frame = frame;
+        std::mem::replace(&mut node.frame, frame)
     }
 }
 
@@ -1393,33 +1411,40 @@ impl<M: TextEngine> Core<M> {
         ))
     }
 
-    /// `key`'s [`PageOrigin`] for the nodes' current epoch, worked out
-    /// for it and the ancestors not remembered yet, from the outermost
-    /// down.
+    /// `key`'s [`PageOrigin`] for the nodes' current epoch.
+    #[inline]
     fn page_origin(&self, key: Key) -> PageOrigin {
-        let epoch = self.nodes.epoch;
-        let mut pages = self.nodes.pages.borrow_mut();
-        if let Some(&page) = pages.get(key as usize)
-            && page.epoch == epoch
-        {
-            return page;
+        let kept = self.nodes.pages.borrow().get(key as usize).copied();
+        match kept {
+            Some(page) if page.epoch == self.nodes.epoch => page,
+            _ => self.find_page_origin(key),
         }
-        let mut walk = self.nodes.walk.borrow_mut();
+    }
+
+    /// [`Self::page_origin`] of a node it is not remembered for, worked out
+    /// for it and the ancestors not remembered yet, from the outermost down.
+    #[inline(never)]
+    fn find_page_origin(&self, key: Key) -> PageOrigin {
+        let epoch = self.nodes.epoch;
+        let (mut pages, mut walk) = (self.nodes.pages.borrow_mut(), self.nodes.walk.borrow_mut());
+        let (pages, walk) = (&mut *pages, &mut *walk);
         walk.clear();
-        let (mut k, mut most) = (key, 0);
-        while k != NO_KEY {
-            if pages.get(k as usize).is_some_and(|p| p.epoch == epoch) {
-                break;
+        let mut k = key;
+        // Each step hands its node and page origin down to the next.
+        let mut up = loop {
+            if k == NO_KEY {
+                break None;
+            }
+            let node = &self.nodes[k as usize];
+            match pages.get(k as usize) {
+                Some(page) if page.epoch == epoch => break Some((node, *page)),
+                Some(_) => {}
+                None => pages.resize(k as usize + 1, PageOrigin::default()),
             }
             walk.push(k);
-            most = most.max(k as usize);
-            k = self.nodes[k as usize].parent;
-        }
-        if pages.len() <= most {
-            pages.resize(most + 1, PageOrigin::default());
-        }
-        // Each step hands its node and page origin down to the next.
-        let mut up = (k != NO_KEY).then(|| (&self.nodes[k as usize], pages[k as usize]));
+            k = node.parent;
+        };
+        let pages = pages.as_mut_slice();
         for &k in walk.iter().rev() {
             let node = &self.nodes[k as usize];
             let page = PageOrigin {
@@ -1435,47 +1460,67 @@ impl<M: TextEngine> Core<M> {
     /// The [`PageOrigin`] of `key`, node `n`, from its parent and that one's
     /// (`up`, `None` without a parent). The step [`Self::measure`] takes up
     /// from `key`: a root view of its own (a modal, a view UIKit places)
-    /// starts the page; otherwise its frame origin is added (spans and raw text have
-    /// no view; text attachments are placed in their text block), an
-    /// overlay is placed in its root view, and content in a scroll view is
+    /// starts the page; otherwise its frame origin is added (spans and raw
+    /// text have no view; text attachments are placed in their text block),
+    /// an overlay is placed in its root view, and content in a scroll view is
     /// where it shows with this batch ([`Self::content_offset`]).
+    #[inline(always)]
     fn page_origin_in(&self, key: Key, n: &Node, up: Option<(&Node, PageOrigin)>) -> PageOrigin {
-        let in_tree = key == self.root || up.is_some_and(|(_, up)| up.in_tree);
-        let own = PageOrigin {
-            scale: 1.0,
-            in_tree,
-            ..PageOrigin::default()
+        // Most are plain views in another.
+        let may_start = n.fixed_view
+            || matches!(
+                n.kind,
+                Kind::Modal | Kind::InputAccessory | Kind::HeaderItem | Kind::Overlay
+            );
+        let (parent, up) = match up {
+            Some(up) if !may_start => up,
+            _ => match self.page_start(key, n, up) {
+                Ok(start) => return start,
+                Err(up) => up,
+            },
         };
-        if self.is_own_root_view(n) {
-            return own;
-        }
-        let (ox, oy) = if n.layout.is_some() && valid(&n.frame) {
-            (n.frame.origin.x.0, n.frame.origin.y.0)
-        } else {
-            (0.0, 0.0)
-        };
-        let Some((parent_node, up)) = up.filter(|_| !n.is_overlay()) else {
+        let (ox, oy) = own_origin(n);
+        let in_tree = up.in_tree || key == self.root;
+        let Some(scroll) = parent.scroll.as_deref() else {
             return PageOrigin {
-                offset: (ox, oy),
-                ..own
-            };
-        };
-        let Some(scroll) = parent_node.scroll.as_deref() else {
-            return PageOrigin {
+                epoch: 0,
                 scale: up.scale,
                 offset: (up.scale * ox + up.offset.0, up.scale * oy + up.offset.1),
-                ..own
+                in_tree,
             };
         };
-        let (zoom, (sx, sy)) = (scroll.zoom, self.content_offset(parent_node, scroll));
+        let (zoom, (sx, sy)) = (scroll.zoom, self.content_offset(parent, scroll));
         PageOrigin {
+            epoch: 0,
             scale: up.scale * zoom,
             offset: (
                 up.scale * (ox * zoom - sx) + up.offset.0,
                 up.scale * (oy * zoom - sy) + up.offset.1,
             ),
-            ..own
+            in_tree,
         }
+    }
+
+    /// The [`PageOrigin`] of a node that starts its page: a root view of its
+    /// own, an overlay, one without a parent. `up` back for any other.
+    #[inline(never)]
+    fn page_start<'a>(
+        &self,
+        key: Key,
+        n: &Node,
+        up: Option<(&'a Node, PageOrigin)>,
+    ) -> Result<PageOrigin, (&'a Node, PageOrigin)> {
+        let offset = match up {
+            _ if self.is_own_root_view(n) => (0.0, 0.0),
+            Some(up) if !n.is_overlay() => return Err(up),
+            _ => own_origin(n),
+        };
+        Ok(PageOrigin {
+            epoch: 0,
+            scale: 1.0,
+            offset,
+            in_tree: key == self.root || up.is_some_and(|(_, up)| up.in_tree),
+        })
     }
 
     /// Inline attachments get their positions from their text's final layout.
