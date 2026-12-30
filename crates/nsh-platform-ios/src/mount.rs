@@ -6,6 +6,7 @@ use std::{
     ptr::NonNull,
     rc::Rc,
     sync::Arc,
+    time::Duration,
 };
 
 use block2::RcBlock;
@@ -4379,16 +4380,22 @@ impl Mounter {
     /// An interaction state of `id` changed: tells the core if it reads it
     /// (the focus always: `nsh_core::input::reported_states`).
     fn report_state(&mut self, id: NodeId, bit: u16, on: bool) {
-        let Some(s) = self.slot_mut(id) else { return };
+        if let Some(states) = self.change_state(id, bit, on) {
+            self.control.set_states(id, states);
+        }
+    }
+
+    /// Notes an interaction state of `id`: the states to tell the core, if
+    /// it changed one it reads.
+    fn change_state(&mut self, id: NodeId, bit: u16, on: bool) -> Option<u16> {
+        let s = self.slot_mut(id)?;
         let states = if on { s.states | bit } else { s.states & !bit };
         if states == s.states {
-            return;
+            return None;
         }
         s.states = states;
         let reported = nsh_core::input::reported_states(s.tracked);
-        if reported & bit != 0 {
-            self.control.set_states(id, states & reported);
-        }
+        (reported & bit != 0).then_some(states & reported)
     }
 
     /// A pointer (an iPad's, a Mac's mouse) entered (`Began`), moved over
@@ -7167,9 +7174,21 @@ impl Mounter {
         }
     }
 
-    /// A finger went down on (or left) a pressable view.
-    pub(crate) fn press_changed(&mut self, id: NodeId, pressed: bool, at: PressAt) {
-        self.report_state(id, nsh_core::tailwind::state::PRESSED, pressed);
+    /// A finger went down on (or left) a pressable view, whose pressed look
+    /// stays for `hold` more.
+    pub(crate) fn press_changed(
+        &mut self,
+        id: NodeId,
+        pressed: bool,
+        hold: Option<Duration>,
+        at: PressAt,
+    ) {
+        let states = self.change_state(id, nsh_core::tailwind::state::PRESSED, pressed);
+        match (states, hold) {
+            (Some(states), Some(hold)) => self.control.release_states_after(id, states, hold),
+            (Some(states), None) => self.control.set_states(id, states),
+            (None, _) => {}
+        }
         let Some(s) = self.slot(id) else { return };
         let event = if pressed {
             EventKind::PressDown
