@@ -6462,6 +6462,15 @@ impl<M: TextEngine> Core<M> {
                 Some(id) => inst.js_children.position(id),
                 None => Some(inst.js_children.len()),
             });
+        // A JS child that left in this commit is among `parent`'s until the
+        // region that passed it on runs again. Left between the nodes and
+        // the anchor, it would have every one of them move past it.
+        while let Some(at) = next.and_then(|at| at.checked_sub(1))
+            && let Some(left) = self.passed_and_left(parent, at)
+        {
+            self.forget_nested(parent, left);
+            next = Some(at);
+        }
         // Already contiguous before the anchor: every precedes check below
         // would succeed, so no child needs to move.
         if let Some(end) = next
@@ -6588,6 +6597,24 @@ impl<M: TextEngine> Core<M> {
         {
             self.forget_nested(deeper, child);
         }
+    }
+
+    /// The child at `at` of `nested`, if a component passed it on one by one
+    /// (`children_each`) and it left that component since.
+    fn passed_and_left(&self, nested: NodeId, at: usize) -> Option<NodeId> {
+        if self.components.left_each.is_empty() {
+            return None;
+        }
+        let child = self
+            .components
+            .instances
+            .get(&nested)?
+            .js_children
+            .get(at)?;
+        self.components
+            .left_each
+            .contains_key(&child)
+            .then_some(child)
     }
 
     /// Whether slot node `child` is another component's than `nested`'s, whose

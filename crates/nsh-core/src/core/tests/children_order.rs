@@ -85,6 +85,20 @@ fn EachPager(props: GroupProps) -> impl IntoElement {
         .children_each(props.children, |child, _| child)
 }
 
+/// Its children in a row.
+#[component]
+fn Shell(props: GroupProps) -> impl IntoElement {
+    view().test_id("row").child(props.children)
+}
+
+/// [`EachPager`], in the content of another component.
+#[component]
+fn NestedEachPager(props: GroupProps) -> impl IntoElement {
+    shell()
+        .child(pages(3))
+        .children_each(props.children, |child, _| child)
+}
+
 fn kid(i: u32) -> impl IntoElement {
     view().test_id(&format!("kid-{i}"))
 }
@@ -339,4 +353,25 @@ fn a_region_fills_as_the_child_after_it_is_replaced() {
     apply(&mut c, js_child(6, None));
     write(&mut c, || set_pages(1));
     assert_eq!(row(&c), "page-0 kid-6");
+}
+
+/// In another component's content too, where the child that left is among
+/// that component's children until the region that passed it on runs again:
+/// the pages already there stay where they are.
+#[test]
+fn a_child_replaced_moves_no_page_in_a_nested_component() {
+    let mut c = mount_js::<NestedEachPager>(&[4, 6]);
+    apply(&mut c, vec![js_removes(4)]);
+    apply(&mut c, js_child(8, Some(6)));
+    {
+        let _entered = c.components.runtime.enter();
+        set_pages(4);
+    }
+    let batch = c.commit().expect("changes");
+    assert_eq!(row(&c), "page-0 page-1 page-2 page-3 kid-8 kid-6");
+    let inserts = batch
+        .items
+        .iter()
+        .filter(|item| matches!(item, MountItem::Insert { .. }));
+    assert_eq!(inserts.count(), 2, "the new page and the new child");
 }
