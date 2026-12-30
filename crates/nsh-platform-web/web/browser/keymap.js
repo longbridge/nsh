@@ -22,9 +22,12 @@ export function createKeymap(invoke, reactive, dom, platform, wake, hot) {
     made = true;
     return result;
   };
-  const send = (list, named = handlers) => {
-    const keys = named.length ? actions("onAction", 455, named.map(h => h.name)) : [];
-    return call("bind", 451, [[...keys.map((text, i) => [text, ACTION_IDS + i]), ...list.map(e => [e.text, e.id, e.when, e.repeat, e.passThrough, e.forFocus, e.overFocused])], !!platform.appleKeyboard]);
+  // The whole table: the keys of the actions `named` handles (Rust knows
+  // them, by `id - ACTION_IDS`), then the entries of `list`.
+  const send = (name, list, named = handlers) => {
+    const rows = list.map(e => [e.text, e.id, e.when, e.repeat, e.passThrough, e.forFocus, e.overFocused]);
+    if (named.length) actions(name, 455, named.map(h => h.name), rows);
+    else call(name, 451, [rows, !!platform.appleKeyboard]);
   };
   const undo = remove => {
     if (reactive.getOwner()) reactive.cleanup(remove);
@@ -47,7 +50,7 @@ export function createKeymap(invoke, reactive, dom, platform, wake, hot) {
         actions("bind", 453, String(first), handler, context == null ? undefined : String(context));
         // Without the gate the call above does nothing: a mistyped keystroke is still an error.
         label("bind", first);
-        if (handlers.length) send(entries);
+        if (handlers.length) send("bind", entries);
         return undefined;
       }
       let pairs;
@@ -66,12 +69,12 @@ export function createKeymap(invoke, reactive, dom, platform, wake, hot) {
         return { text, handler, id: next++, when, repeat, passThrough, forFocus, overFocused };
       });
       const updated = [...entries, ...added];
-      send(updated); entries = updated;
+      send("bind", updated); entries = updated;
       let removed = false;
       const unbind = () => {
         if (removed) return;
         const remaining = entries.filter(entry => !added.includes(entry));
-        send(remaining); entries = remaining; removed = true;
+        send("bind", remaining); entries = remaining; removed = true;
         hot?.forgetUndo(unbind);
       };
       undo(unbind);
@@ -79,17 +82,17 @@ export function createKeymap(invoke, reactive, dom, platform, wake, hot) {
     },
     load(table) {
       actions("load", 452, typeof table === "string" ? table : String(JSON.stringify(table)));
-      if (handlers.length) send(entries);
+      if (handlers.length) send("load", entries);
     },
     keystrokesFor(name) { return actions("keystrokesFor", 454, String(name)); },
     onAction(name, handler) {
       if (typeof handler !== "function") throw new TypeError("keymap.onAction: the handler is not a function");
       const entry = { name: String(name), handler }, added = [...handlers, entry];
-      send(entries, added); handlers = added;
+      send("onAction", entries, added); handlers = added;
       const remove = () => {
         const remaining = handlers.filter(h => h !== entry);
         if (remaining.length === handlers.length) return;
-        send(entries, remaining); handlers = remaining;
+        send("onAction", entries, remaining); handlers = remaining;
         hot?.forgetUndo(remove);
       };
       undo(remove);

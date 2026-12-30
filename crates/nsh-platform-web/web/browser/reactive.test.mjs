@@ -709,9 +709,8 @@ test("navigation keeps duplicate route entries and keymaps validate atomically",
 
 test("the action keymap has the defaults, overrides, arguments and errors of native", { skip: !path }, async () => {
   for (const appleKeyboard of [true, false]) {
-    const f=await fixture();const tables=[];
-    const invoke=(op,args)=>{if(op===451)tables.push(args[0]);return f.invoke(op,args);};
-    const keymap=createKeymap(invoke,f.api,f.dom,{appleKeyboard},()=>{});
+    const f=await fixture();
+    const keymap=createKeymap(f.invoke,f.api,f.dom,{appleKeyboard},()=>{});
     const mod=appleKeyboard?"cmd":"ctrl",toggle=[appleKeyboard?"shift+cmd+p":"ctrl+shift+p"],seen=[];
     keymap.load([{bindings:{"mod+k":"demo::Search",f3:["demo::Step",{amount:10}],"mod+w":"demo::Close"}},{context:"Editor",bindings:{"mod+j":"demo::Search"}}]);
     assert.deepEqual(keymap.keystrokesFor("demo::Search"),[`${mod}+k`]);
@@ -727,17 +726,30 @@ test("the action keymap has the defaults, overrides, arguments and errors of nat
     assert.throws(()=>keymap.bind("mod+n","nope"),/^TypeError: keymap\.bind: "nope" is not an action name/);
     assert.throws(()=>keymap.onAction("nope",()=>{}),/^TypeError: keymap\.onAction: "nope" is not an action name/);
     const offs=["demo::Search","demo::Step","demo::Close"].map(name=>keymap.onAction(name,event=>seen.push(event)));
-    const press=text=>f.dom.event(1,"onKeyCommand",tables.at(-1).find(([t])=>t===text)?.[1]);
-    assert.deepEqual(tables.at(-1).map(([t])=>t).sort(),[`${mod}+k`,`${mod}+w`,"f3"].sort());
-    press(`${mod}+k`);press("f3");
-    assert.deepEqual(seen,[{action:"demo::Search",args:undefined,keystroke:`${mod}+k`},{action:"demo::Step",args:{amount:10},keystroke:"f3"}]);
-    // Any spelling of a key rebinds it, and null unbinds it.
-    keymap.bind(appleKeyboard?"command+K":"control+K","demo::Step");press(`${mod}+k`);
-    assert.equal(seen.at(-1).action,"demo::Step");
+    // What the keys of actions in the table run now, by keystroke.
+    const press=()=>{seen.length=0;for(let i=0;i<9;i++)f.dom.event(1,"onKeyCommand",(1<<30)+i);return Object.fromEntries(seen.map(e=>[e.keystroke,[e.action,e.args]]));};
+    assert.deepEqual(press(),{[`${mod}+k`]:["demo::Search",undefined],f3:["demo::Step",{amount:10}],[`${mod}+w`]:["demo::Close",undefined]});
+    // A handler less, and one more: only its keys leave and come back.
+    offs.pop()();
+    assert.deepEqual(Object.keys(press()).sort(),[`${mod}+k`,"f3"].sort());
+    offs.push(keymap.onAction("demo::Close",event=>seen.push(event)));
+    assert.equal(Object.keys(press()).length,3);
+    // Any spelling of a key rebinds it, and null unbinds it. The keys keep
+    // their order: one pressed before the new table is mounted runs its own.
+    const order=Object.keys(press());
+    keymap.bind(appleKeyboard?"command+K":"control+K","demo::Step");
+    assert.deepEqual(press()[`${mod}+k`],["demo::Step",undefined]);
+    assert.deepEqual(Object.keys(press()),order);
+    // In a context only: the root keeps what it runs.
+    keymap.bind("mod+k","demo::Close",{context:"Editor"});
+    assert.deepEqual(press()[`${mod}+k`],["demo::Step",undefined]);
     keymap.bind("f3",null);
+    assert.deepEqual(Object.keys(press()).sort(),[`${mod}+k`,`${mod}+w`]);
+    keymap.load([{bindings:{f4:"demo::Close",[`${mod}+w`]:null}}]);
+    assert.deepEqual(press(),{[`${mod}+k`]:["demo::Step",undefined],f4:["demo::Close",undefined]});
     assert.deepEqual(keymap.keystrokesFor("demo::Step"),[`${mod}+k`]);
     for(const off of offs)off();
-    assert.deepEqual(tables.at(-1),[]);
+    assert.deepEqual(press(),{});
     // The next app in the same module starts from the defaults.
     const next=f.restart(),fresh=createKeymap(next.invoke,next.api,next.dom,{appleKeyboard},()=>{});
     assert.deepEqual(fresh.keystrokesFor("demo::Step"),[]);

@@ -6023,9 +6023,8 @@
 			made = true;
 			return result;
 		};
-		const send = (list, named = handlers) => {
-			const keys = named.length ? actions("onAction", 455, named.map((h) => h.name)) : [];
-			return call("bind", 451, [[...keys.map((text, i) => [text, ACTION_IDS + i]), ...list.map((e) => [
+		const send = (name, list, named = handlers) => {
+			const rows = list.map((e) => [
 				e.text,
 				e.id,
 				e.when,
@@ -6033,7 +6032,9 @@
 				e.passThrough,
 				e.forFocus,
 				e.overFocused
-			])], !!platform.appleKeyboard]);
+			]);
+			if (named.length) actions(name, 455, named.map((h) => h.name), rows);
+			else call(name, 451, [rows, !!platform.appleKeyboard]);
 		};
 		const undo = (remove) => {
 			if (reactive.getOwner()) reactive.cleanup(remove);
@@ -6061,7 +6062,7 @@
 					const context = options?.context;
 					actions("bind", 453, String(first), handler, context == null ? void 0 : String(context));
 					label("bind", first);
-					if (handlers.length) send(entries);
+					if (handlers.length) send("bind", entries);
 					return;
 				}
 				let pairs;
@@ -6091,13 +6092,13 @@
 					};
 				});
 				const updated = [...entries, ...added];
-				send(updated);
+				send("bind", updated);
 				entries = updated;
 				let removed = false;
 				const unbind = () => {
 					if (removed) return;
 					const remaining = entries.filter((entry) => !added.includes(entry));
-					send(remaining);
+					send("bind", remaining);
 					entries = remaining;
 					removed = true;
 					hot?.forgetUndo(unbind);
@@ -6107,7 +6108,7 @@
 			},
 			load(table) {
 				actions("load", 452, typeof table === "string" ? table : String(JSON.stringify(table)));
-				if (handlers.length) send(entries);
+				if (handlers.length) send("load", entries);
 			},
 			keystrokesFor(name) {
 				return actions("keystrokesFor", 454, String(name));
@@ -6118,12 +6119,12 @@
 					name: String(name),
 					handler
 				}, added = [...handlers, entry];
-				send(entries, added);
+				send("onAction", entries, added);
 				handlers = added;
 				const remove = () => {
 					const remaining = handlers.filter((h) => h !== entry);
 					if (remaining.length === handlers.length) return;
-					send(entries, remaining);
+					send("onAction", entries, remaining);
 					handlers = remaining;
 					hot?.forgetUndo(remove);
 				};

@@ -17,11 +17,13 @@ test("a binding's options reach Rust's table: when, repeat, passThrough and forF
 });
 
 // The calls on Rust's action keymap (452 to 456), answered by `answers`.
+// `tables`: the names and the entries of each table sent.
 function actionKeymap(answers = {}) {
   const calls = [], tables = [];
   let onKey;
   const invoke = (op, args) => {
-    if (op === 451) tables.push(args[0]);
+    if (op === 451) tables.push([[], args[0]]);
+    else if (op === 455) { answers[op]?.(...args); tables.push([args[0], args[1]]); }
     else { calls.push([op, ...args]); return answers[op]?.(...args); }
   };
   const keymap = createKeymap(invoke, { getOwner: () => null }, { rootProp(_, f) { onKey = f; } }, { appleKeyboard: true }, () => {});
@@ -30,7 +32,6 @@ function actionKeymap(answers = {}) {
 
 test("the keys of the actions with a handler reach the table, and the newest handler runs (#6399)", () => {
   const { keymap, calls, tables, key } = actionKeymap({
-    455: names => names.includes("demo::New") ? ["cmd+n"] : [],
     456: i => i === 0 ? ["demo::New", { levels: 1 }, "cmd+n"] : undefined,
   });
   keymap.bind("mod+n", "demo::New", { context: "Editor" });
@@ -42,11 +43,14 @@ test("the keys of the actions with a handler reach the table, and the newest han
   const seen = [];
   const older = keymap.onAction("demo::New", () => seen.push("older"));
   const newer = keymap.onAction("demo::New", event => seen.push(event));
-  const [[text, id]] = tables.at(-1);
-  assert.equal(text, "cmd+n");
+  assert.deepEqual(tables.at(-1), [["demo::New", "demo::New"], []]);
+  // The entries of `bind`'s handlers go along.
+  const unbind = keymap.bind("mod+u", () => {});
+  assert.deepEqual(tables.at(-1), [["demo::New", "demo::New"], [["mod+u", 1, undefined, false, false, false, false]]]);
+  unbind();
   // Above the handlers of `keymap.bind`, below Rust's own shortcuts: the core
   // keeps the keys of ids from `1 << 31` from JS.
-  assert.ok(id >= 1 << 30 && id < 2 ** 31);
+  const id = 1 << 30;
   key(id);
   assert.deepEqual(seen, [{ action: "demo::New", args: { levels: 1 }, keystroke: "cmd+n" }]);
   newer(); newer();
@@ -55,7 +59,7 @@ test("the keys of the actions with a handler reach the table, and the newest han
   // A key matched before its binding went away runs nothing.
   key(id + 1);
   older();
-  assert.deepEqual(tables.at(-1), []);
+  assert.deepEqual(tables.at(-1), [[], []]);
   assert.equal(seen.length, 2);
 });
 
@@ -71,7 +75,7 @@ test("load takes JSON text or the table, and a refused call changes nothing", ()
   const { keymap, calls, tables } = actionKeymap({
     452: json => { if (json === "[1]") throw new Error("no"); },
     454: name => [name],
-    455: names => { if (names.includes("bad")) throw new Error("no"); return ["f3"]; },
+    455: names => { if (names.includes("bad")) throw new Error("no"); },
   });
   keymap.load('[{"bindings":{}}]');
   keymap.load([{ bindings: { f3: ["demo::Step", { amount: 10 }] } }]);
@@ -82,6 +86,5 @@ test("load takes JSON text or the table, and a refused call changes nothing", ()
   assert.throws(() => keymap.onAction("demo::Step"), TypeError);
   assert.deepEqual(tables, []);
   keymap.onAction("demo::Step", () => {});
-  assert.deepEqual(calls.at(-1)[1], ["demo::Step"]);
-  assert.equal(tables.length, 1);
+  assert.deepEqual(tables, [[["demo::Step"], []]]);
 });

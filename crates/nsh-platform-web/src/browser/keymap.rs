@@ -50,6 +50,10 @@ pub(super) fn call_actions(host: &Bindings, op: u32, args: &Args) -> Result<Valu
 /// An app's action keymap.
 struct Actions {
     keymap: ActionKeymap,
+    /// The keystrokes that run an action at the root, with its name. `None`:
+    /// not worked out since the last `load`. Registering an action only looks
+    /// here, not through every default binding.
+    roots: Option<Vec<(Keystroke, String)>>,
     /// The keystrokes sent for actions, by `id - ACTION_IDS`.
     keys: Vec<Keystroke>,
 }
@@ -70,6 +74,7 @@ fn actions(host: &Bindings, op: u32, args: &Args) -> Result<Value, PropError> {
         }
         let app = app.get_or_insert_with(|| Actions {
             keymap: ActionKeymap::defaults(Os::Web, apple),
+            roots: None,
             keys: Vec::new(),
         });
         app.call(host, op, args)
@@ -78,35 +83,57 @@ fn actions(host: &Bindings, op: u32, args: &Args) -> Result<Value, PropError> {
 
 impl Actions {
     fn call(&mut self, host: &Bindings, op: u32, args: &Args) -> Result<Value, PropError> {
-        let Self { keymap, keys } = self;
+        let Self {
+            keymap,
+            roots,
+            keys,
+        } = self;
         let text = |i: usize| args.index(i).map(|v| v.as_string().unwrap_or_default());
-        let strings = |keys: &[Keystroke]| {
-            let texts: Result<Vec<Value>, PropError> =
-                keys.iter().map(|k| Value::string(&k.to_string())).collect();
-            Value::array(texts?)
-        };
         let error = |e: ActionError| PropError(e.to_string());
         match op {
             // `load(json)`.
             452 => {
                 keymap.load_json(&text(0)?).map_err(error)?;
+                *roots = None;
             }
             // `bind(keystroke, action | null, context)`.
             453 => {
+                let keystroke = text(0)?;
                 let action = args.index(1)?.as_string();
-                let action = action.map(|name| Action::new(&name)).transpose();
                 let context = args.index(2)?.as_string();
                 action
-                    .and_then(|action| {
-                        keymap.bind(&text(0).unwrap_or_default(), action, context.as_deref())
-                    })
+                    .as_deref()
+                    .map(Action::new)
+                    .transpose()
+                    .and_then(|action| keymap.bind(&keystroke, action, context.as_deref()))
                     .map_err(error)?;
+                // The newest binding at the root decides. A key stays where it
+                // is: a press matched before the new table is mounted still
+                // comes with its old index.
+                if context.is_none()
+                    && let Some(roots) = roots
+                {
+                    let key = parse(&keystroke, args.index(3)?.truthy())?;
+                    let at = roots.iter().position(|(k, _)| *k == key);
+                    match (at, action) {
+                        (Some(i), Some(name)) => roots[i].1 = name,
+                        (Some(i), None) => _ = roots.remove(i),
+                        (None, Some(name)) => roots.push((key, name)),
+                        (None, None) => {}
+                    }
+                }
             }
             // `keystrokesFor(action)`.
-            454 => return strings(&keymap.keystrokes_for(&text(0)?, &[])),
-            // The keystrokes whose root action has one of the handlers named.
-            // Contexts come from the focus chain; until elements carry them,
-            // only root bindings fire, as on native.
+            454 => {
+                let keys = keymap.keystrokes_for(&text(0)?, &[]);
+                let texts: Result<Vec<Value>, PropError> =
+                    keys.iter().map(|k| Value::string(&k.to_string())).collect();
+                return Value::array(texts?);
+            }
+            // The table of shortcuts, `(names, entries)`: the keystrokes whose
+            // root action has one of the handlers named, then the entries of
+            // 451. Contexts come from the focus chain; until elements carry
+            // them, only root bindings fire, as on native.
             455 => {
                 let list = args.index(0)?;
                 let mut names = Vec::new();
@@ -114,13 +141,29 @@ impl Actions {
                     let name = list.index(i)?.as_string().unwrap_or_default();
                     names.push(Action::new(&name).map_err(error)?);
                 }
-                *keys = keymap.keystrokes();
-                keys.retain(|key| {
-                    keymap
-                        .resolve(key, &[])
-                        .is_some_and(|action| names.iter().any(|n| n.name() == action.name()))
+                names.sort_unstable_by(|a, b| a.name().cmp(b.name()));
+                let roots = roots.get_or_insert_with(|| {
+                    let named = |key: Keystroke| {
+                        let action = keymap.resolve(&key, &[])?;
+                        Some((key, action.name().to_owned()))
+                    };
+                    keymap.keystrokes().into_iter().filter_map(named).collect()
                 });
-                return strings(keys);
+                let handled: Vec<Keystroke> = roots
+                    .iter()
+                    .filter(|(_, action)| {
+                        names
+                            .binary_search_by(|n| n.name().cmp(action.as_str()))
+                            .is_ok()
+                    })
+                    .map(|(key, _)| *key)
+                    .collect();
+                let bindings = (ACTION_IDS..)
+                    .zip(&handled)
+                    .map(|(id, key)| KeyBinding::new(id, *key, When::Auto, false))
+                    .collect();
+                send(host, bindings, args.index(1)?, args.index(3)?.truthy())?;
+                *keys = handled;
             }
             // What the `i`th of them runs now: `[action, args, keystroke]`.
             _ => {
@@ -148,22 +191,33 @@ impl Actions {
 /// checked the types and the options.
 pub(super) fn call(host: &Bindings, op: u32, args: &Args) -> Result<Value, PropError> {
     let apple = args.index(1)?.truthy();
-    let parse =
-        |text: &str| Keystroke::parse_with(text, apple).map_err(|e| PropError(e.to_string()));
-    let entries = args.index(0)?;
+    let first = args.index(0)?;
     if op == 450 {
-        let key = parse(&entries.as_string().unwrap_or_default())?;
+        let key = parse(&first.as_string().unwrap_or_default(), apple)?;
         return Value::string(&key.label(Os::Web, apple));
     }
-    let mut bindings = Vec::new();
+    send(host, Vec::new(), first, apple)?;
+    Ok(Value(0))
+}
+
+fn parse(text: &str, apple: bool) -> Result<Keystroke, PropError> {
+    Keystroke::parse_with(text, apple).map_err(|e| PropError(e.to_string()))
+}
+
+/// Sends the table of shortcuts: `bindings`, then the `entries` of
+/// `keymap.bind`'s handlers.
+fn send(
+    host: &Bindings,
+    mut bindings: Vec<KeyBinding>,
+    entries: &Value,
+    apple: bool,
+) -> Result<(), PropError> {
     for index in 0..entries.length()?.unwrap_or(0) {
         let entry = entries.index(index)?;
         let text = entry.index(0)?.as_string().unwrap_or_default();
         let id = entry.index(1)?.as_number().unwrap_or(0.0) as u32;
-        let key = parse(&text)?;
-        if id < ACTION_IDS
-            && let Some(why) = key.reserved(Os::Web)
-        {
+        let key = parse(&text, apple)?;
+        if let Some(why) = key.reserved(Os::Web) {
             return Err(PropError(format!("{text:?} cannot be bound: {why}")));
         }
         let when = match entry.index(2)?.as_string().as_deref() {
@@ -188,5 +242,5 @@ pub(super) fn call(host: &Bindings, op: u32, args: &Args) -> Result<Value, PropE
         id: ROOT_ID,
         prop: Prop::Keymap(Arc::new(Keymap::new(bindings))),
     });
-    Ok(Value(0))
+    Ok(())
 }
