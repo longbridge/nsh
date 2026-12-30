@@ -775,6 +775,14 @@ type Grant = VirtualGrant;
 /// forms. Operations on links (`lstat`, `readlink`, `exists`, `unlink`,
 /// `rename`, `rmdir`) then act on the last component itself.
 pub(crate) fn grant(sys: &System, path: &str, write: bool) -> Result<Grant, JsError> {
+    grant_with(sys, path, write, true)
+}
+
+/// [`grant`]; `wsl`: also a path in a WSL distribution that `"/"` grants,
+/// for work off the engine thread only (opening one may start it).
+fn grant_with(sys: &System, path: &str, write: bool, wsl: bool) -> Result<Grant, JsError> {
+    #[cfg(target_arch = "wasm32")]
+    let _ = wsl;
     let access = &sys.access;
     let roots = if write {
         &access.declared.fs.write
@@ -931,6 +939,21 @@ pub(crate) fn grant(sys: &System, path: &str, write: bool) -> Result<Grant, JsEr
             }
             within.push((base, relative));
         }
+        // A path in a WSL distribution, which `"/"` grants without naming it.
+        let whole = |roots: &[String]| roots.iter().any(|root| root == "/");
+        let hosted = access
+            .granted
+            .as_ref()
+            .is_none_or(|host| whole(if write { &host.fs.write } else { &host.fs.read }));
+        if wsl
+            && within.is_empty()
+            && whole(roots)
+            && hosted
+            && let Some((root, path)) = crate::access::wsl_path(&requested)
+            && let Some(relative) = inside(&path, &root)
+        {
+            within.push((root, relative));
+        }
         if let Some((_, first)) = within.first() {
             let name = if first.as_os_str().is_empty() {
                 ".".to_owned()
@@ -979,9 +1002,11 @@ pub(crate) fn grant(sys: &System, path: &str, write: bool) -> Result<Grant, JsEr
 /// to read as `fs/promises` reads it, resolved through its links and still
 /// inside the root that grants it, and a file that exists: a folder is
 /// `EISDIR`, a FIFO or device `EINVAL`, as `confined::open_file` has them.
+/// It reads the disk on the calling thread, so it takes no path in a WSL
+/// distribution.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn readable_file(sys: &System, path: &str) -> Result<PathBuf, JsError> {
-    let grant = grant(sys, path, false)?;
+    let grant = grant_with(sys, path, false, false)?;
     let mut escaped = false;
     // What is there instead of a file, when something is.
     let mut other = std::io::ErrorKind::NotFound;
@@ -1132,7 +1157,11 @@ pub(super) async fn blocking<T: Send + 'static>(
 /// (the last component too when `follow`), when they lead to a place still
 /// in `root`; else `relative` as it is.
 #[cfg(not(target_arch = "wasm32"))]
-fn through_links(root: &Path, relative: &Path, follow: bool) -> std::io::Result<PathBuf> {
+pub(crate) fn through_links(
+    root: &Path,
+    relative: &Path,
+    follow: bool,
+) -> std::io::Result<PathBuf> {
     through_links_at(root, relative, follow, true, 0)
 }
 
@@ -1328,10 +1357,47 @@ fn resolve_link_parts(
     None
 }
 
+/// The entries of a directory being listed.
+#[cfg(not(target_arch = "wasm32"))]
+enum Listing {
+    Dir(cap_std::fs::ReadDir),
+    /// On a share ([`confined::share`]).
+    #[cfg(windows)]
+    Share(std::fs::ReadDir),
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Iterator for Listing {
+    /// An entry's name, and whether it is a directory.
+    type Item = std::io::Result<(std::ffi::OsString, bool)>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        Some(match self {
+            Self::Dir(entries) => entries.next()?.map(|entry| {
+                let directory = entry.file_type().is_ok_and(|t| t.is_dir());
+                (entry.file_name(), directory)
+            }),
+            #[cfg(windows)]
+            Self::Share(entries) => entries.next()?.map(|entry| {
+                let directory = entry.file_type().is_ok_and(|t| t.is_dir());
+                (entry.file_name(), directory)
+            }),
+        })
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 impl Grant {
     fn name(&self) -> &str {
         &self.name
+    }
+
+    /// Whether a root may be on a share, by its text ([`confined::share`]).
+    #[cfg(windows)]
+    fn on_share(&self) -> bool {
+        self.within
+            .iter()
+            .any(|(root, _)| root.as_os_str().as_encoded_bytes().starts_with(br"\\"))
     }
 
     /// The first of its roots that exists, opened, and the path in it. A
@@ -1530,6 +1596,10 @@ impl Grant {
                     }
                     #[cfg(not(unix))]
                     let _ = mode;
+                    #[cfg(windows)]
+                    if self.on_share() {
+                        return confined::share::create_dir(&dir, &relative, recursive);
+                    }
                     dir.create_dir_with(relative, &builder)
                 })
                 .map_err(|e| self.error("create", "mkdir", e))
@@ -1577,7 +1647,13 @@ impl Grant {
     async fn unlink(self) -> Result<(), JsError> {
         blocking(move || {
             self.open(false)
-                .and_then(|(dir, relative)| dir.remove_file(&relative))
+                .and_then(|(dir, relative)| {
+                    #[cfg(windows)]
+                    if self.on_share() {
+                        return std::fs::remove_file(confined::share::entry(&dir, &relative)?);
+                    }
+                    dir.remove_file(&relative)
+                })
                 .map_err(|e| self.error("remove", "unlink", e))
         })
         .await
@@ -1586,7 +1662,13 @@ impl Grant {
     async fn rmdir(self) -> Result<(), JsError> {
         blocking(move || {
             self.open(false)
-                .and_then(|(dir, relative)| dir.remove_dir(&relative))
+                .and_then(|(dir, relative)| {
+                    #[cfg(windows)]
+                    if self.on_share() {
+                        return std::fs::remove_dir(confined::share::entry(&dir, &relative)?);
+                    }
+                    dir.remove_dir(&relative)
+                })
                 .map_err(|e| self.error("remove", "rmdir", e))
         })
         .await
@@ -1597,6 +1679,13 @@ impl Grant {
             self.open(false)
                 .and_then(|(dir, relative)| {
                     let (target, to_relative) = to.open(false)?;
+                    #[cfg(windows)]
+                    if self.on_share() || to.on_share() {
+                        return std::fs::rename(
+                            confined::share::entry(&dir, &relative)?,
+                            confined::share::entry(&target, &to_relative)?,
+                        );
+                    }
                     dir.rename(relative, &target, to_relative)
                 })
                 .map_err(|e| self.error("rename", "rename", e))
@@ -1609,7 +1698,13 @@ impl Grant {
         let (grant, mut listing) = blocking(move || {
             let listing = self
                 .open(true)
-                .and_then(|(dir, relative)| dir.read_dir(&relative))
+                .and_then(|(dir, relative)| {
+                    #[cfg(windows)]
+                    if self.on_share() {
+                        return confined::share::read_dir(&dir, &relative).map(Listing::Share);
+                    }
+                    dir.read_dir(&relative).map(Listing::Dir)
+                })
                 .map_err(|e| self.error("list", "scandir", e))?;
             Ok((self, listing))
         })
@@ -1637,8 +1732,8 @@ impl Grant {
                         entries.sort_by(|a: &(String, bool), b| a.0.cmp(&b.0));
                         return Ok((listing, entries, name_bytes, true));
                     };
-                    let entry = entry.map_err(|e| lister.error("list", "scandir", e))?;
-                    let name = entry.file_name().to_string_lossy().into_owned();
+                    let (name, directory) = entry.map_err(|e| lister.error("list", "scandir", e))?;
+                    let name = name.to_string_lossy().into_owned();
                     name_bytes += name.len();
                     if entries.len() == MAX_ENTRIES || name_bytes > MAX_NAME_BYTES {
                         return Err(JsError::Range(format!(
@@ -1648,7 +1743,6 @@ impl Grant {
                         .with_code("ERR_OUT_OF_RANGE")
                         .with("path", lister.path.as_str()));
                     }
-                    let directory = entry.file_type().is_ok_and(|t| t.is_dir());
                     entries.push((name, directory));
                 }
                 Ok((listing, entries, name_bytes, false))
@@ -1986,6 +2080,106 @@ pub(crate) mod confined {
         open_root(path)
     }
 
+    /// What cap-std cannot do in a directory on a share (`\\server\share`,
+    /// a WSL distribution). It lists, creates, renames and removes by path:
+    /// the open directory's own (`\\?\UNC\server\share\…`) without its first
+    /// four characters, which leaves a path relative to the working directory.
+    /// Here the path stays whole. As there, each folder on the way is opened
+    /// in the root first, so a link cannot lead out of it.
+    #[cfg(windows)]
+    pub(super) mod share {
+        use std::{
+            ffi::OsString,
+            io,
+            os::windows::{ffi::OsStringExt, io::AsRawHandle},
+            path::{Path, PathBuf},
+        };
+
+        use cap_std::fs::Dir;
+        use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
+
+        /// The verbatim path of the open directory `dir`.
+        fn path_of(dir: &Dir) -> io::Result<OsString> {
+            let mut path = vec![0u16; 512];
+            loop {
+                // SAFETY: an open handle, and `path` holds its length.
+                let len = unsafe {
+                    GetFinalPathNameByHandleW(
+                        dir.as_raw_handle(),
+                        path.as_mut_ptr(),
+                        path.len() as u32,
+                        0,
+                    )
+                } as usize;
+                if len == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if len < path.len() {
+                    return Ok(OsString::from_wide(&path[..len]));
+                }
+                path.resize(len + 1, 0);
+            }
+        }
+
+        /// The path of an entry; a link stays itself.
+        pub(crate) struct Entry {
+            path: PathBuf,
+            /// Its folder, open so that nothing replaces it meanwhile.
+            _folder: Option<Dir>,
+        }
+
+        impl AsRef<Path> for Entry {
+            fn as_ref(&self) -> &Path {
+                &self.path
+            }
+        }
+
+        /// Entry `relative` of `dir`, which stays open while it is used.
+        pub(crate) fn entry(dir: &Dir, relative: &Path) -> io::Result<Entry> {
+            let Some(name) = relative.file_name() else {
+                let path = path_of(&dir.open_dir(relative)?)?.into();
+                return Ok(Entry {
+                    path,
+                    _folder: None,
+                });
+            };
+            let folder = match relative.parent() {
+                Some(parent) if !parent.as_os_str().is_empty() => Some(dir.open_dir(parent)?),
+                _ => None,
+            };
+            let mut path = path_of(folder.as_ref().unwrap_or(dir))?;
+            // Not joined: a name such as `C:` would replace the path.
+            if !path.as_encoded_bytes().ends_with(br"\") {
+                path.push(r"\");
+            }
+            path.push(name);
+            Ok(Entry {
+                path: path.into(),
+                _folder: folder,
+            })
+        }
+
+        pub(crate) fn read_dir(dir: &Dir, relative: &Path) -> io::Result<std::fs::ReadDir> {
+            let folder = dir.open_dir(relative)?;
+            std::fs::read_dir(path_of(&folder)?)
+        }
+
+        pub(crate) fn create_dir(dir: &Dir, relative: &Path, recursive: bool) -> io::Result<()> {
+            if !recursive {
+                return std::fs::create_dir(entry(dir, relative)?);
+            }
+            let mut made = PathBuf::new();
+            for part in relative.components() {
+                made.push(part);
+                match std::fs::create_dir(entry(dir, &made)?) {
+                    Err(e) if dir.open_dir(&made).is_err() => return Err(e),
+                    _ => {}
+                }
+            }
+            Ok(())
+        }
+    }
+
     /// Opens a regular file to read or to write (created when missing). On
     /// Unix it is opened non-blocking, so a FIFO or device cannot stall the
     /// worker; anything but a regular file is refused before a byte moves.
@@ -2060,6 +2254,51 @@ pub(crate) mod confined {
 
 #[cfg(test)]
 mod tests {
+    /// cap-std alone lists, creates, renames and removes nothing on a share.
+    #[cfg(windows)]
+    #[test]
+    fn a_directory_on_a_share_is_changed_in_its_root() {
+        use std::path::{Path, PathBuf};
+
+        use super::confined::{open_root, share};
+
+        let temp = std::env::temp_dir().join(format!("nsh-share-{}", std::process::id()));
+        std::fs::create_dir_all(&temp).unwrap();
+        let local = std::fs::canonicalize(&temp).unwrap();
+        // This machine's own administrative share of the drive.
+        let text = local.to_str().unwrap().trim_start_matches(r"\\?\");
+        let root = PathBuf::from(format!(r"\\localhost\{}$\{}", &text[..1], &text[3..]));
+        let Ok(dir) = open_root(&root) else {
+            eprintln!("skipped: {} cannot be opened", root.display());
+            return;
+        };
+        share::create_dir(&dir, Path::new(r"a\b"), true).unwrap();
+        share::create_dir(&dir, Path::new(r"a\b"), true).unwrap();
+        assert!(share::create_dir(&dir, Path::new(r"a\b"), false).is_err());
+        assert!(local.join(r"a\b").is_dir());
+        std::fs::write(local.join(r"a\f"), "x").unwrap();
+        let entry = |path: &str| share::entry(&dir, Path::new(path));
+        std::fs::rename(entry(r"a\f").unwrap(), entry(r"a\b\g").unwrap()).unwrap();
+        let names = |path: &str| -> Vec<_> {
+            share::read_dir(&dir, Path::new(path))
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect()
+        };
+        assert_eq!(names("."), ["a"]);
+        assert_eq!(names(r"a\b"), ["g"]);
+        std::fs::remove_file(entry(r"a\b\g").unwrap()).unwrap();
+        std::fs::remove_dir(entry(r"a\b").unwrap()).unwrap();
+        assert!(!local.join(r"a\b").exists());
+        // Out of the root, and a name that is a path of its own.
+        assert!(entry(r"..\x\f").is_err());
+        let odd = entry(r"a\C:").unwrap();
+        assert!(odd.as_ref().starts_with(entry("a").unwrap()));
+        drop(odd);
+        drop(dir);
+        std::fs::remove_dir_all(&temp).unwrap();
+    }
+
     #[test]
     fn extreme_times_are_told_without_a_panic() {
         use std::time::{Duration, SystemTime, UNIX_EPOCH};
