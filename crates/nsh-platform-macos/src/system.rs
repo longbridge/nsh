@@ -1152,7 +1152,9 @@ pub(crate) fn command(surface: &Rc<Surface>, id: NodeId, command: &Command) {
         Command::StatusBar(_)
         | Command::SetStatusBar(_)
         | Command::LayoutAnimation(_)
-        | Command::CancelPress => {}
+        | Command::CancelPress
+        // `SetJsResponder` ends them.
+        | Command::EndPresses => {}
         // The app's design tokens, for the platform's own controls: here
         // they are AppKit's (`NSAlert`, `NSMenu`), drawn in the system's
         // look, and the app's views already have the tokens resolved.

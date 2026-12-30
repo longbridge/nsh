@@ -61,7 +61,7 @@ use taffy::NodeId as LayoutId;
 use super::{Core, Key, Kind, NO_KEY, definite};
 use crate::{
     ContextMenuEvent, EventKind, EventPayload, MouseEvent, NodeId, PayloadValue, PointerType, Prop,
-    ROOT_ID, Tag, TextEngine, TouchEvent, TouchPhase,
+    ROOT_ID, TabAfter, Tag, TextEngine, TouchEvent, TouchPhase,
     element::{
         HintReason,
         task::{Action, Task, act_after},
@@ -203,7 +203,7 @@ pub(super) struct OverlayState {
     pub(super) platform_room: Option<(Bounds<Points>, Size<Points>)>,
     /// The view it follows in the Tab order while it is shown
     /// ([`crate::ViewProps::tab_after`], [`Core::order_overlays_for_tab`]).
-    pub(super) tab_after: Option<NodeId>,
+    pub(super) tab_after: Option<TabAfter>,
     /// Internal (`OverlayProp::Trigger`): when `Some(node)`, only `node`
     /// (or nothing when `Some(None)`) counts as inside alongside the overlay
     /// for `onPressOutside`, instead of the placement anchor.
@@ -643,6 +643,7 @@ impl<M: TextEngine> Core<M> {
         } else {
             self.unfix_view(key);
         }
+        self.tell_direction(key);
         true
     }
 
@@ -3698,7 +3699,7 @@ impl<M: TextEngine> Core<M> {
     /// the last one in the subtrees of the siblings before it, else its
     /// parent's, going up. Other overlays' subtrees are not where they
     /// are, so they are passed over.
-    fn tab_predecessor(&self, key: Key) -> Option<NodeId> {
+    fn tab_predecessor(&self, key: Key) -> Option<TabAfter> {
         let mut at = key;
         loop {
             let parent = self.nodes[at as usize].parent;
@@ -3716,7 +3717,7 @@ impl<M: TextEngine> Core<M> {
             }
             let p = &self.nodes[parent as usize];
             if p.created {
-                return Some(p.id);
+                return Some(TabAfter::View(p.id));
             }
             at = parent;
         }
@@ -3724,17 +3725,22 @@ impl<M: TextEngine> Core<M> {
 
     /// The last native view in `key`'s subtree, depth first, overlays
     /// passed over. A view without one has none below it either (a culled
-    /// one, a span).
-    fn last_native_in(&self, key: Key) -> Option<NodeId> {
+    /// one, a span). A list is not looked into: which of its cells shows
+    /// its last row changes with each row a scroll brings, and its other
+    /// cells may show none.
+    fn last_native_in(&self, key: Key) -> Option<TabAfter> {
         let node = &self.nodes[key as usize];
         if node.is_overlay() || !node.created {
             return None;
+        }
+        if node.list.is_some() {
+            return Some(TabAfter::List(node.id));
         }
         node.children
             .iter()
             .rev()
             .find_map(|&c| self.last_native_in(c))
-            .or(Some(node.id))
+            .or(Some(TabAfter::View(node.id)))
     }
 
     fn set_native_overlay_anchor(

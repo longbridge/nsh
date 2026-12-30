@@ -1176,10 +1176,11 @@ pub fn set_quit_request_options(options: desktop::QuitRequestOptions) {
 /// (TS: `Application.cancelQuitRequest`). For an intercepted system
 /// request, this cancels logout or shutdown too (on Windows, the user can
 /// still end the session anyway). Call [`quit`] to approve instead.
+/// On macOS, a script that asked the app to quit waits for the same answer.
 /// Repeated requests share the pending confirmation until answered.
-/// System requests left unanswered are cancelled after 110 seconds (on
-/// macOS, before AppKit's logout timeout). Removing the last listener also
-/// cancels them.
+/// Requests of the system or a script left unanswered are cancelled after
+/// 110 seconds (on macOS, before AppKit's logout timeout). Removing the last
+/// listener also cancels them.
 /// Nothing happens without a pending request or on other platforms.
 pub fn cancel_quit_request() {
     super::desktop_command(DesktopCommand::CancelQuitRequest);
@@ -1870,7 +1871,7 @@ pub struct TrayClickEvent {
     /// The icon's frame on the screen, in points, in the coordinates of
     /// [`displays`] and [`WindowRef::set_bounds`]: where to place a window
     /// beside it. `None` when the system does not say where the icon is
-    /// (always on Linux).
+    /// (Linux on Wayland).
     pub bounds: Option<Bounds<Points>>,
 }
 
