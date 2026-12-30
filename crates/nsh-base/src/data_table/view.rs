@@ -29,7 +29,7 @@ use std::{
 
 use nsh_core::{
     AccessibilityValue, TouchEvent, TouchPhase,
-    element::{EventKind, EventPayload, RenderKeep, Style, computed_keep, os},
+    element::{EventKind, EventPayload, Style, os},
     platform::Os,
     prelude::*,
 };
@@ -1645,15 +1645,17 @@ fn cell(
         let props = dt.props;
         let col_slots = w.col_slots;
         let col_slot = slot.col;
-        computed_keep(move |prev| {
+        let drawn = Cell::new(false);
+        computed(move || {
             if props.render_cell.with(Option::is_some) {
-                return Some(true);
+                drawn.set(true);
+                return true;
             }
             dt.layout_rev.get();
             let Some(def) = def.get() else {
                 // Keep the mounted branch only for the single spare scrolling
                 // column slot between boundaries.
-                let keep = prev.copied().unwrap_or(false) && col_slot != NO_SLOT && {
+                let keep = drawn.get() && col_slot != NO_SLOT && {
                     let (s, e) = col_slots.window.get();
                     let st = dt.st.borrow();
                     col_slots.is_spare(
@@ -1661,15 +1663,12 @@ fn cell(
                         s > st.columns.fixed_len() || e < st.columns.end_start(),
                     )
                 };
-                return if keep { None } else { Some(false) };
+                drawn.set(keep);
+                return keep;
             };
-            Some(
-                dt.st
-                    .borrow()
-                    .defs
-                    .get(def)
-                    .is_some_and(|column| column.render_cell.is_some()),
-            )
+            let own = (dt.st.borrow().defs.get(def)).is_some_and(|c| c.render_cell.is_some());
+            drawn.set(own);
+            own
         })
     };
     let native_dt = dt.clone();
@@ -1831,7 +1830,7 @@ fn cell_content(
         // again though its cell's text stays: the app's function reads its
         // row past that text.
         let key: SharedString = format!("cell:{}", next_cell_key()).into();
-        Renderer::render_into_kept(el, move |prev| {
+        Renderer::render_into(el, move |prev| {
             let (cur_row, cur_def) = (row.get(), def.get());
             render_dt.layout_rev.get();
             render_dt.data_rev.get();
@@ -1839,19 +1838,19 @@ fn cell_content(
             let table_render = props.render_cell.get();
             if let (Some(row), Some(def)) = (cur_row, cur_def) {
                 if row >= total_rows {
-                    return RenderKeep::Clear;
+                    return Some(None);
                 }
                 let (own, col_key, selected) = {
                     let st = render_dt.st.borrow();
                     let Some(column) = st.defs.get(def) else {
-                        return RenderKeep::Clear;
+                        return Some(None);
                     };
                     let selected = matches!(st.selection, Selection::Row(r) if r == row)
                         || st.selection == Selection::Cell(row, def);
                     (column.render_cell.clone(), column.key.clone(), selected)
                 };
                 let Some(render) = own.or(table_render) else {
-                    return RenderKeep::Clear;
+                    return Some(None);
                 };
                 let value = DataTableCell {
                     row: row as u32,
@@ -1860,7 +1859,7 @@ fn cell_content(
                     text: render_dt.cell_text(row, def),
                     selected,
                 };
-                return RenderKeep::Show(render, key.clone(), value, row_hash.get());
+                return Some(Some((render, key.clone(), value, row_hash.get())));
             }
             // Keep at most the single spare row and column slot hidden between
             // partial-item boundaries; drop it as soon as the table shrinks,
@@ -1868,7 +1867,7 @@ fn cell_content(
             let (row_start, row_end) = row_slots.window.get();
             let (col_start, col_end) = col_slots.window.get();
             let Some((prev_render, _, prev_cell, _)) = prev else {
-                return RenderKeep::Clear;
+                return Some(None);
             };
             let prev_row = prev_cell.row as usize;
             let prev_def = prev_cell.column as usize;
@@ -1883,16 +1882,16 @@ fn cell_content(
                 }
             };
             if !row_ok {
-                return RenderKeep::Clear;
+                return Some(None);
             }
             let st = render_dt.st.borrow();
             let check_def = cur_def.unwrap_or(prev_def);
             let Some(column) = st.defs.get(check_def) else {
-                return RenderKeep::Clear;
+                return Some(None);
             };
             let cur_render = column.render_cell.clone().or(table_render);
             if cur_render.as_ref() != Some(prev_render) {
-                return RenderKeep::Clear;
+                return Some(None);
             }
             let fixed_len = st.columns.fixed_len();
             let end_start = st.columns.end_start();
@@ -1911,11 +1910,7 @@ fn cell_content(
                         )
                 }
             };
-            if col_ok {
-                RenderKeep::Keep
-            } else {
-                RenderKeep::Clear
-            }
+            if col_ok { None } else { Some(None) }
         })
         .into_element()
     } else {

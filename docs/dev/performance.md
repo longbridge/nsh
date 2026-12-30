@@ -7,7 +7,7 @@ after `nsh test --trace` timings and item counts (`nsh trace` before it, in the 
 Reuse plain views in render props and `DataTable` custom cells (`nsh-base` `data_table/view.rs`, `nsh-core`
 `element/{mod,reactive,renderer}.rs`, `nsh-js` `{animated,components,dom,host,reactive,touch}.rs`, `nsh-testing`
 `screen.rs`, 2026-12-30, Windows x86-64, against `2e33185cb`). `DataTable` custom cell slots keep their mounted branch
-and previous placement inside the memo's existing `Rc` (`Renderer::render_into_kept` / `computed_keep`, with no extra
+and previous placement inside the memo's existing `Rc` (`Renderer::render_into` given its last placement, with no extra
 per-cell `KeptCell` storage) only for the single spare row or scrolling column slot immediately past the active window
 (`Slots::is_spare`), hiding spare slots via `visibility: hidden` (`s.invisible()`, which hides subtrees from assistive
 technologies across all platforms and headless `Screen::accessibility` without extra per-row or per-cell

@@ -1126,8 +1126,7 @@ pub fn computed<T: PartialEq + 'static>(f: impl Fn() -> T + 'static) -> Memo<T> 
 /// A memo of `f`, owned by the current owner: returning `None` keeps the
 /// previous value (`T::default()` on the first run) in place without
 /// allocating or cloning `T`.
-#[doc(hidden)]
-pub fn computed_keep<T: Default + PartialEq + 'static>(
+pub(super) fn computed_keep<T: Default + PartialEq + 'static>(
     f: impl Fn(Option<&T>) -> Option<T> + 'static,
 ) -> Memo<T> {
     let func: Func = Rc::new(move |prev: Value| {

@@ -111,6 +111,9 @@ pub use nsh_macros::{
 };
 
 pub(crate) use self::audio::{Released as ReleasedSound, audio_player_with};
+// The core's parts of `nsh_base`'s navigation and dialogs.
+#[doc(hidden)]
+pub use self::host::{modal, screen, stack};
 #[cfg(test)]
 pub(crate) use self::system::{listener_task, started_task};
 #[doc(hidden)]
@@ -228,13 +231,6 @@ pub use self::{
     },
     virtual_list::{List, ListLayout, ViewableItems, list},
     watch::OrderWatch,
-};
-// The core's parts of `nsh_base`'s navigation, dialogs and DataTable cells.
-#[doc(hidden)]
-pub use self::{
-    host::{modal, screen, stack},
-    reactive::computed_keep,
-    renderer::RenderKeep,
 };
 #[doc(hidden)]
 pub use crate::app_dirs::AppDirs;
