@@ -1737,11 +1737,21 @@ final class Mounter {
             ((Box) v).dropShader();
             ((Box) v).dropGpuView();
         }
+        // A page may still go through its shader while its view is kept.
+        if (v instanceof StackBox.ScreenBox) dropNavShader(((StackBox.ScreenBox) v).id);
         detach(v);
         releaseImages(v);
         if (v instanceof WebBox) ((WebBox) v).destroy();
         if (v instanceof VideoBox) ((VideoBox) v).destroy();
         if (v instanceof ComponentBox) ((ComponentBox) v).destroy();
+    }
+
+    /** Page or dialog {@code id} is gone, and its `transitionShader` with it. */
+    private void dropNavShader(int id) {
+        if (!navShaders.get(id)) return;
+        navShaders.delete(id);
+        long handle = handle();
+        if (handle != 0) Native.navShaderGone(handle, id);
     }
 
     /** Whether {@code v} is in a page a stack still shows leaving ({@link StackBox#keeps}). */
@@ -1817,7 +1827,7 @@ final class Mounter {
             selectableViews.remove(id);
         }
         if (v instanceof StackBox.ScreenBox) ((StackBox.ScreenBox) v).detachScroll();
-        navShaders.delete(id);
+        else dropNavShader(id);
         boolean fades = leaving.containsKey(v);
         Animator running = layoutAnimators.get(id);
         // Its removal goes on without the app.
@@ -3444,7 +3454,8 @@ final class Mounter {
         } else if (modals.get(id) != null) {
             dirtyModals.add(id);
         } else if (child != null) {
-            detach(child);
+            // In a page that still shows leaving, the toolbar keeps it (`keep`).
+            if (!inKeptPage(child)) detach(child);
             dirtyScreens.add(parentId);
         }
         return true;
@@ -3478,6 +3489,14 @@ final class Mounter {
             for (int i = 0; i < o.heroLinks.length; i++) o.heroLinks[i] = b.getInt();
         }
         screenOptions.put(id, o);
+        // The stack moves its pages before the batch's end configures them, and a page popped in this batch is never
+        // configured again: it goes with the animation the app just gave it.
+        if (views.get(id) instanceof StackBox.ScreenBox) {
+            StackBox.ScreenBox page = (StackBox.ScreenBox) views.get(id);
+            page.animation = o.animation;
+            page.hidesBottomBar = o.hidesBottomBar;
+            page.heroLinks = o.heroLinks;
+        }
         dirtyScreens.add(id);
         int stack = hosts.get(id, -1);
         if (stack >= 0) dirtyStacks.add(stack);
@@ -3495,24 +3514,16 @@ final class Mounter {
             View v = views.get(id);
             if (v instanceof StackBox) {
                 StackBox stack = (StackBox) v;
-                for (int s : stack.screens) {
-                    dirtyScreens.add(s);
-                    // The transition reads each screen's animation and hidesBottomBar:
-                    // a screen mounted in this batch is configured only below, so give
-                    // it its options before the stack reconciles and animates it in.
-                    View sv = views.get(s);
-                    ScreenOptions so = screenOptions.get(s);
-                    if (sv instanceof StackBox.ScreenBox && so != null) {
-                        ((StackBox.ScreenBox) sv).animation = so.animation;
-                        ((StackBox.ScreenBox) sv).hidesBottomBar = so.hidesBottomBar;
-                        ((StackBox.ScreenBox) sv).heroLinks = so.heroLinks;
-                    }
-                }
+                dirtyScreens.addAll(stack.screens);
                 stack.reconcile();
                 bottomBarDirty = true;
             }
         }
-        dirtyStacks.clear();
+        if (!dirtyStacks.isEmpty()) {
+            dirtyStacks.clear();
+            // A page this batch took out may go without a motion, or have come back: it keeps nothing.
+            dropKept();
+        }
         for (int id : dirtyScreens) {
             View v = views.get(id);
             ScreenOptions o = screenOptions.get(id);
@@ -3522,7 +3533,6 @@ final class Mounter {
             boolean canGoBack = index > 0;
             // The up arrow is named after the screen it leads back to.
             ScreenOptions below = canGoBack ? screenOptions.get(((StackBox) stack).screens.get(index - 1)) : null;
-            ((StackBox.ScreenBox) v).heroLinks = o.heroLinks;
             ((StackBox.ScreenBox) v).configure(this, o.title, o.shown, o.transparent, o.backgroundOnScroll,
                     o.tint, o.background, o.titleColor, o.backVisible, o.gesture, o.preventBack, o.animation,
                     o.left, o.right, o.titleView, o.headerHeight, o.centerTitle, o.hidesBottomBar, canGoBack,

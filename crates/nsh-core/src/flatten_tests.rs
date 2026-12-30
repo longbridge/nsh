@@ -764,6 +764,50 @@ fn a_released_subtree_deletes_children_before_the_parent() {
     assert!(f.nodes.is_empty());
 }
 
+/// Root ← 2 (Stack) ← 3, 4 (pages); on 4 a box, 5, with a text, 6.
+fn mount_pages(f: &mut Flattener) {
+    run(
+        f,
+        vec![
+            create(2, ViewKind::Stack),
+            create(3, ViewKind::Screen),
+            create(4, ViewKind::Screen),
+            create(5, ViewKind::View),
+            create(6, ViewKind::Text),
+            insert(5, 6, None),
+            insert(4, 5, None),
+            insert(2, 3, None),
+            insert(2, 4, None),
+            insert(ROOT_ID, 2, None),
+        ],
+    );
+}
+
+#[test]
+fn a_page_leaves_its_stack_before_what_is_in_it_is_deleted() {
+    let released = [6, 5, 4].map(|id| MountItem::Delete { id });
+    let taken_out = [MountItem::Remove { id: 4 }];
+    for items in [released.to_vec(), [&taken_out[..], &released].concat()] {
+        let mut f = Flattener::new();
+        mount_pages(&mut f);
+        assert_eq!(
+            show(&run(&mut f, items)),
+            ["remove 4", "delete 6", "delete 5", "delete 4"]
+        );
+    }
+}
+
+#[test]
+fn a_stack_deleted_with_its_pages_takes_none_out_first() {
+    let mut f = Flattener::new();
+    mount_pages(&mut f);
+    let released = [3, 6, 5, 4, 2].map(|id| MountItem::Delete { id });
+    assert_eq!(
+        show(&run(&mut f, released.into())),
+        ["delete 3", "delete 6", "delete 5", "delete 4", "delete 2"]
+    );
+}
+
 #[test]
 fn a_deleted_flat_node_takes_what_is_kept_of_it_out_of_the_host() {
     let mut f = Flattener::new();

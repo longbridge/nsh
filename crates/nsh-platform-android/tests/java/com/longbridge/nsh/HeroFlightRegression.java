@@ -78,6 +78,10 @@ public final class HeroFlightRegression extends Instrumentation {
     private static final int CLEAR_WEB = 122, CLEAR_SHOWN = 123;
     /** The component {@link #takenDownWithItsBatch} deletes. */
     private static final int DROPPED = 124;
+    /** The header item {@link #takenOutAndDeletedAtOnce} deletes. */
+    private static final int HEADER_ITEM = 125;
+    /** Mount operations (`encode.rs`). */
+    private static final int CREATE = 0, INSERT = 1, REMOVE = 2, DELETE = 3;
     /** How a pop comes while its page's push still runs ({@link #poppedDuringPush}). */
     private static final int BY_BUTTON = 0, BY_APP_BACK = 1, BY_APP_ROUTES = 2, BY_GESTURE = 3;
     private static final int BLUE = 0xff1e88e5, YELLOW = 0xfffdd835, MAGENTA = 0xffd81b60, GREEN = 0xff43a047,
@@ -155,7 +159,11 @@ public final class HeroFlightRegression extends Instrumentation {
             appPopsAfterEndingTheGesture();
             passed.add("app pops the dragged page after its change ended the gesture");
             pageWithoutHeroes();
-            passed.add("a page without heroes is dismissed at once");
+            passed.add("a page without heroes is dismissed once it has gone");
+            touchedWhilePageGoes(false);
+            passed.add("touches while the user's pop runs");
+            touchedWhilePageGoes(true);
+            passed.add("touches while the app's pop runs");
             twoPopsInARow();
             passed.add("two pops in a row");
             poppedDuringPush(BY_BUTTON);
@@ -192,6 +200,8 @@ public final class HeroFlightRegression extends Instrumentation {
             passed.add("the app deletes the page it took out during the gesture");
             deletedPageWithoutHeroes();
             passed.add("the app deletes a page without heroes it took out during the gesture");
+            takenOutAndDeletedAtOnce();
+            passed.add("the app takes a page out and deletes it at once");
             appGoesBackAfterDeletingTheDraggedPage();
             passed.add("the app goes back after deleting the dragged page");
             nestedStackInDeletedPage();
@@ -914,7 +924,10 @@ public final class HeroFlightRegression extends Instrumentation {
         }
     }
 
-    /** A page without heroes is dismissed as it pops, without a signal. */
+    /**
+     * A page without heroes is dismissed once it has slid off, without a signal. Before, it was dismissed as the pop
+     * started: the app took it out, and what was left of its way out played without it.
+     */
     private void pageWithoutHeroes() throws Exception {
         routes(LIST, DETAIL);
         settled(DETAIL);
@@ -922,18 +935,60 @@ public final class HeroFlightRegression extends Instrumentation {
         onMain(() -> {
             host.stack.pop();
             require(host.stack.flight() == null, "nothing flies");
-            require(host.sent.equals(List.of(dismissed(DETAIL))), "the page is dismissed at once (" + host.sent + ")");
-            host.sent.clear();
+            require(host.sent.isEmpty(), "the page is dismissed once it has gone, not before (" + host.sent + ")");
         });
         settled(LIST);
-        nothingSent("the end of a pop without heroes");
+        dismissedOnly(DETAIL);
+    }
+
+    /**
+     * A page on its way out takes no touches, whoever popped it. A touch on the page below lands the user's pop first:
+     * the app hears that the page is gone before what the touch does. The app's own pop goes on.
+     */
+    private void touchedWhilePageGoes(boolean byApp) throws Exception {
+        routes(LIST, DETAIL);
+        settled(DETAIL);
+        sent();
+        View box = host.views[DETAIL_BOX];
+        int[] touches = {0};
+        onMain(() -> {
+            box.setOnTouchListener((view, event) -> {
+                touches[0]++;
+                return true;
+            });
+            if (byApp) setRoutes(LIST);
+            else host.stack.pop();
+            android.animation.ValueAnimator pop = (android.animation.ValueAnimator) stackTransition();
+            pop.setCurrentPlayTime(60);
+            float edge = host.screens[DETAIL].getTranslationX(), y = box.getTop() + box.getHeight() / 2f;
+            require(edge > 20 && edge + box.getLeft() + 10 < host.stack.getWidth(), "the box shows yet (" + edge + ")");
+            touch(edge + box.getLeft() + 10, y);
+            require(touches[0] == 0, "the page takes no touch");
+            require(pop.isRunning() && host.sent.isEmpty(), "it goes on (" + host.sent + ")");
+            touch(edge - 10, y);
+            require(pop.isRunning() == byApp, "a touch on the page below lands the user's pop only");
+            box.setOnTouchListener(null);
+        });
+        if (byApp) nothingSent("the app's own pop");
+        else dismissedOnly(DETAIL);
+        settled(LIST);
+    }
+
+    /** A finger goes down and up again at (x, y) of the stack (main thread). */
+    private void touch(float x, float y) {
+        long now = SystemClock.uptimeMillis();
+        for (int action : new int[] {android.view.MotionEvent.ACTION_DOWN, android.view.MotionEvent.ACTION_CANCEL}) {
+            android.view.MotionEvent event = android.view.MotionEvent.obtain(now, now, action, x, y, 0);
+            host.stack.dispatchTouchEvent(event);
+            event.recycle();
+        }
     }
 
     /**
      * A second pop while the heroes of the first fly ends that flight first: its page hears the signal and its
-     * dismissal then, once, before the second page's. The first pop lands at once, its page gone, so one animator
-     * moves the pages (before, the first went on alongside the second, both moving the page between them, and
-     * settled the stack under it as it ended).
+     * dismissal then, once, and the second page its own once it has slid off. The first pop lands at once, its page
+     * gone, so one animator moves the pages (before, the first went on alongside the second, both moving the page
+     * between them, and settled the stack under it as it ended).
      */
     private void twoPopsInARow() throws Exception {
         routes(DETAIL, LIST, PAGE);
@@ -952,10 +1007,8 @@ public final class HeroFlightRegression extends Instrumentation {
             require(!first[0].isRunning(), "the first pop ends as the second starts");
             require(host.stack.indexOfChild(host.screens[PAGE]) < 0, "the first page is gone at once");
             require(stackTransition() != null && stackTransition().isRunning(), "the second pop runs");
-            require(host.sent.equals(List.of(returned(PAGE), dismissed(PAGE), dismissed(LIST))),
-                    "the first flight ends, then the second page goes (" + host.sent + ")");
-            host.sent.clear();
         });
+        returnedThenDismissed(PAGE);
         settled(DETAIL);
         await(() -> host.stack.getChildCount() == 1);
         onMain(() -> {
@@ -963,7 +1016,7 @@ public final class HeroFlightRegression extends Instrumentation {
                 require(host.views[id].getTransitionAlpha() == 1, "view " + id + " shows again");
             }
         });
-        nothingSent("the end of two pops");
+        dismissedOnly(LIST);
     }
 
     /**
@@ -1076,7 +1129,7 @@ public final class HeroFlightRegression extends Instrumentation {
             require(host.stack.indexOfChild(page) < 0, "the page is gone");
         });
         if (way == BY_BUTTON || way == BY_GESTURE) returnedThenDismissed(PAGE);
-        else if (way == BY_APP_BACK) require(sent().equals(List.of(dismissed(DETAIL))), "the page is dismissed");
+        else if (way == BY_APP_BACK) dismissedOnly(DETAIL);
         else nothingSent("the app's own pop");
     }
 
@@ -1495,6 +1548,61 @@ public final class HeroFlightRegression extends Instrumentation {
             });
         }
         nothingSent("a page without heroes the app took out and deleted");
+    }
+
+    /**
+     * The app's own pop as the core sends it: one batch takes the page out of the stack, then deletes what is in it
+     * and the page (`flatten.rs`). The page slides off with its content and its header's item as they were; they go
+     * once it has, and the app hears the transition end, though the page's node is gone by then. Before, they went
+     * with the batch, and the page with them.
+     */
+    private void takenOutAndDeletedAtOnce() throws Exception {
+        routes(LIST);
+        settled(LIST);
+        StackBox.ScreenBox page = host.screens[DETAIL];
+        View box = host.views[DETAIL_BOX];
+        Placed at = new Placed(box);
+        View[] item = {null};
+        onMain(() -> {
+            stacks().add(host.stack);
+            batch(CREATE, HEADER_ITEM, 8, INSERT, DETAIL, HEADER_ITEM, -1, INSERT, STACK, DETAIL, -1);
+            item[0] = host.mounter.views.get(HEADER_ITEM);
+            header(page, HEADER_ITEM, 56);
+            require(item[0].getParent() == page.toolbar, "the toolbar holds the item");
+        });
+        try {
+            settled(DETAIL);
+            sent();
+            onMain(() -> {
+                batch(REMOVE, DETAIL, DELETE, DETAIL_BOX, DELETE, HEADER_ITEM, DELETE, DETAIL);
+                require(stackTransition() != null && stackTransition().isRunning(), "the page slides off");
+                require(host.stack.indexOfChild(page) >= 0, "the page stays in the stack meanwhile");
+                require(box.getParent() == at.parent && box.isAttachedToWindow(), "what is in it stays");
+                require(item[0].getParent() == page.toolbar, "its header's item stays");
+                require(host.ended.isEmpty(), "its transition has not ended (" + host.ended + ")");
+            });
+            settled(LIST);
+            onMain(() -> {
+                require(host.stack.indexOfChild(page) < 0, "the page is gone once it slid off");
+                require(box.getParent() == null && item[0].getParent() == null, "what was in it is taken down then");
+                require(host.ended.equals(List.of(DETAIL)), "the app hears the end, once (" + host.ended + ")");
+                require(!host.stack.keepsAny(), "the stack keeps no page");
+            });
+        } finally {
+            onMain(() -> {
+                stacks().remove(host.stack);
+                header(page, -1, 0);
+                host.mounter.views.put(DETAIL, page);
+                at.restore(host, DETAIL_BOX);
+            });
+        }
+        nothingSent("the app's own pop");
+    }
+
+    /** Gives {@code page} a header {@code height} high with one trailing item, or none (main thread). */
+    private void header(StackBox.ScreenBox page, int item, float height) {
+        page.configure(host.mounter, null, true, false, false, 0, 0, 0, true, true, false, 0, -1, item, -1, height,
+                false, false, true, null);
     }
 
     /**
@@ -2887,11 +2995,7 @@ public final class HeroFlightRegression extends Instrumentation {
             onMain(() -> {
                 setRoutes(LIST);
                 require(host.stack.indexOfChild(host.screens[PAGE]) >= 0, "the page the app took out still shows");
-                // `DELETE` of the component, then `INSERT` of a page into the stack (`encode.rs`).
-                java.nio.ByteBuffer words = java.nio.ByteBuffer.allocate(24).order(java.nio.ByteOrder.LITTLE_ENDIAN);
-                words.putInt(3).putInt(DROPPED);
-                words.putInt(1).putInt(STACK).putInt(DETAIL).putInt(-1);
-                host.mounter.apply(words.array(), new Object[0], 0);
+                batch(DELETE, DROPPED, INSERT, STACK, DETAIL, -1);
                 require(host.stack.indexOfChild(host.screens[PAGE]) < 0, "the dragged page leaves with the push");
                 require(box[0].getParent() == null, "the deleted component goes with it");
                 require(destroyed[0] == 1, "the component is told once (" + destroyed[0] + ")");
@@ -3151,6 +3255,7 @@ public final class HeroFlightRegression extends Instrumentation {
         onMain(() -> {
             out.addAll(host.sent);
             host.sent.clear();
+            host.ended.clear();
         });
         return out;
     }
@@ -3165,6 +3270,12 @@ public final class HeroFlightRegression extends Instrumentation {
         List<String> sent = sent();
         require(sent.equals(List.of(returned(page), dismissed(page))),
                 "the signal, then the dismissal, once each (" + sent + ")");
+    }
+
+    /** The core heard that the page was dismissed, once, and no signal. */
+    private void dismissedOnly(int page) {
+        List<String> sent = sent();
+        require(sent.equals(List.of(dismissed(page))), "the dismissal alone, once (" + sent + ")");
     }
 
     private static String returned(int page) {
@@ -3197,11 +3308,20 @@ public final class HeroFlightRegression extends Instrumentation {
      * components deleted in a page that still shows leaving.
      */
     private void deleteBatch(int... ids) {
-        java.nio.ByteBuffer words = java.nio.ByteBuffer.allocate(8 * ids.length)
+        int[] words = new int[2 * ids.length];
+        for (int i = 0; i < ids.length; i++) {
+            words[2 * i] = DELETE;
+            words[2 * i + 1] = ids[i];
+        }
+        batch(words);
+    }
+
+    /** Applies operations, each followed by what it takes, in one mount batch (main thread). */
+    private void batch(int... words) {
+        java.nio.ByteBuffer bytes = java.nio.ByteBuffer.allocate(4 * words.length)
                 .order(java.nio.ByteOrder.LITTLE_ENDIAN);
-        // `DELETE` (`encode.rs`).
-        for (int id : ids) words.putInt(3).putInt(id);
-        host.mounter.apply(words.array(), new Object[0], 0);
+        for (int word : words) bytes.putInt(word);
+        host.mounter.apply(bytes.array(), new Object[0], 0);
     }
 
     /** Waits for the next frame: what the main thread does then is in another frame than before. */
@@ -3368,6 +3488,8 @@ public final class HeroFlightRegression extends Instrumentation {
         final View[] views = new View[INNER_HERO + 1];
         /** What the mounter sent the engine: hero signals and dismissals ({@link Mounter#sends}). */
         final List<String> sent = new ArrayList<>();
+        /** The pages whose transition it told the engine ended: they listen, or the app deleted them meanwhile. */
+        final List<Integer> ended = new ArrayList<>();
         /** Whether the last press the view went back with was handled, or null. */
         Boolean pressed;
 
@@ -3389,6 +3511,7 @@ public final class HeroFlightRegression extends Instrumentation {
                     return;
                 }
                 int id = Integer.parseInt(parts[1]), kind = Integer.parseInt(parts[2]);
+                if (kind == Native.TRANSITION_END) ended.add(id);
                 // A video's load, error and end: what it tells the app on its own time.
                 if (kind == Native.DISMISS || (id == VIDEO
                         && (kind == Native.LOAD || kind == Native.ERROR || kind == Native.END))) {

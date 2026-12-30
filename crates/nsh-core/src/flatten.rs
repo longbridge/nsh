@@ -45,6 +45,11 @@
 //! view with a move of its own in the batch (a shared element,
 //! [`moved_apart`]).
 //!
+//! A page a batch deletes leaves its stack before the batch's own items: what
+//! is in it is deleted ahead of it, and the platform would not know yet to
+//! keep that for the page's way out. A stack that goes with its pages plays
+//! none.
+//!
 //! The batch the core produced is the logical tree; only the platform sees
 //! the rewritten one. Design and measurements: longbridge/nsh-docs
 //! `dev/android.md`, "Fewer views".
@@ -165,10 +170,14 @@ impl Flattener {
         let (flat, around_buttons) = self.choose(&batch.items);
         // What the batch both creates and deletes is not known yet.
         let mut passing: FxHashSet<NodeId> = FxHashSet::default();
+        let mut pages = Vec::new();
         for item in &batch.items {
             if let MountItem::Delete { id } = item {
                 if let Some(node) = self.nodes.get_mut(id) {
                     node.deleting = true;
+                    if node.kind == ViewKind::Screen {
+                        pages.push(*id);
+                    }
                 } else {
                     passing.insert(*id);
                 }
@@ -182,6 +191,13 @@ impl Flattener {
         for id in items.iter().filter_map(promoted_by).chain(around_buttons) {
             if self.is_flat(id) {
                 self.promote(id, &mut out);
+            }
+        }
+        for id in pages {
+            let stack = self.nodes.get(&id).and_then(|page| page.parent);
+            if stack.is_some_and(|id| self.nodes.get(&id).is_none_or(|stack| !stack.deleting)) {
+                self.detach(id);
+                out.push(MountItem::Remove { id });
             }
         }
         let mut items = items.into_iter();
@@ -291,8 +307,11 @@ impl Flattener {
                 before,
             } => self.insert(parent, child, before, out),
             MountItem::Remove { id } => {
-                self.detach(id);
-                self.remove_views(id, out);
+                let page = |n: &Node| n.kind == ViewKind::Screen;
+                // A page the batch deletes is out already.
+                if self.detach(id) || !self.nodes.get(&id).is_some_and(page) {
+                    self.remove_views(id, out);
+                }
             }
             MountItem::Delete { id } => {
                 let Some(node) = self.nodes.remove(&id) else {
@@ -417,14 +436,15 @@ impl Flattener {
         }
     }
 
-    /// Detach `id` from its logical parent's children.
-    fn detach(&mut self, id: NodeId) {
+    /// Detach `id` from its logical parent's children; false when it has none.
+    fn detach(&mut self, id: NodeId) -> bool {
         let Some(parent) = self.nodes.get_mut(&id).and_then(|n| n.parent.take()) else {
-            return;
+            return false;
         };
         if let Some(p) = self.nodes.get_mut(&parent) {
             p.forget_child(id);
         }
+        true
     }
 
     fn remove_views(&mut self, id: NodeId, out: &mut Vec<MountItem>) {
