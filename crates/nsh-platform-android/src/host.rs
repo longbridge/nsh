@@ -3571,22 +3571,26 @@ extern "system" fn Java_com_longbridge_nsh_Native_navTransition(
     runs.into()
 }
 
-/// Java let go of page or dialog `page`, which may have gone through its
-/// `transitionShader` after the app deleted it: nothing asks for it any more.
+/// Java let go of these pages and dialogs, which may have gone through their
+/// `transitionShader`s after the app deleted them: nothing asks for them any
+/// more.
 #[unsafe(no_mangle)]
-extern "system" fn Java_com_longbridge_nsh_Native_navShaderGone(
-    _: JNIEnv<'_>,
+extern "system" fn Java_com_longbridge_nsh_Native_navShadersGone(
+    env: JNIEnv<'_>,
     _: JClass<'_>,
     handle: jlong,
-    page: jint,
+    pages: JIntArray<'_>,
 ) {
     // SAFETY: Java passes its live handle.
     let host = unsafe { host(handle) };
-    host.ui
-        .lock()
-        .expect("ui")
-        .shaders
-        .set_nav(page as u32, None);
+    let mut ids = vec![0; env.get_array_length(&pages).unwrap_or(0) as usize];
+    if env.get_int_array_region(&pages, 0, &mut ids).is_err() {
+        return;
+    }
+    let mut ui = host.ui.lock().expect("ui");
+    for id in ids {
+        ui.shaders.set_nav(id as u32, None);
+    }
 }
 
 /// The page or dialog transition over view `key` ends at once (a change

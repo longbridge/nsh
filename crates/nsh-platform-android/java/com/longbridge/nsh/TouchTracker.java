@@ -657,7 +657,7 @@ final class TouchTracker {
     /** The node view under ({@code x}, {@code y}) of the root and the nodes around it listening to touches. */
     private Tracked hit(float x, float y) {
         View target = deepest(root, x, y);
-        if (target == null) return null;
+        if (target == null || target instanceof StackBox.ScreenBox && ((StackBox.ScreenBox) target).leaves) return null;
         ArrayList<Integer> path = new ArrayList<>();
         View node = null;
         for (View v = target; v != null; ) {
@@ -687,6 +687,7 @@ final class TouchTracker {
         if (v instanceof InputBox) return ((InputBox) v).pointerEvents;
         if (v instanceof ScrollBox) return ((ScrollBox) v).retired ? 1 : 0;
         if (v instanceof StackBox) return ((StackBox) v).retired ? 1 : 0;
+        if (v instanceof StackBox.ScreenBox) return ((StackBox.ScreenBox) v).leaves ? 3 : 0;
         return 0;
     }
 

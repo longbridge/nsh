@@ -1408,6 +1408,8 @@ final class Mounter {
             }
         }
         navShaders.clear();
+        // The next app counts its ids from the start again.
+        navShadersGone.clear();
     }
 
     /** Makes registered component {@code name} in box {@code id}. */
@@ -1756,11 +1758,19 @@ final class Mounter {
         if (!navShaders.get(id)) return;
         navShaders.delete(id);
         // Not before libnsh has taken in the batch that runs ({@link Native#afterBatch}): it may bring the shader too.
-        host.post(() -> {
-            long handle = handle();
-            // After a reload another page may have the id by now, with a shader of its own.
-            if (handle != 0 && !navShaders.get(id)) Native.navShaderGone(handle, id);
-        });
+        if (navShadersGone.isEmpty()) host.post(this::releaseNavShaders);
+        navShadersGone.add(id);
+    }
+
+    /** The pages and dialogs gone since {@link #releaseNavShaders} last ran, of those with a `transitionShader`. */
+    private final java.util.ArrayList<Integer> navShadersGone = new java.util.ArrayList<>();
+
+    private void releaseNavShaders() {
+        long handle = handle();
+        if (handle != 0 && !navShadersGone.isEmpty()) {
+            Native.navShadersGone(handle, navShadersGone.stream().mapToInt(id -> id).toArray());
+        }
+        navShadersGone.clear();
     }
 
     /** Whether {@code v} is in a page a stack still shows leaving ({@link StackBox#keeps}). */
@@ -5364,21 +5374,15 @@ final class Mounter {
         Native.press(handle, id, Native.LONG_PRESS, at[0], at[1], at[2], at[3], 0, 0);
     }
 
-    /** The down time of the gesture that began on a page on its way out; -1 for none. */
-    private long leavingTouch = -1;
-
     /**
-     * At a root (the surface, a modal), before anything hears of {@code e}: whether its gesture began on a page on its
-     * way out, which takes no more touches ({@link StackBox#touched}).
+     * At a root (the surface, a modal), before anything hears of {@code e}: a finger that goes down may land the pages
+     * on their way out ({@link StackBox#touched}).
      */
-    boolean onLeavingPage(View root, android.view.MotionEvent e) {
-        if (e.getActionMasked() == android.view.MotionEvent.ACTION_DOWN) {
-            leavingTouch = -1;
-            for (int i = stacks.size() - 1; i >= 0; i--) {
-                if (stacks.get(i).touched(root, e)) leavingTouch = e.getDownTime();
-            }
+    void landPops(View root, android.view.MotionEvent e) {
+        int action = e.getActionMasked(), finger = e.getActionIndex();
+        if (action == android.view.MotionEvent.ACTION_DOWN || action == android.view.MotionEvent.ACTION_POINTER_DOWN) {
+            for (int i = stacks.size() - 1; i >= 0; i--) stacks.get(i).touched(root, e.getX(finger), e.getY(finger));
         }
-        return leavingTouch == e.getDownTime();
     }
 
     /**

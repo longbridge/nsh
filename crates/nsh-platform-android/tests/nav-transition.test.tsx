@@ -48,6 +48,17 @@ test("a page goes with the animation set as it is popped", async () => {
   await app.waitFor("text:heard:comes,there,goes,gone at once");
 });
 
+test("a touch where a shader draws the pages is for neither", async () => {
+  const app = await open("./NavTransition.tsx");
+  await app.press("text:Open slow");
+  await app.waitFor("text:heard:comes,there");
+  await app.back();
+  // Half way: a step waits 2 s for what moves. The list, not to be seen yet, has a button there.
+  await app.press("id:app", { position: { x: 100, y: 240 } });
+  await app.waitFor("text:heard:comes,there,goes,pressed,gone,dismissed");
+  expect(app.shows("text:depth:1")).toBe(true);
+});
+
 test("a page popped before it has come in hears the end of both", async () => {
   const app = await open("./NavTransition.tsx");
   // The way back is as short as the way it had come.

@@ -51,30 +51,33 @@ final class StackBox extends FrameLayout implements Node {
     }
 
     /**
-     * A finger goes down at {@code e} of {@code root}, which has told no one yet. On a page on its way out it does
-     * nothing (true). Anywhere else it first lands the pop, if it is the user's: the app hears that the page is gone
-     * before what the touch does, and drops that page only, not one the touch pushes as well. So it does on a page
-     * faded so far that the one below shows, as Android gives a touch to the page on top however faint it is.
+     * A finger goes down at ({@code x}, {@code y}) of {@code root}, which has told no one yet. Off the page on its way
+     * out, which takes it and does nothing ({@link ScreenBox#leaves}), it first lands the pop, if it is the user's: the
+     * app hears that the page is gone before what the touch does, and drops that page only, not one the touch pushes as
+     * well. So it does on a page faded so far that the one below shows, as Android gives a touch to the page on top
+     * however faint it is.
      */
-    boolean touched(View root, android.view.MotionEvent e) {
-        if (outgoing == null) return false;
-        boolean on = Mounter.within(TouchTracker.deepest(root, e.getX(), e.getY()), outgoing);
+    void touched(View root, float x, float y) {
+        if (outgoing == null) return;
+        // A shader draws both pages all over the stack.
+        View page = navTransition == null ? outgoing : this;
+        boolean on = Mounter.within(TouchTracker.deepest(root, x, y), page);
         boolean runs = transition != null && transition.isRunning();
-        if (on && !(runs && outgoing.getAlpha() < 0.5f)) return true;
+        if (on && !(runs && outgoing.getAlpha() < 0.5f)) return;
         if (runs && (on || dismissing != null)) transition.end();
         // It may go through a shader instead.
         else if (dismissing != null) finishNav();
-        return false;
     }
 
     /**
      * {@code page} starts to go: its keyboard hides with the transition, and no input reaches it any more. A touch in
-     * it ends ({@link #touched} keeps new ones off), what is in it loses the focus and takes it no more, and
-     * accessibility services do not see it.
+     * it ends and new ones do nothing, what is in it loses the focus and takes it no more, and accessibility services
+     * do not see it.
      */
     private void closeToInput(ScreenBox page) {
         mounter.hideKeyboardIn(page);
         mounter.endTouchesIn(page);
+        page.leaves = true;
         if (page.hasFocus()) mounter.releaseFocusOf(page);
         page.setDescendantFocusability(FOCUS_BLOCK_DESCENDANTS);
         page.accessibility = page.getImportantForAccessibility();
@@ -162,8 +165,9 @@ final class StackBox extends FrameLayout implements Node {
         for (ScreenBox s : desired) {
             // Order the children like the stack (top screen drawn last).
             s.bringToFront();
-            if (s.getDescendantFocusability() != FOCUS_BLOCK_DESCENDANTS) continue;
+            if (!s.leaves) continue;
             // It was on its way out and is back ({@link #closeToInput}).
+            s.leaves = false;
             s.setDescendantFocusability(FOCUS_BEFORE_DESCENDANTS);
             s.setImportantForAccessibility(s.accessibility);
         }
@@ -289,7 +293,7 @@ final class StackBox extends FrameLayout implements Node {
      * than comes. Of a page the app deleted meanwhile only the app still knows whether it does.
      */
     private void tell(ScreenBox page, int kind, boolean closing) {
-        if (mounter.wants(page.id, kind) || mounter.views.get(page.id) != page) {
+        if (live() && (mounter.wants(page.id, kind) || mounter.views.get(page.id) != page)) {
             mounter.event(page.id, kind, null, closing ? 1 : 0, 0, 0);
         }
     }
@@ -312,7 +316,15 @@ final class StackBox extends FrameLayout implements Node {
     private void dismissed() {
         ScreenBox page = dismissing;
         dismissing = null;
-        if (popped.contains(page.id)) mounter.event(page.id, Native.DISMISS);
+        if (live() && popped.contains(page.id)) mounter.event(page.id, Native.DISMISS);
+    }
+
+    /**
+     * Whether the app that runs has this stack. One that replaced the stack's own hears nothing of it: the old pages
+     * move on until the new app draws, whose views may have their ids ({@link Mounter#forgetViews}).
+     */
+    private boolean live() {
+        return mounter.views.get(id) == this;
     }
 
     /**
@@ -830,7 +842,7 @@ final class StackBox extends FrameLayout implements Node {
         flight = null;
         boolean gone = !popped.contains(page.id) && !screens.contains(page.id);
         f.end(gone);
-        if (f.returning && !gone) mounter.heroesReturned(page.id);
+        if (f.returning && !gone && live()) mounter.heroesReturned(page.id);
         mounter.dropKept();
     }
 
@@ -904,7 +916,9 @@ final class StackBox extends FrameLayout implements Node {
         boolean gestureEnabled = true;
         /** `popOnBack` false: the back buttons only send `onBackPress`. */
         boolean preventBack;
-        /** Its importance for accessibility while it is not on its way out ({@link StackBox#closeToInput}). */
+        /** On its way out ({@link StackBox#closeToInput}): it takes the touches on it, and no one hears of them. */
+        boolean leaves;
+        /** Its importance for accessibility while it is not. */
         private int accessibility;
         private BackArrow arrow;
         /**
@@ -1192,6 +1206,11 @@ final class StackBox extends FrameLayout implements Node {
         @Override
         public int nodeId() {
             return id;
+        }
+
+        @Override
+        public boolean dispatchTouchEvent(android.view.MotionEvent e) {
+            return leaves || super.dispatchTouchEvent(e);
         }
 
         @Override

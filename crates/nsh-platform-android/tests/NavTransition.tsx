@@ -4,8 +4,10 @@
 import { mount, signal, Text, View } from "nsh";
 import { createNavStack, NavPage, NavStack } from "nsh/base";
 
-type Page = "default" | "fade" | "none" | "iris";
-const pages: Page[] = ["default", "fade", "none", "iris"];
+type Page = "default" | "fade" | "none" | "iris" | "slow";
+const pages: Page[] = ["default", "fade", "none", "iris", "slow"];
+/** How long the pages with a `transitionShader` take. */
+const SHADED: Partial<Record<Page, number>> = { iris: 1000, slow: 4000 };
 const IRIS = `
 fn shade(uv: vec2f) -> vec4f {
   let t = smoothstep(nsh.progress * 1.2 - 0.04, nsh.progress * 1.2, length(uv - 0.5));
@@ -21,7 +23,11 @@ function App() {
   let started = 0;
   const button = { height: 56, justifyContent: "center" } as const;
   return (
-    <View style={{ flex: 1, paddingTop: 64, backgroundColor: "#ffffff" }}>
+    <View
+      testID="app"
+      style={{ flex: 1, paddingTop: 64, backgroundColor: "#ffffff" }}
+      onPress={() => hear("pressed")}
+    >
       <Text>{`depth:${nav.routes().length}`}</Text>
       <Text>{`heard:${heard().join(",")}`}</Text>
       <NavStack state={nav} style={{ flex: 1 }}>
@@ -51,15 +57,15 @@ function App() {
           ) : (
             <NavPage
               headerVisible={false}
-              animation={cut() ? "none" : route === "iris" ? "default" : route}
-              transitionShader={route === "iris" ? { source: IRIS, duration: 1000 } : undefined}
+              animation={cut() ? "none" : SHADED[route] ? "default" : route}
+              transitionShader={SHADED[route] ? { source: IRIS, duration: SHADED[route] } : undefined}
               onTransitionStart={(e) => {
                 started = Date.now();
                 hear(e.closing ? "goes" : "comes");
               }}
               onTransitionEnd={(e) => {
                 // The shader takes longer than the slide that would stand in for it.
-                const motion = Date.now() - started >= (route === "iris" ? 600 : 50);
+                const motion = Date.now() - started >= (SHADED[route] ? 600 : 50);
                 hear(`${e.closing ? "gone" : "there"}${motion ? "" : " at once"}`);
               }}
               onDismiss={() => hear("dismissed")}

@@ -12,6 +12,7 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.SystemClock;
+import android.view.InputDevice;
 import android.view.MotionEvent;
 import android.view.PixelCopy;
 import android.view.View;
@@ -172,6 +173,7 @@ public final class HeroFlightRegression extends Instrumentation {
             touchedBesideShaderPage();
             heldWhilePageGoes(false);
             heldWhilePageGoes(true);
+            secondFingerWhilePageGoes();
             passed.add("touches while a page goes");
             explore(true);
             focusedWhilePageGoes(false);
@@ -259,6 +261,8 @@ public final class HeroFlightRegression extends Instrumentation {
             // Last: the app stops.
             appStopsWhileDeletedViewsShow();
             passed.add("the app stops while a deleted page still shows leaving");
+            replacedWhilePageGoes();
+            passed.add("another app replaces it while a page goes");
             result.putString("stream", "HeroFlightRegression: PASS (" + String.join(", ", passed) + ")\n"
                     + releaseFrames);
         } catch (Throwable error) {
@@ -1077,6 +1081,55 @@ public final class HeroFlightRegression extends Instrumentation {
         sent();
     }
 
+    /** So it is for a second finger, while the first holds a view beside the stack. */
+    private void secondFingerWhilePageGoes() throws Exception {
+        routes(LIST, DETAIL);
+        settled(DETAIL);
+        sent();
+        View box = host.views[DETAIL_BOX], held = new View(host);
+        int half = host.stack.getWidth() / 2;
+        int[] touches = {0};
+        onMain(() -> {
+            stacks().add(host.stack);
+            touchListeners(true);
+            box.setOnTouchListener((view, event) -> {
+                touches[0]++;
+                return true;
+            });
+            held.setOnTouchListener((view, event) -> true);
+            host.owner.addView(held, new FrameLayout.LayoutParams(half, -1));
+            host.stack.setTranslationX(half);
+        });
+        await(() -> held.getWidth() > 0);
+        try {
+            onMain(() -> {
+                long down = SystemClock.uptimeMillis();
+                int second = 1 << MotionEvent.ACTION_POINTER_INDEX_SHIFT;
+                touch(down, MotionEvent.ACTION_DOWN, 10, 10);
+                host.stack.pop();
+                ((android.animation.ValueAnimator) stackTransition()).setCurrentPlayTime(60);
+                float edge = half + host.screens[DETAIL].getTranslationX(), y = box.getTop() + 10;
+                touch(down, MotionEvent.ACTION_POINTER_DOWN | second, 10, 10, edge + box.getLeft() + 10, y);
+                require(touches[0] == 0 && host.sent.isEmpty(), "the page goes on, untouched (" + host.sent + ")");
+                touch(down, MotionEvent.ACTION_POINTER_UP | second, 10, 10, edge + box.getLeft() + 10, y);
+                touch(down, MotionEvent.ACTION_POINTER_DOWN | second, 10, 10, edge - 10, y);
+                require(host.sent.equals(List.of(dismissed(DETAIL), "touches 0 " + List.of(LIST, LIST))),
+                        "the app hears of the touch beside it after the pop (" + host.sent + ")");
+                touch(down, MotionEvent.ACTION_CANCEL, 10, 10);
+            });
+            settled(LIST);
+        } finally {
+            onMain(() -> {
+                stacks().remove(host.stack);
+                touchListeners(false);
+                box.setOnTouchListener(null);
+                host.owner.removeView(held);
+                host.stack.setTranslationX(0);
+            });
+        }
+        sent();
+    }
+
     /**
      * A page on its way out takes no keys either, whoever popped it: what has the focus in it loses it, and neither
      * Tab nor the app gives it back. So it is for a screen reader, which no longer sees the page. On the stack again,
@@ -1119,9 +1172,22 @@ public final class HeroFlightRegression extends Instrumentation {
         touch(now, MotionEvent.ACTION_CANCEL, x, y);
     }
 
-    /** The finger that went down at {@code down} (uptime ms) is at (x, y) of the surface (main thread). */
-    private void touch(long down, int action, float x, float y) {
-        MotionEvent event = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action, x, y, 0);
+    /**
+     * The fingers of the gesture that began at {@code down} (uptime ms) are at these points of the surface, x and y of
+     * each (main thread).
+     */
+    private void touch(long down, int action, float... at) {
+        MotionEvent.PointerProperties[] fingers = new MotionEvent.PointerProperties[at.length / 2];
+        MotionEvent.PointerCoords[] points = new MotionEvent.PointerCoords[fingers.length];
+        for (int i = 0; i < fingers.length; i++) {
+            fingers[i] = new MotionEvent.PointerProperties();
+            fingers[i].id = i;
+            points[i] = new MotionEvent.PointerCoords();
+            points[i].x = at[2 * i];
+            points[i].y = at[2 * i + 1];
+        }
+        MotionEvent event = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action, fingers.length, fingers,
+                points, 0, 0, 1, 1, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0);
         host.owner.dispatchTouchEvent(event);
         event.recycle();
     }
@@ -1885,6 +1951,23 @@ public final class HeroFlightRegression extends Instrumentation {
                 at.restore(host, HERO_A);
             });
         }
+    }
+
+    /**
+     * Another app replaces this one while a page the user popped goes on: nothing tells the new app of its end, as a
+     * view of that one may have the page's id.
+     */
+    private void replacedWhilePageGoes() throws Exception {
+        routes(LIST, DETAIL);
+        settled(DETAIL);
+        sent();
+        onMain(() -> {
+            host.stack.pop();
+            host.mounter.forgetViews();
+        });
+        settled(LIST);
+        onMain(() -> require(host.ended.isEmpty(), "the new app hears of no transition (" + host.ended + ")"));
+        nothingSent("a page of the app before");
     }
 
     /**

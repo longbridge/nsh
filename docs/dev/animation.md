@@ -263,8 +263,8 @@ back from where it got, and the heroes fly from where they are. A page the user 
 over, except one whose heroes the core moves (a page with a `transitionShader`, any before Android 10): the core moves
 them as the app takes the page out, so that page is dismissed as it starts to go. A page on its way out takes no input:
 a touch in it ends, it takes neither new ones nor keys, and accessibility services do not see it
-(`StackBox.closeToInput`). A touch anywhere else lands the user's pop first, so the app hears of the pop before the
-touch (`StackBox.touched`).
+(`StackBox.closeToInput`). While a shader draws both pages, a touch in the stack reaches neither. A touch anywhere
+else lands the user's pop first, so the app hears of the pop before the touch (`StackBox.touched`).
 On iOS, the navigation delegate's `willShow` flies them above both pages alongside UIKit's transition (the finger,
 then UIKit's own curve), and the page's `Dismiss` follows once it completes.
 The pages hear `onTransitionStart` / `onTransitionEnd` / `onGestureCancel` (payload `navigation::transition_payload`)

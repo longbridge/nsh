@@ -367,7 +367,7 @@ impl Shaders {
 
     /// View `id` is gone. A page's or a dialog's `transitionShader` stays, as
     /// it may still go through it, until Java let go of it
-    /// (`Native.navShaderGone`).
+    /// (`Native.navShadersGone`).
     pub(crate) fn delete(&mut self, id: u32) {
         self.views.remove(&id);
         self.windows.remove(&id);
