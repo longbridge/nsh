@@ -278,6 +278,11 @@ define_class!(
                 && let Some(mounter) = slot.as_mut()
             {
                 mounter.root_shader_layout(self);
+                // Inside UIKit's animation when it resizes the surface in one.
+                let duration = UIView::inheritedAnimationDuration(self.mtm());
+                if duration > 0.0 && self.bounds().size != self.ivars().size.get() {
+                    mounter.resizes(duration);
+                }
             }
             let size = self.bounds().size;
             if size.width <= 0.0 || size.height <= 0.0 {

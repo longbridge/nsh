@@ -421,6 +421,11 @@ impl KeyboardMotion {
         }
     }
 
+    /// Whether its time is over.
+    fn ended(&self) -> bool {
+        objc2_quartz_core::CACurrentMediaTime() - self.start >= self.duration
+    }
+
     /// The keyboard's own animation, while it runs. Its begin time is 0
     /// until the transaction the keyboard starts in is committed.
     fn running(&self) -> Option<Retained<CASpringAnimation>> {
@@ -955,6 +960,9 @@ pub(crate) struct Mounter {
     /// Numbers the moves whose content follows them, so the end of one
     /// leaves a later one running ([`Mounter::content_followed`]).
     follow_runs: Cell<u64>,
+    /// How UIKit resizes the surface, while that runs ([`Mounter::resizes`]).
+    /// Boxed: it is rare.
+    resizing: Option<Box<KeyboardMotion>>,
     /// The longest of the current batch's layout animations, in seconds
     /// with its delay: a shared-element page change lasts as long as the
     /// moves the core sent with it ([`StackHost::reconcile`]).
@@ -1194,6 +1202,7 @@ impl Mounter {
             frame_content: None,
             carried: Vec::new(),
             follow_runs: Cell::new(0),
+            resizing: None,
             batch_motion: 0.0,
             created: Vec::new(),
             placed: Vec::new(),
@@ -1291,6 +1300,9 @@ impl Mounter {
     }
 
     fn apply_batch(&mut self, batch: MountBatch) {
+        if self.resizing.as_ref().is_some_and(|motion| motion.ended()) {
+            self.resizing = None;
+        }
         let initial_inputs = initial_input_layouts(&batch.items);
         let previews = crate::system_context_menu::active_previews();
         if !self.modal_attached.is_empty() {
@@ -1539,6 +1551,15 @@ impl Mounter {
             self.frame_link.setPaused(false);
         }
         self.backdrop_waiting = candidate;
+    }
+
+    /// UIKit resizes the surface in an animation of `duration` seconds that
+    /// starts now (the device turns, an embedding app animates the surface's
+    /// frame). The engine lays the app out for the new size on its own
+    /// thread, so the frames come a little later, outside that animation:
+    /// until it ends, they move along with it.
+    pub(crate) fn resizes(&mut self, duration: f64) {
+        self.resizing = Some(Box::new(KeyboardMotion::now(duration)));
     }
 
     pub(crate) fn resized(&mut self, viewport: Size<Points>) {
@@ -1908,7 +1929,7 @@ impl Mounter {
                         self.add_touch_tracker(id);
                     }
                 }
-                if self.layout_animation.is_some() {
+                if self.layout_animation.is_some() || self.resizing.is_some() {
                     self.created.push(id);
                 }
             }
@@ -2192,7 +2213,16 @@ impl Mounter {
                 }
                 // A shared element's move clips its children, and may scale
                 // them, until it ends; any other frame ends that.
-                let update = self.layout_animation.and_then(|a| a.update);
+                let mut update = self.layout_animation.and_then(|a| a.update);
+                // A batch with layout animations of its own says for each
+                // frame whether it moves.
+                let resizing = self.layout_animation.is_none() && self.resizing.is_some();
+                if resizing && let Some(motion) = &self.resizing {
+                    // `LayoutCurve::Keyboard` follows the motion it is given,
+                    // from its start.
+                    let ms = (motion.duration * 1000.0) as f32;
+                    update = Some(LayoutTransition::new(LayoutCurve::Keyboard, ms));
+                }
                 if update.is_none() && self.created.contains(&id) {
                     self.placed.push(id);
                 }
@@ -2217,7 +2247,10 @@ impl Mounter {
                             });
                             let run_ms = animate(
                                 &t,
-                                &self.keyboard_motion,
+                                self.resizing
+                                    .as_deref()
+                                    .filter(|_| resizing)
+                                    .unwrap_or(&self.keyboard_motion),
                                 view,
                                 self.mtm,
                                 move || set_frame(&target, frame),
@@ -10870,6 +10903,94 @@ mod tests {
             LayoutCurve::FittedSpring { damping_ratio: 1.0 }
         );
         assert_eq!(spring(LayoutCurve::Linear), LayoutCurve::Linear);
+    }
+
+    /// While UIKit resizes the surface in an animation, a view's new frame
+    /// moves for what is left of it, and one made meanwhile is in its place
+    /// at once. Afterwards frames apply at once again.
+    #[test]
+    fn frames_move_along_with_the_surfaces_resize() {
+        use dispatch2::MainThreadBound;
+        use nsh_core::prelude::*;
+
+        struct NoopSink;
+        impl nsh_engine::MountSink for NoopSink {
+            fn submit(&self, _batch: MountBatch) {}
+        }
+
+        #[component]
+        fn EmptyApp() -> impl IntoElement {
+            view()
+        }
+
+        // SAFETY: the root, mounter and views are made, used and dropped on
+        // this test thread alone, never in a UIWindow.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let engine = nsh_engine::Engine::start(
+            nsh_engine::EngineConfig::new(
+                nsh_engine::App::Rust(nsh_engine::Root::of::<EmptyApp>()),
+            ),
+            crate::text::CoreTextEngine::default,
+            NoopSink,
+        )
+        .expect("engine starts");
+        let root = UIView::new(mtm);
+        let tree = crate::test_tree::TestTree::new();
+        tree.hold(&root.layer());
+        let shared = SharedMounter::new(MainThreadBound::new(RefCell::new(None), mtm));
+        let mut mounter = Mounter::new(
+            mtm,
+            root,
+            &engine,
+            shared,
+            None,
+            std::sync::Arc::new(nsh_engine::Access::default()),
+            crate::component::Components::default(),
+        );
+        let (old, new) = (10, 12);
+        let made = |id| {
+            [
+                MountItem::Create {
+                    id,
+                    kind: ViewKind::View,
+                },
+                MountItem::Insert {
+                    parent: nsh_core::ROOT_ID,
+                    child: id,
+                    before: None,
+                },
+            ]
+        };
+        let frame = |id, x: f32| MountItem::Frame {
+            id,
+            frame: Bounds::new(point(px(x), px(0.0)), size(px(100.0), px(50.0))),
+        };
+        let moving = |mounter: &Mounter, id| {
+            let layer = mounter.ui_view(id).expect("mounted").layer();
+            layer.animationKeys().is_some_and(|keys| keys.len() > 0)
+        };
+        let mut items = made(old).to_vec();
+        items.push(frame(old, 0.0));
+        mounter.apply(MountBatch { items });
+        assert!(!moving(&mounter, old));
+
+        // Longer than any busy machine takes to get here.
+        mounter.resizes(100.0);
+        let mut items = made(new).to_vec();
+        items.extend([frame(old, 300.0), frame(new, 300.0)]);
+        mounter.apply(MountBatch { items });
+        objc2_quartz_core::CATransaction::flush();
+        assert!(moving(&mounter, old));
+        assert!(!moving(&mounter, new));
+        let view = mounter.ui_view(old).expect("mounted");
+        assert_eq!(view.frame().origin.x, 300.0);
+
+        view.layer().removeAllAnimations();
+        mounter.resizes(0.0);
+        mounter.apply(MountBatch {
+            items: vec![frame(old, 0.0)],
+        });
+        assert!(!moving(&mounter, old));
     }
 
     /// A page the app takes out of a stack shows with what is in it, and in
