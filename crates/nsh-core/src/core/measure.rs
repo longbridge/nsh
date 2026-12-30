@@ -1205,8 +1205,13 @@ impl<M: TextEngine> Core<M> {
     /// [`Self::scale_watched_moves`] for a view that comes, moves or goes, and
     /// `ScaleWatches::mark` for a ref on another element or a new watch.
     pub(super) fn shown_scale(&self, key: Key) -> f32 {
+        self.shown_in_tree(key).unwrap_or(1.0)
+    }
+
+    /// [`Self::shown_scale`]; `None` out of the tree.
+    pub(super) fn shown_in_tree(&self, key: Key) -> Option<f32> {
         let origin = self.page_origin(key);
-        if origin.in_tree { origin.scale } else { 1.0 }
+        origin.in_tree.then_some(origin.scale)
     }
 
     /// [`Self::measure`], with the size of the root view its page position

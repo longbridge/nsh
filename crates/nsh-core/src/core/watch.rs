@@ -131,8 +131,27 @@ impl<M: TextEngine> Core<M> {
         (around, node.is_overlay() || self.own_root_view(key))
     }
 
+    /// Whether what is in view `key`, which was at `place` as the round began,
+    /// may show at another scale by its move. Both places are compared as they
+    /// are now. What `key` was in may itself show otherwise than it did, but
+    /// then its zoom changed, or it or a view around it moved: that is noted
+    /// too, and compares unequal for the outermost of them.
+    fn scale_moved(&self, key: Key, place: ScalePlace) -> bool {
+        let now = self.scale_place(key);
+        now != place && (now.1 != place.1 || self.scale_inside(now.0) != self.scale_inside(place.0))
+    }
+
+    /// The scale a view shows at in view `id`; `None` out of the tree, where a
+    /// zoom around it counts for nothing.
+    fn scale_inside(&self, id: NodeId) -> Option<f32> {
+        let key = self.key(id).ok()?;
+        let zoom = (self.nodes[key as usize].scroll.as_ref()).map_or(1.0, |scroll| scroll.zoom);
+        self.shown_in_tree(key).map(|scale| scale * zoom)
+    }
+
     /// Has all scale watches look when a view of `ScaleWatches::moved` is
-    /// still there, and elsewhere: which of them are in it is not known.
+    /// still there, and where the scale is another: which of them are in it is
+    /// not known.
     pub(super) fn settle_scale_moved(&mut self) {
         let (released, mut moved) = {
             let scales = &mut self.components.executor.watches.borrow_mut().scales;
@@ -147,7 +166,7 @@ impl<M: TextEngine> Core<M> {
         moved.dedup_by_key(|&mut (id, _)| id);
         let elsewhere = moved.iter().any(|&(id, place)| {
             self.key(id)
-                .is_ok_and(|key| released || self.scale_place(key) != place)
+                .is_ok_and(|key| released || self.scale_moved(key, place))
         });
         if elsewhere {
             self.scales_changed();

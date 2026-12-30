@@ -5174,8 +5174,8 @@ fn rows_that_go_or_change_places_have_no_scale_watch_look() {
     put(&mut core, pane, Some(first));
     assert!(!looks(&mut core), "back again");
     put(&mut core, pane, Some(row));
-    assert!(looks(&mut core), "into a row");
-    assert!(heard(&mut core).is_empty(), "of the same page");
+    assert!(!looks(&mut core), "into a row of the same page");
+    assert!(heard(&mut core).is_empty());
     put(&mut core, pane, Some(other));
     assert_eq!(heard(&mut core), [3.0]);
     // For good, with what is in it.
@@ -5186,6 +5186,188 @@ fn rows_that_go_or_change_places_have_no_scale_watch_look() {
     apply(&mut core, release.into());
     assert!(!looks(&mut core), "released");
     assert!(heard(&mut core).is_empty());
+}
+
+/// A view that goes into another at the same scale has no scale watch look.
+/// What else the round does to the place it left, or to the one it comes to,
+/// is still heard: a zoom, a move, one that takes it out of the tree, its
+/// release.
+#[test]
+fn a_scale_watch_hears_a_move_with_what_happens_to_where_it_was() {
+    // The first page, zoomed to 2, has `GROUP` with `ROW` with the pane in it,
+    // `BESIDE`, and `INNER`, a scroll view zoomed to 2 itself. The second,
+    // zoomed to 3, has `THERE`. `LOOSE` is out of the tree.
+    const GROUP: NodeId = 9_000;
+    const ROW: NodeId = 9_001;
+    const BESIDE: NodeId = 9_002;
+    const THERE: NodeId = 9_003;
+    const INNER: NodeId = 9_004;
+    const LOOSE: NodeId = 9_005;
+    type Act = fn(&mut Core<FakeEngine>, NodeId, NodeId, NodeId);
+    let acts: [(&str, Act, &[f32], bool); 16] = [
+        (
+            "moved",
+            |c, _, _, pane| put(c, pane, Some(BESIDE)),
+            &[],
+            false,
+        ),
+        (
+            "zoomed, then moved",
+            |c, first, _, pane| {
+                c.set_zoom(first, 4.0);
+                put(c, pane, Some(BESIDE));
+            },
+            &[4.0],
+            true,
+        ),
+        (
+            "moved, then zoomed",
+            |c, first, _, pane| {
+                put(c, pane, Some(BESIDE));
+                c.set_zoom(first, 4.0);
+            },
+            &[4.0],
+            true,
+        ),
+        (
+            "where it was is zoomed to what it comes to",
+            |c, first, _, pane| {
+                put(c, pane, Some(THERE));
+                c.set_zoom(first, 3.0);
+            },
+            &[3.0],
+            true,
+        ),
+        (
+            "what it comes to is zoomed to what it was in",
+            |c, _, second, pane| {
+                put(c, pane, Some(THERE));
+                c.set_zoom(second, 2.0);
+            },
+            &[],
+            true,
+        ),
+        (
+            "what it was in comes along",
+            |c, _, second, pane| {
+                put(c, pane, Some(THERE));
+                put(c, ROW, Some(second));
+            },
+            &[3.0],
+            true,
+        ),
+        (
+            "what is around that comes along",
+            |c, _, second, pane| {
+                put(c, pane, Some(THERE));
+                put(c, GROUP, Some(second));
+            },
+            &[3.0],
+            true,
+        ),
+        (
+            "it came along before",
+            |c, _, second, pane| {
+                put(c, GROUP, Some(second));
+                put(c, pane, Some(THERE));
+            },
+            &[3.0],
+            true,
+        ),
+        (
+            "what is around that goes out of the tree with it",
+            |c, _, _, pane| {
+                put(c, pane, Some(LOOSE));
+                put(c, GROUP, None);
+            },
+            &[1.0],
+            true,
+        ),
+        (
+            "what it was in is gone",
+            |c, _, _, pane| {
+                put(c, pane, Some(BESIDE));
+                put(c, ROW, None);
+                apply(c, vec![Op::Release { id: ROW }]);
+            },
+            &[],
+            true,
+        ),
+        (
+            "what it was in is gone, and it is elsewhere",
+            |c, _, _, pane| {
+                put(c, pane, Some(THERE));
+                put(c, ROW, None);
+                apply(c, vec![Op::Release { id: ROW }]);
+            },
+            &[3.0],
+            true,
+        ),
+        (
+            "into a zoom in a zoom",
+            |c, _, _, pane| put(c, pane, Some(INNER)),
+            &[4.0],
+            true,
+        ),
+        (
+            "into zooms that make the same",
+            |c, first, second, pane| {
+                put(c, INNER, Some(second));
+                put(c, pane, Some(INNER));
+                c.set_zoom(INNER, 4.0);
+                c.set_zoom(second, 0.5);
+                c.set_zoom(first, 5.0);
+            },
+            &[],
+            true,
+        ),
+        (
+            "the zoomed page itself goes out of the tree",
+            |c, first, _, _| put(c, first, None),
+            &[1.0],
+            true,
+        ),
+        (
+            "the zoomed page itself goes into a view out of the tree",
+            |c, first, _, _| put(c, first, Some(LOOSE)),
+            &[1.0],
+            true,
+        ),
+        (
+            "the zoomed page itself goes into another",
+            |c, first, _, _| put(c, first, Some(THERE)),
+            &[6.0],
+            true,
+        ),
+    ];
+    for (what, act, told, look) in acts {
+        let (mut core, [[first, pane, _], [second, ..]]) = two_pages();
+        let create = |id, tag| Op::Create { id, tag };
+        let mut made: Vec<_> = [GROUP, ROW, BESIDE, THERE, LOOSE]
+            .map(|id| create(id, Tag::View))
+            .into();
+        made.push(create(INNER, Tag::Scroll));
+        apply(&mut core, made);
+        for (child, parent) in [
+            (GROUP, first),
+            (ROW, GROUP),
+            (BESIDE, first),
+            (THERE, second),
+            (INNER, first),
+            (pane, ROW),
+        ] {
+            put(&mut core, child, Some(parent));
+        }
+        core.set_zoom(first, 2.0);
+        core.set_zoom(second, 3.0);
+        core.set_zoom(INNER, 2.0);
+        assert_eq!(heard(&mut core), [2.0], "{what}");
+        act(&mut core, first, second, pane);
+        core.settle_scale_moved();
+        assert_eq!(scale_target(&core, 0).scale_marked(), look, "{what}");
+        assert_eq!(heard(&mut core), told, "{what}");
+        assert!(core.commit().is_none(), "settles in one batch: {what}");
+    }
 }
 
 #[test]
