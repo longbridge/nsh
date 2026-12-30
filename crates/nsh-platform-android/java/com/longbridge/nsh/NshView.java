@@ -117,7 +117,7 @@ public class NshView extends FrameLayout {
 
     @Override
     public boolean dispatchTouchEvent(android.view.MotionEvent e) {
-        if (mounter.contextClick(this, e)) return true;
+        if (mounter.onLeavingPage(this, e) || mounter.contextClick(this, e)) return true;
         android.view.MotionEvent t = mounter.keyboardTap(e);
         boolean tracking = touches.onTouch(t);
         // A tracked finger went down, or one whose release does something

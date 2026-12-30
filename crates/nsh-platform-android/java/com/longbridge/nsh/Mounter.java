@@ -5355,6 +5355,23 @@ final class Mounter {
         Native.press(handle, id, Native.LONG_PRESS, at[0], at[1], at[2], at[3], 0, 0);
     }
 
+    /** The down time of the gesture that began on a page on its way out; -1 for none. */
+    private long leavingTouch = -1;
+
+    /**
+     * At a root (the surface, a modal), before anything hears of {@code e}: whether its gesture began on a page on its
+     * way out, which takes no more touches ({@link StackBox#touched}).
+     */
+    boolean onLeavingPage(View root, android.view.MotionEvent e) {
+        if (e.getActionMasked() == android.view.MotionEvent.ACTION_DOWN) {
+            leavingTouch = -1;
+            for (int i = stacks.size() - 1; i >= 0; i--) {
+                if (stacks.get(i).touched(root, e)) leavingTouch = e.getDownTime();
+            }
+        }
+        return leavingTouch == e.getDownTime();
+    }
+
     /**
      * At a root (the surface, a modal), before it dispatches {@code e}: a tap that only dismisses the keyboard
      * reaches the views and JS responders as a cancel, so nothing inside (a responder, a web view) acts on it.
@@ -6169,6 +6186,7 @@ final class Mounter {
     /** See {@link Native#touch}. */
     void touches(int phase, int[] ids, int[] targets, int[] pathLengths, int[] paths, float[] coords, double[] samples,
             boolean placed, boolean[] changed, long time, int activated) {
+        if (sends != null) sends.accept("touches " + phase + " " + java.util.Arrays.toString(paths));
         long handle = handle();
         if (handle == 0) return;
         Native.touch(handle, phase, ids, targets, pathLengths, paths, coords, samples, placed, changed, time, activated);
@@ -6393,8 +6411,8 @@ final class Mounter {
     }
 
     /**
-     * Tests: hears what goes to the engine through {@link #event}, {@link #eventMap} and {@link #heroesReturned},
-     * in order, whether an engine runs or not. Null otherwise.
+     * Tests: hears what goes to the engine through {@link #event}, {@link #eventMap}, {@link #heroesReturned} and
+     * {@link #touches}, in order, whether an engine runs or not. Null otherwise.
      */
     java.util.function.Consumer<String> sends;
 

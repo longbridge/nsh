@@ -47,24 +47,22 @@ final class StackBox extends FrameLayout implements Node {
         if (e.getActionMasked() == android.view.MotionEvent.ACTION_DOWN && decor.clipsOut(this, e.getX(), e.getY())) {
             return false;
         }
-        if (e.getActionMasked() == android.view.MotionEvent.ACTION_DOWN && outgoing != null && transition != null
-                && transition.isRunning()) {
-            // A page on its way out takes no more touches.
-            if (pageAt(e.getX()) == outgoing) return true;
-            // One on the page the user went back to lands the pop first: the app hears of it before what the touch
-            // does, and drops only the page that goes, not one the touch pushes as well.
-            if (dismissing != null) transition.end();
-        }
         return super.dispatchTouchEvent(e);
     }
 
-    /** The page a touch at {@code x} is on while a transition moves them. */
-    private View pageAt(float x) {
-        for (int i = getChildCount() - 1; i >= 0; i--) {
-            View page = getChildAt(i);
-            if (page.getVisibility() == VISIBLE && page.getAlpha() >= 0.5f && page.getTranslationX() <= x) return page;
-        }
-        return null;
+    /**
+     * A finger goes down at {@code e} of {@code root}, which has told no one yet. On a page on its way out it does
+     * nothing (true). Anywhere else it first lands the pop, if it is the user's: the app hears that the page is gone
+     * before what the touch does, and drops that page only, not one the touch pushes as well. So it does on a page
+     * faded so far that the one below shows, as Android gives a touch to the page on top however faint it is.
+     */
+    boolean touched(View root, android.view.MotionEvent e) {
+        if (outgoing == null) return false;
+        boolean on = Mounter.within(TouchTracker.deepest(root, e.getX(), e.getY()), outgoing);
+        boolean runs = transition != null && transition.isRunning();
+        if (on && !(runs && outgoing.getAlpha() < 0.5f)) return true;
+        if (runs && (on || dismissing != null)) transition.end();
+        return false;
     }
 
     /** An outer box shadow draws outside the bounds, and compositing the
