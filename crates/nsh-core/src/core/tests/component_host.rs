@@ -378,7 +378,7 @@ fn a_tooltip_given_a_slot_shows_on_the_tsx_apps_element() {
     let remove = |parent, child| Op::Remove { parent, child };
     apply(&mut c, vec![remove(4, 8)]);
     let _ = c.commit();
-    assert_eq!(c.slot_content(c.key(4).unwrap()).count(), 0);
+    assert!(c.slot_is_empty(c.key(4).unwrap()));
     apply(&mut c, vec![insert(4, 8)]);
     let _ = c.commit();
     assert_eq!(holds(&c), [8]);
