@@ -1163,7 +1163,7 @@ impl TokenCache {
 /// The class cache and theme of one engine.
 #[derive(Debug, Default)]
 pub struct Tailwind {
-    theme: Theme,
+    theme: std::rc::Rc<Theme>,
     cache: FxHashMap<Box<str>, std::rc::Rc<ClassList>>,
     token_cache: TokenCache,
 }
@@ -1179,7 +1179,7 @@ impl Tailwind {
     pub fn set_theme(&mut self, mut theme: Theme) {
         theme.share_tokens(&self.theme);
         theme.rem_scale = self.theme.rem_scale;
-        self.theme = theme;
+        self.theme = std::rc::Rc::new(theme);
         self.cache.clear();
         self.token_cache.entries.clear();
     }
@@ -1210,14 +1210,21 @@ impl Tailwind {
             self.token_cache.entries.clear();
             u16::MAX
         };
-        self.theme.rem_scale = rem_scale;
-        self.theme.replace_tokens(Arc::new(tokens));
+        let theme = std::rc::Rc::make_mut(&mut self.theme);
+        theme.rem_scale = rem_scale;
+        theme.replace_tokens(Arc::new(tokens));
         Some(changed)
     }
 
     /// The theme.
     pub fn theme(&self) -> &Theme {
         &self.theme
+    }
+
+    /// The theme for code that resolves classes away from the core. Weak,
+    /// so new tokens never copy the theme; ask again after a change.
+    pub(crate) fn weak_theme(&self) -> std::rc::Weak<Theme> {
+        std::rc::Rc::downgrade(&self.theme)
     }
 
     /// The parsed form of `classes` (cached by string).

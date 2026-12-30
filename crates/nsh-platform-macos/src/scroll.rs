@@ -5044,8 +5044,8 @@ fn focus_delta(start: f32, end: f32, clear: f32, viewport: f32) -> f32 {
 /// Scrolls the scroll views around `target` (animated) so that the
 /// rectangle `rect_in` gives in each one's viewport shows.
 fn reveal_with(surface: &Rc<Surface>, target: &NshView, rect_in: impl Fn(&NshView) -> CGRect) {
-    // Content moved by the scroll views inside, which rectangles measured
-    // now do not show yet.
+    // How far the content of the scroll views inside has yet to go, which
+    // rectangles measured now do not show.
     let (mut moved_x, mut moved_y) = (0.0, 0.0);
     let mut current = target.parent_view();
     while let Some(view) = current {
@@ -5097,18 +5097,17 @@ fn reveal_with(surface: &Rc<Surface>, target: &NshView, rect_in: impl Fn(&NshVie
             ),
             lims,
         );
-        if base.distance(to) < 0.5 {
-            continue;
-        }
-        // A mirrored view's content follows the offset to the right.
-        moved_x += if mirrored {
-            base.x - to.x
+        let to = if base.distance(to) < 0.5 {
+            base
         } else {
-            to.x - base.x
+            interrupt(surface, &view);
+            animate_to(surface, &view, to, ANIMATION, false, true);
+            to
         };
-        moved_y += to.y - base.y;
-        interrupt(surface, &view);
-        animate_to(surface, &view, to, ANIMATION, false, true);
+        // What a scroll that still runs has left, too. A mirrored view's
+        // content follows the offset to the right.
+        moved_x += if mirrored { p.x - to.x } else { to.x - p.x };
+        moved_y += to.y - p.y;
     }
 }
 

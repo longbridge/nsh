@@ -440,6 +440,7 @@ impl<M: TextEngine> Core<M> {
         }
         let motion = env.reduce_motion != self.class_env.reduce_motion;
         self.class_env = env;
+        self.share_classes();
         if env.reduce_motion {
             self.clear_pressed_impulses();
         }
@@ -782,15 +783,14 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// The states `key` is styled by: its own, those it shows as a part
-    /// of a control and a hover a component passes on to it, with
+    /// of a control and what a component's hit layer passes on to it, with
     /// `FOCUS_VISIBLE` on a part projected focused while the focus shows.
     /// Virtual focus is projected while its control has the focus, so on
     /// its rows `focus:` is the cursor and `focus-visible:` the cursor the
     /// keyboard is on.
     pub(super) fn styled_states(&self, key: Key) -> u16 {
         let node = &self.nodes[key as usize];
-        let passed = if node.passed_hover { state::HOVERED } else { 0 };
-        let mut states = node.states | node.projected | passed;
+        let mut states = node.states | node.projected | u16::from(node.passed);
         if let Some(group) = node.parts.as_ref().and_then(|p| p.active_group) {
             states |= self.group_states(key, group) & state::PRESSED;
         }
@@ -1625,6 +1625,14 @@ impl<M: TextEngine> Core<M> {
         crate::transition::settle_time(&self.nodes[key as usize].view_style)
     }
 
+    /// Gives components what they resolve classes against
+    /// ([`crate::element::class_text_measurer`]).
+    pub(super) fn share_classes(&self) {
+        self.components
+            .runtime
+            .set_class_styles(self.tailwind.weak_theme(), self.class_env);
+    }
+
     /// Replaces the theme: every class is resolved again.
     pub(super) fn set_tailwind_theme(&mut self, json: &str) {
         // A newer NSH's theme: what this one cannot read is left out, the
@@ -1642,6 +1650,7 @@ impl<M: TextEngine> Core<M> {
             }
         };
         self.tailwind.set_theme(theme);
+        self.share_classes();
         self.resolved_styles.clear();
         self.components.merges.clear();
         let keys: Vec<Key> = self
@@ -1704,6 +1713,7 @@ impl<M: TextEngine> Core<M> {
         let Some(changed) = self.tailwind.set_tokens(&tokens, rem) else {
             return;
         };
+        self.share_classes();
         if changed == u16::MAX {
             self.resolved_styles.clear();
             self.components.merges.clear();
@@ -2034,7 +2044,7 @@ impl<M: TextEngine> Core<M> {
                 return;
             }
             let n = &self.nodes[k as usize];
-            if (n.states | n.projected != 0 || n.passed_hover || !n.rare().data.is_empty())
+            if (n.states | n.projected | u16::from(n.passed) != 0 || !n.rare().data.is_empty())
                 && n.classes.as_ref().is_some_and(|c| !c.groups().is_empty())
             {
                 break;

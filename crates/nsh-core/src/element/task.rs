@@ -338,6 +338,9 @@ pub(crate) enum Action {
     /// the node, with the layout of the last commit; `None`: the pointer
     /// left.
     HoverAt(NodeId, Option<crate::MouseEvent>, AnswerSlot<crate::Cursor>),
+    /// Holds what a pointer down at the page position would press inside
+    /// the node, with the layout of the last commit; `None`: it is up.
+    PressDownAt(NodeId, Option<crate::Point<crate::Points>>),
 }
 
 /// What a sound or a player asks of the core ([`Action::Audio`]).
