@@ -53,6 +53,8 @@ pub(super) struct Nesting {
     /// Whether elements may refer to each other in a cycle. usvg cuts those,
     /// some of them only once they are [`MAX_NESTED`] deep.
     pub(super) cyclic: bool,
+    /// Whether a `<use>` copies an element, of which usvg may make any number.
+    pub(super) uses: bool,
 }
 
 impl Nesting {
@@ -283,6 +285,8 @@ struct Graph<'a> {
     anywhere: HashSet<usize>,
     /// Whether a shape's paint may be drawn in its marker (`context-fill`).
     context: bool,
+    /// See [`Nesting::uses`].
+    uses: bool,
     /// How many vertices and references there are, up to [`MAX_LINKS`].
     links: usize,
 }
@@ -477,6 +481,7 @@ impl<'a> Graph<'a> {
         if inherit {
             self.anywhere.extend(containers);
         }
+        self.uses = !self.copied.is_empty();
         Some(())
     }
 
@@ -644,7 +649,11 @@ impl<'a> Graph<'a> {
                     + again.saturating_mul(count + 1),
             );
         }
-        Nesting { levels, cyclic }
+        Nesting {
+            levels,
+            cyclic,
+            uses: self.uses,
+        }
     }
 
     /// The levels of the longest way from each vertex that enters no resource.

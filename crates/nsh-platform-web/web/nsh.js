@@ -637,6 +637,14 @@ const KEYFRAMES = `
 /* Chromium drops the backdrop filters (or their masks) inside a view that clips with \`corner-shape\` corners
    (placeCorners): such a view with a backdrop-filtered view inside clips with circular corners of the radius. */
 .nsh-curve-clip:has(.nsh-backdrop) { corner-shape: round !important; border-radius: var(--nsh-round) !important; }
+/* Under Reduce Transparency, backdrop-filtered views with a solid fill at least
+   40% opaque (\`placeSolid\`) drop their blur and promote that same color to full
+   opacity; fainter tints, gradients, masked blurs, and fill-less blurs keep
+   their blur so underlying content never clashes or disappears. */
+@media (prefers-reduced-transparency: reduce) {
+  .nsh-solid { -webkit-backdrop-filter: none !important; backdrop-filter: none !important;
+    background-color: var(--nsh-solid) !important; }
+}
 /* A sticky list cell's range of travel (op_sticky): it lifts the cell above the other cells, and with no breadth
    across it takes no pointer events. The cell sticks inside it, at its left in either direction. */
 .nsh-track { position: absolute; z-index: 5; }
@@ -1276,6 +1284,20 @@ function defineClass(name, text, replace, weight = 2) {
 
 /** Whether the browser draws `corner-shape` (Chromium; not Safari or Firefox so far). */
 const CORNER_SHAPE = typeof CSS !== "undefined" && CSS.supports?.("corner-shape", "squircle");
+/** The opaque color of a blurred view under Reduce Transparency; "" keeps its blur. */
+function solidFill(s) {
+  const none = (v) => !v || v === "none";
+  if (
+    !s
+    || (none(s.backdropFilter) && none(s.webkitBackdropFilter))
+    || !none(s.backgroundImage)
+    || !(none(s.maskImage) && none(s.webkitMaskImage))
+    || s.backgroundClip === "text"
+    || s.webkitBackgroundClip === "text"
+  ) return "";
+  const m = /^rgba?\((\d+), (\d+), (\d+)(?:, ([\d.]+))?\)$/.exec(s.backgroundColor);
+  return m && +(m[4] ?? 1) >= 0.4 ? `rgb(${m[1]}, ${m[2]}, ${m[3]})` : "";
+}
 /** How far along each edge a continuous corner of radius 1 reaches, as Core Animation's. */
 const CONTINUOUS_REACH = 1.528;
 /** The `superellipse()` that at that reach passes where a circle of radius 1 does on the diagonal. */
@@ -2904,6 +2926,7 @@ class Player {
     this.measureUses = 0;
     this.metricsCache = new Map();
     this.layoutAnimation = null;
+    this.reducedTransparency = false;
     // The batches applied (`apply`): a view styled twice in one starts
     // its transition from the first style (`op_s`).
     this.batchCount = 0;
@@ -4212,10 +4235,18 @@ class Player {
     }, 0);
   }
 
-  /** The engine is due again in `delay` ms (-1: only for input). */
+  /** The engine is due again in `delay` ms (-1: only for input). Clamped to
+   * the signed 32-bit `setTimeout` ceiling (~24.85 days) so longer timers do
+   * not overflow to 0 ms and spin `nsh_pump`; when the clamped timer fires,
+   * `nsh_pump` schedules the remaining duration. */
   schedule(delay) {
     clearTimeout(this.timer);
-    if (delay >= 0) this.timer = setTimeout(() => this.call((w) => w.nsh_pump()), Math.max(0, delay));
+    if (delay >= 0) {
+      this.timer = setTimeout(
+        () => this.call((w) => w.nsh_pump()),
+        Math.min(0x7fffffff, Math.max(0, delay)),
+      );
+    }
   }
 
   /**
@@ -4464,6 +4495,12 @@ class Player {
     const changed = () => this.environmentChanged();
     this.reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
     this.reducedMotion.addEventListener("change", changed);
+    const reducedTransparency = matchMedia("(prefers-reduced-transparency: reduce)");
+    this.reducedTransparency = reducedTransparency.matches;
+    reducedTransparency.addEventListener("change", (e) => {
+      this.reducedTransparency = e.matches;
+      for (const el of this.views.values()) this.placeSolid(el);
+    });
     // The pixel ratio changes with the page's zoom and the screen: a query
     // for the current one says when it no longer holds.
     const resolution = () => {
@@ -5654,10 +5691,14 @@ class Player {
       if (!el._animation.transform && !el._transientTransform) el.style.transform = nextTransform;
     }
     if (CORNER_SHAPE) {
-      // Marks the views a clipping `corner-shape` ancestor must not hide (`.nsh-curve-clip`).
       const backdrop = CLASSES.rules.get(el._class)?.style.backdropFilter;
-      el.classList.toggle("nsh-backdrop", !!backdrop && backdrop !== "none");
+      const hasBackdrop = !!backdrop && backdrop !== "none";
+      if (hasBackdrop !== !!el._backdrop) {
+        el._backdrop = hasBackdrop;
+        el.classList.toggle("nsh-backdrop", hasBackdrop);
+      }
     }
+    if (this.reducedTransparency || el._solid) this.placeSolid(el);
     const overflow = CLASSES.rules.get(el._class)?.style.overflow;
     el._clips = !!(overflow && overflow !== "visible") || el._kind === "scroll" || el._kind === "stack" || el._kind === "image";
     // The bars in it stay unless its transform (whose origin is the class's)
@@ -5725,6 +5766,16 @@ class Player {
       el._inset.remove();
       el._inset = null;
     }
+  }
+
+  /** Applies or clears the opaque reduced-transparency fallback on `el`. */
+  placeSolid(el) {
+    const color = this.reducedTransparency ? solidFill(CLASSES.rules.get(el._class)?.style) : "";
+    if (color === (el._solid ?? "")) return;
+    el._solid = color;
+    if (color) el.style.setProperty("--nsh-solid", color);
+    else el.style.removeProperty("--nsh-solid");
+    el.classList.toggle("nsh-solid", !!color);
   }
 
   /**
@@ -6508,6 +6559,7 @@ class Player {
     el._props = props;
     // A shown overlay's place in the Tab order (`overlayTab`).
     el._tabAfter = props.tabAfter ?? null;
+    el._tabAfterList = props.tabAfterList ?? false;
     if (el._tabAfter == null) this.tabAfters?.delete(el);
     else (this.tabAfters ??= new Set()).add(el);
     // A list in its parent's viewport: its cells are read in screen order.
@@ -11717,7 +11769,9 @@ class Player {
    * after each edit. An input method's composition, whose text the page
    * cannot cut, stays within `maxLength` characters that way: a character
    * of one unit leaves the limit as it was, one of two (an emoji) raises it
-   * by one. */
+   * by one. Clamped to the signed 32-bit WebIDL `long` ceiling so large
+   * `u32` limits (or surrogate pairs near `i32::MAX`) never wrap negative
+   * and throw `IndexSizeError`. */
   fieldLimit(field) {
     const max = field._maxLength;
     if (max == null) {
@@ -11725,7 +11779,7 @@ class Player {
       return;
     }
     const value = field.value;
-    field.maxLength = value.length + Math.max(0, max - charLength(value));
+    field.maxLength = Math.min(0x7fffffff, value.length + Math.max(0, max - charLength(value)));
   }
 
   /** Before the user's insertion of known text (typing, a paste, a drop, the
@@ -11744,7 +11798,7 @@ class Player {
     const start = field.selectionStart ?? value.length;
     const end = field.selectionEnd ?? start;
     const kept = value.slice(0, start) + value.slice(end);
-    field.maxLength = kept.length + clipChars(text, max - charLength(kept)).length;
+    field.maxLength = Math.min(0x7fffffff, kept.length + clipChars(text, max - charLength(kept)).length);
   }
 
   textChanged(el, field) {
@@ -16915,8 +16969,9 @@ class Player {
    * in its `reading-order` where the browser reads it so: not in a
    * sleeping view, `orderReading`), with overlays placed after the view
    * their `tabAfter` names when `placed`, as `nsh_core::input::tab_order`
-   * walks: right after it, before its children; one whose view is not met
-   * stays where it is. */
+   * walks: right after it, before its children, or after all in it when it
+   * is a list (`_tabAfterList`); one whose view is not met stays where it
+   * is. */
   tabStops(scope, placed) {
     const out = [];
     const waiting = new Map();
@@ -16954,11 +17009,13 @@ class Player {
         else waiting.set(after, [child]);
       }
       const own = waiting.get(el);
+      const past = own?.filter((overlay) => overlay._tabAfterList);
       if (own) {
         waiting.delete(el);
-        for (const overlay of own) visit(overlay);
+        for (const overlay of own) if (!overlay._tabAfterList) visit(overlay);
       }
       for (const child of rest) visit(child);
+      if (past) for (const overlay of past) visit(overlay);
       // Not met under this view: where they are.
       for (const [after, overlay] of overlays) {
         const list = waiting.get(after);

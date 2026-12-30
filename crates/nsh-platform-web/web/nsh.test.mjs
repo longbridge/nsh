@@ -500,6 +500,14 @@ test("a field's maxlength lets in what fits by characters, an emoji counting onc
   field.selectionStart = field.selectionEnd = 3000;
   player.beforeInput(field, { inputType: "insertCompositionText", data: "中" });
   assert.equal(field.maxLength, 3000);
+  // Large u32 limits or surrogate pairs near i32::MAX stay within signed
+  // 32-bit WebIDL `long` so browsers do not throw IndexSizeError.
+  player.op_in(["in", 1, { multiline: false, maxLength: 0xffffffff }, null]);
+  assert.equal(field.maxLength, 0x7fffffff);
+  player.op_in(["in", 1, { multiline: false, maxLength: 0x7fffffff }, null]);
+  field.value = "😀";
+  player.fieldLimit(field);
+  assert.equal(field.maxLength, 0x7fffffff);
   // No maxLength, no limit.
   player.op_in(["in", 1, { multiline: false }, null]);
   assert.equal(field.maxLength, undefined);
@@ -1818,6 +1826,35 @@ test("a test step is answered under the engine's guard, keeping its schedule", (
     assert.match(player.testStep(step).message, /trapped/);
   } finally {
     clearTimeout(pump);
+  }
+});
+
+test("schedule clamps delays beyond signed 32-bit max to avoid 0 ms spin loops", () => {
+  const { player } = fakePlayer();
+  const scheduled = [];
+  const origSetTimeout = globalThis.setTimeout;
+  const origClearTimeout = globalThis.clearTimeout;
+  globalThis.setTimeout = (fn, ms) => {
+    const id = scheduled.length + 1;
+    scheduled.push({ id, fn, ms });
+    return id;
+  };
+  globalThis.clearTimeout = () => {};
+  try {
+    player.schedule(3_000_000_000);
+    assert.equal(scheduled.length, 1);
+    assert.equal(scheduled[0].ms, 0x7fffffff);
+    player.schedule(Infinity);
+    assert.equal(scheduled.length, 2);
+    assert.equal(scheduled[1].ms, 0x7fffffff);
+    player.schedule(150);
+    assert.equal(scheduled.length, 3);
+    assert.equal(scheduled[2].ms, 150);
+    player.schedule(-1);
+    assert.equal(scheduled.length, 3);
+  } finally {
+    globalThis.setTimeout = origSetTimeout;
+    globalThis.clearTimeout = origClearTimeout;
   }
 });
 
@@ -16206,4 +16243,164 @@ test("dragAnchor caches the initial caret, honors Shift-click, and invalidates o
 test("base and focus view rules initialize outline to 0 solid transparent", () => {
   assert.match(source, /\.nsh-v \{ [^}]*outline: 0 solid transparent; \}/);
   assert.match(source, /\.nsh-v:focus \{ outline: 0 solid transparent; \}/);
+});
+
+test("reduced transparency promotes >=40% solid backdrop fills on style updates and media-query changes", () => {
+  assert.match(
+    source,
+    /@media \(prefers-reduced-transparency: reduce\) \{\s*\.nsh-solid \{ -webkit-backdrop-filter: none !important; backdrop-filter: none !important;\s*background-color: var\(--nsh-solid\) !important; \}\s*\}/,
+  );
+  const { player } = fakePlayer();
+  player.reducedTransparency = false;
+  const makeView = () => {
+    const names = new Set();
+    const props = new Map();
+    return {
+      _animation: {},
+      names,
+      props,
+      style: {
+        setProperty: (k, v) => props.set(k, v),
+        removeProperty: (k) => props.delete(k),
+      },
+      classList: {
+        add: (n) => names.add(n),
+        remove: (n) => names.delete(n),
+        contains: (n) => names.has(n),
+        toggle: (n, on) => (on ? names.add(n) : names.delete(n)),
+      },
+    };
+  };
+  const rules = {
+    "nsh-t-white60": { backdropFilter: "blur(12px)", backgroundColor: "rgba(255, 255, 255, 0.6)" },
+    "nsh-t-black40": { backdropFilter: "blur(12px)", backgroundColor: "rgba(0, 0, 0, 0.4)" },
+    "nsh-t-opaque": { webkitBackdropFilter: "blur(8px)", backgroundColor: "rgb(24, 24, 27)" },
+    "nsh-t-faint": { backdropFilter: "blur(12px)", backgroundColor: "rgba(255, 255, 255, 0.12)" },
+    "nsh-t-nofill": { backdropFilter: "blur(12px)", backgroundColor: "" },
+    "nsh-t-grad": {
+      backdropFilter: "blur(12px)",
+      backgroundColor: "rgba(255, 255, 255, 0.6)",
+      backgroundImage: "linear-gradient(rgb(255, 255, 255), rgb(0, 0, 0))",
+    },
+    "nsh-t-mask": {
+      backdropFilter: "blur(12px)",
+      backgroundColor: "rgba(255, 255, 255, 0.6)",
+      maskImage: "linear-gradient(black, transparent)",
+    },
+    "nsh-t-wmask": {
+      backdropFilter: "blur(12px)",
+      backgroundColor: "rgba(255, 255, 255, 0.6)",
+      webkitMaskImage: "linear-gradient(black, transparent)",
+    },
+    "nsh-t-clip": {
+      backdropFilter: "blur(12px)",
+      backgroundColor: "rgba(255, 255, 255, 0.6)",
+      backgroundClip: "text",
+    },
+    "nsh-t-plain": { backgroundColor: "rgba(255, 255, 255, 0.6)" },
+  };
+  for (const [name, style] of Object.entries(rules)) CLASSES.rules.set(name, { style });
+
+  // Stub minimal globals for installEnvironment() to verify the media-query change listener.
+  const queries = new Map();
+  const prevMatchMedia = globalThis.matchMedia;
+  const prevAddEvent = globalThis.addEventListener;
+  const prevDocument = globalThis.document;
+  const prevWindow = globalThis.window;
+  const prevMutationObserver = globalThis.MutationObserver;
+  const prevVisualViewport = globalThis.visualViewport;
+  const prevDevicePixelRatio = globalThis.devicePixelRatio;
+  globalThis.matchMedia = (q) => {
+    const listeners = [];
+    const mq = {
+      matches: false,
+      addEventListener: (type, fn) => { if (type === "change") listeners.push(fn); },
+      fire: (matches) => {
+        mq.matches = matches;
+        for (const fn of listeners) fn({ matches });
+      },
+    };
+    queries.set(q, mq);
+    return mq;
+  };
+  globalThis.addEventListener = () => {};
+  globalThis.window = { addEventListener: () => {} };
+  globalThis.document = {
+    documentElement: {},
+    body: { append() {} },
+    addEventListener: () => {},
+    createElement: () => ({ className: "" }),
+  };
+  globalThis.MutationObserver = class { observe() {} };
+  globalThis.visualViewport = null;
+  globalThis.devicePixelRatio = 1;
+  player.watchPageCache = () => {};
+  player.watchPartRetries = () => {};
+
+  try {
+    player.installEnvironment();
+    const rtQuery = queries.get("(prefers-reduced-transparency: reduce)");
+    assert.ok(rtQuery, "installEnvironment subscribes to prefers-reduced-transparency");
+    assert.equal(player.reducedTransparency, false);
+
+    const names = Object.keys(rules);
+    const els = new Map();
+    player.views = new Map();
+    names.forEach((cls, i) => {
+      const id = i + 1;
+      const el = makeView();
+      els.set(cls, el);
+      player.views.set(id, el);
+      player.op_s([, id, cls, null, null, null]);
+    });
+
+    // Setting off: no view gets nsh-solid or --nsh-solid.
+    for (const el of els.values()) {
+      assert.equal(el.names.has("nsh-solid"), false);
+      assert.equal(el.props.has("--nsh-solid"), false);
+    }
+
+    // Setting turns on while running: eligible views update in place.
+    rtQuery.fire(true);
+    assert.equal(player.reducedTransparency, true);
+    assert.equal(els.get("nsh-t-white60").names.has("nsh-solid"), true);
+    assert.equal(els.get("nsh-t-white60").props.get("--nsh-solid"), "rgb(255, 255, 255)");
+    assert.equal(els.get("nsh-t-black40").names.has("nsh-solid"), true);
+    assert.equal(els.get("nsh-t-black40").props.get("--nsh-solid"), "rgb(0, 0, 0)");
+    assert.equal(els.get("nsh-t-opaque").names.has("nsh-solid"), true);
+    assert.equal(els.get("nsh-t-opaque").props.get("--nsh-solid"), "rgb(24, 24, 27)");
+    for (const cls of ["nsh-t-faint", "nsh-t-nofill", "nsh-t-grad", "nsh-t-mask", "nsh-t-wmask", "nsh-t-clip", "nsh-t-plain"]) {
+      assert.equal(els.get(cls).names.has("nsh-solid"), false, cls);
+      assert.equal(els.get(cls).props.has("--nsh-solid"), false, cls);
+    }
+
+    // Dynamic style updates while setting is on toggle nsh-solid and update --nsh-solid.
+    const dynamic = els.get("nsh-t-white60");
+    player.op_s([, 1, "nsh-t-black40", null, null, null]);
+    assert.equal(dynamic.names.has("nsh-solid"), true);
+    assert.equal(dynamic.props.get("--nsh-solid"), "rgb(0, 0, 0)");
+    player.op_s([, 1, "nsh-t-faint", null, null, null]);
+    assert.equal(dynamic.names.has("nsh-solid"), false);
+    assert.equal(dynamic.props.has("--nsh-solid"), false);
+    player.op_s([, 1, "nsh-t-white60", null, null, null]);
+    assert.equal(dynamic.names.has("nsh-solid"), true);
+    assert.equal(dynamic.props.get("--nsh-solid"), "rgb(255, 255, 255)");
+
+    // Setting turns off while running: all solid marks and custom properties clear.
+    rtQuery.fire(false);
+    assert.equal(player.reducedTransparency, false);
+    for (const el of els.values()) {
+      assert.equal(el.names.has("nsh-solid"), false);
+      assert.equal(el.props.has("--nsh-solid"), false);
+    }
+  } finally {
+    globalThis.matchMedia = prevMatchMedia;
+    globalThis.addEventListener = prevAddEvent;
+    globalThis.document = prevDocument;
+    globalThis.window = prevWindow;
+    globalThis.MutationObserver = prevMutationObserver;
+    globalThis.visualViewport = prevVisualViewport;
+    globalThis.devicePixelRatio = prevDevicePixelRatio;
+    for (const name of Object.keys(rules)) CLASSES.rules.delete(name);
+  }
 });

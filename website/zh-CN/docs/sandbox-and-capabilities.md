@@ -147,7 +147,8 @@ release 构建（所有并非从开发服务器加载的代码）在加载时会
 ### `network`
 
 涵盖 `fetch`（包括每一次重定向）、WebSocket、远程图片（`<Image>`、`placeholder`、canvas 图片、`Image.getSize` /
-`Image.prefetch`）、视频和声音源以及原始 TCP socket（`net.connect`）。
+`Image.prefetch`）、视频和声音源以及原始 TCP socket（`net.connect`）。在原生平台中，只有 Android 会检查
+[视频和声音的重定向](#视频和声音的重定向)。
 
 | 键 | 类型 | 说明 |
 |---|---|---|
@@ -398,6 +399,21 @@ fetch GET https://evil.example.org/x is not granted: add `evil.example.org` to c
 
 重定向由 NSH 跟随，而不是由平台的 HTTP 栈跟随，因此每一跳都会按能力检查。（流式请求体不会发送两次，所以流式上传遇到
 `307` / `308` 重定向会失败。）
+
+#### 视频和声音的重定向
+
+在每个平台上，NSH 都会检查传给 `<Video>` 或 `AudioPlayer` 的 URL。之后由系统播放器加载，重定向如何处理取决于平台：
+
+| 平台 | 重定向到 `network` 未授权的主机时 |
+|---|---|
+| Android | 加载失败并触发 `onError`（播放器的 `error` 事件），不会请求那个主机。 |
+| iOS、macOS、Windows、Linux | **不检查**：系统播放器会跟随重定向。 |
+
+- 在 iOS、macOS、Windows 和 Linux 上，只授权你信任其重定向的媒体主机。
+- 在 Android 上，播放前会跟随到已授权主机的重定向，起播会稍慢。播放期间再重定向到其他主机都会失败，已授权的主机也一样。
+- HLS 流的播放列表可以指向任何主机上的分段，分段也可以重定向到任何主机。原生平台都不检查它们：Android 只检查播放列表自身地址的重定向。
+- 在 Web 上由浏览器加载媒体，受发布页面的 Content-Security-Policy 约束（[Web](./web.md#部署)）。
+- 没有限制 `network` 的应用按平台原本的方式播放，不会多发请求。
 
 ### 能力随应用传递
 

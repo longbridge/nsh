@@ -12,10 +12,10 @@
 //! pixels, never above its natural size nor [`MAX_DIMENSION`] a side):
 //! with WIC (COM initialized on each decoding thread) for PNG / JPEG /
 //! BMP / TIFF / ICO / HEIF / WebP when a codec is installed, shrunk by
-//! WIC's scaler and oriented from EXIF metadata; GIF and WebP animations,
-//! and what WIC cannot read, with the `image` crate (WebP with the feature
-//! `webp`: without it only WIC reads one). A view that grows past its bucket
-//! loads the next one.
+//! WIC's scaler and oriented from EXIF metadata (an icon's frame that fits:
+//! [`icon_frame`]); GIF and WebP animations, and what WIC cannot read, with
+//! the `image` crate (WebP with the feature `webp`: without it only WIC reads
+//! one). A view that grows past its bucket loads the next one.
 //! SVG images (sniffed from their bytes) are drawn by [`nsh_core::svg`] at
 //! the bucket's size; their picture keeps their intrinsic size in points,
 //! which they are laid out with and report. Canvases draw them as their
@@ -77,7 +77,9 @@ use nsh_core::{
 use rustc_hash::FxHashMap;
 use windows::{
     Win32::{
-        Foundation::HWND,
+        Foundation::{
+            E_FAIL, HWND, WINCODEC_ERR_COMPONENTINITIALIZEFAILURE, WINCODEC_ERR_COMPONENTNOTFOUND,
+        },
         Graphics::{
             Direct2D::{
                 CLSID_D2D1ColorMatrix, CLSID_D2D1GaussianBlur,
@@ -97,10 +99,11 @@ use windows::{
             Imaging::{
                 CLSID_WICImagingFactory, GUID_WICPixelFormat8bppGray, GUID_WICPixelFormat24bppBGR,
                 GUID_WICPixelFormat24bppRGB, GUID_WICPixelFormat32bppBGR,
-                GUID_WICPixelFormat32bppPBGRA, GUID_WICPixelFormat32bppRGB, IWICBitmapFrameDecode,
-                IWICBitmapSource, IWICImagingFactory, WICBitmapInterpolationModeFant,
-                WICBitmapTransformFlipHorizontal, WICBitmapTransformFlipVertical,
-                WICBitmapTransformOptions, WICBitmapTransformRotate90, WICBitmapTransformRotate180,
+                GUID_WICPixelFormat32bppPBGRA, GUID_WICPixelFormat32bppRGB, IWICBitmapDecoder,
+                IWICBitmapFrameDecode, IWICBitmapSource, IWICImagingFactory,
+                WICBitmapInterpolationModeFant, WICBitmapTransformFlipHorizontal,
+                WICBitmapTransformFlipVertical, WICBitmapTransformOptions,
+                WICBitmapTransformRotate90, WICBitmapTransformRotate180,
                 WICBitmapTransformRotate270, WICConvertBitmapSource,
                 WICDecodeMetadataCacheOnDemand,
             },
@@ -115,7 +118,7 @@ use windows::{
         },
         UI::WindowsAndMessaging::{KillTimer, SetTimer},
     },
-    core::{GUID, Interface, w},
+    core::{Error, GUID, HRESULT, Interface, w},
 };
 use windows_numerics::Matrix3x2;
 
@@ -572,26 +575,155 @@ pub(crate) fn is_opaque_wic_format(format: &GUID) -> bool {
     .contains(format)
 }
 
-/// Decodes the first frame of an encoded image with WIC, as premultiplied
-/// BGRA with EXIF orientation applied, its longest side at most `longest`
-/// pixels (0: its own; WIC's scaler shrinks it).
-fn decode_wic(bytes: &[u8], longest: u32) -> Result<Picture, String> {
+/// Whether `bytes` are an icon (ICO or CUR) of several images: one picture at
+/// several sizes.
+fn has_icon_sizes(bytes: &[u8]) -> bool {
+    matches!(bytes, [0, 0, 1 | 2, 0, low, high, ..] if [*low, *high] != [1, 0])
+}
+
+/// The size of each image of an icon, read from the bytes: from its own
+/// header, as the icon's directory cannot say one above 256. `None` for one
+/// that is not readable, or is not what the directory says.
+fn icon_sizes(bytes: &[u8]) -> impl Iterator<Item = Option<(u32, u32)>> + '_ {
+    let size = move |entry: usize| {
+        let entry = bytes.get(entry..)?.first_chunk::<16>()?;
+        let at = u32::from_le_bytes(*entry.last_chunk()?) as usize;
+        let header = bytes.get(at..)?.first_chunk::<24>()?;
+        let field = |i: usize| [header[i], header[i + 1], header[i + 2], header[i + 3]];
+        let (w, h) = if header.starts_with(b"\x89PNG\r\n\x1a\n") {
+            (u32::from_be_bytes(field(16)), u32::from_be_bytes(field(20)))
+        } else if field(0) == [40, 0, 0, 0] {
+            // A bitmap: its height counts the mask below it.
+            let height = i32::from_le_bytes(field(8)) / 2;
+            (u32::from_le_bytes(field(4)), u32::try_from(height).ok()?)
+        } else {
+            return None;
+        };
+        let listed = |side: u32, byte: u8| side > 0 && byte == u8::try_from(side).unwrap_or(0);
+        (listed(w, entry[0]) && listed(h, entry[1])).then_some((w, h))
+    };
+    let count = match bytes {
+        [_, _, _, _, low, high, ..] => u16::from_le_bytes([*low, *high]) as usize,
+        _ => 0,
+    };
+    (0..count).map(move |i| size(6 + 16 * i))
+}
+
+/// The frame of an icon to show `longest` pixels long: the smallest at least
+/// that long, or the largest when none is (or `longest` is 0), as on Apple
+/// platforms. WIC lists an icon's frames in an order of its own, neither the
+/// file's nor by size; of two the same size the one with more colors is
+/// first, and wins here. With it its size, and the icon's own, its largest
+/// frame's.
+///
+/// Opening a frame costs more than reading `bytes`, so they say which size to
+/// look for, and the first frame of that size ends the search.
+fn icon_frame(
+    decoder: &IWICBitmapDecoder,
+    bytes: &[u8],
+    longest: u32,
+) -> windows::core::Result<(IWICBitmapFrameDecode, [(u32, u32); 2])> {
+    let side = |(w, h): (u32, u32)| w.max(h);
+    let fitter = |best, next| {
+        if fits_better(side(next), side(best), longest) {
+            next
+        } else {
+            best
+        }
+    };
+    let larger = |a, b| if side(b) > side(a) { b } else { a };
+    let mut count = 0;
+    let listed = icon_sizes(bytes)
+        .inspect(|_| count += 1)
+        .try_fold(None, |found, size| {
+            let size = size?;
+            let (best, largest) = found.unwrap_or((size, size));
+            Some(Some((fitter(best, size), larger(largest, size))))
+        })
+        .flatten();
+    let mut best: Option<((u32, u32), IWICBitmapFrameDecode)> = None;
+    let mut largest = (0, 0);
+    // SAFETY: COM calls on a live decoder and its frames.
+    unsafe {
+        if listed.is_none() {
+            count = decoder.GetFrameCount()?;
+        }
+        for i in 0..count {
+            // A damaged frame leaves the others to show.
+            let Ok(frame) = decoder.GetFrame(i) else {
+                continue;
+            };
+            let mut size = (0, 0);
+            if frame.GetSize(&mut size.0, &mut size.1).is_err() {
+                continue;
+            }
+            if let Some((wanted, largest)) = listed
+                && side(size) == side(wanted)
+            {
+                return Ok((frame, [size, largest]));
+            }
+            // Only for an icon whose bytes and frames disagree.
+            largest = larger(largest, size);
+            if best
+                .as_ref()
+                .is_none_or(|(best, _)| fits_better(side(size), side(*best), longest))
+            {
+                best = Some((size, frame));
+            }
+        }
+        let (size, frame) = match best {
+            Some(best) => best,
+            None => {
+                let frame = decoder.GetFrame(0)?;
+                let mut size = (0, 0);
+                frame.GetSize(&mut size.0, &mut size.1)?;
+                (size, frame)
+            }
+        };
+        Ok((frame, [size, largest]))
+    }
+}
+
+/// Whether an icon's frame `side` pixels long shows better than one `best`
+/// long at `longest` pixels (0: the largest does).
+fn fits_better(side: u32, best: u32, longest: u32) -> bool {
+    let fits = |side: u32| longest > 0 && side >= longest;
+    match (fits(side), fits(best)) {
+        (true, true) => side < best,
+        (false, false) => side > best,
+        (fits, _) => fits,
+    }
+}
+
+/// Decodes the first frame of an encoded image (an icon's that fits) with
+/// WIC, as premultiplied BGRA with EXIF orientation applied, its longest side
+/// at most `longest` pixels (0: its own; WIC's scaler shrinks it).
+fn decode_wic(bytes: &[u8], longest: u32) -> windows::core::Result<Picture> {
     WIC.with(|wic| {
-        let wic = wic.as_ref().ok_or("no WIC factory")?;
-        let e = |e: windows::core::Error| e.message();
+        let wic = wic
+            .as_ref()
+            .ok_or_else(|| Error::new(E_FAIL, "no WIC factory"))?;
         // SAFETY: COM calls on live objects of this thread; the stream
         // reads `bytes`, which outlive every object made from it here.
         unsafe {
-            let stream = wic.CreateStream().map_err(e)?;
-            stream.InitializeFromMemory(bytes).map_err(e)?;
-            let decoder = wic
-                .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
-                .map_err(e)?;
-            let frame = decoder.GetFrame(0).map_err(e)?;
-            let (mut raw_w, mut raw_h) = (0, 0);
-            frame.GetSize(&mut raw_w, &mut raw_h).map_err(e)?;
+            let stream = wic.CreateStream()?;
+            stream.InitializeFromMemory(bytes)?;
+            let decoder = wic.CreateDecoderFromStream(
+                &stream,
+                std::ptr::null(),
+                WICDecodeMetadataCacheOnDemand,
+            )?;
+            let (frame, (raw_w, raw_h), icon_size) = if has_icon_sizes(bytes) {
+                let (frame, [size, largest]) = icon_frame(&decoder, bytes, longest)?;
+                (frame, size, Some(largest))
+            } else {
+                let frame = decoder.GetFrame(0)?;
+                let (mut w, mut h) = (0, 0);
+                frame.GetSize(&mut w, &mut h)?;
+                (frame, (w, h), None)
+            };
             if raw_w == 0 || raw_h == 0 {
-                return Err("empty image".into());
+                return Err(Error::new(E_FAIL, "empty image"));
             }
             let orientation = exif_orientation(&frame);
             let swaps = exif_swaps_axes(orientation);
@@ -617,40 +749,39 @@ fn decode_wic(bytes: &[u8], longest: u32) -> Result<Picture, String> {
                     .GetPixelFormat()
                     .is_ok_and(|format| is_opaque_wic_format(&format));
                 if opaque {
-                    let scaler = wic.CreateBitmapScaler().map_err(e)?;
-                    scaler
-                        .Initialize(&frame, raw_tw, raw_th, WICBitmapInterpolationModeFant)
-                        .map_err(e)?;
-                    WICConvertBitmapSource(&GUID_WICPixelFormat32bppPBGRA, &scaler).map_err(e)?
+                    let scaler = wic.CreateBitmapScaler()?;
+                    scaler.Initialize(&frame, raw_tw, raw_th, WICBitmapInterpolationModeFant)?;
+                    WICConvertBitmapSource(&GUID_WICPixelFormat32bppPBGRA, &scaler)?
                 } else {
-                    let converted = WICConvertBitmapSource(&GUID_WICPixelFormat32bppPBGRA, &frame)
-                        .map_err(e)?;
-                    let scaler = wic.CreateBitmapScaler().map_err(e)?;
-                    scaler
-                        .Initialize(&converted, raw_tw, raw_th, WICBitmapInterpolationModeFant)
-                        .map_err(e)?;
-                    scaler.cast().map_err(e)?
+                    let converted = WICConvertBitmapSource(&GUID_WICPixelFormat32bppPBGRA, &frame)?;
+                    let scaler = wic.CreateBitmapScaler()?;
+                    scaler.Initialize(
+                        &converted,
+                        raw_tw,
+                        raw_th,
+                        WICBitmapInterpolationModeFant,
+                    )?;
+                    scaler.cast()?
                 }
             } else {
-                WICConvertBitmapSource(&GUID_WICPixelFormat32bppPBGRA, &frame).map_err(e)?
+                WICConvertBitmapSource(&GUID_WICPixelFormat32bppPBGRA, &frame)?
             };
             if let Some(transform) = exif_transform(orientation) {
-                let rotator = wic.CreateBitmapFlipRotator().map_err(e)?;
-                rotator.Initialize(&source, transform).map_err(e)?;
-                source = rotator.cast().map_err(e)?;
+                let rotator = wic.CreateBitmapFlipRotator()?;
+                rotator.Initialize(&source, transform)?;
+                source = rotator.cast()?;
             }
             let (mut out_w, mut out_h) = (0, 0);
-            source.GetSize(&mut out_w, &mut out_h).map_err(e)?;
+            source.GetSize(&mut out_w, &mut out_h)?;
             let stride = out_w * 4;
             let mut data = vec![0u8; stride as usize * out_h as usize];
-            source
-                .CopyPixels(std::ptr::null(), stride, &mut data)
-                .map_err(e)?;
+            source.CopyPixels(std::ptr::null(), stride, &mut data)?;
             let pixels = Pixels {
                 width: out_w,
                 height: out_h,
                 data,
             };
+            let (w, h) = icon_size.unwrap_or((w, h));
             Ok(Picture::still(pixels, Natural::Pixels(w, h)))
         }
     })
@@ -658,7 +789,8 @@ fn decode_wic(bytes: &[u8], longest: u32) -> Result<Picture, String> {
 
 /// Reads an image's oriented pixel size from its header via WIC without
 /// decoding pixels, using a local WIC factory so callers on UI threads never
-/// retain TLS COM objects across `OleUninitialize`.
+/// retain TLS COM objects across `OleUninitialize`. `None` when WIC cannot
+/// read the image, or has no codec for the pixels of its container.
 fn wic_size(bytes: &[u8]) -> Option<(u32, u32)> {
     // SAFETY: initializes COM on this thread when needed; balanced below if it
     // succeeded (`S_OK` or `S_FALSE`), after all local COM objects drop.
@@ -682,9 +814,22 @@ fn read_wic_size(bytes: &[u8]) -> Option<(u32, u32)> {
         let decoder = wic
             .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
             .ok()?;
-        let frame = decoder.GetFrame(0).ok()?;
-        let (mut w, mut h) = (0, 0);
-        frame.GetSize(&mut w, &mut h).ok()?;
+        let (frame, (w, h)) = if has_icon_sizes(bytes) {
+            let (frame, [size, _]) = icon_frame(&decoder, bytes, 0).ok()?;
+            (frame, size)
+        } else {
+            let frame = decoder.GetFrame(0).ok()?;
+            let (mut w, mut h) = (0, 0);
+            frame.GetSize(&mut w, &mut h).ok()?;
+            (frame, (w, h))
+        };
+        // The HEIF extension reads the size of an image whose pixels need an
+        // extension of their own, which may not be installed.
+        if let Some(heif) = Heif::of(bytes)
+            && !heif.has_decoder()
+        {
+            return None;
+        }
         if w == 0 || h == 0 {
             return None;
         }
@@ -696,8 +841,116 @@ fn read_wic_size(bytes: &[u8]) -> Option<(u32, u32)> {
     }
 }
 
+/// The images in a HEIF container, by the codec of their pixels. Windows
+/// decodes them with extensions of the Microsoft Store: one for the container
+/// and one for the codec.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Heif {
+    Heic,
+    Avif,
+}
+
+impl Heif {
+    fn of(bytes: &[u8]) -> Option<Heif> {
+        // Every ISO media file starts with this box: spares the others the
+        // sniffing.
+        if bytes.get(4..8) != Some(b"ftyp") {
+            return None;
+        }
+        match nsh_core::picker::sniff(bytes)? {
+            "image/heic" => Some(Heif::Heic),
+            "image/avif" => Some(Heif::Avif),
+            _ => None,
+        }
+    }
+
+    /// Whether Windows lists a decoder for its codec (COM is initialized on
+    /// this thread). Without the feature `media`, which links Media
+    /// Foundation, it does not say: a decode tells.
+    fn has_decoder(self) -> bool {
+        #[cfg(feature = "media")]
+        {
+            use windows::Win32::Media::MediaFoundation::{MFVideoFormat_AV1, MFVideoFormat_HEVC};
+            /// Looked for once: Windows takes milliseconds, and may stall for
+            /// longer. An extension installed later is found by the decode a
+            /// `false` leads to.
+            static FOUND: [OnceLock<bool>; 2] = [OnceLock::new(), OnceLock::new()];
+            *FOUND[self as usize].get_or_init(|| {
+                has_video_decoder(match self {
+                    Heif::Heic => MFVideoFormat_HEVC,
+                    Heif::Avif => MFVideoFormat_AV1,
+                })
+            })
+        }
+        #[cfg(not(feature = "media"))]
+        false
+    }
+
+    /// Why an image of it did not decode, when `error` says that Windows
+    /// lacks a codec.
+    fn missing(self, error: &Error) -> Option<&'static str> {
+        /// `MF_E_TOPO_CODEC_NOT_FOUND`: the container was read, and its
+        /// pixels have no codec.
+        const CODEC_NOT_FOUND: HRESULT = HRESULT(0xC00D_5212_u32 as i32);
+        let missing = [
+            WINCODEC_ERR_COMPONENTNOTFOUND,
+            WINCODEC_ERR_COMPONENTINITIALIZEFAILURE,
+            CODEC_NOT_FOUND,
+        ];
+        missing.contains(&error.code()).then_some(match self {
+            Heif::Heic => {
+                "HEIC images need the HEIF Image Extensions and the HEVC Video Extensions \
+                 from the Microsoft Store"
+            }
+            Heif::Avif => {
+                "AVIF images need the HEIF Image Extensions and the AV1 Video Extension \
+                 from the Microsoft Store"
+            }
+        })
+    }
+}
+
+/// Whether a Media Foundation decoder takes video of `subtype`.
+#[cfg(feature = "media")]
+fn has_video_decoder(subtype: GUID) -> bool {
+    use windows::Win32::{
+        Media::MediaFoundation::{
+            IMFActivate, MFMediaType_Video, MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG_ALL,
+            MFT_REGISTER_TYPE_INFO, MFTEnumEx,
+        },
+        System::Com::CoTaskMemFree,
+    };
+    let input = MFT_REGISTER_TYPE_INFO {
+        guidMajorType: MFMediaType_Video,
+        guidSubtype: subtype,
+    };
+    let (mut found, mut count) = (std::ptr::null_mut::<Option<IMFActivate>>(), 0);
+    // SAFETY: the out-pointers are live; on success the array holds `count`
+    // references, each released once here before the array is freed.
+    unsafe {
+        let listed = MFTEnumEx(
+            MFT_CATEGORY_VIDEO_DECODER,
+            MFT_ENUM_FLAG_ALL,
+            Some(&input),
+            None,
+            &mut found,
+            &mut count,
+        );
+        if listed.is_err() || found.is_null() {
+            return false;
+        }
+        for i in 0..count as usize {
+            drop(found.add(i).read());
+        }
+        CoTaskMemFree(Some(found.cast()));
+    }
+    count > 0
+}
+
 /// The natural size of encoded `bytes` from their header, as displayed
-/// (EXIF orientations 5–8 turn it a quarter); an SVG's, parsed.
+/// (EXIF orientations 5–8 turn it a quarter); an SVG's, parsed. `None` when
+/// only a decode can tell: WIC does not read it, nor does the `image` crate
+/// as far as its header says.
 fn info_size(bytes: &[u8]) -> Option<Natural> {
     if nsh_core::svg::sniff(bytes) {
         return Natural::of(bytes);
@@ -710,6 +963,9 @@ fn info_size(bytes: &[u8]) -> Option<Natural> {
     if let Some((w, h)) = wic_size(bytes) {
         return Some(Natural::Pixels(w, h));
     }
+    // What the `image` crate decodes. A header can be read of images nothing
+    // here decodes, which have no size to report.
+    animation::format(bytes)?;
     Natural::of(bytes)
 }
 
@@ -754,10 +1010,18 @@ fn decode(bytes: &[u8], target: &Target) -> Result<Picture, String> {
             Err(e) => log::debug!("image: not decoded as an animation: {e}"),
         }
     }
-    let wic_error = match decode_wic(bytes, longest) {
+    let error = match decode_wic(bytes, longest) {
         Ok(picture) => return Ok(picture),
         Err(e) => e,
     };
+    let wic_error = error.message();
+    // WIC's alone too.
+    if let Some(heif) = Heif::of(bytes) {
+        return Err(match heif.missing(&error) {
+            Some(missing) => format!("{wic_error}; {missing}"),
+            None => wic_error,
+        });
+    }
     // Without `webp` a WebP is WIC's alone, and this Windows has no codec
     // for it.
     #[cfg(not(feature = "webp"))]
@@ -1147,12 +1411,25 @@ pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
             &context,
             Priority::Prefetch,
             None,
-            Box::new(move |bytes| match bytes.map(|b| info_size(&b)) {
-                Ok(Some(natural)) => report(Ok(natural)),
-                Ok(None) => images()
-                    .load(decode, Box::new(move |r| report(r.map(|(d, _)| d.natural))))
-                    .detach(),
-                Err(e) => report(Err(e)),
+            Box::new(move |bytes| {
+                let bytes = match bytes {
+                    Ok(bytes) => bytes,
+                    Err(e) => return report(Err(e)),
+                };
+                // Bytes in memory arrive on the UI thread, where looking for
+                // a codec could hold it up.
+                let heif = Heif::of(&bytes).is_some();
+                let answer = move || match info_size(&bytes) {
+                    Some(natural) => report(Ok(natural)),
+                    None => images()
+                        .load(decode, Box::new(move |r| report(r.map(|(d, _)| d.natural))))
+                        .detach(),
+                };
+                if heif {
+                    loader().decode(Priority::Prefetch, answer).detach();
+                } else {
+                    answer();
+                }
             }),
         )
         .detach();
@@ -2893,6 +3170,213 @@ mod tests {
         assert_eq!(w.max(h), 16);
         assert_eq!(small.natural, picture.natural);
         assert_eq!(small.cost(), (w * h * 4) as usize);
+    }
+
+    /// A `side` × `side` PNG of the color of its size.
+    fn icon_png(side: u32) -> Vec<u8> {
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(side, side, image::Rgba([side as u8, 0, 0, 255]))
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        png.into_inner()
+    }
+
+    /// A `side` × `side` icon bitmap of `bits` (4 or 32) per pixel: its
+    /// header, a palette when it has one, its pixels (blue of the size at
+    /// 32 bits, 0x40 green at 4) and an all-opaque mask.
+    fn icon_bmp(side: u32, bits: u16) -> Vec<u8> {
+        let mut out = Vec::new();
+        for value in [40, side, 2 * side] {
+            out.extend(value.to_le_bytes());
+        }
+        out.extend(1u16.to_le_bytes());
+        out.extend(bits.to_le_bytes());
+        out.extend([0; 24]);
+        if bits == 4 {
+            out.extend([0, 0x40, 0, 0].repeat(16));
+            out.extend(vec![0; ((side * 4).div_ceil(32) * 4 * side) as usize]);
+        } else {
+            out.extend([side as u8, 0, 0, 255].repeat((side * side) as usize));
+        }
+        out.extend(vec![0; (side.div_ceil(32) * 4 * side) as usize]);
+        out
+    }
+
+    /// An ICO of `(side, bits per pixel, encoded image)` entries, in that
+    /// order.
+    fn icon_file(entries: &[(u32, u16, Vec<u8>)]) -> Vec<u8> {
+        let mut out = vec![0, 0, 1, 0, entries.len() as u8, 0];
+        let mut offset = 6 + 16 * entries.len();
+        for (side, bits, data) in entries {
+            // 256 is written as 0.
+            let colors = if *bits == 4 { 16 } else { 0 };
+            out.extend([*side as u8, *side as u8, colors, 0, 1, 0]);
+            out.extend(bits.to_le_bytes());
+            out.extend((data.len() as u32).to_le_bytes());
+            out.extend((offset as u32).to_le_bytes());
+            offset += data.len();
+        }
+        for (.., data) in entries {
+            out.extend(data);
+        }
+        out
+    }
+
+    #[test]
+    fn a_multi_size_icon_shows_the_image_that_fits() {
+        for sides in [
+            [16, 32, 48, 256],
+            [256, 48, 32, 16],
+            [32, 256, 16, 48],
+            [48, 16, 256, 32],
+        ] {
+            for png in [true, false] {
+                let entries = sides.map(|side| {
+                    let data = if png {
+                        icon_png(side)
+                    } else {
+                        icon_bmp(side, 32)
+                    };
+                    (side, 32, data)
+                });
+                let icon = icon_file(&entries);
+                let label = format!("{sides:?}, PNG: {png}");
+                assert_eq!(info_size(&icon), Some(Natural::Pixels(256, 256)), "{label}");
+                // The size asked for, and the entry it is made from.
+                for (longest, from) in [
+                    (12, 16),
+                    (16, 16),
+                    (24, 32),
+                    (32, 32),
+                    (40, 48),
+                    (64, 256),
+                    (0, 256),
+                ] {
+                    let picture = decoded(&icon, longest).unwrap();
+                    let label = format!("{label}, at {longest}");
+                    let side = if longest == 0 { 256 } else { longest };
+                    assert_eq!(picture.frame.size(), (side, side), "{label}");
+                    assert_eq!(picture.natural, Natural::Pixels(256, 256), "{label}");
+                    let color = picture.frame.pixels.data[if png { 2 } else { 0 }];
+                    assert_eq!(color, from as u8, "{label}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_icon_whose_directory_misleads_still_shows_the_image_that_fits() {
+        // The directory writes 512 as it does 256.
+        let large = icon_file(&[256, 512, 16].map(|side| (side, 32, icon_png(side))));
+        assert!(icon_sizes(&large).eq([256, 512, 16].map(|side| Some((side, side)))));
+        assert_eq!(info_size(&large), Some(Natural::Pixels(512, 512)));
+        for longest in [16, 256, 400] {
+            let picture = decoded(&large, longest).unwrap();
+            assert_eq!(picture.natural, Natural::Pixels(512, 512), "at {longest}");
+            assert_eq!(picture.frame.size(), (longest, longest));
+        }
+
+        // A size the image does not have, and an image that is damaged.
+        let sides = [16, 48, 32];
+        let icon = icon_file(&sides.map(|side| (side, 32, icon_png(side))));
+        let mut wrong = icon.clone();
+        wrong[6..8].copy_from_slice(&[200, 200]);
+        let mut damaged = icon.clone();
+        let first = 6 + 16 * sides.len();
+        damaged[first..first + 8].fill(0);
+        for (bytes, label) in [(&wrong, "wrong"), (&damaged, "damaged")] {
+            assert_eq!(icon_sizes(bytes).next(), Some(None), "{label}");
+            let picture = decoded(bytes, 32).unwrap();
+            assert_eq!(picture.natural, Natural::Pixels(48, 48), "{label}");
+            assert_eq!(picture.frame.pixels.data[2], 32, "{label}");
+        }
+
+        // Cut anywhere, it neither panics nor reads past the end.
+        for end in 0..icon.len() {
+            icon_sizes(&icon[..end]).for_each(drop);
+        }
+    }
+
+    #[test]
+    fn an_icon_prefers_full_color_to_a_palette_the_same_size() {
+        for depths in [[4, 32], [32, 4]] {
+            let icon = icon_file(&depths.map(|bits| (16, bits, icon_bmp(16, bits))));
+            for longest in [0, 16] {
+                let picture = decoded(&icon, longest).unwrap();
+                assert_eq!(
+                    picture.frame.pixels.data[..4],
+                    [16, 0, 0, 255],
+                    "{depths:?}"
+                );
+            }
+        }
+    }
+
+    /// The boxes of a HEIF image of `size` that say so, its pixels of the
+    /// codec `codec` (which its brand names too), and no pixels.
+    fn heif(brand: &[u8; 4], codec: &[u8; 4], (width, height): (u32, u32)) -> Vec<u8> {
+        fn boxed(kind: &[u8; 4], parts: &[&[u8]]) -> Vec<u8> {
+            let body = parts.concat();
+            let mut out = (body.len() as u32 + 8).to_be_bytes().to_vec();
+            out.extend(kind);
+            out.extend(body);
+            out
+        }
+        const PLAIN: &[u8] = &[0; 4];
+        let ispe = boxed(
+            b"ispe",
+            &[PLAIN, &width.to_be_bytes(), &height.to_be_bytes()],
+        );
+        let ipma = boxed(b"ipma", &[PLAIN, &[0, 0, 0, 1, 0, 1, 1, 0x81]]);
+        let iprp = boxed(b"iprp", &[&boxed(b"ipco", &[&ispe]), &ipma]);
+        let infe = boxed(b"infe", &[&[2, 0, 0, 0, 0, 1, 0, 0], codec, &[0]]);
+        let meta = boxed(
+            b"meta",
+            &[
+                PLAIN,
+                &boxed(b"hdlr", &[PLAIN, PLAIN, b"pict", &[0; 13]]),
+                &boxed(b"pitm", &[PLAIN, &[0, 1]]),
+                &boxed(b"iinf", &[PLAIN, &[0, 1], &infe]),
+                &iprp,
+            ],
+        );
+        [boxed(b"ftyp", &[brand, PLAIN, b"mif1", brand]), meta].concat()
+    }
+
+    #[test]
+    fn an_image_windows_has_no_codec_for_has_no_size() {
+        // H.266, which no extension of Windows' decodes, and a PSD: the
+        // header says a size, and nothing shows them.
+        let vvc = heif(b"vvic", b"vvc1", (640, 480));
+        let mut psd = b"8BPS\0\x01\0\0\0\0\0\0\0\x03".to_vec();
+        psd.extend([0, 0, 1, 0xe0, 0, 0, 2, 0x80, 0, 8, 0, 3]);
+        for bytes in [&vvc, &psd] {
+            assert_eq!(Natural::of(bytes), Some(Natural::Pixels(640, 480)));
+            assert!(decoded(bytes, 0).is_err());
+            assert_eq!(info_size(bytes), None);
+        }
+        let error = decoded(&vvc, 0).err().unwrap();
+        assert!(error.contains("HEIF Image Extensions"), "{error}");
+        assert!(!error.contains("not supported"), "{error}");
+    }
+
+    #[test]
+    fn a_missing_heif_codec_is_named() {
+        let heic = Heif::of(&heif(b"heic", b"hvc1", (4, 2))).unwrap();
+        let avif = Heif::of(&heif(b"avif", b"av01", (4, 2))).unwrap();
+        assert_eq!((heic, avif), (Heif::Heic, Heif::Avif));
+        // No extension for the container, or none for the pixels.
+        for code in [0x8898_2f50_u32, 0x8898_2f8b, 0xc00d_5212] {
+            let error = Error::from_hresult(HRESULT(code as i32));
+            assert!(heic.missing(&error).unwrap().contains("HEVC"), "{code:x}");
+            assert!(avif.missing(&error).unwrap().contains("AV1"), "{code:x}");
+        }
+        // A damaged file: MF_E_INVALID_FILE_FORMAT.
+        let damaged = Error::from_hresult(HRESULT(0xc00d_36be_u32 as i32));
+        assert_eq!(heic.missing(&damaged), None);
+        // A PNG and a movie are neither.
+        assert_eq!(Heif::of(&icon_png(4)), None);
+        assert_eq!(Heif::of(b"\0\0\0\x10ftypisom\0\0\0\0"), None);
     }
 
     #[test]

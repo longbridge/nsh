@@ -1913,3 +1913,89 @@ mount(App);
     press(&app, "bar");
     (there, platform(&mut app, content, 332.0))
 }
+
+/// An instant scroll away and an animated one back to the end, in one update:
+/// the list is not at its end yet, so the animation keeps its target, and
+/// goes on to the new end when the viewport shrinks meanwhile.
+#[test]
+fn an_animated_scroll_to_the_end_after_a_jump_follows_the_end() {
+    use nsh_core::{Command, EventKind, EventPayload, geometry::point};
+
+    let mut app = Paced::start(
+        r#"
+import { List, View, mount, signal } from "nsh";
+const rows = Array.from({ length: 40 }, (_, i) => i);
+const bar = signal(false);
+let list;
+function App() {
+  return <View style={{ flex: 1 }}>
+    <View testID="end" onPress={() => list.scrollToEnd({ animated: false })} />
+    <View testID="jump" onPress={() => {
+      list.scrollToOffset({ offset: 1500, animated: false });
+      list.scrollToEnd({ animated: true });
+    }} />
+    <View testID="bar" onPress={() => bar.set(true)} />
+    <List ref={r => (list = r)} testID="list" each={rows} estimatedItemSize={50}
+          style={{ height: bar() ? 332 : 400 }}>
+      {() => <View style={{ height: 50 }} />}
+    </List>
+  </View>;
+}
+mount(App);
+"#,
+    );
+    let id = |app: &Paced, name: &str| {
+        app.items
+            .iter()
+            .find_map(|item| match item {
+                MountItem::ViewProps { id, props } if props.test_id.as_deref() == Some(name) => {
+                    Some(*id)
+                }
+                _ => None,
+            })
+            .unwrap()
+    };
+    // Every scroll the list was sent: where to, and whether animated.
+    let sent = |app: &Paced| {
+        let list = id(app, "list");
+        app.items
+            .iter()
+            .filter_map(|item| match item {
+                MountItem::Command {
+                    id,
+                    command: Command::ScrollTo { y, animated, .. },
+                } if *id == list => Some((y.0, *animated)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let press = |app: &mut Paced, name: &str| {
+        app.engine
+            .control()
+            .dispatch_event(id(app, name), EventKind::Press, EventPayload::None);
+        app.settle(|_, _| {});
+    };
+    let report = |app: &mut Paced, y: f32, applied: u32| {
+        app.engine
+            .control()
+            .scroll(id(app, "list"), point(px(0.0), px(y)), applied);
+        app.settle(|_, _| {});
+    };
+    app.settle(|_, _| {});
+    press(&mut app, "end");
+    report(&mut app, 1600.0, 1);
+    press(&mut app, "jump");
+    report(&mut app, 1500.0, 2);
+    // On its way to 1600.
+    report(&mut app, 1550.0, 3);
+    press(&mut app, "bar");
+    assert_eq!(
+        sent(&app),
+        [
+            (1600.0, false),
+            (1500.0, false),
+            (1600.0, true),
+            (1668.0, true)
+        ]
+    );
+}

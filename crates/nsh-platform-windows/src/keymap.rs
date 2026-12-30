@@ -52,6 +52,30 @@ pub(crate) fn clear(surface: &Surface) {
 /// held, repeats one). A binding passing the key through fires and leaves
 /// it to the window.
 pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
+    take(surface, event, false)
+}
+
+/// [`key`] for a key down a native view took (a web view's page), which
+/// the window never hears, in window `window`: where the user types, a
+/// focused text input to the bindings' `when`.
+#[cfg(feature = "webview")]
+pub(crate) fn component_key(surface: &Rc<Surface>, window: NodeId, vk: u16, repeat: bool) -> bool {
+    let _root = crate::app_window::enter_any(surface, window);
+    let event = KeyEvent {
+        vk,
+        down: true,
+        repeat,
+        modifiers: crate::window::modifiers(),
+        scan: 0,
+        extended: false,
+        sys: false,
+        translated: false,
+        time: None,
+    };
+    take(surface, &event, true)
+}
+
+fn take(surface: &Rc<Surface>, event: &KeyEvent, in_component: bool) -> bool {
     let Some(table) = surface.keymap.table.borrow().clone() else {
         return false;
     };
@@ -74,7 +98,11 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
     if types_secret(surface, window, event, keystroke) {
         return false;
     }
-    let focus = key_focus(surface, window);
+    let mut focus = key_focus(surface, window);
+    if in_component {
+        focus.editing = true;
+        focus.control = false;
+    }
     let found = keystroke.map_or(KeyMatch::None, |keystroke| {
         table.find_with(window, keystroke, focus, event.repeat)
     });
