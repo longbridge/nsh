@@ -91,7 +91,7 @@ const loadLocale = async (tag) => (await get(app.locales[tag])).json();
 // as it starts.
 function firstLocales() {
   const has = (tag) => {
-    for (; tag; tag = tag.includes("-") ? tag.slice(0, tag.lastIndexOf("-")) : "") if (app.locales[tag]) return tag;
+    for (; tag; tag = tag.includes("-") ? tag.slice(0, tag.lastIndexOf("-")) : "") if (Object.hasOwn(app.locales, tag)) return tag;
   };
   let chosen = null;
   try {
@@ -99,15 +99,30 @@ function firstLocales() {
     if (languages === String(navigator.languages)) chosen = tag;
   } catch { /* Storage is off. */ }
   const shown = navigator.languages.map(has).find(Boolean) ?? has("en");
+  // One the address names (`/de/`, `?lang=de`) is chosen from it.
+  const named = location.href.split(/[/?&=#]/).find((part) => Object.hasOwn(app.locales, part));
   // `zh-CN` is `zh-Hans`, which many an app chooses.
-  const next = has(chosen) ?? navigator.languages.map((tag) => {
+  const next = named ?? has(chosen) ?? navigator.languages.map((tag) => {
     try { return has(tag) ?? has(new Intl.Locale(tag).maximize().toString()); } catch { /* Not a tag. */ }
   }).find(Boolean);
   return { shown, next };
 }
+// The files the app asks for as it starts, such as that of a language it
+// chooses then on the first visit: it shows once they are here (or fail), not
+// first in the browser's language. It is transparent until then, not hidden, so
+// that a field can take the focus.
+let awaited = [];
+const root = document.getElementById("app");
 const locales = app.locales && {
   tables,
-  load: loadLocale,
+  load: (tag) => {
+    const table = loadLocale(tag);
+    if (awaited) {
+      root.style.opacity = "0";
+      awaited.push(table.catch(() => {}));
+    }
+    return table;
+  },
   chosen: (tag) => {
     try {
       if (tag === null) localStorage.removeItem(localeKey);
@@ -126,7 +141,7 @@ try {
   const { createPlayer } = await import(url(app.runtime));
   let host;
   const [loaded, hostModule] = await Promise.all([
-    createPlayer(document.getElementById("app"), {
+    createPlayer(root, {
       wasm: take(app.wasm),
       glue: app.glue,
       host: app.host ? { call: (name, args) => host.call(name, args), post: (name, args) => (host.post ?? host.call).call(host, name, args), openUrl: (url) => host.openUrl?.(url) } : undefined,
@@ -181,8 +196,19 @@ try {
   await entrySides;
   if (app.rust) player.runRust();
   else await player.runModule(app.code, { ...app, capabilities: app.capabilities ?? "", appId: app.id, params });
+  if (awaited.length) {
+    // One that never comes must not keep the app from showing.
+    const late = new Promise((resolve) => setTimeout(resolve, 3000));
+    for (const table of awaited) await Promise.race([table, late]);
+    // The app draws them in a task of its own, queued before this one.
+    await new Promise((resolve) => setTimeout(resolve));
+    root.style.opacity = "";
+  }
+  awaited = null;
   if (status.className !== "failed") status.hidden = true;
   player.preloadSides(app.sides);
 } catch (err) {
+  awaited = null;
+  root.style.opacity = "";
   fail("This app could not be loaded.", String(err?.message ?? err));
 }

@@ -87,11 +87,18 @@ export function createI18n(reactive, invoke, env, wake = () => {}, apart) {
     if (languages !== shownFrom) { shownTag = languages.find(has); shownFrom = languages; }
     return shownTag ?? env.api.locale();
   };
-  /** By locale, the tables to look a key up in, in their order (`own`, then English's); `null` while its file or
-   * English's is not here, which only `t`'s whole way handles. The last one asked for is kept apart. */
-  const plans = new Map();
+  /** By language the app has, and `""` for the others, the tables to look a key up in, in their order (`own`, then
+   * English's); `null` while its file or English's is not here, which only `t`'s whole way handles. Another locale is
+   * looked up as the longest tag of it that is here, and the first ones asked for are kept too: `{ locale }` can name
+   * any. The last one asked for is kept apart. */
+  const plans = new Map([["", []]]);
   let planned, plan;
-  const forget = () => { plans.clear(); planned = undefined; shownFrom = null; };
+  const forget = () => {
+    plans.clear();
+    for (const tag of ["", ...files, ...Object.keys(translations)]) if (!plans.has(tag)) plans.set(tag, tablesOf(tag));
+    planned = undefined;
+    shownFrom = null;
+  };
   const tablesOf = locale => {
     if (files.length) {
       const file = match(locale, hasFile) ?? match("en", hasFile);
@@ -110,10 +117,12 @@ export function createI18n(reactive, invoke, env, wake = () => {}, apart) {
     if (locale === planned) return plan;
     let tables = plans.get(locale);
     if (tables === undefined) {
-      // Only so many: `{ locale }` can name any.
-      if (plans.size >= 64) plans.clear();
-      tables = tablesOf(locale);
-      plans.set(locale, tables);
+      for (let tag = locale; tables === undefined;) {
+        const end = tag.lastIndexOf("-");
+        tag = end < 0 ? "" : tag.slice(0, end);
+        tables = plans.get(tag);
+      }
+      if (plans.size < 1024) plans.set(locale, tables);
     }
     planned = locale;
     plan = tables;

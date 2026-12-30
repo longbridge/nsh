@@ -119,6 +119,19 @@ test("a language the app has no file of shows English, as with the texts in the 
   assert.equal(one.t("hello"), "你好");
 });
 
+test("a tag shows the language it is a longer tag of, whichever were asked for before", async () => {
+  const { t, arrive } = published({ files, first: ["en", "zh-Hans"] });
+  for (let i = 0; i < 200; i++) {
+    assert.equal(t("hello", { locale: `en-x${i}` }), "Hello");
+    assert.equal(t("hello", { locale: `zh-Hans-x${i}` }), "你好");
+    assert.equal(t("hello", { locale: `x${i}` }), "Hello");
+    assert.equal(t("missing", { locale: `x${i}-y` }), `x${i}-y.missing`);
+  }
+  assert.equal(t("hello", { locale: "de-AT" }), "Hello");
+  await arrive();
+  assert.equal(t("hello", { locale: "de-AT" }), "Hallo");
+});
+
 test("a text asked for in another language does not become the one on screen", async () => {
   const { t, setLocale, arrive } = published({ files, first: ["en"] });
   t("hello");

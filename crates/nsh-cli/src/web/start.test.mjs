@@ -14,6 +14,7 @@ function element(tag) {
   return {
     tag,
     hidden: false,
+    style: {},
     attributes: {},
     children: [],
     listeners,
@@ -50,7 +51,7 @@ function response(url, { status = 200, bytes = [] } = {}) {
  * player's options, the files it requested and the status element. `app`
  * replaces the page's fields of it, and `fetch` answers its requests.
  */
-async function start({ prefetched, createPlayer, app: fields = {}, fetch: answer = (url) => Promise.resolve(response(url)) }) {
+async function start({ prefetched, createPlayer, app: fields = {}, address = base, fetch: answer = (url) => Promise.resolve(response(url)) }) {
   const app = {
     id: "app",
     // A data URL is absolute: the page's base leaves it as it is.
@@ -79,7 +80,7 @@ async function start({ prefetched, createPlayer, app: fields = {}, fetch: answer
     getElementById: (id) => elements[id] ?? null,
     createElement: element,
   };
-  globalThis.location = { reload: () => reloads++ };
+  globalThis.location = { href: address, reload: () => reloads++ };
   globalThis.fetch = (url) => {
     requested.push(url);
     return answer(url);
@@ -98,7 +99,7 @@ async function start({ prefetched, createPlayer, app: fields = {}, fetch: answer
   } finally {
     delete globalThis.createTestPlayer;
   }
-  return { options, requested, status, reloads: () => reloads };
+  return { options, requested, status, root: elements.app, reloads: () => reloads };
 }
 
 /** A runtime whose player starts every app. */
@@ -112,7 +113,7 @@ const startingPlayer = () => ({
 
 /** The files of `app.locales` the page has as it starts, in a browser that
  * prefers `languages`, and those it asked for. */
-async function startIn(languages, { stored = {}, fetch, choose } = {}) {
+async function startIn(languages, { stored = {}, fetch, choose, address, createPlayer = startingPlayer } = {}) {
   const has = ["de", "en", "zh-Hans"];
   const kept = [Object.getOwnPropertyDescriptor(globalThis, "navigator"), Object.getOwnPropertyDescriptor(globalThis, "localStorage")];
   const define = (name, value) => Object.defineProperty(globalThis, name, { configurable: true, value });
@@ -121,7 +122,8 @@ async function startIn(languages, { stored = {}, fetch, choose } = {}) {
   try {
     const page = await start({
       app: { locales: Object.fromEntries(has.map((tag) => [tag, `locales/${tag}.json`])) },
-      createPlayer: startingPlayer,
+      address,
+      createPlayer,
       fetch: fetch ?? ((url) => Promise.resolve({ ...response(url), json: async () => ({ [url.match(/([\w-]+)\.json/)?.[1]]: {} }) })),
     });
     if (choose !== undefined) page.options.locales.chosen(choose);
@@ -170,6 +172,42 @@ test("the app starts without the texts it only may choose, not without those it 
   const second = await startIn(["en-US"], { stored, fetch: failing("de") });
   assert.notEqual(second.status.className, "failed", "the language chosen last time is not needed");
   assert.deepEqual(Object.keys(second.locales.tables), ["en"]);
+});
+
+test("the language the address names is there before the app starts, for it to choose", async () => {
+  assert.deepEqual((await startIn(["en-US"], { address: "https://example.com/app/?lang=de&x=1" })).asked, ["en", "de"]);
+  assert.deepEqual((await startIn(["en-US"], { address: "https://example.com/zh-Hans/orders#top" })).asked, ["en", "zh-Hans"]);
+  assert.deepEqual((await startIn(["en-US"], { address: "https://example.com/en/constructor/__proto__/design/" })).asked, ["en"]);
+  // It comes before the one chosen last time.
+  const stored = {};
+  await startIn(["en-US"], { stored, choose: "de" });
+  assert.deepEqual((await startIn(["en-US"], { stored, address: "https://example.com/#/zh-Hans" })).asked, ["en", "zh-Hans"]);
+});
+
+test("an app that chooses a language as it starts shows once its texts are there", async () => {
+  for (const status of [200, 503]) {
+    let arrive, during;
+    const file = new Promise((resolve) => { arrive = resolve; });
+    const page = await startIn(["en-US"], {
+      fetch: (url) => (url.includes("de.json") ? file : Promise.resolve({ ...response(url), json: async () => ({}) })),
+      createPlayer: (root, { locales }) => ({
+        ...startingPlayer(),
+        runModule: async () => {
+          locales.load("de").catch(() => {});
+          setTimeout(() => {
+            during = root.style.opacity;
+            arrive({ ...response("de.json", { status }), json: async () => ({}) });
+          }, 5);
+        },
+      }),
+    });
+    assert.equal(during, "0");
+    assert.equal(page.root.style.opacity, "");
+    assert.equal(page.status.hidden, true);
+    // One chosen later leaves the app on screen.
+    page.locales.load("zh-Hans");
+    assert.equal(page.root.style.opacity, "");
+  }
 });
 
 test("the page takes the responses the head's script requested", async () => {

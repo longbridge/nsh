@@ -6489,12 +6489,19 @@
 			}
 			return shownTag ?? env.api.locale();
 		};
-		/** By locale, the tables to look a key up in, in their order (`own`, then English's); `null` while its file or
-		* English's is not here, which only `t`'s whole way handles. The last one asked for is kept apart. */
-		const plans = /* @__PURE__ */ new Map();
+		/** By language the app has, and `""` for the others, the tables to look a key up in, in their order (`own`, then
+		* English's); `null` while its file or English's is not here, which only `t`'s whole way handles. Another locale is
+		* looked up as the longest tag of it that is here, and the first ones asked for are kept too: `{ locale }` can name
+		* any. The last one asked for is kept apart. */
+		const plans = /* @__PURE__ */ new Map([["", []]]);
 		let planned, plan;
 		const forget = () => {
 			plans.clear();
+			for (const tag of [
+				"",
+				...files,
+				...Object.keys(translations)
+			]) if (!plans.has(tag)) plans.set(tag, tablesOf(tag));
 			planned = void 0;
 			shownFrom = null;
 		};
@@ -6516,9 +6523,12 @@
 			if (locale === planned) return plan;
 			let tables = plans.get(locale);
 			if (tables === void 0) {
-				if (plans.size >= 64) plans.clear();
-				tables = tablesOf(locale);
-				plans.set(locale, tables);
+				for (let tag = locale; tables === void 0;) {
+					const end = tag.lastIndexOf("-");
+					tag = end < 0 ? "" : tag.slice(0, end);
+					tables = plans.get(tag);
+				}
+				if (plans.size < 1024) plans.set(locale, tables);
 			}
 			planned = locale;
 			plan = tables;

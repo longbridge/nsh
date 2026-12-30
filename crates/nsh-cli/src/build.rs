@@ -372,6 +372,8 @@ fn compile_with(
     app: AppInfo,
 ) -> Result<Built, BuildError> {
     let start = Instant::now();
+    let translations_apart =
+        skip_bytecode && crate::web::translations_apart(entry).map_err(BuildError::other)?;
     let mut bundle = nsh_bundler::bundle(&BundleOptions {
         entry: entry.to_path_buf(),
         minify: release,
@@ -381,7 +383,7 @@ fn compile_with(
         app,
         asset_root_from: None,
         validate_output: skip_bytecode,
-        translations_apart: skip_bytecode,
+        translations_apart,
         extension: None,
     })?;
     let mut chunk_native_use = std::mem::take(&mut bundle.chunk_native_use);

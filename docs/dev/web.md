@@ -249,15 +249,20 @@ build to the same file) and takes `nsh.js` from the crate.
   bytecode ships in a browser package. An app with a Rust crate of
   its own gets a runtime of its own ("Apps with Rust components"). `--run` serves the directory with `nsh_dev::SiteServer` (the cache headers a CDN should send) and
   prints its address.
-- **Translations** ship apart from the bundle: `BundleOptions::translations_apart` leaves `virtual:nsh-i18n` the
+- **Translations** ship apart from the bundle where that spares a visit enough (`web::translations_apart`: 512 KB of
+  text besides the largest language's; for fewer the extra request of an app that chooses its language as it starts costs
+  more than it saves): `BundleOptions::translations_apart` leaves `virtual:nsh-i18n` the
   languages only (`{"locales": [...]}`; the browser's `Intl` needs no language data), and `web::publish_locales`
   writes a file per language: its texts, and under their own languages those it falls back to for what it lacks, so
   that showing the app in a language takes one file. `start.js` fetches the one the app's first texts are in along
   with the runtime, and starts the app once it is there: the one `t` finds for the browser's languages, English where
   the app has none of them. `setLocale` lasts while the app runs, so no other visit starts in the language it chose;
   that one is remembered (`localStorage` `nsh-locale:<id>`, while the browser's languages are the same) and its file
-  fetched at the same time, for an app that saved the choice and makes it again as it starts. Without one, a tag that
-  means another (`zh-CN` is `zh-Hans`) has that one's fetched, as many an app chooses it. `browser/i18n.js` asks for
+  fetched at the same time, for an app that saved the choice and makes it again as it starts. One
+  the address names (`/de/`, `?lang=de`) comes before it. Without either, a tag that means another (`zh-CN` is
+  `zh-Hans`) has that one's fetched, as many an app chooses it. A file the app asks for only while it starts (a language
+  it chooses on the first visit) keeps `#app` transparent until it is there, for 3 seconds at most, so the browser's
+  language does not show first. `browser/i18n.js` asks for
   another file when `t` or `setLocale` first needs it and shows the texts on screen until it is there; one that fails to
   load is asked for again after 3 seconds, while its texts are still needed. What the app adds (`addTranslations`) stays
   over the files' texts, whichever comes first. `nsh run` and `nsh build` keep the translations in the bundle, and a

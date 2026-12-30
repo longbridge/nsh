@@ -297,7 +297,7 @@ pub(crate) fn package(
         publish_asset(path, &bytes)?;
     }
     // A Rust app's translations are in its runtime (`Root::translations_json`).
-    let locales = if built.rust_root {
+    let locales = if built.rust_root || !translations_apart(options.entry)? {
         serde_json::Map::new()
     } else {
         publish_locales(&site, options.entry)?
@@ -2701,6 +2701,33 @@ fn font_loads(
     (eager, by_chunk)
 }
 
+/// The least text, in bytes, that a page must be spared for a file per
+/// language to be worth it: about 160 KB compressed. An app that chooses its
+/// language as it starts waits for one more request on the first visit, which
+/// takes as long as downloading that much at 10 Mbit/s.
+const APART_FROM: usize = 512 * 1024;
+
+/// Whether the translations of `entry`'s app are files of their own on the
+/// page ([`publish_locales`]): those of all languages but the largest one, which
+/// a visit may need, are at least [`APART_FROM`]. Fewer stay in the bundle.
+pub(crate) fn translations_apart(entry: &Path) -> anyhow::Result<bool> {
+    let dir = nsh_bundler::app_dir::app_dir_of(entry);
+    let translations = nsh_i18n::read_translations(&dir).map_err(anyhow::Error::msg)?;
+    Ok(spared(&translations) >= APART_FROM)
+}
+
+/// The bytes of all `translations` but the largest language's.
+fn spared(translations: &nsh_i18n::Translations) -> usize {
+    let sizes = translations.values().map(|table| {
+        let texts = table.iter().map(|(key, text)| key.len() + text.len());
+        texts.sum::<usize>()
+    });
+    let (all, largest) = sizes.fold((0, 0), |(all, largest), size| {
+        (all + size, size.max(largest))
+    });
+    all - largest
+}
+
 /// Writes the translations of `entry`'s app, a file per language, and gives
 /// their URLs by language. A file has every text its language shows: its own,
 /// and of the languages it falls back to (a shorter tag, then English) those
@@ -3173,6 +3200,28 @@ mod tests {
     use nsh_core::element::Registry;
 
     use super::*;
+
+    #[test]
+    fn few_translations_stay_in_the_bundle() {
+        let dir = std::env::temp_dir().join(format!("nsh-web-apart-{}", std::process::id()));
+        fs::create_dir_all(dir.join("locales")).unwrap();
+        fs::write(dir.join("nsh.json"), "{}").unwrap();
+        let entry = dir.join("App.tsx");
+        fs::write(&entry, "").unwrap();
+        let write = |tag: &str, bytes: usize| {
+            let json = serde_json::json!({ "k": "x".repeat(bytes - 1) });
+            fs::write(dir.join(format!("locales/{tag}.json")), json.to_string()).unwrap();
+        };
+        assert!(!translations_apart(&entry).unwrap());
+        // One language is all a visit needs, whatever its size.
+        write("en", 2 * APART_FROM);
+        assert!(!translations_apart(&entry).unwrap());
+        write("de", APART_FROM - 1);
+        assert!(!translations_apart(&entry).unwrap());
+        write("fr", 1);
+        assert!(translations_apart(&entry).unwrap());
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn a_language_is_published_with_the_texts_it_falls_back_to() {
