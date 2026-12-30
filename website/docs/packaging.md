@@ -1475,7 +1475,10 @@ When packaging an SVG, NSH keeps its aspect ratio and centers it on a 1024×1024
 generating the platform assets:
 
 - **iOS:** compiled by Xcode's `actool` into the app's asset catalog (`Assets.car`), which derives every size iOS
-  needs.
+  needs. App Store Connect requires an opaque icon with no alpha channel (ITMS-90717): `nsh package --target ios`
+  device builds strip an unused alpha channel from fully opaque PNGs and SVGs (preserving color-space chunks), and
+  reject icons that contain transparent pixels. Simulator builds (`--target ios-simulator`) and `nsh run --target ios`
+  (for both TSX and Rust apps) are not rejected and keep compiling `ios/Assets.xcassets` as before.
 - **Android:** resized to 192×192 and used as the launcher icon (`mipmap-xxxhdpi`); see adaptive icons below.
 - **macOS:** converted by `sips` to `AppIcon.icns`. `nsh run --target macos` and `nsh test --target macos` show the
   PNG in the Dock and the app switcher.

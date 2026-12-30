@@ -264,6 +264,9 @@ Android and the GPUI backend for now). On Win32, local `file:` links dragged fro
 dragged out of a browser arrives as its link. On the Web and Windows, a drag carrying files delivers files only. Browsers also withhold drag data until the drop, so
 `onFileDragEnter` reports an empty `links` array on the Web.
 
+On Windows, an alert or action sheet blocks drops in the window that shows it. If a drag is already over
+a destination there, it receives `onFileDragLeave`. Other windows can still accept drops.
+
 `onFileDragOver` tells where the drag is in the destination (`position`) and which modifier keys are held
 (`modifiers`), as it comes, moves, or a key goes down or up while it rests. `onFileDrop` has the keys held at the
 release in its own `modifiers`, so what the drop does agrees with what the hint said:

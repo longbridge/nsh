@@ -20,20 +20,18 @@ use nsh_core::{
 pub(crate) use nsh_platform_apple::outline::{add_rounded, inset, rounded};
 use nsh_platform_apple::{
     border_parts::{self, parts_path},
-    gradient_layer,
-    outline::add_outline,
+    gradient_layer, outline,
 };
 use objc2::{
     MainThreadMarker, MainThreadOnly, Message, msg_send, rc::Retained, runtime::AnyObject,
 };
-use objc2_core_foundation::{CFRetained, CGFloat, CGPoint, CGRect, CGSize};
-use objc2_core_graphics::{CGColor, CGImage, CGMutablePath};
+use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
+use objc2_core_graphics::{CGColor, CGImage};
 use objc2_foundation::{NSArray, NSNumber, NSString, NSValue, ns_string};
 use objc2_quartz_core::{
     CAAnimation, CABasicAnimation, CACornerMask, CAGradientLayer, CALayer, CAMediaTiming,
     CAShapeLayer, CASpringAnimation, CATransaction, CATransform3D, kCACornerCurveCircular,
-    kCACornerCurveContinuous, kCAFillRuleEvenOdd, kCAFilterLinear, kCAFilterNearest,
-    kCAGravityResize,
+    kCACornerCurveContinuous, kCAFilterLinear, kCAFilterNearest, kCAGravityResize,
 };
 use objc2_ui_kit::{
     NSValueUIGeometryExtensions as _, UIBezierPath, UIColor, UIImage, UIView, UIViewAutoresizing,
@@ -101,8 +99,8 @@ pub(crate) struct Decor {
     /// `tintColor`: the image layer shows this color through a mask of the
     /// image.
     tint: Option<(Color, Retained<CALayer>)>,
-    /// Borders whose sides differ: one even-odd ring per color, or a stroke
-    /// per dashed or dotted side (`stroked`).
+    /// Borders whose sides differ: one ring per color, or a stroke per dashed
+    /// or dotted side (`stroked`).
     ring: Vec<Retained<CAShapeLayer>>,
     stroked: bool,
     /// On scroll views, viewport-fixed layers pinned by `NshScrollView`:
@@ -1002,7 +1000,7 @@ impl Decor {
             }
             self.stroked = !solid;
         }
-        let ring = solid.then(|| ring_path(local, radii, widths));
+        let ring = solid.then(|| outline::ring(local, radii, widths));
         let mut used = 0;
         for (i, &color) in b.colors.iter().enumerate() {
             // The solid sides of one color share the layer of the first: no
@@ -1017,10 +1015,7 @@ impl Decor {
             }
             if self.ring.len() == used {
                 let r = CAShapeLayer::new();
-                if solid {
-                    // SAFETY: an immutable Core Animation constant.
-                    r.setFillRule(unsafe { kCAFillRuleEvenOdd });
-                } else {
+                if !solid {
                     r.setFillColor(None);
                 }
                 layer.addSublayer(&r);
@@ -1369,35 +1364,6 @@ pub(crate) fn corner_mask(radii: &CornerRadii) -> CACornerMask {
     } else {
         rounded
     }
-}
-
-/// The area between the outer edge (corners `radii`) and the inner edge of
-/// borders `[top, right, bottom, left]` wide, for an even-odd fill. Inner
-/// corners are elliptical where the adjacent sides differ.
-fn ring_path(rect: CGRect, radii: CornerRadii, widths: [CGFloat; 4]) -> CFRetained<CGMutablePath> {
-    let path = rounded(rect, radii);
-    let [top, right, bottom, left] = widths;
-    let inner = CGRect::new(
-        CGPoint::new(rect.origin.x + left, rect.origin.y + top),
-        CGSize::new(
-            rect.size.width - left - right,
-            rect.size.height - top - bottom,
-        ),
-    );
-    if inner.size.width <= 0.0 || inner.size.height <= 0.0 {
-        return path;
-    }
-    let [tl, tr, br, bl] = radii.to_array().map(|r| r.0 as CGFloat);
-    // (horizontal, vertical) radii of each inner corner.
-    let corner = |r: CGFloat, h: CGFloat, v: CGFloat| ((r - h).max(0.0), (r - v).max(0.0));
-    let corners = [
-        corner(tl, left, top),
-        corner(tr, right, top),
-        corner(br, right, bottom),
-        corner(bl, left, bottom),
-    ];
-    add_outline(&path, inner, corners, radii.continuous, false);
-    path
 }
 
 /// Corner radii of `layer` as Core Animation draws them (uniform radius,
@@ -2249,22 +2215,29 @@ mod tests {
             let mut decor = Decor::default();
             decor.apply(&view, Kind::View, &style.view, Color::TRANSPARENT, mtm);
 
-            // Shut, then open again from where it is halfway.
-            for (key, height, old) in [
-                (ns_string!("bounds.size"), f64::from(line), 160.0),
-                (
-                    ns_string!("bounds.size-2"),
-                    160.0,
-                    80.0 + f64::from(line) / 2.0,
-                ),
+            // Shut, then open again from about halfway: the box goes on
+            // shutting for as long as a busy machine takes to get there.
+            let mut shutting = None;
+            for (key, height) in [
+                (ns_string!("bounds.size"), f64::from(line)),
+                (ns_string!("bounds.size-2"), 160.0),
             ] {
+                let old = |now: f64| match shutting {
+                    None => 160.0,
+                    Some(begin) => 160.0 + (f64::from(line) - 160.0) * (now - begin) / 100.0,
+                };
+                let earliest = CACurrentMediaTime();
                 view.setBounds(size(height));
                 let resize =
                     CABasicAnimation::animationWithKeyPath(Some(ns_string!("bounds.size")));
                 resize.setDuration(100.0);
-                resize.setBeginTime(CACurrentMediaTime() - 50.0);
+                let begin = CACurrentMediaTime() - 50.0;
+                resize.setBeginTime(begin);
                 view.layer().addAnimation_forKey(&resize, Some(key));
                 decor.apply_along(&view, Kind::View, &style.view, Color::TRANSPARENT, mtm);
+                // It only shrinks until then.
+                let old = old(CACurrentMediaTime()) - 1.0..=old(earliest) + 1.0;
+                shutting = Some(begin);
 
                 // SAFETY: a plain getter.
                 let layers = unsafe { view.layer().sublayers() }
@@ -2287,7 +2260,7 @@ mod tests {
                     // The mask's path is the area around the box.
                     if i > 0 {
                         let start = size_of(&from, key).height;
-                        assert!((start - old).abs() < 5.0, "{key} starts at {start}");
+                        assert!(old.contains(&start), "{key} starts at {start}, not {old:?}");
                         assert_eq!(size_of(&to, key).height, height, "{key}");
                     }
                     // Outlines with every segment are the same once more.

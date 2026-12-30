@@ -426,8 +426,10 @@ pub(crate) fn sync(surface: &Rc<Surface>) {
     // Also when no popup is left to place.
     settle();
     let enabled = surface.popups.enabled();
-    let mut roots = vec![(ROOT_ID, surface.root.clone())];
-    roots.extend(crate::window::roots(surface));
+    let windows = crate::window::roots(surface);
+    let mut roots = Vec::with_capacity(1 + windows.len());
+    roots.push((ROOT_ID, &surface.root));
+    roots.extend(windows.iter().map(|(id, root)| (*id, root)));
     tell_rooms(surface, &roots, enabled);
     // Closed first: a view that left its root, lost the mark or is gone.
     let shown: Vec<Rc<Popup>> = OPEN.with_borrow(|o| {
@@ -465,7 +467,7 @@ pub(crate) fn sync(surface: &Rc<Surface>) {
             let known =
                 OPEN.with_borrow(|o| o.iter().any(|p| p.surface == surface.key() && p.id == id));
             if !known {
-                open(surface, root_id, &root, &view);
+                open(surface, root_id, root, &view);
             }
         }
     }
@@ -479,7 +481,7 @@ fn shows_beyond(view: &NshView) -> bool {
 
 /// Gives each root view the room of the display its window is on, or none
 /// while overlays stay in their windows.
-fn tell_rooms(surface: &Surface, roots: &[(NodeId, NshView)], enabled: bool) {
+fn tell_rooms(surface: &Surface, roots: &[(NodeId, &NshView)], enabled: bool) {
     let mut rooms = surface.popups.rooms.borrow_mut();
     rooms.retain(|(id, _)| roots.iter().any(|(r, _)| r == id));
     for (id, root) in roots {
@@ -1520,7 +1522,7 @@ mod tests {
             overlay.imp().measured.less_room();
             place(&popup);
             assert_eq!(popup.margin.get().0, half, "nothing asks again");
-            tell_rooms(&surface, &[(ROOT_ID, surface.root.clone())], true);
+            tell_rooms(&surface, &[(ROOT_ID, &surface.root)], true);
             place(&popup);
             assert_eq!(popup.margin.get().0, in_steps(longer));
             window.destroy();

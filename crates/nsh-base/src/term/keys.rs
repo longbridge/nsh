@@ -104,6 +104,7 @@ pub(super) fn bindings(apple: bool) -> Vec<(String, KeyBytes)> {
         ("left", Cursor('D')),
         ("home", Cursor('H')),
         ("end", Cursor('F')),
+        ("insert", Fixed("\x1b[2~")),
         ("delete", Fixed("\x1b[3~")),
         ("pageup", Fixed("\x1b[5~")),
         ("pagedown", Fixed("\x1b[6~")),
@@ -274,6 +275,10 @@ mod tests {
         assert_eq!(sends(false, "f5").as_deref(), Some("\x1b[15~"));
         assert_eq!(sends(true, "f12").as_deref(), Some("\x1b[24~"));
         assert_eq!(sends(false, "f11"), None, "f11 stays the system's");
+        assert_eq!(sends(false, "insert").as_deref(), Some("\x1b[2~"));
+        assert_eq!(sends(true, "insert").as_deref(), Some("\x1b[2~"));
+        assert_eq!(sends(false, "shift+insert"), None, "Shift+Insert pastes");
+        assert_eq!(sends(false, "ctrl+insert"), None, "Ctrl+Insert copies");
         assert_eq!(sends(false, "ctrl+left").as_deref(), Some("\x1b[1;5D"));
         assert_eq!(sends(false, "shift+up").as_deref(), Some("\x1b[1;2A"));
         assert_eq!(sends(true, "ctrl+shift+end").as_deref(), Some("\x1b[1;6F"));

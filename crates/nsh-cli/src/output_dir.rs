@@ -168,7 +168,8 @@ fn partial(dir: &Path) -> PathBuf {
 
 /// Fails when a symbolic link in the directory `dir` leads out of it: for one
 /// whose links have their use and which another program writes to. One that
-/// leads nowhere is fine.
+/// names something missing in it is fine; one that names something missing
+/// outside it is not, since a program may write there through it.
 pub(crate) fn ensure_links_stay_inside(dir: &Path) -> anyhow::Result<()> {
     let root = dunce::canonicalize(dir).with_context(|| format!("read {}", dir.display()))?;
     let mut pending = vec![dir.to_path_buf()];
@@ -178,20 +179,46 @@ pub(crate) fn ensure_links_stay_inside(dir: &Path) -> anyhow::Result<()> {
             let (path, kind) = (entry.path(), entry.file_type()?);
             if kind.is_dir() {
                 pending.push(path);
-            } else if kind.is_symlink()
-                && let Ok(target) = dunce::canonicalize(&path)
-                && !target.starts_with(&root)
-            {
-                bail!(
-                    "{} is a symbolic link to {}, outside {}",
-                    path.display(),
-                    target.display(),
-                    root.display()
-                );
+            } else if kind.is_symlink() {
+                let target = match dunce::canonicalize(&path) {
+                    Ok(target) => target,
+                    Err(_) => missing_target(&dir, &path)
+                        .with_context(|| format!("read {}", path.display()))?,
+                };
+                if !target.starts_with(&root) {
+                    bail!(
+                        "{} is a symbolic link to {}, outside {}",
+                        path.display(),
+                        target.display(),
+                        root.display()
+                    );
+                }
             }
         }
     }
     Ok(())
+}
+
+/// Where `link` in the directory `dir` leads when nothing is there: the links
+/// on the way are followed as far as they exist, so `..` leaves the directory
+/// one of them names.
+fn missing_target(dir: &Path, link: &Path) -> std::io::Result<PathBuf> {
+    let mut path = dunce::canonicalize(dir)?;
+    for part in fs::read_link(link)?.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                path.pop();
+            }
+            part => {
+                path.push(part);
+                if let Ok(real) = dunce::canonicalize(&path) {
+                    path = real;
+                }
+            }
+        }
+    }
+    Ok(path)
 }
 
 /// Fails when `base` joined with the leading components of `rel` is a
@@ -460,6 +487,35 @@ mod tests {
         ensure_links_stay_inside(&kit).unwrap();
         symlink("../../../../outside/App/keep", kit.join("Versions/A/Out")).unwrap();
         assert!(ensure_links_stay_inside(&kit).is_err());
+    }
+
+    /// A program that writes to such a link makes the file it names.
+    #[test]
+    fn links_to_something_missing_outside_are_refused() {
+        let dirs = Dirs::new();
+        let kit = dirs.project.join("Kit.framework");
+        fs::create_dir_all(kit.join("Versions/A")).unwrap();
+        symlink("..", kit.join("Versions/Up")).unwrap();
+        let link = kit.join("Versions/A/Link");
+        let absolute = |path: PathBuf| path.to_str().unwrap().to_owned();
+        for (target, inside) in [
+            ("new", true),
+            ("../../new/../other", true),
+            ("../Up/new", true),
+            (&*absolute(kit.join("new")), true),
+            (&*absolute(dirs.outside.join("new")), false),
+            ("../../../new", false),
+            ("../../new/../../other", false),
+            // By its text alone this one stays in the directory.
+            ("../Up/../new", false),
+        ] {
+            symlink(target, &link).unwrap();
+            assert!(!link.exists());
+            let checked = ensure_links_stay_inside(&kit);
+            assert_eq!(checked.is_ok(), inside, "{target}: {checked:?}");
+            fs::remove_file(&link).unwrap();
+        }
+        assert!(!dirs.outside.join("new").exists());
     }
 
     /// [`remove`] relies on it for a link made after its check.
