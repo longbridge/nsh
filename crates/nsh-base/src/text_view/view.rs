@@ -1608,17 +1608,11 @@ impl Cx {
                 // across the indent or past an item's end never capture
                 // the marker.
                 let marker_box = MARKER_BOX.max(list_indent(ordered, start, i + 1));
-                // With no other content, the marker is the item's line.
-                let empty = item.children.is_empty();
                 let marker = self
                     .chrome(text(marker))
-                    .map(|marker| {
-                        if empty {
-                            marker.ms(px(-marker_box))
-                        } else {
-                            marker.absolute().top(px(0.0)).end(relative(1.0))
-                        }
-                    })
+                    .absolute()
+                    .top(px(0.0))
+                    .end(relative(1.0))
                     .w(px(marker_box))
                     .pe(px(MARKER_GAP))
                     .text_end()
@@ -1668,7 +1662,13 @@ impl Cx {
         // Inside, it is the content's first child: a selection takes
         // the texts in tree order, and a marker comes before the
         // item's text and its nested lists, as it reads.
-        let content = content.child(inside);
+        // With nothing else in it, it is a line high (the marker takes no
+        // room), and the caret goes on that line.
+        let line = item
+            .children
+            .is_empty()
+            .then(|| self.caret_after(self.chrome(text("")), tail));
+        let content = content.child(inside).child(line);
         let in_done = self.in_done.replace(done);
         let content = self.blocks(content, &item.children, key, tail);
         self.in_done.set(in_done);

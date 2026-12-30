@@ -5300,3 +5300,44 @@ fn an_empty_list_item_is_a_line_high() {
         frame("text:code"),
     );
 }
+
+/// A reply whose last item is empty, then has its text.
+#[component]
+fn StreamedItem() -> impl IntoElement {
+    let source = signal("1. one\n2.");
+    view()
+        .child(
+            text_view()
+                .test_id("reply")
+                .markdown(move || source.get())
+                .streaming_caret(|| view().test_id("caret").size(px(8.0))),
+        )
+        .child(
+            view()
+                .test_id("more")
+                .size(px(20.0))
+                .on_press(move || source.set("1. one\n2. two")),
+        )
+}
+
+#[test]
+fn the_caret_of_an_empty_last_item_is_on_its_line() {
+    let mut app =
+        Headless::start(EngineConfig::new(nsh_testing::windowed_root::<StreamedItem>())).unwrap();
+    app.wait_for("id:caret").unwrap();
+    let frame = |app: &Headless, selector: &str| {
+        let screen = app.screen();
+        let id = screen.id(selector).unwrap();
+        let node = screen.layout_nodes().into_iter().find(|n| n.id == id);
+        node.unwrap().bounds
+    };
+    let (caret, marker) = (frame(&app, "id:caret"), frame(&app, "text:2."));
+    assert!(
+        caret.origin.y >= marker.origin.y && caret.bottom() <= marker.bottom(),
+        "{caret:?} {marker:?}"
+    );
+    let height = frame(&app, "id:reply").size.height;
+    app.press("id:more").unwrap();
+    app.wait_for("text:/two/").unwrap();
+    assert_eq!(frame(&app, "id:reply").size.height, height, "no jump");
+}
