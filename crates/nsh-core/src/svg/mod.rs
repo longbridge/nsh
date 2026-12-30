@@ -43,6 +43,7 @@ use resvg::{tiny_skia, usvg};
 
 use crate::geometry::{DevicePixels, Points, Size};
 
+mod arcs;
 mod drawing;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod drawings;
@@ -161,8 +162,9 @@ pub enum Error {
     /// lead: a `<use>` target counts at each use, and shared patterns, masks
     /// and clip paths count each time they are drawn. Also an element of more
     /// than 1024 attributes, more or longer namespaces than a drawing needs,
-    /// and styles that take the CSS parser seconds. Its [`drawing`] may also
-    /// exceed the limit on path segments stored or replayed.
+    /// styles that take the CSS parser seconds, and an arc of a radius that
+    /// makes it a very large number of curves. Its [`drawing`] may also exceed
+    /// the limit on path segments stored or replayed.
     TooManyNodes,
     /// The parser or the renderer panicked on it.
     Panicked,
@@ -196,7 +198,7 @@ impl fmt::Display for Error {
                 f,
                 "walking or drawing the SVG would visit more than {} nodes or too many path \
                  segments, or nest more than {MAX_DEPTH} elements deep, or its attributes, \
-                 namespaces or styles take too long to read",
+                 namespaces or styles take too long to read, or an arc is too large",
                 layers::MAX_VISITS
             ),
             Error::Panicked => write!(f, "the SVG renderer panicked on this document"),
@@ -401,7 +403,7 @@ fn resolvers<'a>() -> usvg::Resolvers<'a> {
 /// Parses the SVG `checked`, whose text is `text`, loading the system fonts
 /// only when the document actually lays out text.
 fn parse(checked: Checked<'_>, text: &str) -> Result<usvg::Tree, Error> {
-    let has_text = check_text(&checked.doc, checked.css.as_ref())?;
+    let has_text = check_drawn(&checked.doc, checked.css.as_ref())?;
     let fonts = fonts::DocumentFonts::new(&FONTS);
     let mut resolvers = resolvers();
     // Loading the system fonts maps every font file; a document with no text
@@ -417,7 +419,7 @@ fn parse(checked: Checked<'_>, text: &str) -> Result<usvg::Tree, Error> {
 /// and `css` what that read.
 fn parse_drawing(text: &str, css: Option<CssRead>) -> Result<usvg::Tree, Error> {
     let doc = xml_checked(text)?;
-    check_text(&doc, css.as_ref())?;
+    check_drawn(&doc, css.as_ref())?;
     let checked = Checked { doc, css };
     parse_tree(checked, text, &usvg::Options::default(), &resolvers())
 }
@@ -432,9 +434,23 @@ fn text_of(bytes: &[u8]) -> Result<Cow<'_, str>, Error> {
     if bytes.len() > MAX_BYTES {
         return Err(Error::TooLarge);
     }
+    if is_ascii(bytes) {
+        // SAFETY: ASCII is UTF-8.
+        return Ok(Cow::Borrowed(unsafe {
+            std::str::from_utf8_unchecked(bytes)
+        }));
+    }
     std::str::from_utf8(bytes)
         .map(Cow::Borrowed)
         .map_err(|_| Error::Invalid("not UTF-8".into()))
+}
+
+/// Whether `bytes` are ASCII, as nearly all pictures are. The compiler makes this
+/// several times as fast as what the standard library has.
+fn is_ascii(bytes: &[u8]) -> bool {
+    let (lots, rest) = bytes.as_chunks::<256>();
+    let is_ascii = |bytes: &[u8]| bytes.iter().fold(0, |all, byte| all | byte) < 0x80;
+    lots.iter().all(|lot| is_ascii(lot)) && is_ascii(rest)
 }
 
 #[cfg(test)]
@@ -502,8 +518,33 @@ fn parse_tree(
 /// `css` is what [`checked`] read of the stylesheets, if anything.
 fn check_text(doc: &roxmltree::Document<'_>, css: Option<&CssRead>) -> Result<bool, Error> {
     let mut sheets = matching::Sheets::default();
-    let mut references = References::of(doc, &mut sheets);
-    matching::check(doc, &sheets, css, |id| references.first(id))?;
+    let references = References::of(doc, &mut sheets, None);
+    check_references(doc, css, &sheets, references)
+}
+
+/// [`check_text`] for a document that usvg makes the curves of: it has no arc of
+/// a large radius either.
+fn check_drawn(doc: &roxmltree::Document<'_>, css: Option<&CssRead>) -> Result<bool, Error> {
+    let mut sheets = matching::Sheets::default();
+    let mut arcs = arcs::Arcs::default();
+    let references = References::of(doc, &mut sheets, Some(&mut arcs));
+    arcs.check(doc)?;
+    check_references(doc, css, &sheets, references)
+}
+
+fn check_references<'a, 'input>(
+    doc: &'a roxmltree::Document<'input>,
+    css: Option<&CssRead>,
+    sheets: &matching::Sheets<'a, 'input>,
+    mut references: References<'a, 'input>,
+) -> Result<bool, Error> {
+    matching::check(doc, sheets, css, |id| references.first(id))?;
+    // The walk would find no text.
+    match references.plain_resources() {
+        Some(0) if is_small(doc) => return Ok(false),
+        Some(1) if sheets.styles.is_empty() && is_tiny(doc) => return Ok(false),
+        _ => {}
+    }
     let mut scan = TextScan {
         references,
         visiting: Vec::new(),
@@ -518,6 +559,28 @@ fn check_text(doc: &roxmltree::Document<'_>, css: Option<&CssRead>) -> Result<bo
     }
     scan.stylesheet_references(&sheets.styles, &mut total)?;
     Ok(total.has_text)
+}
+
+/// Whether `doc` has no more nodes, and none nested deeper, than [`check_text`]
+/// may walk through.
+fn is_small(doc: &roxmltree::Document<'_>) -> bool {
+    let count = doc.descendants().len();
+    // It is no deeper than it has nodes.
+    count <= MAX_DEPTH as usize
+        || (count <= layers::MAX_VISITS as usize
+            && limits::levels(doc).all(|(_, level)| level <= MAX_DEPTH + 1))
+}
+
+/// Whether `doc`, which has one resource and no stylesheet, is an icon that
+/// [`check_text`] may walk through, whatever refers to the resource.
+fn is_tiny(doc: &roxmltree::Document<'_>) -> bool {
+    let text = doc.input_text();
+    let count = doc.descendants().len();
+    // An entity could hold any number of references. Without one, a reference
+    // takes six bytes at least, and an element may inherit all of them. A
+    // resource that refers to itself is cut there.
+    let references = count * (text.len() / 6);
+    text.starts_with("<svg") && count.saturating_mul(references) <= layers::MAX_VISITS as usize / 8
 }
 
 /// The most steps [`check_text`] takes: nodes of any kind (comments and text
@@ -1080,13 +1143,16 @@ struct Checked<'a> {
 /// Parses the document's XML. What simplecss would take for its styles is
 /// checked here, as [`Nesting`] reads them before usvg does.
 fn checked(text: &str) -> Result<Checked<'_>, Error> {
-    if limits::is_short(text) {
-        let doc = xml_checked(text)?;
-        return Ok(Checked { doc, css: None });
+    let is_short = limits::is_short(text);
+    if !is_short {
+        limits::check_xml(text)?;
     }
-    limits::check_xml(text)?;
     let doc = xml_checked(text)?;
-    let css = limits::check_css(&doc)?;
+    let is_use = |node: roxmltree::Node<'_, '_>| node.tag_name().name() == "use";
+    let css = match is_short && !doc.descendants().any(is_use) {
+        true => None,
+        false => limits::check_css(&doc)?,
+    };
     Ok(Checked { doc, css })
 }
 
@@ -1248,7 +1314,8 @@ pub fn size(bytes: &[u8]) -> Result<Size<Points>, Error> {
         let Some(root) = root_alone(&checked.doc, text, nesting) else {
             return Ok(points(parse(checked, text)?.size()));
         };
-        // What is too much to draw has no size either.
+        // What is too much to draw has no size either, but for a large arc: usvg
+        // makes no curves of it here, and to look for one takes longer than this.
         check_text(&checked.doc, checked.css.as_ref())?;
         // Not held beside the next one, which has no stylesheet.
         drop(checked);

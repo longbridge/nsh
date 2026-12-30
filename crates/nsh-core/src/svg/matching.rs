@@ -1725,7 +1725,7 @@ mod tests {
         });
         added.unwrap();
         let mut sheets = Sheets::default();
-        let mut references = References::of(&doc, &mut sheets);
+        let mut references = References::of(&doc, &mut sheets, None);
         let all = Copies::new(&sheets, |id: &str| references.first(id)).all(&sheets.uses);
         assert!(all.is_none_or(|all| all >= real), "{all:?} {real} {body}");
         let most = sheets.most_copies(|id| references.first(id));

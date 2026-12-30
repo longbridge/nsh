@@ -107,6 +107,31 @@ impl Nesting {
     }
 }
 
+/// How deep the elements of a document are in each other.
+pub(super) struct Copies {
+    /// See [`Nesting`].
+    pub(super) levels: u64,
+    pub(super) cyclic: bool,
+    /// Those with the copies of `<use>`, but not what a resource holds.
+    pub(super) depth: u64,
+}
+
+impl Copies {
+    /// None for a document with more references than [`MAX_LINKS`].
+    pub(super) fn of(doc: &Document<'_>) -> Option<Self> {
+        let sheets = Sheets::of(doc);
+        let mut graph = Graph::default();
+        graph.add_references(doc, &sheets, None)?;
+        graph.add_elements(doc)?;
+        let Nesting { levels, cyclic, .. } = graph.nesting();
+        Some(Self {
+            levels,
+            cyclic,
+            depth: graph.copies()[0],
+        })
+    }
+}
+
 /// What an `id` and a reference to it have in common: the text up to the first
 /// character a reference may end at. usvg takes the text after a `#` up to a
 /// space, a quote or a parenthesis (and leaves out white space at its end) as
@@ -606,6 +631,14 @@ impl<'a> Graph<'a> {
     }
 
     fn nesting(&self) -> Nesting {
+        if let [root] = &*self.vertices {
+            // Nothing is referred to.
+            return Nesting {
+                levels: root.levels,
+                cyclic: false,
+                uses: self.uses,
+            };
+        }
         let into = |longest: &[u64], elements: &mut dyn Iterator<Item = usize>| {
             elements.map(|to| REFERENCE + longest[to]).sum::<u64>()
         };
