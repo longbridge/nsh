@@ -323,20 +323,6 @@ impl PressRecognizer {
         self.isEnabled() && ivars.own.get() && ivars.handles_press.get() && ivars.taps.get()
     }
 
-    /// Whether a tap that begins with `touch` is this recognizer's: its
-    /// view takes taps, or the text span under the finger does. A view that
-    /// takes only long presses, or only shows the pressed style, leaves the
-    /// tap to the views around.
-    pub(crate) fn takes_tap(&self, touch: &UITouch) -> bool {
-        self.handles_tap()
-            || self.isEnabled()
-                && self.view().is_some_and(|view| {
-                    view.downcast_ref::<TextView>()
-                        .and_then(|text| text.link_at(touch.locationInView(Some(&view))))
-                        .is_some_and(|link| nsh_core::input::has_tap(link.events))
-                })
-    }
-
     /// Whether long presses are reported.
     pub(crate) fn set_long_press(&self, on: bool) {
         self.ivars().long_press.set(on);
