@@ -10140,6 +10140,7 @@ impl<M: TextEngine> Core<M> {
             Action::MediaSession(request) => self.media_session_action(request),
             Action::LoginItem(enabled, answer) => self.login_item_action(enabled, answer),
             Action::SnapToWindowMargin(margin) => self.set_snap_to_window_margin(margin),
+            Action::Orientations(bits) => self.app_orientations = bits,
             Action::ChooseMenuItem(item) => {
                 // As the platform's menu bar reports a choice: a view's
                 // handler runs here, JS's in JS.
