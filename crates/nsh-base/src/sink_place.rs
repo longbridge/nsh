@@ -11,7 +11,10 @@ use std::{
     time::Duration,
 };
 
-use nsh_core::prelude::*;
+use nsh_core::{
+    prelude::*,
+    time::{Instant, now},
+};
 
 /// A scroll that reports nothing for this long is over: not every one tells
 /// its end (one the app or the editor makes).
@@ -23,6 +26,8 @@ pub(crate) struct Scrolling {
     on: Signal<bool>,
     /// The moves reported so far.
     moves: Rc<Cell<u64>>,
+    /// When the last one was.
+    last: Rc<Cell<Option<Instant>>>,
     owner: Owner,
 }
 
@@ -31,6 +36,7 @@ impl Scrolling {
         Self {
             on: signal(false),
             moves: Rc::default(),
+            last: Rc::default(),
             owner,
         }
     }
@@ -42,7 +48,12 @@ impl Scrolling {
             return;
         }
         self.moves.set(self.moves.get() + 1);
-        if !self.on.get_untracked() {
+        // A move alone, as a notch of a wheel, is followed and needs no end.
+        let now = now();
+        let before = self.last.replace(Some(now));
+        if !self.on.get_untracked()
+            && before.is_some_and(|before| now.duration_since(before) < QUIET)
+        {
             self.on.set(true);
             self.wait();
         }
@@ -51,6 +62,7 @@ impl Scrolling {
     /// The scroll view came to rest.
     pub(crate) fn ended(&self) {
         self.on.set(false);
+        self.last.set(None);
     }
 
     /// Ends the scroll once it reported nothing for [`QUIET`].
@@ -105,6 +117,8 @@ impl Scrolling {
                     }
                     last.moves
                 }
+                // A move brought it here: the scroll's first.
+                Some(last) if last.key == key => moves.get().saturating_sub(1),
                 _ => moves.get(),
             };
             let at = place();
