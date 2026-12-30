@@ -1155,15 +1155,17 @@ impl Dv {
         })
     }
 
-    /// A split side scrolled sideways to `x`: the other follows.
-    pub(crate) fn side_scrolled(&self, side: DiffSide, x: Points) {
-        if !self.st.borrow().split || (x - self.hscroll_x.get()).abs() < px(0.5) {
+    /// The text scrolled sideways to `x`: with sides (split), the other
+    /// than `side` follows.
+    pub(crate) fn side_scrolled(&self, side: Option<DiffSide>, x: Points) {
+        if self.st.borrow().split != side.is_some() || (x - self.hscroll_x.get()).abs() < px(0.5) {
             return;
         }
         self.hscroll_x.set(x);
         let follower = match side {
-            DiffSide::Old => self.hscroll[1],
-            DiffSide::New => self.hscroll[0],
+            Some(DiffSide::Old) => self.hscroll[1],
+            Some(DiffSide::New) => self.hscroll[0],
+            None => return,
         };
         follower.scroll_to(point(x, px(0.0)), false);
     }

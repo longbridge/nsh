@@ -1677,7 +1677,7 @@ pub(crate) struct Dv {
     pub(crate) hover_keys: Rc<RefCell<Vec<(usize, super::review::HoverPart)>>>,
     /// The sides' horizontal scroll views (split): old, new.
     pub(crate) hscroll: [ElementRef; 2],
-    /// Where the sides scrolled to last, horizontally.
+    /// Where the text scrolled to last, horizontally, in either layout.
     pub(crate) hscroll_x: Rc<Cell<Points>>,
     /// The last navigation, while the view stays where it went.
     pub(crate) nav: Rc<Cell<Option<super::review::Nav>>>,
