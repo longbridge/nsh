@@ -53,7 +53,7 @@ use nsh_core::{
         DesktopCommand, Key, MenuAction, MenuItem, MenuLabels, MenuRole, Shortcut, WindowControl,
         WindowKind, WindowRequest, menu_icon,
     },
-    geometry::{Edges, Points},
+    geometry::{Edges, Point, Points},
 };
 use windows::{
     Win32::{
@@ -103,6 +103,10 @@ const DEFAULT_CAPTION_HEIGHT: f32 = 32.0;
 
 /// A caption button's width, in points.
 const BUTTON_WIDTH: f32 = 46.0;
+
+/// The least height `titleBar.controlsOffset` leaves the caption buttons, in
+/// points: enough to see and to hit.
+const MIN_BUTTON_HEIGHT: f32 = 24.0;
 
 /// The undocumented messages that draw the menu bar (uxtheme's
 /// "UAH" menus): the whole bar, then each item.
@@ -370,11 +374,19 @@ fn caption_height(hwnd: HWND) -> f32 {
 /// same inset below it), so the hover fill stays inside an app's inset
 /// header; else it fills the bar in the window's corner, as Windows' own.
 fn caption_band(hwnd: HWND) -> (f32, f32, f32) {
-    let height = caption_height(hwnd);
     let offset = crate::window::shell(hwnd).and_then(|s| s.attrs().title_bar.controls_offset);
+    band(caption_height(hwnd), offset)
+}
+
+/// [`caption_band`] in a bar `height` points tall. `y` stops where the
+/// buttons are [`MIN_BUTTON_HEIGHT`] tall (a shorter bar's own height): one
+/// that centers macOS's traffic lights (23 in a bar of 52) would leave a
+/// strip of 6 points.
+fn band(height: f32, offset: Option<Point<Points>>) -> (f32, f32, f32) {
     match offset {
         Some(p) => {
-            let top = p.y.0.clamp(0.0, height / 2.0);
+            let most = ((height - MIN_BUTTON_HEIGHT) / 2.0).max(0.0);
+            let top = p.y.0.clamp(0.0, most);
             (top, height - top, p.x.0.max(0.0))
         }
         None => (0.0, height, 0.0),
@@ -1170,7 +1182,7 @@ pub(crate) fn invisible_frame(hwnd: HWND) -> crate::window_state::Margins {
 
 /// The visible border the system draws along a window's top edge, in
 /// pixels (Windows 11; 0 where there is none).
-fn top_border(hwnd: HWND) -> i32 {
+pub(crate) fn top_border(hwnd: HWND) -> i32 {
     use windows::Win32::Graphics::Dwm::{
         DWMWA_VISIBLE_FRAME_BORDER_THICKNESS, DwmGetWindowAttribute,
     };
@@ -2208,7 +2220,8 @@ pub(crate) fn press_close_button(hwnd: HWND) -> Result<(), String> {
             let mut client = RECT::default();
             let _ = GetClientRect(hwnd, &mut client);
             let scale = crate::window::dpi(hwnd) as f32 / 96.0;
-            p.x = client.right - (BUTTON_WIDTH * scale / 2.0) as i32;
+            let right = caption_band(hwnd).2;
+            p.x = client.right - ((right + BUTTON_WIDTH / 2.0) * scale) as i32;
             p.y = (caption_height(hwnd) * scale / 2.0) as i32;
             let _ = ClientToScreen(hwnd, &mut p);
         } else {
@@ -2366,7 +2379,7 @@ pub(crate) fn draw(surface: &Surface, hwnd: HWND, dc: &ID2D1DeviceContext, scale
             };
             match code {
                 HTMINBUTTON => {
-                    let y = snap(caption / 2.0);
+                    let y = snap(band_top + caption / 2.0);
                     line((left, y), (right + px, y));
                 }
                 HTMAXBUTTON if zoomed(hwnd) => {
@@ -3510,6 +3523,20 @@ mod tests {
         let mut ordinary = monitor;
         inset_edges(&mut ordinary, monitor, |_| false);
         assert_eq!(ordinary, monitor);
+    }
+
+    #[test]
+    fn a_controls_offset_leaves_the_caption_buttons_their_height() {
+        let at = |x, y| Some(Point::new(Points(x), Points(y)));
+        assert_eq!(band(48.0, None), (0.0, 48.0, 0.0));
+        // An inset header's.
+        assert_eq!(band(48.0, at(9.0, 9.0)), (9.0, 39.0, 9.0));
+        // The one that centers macOS's traffic lights.
+        assert_eq!(band(52.0, at(18.0, 23.0)), (14.0, 38.0, 18.0));
+        assert_eq!(band(40.0, at(0.0, 100.0)), (8.0, 32.0, 0.0));
+        // A bar shorter than that keeps its own height.
+        assert_eq!(band(20.0, at(4.0, 6.0)), (0.0, 20.0, 4.0));
+        assert_eq!(band(48.0, at(-4.0, -4.0)), (0.0, 48.0, 0.0));
     }
 
     #[test]

@@ -62,13 +62,14 @@
 use std::{f32::consts::PI, iter::successors, rc::Rc};
 
 use nsh_core::{
-    Command, EventKind, EventPayload, NodeId, Points, ScrollBehavior, Size, StickyCell, ViewKind,
+    Command, EventKind, EventPayload, NodeId, Point, Points, ScrollBehavior, Size, StickyCell,
+    ViewKind,
     geometry::{Bounds, point},
     input::scroll_target,
     scroll::{
-        EdgeFade, ease_out, fading_edges, indicator_alpha, indicator_hold_left,
-        indicator_span_within, projected, rate, reveal_focus_delta, snap_duration, thumb_place,
-        thumb_scroll, visible_bar_shift, visible_edges,
+        EdgeFade, MovedBars, ease_out, fading_edges, indicator_alpha, indicator_hold_left,
+        indicator_span_within, projected, rate, reveal_delta, reveal_focus_delta, snap_duration,
+        thumb_place, thumb_scroll, visible_bar_shift, visible_edges,
         wheel_glide::{Glide, Notches},
     },
 };
@@ -78,6 +79,7 @@ use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_core_graphics::CGColor;
 use objc2_foundation::{NSArray, NSNumber, NSObject, NSObjectProtocol, NSPoint};
 use objc2_quartz_core::{CAGradientLayer, CALayer, CATransform3D};
+use rustc_hash::FxHashMap;
 
 use crate::{
     input::later,
@@ -90,6 +92,9 @@ const WHEEL_IDLE: f64 = 150.0;
 /// After a trackpad gesture ends, the system's momentum begins within this
 /// long (ms), or there is none.
 const MOMENTUM_WAIT: f64 = 100.0;
+/// Minimum interval (ms) between scrollbar accessibility notifications while
+/// a scroll phase is active. Returning to [`Phase::Idle`] always flushes.
+const AX_SCROLL_THROTTLE_MS: f64 = 120.0;
 /// Duration of animated scrolls (ms).
 const ANIMATION: f64 = 300.0;
 /// Every spring back from past an edge is `NSScrollView`'s
@@ -417,6 +422,9 @@ pub(crate) struct Live {
     pinch_from: f32,
     /// The zoom last reported to the engine.
     reported_zoom: f32,
+    /// When the scrollbar accessibility notification was last posted
+    /// (`real_now()` ms).
+    last_ax_report: f64,
     /// The core deleted the view ([`deleted`]): its refresh spinner no
     /// longer turns.
     deleted: bool,
@@ -1302,11 +1310,15 @@ fn settle(surface: &Rc<Surface>, view: &NshView) {
 /// placed from the right: the offset runs the other way.
 pub(crate) fn bounds_origin(view: &NshView) -> (f32, f32) {
     let state = view.state();
-    let Some(s) = &state.scroll else {
-        return (0.0, 0.0);
-    };
+    let scroll = state.scroll.as_ref();
+    scroll.map_or((0.0, 0.0), |s| origin_of(&state, s))
+}
+
+/// [`bounds_origin`] of the scroll view with state `state`, `s` its scroll
+/// state.
+pub(crate) fn origin_of(state: &ViewState, s: &ScrollState) -> (f32, f32) {
     let inset = s.behavior.content_inset.map(|v| v.0);
-    let room = centered(&state);
+    let room = centered(state);
     let x = (s.x - inset.left - room.x) / s.zoom;
     (
         if s.mirrored { -x } else { x },
@@ -1681,8 +1693,20 @@ fn wake_idle_move(surface: &Rc<Surface>, view: &NshView) {
     }
 }
 
+fn ax_report_due(idle: bool, now_ms: f64, last_ms: f64) -> bool {
+    idle || now_ms - last_ms >= AX_SCROLL_THROTTLE_MS
+}
+
+fn report_ax_idle(view: &NshView) {
+    let t = real_now();
+    if let Some(s) = view.state_mut().scroll.as_mut() {
+        s.live.last_ax_report = t;
+    }
+    crate::access::scroll_bar::moved(view);
+}
+
 fn report(surface: &Surface, view: &NshView) {
-    let (id, x, y, applied, zoom, unzoomed) = {
+    let (id, x, y, applied, zoom, unzoomed, post_ax) = {
         let mut state = view.state_mut();
         let Some(s) = state.scroll.as_mut() else {
             return;
@@ -1699,15 +1723,23 @@ fn report(surface: &Surface, view: &NshView) {
             s.zoom
         });
         let unzoomed = (s.zoom - 1.0).abs() < 1e-4;
+        let idle = matches!(s.live.phase, Phase::Idle);
+        let t = real_now();
+        let post_ax = ax_report_due(idle, t, s.live.last_ax_report);
+        if post_ax {
+            s.live.last_ax_report = t;
+        }
         let (x, y) = reported(&state);
-        (state.id, x, y, applied, zoom, unzoomed)
+        (state.id, x, y, applied, zoom, unzoomed, post_ax)
     };
     surface.set_raster_scroll(id, unzoomed.then_some((x, y)));
     if let Some(zoom) = zoom {
         surface.control(|c| c.zoom(id, zoom));
     }
     surface.control(|c| c.scroll(id, point(Points(x), Points(y)), applied));
-    crate::access::scroll_bar::moved(view);
+    if post_ax {
+        crate::access::scroll_bar::moved(view);
+    }
 }
 
 /// Eases to `to` (clamped to the rest limits).
@@ -1813,6 +1845,7 @@ fn release(surface: &Rc<Surface>, view: &NshView, speed: Offset, snap_velocity: 
     } else {
         set_phase(view, Phase::Idle);
         emit(surface, view, EventKind::ScrollEnd);
+        report_ax_idle(view);
     }
 }
 
@@ -2052,6 +2085,7 @@ fn tick(surface: &Rc<Surface>, view: &NshView, now: f64) -> Tick {
                 if end {
                     emit(surface, view, EventKind::ScrollEnd);
                 }
+                report_ax_idle(view);
             }
         }
         // A glide's from when the frames show where the fingers left it.
@@ -2071,6 +2105,7 @@ fn tick(surface: &Rc<Surface>, view: &NshView, now: f64) -> Tick {
                     emit(surface, view, EventKind::MomentumEnd);
                 }
                 emit(surface, view, EventKind::ScrollEnd);
+                report_ax_idle(view);
             } else {
                 // An axis that ran into an edge springs back from it; one
                 // that came to rest stays where it is.
@@ -2149,6 +2184,7 @@ fn tick(surface: &Rc<Surface>, view: &NshView, now: f64) -> Tick {
         Phase::AwaitMomentum { since, .. } if now - since > MOMENTUM_WAIT => {
             set_phase(view, Phase::Idle);
             emit(surface, view, EventKind::ScrollEnd);
+            report_ax_idle(view);
         }
         // Nothing moves it: an offset past either end goes back.
         Phase::Idle => {
@@ -2400,7 +2436,25 @@ pub(crate) fn update_nested_bars(view: &NshView) {
     });
 }
 
+/// [`update_nested_bars`] while a batch is applied, `views` those there are:
+/// its end places their built-in bars ([`pin_moved_bars`]), but not those of
+/// a deleted view that still animates out.
+pub(crate) fn update_nested_overlays(view: &NshView, views: &FxHashMap<NodeId, NshView>) {
+    visit_nested_scrolls(view, &mut |child| {
+        update_overlays(child);
+        if !views.contains_key(&child.id())
+            && let Some(surface) = child.surface()
+        {
+            pin_sticky(&surface, child);
+        }
+    });
+}
+
 fn visit_nested_scrolls(view: &NshView, f: &mut impl FnMut(&NshView)) {
+    let mut left = view.scroll_count() - u32::from(view.state().scroll.is_some());
+    if left == 0 {
+        return;
+    }
     for sub in view.container().subviews().iter() {
         let Some(child) = NshView::from_ns(&sub) else {
             continue;
@@ -2415,6 +2469,10 @@ fn visit_nested_scrolls(view: &NshView, f: &mut impl FnMut(&NshView)) {
         }
         if nested > itself {
             visit_nested_scrolls(&child, f);
+        }
+        left = left.saturating_sub(nested);
+        if left == 0 {
+            break;
         }
     }
 }
@@ -2617,7 +2675,7 @@ fn pin_sticky(surface: &Surface, view: &NshView) {
 }
 
 fn pin_sticky_with(surface: &Surface, view: &NshView, layer_owner: Option<&NshView>) {
-    let (cells, origin, horizontal, frame_size, layered, lifted) = {
+    let (cells, origin, horizontal, layered, lifted) = {
         let state = view.state();
         let Some(s) = &state.scroll else { return };
         if s.sticky.is_empty() {
@@ -2638,21 +2696,11 @@ fn pin_sticky_with(surface: &Surface, view: &NshView, layer_owner: Option<&NshVi
         let inset = s.behavior.content_inset;
         let origin = point(Points(s.x - inset.left.0), Points(s.y - inset.top.0));
         // The list is shared: this runs on every scroll frame.
-        (
-            Rc::clone(&s.sticky),
-            origin,
-            s.horizontal,
-            state.frame.size,
-            layered,
-            lifted,
-        )
+        (Rc::clone(&s.sticky), origin, s.horizontal, layered, lifted)
     };
-    let bar_shift = if cells.iter().any(|c| c.pinned) {
-        let d = visible_bar_shift(frame_size, view.visible_bounds(), horizontal);
-        (d.x.0, d.y.0)
-    } else {
-        (0.0, 0.0)
-    };
+    let bar = bar_shift(view, |_| view.resting_visible_bounds());
+    let bar_shift = bar.map_or((0.0, 0.0), |(d, _)| (d.x.0, d.y.0));
+    let mut bar_found = false;
     let layered_host = layer_owner.or_else(|| layered.then_some(view));
     // An animated offset is the graph's (pinned again with its frames,
     // `pin_animated_sticky`, when it is being written).
@@ -2671,6 +2719,7 @@ fn pin_sticky_with(surface: &Surface, view: &NshView, layer_owner: Option<&NshVi
             }
         };
         with_cell(surface, view, c.cell, |cell| {
+            bar_found |= c.pinned;
             let changed = {
                 let mut cs = cell.state_mut();
                 std::mem::replace(&mut cs.shift, shift) != shift
@@ -2684,6 +2733,14 @@ fn pin_sticky_with(surface: &Surface, view: &NshView, layer_owner: Option<&NshVi
         });
     }
     drop(anim);
+    // A bar above the container is not found while a batch is applied: it is
+    // still off, and placed when the batch ends ([`pin_moved_bars`]).
+    if let Some((d, placed)) = bar.filter(|_| bar_found)
+        && d != placed
+        && let Some(s) = view.state_mut().scroll.as_mut()
+    {
+        s.bar_shift = d;
+    }
     if !shifted.is_empty()
         && let Some(host) = layered_host
     {
@@ -2695,6 +2752,188 @@ fn pin_sticky_with(surface: &Surface, view: &NshView, layer_owner: Option<&NshVi
                 }
             }
         }
+    }
+}
+
+/// How far scroll view `view`'s built-in bar goes from its edge to stay on
+/// the part of the view that will be in sight ([`StickyCell::pinned`]), and
+/// how far it is, or `None` without such a bar. `visible` gives that part.
+fn bar_shift(
+    view: &NshView,
+    visible: impl FnOnce(Size<Points>) -> Bounds<Points>,
+) -> Option<(Point<Points>, Point<Points>)> {
+    let (size, horizontal, placed) = {
+        let state = view.state();
+        let s = state.scroll.as_ref()?;
+        if !s.sticky.iter().any(|c| c.pinned) {
+            return None;
+        }
+        (state.resting_frame().size, s.horizontal, s.bar_shift)
+    };
+    let shift = visible_bar_shift(size, visible(size), horizontal);
+    Some((shift, placed))
+}
+
+/// Whether scroll view `view` has a built-in bar that is not where it should
+/// be.
+fn bar_is_off(view: &NshView, visible: impl FnOnce(Size<Points>) -> Bounds<Points>) -> bool {
+    // Not the sums in the order `pin_sticky` makes them.
+    let far = |a: Points, b: Points| (a.0 - b.0).abs() > 0.01;
+    bar_shift(view, visible).is_some_and(|(to, at)| far(to.x, at.x) || far(to.y, at.y))
+}
+
+/// Finds bars that are off, many at a time: the rows of a list share the views
+/// around them, whose clips are put together once.
+struct BarsInSight<'a> {
+    views: &'a FxHashMap<NodeId, NshView>,
+    /// The views around the bar looked at last, the root first, each with the
+    /// part of its plane that will be in sight: left, top, right, bottom.
+    /// `None` under a transform or zoom, where only the whole way up counts.
+    around: Vec<(&'a NshView, Option<[f32; 4]>)>,
+    up: Vec<&'a NshView>,
+}
+
+impl<'a> BarsInSight<'a> {
+    fn new(views: &'a FxHashMap<NodeId, NshView>) -> Self {
+        Self {
+            views,
+            around: Vec::new(),
+            up: Vec::new(),
+        }
+    }
+
+    /// [`bar_is_off`].
+    fn is_off(&mut self, view: &NshView) -> bool {
+        bar_is_off(view, |size| {
+            let Some([left, top, right, bottom]) = self.sight(view) else {
+                return view.resting_visible_bounds_in(self.views);
+            };
+            let (left, top) = (left.max(0.0), top.max(0.0));
+            let width = (right.min(size.width.0) - left).max(0.0);
+            let height = (bottom.min(size.height.0) - top).max(0.0);
+            Bounds::new(
+                point(Points(left), Points(top)),
+                Size::new(Points(width), Points(height)),
+            )
+        })
+    }
+
+    /// What the views around `view` leave in sight, in its coordinates.
+    fn sight(&mut self, view: &NshView) -> Option<[f32; 4]> {
+        // Up to one that was around the last bar too.
+        let mut shared = 0;
+        let mut id = view.parent_id();
+        while let Some(parent) = id.and_then(|id| self.views.get(&id)) {
+            if let Some(at) = self.around.iter().rposition(|(v, _)| *v == parent) {
+                shared = at + 1;
+                break;
+            }
+            self.up.push(parent);
+            id = parent.parent_id();
+        }
+        self.around.truncate(shared);
+        while let Some(v) = self.up.pop() {
+            let mut sight = self.sight_in(v);
+            let state = v.state();
+            if let Some([left, top, right, bottom]) = &mut sight
+                && state.clips_at(true)
+            {
+                let size = state.size_at(true);
+                (*left, *top) = (left.max(0.0), top.max(0.0));
+                (*right, *bottom) = (right.min(size.width.0), bottom.min(size.height.0));
+            }
+            self.around.push((v, sight));
+        }
+        self.sight_in(view)
+    }
+
+    /// The part in sight of the last of `around`, in its child `child`'s
+    /// coordinates.
+    fn sight_in(&self, child: &NshView) -> Option<[f32; 4]> {
+        let Some((parent, sight)) = self.around.last() else {
+            return Some([f32::MIN, f32::MIN, f32::MAX, f32::MAX]);
+        };
+        let [left, top, right, bottom] = (*sight)?;
+        let (x, y) = crate::view::child_place(parent, child, true).err()?;
+        Some([left - x, top - y, right - x, bottom - y])
+    }
+}
+
+/// The batch moved views that hold scroll views ([`MovedBars`]): the bars
+/// under them go to the edge of what is in sight of their views now.
+pub(crate) fn pin_moved_bars(surface: &Surface) {
+    let moved = surface.moved_bars.borrow_mut().take();
+    pin_bars_under(surface, &moved);
+    surface.moved_bars.borrow_mut().placed(moved);
+}
+
+/// Bound values move views around scroll views
+/// ([`MovedBars::starts_waiting`]): the bars are placed once they have
+/// stopped, not in each frame.
+pub(crate) fn wait_for_bars(surface: &Rc<Surface>) {
+    let key = surface.key();
+    crate::surface::after(MovedBars::SETTLE_MS, move || {
+        let Some(surface) = crate::surface::Surface::with_key(key) else {
+            return;
+        };
+        let still = surface.moved_bars.borrow_mut().settled();
+        crate::surface::quiet(|| pin_bars_under(&surface, &still));
+        if surface.moved_bars.borrow_mut().starts_waiting() {
+            wait_for_bars(&surface);
+        }
+    });
+}
+
+/// Pins the bars that are off in the scroll views at and under `moved`.
+fn pin_bars_under(surface: &Surface, moved: &[NodeId]) {
+    if moved.is_empty() {
+        return;
+    }
+    let mut off: Vec<NshView> = Vec::new();
+    {
+        let Ok(mounter) = surface.mounter.try_borrow() else {
+            return;
+        };
+        let view = |id: &NodeId| mounter.views.get(id);
+        let mut sight = BarsInSight::new(&mounter.views);
+        let mut look = |view: &NshView| {
+            if sight.is_off(view) {
+                off.push(view.clone());
+            }
+        };
+        let only = |v: &NshView| v.only_scroll(&mounter.views);
+        if let [id] = moved
+            && let Some(bar) = view(id).and_then(only)
+        {
+            // No others to share the way up with.
+            if bar_is_off(bar, |_| bar.resting_visible_bounds_in(&mounter.views)) {
+                off.push(bar.clone());
+            }
+        } else if let Some(bars) = surface.moved_bars.borrow().few(moved.len()) {
+            bars.iter().filter_map(view).for_each(look);
+        } else {
+            let mut around: Vec<&NshView> = moved.iter().filter_map(view).collect();
+            MovedBars::outermost(moved, &mut around, |v| v.id(), |v| view(&v.parent_id()?));
+            // A resized list holds most bars there are: no walk to find them.
+            let under = around.iter().map(|v| v.scroll_count() as usize).sum();
+            if let Some(bars) = surface.moved_bars.borrow().few(under) {
+                bars.iter().filter_map(view).for_each(&mut look);
+                around.clear();
+            }
+            for view in around {
+                if let Some(only) = only(view) {
+                    look(only);
+                    continue;
+                }
+                if view.state().scroll.is_some() {
+                    look(view);
+                }
+                visit_nested_scrolls(view, &mut look);
+            }
+        }
+    }
+    for view in off {
+        pin_sticky(surface, &view);
     }
 }
 
@@ -3341,6 +3580,7 @@ pub(crate) fn autoscroll(surface: &Rc<Surface>, view: &NshView, dx: f32, dy: f32
 /// `StickyCells`. Returns whether `view` now has any sticky cells (caller
 /// defers [`front_sticky`] to the end of the batch).
 pub(crate) fn sticky(surface: &Rc<Surface>, view: &NshView, cells: &[StickyCell]) -> bool {
+    surface.moved_bars.borrow_mut().cells(view.id(), cells);
     let has_sticky = !cells.is_empty();
     let old = {
         let mut state = view.state_mut();
@@ -4385,6 +4625,7 @@ pub(crate) fn momentum_end(surface: &Rc<Surface>, view: &NshView) {
     }
     emit(surface, view, EventKind::MomentumEnd);
     emit(surface, view, EventKind::ScrollEnd);
+    report_ax_idle(view);
 }
 
 /// Puts `view` into an active momentum coast started `elapsed_ms` ago at
@@ -4625,6 +4866,27 @@ fn rect_in(target: &NshView, rect: CGRect, scroll: &NshView) -> CGRect {
     )
 }
 
+/// How far a scroll view moves along an axis for the focused span
+/// `[start, end)`, counted from the content inset before it: `clear` is what
+/// the insets leave of the `viewport`. The rule is that of
+/// [`nsh_core::scroll::reveal`], which moves the other desktops' views: a span
+/// longer than `clear`, but not than the viewport, moves by the least that
+/// fills the clear part, and stays while it does.
+fn focus_delta(start: f32, end: f32, clear: f32, viewport: f32) -> f32 {
+    const ROUNDING: f32 = 0.5;
+    let len = end - start;
+    let by = |start: f32, end: f32| reveal_delta(Points(start), Points(end), Points(clear)).0;
+    if clear <= 0.0 || len <= clear + ROUNDING || len > viewport + ROUNDING {
+        reveal_focus_delta(Points(start), Points(end), Points(clear)).0
+    } else if start < 0.0 {
+        // From the other end; only inwards, as a move back for the margin
+        // would hide some of it.
+        -by(clear - end, clear - start).max(0.0)
+    } else {
+        by(start, end).max(0.0)
+    }
+}
+
 /// Scrolls the scroll views around `target` (animated) so that the
 /// rectangle `rect_in` gives in each one's viewport shows.
 fn reveal_with(surface: &Rc<Surface>, target: &NshView, rect_in: impl Fn(&NshView) -> CGRect) {
@@ -4638,7 +4900,7 @@ fn reveal_with(surface: &Rc<Surface>, target: &NshView, rect_in: impl Fn(&NshVie
             continue;
         }
         let bounds = rect_in(&view);
-        let (base, p, lims, lead, dims) = {
+        let (base, p, lims, lead, dims, whole) = {
             let state = view.state();
             let Some(s) = &state.scroll else { continue };
             let base = match s.live.phase {
@@ -4649,11 +4911,12 @@ fn reveal_with(surface: &Rc<Surface>, target: &NshView, rect_in: impl Fn(&NshVie
             // Between the content insets, where bars may float.
             let inset = s.behavior.content_inset.map(|v| v.0);
             let lead = Offset::new(inset.left, inset.top);
+            let whole = Offset::new(viewport(&state, true), viewport(&state, false));
             let dims = Offset::new(
-                viewport(&state, true) - inset.left - inset.right,
-                viewport(&state, false) - inset.top - inset.bottom,
+                whole.x - inset.left - inset.right,
+                whole.y - inset.top - inset.bottom,
             );
-            (base, pos(s), limits(&state), lead, dims)
+            (base, pos(s), limits(&state), lead, dims, whole)
         };
         // Along both axes: the limits keep a view where it does not move.
         let reveal = |start: f64, len: f64, moved: f32, horizontal: bool| {
@@ -4662,9 +4925,9 @@ fn reveal_with(surface: &Rc<Surface>, target: &NshView, rect_in: impl Fn(&NshVie
                 - moved
                 - (base.along(horizontal) - p.along(horizontal))
                 - lead.along(horizontal);
-            let end = Points(start + len as f32);
-            let dim = Points(dims.along(horizontal));
-            base.along(horizontal) + reveal_focus_delta(Points(start), end, dim).0
+            let end = start + len as f32;
+            let (dim, whole) = (dims.along(horizontal), whole.along(horizontal));
+            base.along(horizontal) + focus_delta(start, end, dim, whole)
         };
         let (o, size) = (bounds.origin, bounds.size);
         let to = clamp(
@@ -4687,6 +4950,23 @@ fn reveal_with(surface: &Rc<Surface>, target: &NshView, rect_in: impl Fn(&NshVie
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A focused view longer than what the insets leave (456 of 600 points)
+    /// scrolls in unless it covers that; one longer than the viewport stays
+    /// when some of it shows.
+    #[test]
+    fn a_focused_view_longer_than_what_the_insets_leave_scrolls_in() {
+        let by = |start: f32, len: f32| focus_delta(start, start + len, 456.0, 600.0);
+        assert_eq!(by(450.0, 470.0), 434.0);
+        assert_eq!(by(-464.0, 470.0), -434.0);
+        for start in [16.0, 6.0, 0.1, -10.0, -14.1, -20.0, -30.0] {
+            assert_eq!(by(start, 470.0), 0.0, "{start}");
+        }
+        assert_eq!(by(450.0, 600.4), 434.0);
+        assert_eq!(by(450.0, 700.0), 0.0);
+        assert_eq!(by(-694.0, 700.0), 0.0);
+        assert_eq!(by(430.0, 48.0), 38.0);
+    }
 
     /// A view at rest goes back within its limits from past either end:
     /// a `ScrollBy` that left a list 144 pt before its start comes back
@@ -5601,5 +5881,13 @@ mod tests {
             stops_of(&s, (200.0, 50.0)),
             [(0.0, 0.0), (1.0, 0.05), (1.0, 0.8), (1.0, 1.0)],
         );
+    }
+
+    #[test]
+    fn ax_scroll_notifications_throttle_during_motion_and_flush_on_idle() {
+        assert!(!ax_report_due(false, 1050.0, 1000.0));
+        assert!(!ax_report_due(false, 1119.9, 1000.0));
+        assert!(ax_report_due(false, 1120.0, 1000.0));
+        assert!(ax_report_due(true, 1005.0, 1000.0));
     }
 }

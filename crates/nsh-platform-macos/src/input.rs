@@ -3309,6 +3309,22 @@ pub(crate) fn cancel_pointer(surface: &Rc<Surface>) {
     }
 }
 
+/// Cancels an active pointer session owned by `root` when its window closed
+/// before a held drag could post a release event.
+#[cfg(feature = "dev")]
+pub(crate) fn cancel_pointer_in(surface: &Rc<Surface>, root: NodeId) {
+    let press = surface
+        .input
+        .pointer
+        .borrow_mut()
+        .take_if(|p| p.root == root);
+    if let Some(press) = press {
+        surface.input.hosted_left_down.set(false);
+        finish(surface, press, true);
+        surface.revisit_if_moved();
+    }
+}
+
 /// The button lifted (or the press was cancelled): ends what it did.
 fn finish(surface: &Rc<Surface>, mut p: Pointer, cancelled: bool) {
     if p.reporting {
@@ -5246,6 +5262,41 @@ pub(crate) fn window_drag(surface: &Surface, x: f32, y: f32) -> bool {
     in_hidden_title_bar(surface, &root, y)
 }
 
+/// Whether the press AppKit is about to hand `root` leaves the keyboard
+/// focus on the control that has it: one on a control, which takes no focus
+/// from a pointer ([`down`]), or in the focused view. AppKit offers the root
+/// the focus before the press reaches it; one elsewhere (a text to select,
+/// the page) still gives it to the root.
+pub(crate) fn press_keeps_focus(surface: &Surface, root: &NshView, event: &NSEvent) -> bool {
+    let Some(focused) = root
+        .ns()
+        .window()
+        .and_then(|window| window.firstResponder())
+        .and_then(|r| {
+            r.downcast_ref::<ViewObj>()
+                .and_then(|v| NshView::from_ns(v))
+        })
+        .filter(|view| view.ns() != root.ns() && is_key_stop(view))
+    else {
+        return false;
+    };
+    let Some(p) = crate::popup::event_point(root, event) else {
+        return false;
+    };
+    let (x, y) = (p.x as f32, p.y as f32);
+    // AppKit hands a press in that strip only to a view that takes the focus.
+    if in_hidden_title_bar(surface, root, y) {
+        return false;
+    }
+    pick(root, x, y).is_some_and(|hit| {
+        hit.native.is_none()
+            && chain(&hit.view).iter().any(|view| {
+                let events = view.state().events;
+                view.ns() == focused.ns() || has_press(events) || events.contains(EventKind::Touch)
+            })
+    })
+}
+
 /// Whether `y` (root coordinates) is in `root`'s window's hidden title bar.
 fn in_hidden_title_bar(surface: &Surface, root: &NshView, y: f32) -> bool {
     let top = crate::window::hidden_title_bar_top(surface, root.id());
@@ -5290,6 +5341,8 @@ pub(crate) fn file_drop_target(surface: &Surface, x: f32, y: f32) -> Option<NshV
 
 #[cfg(test)]
 mod tests {
+    use crate::test_appkit::lock as detached_views_lock;
+
     #[test]
     fn a_cancelled_pan_reports_cancellation_with_its_final_values() {
         let payload = pan_event(
@@ -5546,8 +5599,8 @@ mod tests {
         };
         use nsh_engine::Environment;
 
-        // SAFETY: detached hierarchy with no windows or event monitors, on this thread.
-        let mtm = unsafe { objc2::MainThreadMarker::new_unchecked() };
+        let _appkit = crate::test_appkit::lock();
+        let mtm = crate::test_appkit::marker();
         let surface = crate::surface::Surface::detached_for_tests(mtm, Environment::default());
         let apply = |items: &[MountItem]| {
             let mut m = surface.mounter.borrow_mut();
@@ -5705,8 +5758,8 @@ mod tests {
         };
         use nsh_engine::Environment;
 
-        // SAFETY: detached hierarchy with no windows or event monitors, on this thread.
-        let mtm = unsafe { objc2::MainThreadMarker::new_unchecked() };
+        let _appkit = crate::test_appkit::lock();
+        let mtm = crate::test_appkit::marker();
         let env = Environment {
             title_bar: Edges {
                 top: Points(48.0),
@@ -5817,13 +5870,6 @@ mod tests {
         assert_eq!(aux_other_button(12), Some(AuxClickButton::Other(12)));
     }
 
-    fn detached_views_lock() -> std::sync::MutexGuard<'static, ()> {
-        static DETACHED_VIEWS: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        DETACHED_VIEWS
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
     /// Two lists side by side, the wheel turning without a pause: over the
     /// right one, a shake of the hand, then over the left one.
     #[test]
@@ -5833,8 +5879,7 @@ mod tests {
         use objc2_core_graphics::{CGEvent, CGScrollEventUnit};
 
         let _guard = detached_views_lock();
-        // SAFETY: detached hierarchy with no windows or event monitors, on this thread.
-        let mtm = unsafe { objc2::MainThreadMarker::new_unchecked() };
+        let mtm = crate::test_appkit::marker();
         let surface = crate::surface::Surface::detached_for_tests(mtm, Environment::default());
         let rect = |x, w| {
             Bounds::new(
@@ -5896,8 +5941,7 @@ mod tests {
         const VISIBLE_ID: u32 = 20;
         const OFFSCREEN_ID: u32 = 30;
 
-        // SAFETY: detached hierarchy with no windows or event monitors, on this thread.
-        let mtm = unsafe { objc2::MainThreadMarker::new_unchecked() };
+        let mtm = crate::test_appkit::marker();
         let surface = crate::surface::Surface::detached_for_tests(mtm, Environment::default());
         surface.root.set_test_top_shown(true);
         surface.root.ns().setFrame(CGRect::new(
@@ -6086,8 +6130,7 @@ mod tests {
         const ROW_ID: u32 = 20;
 
         let _guard = detached_views_lock();
-        // SAFETY: detached hierarchy with no windows or event monitors, on this thread.
-        let mtm = unsafe { objc2::MainThreadMarker::new_unchecked() };
+        let mtm = crate::test_appkit::marker();
         let surface = crate::surface::Surface::detached_for_tests(mtm, Environment::default());
         let frame = Bounds::new(Point::default(), Size::new(Points(300.0), Points(200.0)));
         surface.root.state_mut().frame = frame;
@@ -6153,8 +6196,7 @@ mod tests {
         const BUTTON_ID: u32 = 20;
         const ROW_ID: u32 = 21;
 
-        // SAFETY: detached hierarchy with no windows or event monitors, on this thread.
-        let mtm = unsafe { objc2::MainThreadMarker::new_unchecked() };
+        let mtm = crate::test_appkit::marker();
         let surface = crate::surface::Surface::detached_for_tests(mtm, Environment::default());
         surface.root.set_test_top_shown(true);
         surface.root.ns().setFrame(CGRect::new(

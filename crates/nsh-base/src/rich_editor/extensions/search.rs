@@ -285,54 +285,37 @@ fn expand(replace: &str, groups: &[Option<String>]) -> String {
     out
 }
 
-/// A run of adjacent text nodes in one textblock: its text and where each
-/// node's text starts in the document.
+/// Adjacent text nodes occupy consecutive UTF-16 positions even when
+/// marks split them. A non-text node starts a new run.
 #[derive(Default)]
 struct Run {
     text: String,
-    /// `(start in text in UTF-16 units, document position, length)`, per
-    /// text node.
-    nodes: Vec<(usize, usize, usize)>,
+    start: usize,
 }
 
 impl Run {
     fn push(&mut self, text: &str, doc: usize) {
-        let start = utf16_len(&self.text);
+        if self.text.is_empty() {
+            self.start = doc;
+        }
         self.text.push_str(text);
-        self.nodes.push((start, doc, utf16_len(text)));
-    }
-
-    /// The document position of `offset` in the text (UTF-16 units).
-    fn position(&self, offset: usize) -> usize {
-        for (start, doc, len) in &self.nodes {
-            if offset <= start + len {
-                return doc + offset.saturating_sub(*start);
-            }
-        }
-        match self.nodes.last() {
-            Some((start, doc, len)) => doc + (*len).min(offset.saturating_sub(*start)),
-            None => 0,
-        }
-    }
-
-    /// The byte offset in the text of the first char at or after document
-    /// position `pos`.
-    fn byte_at(&self, pos: usize) -> usize {
-        let mut units = 0;
-        for (i, c) in self.text.char_indices() {
-            if self.position(units) >= pos {
-                return i;
-            }
-            units += c.len_utf16();
-        }
-        self.text.len()
     }
 
     /// Its matches starting at or after document position `from`: the scan
     /// starts there, so a match starting before `from` does not hide one
     /// overlapping it.
     fn find(&self, regex: &Regex, query: &SearchQuery, from: usize, found: &mut Vec<SearchResult>) {
-        let mut at = self.byte_at(from);
+        // Round up a starting position inside a surrogate pair.
+        let mut pos = self.start;
+        let mut first = 0;
+        while pos < from {
+            let Some(c) = self.text[first..].chars().next() else {
+                return;
+            };
+            first += c.len_utf8();
+            pos += c.len_utf16();
+        }
+        let mut at = first;
         // Where the last match ended: an empty match right there is the
         // empty rest of that match, not one of its own.
         let mut last_end = None;
@@ -345,10 +328,14 @@ impl Run {
             let accepted = !(range.is_empty() && last_end == Some(range.start))
                 && (!query.whole_word || is_whole_word(&self.text, range.start, range.end));
             if accepted {
+                // Accepted matches never overlap. Count only the gap since
+                // the previous match and the text of this one.
+                let start = pos + utf16_len(&self.text[last_end.unwrap_or(first)..range.start]);
+                pos = start + utf16_len(m.as_str());
                 last_end = Some(range.end);
                 found.push(SearchResult {
-                    from: self.position(utf16_len(&self.text[..range.start])),
-                    to: self.position(utf16_len(&self.text[..range.end])),
+                    from: start,
+                    to: pos,
                     groups: captures
                         .iter()
                         .map(|g| g.map(|g| g.as_str().to_owned()))
@@ -776,7 +763,11 @@ fn find_command(forward: bool, wrap: bool) -> BoxCommand {
 /// The match the selection is exactly on.
 fn selected_match(state: &EditorState, search: &SearchState) -> Option<SearchResult> {
     let selection = state.selection();
-    if selection.empty() {
+    if selection.empty()
+        || search
+            .range
+            .is_some_and(|(from, to)| selection.from() < from || selection.to() > to)
+    {
         return None;
     }
     search
@@ -1022,6 +1013,32 @@ mod tests {
     }
 
     #[test]
+    fn utf16_positions_follow_matches_across_marks_and_restart_after_a_break() {
+        let doc = starter::schema()
+            .node_from_json(&json!({"type": "doc", "content": [
+                {"type": "paragraph", "content": [
+                    {"type": "text", "text": "😀中"},
+                    {"type": "text", "text": "a😀", "marks": [{"type": "bold"}]},
+                    {"type": "text", "text": "中a"},
+                    {"type": "hardBreak"},
+                    {"type": "text", "text": "中a"},
+                ]},
+            ]}))
+            .unwrap();
+        let ranges = |pattern, from, to| {
+            SearchQuery::new(pattern)
+                .regexp(true)
+                .find_all(&doc, from, to)
+                .into_iter()
+                .map(|m| (m.from, m.to))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ranges("中a", 2, 12), [(3, 5), (7, 9), (10, 12)]);
+        assert_eq!(ranges("😀|中a", 6, 11), [(7, 9)]);
+        assert_eq!(ranges("z?", 4, 8), [(4, 4), (5, 5), (7, 7), (8, 8)]);
+    }
+
+    #[test]
     fn case_whole_word_and_literal_are_honoured() {
         let doc = starter::schema()
             .node_from_json(&json!({"type": "doc", "content": [
@@ -1148,6 +1165,32 @@ mod tests {
         assert_eq!((text(&s), selected(&s)), ("dog dog dog".into(), (1, 4)));
         // The selection is the replacement now, no match.
         assert!(!run(&mut s, &*replace_current()));
+    }
+
+    #[test]
+    fn replacements_stay_inside_the_search_range() {
+        let mut s = state(&["cat cat cat"], SearchOptions::default());
+        let query = SearchQuery::new("cat").replace("dog");
+        set(&mut s, query.clone(), None);
+        assert!(run(&mut s, &*find_next()));
+        assert_eq!(selected(&s), (1, 4));
+
+        // Narrow the search without moving the selection.
+        set(&mut s, query.clone(), Some((5, 8)));
+        assert!(!run(&mut s, &*replace_current()));
+        assert!(run(&mut s, &*replace_next_no_wrap()));
+        assert_eq!((text(&s), selected(&s)), ("cat cat cat".into(), (5, 8)));
+
+        // A partial match at either edge is outside the range too.
+        for range in [(6, 8), (5, 7), (1, 4)] {
+            set(&mut s, query.clone(), Some(range));
+            assert!(!run(&mut s, &*replace_current()));
+            assert!(!run(&mut s, &*replace_next_no_wrap()));
+        }
+        assert!(run(&mut s, &*replace_next()));
+        assert_eq!((text(&s), selected(&s)), ("cat cat cat".into(), (1, 4)));
+        assert!(run(&mut s, &*replace_current()));
+        assert_eq!(text(&s), "dog cat cat");
     }
 
     #[test]

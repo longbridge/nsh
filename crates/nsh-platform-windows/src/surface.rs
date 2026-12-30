@@ -357,6 +357,8 @@ pub(crate) struct Surface {
     /// Keyboard focus of custom views, and their raw key events
     /// ([`crate::keyboard`]).
     pub(crate) keyboard: crate::keyboard::Keyboard,
+    /// The touch keyboard over its window ([`crate::touch_keyboard`]).
+    pub(crate) touch_keyboard: crate::touch_keyboard::TouchKeyboard,
     /// Native file-drop destinations.
     pub(crate) file_drop: crate::file_drop::State,
     engine: RefCell<Option<Engine>>,
@@ -451,6 +453,8 @@ pub(crate) struct Surface {
     /// frame until they are done, each with its deadline ([`Next::At`]; a
     /// new one's is when it was added).
     frame_clients: RefCell<Vec<(FrameClient, Option<f64>)>>,
+    /// The removals that animate.
+    pub(crate) removals: crate::transition::Removals,
     /// Finite deadline added between frames to a client already in
     /// `frame_clients` as drawing-only ([`Surface::note_frame_deadline`]),
     /// cleared once [`Surface::step_frame_clients`] collects fresh returns.
@@ -574,6 +578,12 @@ pub(crate) struct Surface {
     /// The surface is the standalone app's ([`crate::app::run_app`]'s
     /// view), not one embedded in another app, which keeps its lifecycle.
     pub(crate) standalone: Cell<bool>,
+    /// Which display the host asked this surface's windows to open on
+    /// ([`AppOptions::display`](crate::AppOptions::display)).
+    pub(crate) display: Cell<Option<crate::WindowDisplay>>,
+    /// Keep each window's requested content size even when it exceeds its
+    /// display's work area ([`AppOptions::keep_size`](crate::AppOptions::keep_size)).
+    pub(crate) keep_size: Cell<bool>,
     /// Called after the surface is resized (development overlays).
     pub(crate) on_resized: RefCell<Vec<ResizeHandler>>,
     /// The engine missed the deadline of a resize ([`RESIZE_WAIT`]): later
@@ -633,6 +643,7 @@ impl Surface {
             nav: RefCell::default(),
             input: Default::default(),
             keyboard: Default::default(),
+            touch_keyboard: Default::default(),
             file_drop: Default::default(),
             engine: RefCell::new(None),
             control: RefCell::new(None),
@@ -674,6 +685,7 @@ impl Surface {
             js_frame: Cell::new(false),
             ticker: RefCell::new(None),
             frame_clients: RefCell::default(),
+            removals: Default::default(),
             pending_deadline: Cell::new(None),
             capped_frames: Cell::default(),
             keeper: Cell::new(None),
@@ -724,6 +736,8 @@ impl Surface {
             chrome: Default::default(),
             main_unshown: Cell::new(true),
             standalone: Cell::new(false),
+            display: Cell::new(None),
+            keep_size: Cell::new(false),
         });
         SURFACES.with(|s| s.borrow_mut().insert(key, Rc::downgrade(&surface)));
         let weak = Rc::downgrade(&surface);
@@ -1253,6 +1267,7 @@ impl Surface {
         self.js_frame.set(false);
         self.resize_late.set(false);
         self.frame_clients.borrow_mut().clear();
+        self.removals.clear();
         self.pending_deadline.set(None);
         crate::app_window::close_all(self);
         self.window_requests.clear();
@@ -4202,6 +4217,23 @@ mod tests {
         let info = cursor_info();
         assert_ne!(info.flags.0 & CURSOR_SHOWING.0, 0);
         assert_ne!(info.hCursor, upright, "vertical text kept the I-beam");
+
+        // So do the zoom cursors, not a system one in their place.
+        let system = [IDC_ARROW, IDC_HAND, IDC_CROSS].map(|id| {
+            // SAFETY: loads a shared system cursor.
+            unsafe { LoadCursorW(None, id) }.unwrap()
+        });
+        let [zoom_in, zoom_out] = [Cursor::ZoomIn, Cursor::ZoomOut].map(|cursor| {
+            apply_cursor(&surface, cursor);
+            let info = cursor_info();
+            assert_ne!(info.flags.0 & CURSOR_SHOWING.0, 0);
+            assert!(
+                !system.contains(&info.hCursor),
+                "{cursor:?} shows a system cursor"
+            );
+            info.hCursor
+        });
+        assert_ne!(zoom_in, zoom_out);
     }
 
     /// The opacity the animator has written into view `id`.

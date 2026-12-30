@@ -34,8 +34,9 @@ use objc2_ui_kit::{
     UIApplicationWillEnterForegroundNotification, UIApplicationWillResignActiveNotification,
     UIDevice, UIFocusAnimationCoordinator, UIFocusUpdateContext, UIFont, UIFontTextStyleBody,
     UIKeyboardAnimationCurveUserInfoKey, UIKeyboardAnimationDurationUserInfoKey,
-    UIKeyboardDidChangeFrameNotification, UIKeyboardFrameEndUserInfoKey,
-    UIKeyboardWillChangeFrameNotification, UIKeyboardWillHideNotification, UIPress, UIPressesEvent,
+    UIKeyboardDidChangeFrameNotification, UIKeyboardDidShowNotification,
+    UIKeyboardFrameEndUserInfoKey, UIKeyboardWillChangeFrameNotification,
+    UIKeyboardWillHideNotification, UIKeyboardWillShowNotification, UIPress, UIPressesEvent,
     UIResponder, UISceneActivationState, UISceneDidActivateNotification,
     UISceneDidEnterBackgroundNotification, UISceneWillDeactivateNotification,
     UISceneWillEnterForegroundNotification, UITraitCollection, UITraitEnvironment,
@@ -137,9 +138,17 @@ impl MountSink for MainThreadSink {
             model.error(error.to_string());
         }
         let on_error = self.on_error.clone();
+        let mounter = self.mounter.clone();
         let error = error.clone();
         DispatchQueue::main().exec_async(move || {
             let mtm = MainThreadMarker::new().expect("main queue runs on the main thread");
+            // An app that never shows anything gives back the orientations
+            // the one before it left.
+            if error.is_fatal()
+                && let Some(mounter) = mounter.get(mtm).borrow_mut().as_mut()
+            {
+                mounter.apply_orientations();
+            }
             if let Some(handler) = on_error.get(mtm).borrow().as_ref() {
                 handler(&error);
             }
@@ -345,6 +354,9 @@ define_class!(
             // Another window may be another scene, in another state.
             self.ivars().lifecycle.set(self.scene_state());
             self.observe_scene_traits();
+            if let Some(window) = self.window() {
+                self.ivars().options.orientations.moved_to(&window);
+            }
             // Keys held through a window move lose their releases.
             if let Some(target) = self.target() {
                 target.keyboard().clear();
@@ -1044,8 +1056,10 @@ impl RootView {
         let names = unsafe {
             [
                 UIKeyboardWillChangeFrameNotification,
+                UIKeyboardWillShowNotification,
                 UIKeyboardWillHideNotification,
                 UIKeyboardDidChangeFrameNotification,
+                UIKeyboardDidShowNotification,
             ]
         };
         let mut observers = this.ivars().observers.borrow_mut();
@@ -1090,10 +1104,12 @@ impl RootView {
     fn keyboard_changed(&self, note: &NSNotification) {
         let name = note.name();
         // SAFETY: immutable UIKit constants.
-        let (completed, hiding) = unsafe {
+        let (completed, hiding, showing) = unsafe {
             (
                 name.isEqualToString(UIKeyboardDidChangeFrameNotification),
                 name.isEqualToString(UIKeyboardWillHideNotification),
+                name.isEqualToString(UIKeyboardWillShowNotification)
+                    || name.isEqualToString(UIKeyboardDidShowNotification),
             )
         };
         let start = objc2_quartz_core::CACurrentMediaTime();
@@ -1127,6 +1143,38 @@ impl RootView {
         } else if frame.is_some() {
             self.ivars().keyboard_frame.set(frame);
         }
+        // UIKit can bring a keyboard up with an empty end frame, as it does
+        // for one asked for while the interface turns: only the docked guide
+        // says where that keyboard is.
+        let unplaced = frame.is_none_or(|frame| frame.size.height <= 0.0);
+        if showing {
+            if unplaced {
+                // Until it is tracked, the notified frame, empty here, stands
+                // in for the guide: the first keyboard of the process.
+                self.track_keyboard_guide();
+            }
+            let inset = docked_guide_inset(
+                self.bounds(),
+                self.keyboard_guide(),
+                self.safeAreaInsets().bottom,
+            );
+            if unplaced && inset > 0.0 && self.ivars().keyboard.get().0.inset() != inset {
+                self.publish_keyboard(
+                    Keyboard::Shown(inset),
+                    crate::mount::KeyboardMotion {
+                        curve,
+                        duration,
+                        start,
+                        marker: Some(mark_keyboard(
+                            self,
+                            &self.ivars().keyboard_marker,
+                            self.mtm(),
+                        )),
+                    },
+                );
+            }
+            return;
+        }
         let target = if hiding {
             None
         } else {
@@ -1150,7 +1198,7 @@ impl RootView {
             self.track_keyboard_guide();
         }
         if completed {
-            if frame.is_none() || target.is_some() {
+            if unplaced || target.is_some() {
                 self.layoutIfNeeded();
                 self.reconcile_keyboard();
             } else {
@@ -1475,6 +1523,7 @@ impl RootView {
         if self.ivars().options.handoff {
             installed.hand_off();
         }
+        installed.ask_orientations(self.ivars().options.orientations.clone());
         *self.ivars().images.borrow_mut() = Some(installed.image_caches());
         if self.ivars().options.fps || nsh_engine::perf::enabled_by_env() {
             installed.measure();
@@ -1674,6 +1723,9 @@ pub struct SurfaceOptions {
     /// Its apps are the one this process runs ([`crate::run_app`]), not
     /// embedded in another: they share the process's cookies and HTTP cache.
     pub(crate) own_app: bool,
+    /// The orientations its apps ask for, one after the other, on every
+    /// surface of the view.
+    pub(crate) orientations: crate::system::AskedOrientations,
 }
 
 impl Default for SurfaceOptions {
@@ -1694,6 +1746,7 @@ impl Default for SurfaceOptions {
             handoff: false,
             content_culling: true,
             own_app: false,
+            orientations: Default::default(),
         }
     }
 }
@@ -1736,6 +1789,19 @@ impl Surface {
         mtm: MainThreadMarker,
         app: impl Into<App>,
         frame: CGRect,
+        mut options: SurfaceOptions,
+    ) -> io::Result<Surface> {
+        // Its own, also with options cloned for several surfaces.
+        options.orientations = Default::default();
+        Surface::in_view(mtm, app.into(), frame, options)
+    }
+
+    /// [`Surface::new`] for an [`crate::AppView`], whose surfaces ask for
+    /// orientations as one.
+    pub(crate) fn in_view(
+        mtm: MainThreadMarker,
+        app: App,
+        frame: CGRect,
         options: SurfaceOptions,
     ) -> io::Result<Surface> {
         // Font and text-layout caches are process-wide: warm them while UIKit
@@ -1743,7 +1809,7 @@ impl Surface {
         std::thread::Builder::new()
             .name("nsh-prewarm".into())
             .spawn(crate::text::prewarm)?;
-        let view = RootView::new(mtm, frame, app.into(), options);
+        let view = RootView::new(mtm, frame, app, options);
         RootView::observe_keyboard(&view);
         RootView::observe_lifecycle(&view);
         crate::system::observe_memory(&view.ivars().images);

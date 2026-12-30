@@ -181,6 +181,18 @@ fn press(surface: &Rc<Surface>, event: &NSEvent) -> bool {
 /// whether the mounted capture rules consumed it (then no default, menu or
 /// text follows). Called by the monitor and by `NshView::keyDown:`.
 pub(crate) fn key_down(surface: &Surface, event: &NSEvent) -> bool {
+    if capture_key_down(surface, event) {
+        return true;
+    }
+    // Test-only fallback after application bindings and raw key capture.
+    #[cfg(feature = "dev")]
+    if surface.testing() {
+        return crate::synth::secure_shortcut(surface, event);
+    }
+    false
+}
+
+fn capture_key_down(surface: &Surface, event: &NSEvent) -> bool {
     reconcile(surface, event.modifierFlags(), None);
     let Some(view) = focused(surface, event).or_else(|| passing_field(surface, event)) else {
         return false;
@@ -1047,8 +1059,8 @@ mod tests {
             1.0,
         )
         .expect("a mouse event");
-        // SAFETY: a detached hierarchy with no windows, on this thread.
-        let mtm = unsafe { objc2::MainThreadMarker::new_unchecked() };
+        let _appkit = crate::test_appkit::lock();
+        let mtm = crate::test_appkit::marker();
         let surface = Surface::detached_for_tests(mtm, nsh_engine::Environment::default());
         assert_eq!(key_event(&surface, &key, Phase::Down).timestamp, 12_500.0);
         assert_eq!(crate::input::event_time(&surface, &mouse), 12_500.0);

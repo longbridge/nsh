@@ -11,9 +11,9 @@
 
 use std::{
     cell::RefCell,
-    hash::{Hash, Hasher},
+    hash::{BuildHasher, Hash, Hasher},
     rc::Rc,
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
 use nsh_core::element::{
@@ -50,6 +50,22 @@ impl PartialEq for Cell {
 static EMPTY: Cell = Cell::Empty;
 
 impl Cell {
+    /// Puts a clone of the cell in `place`, which must be empty: what it holds
+    /// is neither read nor dropped. Each kind is written on its own:
+    /// `*place = self.clone()` builds the cell on the stack first, in parts
+    /// that are then loaded as one, which waits for them.
+    #[inline(always)]
+    fn clone_to_empty(&self, place: &mut Cell) {
+        debug_assert!(matches!(place, Cell::Empty));
+        let mut put = |cell| std::mem::forget(std::mem::replace(place, cell));
+        match self {
+            Cell::Empty => {}
+            Cell::Number(n) => put(Cell::Number(*n)),
+            Cell::Bool(b) => put(Cell::Bool(*b)),
+            Cell::Text(text) => put(Cell::Text(text.clone())),
+        }
+    }
+
     /// The text a cell shows: numbers without a trailing `.0`, booleans as
     /// words, a gap as nothing.
     pub(crate) fn text(&self) -> SharedString {
@@ -77,7 +93,7 @@ impl Cell {
     pub(crate) fn write_to(&self, out: &mut String) {
         match self {
             Cell::Empty => {}
-            Cell::Number(n) => out.push_str(&format_number(*n)),
+            Cell::Number(n) => write_number(*n, out),
             Cell::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
             Cell::Text(s) => out.push_str(s),
         }
@@ -186,6 +202,9 @@ fn write_number(n: f64, out: &mut String) {
     }
     if n.fract() == 0.0 && n.abs() < 1e15 {
         let _ = write!(out, "{}", n as i64);
+    } else if n.is_infinite() {
+        // Rust writes "inf".
+        out.push_str(if n > 0.0 { "Infinity" } else { "-Infinity" });
     } else {
         let _ = write!(out, "{n}");
     }
@@ -249,13 +268,9 @@ fn write_html_escaped(text: &str, breaks: bool, out: &mut String, limit: usize) 
 }
 
 fn format_number(n: f64) -> String {
-    if n.is_nan() {
-        String::new()
-    } else if n.fract() == 0.0 && n.abs() < 1e15 {
-        format!("{}", n as i64)
-    } else {
-        format!("{n}")
-    }
+    let mut out = String::new();
+    write_number(n, &mut out);
+    out
 }
 
 /// The rows of a table: columns of cells by field name and by position.
@@ -295,11 +310,70 @@ impl ColumnId {
 }
 
 /// Cells in the order of their rows, then of their columns.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 struct LooseCells {
     cells: Vec<LooseCell>,
     /// Where each row's cells start, and the end of the last.
     starts: Vec<u32>,
+    /// Only custom cells ask for row hashes. Native cells pay no indexing cost.
+    hash_columns: OnceLock<HashColumns>,
+}
+
+impl PartialEq for LooseCells {
+    fn eq(&self, other: &Self) -> bool {
+        self.cells == other.cells && self.starts == other.starts
+    }
+}
+
+/// Column ids depend on which row first brought each field. Keep them
+/// for lookup only, so changing another row cannot renumber this row's
+/// fields in its hash.
+#[derive(Debug, Clone)]
+struct HashColumns {
+    names: Vec<u64>,
+    dense: Vec<ColumnId>,
+}
+
+impl HashColumns {
+    fn new(rows: &DataTableRows) -> Self {
+        let mut names = vec![0; rows.named.len()];
+        let mut dense = Vec::new();
+        for (name, &i) in &rows.names {
+            names[i] = rows.names.hasher().hash_one(name);
+            if !rows.named[i].is_empty() {
+                dense.push(ColumnId::named(i));
+            }
+        }
+        for (i, column) in rows.indexed.iter().enumerate() {
+            if !column.is_empty() {
+                dense.push(ColumnId::indexed(i));
+            }
+        }
+        Self { names, dense }
+    }
+
+    fn field(&self, id: ColumnId, cell: &Cell) -> u64 {
+        // Mix the key and its value together before combining fields.
+        // Swapping two values in the same row must change its hash.
+        let mut h = FxHasher::default();
+        hash_cell(Some(cell), &mut h);
+        let at = (id.0 >> 1) as usize;
+        let key = if id.0 & 1 == 0 {
+            self.names[at]
+        } else {
+            mix(!(at as u64))
+        };
+        mix(h.finish() ^ key)
+    }
+}
+
+/// Spreads every bit of `x` over the whole number. [`FxHasher`] alone is
+/// close to linear, and sums of it would hide values that trade places.
+fn mix(mut x: u64) -> u64 {
+    const K: u64 = 0xd6e8_feb8_6659_fd93;
+    x = (x ^ (x >> 32)).wrapping_mul(K);
+    x = (x ^ (x >> 32)).wrapping_mul(K);
+    x ^ (x >> 32)
 }
 
 impl LooseCells {
@@ -366,6 +440,9 @@ impl DataTableRows {
     /// The column of field `key` made of `cells`, in place of what it held.
     fn set_column(&mut self, key: &str, cells: impl Iterator<Item = Cell>) {
         let len = self.len;
+        if let Some(loose) = &mut self.loose {
+            loose.hash_columns.take();
+        }
         let column = self.named_column(key);
         column.clear();
         column.extend(cells.take(len));
@@ -384,6 +461,9 @@ impl DataTableRows {
 
     /// The cell of `row` (0-based among the rows given) for a column named
     /// `key` that is at `position` among the columns.
+    // Its callers draw a table, a call per cell: left to the compiler, it is
+    // a call in each of them.
+    #[inline(always)]
     pub(crate) fn cell(&self, row: usize, key: &str, position: usize) -> &Cell {
         // A named column can come from another row in a mix of objects and arrays.
         if !self.named.is_empty()
@@ -412,9 +492,15 @@ impl DataTableRows {
     #[cold]
     #[inline(never)]
     fn loose_named(&self, row: usize, named: usize, position: usize) -> &Cell {
-        find_loose(self.loose_row(row), ColumnId::named(named))
-            .or_else(|| self.indexed.get(position)?.get(row))
-            .unwrap_or_else(|| self.loose_indexed(row, position))
+        if let Some(cell) = find_loose(self.loose_row(row), ColumnId::named(named)) {
+            return cell;
+        }
+        match self.indexed.get(position) {
+            Some(column) => column
+                .get(row)
+                .unwrap_or_else(|| self.loose_indexed(row, position)),
+            None => &EMPTY,
+        }
     }
 
     /// From the column at `position`, which has no places.
@@ -431,8 +517,8 @@ impl DataTableRows {
     /// A hash of every field of `row` (0-based among the rows given): the
     /// same while none of them changes.
     pub(crate) fn row_hash(&self, row: usize) -> u64 {
-        if self.loose.is_some() {
-            return self.loose_row_hash(row);
+        if let Some(loose) = &self.loose {
+            return self.loose_row_hash(row, loose);
         }
         let mut h = FxHasher::default();
         for (key, &c) in &self.names {
@@ -445,19 +531,35 @@ impl DataTableRows {
         h.finish()
     }
 
-    /// [`Self::row_hash`] with columns without places: the same hash.
+    /// Add the hashes of the fields present, in any order. A field can
+    /// move between dense and loose storage when other rows change.
     #[cold]
     #[inline(never)]
-    fn loose_row_hash(&self, row: usize) -> u64 {
-        let mut h = FxHasher::default();
-        for (key, cell) in self.row_named(row) {
-            key.hash(&mut h);
-            hash_cell(cell, &mut h);
+    fn loose_row_hash(&self, row: usize, loose: &LooseCells) -> u64 {
+        let columns = loose.hash_columns.get_or_init(|| HashColumns::new(self));
+        let mut hash = 0u64;
+        for &id in &columns.dense {
+            let at = (id.0 >> 1) as usize;
+            let column = if id.0 & 1 == 0 {
+                &self.named[at]
+            } else {
+                &self.indexed[at]
+            };
+            if let Some(cell) = column.get(row)
+                && !matches!(cell, Cell::Empty)
+            {
+                hash = hash.wrapping_add(columns.field(id, cell));
+            }
         }
-        for cell in self.row_indexed(row) {
-            hash_cell(cell, &mut h);
+        for cell in loose.row(row) {
+            // A Rust builder can replace a formerly loose named field.
+            let id = cell.column;
+            if id.0 & 1 == 0 && !self.named[(id.0 >> 1) as usize].is_empty() {
+                continue;
+            }
+            hash = hash.wrapping_add(columns.field(id, &cell.cell));
         }
-        h.finish()
+        hash
     }
 
     /// The cells of `row` by field.
@@ -628,10 +730,10 @@ impl Filling {
                     if *c >= self.data.indexed.len() {
                         self.add_indexed(*c);
                     }
-                    let cell = cell.clone();
                     match self.data.indexed[*c].get_mut(r) {
-                        Some(place) => *place = cell,
-                        None => self.put_loose(r, ColumnId::indexed(*c), cell),
+                        // A row has one cell for each position.
+                        Some(place) => cell.clone_to_empty(place),
+                        None => self.put_loose(r, ColumnId::indexed(*c), cell.clone()),
                     }
                 }
             }
@@ -641,6 +743,9 @@ impl Filling {
                         Some(&c) => c,
                         None => self.add_named(key),
                     };
+                    // Two names of one row can read as the same field, so the
+                    // place may hold a cell. Cloning before the place is found
+                    // is faster than checking it for `clone_to_empty`.
                     let cell = cell.clone();
                     match self.data.named[c].get_mut(r) {
                         Some(place) => *place = cell,
@@ -670,6 +775,7 @@ impl Filling {
         c
     }
 
+    #[inline(never)]
     fn new_column(&mut self) -> Vec<Cell> {
         let len = self.data.len;
         if len > self.places {
@@ -762,7 +868,11 @@ impl Filling {
                 }
                 starts.push(at as u32);
             }
-            self.data.loose = Some(Box::new(LooseCells { cells, starts }));
+            self.data.loose = Some(Box::new(LooseCells {
+                cells,
+                starts,
+                hash_columns: OnceLock::new(),
+            }));
         }
         self.data
     }
@@ -953,8 +1063,29 @@ mod tests {
         assert_eq!(Cell::Number(3.0).text(), "3");
         assert_eq!(Cell::Number(-0.5).text(), "-0.5");
         assert_eq!(Cell::Number(f64::NAN).text(), "");
+        assert_eq!(Cell::Number(f64::INFINITY).text(), "Infinity");
+        assert_eq!(Cell::Number(f64::NEG_INFINITY).text(), "-Infinity");
         assert_eq!(Cell::Bool(true).text(), "true");
         assert_eq!(Cell::Empty.text(), "");
+    }
+
+    #[test]
+    fn copied_numbers_append_the_same_text_as_the_cell() {
+        for value in [
+            42.0,
+            -0.0,
+            -0.125,
+            1e15 - 1.0,
+            1e15,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ] {
+            let cell = Cell::Number(value);
+            let mut out = String::from("first\t");
+            cell.write_tsv(&mut out);
+            assert_eq!(out, format!("first\t{}", cell.text()));
+        }
     }
 
     #[test]
@@ -1166,6 +1297,95 @@ mod tests {
     }
 
     #[test]
+    fn trading_fields_keeps_unchanged_sparse_rows_hashes() {
+        let build = |first: &str, second: &str| {
+            let mut data = one_column(128);
+            for (r, key) in [first, second].into_iter().enumerate() {
+                data.put(
+                    r,
+                    &RowCells::Object(vec![
+                        ("shown".into(), Cell::Bool(true)),
+                        (key.into(), Cell::Number(1.0)),
+                    ]),
+                );
+            }
+            for (r, a, b) in [(2, 1.0, 2.0), (3, 2.0, 1.0)] {
+                data.put(
+                    r,
+                    &RowCells::Object(vec![
+                        ("a".into(), Cell::Number(a)),
+                        ("b".into(), Cell::Number(b)),
+                    ]),
+                );
+            }
+            data.finish()
+        };
+        let before = build("a", "b");
+        let after = build("b", "a");
+        assert_eq!(kept(&before), (128, 6));
+        assert_eq!(before.row_hash(2), after.row_hash(2));
+        assert_eq!(before.row_hash(3), after.row_hash(3));
+        assert_eq!(before.row_hash(4), after.row_hash(4));
+        assert_ne!(before.row_hash(0), after.row_hash(0));
+        assert_ne!(before.row_hash(2), before.row_hash(3));
+    }
+
+    #[test]
+    fn sparse_hashes_follow_the_field_and_position_even_when_storage_changes() {
+        let build = |places, name: &str, position| {
+            let mut data = one_column(128);
+            data.places = places;
+            data.put(
+                0,
+                &RowCells::Object(vec![
+                    ("shown".into(), Cell::Bool(true)),
+                    (name.to_owned(), Cell::Number(1.0)),
+                    ("last".into(), Cell::Number(2.0)),
+                ]),
+            );
+            data.put(
+                1,
+                &RowCells::Array(vec![(position, Cell::Number(3.0)), (4, Cell::Bool(true))]),
+            );
+            // One more column always stays loose.
+            data.put(
+                2,
+                &RowCells::Object(vec![("rare".into(), Cell::Bool(false))]),
+            );
+            data.finish()
+        };
+        let rows = build(128, "hidden", 1);
+        let more_places = build(5 * 128, "hidden", 1);
+        let moved = build(128, "hidden", 2);
+        assert_ne!(kept(&rows), kept(&more_places));
+        assert!(rows.loose.as_ref().unwrap().hash_columns.get().is_none());
+        for r in 0..rows.len() {
+            assert_eq!(rows.row_hash(r), more_places.row_hash(r));
+            assert_eq!(rows.row_hash(r) != moved.row_hash(r), r == 1);
+        }
+        assert_ne!(rows.row_hash(0), build(128, "renamed", 1).row_hash(0));
+        // Reading a hash must not make equal data look changed.
+        assert_eq!(rows, build(128, "hidden", 1));
+    }
+
+    #[test]
+    fn replacing_a_loose_field_refreshes_the_columns_used_for_hashing() {
+        let mut data = one_column(128);
+        data.put(
+            0,
+            &RowCells::Object(vec![
+                ("shown".into(), Cell::Bool(true)),
+                ("hidden".into(), Cell::Number(1.0)),
+            ]),
+        );
+        let rows = data.finish();
+        let before = rows.row_hash(0);
+        let changed = rows.clone().numbers("hidden", [2.0]);
+        assert_ne!(before, changed.row_hash(0));
+        assert_eq!(before, rows.numbers("hidden", [1.0]).row_hash(0));
+    }
+
+    #[test]
     fn mixed_rows_keep_their_loose_cells_apart() {
         let mut mixed = one_column(100);
         let named = |n| ("x".to_owned(), Cell::Number(n));
@@ -1186,6 +1406,46 @@ mod tests {
         assert_eq!(mixed.cell(2, "x", 0), &Cell::Number(3.0));
         assert_eq!(mixed.cell(2, "full", 0), &Cell::Empty);
         assert_eq!(mixed.cell(0, "full", 0), &Cell::Bool(true));
+    }
+
+    #[test]
+    fn every_cell_of_a_small_table_reads_back() {
+        // The columns get their places at different rows, some of them never.
+        let (rows, columns) = (100, 90);
+        let filled = |r: usize, c: usize| match c % 3 {
+            0 => (r * 7 + c * 5).is_multiple_of(40),
+            1 => (r + c).is_multiple_of(9),
+            _ => r > c && (r * c) % 4 == 1,
+        };
+        let value = |r: usize, c: usize| Cell::Number((r * columns + c) as f64);
+        for array in [false, true] {
+            let mut data = one_column(rows);
+            for r in 0..rows {
+                let cells = (0..columns).filter(|&c| filled(r, c));
+                data.put(
+                    r,
+                    &if array {
+                        RowCells::Array(cells.map(|c| (c, value(r, c))).collect())
+                    } else {
+                        RowCells::Object(cells.map(|c| (c.to_string(), value(r, c))).collect())
+                    },
+                );
+            }
+            let data = data.finish();
+            let (places, loose) = kept(&data);
+            assert!(places > rows && loose > 0, "{places} places, {loose} loose");
+            for r in 0..rows {
+                for c in 0..columns {
+                    let expected = if filled(r, c) {
+                        value(r, c)
+                    } else {
+                        Cell::Empty
+                    };
+                    let cell = data.cell(r, &c.to_string(), c);
+                    assert_eq!(cell, &expected, "row {r}, column {c}");
+                }
+            }
+        }
     }
 
     #[test]

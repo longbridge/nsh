@@ -79,7 +79,7 @@
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
 use nsh_core::{
@@ -122,18 +122,17 @@ use windows::{
             Controls::RichEdit::{
                 CFE_ITALIC, CFM_CHARSET, CFM_COLOR, CFM_FACE, CFM_ITALIC, CFM_LCID, CFM_SIZE,
                 CFM_SPACING, CFM_WEIGHT, CHARFORMAT2W, EM_CANREDO, EM_EXSETSEL, EM_GETLANGOPTIONS,
-                EM_GETSCROLLPOS, EM_GETTEXTLENGTHEX, EM_REDO, EM_SETCHARFORMAT, EM_SETEDITSTYLE,
-                EM_SETEDITSTYLEEX, EM_SETEVENTMASK, EM_SETLANGOPTIONS, EM_SETSCROLLPOS,
-                EM_SETTEXTMODE, EM_SETTYPOGRAPHYOPTIONS, EM_STOPGROUPTYPING, ENM_CHANGE,
-                ENM_ENDCOMPOSITION, ENM_SELCHANGE, ENM_STARTCOMPOSITION, GETTEXTLENGTHEX,
-                GTL_DEFAULT, IMF_DUALFONT, IMF_IMEALWAYSSENDNOTIFY, IMF_SPELLCHECKING,
-                IMF_TKBPREDICTION, PFA_CENTER, PFA_JUSTIFY, PFA_LEFT, PFA_RIGHT, PFM_ALIGNMENT,
-                PFM_LINESPACING, PFM_RTLPARA, SCF_ALL, SCF_DEFAULT, SES_EX_NOACETATESELECTION,
-                SES_USECTF, TM_MULTICODEPAGE, TM_MULTILEVELUNDO, TM_RICHTEXT,
-                TO_ADVANCEDTYPOGRAPHY, TXTBIT_CHARFORMATCHANGE, TXTBIT_CLIENTRECTCHANGE,
-                TXTBIT_D2DDWRITE, TXTBIT_DISABLEDRAG, TXTBIT_EXTENTCHANGE, TXTBIT_HIDESELECTION,
-                TXTBIT_MULTILINE, TXTBIT_PARAFORMATCHANGE, TXTBIT_READONLY, TXTBIT_RICHTEXT,
-                TXTBIT_SCROLLBARCHANGE, TXTBIT_USEPASSWORD, TXTBIT_WORDWRAP,
+                EM_GETSCROLLPOS, EM_REDO, EM_SETCHARFORMAT, EM_SETEDITSTYLE, EM_SETEDITSTYLEEX,
+                EM_SETEVENTMASK, EM_SETLANGOPTIONS, EM_SETSCROLLPOS, EM_SETTEXTMODE,
+                EM_SETTYPOGRAPHYOPTIONS, EM_STOPGROUPTYPING, ENM_CHANGE, ENM_ENDCOMPOSITION,
+                ENM_SELCHANGE, ENM_STARTCOMPOSITION, IMF_DUALFONT, IMF_IMEALWAYSSENDNOTIFY,
+                IMF_SPELLCHECKING, IMF_TKBPREDICTION, PFA_CENTER, PFA_JUSTIFY, PFA_LEFT, PFA_RIGHT,
+                PFM_ALIGNMENT, PFM_LINESPACING, PFM_RTLPARA, SCF_ALL, SCF_DEFAULT,
+                SES_EX_NOACETATESELECTION, SES_USECTF, TM_MULTICODEPAGE, TM_MULTILEVELUNDO,
+                TM_RICHTEXT, TO_ADVANCEDTYPOGRAPHY, TXTBIT_CHARFORMATCHANGE,
+                TXTBIT_CLIENTRECTCHANGE, TXTBIT_D2DDWRITE, TXTBIT_DISABLEDRAG, TXTBIT_EXTENTCHANGE,
+                TXTBIT_HIDESELECTION, TXTBIT_MULTILINE, TXTBIT_PARAFORMATCHANGE, TXTBIT_READONLY,
+                TXTBIT_RICHTEXT, TXTBIT_SCROLLBARCHANGE, TXTBIT_USEPASSWORD, TXTBIT_WORDWRAP,
             },
             Input::{
                 Ime::{
@@ -273,19 +272,121 @@ impl NativeLine {
     }
 }
 
-/// The native side of an input view ([`crate::view::ViewState::input`]),
-/// and the RichEdit control it hosts.
+/// A UI Automation document snapshot. Only character navigation needs the
+/// cluster boundaries. Keep them with the text, shared across ranges, so a
+/// reader stepping through a document only segments each revision once.
+#[derive(Default)]
+pub(crate) struct AccessibleText {
+    units: Vec<u16>,
+    continuations: OnceLock<Vec<u64>>,
+    // A field can change its paragraph direction without changing its text.
+    directions: [OnceLock<Vec<std::ops::Range<u32>>>; 2],
+}
+
+impl AccessibleText {
+    pub(crate) fn new(units: Vec<u16>) -> Self {
+        Self {
+            units,
+            ..Self::default()
+        }
+    }
+
+    /// Logical runs with a uniform direction for single-line UIA geometry.
+    /// The common left-to-right case needs no run table.
+    pub(crate) fn direction_runs(&self, rtl: bool) -> &[std::ops::Range<u32>] {
+        use unicode_bidi::{BidiClass, Level, utf16::ParagraphBidiInfo};
+        self.directions[usize::from(rtl)].get_or_init(|| {
+            if !rtl
+                && !char::decode_utf16(self.units.iter().copied())
+                    .flatten()
+                    .any(|c| {
+                        c >= '\u{590}'
+                            && matches!(
+                                unicode_bidi::bidi_class(c),
+                                BidiClass::R
+                                    | BidiClass::AL
+                                    | BidiClass::AN
+                                    | BidiClass::RLE
+                                    | BidiClass::RLO
+                                    | BidiClass::RLI
+                            )
+                    })
+            {
+                return Vec::new();
+            }
+            let base = if rtl { Level::rtl() } else { Level::ltr() };
+            let info = ParagraphBidiInfo::new(&self.units, Some(base));
+            let mut runs = Vec::new();
+            let mut start = 0;
+            for (i, pair) in info.levels.windows(2).enumerate() {
+                if pair[0] != pair[1] {
+                    runs.push(start..i as u32 + 1);
+                    start = i as u32 + 1;
+                }
+            }
+            runs.push(start..self.units.len() as u32);
+            runs
+        })
+    }
+
+    /// Set a bit at each UTF-16 offset inside a cluster. ASCII fields
+    /// need neither a conversion nor a bitmap.
+    pub(crate) fn starts_character(&self, at: usize) -> bool {
+        let bits = self.continuations.get_or_init(|| {
+            let mut bits = Vec::new();
+            if self.units.iter().all(|&u| u < 128) {
+                return bits;
+            }
+            // A lone surrogate becomes one replacement character, so even
+            // malformed UTF-16 retains its original offsets.
+            let text = String::from_utf16_lossy(&self.units);
+            let (mut byte, mut offset) = (0, 0);
+            while byte < text.len() {
+                let next = nsh_core::text_edit::next_cluster(&text, byte);
+                let end = offset + nsh_core::text_edit::utf16_len(&text[byte..next]);
+                if end > offset + 1 {
+                    bits.resize(end.div_ceil(64), 0);
+                    for i in offset + 1..end {
+                        bits[i / 64] |= 1u64 << (i % 64);
+                    }
+                }
+                byte = next;
+                offset = end;
+            }
+            bits
+        });
+        bits.get(at / 64)
+            .is_none_or(|word| word & (1u64 << (at % 64)) == 0)
+    }
+}
+
+impl std::ops::Deref for AccessibleText {
+    type Target = [u16];
+
+    fn deref(&self) -> &[u16] {
+        &self.units
+    }
+}
+
 /// Cached UTF-16 text for UI Automation (`ITextProvider` / `ITextRangeProvider`).
 #[derive(Default)]
 enum AccessibleUtf16Cache {
     #[default]
     Empty,
     /// Cached from an editor keyboard sink's `Arc<str>` document.
-    Editor { utf8: Arc<str>, utf16: Arc<[u16]> },
+    Editor {
+        utf8: Arc<str>,
+        utf16: Arc<AccessibleText>,
+    },
     /// Cached from RichEdit's own text at `Editor::text_revision()`.
-    Plain { revision: u64, utf16: Arc<[u16]> },
+    Plain {
+        revision: u64,
+        utf16: Arc<AccessibleText>,
+    },
 }
 
+/// The native side of an input view ([`crate::view::ViewState::input`]),
+/// and the RichEdit control it hosts.
 pub(crate) struct InputState {
     /// The surface's key ([`Surface::by_key`]): `focus()` and `blur()`
     /// come with the view only.
@@ -382,6 +483,10 @@ pub(crate) struct InputState {
     fallback_faces: RefCell<Vec<(u32, u32, String)>>,
     /// The UTF-16 length of the text `fallback_faces` was applied to.
     fallback_len: Cell<u32>,
+    /// Whether all of the text was given its faces after an edit yet.
+    faces_set: Cell<FacesSet>,
+    /// Whether the editor has `IMF_DUALFONT` ([`latin_font_option`]).
+    dual_font: Cell<bool>,
     /// The placeholder, laid out, with its measured height (points).
     placeholder: RefCell<Option<(IDWriteTextLayout, f32)>>,
     /// What RichEdit drew last (in the content box's points), reused across
@@ -414,21 +519,39 @@ pub(crate) fn configure_editor(e: &Editor) {
     // Without `IMF_IMEALWAYSSENDNOTIFY`, RichEdit suppresses `EN_CHANGE`
     // and `EN_SELCHANGE` while an IME composes undetermined text, leaving
     // `onCompositionChange` (and a rich editor's inline preedit) empty
-    // until commit. Clear `IMF_DUALFONT` (while keeping `IMF_AUTOFONT`
-    // so CJK fallback still binds its charset) so RichEdit does not split
-    // typed ASCII digits and letters into a separate Latin face/size.
-    let (lang, _) = e.send(EM_GETLANGOPTIONS, 0, 0);
-    e.send(
-        EM_SETLANGOPTIONS,
-        0,
-        ((lang.0 as u32 | IMF_IMEALWAYSSENDNOTIFY) & !IMF_DUALFONT) as isize,
-    );
+    // until commit.
+    set_lang_options(e, IMF_IMEALWAYSSENDNOTIFY, IMF_DUALFONT);
     e.send(
         EM_SETTYPOGRAPHYOPTIONS,
         TO_ADVANCEDTYPOGRAPHY as usize,
         TO_ADVANCEDTYPOGRAPHY as isize,
     );
     e.take_notes();
+}
+
+/// Turns RichEdit's language options `on` and `off`, leaving the others.
+pub(crate) fn set_lang_options(e: &Editor, on: u32, off: u32) {
+    let (options, _) = e.send(EM_GETLANGOPTIONS, 0, 0);
+    let options = options.0 as u32;
+    let want = (options | on) & !off;
+    if want != options {
+        e.send(EM_SETLANGOPTIONS, 0, want as isize);
+    }
+}
+
+/// The language option that keeps the Latin text an input method inserts
+/// through the Text Services Framework (Microsoft Pinyin's composition, or the
+/// letters it commits as they are) in `family`, a field's font: `IMF_DUALFONT`
+/// or none.
+///
+/// `IMF_AUTOFONT` binds such text to the keyboard's language: letters in a
+/// Consolas field became Microsoft YaHei, and so did those typed after them
+/// without the input method (#3956). With `IMF_DUALFONT` ASCII keeps the Latin
+/// face, and Chinese still gets a font with its glyphs. A face with CJK glyphs
+/// of its own is the East Asian one of the two fonts instead, and RichEdit can
+/// take Calibri for its Latin (#6323): it goes without the option.
+pub(crate) fn latin_font_option(family: &crate::text::ResolvedFamily) -> u32 {
+    if family.has_cjk() { 0 } else { IMF_DUALFONT }
 }
 
 /// Creates and configures a windowless RichEdit control with `bits`.
@@ -522,6 +645,8 @@ impl InputState {
                 pending_inserted: Cell::new(None),
                 fallback_faces: RefCell::new(Vec::new()),
                 fallback_len: Cell::new(0),
+                faces_set: Cell::new(FacesSet::Never),
+                dual_font: Cell::new(false),
                 placeholder: RefCell::new(None),
                 drawn: RefCell::new(None),
                 accessible_utf16: RefCell::new(AccessibleUtf16Cache::Empty),
@@ -596,29 +721,21 @@ impl InputState {
 
     /// The text's length in UTF-16 units, without reading the text.
     fn text_len(&self) -> usize {
-        // UTF-16, a line break one unit.
-        let query = GETTEXTLENGTHEX {
-            flags: GTL_DEFAULT,
-            codepage: 1200,
-        };
-        self.send(EM_GETTEXTLENGTHEX, &query as *const _ as usize, 0)
-            .0
-            .0
-            .max(0) as usize
+        self.with_editor(Editor::text_len).flatten().unwrap_or(0)
     }
 
     fn text(&self) -> String {
         String::from_utf16_lossy(&self.units())
     }
 
-    /// The text outside any composition in progress (all of it when none).
-    fn committed_text(&self) -> String {
-        let units = self.units();
+    /// `units`, the text, without any composition in progress (all of it when
+    /// none).
+    fn committed_text(&self, units: &[u16]) -> String {
         let Some((before, after)) = self.composing.get() else {
-            return String::from_utf16_lossy(&units);
+            return String::from_utf16_lossy(units);
         };
         let Some(end) = units.len().checked_sub(after as usize) else {
-            return String::from_utf16_lossy(&units);
+            return String::from_utf16_lossy(units);
         };
         let start = (before as usize).min(end);
         let mut committed = Vec::with_capacity(start + (units.len() - end));
@@ -627,8 +744,30 @@ impl InputState {
         String::from_utf16_lossy(&committed)
     }
 
+    /// The text, and the revision it was read at.
+    fn read_text(&self) -> Option<ReadText> {
+        self.with_editor(|e| {
+            Some(ReadText {
+                revision: e.text_revision(),
+                units: Self::line_break_units(e.try_text_units()?),
+            })
+        })
+        .flatten()
+    }
+
     fn selection(&self) -> (u32, u32) {
         self.with_editor(Editor::selection).unwrap_or((0, 0))
+    }
+
+    /// Copy routing and menu enablement need only offsets, even when a
+    /// rich-text selection includes the implicit final paragraph mark.
+    fn selection_and_len(&self) -> ((u32, u32), u32) {
+        let len = self.text_len();
+        let selection = self
+            .with_editor(|e| e.try_selection(len))
+            .flatten()
+            .unwrap_or_default();
+        (selection, len as u32)
     }
 
     fn mark_undone_spelling(&self) {
@@ -1249,6 +1388,7 @@ impl InputState {
     fn clear_fallback_faces(&self) {
         self.fallback_faces.borrow_mut().clear();
         self.fallback_len.set(0);
+        self.faces_set.set(FacesSet::Never);
     }
 
     fn resolve_font(&self) -> (u64, crate::text::ResolvedFamily) {
@@ -1276,24 +1416,31 @@ impl InputState {
     /// face, and a Japanese face first showed boxes for Simplified Chinese
     /// (#6452). Not while composing: the IME owns those runs.
     fn apply_fallback_faces(&self) {
-        let ascii = self.text().bytes().all(|b| b < 0x80);
-        if ascii && self.fallback_faces.borrow().is_empty() {
+        if let Some(read) = self.read_text() {
+            self.apply_fallback_faces_in(&read.units);
+        }
+    }
+
+    /// [`apply_fallback_faces`](Self::apply_fallback_faces) to `text`, the
+    /// field's.
+    fn apply_fallback_faces_in(&self, text: &[u16]) {
+        if self.fallback_faces.borrow().is_empty() && text.iter().all(|&u| u < 0x80) {
             return;
         }
         let (_, resolved) = self.resolve_font();
-        self.with_editor(|e| self.apply_fallback_faces_to(e, &resolved, false));
+        self.with_editor(|e| self.apply_fallback_faces_to(e, &resolved, text, false));
     }
 
     fn apply_fallback_faces_to(
         &self,
         e: &Editor,
         resolved: &crate::text::ResolvedFamily,
+        text: &[u16],
         reset_all: bool,
     ) {
         if self.composing.get().is_some() || e.is_composing() {
             return;
         }
-        let text = Self::editor_units(e);
         let runs = {
             let config = self.config.borrow();
             let locale = config
@@ -1301,7 +1448,7 @@ impl InputState {
                 .map(|l| l.as_str().to_owned())
                 .unwrap_or_default();
             crate::text::fallback_faces(
-                &text,
+                text,
                 resolved,
                 config.style.font_weight,
                 config.style.italic,
@@ -1317,13 +1464,163 @@ impl InputState {
             return;
         }
         // Typed text takes the face before it: start from the field's.
-        if reset_all || !applied.is_empty() {
-            e.set_range_face(0, len, &resolved.gdi_name, true);
-        }
-        for (start, n, face) in &runs {
-            e.set_range_face(*start, start + n, face, false);
+        let field_face = resolved.gdi_name.as_str();
+        let reset = reset_all || !applied.is_empty();
+        if reset_all || applied.is_empty() || !self.set_changed_faces(e, field_face, &runs, len) {
+            let whole = reset.then_some((0, len, field_face, true));
+            let fallback = runs
+                .iter()
+                .map(|(start, n, face)| (*start, start + n, face.as_str(), false));
+            if reset || !runs.is_empty() {
+                e.set_faces(whole.into_iter().chain(fallback));
+            }
+            // The first runs of a text have most often every format there is.
+            // A format not met there is set with the next key, or all of
+            // them are if there are many.
+            let most = match self.faces_set.get() {
+                FacesSet::Never => 4,
+                FacesSet::Once => usize::MAX,
+                FacesSet::Refused => 0,
+            };
+            if !reset_all && reset && most > 0 {
+                self.faces_set.set(FacesSet::Once);
+                self.learn_faces(e, field_face, &runs, (0, len), most);
+            }
         }
         *applied = runs;
+    }
+
+    /// Sets the faces an edit left wrong, most often none or the typed
+    /// character's: RichEdit lays the text out again for each face set, for
+    /// all of the text when that is what is set. Returns false, with nothing
+    /// set, when all of them have to be set again instead.
+    fn set_changed_faces(
+        &self,
+        e: &Editor,
+        field_face: &str,
+        runs: &[(u32, u32, String)],
+        len: u32,
+    ) -> bool {
+        if self.faces_set.get() == FacesSet::Refused {
+            return false;
+        }
+        let mut wrong: Vec<(u32, u32, Option<&str>)> = Vec::new();
+        // Never more settings than for all of the text: one for a run, and
+        // another one for its fallback face.
+        let (mut settings, most) = (0, 1 + runs.len());
+        let seen_all = self.with_learnt(|learnt| {
+            !learnt.faces.is_empty()
+                && each_face_run(e, runs, (0, len), |start, end, face, now| {
+                    if now.face == *face.unwrap_or(field_face) && learnt.faces.contains(now) {
+                        return true;
+                    }
+                    match wrong.last_mut() {
+                        Some(last) if last.1 == start && last.2 == face => last.1 = end,
+                        _ => {
+                            wrong.push((start, end, face));
+                            settings += 1 + usize::from(face.is_some());
+                        }
+                    }
+                    settings <= most
+                })
+        });
+        if !seen_all || wrong.is_empty() {
+            return seen_all;
+        }
+        e.set_faces(wrong.iter().flat_map(|&(start, end, face)| {
+            let fallback = face.map(|face| (start, end, face, false));
+            [Some((start, end, field_face, true)), fallback]
+                .into_iter()
+                .flatten()
+        }));
+        for (start, end, _) in wrong {
+            self.learn_faces(e, field_face, runs, (start, end), usize::MAX);
+        }
+        true
+    }
+
+    /// Remembers the formats of the first `most` runs of `span`, whose faces
+    /// were just set.
+    fn learn_faces(
+        &self,
+        e: &Editor,
+        field_face: &str,
+        runs: &[(u32, u32, String)],
+        span: (u32, u32),
+        most: usize,
+    ) {
+        let mut seen = 0;
+        let mut refused = false;
+        self.with_learnt(|learnt| {
+            each_face_run(e, runs, span, |_, _, face, now| {
+                seen += 1;
+                if now.face != *face.unwrap_or(field_face) {
+                    refused = true;
+                } else if !learnt.faces.contains(now) {
+                    learnt.faces.push(now.clone());
+                }
+                !refused && seen < most
+            })
+        });
+        if refused {
+            self.faces_set.set(FacesSet::Refused);
+        }
+    }
+
+    /// Gives the text an edit inserted the field's language.
+    fn set_inserted_language(&self, start: u32, end: u32, lcid: u32) {
+        /// Edits between two looks while they come in another language.
+        const UNLOOKED: u8 = 16;
+        /// How many of them in a row it takes to stop looking: the first
+        /// letters of a field can come in another language than the next.
+        const LACKED: u8 = 4;
+        // A face with Chinese glyphs: setting the language moves most letters
+        // to their repertoire each time, so looking first only costs time.
+        if !self.dual_font.get() {
+            self.with_editor(|e| e.set_range_lcid(start, end, lcid));
+            return;
+        }
+        self.with_learnt(|learnt| {
+            // So it does while RichEdit gives each letter the keyboard's
+            // language, as in a Russian app under a Chinese keyboard.
+            if learnt.lacked == lcid && learnt.unlooked > 0 {
+                learnt.unlooked -= 1;
+                self.with_editor(|e| e.set_range_lcid(start, end, lcid));
+                return;
+            }
+            let known = &mut learnt.languages;
+            let had_it = self.with_editor(|e| e.set_inserted_lcid(start, end, lcid, known));
+            if learnt.lacked != lcid || had_it != Some(false) {
+                learnt.lacked = lcid;
+                learnt.lacked_for = 0;
+                learnt.unlooked = 0;
+            }
+            if had_it == Some(false) {
+                learnt.lacked_for = (learnt.lacked_for + 1).min(LACKED);
+                if learnt.lacked_for == LACKED {
+                    learnt.unlooked = UNLOOKED;
+                }
+            }
+        });
+    }
+
+    /// Calls `f` with what fields like this one learnt about RichEdit.
+    fn with_learnt<R>(&self, f: impl FnOnce(&mut Learnt) -> R) -> R {
+        /// Far more formats than an app has.
+        const MOST: usize = 128;
+        let at = usize::from(self.dual_font.get());
+        // Taken out: RichEdit calls its host back while its text is set.
+        let mut learnt = LEARNT.with_borrow_mut(|all| std::mem::take(&mut all[at]));
+        let generation = crate::text::font_generation();
+        if learnt.generation != generation || learnt.faces.len() + learnt.languages.len() > MOST {
+            learnt = Learnt {
+                generation,
+                ..Default::default()
+            };
+        }
+        let result = f(&mut learnt);
+        LEARNT.with_borrow_mut(|all| all[at] = learnt);
+        result
     }
 
     fn apply_formats_to(
@@ -1478,21 +1775,19 @@ impl InputState {
             self.applied_lcid.set(target_lcid);
             self.pending_inserted.set(None);
         }
-        let (options, _) = e.send(EM_GETLANGOPTIONS, 0, 0);
-        let flags = IMF_SPELLCHECKING | IMF_TKBPREDICTION;
-        let want = if spell {
-            options.0 as u32 | flags
-        } else {
-            options.0 as u32 & !flags
-        };
-        if want != options.0 as u32 {
-            e.send(EM_SETLANGOPTIONS, 0, want as isize);
+        let mut options = latin_font_option(resolved);
+        self.dual_font.set(options != 0);
+        if spell {
+            options |= IMF_SPELLCHECKING | IMF_TKBPREDICTION;
         }
+        let managed = IMF_SPELLCHECKING | IMF_TKBPREDICTION | IMF_DUALFONT;
+        set_lang_options(e, options, managed & !options);
         self.update_client_on(e);
         // The default format may have reset every run's face.
         let had_fallback = !self.fallback_faces.borrow().is_empty();
         self.clear_fallback_faces();
-        self.apply_fallback_faces_to(e, resolved, had_fallback);
+        let text = Self::editor_units(e);
+        self.apply_fallback_faces_to(e, resolved, &text, had_fallback);
     }
 
     /// The selection's background and text RichEdit draws with
@@ -2066,6 +2361,72 @@ fn apply_lcid_to(e: &Editor, lcid: u32) {
     });
 }
 
+/// Whether all of a field's text was given its faces after an edit.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FacesSet {
+    Never,
+    Once,
+    /// Some of the text did not take its face, and would be found wrong after
+    /// every edit: all of it is set again each time, without looking first.
+    Refused,
+}
+
+/// What RichEdit did with the formats it was given, so that text which has
+/// them already is not set again: that lays it out again for nothing.
+#[derive(Default)]
+struct Learnt {
+    /// The registered fonts it holds for ([`crate::text::font_generation`]).
+    generation: u64,
+    /// Formats RichEdit kept for text given a face: a run that has one of
+    /// them, with the face it should have, needs no setting.
+    faces: Vec<richedit::CharFormat>,
+    /// Formats of inserted text in its field's language, and whether setting
+    /// that language again leaves them as they are.
+    languages: Vec<(richedit::CharFormat, bool)>,
+    /// The language of the field that got the last text looked at.
+    lacked: u32,
+    /// How many texts in a row came without that language.
+    lacked_for: u8,
+    /// How many more edits to set that language for without looking.
+    unlooked: u8,
+}
+
+thread_local! {
+    /// Of the fields without and with `IMF_DUALFONT`, which changes the fonts
+    /// RichEdit takes.
+    static LEARNT: RefCell<[Learnt; 2]> = RefCell::default();
+}
+
+/// Calls `f` with the runs of one format in `span`, split where `runs` (the
+/// fallback faces, in order) begin and end: the bounds, the fallback face the
+/// text should have (`None`: the field's) and its format. Ends early when `f`
+/// returns false; returns whether it saw all of `span`.
+fn each_face_run<'a>(
+    e: &Editor,
+    runs: &'a [(u32, u32, String)],
+    span: (u32, u32),
+    mut f: impl FnMut(u32, u32, Option<&'a str>, &richedit::CharFormat) -> bool,
+) -> bool {
+    let mut next = runs.partition_point(|(start, n, _)| start + n <= span.0);
+    e.format_runs(span.0, span.1, |mut start, end, now| {
+        while start < end {
+            let (stop, face) = match runs.get(next) {
+                Some((at, n, face)) if *at <= start => (at + n, Some(face.as_str())),
+                Some((at, ..)) => (*at, None),
+                None => (end, None),
+            };
+            if !f(start, stop.min(end), face, now) {
+                return false;
+            }
+            if face.is_some() && stop <= end {
+                next += 1;
+            }
+            start = stop.min(end);
+        }
+        true
+    })
+}
+
 /// Maps a BCP 47 locale tag to a concrete Win32 `LCID` for RichEdit's
 /// `CHARFORMAT2W::lcid`, resolving neutral tags (e.g. `"ja"` -> `"ja-JP"`)
 /// so RichEdit receives a specific LCID rather than `LOCALE_CUSTOM_UNSPECIFIED`.
@@ -2315,18 +2676,36 @@ pub(crate) fn accessible_value(view: &NshView) -> Option<crate::access::FieldVal
     })
 }
 
+/// Only a plain, non-secure field owns the document UI Automation reads.
+/// An editor's keyboard sink lays out an unrelated slice of the document.
+fn accessible_plain_input(view: &NshView) -> Option<Rc<InputState>> {
+    let state = view.try_state()?;
+    let input = state.input.as_ref()?;
+    if input.config.try_borrow().ok()?.secure || crate::access::is_editor_sink(&state) {
+        return None;
+    }
+    Some(input.clone())
+}
+
+pub(crate) fn supports_caret_range(view: &NshView) -> bool {
+    accessible_plain_input(view).is_some()
+}
+
+/// The insertion point and keyboard activation, independent of the blink phase.
+pub(crate) fn accessible_caret(view: &NshView) -> Option<(u32, bool)> {
+    let input = accessible_plain_input(view)?;
+    let editor = input.editor.try_borrow().ok()?;
+    let at = editor.as_ref()?.caret_offset()?;
+    Some((at, input.focused.get() && input.active.get()))
+}
+
 /// Layout of a plain input for UI Automation. Keep the editor borrowed
 /// only while querying it: a change of font can replace it between calls.
-/// An editor's keyboard sink lays out an unrelated slice of the document.
 pub(crate) fn with_accessible_layout<R>(
     view: &NshView,
     read: impl FnOnce(&Editor, Bounds<Points>, (i32, i32), f32) -> R,
 ) -> Option<R> {
-    let input = input_of(view)?;
-    if input.config.try_borrow().ok()?.secure || crate::access::is_editor_sink(&*view.try_state()?)
-    {
-        return None;
-    }
+    let input = accessible_plain_input(view)?;
     let editor = input.editor.try_borrow().ok()?;
     let content = content_rect(view, &input);
     Some(read(
@@ -2397,7 +2776,7 @@ pub(crate) fn scroll_accessible(
 /// Value patterns (`crate::access::uia`), avoiding a full document clone
 /// and UTF-8 → UTF-16 re-encode on every `ITextRangeProvider` call.
 /// Cached UTF-16 code units and clamped `(start, end)` selection for UIA.
-pub(crate) type AccessibleUtf16 = (Arc<[u16]>, (u32, u32));
+pub(crate) type AccessibleUtf16 = (Arc<AccessibleText>, (u32, u32));
 
 #[allow(dead_code)] // For `crate::access::uia`.
 pub(crate) fn accessible_utf16(view: &NshView) -> Option<AccessibleUtf16> {
@@ -2411,7 +2790,7 @@ pub(crate) fn accessible_utf16(view: &NshView) -> Option<AccessibleUtf16> {
                     Arc::clone(utf16)
                 }
                 _ => {
-                    let utf16: Arc<[u16]> = doc.encode_utf16().collect::<Vec<u16>>().into();
+                    let utf16 = Arc::new(AccessibleText::new(doc.encode_utf16().collect()));
                     *cache = AccessibleUtf16Cache::Editor {
                         utf8: doc,
                         utf16: Arc::clone(&utf16),
@@ -2424,7 +2803,7 @@ pub(crate) fn accessible_utf16(view: &NshView) -> Option<AccessibleUtf16> {
         return Some((units, (a.min(len), b.min(len))));
     }
     if input.config.borrow().secure {
-        return Some((Arc::from([]), (0, 0)));
+        return Some((Arc::default(), (0, 0)));
     }
     let revision = input.with_editor(Editor::text_revision);
     let units = {
@@ -2438,7 +2817,7 @@ pub(crate) fn accessible_utf16(view: &NshView) -> Option<AccessibleUtf16> {
                 Some(rev),
             ) if *cached == rev => Arc::clone(utf16),
             _ => {
-                let utf16: Arc<[u16]> = input.units().into();
+                let utf16 = Arc::new(AccessibleText::new(input.units()));
                 if let Some(rev) = revision {
                     *cache = AccessibleUtf16Cache::Plain {
                         revision: rev,
@@ -2452,7 +2831,12 @@ pub(crate) fn accessible_utf16(view: &NshView) -> Option<AccessibleUtf16> {
         }
     };
     let len = units.len() as u32;
-    let (a, b) = input.selection();
+    // RichEdit needs the document length to omit its implicit final mark.
+    // Reuse the snapshot instead of fetching the full text for each step.
+    let (a, b) = input
+        .with_editor(|e| e.try_selection(units.len()))
+        .flatten()
+        .unwrap_or_default();
     Some((units, (a.min(len), b.min(len))))
 }
 
@@ -2583,7 +2967,7 @@ pub(crate) fn secure_focused_in(surface: &Surface, window: NodeId) -> bool {
 
 /// Flushes pending RichEdit notifications (`NOTES_LATER`) on the focused field
 /// in `window` so deferred text, selection, or composition updates are emitted
-/// before a subsequent `KeyCommand`.
+/// before a subsequent `KeyCommand` or `ContextMenu`.
 pub(crate) fn flush_focused_in(surface: &Surface, window: NodeId) {
     if let Some(view) = focused_in(surface, window)
         && let Some(input) = input_of(&view)
@@ -3597,10 +3981,23 @@ fn report_composition(surface: &Surface, view: &NshView, input: &InputState) {
     }
 }
 
+/// A field's text (line breaks as `\n`) and the editor's revision
+/// ([`Editor::text_revision`]) it was read at.
+struct ReadText {
+    revision: u64,
+    units: Vec<u16>,
+}
+
 /// Reports the committed text with a new edit count if it differs from what
-/// the engine has.
-fn report_text(surface: &Surface, view: &NshView, input: &InputState) -> bool {
-    let text = input.committed_text();
+/// the engine has. Leaves the text it read in `read`.
+fn report_text(
+    surface: &Surface,
+    view: &NshView,
+    input: &InputState,
+    read: &mut Option<ReadText>,
+) -> bool {
+    *read = input.read_text();
+    let text = input.committed_text(read.as_ref().map_or(&[], |read| &read.units));
     if *input.reported_text.borrow() == text {
         return false;
     }
@@ -3677,11 +4074,12 @@ fn process(surface: &Surface, view: &NshView, input: &InputState) -> bool {
         notes.selection = true;
     }
     let mut changed = false;
+    let mut read = None;
     if notes.composition_end {
         // The commit's `onChangeText`, then the composition's end; any
         // composition started since belongs to the next span, not the commit.
         input.composing.set(started);
-        changed = report_text(surface, view, input);
+        changed = report_text(surface, view, input, &mut read);
         input.composing.set(None);
         report_composition(surface, view, input);
     }
@@ -3692,10 +4090,15 @@ fn process(surface: &Surface, view: &NshView, input: &InputState) -> bool {
         if input.composing.get().is_some() {
             report_composition(surface, view, input);
         } else {
-            changed |= report_text(surface, view, input);
+            changed |= report_text(surface, view, input, &mut read);
         }
     }
     if !input.is_composing() {
+        // What the app did with the text it got may have changed it.
+        read = read.filter(|read| {
+            input.with_editor(|e| e.text_revision()) == Some(read.revision)
+                && input.pending.borrow().is_none()
+        });
         let pending = input.pending.borrow_mut().take();
         if let Some((text, count)) = pending {
             set_value(view, input, &text, count);
@@ -3712,20 +4115,25 @@ fn process(surface: &Surface, view: &NshView, input: &InputState) -> bool {
         {
             // RichEdit stamps the active keyboard layout's LCID onto newly
             // typed/committed runs; retarget only the exact native edit span.
-            input.with_editor(|e| e.set_range_lcid(start, end, lcid));
+            input.set_inserted_language(start, end, lcid);
         } else {
             input.pending_inserted.set(None);
         }
     }
+    // From here on only formats and the selection change, not the text.
+    let mut units = None;
     if (notes.changed || notes.composition_end) && !input.is_composing() {
-        input.apply_fallback_faces();
+        units = read.or_else(|| input.read_text()).map(|read| read.units);
+        if let Some(units) = &units {
+            input.apply_fallback_faces_in(units);
+        }
     }
     input.record_retries.set(0);
     if notes.changed || notes.composition_end {
         input.with_editor(Editor::invalidate_empty);
     }
     if (notes.changed || notes.selection) && !input.is_composing() {
-        input.with_editor(Editor::clamp_selection);
+        input.with_editor(|e| e.clamp_selection_to(units.as_ref().map(Vec::len)));
     }
     input.keep_left();
     if notes.changed || notes.composition_end {
@@ -3743,7 +4151,7 @@ fn process(surface: &Surface, view: &NshView, input: &InputState) -> bool {
         let value = if input.config.borrow().secure {
             String::new()
         } else {
-            input.text()
+            units.map_or_else(|| input.text(), |units| String::from_utf16_lossy(&units))
         };
         crate::access::field_text_changed(&surface, view, &value);
     }
@@ -4945,8 +5353,7 @@ fn context_menu_items(
         let c = input.config.borrow();
         (c.editable, c.secure)
     };
-    let (start, end) = input.selection();
-    let len = input.units().len() as u32;
+    let ((start, end), len) = input.selection_and_len();
     let selected = start != end;
     let can_undo = input.send(EM_CANUNDO, 0, 0).0.0 != 0;
     let target = view.clone();
@@ -5122,7 +5529,7 @@ fn send_key(input: &InputState, vk: u16, modifiers: Modifiers) {
 /// field: it selects nothing itself, and a text or a selectable view of the
 /// surface selects something.
 fn copy_is_elsewhere(surface: &Surface, input: &InputState) -> bool {
-    let (start, end) = input.selection();
+    let ((start, end), _) = input.selection_and_len();
     start == end
         && (crate::text::has_selection(surface) || crate::selectable_view::has_selection(surface))
 }
@@ -5180,19 +5587,7 @@ pub(crate) fn props_changed(
         }
     };
     if window == nsh_core::ROOT_ID {
-        struct MainRoot<'a> {
-            surface: &'a Surface,
-            outer: Option<NshView>,
-        }
-        impl Drop for MainRoot<'_> {
-            fn drop(&mut self) {
-                *self.surface.input_root.borrow_mut() = self.outer.take();
-            }
-        }
-        let _main = MainRoot {
-            surface,
-            outer: surface.input_root.replace(None),
-        };
+        let _main = crate::app_window::enter_main(surface);
         clear_in_scope();
     } else if let Some(_window) = crate::app_window::enter(surface, window) {
         clear_in_scope();
@@ -5416,16 +5811,7 @@ fn selected_text(input: &InputState) -> Option<String> {
     if input.config.borrow().secure {
         return None;
     }
-    let (a, b) = input.selection();
-    let start = a.min(b) as usize;
-    let end = a.max(b) as usize;
-    if start >= end {
-        return None;
-    }
-    let units = input.units();
-    let start = start.min(units.len());
-    let end = end.min(units.len());
-    (start < end).then(|| String::from_utf16_lossy(&units[start..end]))
+    input.with_editor(Editor::selected_text).flatten()
 }
 
 fn write_clipboard_text(owner: HWND, text: &str) -> bool {
@@ -9296,6 +9682,346 @@ mod tests {
         let _ = unsafe { ActivateKeyboardLayout(before, ACTIVATE_KEYBOARD_LAYOUT_FLAGS(0)) };
     }
 
+    /// Text an input method inserts through the Text Services Framework, as
+    /// Microsoft Pinyin does, on this thread's focused field.
+    #[windows::core::implement(windows::Win32::UI::TextServices::ITfEditSession)]
+    struct InsertText {
+        context: windows::Win32::UI::TextServices::ITfContext,
+        text: Vec<u16>,
+    }
+
+    impl windows::Win32::UI::TextServices::ITfEditSession_Impl for InsertText_Impl {
+        fn DoEditSession(&self, cookie: u32) -> windows::core::Result<()> {
+            use windows::{
+                Win32::UI::TextServices::{
+                    INSERT_TEXT_AT_SELECTION_FLAGS, ITfInsertAtSelection, TF_ANCHOR_END,
+                    TF_SELECTION,
+                },
+                core::Interface,
+            };
+            let insert: ITfInsertAtSelection = self.context.cast()?;
+            // SAFETY: COM calls in the edit session of `cookie`; the range the
+            // selection holds is released once, after its use.
+            unsafe {
+                let range = insert.InsertTextAtSelection(
+                    cookie,
+                    INSERT_TEXT_AT_SELECTION_FLAGS(0),
+                    &self.text,
+                )?;
+                range.Collapse(cookie, TF_ANCHOR_END)?;
+                let mut selection = [TF_SELECTION {
+                    range: std::mem::ManuallyDrop::new(Some(range)),
+                    style: Default::default(),
+                }];
+                let set = self.context.SetSelection(cookie, &selection);
+                std::mem::ManuallyDrop::drop(&mut selection[0].range);
+                set
+            }
+        }
+    }
+
+    fn insert_as_input_method(text: &str) {
+        use windows::Win32::{
+            System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
+            UI::TextServices::{
+                CLSID_TF_ThreadMgr, ITfEditSession, ITfThreadMgr, TF_ES_READWRITE, TF_ES_SYNC,
+            },
+        };
+        // SAFETY: COM calls on this thread's live objects.
+        unsafe {
+            let manager: ITfThreadMgr =
+                CoCreateInstance(&CLSID_TF_ThreadMgr, None, CLSCTX_INPROC_SERVER)
+                    .expect("text services");
+            let client = manager.Activate().expect("a text services client");
+            let context = manager
+                .GetFocus()
+                .and_then(|document| document.GetTop())
+                .expect("the focused field's text services document");
+            let session: ITfEditSession = InsertText {
+                context: context.clone(),
+                text: text.encode_utf16().collect(),
+            }
+            .into();
+            context
+                .RequestEditSession(client, &session, TF_ES_READWRITE | TF_ES_SYNC)
+                .and_then(|session| session.ok())
+                .expect("the text is inserted");
+            manager.Deactivate().expect("Deactivate");
+        }
+    }
+
+    /// #3956, #6323: under a Chinese keyboard RichEdit gave letters inserted by
+    /// the input method, and the letters typed after them, Microsoft YaHei in a
+    /// Latin field. `WM_CHAR` alone does not show it. A process of its own: the
+    /// keyboard and the focused text services document belong to the thread.
+    #[test]
+    fn latin_from_an_input_method_keeps_the_face() {
+        use windows::{
+            Win32::UI::Input::KeyboardAndMouse::{KLF_ACTIVATE, LoadKeyboardLayoutW},
+            core::w,
+        };
+        if run_in_own_process(
+            "NSH_INPUT_METHOD_FACE_ALONE",
+            "text_input::tests::latin_from_an_input_method_keeps_the_face",
+        ) {
+            return;
+        }
+        // SAFETY: this process runs this test alone.
+        unsafe { LoadKeyboardLayoutW(w!("00000804"), KLF_ACTIVATE) }
+            .expect("Chinese (PRC) keyboard layout");
+        // A real window: text services follow a window's focus.
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface().clone();
+        let mut id = 6323;
+        for family in [
+            "Consolas",
+            "Cascadia Mono",
+            "Segoe UI",
+            "Microsoft YaHei UI",
+        ] {
+            let resolved = crate::text::resolve_family(Some(family), 400, false);
+            if resolved.gdi_name != family {
+                eprintln!("{family} is not installed: skipped");
+                continue;
+            }
+            let latin = family != "Microsoft YaHei UI";
+            assert_eq!(resolved.has_cjk(), !latin, "{family}");
+            let chinese: Vec<u16> = "你好".encode_utf16().collect();
+            let has_fallback =
+                !crate::text::fallback_faces(&chinese, &resolved, 400, false, "").is_empty();
+            for start in ["", "ab", "测试 12"] {
+                if !latin && start != "测试 12" {
+                    // A run without Chinese still moves to Microsoft YaHei.
+                    continue;
+                }
+                id += 1;
+                let (view, input, _) = make_input_with_family(&surface, id, family, start);
+                view.insert_before(&surface.root, None);
+                set_focus(&surface, Some(&view));
+                let mut text = start.to_owned();
+                for (typed, by_input_method) in
+                    [("iimm", true), ("34", false), ("你好", true), ("ok", true)]
+                {
+                    // Reading a face below selects its character.
+                    let end = text.encode_utf16().count();
+                    input.send(EM_SETSEL, end, end as isize);
+                    if by_input_method {
+                        insert_as_input_method(typed);
+                        process(&surface, &view, &input);
+                    } else {
+                        char_input(&surface, typed);
+                    }
+                    text.push_str(typed);
+                    assert_eq!(input.text(), text);
+                    // After every step: Chinese in the field resets the faces.
+                    for (at, c) in text.chars().enumerate() {
+                        let face = selection_face_at(&input, at);
+                        if c.is_ascii() || !latin {
+                            assert_eq!(face, family, "{c:?} at {at} of {text:?}");
+                        } else if has_fallback {
+                            assert_ne!(face, family, "{c:?} at {at} of {text:?}");
+                        }
+                    }
+                }
+                set_focus(&surface, None);
+            }
+        }
+        destroyed(&surface);
+    }
+
+    /// Every character has the field's language, and the field's face or the
+    /// one Text falls back to (RichEdit itself gives Chinese in a field whose
+    /// face has it another one).
+    fn assert_bound(input: &InputState, after: &str) {
+        assert_formats(input, after, true);
+    }
+
+    /// [`assert_bound`], or the faces alone.
+    fn assert_formats(input: &InputState, after: &str, languages: bool) {
+        let (_, resolved) = input.resolve_font();
+        let config = input.config.borrow();
+        let units = input.units();
+        let locale = config.locale.expect("a locale");
+        let lcid = locale_to_lcid(Some(locale)).expect("an LCID") as i32;
+        let runs = crate::text::fallback_faces(
+            &units,
+            &resolved,
+            config.style.font_weight,
+            config.style.italic,
+            locale.as_str(),
+        );
+        for at in 0..units.len() as u32 {
+            let face = runs
+                .iter()
+                .find(|(start, n, _)| (*start..start + n).contains(&at))
+                .map_or(resolved.gdi_name.as_str(), |(.., face)| face);
+            let mut now = None;
+            input.with_editor(|e| {
+                e.format_runs(at, at + 1, |_, _, format| {
+                    now = Some(format.clone());
+                    true
+                })
+            });
+            let now = now.expect("a format");
+            let has = now.face.to_string();
+            let face = if resolved.has_cjk() { &has } else { face };
+            let has_lcid = if languages { now.lcid } else { lcid };
+            assert_eq!(
+                (has.as_str(), has_lcid),
+                (face, lcid),
+                "unit {at} of {:?} in {} after {after}",
+                input.text(),
+                resolved.gdi_name,
+            );
+        }
+    }
+
+    /// An app in another language than the keyboard's: whatever way text
+    /// comes in or goes, it has the app's language and the right faces, and
+    /// a key sets only what is wrong. Setting a language or a face makes
+    /// RichEdit lay the text out again, which took most of each key's time.
+    #[test]
+    fn a_key_formats_only_what_it_left_wrong() {
+        use windows::{
+            Win32::UI::{
+                Controls::RichEdit::EM_REDO,
+                Input::KeyboardAndMouse::{KLF_ACTIVATE, LoadKeyboardLayoutW},
+            },
+            core::w,
+        };
+        if run_in_own_process(
+            "NSH_KEY_FORMATS_ALONE",
+            "text_input::tests::a_key_formats_only_what_it_left_wrong",
+        ) {
+            return;
+        }
+        // SAFETY: this process runs this test alone.
+        unsafe { LoadKeyboardLayoutW(w!("00000804"), KLF_ACTIVATE) }
+            .expect("Chinese (PRC) keyboard layout");
+        let formatted = richedit::tests::take_formatted;
+        let app = crate::app::AppView::new(None, Default::default()).expect("AppView");
+        let surface = app.surface();
+        let mut id = 17658;
+        for family in ["Consolas", "Segoe UI", "Microsoft YaHei UI", "Yu Gothic UI"] {
+            for locale in ["en-US", "zh-CN", "ja", "ru"] {
+                if (family, locale) == ("Yu Gothic UI", "ru") {
+                    // Letters go back to the keyboard's language by themselves.
+                    continue;
+                }
+                id += 1;
+                let (view, input, mut cfg) = make_input_with_family(surface, id, family, "");
+                cfg.locale = nsh_core::platform::Locale::parse(locale);
+                config(surface, &view, &cfg);
+                view.insert_before(&surface.root, None);
+                set_focus(surface, Some(&view));
+                let typed = |text: &str| {
+                    type_text(&input, text);
+                    process(surface, &view, &input);
+                    assert_bound(&input, text);
+                };
+                let sent = |msg: u32, wparam: usize, name: &str| {
+                    input.send(msg, wparam, 0);
+                    process(surface, &view, &input);
+                    assert_bound(&input, name);
+                };
+
+                // Letters: the first ones show what stays as it is.
+                typed("a");
+                typed("b");
+                formatted();
+                typed("c");
+                typed("d");
+                let set = formatted();
+                assert!(
+                    set.iter().all(|(start, end)| end - start == 1),
+                    "{family} {locale}: {set:?}"
+                );
+                if family == "Consolas" && locale == "en-US" {
+                    assert_eq!(set, [], "{family} {locale}: letters");
+                }
+
+                // Chinese, and letters after it, before it and inside it.
+                typed("中");
+                typed("e");
+                typed("文");
+                typed("f");
+                typed("g");
+                formatted();
+                // RichEdit gives some of these the keyboard's language.
+                typed("h");
+                typed("i");
+                input.send(EM_SETSEL, 1, 1);
+                typed("j");
+                typed("字");
+                typed("k");
+                let set = formatted();
+                assert!(
+                    set.iter().all(|(start, end)| end - start == 1),
+                    "{family} {locale}: a key formats at most its character: {set:?}"
+                );
+
+                // The same through an input method. Without a composition the
+                // field does not learn where the text went and sets no
+                // language: it has the one RichEdit gave it, which depends on
+                // RichEdit's version. The faces are right all the same.
+                input.send(EM_SETSEL, usize::MAX >> 1, -1);
+                let lcid = locale_to_lcid(cfg.locale).expect("an LCID");
+                for text in ["pin", "拼", "音", "yin"] {
+                    let start = input.units().len() as u32;
+                    insert_as_input_method(text);
+                    process(surface, &view, &input);
+                    assert_formats(&input, text, false);
+                    // For the checks of all of the text below.
+                    let end = input.units().len() as u32;
+                    input.with_editor(|e| e.set_range_lcid(start, end, lcid));
+                    // Letters right after Chinese get another language than
+                    // a Chinese app's here, too.
+                    if text != "音" {
+                        typed("l");
+                    }
+                }
+
+                // A paste of both, and its undo and redo, a replaced selection.
+                replace_selection(&input, "x中y文z");
+                process(surface, &view, &input);
+                assert_bound(&input, "a paste");
+                sent(EM_UNDO, 0, "undo");
+                sent(EM_REDO, 0, "redo");
+                input.send(EM_SETSEL, 2, 6);
+                typed("骨");
+                sent(WM_CHAR, 8, "backspace");
+                sent(EM_UNDO, 0, "undo of backspace");
+
+                // Text cut to `maxLength`.
+                input.send(EM_SETSEL, usize::MAX >> 1, -1);
+                let before = input.text();
+                let length = before.chars().count() as u32;
+                cfg.max_length = Some(length + 2);
+                config(surface, &view, &cfg);
+                replace_selection(&input, "l中m文");
+                process(surface, &view, &input);
+                assert_bound(&input, "a clipped paste");
+                assert_eq!(
+                    input.text().chars().count() as u32,
+                    length + 2,
+                    "{before:?}"
+                );
+
+                // Another language: nothing settled for the last one holds.
+                cfg.max_length = None;
+                cfg.locale = nsh_core::platform::Locale::parse("zh-HK");
+                config(surface, &view, &cfg);
+                assert_bound(&input, "a new locale");
+                typed("n");
+                typed("中");
+                typed("o");
+                set_focus(surface, None);
+                drop_quietly(surface, &view);
+            }
+        }
+        destroyed(surface);
+    }
+
     #[test]
     fn single_line_caret_stays_inside_a_compact_field_when_masking_changes() {
         let surface = Surface::new(Default::default());
@@ -9629,6 +10355,57 @@ mod tests {
         stopped(&surface);
     }
 
+    fn assert_selection_before_context_menu(open: impl FnOnce(&Rc<Surface>, &NshView) -> bool) {
+        let surface = Surface::new(Default::default());
+        surface.record_events();
+        let view = NshView::new(41, nsh_core::ViewKind::Input);
+        let frame = crate::geom::rect(0.0, 0.0, 200.0, 40.0);
+        surface.root.state_mut().frame = frame;
+        {
+            let mut state = view.state_mut();
+            state.frame = frame;
+            state.events.set(EventKind::SelectionChange, true);
+            state.events.set(EventKind::ContextMenu, true);
+        }
+        view.insert_before(&surface.root, None);
+        create(&surface, &view);
+        config(&surface, &view, &InputConfig::default());
+        focus(&view);
+        let input = input_of(&view).unwrap();
+        replace_selection(&input, "abc");
+        process(&surface, &view, &input);
+        surface.take_events();
+
+        input.send(EM_SETSEL, 0, 2);
+        assert!(input.with_editor(Editor::has_notes).unwrap());
+        assert!(open(&surface, &view));
+        let mut events = surface.take_events();
+        events.retain(|(id, _, _)| *id == view.id());
+        stopped(&surface);
+
+        let [
+            (_, EventKind::SelectionChange, EventPayload::Map(range)),
+            (_, EventKind::ContextMenu, _),
+        ] = events.as_slice()
+        else {
+            panic!("expected SelectionChange before ContextMenu, got {events:?}");
+        };
+        assert!(range.contains(&("start", PayloadValue::Number(0.0))));
+        assert!(range.contains(&("end", PayloadValue::Number(2.0))));
+    }
+
+    #[test]
+    fn selection_change_precedes_mouse_context_menu() {
+        assert_selection_before_context_menu(|surface, _| {
+            crate::input::context_menu(surface, 10.0, 10.0, Default::default())
+        });
+    }
+
+    #[test]
+    fn selection_change_precedes_keyboard_context_menu() {
+        assert_selection_before_context_menu(crate::input::show_context_menu);
+    }
+
     /// RichEdit notifications raised outside a window message (such as a TSF
     /// commit) wait on `NOTES_LATER`. Dispatching a keymap shortcut before
     /// that timer fires must flush the pending text and composition events
@@ -9880,6 +10657,23 @@ mod tests {
         blur(&view);
     }
     #[test]
+    fn accessible_characters_span_bitmap_words_and_keep_utf16_offsets() {
+        let mut units = vec![b'a' as u16; 63];
+        units.extend("👩🏽‍💻e\u{301}".encode_utf16());
+        units.extend([0xd800, b'z' as u16]);
+        let text = AccessibleText::new(units);
+        assert!(text.starts_character(63));
+        for at in 64..70 {
+            assert!(!text.starts_character(at));
+        }
+        assert!(text.starts_character(70));
+        assert!(!text.starts_character(71));
+        assert!(text.starts_character(72));
+        assert!(text.starts_character(73));
+        assert!(text.starts_character(74));
+    }
+
+    #[test]
     fn accessible_utf16_caches_and_invalidates() {
         let surface = Surface::new(Default::default());
         let view = NshView::new(7100, nsh_core::ViewKind::Input);
@@ -9894,7 +10688,14 @@ mod tests {
         value(&view, "hello\nworld", 0);
 
         let (u1, _) = accessible_utf16(&view).expect("plain utf16");
+        assert!(u1.continuations.get().is_none());
+        assert!(u1.starts_character(3));
+        let input = input_of(&view).unwrap();
+        input.with_editor(Editor::fail_next_get_text);
         let (u2, _) = accessible_utf16(&view).expect("cached plain utf16");
+        // Even reading the selection must leave the failure armed.
+        assert_eq!(input.with_editor(Editor::try_text_units), Some(None));
+        assert!(u2.continuations.get().unwrap().is_empty());
         assert!(Arc::ptr_eq(&u1, &u2));
         assert_eq!(String::from_utf16_lossy(&u1), "hello\nworld");
 
@@ -9902,6 +10703,7 @@ mod tests {
         value(&view, "updated", 0);
         let (u3, _) = accessible_utf16(&view).expect("updated plain utf16");
         assert!(!Arc::ptr_eq(&u1, &u3));
+        assert!(u3.continuations.get().is_none());
         assert_eq!(String::from_utf16_lossy(&u3), "updated");
 
         // Editor keyboard sink caches by Arc<str> pointer identity and ignores
@@ -10322,7 +11124,7 @@ mod tests {
             "editor mode switch must reset cached fallback length"
         );
         if let Some(alt_face) = alt {
-            input.with_editor(|e| e.set_range_face(1, 2, alt_face, false));
+            input.with_editor(|e| e.set_faces([(1, 2, alt_face, false)]));
             assert_eq!(selection_face_at(&input, 1), alt_face);
         }
         input.apply_fallback_faces();
@@ -10339,7 +11141,7 @@ mod tests {
         assert!(input.fallback_faces.borrow().is_empty());
         assert_eq!(input.fallback_len.get(), 0);
         if let Some(alt_face) = alt {
-            input.with_editor(|e| e.set_range_face(1, 2, alt_face, false));
+            input.with_editor(|e| e.set_faces([(1, 2, alt_face, false)]));
             assert_eq!(selection_face_at(&input, 1), alt_face);
         }
         input.apply_fallback_faces();
@@ -10380,7 +11182,7 @@ mod tests {
         // 1. `fonts_changed` in `draw()` reapplies fallback faces inside `drawing()`
         // without double-borrowing `self.editor`.
         if let Some(alt_face) = alt {
-            input.with_editor(|e| e.set_range_face(1, 2, alt_face, false));
+            input.with_editor(|e| e.set_faces([(1, 2, alt_face, false)]));
             assert_eq!(selection_face_at(&input, 1), alt_face);
         }
         input
@@ -10413,7 +11215,7 @@ mod tests {
         // 3. `scale_changed` in `draw()` reapplies fallback faces after resetting
         // default character formats at the new DPI scale.
         if let Some(alt_face) = alt {
-            input.with_editor(|e| e.set_range_face(1, 2, alt_face, false));
+            input.with_editor(|e| e.set_faces([(1, 2, alt_face, false)]));
             assert_eq!(selection_face_at(&input, 1), alt_face);
         }
         editor(&input).take_notes();
@@ -10476,7 +11278,7 @@ mod tests {
         // Ending composition must reapply fallback faces via `process()` because the
         // cache was cleared even though `font_generation` is already current.
         if let Some(alt_face) = alt {
-            input.with_editor(|e| e.set_range_face(1, 2, alt_face, false));
+            input.with_editor(|e| e.set_faces([(1, 2, alt_face, false)]));
         }
         input.with_editor(Editor::end_composition);
         process(&surface, &view, &input);
@@ -10558,7 +11360,7 @@ mod tests {
         assert!(input.is_composing());
         assert_eq!(input.text(), "anic");
         assert_eq!(input.composed_text().as_deref(), Some("ni"));
-        assert_eq!(input.committed_text(), "ac");
+        assert_eq!(input.committed_text(&input.units()), "ac");
         surface.take_events();
 
         assert!(key(&surface, &ctrl_v));
@@ -10584,7 +11386,7 @@ mod tests {
         assert!(input.is_composing());
         assert_eq!(input.text(), "anic");
         assert_eq!(input.composed_text().as_deref(), Some("ni"));
-        assert_eq!(input.committed_text(), "ac");
+        assert_eq!(input.committed_text(&input.units()), "ac");
 
         // Commit composition; pasting resumes normally.
         input.send(EM_SETSEL, 1, 3);
@@ -10692,7 +11494,7 @@ mod tests {
         assert!(input.is_composing());
         assert_eq!(input.text(), "anic");
         assert_eq!(input.composed_text().as_deref(), Some("ni"));
-        assert_eq!(input.committed_text(), "ac");
+        assert_eq!(input.committed_text(&input.units()), "ac");
         surface.take_events();
 
         assert!(!set_accessible_value(&surface, &view, "replaced"));
@@ -10700,7 +11502,7 @@ mod tests {
         assert!(input.is_composing());
         assert_eq!(input.text(), "anic");
         assert_eq!(input.composed_text().as_deref(), Some("ni"));
-        assert_eq!(input.committed_text(), "ac");
+        assert_eq!(input.committed_text(&input.units()), "ac");
 
         // Once composition ends, `SetValue` succeeds and reports the new text.
         input.send(EM_SETSEL, 1, 3);
@@ -10989,6 +11791,56 @@ mod tests {
         fn drop(&mut self) {
             TEST_CLIPBOARD.with(|slot| *slot.borrow_mut() = None);
         }
+    }
+
+    #[test]
+    fn copying_a_short_selection_does_not_read_the_document() {
+        let clip = TestClipboard::install();
+        let surface = Surface::new(Default::default());
+        let view = NshView::new(99, nsh_core::ViewKind::Input);
+        view.insert_before(&surface.root, None);
+        create(&surface, &view);
+        config(
+            &surface,
+            &view,
+            &InputConfig {
+                multiline: true,
+                ..Default::default()
+            },
+        );
+        set_focus(&surface, Some(&view));
+        let input = input_of(&view).unwrap();
+        let prefix = "abcdefghijklmnopqrs\r".repeat(3500);
+        let start = prefix.len() as u32;
+        input.with_editor(|e| {
+            assert!(e.try_set_text(&format!("{prefix}A😀\rBtail")));
+            assert!(e.set_selection_towards(start, start + 5, Some(true)));
+            e.fail_next_get_text();
+        });
+        let ctrl_c = KeyEvent {
+            vk: 0x43,
+            down: true,
+            repeat: false,
+            modifiers: Modifiers {
+                ctrl: true,
+                ..Default::default()
+            },
+            scan: 0,
+            extended: false,
+            sys: false,
+            translated: false,
+            time: None,
+        };
+        assert!(key(&surface, &ctrl_c));
+        assert_eq!(clip.text().as_deref(), Some("A😀\nB"));
+        let _ = context_menu_items(&surface, &view, &input);
+        assert!(
+            matches!(input.with_editor(Editor::try_text_units), Some(None)),
+            "Copy and its menu must leave the full-text read failure armed"
+        );
+        assert_eq!(input.selection(), (start, start + 5));
+        assert_eq!(input.with_editor(Editor::selects_backward), Some(true));
+        destroyed(&surface);
     }
 
     /// Regression for Windows windowless RichEdit OLE clipboard crashes:

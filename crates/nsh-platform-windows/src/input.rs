@@ -263,6 +263,10 @@ pub(crate) enum Cursor {
     Move,
     /// Not allowed.
     NotAllowed,
+    /// A magnifier with a plus.
+    ZoomIn,
+    /// A magnifier with a minus.
+    ZoomOut,
     /// Resize left and right.
     ResizeEw,
     /// Resize up and down.
@@ -334,6 +338,8 @@ pub(crate) struct Input {
     latch: RefCell<Option<(NshView, bool, f64)>>,
     /// The `onWheel` listener a scroll went to, which keeps the rest of it.
     wheel_listener: RefCell<WheelLatch<NshView>>,
+    /// Window of the wheel burst's origin, including one with no listener.
+    wheel_window: Cell<Option<NodeId>>,
     /// Views that track `HOVERED`.
     hover_tracked: RefCell<FxHashSet<NodeId>>,
     /// Views listening to mouse motion; other apps skip the extra hit test.
@@ -711,6 +717,7 @@ pub(crate) fn reset(surface: &Surface) {
     input.wheel.borrow_mut().take();
     input.latch.borrow_mut().take();
     input.wheel_listener.borrow_mut().clear();
+    input.wheel_window.set(None);
     input.hover_tracked.borrow_mut().clear();
     input.mouse_tracked.borrow_mut().clear();
     input.window_parts.borrow_mut().clear();
@@ -1329,8 +1336,8 @@ pub(crate) fn css_cursor(cursor: nsh_core::Cursor) -> Option<Cursor> {
         C::Grab => Cursor::Hand,
         C::Grabbing => Cursor::Move,
         C::NotAllowed => Cursor::NotAllowed,
-        // Nor zoom cursors.
-        C::ZoomIn | C::ZoomOut => Cursor::Crosshair,
+        C::ZoomIn => Cursor::ZoomIn,
+        C::ZoomOut => Cursor::ZoomOut,
         // Nor single-arrow or barred resize cursors: each resize cursor
         // shows its axis's double arrow.
         C::ColResize | C::EwResize | C::EResize | C::WResize => Cursor::ResizeEw,
@@ -1568,6 +1575,7 @@ pub(crate) fn show_context_menu_span(
 /// listens excepted: [`menu_area`]). True when a view
 /// heard it.
 pub(crate) fn show_context_menu(surface: &Rc<Surface>, view: &NshView) -> bool {
+    crate::text_input::flush_focused_in(surface, crate::app_window::window_of(surface, view));
     surface.chrome.context_area.take();
     let menu_area = menu_area(view);
     let app_menu = menu_area.is_some();
@@ -1627,6 +1635,7 @@ fn context_menu_for(
     modifiers: Modifiers,
     pointer_type: nsh_core::PointerType,
 ) -> bool {
+    crate::text_input::flush_focused_in(surface, surface.input_root().id());
     if crate::system::context_menu(surface, x, y) {
         return true;
     }
@@ -2086,6 +2095,12 @@ fn wheel_event(surface: &Rc<Surface>, event: &WheelEvent) -> bool {
     let (x, y) = (event.x, event.y);
     let moved = event.dx != 0.0 || event.dy != 0.0;
     let input = &surface.input;
+    let root = surface.input_root();
+    if moved && input.wheel_window.replace(Some(root.id())) != Some(root.id()) {
+        // The pointer slop for notches is in this window's coordinates.
+        input.wheel_listener.borrow_mut().clear();
+        input.latch.borrow_mut().take();
+    }
     let time = event.time * 1000.0;
     // The axis the scroll views take it on: Shift turns a mouse's vertical
     // notches horizontal (`wheel`), and the latch is kept on that axis.
@@ -2115,7 +2130,6 @@ fn wheel_event(surface: &Rc<Surface>, event: &WheelEvent) -> bool {
     if raw_wheel(surface, event) {
         return true;
     }
-    let root = surface.input_root();
     input.last.set(Some((root.id(), x, y)));
     if !moved {
         return false;
@@ -2165,8 +2179,36 @@ fn wheel_event(surface: &Rc<Surface>, event: &WheelEvent) -> bool {
     takes
 }
 
+/// A drawn alert or action sheet interrupts the wheel gesture in its
+/// window. End it now, even if no more steps arrive before dismissal.
+pub(crate) fn interrupt_wheel(surface: &Rc<Surface>, window: NodeId) {
+    let Some(root) = root_view(surface, window) else {
+        return;
+    };
+    let input = &surface.input;
+    let covered = |view: &NshView| view.is_under(&root);
+    if input.wheel_window.get() == Some(window) {
+        input.wheel_window.set(None);
+        input.wheel_listener.borrow_mut().clear();
+        input.latch.borrow_mut().take();
+    }
+    // Release the borrows before settling: ending a gesture can scroll
+    // the view and deliver events. The idle timers see no gesture left.
+    let wheel = input.wheel.borrow_mut().take_if(|w| covered(&w.view));
+    let zoom = input.zoom.borrow_mut().take_if(|(t, _)| covered(&t.view));
+    if let Some(wheel) = wheel {
+        settle_wheel(surface, &wheel);
+    }
+    if let Some((t, _)) = zoom {
+        transform_end(surface, &t);
+    }
+}
+
 /// A wheel event from the window.
 pub(crate) fn wheel(surface: &Rc<Surface>, event: WheelEvent) {
+    if crate::system::dialog_shown(surface) {
+        return;
+    }
     let (x, y) = (event.x, event.y);
     if wheel_event(surface, &event) {
         return;
@@ -2433,8 +2475,19 @@ struct Hit {
 }
 
 /// Finds the nearest mounted destination, bounded by the native modal root.
-pub(crate) fn file_drop_target(surface: &Surface, x: f32, y: f32) -> Option<NshView> {
-    let mut view = pick(&surface.input_root(), x, y, false)?.view;
+pub(crate) fn file_drop_target(
+    surface: &Surface,
+    window: NodeId,
+    x: f32,
+    y: f32,
+) -> Option<NshView> {
+    // Drawn alerts and action sheets are hosted items, skipped by this pick.
+    // OLE can call back during another window's dispatch, so use the
+    // destination's own window for both the modal check and the hit test.
+    if crate::system::dialog_shown_in(surface, window) {
+        return None;
+    }
+    let mut view = pick(&root_view(surface, window)?, x, y, false)?.view;
     loop {
         if view.state().events.contains(EventKind::FileDrop) {
             return Some(view);
@@ -5443,6 +5496,38 @@ mod tests {
         );
     }
 
+    /// Tab goes through a horizontal scroll view laid out right to left
+    /// (`ViewProps::right_to_left`) from its right.
+    #[test]
+    fn tab_goes_through_a_right_to_left_scroll_view_from_its_right() {
+        let surface = Surface::new(nsh_core::platform::Environment::default());
+        surface.root.state_mut().frame = rect(0.0, 0.0, 400.0, 400.0);
+        let row = view(
+            &surface.root,
+            2,
+            ViewKind::Scroll,
+            rect(0.0, 0.0, 300.0, 40.0),
+        );
+        row.state_mut().scroll.as_mut().unwrap().horizontal = true;
+        for (id, x) in [(4, 200.0), (6, 100.0), (8, 0.0)] {
+            let stop = view(&row, id, ViewKind::View, rect(x, 0.0, 100.0, 40.0));
+            stop.state_mut().events.set(EventKind::Press, true);
+        }
+        let stops = || {
+            let mut stops = Vec::new();
+            collect_stops(&surface.root, None, &mut stops);
+            stops
+                .iter()
+                .map(|stop| match stop {
+                    TabStop::View(v) | TabStop::Link(v, _) => v.id(),
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(stops(), [8, 6, 4]);
+        row.state_mut().props.right_to_left = true;
+        assert_eq!(stops(), [4, 6, 8]);
+    }
+
     #[test]
     fn a_click_on_an_input_presses_only_the_input() {
         let surface = Surface::new(nsh_core::platform::Environment::default());
@@ -6067,6 +6152,8 @@ mod tests {
         assert_eq!(css_cursor(C::NwseResize), Some(Cursor::ResizeNwse));
         assert_eq!(css_cursor(C::NeswResize), Some(Cursor::ResizeNesw));
         assert_eq!(css_cursor(C::VerticalText), Some(Cursor::VerticalText));
+        assert_eq!(css_cursor(C::ZoomIn), Some(Cursor::ZoomIn));
+        assert_eq!(css_cursor(C::ZoomOut), Some(Cursor::ZoomOut));
     }
 
     #[test]
@@ -7604,6 +7691,212 @@ mod tests {
             vec![(80, EventKind::MouseLeave)],
             "real WM_MOUSELEAVE of window 8 must emit MouseLeave"
         );
+    }
+
+    fn show_wheel_dialog(surface: &Rc<Surface>, window: NodeId, id: u32, sheet: bool) {
+        crate::system::show_dialog(
+            surface,
+            window,
+            &nsh_core::AlertDialogRequest {
+                id,
+                title: Some("Confirm changes".into()),
+                message: Some("Choose an action to continue.".into()),
+                buttons: vec![nsh_core::DialogButton {
+                    text: "Cancel".into(),
+                    style: nsh_core::DialogButtonStyle::Cancel,
+                }],
+                cancelable: true,
+                sheet,
+                input: None,
+            },
+        );
+        assert!(crate::system::dialog_shown_in(surface, window));
+    }
+
+    fn wheel_at(surface: &Rc<Surface>, x: f32, time: f64, precise: bool, ctrl: bool) {
+        wheel(
+            surface,
+            WheelEvent {
+                x,
+                y: 20.,
+                dx: 0.,
+                dy: if precise { 12. } else { 48. },
+                precise,
+                time,
+                modifiers: Modifiers {
+                    ctrl,
+                    ..Default::default()
+                },
+            },
+        );
+    }
+
+    #[test]
+    fn a_dialog_ends_the_covered_scroll_and_the_next_step_picks_again() {
+        let app = crate::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        let mut env = surface.environment.get();
+        env.reduce_motion = true;
+        surface.environment.set(env);
+        surface.root.state_mut().frame = rect(0., 0., 400., 300.);
+        let left = view(&surface.root, 2, ViewKind::Scroll, rect(0., 0., 100., 100.));
+        let right = view(
+            &surface.root,
+            3,
+            ViewKind::Scroll,
+            rect(100., 0., 100., 100.),
+        );
+        let edge = view(
+            &surface.root,
+            4,
+            ViewKind::Scroll,
+            rect(108., 0., 100., 100.),
+        );
+        for v in [&left, &right, &edge] {
+            crate::scroll::content(surface, v, nsh_core::Size::new(Points(100.), Points(600.)));
+            v.state_mut().events.set(EventKind::ScrollDragEnd, true);
+        }
+        let offset = |v: &NshView| v.state().scroll.as_ref().unwrap().y.0;
+        surface.record_events();
+        for (precise, time) in [(false, 1.), (true, 2.)] {
+            let before = offset(&left);
+            wheel_at(surface, 99., time, precise, false);
+            let at = offset(&left);
+            assert!(at > before);
+            let other = offset(&right);
+            surface.take_events();
+            show_wheel_dialog(surface, ROOT_ID, 42, precise);
+            wheel_at(surface, 99., time + 0.01, precise, false);
+            assert_eq!(offset(&left), at, "covered scroll, precise={precise}");
+            assert!(surface.input.latch.borrow().is_none());
+            assert!(surface.input.wheel.borrow().is_none());
+            if precise {
+                assert_eq!(
+                    surface
+                        .take_events()
+                        .iter()
+                        .filter(|(id, kind, _)| *id == 2 && *kind == EventKind::ScrollDragEnd)
+                        .count(),
+                    1
+                );
+            }
+            crate::system::command(surface, ROOT_ID, &nsh_core::Command::CloseDialog(42));
+            // Still within the same burst and the pointer slop.
+            wheel_at(surface, 101., time + 0.02, precise, false);
+            assert_eq!(offset(&left), at);
+            assert!(offset(&right) > other);
+            // Eight points from the new origin, ten from the old one.
+            // The next notch must stay with the new target.
+            let resumed = offset(&right);
+            wheel_at(surface, 109., time + 0.03, precise, false);
+            assert!(offset(&right) > resumed);
+            assert_eq!(offset(&edge), 0.);
+            wheel_input(surface, 0., 0., 0., 0., 0., WheelInput::Stop);
+        }
+    }
+
+    #[test]
+    fn a_sheet_ends_ctrl_wheel_zoom_once_in_its_own_window() {
+        let app = crate::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        crate::app_window::tests::open_test_window(surface, 7, None);
+        let root = crate::app_window::root_view(surface, 7).unwrap();
+        root.state_mut().frame = rect(0., 0., 400., 300.);
+        let zoom = view(&root, 70, ViewKind::View, rect(0., 0., 200., 100.));
+        for kind in [EventKind::PinchStart, EventKind::Pinch, EventKind::PinchEnd] {
+            zoom.state_mut().events.set(kind, true);
+        }
+        surface.record_events();
+        let send = |time| {
+            let _window = crate::app_window::enter(surface, 7).unwrap();
+            wheel_at(surface, 20., time, false, true);
+        };
+        let events = || {
+            surface
+                .take_events()
+                .into_iter()
+                .filter(|(id, _, _)| *id == 70)
+                .map(|(_, kind, _)| kind)
+                .collect::<Vec<_>>()
+        };
+        send(1.);
+        assert_eq!(events(), [EventKind::PinchStart]);
+        let first_scale = surface.input.zoom.borrow().as_ref().unwrap().0.scale;
+        show_wheel_dialog(surface, ROOT_ID, 41, false);
+        send(1.01);
+        assert!(events().is_empty());
+        assert_ne!(
+            surface.input.zoom.borrow().as_ref().unwrap().0.scale,
+            first_scale
+        );
+        show_wheel_dialog(surface, 7, 42, true);
+        send(1.02);
+        assert_eq!(events(), [EventKind::PinchEnd]);
+        assert!(surface.input.zoom.borrow().is_none());
+        crate::system::command(surface, 7, &nsh_core::Command::CloseDialog(42));
+        send(1.03);
+        assert_eq!(events(), [EventKind::PinchStart]);
+        assert_eq!(
+            surface.input.zoom.borrow().as_ref().unwrap().0.scale,
+            first_scale
+        );
+        crate::system::command(surface, ROOT_ID, &nsh_core::Command::CloseDialog(41));
+        crate::app_window::close_all(surface);
+    }
+
+    #[test]
+    fn a_nested_main_window_wheel_cannot_reach_a_secondary_window() {
+        use windows::Win32::{
+            Foundation::{LPARAM, POINT, WPARAM},
+            Graphics::Gdi::ClientToScreen,
+            UI::WindowsAndMessaging::{SendMessageW, WM_MOUSEHWHEEL, WM_MOUSEWHEEL},
+        };
+        let app = crate::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        crate::app_window::tests::open_test_window(surface, 7, None);
+        let root = crate::app_window::root_view(surface, 7).unwrap();
+        for (parent, id) in [(&surface.root, 2), (&root, 70)] {
+            parent.state_mut().frame = rect(0., 0., 400., 300.);
+            view(parent, id, ViewKind::View, rect(0., 0., 200., 100.))
+                .state_mut()
+                .events
+                .set(EventKind::Wheel, true);
+        }
+        surface.record_events();
+        let heard = || {
+            surface
+                .take_events()
+                .into_iter()
+                .filter(|(_, kind, _)| *kind == EventKind::Wheel)
+                .map(|(id, _, _)| id)
+                .collect::<Vec<_>>()
+        };
+        wheel_at(surface, 20., 1., false, false);
+        assert_eq!(heard(), [2]);
+        show_wheel_dialog(surface, ROOT_ID, 42, false);
+        wheel_at(surface, 20., 1.01, false, false);
+        assert!(heard().is_empty());
+        {
+            let _other = crate::app_window::enter(surface, 7).unwrap();
+            wheel_at(surface, 20., 1.02, false, false);
+            assert_eq!(heard(), [70]);
+            // SAFETY: wheel messages to this test's own window.
+            let send = || unsafe {
+                let mut p = POINT { x: 20, y: 20 };
+                assert!(ClientToScreen(app.hwnd(), &mut p).as_bool());
+                let at = LPARAM((p.x as u16 as usize | (p.y as u16 as usize) << 16) as isize);
+                for msg in [WM_MOUSEWHEEL, WM_MOUSEHWHEEL] {
+                    SendMessageW(app.hwnd(), msg, Some(WPARAM(120 << 16)), Some(at));
+                }
+            };
+            send();
+            assert!(heard().is_empty());
+            crate::system::command(surface, ROOT_ID, &nsh_core::Command::CloseDialog(42));
+            send();
+            assert_eq!(heard(), [2, 2]);
+            assert_eq!(surface.input_root().id(), 7);
+        }
+        crate::app_window::close_all(surface);
     }
 
     #[test]
