@@ -1761,6 +1761,9 @@ pub(super) fn measure_text<M: TextEngine>(
         let size = match cache.get(cx.layout_hash, typed) {
             Some(size) => {
                 cache.hits += 1;
+                if typed.is_none() {
+                    cx.whole = size.width.0;
+                }
                 size
             }
             None => {
