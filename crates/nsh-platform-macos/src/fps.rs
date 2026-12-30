@@ -155,21 +155,8 @@ define_class!(
                 && point.x < frame.origin.x + frame.size.width
                 && point.y >= frame.origin.y
                 && point.y < frame.origin.y + frame.size.height;
-            if !inside || self.isHidden() {
-                return None;
-            }
-            // The agent targets app content even where the monitor draws.
-            // Direct hit tests (including the inactive web view probe) run
-            // under scripted(); posted mouse events become currentEvent.
-            #[cfg(feature = "dev")]
-            if crate::view::scripted_type().is_some()
-                || objc2_app_kit::NSApplication::sharedApplication(self.mtm())
-                    .currentEvent()
-                    .is_some_and(|event| crate::synth::from_agent(&event))
-            {
-                return None;
-            }
-            Some(Retained::into_super(self.retain()))
+            (inside && !self.isHidden() && !for_agent(self.mtm()))
+                .then(|| Retained::into_super(self.retain()))
         }
 
         /// A click in a window that is not key acts at once.
@@ -193,6 +180,24 @@ define_class!(
         }
     }
 );
+
+/// Whether the hit test is for the test agent's mouse, which aims at the
+/// app's content even where the panel covers it. A direct hit test (the
+/// inactive web view's) runs under `scripted()`; a posted mouse event is the
+/// application's current event.
+#[cfg(feature = "dev")]
+fn for_agent(mtm: MainThreadMarker) -> bool {
+    crate::view::scripted_type().is_some()
+        || objc2_app_kit::NSApplication::sharedApplication(mtm)
+            .currentEvent()
+            .is_some_and(|event| crate::synth::from_agent(&event))
+}
+
+/// No test drives an app without the development support.
+#[cfg(not(feature = "dev"))]
+fn for_agent(_: MainThreadMarker) -> bool {
+    false
+}
 
 /// Attaches any active HUD belonging to `surface` once a new `<Window>` opens.
 pub(crate) fn attach_for_surface(surface: &Surface) {
