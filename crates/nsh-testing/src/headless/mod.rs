@@ -6348,6 +6348,41 @@ mod tests {
         assert_eq!(hidden(&app), px(56.0));
     }
 
+    /// A page whose room above its content grows from 40 to 60 points as it
+    /// passes 100.
+    #[component]
+    fn GrowingRoom() -> impl IntoElement {
+        let above = signal(40.0_f32);
+        scroll()
+            .test_id("page")
+            .flex_1()
+            .content_inset(move || nsh_core::EdgeInsets {
+                top: px(above.get()),
+                ..Default::default()
+            })
+            .on_scroll(move |e: &ScrollEvent| {
+                if e.offset.y > px(100.0) {
+                    above.set(60.0);
+                }
+            })
+            .child(view().h(px(5000.0)))
+    }
+
+    #[test]
+    fn a_drag_goes_on_from_where_a_new_content_inset_put_the_page() {
+        // UIKit keeps the offset. Android's content moves down by 20, and
+        // stays under the finger from there.
+        for (os, to) in [(Os::Ios, 190.0), (Os::Android, 170.0)] {
+            let mut config = EngineConfig::new(crate::windowed_root::<GrowingRoom>());
+            config.environment.os = os;
+            let mut app = Headless::start(config).unwrap();
+            app.first_render().unwrap();
+            let up = point(px(0.0), px(-240.0));
+            app.drag("id:page", up, DragOptions::default()).unwrap();
+            assert_eq!(offset(&app, "id:page"), px(to), "{os:?}");
+        }
+    }
+
     /// Rows whose app moves the list 1000 points on as it passes 100 and
     /// 3000, as a chat does when older messages land above.
     #[component]
