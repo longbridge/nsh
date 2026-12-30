@@ -4431,6 +4431,8 @@ mod tests {
         taken: f32,
         /// The scroll view is this tall instead, in the middle of the window.
         short: Option<f32>,
+        /// Such a scroll view starts here instead, down the window.
+        start: Option<f32>,
     }
 
     impl Page {
@@ -4462,7 +4464,8 @@ mod tests {
 
         /// Where the scroll view starts, down the window.
         fn top(&self) -> f32 {
-            self.short.map_or(0.0, |short| (640.0 - short) / 2.0)
+            let middle = self.short.map_or(0.0, |short| (640.0 - short) / 2.0);
+            self.start.unwrap_or(middle)
         }
 
         /// How far it scrolls at most.
@@ -4932,6 +4935,22 @@ mod tests {
             // Two pages on and back, a page a scroll.
             assert_eq!(press(length * 2.0, 0.0), (first, 3), "{length}");
             assert_eq!(press(length - 40.0, length * 2.0), (last, 3), "{length}");
+        }
+        // At the window's top and bottom, where a finger that stays clear of
+        // the window's edge has no room for half a page: the wheel does.
+        for (start, target, offset, pressed) in
+            [(0.0, 210.0, 0.0, 20.0), (430.0, 380.0, 420.0, 620.0)]
+        {
+            let page = Page {
+                offset: Mutex::new(offset),
+                target,
+                mouse: true,
+                goes_back: true,
+                short: Some(210.0),
+                start: Some(start),
+                ..Page::default()
+            };
+            assert_eq!(press_snapping(None, page), (Some(pressed), 2), "{start}");
         }
     }
 
