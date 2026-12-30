@@ -887,6 +887,21 @@ fn a_scroll_view_goes_where_the_app_scrolls_it() {
     }
 }
 
+/// Nor by a plain resize in its turn.
+#[test]
+fn a_scroll_of_the_apps_wins_over_a_resize() {
+    for culling in [false, true] {
+        let mut page = ZoomedPage::new(culling, 3000.0);
+        let (x, y, animated) = (px(0.0), px(700.0), false);
+        let command = Command::ScrollTo { x, y, animated };
+        page.c.apply(Op::Command { id: 2, command }).unwrap();
+        page.c.set_viewport(size_pt(250.0, 480.0));
+        let batch = page.c.commit().unwrap();
+        page.apply(&batch);
+        assert_eq!(page.y, 700.0, "{culling} {:?}", page.sent);
+    }
+}
+
 /// A view the user flung to its end, whose layout did not change since, ends
 /// up at its end.
 #[test]
