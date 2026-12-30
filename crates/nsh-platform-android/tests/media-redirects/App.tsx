@@ -14,6 +14,7 @@ const videos = [
   "to-host-refused",
   "to-once",
   "there-and-back",
+  "ticket",
   "granted-direct",
   "granted-to-refused",
   // Servers that refuse the requests NSH makes first, or do not answer them.

@@ -61,6 +61,8 @@ EXPECTED = {
     "video/to-once": "played",
     # Through another host, which redirects back to where a cookie then lets it in.
     "video/there-and-back": "sought in 60",
+    # To a new URL of the same host each time, which redirects to another host once.
+    "video/ticket": "sought in 60",
     # On a host that is granted in part, where NSH asks first.
     "video/granted-direct": "sought in 60",
     "video/granted-cookie": "sought in 60",
@@ -100,7 +102,7 @@ class Media(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Length", "0")
         self.end_headers()
 
-    def body(self, data, kind="audio/mpeg"):
+    def body(self, data, kind="audio/mpeg", sent=None):
         start, end = 0, len(data) - 1
         ranged = re.fullmatch(r"bytes=(\d+)-(\d*)", self.headers.get("Range", ""))
         if ranged:
@@ -114,9 +116,10 @@ class Media(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Range", f"bytes {start}-{end}/{len(data)}")
         self.end_headers()
         try:
-            self.wfile.write(data[start : end + 1])
+            self.wfile.write(data[start : end + 1][:sent])
         except OSError:
             pass  # The player is gone.
+        self.close_connection |= sent is not None
 
     def do_GET(self):
         host = self.headers["Host"].split(":")[0]
@@ -146,9 +149,17 @@ class Media(http.server.BaseHTTPRequestHandler):
             self.redirect(f"http://localhost:{PORT}/granted/back", cookie=True)
         elif name == "back":
             self.redirect(f"http://127.0.0.1:{PORT}/video/there-and-back")
+        elif name == "ticket":
+            self.redirect(f"ticket-{asked[self.path]}")
+        elif name.startswith("ticket-") and first:
+            self.redirect(f"http://0.0.0.0:{PORT}/host.mp3")
         elif name == "cookie":
             self.redirect("needs-cookie", cookie=True)
-        elif (name == "once" and not first) or (name == "needs-cookie" and "seen=1" not in self.headers.get("Cookie", "")):
+        elif (
+            (name == "once" and not first)
+            or name.startswith("ticket-")
+            or (name == "needs-cookie" and "seen=1" not in self.headers.get("Cookie", ""))
+        ):
             self.send_response(403)
             self.send_header("Content-Length", "0")
             self.end_headers()
@@ -159,6 +170,9 @@ class Media(http.server.BaseHTTPRequestHandler):
         elif name == "late-refused" and not first:
             # Redirected from the second request on.
             self.redirect(f"http://localhost:{PORT}/refused-late")
+        elif name == "late-refused":
+            # Not to its end, or the player may ask only once.
+            self.body(SOUND, sent=len(SOUND) // 4)
         elif (name == "no-range" and self.headers.get("Range") == PROBE) or (
             name == "refuses-two" and asked[self.path] <= 2
         ):

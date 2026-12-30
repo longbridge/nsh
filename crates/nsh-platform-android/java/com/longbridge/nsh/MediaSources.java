@@ -188,8 +188,9 @@ final class MediaSources {
             String next = Native.mediaRedirect(handle, url, location);
             if (next == null) throw new IOException("redirect to " + location + " is not granted");
             url = next;
-            // Not asked here, as it may answer only once. If it redirects again the player fails, and this goes on.
-            if (!playlist(uri) && Native.grantsHost(handle, url)) return url;
+            // Not asked here, as it may answer only once, unless the player went there itself before it failed. If it
+            // redirects again the player fails, and this goes on.
+            if (!playlist(uri) && !sameHost(from, url) && Native.grantsHost(handle, url)) return url;
         }
     }
 
@@ -254,6 +255,13 @@ final class MediaSources {
         }
         running(null);
         if (!read) c.disconnect();
+    }
+
+    /** Whether the player follows a redirect from {@code a} to {@code b} itself ({@code MediaHTTPConnection}). */
+    private static boolean sameHost(String a, String b) throws IOException {
+        URL from = new URL(a);
+        URL to = new URL(b);
+        return from.getProtocol().equals(to.getProtocol()) && from.getHost().equals(to.getHost());
     }
 
     private static boolean redirects(int code) {
