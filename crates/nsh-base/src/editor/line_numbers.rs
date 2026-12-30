@@ -12,9 +12,10 @@ use std::{
 use nsh_core::{
     element::{
         Arg, Callback, IntoProp, JsHost, JsIn, JsKind, JsOwned, JsValue, PropError, Reactive,
-        TsTypes, measure_text,
+        TsTypes, measure_text_in_locale, shaping_locale,
     },
     geometry::{Points, px},
+    platform::Locale,
     prelude::*,
 };
 
@@ -186,7 +187,7 @@ impl LineNumbers {
             let (function, settled) = (function.get(), settled.get());
             let st = ed.st.borrow();
             let mut ruler = ruler.borrow_mut();
-            ruler.set_font(st.font.css());
+            ruler.set_font(st.font.css(), shaping_locale());
             let lines = st.buffer.line_count().max(1);
             let two_digits = ruler.zero * 2.0;
             let width = texts.with(|texts| match texts {
@@ -229,6 +230,7 @@ struct Widest {
     function: u32,
     lines: usize,
     css: String,
+    language: Option<Locale>,
     zero: Points,
     width: Points,
 }
@@ -247,7 +249,8 @@ impl Widest {
             self.texts.get(line).is_none_or(|before| before == text)
         };
         let as_before = self.function == function && self.lines == lines && texts.iter().all(same);
-        let font = self.css == ruler.css && self.zero == ruler.zero;
+        let font =
+            self.css == ruler.css && self.language == ruler.language && self.zero == ruler.zero;
         let now = texts.values().map(|text| ruler.width(text));
         let now = now.fold(px(0.0), Points::max);
         self.width = if font && (as_before || !settled) {
@@ -256,6 +259,7 @@ impl Widest {
             now
         };
         self.css.clone_from(&ruler.css);
+        self.language = ruler.language;
         self.zero = ruler.zero;
         if settled {
             self.function = function;
@@ -270,6 +274,9 @@ impl Widest {
 #[derive(Default)]
 struct Ruler {
     css: String,
+    /// The app's language the texts are drawn in, which sets how wide CJK
+    /// marks are; `None` until a font is set.
+    language: Option<Locale>,
     /// The width of a digit.
     zero: Points,
     /// The font is monospaced: its texts are as wide as their characters
@@ -283,11 +290,11 @@ impl Ruler {
     /// The most texts `measured` holds.
     const MEASURED: usize = 4096;
 
-    /// The texts are measured in `css` from now on. The digit is measured
+    /// The texts are measured in `css` and `language` from now on. The digit is measured
     /// each time: a font registered late gives the same `css` other widths.
-    fn set_font(&mut self, css: String) {
+    fn set_font(&mut self, css: String, language: Locale) {
         let zero = text_width(&css, "0");
-        if self.css == css && self.zero == zero {
+        if self.css == css && self.language == Some(language) && self.zero == zero {
             return;
         }
         self.zero = zero;
@@ -295,6 +302,7 @@ impl Ruler {
         self.monospaced = same("i") && same("W");
         self.measured.clear();
         self.css = css;
+        self.language = Some(language);
     }
 
     fn width(&mut self, text: &SharedString) -> Points {
@@ -308,7 +316,7 @@ impl Ruler {
         if self.measured.len() >= Self::MEASURED {
             self.measured.clear();
         }
-        let width = measure_text(&self.css, text);
+        let width = measure_text_in_locale(&self.css, text);
         self.measured.insert(text.clone(), width);
         width
     }

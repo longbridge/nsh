@@ -40,12 +40,7 @@ fn EditorCaretHarness(props: EditorCaretProps) -> impl IntoElement {
         .child(ed)
 }
 
-fn coretext_advance(
-    text: &str,
-    font_family: Option<&str>,
-    font_size: f32,
-    locale: Locale,
-) -> f32 {
+fn coretext_advance(text: &str, font_family: Option<&str>, font_size: f32, locale: Locale) -> f32 {
     let engine = CoreTextEngine::default();
     let mut t = AttributedText {
         no_wrap: true,
@@ -180,5 +175,10 @@ fn editor_caret_updates_when_app_locale_changes_at_runtime() {
     assert!(
         en_caret - zh_caret > 10.0,
         "caret must update across locale switch (en={en_caret:.2}, zh={zh_caret:.2})"
+    );
+    let started = editor_end_caret(sample, None, 13.0, zh);
+    assert!(
+        (zh_caret - started).abs() <= 0.1,
+        "switched to zh {zh_caret:.2} != started in zh {started:.2}"
     );
 }
