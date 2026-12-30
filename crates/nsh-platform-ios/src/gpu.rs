@@ -375,8 +375,6 @@ fn send_events(control: &EngineControl, events: Vec<(NodeId, EventKind, EventPay
 
 impl Drop for SurfaceGpu {
     fn drop(&mut self) {
-        // The link retains its target; invalidating breaks the cycle.
-        self.link.invalidate();
         for state in self.shown.values() {
             state.layer.removeFromSuperlayer();
         }
