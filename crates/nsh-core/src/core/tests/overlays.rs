@@ -288,6 +288,7 @@ fn menu_and_tray_icons_load_what_the_check_granted() {
                 items: vec![action("https://evil.example/b.png")],
                 icon: icon("https://evil.example/c.png"),
                 symbol: None,
+                subtitle: None,
                 inline: false,
             },
         ]

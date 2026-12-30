@@ -3584,6 +3584,7 @@ fn menus_reach_the_platform_and_call_back() {
             ],
             icon: None,
             symbol: None,
+            subtitle: None,
             inline: false,
         }]
     );

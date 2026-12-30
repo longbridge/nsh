@@ -1099,6 +1099,7 @@ mod tests {
                 items: vec![action(8, "Inner")],
                 icon: None,
                 symbol: None,
+                subtitle: None,
                 inline: false,
             },
         ]

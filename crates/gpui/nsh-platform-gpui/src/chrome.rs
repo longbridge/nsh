@@ -1601,6 +1601,7 @@ fn default_mac_menu(title: &str) -> Arc<[MenuItem]> {
         items,
         icon: None,
         symbol: None,
+        subtitle: None,
         inline: false,
     };
     vec![
@@ -2084,6 +2085,7 @@ mod tests {
                 ],
                 icon: None,
                 symbol: None,
+                subtitle: None,
                 inline: false,
             }]
             .into(),

@@ -1694,6 +1694,7 @@ mod tests {
                     items: Vec::new(),
                     icon: None,
                     symbol: None,
+                    subtitle: None,
                     inline: false,
                 }]
                 .into(),
@@ -1785,6 +1786,7 @@ mod tests {
                     items: Vec::new(),
                     icon: None,
                     symbol: None,
+                    subtitle: None,
                     inline: false,
                 }]
                 .into(),

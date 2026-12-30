@@ -1586,6 +1586,7 @@ mod tests {
                 items: Vec::new(),
                 icon: Some(source),
                 symbol: None,
+                subtitle: None,
                 inline: false,
             },
         ];

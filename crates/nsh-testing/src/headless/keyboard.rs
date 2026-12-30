@@ -1314,6 +1314,7 @@ fn with_role_shortcuts(items: Vec<MenuItem>, mac: bool) -> Vec<MenuItem> {
                 items,
                 icon,
                 symbol,
+                subtitle,
                 inline,
             } => MenuItem::Submenu {
                 label,
@@ -1321,6 +1322,7 @@ fn with_role_shortcuts(items: Vec<MenuItem>, mac: bool) -> Vec<MenuItem> {
                 items: with_role_shortcuts(items, mac),
                 icon,
                 symbol,
+                subtitle,
                 inline,
             },
             other => other,

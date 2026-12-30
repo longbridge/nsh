@@ -2253,13 +2253,7 @@ fn build_menu(
                 if let Some(checked) = action.checked {
                     ns.setState(if checked { 1 } else { 0 });
                 }
-                // `NSMenuItem.subtitle` is macOS 14.4's; earlier systems
-                // show the label alone.
-                if let Some(subtitle) = &action.subtitle
-                    && ns.respondsToSelector(sel!(setSubtitle:))
-                {
-                    ns.setSubtitle(Some(&NSString::from_str(subtitle)));
-                }
+                set_subtitle(&ns, action.subtitle.as_deref());
                 set_icon(
                     surface,
                     &ns,
@@ -2276,11 +2270,13 @@ fn build_menu(
                 items,
                 icon,
                 symbol,
+                subtitle,
                 ..
             } => {
                 // Inline sections are expanded in the core / nsh-js before
                 // any menu reaches the desktops.
                 let ns = holder(surface, label, *enabled, items, loads, dispatch);
+                set_subtitle(&ns, subtitle.as_deref());
                 set_icon(surface, &ns, icon.as_ref(), symbol.as_deref(), loads);
                 menu.addItem(&ns);
                 last_separator = false;
@@ -2288,6 +2284,16 @@ fn build_menu(
         }
     }
     menu
+}
+
+/// The second line of `item`. `NSMenuItem.subtitle` is macOS 14.4's;
+/// earlier systems show the label alone.
+fn set_subtitle(item: &NSMenuItem, subtitle: Option<&str>) {
+    if let Some(subtitle) = subtitle
+        && item.respondsToSelector(sel!(setSubtitle:))
+    {
+        item.setSubtitle(Some(&NSString::from_str(subtitle)));
+    }
 }
 
 /// An item holding a submenu of `items`.
@@ -2772,6 +2778,7 @@ mod tests {
             items: vec![role(MenuRole::About), hide, role(MenuRole::Quit)],
             icon: None,
             symbol: None,
+            subtitle: None,
             inline: false,
         };
         let mut bar = nsh_core::desktop::menu_bar(&[app], true);
