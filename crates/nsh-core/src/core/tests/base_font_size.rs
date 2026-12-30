@@ -146,7 +146,7 @@ fn Painted() -> impl IntoElement {
         .w(px(40.0))
         .h(rems(1.0))
         .bg(move || rgb(if on.get() { 0xff0000 } else { 0x0000ff }))
-        .opacity(move || if on.get() { 0.5 } else { 1.0 })
+        .opacity(move || if on.get() { 0.5_f32 } else { 1.0 })
         .translate_x(move || px(if on.get() { 6.0 } else { 2.0 }))
 }
 
@@ -175,7 +175,7 @@ fn what_a_binding_painted_stays_when_the_size_changes() {
 
 #[test]
 fn inline_rem_follows_beside_a_current_color_and_in_capitals() {
-    use StyleValue::{Number, Str};
+    use StyleValue::Str;
     let mut c = core();
     views(&mut c, &[(2, ROOT_ID, ""), (3, ROOT_ID, "")]);
     let rem = Str("0 1rem 2rem currentColor");
