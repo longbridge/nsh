@@ -822,7 +822,8 @@ finger rather than the mouse or a pen (whose `id`s are their own too).
 A cursor the system has no name for (the pointer a remote screen sends, a brush) is a handle the component makes
 (`CreateIconIndirect`) and sets with `ComponentContext::set_cursor`: it shows wherever the component hits, in place of
 what `cursor` names, at once even under a mouse that does not move, until the component sets another one or `None`.
-The component keeps the handle alive until then, or until it is dropped. It works from any thread:
+The component keeps the handle alive until then, or until it is dropped. It works from any thread; once the component
+is replaced or its view goes, a context it kept sets nothing:
 
 ```rust
 use nsh_platform_windows::windows::Win32::UI::WindowsAndMessaging::{DestroyCursor, HCURSOR};

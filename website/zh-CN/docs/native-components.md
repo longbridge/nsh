@@ -756,7 +756,7 @@ impl NativeComponent for ImageView {
 
 手指也会送给 `pointer`，每个触点有自己的 `id`，组件因此能分清捏合手势里的各个手指；`touch` 表示这是手指，而不是鼠标或触控笔（它们也有各自的 `id`）。
 
-系统没有名字的光标（远程屏幕发来的指针、画笔）由组件自己创建句柄（`CreateIconIndirect`），再用 `ComponentContext::set_cursor` 设置：在组件命中的地方显示它，取代 `cursor` 给出的光标名；即使鼠标停着不动也会立即显示，直到组件设置另一个句柄或 `None`。组件要让句柄一直有效，直到那时或组件被销毁。可在任意线程调用：
+系统没有名字的光标（远程屏幕发来的指针、画笔）由组件自己创建句柄（`CreateIconIndirect`），再用 `ComponentContext::set_cursor` 设置：在组件命中的地方显示它，取代 `cursor` 给出的光标名；即使鼠标停着不动也会立即显示，直到组件设置另一个句柄或 `None`。组件要让句柄一直有效，直到那时或组件被销毁。可在任意线程调用；组件被替换或其视图移除后，它保留的 context 不再设置任何光标：
 
 ```rust
 use nsh_platform_windows::windows::Win32::UI::WindowsAndMessaging::{DestroyCursor, HCURSOR};

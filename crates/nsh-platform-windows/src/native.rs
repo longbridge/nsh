@@ -532,7 +532,9 @@ impl ComponentContext {
     /// the system has no name for, as the pointer of a remote screen. The
     /// component keeps the handle alive until it sets another one, `None`,
     /// or it is dropped. The window shows it at once, under a mouse that
-    /// rests too (from any thread).
+    /// rests too (from any thread). Once the component is replaced or its
+    /// view goes, a context it kept sets nothing: the next component starts
+    /// with no cursor of its own.
     pub fn set_cursor(&self, cursor: Option<HCURSOR>) {
         let handle = cursor
             .filter(|c| !c.is_invalid())
@@ -975,15 +977,16 @@ pub(crate) fn component(surface: &Rc<Surface>, view: &NshView, name: &Arc<str>) 
         _ => return,
     };
     // The one it replaces may have set a cursor of its own, which goes with
-    // it.
-    item.cursor.store(0, Ordering::Release);
+    // it, and a context it kept (on another thread) sets this one's no more.
+    let cursor = Arc::<AtomicIsize>::default();
+    *item.cursor.borrow_mut() = cursor.clone();
     // Made with no borrow held: the app's code may reach the surface.
     let made = factory(ComponentContext {
         id: view.id(),
         control,
         surface: surface.key(),
         ui: surface.ui_thread(),
-        cursor: item.cursor.clone(),
+        cursor,
     });
     if item.closed.get() {
         return;
@@ -1252,8 +1255,9 @@ struct ComponentItem {
     component: RefCell<Option<Box<dyn NativeComponent>>>,
     /// The component's own window.
     window: Cell<Option<HWND>>,
-    /// The cursor the component set ([`ComponentContext::set_cursor`]).
-    cursor: Arc<AtomicIsize>,
+    /// The cursor the component set ([`ComponentContext::set_cursor`]),
+    /// shared with its context alone: a new one for each component.
+    cursor: RefCell<Arc<AtomicIsize>>,
     focus_watch: Cell<Option<crate::keyboard::FocusWatch>>,
     /// The window it is a child of: the one its view shows in.
     parent: Cell<Option<HWND>>,
@@ -1294,7 +1298,7 @@ impl ComponentItem {
             view: view.downgrade(),
             component: RefCell::new(None),
             window: Cell::new(None),
-            cursor: Arc::default(),
+            cursor: RefCell::default(),
             focus_watch: Cell::new(None),
             parent: Cell::new(None),
             placement: Placement::default(),
@@ -1555,8 +1559,9 @@ impl ComponentItem {
         if self.closed.replace(true) {
             return;
         }
-        // The component destroys its cursor with it.
-        self.cursor.store(0, Ordering::Release);
+        // The component destroys its cursor with it, and a context it kept
+        // sets none here.
+        *self.cursor.borrow_mut() = Arc::default();
         self.clear_binding();
         if let Some(surface) = self.surface.upgrade() {
             surface.note_host_closed();
@@ -1643,7 +1648,7 @@ impl Hosted for ComponentItem {
     }
 
     fn cursor(&self, x: f32, y: f32) -> Option<crate::input::Cursor> {
-        let handle = self.cursor.load(Ordering::Acquire);
+        let handle = self.cursor.borrow().load(Ordering::Acquire);
         if handle != 0 {
             return Some(crate::input::Cursor::Native(handle));
         }
@@ -2749,7 +2754,7 @@ mod tests {
             view: NshView::new(1, nsh_core::ViewKind::Native).downgrade(),
             component: RefCell::new(component),
             window: Cell::new(None),
-            cursor: Arc::default(),
+            cursor: RefCell::default(),
             focus_watch: Cell::new(None),
             parent: Cell::new(None),
             placement: Placement::default(),
@@ -2943,10 +2948,14 @@ mod tests {
         let it = item(Some(Box::new(Edit)));
         assert_eq!(it.cursor(10.0, 5.0), Some(Shown::Text));
         assert_eq!(it.cursor(90.0, 5.0), None);
-        it.cursor.store(0x51, Ordering::Release);
+        let kept = it.cursor.borrow().clone();
+        kept.store(0x51, Ordering::Release);
         assert_eq!(it.cursor(10.0, 5.0), Some(Shown::Native(0x51)));
         assert_eq!(it.cursor(90.0, 5.0), Some(Shown::Native(0x51)));
         it.close();
+        assert_eq!(it.cursor(10.0, 5.0), None);
+        // A context kept on another thread sets it after the view went.
+        kept.store(0x52, Ordering::Release);
         assert_eq!(it.cursor(10.0, 5.0), None);
     }
 
@@ -3036,6 +3045,10 @@ mod tests {
         });
         assert_eq!(made.borrow().len(), 2);
         let item = component_item(surface, 90).unwrap();
+        assert_eq!(item.cursor(10.0, 10.0), Some(Shown::Text));
+        // The replaced component's context, kept (as on another thread),
+        // sets nothing on the one after it.
+        first.set_cursor(Some(cross));
         assert_eq!(item.cursor(10.0, 10.0), Some(Shown::Text));
     }
 
