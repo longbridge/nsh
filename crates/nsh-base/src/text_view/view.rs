@@ -1515,6 +1515,14 @@ impl Cx {
         ) -> E {
             marker.when_some(press, |m, (label, press)| m.label(label).on_press(press))
         }
+        // A bullet or a number takes no room, so an item with nothing else in
+        // it would be 0 tall, the next item's marker over its own (#9171).
+        // The marker is in the flow there and its line is the item's; with
+        // the streaming caret, the line is the caret's.
+        let empty = item.children.is_empty() && item.checked.is_none() && !terminal;
+        let caret_line = (empty && tail && self.caret.is_some())
+            .then(|| self.caret_after(self.chrome(text("\u{200b}")), true));
+        let holds_line = empty && caret_line.is_none();
         let marker = match item.checked {
             // A ballot box and a space before the content.
             Some(checked) if terminal => {
@@ -1610,36 +1618,39 @@ impl Cx {
                 let marker_box = MARKER_BOX.max(list_indent(ordered, start, i + 1));
                 let marker = self
                     .chrome(text(marker))
-                    .absolute()
-                    .top(px(0.0))
-                    .end(relative(1.0))
+                    .map(|marker| {
+                        if holds_line {
+                            marker.flex_shrink_0()
+                        } else {
+                            marker.absolute().top(px(0.0)).end(relative(1.0))
+                        }
+                    })
                     .w(px(marker_box))
                     .pe(px(MARKER_GAP))
                     .text_end()
                     .pointer_events(PointerEvents::None)
                     .text_color(move || theme().muted_foreground);
-                self.part(marker, Part::ListMarker).into_element()
+                let marker = self.part(marker, Part::ListMarker);
+                if holds_line {
+                    // Without a width, its end where the content starts: the
+                    // marker reaches into the indent as the others do.
+                    view()
+                        .flex_row()
+                        .w(px(0.0))
+                        .justify_end()
+                        .child(marker)
+                        .into_element()
+                } else {
+                    marker.into_element()
+                }
             }
         };
         let task = item.checked.is_some();
         let done = item.checked == Some(true);
-        // Before the content when a box, inside it (placed over the
-        // indent) when a bullet or a number.
-        // In a terminal the marker is text before the content, always.
-        let (before, inside) = if task || terminal {
-            (Some(marker), None)
-        } else {
-            (None, Some(marker))
-        };
         let content = view()
             .flex_col()
             .flex_1()
             .gap(px(if loose { BLOCK_GAP } else { ITEM_GAP }))
-            // The marker (a bullet or a number) sits inside the content
-            // without taking room: an item with nothing else is 0 tall and
-            // its marker would overlap the next item's. Hold one line for
-            // it, as an item with text has (#9171).
-            .when(inside.is_some(), |c| c.min_h(px(BODY_SIZE * BODY_LINE)))
             .when(done, |v| {
                 v.text_color(move || theme().muted_foreground)
                     .line_through()
@@ -1664,10 +1675,18 @@ impl Cx {
                     }
                 }
             });
+        // Before the content when a box, inside it (placed over the
+        // indent) when a bullet or a number.
+        // In a terminal the marker is text before the content, always.
+        let (before, inside) = if task || terminal {
+            (Some(marker), None)
+        } else {
+            (None, Some(marker))
+        };
         // Inside, it is the content's first child: a selection takes
         // the texts in tree order, and a marker comes before the
         // item's text and its nested lists, as it reads.
-        let content = content.child(inside);
+        let content = content.child(inside).child(caret_line);
         let in_done = self.in_done.replace(done);
         let content = self.blocks(content, &item.children, key, tail);
         self.in_done.set(in_done);
