@@ -362,10 +362,10 @@
   `Environment::font_curve`): texts, inputs, the components' labels; lengths, `rem`
   in classes included, stay as they are. The host's language does not turn the layout around: the direction stays the
   system's (`Core::lays_out_rtl`). The app's own language and text size (`setLocale`, `setFontScale`; Rust
-  `set_locale`, `set_font_scale`) win over the host's while the app sets them, as its own UI scale does
-  (`setUiScale`, `set_ui_scale`; below): the engine keeps them (`Core::apply_environment_requests`) and writes them
-  over the environment the platform reports, the host's values already in it, with `HostEnvironment::apply`, so they
-  hold through later reports until the app clears them.
+  `set_locale`, `set_font_scale`) win over the host's while the app sets them: the engine keeps them
+  (`Core::take_locale_request`, `Core::take_font_scale_request`) and writes them over the environment the platform
+  reports, the host's values already in it, with `HostEnvironment::apply`, so they hold through later reports until the
+  app clears them.
 - **The host's appearance** (not part of `HostEnvironment`: the app's own appearance must still win, which only the
   platform's resolution knows): Rust `AppView::set_appearance(Appearance)` on every platform (GPUI's takes `cx`),
   Swift `NshAppView.appearance` (C `nsh_app_set_appearance`). `Light` / `Dark` stand in for the system's mode and
@@ -406,25 +406,20 @@
   A change lays the surface out again as `Core::remount` does (views, their state and focus stay) and scrolls each
   scroll view to the offset it had in the app's points, so the content at its start stays there. The app reads its
   own points everywhere: `windowSize()` is the window divided by the scale (a wide window zoomed in reaches a narrower
-  breakpoint, as a browser's does), `pixelRatio()` is the display's times the scale. What the system draws keeps the system's size:
+  breakpoint, as a browser's does), `pixelRatio()` is the display's times the scale. The desktop's window API
+  (`nsh/desktop`'s windows, displays) stays in the screen's points. What the system draws keeps the system's size:
   menus and context menus, alerts, pickers, the edit menu, scroll bars of the platform, title bars, carets and
   selection handles, pull-to-refresh spinners; the content of web views keeps its page zoom (the view's frame grows)
   and a shader's uniforms are the app's numbers.
 
-  An app asks for a scale of its own with `setUiScale` (`"system"`: the host's again), Rust's `set_ui_scale(Option<f32>)`,
-  and reads the one it is drawn at with `uiScale()` / `ui_scale()`: a standalone app's interface zoom setting, which no
-  host is there to give. The engine converts the environment and lays out again in the turn of the call, in every window
-  of the app. JS reads the new lengths from the call on (`Environment::rescaled`), so an app that zooms before it mounts
-  renders once.
-
   A window's frame stays in the screen's points, as the displays are, whatever the scale: `defaultSize`,
-  `defaultPosition`, `minSize`, `maxSize`, `setBounds`, `setPlacement`, the bounds in `WindowState` and `displays()`. A
-  zoom does not move or resize a window, and a placement saved at one scale is the same at another; an app whose least
-  size should hold a layout multiplies it by `uiScale()`. What a window command or report measures of the content is in
-  the app's points: `titleBar`'s `height` and `controlsOffset`, the areas of `titleBar()`, the size `sizeToContent` fits,
-  a popup menu's anchor (`ui_scale::desktop_command`, `EventPayload::unscale`). The core sends the first two and the
-  fitted size again when the scale changes, and the engine reports each window's last title bar area again, as the
-  platform has nothing new to say.
+  `defaultPosition`, `minSize`, `maxSize`, `setBounds`, `setPlacement`, the bounds in `WindowState` and `displays()`, so
+  a zoom does not move or resize a window. What a window command or report measures of the content is in the app's
+  points: `titleBar`'s `height` and `controlsOffset`, the areas of `titleBar()`, the size `sizeToContent` fits, a popup
+  menu's anchor (`ui_scale::desktop_command`, `EventPayload::unscale`). The core sends the first two and the fitted size
+  again when the scale changes (`Core::resend_window_lengths`), and the engine reports each window's last title bar area
+  again (`reapply_title_bars`), as the platform has nothing new to say: an app that draws its own title bar has the
+  window's buttons where its bar is.
 - **The host's own floating UI** (the safe area): a host that draws its own UI over the view (a tab bar floating over
   the content) adds it to the safe area, so the app's content scrolls under that UI and still ends clear of it
   (`safeAreaInsets()`, `env(safe-area-inset-*)`). On iOS that is UIKit's own: the surface reads the view's

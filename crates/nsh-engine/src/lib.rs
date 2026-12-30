@@ -5627,15 +5627,15 @@ struct State<M: TextEngine> {
     /// What the environment keeps whatever the platform reports
     /// ([`EngineConfig::pinned`]).
     pinned: EnvironmentPins,
-    /// The environment given last, before the app's language, text size and
-    /// UI scale are applied.
+    /// The environment given last, before the app's language and text size
+    /// are applied.
     environment: Environment,
     /// The platform found no GPU for shader views
     /// ([`EngineControl::shaders_unavailable`]).
     shaders_unavailable: bool,
-    /// The language, the text size and the UI scale the app shows in
-    /// whatever the user's (`setLocale`, `setFontScale`, `setUiScale`),
-    /// written over the platform's as an embedding app's own are.
+    /// The language and the text size the app shows in whatever the
+    /// user's (`setLocale`, `setFontScale`), written over the platform's
+    /// as an embedding app's own are.
     app_environment: HostEnvironment,
     /// A display frame was requested and has not begun yet.
     frame_requested: bool,
@@ -6706,9 +6706,8 @@ impl<M: TextEngine> State<M> {
                 }
                 _ => false,
             };
-            // A language, a text size or a UI scale the app asked for
-            // reaches the core and JS, whose views follow it in another
-            // round.
+            // A language or a text size the app asked for reaches the core
+            // and JS, whose views follow it in another round.
             let reapplied = self
                 .core
                 .apply_environment_requests(&mut self.app_environment);
@@ -6873,7 +6872,6 @@ fn ui_environment(env: &Environment, window: Size<Points>) -> nsh_core::element:
         accent_color: env.accent_color,
         font_scale: env.font_scale,
         font_curve: env.font_curve,
-        ui_scale: env.ui_scale,
         reduce_motion: env.reduce_motion,
         screen_reader: env.screen_reader,
         reads_active_descendants: env.reads_active_descendants,
@@ -7030,9 +7028,8 @@ fn apply_environment<M: TextEngine>(
 ) {
     state.environment = env;
     let mut env = env;
-    // The app's language, text size and UI scale (`set_locale`,
-    // `set_font_scale`, `set_ui_scale`) over the platform's, an embedding
-    // app's included.
+    // The app's language and text size (`set_locale`, `set_font_scale`)
+    // over the platform's, an embedding app's included.
     state.app_environment.apply(&mut env);
     // The language the app picked lays it out in its direction, else the
     // one of the user's its text shows in. An embedding app's language does

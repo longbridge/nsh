@@ -494,8 +494,12 @@ pub(super) fn desktop_command(command: &mut DesktopCommand, s: f32) {
         DesktopCommand::OpenWindow(open) => bar(&mut open.options.attributes.title_bar),
         DesktopCommand::SetAttributes(attributes) => bar(&mut attributes.title_bar),
         DesktopCommand::Request(WindowRequest::SetContentSize { width, height }) => {
-            // Whole points that hold the content.
-            let fit = |side: Points| Points((side.0 * s).ceil());
+            // Whole points that hold the content; 25 at 1.2, `30.000002` in
+            // `f32`, is 30.
+            let fit = |side: Points| {
+                let drawn = side.0 * s;
+                Points((drawn - drawn * 4.0 * f32::EPSILON).ceil())
+            };
             *width = width.map(fit);
             *height = height.map(fit);
         }

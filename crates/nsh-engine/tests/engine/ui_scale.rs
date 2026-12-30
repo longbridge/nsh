@@ -1,8 +1,7 @@
-//! The UI scale an embedding app gives (`Environment::ui_scale`, the
-//! platforms' `set_ui_scale`) or the app asks for (`setUiScale`): the app
-//! lays out and reads its window, pixel ratio and events in its own points
-//! while the platform gets its own, and a change lays the views out again
-//! where they are.
+//! An embedding app's UI scale (`Environment::ui_scale`, the platforms'
+//! `set_ui_scale`): the app lays out and reads its window, pixel ratio and
+//! events in its own points while the platform gets its own, and a change
+//! lays the views out again where they are.
 
 use std::time::{Duration, Instant};
 
@@ -214,89 +213,13 @@ fn a_new_scale_lays_the_app_out_again() {
     assert_eq!(seen.frame.unwrap().size.width, px(100.0));
 }
 
-const ZOOM_APP: &str = r#"import { mount, pixelRatio, setUiScale, signal, Text, uiScale, View, windowSize } from "nsh";
-
-const refused = [0, -1, NaN, Infinity, 1e300, "large", null].filter((scale) => {
-  try {
-    setUiScale(scale as number);
-    return false;
-  } catch (e) {
-    return e instanceof TypeError;
-  }
-}).length;
-setUiScale(1.25);
-const steps = ["system", 10] as const;
-const step = signal(0);
-
-function App() {
-  const first = `${windowSize().width}@${pixelRatio()}`;
-  return (
-    <View>
-      <View
-        testID="box"
-        style={{ width: 100, height: 40 }}
-        onPress={() => {
-          setUiScale(steps[step()]);
-          step.set(step() + 1);
-        }}
-      />
-      <Text style={{ fontSize: 14 }}>
-        {`log ${windowSize().width}x${windowSize().height} @${pixelRatio()} scale ${uiScale()} first ${first} refused ${refused}`}
-      </Text>
-    </View>
-  );
-}
-
-mount(App);
-"#;
-
-/// The app's own zoom holds over the embedding app's until it gives it back.
-#[test]
-fn the_apps_ui_scale_overrides_the_embedding_apps() {
-    let (engine, rx) = start_source("own", ZOOM_APP, environment(2.0), false);
-    let mut seen = Seen::default();
-    // Asked for before the app mounts, its first render already reads it.
-    until(&rx, &mut seen, |s| {
-        s.log == "log 320x640 @2.5 scale 1.25 first 320@2.5 refused 7" && s.frame.is_some()
-    });
-    assert_eq!(seen.frame.unwrap().size.width, px(125.0));
-    assert_eq!(seen.font, Some(17.5));
-
-    // The embedding app zooms and the window grows: only the window follows.
-    engine.control().set_environment(Environment {
-        window: Size::new(px(500.0), px(800.0)),
-        ..environment(0.5)
-    });
-    until(&rx, &mut seen, |s| {
-        s.log.starts_with("log 400x640 @2.5 scale 1.25 ")
-    });
-    assert_eq!(seen.frame.unwrap().size.width, px(125.0));
-
-    // `setUiScale("system")`: the embedding app's again.
-    let press = |seen: &Seen| {
-        engine
-            .control()
-            .dispatch_event(seen.box_id.unwrap(), EventKind::Press, EventPayload::None);
-    };
-    press(&seen);
-    until(&rx, &mut seen, |s| {
-        s.log.starts_with("log 1000x1600 @1 scale 0.5 ")
-    });
-    assert_eq!(seen.frame.unwrap().size.width, px(50.0));
-
-    // Out of range, it is held to it.
-    press(&seen);
-    until(&rx, &mut seen, |s| s.log.contains(" scale 3 "));
-    assert_eq!(seen.frame.unwrap().size.width, px(300.0));
-}
-
-const TITLE_BAR_APP: &str = r#"import { mount, setUiScale, Text, View } from "nsh";
+const TITLE_BAR_APP: &str = r#"import { mount, Text, View } from "nsh";
 import { currentWindow, Window } from "nsh/desktop";
 
 function Bar() {
   const win = currentWindow();
   return (
-    <View testID="box" onPress={() => setUiScale(1.25)}>
+    <View testID="box">
       <Text>{`log ${win.titleBar().height},${win.titleBar().left}`}</Text>
     </View>
   );
@@ -310,8 +233,8 @@ mount(() => (
 "#;
 
 /// The room a window's buttons take is the same on the screen at every
-/// scale, so the app reads another one after a change, though the platform
-/// reports none.
+/// scale, so the app reads another one after the embedding app zooms,
+/// though the platform reports none.
 #[test]
 fn a_windows_title_bar_area_follows_ui_scale() {
     use nsh_core::{
@@ -340,9 +263,10 @@ fn a_windows_title_bar_area_follows_ui_scale() {
         }))),
     );
     until(&rx, &mut seen, |s| s.log == "log 50,75");
-    engine
-        .control()
-        .dispatch_event(seen.box_id.unwrap(), EventKind::Press, EventPayload::None);
+    engine.control().set_environment(Environment {
+        ui_scale: 1.25,
+        ..environment
+    });
     until(&rx, &mut seen, |s| s.log == "log 40,60");
 }
 

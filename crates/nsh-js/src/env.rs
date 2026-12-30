@@ -1,7 +1,7 @@
 //! The surface's environment: one signal per part
-//! (window, safe area, keyboard, color scheme, font scale, UI scale, screen
-//! reader, reduced motion, pixel ratio, locale, locale settings, lifecycle,
-//! the wake count, the network, the
+//! (window, safe area, keyboard, color scheme, font scale, screen reader,
+//! reduced motion, pixel ratio, locale, locale settings, lifecycle, the
+//! wake count, the network, the
 //! desktop window's state and the displays)
 //! written when the platform reports a
 //! change, read through read-only accessors; `nsh/device` (`platform`) and
@@ -43,7 +43,6 @@ enum Part {
     ColorScheme,
     AccentColor,
     FontScale,
-    UiScale,
     ScreenReader,
     ReduceMotion,
     PixelRatio,
@@ -64,7 +63,7 @@ enum Part {
     InputModality,
 }
 
-const PARTS: usize = 25;
+const PARTS: usize = 24;
 
 /// The environment's part of a context's state.
 pub(crate) struct Env {
@@ -695,11 +694,16 @@ unsafe extern "C" fn set_color_scheme(
     }
 }
 
-/// The scale `setFontScale` and `setUiScale` take: a number above 0, or
-/// `"system"` (`Some(None)`). `None`: neither.
-fn scale_arg(cx: *mut JsContext, value: JsValue) -> Option<Option<f32>> {
+/// `setFontScale(scale)`: a number above 0, or `"system"`.
+unsafe extern "C" fn set_font_scale(
+    cx: *mut JsContext,
+    _this: JsValue,
+    argc: c_int,
+    argv: *mut JsValue,
+) -> JsValue {
+    let value = arg(argc, argv, 0);
     // SAFETY: inline tag checks, then a conversion of a number.
-    unsafe {
+    let scale = unsafe {
         if qjs::JS_IsNumber(value) {
             let mut n = 0f64;
             qjs::JS_ToFloat64(cx, &mut n, value);
@@ -714,17 +718,8 @@ fn scale_arg(cx: *mut JsContext, value: JsValue) -> Option<Option<f32>> {
         } else {
             None
         }
-    }
-}
-
-/// `setFontScale(scale)`: a number above 0, or `"system"`.
-unsafe extern "C" fn set_font_scale(
-    cx: *mut JsContext,
-    _this: JsValue,
-    argc: c_int,
-    argv: *mut JsValue,
-) -> JsValue {
-    let Some(scale) = scale_arg(cx, arg(argc, argv, 0)) else {
+    };
+    let Some(scale) = scale else {
         // SAFETY: throws on a live context.
         return unsafe {
             qjs::JS_ThrowTypeError(
@@ -747,45 +742,6 @@ unsafe extern "C" fn set_font_scale(
     });
     if let Err(err) = crate::dom::push_op(cx, op) {
         return err;
-    }
-    reactive::finish_value(cx, UNDEFINED)
-}
-
-/// `setUiScale(scale)`: a number above 0, or `"system"`.
-unsafe extern "C" fn set_ui_scale(
-    cx: *mut JsContext,
-    _this: JsValue,
-    argc: c_int,
-    argv: *mut JsValue,
-) -> JsValue {
-    let Some(scale) = scale_arg(cx, arg(argc, argv, 0)) else {
-        // SAFETY: throws on a live context.
-        return unsafe {
-            qjs::JS_ThrowTypeError(
-                cx,
-                c"setUiScale: expected a finite number above 0 or \"system\"".as_ptr(),
-            )
-        };
-    };
-    // The engine keeps it over an embedding app's, and gives the core and
-    // JS that one again for `"system"`.
-    let op = nsh_core::Op::Rust(nsh_core::element::RustOp {
-        call: 0,
-        run: nsh_core::element::RustCall::Op(Box::new(move |_| {
-            nsh_core::element::set_ui_scale(scale);
-            Ok(Box::new(()))
-        })),
-    });
-    if let Err(err) = crate::dom::push_op(cx, op) {
-        return err;
-    }
-    // The lengths JS reads change with the scale, at once: a first render
-    // after it already lays out for the window it gets.
-    if let Some(scale) = scale {
-        let next = current(cx).rescaled(scale);
-        if set_environment(cx, &next).is_err() {
-            return qjs::JS_EXCEPTION;
-        }
     }
     reactive::finish_value(cx, UNDEFINED)
 }
@@ -871,9 +827,6 @@ pub(crate) fn set_environment(cx: *mut JsContext, next: &Environment) -> Result<
     }
     if changed(&|p| p.font_scale == next.font_scale) {
         writes.push((Part::FontScale, number(next.font_scale)));
-    }
-    if changed(&|p| p.ui_scale == next.ui_scale) {
-        writes.push((Part::UiScale, number(next.ui_scale)));
     }
     if changed(&|p| p.locale == next.locale) {
         writes.push((Part::Locale, string(cx, next.locale.as_str())));
@@ -1419,22 +1372,6 @@ pub(crate) const DEVICE_EXPORTS: &[Item] = &[
         Export::Function(set_font_scale, 1),
         Ts::function(
             "Shows the app's text at `scale` times its size whatever the user's text\nsize, at once: `fontScale()` reads it and every text that allows font\nscaling is laid out again, as when the user changes the setting; lengths\nand `rem` stay as they are. It holds when the system's setting changes\nand over an embedding app's text size; `\"system\"` follows them again.\nA desktop app gives its users a text size of its own with it. A scale\nthat is not a finite number above 0 throws a `TypeError`.",
-            &["(scale: number | \"system\"): void"],
-        ),
-    ),
-    (
-        "uiScale",
-        Export::Value(|cx| accessor(cx, Part::UiScale)),
-        Ts::value(
-            "How much larger than the platform's points the app is drawn, 1 by\ndefault (reactive): the app's interface zoom (`setUiScale`), else the\nembedding app's. Lengths need no conversion: the app lays out, measures\nand hears events in its own points at every scale. It converts what\nstays in the screen's points, as a window's bounds do.",
-            "Accessor<number>",
-        ),
-    ),
-    (
-        "setUiScale",
-        Export::Function(set_ui_scale, 1),
-        Ts::function(
-            "Draws the app `scale` times as large, an interface zoom as code editors\nand browsers have one: text, spacing, sizes, borders and images grow\ntogether, and the app lays out in a window that many times smaller.\n`uiScale()`, `windowSize()`, `pixelRatio()` and the other lengths of the\nenvironment read it at once, in every window of the app. It holds over\nan embedding app's zoom; `\"system\"` gives it back (1 without one). Text\ngrows by it and by `fontScale()`. Values outside 0.5 to 3 are held to\nthat range; a scale that is not a finite number above 0 throws a\n`TypeError`.",
             &["(scale: number | \"system\"): void"],
         ),
     ),

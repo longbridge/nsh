@@ -469,8 +469,7 @@ pub struct Environment {
     #[doc(hidden)]
     pub font_curve: Option<[Points; 9]>,
     /// How much larger than the platform's points the whole surface is
-    /// drawn (1.0: as large), the interface zoom of the app
-    /// ([`crate::element::set_ui_scale`]) or of the app embedding it
+    /// drawn (1.0: as large), an embedding app's interface zoom
     /// ([`HostEnvironment::ui_scale`]): every length of the app, text
     /// included, is that many times the platform's. The core lays the app
     /// out in its own points and converts at the platform's side
@@ -909,32 +908,17 @@ impl Environment {
     /// At 1.0 it is this environment.
     pub fn at_ui_scale(&self) -> Environment {
         let s = clamp_ui_scale(self.ui_scale);
-        self.in_points_of(s, s)
-    }
-
-    /// This environment, in the app's points already ([`Self::at_ui_scale`]),
-    /// as the app sees it at UI scale `scale` instead: what JS reads from the
-    /// moment it asks for one (`setUiScale`), before the engine converts the
-    /// platform's again.
-    pub fn rescaled(&self, scale: f32) -> Environment {
-        let scale = clamp_ui_scale(scale);
-        self.in_points_of(scale, scale / clamp_ui_scale(self.ui_scale))
-    }
-
-    /// This environment at UI scale `scale`, its lengths in points `by`
-    /// times as large.
-    fn in_points_of(&self, scale: f32, by: f32) -> Environment {
         let mut env = *self;
-        env.ui_scale = scale;
-        if by == 1.0 {
+        env.ui_scale = s;
+        if s == 1.0 {
             return env;
         }
-        env.window = self.window / by;
-        env.safe_area = self.safe_area.map(|e| *e / by);
-        env.reserved_regions = self.reserved_regions.scaled(1.0 / by);
-        env.title_bar = self.title_bar.map(|e| *e / by);
-        env.keyboard_height = self.keyboard_height / by;
-        env.pixel_ratio = self.pixel_ratio * by;
+        env.window = self.window / s;
+        env.safe_area = self.safe_area.map(|e| *e / s);
+        env.reserved_regions = self.reserved_regions.scaled(1.0 / s);
+        env.title_bar = self.title_bar.map(|e| *e / s);
+        env.keyboard_height = self.keyboard_height / s;
+        env.pixel_ratio = self.pixel_ratio * s;
         env
     }
 }
@@ -2800,16 +2784,9 @@ mod tests {
         assert_eq!(app.keyboard_height, Points(200.0));
         // A pixel of the app's point: the display's times the scale.
         assert_eq!(app.pixel_ratio, 2.5);
-        // Asked for another scale, it reads as the platform's at that one.
-        let next = app.rescaled(2.0);
-        assert_eq!(next.ui_scale, 2.0);
-        assert_eq!(next.window, Size::new(Points(500.0), Points(400.0)));
-        assert_eq!(next.pixel_ratio, 4.0);
-        assert_eq!(app.rescaled(1.25), app);
         // At 1.0 it is the platform's.
         env.ui_scale = 1.0;
         assert_eq!(env.at_ui_scale(), env);
-        assert_eq!(env.rescaled(1.25), app);
     }
 
     #[test]

@@ -1143,14 +1143,6 @@ const fontScale: Accessor<number>;
 
 The user's preferred text size relative to the default (`1` is the default size; Dynamic Type on iOS, font size on Android), or the text size the embedding app sets in its place, or the app's own while it sets one ([`setFontScale`](#setfontscale)). Reactive. Rust: `font_scale() -> f32`. Text already scales with it unless `allowFontScaling={false}`; read it when other sizes should follow, such as icons next to text. On Android 14 and later large text grows less than this number says: at 2, a title of 24 points is drawn at 36, and an icon beside it sized by `fontScale()` grows to 48 ([Text size](../docs/device-and-environment.md#text-size)).
 
-### uiScale
-
-```ts
-const uiScale: Accessor<number>;
-```
-
-How much larger than the platform's points the app is drawn (`1` is the default): the app's own [interface zoom](../docs/device-and-environment.md#interface-zoom) ([`setUiScale`](#setuiscale)), else the embedding app's. Reactive. Rust: `ui_scale() -> f32`. Lengths need no conversion: the app lays out, measures and hears events in its own points at every scale. It converts what stays in the screen's points, as a window's bounds do.
-
 ### locale
 
 ```ts
@@ -1298,14 +1290,6 @@ function setFontScale(scale: number | "system"): void;
 ```
 
 Shows the app's text at `scale` times its size whatever the user's text size, at once: `fontScale()` reads it and every text that allows font scaling is laid out again, as when the user changes the setting; lengths and `rem` stay as they are. It holds when the system's setting changes and over an embedding app's text size; `"system"` follows them again. A desktop app gives its users a text size of its own with it (on macOS `fontScale()` is otherwise 1). A scale that is not a finite number above 0 throws a `TypeError`. Rust: `set_font_scale(Some(1.3))` (`None` for the system's).
-
-### setUiScale
-
-```ts
-function setUiScale(scale: number | "system"): void;
-```
-
-Draws the app `scale` times as large, an [interface zoom](../docs/device-and-environment.md#interface-zoom) as code editors and browsers have one: text, spacing, sizes, borders and images grow together, and the app lays out in a window that many times smaller. `uiScale()`, `windowSize()`, `pixelRatio()` and the other lengths of the environment read it at once, in every window of the app. It holds over an embedding app's zoom; `"system"` gives it back (`1` without one). Text grows by it and by `fontScale()`. Values outside 0.5 to 3 are held to that range; a scale that is not a finite number above 0 throws a `TypeError`. Rust: `set_ui_scale(Some(1.25))` (`None` for the embedding app's).
 
 ### fpsEnabled and setFpsEnabled
 

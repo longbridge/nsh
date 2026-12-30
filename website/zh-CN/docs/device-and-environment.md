@@ -19,7 +19,6 @@ demo: guide-device
 | `dark()` | `colorScheme()`（`nsh`） | 深色或浅色：系统的外观，或应用自己设置的外观（`set_color_scheme`、`setColorScheme`）。 |
 | `accent_color()` | `accentColor()`（`nsh`） | 用户在系统设置中选择的强调色，没有时为空（[`accentColor`](../modules/nsh.md#accentcolor)）。 |
 | `font_scale()` | `fontScale()`（`nsh`） | 用户偏好的文字大小相对于默认值的比例（1 为默认），或应用自己设置的文字大小（`set_font_scale`、`setFontScale`）。 |
-| `ui_scale()` | `uiScale()`（`nsh`） | 绘制应用时的[界面缩放](#界面缩放)倍数（1 为默认）：应用自己设置的（`set_ui_scale`、`setUiScale`），否则是宿主应用设置的。 |
 | `safe_area()` | `safeArea()`（`nsh`） | surface 中未被系统 UI 遮挡的 inset：上、右、下、左。 |
 | `cx.insets()` | `safeAreaInsets()`（`nsh`） | 调用组件渲染位置（页面、对话框）的 inset。 |
 | `keyboard_height()`、`keyboard_duration()` | `keyboardFrame()`（`nsh`） | 软键盘的高度和动画时长。 |
@@ -235,7 +234,7 @@ text("Today")
 
 对于不会自动跟随文字的布局，读取 `font_scale()` 来调整，例如文字变大时把横排改为竖排：Rust 中 `.style_when(|| font_scale() > 1.3, |s| s.flex_col())`，TSX 中 `flexDirection: fontScale() > 1.3 ? "column" : "row"`。
 
-文字大小缩放的是文字：所有允许字体缩放的 `<Text>` 和 `<Input>`，以及平台的提示框和 toast。长度保持原样：间距、宽高、圆角、边框和图片，无论写成点数还是类名（`p-4`、`rounded-lg`、`w-[2rem]`）。按内容决定大小的盒子会随文字一起变大。要放大整个界面，请设置[界面缩放](#界面缩放)。
+文字大小缩放的是文字：所有允许字体缩放的 `<Text>` 和 `<Input>`，以及平台的提示框和 toast。长度保持原样：间距、宽高、圆角、边框和图片，无论写成点数还是类名（`p-4`、`rounded-lg`、`w-[2rem]`）。按内容决定大小的盒子会随文字一起变大。要放大整个界面，嵌入它的应用可以设置[界面缩放](#界面缩放)。
 
 在 Android 14 及以上，大字比小字放大得少，和系统自带的应用一致：设置为 2 时，14 点的文字按 26 点绘制，24 点的标题按 36 点而不是 48 点绘制。`font_scale()` 读到的仍是 2，所以让容器由文字撑开，不要用某个长度乘以 `font_scale()` 来算尺寸。应用或宿主应用自己设置的文字大小，会把所有文字放大同样的倍数。
 
@@ -405,39 +404,9 @@ IANA 时区名称，把这个名称传回 `Intl.DateTimeFormat`，就能按夏�
 
 ### 界面缩放
 
-界面缩放把整个应用放大或缩小，和代码编辑器、浏览器的缩放一样。应用用 `set_ui_scale(Some(1.25))`（TSX：`nsh` 中的 `setUiScale(1.25)`）设置自己的缩放，用于桌面应用内的缩放设置：
+提供界面缩放的桌面应用（如代码编辑器和浏览器）可以把整个 NSH 应用放大或缩小：Rust 中 GPUI、macOS、Linux 和 Windows 的 `AppView::set_ui_scale(1.25)`，iOS 上 Swift 的 `uiScale`，Android 上 Java 的 `setUiScale`，[网页](./web.md)上的 `uiScale` 选项和 `player.setUiScale`。文字、间距、尺寸、圆角、边框、阴影、图片和图标一起放大，并对齐到整设备像素，细线仍保持一个像素宽。倍数范围是 0.5 到 3（默认 1）；超出范围的值取边界值，不是大于 0 的数时按 1 处理。
 
-```tsx tabs
-import { setUiScale, Text, uiScale, View } from "nsh";
-
-<View onPress={() => setUiScale(uiScale() + 0.25)} role="button" class="rounded-lg px-4 py-2 bg-neutral-200 dark:bg-neutral-800">
-  <Text class="text-neutral-900 dark:text-neutral-50">{`Zoom in (${Math.round(uiScale() * 100)}%)`}</Text>
-</View>
-```
-
-```rust tabs
-use nsh_core::prelude::*;
-
-view()
-    .on_press(|| set_ui_scale(Some(untracked(ui_scale) + 0.25)))
-    .role(AccessibilityRole::Button)
-    .rounded_lg()
-    .px_4()
-    .py_2()
-    .bg(AdaptiveColor::rgb(0xe5e5e5, 0x262626))
-    .child(
-        text(move || format!("Zoom in ({}%)", (ui_scale() * 100.0).round()))
-            .text_color(AdaptiveColor::rgb(0x171717, 0xfafafa)),
-    )
-```
-
-`ui_scale()` 和窗口尺寸立即读到新值，应用的所有窗口都一样。和文字大小一样，它只在应用运行期间有效：要记住用户的选择，就把它存起来，启动时在挂载之前再设置一次，第一帧就是缩放后的界面。它优先于宿主应用的缩放；`None`（`"system"`）恢复为宿主的缩放（没有时为 1）。在 TSX 中，传入的值不是大于 0 的有限数时会抛出 `TypeError`。
-
-宿主应用也可以缩放嵌入其中的 NSH 应用：Rust 中 GPUI、macOS、Linux 和 Windows 的 `AppView::set_ui_scale(1.25)`，iOS 上 Swift 的 `uiScale`，Android 上 Java 的 `setUiScale`，[网页](./web.md)上的 `uiScale` 选项和 `player.setUiScale`。文字、间距、尺寸、圆角、边框、阴影、图片和图标一起放大，并对齐到整设备像素，细线仍保持一个像素宽。倍数范围是 0.5 到 3（默认 1）；超出范围的值取边界值，不是大于 0 的数时按 1 处理。
-
-应用的其余部分不用为此做任何事：它仍按自己的点布局，窗口相应缩小为原来的几分之一。`windowSize()` 和尺寸类别读到的是这个窗口，所以宽窗口放大后可能切换到较窄的断点，和浏览器缩放网页时一样；`pixelRatio()` 是屏幕每点的像素数乘以倍数；事件中的位置、布局和滚动位置都是应用自己的点。倍数变化时应用就地重新布局：视图保留状态和焦点，滚动视图开头显示的内容不变。系统绘制的部分保持系统的大小：菜单、提示框、选择器、标题栏和文本光标；网页视图的框随应用放大，网页内容保留自己的缩放。
-
-在桌面上，窗口的外框始终使用屏幕的点：默认尺寸、最小和最大尺寸、`setBounds`、窗口状态中的位置和尺寸，以及显示器信息。缩放不会移动窗口，也不会改变它的大小。如果 `minSize` 要保证布局放得下，就乘以 `ui_scale()`。应用自绘标题栏的高度和 `controlsOffset`，以及 `titleBar()` 报告的值，和标题栏本身一样使用应用的点。
+应用不用为此做任何事：它仍按自己的点布局，窗口相应缩小为原来的几分之一。`windowSize()` 和尺寸类别读到的是这个窗口，所以宽窗口放大后可能切换到较窄的断点，和浏览器缩放网页时一样；`pixelRatio()` 是屏幕每点的像素数乘以倍数；事件中的位置、布局和滚动位置都是应用自己的点。倍数变化时应用就地重新布局：视图保留状态和焦点，滚动视图开头显示的内容不变。系统绘制的部分保持系统的大小：菜单、提示框、选择器、标题栏和文本光标；网页视图的框随应用放大，网页内容保留自己的缩放。
 
 界面缩放和文字大小是两种惯例。文字大小是手机的系统设置：放大文字和随文字定尺寸的框，其他长度不变。界面缩放是桌面应用的设置：放大整个界面。两者相乘：文字大小 1.2、界面缩放 1.25 时，文字按 1.5 倍绘制。`fontScale()` 只读文字大小。
 

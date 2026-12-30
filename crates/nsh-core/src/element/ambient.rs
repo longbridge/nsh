@@ -106,7 +106,6 @@ struct EnvSignals {
     accent_color: Memo<Option<AdaptiveColor>>,
     font_scale: Memo<f32>,
     font_scaling: Memo<crate::platform::FontScaling>,
-    ui_scale: Memo<f32>,
     reduce_motion: Memo<bool>,
     screen_reader: Memo<bool>,
     rtl: Memo<bool>,
@@ -159,7 +158,6 @@ impl EnvSignals {
                 font_scaling: computed(move || {
                     signal.with(|e| crate::platform::FontScaling::new(e.font_scale, e.font_curve))
                 }),
-                ui_scale: part!(ui_scale),
                 reduce_motion: part!(reduce_motion),
                 screen_reader: part!(screen_reader),
                 rtl: part!(rtl),
@@ -451,15 +449,6 @@ pub fn font_scale() -> f32 {
 #[doc(hidden)]
 pub fn font_scaling() -> crate::platform::FontScaling {
     env(|e| e.font_scaling)
-}
-
-/// How much larger than the platform's points the app is drawn, 1.0 by
-/// default (TS: `uiScale()`): the app's interface zoom ([`set_ui_scale`]),
-/// else the embedding app's. Lengths need no conversion: the app lays out,
-/// measures and hears events in its own points at every scale. It converts
-/// what stays in the screen's points, as a window's bounds do.
-pub fn ui_scale() -> f32 {
-    env(|e| e.ui_scale)
 }
 
 /// The user asked for less motion (TS: `reduceMotion()`).
@@ -1671,19 +1660,6 @@ pub fn set_color_scheme(appearance: Appearance) {
 /// counts as `None`.
 pub fn set_font_scale(scale: Option<f32>) {
     act(Action::FontScale(scale));
-}
-
-/// Draws the app `scale` times as large, an interface zoom as code editors
-/// and browsers have one (TS: `setUiScale`): text, spacing, sizes, borders
-/// and images grow together, and the app lays out in a window that many
-/// times smaller. [`ui_scale`], [`window`] and [`pixel_ratio`] follow with
-/// the layout, in every window of the app, until `None` gives the zoom back
-/// to the embedding app (1.0 without one). It holds over an embedding app's
-/// zoom too, and text grows by it and by [`font_scale`]. Held to
-/// [`UI_SCALE_RANGE`](crate::platform::UI_SCALE_RANGE); a scale that is not
-/// finite and positive counts as `None`.
-pub fn set_ui_scale(scale: Option<f32>) {
-    act(Action::UiScale(scale));
 }
 
 /// Draws the bar of every scroll view and list whose `scrollbar` is `true`

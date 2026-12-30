@@ -19,7 +19,6 @@ In Rust the accessors are functions of `nsh_core::prelude`; in TSX they come fro
 | `dark()` | `colorScheme()` (`nsh`) | Dark or light: the system's, or the app's own (`set_color_scheme`, `setColorScheme`). |
 | `accent_color()` | `accentColor()` (`nsh`) | The accent color the user chose in the system's settings, or none ([`accentColor`](../modules/nsh.md#accentcolor)). |
 | `font_scale()` | `fontScale()` (`nsh`) | The user's preferred text size relative to the default (1 is the default), or the app's own (`set_font_scale`, `setFontScale`). |
-| `ui_scale()` | `uiScale()` (`nsh`) | The [interface zoom](#interface-zoom) the app is drawn at (1 is the default): the app's own (`set_ui_scale`, `setUiScale`), else the embedding app's. |
 | `safe_area()` | `safeArea()` (`nsh`) | Insets of the surface not covered by system UI: top, right, bottom, left. |
 | `cx.insets()` | `safeAreaInsets()` (`nsh`) | The insets where the calling component renders (a page, a dialog). |
 | `keyboard_height()`, `keyboard_duration()` | `keyboardFrame()` (`nsh`) | The software keyboard's height and animation duration. |
@@ -235,7 +234,7 @@ text("Today")
 
 Read `font_scale()` to adapt layout that does not follow text automatically, such as switching a row to a column when the text gets large: `.style_when(|| font_scale() > 1.3, |s| s.flex_col())` in Rust, `flexDirection: fontScale() > 1.3 ? "column" : "row"` in TSX.
 
-The text size scales text: every text and input that allows font scaling, and the platform's alerts and toasts. Lengths keep their size: spacing, widths and heights, corner radii, borders and images, in points or in classes (`p-4`, `rounded-lg`, `w-[2rem]`). Boxes sized by their content grow with their text. To grow the whole interface, set its [interface zoom](#interface-zoom).
+The text size scales text: every text and input that allows font scaling, and the platform's alerts and toasts. Lengths keep their size: spacing, widths and heights, corner radii, borders and images, in points or in classes (`p-4`, `rounded-lg`, `w-[2rem]`). Boxes sized by their content grow with their text. To grow the whole interface, an embedding app sets its [interface zoom](#interface-zoom).
 
 On Android 14 and later large text grows less than small text, as in the system's own apps: at a setting of 2, text of 14 points is drawn at 26 and a title of 24 at 36, not 48. `font_scale()` still reads 2, so size a box by its text, not by a length times `font_scale()`. A text size the app or an embedding app sets grows all text as much.
 
@@ -418,39 +417,9 @@ An app shown inside a native app follows that app's own settings when it sets th
 
 ### Interface zoom
 
-An interface zoom, as code editors and browsers have one, draws the app larger or smaller as a whole. An app sets its own with `set_ui_scale(Some(1.25))` (TSX: `setUiScale(1.25)` from `nsh`), for a zoom setting in a desktop app:
+A desktop app that offers an interface zoom (as code editors and browsers do) draws the app larger or smaller as a whole: `AppView::set_ui_scale(1.25)` in Rust on GPUI, macOS, Linux and Windows, `uiScale` in Swift on iOS, `setUiScale` in Java on Android, the `uiScale` option and `player.setUiScale` on the [web](./web.md). Text, spacing, sizes, corner radii, borders, shadows, images and icons grow together, on whole device pixels, so a hairline stays one pixel thick. The scale goes from 0.5 to 3 (1 is the default); a value outside is held to the range, and one that is not a number above 0 counts as 1.
 
-```tsx tabs
-import { setUiScale, Text, uiScale, View } from "nsh";
-
-<View onPress={() => setUiScale(uiScale() + 0.25)} role="button" class="rounded-lg px-4 py-2 bg-neutral-200 dark:bg-neutral-800">
-  <Text class="text-neutral-900 dark:text-neutral-50">{`Zoom in (${Math.round(uiScale() * 100)}%)`}</Text>
-</View>
-```
-
-```rust tabs
-use nsh_core::prelude::*;
-
-view()
-    .on_press(|| set_ui_scale(Some(untracked(ui_scale) + 0.25)))
-    .role(AccessibilityRole::Button)
-    .rounded_lg()
-    .px_4()
-    .py_2()
-    .bg(AdaptiveColor::rgb(0xe5e5e5, 0x262626))
-    .child(
-        text(move || format!("Zoom in ({}%)", (ui_scale() * 100.0).round()))
-            .text_color(AdaptiveColor::rgb(0x171717, 0xfafafa)),
-    )
-```
-
-`ui_scale()` and the window's size read it at once, in every window of the app. Like the text size, it holds while the app runs: to keep the user's choice, store it and set it again at launch, before mounting, so the first frame has it. It wins over an embedding app's zoom; `None` (`"system"`) gives it back (1 without one). A scale that is not a finite number above 0 throws a `TypeError` in TSX.
-
-An embedding app zooms the app inside it with `AppView::set_ui_scale(1.25)` in Rust on GPUI, macOS, Linux and Windows, `uiScale` in Swift on iOS, `setUiScale` in Java on Android, the `uiScale` option and `player.setUiScale` on the [web](./web.md). Text, spacing, sizes, corner radii, borders, shadows, images and icons grow together, on whole device pixels, so a hairline stays one pixel thick. The scale goes from 0.5 to 3 (1 is the default); a value outside is held to the range, and one that is not a number above 0 counts as 1.
-
-The rest of the app needs nothing for it: it keeps laying out in its own points, in a window that many times smaller. `windowSize()` and the size classes read that window, so a wide window zoomed in can reach a narrower breakpoint, as a page does under a browser's zoom; `pixelRatio()` is the display's pixels per point times the scale; positions in events, layouts and scroll offsets are the app's points. A change of the scale lays the app out again where it is: views keep their state and focus, and scroll views keep the content at their start. What the system draws keeps the system's size: menus, alerts, pickers, title bars and the text cursor; a web view's frame grows with the app and its page keeps its own zoom.
-
-On a desktop, a window's frame stays in the screen's points: its default, least and largest sizes, `setBounds`, the bounds in its state and the displays. Zooming does not move or resize the window. An app whose `minSize` should keep room for its layout multiplies it by `ui_scale()`. The height and `controlsOffset` of a title bar the app draws, and what `titleBar()` reports, are the app's points like the bar itself.
+The app needs nothing for it: it keeps laying out in its own points, in a window that many times smaller. `windowSize()` and the size classes read that window, so a wide window zoomed in can reach a narrower breakpoint, as a page does under a browser's zoom; `pixelRatio()` is the display's pixels per point times the scale; positions in events, layouts and scroll offsets are the app's points. A change of the scale lays the app out again where it is: views keep their state and focus, and scroll views keep the content at their start. What the system draws keeps the system's size: menus, alerts, pickers, title bars and the text cursor; a web view's frame grows with the app and its page keeps its own zoom.
 
 Interface zoom and text size are two conventions. The text size is a phone's system setting: it grows text, and boxes sized by their text, and keeps every other length. Interface zoom is a desktop app's setting: it grows the whole interface. They multiply: with a text size of 1.2 and a zoom of 1.25, text is drawn 1.5 times its size. `fontScale()` reads the text size alone.
 

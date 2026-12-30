@@ -540,6 +540,33 @@ fn events_come_back_in_the_apps_points() {
     ));
 }
 
+/// The size a window fits is whole points that hold the content, without the
+/// error of `f32`: 25 points at 1.2 are 30, not 31.
+#[test]
+fn a_fitted_size_is_whole_points_of_the_content() {
+    use crate::desktop::{DesktopCommand, WindowRequest};
+
+    let fit = |side: f32, scale: f32| {
+        let mut command = DesktopCommand::Request(WindowRequest::SetContentSize {
+            width: Some(px(side)),
+            height: None,
+        });
+        crate::core::ui_scale::desktop_command(&mut command, scale);
+        match command {
+            DesktopCommand::Request(WindowRequest::SetContentSize {
+                width: Some(width), ..
+            }) => width.0,
+            _ => f32::NAN,
+        }
+    };
+    assert_eq!(25.0f32 * 1.2, 30.000002);
+    assert_eq!(fit(25.0, 1.2), 30.0);
+    assert_eq!(fit(25.1, 1.2), 31.0);
+    assert_eq!(fit(100.0, 1.5), 150.0);
+    assert_eq!(fit(10.25, 2.0), 21.0);
+    assert_eq!(fit(333.0, 1.1), 367.0);
+}
+
 /// A window's frame is in the screen's points at every scale; the bar the
 /// app draws in it and the content it fits are in the app's, and go out
 /// again when the scale changes.

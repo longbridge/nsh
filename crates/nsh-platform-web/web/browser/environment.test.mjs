@@ -36,8 +36,8 @@ const engine = (changes = {}) => ({
   horizontalSizeClass: "compact", verticalSizeClass: "regular",
   window: { width: 390, height: 844 }, safeArea: { top: 0, right: 0, bottom: 0, left: 0 }, reservedRegions: [],
   titleBar: { height: 0, left: 0, right: 0 }, keyboard: { height: 0, duration: 250 },
-  colorScheme: "light", accentColor: null, fontScale: 1, uiScale: 1, rtl: false, reduceMotion: false,
-  pixelRatio: 2, screenReader: false, locale: "de-AT", host: false, lifecycle: "active", shaders: true, wakeCount: 0, localeSettings: settings(),
+  colorScheme: "light", accentColor: null, fontScale: 1, rtl: false, reduceMotion: false, pixelRatio: 2, screenReader: false,
+  locale: "de-AT", host: false, lifecycle: "active", shaders: true, wakeCount: 0, localeSettings: settings(),
   network: { online: true, kind: "wifi", expensive: false, constrained: false, cellularData: "unknown" },
   platform: { name: "web", os: "web", version: "0.0", idiom: "desktop", desktop: true, appleKeyboard: false },
   ...changes,
@@ -137,47 +137,6 @@ test("setFontScale shows the app's text size at once and hands it to the engine"
     assert.throws(() => env.api.setFontScale(scale), TypeError, String(scale));
   }
   assert.equal(calls.length, 2);
-});
-
-test("setUiScale shows the app's zoom and its lengths at once and hands it to the engine", () => {
-  const calls = [];
-  // The engine's answer: the lengths at the scale, as its f32, in its range.
-  const { env, writes } = environment((op, args) => {
-    calls.push([op, args]);
-    const scale = args[0] === null ? null : Math.min(3, Math.max(0.5, Math.fround(args[0])));
-    return scale && { uiScale: scale, window: { width: 390 / scale, height: 844 / scale }, pixelRatio: 2 * scale };
-  });
-  env.update(engine());
-  env.api.setFontScale(1.3);
-  calls.length = writes.length = 0;
-  env.api.setUiScale(1.1);
-  assert.equal(env.api.uiScale(), 1.1);
-  assert.equal(env.api.windowSize().width, 390 / Math.fround(1.1));
-  assert.equal(env.modules["nsh/device"].pixelRatio(), 2 * Math.fround(1.1));
-  assert.equal(writes.length, 3);
-  // The engine's report of it writes nothing more, and what else the app
-  // asked for in the turn stays.
-  const scale = Math.fround(1.1);
-  assert.equal(env.api.fontScale(), 1.3);
-  env.update(engine({
-    fontScale: Math.fround(1.3), uiScale: scale, window: { width: 390 / scale, height: 844 / scale }, pixelRatio: 2 * scale,
-  }));
-  assert.equal(writes.length, 3);
-  assert.equal(env.api.uiScale(), 1.1);
-  // Held to the range the engine draws at.
-  env.api.setUiScale(5);
-  assert.equal(env.api.uiScale(), 3);
-  // `"system"` reaches the engine as `null`; its next report carries the
-  // embedding app's zoom.
-  env.api.setUiScale("system");
-  env.update(engine({ uiScale: 1 }));
-  assert.equal(env.api.uiScale(), 1);
-  assert.equal(env.api.windowSize().width, 390);
-  assert.deepEqual(calls, [[413, [1.1]], [413, [5]], [413, [null]]]);
-  for (const bad of [0, -1, NaN, Infinity, 1e300, "1.3", null, undefined]) {
-    assert.throws(() => env.api.setUiScale(bad), TypeError, String(bad));
-  }
-  assert.equal(calls.length, 3);
 });
 
 test("the lifecycle is the engine's", () => {
