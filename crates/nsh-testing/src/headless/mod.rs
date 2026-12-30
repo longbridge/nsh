@@ -464,10 +464,6 @@ pub struct Headless {
     failing_images: Vec<stub::Url>,
     /// The URLs that fail to open ([`Headless::fail_open_urls`]).
     failing_url_opens: Vec<stub::Url>,
-    /// The back target a press was made with, until the press comes back
-    /// untaken (a listener returned false or nothing) and it is gone back
-    /// to ([`Headless::go_back`]).
-    back_after_press: Option<Back>,
     /// The stand-ins the app's sets give headless runs, by name, installed
     /// when the app started ([`Headless::call_fake`]).
     fakes: Vec<(&'static str, Arc<dyn nsh_core::fake::Fake>)>,
@@ -776,7 +772,6 @@ impl Headless {
             save_path: None,
             failing_images: Vec::new(),
             failing_url_opens: Vec::new(),
-            back_after_press: None,
             fakes,
             audio,
             step: "open".to_owned(),
@@ -1813,20 +1808,15 @@ impl Headless {
             );
         }
         if let Some(window) = self.screen.take_back_asked() {
-            match self.back_after_press.take() {
-                // A press the runner made came back untaken (a listener
-                // returned false or nothing, #9242): go back with the
-                // target it was made with, as the platform's pop does at
-                // once.
-                Some(target) => {
-                    self.go_back_to(target);
-                }
-                // The app asked for a back of its own (its `Navigation`'s
-                // `go_back`): it names the window to go back in.
-                None => {
-                    self.go_back_to(self.screen.back_target_in(window));
-                }
-            }
+            let target = match self.screen.back_target_in(window) {
+                // A press no listener took names the app's root. An app
+                // whose windows are all its own (`<Window>`) has nothing
+                // there: it goes back on the whole screen, as the press
+                // would have without a listener (#9242).
+                Back::Nothing if window == ROOT_ID => self.screen.back_target(),
+                target => target,
+            };
+            self.go_back_to(target);
         }
         // A page's history follows its pages, dialogs and address.
         self.sync_history();
@@ -2626,11 +2616,6 @@ impl Headless {
         if !matches!(target, Back::Close { .. }) && self.screen.hears(ROOT_ID, EventKind::BackPress)
         {
             control.dispatch_event(ROOT_ID, EventKind::BackPress, EventPayload::None);
-            // The untaken press's own target: when it comes back (a listener
-            // returned false or nothing, #9242), go back with it, as the
-            // platform's pop does at once — not with a target recomputed
-            // after the listener ran.
-            self.back_after_press = Some(target);
             return true;
         }
         self.go_back_to(target)
@@ -8564,6 +8549,85 @@ mod tests {
         app.first_render().unwrap();
         assert!(seen.load(Ordering::Relaxed) > 0);
         assert!(app.shows("Label"));
+    }
+
+    /// Two pages; a back listener that takes the press while the second
+    /// shows; and a dialog with an Escape binding that passes the key on.
+    #[component]
+    fn TakenBackThenDialog() -> impl IntoElement {
+        let pages = signal(vec![0_u32, 1]);
+        let open = signal(false);
+        let hits = signal(0);
+        nsh_core::element::on_back_press(move || {
+            hits.update(|n| *n += 1);
+            true
+        });
+        view()
+            .flex_1()
+            .child(text(move || {
+                format!("pages {} hits {}", pages.get().len(), hits.get())
+            }))
+            .child(
+                view()
+                    .test_id("open")
+                    .on_press(move || open.set(true))
+                    .child(text("Open")),
+            )
+            .child(nsh_base::nav_stack().flex_1().child(each(
+                move || pages.get(),
+                |&page: &u32| page,
+                move |page, _| {
+                    let page = page.get_untracked();
+                    nsh_base::nav_page()
+                        .on_dismiss(move |_: &()| pages.update(|p| p.retain(|p| *p < page)))
+                        .child(text(format!("page {page}")))
+                },
+            )))
+            .child(dynamic(move || {
+                open.get().then(|| {
+                    let handle = std::rc::Rc::new(std::cell::RefCell::new(
+                        None::<nsh_core::element::KeyBindingHandle>,
+                    ));
+                    let always = KeyOptions {
+                        when: When::Always,
+                        ..Default::default()
+                    };
+                    let bound = nsh_core::element::on_key_with_handle("escape", always, {
+                        let handle = handle.clone();
+                        move |_| {
+                            if let Some(h) = handle.borrow().as_ref() {
+                                h.pass_on();
+                            }
+                        }
+                    });
+                    *handle.borrow_mut() = Some(bound);
+                    nsh_base::dialog()
+                        .on_close(move || open.set(false))
+                        .child(input().test_id("field").auto_focus(true))
+                })
+            }))
+    }
+
+    /// A press the app's listener took is over: an Escape a dialog's binding
+    /// passes on later closes the dialog, not the page the press was for.
+    #[test]
+    fn escape_closes_a_dialog_after_a_listener_took_a_back() {
+        for os in [Os::MacOs, Os::Windows, Os::Linux] {
+            let mut config = EngineConfig::new(crate::windowed_root::<TakenBackThenDialog>());
+            config.environment.os = os;
+            config.environment.idiom = nsh_core::platform::Idiom::Desktop;
+            let mut app = Headless::start(config).unwrap();
+            app.first_render().unwrap();
+            app.wait_for("pages 2 hits 0").unwrap();
+            app.back().unwrap();
+            app.wait_for("pages 2 hits 1").unwrap();
+            app.press("id:open").unwrap();
+            app.wait_for("id:field").unwrap();
+            app.press_key("escape").unwrap();
+            app.wait_for_gone("id:field", Duration::from_secs(2))
+                .unwrap_or_else(|e| panic!("{os:?}: {e}"));
+            assert!(app.shows("pages 2 hits 1"), "{os:?}");
+        }
     }
 
     // Escape bound in the main window and in a window of the app's own.
