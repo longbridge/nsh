@@ -843,10 +843,14 @@ impl TextView {
             let mtm = MainThreadMarker::from(self);
             let drawer = OverflowDrawer::new(self, mtm);
             let layer = CALayer::new();
-            layer.setDelegate(Some(ProtocolObject::from_ref(&*drawer)));
             layer.setAnchorPoint(CGPoint::new(0.0, 0.0));
+            layer.setContentsScale(self.contentScaleFactor());
+            layer.setFrame(frame);
             // Where the view's own picture is: under its other sublayers.
             self.layer().insertSublayer_atIndex(&layer, 0);
+            // Last: Core Animation asks it for an action at every change, and
+            // a new layer has nothing to animate.
+            layer.setDelegate(Some(ProtocolObject::from_ref(&*drawer)));
             (layer, drawer)
         });
         let scale = self.contentScaleFactor();
