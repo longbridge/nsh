@@ -87,8 +87,8 @@ fn action(label: &'static str, primary: bool, on_press: impl Fn() + 'static) -> 
         .flex_row()
         .items_center()
         .justify_center()
-        .h(px(28.0))
-        .px(px(14.0))
+        .h(rems(1.75))
+        .px(rems(0.875))
         .rounded(move || Length::from(theme().radius))
         // A secondary button has an edge: in dark themes its fill is close to
         // the window's background and would read as a dark hole.
@@ -223,7 +223,7 @@ fn prompt_view(prompt: UpdatePrompt) -> impl IntoElement {
                         progress()
                             .value(value.unwrap_or(0.0))
                             .indeterminate(value.is_none())
-                            .track_style(|s| s.h(px(6.0)).rounded_full().overflow_hidden())
+                            .track_style(|s| s.h(rems(0.375)).rounded_full().overflow_hidden())
                             // Unknown size (before the first response): an empty track, not
                             // Progress's full-width indicator.
                             .indicator_style(move |s| match value {
@@ -351,13 +351,13 @@ fn prompt_view(prompt: UpdatePrompt) -> impl IntoElement {
         .child(
             view()
                 .style_when(has_notes, |s| s.flex_1().min_h(px(0.0)))
-                .px(px(20.0))
-                .pt(px(2.0))
-                .pb(px(16.0))
+                .px(rems(1.25))
+                .pt(rems(0.125))
+                .pb(rems(1.0))
                 .gap_3()
                 .child(
                     view()
-                        .gap(px(2.0))
+                        .gap(rems(0.125))
                         .child(
                             // Secondary, as the line under it: the bar
                             // already says what the window is, and a bold
@@ -389,8 +389,8 @@ fn prompt_view(prompt: UpdatePrompt) -> impl IntoElement {
                                 .markdown(move || Some(SharedString::from(notes.clone())))
                                 .classes(notes_classes())
                                 .selectable(true)
-                                .px(px(14.0))
-                                .py(px(12.0))
+                                .px(rems(0.875))
+                                .py(rems(0.75))
                                 .gap_2()
                                 .text_sm()
                                 .text_color(move || theme().card_foreground),
@@ -412,7 +412,7 @@ fn prompt_view(prompt: UpdatePrompt) -> impl IntoElement {
                             .items_center()
                             .gap_2()
                             .indicator_style(|s| {
-                                s.size(px(16.0))
+                                s.size(rems(1.0))
                                     .rounded(px(4.0))
                                     .border_1()
                                     .items_center()

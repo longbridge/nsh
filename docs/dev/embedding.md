@@ -390,13 +390,6 @@
   is a desktop app's zoom, which grows every length together. They multiply: text is drawn at font size × text size ×
   UI scale.
 
-  The app's own zoom is its theme's base font size, as GPUI Kit's `Theme::font_size` is the window's rem: the token
-  `font-size` over 16 points (`Core::base_font_scale`) times the host's scale is the scale the engine draws at
-  (`apply_environment`, which runs again, before the frame's commit, when the token changes; a terminal's whole cells
-  ignore it). Windows sized to their content are asked for the content's size times the scale. GPUI Kit's zoom reaches what is written in rems.
-  NSH resolves rems to points when a style is parsed, so the token drives the scale at the platform's border instead,
-  and lengths written in points follow it too.
-
   It is done once, in the core, at its border with the platform (`core/ui_scale.rs`, `text/ui_scale.rs`), so every
   backend gets it without code of its own. The app, its components and the core lay out in the app's points, in a
   viewport the scale times smaller; the engine converts what comes in (`Environment::at_ui_scale` for the window,

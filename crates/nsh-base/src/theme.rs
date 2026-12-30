@@ -117,10 +117,13 @@ macro_rules! theme {
             ///
             /// Token `radius`.
             pub radius: Points,
-            /// The base font size (16 points by default). The whole interface
-            /// is drawn in proportion to it: at 20, text, spacing, sizes and
-            /// icons are 1.25 times as large, times an embedding app's zoom.
-            /// The product is held to 0.5–3.
+            /// The base font size, the size of one `rem` (16 points by
+            /// default): text without a size of its own, the text presets,
+            /// `rems()` and Tailwind's spacing and size steps follow it.
+            /// Lengths and font sizes in points keep theirs. To change it,
+            /// set the token (`set_number("font-size", 18.0)`): this field is
+            /// only read. A theme without the token keeps the size the app is
+            /// shown at.
             ///
             /// Token `font-size`.
             pub font_size: Points,
@@ -155,7 +158,10 @@ macro_rules! theme {
                         .number("radius")
                         .or_else(|| DEFAULT_TOKENS.number("radius"))
                         .unwrap_or(0.0)),
-                    font_size: tokens.number(FONT_SIZE).map_or(REM_SIZE, px),
+                    font_size: tokens
+                        .number(FONT_SIZE)
+                        .filter(|size| size.is_finite() && *size > 0.0)
+                        .map_or(REM_SIZE, px),
                     font_sans: tokens.font(FONT_SANS).cloned().map(SharedString::from),
                     font_mono: tokens.font(FONT_MONO).cloned().map(SharedString::from),
                     tokens,

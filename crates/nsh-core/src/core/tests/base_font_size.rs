@@ -57,7 +57,10 @@ fn classes_in_rem_follow_and_those_in_points_stay() {
 fn inline_styles_in_rem_follow_and_those_in_points_stay() {
     use StyleValue::{Number, Str};
     let mut c = core();
-    views(&mut c, &[(2, ROOT_ID, ""), (3, ROOT_ID, ""), (4, ROOT_ID, "p-1")]);
+    views(
+        &mut c,
+        &[(2, ROOT_ID, ""), (3, ROOT_ID, ""), (4, ROOT_ID, "p-1")],
+    );
     let ops = vec![
         style_op(2, &[("width", Str("2rem")), ("height", Number(10.0))]),
         style_op(3, &[("width", Str("40px")), ("height", Str("0.5rem"))]),
@@ -74,7 +77,13 @@ fn inline_styles_in_rem_follow_and_those_in_points_stay() {
     c.commit().unwrap();
     assert_eq!(shown(&c), at_20);
     // One set at that size.
-    apply(&mut c, vec![style_op(2, &[("width", Str("1rem")), ("height", Number(10.0))])]);
+    apply(
+        &mut c,
+        vec![style_op(
+            2,
+            &[("width", Str("1rem")), ("height", Number(10.0))],
+        )],
+    );
     c.commit().unwrap();
     assert_eq!(size_of(&c, 2), (20.0, 10.0));
     c.set_tokens(sized(16.0));
@@ -91,7 +100,10 @@ fn text_without_a_size_follows_and_a_size_in_points_stays() {
     c.set_tokens(sized(20.0));
     c.commit().unwrap();
     assert_eq!(font_size(&c, 2), 17.5);
-    apply(&mut c, vec![style_op(2, &[("fontSize", StyleValue::Number(14.0))])]);
+    apply(
+        &mut c,
+        vec![style_op(2, &[("fontSize", StyleValue::Number(14.0))])],
+    );
     c.commit();
     assert_eq!(font_size(&c, 2), 14.0);
     apply(&mut c, vec![class_op(2, "text-sm"), style_op(2, &[])]);

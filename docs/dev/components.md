@@ -793,8 +793,8 @@ it changes, and they are resolved again when the tokens change (`Components::app
 The core has no theme, as GPUI has none: it keeps **design tokens** (`element::Tokens`: colors with a light and a dark
 value, numbers and font families, named as CSS custom properties without `--`: `muted-foreground`, `radius`,
 `font-sans`), gives no name a meaning but `font-sans` (the app's default font, as Tailwind's `--font-sans` is a
-page's; `font-mono` is the monospaced one) and `font-size` (the base font size the interface scales with,
-[The host's UI scale](embedding.md)), and has none of its own. The theme is `nsh/base`'s: `nsh_base::Theme`
+page's; `font-mono` is the monospaced one) and `font-size` (the base font size, the size of one `rem`: `Tailwind::set_tokens`
+resolves the classes and `rems()` again when it changes, and tokens without it keep the size in force), and has none of its own. The theme is `nsh/base`'s: `nsh_base::Theme`
 (`crates/nsh-base/src/theme.rs`) has shadcn/ui's tokens, exactly: `background` / `foreground`, `card`, `popover`,
 `primary`, `secondary`, `muted`, `accent` (each with its `-foreground`), `destructive`, `border`, `input`, `ring`,
 `chart-1` to `chart-5`, `sidebar`, `sidebar-foreground`, `sidebar-primary` / `-foreground`, `sidebar-accent` /
