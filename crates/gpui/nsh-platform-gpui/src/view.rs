@@ -684,9 +684,11 @@ impl NshView {
     /// Whether built-in bars in this view are at the right edge of their
     /// scroll views, and whether some are at the bottom one. `None` when one
     /// was moved from there, or that is not easy to say: each scroll view in
-    /// this one is a child that lies within it and holds no other.
+    /// this one is a child that lies within it and holds no other. Nor are
+    /// all children read of a view with many.
     #[inline]
     fn bars_at(&self) -> Option<(bool, bool)> {
+        const MANY: u32 = 32;
         let s = self.state();
         let (mut right, mut bottom) = (false, false);
         let mut bar = |s: &ScrollState| {
@@ -700,9 +702,13 @@ impl NshView {
         if own.and_then(&mut bar) == Some(false) {
             return None;
         }
+        let mut others = 0;
         for child in self.0.children.borrow().iter() {
             match child.scroll_count() {
-                0 => continue,
+                0 if others < MANY => {
+                    others += 1;
+                    continue;
+                }
                 1 if own.is_none() => {}
                 _ => return None,
             }

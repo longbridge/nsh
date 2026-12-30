@@ -86,6 +86,8 @@ pub(crate) struct Mounter {
     pending_unparents: DetachBatch<usize, NshView, NshView>,
     /// Whose views the last `Frame` and `ViewStyle` items changed.
     placed: Placed,
+    /// Whether the surface has or had a built-in scroll bar.
+    has_bars: bool,
     /// The view the batch gave [`Mounter::bars_moved`] last.
     bars_of: Option<NodeId>,
     /// Whether it gave it any.
@@ -107,6 +109,7 @@ impl Mounter {
             dirty_sticky: FxHashSet::default(),
             pending_unparents: DetachBatch::new(),
             placed: Placed::default(),
+            has_bars: false,
             bars_of: None,
             moves_bars: false,
         }
@@ -327,6 +330,7 @@ impl Mounter {
                     let mut s = view.state_mut();
                     s.frame = *frame;
                     view.scroll_count() > 0
+                        && self.has_bars
                         && self.bars_of != Some(*id)
                         && (carried.is_some() || s.moves_bars(from, *frame))
                 };
@@ -461,7 +465,9 @@ impl Mounter {
                 // Its bar is placed with those the batch moves, as it may be
                 // moved itself: not where others within it would be looked at
                 // for that.
-                let bar_later = view.scroll_count() == 1 && cells.iter().any(|c| c.pinned);
+                let has_bar = cells.iter().any(|c| c.pinned);
+                self.has_bars |= has_bar;
+                let bar_later = view.scroll_count() == 1 && has_bar;
                 if crate::scroll::sticky(surface, view, cells.clone(), bar_later) {
                     self.dirty_sticky.insert(*id);
                 }

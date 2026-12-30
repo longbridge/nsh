@@ -1830,6 +1830,16 @@ mod tests {
             });
             items.push(frame(id, 0.0, 0.0, 200.0, 50.0));
         }
+        // One row has many children more.
+        for id in (1000..1080).step_by(2) {
+            let kind = ViewKind::View;
+            items.push(MountItem::Create { id, kind });
+            items.push(MountItem::Insert {
+                parent: 20,
+                child: id,
+                before: None,
+            });
+        }
         items.append(&mut bars);
         for item in items.drain(..) {
             surface.mounter.borrow_mut().apply(&surface, &item);
