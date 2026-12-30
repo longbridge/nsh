@@ -5225,6 +5225,26 @@ mod language_ranges_tests {
         }
     }
 
+    /// A mark apart from its letter in the language's range is drawn on its
+    /// own, beside the letter, which makes the line wider.
+    #[test]
+    fn marks_are_drawn_on_their_letter() {
+        for word in ["ผู้", "ที่", "ใช้"] {
+            let text = format!("{word}中文");
+            let width = |ranges: &[std::ops::Range<usize>]| {
+                let string = super::in_system_font(&text, "zh", ranges, None);
+                // SAFETY: a valid attributed string.
+                let line = unsafe { super::CTLine::with_attributed_string(&string) };
+                super::line_width(&line)
+            };
+            let mark = word.encode_utf16().count() - 1;
+            let whole = width(&[0..mark + 3]);
+            assert!(width(&[mark..mark + 3]) > whole + 1.0, "{word}: apart");
+            let got = width(&language_ranges(&text, "zh"));
+            assert!((got - whole).abs() < 0.01, "{word}: {got}, not {whole}");
+        }
+    }
+
     #[test]
     fn other_languages_tag_the_whole_text() {
         assert_eq!(tagged("fi İstanbul", "tr"), ["fi İstanbul"]);
