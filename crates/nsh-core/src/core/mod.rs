@@ -1772,6 +1772,9 @@ struct TextContext<P> {
     /// The widths known to break its lines as the last measurement did
     /// ([`TextEngine::breaks_lines_greedily`]).
     same_lines: Option<SameLines>,
+    /// The width it takes with no width to break its lines at, once measured
+    /// so (up to a pixel more when another text measured it); zero until then.
+    whole: f32,
     /// Measuring ahead found a line taking another word: a long text finds
     /// one nearly every time, and would be typeset twice per width.
     no_ahead: bool,
@@ -1930,6 +1933,10 @@ fn wrap_over(node: &Node, inherited: Wrap) -> Wrap {
 /// The final text can have fitted font sizes, so retain it with its layout.
 struct LaidText {
     content: Bounds<Points>,
+    /// The width its lines were typeset in ([`typeset_width`]), up to a pixel
+    /// less or more than that of `content`; infinite when no width would show
+    /// more of it.
+    width: Points,
     layout: TextLayout,
     text: Arc<AttributedText>,
     /// `(layout_hash, box_size)` when the layout is shareable: put back in
@@ -1953,6 +1960,7 @@ impl<P> TextContext<P> {
             text,
             prepared: None,
             same_lines: None,
+            whole: 0.0,
             no_ahead: false,
             near_screen: 0,
             held: false,
@@ -1988,6 +1996,7 @@ impl<P> TextContext<P> {
             cache: self.cache,
             baseline: self.baseline,
             same_lines: self.same_lines,
+            whole: self.whole,
             no_ahead: self.no_ahead,
             near_screen: self.near_screen,
             held: false,
@@ -2009,6 +2018,18 @@ impl<P> TextContext<P> {
         if self.estimated_at == 0 {
             self.estimated_at = commit_seq.max(1);
         }
+    }
+
+    /// Whether its last layout was typeset in less than its whole width and
+    /// a content box `width` wide, not rounded to device pixels, has room for
+    /// it: cut or wrapped by a fraction of a pixel, it can have the frame of
+    /// the whole text already.
+    #[inline]
+    fn whole_again(&self, width: impl FnOnce() -> f32) -> bool {
+        // What insets leave of a width in `f32`.
+        const SLACK: f32 = 1.0e-3;
+        matches!(&self.laid_out, Some(l) if l.width.0 + SLACK < self.whole)
+            && width() + SLACK >= self.whole
     }
 
     /// Remount metadata in the same box, keeping any fitted font sizes.

@@ -117,7 +117,7 @@ pub(crate) fn init(
     let run = if dir == Path::new(".") {
         "nsh run".to_owned()
     } else {
-        format!("nsh run {}", dir.display())
+        format!("nsh run {}", ui::word(&dir.display().to_string()))
     };
     let dir = dunce::canonicalize(dir)?;
     let name = name.unwrap_or_else(|| {
@@ -253,7 +253,7 @@ pub(crate) fn init(
     if template == Template::Rust {
         ui::note(format!(
             "or on this machine's desktop with `cargo run --manifest-path {}`",
-            ui::path(&dir.join("Cargo.toml"))
+            ui::word(&ui::path(&dir.join("Cargo.toml")))
         ));
     }
     Ok(())
