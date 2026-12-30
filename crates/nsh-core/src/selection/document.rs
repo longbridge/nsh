@@ -32,6 +32,9 @@ struct Document {
     lines: Vec<DocumentLine>,
     /// Its number in [`TOKENS`], once asked for.
     token: OnceLock<i32>,
+    /// When a line can start offscreen, reserve ids above all row ids.
+    /// Entry i starts the range for line i, with a sentinel at the end.
+    parts: OnceLock<Vec<u32>>,
 }
 
 /// The documents a platform's other language names by a number
@@ -75,6 +78,7 @@ impl SelectionDocument {
             sources,
             lines,
             token: OnceLock::new(),
+            parts: OnceLock::new(),
         }))
     }
 
@@ -121,6 +125,41 @@ impl SelectionDocument {
     /// The index of the line named `id`.
     fn index_of(&self, id: u32) -> Option<usize> {
         self.0.lines.binary_search_by_key(&id, |l| l.id).ok()
+    }
+
+    /// Ids for texts that start partway through the line named `id`.
+    /// Add the part's UTF-16 offset to the start of the range. This uses
+    /// the same line id channel on every backend, including Android where
+    /// only nonnegative signed integers are available. If the line does
+    /// not fit, mount it whole with its ordinary id.
+    #[doc(hidden)]
+    pub fn part_ids(&self, id: u32) -> Option<Range<u32>> {
+        let i = self.index_of(id)?;
+        let lines = &self.0.lines;
+        let starts = self.0.parts.get_or_init(|| {
+            // A UTF-16 offset never exceeds the byte length. Reserving by
+            // bytes keeps this independent of wrapping and avoids reading
+            // every character when the first long line comes into view.
+            let mut starts = Vec::with_capacity(lines.len() + 1);
+            let mut next = lines.last().map_or(0, |l| l.id.saturating_add(1));
+            starts.push(next);
+            for line in lines {
+                next = next.saturating_add(line.end.saturating_sub(line.start));
+                starts.push(next);
+            }
+            starts
+        });
+        let range = starts[i]..starts[i + 1];
+        (range.end <= i32::MAX as u32 && !range.is_empty()).then_some(range)
+    }
+
+    /// An explicitly positioned part, if this is one of its reserved ids.
+    fn part(&self, id: u32) -> Option<(usize, u32)> {
+        let starts = self.0.parts.get()?;
+        let line = starts
+            .partition_point(|&start| start <= id)
+            .checked_sub(1)?;
+        (line < self.len()).then(|| (line, id - starts[line]))
     }
 
     /// Where line `i` of `old` is in this document: the line with its key,
@@ -265,15 +304,19 @@ struct Place {
 fn places(texts: &impl SelectionTexts, document: &SelectionDocument) -> Vec<Place> {
     let mut out: Vec<Place> = Vec::with_capacity(texts.len());
     for text in 0..texts.len() {
-        let Some(line) = texts
-            .document_line(text)
-            .and_then(|id| document.index_of(id))
-        else {
+        let Some(id) = texts.document_line(text) else {
             continue;
         };
-        let start = match out.last() {
-            Some(before) if before.line == line => before.end,
-            _ => 0,
+        let (line, start) = if let Some(line) = document.index_of(id) {
+            let start = match out.last() {
+                Some(before) if before.line == line => before.end,
+                _ => 0,
+            };
+            (line, start)
+        } else if let Some(part) = document.part(id) {
+            part
+        } else {
+            continue;
         };
         out.push(Place {
             text,
@@ -298,7 +341,7 @@ fn on_screen(places: &[Place], at: TextPosition) -> Option<(TextPosition, bool)>
     match places.get(next) {
         Some(p) if p.line == at.text => Some((
             TextPosition::new(p.text, at.offset.saturating_sub(p.start)),
-            true,
+            at.offset >= p.start,
         )),
         Some(p) => Some((TextPosition::new(p.text, 0), false)),
         None => {
@@ -464,11 +507,27 @@ impl SelectionModel {
             return true;
         };
         let places = places(texts, &whole.document);
+        let Some((start, end)) = whole.model.bounds() else {
+            return false;
+        };
         let shown = |at| on_screen(&places, at).is_some_and(|(_, shown)| shown);
-        whole
-            .model
-            .bounds()
-            .is_some_and(|(start, end)| shown(start) && shown(end))
+        if !shown(start) || !shown(end) {
+            return false;
+        }
+        // Mounted neighbours can straddle a missing prefix or suffix.
+        // In that case HTML would silently omit part of the plain copy.
+        places.windows(2).all(|pair| {
+            let (a, b) = (&pair[0], &pair[1]);
+            if (a.line, a.end) < (start.text, start.offset)
+                || (b.line, b.start) > (end.text, end.offset)
+            {
+                return true;
+            }
+            if a.line == b.line {
+                return a.end == b.start;
+            }
+            b.line == a.line + 1 && b.start == 0 && a.end == utf16_len(whole.document.line(a.line))
+        })
     }
 }
 
