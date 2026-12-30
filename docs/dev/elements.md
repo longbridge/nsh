@@ -409,7 +409,8 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   trigger (before it, on Shift+Tab), however the menu opened: the key stops at the menu, whose popup is a window of
   its own on the desktops, and the core focuses the trigger's neighbour in its own tree order
   (`ElementRef::focus_past`: the window's or the dialog's stops, wrapping around at the ends). The core
-  sets `ViewProps::tab_after` on each shown overlay (the view it follows), and the platforms that order Tab
+  sets `ViewProps::tab_after` on each shown overlay (the view it follows, or the list whose rows all come before it:
+  the cells of a list are recycled, so none of them is named), and the platforms that order Tab
   themselves walk with `nsh_core::input::tab_order`: the headless driver, Windows and GPUI; the TUI orders Tab by
   `MountItem::TreeOrder`, which has overlays there already. The web gets it as `tabAfter` and places the overlay
   in the same walk over the DOM, where an overlay's view is the last of its root view; the browser moves the focus
@@ -423,10 +424,12 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   `Blur`, and Return presses it (`PressDown` / `PressUp` / `Press` to the span, as a click on its characters). The
   headless driver walks links (`Screen::tab_stops`), the TUI, the web (`linkStops`, the browser's ring on the link's
   elements), Android (`Mounter.moveFocus`: the text has Android's focus and `TextBox.focusedLink` is the link, drawn in
-  the highlight color as Android's own texts draw theirs) and Windows (`keyboard::focus_link`: `Keyboard` holds the
-  owning text view and link node, `DrawnText::focused_link` paints a rounded accent focus ring over the link's trimmed
-  line rects, and UI Automation exposes the link's keyboard-focusable and focused state); macOS, Linux and GPUI follow
-  in a later change, drawing their focus cue over the link's rects.
+  the highlight color as Android's own texts draw theirs), Windows (`keyboard::focus_link`: `Keyboard` holds the owning
+  text view and link node, `DrawnText::focused_link` paints a rounded accent focus ring over the link's trimmed line
+  rects, and UI Automation exposes the link's keyboard-focusable and focused state) and macOS (`links.rs`, `macos.md`
+  "Keyboard focus for views") too; Linux and GPUI follow in a later change, drawing their focus cue over the link's
+  rects. Of a link's states `set_states` takes the focus alone: its `hover:` and `active:` are the core's own, from the
+  link's events (`span_state`), whatever a platform reports.
   A ref's `focus()` on a stop moves the keyboard focus to it as Tab does (`focus:`, `onFocus`; a popup gives it back to
   its trigger), and `blur()` takes it off: `Command::Focus` / `Blur` reach the platforms for any view, and AppKit makes
   the view first responder (`input::focus_control`, past a field that edits), the browser focuses the element with
@@ -736,7 +739,7 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   `presentation: "actionSheet"` is a list dialog on Android; every label is the app's: NSH adds no strings of its
   own, and an iPad / Mac action sheet gets an untitled cancel action). Answers come back as the
   root's `Dialog` event, which the core resolves. Embedding apps forward their controller's status bar to `nsh_status_bar_style()` / `_hidden()` / `_animation()`,
-  and its `supportedInterfaceOrientations` to `NshAppView.supportedInterfaceOrientations` (a page's `supportedOrientations`, until the app stops; `nil`: the controller's own).
+  and its `supportedInterfaceOrientations` to `NshAppView.supportedInterfaceOrientations` (a page's `supportedOrientations`, else the app's `setSupportedOrientations`, until the app stops; `nil`: the controller's own).
 - **Right to left**: the user's language sets the root's direction (again at once when it changes);
   `direction` (`inherit` / `ltr` / `rtl`) overrides it per view. The core resolves each node's direction (inherited, also for
   subtrees built detached), sets taffy's `direction` (rows run from the right), keeps the left and right properties

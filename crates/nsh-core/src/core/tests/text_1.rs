@@ -2441,7 +2441,7 @@ fn font_smoothing_defaults_to_platform_rendering_and_a_span_can_use_auto() {
 #[test]
 fn text_indent_reaches_the_engine() {
     let engine = IndentEngine::default();
-    let mut c = Core::new(engine.clone(), size_pt(320.0, 480.0));
+    let mut c = Core::any(engine.clone(), size_pt(320.0, 480.0));
     c.set_tokens(crate::element::tokens::sample());
     apply(
         &mut c,
@@ -2480,7 +2480,7 @@ fn text_indent_reaches_the_engine() {
     // A content box inherits the indent of the views around it, and a
     // change of it reaches the engine again.
     let engine = IndentEngine::default();
-    let mut c = Core::new(engine.clone(), size_pt(320.0, 480.0));
+    let mut c = Core::any(engine.clone(), size_pt(320.0, 480.0));
     c.set_tokens(crate::element::tokens::sample());
     apply(
         &mut c,
@@ -2527,7 +2527,7 @@ fn text_indent_reaches_the_engine() {
 
     // `em` of a font size that is itself relative: 10 × 1.5 × 2.
     let engine = IndentEngine::default();
-    let mut c = Core::new(engine.clone(), size_pt(320.0, 480.0));
+    let mut c = Core::any(engine.clone(), size_pt(320.0, 480.0));
     c.set_tokens(crate::element::tokens::sample());
     apply(
         &mut c,
@@ -3030,7 +3030,7 @@ const SPACED: [SpacedEngine; 3] = [
 
 /// [`fitted_scale`] with another engine.
 fn fitted_scale_in(engine: SpacedEngine, words: &str, class: &str, min: f32) -> (f32, u64) {
-    let mut c = Core::new(engine, size_pt(320.0, 480.0));
+    let mut c = Core::any(engine, size_pt(320.0, 480.0));
     apply(
         &mut c,
         vec![
@@ -3552,7 +3552,7 @@ fn a_text_built_apart_takes_what_it_inherits_where_it_joins() {
 /// fit would widen the text again).
 #[test]
 fn an_attachment_sized_by_a_text_sized_by_it_settles() {
-    let mut c = Core::new(AttachmentWidthEngine, size_pt(320.0, 480.0));
+    let mut c = Core::any(AttachmentWidthEngine, size_pt(320.0, 480.0));
     apply(
         &mut c,
         vec![
@@ -3626,6 +3626,165 @@ fn an_attachment_sized_by_a_text_sized_by_it_settles() {
         assert_eq!(frame_of(&batch, 5), None, "the attachment keeps its size");
         assert_eq!(frame_of(&batch, 3), None, "the text keeps its size");
     }
+}
+
+#[test]
+fn inline_attachment_keeps_its_frame_inside_the_space_left_for_it() {
+    let mut c = core();
+    let mut ops = text_block(2, "");
+    ops.push(style_op(2, &[("width", StyleValue::Number(200.0))]));
+    let style = |width, left, right| {
+        [
+            ("width", StyleValue::Number(width)),
+            ("height", StyleValue::Number(12.0)),
+            ("marginLeft", StyleValue::Number(left)),
+            ("marginRight", StyleValue::Number(right)),
+        ]
+    };
+    ops.extend(styled_view(4, 2, &style(40.0, 6.0, 10.0)));
+    apply(&mut c, ops);
+    let batch = c.commit().unwrap();
+    assert_eq!(
+        text_item(&batch).unwrap().attachments[0].width,
+        Points(56.0)
+    );
+    let frame = frame_of(&batch, 4).unwrap();
+    assert_eq!(frame.origin.x, Points(6.0));
+    assert_eq!(frame.size.width, Points(40.0));
+
+    // Both changes leave the placeholder's width at 56.
+    for (width, left, right) in [(40.0, 10.0, 6.0), (30.0, 10.0, 16.0)] {
+        apply(&mut c, vec![style_op(4, &style(width, left, right))]);
+        let frame = frame_of(&c.commit().unwrap(), 4).unwrap();
+        assert_eq!(frame.origin.x, Points(left));
+        assert_eq!(frame.size.width, Points(width));
+    }
+}
+
+#[test]
+fn inline_attachment_is_placed_when_refitting_preserves_its_slot() {
+    let mut c = core();
+    let mut ops = text_block(2, "");
+    ops.push(style_op(2, &[("width", StyleValue::Number(100.0))]));
+    ops.extend(styled_view(
+        4,
+        2,
+        &[
+            ("maxWidth", StyleValue::Number(100.0)),
+            ("marginHorizontal", StyleValue::Str("10%")),
+        ],
+    ));
+    ops.extend(styled_view(
+        5,
+        4,
+        &[
+            ("width", StyleValue::Number(120.0)),
+            ("height", StyleValue::Number(12.0)),
+        ],
+    ));
+    apply(&mut c, ops);
+    let batch = c.commit().unwrap();
+    // The initial 100 points become 10 + 80 + 10 on the final pass.
+    assert_eq!(
+        text_item(&batch).unwrap().attachments[0].width,
+        Points(100.0)
+    );
+    let frame = frame_of(&batch, 4).unwrap();
+    assert_eq!(frame.origin.x, Points(10.0));
+    assert_eq!(frame.size.width, Points(80.0));
+}
+
+#[test]
+fn inline_attachment_auto_width_rounds_from_the_resolved_left_margin() {
+    let mut c = core();
+    let mut ops = text_block(2, "");
+    ops.push(style_op(2, &[("width", StyleValue::Number(105.0))]));
+    ops.extend(styled_view(
+        4,
+        2,
+        &[("marginHorizontal", StyleValue::Str("10%"))],
+    ));
+    ops.extend(styled_view(
+        5,
+        4,
+        &[
+            ("width", StyleValue::Number(84.0)),
+            ("height", StyleValue::Number(12.0)),
+        ],
+    ));
+    apply(&mut c, ops);
+    let batch = c.commit().unwrap();
+    assert_eq!(
+        text_item(&batch).unwrap().attachments[0].width,
+        Points(105.0)
+    );
+    assert_eq!(frame_of(&batch, 4).unwrap().origin.x, Points(11.0));
+}
+
+#[test]
+fn inline_attachment_margins_round_at_the_edges_of_the_view() {
+    let mut c = core();
+    let mut ops = text_block(2, "");
+    ops.push(style_op(2, &[("width", StyleValue::Number(105.0))]));
+    ops.extend(styled_view(
+        4,
+        2,
+        &[
+            ("width", StyleValue::Number(84.0)),
+            ("height", StyleValue::Number(12.0)),
+            ("marginHorizontal", StyleValue::Str("10%")),
+        ],
+    ));
+    apply(&mut c, ops);
+    let batch = c.commit().unwrap();
+    assert_eq!(
+        text_item(&batch).unwrap().attachments[0].width,
+        Points(105.0)
+    );
+    assert_eq!(frame_of(&batch, 4).unwrap().origin.x, Points(11.0));
+}
+
+#[test]
+fn an_attachment_with_display_none_leaves_no_margin() {
+    for class in ["hidden mx-2", "hidden w-10 mx-2"] {
+        let mut c = core();
+        let mut ops = text_block(2, "");
+        ops.extend(styled_view(4, 2, &[]));
+        ops.push(class_op(4, class));
+        apply(&mut c, ops);
+        let batch = c.commit().unwrap();
+        assert_eq!(
+            text_item(&batch).unwrap().attachments[0].width,
+            Points::ZERO
+        );
+    }
+}
+
+#[test]
+fn an_auto_width_attachment_resolves_margins_in_the_text_width() {
+    let mut c = core();
+    let mut ops = text_block(2, "");
+    ops.push(style_op(2, &[("width", StyleValue::Number(200.0))]));
+    ops.extend(styled_view(
+        4,
+        2,
+        &[("marginHorizontal", StyleValue::Str("10%"))],
+    ));
+    ops.extend(styled_view(
+        5,
+        4,
+        &[
+            ("width", StyleValue::Number(40.0)),
+            ("height", StyleValue::Number(12.0)),
+        ],
+    ));
+    apply(&mut c, ops);
+    let batch = c.commit().unwrap();
+    assert_eq!(
+        text_item(&batch).unwrap().attachments[0].width,
+        Points(80.0)
+    );
+    assert_eq!(frame_of(&batch, 4).unwrap().origin.x, Points(20.0));
 }
 
 /// An attachment is laid out in the width of its text's content box, as
@@ -4158,7 +4317,7 @@ fn grids_place_items_by_line_name() {
 
 #[test]
 fn prose_is_65ch_of_the_font() {
-    let mut c = Core::new(SizedEngine, size_pt(2000.0, 480.0));
+    let mut c = Core::any(SizedEngine, size_pt(2000.0, 480.0));
     // Built from the inside out, as JSX does: the font is in place when
     // the commit comes.
     apply(
@@ -4284,7 +4443,7 @@ fn text_a_hair_over_a_pixel_wide_keeps_its_line() {
     // its content. Rounded to 78 points, the text was measured again in 78
     // and wrapped onto a second line.
     for ratio in [1.0, 2.0, 2.625] {
-        let mut c = Core::new(HairEngine(78.000_49), size_pt(320.0, 480.0));
+        let mut c = Core::any(HairEngine(78.000_49), size_pt(320.0, 480.0));
         at_ratio(&mut c, ratio);
         apply(
             &mut c,
@@ -4326,6 +4485,175 @@ fn text_a_hair_over_a_pixel_wide_keeps_its_line() {
     }
 }
 
+/// A one-line text (3) cut in a box a fraction of a pixel too narrow for it,
+/// which starts between two pixels: its frame is as wide as the whole text's.
+/// Given room, it is typeset again though its frame stays.
+#[test]
+fn a_text_cut_by_a_fraction_of_a_pixel_is_whole_once_it_has_room() {
+    // Its five characters take 38.5 points.
+    let style = [
+        ("flexShrink", StyleValue::Number(1.0)),
+        ("numberOfLines", StyleValue::Number(1.0)),
+    ];
+    let (mut c, batch) = text_in_box(crate::text::ApproxTextEngine, "label", 38.1, &style);
+    assert_eq!(frame_of(&batch, 3).unwrap().size.width, px(38.5));
+    assert_eq!(texts_mounted(&batch), 1);
+    c.apply(box_width(200.0)).unwrap();
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 3), None);
+    assert_eq!(texts_mounted(&batch), 1);
+    // More room changes nothing about it.
+    c.apply(box_width(210.0)).unwrap();
+    assert!(c.commit().is_none_or(|batch| texts_mounted(&batch) == 0));
+}
+
+/// A text (3) in a row (2) of `width`, `style`d, on a screen of 2 pixels a
+/// point.
+fn text_in_box<M: TextEngine + 'static>(
+    engine: M,
+    words: &str,
+    width: f32,
+    style: &[(&str, StyleValue<'_>)],
+) -> (Core<M>, MountBatch) {
+    let mut c = Core::new(engine, size_pt(640.0, 480.0));
+    at_ratio(&mut c, 2.0);
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::View,
+            },
+            Op::Create {
+                id: 3,
+                tag: Tag::Text,
+            },
+            Op::CreateText {
+                id: 4,
+                text: words.into(),
+            },
+            Op::Insert {
+                parent: 3,
+                child: 4,
+                before: None,
+            },
+            Op::Insert {
+                parent: 2,
+                child: 3,
+                before: None,
+            },
+            box_width(width),
+            style_op(3, style),
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    (c, batch)
+}
+
+/// The width of the box of [`text_in_box`], which starts between two pixels.
+fn box_width(width: f32) -> Op {
+    style_op(
+        2,
+        &[
+            ("flexDirection", StyleValue::Str("row")),
+            ("alignSelf", StyleValue::Str("flex-start")),
+            ("marginLeft", StyleValue::Number(0.2)),
+            ("width", StyleValue::Number(width)),
+        ],
+    )
+}
+
+/// How many times `batch` mounts the text of [`text_in_box`].
+fn texts_mounted(batch: &MountBatch) -> usize {
+    let text = |i: &&MountItem| matches!(i, MountItem::Text { id: 3, .. });
+    batch.items.iter().filter(text).count()
+}
+
+/// A resize in steps below a pixel typesets and mounts a text again only with
+/// another frame, whatever its alignment, its limit or how the engine breaks lines.
+#[test]
+fn a_resize_below_a_pixel_typesets_text_only_with_another_frame() {
+    use StyleValue::{Number, Str};
+    let words = "aaaa bbbb cccc dddd eeee ffff gggg hhhh";
+    let cases: &[(&str, &[(&str, StyleValue<'_>)])] = &[
+        ("label", &[]),
+        ("label", &[("textAlign", Str("center"))]),
+        ("label", &[("textAlign", Str("right"))]),
+        ("label", &[("numberOfLines", Number(1.0))]),
+        ("label", &[("numberOfLines", Number(2.0))]),
+        ("\u{5d0}\u{5d1}\u{5d2}", &[]),
+        (words, &[]),
+        (words, &[("textAlign", Str("center"))]),
+        (words, &[("textAlign", Str("justify"))]),
+        // As many lines as its limit.
+        ("aaaa bbbb cccc dddd", &[("numberOfLines", Number(2.0))]),
+        // Cut in every box, and by the height of the text.
+        (words, &[("numberOfLines", Number(1.0))]),
+        (words, &[("height", Number(20.0))]),
+    ];
+    for greedy in [false, true] {
+        for (words, style) in cases {
+            let engine = WordsEngine {
+                greedy,
+                ..WordsEngine::default()
+            };
+            let layouts = engine.layouts.clone();
+            // As wide as its box.
+            let mut style = style.to_vec();
+            style.extend([("flexGrow", Number(1.0)), ("flexBasis", Number(0.0))]);
+            let (mut c, _) = text_in_box(engine, words, 100.0, &style);
+            let (mut frames, mut kept) = (0, 0);
+            for step in 1..=100 {
+                c.apply(box_width(100.0 + step as f32 * 0.1)).unwrap();
+                let before = layouts.get();
+                let Some(batch) = c.commit() else {
+                    assert_eq!(layouts.get(), before);
+                    kept += 1;
+                    continue;
+                };
+                let framed = usize::from(frame_of(&batch, 3).is_some());
+                assert!(framed > 0 || layouts.get() == before);
+                frames += framed;
+                kept += 1 - framed;
+                assert!(
+                    texts_mounted(&batch) <= framed,
+                    "{words:?} {style:?}, greedy {greedy}, step {step}"
+                );
+            }
+            assert!(frames > 0 && kept > 0, "{frames} frames, {kept} kept");
+        }
+    }
+}
+
+/// A text wrapped by a fraction of a pixel, in a box that rounds to the
+/// width of its line, is on one line once it has room, though its frame
+/// stays.
+#[test]
+fn a_text_wrapped_by_a_fraction_of_a_pixel_unwraps_once_it_has_room() {
+    for greedy in [false, true] {
+        let engine = WordsEngine {
+            greedy,
+            ..WordsEngine::default()
+        };
+        // One line of its words takes 72 points.
+        let style = [
+            ("height", StyleValue::Number(40.0)),
+            ("flexShrink", StyleValue::Number(1.0)),
+        ];
+        let (mut c, batch) = text_in_box(engine, "aaaa bbbb", 71.6, &style);
+        assert_eq!(frame_of(&batch, 3).unwrap().size.width, px(72.0));
+        c.apply(box_width(200.0)).unwrap();
+        let batch = c.commit().unwrap();
+        assert_eq!(frame_of(&batch, 3), None);
+        assert_eq!(texts_mounted(&batch), 1, "greedy {greedy}");
+    }
+}
+
 #[test]
 fn padded_text_as_wide_as_its_content_keeps_its_line_at_fractional_ratios() {
     // A bordered and padded label (a stamp on a tile), absolutely placed at
@@ -4336,7 +4664,7 @@ fn padded_text_as_wide_as_its_content_keeps_its_line_at_fractional_ratios() {
     for ratio in [1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.625, 0.9] {
         for tenth in 0..10 {
             let left = 160.0 + tenth as f32 / 10.0;
-            let mut c = Core::new(HairEngine(24.0), size_pt(320.0, 480.0));
+            let mut c = Core::any(HairEngine(24.0), size_pt(320.0, 480.0));
             at_ratio(&mut c, ratio);
             apply(
                 &mut c,
@@ -4402,7 +4730,7 @@ fn bordered_view_sized_by_its_label_keeps_one_line_at_fractional_ratios() {
         for direction in ["column", "row"] {
             for padding in [4.0, 8.0, 12.0, 16.0, 20.0] {
                 for width in [24.0, 32.0, 48.0, 64.0, 96.0, 128.0] {
-                    let mut c = Core::new(BorderlineEngine(width), size_pt(320.0, 480.0));
+                    let mut c = Core::any(BorderlineEngine(width), size_pt(320.0, 480.0));
                     at_ratio(&mut c, ratio);
                     apply(
                         &mut c,
@@ -4480,7 +4808,7 @@ fn pretty_text_is_typeset_at_its_narrowed_width() {
     for ratio in [2.0, 3.0, 2.75, 1.0] {
         for inset in [21.0, 10.5, 14.3] {
             let measured = 320.0 - inset;
-            let mut c = Core::new(LoneWordEngine(measured - 0.3), size_pt(320.0, 480.0));
+            let mut c = Core::any(LoneWordEngine(measured - 0.3), size_pt(320.0, 480.0));
             at_ratio(&mut c, ratio);
             apply(
                 &mut c,
@@ -4553,7 +4881,7 @@ fn stretched_text_is_typeset_in_the_width_it_was_measured_in() {
     for ratio in [2.75, 3.5, 2.625, 1.1, 1.0] {
         for inset in [21.0, 10.5, 14.3] {
             let measured = 320.0 - inset;
-            let mut c = Core::new(BorderlineEngine(measured - 0.005), size_pt(320.0, 480.0));
+            let mut c = Core::any(BorderlineEngine(measured - 0.005), size_pt(320.0, 480.0));
             at_ratio(&mut c, ratio);
             apply(
                 &mut c,

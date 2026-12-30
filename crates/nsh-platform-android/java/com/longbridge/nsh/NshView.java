@@ -548,6 +548,54 @@ public class NshView extends FrameLayout {
     }
 
     /**
+     * A fold across the window that divides the display, which the app then reads as a {@code "division"} among
+     * {@code reservedRegions()} where it crosses this view, and none where it does not; {@code null}: none. Android
+     * tells of it in the Jetpack library WindowManager only ({@code FoldingFeature} while it
+     * {@code isSeparating()}: folded part way, or two panels with a hinge between them), which the embedding app
+     * brings: NSH reads no fold by itself, and an app it packages has none. The region follows the view as it moves
+     * in the window. It is the fold as given, without the margin UIKit adds to it: a host may pass a wider rectangle
+     * to keep the app's content further from it. Call it on the UI thread.
+     *
+     * @param bounds the fold in the window's pixels; a hinge that hides nothing is a line, with no width or no height
+     */
+    public void setWindowFold(android.graphics.Rect bounds) {
+        int[] window = bounds == null ? null : new int[] {bounds.left, bounds.top, bounds.right, bounds.bottom};
+        if (!fold.set(window)) return;
+        watchFold(isAttachedToWindow());
+        publishEnvironment(getRootWindowInsets());
+    }
+
+    /** {@link #setWindowFold}'s, cut to the view. */
+    private final WindowFold fold = new WindowFold();
+    /** Where the view is in the window (px), as the fold is read. */
+    private final int[] foldAt = new int[2];
+
+    /** Publishes the environment again when the view moves across the fold, which nothing else reports. */
+    private final android.view.ViewTreeObserver.OnPreDrawListener foldMoves = () -> {
+        getLocationInWindow(foldAt);
+        if (fold.moved(foldAt[0], foldAt[1], getWidth(), getHeight(), density)) {
+            publishEnvironment(getRootWindowInsets());
+        }
+        return true;
+    };
+
+    /** {@link #foldMoves} is registered. */
+    private boolean watchingFold;
+
+    /** Watches the view move while there is a fold and the view is in a window ({@code attached}). */
+    private void watchFold(boolean attached) {
+        boolean watch = attached && fold.any();
+        if (watch == watchingFold) return;
+        android.view.ViewTreeObserver observer = getViewTreeObserver();
+        if (watch) {
+            observer.addOnPreDrawListener(foldMoves);
+        } else if (observer.isAlive()) {
+            observer.removeOnPreDrawListener(foldMoves);
+        }
+        watchingFold = watch;
+    }
+
+    /**
      * Runs a JS bundle written by `nsh build` (`bundle.js`); assets come from
      * `assets/` next to it. Bytecode only loads from the APK's own assets
      * ({@link #loadAssetBundle}) or a signed package ({@link #runPackage}):
@@ -1282,6 +1330,13 @@ public class NshView extends FrameLayout {
         boolean ownScale = hostFontScale > 0 && !Float.isInfinite(hostFontScale);
         float fontScale = ownScale ? hostFontScale : c.fontScale;
         float reported = modalKeyboard > 0 ? modalKeyboard : ime;
+        // Where the host's fold crosses the view (`reservedRegions()`), or zeros.
+        float[] division = new float[4];
+        if (fold.any()) {
+            getLocationInWindow(foldAt);
+            float[] crossing = fold.publish(foldAt[0], foldAt[1], getWidth(), getHeight(), density);
+            if (crossing != null) division = crossing;
+        }
         float[] values = {
             top / density, right / density, bottom / density, left / density, reported / density, (float) keyboardDuration, fontScale,
             android.text.TextUtils.getLayoutDirectionFromLocale(java.util.Locale.getDefault()) == LAYOUT_DIRECTION_RTL ? 1 : 0,
@@ -1299,6 +1354,7 @@ public class NshView extends FrameLayout {
             // `network()`: the process's default network.
             network.kind, network.expensive ? 1 : 0, network.constrained ? 1 : 0,
             hostUiScale,
+            division[0], division[1], division[2], division[3],
         };
         Native.environment(handle, withFontCurve(values, !ownScale), dark, locale.toLanguageTag(), timeZone,
                 // The user's list (an app's own language first, Android 13's
@@ -1684,6 +1740,7 @@ public class NshView extends FrameLayout {
         mounter.glassAppearance();
         firstLayoutInWindow = true;
         getViewTreeObserver().addOnTouchModeChangeListener(keyboardFocus);
+        watchFold(true);
         accessibility().addTouchExplorationStateChangeListener(screenReader);
         Activity activity = activity(getContext());
         if (activity != null) {
@@ -1721,6 +1778,9 @@ public class NshView extends FrameLayout {
         getViewTreeObserver().removeOnTouchModeChangeListener(keyboardFocus);
         // While the window's observer is still the view's.
         cancelUnfocusedReport();
+        // The keyboard may go while the view is out: back in, it would still wait for it to come.
+        mounter.keyboardMotionEnds(this);
+        watchFold(false);
         super.onDetachedFromWindow();
         keys.focusLost();
         backKeyDown = false;

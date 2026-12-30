@@ -195,8 +195,9 @@ pub struct TitleBarOptions {
     /// window's top left corner (macOS's traffic lights). On Windows the
     /// caption buttons move `x` in from the top right corner and `y` down,
     /// with the same inset below them, so their hover fills stay inside an
-    /// inset header. GTK places its window buttons by the desktop's
-    /// decoration layout, so on Linux it has no effect.
+    /// inset header; `y` stops where the buttons are 24 points tall. GTK
+    /// places its window buttons by the desktop's decoration layout, so on
+    /// Linux it has no effect.
     pub controls_offset: Option<Point<Points>>,
     /// Who draws the window's buttons (close, minimize, maximize):
     /// `System` keeps the platform's; `App` hides them for an app that
@@ -1151,7 +1152,8 @@ pub(crate) struct WindowRecord {
     pub(crate) sent: WindowAttributes,
     /// Set since the last commit (merged over `sent`).
     pub(crate) pending: WindowAttributes,
-    /// The content size last sent for `sizeToContent`.
+    /// The content size last sent for `sizeToContent`, in the screen's
+    /// points (the content's times the UI scale).
     pub(crate) fitted: Option<Size<Points>>,
     /// The size it opened at, its content's until the platform reports
     /// it (`Core::set_root_size`).

@@ -6,8 +6,10 @@ import android.view.WindowInsetsAnimation;
 import java.util.List;
 
 /**
- * The keyboard's curve and duration for Android 11+ (only loaded there, so
- * that {@code NshView} verifies without these types on older versions).
+ * The keyboard's motion for Android 11+ (only loaded there, so that
+ * {@code NshView} verifies without these types on older versions). For the
+ * app's window alone: a dialog's ({@link ModalHost}) has a keyboard of its own,
+ * which the system moves on the main thread once anything there listens.
  */
 @TargetApi(30)
 final class KeyboardAnimation {
@@ -16,6 +18,12 @@ final class KeyboardAnimation {
     static void install(NshView view, Mounter mounter) {
         view.setWindowInsetsAnimationCallback(new WindowInsetsAnimation.Callback(
                 WindowInsetsAnimation.Callback.DISPATCH_MODE_CONTINUE_ON_SUBTREE) {
+            /** The motion {@code mounter} was told of. */
+            private WindowInsetsAnimation moving;
+            /** The keyboard's height at its two ends (px), and whether it comes or goes. */
+            private int hidden, shown;
+            private boolean started, comes;
+
             @Override
             public void onPrepare(WindowInsetsAnimation animation) {
                 // Before the end state's insets are applied.
@@ -26,12 +34,43 @@ final class KeyboardAnimation {
                 // given -1 throws.
                 if (animation.getDurationMillis() < 0) return;
                 view.keyboardDuration = animation.getDurationMillis();
-                mounter.keyboardMotion(animation.getInterpolator(), view.keyboardDuration);
+                mounter.keyboardMotion.prepare(animation.getInterpolator(), view.keyboardDuration);
+                moving = animation;
+                mounter.keyboardMotionIn = view;
+                mounter.keyboardComing = 0;
+                mounter.keyboardDoubted = false;
+            }
+
+            @Override
+            public WindowInsetsAnimation.Bounds onStart(WindowInsetsAnimation animation, WindowInsetsAnimation.Bounds bounds) {
+                if (animation == moving) {
+                    hidden = bounds.getLowerBound().bottom;
+                    shown = bounds.getUpperBound().bottom;
+                    started = false;
+                }
+                return bounds;
             }
 
             @Override
             public WindowInsets onProgress(WindowInsets insets, List<WindowInsetsAnimation> running) {
+                if (moving != null && mounter.keyboardMotionIn == view && running.contains(moving) && shown > hidden) {
+                    float up = (insets.getInsets(WindowInsets.Type.ime()).bottom - hidden) / (float) (shown - hidden);
+                    if (!started) {
+                        started = true;
+                        // From where it starts: the insets' own word on it can be a step behind.
+                        comes = up < 0.5f;
+                        mounter.keyboardMotion.begin(comes);
+                    }
+                    mounter.keyboardMotion.move(comes ? up : 1 - up);
+                }
                 return insets;
+            }
+
+            @Override
+            public void onEnd(WindowInsetsAnimation animation) {
+                if (animation != moving) return;
+                moving = null;
+                mounter.keyboardMotionEnds(view);
             }
         });
     }
