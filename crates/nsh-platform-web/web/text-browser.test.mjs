@@ -294,7 +294,7 @@ test('a link stays in its run, drawn in its text\'s bidi order', { skip: !chromi
         const run = (parts, address = null) => {
           const el = document.createElement('span');
           el.style.cssText = 'position:absolute;left:0;top:0;white-space:pre;font:400 20px Arial;color:rgb(10, 20, 30)';
-          fillRun(el, 'אב גד', parts, [{ node: 3, events: new Set(['onPress']), address }]);
+          fillRun(el, 'אב גד', parts, [{ node: 3, events: new Set(['onPress']), presses: true, address }]);
           document.body.append(el);
           return el;
         };

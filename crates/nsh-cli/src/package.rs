@@ -341,10 +341,10 @@ pub(crate) struct AppConfig {
     /// drops a value they would refuse.
     pub(crate) data_dir: Option<String>,
     /// The directory of the packaged app's log files (`"logDir":
-    /// "${homeDir}/.myapp/logs/ui"`), in place of `logs` in its data
-    /// directory. Spelled and checked like [`Self::data_dir`]; written into
-    /// `app.json` for the desktop release runners, and [`read_config`] drops
-    /// a value they would refuse.
+    /// "${homeDir}/.myapp/logs/ui"`), in place of
+    /// [`nsh_engine::logging::log_directory`]'s default. Spelled and checked
+    /// like [`Self::data_dir`]; written into `app.json` for the desktop
+    /// release runners, and [`read_config`] drops a value they would refuse.
     pub(crate) log_dir: Option<String>,
     /// Gives the app's address (`UrlScheme.setUrl`) to the system on iOS
     /// and macOS (`"handoff": true`), so Handoff continues it on the user's

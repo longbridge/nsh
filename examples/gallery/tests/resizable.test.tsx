@@ -26,7 +26,7 @@ beforeEach(async () => {
 });
 
 test("dragging a handle resizes the panels beside it, and the group reports the sizes", async () => {
-  expect(app.count("role:adjustable")).toBe(2);
+  expect(app.count("role:splitter")).toBe(2);
   await app.drag("label:Resize the sidebar", { x: 60, y: 0 });
   await waitForSize(app, "Sidebar", 280);
   expect(app.texts().some((t) => t.startsWith("Last resize: sidebar "))).toBe(true);

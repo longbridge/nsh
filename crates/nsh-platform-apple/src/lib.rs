@@ -38,6 +38,10 @@ pub mod core_text;
 // what NSH keeps compatible.
 #[doc(hidden)]
 pub mod generations;
+// The colors of the macOS and iOS backends' gradient layers, no API of apps':
+// hidden from the docs, so it stays out of what NSH keeps compatible.
+#[doc(hidden)]
+pub mod gradient_layer;
 pub mod handoff;
 // How far glyphs reach below a box under a fixed `lineHeight`, for the macOS
 // and iOS text engines, no API of apps': hidden from the docs, so it stays
