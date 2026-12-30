@@ -875,7 +875,8 @@ pub(super) struct ListState {
     pub(super) cells_cross: f32,
     load_more_at: Option<u32>,
     /// The count `onLoadMoreAtStart` last fired at while the viewport has
-    /// stayed near the start; cleared when it leaves.
+    /// stayed near the start; cleared when it leaves, and when a new first
+    /// row arrives without changing the count ([`Self::reorder`]).
     load_more_at_start: Option<u32>,
     /// The list listens to `onLoadMoreAtStart`: an inverted one keeps its
     /// visible rows in place when scrolled away from its start, so the
@@ -1229,6 +1230,18 @@ impl ListState {
         self.prefetched = None;
         self.pin = None;
         self.reorder_sparse(diff);
+        // A page that comes in before the first row while as many rows go at
+        // the end keeps the count: still a page to `onLoadMoreAtStart`. Not
+        // for a list too short to leave the start, which would ask for page
+        // after page. Asked after the rows moved, which looked up where the
+        // measured ones went.
+        if self.loads_at_start
+            && self.load_more_at_start == Some(diff.new_len)
+            && self.blocks().total > self.viewport * (1.0 + self.start_threshold)
+            && diff.first_row_is_new()
+        {
+            self.load_more_at_start = None;
+        }
     }
 
     /// The first visible item that kept its order, and where it starts in
@@ -1641,6 +1654,27 @@ impl ListState {
         // after every already-issued scroll until `commit` emits its ScrollBy.
         let at = replay(offset, &self.pending) + self.splice_anchor;
         self.moved_to(at, self.settled());
+        if !self.pending.is_empty() {
+            self.land_in_place(offset, 0.0);
+        }
+    }
+
+    /// Ends the pin of an animated scroll to where the list is already, with
+    /// nothing left to measure there: a platform reports no scroll that
+    /// moves nothing, so none may tell of the landing. The platform's last
+    /// report tells where that is (`offset` is where an animation goes),
+    /// with the scrolls sent since and the `anchor` to be sent, no further
+    /// than a platform scrolls.
+    pub(super) fn land_in_place(&mut self, reported: f32, anchor: f32) {
+        // The view around a list in its parent's viewport scrolls, not it.
+        if !self.parent
+            && self.viewport > 0.0
+            && let Some(pin) = self.pin.filter(|pin| pin.animating)
+            && (self.clamped(self.shown_offset(reported) + anchor) - pin.at).abs() <= PIN_SLACK
+            && self.viewport_measured()
+        {
+            self.pin = None;
+        }
     }
 
     /// Where `reported`, the platform's last reported offset, shows the
@@ -4068,6 +4102,47 @@ mod tests {
         assert!(!t.update_window(&mut binds).start);
         t.reported(100.0, 0);
         assert!(t.update_window(&mut binds).start);
+    }
+
+    #[test]
+    fn load_more_at_start_fires_for_a_page_that_keeps_the_count() {
+        let mut l = list(100, 50.0, 400.0);
+        l.loads_at_start = true;
+        let mut binds = Vec::new();
+        l.update_window(&mut binds);
+        l.reported(2000.0, 0);
+        l.update_window(&mut binds);
+        l.reported(100.0, 0);
+        assert!(l.update_window(&mut binds).start);
+        // An app that holds 100 rows: two arrive at the start and two leave
+        // at the end, and the list is still near its start.
+        let old: Vec<u64> = (0..100).collect();
+        let page: Vec<u64> = [100, 101].into_iter().chain(0..98).collect();
+        let diff = ListDiff::of_keys(old.into(), page.clone().into()).unwrap();
+        l.reorder(&diff);
+        // Keyed lists pair no rows until asked, and the page is told apart
+        // without pairing them all.
+        assert!(diff.is_lazy());
+        assert_eq!(l.offset, 200.0);
+        assert!(l.update_window(&mut binds).start);
+        assert!(!l.update_window(&mut binds).start);
+        // A row the list had, moved to the top, is no page.
+        let mut moved = page.clone();
+        let row = moved.remove(50);
+        moved.insert(0, row);
+        l.reorder(&ListDiff::of_keys(page.into(), moved.into()).unwrap());
+        assert!(!l.update_window(&mut binds).start);
+        // A list too short to leave its start would ask for page after page:
+        // it asks once.
+        let mut short = list(20, 50.0, 800.0);
+        short.loads_at_start = true;
+        short.update_window(&mut binds);
+        short.reported(100.0, 0);
+        assert!(short.update_window(&mut binds).start);
+        let old: Vec<u64> = (0..20).collect();
+        let page: Vec<u64> = [20, 21].into_iter().chain(0..18).collect();
+        short.reorder(&ListDiff::of_keys(old.into(), page.into()).unwrap());
+        assert!(!short.update_window(&mut binds).start);
     }
 
     #[test]

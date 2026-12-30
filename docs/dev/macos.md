@@ -73,6 +73,8 @@ NSH_TRAY_OWNER_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --
 NSH_TRAY_MENU_UPDATE_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored
 # Inputs draw their text and placeholders in the inherited fontSmoothing (tests/native/input_smoothing.rs):
 NSH_INPUT_SMOOTHING_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored
+# Compare NSH and TextKit draw times for the same paragraph in a multiline input.
+NSH_INPUT_SMOOTHING_CHECK_ONLY=1 NSH_INPUT_DRAW_BENCH=1 cargo test -p nsh-platform-macos --test native -- --ignored
 # Single-line fields override spelling on the shared field editor only for an explicit spellCheck or a password, restoring the AppKit state NSH saved at the first override once for an unset field (tests/native/input_spelling.rs):
 NSH_INPUT_SPELLING_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored
 # What an app answers when the system or a script asks it to quit; shows no window (tests/native/quit_answer.rs):
@@ -598,6 +600,10 @@ Single-line fields center the native font's line in the input's content box. The
 the same natural line height as the field editor, including when `text-base` supplies a larger `lineHeight` for
 layout. Multiline text views use the configured paragraph line height.
 
+Multiline inputs use TextKit's paragraph drawing by default. For long plain-text paragraphs, NSH can limit
+drawing to lines near the clip when there is a single caret, no selection or active composition, and both
+spell checking and autocorrection are off.
+
 Inputs draw their text, the text being edited and their placeholders in the inherited `fontSmoothing`, as `Text`
 does: under `antialiased`, without the font smoothing AppKit's text drawing otherwise applies. A masked input's dots
 keep AppKit's smoothing while it is edited: AppKit edits it with a secure field editor of its own.
@@ -793,6 +799,7 @@ those transforms in `bounds`. A view's bounds are its `NSView`'s frame in
 window coordinates, turned into points from the content's top left; a press is a mouse move, down and up posted to the
 application's queue (`synth.rs`), so it takes the path real ones take (and becomes `NSApp.currentEvent`).
 The exception is a press into a web view while the app is inactive (see below).
+The FPS panel lets the agent's presses through to the app. Manual clicks still toggle it.
 A scroll is a trackpad gesture (began, changed
 events 16 ms apart of at most 20 points, ended), handed to the window, and the root's `hitTest:` sees it as the
 current event (it keeps it from pages with `scrollable={false}`); typing posts key events through the application,

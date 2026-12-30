@@ -158,7 +158,7 @@ pub(crate) struct Hooks {
     /// How the editor's outer view shows in the root view.
     shown: Rc<Shown>,
     /// Changes when `place` is measured again.
-    placed: Signal<u64>,
+    pub(super) placed: Signal<u64>,
     hover: Rc<RefCell<Hover>>,
 }
 

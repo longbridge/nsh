@@ -9800,6 +9800,109 @@ fn shader_transition_skips_when_reduce_motion_is_enabled() {
     }
 }
 
+#[derive(Clone, Copy)]
+struct ReactiveTransitionSignals {
+    value: crate::element::Signal<u64>,
+    duration: crate::element::Signal<std::time::Duration>,
+    fallback: crate::element::Signal<crate::TransitionFallback>,
+}
+
+thread_local! {
+    static REACTIVE_TRANSITION: Cell<Option<ReactiveTransitionSignals>> = const { Cell::new(None) };
+}
+
+#[component]
+fn ReactiveTransitionHost() -> impl IntoElement {
+    let value = signal(0u64);
+    let duration = signal(std::time::Duration::from_millis(120));
+    let fallback = signal(crate::TransitionFallback::Fade);
+    REACTIVE_TRANSITION.set(Some(ReactiveTransitionSignals {
+        value,
+        duration,
+        fallback,
+    }));
+    shader_transition()
+        .value(move || crate::shader::TransitionKey::Number(value.get()))
+        .duration(move || duration.get())
+        .fallback(move || fallback.get())
+}
+
+#[test]
+fn shader_transition_duration_and_fallback_update_reactively() {
+    use std::time::Duration;
+
+    // Static values remain source-compatible alongside reactive bindings.
+    let _static_check = shader_transition()
+        .duration(Duration::from_millis(200))
+        .fallback(crate::TransitionFallback::Fade);
+
+    let mut c = core();
+    let root = crate::element::Root::new::<ReactiveTransitionHost>(|| ());
+    c.mount_root(&root);
+    let batch = c.commit().unwrap();
+    let [(id, _)] = layers(&batch)[..] else {
+        panic!("expected one fallback transition layer");
+    };
+    let ReactiveTransitionSignals {
+        value,
+        duration,
+        fallback,
+    } = REACTIVE_TRANSITION.get().unwrap();
+
+    let transition_duration = |batch: Option<MountBatch>| -> Option<Duration> {
+        batch?.items.into_iter().find_map(|item| match item {
+            MountItem::ShaderTransition {
+                id: at, duration, ..
+            } if at == id => Some(duration),
+            _ => None,
+        })
+    };
+
+    {
+        let _entered = c.components.runtime.enter();
+        value.set(1);
+    }
+    assert_eq!(
+        transition_duration(c.commit()),
+        Some(Duration::from_millis(120))
+    );
+
+    {
+        let _entered = c.components.runtime.enter();
+        duration.set(Duration::from_millis(450));
+        value.set(2);
+    }
+    assert_eq!(
+        transition_duration(c.commit()),
+        Some(Duration::from_millis(450))
+    );
+
+    {
+        let _entered = c.components.runtime.enter();
+        fallback.set(crate::TransitionFallback::Cut);
+        value.set(3);
+    }
+    assert_eq!(transition_duration(c.commit()), None);
+
+    {
+        let _entered = c.components.runtime.enter();
+        fallback.set(crate::TransitionFallback::Fade);
+        duration.set(Duration::ZERO);
+        value.set(4);
+    }
+    assert_eq!(transition_duration(c.commit()), None);
+
+    {
+        let _entered = c.components.runtime.enter();
+        duration.set(Duration::from_millis(300));
+        value.set(5);
+    }
+    assert_eq!(
+        transition_duration(c.commit()),
+        Some(Duration::from_millis(300))
+    );
+}
+
 /// JS makes the host, and gives it a style: in the batch the component is
 /// made in, or in one sent before, where the host stays a view with the
 /// shader inside it.
