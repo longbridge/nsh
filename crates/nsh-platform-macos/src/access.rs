@@ -179,6 +179,23 @@ pub(crate) fn with_leaves(
             out.push(AsRef::<AnyObject>::as_ref(leaf.ns()).retain());
         }
     }
+    // The view of a text that is only a layer is there while its link has the
+    // focus ([`crate::links::host`]): the text is listed as a leaf.
+    let children = if crate::links::any_focused() && view.has_leaves() {
+        children.map(|children| {
+            let is_leaf = |k: &Retained<AnyObject>| {
+                k.downcast_ref::<NSView>()
+                    .map(Message::retain)
+                    .or_else(|| text_spans::owner(k))
+                    .and_then(|v| NshView::from_ns(&v))
+                    .is_some_and(|v| v.is_leaf_layer())
+            };
+            let kept: Vec<_> = children.iter().filter(|k| !is_leaf(k)).collect();
+            NSArray::from_retained_slice(&kept)
+        })
+    } else {
+        children
+    };
     if let Some(all) = view.mixed_children() {
         // In their order: the AppKit children that are views of its
         // children go where those are.
@@ -227,7 +244,7 @@ pub(crate) fn with_leaves(
 
 /// The view in the window hierarchy that `view` is drawn in: itself, or
 /// for a leaf (#2066), the parent whose layer its layer is in.
-fn hosting(view: &NSView) -> Retained<NSView> {
+pub(crate) fn hosting(view: &NSView) -> Retained<NSView> {
     // A leaf's parent may be a leaf too (a cell's text, #2066).
     let mut at = view.retain();
     while let Some(parent) = NshView::from_ns(&at)
@@ -550,7 +567,8 @@ fn gather_name(view: &NSView, out: &mut String) {
     let leaves = leaves
         .iter()
         .map(|l| AsRef::<NSView>::as_ref(l.ns()).retain());
-    for child in view.subviews().iter().chain(leaves) {
+    let is_view = |v: &Retained<NSView>| NshView::from_ns(v).is_none_or(|v| !v.is_leaf_layer());
+    for child in view.subviews().iter().filter(is_view).chain(leaves) {
         if out.len() >= MAX_NAME {
             return;
         }
@@ -1360,7 +1378,7 @@ pub(crate) fn focus(view: &NshView) {
     } else if crate::input::is_key_stop(view)
         && let Some(window) = view.key_window()
     {
-        crate::popup::make_first_responder(&window, Some(view.ns()));
+        crate::links::move_to(&window, view.ns(), crate::links::Stop::View);
     }
     // An input's element is its editor (`editor_field`).
     let element = crate::text_input::accessibility_element(view);

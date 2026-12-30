@@ -420,6 +420,16 @@ pub fn app_settings_available() -> crate::element::Answer<bool> {
     answer
 }
 
+/// Sets the orientations the screen may take while no page shown sets its
+/// own ([`crate::element::NavPage::supported_orientations`]; TS:
+/// `setSupportedOrientations` of `nsh/mobile`); an empty list gives back
+/// the ones the app declares. iOS and Android; the other platforms ignore
+/// it.
+pub fn set_supported_orientations(orientations: impl IntoIterator<Item = Orientation>) {
+    let bits = orientations.into_iter().fold(0, |bits, o| bits | o.bits());
+    crate::element::act(crate::element::Action::Orientations(bits));
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
