@@ -497,6 +497,20 @@ fn a_digit_that_changes_nothing_counts_as_typed() {
 }
 
 #[test]
+fn a_character_no_segment_takes_is_not_typed() {
+    let mut app = start(HarnessProps {
+        controlled: true,
+        from: at(9, 0),
+        ..props()
+    });
+    // 08:30 is refused and goes at once: `x` is nothing to keep it for.
+    app.press("text:09").unwrap();
+    app.press_keys(&["down", "x"]).unwrap();
+    see(&mut app, "09^");
+    assert_eq!(log(&app), "08:30:00");
+}
+
+#[test]
 fn am_pm_the_app_refuses_goes_back() {
     let mut app = start(HarnessProps {
         controlled: true,
