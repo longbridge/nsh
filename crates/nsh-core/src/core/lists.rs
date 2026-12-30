@@ -1079,26 +1079,38 @@ impl<M: TextEngine> Core<M> {
         // Platforms clamp the offset to the content: grow the content
         // before scrolling, scroll before shrinking it.
         let list = self.nodes[key as usize].list.as_mut().expect("list");
-        if anchor != 0.0 {
+        // After a change of the UI scale the platform is not where the list
+        // was: it gets the offset, which holds the anchoring already.
+        let rescaled = std::mem::take(&mut list.rescaled).then_some(list.offset);
+        if let Some(offset) = rescaled {
+            list.issue_scroll_to(offset, false);
+        } else if anchor != 0.0 {
             list.issue_scroll_by(anchor);
         }
         for (offset, animated) in scrolls_to {
             list.issue_scroll_to(offset, animated);
         }
-        let scroll_by = (anchor != 0.0).then(|| {
-            let (dx, dy) = if horizontal {
-                (Points(anchor), Points::ZERO)
-            } else {
-                (Points::ZERO, Points(anchor))
-            };
-            MountItem::ScrollBy { id, dx, dy }
-        });
+        let scrolled = rescaled.unwrap_or(anchor);
+        let (x, y) = if horizontal {
+            (Points(scrolled), Points::ZERO)
+        } else {
+            (Points::ZERO, Points(scrolled))
+        };
+        let scroll = match rescaled {
+            Some(_) => {
+                let animated = false;
+                let command = Command::ScrollTo { x, y, animated };
+                Some(MountItem::Command { id, command })
+            }
+            None => (anchor != 0.0).then_some(MountItem::ScrollBy { id, dx: x, dy: y }),
+        };
         // Platforms clamp the offset to the content and the viewport:
         // scroll before the viewport grows or the content shrinks, and
         // after the content grows (a shrinking viewport's frame comes
         // first anyway), without overtaking an earlier counted scroll for
-        // this view already emitted in this batch.
-        let frame_at = grew
+        // this view already emitted in this batch. An offset of its own
+        // goes last: what was clamped before it does not matter.
+        let frame_at = (grew && rescaled.is_none())
             .then(|| {
                 let after = self.after_mounted_scroll(id);
                 self.mount[after..]
@@ -1107,7 +1119,7 @@ impl<M: TextEngine> Core<M> {
                     .map(|offset| after + offset)
             })
             .flatten();
-        match (scroll_by, frame_at) {
+        match (scroll, frame_at) {
             // The viewport and the content both grow (rows arriving as a
             // placeholder beside the list goes away, or an inverted list's
             // header growing with its viewport as a panel takes the
@@ -1137,7 +1149,7 @@ impl<M: TextEngine> Core<M> {
                 self.mount.insert(at, item);
                 self.set_scroll_content(key, content);
             }
-            (Some(item), None) if content_len < old_len => {
+            (Some(item), None) if content_len < old_len && rescaled.is_none() => {
                 self.mount.push(item);
                 self.set_scroll_content(key, content);
             }
