@@ -2308,8 +2308,8 @@ mod tests {
     #[test]
     fn a_scroll_view_without_props_is_a_scroll_area() {
         forget_asked();
-        // SAFETY: detached views, on this thread alone.
-        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let _appkit = crate::test_appkit::lock();
+        let mtm = crate::test_appkit::marker();
         let role = |view: &NshView| view.ns().accessibilityRole().map(|r| r.to_string());
         let list = NshView::mounted(mtm, 1, ViewKind::Scroll);
         assert!(list.state().access().is_none());
@@ -2331,8 +2331,8 @@ mod tests {
     #[test]
     fn a_button_is_named_by_the_scroll_view_in_it() {
         forget_asked();
-        // SAFETY: detached views, on this thread alone.
-        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let _appkit = crate::test_appkit::lock();
+        let mtm = crate::test_appkit::marker();
         let button = NshView::mounted(mtm, 1, ViewKind::View);
         button.state_mut().props_mut().accessibility.role = Role::Button;
         props_changed(&button);
@@ -2579,8 +2579,8 @@ mod tests {
     /// has nothing new to read.
     #[test]
     fn a_heading_changing_level_is_not_announced() {
-        // SAFETY: a detached view, on this thread alone.
-        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let _appkit = crate::test_appkit::lock();
+        let mtm = crate::test_appkit::marker();
         let heading = NshView::mounted(mtm, 1, ViewKind::View);
         for level in [None, Some(2), Some(4), None] {
             {
@@ -2600,8 +2600,7 @@ mod tests {
     /// Has `view` show `text`, as `MountItem::Text` does.
     fn show_text(view: &NshView, text: &str) {
         use nsh_core::{Bounds, Point, ResolvedTextStyle, TextEngine};
-        // SAFETY: a detached surface, on this thread alone.
-        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let mtm = crate::test_appkit::marker();
         let surface = crate::surface::Surface::detached_for_tests(mtm, Default::default());
         let engine = crate::text::CoreTextEngine::default();
         let mut content = AttributedText::default();
@@ -2627,8 +2626,7 @@ mod tests {
 
     /// A text of its own in a polite region, both detached.
     fn text_in_live_region() -> (NshView, NshView) {
-        // SAFETY: detached views, on this thread alone.
-        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let mtm = crate::test_appkit::marker();
         let id = REGIONS.get() * 100;
         let region = NshView::mounted(mtm, id + 1, ViewKind::View);
         let text = NshView::mounted(mtm, id + 2, ViewKind::Text);
@@ -2642,6 +2640,7 @@ mod tests {
     /// level has it as its label. Both are read once as they change.
     #[test]
     fn a_text_changing_in_a_live_region_is_announced() {
+        let _appkit = crate::test_appkit::lock();
         for (role, level) in [
             (Role::None, None),
             (Role::Header, None),
@@ -2668,8 +2667,8 @@ mod tests {
 
     #[test]
     fn a_text_that_is_a_live_region_is_announced() {
-        // SAFETY: a detached view, on this thread alone.
-        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let _appkit = crate::test_appkit::lock();
+        let mtm = crate::test_appkit::marker();
         let text = NshView::mounted(mtm, 1, ViewKind::Text);
         set_accessibility(&text, |a| a.live_region = LiveRegion::Assertive);
         show_text(&text, "1 file");
@@ -2685,6 +2684,7 @@ mod tests {
     /// changes; its own text is not read.
     #[test]
     fn a_labelled_text_in_a_live_region_is_announced_by_its_label() {
+        let _appkit = crate::test_appkit::lock();
         let (_region, text) = text_in_live_region();
         set_accessibility(&text, |a| a.label = Some("1 unread message".into()));
         show_text(&text, "1");
@@ -2696,6 +2696,7 @@ mod tests {
 
     #[test]
     fn a_hidden_text_in_a_live_region_is_not_announced() {
+        let _appkit = crate::test_appkit::lock();
         let (region, text) = text_in_live_region();
         show_text(&text, "Saving");
         set_accessibility(&region, |a| a.hidden = true);
@@ -2710,6 +2711,7 @@ mod tests {
     /// without one it is read as those.
     #[test]
     fn a_labelled_region_of_one_element_is_announced_by_its_label() {
+        let _appkit = crate::test_appkit::lock();
         let (region, text) = text_in_live_region();
         set_accessibility(&region, |a| {
             a.accessible = Some(true);
@@ -2730,8 +2732,8 @@ mod tests {
     /// The region is around the element: its label is still what is read.
     #[test]
     fn one_element_in_a_live_region_is_announced_by_its_label() {
-        // SAFETY: a detached view, on this thread alone.
-        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let _appkit = crate::test_appkit::lock();
+        let mtm = crate::test_appkit::marker();
         let (region, text) = text_in_live_region();
         let one = NshView::mounted(mtm, 3, ViewKind::View);
         one.insert_before(&region, None);
@@ -2751,6 +2753,7 @@ mod tests {
     /// batch that changes it; the texts in it are read in others.
     #[test]
     fn a_labelled_region_is_not_announced_twice_in_a_batch() {
+        let _appkit = crate::test_appkit::lock();
         let (region, text) = text_in_live_region();
         set_accessibility(&region, |a| a.label = Some("1 unread".into()));
         show_text(&text, "1");
@@ -2766,6 +2769,7 @@ mod tests {
     /// after them.
     #[test]
     fn a_labelled_text_is_not_announced_as_it_mounts() {
+        let _appkit = crate::test_appkit::lock();
         for own in [LiveRegion::None, LiveRegion::Polite] {
             let (_region, text) = text_in_live_region();
             update(&text);
@@ -2782,8 +2786,8 @@ mod tests {
 
     #[test]
     fn a_control_is_not_announced_as_it_mounts() {
-        // SAFETY: a detached view, on this thread alone.
-        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let _appkit = crate::test_appkit::lock();
+        let mtm = crate::test_appkit::marker();
         for own in [LiveRegion::None, LiveRegion::Polite] {
             let (region, _text) = text_in_live_region();
             let button = NshView::mounted(mtm, 3, ViewKind::View);
@@ -2803,8 +2807,8 @@ mod tests {
     /// An error that has nothing to say until something fails.
     #[test]
     fn a_label_that_comes_after_its_element_is_announced() {
-        // SAFETY: a detached view, on this thread alone.
-        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let _appkit = crate::test_appkit::lock();
+        let mtm = crate::test_appkit::marker();
         let (region, _text) = text_in_live_region();
         let error = NshView::mounted(mtm, 3, ViewKind::View);
         error.insert_before(&region, None);
@@ -2821,6 +2825,7 @@ mod tests {
     /// Another region's label with the same words is no reason to skip.
     #[test]
     fn regions_with_the_same_words_are_both_announced() {
+        let _appkit = crate::test_appkit::lock();
         let (saved, text) = text_in_live_region();
         let (other, _text) = text_in_live_region();
         label(&saved, &Some("Saved".into()));
@@ -2834,8 +2839,8 @@ mod tests {
     /// A text remembers that no live region is around it, until one could be.
     #[test]
     fn a_text_finds_a_live_region_it_moves_into_or_that_appears_around_it() {
-        // SAFETY: detached views, on this thread alone.
-        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let _appkit = crate::test_appkit::lock();
+        let mtm = crate::test_appkit::marker();
         let (region, _text) = text_in_live_region();
         let root = NshView::mounted(mtm, 10, ViewKind::View);
         root.set_surface(std::rc::Weak::new());
@@ -2881,6 +2886,7 @@ mod tests {
 
     #[test]
     fn a_hidden_region_is_not_announced() {
+        let _appkit = crate::test_appkit::lock();
         let (region, _text) = text_in_live_region();
         set_accessibility(&region, |a| {
             a.hidden = true;
@@ -2894,6 +2900,7 @@ mod tests {
     /// on their own as well.
     #[test]
     fn a_text_changing_in_an_alert_is_left_to_the_alert() {
+        let _appkit = crate::test_appkit::lock();
         let (region, text) = text_in_live_region();
         set_accessibility(&region, |a| a.role = Role::Alert);
         show_text(&text, "Could not save");
@@ -3017,10 +3024,8 @@ mod tests {
     #[test]
     fn table_columns_do_not_panic_when_state_is_borrowed() {
         let on_main = objc2::MainThreadMarker::new().is_some();
-        // SAFETY: the marker is used only for a detached view hierarchy: this
-        // test opens no window, starts no application or event monitor, and
-        // keeps every view on this thread.
-        let mtm = unsafe { objc2::MainThreadMarker::new_unchecked() };
+        let _appkit = crate::test_appkit::lock();
+        let mtm = crate::test_appkit::marker();
         let table = NshView::mounted(mtm, 10, ViewKind::View);
         let row = NshView::mounted(mtm, 11, ViewKind::View);
         row.insert_before(&table, None);
@@ -3048,8 +3053,8 @@ mod tests {
     #[test]
     fn attributes_are_written_once_a_client_asks() {
         ASKED.set(false);
-        // SAFETY: a detached view, on this thread alone.
-        let mtm = unsafe { objc2::MainThreadMarker::new_unchecked() };
+        let _appkit = crate::test_appkit::lock();
+        let mtm = crate::test_appkit::marker();
         let view = NshView::mounted(mtm, 20, ViewKind::View);
         let relabel = |label: &str| {
             {
@@ -3078,8 +3083,8 @@ mod tests {
     #[test]
     fn text_changed_stays_lazy_until_client_asks() {
         ASKED.set(false);
-        // SAFETY: a detached view, on this thread alone.
-        let mtm = unsafe { objc2::MainThreadMarker::new_unchecked() };
+        let _appkit = crate::test_appkit::lock();
+        let mtm = crate::test_appkit::marker();
         let view = NshView::mounted(mtm, 21, ViewKind::Text);
         let engine = crate::text::CoreTextEngine::default();
         let mut t = nsh_core::AttributedText::default();
