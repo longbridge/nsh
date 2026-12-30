@@ -10,7 +10,7 @@ use std::{
 };
 
 use nsh_core::{
-    PressEvent, TextLineBreak,
+    PressEvent, TextLineBreak, TouchEvent, TouchPhase,
     element::{ElementRef, Os},
     keymap::{Modifiers, When},
     prelude::*,
@@ -127,6 +127,16 @@ struct ColumnDrag {
     moved: bool,
 }
 
+/// What the pointer does with the columns' resize handles.
+#[derive(Default)]
+struct Handles {
+    /// The resize drag under way.
+    drag: RefCell<Option<ColumnDrag>>,
+    /// The column whose handle was last pressed without a drag, and when:
+    /// a second press within `DOUBLE_PRESS` fits the column.
+    tap: RefCell<Option<(usize, nsh_core::time::Instant)>>,
+}
+
 /// A drag of a title that moves its column.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct MoveDrag {
@@ -142,6 +152,10 @@ pub(crate) type CellMarks = (
     Option<(usize, usize)>,
 );
 pub(crate) type RowMarks = (Option<usize>, Option<usize>);
+
+/// The direction a column's title shows; `None` while the table is not sorted
+/// by it.
+pub(crate) type ShownSort = Signal<Option<DataTableSortDirection>>;
 
 /// The handle of a table: its props, signals and state, shared. Most
 /// closures and memos of a cell, row and title keep one, some 1,800 in a
@@ -214,11 +228,7 @@ pub(crate) struct Table {
     scroll_goal_y: Rc<Cell<Option<f64>>>,
     rows_window: RowWindow,
     cols_window: RowWindow,
-    /// The resize drag under way.
-    resizing: Rc<RefCell<Option<ColumnDrag>>>,
-    /// The column whose handle was last pressed without a drag, and when:
-    /// a second press within `DOUBLE_PRESS` fits the column.
-    handle_tap: Rc<RefCell<Option<(usize, nsh_core::time::Instant)>>>,
+    handles: Rc<Handles>,
     /// What the last press of a row, cell or title hit, and its clicks as
     /// reported: the platform counts presses in a row wherever they land,
     /// so a press of another target starts over at one ([`Dt::clicks_on`]).
@@ -229,6 +239,12 @@ pub(crate) struct Table {
     /// The cell `renderCell` draws that the hit layer last passed the
     /// pointer on to ([`Dt::hover_at`]).
     hovered_cell: Rc<Cell<Option<(u64, ElementRef)>>>,
+    /// The cell `renderCell` draws that a pointer went down on, until it is
+    /// up or taken over ([`Dt::press_state`]).
+    pressed_cell: Rc<Cell<Option<ElementRef>>>,
+    /// The titles on screen, by column, and the direction each shows
+    /// ([`Dt::sorted`]).
+    titles: Rc<RefCell<Vec<(usize, ShownSort)>>>,
     /// `cellClasses` by row and column: every cell on screen asks.
     cell_classes: Memo<FxHashMap<(u32, u32), SharedString>>,
 }
@@ -370,14 +386,16 @@ impl Dt {
             // less far.
             rows_window: RowWindow::following(4),
             cols_window: RowWindow::following(1),
-            resizing: Rc::default(),
-            handle_tap: Rc::default(),
+            handles: Rc::default(),
             last_press: Rc::default(),
             custom_cells: Rc::default(),
             hovered_cell: Rc::default(),
+            pressed_cell: Rc::default(),
+            titles: Rc::default(),
             cell_classes,
         }));
         dt.sync_columns();
+        dt.sync_sort();
         dt.sync_room();
         dt.sync_auto_fit();
         dt.sync_selection();
@@ -433,6 +451,46 @@ impl Dt {
     }
 
     // Props to state.
+
+    /// The direction the title of column `def` shows, while the title that
+    /// asks lives. A sort changes one or two titles, so one effect tells
+    /// those ([`Self::sync_sort`]): a memo for each would run for all.
+    pub(crate) fn sorted(&self, def: usize) -> ShownSort {
+        let shown = signal(untracked(|| self.direction_of(def)));
+        self.titles.borrow_mut().push((def, shown));
+        let titles = self.titles.clone();
+        cleanup(move || titles.borrow_mut().retain(|(_, s)| *s != shown));
+        shown
+    }
+
+    /// The direction `sort` gives column `def`.
+    fn direction_of(&self, def: usize) -> Option<DataTableSortDirection> {
+        let st = self.st.borrow();
+        let key = &st.defs.get(def)?.key;
+        self.props
+            .sort
+            .with(|s| s.as_ref().filter(|s| s.key == *key).map(|s| s.direction))
+    }
+
+    /// Tells the titles whose direction a new `sort` changes.
+    fn sync_sort(&self) {
+        let dt = self.clone();
+        effect(move || {
+            dt.props.sort.with(|_| ());
+            untracked(|| {
+                let changed: Vec<_> = dt
+                    .titles
+                    .borrow()
+                    .iter()
+                    .map(|&(def, shown)| (shown, dt.direction_of(def)))
+                    .filter(|(shown, now)| shown.get_untracked() != *now)
+                    .collect();
+                for (shown, now) in changed {
+                    shown.set(now);
+                }
+            });
+        });
+    }
 
     /// Widths follow keys. A change in the app's key sequence replaces the
     /// dragged order; edits to the same sequence leave it alone.
@@ -511,8 +569,8 @@ impl Dt {
                 // that gives back the widths of `onColumnResize` edits
                 // `columns` at every step of the drag.
                 if keys_changed {
-                    dt.resizing.borrow_mut().take();
-                    dt.handle_tap.borrow_mut().take();
+                    dt.handles.drag.borrow_mut().take();
+                    dt.handles.tap.borrow_mut().take();
                     dt.columns_rev.update(|r| *r += 1);
                 }
                 dt.bump_layout();
@@ -1538,6 +1596,7 @@ impl Dt {
     /// Explicit desktop drags (the web scrollbar) use the whole range;
     /// wheels use the local anchor. Both start from the content now shown.
     pub(crate) fn drag_started(&self, horizontal: bool, offset: Point<Points>) {
+        self.release_cell();
         if horizontal {
             self.wheel_x.set(None);
         } else {
@@ -2176,6 +2235,42 @@ impl Dt {
         }
     }
 
+    /// The pointers of the body: the app's views in a cell `renderCell`
+    /// draws show pressed while one is down on them, as they show hovered.
+    pub(crate) fn press_state(&self, event: &TouchEvent) {
+        // A pinch or a second finger presses nothing.
+        let point = match event.points.as_slice() {
+            [point] => point,
+            _ => return self.release_cell(),
+        };
+        match event.phase {
+            TouchPhase::Start => {
+                self.release_cell();
+                let hit = self.target_at(point.location);
+                if let (Some(row), Some(def), false) = (hit.row, hit.column, hit.header)
+                    && let Some((_, view)) = self.custom_cells.borrow().showing(row, def)
+                {
+                    view.press_down_at(Some(point.page));
+                    self.pressed_cell.set(Some(view));
+                }
+            }
+            TouchPhase::Move => {
+                if let Some(view) = self.pressed_cell.get() {
+                    view.press_down_at(Some(point.page));
+                }
+            }
+            TouchPhase::End | TouchPhase::Cancel => self.release_cell(),
+        }
+    }
+
+    /// No view in a cell shows pressed any more: the pointer is up, or a
+    /// scroll or a range selection took it.
+    pub(crate) fn release_cell(&self) {
+        if let Some(view) = self.pressed_cell.take() {
+            view.press_down_at(None);
+        }
+    }
+
     fn set_cell_cursor(&self, cursor: Cursor) {
         if self.cell_cursor.get_untracked() != cursor {
             self.cell_cursor.set(cursor);
@@ -2282,7 +2377,7 @@ impl Dt {
             }
             st.columns.width(def)
         };
-        *self.resizing.borrow_mut() = Some(ColumnDrag {
+        *self.handles.drag.borrow_mut() = Some(ColumnDrag {
             def,
             from: width,
             moved: false,
@@ -2291,7 +2386,7 @@ impl Dt {
 
     pub(crate) fn resize_move(&self, offset: Points) {
         let (def, from) = {
-            let mut resizing = self.resizing.borrow_mut();
+            let mut resizing = self.handles.drag.borrow_mut();
             let Some(drag) = resizing.as_mut() else {
                 return;
             };
@@ -2299,7 +2394,7 @@ impl Dt {
             (drag.def, drag.from)
         };
         if self.st.borrow().columns.display_of(def).is_none() {
-            self.resizing.borrow_mut().take();
+            self.handles.drag.borrow_mut().take();
             return;
         }
         self.set_width(def, from + offset.0, true);
@@ -2334,21 +2429,21 @@ impl Dt {
     /// (nor moved it and came back, as a drag the system took does), twice
     /// in a row, fits the column.
     pub(crate) fn resize_end(&self, offset: Points) {
-        let Some(ColumnDrag { def, moved, .. }) = self.resizing.borrow_mut().take() else {
+        let Some(ColumnDrag { def, moved, .. }) = self.handles.drag.borrow_mut().take() else {
             return;
         };
         if moved || offset.0.abs() > MOVE_SLOP || self.st.borrow().columns.display_of(def).is_none()
         {
-            *self.handle_tap.borrow_mut() = None;
+            *self.handles.tap.borrow_mut() = None;
             return;
         }
         let now = nsh_core::time::now();
-        let previous = self.handle_tap.borrow_mut().take();
+        let previous = self.handles.tap.borrow_mut().take();
         match previous {
             Some((last, at)) if last == def && now.duration_since(at) < DOUBLE_PRESS => {
                 self.fit(def);
             }
-            _ => *self.handle_tap.borrow_mut() = Some((def, now)),
+            _ => *self.handles.tap.borrow_mut() = Some((def, now)),
         }
     }
 
