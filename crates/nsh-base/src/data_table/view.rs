@@ -251,12 +251,20 @@ pub(crate) fn render(dt: Dt) -> impl IntoElement {
     let (body_dt, header_dt, hit_dt, strip_dt, over_dt) =
         (dt.clone(), dt.clone(), dt.clone(), dt.clone(), dt.clone());
     let bar_dt = dt.clone();
-    let (body_dt2, header_dt2) = (dt.clone(), dt.clone());
+    let (body_dt2, header_dt2, focus_dt, blur_dt) =
+        (dt.clone(), dt.clone(), dt.clone(), dt.clone());
     let family = move || props.font_family.get();
     part(
         view()
+            .element_ref(&dt.root)
             .role(AccessibilityRole::Grid)
             .optional_label(props.accessibility_label)
+            // Tab stops at the table grid itself, as at gpui-component's
+            // (a `tab_stop` focus handle): its keys follow, and assistive
+            // technologies announce the grid role and `accessibilityLabel`.
+            .focusable(true)
+            .on_focus(move || focus_dt.set_focus(true))
+            .on_blur(move || blur_dt.set_focus(false))
             .relative()
             .overflow_hidden()
             .text_size(move || Length::from(props.font_size.get()))
@@ -425,7 +433,7 @@ fn hit_layer(dt: Dt, lead: Lead) -> impl IntoElement {
         let dt = dt.clone();
         move || is_desktop() && !dt.web_desktop && dt.scaled()
     };
-    let (leave, focus, blur) = (dt.clone(), dt.clone(), dt.clone());
+    let leave = dt.clone();
     scroll()
         .element_ref(&dt.vscroll)
         .absolute()
@@ -530,8 +538,16 @@ fn hit_layer(dt: Dt, lead: Lead) -> impl IntoElement {
                                 .min_h(relative(1.0))
                                 .h(move || Length::from(px(strip_dt.geo().y.extent() as f32)))
                                 .element_ref(&hit_view)
+                                // Pointer/scroll hit layer only: focus and
+                                // grid semantics live on the table root so
+                                // this layer never creates an unnamed button
+                                // stop or invalid child inside `role="grid"`.
+                                .focusable(false)
                                 .when(rows_read_in_scroll() || voice_over(), |v| {
                                     v.accessible(false)
+                                })
+                                .when(!(rows_read_in_scroll() || voice_over()), |v| {
+                                    v.accessibility_elements_hidden(true)
                                 })
                                 // A custom cell's own cursor (#4971).
                                 .cursor({
@@ -544,10 +560,6 @@ fn hit_layer(dt: Dt, lead: Lead) -> impl IntoElement {
                                         press.press_with(e);
                                     }
                                 })
-                                // Tab stops at the table here, as at gpui-component's
-                                // (a `tab_stop` focus handle): its keys follow.
-                                .on_focus(move || focus.set_focus(true))
-                                .on_blur(move || blur.set_focus(false))
                                 // The hovered row stays put while a drag
                                 // selects or moves.
                                 .on_mouse_move(move |e: &MouseEvent| {
@@ -2384,6 +2396,31 @@ fn sort_button(
 ) -> impl IntoElement {
     let props = dt.props;
     let id = format!("sort:{}", dt.st.borrow().defs[def].key);
+    let label_dt = dt.clone();
+    let label = move || {
+        let title = label_dt.title(def);
+        let name = if title.is_empty() {
+            label_dt
+                .st
+                .borrow()
+                .defs
+                .get(def)
+                .map(|d| d.key.clone())
+                .unwrap_or_default()
+        } else {
+            title
+        };
+        let base = if name.is_empty() {
+            "Sort column".to_owned()
+        } else {
+            format!("Sort by {name}")
+        };
+        match sorted.get() {
+            Some(DataTableSortDirection::Ascending) => format!("{base}, ascending"),
+            Some(DataTableSortDirection::Descending) => format!("{base}, descending"),
+            None => base,
+        }
+    };
     part(
         view()
             .relative()
@@ -2393,6 +2430,7 @@ fn sort_button(
             .items_center()
             .justify_center()
             .role(AccessibilityRole::Button)
+            .label(label)
             .test_id(&id)
             .focusable(false)
             .on_press(move || dt.sort_next(def))

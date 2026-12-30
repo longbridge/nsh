@@ -1140,11 +1140,23 @@ pub fn Command(props: CommandProps, cx: Scope<CommandEvent>) -> impl IntoElement
     .on_viewable_items_change(move |v: &ViewableItems| palette.viewable(v))
     .element_ref(&palette.list);
     let list = scroll()
-        .role(AccessibilityRole::Listbox)
+        .role(move || {
+            if props.searchable.get() {
+                AccessibilityRole::Listbox
+            } else {
+                AccessibilityRole::None
+            }
+        })
         .element_ref(&palette.listbox)
-        .optional_label(props.accessibility_label)
+        .optional_label(move || {
+            if props.searchable.get() {
+                props.accessibility_label.get()
+            } else {
+                None
+            }
+        })
         .accessibility_state(move || AccessibilityState {
-            busy: props.loading.get(),
+            busy: props.searchable.get() && props.loading.get(),
             ..AccessibilityState::default()
         })
         .flex_shrink(1.0)
@@ -1163,6 +1175,31 @@ pub fn Command(props: CommandProps, cx: Scope<CommandEvent>) -> impl IntoElement
     );
     view()
         .element_ref(&root)
+        .role(move || {
+            if props.searchable.get() {
+                AccessibilityRole::None
+            } else {
+                AccessibilityRole::Listbox
+            }
+        })
+        .optional_label(move || {
+            if props.searchable.get() {
+                None
+            } else {
+                props.accessibility_label.get()
+            }
+        })
+        .accessibility_state(move || AccessibilityState {
+            busy: !props.searchable.get() && props.loading.get(),
+            ..AccessibilityState::default()
+        })
+        .accessibility_active_descendant(move || {
+            if props.searchable.get() {
+                None
+            } else {
+                palette.active_row.of(palette.highlight.get())
+            }
+        })
         .focusable(move || !props.searchable.get())
         .on_focus(move || {
             if !props.searchable.get_untracked() {

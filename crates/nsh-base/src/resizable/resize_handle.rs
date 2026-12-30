@@ -186,15 +186,23 @@ pub(crate) fn band(
     };
     // ARIA `aria-orientation` is the direction of the separator bar itself:
     // a vertical bar separates horizontal panes, and a horizontal bar separates
-    // vertical panes.
+    // vertical panes. Pointer-only handles (such as DataTable column dividers)
+    // cannot be operated by assistive technologies and stay hidden from them.
+    let pointer_only = use_context::<PointerOnly>().is_some();
     let bar_orientation = match axis {
         Axis::Horizontal => Axis::Vertical,
         Axis::Vertical => Axis::Horizontal,
     };
     let band = view()
         .group()
-        .role(AccessibilityRole::Splitter)
-        .accessibility_orientation(Some(bar_orientation))
+        .map(|v| {
+            if pointer_only {
+                v.accessibility_elements_hidden(true)
+            } else {
+                v.role(AccessibilityRole::Splitter)
+                    .accessibility_orientation(Some(bar_orientation))
+            }
+        })
         .map(|v| match axis {
             Axis::Horizontal => v.flex_row().w(extent).cursor(Cursor::ColResize),
             Axis::Vertical => v.flex_col().h(extent).cursor(Cursor::RowResize),

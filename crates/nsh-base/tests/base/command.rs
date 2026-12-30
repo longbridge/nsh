@@ -988,3 +988,22 @@ fn the_first_and_last_rows_come_into_view_with_the_lists_padding() {
     )
     .unwrap();
 }
+
+#[test]
+fn non_searchable_command_exposes_listbox_role_and_label_on_focused_root() {
+    let mut app = launch(nsh_testing::windowed_root_with::<Padded>(|| PaddedProps {}));
+    app.wait_for("role:option[Item 0]").unwrap();
+    assert_eq!(app.screen().count("role:listbox[Commands]"), Ok(1));
+    key(&mut app, "tab");
+    let first = app.screen().id("role:option[Item 0]").unwrap();
+    assert_eq!(
+        app.screen().active_descendant("role:listbox[Commands]"),
+        Ok(Some(first))
+    );
+    key(&mut app, "down");
+    let second = app.screen().id("role:option[Item 1]").unwrap();
+    assert_eq!(
+        app.screen().active_descendant("role:listbox[Commands]"),
+        Ok(Some(second))
+    );
+}

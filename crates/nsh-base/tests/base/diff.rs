@@ -4293,3 +4293,34 @@ fn a_culled_diff_numbers_every_line_it_scrolls_to() {
         "every line between {first} and {last} has its number"
     );
 }
+
+#[test]
+fn diff_view_desktop_focus_stops_exclude_gutter_and_name_hidden_line_markers() {
+    let old_lines: Vec<String> = (0..30).map(|i| format!("line {i}")).collect();
+    let mut new_lines = old_lines.clone();
+    new_lines[20] = "changed".into();
+    let mut app = start_on(
+        HarnessProps {
+            old: old_lines.join("\n"),
+            new: new_lines.join("\n"),
+            layout: DiffLayout::Split,
+            ..Default::default()
+        },
+        Os::MacOs,
+        Idiom::Desktop,
+    );
+    // Split view has two collapsed gaps (17 lines before and 6 lines after).
+    app.wait_for("role:button[Show 17 hidden lines]").unwrap();
+    app.wait_for("role:button[Show 6 hidden lines]").unwrap();
+    // First Tab lands directly on the first hidden-lines button (skipping both
+    // desktop line-number gutters) and Enter expands it.
+    app.press_key("tab").unwrap();
+    app.press_key("enter").unwrap();
+    app.wait_for_gone("role:button[Show 17 hidden lines]", Duration::from_secs(5))
+        .unwrap();
+    // Next Tab lands on the remaining hidden-lines button and Enter expands it.
+    app.press_key("tab").unwrap();
+    app.press_key("enter").unwrap();
+    app.wait_for_gone("role:button[Show 6 hidden lines]", Duration::from_secs(5))
+        .unwrap();
+}

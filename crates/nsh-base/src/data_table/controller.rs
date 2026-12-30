@@ -192,7 +192,9 @@ pub(crate) struct Table {
     /// Whether Tab and Shift+Tab have no cell to move to (`Nav::tab`), so
     /// they are left unbound and move the focus out of the table.
     pub(crate) tab_edges: Signal<(bool, bool)>,
-    /// The hit layer: the view that holds the platform focus.
+    /// The table root: the view that holds the platform focus (`Grid` role).
+    pub(crate) root: ElementRef,
+    /// The hit layer over the body that receives pointer events and drags.
     pub(crate) hit: ElementRef,
     pub(crate) column_drag: Signal<Option<MoveDrag>>,
     pub(crate) move_x: Signal<Points>,
@@ -348,6 +350,7 @@ impl Dt {
             cell_cursor: signal(Cursor::Auto),
             focused: signal(false),
             tab_edges: signal((true, true)),
+            root: element_ref(),
             hit: element_ref(),
             column_drag: signal(None),
             move_x: signal(Points::ZERO),
@@ -1421,20 +1424,20 @@ impl Dt {
         }
     }
 
-    /// Gives the table the keyboard and its hit layer the platform focus,
+    /// Gives the table the keyboard and its root grid view the platform focus,
     /// as a drag over the cells does: a press elsewhere then blurs it, so
     /// its keys (the copy shortcut, the arrows) stop acting (#6664). Asked
     /// for even when `focused` is set: `DataTableApi::focus` may have set
     /// it with the platform focus elsewhere.
     pub(crate) fn take_focus(&self) {
         self.set_focus(true);
-        self.hit.focus();
+        self.root.focus();
     }
 
     /// Takes the keyboard and the platform focus from the table.
     pub(crate) fn give_up_focus(&self) {
         self.set_focus(false);
-        self.hit.blur();
+        self.root.blur();
     }
 
     /// Scrolls the selection into view.

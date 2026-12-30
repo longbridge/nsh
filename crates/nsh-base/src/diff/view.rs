@@ -287,6 +287,7 @@ fn gutter(dv: Dv, column: Column, rows: Memo<Vec<usize>>) -> impl IntoElement {
             down.line_press(e.position, e.page_position, side, either, shift, true);
         }
     })
+    .when(desktop, |v| v.focusable(false).accessible(false))
     .on(EventKind::Press, move |p: &EventPayload| {
         if desktop {
             return;
@@ -824,6 +825,11 @@ fn separator(
     };
     let gap = sep.gap as usize;
     let expandable = sep.header.is_none();
+    let accessible_label = if sep.lines == 1 {
+        "Show 1 hidden line".to_owned()
+    } else {
+        format!("Show {} hidden lines", sep.lines)
+    };
     part(
         place(view())
             .flex_row()
@@ -835,10 +841,12 @@ fn separator(
         props,
         DiffViewPart::Separator,
     )
-    .on_press(move || {
-        if expandable {
-            dv.expand(gap, DiffExpand::All, 0);
-        }
+    .when(expandable, |v| {
+        v.role(AccessibilityRole::Button)
+            .label(accessible_label)
+            .on_press(move || {
+                dv.expand(gap, DiffExpand::All, 0);
+            })
     })
     .into_element()
 }

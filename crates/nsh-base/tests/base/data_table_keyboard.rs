@@ -235,3 +235,68 @@ fn checkbox_focusable_is_inherited_reactive_and_keeps_the_default() {
     app.press_key("space").unwrap();
     app.wait_for("First true default true").unwrap();
 }
+
+#[component]
+fn AccessibleTable() -> impl IntoElement {
+    let sorted = signal(None::<DataTableSort>);
+    let mut name = column("name");
+    name.title = Some("Name".into());
+    name.sortable = true;
+    name.resizable = Some(true);
+    let mut score = column("score");
+    score.title = Some("Score".into());
+    score.sortable = true;
+    score.resizable = Some(true);
+    view()
+        .child(
+            data_table()
+                .h(px(160.0))
+                .accessibility_label("Scores")
+                .app_class("bg-[#111111] focus:bg-[#ff0000]")
+                .columns(vec![name, score])
+                .data(
+                    DataTableRows::new(2)
+                        .texts("name", ["Ada", "Grace"])
+                        .texts("score", ["91", "87"]),
+                )
+                .sort(move || sorted.get())
+                .on_sort_change(move |s: &Option<DataTableSort>| sorted.set(s.clone())),
+        )
+        .child(input().test_id("after-table"))
+}
+
+#[test]
+fn data_table_focus_stop_sort_buttons_and_resize_handles_accessibility() {
+    let mut app = start::<AccessibleTable>();
+    assert_eq!(app.screen().count("role:grid[Scores]"), Ok(1));
+    // Pointer-only column resize handles are hidden from assistive technology.
+    assert_eq!(app.screen().count("role:splitter"), Ok(0));
+    assert_eq!(app.screen().count("role:adjustable"), Ok(0));
+    // Sort buttons carry an accessible name and report sort direction.
+    assert_eq!(app.screen().count("role:button[Sort by Name]"), Ok(1));
+    assert_eq!(app.screen().count("role:button[Sort by Score]"), Ok(1));
+    app.press("role:button[Sort by Name]").unwrap();
+    app.wait_for("role:button[Sort by Name, ascending]")
+        .unwrap();
+    app.press("role:button[Sort by Name, ascending]").unwrap();
+    app.wait_for("role:button[Sort by Name, descending]")
+        .unwrap();
+    let grid_bg = |app: &Headless| {
+        app.screen()
+            .view_style("role:grid[Scores]")
+            .unwrap()
+            .unwrap()
+            .background_color
+    };
+    let rest = grid_bg(&app);
+    // Tab stops on the grid root itself rather than an unnamed hit layer.
+    app.press_key("tab").unwrap();
+    assert_ne!(
+        grid_bg(&app),
+        rest,
+        "Tab focuses role:grid[Scores] directly"
+    );
+    // Next Tab leaves the table for the following input (no extra stop inside).
+    app.press_key("tab").unwrap();
+    assert_eq!(grid_bg(&app), rest, "next Tab leaves the table");
+}
