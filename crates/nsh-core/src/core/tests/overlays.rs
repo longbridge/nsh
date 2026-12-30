@@ -2527,6 +2527,25 @@ fn a_layout_that_leaves_a_stuck_anchor_in_place_tells_the_platform_no_other_anch
 }
 
 #[test]
+fn what_was_around_an_anchor_is_forgotten_once_no_overlay_is_shown() {
+    let mut c = sectioned_page();
+    popup_below(&mut c, crate::overlay::OverlayAnchor::Node(8));
+    let (parent, child, before) = (ROOT_ID, 90, None);
+    apply(&mut c, vec![Op::Remove { parent, child }]);
+    c.commit();
+    // A view that is not around the anchor goes.
+    apply(&mut c, vec![Op::Release { id: 12 }]);
+    assert!(c.anchor_paths.borrow().is_empty());
+    let insert = Op::Insert {
+        parent,
+        child,
+        before,
+    };
+    apply(&mut c, vec![insert]);
+    assert_eq!(popup_after_scroll(&mut c, 2, 0.0, 110.0), (20.0, 64.0));
+}
+
+#[test]
 fn an_overlay_by_a_plain_row_keeps_no_rows_and_looks_again_only_for_other_ones() {
     let kept = |c: &Core<FakeEngine>| {
         let state = c.overlay(c.key(90).unwrap()).unwrap();

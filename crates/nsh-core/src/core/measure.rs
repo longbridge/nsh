@@ -1211,9 +1211,13 @@ impl<M: TextEngine> Core<M> {
 
     /// Something about `key` changed that says what is around an anchor in it
     /// or may hold it: its parent, its kind, whether it is styled sticky.
-    /// Overlays look again if it is on the way up from one of their anchors.
+    /// Overlays look again if it is on the way up from one of their anchors,
+    /// and nothing is kept once none is shown.
     pub(super) fn anchor_path_changed(&mut self, key: Key) {
-        if self.anchor_paths.get_mut().contains(&key) {
+        let paths = self.anchor_paths.get_mut();
+        if !paths.is_empty()
+            && (self.overlay_state.shown_overlays.is_empty() || paths.contains(&key))
+        {
             self.forget_anchor_paths();
         }
     }
