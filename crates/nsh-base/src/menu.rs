@@ -1106,10 +1106,18 @@ impl Items {
             let asked = self.cursor.asked.get();
             if self.walk_from(level, start, dir, usize::MAX) {
                 self.keyed.replace(None);
-                self.cursor.opened.set(Some(how));
+                // An item that has the focus already hears of none that comes.
+                let item = self.cursor.item.get();
+                let there = item.is_none() && self.pending.borrow().is_none();
+                self.cursor.opened.set((!there).then_some(how));
+                let to = if there {
+                    self.focused.get_untracked()
+                } else {
+                    item
+                };
                 // Not a list's row, which goes as its list scrolls too.
                 let list = self.list.borrow();
-                let focused = self.cursor.item.get().filter(|&key| {
+                let focused = to.filter(|&key| {
                     asked.is_some_and(|a| key <= a.last) && list.iter().any(|e| e.key == key)
                 });
                 let asked = asked.filter(|_| focused.is_some());
@@ -1222,10 +1230,7 @@ impl Items {
         };
         self.pending.replace(None);
         match budget {
-            Err((key, node)) => {
-                self.cursor.item.set(Some(key));
-                node.focus();
-            }
+            Err((key, node)) => self.move_to(key, node, self.moved_to()),
             Ok(budget) => {
                 self.walk_from(level, Start::At(place), dir, budget);
             }
@@ -1257,6 +1262,7 @@ impl Items {
     /// `budget` places. A list's row not made yet is scrolled to and
     /// focused once made ([`Self::reveal_pending`]). Whether it found one.
     fn walk_from(&self, level: u32, from: Start, dir: Dir, budget: usize) -> bool {
+        let moving = self.moved_to();
         // The keys move on: the item the pointer is on is no longer theirs.
         self.pointed.set(None);
         self.cursor.asked.set(None);
@@ -1283,8 +1289,7 @@ impl Items {
                         Some((rows, index)) => rows.bring(index, dir),
                         None => self.reveal(level, node),
                     }
-                    self.cursor.item.set(Some(key));
-                    node.focus();
+                    self.move_to(key, node, moving);
                     return true;
                 }
                 Spot::Skip => {}
@@ -1303,6 +1308,18 @@ impl Items {
             at = next(at);
         }
         false
+    }
+
+    /// Moves the focus to item `key`, from the one a move under way
+    /// (`moving`, [`Self::moved_to`]) is to. With no other move under way
+    /// and the focus there already (Home on the first item), none comes to
+    /// tell that the keys arrived: they have, or a Return after the app
+    /// moved the focus would still go to this item.
+    fn move_to(&self, key: u64, node: ElementRef, moving: Option<u64>) {
+        let there =
+            self.focused.get_untracked() == Some(key) && moving.is_none_or(|moving| moving == key);
+        self.cursor.item.set((!there).then_some(key));
+        node.focus();
     }
 
     /// Adds level `level`'s scroll view, forgotten when the current owner
@@ -1569,14 +1586,20 @@ impl Items {
     /// activation of another item are that item's own, also while the
     /// focus the keys moved has not come: on a touch screen no pointer
     /// moves over the item first to take the keys' place ([`Self::point`]).
+    /// An item the keys moved to that is gone since (made again before its
+    /// focus came) takes no press either: item `key` keeps it.
     fn press_ahead(&self, key: u64, press: &PressEvent) -> bool {
         let typed = press.clicks == 0 && self.focused.get_untracked() == Some(key);
-        let ahead = self.cursor.item.get().is_some_and(|c| c != key);
+        let to = |items: &Self| {
+            let cursor = items.cursor.item.get();
+            cursor.filter(|&c| items.level_of(c).is_some())
+        };
+        let ahead = to(self).is_some_and(|c| c != key);
         if !typed || (self.busy.get() == 0 && !ahead) {
             return false;
         }
         self.in_turn(move |items| {
-            let to = items.cursor.item.get().unwrap_or(key);
+            let to = to(items).unwrap_or(key);
             let select = items
                 .selects
                 .borrow()

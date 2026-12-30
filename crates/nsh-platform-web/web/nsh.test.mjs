@@ -500,6 +500,14 @@ test("a field's maxlength lets in what fits by characters, an emoji counting onc
   field.selectionStart = field.selectionEnd = 3000;
   player.beforeInput(field, { inputType: "insertCompositionText", data: "中" });
   assert.equal(field.maxLength, 3000);
+  // Large u32 limits or surrogate pairs near i32::MAX stay within signed
+  // 32-bit WebIDL `long` so browsers do not throw IndexSizeError.
+  player.op_in(["in", 1, { multiline: false, maxLength: 0xffffffff }, null]);
+  assert.equal(field.maxLength, 0x7fffffff);
+  player.op_in(["in", 1, { multiline: false, maxLength: 0x7fffffff }, null]);
+  field.value = "😀";
+  player.fieldLimit(field);
+  assert.equal(field.maxLength, 0x7fffffff);
   // No maxLength, no limit.
   player.op_in(["in", 1, { multiline: false }, null]);
   assert.equal(field.maxLength, undefined);
@@ -1818,6 +1826,35 @@ test("a test step is answered under the engine's guard, keeping its schedule", (
     assert.match(player.testStep(step).message, /trapped/);
   } finally {
     clearTimeout(pump);
+  }
+});
+
+test("schedule clamps delays beyond signed 32-bit max to avoid 0 ms spin loops", () => {
+  const { player } = fakePlayer();
+  const scheduled = [];
+  const origSetTimeout = globalThis.setTimeout;
+  const origClearTimeout = globalThis.clearTimeout;
+  globalThis.setTimeout = (fn, ms) => {
+    const id = scheduled.length + 1;
+    scheduled.push({ id, fn, ms });
+    return id;
+  };
+  globalThis.clearTimeout = () => {};
+  try {
+    player.schedule(3_000_000_000);
+    assert.equal(scheduled.length, 1);
+    assert.equal(scheduled[0].ms, 0x7fffffff);
+    player.schedule(Infinity);
+    assert.equal(scheduled.length, 2);
+    assert.equal(scheduled[1].ms, 0x7fffffff);
+    player.schedule(150);
+    assert.equal(scheduled.length, 3);
+    assert.equal(scheduled[2].ms, 150);
+    player.schedule(-1);
+    assert.equal(scheduled.length, 3);
+  } finally {
+    globalThis.setTimeout = origSetTimeout;
+    globalThis.clearTimeout = origClearTimeout;
   }
 });
 

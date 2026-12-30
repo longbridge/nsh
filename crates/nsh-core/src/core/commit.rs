@@ -198,6 +198,9 @@ impl<M: TextEngine> Core<M> {
         }
         self.drop_superseded_keymaps();
         self.end_laps(Phase::Mount);
+        if !self.pace.in_turn {
+            self.pace.turn += 1;
+        }
         if self.mount.is_empty() || matches!(self.mount[..], [MountItem::LayoutAnimation(_)]) {
             self.mount.clear();
             None
