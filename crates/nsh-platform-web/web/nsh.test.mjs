@@ -1821,6 +1821,35 @@ test("a test step is answered under the engine's guard, keeping its schedule", (
   }
 });
 
+test("schedule clamps delays beyond signed 32-bit max to avoid 0 ms spin loops", () => {
+  const { player } = fakePlayer();
+  const scheduled = [];
+  const origSetTimeout = globalThis.setTimeout;
+  const origClearTimeout = globalThis.clearTimeout;
+  globalThis.setTimeout = (fn, ms) => {
+    const id = scheduled.length + 1;
+    scheduled.push({ id, fn, ms });
+    return id;
+  };
+  globalThis.clearTimeout = () => {};
+  try {
+    player.schedule(3_000_000_000);
+    assert.equal(scheduled.length, 1);
+    assert.equal(scheduled[0].ms, 0x7fffffff);
+    player.schedule(Infinity);
+    assert.equal(scheduled.length, 2);
+    assert.equal(scheduled[1].ms, 0x7fffffff);
+    player.schedule(150);
+    assert.equal(scheduled.length, 3);
+    assert.equal(scheduled[2].ms, 150);
+    player.schedule(-1);
+    assert.equal(scheduled.length, 3);
+  } finally {
+    globalThis.setTimeout = origSetTimeout;
+    globalThis.clearTimeout = origClearTimeout;
+  }
+});
+
 test("the overlay keeps the first panic, whichever entry the next one comes from", () => {
   const { player } = fakePlayer();
   const shown = [];

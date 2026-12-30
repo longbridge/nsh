@@ -4235,10 +4235,18 @@ class Player {
     }, 0);
   }
 
-  /** The engine is due again in `delay` ms (-1: only for input). */
+  /** The engine is due again in `delay` ms (-1: only for input). Clamped to
+   * the signed 32-bit `setTimeout` ceiling (~24.85 days) so longer timers do
+   * not overflow to 0 ms and spin `nsh_pump`; when the clamped timer fires,
+   * `nsh_pump` schedules the remaining duration. */
   schedule(delay) {
     clearTimeout(this.timer);
-    if (delay >= 0) this.timer = setTimeout(() => this.call((w) => w.nsh_pump()), Math.max(0, delay));
+    if (delay >= 0) {
+      this.timer = setTimeout(
+        () => this.call((w) => w.nsh_pump()),
+        Math.min(0x7fffffff, Math.max(0, delay)),
+      );
+    }
   }
 
   /**
