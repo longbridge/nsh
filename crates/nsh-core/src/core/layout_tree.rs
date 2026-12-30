@@ -1930,6 +1930,12 @@ where
         }
     }
     let mut n = view.node(node);
+    if n.marks & mark::FLEX_FRACTION != 0 {
+        if let Some(output) = flex_fraction_layout(view, node, inputs, vertical) {
+            return output;
+        }
+        n = view.node(node);
+    }
     let (known, available) = if vertical {
         (
             inputs.known_dimensions.height,
@@ -1938,12 +1944,6 @@ where
     } else {
         (inputs.known_dimensions.width, inputs.available_space.width)
     };
-    if n.marks & mark::FLEX_FRACTION != 0 && known.is_none() {
-        if let Some(output) = flex_fraction_layout(view, node, inputs, vertical) {
-            return output;
-        }
-        n = view.node(node);
-    }
     let (mut grows, mut limited, mut understated) = (false, false, false);
     if known.is_none()
         && matches!(available, AvailableSpace::Definite(_))
@@ -2029,9 +2029,10 @@ where
     flexbox(view, node, inputs)
 }
 
-/// Lays a marked container out at its [`flex_fraction_size`], where it has
-/// one. Out of line: only the few marked containers come here, and the
-/// layout of every other one would pay for its frame.
+/// Lays a marked container out at its [`flex_fraction_size`] where its main
+/// size is not known yet and it has one. Out of line, with all it reads
+/// here: only the few marked containers come here, and the layout of every
+/// other one would pay for its frame and what it keeps across the call.
 #[cold]
 #[inline(never)]
 fn flex_fraction_layout<C, M>(
@@ -2043,6 +2044,14 @@ fn flex_fraction_layout<C, M>(
 where
     M: FnMut(LayoutInput, NodeId, Option<&mut C>, &Style, Aligned) -> LayoutOutput,
 {
+    let known = if vertical {
+        inputs.known_dimensions.height
+    } else {
+        inputs.known_dimensions.width
+    };
+    if known.is_some() {
+        return None;
+    }
     let size = flex_fraction_size(view, node, &inputs, vertical)?;
     if vertical {
         inputs.known_dimensions.height = Some(size);
