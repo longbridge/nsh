@@ -5259,6 +5259,12 @@ expect Value selection: 0:0-0:1
 tap id:next
 tap id:read
 expect Value selection: 0:0-0:1 0:2-0:3
+expect Primary column: 3
+# Changing only the primary selection updates both the event and the ref.
+tap id:swap
+expect Primary column: 1
+tap id:read
+expect Value selection: 0:2-0:3 0:0-0:1
 
 # base-diff
 tap id:case-base-diff
