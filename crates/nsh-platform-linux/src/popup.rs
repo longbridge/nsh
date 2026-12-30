@@ -1469,7 +1469,7 @@ mod tests {
                 id,
                 frame: gtk_test::frame(x, 2.0, 50.0, 16.0),
             };
-            assert_eq!(looked(&[]), 1 + 10 * 3, "filled");
+            assert_eq!(looked(&[]), 10 * 3, "filled");
             assert_eq!(looked(&[]), 0, "nothing changed");
             assert_eq!(looked(&[frame(3, 5.0)]), 0, "a view beside it moved");
             assert_eq!(looked(&[hovered(1003, true)]), 1, "a row's color");
@@ -1483,10 +1483,10 @@ mod tests {
             assert!(looked(&[hidden(1003, false)]) > 0, "it shows again");
             assert_eq!(
                 looked(&add(5000, 1001, gtk_test::frame(0.0, 0.0, 99.0, 9.0))),
-                4,
+                1,
                 "a view more"
             );
-            assert_eq!(looked(&[MountItem::Remove { id: 5000 }]), 3, "it left");
+            assert_eq!(looked(&[MountItem::Remove { id: 5000 }]), 0, "it left");
             assert_eq!(looked(&[]), 0);
             // Closed, its views note no change any more.
             close(&surface, &popup);
@@ -1618,6 +1618,9 @@ mod tests {
         });
     }
 
+    /// GTK maps a popover in its window's own map, waiting there for the
+    /// compositor to place it: a popup must not be visible until the window
+    /// drew.
     #[test]
     fn a_popup_shows_only_after_its_window_drew() {
         gtk_test::run(|| {

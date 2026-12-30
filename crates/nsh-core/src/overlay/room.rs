@@ -211,6 +211,46 @@ pub fn children_changed<V: View>(view: V) {
     }
 }
 
+/// `child` came into `parent`. Whether to give it to the next [`settle`],
+/// which has the views above count it: they were measured, and read no view
+/// beside it.
+pub fn child_added<V: View>(parent: &V, child: &V) -> bool {
+    if parent.mark().get().is_none_or(|kept| kept.look.clips) {
+        return false;
+    }
+    // As a hidden view, which counts for nothing yet.
+    let zero = Points(0.0);
+    child.mark().set(Kept {
+        look: Look {
+            own: Edges {
+                top: zero,
+                right: zero,
+                bottom: zero,
+                left: zero,
+            },
+            clips: false,
+            hidden: true,
+        },
+        drawn: None,
+        given: None,
+        touched: true,
+        loose: false,
+        fits: false,
+    });
+    true
+}
+
+/// `child` left `parent`, which stays as large, as where a view hides.
+pub fn child_left<V: View>(parent: V, child: &V) {
+    let Some(kept) = child.mark().get() else {
+        return;
+    };
+    child.mark().clear();
+    if kept.given.is_some() {
+        child_moved(Some(parent), kept.given, None, false);
+    }
+}
+
 /// `parent` counted `from` for a view in it, which gives it `to` now
 /// (`None`: nothing), or less if `loose`.
 fn child_moved<V: View>(
@@ -275,8 +315,7 @@ pub fn settle<V: View>(touched: impl IntoIterator<Item = V>) {
             }
             // It shows, or cuts them off no longer.
             _ => {
-                view.mark().clear();
-                let shown = measure(&view);
+                let shown = measure_as(&view, look);
                 (shown.drawn, shown.loose)
             }
         };
@@ -347,10 +386,15 @@ fn tighten<V: View>(view: &V) -> Kept {
 }
 
 fn measure<V: View>(view: &V) -> Kept {
-    if let Some(kept) = view.mark().get() {
-        return kept;
+    match view.mark().get() {
+        // One that was hidden or came in, and not settled yet: now is as good.
+        Some(kept) if !kept.touched || kept.drawn.is_some() => kept,
+        _ => measure_as(view, view.look()),
     }
-    let look = view.look();
+}
+
+/// Measures `view`, which looks like `look`.
+fn measure_as<V: View>(view: &V, look: Look) -> Kept {
     let mut loose = false;
     let drawn = (!look.hidden).then(|| {
         let mut all = Drawn::of(look.own);
@@ -462,6 +506,10 @@ mod tests {
         }
     }
 
+    thread_local! {
+        static ADDED: RefCell<Vec<Tree>> = const { RefCell::new(Vec::new()) };
+    }
+
     impl Tree {
         fn new((looks, read): &Counts, size: f32, at: (f32, f32)) -> Tree {
             let node = Node {
@@ -477,7 +525,9 @@ mod tests {
         fn add(&self, child: &Tree) {
             *child.0.parent.borrow_mut() = Rc::downgrade(&self.0);
             self.0.children.borrow_mut().push(child.clone());
-            children_changed(self.clone());
+            if child_added(self, child) {
+                ADDED.with_borrow_mut(|a| a.push(child.clone()));
+            }
         }
 
         fn leave(&self) {
@@ -486,7 +536,7 @@ mod tests {
             let mut children = parent.0.children.borrow_mut();
             children.retain(|c| !Rc::ptr_eq(&c.0, &self.0));
             drop(children);
-            children_changed(parent);
+            child_left(parent, self);
         }
 
         /// The whole of it measured, whatever is kept.
@@ -647,7 +697,7 @@ mod tests {
                         }
                     }
                 }
-                settle(touched.drain(..));
+                settle(ADDED.take().into_iter().chain(touched.drain(..)));
                 let all = overlay.walk();
                 // Room that only grows, and never too much.
                 if let Some(more) = outgrown(&overlay, |drawn| room.union(drawn) == room) {

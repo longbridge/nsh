@@ -1625,11 +1625,13 @@ impl NshView {
         }
         let count = self.imp().scrolls.get();
         if let Some(old) = old_parent {
-            nsh_core::overlay::room::children_changed(old.clone());
+            nsh_core::overlay::room::child_left(old.clone(), self);
             old.track_scrolls(count, false);
         }
         if let Some(new) = &new_parent {
-            nsh_core::overlay::room::children_changed(new.clone());
+            if nsh_core::overlay::room::child_added(new, self) {
+                crate::popup::touched(self);
+            }
             new.track_scrolls(count, true);
         }
         self.imp().tracked_parent.set(new_parent.as_ref());
