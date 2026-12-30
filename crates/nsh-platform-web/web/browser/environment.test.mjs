@@ -8,7 +8,7 @@ import { createEnvironment } from "./environment.js";
 
 /** The environment on signals that count their writes (`writes`); `invoke`
  * stands in for the engine's calls. */
-function environment(invoke = () => undefined, wake = () => {}) {
+function environment(invoke = () => undefined, wake = () => {}, rootProp = () => {}) {
   const writes = [];
   const reactive = {
     signal(value) {
@@ -21,7 +21,7 @@ function environment(invoke = () => undefined, wake = () => {}) {
     batch: fn => fn(),
     context: fn => fn,
   };
-  const env = createEnvironment(reactive, invoke, { rootProp() {} }, wake);
+  const env = createEnvironment(reactive, invoke, { rootProp }, wake);
   return { env, writes };
 }
 
@@ -340,6 +340,15 @@ test("setAppearance syncs Rust's color scheme override to colorScheme and accent
   assert.equal(env.api.colorScheme(), "dark");
   assert.equal(env.api.accentColor(), "#60CDFF");
   assert.deepEqual(writes, ["light", "dark"]);
+});
+
+test("the overlays' margin is a number of points, 0 or more", () => {
+  const log = [];
+  const { env: { api } } = environment(undefined, () => log.push("wake"), (...prop) => log.push(prop));
+  api.setSnapToWindowMargin(0);
+  api.setSnapToWindowMargin(12.5);
+  for (const wrong of [-1, NaN, Infinity, "8", null, undefined]) assert.throws(() => api.setSnapToWindowMargin(wrong), TypeError);
+  assert.deepEqual(log, [["snapToWindowMargin", 0], "wake", ["snapToWindowMargin", 12.5], "wake"]);
 });
 
 // What the engine is to show takes a pump, which nothing makes after a timer

@@ -157,7 +157,8 @@ milliseconds (opening the device about 60 ms on a Mac, a pipeline 7–16 ms):
   `wants_frame` (iOS, Windows, Linux, Android, GPUI) need nothing more; macOS, which renders a view that changed once
   after the batch, waits for `Renderer::on_pipeline_ready`, which the worker calls after each pipeline it compiled,
   and renders the views then (`Drive::Compiling`). A refused pipeline is reported once and cached as refused, as
-  before. Tests that render right after setting a shader wait with `Renderer::wait_for_pipelines`.
+  before; a refusal is a validation error or an internal one (a driver compiler, such as FXC on Windows, turning down
+  what naga wrote). Tests that render right after setting a shader wait with `Renderer::wait_for_pipelines`.
 
 `nsh_engine::shader::ShaderView` is one view's state on the main thread: the layer, its uniforms, size and scale, the
 clock of `nsh.time` (kept while paused), and its frames. Where a frame goes and how it comes back is the engine's
@@ -367,10 +368,13 @@ Effects, transitions and page shaders sit on the same program, layer and rendere
   number or an animated value (one more slot whose word is `PROGRESS_WORD`, written into the built-in by
   `ShaderView::set_slot`), `maxSampleOffset` the layer's `overflow`. A transition without `source` takes
   `crossfade()` unless `fallback` is `"none"`.
-- **Starts.** When a transition's `value` changes (not its first), `set_shader_prop` queues
-  `MountItem::ShaderTransition { id, duration }` and `commit` puts the queue first in the batch, so the platform takes
-  the `from` picture before applying the batch. `ShaderView::start_transition` runs `nsh.progress` from 0 to 1; once
-  it ends (`transitioning`) the `from` picture goes and the children show as they are (`replaces_children`).
+- **Starts.** When a transition's `value` changes (not its first), `commit` puts
+  `MountItem::ShaderTransition { id, duration, reverse }` first in the batch (`Core::start_transitions`), so the
+  platform takes the `from` picture before applying the batch. It is decided there, not as the prop is set: a
+  `duration`, `fallback` or `source` set after `value` in the same batch counts too. A view whose first program comes
+  in that batch has nothing to take the picture with, and changes at once. `ShaderView::start_transition` runs
+  `nsh.progress` from 0 to 1; once it ends (`transitioning`) the `from` picture goes and the children show as they are
+  (`replaces_children`).
 - **Marks.** `Core::pictured` holds the views whose layers read pictures or cover the screen. After a commit,
   `mark_shader_inputs` sends `MountItem::ShaderInput` for every effect or transition with a view of the batch in its
   subtree (`MountItem::view`) or a parent a view left (`Core::unlinked_from`, as a removed view has no parent left to

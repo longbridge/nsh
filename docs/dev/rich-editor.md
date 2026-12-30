@@ -24,7 +24,7 @@ what is ported. A module ported from one names its source in its module doc; kee
 | `extensions/` | optional behavior as plugins: `history`, `keymap`, `input_rules`, `markdown` (Markdown shortcuts as you type, Markdown paste and copy, mapped by `MarkdownNames`); `starter`, the optional starter schema (paragraphs, headings, quotes, code, lists, images, the common marks) with its keymap and input rules |
 | `tables/` | prosemirror-tables: `TableMap`, `CellSelection`, `fix_tables`, the `table_editing` plugin, the table commands and Tiptap's table node specs (see "Tables") |
 | `details` | a foldable block (`details`): Tiptap's `details` / `detailsSummary` / `detailsContent`, the summary a block edited in place, the fold kept by the view (`extensions::kit::details_kit`, not in the starter) |
-| `formats/` | `DocFormat`: `JsonFormat`, `PlainTextFormat`, `MarkdownFormat` (names mapped by `MarkdownNames`; GFM task items read as `taskList` / `taskItem`, a run of them splitting a bullet list, and write as `- [x]` / `- [ ]`; Markdown read to 64 levels of blocks and inline content, deeper content as its text, so a paste of thousands of nested quotes cannot run the stack out), the clipboard's `slice_to_text` / `slice_from_text` |
+| `formats/` | `DocFormat`: `JsonFormat`, `PlainTextFormat`, `MarkdownFormat` (names mapped by `MarkdownNames`; GFM task items read as `taskList` / `taskItem`, a run of them splitting a bullet list, and write as `- [x]` / `- [ ]`; schemas with `details`, `detailsSummary`, `detailsContent` and `open` read paired `<details>` / `</details>` blocks around Markdown and single complete `<details>...</details>` HTML blocks, write `<details>` or `<details open>` with a single-line `<summary>` HTML element and Markdown body, omit them from `losses()`, leave `part_ends` unchanged, and pair `<details>` blocks across 16 KiB parts and adjacent `</details>` / `<details>` lines in a single linear pass; Markdown read to 64 levels of blocks and inline content, deeper content as its text, so a paste of thousands of nested quotes cannot run the stack out), the clipboard's `slice_to_text` / `slice_from_text` |
 
 The starter schema requires a paragraph at the start of each list item. When the reader fills in an empty
 paragraph before another block, the writer puts that block on the indented line immediately below the marker.
@@ -45,6 +45,8 @@ At the start of a paragraph line, the writer encodes the first space or tab as `
 The reference prevents Markdown from consuming the indentation or starting a new block. At the end of a
 paragraph or before a soft break, it encodes the last space or tab so Markdown keeps the whitespace and
 does not turn the soft break into a hard break. These rules also apply to copied inline content.
+At the start of a line, the writer encodes a soft break as a character reference. This keeps
+blank lines inside the paragraph and preserves its marks. A CRLF pair counts as one break.
 Explicit hard breaks and code keep their usual Markdown forms.
 
 Markdown trims both ends of a heading. After closing the inline marks, the writer encodes the outermost
@@ -94,7 +96,9 @@ keystroke, a paste, a command, an IME commit. `EditorState::apply_transaction` a
 
 Positions are ProseMirror's linear positions: a text counts its length, a leaf node one, a node with content its two
 boundaries. Text lengths are UTF-16 code units, as the platforms' text systems and JS count them (texts are stored as
-UTF-8; `model::utf16_to_byte` converts). Commands and the view move by grapheme clusters, never inside one, and never
+UTF-8; `model::utf16_to_byte` converts). A single logical step keeps the UTF-16 offset
+at the converted byte boundary and counts only the units between it and the new stop. The grapheme cursor
+still sees the whole paragraph for context. Commands and the view move by grapheme clusters, never inside one, and never
 split a surrogate pair. An exception is a Backspace key in a script typed a code point per key (Hebrew,
 Arabic and the scripts beside them up to U+08FF, the Indic scripts from Devanagari to Sinhala, Thai, Lao,
 Tibetan, Myanmar, Khmer): it takes the code point before the caret alone (a vowel sign, a virama, the last

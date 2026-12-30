@@ -188,7 +188,7 @@ fn compose(window: &NSWindow, root: &NSView, id: &str, marked: &NSString) {
 
 /// Composes `marked` in the focused input as an input method does, in place
 /// of what it composed before.
-fn mark(window: &NSWindow, marked: &NSString) {
+pub(super) fn mark(window: &NSWindow, marked: &NSString) {
     let responder = window.firstResponder().expect("a first responder");
     // SAFETY: NSTextInputClient's method, on the text view that edits (the
     // field editor of a field), on the main thread.

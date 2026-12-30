@@ -31,13 +31,14 @@
 //! while the overlay is in the view on a desktop; the pointer resting on it
 //! for the hint's delay shows the hint (a task of the components' executor
 //! wakes the engine then), the pointer leaving or pressing it hides it, as
-//! GPUI's tooltips do. Once the pointer showed one, it moves on without
-//! waiting: the pointer coming to an anchor within the hint's grace period
-//! after it left one whose hint it showed, or while one it showed is still
-//! in the view, shows it at once ([`Core::hint_skips_delay`],
-//! `gpui-base`'s `TooltipDefaults` grace period, Radix's
-//! `skipDelayDuration`); a press on an anchor ends the period, and the
-//! focus starts none. In every idiom the focus the keyboard moved
+//! GPUI's tooltips do. An anchor the content brings under the pointer waits
+//! for the pointer to move ([`Overlays::resting`]). Once the pointer showed
+//! one, it moves on without waiting: the pointer coming to an anchor within
+//! the hint's grace period after it left one whose hint it showed, or while
+//! one it showed is still in the view, shows it at once
+//! ([`Core::hint_skips_delay`], `gpui-base`'s `TooltipDefaults` grace
+//! period, Radix's `skipDelayDuration`); a press on an anchor ends the
+//! period, and the focus starts none. In every idiom the focus the keyboard moved
 //! shows it too, as WAI-ARIA's tooltips: the focus that Tab, an arrow, a
 //! shortcut or the app's `focus()` after a key brought to its anchor (or
 //! into it, outside an overlay, the nearest hint's) shows it at once until
@@ -59,8 +60,8 @@ use taffy::NodeId as LayoutId;
 
 use super::{Core, Key, Kind, NO_KEY, definite};
 use crate::{
-    ContextMenuEvent, EventKind, EventPayload, NodeId, PayloadValue, PointerType, Prop, ROOT_ID,
-    Tag, TextEngine, TouchEvent, TouchPhase,
+    ContextMenuEvent, EventKind, EventPayload, MouseEvent, NodeId, PayloadValue, PointerType, Prop,
+    ROOT_ID, TabAfter, Tag, TextEngine, TouchEvent, TouchPhase,
     element::{
         HintReason,
         task::{Action, Task, act_after},
@@ -202,7 +203,7 @@ pub(super) struct OverlayState {
     pub(super) platform_room: Option<(Bounds<Points>, Size<Points>)>,
     /// The view it follows in the Tab order while it is shown
     /// ([`crate::ViewProps::tab_after`], [`Core::order_overlays_for_tab`]).
-    pub(super) tab_after: Option<NodeId>,
+    pub(super) tab_after: Option<TabAfter>,
     /// Internal (`OverlayProp::Trigger`): when `Some(node)`, only `node`
     /// (or nothing when `Some(None)`) counts as inside alongside the overlay
     /// for `onPressOutside`, instead of the placement anchor.
@@ -318,6 +319,10 @@ pub(super) struct Overlays {
     /// leaves the child, or the child stops listening to it:
     /// [`Core::sync_hovered_anchors`]).
     pub(super) hovered_anchors: Vec<Key>,
+    /// The anchors the content brought under the pointer at rest: nobody
+    /// points at them, so their hints wait for its first move on them, which
+    /// the platforms tell ([`crate::input::MouseRest`]).
+    pub(super) resting: Vec<NodeId>,
     /// The cut text the pointer is on, with the hint made for it
     /// (`cut_text.rs`).
     pub(super) cut_text: Option<super::cut_text::CutText>,
@@ -638,6 +643,7 @@ impl<M: TextEngine> Core<M> {
         } else {
             self.unfix_view(key);
         }
+        self.tell_direction(key);
         true
     }
 
@@ -1744,15 +1750,57 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
-    /// The pointer came over node `id`, moved on it or left it (`kind`), at
-    /// `at` in its root view: the hints it anchors wait for it to rest, or
-    /// hide. A hint on a link of a text follows the pointer while it waits,
-    /// so it shows below where the pointer rests, as the systems' tooltips
-    /// do, not where it happened to come over the link's line.
-    pub(super) fn overlay_hover(&mut self, id: NodeId, kind: EventKind, at: Option<Point<Points>>) {
+    /// The pointer (`mouse`) came over node `id`, moved on it or left it
+    /// (`kind`): the hints it anchors wait for it to rest, or hide. When the
+    /// content came under the pointer instead, they wait for it to move first,
+    /// as Radix's and GPUI's tooltips do: a scroll or an update under a pointer
+    /// left somewhere brings up none. A hint on a link of a text follows the
+    /// pointer while it waits, so it shows below where the pointer rests, as
+    /// the systems' tooltips do, not where it happened to come over the link's
+    /// line.
+    pub(super) fn overlay_hover(
+        &mut self,
+        id: NodeId,
+        mut kind: EventKind,
+        mouse: Option<&MouseEvent>,
+    ) {
         let Ok(anchor) = self.key(id) else {
             return;
         };
+        if self.nodes[anchor as usize].overlay_watched & (watch::HINT | watch::CUT) == 0
+            && !self.has_cut_text(id)
+        {
+            return;
+        }
+        let at = mouse.map(|m| m.page_position);
+        let at_rest = kind != EventKind::MouseLeave && mouse.is_some_and(|m| m.at_rest);
+        if let Some(i) = self.overlay_state.resting.iter().position(|&r| r == id) {
+            if at_rest {
+                return;
+            }
+            self.overlay_state.resting.swap_remove(i);
+            // A drag does not point at what it crosses. The platforms tell no
+            // press on a cut text, so its wait ends here.
+            let held = mouse.is_some_and(|m| m.pressed_button.is_some());
+            if kind == EventKind::MouseLeave || held {
+                return;
+            }
+            // Its first move is what brings the pointer over the node.
+            kind = EventKind::MouseEnter;
+        } else if kind == EventKind::MouseEnter
+            && at_rest
+            // An anchor put back in the page under the pointer is entered
+            // again without a leave: its hint waits or shows already.
+            && !self.overlay_state.hovered_anchors.contains(&anchor)
+            && !self.has_cut_text(id)
+        {
+            // Those that went meanwhile told nothing.
+            let mut resting = std::mem::take(&mut self.overlay_state.resting);
+            resting.retain(|&r| self.key(r).is_ok());
+            resting.push(id);
+            self.overlay_state.resting = resting;
+            return;
+        }
         if kind == EventKind::MouseEnter {
             self.show_cut_text(anchor);
         }
@@ -2035,7 +2083,15 @@ impl<M: TextEngine> Core<M> {
     /// pointer shows or waits for hides, as the systems' tooltips do on a
     /// click. It shows again only once the pointer comes to an anchor anew.
     /// A hint the keyboard focus shows stays.
-    pub(super) fn overlay_pressed(&mut self) {
+    pub(super) fn overlay_pressed(&mut self, press: &EventPayload) {
+        // A key presses what has the focus, not what is under the pointer.
+        let by_key = match press {
+            EventPayload::ContextMenu(menu) => menu.pointer_type.is_none(),
+            press => matches!(press, EventPayload::None),
+        };
+        if !by_key {
+            self.overlay_state.resting.clear();
+        }
         if self.overlay_state.active_hints.is_empty() {
             return;
         }
@@ -2630,6 +2686,7 @@ impl<M: TextEngine> Core<M> {
         if touch.phase != TouchPhase::Start {
             return;
         }
+        self.overlay_state.resting.clear();
         if !self.overlay_state.hinting.is_empty() {
             self.hint_touches(touch);
         }
@@ -3642,7 +3699,7 @@ impl<M: TextEngine> Core<M> {
     /// the last one in the subtrees of the siblings before it, else its
     /// parent's, going up. Other overlays' subtrees are not where they
     /// are, so they are passed over.
-    fn tab_predecessor(&self, key: Key) -> Option<NodeId> {
+    fn tab_predecessor(&self, key: Key) -> Option<TabAfter> {
         let mut at = key;
         loop {
             let parent = self.nodes[at as usize].parent;
@@ -3660,7 +3717,7 @@ impl<M: TextEngine> Core<M> {
             }
             let p = &self.nodes[parent as usize];
             if p.created {
-                return Some(p.id);
+                return Some(TabAfter::View(p.id));
             }
             at = parent;
         }
@@ -3668,17 +3725,22 @@ impl<M: TextEngine> Core<M> {
 
     /// The last native view in `key`'s subtree, depth first, overlays
     /// passed over. A view without one has none below it either (a culled
-    /// one, a span).
-    fn last_native_in(&self, key: Key) -> Option<NodeId> {
+    /// one, a span). A list is not looked into: which of its cells shows
+    /// its last row changes with each row a scroll brings, and its other
+    /// cells may show none.
+    fn last_native_in(&self, key: Key) -> Option<TabAfter> {
         let node = &self.nodes[key as usize];
         if node.is_overlay() || !node.created {
             return None;
+        }
+        if node.list.is_some() {
+            return Some(TabAfter::List(node.id));
         }
         node.children
             .iter()
             .rev()
             .find_map(|&c| self.last_native_in(c))
-            .or(Some(node.id))
+            .or(Some(TabAfter::View(node.id)))
     }
 
     fn set_native_overlay_anchor(

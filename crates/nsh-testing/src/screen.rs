@@ -192,6 +192,22 @@ pub(crate) enum RightClick {
     Dismiss(NodeId),
 }
 
+/// What has the keyboard focus in one window.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct WindowFocus {
+    /// The input that has it.
+    pub(crate) input: Option<NodeId>,
+    /// The view (not an input) that has it.
+    pub(crate) view: Option<NodeId>,
+}
+
+impl WindowFocus {
+    /// The input or the view that has it.
+    pub(crate) fn current(self) -> Option<NodeId> {
+        self.input.or(self.view)
+    }
+}
+
 /// The native views as the mount items built them: their tree, what they
 /// show (text, test id, accessibility label), the events they report,
 /// inputs' text, scroll views' offsets, the screens and modals a back
@@ -203,11 +219,11 @@ pub struct Screen {
     /// Children of each view, bottom to top.
     children: HashMap<NodeId, Vec<NodeId>>,
     commands: Vec<(NodeId, Command)>,
-    /// The input that has the focus.
-    focused: Option<NodeId>,
-    /// The view that takes presses Tab gave the keyboard focus to (macOS,
-    /// the web).
-    key_focus: Option<NodeId>,
+    /// What has the keyboard focus in each window, by the window's root.
+    focus: BTreeMap<NodeId, WindowFocus>,
+    /// The root of the window the keys go to, on a desktop; `None` where
+    /// the app has no windows of its own: it has one focus.
+    key_window: Option<NodeId>,
     /// Inputs configured to take the focus when they mount (`autoFocus`)
     /// that are not in a window yet, in the order they were configured.
     auto_focus: Vec<NodeId>,
@@ -286,7 +302,26 @@ pub struct Screen {
     /// The views under the mouse that care (`input::hoverable`), innermost
     /// first.
     hovered: Vec<NodeId>,
-    /// Views a removal took out of the hover or the keyboard focus, with
+    /// The views pressed by an active headless finger (`Grab::pressed`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pressed: Vec<NodeId>,
+    /// The press view and target node of an active headless finger.
+    #[cfg(not(target_arch = "wasm32"))]
+    press_nodes: Vec<NodeId>,
+    /// Separate inner node owning only `LongPress`, when distinct from `press_nodes`.
+    #[cfg(not(target_arch = "wasm32"))]
+    long_press_node: Option<NodeId>,
+    /// Set when a tracked press node leaves the tree (`taken_out` or span replacement).
+    #[cfg(not(target_arch = "wasm32"))]
+    press_lost: bool,
+    /// Removed text span whose press ownership was lost, so headless can clear
+    /// its core `PRESSED` state even after `drop_spans` deletes its model entry.
+    #[cfg(not(target_arch = "wasm32"))]
+    lost_span: Option<NodeId>,
+    /// Set when a separate long-press-only owner leaves the tree (`taken_out`).
+    #[cfg(not(target_arch = "wasm32"))]
+    long_press_lost: bool,
+    /// Views a removal took out of the hover, press or keyboard focus, with
     /// their states since, for the engine ([`Screen::take_restated`]).
     restated: Vec<(NodeId, u16)>,
     /// The context menu the app showed (`Menu.popup`), until it is chosen
@@ -402,7 +437,7 @@ struct View {
     focusable: Option<bool>,
     /// A shown overlay's place in the Tab order
     /// ([`nsh_core::ViewProps::tab_after`]).
-    tab_after: Option<NodeId>,
+    tab_after: Option<nsh_core::TabAfter>,
     /// The keys it captures for itself and what it holds (`capture_keys`):
     /// a press one of them matches is the platform's, so it types nothing
     /// and runs no default.
@@ -502,6 +537,8 @@ struct View {
     /// Its children are read in screen order along this axis (a list in
     /// its parent's viewport, `ViewProps::screen_order`).
     screen_order: Option<nsh_core::geometry::Axis>,
+    /// They are read from the right (`ViewProps::right_to_left`).
+    right_to_left: bool,
     /// An overlay the platform shows beyond its root view
     /// (`ViewProps::beyond_root`): its window's bounds do not hide it.
     beyond_root: bool,
@@ -871,7 +908,7 @@ impl Screen {
             // An input inside a disabled view takes no focus, as a
             // disabled fieldset's controls.
             if !self.in_disabled_view(id) {
-                self.focused = Some(id);
+                self.focus_input(id);
             }
             false
         });
@@ -1056,6 +1093,7 @@ impl Screen {
                 view.pointer_events = props.pointer_events;
                 view.hit_slop = props.hit_slop;
                 view.screen_order = props.screen_order;
+                view.right_to_left = props.right_to_left;
                 view.beyond_root = props.beyond_root;
             }
             MountItem::Keymap(keymap) => self.keymap = Some(keymap.clone()),
@@ -1335,9 +1373,13 @@ impl Screen {
             Command::Focus | Command::FocusInPlace
                 if self.input(id).is_some() && !self.in_disabled_view(id) =>
             {
-                self.focused = Some(id)
+                self.focus_input(id)
             }
-            Command::Blur if id == ROOT || self.focused == Some(id) => self.focused = None,
+            Command::Blur => {
+                for focus in self.focus.values_mut() {
+                    focus.input.take_if(|input| id == ROOT || *input == id);
+                }
+            }
             Command::ScrollTo { x, y, .. } => {
                 let (start, end) = self.scroll_range(id);
                 if let Some(scroll) = self.scroll_mut(id) {
@@ -1370,6 +1412,23 @@ impl Screen {
     /// `text`: each a view in the model, inside the text view (or the span
     /// around it), as a platform finds the one under a finger.
     fn set_spans(&mut self, id: NodeId, text: &nsh_core::AttributedText) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(old_spans) = self.nodes.get(&id).map(|v| v.spans.as_slice()) {
+            for &span in old_spans {
+                if !text.links.iter().any(|l| l.node == span) {
+                    if self.press_nodes.contains(&span) {
+                        self.press_nodes.clear();
+                        self.long_press_node = None;
+                        self.press_lost = true;
+                        self.long_press_lost = false;
+                        self.lost_span = Some(span);
+                    } else if self.long_press_node == Some(span) {
+                        self.long_press_node = None;
+                        self.long_press_lost = true;
+                    }
+                }
+            }
+        }
         self.drop_spans(id);
         let mut links = text.links.clone();
         // Outer spans first, so each finds the one around it made.
@@ -1754,13 +1813,45 @@ impl Screen {
             !inside
         });
         self.hovered = hovered;
-        if self.focused.is_some_and(|v| self.within(v, id)) {
-            self.focused = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if !self.pressed.is_empty() {
+                let mut pressed = std::mem::take(&mut self.pressed);
+                pressed.retain(|&v| {
+                    let inside = self.within(v, id);
+                    if inside {
+                        self.clear_state(v, nsh_core::tailwind::state::PRESSED);
+                    }
+                    !inside
+                });
+                self.pressed = pressed;
+            }
+            if self.press_nodes.iter().any(|&v| self.within(v, id)) {
+                if let Some(span) = self
+                    .press_nodes
+                    .iter()
+                    .copied()
+                    .find(|&v| self.nodes.get(&v).is_some_and(|n| n.span.is_some()))
+                {
+                    self.lost_span = Some(span);
+                }
+                self.press_nodes.clear();
+                self.long_press_node = None;
+                self.press_lost = true;
+                self.long_press_lost = false;
+            } else if self.long_press_node.is_some_and(|v| self.within(v, id)) {
+                self.long_press_node = None;
+                self.long_press_lost = true;
+            }
         }
-        if let Some(key) = self.key_focus.filter(|&v| self.within(v, id)) {
-            self.key_focus = None;
-            self.clear_state(key, nsh_core::tailwind::state::FOCUSED);
+        let mut focus = std::mem::take(&mut self.focus);
+        for focus in focus.values_mut() {
+            focus.input.take_if(|v| self.within(*v, id));
+            if let Some(key) = focus.view.take_if(|v| self.within(*v, id)) {
+                self.clear_state(key, nsh_core::tailwind::state::FOCUSED);
+            }
         }
+        self.focus = focus;
         #[cfg(any(test, feature = "js"))]
         if self.children.contains_key(&id) {
             let mut stack = vec![id];
@@ -2135,9 +2226,14 @@ impl Screen {
         if let Some(horizontal) = horizontal
             && children.len() > 1
         {
+            let from_right = horizontal && self.nodes.get(&id).is_some_and(|v| v.right_to_left);
             let start = |child: &NodeId| {
                 let frame = self.nodes.get(child).map(|v| v.frame).unwrap_or_default();
-                let (main, cross) = if horizontal {
+                let (main, cross) = if from_right {
+                    // The sum is rounded: `nsh_core::scroll::reading_order`.
+                    let right = frame.right().0 + 196_608.0;
+                    (Points(-right), frame.origin.y)
+                } else if horizontal {
                     (frame.origin.x, frame.origin.y)
                 } else {
                     (frame.origin.y, frame.origin.x)
@@ -2614,6 +2710,7 @@ impl Screen {
         self.windows.retain(|(root, _)| *root != id);
         self.hidden_windows.remove(&id);
         self.window_sizes.remove(&id);
+        self.focus.remove(&id);
     }
 
     /// The window the app asked for a back in since the last call.
@@ -4331,6 +4428,58 @@ impl Screen {
         std::mem::replace(&mut self.hovered, views)
     }
 
+    /// Tracks `views` as pressed by the active headless finger so removing or
+    /// deleting any of them clears `PRESSED` immediately in [`Self::taken_out`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn set_pressed_views(&mut self, views: Vec<NodeId>) {
+        self.pressed = views;
+    }
+
+    /// Takes the remaining pressed views of the active headless finger.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn take_pressed_views(&mut self) -> Vec<NodeId> {
+        std::mem::take(&mut self.pressed)
+    }
+
+    /// Tracks the view, target node, and optional separate long-press node
+    /// owning the active headless press.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn set_press_watch(&mut self, nodes: Vec<NodeId>, long_node: Option<NodeId>) {
+        self.press_nodes = nodes;
+        self.long_press_node = long_node;
+        self.press_lost = false;
+        self.lost_span = None;
+        self.long_press_lost = false;
+    }
+
+    /// Stops watching the active headless press.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn clear_press_watch(&mut self) {
+        self.press_nodes.clear();
+        self.long_press_node = None;
+        self.press_lost = false;
+        self.lost_span = None;
+        self.long_press_lost = false;
+    }
+
+    /// Whether the watched press left the tree since the last check.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn take_press_lost(&mut self) -> bool {
+        std::mem::replace(&mut self.press_lost, false)
+    }
+
+    /// The removed text span whose press ownership was lost, if any.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn take_lost_span(&mut self) -> Option<NodeId> {
+        self.lost_span.take()
+    }
+
+    /// Whether a separate long-press-only owner left the tree since the last check.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn take_long_press_lost(&mut self) -> bool {
+        std::mem::replace(&mut self.long_press_lost, false)
+    }
+
     /// View `id`'s interaction states with `bit` set (or cleared), when it
     /// tracks it and they change. One that ends untracked is cleared without
     /// a word (the core forgot it), or a later report would still name it.
@@ -4672,23 +4821,60 @@ impl Screen {
         self.nodes.get_mut(&id)?.input.as_mut()
     }
 
-    /// The input that has the focus.
+    /// The input that has the focus in the window the keys go to.
     pub(crate) fn focused(&self) -> Option<NodeId> {
-        self.focused
+        self.focus_in(self.key_window()).input
     }
 
-    pub(crate) fn set_focused(&mut self, id: Option<NodeId>) {
-        self.focused = id;
-    }
-
-    /// The view (not an input) with the keyboard focus, while it is
-    /// mounted: a pressable or a `focusable` view Tab moved it to.
+    /// The view (not an input) with the keyboard focus in the window the
+    /// keys go to, while it is mounted: a pressable or a `focusable` view
+    /// Tab moved it to.
     pub(crate) fn key_focus(&self) -> Option<NodeId> {
-        self.key_focus.filter(|id| self.nodes.contains_key(id))
+        self.focus_in(self.key_window()).view
     }
 
-    pub(crate) fn set_key_focus(&mut self, id: Option<NodeId>) {
-        self.key_focus = id;
+    /// The root of the window the keys go to.
+    pub(crate) fn key_window(&self) -> NodeId {
+        self.key_window.unwrap_or(ROOT)
+    }
+
+    /// The keys go to the window `root` from now on. Each window keeps its
+    /// own focus, as the desktops' do: no view hears of the change.
+    pub(crate) fn set_key_window(&mut self, root: NodeId) {
+        self.key_window = Some(root);
+    }
+
+    /// The root of the window whose focus view `id` takes.
+    pub(crate) fn focus_window(&self, id: NodeId) -> NodeId {
+        match self.key_window {
+            Some(_) => self.window_of(id),
+            None => ROOT,
+        }
+    }
+
+    /// What has the keyboard focus in each window, by the window's root.
+    pub(crate) fn focuses(&self) -> Vec<(NodeId, WindowFocus)> {
+        let own = self.key_window.iter().flat_map(|_| &self.windows);
+        std::iter::once(ROOT)
+            .chain(own.map(|(root, _)| *root))
+            .map(|root| (root, self.focus_in(root)))
+            .collect()
+    }
+
+    /// What has the keyboard focus in the window `root`.
+    pub(crate) fn focus_in(&self, root: NodeId) -> WindowFocus {
+        let mut focus = self.focus.get(&root).copied().unwrap_or_default();
+        focus.view.take_if(|id| !self.nodes.contains_key(id));
+        focus
+    }
+
+    pub(crate) fn set_focus_in(&mut self, root: NodeId, focus: WindowFocus) {
+        self.focus.insert(root, focus);
+    }
+
+    fn focus_input(&mut self, id: NodeId) {
+        let window = self.focus_window(id);
+        self.focus.entry(window).or_default().input = Some(id);
     }
 
     /// Tab's stops, in tree order (a scroll view's content in screen
@@ -4817,8 +5003,9 @@ impl Screen {
         if self.native_host(hit).is_some() {
             return None;
         }
+        let focus = self.focus_in(self.focus_window(view));
         if self.input(hit).is_some() || self.keeps_focus(hit) {
-            return self.focused().or(self.key_focus());
+            return focus.current();
         }
         self.window_chain(hit)
             .into_iter()
@@ -4828,7 +5015,7 @@ impl Screen {
                     && !self.in_hidden_view(id)
                     && self.receives_pointer(id)
             })
-            .or_else(|| self.key_focus())
+            .or(focus.view)
     }
 
     /// Whether `id` or a view it is in is `focusable={false}`: a press
@@ -6530,8 +6717,13 @@ mod tests {
         ]));
         screen.set_hovered(vec![4, 2]);
         screen.set_state(4, HOVERED, true);
-        screen.set_focused(Some(6));
-        screen.set_key_focus(Some(8));
+        screen.set_focus_in(
+            ROOT,
+            WindowFocus {
+                input: Some(6),
+                view: Some(8),
+            },
+        );
         screen.set_state(8, FOCUSED, true);
         // Removed, kept alive (a JS cycle holds it): it and what it holds
         // leave the hover and the focus, their states cleared.
@@ -6546,6 +6738,100 @@ mod tests {
         screen.apply(&batch(vec![MountItem::Delete { id: 2 }]));
         assert_eq!(screen.set_hovered(Vec::new()), Vec::<NodeId>::new());
         assert_eq!(screen.take_restated(), []);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_removed_and_reinserted_view_loses_pressed_and_press_ownership() {
+        use nsh_core::tailwind::state::PRESSED;
+        let mut screen = Screen::default();
+        screen.apply(&batch(vec![
+            create(2, ViewKind::View),
+            create(4, ViewKind::View),
+            create(6, ViewKind::View),
+            MountItem::TrackStates {
+                id: 4,
+                states: PRESSED,
+            },
+            insert(1, 2),
+            insert(2, 4),
+            insert(4, 6),
+        ]));
+        screen.set_pressed_views(vec![4]);
+        screen.set_press_watch(vec![4], Some(6));
+        assert_eq!(screen.set_state(4, PRESSED, true), Some(PRESSED));
+
+        // Removing only the inner long-press-only child marks long_press_lost
+        // without discarding the outer tap owner.
+        screen.apply(&batch(vec![MountItem::Remove { id: 6 }, insert(4, 6)]));
+        assert!(screen.take_long_press_lost());
+        assert!(!screen.take_press_lost());
+        assert_eq!(screen.take_restated(), []);
+
+        // Same-batch Remove -> Insert must still clear PRESSED and mark the press lost.
+        screen.apply(&batch(vec![MountItem::Remove { id: 4 }, insert(2, 4)]));
+        assert!(screen.in_tree(4));
+        assert!(screen.take_press_lost());
+        assert_eq!(screen.take_restated(), [(4, 0)]);
+        assert_eq!(screen.take_pressed_views(), Vec::<NodeId>::new());
+
+        // Cross-batch ancestor removal clears PRESSED and marks press lost before re-insert.
+        screen.set_pressed_views(vec![4]);
+        screen.set_press_watch(vec![4], None);
+        assert_eq!(screen.set_state(4, PRESSED, true), Some(PRESSED));
+        screen.apply(&batch(vec![MountItem::Remove { id: 2 }]));
+        assert!(screen.take_press_lost());
+        assert_eq!(screen.take_restated(), [(4, 0)]);
+        screen.apply(&batch(vec![insert(1, 2)]));
+        assert_eq!(screen.take_pressed_views(), Vec::<NodeId>::new());
+
+        // Removing an inline text span via MountItem::Text marks press_lost
+        // and records the span id for core state cleanup, whereas rebuilding
+        // the same span link (e.g. an activeStyle update) preserves it.
+        let with_span = nsh_core::AttributedText {
+            text: "Tap".into(),
+            links: vec![nsh_core::TextLink {
+                node: 10,
+                start: 0,
+                end: 3,
+                events: EventMask::default(),
+                focus_stop: true,
+            }],
+            ..Default::default()
+        };
+        let without_span = nsh_core::AttributedText {
+            text: "Tap".into(),
+            ..Default::default()
+        };
+        screen.apply(&batch(vec![
+            create(8, ViewKind::Text),
+            insert(1, 8),
+            MountItem::Text {
+                id: 8,
+                text: Arc::new(with_span.clone()),
+                content: Bounds::default(),
+                layout: nsh_core::TextLayout(Arc::new(())),
+            },
+        ]));
+        screen.set_press_watch(vec![8, 10], None);
+        // Same link rebuilt -> press stays intact.
+        screen.apply(&batch(vec![MountItem::Text {
+            id: 8,
+            text: Arc::new(with_span),
+            content: Bounds::default(),
+            layout: nsh_core::TextLayout(Arc::new(())),
+        }]));
+        assert!(!screen.take_press_lost());
+        assert_eq!(screen.take_lost_span(), None);
+        // Link removed -> press lost and span id returned.
+        screen.apply(&batch(vec![MountItem::Text {
+            id: 8,
+            text: Arc::new(without_span),
+            content: Bounds::default(),
+            layout: nsh_core::TextLayout(Arc::new(())),
+        }]));
+        assert!(screen.take_press_lost());
+        assert_eq!(screen.take_lost_span(), Some(10));
     }
 
     #[test]

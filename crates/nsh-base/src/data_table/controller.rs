@@ -143,8 +143,23 @@ pub(crate) type CellMarks = (
 );
 pub(crate) type RowMarks = (Option<usize>, Option<usize>);
 
+/// The handle of a table: its props, signals and state, shared. Most
+/// closures and memos of a cell, row and title keep one, some 1,800 in a
+/// window of 20 columns, so it is a pointer rather than the fields.
 #[derive(Clone)]
-pub(crate) struct Dt {
+pub(crate) struct Dt(Rc<Table>);
+
+impl std::ops::Deref for Dt {
+    type Target = Table;
+
+    #[inline(always)]
+    fn deref(&self) -> &Table {
+        &self.0
+    }
+}
+
+/// What a [`Dt`] points to.
+pub(crate) struct Table {
     pub(crate) props: DataTableProps,
     pub(crate) cx: Scope<DataTableEvent>,
     pub(crate) st: Rc<RefCell<State>>,
@@ -302,7 +317,7 @@ impl Dt {
     pub(crate) fn new(props: DataTableProps, cx: Scope<DataTableEvent>) -> Dt {
         let classes = props.cell_classes;
         let cell_classes = computed(move || classes.with(|list| index_cell_classes(list)));
-        let dt = Dt {
+        let dt = Dt(Rc::new(Table {
             props,
             cx,
             st: Rc::new(RefCell::new(State {
@@ -361,7 +376,7 @@ impl Dt {
             custom_cells: Rc::default(),
             hovered_cell: Rc::default(),
             cell_classes,
-        };
+        }));
         dt.sync_columns();
         dt.sync_room();
         dt.sync_auto_fit();
@@ -486,15 +501,18 @@ impl Dt {
                         .collect();
                     st.defs = defs;
                 }
-                // Cancel active column drags, resizes and pending double-press
-                // fits because their display/definition indexes belong to the
-                // previous column set.
+                // A moving column is held by its display index, which hiding or
+                // fixing a column changes too.
                 if dt.column_drag.get_untracked().is_some() {
                     dt.column_drag.set(None);
                 }
-                dt.resizing.borrow_mut().take();
-                dt.handle_tap.borrow_mut().take();
+                // A resize and the first tap of a double press hold a
+                // definition index, good while the keys are the same: an app
+                // that gives back the widths of `onColumnResize` edits
+                // `columns` at every step of the drag.
                 if keys_changed {
+                    dt.resizing.borrow_mut().take();
+                    dt.handle_tap.borrow_mut().take();
                     dt.columns_rev.update(|r| *r += 1);
                 }
                 dt.bump_layout();

@@ -1924,6 +1924,21 @@ event id:kept-content onScrollEnd x=100 y=0
 expect Asks: 1
 prop id:k-dot-0 accessibilityState selected=true
 prop id:k-dot-1 accessibilityState {}
+# Two slides per view: the last two rest at the same place, the end of the
+# range. The one a pagination item asked for stays when the scroll to it
+# arrives; a swipe away and back there asks for the first of them.
+tap id:s-dot-3
+expect Photo: 3
+expect Photo changes: 1
+event id:several-content onScrollEnd x=100 y=0
+wait 50
+expect Photo: 3
+expect Photo changes: 1
+event id:several-content onScrollEnd x=0 y=0
+expect Photo: 0
+event id:several-content onScrollEnd x=100 y=0
+expect Photo: 2
+expect Photo changes: 3
 covers [nsh/base] Carousel
 covers [nsh/base] CarouselContent
 covers [nsh/base] CarouselItem
@@ -5636,6 +5651,7 @@ expect Nested emphasis: Note[bold,italic]: save[bold]
 expect Beside CJK text: 注意：[bold]1~3天或5~7天[]
 expect Unicode spaces: true Plan bold
 expect Soft break: true bold true
+expect Blank line in a paragraph: 1 true bold
 expect Marked punctuation: 点击[]“保存”[bold]继续[]
 expect Link label: https://example.org /guide Guide
 expect URL labels: true /doc true /map.png
@@ -5864,6 +5880,7 @@ expect Text: More Inside
 expect Closed: detailsSummary,detailsContent
 expect Insert: details,horizontalRule,paragraph folds=1
 expect Without: threw
+expect Markdown: eq=true open=true closed=false head=true/true
 covers [nsh/base] Details
 covers [nsh/base] createRichEditor
 covers [nsh/base] StarterKit
