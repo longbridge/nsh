@@ -455,9 +455,21 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// Whether app element `id` has the props of a slot of component `host`.
+    /// Asked for every node a view releases, and most have none.
+    #[inline(always)]
     pub(super) fn is_adopted_by(&self, id: NodeId, host: NodeId) -> bool {
-        self.adopted(id, self.base_of(id))
-            .is_some_and(|on| on.holders().any(|h| self.slot_host(&h) == Some(host)))
+        !self.components.adopted.is_empty() && self.has_props_of(id, host)
+    }
+
+    /// [`Self::is_adopted_by`], where slots give props to some element. Apart,
+    /// so that the test above costs no more than itself.
+    #[inline(never)]
+    fn has_props_of(&self, id: NodeId, host: NodeId) -> bool {
+        let on = self.adopted(id, id).or_else(|| {
+            let base = self.base_of(id);
+            if base == id { None } else { self.adopted(base, base) }
+        });
+        on.is_some_and(|on| on.holders().any(|h| self.slot_host(&h) == Some(host)))
     }
 
     /// The components whose slots' props app element `id` has, innermost
@@ -478,8 +490,8 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// The component whose slot's props app element `id` (a host by its
-    /// [`Core::base_of`]) has that hears an event there first, and whether [`Self::slots_within`] has more, as they
-    /// are before a listener runs.
+    /// [`Core::base_of`]) has that hears an event there first, and whether
+    /// [`Self::slots_within`] has more, as they are before a listener runs.
     #[inline]
     pub(super) fn slot_hearing(&self, id: NodeId) -> (Option<NodeId>, bool) {
         match self.adopted(id, id) {
