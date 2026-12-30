@@ -424,10 +424,12 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   `Blur`, and Return presses it (`PressDown` / `PressUp` / `Press` to the span, as a click on its characters). The
   headless driver walks links (`Screen::tab_stops`), the TUI, the web (`linkStops`, the browser's ring on the link's
   elements), Android (`Mounter.moveFocus`: the text has Android's focus and `TextBox.focusedLink` is the link, drawn in
-  the highlight color as Android's own texts draw theirs) and Windows (`keyboard::focus_link`: `Keyboard` holds the
-  owning text view and link node, `DrawnText::focused_link` paints a rounded accent focus ring over the link's trimmed
-  line rects, and UI Automation exposes the link's keyboard-focusable and focused state); macOS, Linux and GPUI follow
-  in a later change, drawing their focus cue over the link's rects.
+  the highlight color as Android's own texts draw theirs), Windows (`keyboard::focus_link`: `Keyboard` holds the owning
+  text view and link node, `DrawnText::focused_link` paints a rounded accent focus ring over the link's trimmed line
+  rects, and UI Automation exposes the link's keyboard-focusable and focused state) and macOS (`links.rs`, `macos.md`
+  "Keyboard focus for views") too; Linux and GPUI follow in a later change, drawing their focus cue over the link's
+  rects. Of a link's states `set_states` takes the focus alone: its `hover:` and `active:` are the core's own, from the
+  link's events (`span_state`), whatever a platform reports.
   A ref's `focus()` on a stop moves the keyboard focus to it as Tab does (`focus:`, `onFocus`; a popup gives it back to
   its trigger), and `blur()` takes it off: `Command::Focus` / `Blur` reach the platforms for any view, and AppKit makes
   the view first responder (`input::focus_control`, past a field that edits), the browser focuses the element with
