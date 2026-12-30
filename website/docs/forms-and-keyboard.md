@@ -220,7 +220,7 @@ In Rust, each prop is a method of `input()` named in snake case (`.placeholder(.
 | `keyboardType` | `KeyboardType` | `"default"` | The keyboard layout. |
 | `returnKeyType` | `ReturnKeyType` | `"default"` | The return key's label. |
 | `autoCapitalize` | `"none" \| "sentences" \| "words" \| "characters"` | `"sentences"` | Automatic capitalization. |
-| `autoCorrect` | `boolean` | `true` | The system's autocorrection and, on iOS and macOS, smart quotes, dashes and text replacement. Turn it off for code and identifiers. Spelling is `spellCheck`'s. |
+| `autoCorrect` | `boolean` | `true` | The system's autocorrection and, on iOS and macOS, smart quotes, dashes and text replacement; on iOS also the spaces the system adds or removes around a cut or a paste. Turn it off for code and identifiers. Spelling is `spellCheck`'s. |
 | `spellCheck` | `boolean` | platform default | Whether misspelled words are underlined, with the system's suggestions. When unset, it follows `autoCorrect` on Android, Windows, the web and macOS multiline fields. On iOS the system decides, and it underlines nothing while `autoCorrect` is off. macOS single-line fields keep AppKit's own state. Linux ignores it and draws no underline. Passwords and read-only Windows fields never check. |
 | `autoComplete` | `AutoComplete` | | What the input holds, for autofill. |
 | `multiline` | `boolean` | `false` | Several lines; return inserts a line break unless `submitBehavior` says otherwise. |
