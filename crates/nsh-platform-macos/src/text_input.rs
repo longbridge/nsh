@@ -915,7 +915,7 @@ impl Ctx {
                     placeholder(
                         &config,
                         &crate::text::ns_font(&config.style),
-                        alignment(config.align),
+                        alignment(&config),
                     )
                 });
                 drop(config);
@@ -4480,7 +4480,7 @@ impl InputState {
         self.pending_placeholder.set(false);
         let config = self.config.borrow();
         let font = crate::text::ns_font(&config.style);
-        let align = alignment(config.align);
+        let align = alignment(&config);
         let hint = placeholder(&config, &font, align);
         drop(config);
         self.restyling.set(true);
@@ -4559,10 +4559,7 @@ impl InputState {
         let Editor::Line { field, .. } = &*editor else {
             return;
         };
-        if !matches!(
-            view.alignment(),
-            NSTextAlignment::Left | NSTextAlignment::Natural | NSTextAlignment::Justified
-        ) {
+        if view.alignment() != NSTextAlignment::Left {
             return;
         }
         // SAFETY: AppKit's getter on the main thread.
@@ -5128,7 +5125,7 @@ pub(crate) fn config(surface: &Rc<Surface>, view: &NshView, config: &InputConfig
     let editor = input.editor.borrow().clone();
     let font = crate::text::ns_font(&config.style);
     let color = ns_color(input.anim_color.get().unwrap_or(config.style.color));
-    let align = alignment(config.align);
+    let align = alignment(config);
     let direction = if config.rtl {
         NSWritingDirection::RightToLeft
     } else {
@@ -5361,8 +5358,20 @@ pub(crate) fn scroll_to(view: &NshView, y: Points, animated: bool) {
 
 /// The horizontal alignment of the text; natural follows the writing
 /// direction.
-fn alignment(align: TextAlign) -> NSTextAlignment {
-    match align {
+///
+/// Only in a text view: in a single-line field, natural and justified text
+/// starts at the side of the language AppKit runs the app in, whatever the
+/// field's writing direction. So a field gets the side its own direction
+/// starts at.
+fn alignment(config: &InputConfig) -> NSTextAlignment {
+    match config.align {
+        TextAlign::Auto | TextAlign::Justify if !config.multiline => {
+            if config.rtl {
+                NSTextAlignment::Right
+            } else {
+                NSTextAlignment::Left
+            }
+        }
         TextAlign::Auto => NSTextAlignment::Natural,
         TextAlign::Left => NSTextAlignment::Left,
         TextAlign::Center => NSTextAlignment::Center,
