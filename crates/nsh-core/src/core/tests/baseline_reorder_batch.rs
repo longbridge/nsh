@@ -39,7 +39,7 @@ impl Component for BaselineRows {
     }
 }
 
-fn row_tops(c: &Core<BaselineEngine>, host: NodeId) -> Vec<f32> {
+fn row_tops(c: &Core<AnyEngine>, host: NodeId) -> Vec<f32> {
     let key = c.key(host).unwrap();
     c.nodes[key as usize]
         .children
@@ -50,7 +50,7 @@ fn row_tops(c: &Core<BaselineEngine>, host: NodeId) -> Vec<f32> {
 
 #[test]
 fn a_batched_reorder_aligns_a_joining_row_by_its_first_baseline() {
-    let mut c = Core::new(BaselineEngine, size_pt(1000.0, 480.0));
+    let mut c = Core::any(BaselineEngine, size_pt(1000.0, 480.0));
     c.mount_root(&Root::new::<BaselineRows>(|| ()));
     let batch = c.commit().unwrap();
     let host = super::views::root_host(&batch);

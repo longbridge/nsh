@@ -703,6 +703,13 @@ impl<M: TextEngine> Core<M> {
             self.commands.push((id, command));
         }
 
+        // Before new rows are bound: a row that changed is not measured yet.
+        let node = &mut self.nodes[key as usize];
+        if let (Some(list), Some(scroll)) = (&mut node.list, &node.scroll) {
+            let (x, y) = scroll.offset;
+            list.land_in_place(if horizontal { x } else { y }, anchor, &scrolls_to);
+        }
+
         // The components' own lists bind in the core, at once (their first
         // window's overscan a round of this commit later, within the cap
         // their viewport's rows set); the runtime's pace their overscan.
@@ -837,8 +844,8 @@ impl<M: TextEngine> Core<M> {
                 bound_end = bound_end.max(cell_end);
             }
         }
-        let motion = outer.is_none() && self.list_motion.active();
-        if motion {
+        let motion = self.list_motion.active();
+        if motion && outer.is_none() {
             let cells: Vec<Key> = list
                 .slots
                 .iter()
@@ -1033,7 +1040,13 @@ impl<M: TextEngine> Core<M> {
             size_pt(cross, content_len)
         };
         self.note_list_content_size(key, content);
+        self.list_motion.appear(&placed);
         if let Some(o) = &outer {
+            if motion {
+                // Its scrolling is the view's around it: only the cells
+                // that show another row than they did are led here.
+                self.move_list_cells(key, id, horizontal, 0.0, placed);
+            }
             // The view around the list scrolls (the commit sends it at
             // its end; a scroll to an offset after the anchoring, which
             // it supersedes), and the list takes its new length in layout.
