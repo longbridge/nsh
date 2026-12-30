@@ -279,10 +279,9 @@ pub(crate) fn untagged_commit(root: &Path, n: &LockedRust) -> Option<String> {
     }
     for tag in [format!("v{}", n.version), n.version.clone()] {
         let reference = format!("refs/tags/{tag}^{{commit}}");
-        if let Ok(tagged) = fetch::git(
-            Some(&repo),
-            &["rev-parse", "--verify", "--quiet", &reference],
-        ) {
+        if let Ok(tagged) =
+            fetch::git_in_clone(&repo, &["rev-parse", "--verify", "--quiet", &reference])
+        {
             return (tagged != commit).then_some(tag);
         }
     }
