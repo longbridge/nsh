@@ -565,7 +565,7 @@ fn details_block(rv: Rv, item: ReadSignal<BlockItem>, id: u64) -> impl IntoEleme
             view()
                 .flex_row()
                 .items_start()
-                .gap(px(4.0))
+                .gap(rems(0.25))
                 .child(
                     view()
                         .flex_none()
@@ -1362,8 +1362,8 @@ fn task_checkbox(rv: Rv, item: ReadSignal<BlockItem>) -> impl IntoElement {
                                 // The checkbox says its state; the glyph is no
                                 // name of it.
                                 .accessibility_elements_hidden(true)
-                                .text_size(px(12.0))
-                                .line_height(px(14.0))
+                                .text_size(rems(0.75))
+                                .line_height(rems(0.875))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(move || theme().foreground),
                             &mark_rv,
@@ -1544,8 +1544,8 @@ fn marker(rv: Rv, item: ReadSignal<BlockItem>, terminal: bool) -> impl IntoEleme
                 .right(relative(1.0))
                 // A box wide enough for numbers, the marker at its end, as
                 // TextView places its markers.
-                .w(px(32.0))
-                .pe(px(6.0))
+                .w(rems(2.0))
+                .pe(rems(0.375))
                 .text_right(),
         };
         Some(
