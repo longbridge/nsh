@@ -730,6 +730,8 @@ final class TouchTracker {
         if (pointerEvents == 2) return null;
         // Reached through its overflow area: only its descendants count.
         if (x < 0 || y < 0 || x >= v.getWidth() || y >= v.getHeight()) return null;
+        View out = v instanceof StackBox ? ((StackBox) v).shadedOut() : null;
+        if (out != null) return out;
         return v instanceof Node ? v : null;
     }
 }

@@ -47,7 +47,12 @@ final class StackBox extends FrameLayout implements Node {
         if (e.getActionMasked() == android.view.MotionEvent.ACTION_DOWN && decor.clipsOut(this, e.getX(), e.getY())) {
             return false;
         }
-        return super.dispatchTouchEvent(e);
+        return shadedOut() != null || super.dispatchTouchEvent(e);
+    }
+
+    /** The page on its way out that a shader draws, with the one below, all over the stack: touches there are in it. */
+    ScreenBox shadedOut() {
+        return navTransition == null ? null : outgoing;
     }
 
     /**
@@ -59,9 +64,7 @@ final class StackBox extends FrameLayout implements Node {
      */
     void touched(View root, float x, float y) {
         if (outgoing == null) return;
-        // A shader draws both pages all over the stack.
-        View page = navTransition == null ? outgoing : this;
-        if (!Mounter.within(TouchTracker.deepest(root, x, y), page)) land();
+        if (!Mounter.within(TouchTracker.deepest(root, x, y), outgoing)) land();
         else if (transition != null && transition.isRunning() && outgoing.getAlpha() < 0.5f) transition.end();
     }
 
