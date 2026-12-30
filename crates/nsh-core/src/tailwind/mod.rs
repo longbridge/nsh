@@ -86,12 +86,16 @@ pub mod state {
     /// (`aria-invalid:`): its `accessibilityState.invalid`. Set by the
     /// core, never reported by the platform.
     pub const INVALID: u16 = 4096;
+    /// User input or selection is required before submission
+    /// (`aria-required:`): its `accessibilityState.required`. Set by the
+    /// core, never reported by the platform.
+    pub const REQUIRED: u16 = 8192;
     /// States that style a pointer or focus interaction.
     pub(super) const INTERACTION: u16 = PRESSED | HOVERED | FOCUSED | FOCUS_WITHIN | FOCUS_VISIBLE;
     /// The states the core sets from the accessibility state, which the
     /// platforms never report.
     pub(crate) const ACCESSIBILITY: u16 =
-        SELECTED | CHECKED | INDETERMINATE | EXPANDED | ARIA_PRESSED | BUSY | INVALID;
+        SELECTED | CHECKED | INDETERMINATE | EXPANDED | ARIA_PRESSED | BUSY | INVALID | REQUIRED;
 }
 
 /// The view's place among its siblings (`first:`, `odd:`, ...).
@@ -515,12 +519,13 @@ pub(crate) mod rank {
     pub(crate) const EXPANDED: Key = Key::new(42);
     pub(crate) const ARIA_INVALID: Key = Key::new(43);
     pub(crate) const ARIA_PRESSED: Key = Key::new(44);
-    pub(crate) const ARIA_SELECTED: Key = Key::new(45);
+    pub(crate) const ARIA_REQUIRED: Key = Key::new(45);
+    pub(crate) const ARIA_SELECTED: Key = Key::new(46);
     /// `data-*`, after `aria-*` as Tailwind registers them, in the order
     /// of their names ([`Key::data`]).
-    pub(crate) const DATA: u16 = 46;
-    pub(crate) const MOTION_SAFE: Key = Key::new(47);
-    pub(crate) const MOTION_REDUCE: Key = Key::new(48);
+    pub(crate) const DATA: u16 = 47;
+    pub(crate) const MOTION_SAFE: Key = Key::new(48);
+    pub(crate) const MOTION_REDUCE: Key = Key::new(49);
     /// `max-*` breakpoints, widest first.
     pub(crate) const MAX: u16 = 50;
     /// Breakpoints and `min-*`, narrowest first.
@@ -1597,6 +1602,10 @@ fn variant(theme: &Theme, v: &str, cond: &mut Condition) -> Option<Key> {
             states(cond, ARIA_PRESSED);
             rank::ARIA_PRESSED
         }
+        "aria-required" => {
+            states(cond, REQUIRED);
+            rank::ARIA_REQUIRED
+        }
         "aria-selected" => {
             states(cond, SELECTED);
             rank::ARIA_SELECTED
@@ -1694,6 +1703,7 @@ fn variant(theme: &Theme, v: &str, cond: &mut Condition) -> Option<Key> {
                     "aria-expanded" => (EXPANDED, rank::EXPANDED),
                     "aria-invalid" => (INVALID, rank::ARIA_INVALID),
                     "aria-pressed" => (ARIA_PRESSED, rank::ARIA_PRESSED),
+                    "aria-required" => (REQUIRED, rank::ARIA_REQUIRED),
                     "aria-selected" => (SELECTED, rank::ARIA_SELECTED),
                     _ => return None,
                 };

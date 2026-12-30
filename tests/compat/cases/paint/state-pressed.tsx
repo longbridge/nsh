@@ -52,6 +52,11 @@ function App() {
         accessibilityState={{ invalid: true }}
         class="h-4 bg-[#cccccc] aria-invalid:bg-[#ff8800]"
       />
+      <View
+        testID="required"
+        accessibilityState={{ required: true }}
+        class="h-4 bg-[#cccccc] aria-required:bg-[#00aa88]"
+      />
       <View testID="data" class="group h-4 bg-[#cccccc] data-range-start:bg-[#ff0000]">
         <View testID="data-inner" class="size-2 bg-[#ffffff] group-data-range-start:bg-[#000000]" />
       </View>

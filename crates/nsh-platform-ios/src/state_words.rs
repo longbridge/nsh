@@ -17,6 +17,7 @@ pub(crate) struct StateWords {
     pub expanded: &'static str,
     pub collapsed: &'static str,
     pub invalid: &'static str,
+    pub required: &'static str,
     /// `current` by kind: true, page, step, location, date, time.
     pub current: [&'static str; 6],
     /// A header button's badge with no text, a dot: the words UIKit speaks
@@ -31,6 +32,7 @@ const EN: StateWords = StateWords {
     expanded: "expanded",
     collapsed: "collapsed",
     invalid: "invalid data",
+    required: "required",
     current: [
         "current",
         "current page",
@@ -49,6 +51,7 @@ const ZH_HANS: StateWords = StateWords {
     expanded: "已展开",
     collapsed: "已收起",
     invalid: "数据无效",
+    required: "必填",
     current: [
         "当前",
         "当前页面",
@@ -67,6 +70,7 @@ const ZH_HANT: StateWords = StateWords {
     expanded: "已展開",
     collapsed: "已收合",
     invalid: "資料無效",
+    required: "必填",
     current: [
         "目前",
         "目前頁面",
@@ -85,6 +89,7 @@ const JA: StateWords = StateWords {
     expanded: "展開",
     collapsed: "折りたたみ",
     invalid: "無効なデータ",
+    required: "必須",
     current: [
         "現在",
         "現在のページ",
@@ -103,6 +108,7 @@ const KO: StateWords = StateWords {
     expanded: "펼쳐짐",
     collapsed: "접힘",
     invalid: "잘못된 데이터",
+    required: "필수",
     current: [
         "현재",
         "현재 페이지",
@@ -150,6 +156,11 @@ mod tests {
         assert_eq!(for_language("en-US").checked, "checked");
         assert_eq!(for_language("zh-Hans-CN").expanded, "已展开");
         assert_eq!(for_language("zh-CN").invalid, "数据无效");
+        assert_eq!(for_language("en-US").required, "required");
+        assert_eq!(for_language("zh-CN").required, "必填");
+        assert_eq!(for_language("zh-TW").required, "必填");
+        assert_eq!(for_language("ja-JP").required, "必須");
+        assert_eq!(for_language("ko").required, "필수");
         assert_eq!(for_language("zh-Hant-CN").collapsed, "已收合");
         assert_eq!(for_language("zh-TW").checked, "已選取");
         assert_eq!(for_language("zh_HK").current[1], "目前頁面");

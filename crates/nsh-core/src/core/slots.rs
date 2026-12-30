@@ -321,6 +321,7 @@ pub(super) fn merged(js: &Attrs, own: &Attrs) -> Attrs {
             current: own.state.current.or(js.state.current),
             has_popup: own.state.has_popup || js.state.has_popup,
             invalid: own.state.invalid || js.state.invalid,
+            required: own.state.required || js.state.required,
         },
         pointer_events: if own.pointer_events == PointerEvents::default() {
             js.pointer_events

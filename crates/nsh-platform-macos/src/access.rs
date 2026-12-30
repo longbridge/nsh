@@ -618,6 +618,9 @@ struct AxState {
     expanded: bool,
     /// The content is invalid (`AXInvalid`, which [`invalid`] answers).
     invalid: bool,
+    /// User input or selection is required before submission
+    /// (`accessibilityRequired`).
+    required: bool,
     /// A tree item's depth below the top (AppKit's disclosure level).
     disclosure: Option<u32>,
     /// The value's lower and upper bounds.
@@ -759,6 +762,9 @@ struct Spec {
     expanded: Option<bool>,
     /// The content does not pass the app's checks (ARIA's `aria-invalid`).
     invalid: bool,
+    /// User input or selection is required before submission (ARIA's
+    /// `aria-required`).
+    required: bool,
     /// A tree item's level (1 at the top); a heading's is its value.
     level: Option<u32>,
     /// Hidden with its subtree.
@@ -1108,6 +1114,8 @@ pub(crate) struct EditorField {
     pub(crate) disabled: bool,
     /// The input's content is invalid.
     pub(crate) invalid: bool,
+    /// User input is required before submission.
+    pub(crate) required: bool,
     /// The text the input stands for, when it is another view's keyboard
     /// sink (an editor's): its own text is the keyboard's context.
     pub(crate) text: Option<SinkText>,
@@ -1184,6 +1192,7 @@ pub(crate) fn editor_field(view: &NshView) -> Option<EditorField> {
         help: a.help_text(None),
         disabled: a.state.disabled,
         invalid: a.state.invalid,
+        required: a.state.required,
         text: a.value.as_ref().and_then(|v| {
             Some(SinkText {
                 value: v.text.clone()?,
@@ -1628,6 +1637,10 @@ fn apply(view: &NSView, spec: &Spec, was: &AxState) -> AxState {
             )
         };
     }
+    let required = element && spec.required;
+    if was.required != required {
+        view.setAccessibilityRequired(required);
+    }
     if was.disclosure != disclosure {
         view.setAccessibilityDisclosureLevel(disclosure.unwrap_or(0) as isize);
     }
@@ -1642,6 +1655,7 @@ fn apply(view: &NSView, spec: &Spec, was: &AxState) -> AxState {
         selected,
         expanded,
         invalid,
+        required,
         disclosure,
         range: (min, max),
     }
@@ -2018,6 +2032,7 @@ fn spec_for(
         selected: a.state.selected,
         expanded: a.state.expanded,
         invalid: a.state.invalid,
+        required: a.state.required,
         level: a.level,
         hidden: a.hidden || invisible,
         grouped: (a.accessible == Some(true) || role.folds()) && kind != ViewKind::Text,
@@ -2377,6 +2392,16 @@ mod tests {
             ..Default::default()
         };
         assert!(spec_for(&invalid, ViewKind::View, false, None, false).invalid);
+        assert!(!spec_for(&invalid, ViewKind::View, false, None, false).required);
+        let required = Accessibility {
+            label: Some("Email".into()),
+            state: AccessibilityState {
+                required: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(spec_for(&required, ViewKind::View, false, None, false).required);
         // A labelled input is its editor's element, not one of its own
         // (`editor_field`), with no role or a text box's.
         for role in [Role::None, Role::Textbox, Role::Combobox] {

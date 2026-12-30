@@ -1857,6 +1857,9 @@ fn view_props(e: &mut Encoded, p: &ViewProps) {
     if s.invalid {
         flags |= 1 << 14;
     }
+    if s.required {
+        flags |= 1 << 15;
+    }
     e.int(flags);
     match &a.value {
         Some(v) => {

@@ -335,6 +335,7 @@ struct Spec {
     expanded: Option<bool>,
     busy: bool,
     invalid: bool,
+    required: bool,
     current: Option<AccessibilityCurrent>,
     level: Option<u32>,
     /// The minimum, maximum and current value of a range.
@@ -689,6 +690,7 @@ fn spec_of(s: &ViewState) -> Spec {
         expanded: a.state.expanded,
         busy: a.state.busy,
         invalid: a.state.invalid,
+        required: a.state.required,
         current: a.state.current,
         level: a.level,
         range: control.and_then(|c| range_of(a, c)),
@@ -1557,6 +1559,8 @@ pub(crate) struct Exposed {
     pub(crate) busy: bool,
     /// The content does not pass the app's checks.
     pub(crate) invalid: bool,
+    /// User input or selection is required before submission.
+    pub(crate) required: bool,
     /// The element's `aria-current` state.
     pub(crate) current: Option<AccessibilityCurrent>,
     /// Heading or tree item level.
@@ -1584,6 +1588,7 @@ fn exposed_of(s: Spec) -> Exposed {
         expanded: s.expanded,
         busy: s.busy,
         invalid: s.invalid,
+        required: s.required,
         current: s.current,
         level: s.level,
         range: s.range,

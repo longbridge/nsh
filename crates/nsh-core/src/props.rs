@@ -244,6 +244,9 @@ pub struct AccessibilityState {
     /// `aria-invalid`): a field whose text was rejected, a select left
     /// empty that must not be.
     pub invalid: bool,
+    /// User input or selection is required before submission (ARIA's
+    /// `aria-required`).
+    pub required: bool,
 }
 
 /// The value of a range or textual element (`accessibilityValue`).

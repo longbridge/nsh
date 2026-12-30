@@ -1235,6 +1235,63 @@ test("an invalid view is aria-invalid, and so is the field of an input", () => {
   assert.equal(field.attrs.get("aria-invalid"), "true");
 });
 
+test("aria-required is set only on ARIA roles that support it and on an input's field", () => {
+  const { player } = fakePlayer();
+  const element = () => {
+    const attrs = new Map();
+    return {
+      attrs,
+      classList: { toggle() {} },
+      getAttribute: (name) => attrs.get(name) ?? null,
+      setAttribute: (name, value) => attrs.set(name, value),
+      removeAttribute: (name) => attrs.delete(name),
+    };
+  };
+
+  // Supported roles receive aria-required="true" and clear it when false.
+  for (const role of ["textbox", "search", "combobox", "spinbutton", "checkbox", "switch", "listbox", "radiogroup", "tree", "columnheader"]) {
+    const el = { ...element(), _props: { role, required: true } };
+    player.updateAria(el);
+    assert.equal(el.attrs.get("aria-required"), "true", `role=${role}`);
+    el._props.required = false;
+    player.updateAria(el);
+    assert.equal(el.attrs.has("aria-required"), false, `cleared role=${role}`);
+  }
+
+  // Unsupported roles (buttons, links, headings, landmarks, generic views) never receive aria-required.
+  for (const [label, extra] of [
+    ["button", { _props: { role: "button", required: true } }],
+    ["implicit pressable button", { _button: true, _props: { required: true } }],
+    ["link", { _props: { role: "link", required: true } }],
+    ["header", { _props: { role: "header", required: true } }],
+    ["region", { _props: { role: "region", required: true } }],
+    ["generic view", { _props: { required: true } }],
+  ]) {
+    const el = { ...element(), ...extra };
+    player.updateAria(el);
+    assert.equal(el.attrs.has("aria-required"), false, label);
+  }
+
+  // An input places aria-required on its field (clearing any wrapper attribute when props arrived first).
+  const el = { ...element(), _props: { role: "textbox", required: true } };
+  const field = { ...element(), tagName: "INPUT" };
+  player.updateAria(el);
+  assert.equal(el.attrs.get("aria-required"), "true");
+  el._field = field;
+  player.view = () => el;
+  player.op_in(["in", 1, { multiline: false }, null]);
+  assert.equal(field.attrs.get("aria-required"), "true");
+  assert.equal(el.attrs.has("aria-required"), false);
+  el._props.required = false;
+  player.updateAria(el);
+  assert.equal(field.attrs.has("aria-required"), false);
+  // Default input with no explicit role also receives aria-required on its field.
+  el._props = { required: true };
+  player.updateAria(el);
+  assert.equal(field.attrs.get("aria-required"), "true");
+  assert.equal(el.attrs.has("aria-required"), false);
+});
+
 for (const multiline of [false, true]) {
   for (const propsFirst of [false, true]) {
     test(`a ${multiline ? "textarea" : "single-line input"} takes its name and description with props ${propsFirst ? "before" : "after"} its field`, () => {

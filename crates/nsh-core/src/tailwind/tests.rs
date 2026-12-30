@@ -1818,8 +1818,8 @@ fn aria_state_variants() {
     let list = parse(
         &theme,
         "aria-pressed:bg-black aria-busy:opacity-50 aria-checked:p-1 aria-selected:p-2 \
-         aria-invalid:p-5 group-aria-pressed:rotate-180 group-aria-busy:opacity-0 \
-         group-aria-checked:p-3 group-aria-selected:p-4 group-aria-invalid:p-6",
+         aria-invalid:p-5 aria-required:p-7 group-aria-pressed:rotate-180 group-aria-busy:opacity-0 \
+         group-aria-checked:p-3 group-aria-selected:p-4 group-aria-invalid:p-6 group-aria-required:p-8",
     );
     assert!(list.unknown().is_empty(), "{:?}", list.unknown());
     assert!(list.deps() & deps::STATE != 0 && list.deps() & deps::GROUP != 0);
@@ -1860,12 +1860,13 @@ fn aria_state_variants() {
     );
     assert_eq!(s.view.background_color, Color(0x0000_00ff));
     // Among themselves, by their names: busy, checked, expanded, invalid,
-    // pressed, selected.
+    // pressed, required, selected.
     let all = state::BUSY
         | state::CHECKED
         | state::EXPANDED
         | state::INVALID
         | state::ARIA_PRESSED
+        | state::REQUIRED
         | state::SELECTED;
     let order = [
         ("aria-busy", Color(0xfb2c_36ff)),
@@ -1873,6 +1874,7 @@ fn aria_state_variants() {
         ("aria-expanded", Color(0xffff_ffff)),
         ("aria-invalid", Color(0xe4e4_e7ff)),
         ("aria-pressed", Color(0x00bc_7dff)),
+        ("aria-required", Color(0xfe9a_00ff)),
         ("aria-selected", Color(0x2b7f_ffff)),
     ];
     let classes = |order: &[(&str, Color)]| {
@@ -1882,6 +1884,7 @@ fn aria_state_variants() {
             "white",
             "zinc-200",
             "emerald-500",
+            "amber-500",
             "blue-500",
         ];
         order
@@ -1893,8 +1896,8 @@ fn aria_state_variants() {
     let mut reversed = classes(&order);
     reversed.reverse();
     let (s, _) = styled_with(&reversed.join(" "), env, at, all);
-    assert_eq!(s.view.background_color, order[5].1);
-    for i in 0..5 {
+    assert_eq!(s.view.background_color, order[6].1);
+    for i in 0..6 {
         let below = order[..=i].iter().fold(0, |states, (v, _)| {
             states
                 | match *v {
@@ -1903,6 +1906,7 @@ fn aria_state_variants() {
                     "aria-expanded" => state::EXPANDED,
                     "aria-invalid" => state::INVALID,
                     "aria-pressed" => state::ARIA_PRESSED,
+                    "aria-required" => state::REQUIRED,
                     _ => state::SELECTED,
                 }
         });

@@ -2745,6 +2745,31 @@ fn invalid_decodes_from_js() {
     assert!(!invalid(serde_json::json!({ "invalid": "yes" })));
 }
 
+/// `accessibilityState.required` from its JS shape: only `true` marks the
+/// element required.
+#[test]
+fn required_decodes_from_js() {
+    use crate::{
+        AccessibilityProp,
+        js::host::{HostCx, HostProps},
+    };
+    let required = |v: serde_json::Value| match AccessibilityProp::decode(
+        "accessibilityState",
+        &J(v),
+        &mut HostCx::default(),
+    )
+    .expect("accessibilityState")
+    .expect("a value")
+    {
+        AccessibilityProp::State(s) => s.required,
+        p => panic!("{p:?}"),
+    };
+    assert!(required(serde_json::json!({ "required": true })));
+    assert!(!required(serde_json::json!({ "required": false })));
+    assert!(!required(serde_json::json!({})));
+    assert!(!required(serde_json::json!({ "required": "yes" })));
+}
+
 /// `accessibilityLiveRegion` from its JS shape, on every platform now that
 /// it is one prop (Android's bag took it before).
 #[test]

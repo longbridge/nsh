@@ -206,6 +206,9 @@ struct Spec {
     busy: bool,
     /// The content does not pass the app's checks (AT-SPI's invalid entry).
     invalid: bool,
+    /// User input or selection is required before submission
+    /// (`GTK_ACCESSIBLE_PROPERTY_REQUIRED`).
+    required: bool,
     hidden: bool,
 }
 
@@ -725,6 +728,7 @@ fn host_spec(spec: &Spec) -> Spec {
         expanded: None,
         busy: false,
         invalid: false,
+        required: false,
         hidden: spec.hidden,
     }
 }
@@ -837,6 +841,13 @@ fn apply(view: &gtk::Accessible, old: Option<&Spec>, new: &Spec) {
                 reset.push(gtk::AccessibleProperty::Level)
             }
             None => {}
+        }
+    }
+    if old.is_none_or(|o| o.required != new.required) {
+        if new.required {
+            props.push(accessible::Property::Required(true));
+        } else if old.is_some_and(|o| o.required) {
+            reset.push(gtk::AccessibleProperty::Required);
         }
     }
     if !props.is_empty() {
@@ -1000,6 +1011,7 @@ fn spec_for(
         expanded: a.state.expanded,
         busy: a.state.busy,
         invalid: a.state.invalid,
+        required: a.state.required,
         hidden: a.hidden || invisible,
     }
 }
@@ -3047,6 +3059,21 @@ mod tests {
         };
         assert!(spec_for(&field, ViewKind::Input, false, None, false).invalid);
         assert!(!spec_for(&with_role(Role::Button), ViewKind::View, true, None, false).invalid);
+    }
+
+    /// A required field maps to GTK's `Required` accessible property.
+    #[test]
+    fn required() {
+        let field = Accessibility {
+            label: Some("Email".into()),
+            state: AccessibilityState {
+                required: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(spec_for(&field, ViewKind::Input, false, None, false).required);
+        assert!(!spec_for(&with_role(Role::Button), ViewKind::View, true, None, false).required);
     }
 
     #[test]
