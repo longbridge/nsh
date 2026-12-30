@@ -39,6 +39,9 @@ use crate::{
 /// How text is measured on one line, in a canvas font.
 pub(crate) type MeasureFn = Rc<dyn Fn(&CanvasFont, &str) -> crate::canvas::TextMetrics>;
 
+/// How text is measured on one line in a canvas font and explicit locale.
+pub(crate) type MeasureLocaleFn = Rc<dyn Fn(&CanvasFont, &str, Locale) -> Points>;
+
 /// What the core gives components that run once.
 #[derive(Default)]
 pub(crate) struct Ambient {
@@ -49,6 +52,8 @@ pub(crate) struct Ambient {
     /// The insets of the screens or modals components are on, by host.
     insets: FxHashMap<NodeId, Signal<EdgeInsets>>,
     measure: Option<MeasureFn>,
+    measure_in_locale: Option<MeasureLocaleFn>,
+    shaping_locale: Option<Signal<Locale>>,
     /// The app's key-value storage (`nsh/storage`).
     storage: Option<crate::storage::Store>,
     /// The app's own data directory ([`data_dir`]).
@@ -233,6 +238,25 @@ impl super::Runtime {
     pub(crate) fn set_measure(&self, measure: MeasureFn) {
         let _entered = self.enter();
         with_data(|d| d.ambient.measure = Some(measure));
+    }
+
+    /// How text is measured in the app's resolved text locale.
+    pub(crate) fn set_measure_in_locale(&self, measure: MeasureLocaleFn) {
+        let _entered = self.enter();
+        with_data(|d| d.ambient.measure_in_locale = Some(measure));
+    }
+
+    /// The resolved locale used to shape drawn `Text` elements.
+    pub(crate) fn set_shaping_locale(&self, locale: Locale) {
+        let _entered = self.enter();
+        let signal = with_data(|d| d.ambient.shaping_locale);
+        match signal {
+            Some(signal) => signal.set(locale),
+            None => {
+                let signal = Owner::detached().run(|| super::signal(locale));
+                with_data(|d| d.ambient.shaping_locale = Some(signal));
+            }
+        }
     }
 
     /// The environment now: what read a part that changed runs again.
@@ -673,6 +697,37 @@ pub fn set_tokens(tokens: impl Into<Tokens>) {
 /// (TS: a canvas's `measureText(text).width`).
 pub fn measure_text(font: &str, text: &str) -> Points {
     text_metrics(font, text).width
+}
+
+/// The width of `text` on one line in `font` (the CSS `font` shorthand; an
+/// invalid one measures in `10px sans-serif`), shaped in the app's resolved
+/// text locale (the same locale drawn `Text` elements use). Reading this
+/// subscribes to changes in the app's resolved text locale. Unlike
+/// [`measure_text`], which matches canvas `measureText` with no locale, this
+/// matches drawn `Text` width when locale-dependent shaping (such as CJK
+/// punctuation spacing) applies.
+#[doc(hidden)]
+pub fn measure_text_in_locale(font: &str, text: &str) -> Points {
+    let locale_measurer = with_data(|d| {
+        d.ambient
+            .measure_in_locale
+            .clone()
+            .zip(d.ambient.shaping_locale)
+    });
+    if let Some((measure, locale)) = locale_measurer {
+        let parsed = CanvasFont::parse(font).unwrap_or_default();
+        return measure(&parsed, text, locale.get());
+    }
+    measure_text(font, text)
+}
+
+/// The resolved locale used to shape drawn `Text` elements (reading this
+/// subscribes to changes from both `Environment` and `Translations`).
+#[doc(hidden)]
+pub fn shaping_locale() -> Locale {
+    with_data(|d| d.ambient.shaping_locale)
+        .map(|s| s.get())
+        .unwrap_or_else(locale)
 }
 
 /// Captures the platform text measurer while a component's runtime is entered.
