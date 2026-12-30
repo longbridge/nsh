@@ -2007,3 +2007,198 @@ fn a_value_at_the_end_of_the_dates_shows() {
         }
     }
 }
+
+/// A day's number, today's in brackets (`[28]`): a mark that makes one
+/// column's content wider than the others'.
+pub(crate) fn marked(e: &CalendarEntry) -> String {
+    match (e.kind, e.today) {
+        (CalendarItemKind::Day, true) => format!("[{}]", e.value),
+        (CalendarItemKind::Month, _) => MONTH_NAMES[e.value as usize - 1].to_owned(),
+        _ => e.value.to_string(),
+    }
+}
+
+/// The months' names in the month view: as wide as their letters.
+const MONTH_NAMES: [&str; 12] = [
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+];
+
+/// The text views in the view `id` (it among them), as layout placed them.
+fn texts_in(nodes: &[nsh_testing::LayoutNode], id: NodeId) -> Vec<Bounds<Points>> {
+    let parents: HashMap<NodeId, NodeId> = nodes.iter().map(|n| (n.id, n.parent)).collect();
+    let within = |mut at: NodeId| loop {
+        if at == id {
+            return true;
+        }
+        match parents.get(&at) {
+            Some(parent) if *parent != at => at = *parent,
+            _ => return false,
+        }
+    };
+    nodes
+        .iter()
+        .filter(|n| n.text.is_some() && within(n.id))
+        .map(|n| n.bounds)
+        .collect()
+}
+
+/// Asserts that the items `items` name (a selector of each, and its
+/// column) are in columns of one width, each item in its column in every
+/// row, every text on one line, and the items inside `background`.
+pub(crate) fn assert_columns_fit(
+    screen: &nsh_testing::Screen,
+    items: &[(String, usize)],
+    background: Bounds<Points>,
+) {
+    let nodes = screen.layout_nodes();
+    let by_id: HashMap<NodeId, &nsh_testing::LayoutNode> =
+        nodes.iter().map(|n| (n.id, n)).collect();
+    let mut columns: HashMap<usize, (f32, f32)> = HashMap::new();
+    let mut line = None::<f32>;
+    for (label, column) in items {
+        let id = screen.press_target(label).unwrap().expect(label);
+        let item = by_id[&id].bounds;
+        let (x, width) = *columns
+            .entry(*column)
+            .or_insert((item.origin.x.0, item.size.width.0));
+        assert!(
+            (item.origin.x.0 - x).abs() < 0.5 && (item.size.width.0 - width).abs() < 0.5,
+            "{label} at {item:?} is in its column, {width} wide at {x}"
+        );
+        for text in texts_in(&nodes, id) {
+            // Frames are rounded to whole points: a second line would add
+            // a whole line's height.
+            let height = *line.get_or_insert(text.size.height.0);
+            assert!(
+                (text.size.height.0 - height).abs() <= 1.0,
+                "{label}'s text {text:?} is one line {height} high"
+            );
+        }
+        let (right, bottom) = (
+            item.origin.x + item.size.width,
+            item.origin.y + item.size.height,
+        );
+        assert!(
+            item.origin.x >= background.origin.x
+                && right <= background.origin.x + background.size.width + px(0.5)
+                && bottom <= background.origin.y + background.size.height + px(0.5),
+            "{label} at {item:?} is inside the background {background:?}"
+        );
+    }
+    let widths: Vec<f32> = columns.values().map(|(_, w)| *w).collect();
+    let widest = widths.iter().copied().fold(0.0, f32::max);
+    assert!(
+        widths.iter().all(|w| (widest - w).abs() < 0.5),
+        "the columns are as wide as each other: {columns:?}"
+    );
+}
+
+/// The days of `month` (their selectors), weeks from Sunday, with their
+/// columns.
+pub(crate) fn days_of(month: NaiveDate) -> Vec<(String, usize)> {
+    month
+        .iter_days()
+        .take_while(|day| day.month() == month.month())
+        .map(|day| {
+            (
+                format!("label:{day}"),
+                day.weekday().num_days_from_sunday() as usize,
+            )
+        })
+        .collect()
+}
+
+/// A calendar that takes its content's width, on a background, with
+/// today (2026-10-28) marked wider than the other days.
+#[component]
+fn Fitted() -> impl IntoElement {
+    view().items_start().child(
+        view().test_id("background").child(
+            calendar()
+                .default_value(Date::Single(Some(d(2026, 10, 9))))
+                .render_item(|e: &CalendarEntry| text(marked(e))),
+        ),
+    )
+}
+
+#[test]
+fn a_calendar_that_fits_its_content_gives_every_column_the_widest_days_width() {
+    let mut app = launch(nsh_testing::windowed_root::<Fitted>());
+    app.wait_for("text:[28]").unwrap();
+    let background = |app: &App| {
+        app.screen()
+            .layout("id:background")
+            .unwrap()
+            .unwrap()
+            .bounds
+    };
+    // Today's column is as wide as `[28]`, and so is every other: the
+    // columns line up and no day breaks onto a second line out of the
+    // background.
+    assert_columns_fit(app.screen(), &days_of(d(2026, 10, 1)), background(&app));
+    // So are the months of the month view, as wide as `September`.
+    app.press("label:10").unwrap();
+    app.wait_for("text:September").unwrap();
+    let months: Vec<_> = (0..12)
+        .map(|m| (format!("text:{}", MONTH_NAMES[m]), m % 3))
+        .collect();
+    assert_columns_fit(app.screen(), &months, background(&app));
+    // In a right-to-left layout the weeks run from the right, in the same
+    // columns.
+    let mut app = launch_in(nsh_testing::windowed_root::<Fitted>(), true);
+    app.wait_for("text:[28]").unwrap();
+    assert_columns_fit(app.screen(), &days_of(d(2026, 10, 1)), background(&app));
+    let x = |app: &App, date: &str| {
+        app.screen()
+            .layout(&format!("label:{date}"))
+            .unwrap()
+            .unwrap()
+            .bounds
+            .origin
+            .x
+    };
+    assert!(
+        x(&app, "2026-10-04") > x(&app, "2026-10-10"),
+        "Sunday is on the right"
+    );
+}
+
+/// A calendar 350 wide whose items say they are 20 wide.
+#[component]
+fn Spanned() -> impl IntoElement {
+    view().items_start().child(
+        calendar()
+            .default_value(Date::Single(Some(d(2026, 10, 9))))
+            .item_style(|s| s.w(px(20.0)))
+            .w(px(350.0)),
+    )
+}
+
+#[test]
+fn a_calendar_given_a_width_shares_it_whatever_width_its_items_have() {
+    let mut app = launch(nsh_testing::windowed_root::<Spanned>());
+    app.wait_for("label:2026-10-28").unwrap();
+    // Each day is a seventh of the width, not the 20 its style says.
+    for day in ["2026-10-04", "2026-10-28", "2026-10-31"] {
+        let width = app
+            .screen()
+            .layout(&format!("label:{day}"))
+            .unwrap()
+            .unwrap()
+            .bounds
+            .size
+            .width;
+        assert!((width.0 - 50.0).abs() < 0.5, "{day} is {width:?} wide");
+    }
+}

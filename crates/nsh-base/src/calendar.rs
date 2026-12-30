@@ -54,10 +54,12 @@
 //!   default labels.
 //! - **Layout**: the grid fills the width it is given, as a table's
 //!   columns do: the months share the body, and the weekdays, the days and
-//!   the months and years to pick share their rows equally (`flex: 1`), so
-//!   a calendar in a sheet as wide as a phone spans it, and one in a popup
-//!   that fits its content keeps the items' own widths. The app's
-//!   `itemClass` / `monthClass` (`flex-none`) take that back.
+//!   the months and years to pick share their rows in columns of one width
+//!   (grid tracks, `columns`), so a calendar in a sheet as wide as a phone
+//!   spans it, and in a popup that fits its content each column is as wide
+//!   as its widest item. An item or a month fills its column whatever
+//!   width it has (in a popup that fits its content, the width it has
+//!   makes its column's); the app's `min-w-*` / `max-w-*` win.
 //! - **In a terminal** (`cal`'s month): each day column is two Cells, its
 //!   number right-aligned, the columns two blank Cells apart (the
 //!   terminal's layout keeps that much between controls side by side) and
@@ -1835,8 +1837,7 @@ pub(crate) fn calendar_view(grid: Grid, changed: Rc<dyn Fn(Date)>) -> Vec<AnyEle
         Mode::Day => {
             let months = grid.months();
             let changed = changed.clone();
-            view()
-                .flex_row()
+            columns(grid, months as usize)
                 .when(grid.terminal, |v| v.gap(cells(MONTH_GAP)))
                 .app_class(config.body_class)
                 .inline_style(config.body_style)
@@ -1888,13 +1889,13 @@ fn rows(grid: Grid, items: Vec<AnyElement>, per_row: usize) -> AnyElement {
     let mut items = items.into_iter().peekable();
     while items.peek().is_some() {
         let mut row: Vec<_> = items.by_ref().take(per_row).collect();
-        // A short last row keeps the columns of the others.
-        while row.len() < per_row {
-            row.push(filler(grid).into_element());
+        // A short last row keeps the columns of the others: a terminal's
+        // with blank places, the tracks by themselves.
+        while grid.terminal && row.len() < per_row {
+            row.push(filler().into_element());
         }
         rows.push(
-            view()
-                .flex_row()
+            columns(grid, per_row)
                 .when(grid.terminal, |v| v.gap(cells(1)))
                 .app_class(config.row_class)
                 .inline_style(config.row_style)
@@ -1929,20 +1930,23 @@ fn year_view(grid: Grid) -> AnyElement {
     };
     let row = move |r: usize| {
         let first = r * per_row;
-        view()
-            .flex_row()
+        columns(grid, per_row)
             .app_class(config.row_class)
             .inline_style(config.row_style)
             .children(
                 (first..first + per_row)
                     .map(|at| {
-                        // A short last row keeps the columns of the others.
-                        when(
+                        let year = when(
                             move || holds(at),
                             move || picker_item(grid, CalendarItemKind::Year, at),
-                        )
-                        .otherwise(move || filler(grid))
-                        .into_element()
+                        );
+                        // A short last row keeps the columns of the others:
+                        // a terminal's with blank places, the tracks by
+                        // themselves.
+                        match grid.terminal {
+                            true => year.otherwise(filler).into_element(),
+                            false => year.into_element(),
+                        }
                     })
                     .collect::<Vec<_>>(),
             )
@@ -1982,14 +1986,39 @@ fn cells(n: usize) -> Points {
     cell_width() * n as f32
 }
 
-/// A short row's place for an item it does not have: the share of the
-/// width an item takes (none in a terminal, whose items keep their own).
-fn filler(grid: Grid) -> View {
-    view().when(!grid.terminal, |v| v.flex_1())
+/// A short row's place for an item it does not have, in a terminal, whose
+/// rows set their items side by side.
+fn filler() -> View {
+    view()
 }
 
-/// A day column's place in a row of a month: an equal share of the width,
-/// or in a terminal [`DAY_CELLS`] Cells, its content right-aligned.
+/// A row of `count` columns (the months of the day view, a month's
+/// weekdays and weeks, a row of months or years): in a terminal its items
+/// side by side at their own widths; else `count` grid tracks of one
+/// width, which share the width the row is given and are, in a row that
+/// takes its content's width, each as wide as its widest item. Equal
+/// shares of a flex row (`flex: 1`) would be as wide as the row's items on
+/// average: an item wider than that would break onto more lines, and the
+/// columns of the rows would not line up.
+fn columns(grid: Grid, count: usize) -> View {
+    match grid.terminal {
+        true => view().flex_row(),
+        false => view().grid().grid_cols(count as u16),
+    }
+}
+
+/// An item or a month as wide as its track (see [`columns`]), whatever
+/// width it has of its own, as an equal share of a flex row (basis 0)
+/// made it: the percentages count in the track's width only once it is
+/// known, so in a row that takes its content's width the item's own width
+/// is what its track takes from it. The app's `min-w-*` / `max-w-*` come
+/// after these and win.
+fn fills_track(v: View) -> View {
+    v.min_w(relative(1.0)).max_w(relative(1.0))
+}
+
+/// A day column's place in a row of a month: its track, or in a terminal
+/// [`DAY_CELLS`] Cells, its content right-aligned.
 trait Column {
     fn column(self, grid: Grid) -> Self;
 }
@@ -1998,7 +2027,7 @@ impl Column for View {
     fn column(self, grid: Grid) -> Self {
         match grid.terminal {
             true => self.w(cells(DAY_CELLS)).flex_none().items_end(),
-            false => self.flex_1(),
+            false => fills_track(self),
         }
     }
 }
@@ -2339,7 +2368,7 @@ fn picker_item(grid: Grid, kind: CalendarItemKind, at: usize) -> AnyElement {
         None,
         None,
     )
-    .when(!grid.terminal, |v| v.flex_1())
+    .when(!grid.terminal, fills_track)
     // A terminal's month numbers (without the app's labels) are right-aligned
     // in two Cells, as the days are: the rows are as wide as each other and
     // center as a block, `10 11 12` under `1 2 3`.
@@ -2395,8 +2424,7 @@ fn month(grid: Grid, offset: u32, changed: Rc<dyn Fn(Date)>) -> AnyElement {
     let start = computed(move || first_shown(page.get(), first_day.get()));
     let count = computed(move || week_count(page.get(), first_day.get()));
     let row = move || {
-        view()
-            .flex_row()
+        columns(grid, 7)
             .app_class(config.row_class)
             .inline_style(config.row_style)
     };
@@ -2434,7 +2462,7 @@ fn month(grid: Grid, offset: u32, changed: Rc<dyn Fn(Date)>) -> AnyElement {
         })
         .collect::<Vec<_>>();
     view()
-        .when(!grid.terminal, |v| v.flex_1())
+        .when(!grid.terminal, fills_track)
         // The body's gap and as many blank Cells again: two months apart,
         // as their days are.
         .when(grid.terminal && offset > 0, |v| v.pl(cells(MONTH_GAP)))
