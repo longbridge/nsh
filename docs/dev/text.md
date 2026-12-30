@@ -85,7 +85,8 @@
   (each line's characters spread evenly over its width). The headless engine hit-tests whole characters, 0.55 em
   each (and each attachment's own width), on its one line. CoreText retains original offsets for the visible suffix of head / middle
   truncations and omits the ellipsis from range boxes; mixed-direction ranges split by visual run on both Apple
-  backends. Web hit testing measures cluster rectangles in the complete drawn DOM run on first use, keeps both
+  backends. There, selections, backgrounds, decoration lines and focus rings all go from caret to caret, so
+  the space CoreText adds beside CJK is inside them. Web hit testing measures cluster rectangles in the complete drawn DOM run on first use, keeps both
   edges at bidi boundaries and caches them with the layout. Linux selection drawing reuses its rectangle buffer.
   Span updates of metadata only (a test id, a link's `href`) remount the text metadata with its cached final layout
   (`LaidText`), retaining fitted font sizes. They preserve prepared state and measurement caches and raise no

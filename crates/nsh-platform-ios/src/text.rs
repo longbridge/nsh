@@ -12,10 +12,11 @@ use nsh_platform_apple::{
         CutLine, DeviceScale, LINE_HEIGHT_SLACK, LineExtent, TruncationGrowthCache, background_key,
         clamped_last_line, decoration_key, ellipsis_key, ellipsis_reaching_past, ellipsis_token,
         fallback_system_font, fallback_ui_font, fixed_line_tops, is_near_natural_line_height,
-        line_ends_at_break, line_ends_paragraph, line_metrics, measure_last_line_deficit,
-        paragraph_is_rtl, placed_line_ascent, reaches_past, segment_content_end, slant_fallbacks,
-        starts_rtl, strikethrough_key, strut_baseline, styled_face, trailing_whitespace,
-        trimmed_line_width, truncated_line_growth, truncated_line_x, truncated_rest, underline_key,
+        left_to_right_extent, line_ends_at_break, line_ends_paragraph, line_metrics,
+        measure_last_line_deficit, paragraph_is_rtl, placed_line_ascent, reaches_past,
+        segment_content_end, slant_fallbacks, space_before_run, starts_rtl, strikethrough_key,
+        strut_baseline, styled_face, trailing_whitespace, trimmed_line_width,
+        truncated_line_growth, truncated_line_x, truncated_rest, underline_key,
     },
     generations::Generations,
 };
@@ -499,6 +500,12 @@ impl LineBox<'_> {
         spans.clear();
         let past = b > end;
         let (a, b) = (a.max(start), b.min(end));
+        if let Some(extent) =
+            left_to_right_extent(&self.line.line, self.x, (a, b), self.line.truncated)
+        {
+            spans.push(extent);
+            return;
+        }
         let (mut text_left, mut text_right) = (CGFloat::INFINITY, CGFloat::NEG_INFINITY);
         let (mut first_rtl, mut last_rtl) = (false, false);
         // SAFETY: the line's own run array (of CTRuns).
@@ -513,10 +520,10 @@ impl LineBox<'_> {
                     run.string_range(),
                     run.status(),
                     run.glyph_count(),
-                    run.attributes().contains_ptr_key(key.cast()),
+                    self.line.truncated && run.attributes().contains_ptr_key(key.cast()),
                 )
             };
-            if token || glyphs <= 0 {
+            if glyphs <= 0 {
                 continue;
             }
             let mut origin = CGPoint::new(0.0, 0.0);
@@ -537,7 +544,13 @@ impl LineBox<'_> {
                     std::ptr::null_mut(),
                 )
             };
-            let (left, right) = (self.x + origin.x, self.x + origin.x + width);
+            if token {
+                continue;
+            }
+            // SAFETY: a run of the line's, which has a glyph.
+            let space = unsafe { space_before_run(&runs, i, origin.x, width) };
+            let left = self.x + origin.x - space;
+            let right = left + width;
             let rtl = status.contains(CTRunStatus::RightToLeft);
             text_left = text_left.min(left);
             text_right = text_right.max(right);
@@ -2338,6 +2351,7 @@ pub(crate) fn draw_backgrounds(
                 let (mut ascent, mut descent) = (0.0, 0.0);
                 let width =
                     run.typographic_bounds(WHOLE, &mut ascent, &mut descent, std::ptr::null_mut());
+                let space = space_before_run(&runs, i, first.x, width);
                 let index = run.string_range().location.max(0) as u32;
                 // An attachment's placeholder is as tall as it: the text
                 // around it sets the box.
@@ -2350,7 +2364,7 @@ pub(crate) fn draw_backgrounds(
                     (ascent, descent) = (ascent + first.y, descent - first.y);
                 }
                 pieces.push(nsh_core::LinePiece {
-                    x: Points((line.origin.x + first.x) as f32),
+                    x: Points((line.origin.x + first.x - space) as f32),
                     width: Points(width as f32),
                     background: text.background_at(index),
                     ascent: Points(ascent as f32),
@@ -3500,6 +3514,216 @@ mod no_font_from_the_system {
                 };
                 assert_eq!(bold(&font), bold(&system), "{family:?} {weight}");
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod beside_cjk {
+    use nsh_core::{Affinity, TextAlign, TextBackground};
+    use objc2_core_graphics::{CGBitmapContextCreate, CGColorSpace, CGContext, CGImageAlphaInfo};
+
+    use super::*;
+
+    /// In a line with right-to-left text too, whose runs are taken one by
+    /// one.
+    #[test]
+    fn a_selection_beside_right_to_left_text_goes_from_caret_to_caret() {
+        let engine = CoreTextEngine::default();
+        let mut text = AttributedText {
+            // Its text has the space whatever the user's languages are.
+            locale: nsh_core::platform::Locale::parse("yue"),
+            ..Default::default()
+        };
+        text.push(
+            "中hz中 שלום",
+            ResolvedTextStyle {
+                font_size: Points(32.0),
+                ..Default::default()
+            },
+        );
+        let prepared = engine.prepare(&text);
+        let layout = engine.layout(&prepared, engine.measure(&prepared, None));
+        let caret = |offset| {
+            let position = TextPosition::new(offset, Default::default());
+            engine.caret_rect(&layout, position).unwrap().origin.x.0
+        };
+        for (a, b) in [(0, 1), (1, 3), (0, 3), (3, 4), (0, 4)] {
+            let mut rects = Vec::new();
+            engine.range_rects(&layout, a..b, &mut rects);
+            assert_eq!(rects.len(), 1, "{a}..{b}");
+            let (left, width) = (rects[0].origin.x.0, rects[0].size.width.0);
+            let (from, to) = (caret(a), caret(b));
+            assert!(
+                (left - from).abs() < 0.05 && (left + width - to).abs() < 0.05,
+                "{a}..{b}: {left} and {width} wide, not {from}..{to}"
+            );
+        }
+    }
+
+    /// Any part of a line is selected from the caret before it to the one
+    /// after it, beside a CJK character too, where CoreText adds a space.
+    #[test]
+    fn a_selection_goes_from_caret_to_caret() {
+        let engine = CoreTextEngine::default();
+        for locale in ["en", "yue", "ja"] {
+            for (align, spacing) in [
+                (TextAlign::Left, 0.0),
+                (TextAlign::Center, 0.0),
+                (TextAlign::Right, 0.0),
+                (TextAlign::Justify, 0.0),
+                (TextAlign::Left, 2.0),
+            ] {
+                for words in ["中hz中", "hz中hz", "你可以复测120hz的 AVATAR效果（b）"]
+                {
+                    let mut text = AttributedText {
+                        locale: nsh_core::platform::Locale::parse(locale),
+                        align,
+                        ..Default::default()
+                    };
+                    text.push(
+                        words,
+                        ResolvedTextStyle {
+                            font_size: Points(14.0),
+                            letter_spacing: Points(spacing),
+                            ..Default::default()
+                        },
+                    );
+                    let length = text.spans.last().unwrap().end;
+                    let prepared = engine.prepare(&text);
+                    let size = engine.measure(&prepared, None);
+                    let size = Size::new(size.width + Points(40.0), size.height);
+                    let layout = engine.layout(&prepared, size);
+                    let caret = |offset| {
+                        let position = TextPosition::new(offset, Affinity::default());
+                        engine.caret_rect(&layout, position).unwrap().origin.x.0
+                    };
+                    let mut rects = Vec::new();
+                    for a in 0..length {
+                        for b in a + 1..=length {
+                            rects.clear();
+                            engine.range_rects(&layout, a..b, &mut rects);
+                            let what = format!("{words:?} {locale} {align:?} {spacing}, {a}..{b}");
+                            assert_eq!(rects.len(), 1, "{what}");
+                            let (left, right) = (
+                                rects[0].origin.x.0,
+                                rects[0].origin.x.0 + rects[0].size.width.0,
+                            );
+                            let (from, to) = (caret(a), caret(b));
+                            if spacing > 0.0 {
+                                // CoreText's caret is in the middle of the
+                                // letter spacing: the parts meet instead.
+                                if b < length {
+                                    engine.range_rects(&layout, b..length, &mut rects);
+                                    let next = rects[1].origin.x.0;
+                                    assert!((right - next).abs() < 0.05, "{what}: {right}, {next}");
+                                } else {
+                                    let line = engine.lines(&layout)[0].width.0;
+                                    assert!(right <= line + 0.05, "{what}: {right} of {line}");
+                                }
+                                continue;
+                            }
+                            assert!(
+                                (left - from).abs() < 0.05 && (right - to).abs() < 0.05,
+                                "{what}: {left}..{right}, not {from}..{to}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The backgrounds of `中`, `hz` and `中` in 32 points, half black, each
+    /// of the span `nodes` says (0: none), at 2x: the alpha of a row, and the
+    /// x of the caret before `hz` and after it.
+    fn backgrounds(nodes: [u32; 3]) -> (Vec<u8>, f64, f64) {
+        let mut text = AttributedText {
+            // Its text has the space whatever the user's languages are.
+            locale: nsh_core::platform::Locale::parse("yue"),
+            ..Default::default()
+        };
+        for (word, node) in ["中", "hz", "中"].into_iter().zip(nodes) {
+            text.push(
+                word,
+                ResolvedTextStyle {
+                    font_size: Points(32.0),
+                    background: (node > 0).then_some(TextBackground {
+                        color: nsh_core::Color(0x0000_0080),
+                        radius: Points(0.0),
+                        node,
+                        top: Points(0.0),
+                        bottom: Points(0.0),
+                    }),
+                    ..Default::default()
+                },
+            );
+        }
+        let engine = CoreTextEngine::default();
+        let prepared = engine.prepare(&text);
+        let size = engine.measure(&prepared, None);
+        let layout = engine.layout(&prepared, size);
+        let caret = |offset| {
+            let position = TextPosition::new(offset, Affinity::default());
+            f64::from(engine.caret_rect(&layout, position).unwrap().origin.x.0)
+        };
+        let (w, h) = (
+            (size.width.0 * 2.0).ceil() as usize,
+            (size.height.0 * 2.0).ceil() as usize,
+        );
+        let mut pixels = vec![0u8; w * h * 4];
+        let space = CGColorSpace::new_device_rgb().expect("a color space");
+        // SAFETY: `pixels` holds `w * h` pixels of 4 bytes, and outlives the
+        // context.
+        let cx = unsafe {
+            CGBitmapContextCreate(
+                pixels.as_mut_ptr().cast(),
+                w,
+                h,
+                8,
+                w * 4,
+                Some(&space),
+                CGImageAlphaInfo::PremultipliedLast.0,
+            )
+        }
+        .expect("a bitmap context");
+        CGContext::scale_ctm(Some(&cx), 2.0, 2.0);
+        draw_backgrounds(
+            &cx,
+            &text,
+            layout.downcast().expect("CoreText"),
+            nsh_core::Bounds::new(nsh_core::Point::default(), size),
+        );
+        drop(cx);
+        let row = h / 2 * w * 4;
+        let alphas = pixels[row..row + w * 4].iter().skip(3).step_by(4);
+        (alphas.copied().collect(), caret(1), caret(3))
+    }
+
+    #[test]
+    fn a_word_between_cjk_has_its_background_from_caret_to_caret() {
+        let (row, from, to) = backgrounds([0, 1, 0]);
+        let ink = |&a: &u8| a > 60;
+        let left = row.iter().position(ink).expect("inked") as f64 / 2.0;
+        let right = (row.iter().rposition(ink).expect("inked") + 1) as f64 / 2.0;
+        assert!(
+            (left - from).abs() <= 0.75 && (right - to).abs() <= 0.75,
+            "{left}..{right}, not {from}..{to}"
+        );
+    }
+
+    /// No gap, and no overlap, which would be darker.
+    #[test]
+    fn backgrounds_meet_beside_cjk() {
+        for nodes in [[1, 1, 1], [1, 2, 3]] {
+            let (row, ..) = backgrounds(nodes);
+            // Where two meet inside a pixel, each covers a part of it.
+            let least = if nodes[1] == 1 { 127 } else { 110 };
+            let inner = &row[1..row.len() - 3];
+            assert!(
+                inner.iter().all(|a| (least..=129).contains(a)),
+                "{nodes:?}: {inner:?}"
+            );
         }
     }
 }

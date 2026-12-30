@@ -6,7 +6,7 @@ use nsh_core::{
 };
 use nsh_platform_apple::core_text::{
     RunUnderline, decoration_key, is_attachment_run, line_underlines, run_visual_span,
-    strikethrough_key, stroke_decoration, stroke_underline, underline_key,
+    strikethrough_key, stroke_decoration, stroke_underline, underline_key, whole_run_span,
 };
 use objc2::{
     DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send,
@@ -118,7 +118,15 @@ fn draw_decorations(cx: &CGContext, line: &LaidLine) {
                 .and_then(|n| n.downcast::<CFNumber>().ok())
                 .and_then(|n| n.as_cgfloat())
                 .unwrap_or(0.0);
-            let Some((left, width)) = run_visual_span(run, whole, &mut positions) else {
+            let underline = underlines.get(i as usize).copied().flatten();
+            let span = match underline {
+                Some(u) => run_visual_span(run, whole, &mut positions)
+                    .map(|(left, width)| (left - u.space, width)),
+                None => {
+                    whole_run_span(&runs, i, &mut positions).map(|(left, width, _)| (left, width))
+                }
+            };
+            let Some((left, width)) = span else {
                 continue;
             };
             let mut piece = DecorationPiece {
@@ -135,7 +143,7 @@ fn draw_decorations(cx: &CGContext, line: &LaidLine) {
             }
             // Below the baseline: the browser's position, or the offset
             // (`line_underlines`).
-            if let Some((color, u)) = under.zip(underlines.get(i as usize).copied().flatten()) {
+            if let Some((color, u)) = under.zip(underline) {
                 piece.under = Some((color, line.origin.y + u.shift - u.below, u));
             }
             pieces.push(piece);
@@ -187,10 +195,6 @@ fn draw_decorations(cx: &CGContext, line: &LaidLine) {
 fn clip_hidden(cx: &CGContext, line: &LaidLine, text: &AttributedText) -> bool {
     let mut hidden: Vec<(CGFloat, CGFloat)> = Vec::new();
     let mut positions = Vec::new();
-    let whole = CFRange {
-        location: 0,
-        length: 0,
-    };
     // SAFETY: the line's own run array (of CTRuns) holds valid `CTRun`s.
     unsafe {
         let runs = line.line.glyph_runs();
@@ -200,7 +204,7 @@ fn clip_hidden(cx: &CGContext, line: &LaidLine, text: &AttributedText) -> bool {
             if range.length <= 0 || !text.hidden_at(range.location as u32) {
                 continue;
             }
-            let Some((left, width)) = run_visual_span(run, whole, &mut positions) else {
+            let Some((left, width, _)) = whole_run_span(&runs, i, &mut positions) else {
                 continue;
             };
             let x = line.origin.x + left;
@@ -1094,4 +1098,127 @@ fn paint_clipped_background(
         background_clip::add_line_glyphs(&glyphs, attributed, &line.line, line.origin, space);
     }
     background_clip::paint(cx, &glyphs, background, gradients, size);
+}
+
+#[cfg(test)]
+mod beside_cjk {
+    use nsh_core::{Affinity, ResolvedTextStyle, TextDecoration, TextEngine, TextPosition};
+    use objc2_core_graphics::{CGBitmapContextCreate, CGColorSpace, CGImageAlphaInfo};
+
+    use super::*;
+    use crate::text::CoreTextEngine;
+
+    /// What `draw` inks of the line `中hz中` in 32 points, `hz` in `style`:
+    /// the alpha of its rows at 2x, and the x of the caret before `hz` and
+    /// after it.
+    fn inked(
+        style: ResolvedTextStyle,
+        draw: impl FnOnce(&CGContext, &LaidLine, &AttributedText),
+    ) -> (Vec<Vec<u8>>, f64, f64) {
+        let mut text = AttributedText {
+            // Its text has the space whatever the user's languages are.
+            locale: nsh_core::platform::Locale::parse("yue"),
+            ..Default::default()
+        };
+        for (word, style) in [
+            ("中", ResolvedTextStyle::default()),
+            ("hz", style),
+            ("中", ResolvedTextStyle::default()),
+        ] {
+            text.push(
+                word,
+                ResolvedTextStyle {
+                    font_size: Points(32.0),
+                    color: nsh_core::Color(0xff),
+                    ..style
+                },
+            );
+        }
+        let engine = CoreTextEngine::default();
+        let prepared = engine.prepare(&text);
+        let size = engine.measure(&prepared, None);
+        let layout = engine.layout(&prepared, size);
+        let caret = |offset| {
+            let position = TextPosition::new(offset, Affinity::default());
+            f64::from(engine.caret_rect(&layout, position).unwrap().origin.x.0)
+        };
+        let laid = layout.downcast::<CoreTextLayout>().expect("CoreText");
+        let (w, h) = (
+            (size.width.0 * 2.0).ceil() as usize,
+            (size.height.0 * 2.0).ceil() as usize,
+        );
+        let mut pixels = vec![0u8; w * h * 4];
+        let space = CGColorSpace::new_device_rgb().expect("a color space");
+        // SAFETY: `pixels` holds `w * h` pixels of 4 bytes, and outlives the
+        // context.
+        let cx = unsafe {
+            CGBitmapContextCreate(
+                pixels.as_mut_ptr().cast(),
+                w,
+                h,
+                8,
+                w * 4,
+                Some(&space),
+                CGImageAlphaInfo::PremultipliedLast.0,
+            )
+        }
+        .expect("a bitmap context");
+        CGContext::scale_ctm(Some(&cx), 2.0, 2.0);
+        draw(&cx, &laid.lines[0], &text);
+        drop(cx);
+        let rows = pixels
+            .chunks(w * 4)
+            .map(|row| row.iter().skip(3).step_by(4).copied().collect())
+            .collect();
+        (rows, caret(1), caret(3))
+    }
+
+    /// The first and the last pixel of `row` that `is` holds for, in points.
+    fn extent(row: &[u8], is: impl Fn(u8) -> bool) -> (f64, f64) {
+        let first = row.iter().position(|&a| is(a)).expect("a pixel");
+        let last = row.iter().rposition(|&a| is(a)).expect("a pixel");
+        (first as f64 / 2.0, (last + 1) as f64 / 2.0)
+    }
+
+    #[test]
+    fn a_word_between_cjk_is_decorated_from_caret_to_caret() {
+        for underline in [true, false] {
+            let style = ResolvedTextStyle {
+                decoration: TextDecoration {
+                    underline,
+                    line_through: !underline,
+                },
+                ..Default::default()
+            };
+            let (rows, from, to) = inked(style, |cx, line, _| draw_decorations(cx, line));
+            let count = |row: &&Vec<u8>| row.iter().filter(|&&a| a > 60).count();
+            let row = rows.iter().max_by_key(count).expect("rows");
+            let (left, right) = extent(row, |a| a > 60);
+            assert!(
+                (left - from).abs() <= 0.75 && (right - to).abs() <= 0.75,
+                "underline {underline}: {left}..{right}, not {from}..{to}"
+            );
+        }
+    }
+
+    /// Hidden text is clipped out from caret to caret: with all of its
+    /// decorations, and nothing of the characters beside it.
+    #[test]
+    fn a_hidden_word_between_cjk_is_clipped_from_caret_to_caret() {
+        let style = ResolvedTextStyle {
+            hidden: true,
+            ..Default::default()
+        };
+        let (rows, from, to) = inked(style, |cx, line, text| {
+            assert!(clip_hidden(cx, line, text));
+            CGContext::set_rgb_fill_color(Some(cx), 0.0, 0.0, 0.0, 1.0);
+            let all = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(1000.0, 1000.0));
+            CGContext::fill_rect(Some(cx), all);
+        });
+        let (left, right) = extent(&rows[rows.len() / 2], |a| a < 195);
+        assert!(
+            (left - from).abs() <= 0.75 && (right - to).abs() <= 0.75,
+            "{left}..{right}, not {from}..{to}"
+        );
+    }
 }

@@ -8,13 +8,13 @@ use std::{
 
 use nsh_core::{FamilyName, ResolvedTextStyle, TextAlign};
 use objc2_core_foundation::{
-    CFAttributedString, CFDictionary, CFIndex, CFMutableAttributedString, CFNumber, CFRange,
-    CFRetained, CFString, CFType, CGAffineTransform, CGFloat, CGPoint, CGRect, CGSize,
+    CFArray, CFAttributedString, CFDictionary, CFIndex, CFMutableAttributedString, CFNumber,
+    CFRange, CFRetained, CFString, CFType, CGAffineTransform, CGFloat, CGPoint, CGRect, CGSize,
 };
 use objc2_core_graphics::{CGColor, CGContext, CGLineCap, CGPath};
 use objc2_core_text::{
     CTFont, CTFontDescriptor, CTFontSymbolicTraits, CTFontUIFontType, CTFrame, CTFramesetter,
-    CTLine, CTRun, kCTFontAttributeName, kCTFontTraitsAttribute, kCTFontWeightTrait,
+    CTLine, CTRun, CTRunStatus, kCTFontAttributeName, kCTFontTraitsAttribute, kCTFontWeightTrait,
     kCTKernAttributeName, kCTLanguageAttributeName, kCTRunDelegateAttributeName,
 };
 
@@ -345,6 +345,219 @@ pub fn slant_fallbacks(string: &CFMutableAttributedString, range: CFRange, font:
     }
 }
 
+/// The space before the glyphs of the run at `index` of a line's `runs`.
+///
+/// The space CoreText adds after a CJK character, before a Latin one, comes
+/// before the glyphs of the Latin run: the run's width has the space, and its
+/// first glyph stands after it. So the run starts that much before its first
+/// glyph, where the caret stands, and ends its width after that. The same
+/// goes for what CoreText takes from a fullwidth bracket. The space before a
+/// CJK character is part of the last Latin glyph's advance.
+///
+/// The caller has the x of the run's first glyph, `first`, and the run's
+/// `width`.
+///
+/// # Safety
+///
+/// `runs` must be a line's runs, and `index` one of them that has a glyph.
+pub unsafe fn space_before_run(
+    runs: &CFArray,
+    index: CFIndex,
+    first: CGFloat,
+    width: CGFloat,
+) -> CGFloat {
+    // SAFETY: the caller guarantees `index` and those before it.
+    let run = |i| unsafe { &*runs.value_at_index(i).cast::<CTRun>() };
+    let before = (0..index)
+        .rev()
+        .map(run)
+        // SAFETY: a valid run.
+        .find(|run| unsafe { run.glyph_count() } > 0);
+    // Most runs start where the one before ends, with no space.
+    let touches = match before {
+        None => same_place(first, 0.0),
+        Some(before) => {
+            let (from, width) = run_place(before);
+            same_place(first, from + width)
+        }
+    };
+    if touches {
+        return 0.0;
+    }
+    // Only the others are asked for their advances, which cost far more than
+    // places.
+    let this = run(index);
+    // SAFETY: a valid run.
+    let mut advances = vec![CGSize::ZERO; unsafe { this.glyph_count() } as usize];
+    let buffer = NonNull::new(advances.as_mut_ptr()).expect("a buffer");
+    // SAFETY: a buffer of one advance per glyph.
+    unsafe { this.advances(WHOLE_RUN, buffer) };
+    let space = width - advances.iter().map(|a| a.width).sum::<CGFloat>();
+    if same_place(space, 0.0) {
+        return 0.0;
+    }
+    // It is before the glyphs where the last one ends that much short.
+    // Elsewhere, as in a justified Thai or Devanagari run, it is between
+    // them.
+    let end = last_glyph(this) + advances.last().map_or(0.0, |a| a.width);
+    if (first + width - space - end).abs() >= 0.001 {
+        return 0.0;
+    }
+    // Nor does the width of a justified run say anything that starts at the
+    // last glyph of a run with a space before its own.
+    if before.is_some_and(|run| same_place(first, last_glyph(run) + last_advance(run))) {
+        return 0.0;
+    }
+    space
+}
+
+/// Whether two places in a line (points) are one. CoreText adds up both, so
+/// they differ by rounding alone, less than a billionth of a point in a line
+/// of 100,000; the least space it adds, an eighth of an em, is a thousandth
+/// of a point only for a font size of 0.008. Between the two, taking either
+/// answer moves an edge by less than this.
+fn same_place(a: CGFloat, b: CGFloat) -> bool {
+    (a - b).abs() < 1e-6
+}
+
+/// CoreText's range for every glyph of a run.
+const WHOLE_RUN: CFRange = CFRange {
+    location: 0,
+    length: 0,
+};
+
+/// The x of the first glyph of `run`, which has one, and the run's width.
+fn run_place(run: &CTRun) -> (CGFloat, CGFloat) {
+    let mut first = CGPoint::ZERO;
+    let one = CFRange {
+        location: 0,
+        length: 1,
+    };
+    let null = std::ptr::null_mut;
+    // SAFETY: a valid run, one position, and null out pointers, which are
+    // allowed.
+    unsafe {
+        run.positions(one, NonNull::from(&mut first));
+        (
+            first.x,
+            run.typographic_bounds(WHOLE_RUN, null(), null(), null()),
+        )
+    }
+}
+
+/// CoreText's range for the last glyph of `run`, which has one.
+fn last_of(run: &CTRun) -> CFRange {
+    CFRange {
+        // SAFETY: a valid run.
+        location: unsafe { run.glyph_count() } - 1,
+        length: 1,
+    }
+}
+
+/// The x of the last glyph of `run`, which has one.
+fn last_glyph(run: &CTRun) -> CGFloat {
+    let mut at = CGPoint::ZERO;
+    // SAFETY: a valid run, and its last glyph's position.
+    unsafe { run.positions(last_of(run), NonNull::from(&mut at)) };
+    at.x
+}
+
+/// The advance of the last glyph of `run`, which has one: with the space
+/// after it, which its typographic width leaves out.
+fn last_advance(run: &CTRun) -> CGFloat {
+    let mut advance = CGSize::ZERO;
+    // SAFETY: a valid run, and its last glyph's advance.
+    unsafe { run.advances(last_of(run), NonNull::from(&mut advance)) };
+    advance.width
+}
+
+/// What [`run_visual_span`] has for all of the run at `index` of `runs`, from
+/// the space before it on, and that space ([`space_before_run`]).
+///
+/// # Safety
+///
+/// `runs` must be a line's runs, and `index` one of them.
+pub unsafe fn whole_run_span(
+    runs: &CFArray,
+    index: CFIndex,
+    positions: &mut Vec<CGPoint>,
+) -> Option<(CGFloat, CGFloat, CGFloat)> {
+    // SAFETY: as the caller guarantees; a run with a span has a glyph.
+    unsafe {
+        let run = &*runs.value_at_index(index).cast::<CTRun>();
+        let (left, width) = run_visual_span(run, WHOLE_RUN, positions)?;
+        let space = space_before_run(runs, index, positions[0].x, width);
+        Some((left - space, width, space))
+    }
+}
+
+/// From where to where the characters `a..b` of `line` go, its origin at
+/// `x`: from the caret before them to the one after. Only the runs they
+/// start and end in are measured. `None` when the runs have to be taken one
+/// by one: some run right to left or, in a line `cut` short, are an
+/// ellipsis; or none of the characters is in the line.
+///
+/// Whether a run is an ellipsis is most of what looking at it takes, so
+/// `cut` is worth telling.
+pub fn left_to_right_extent(
+    line: &CTLine,
+    x: CGFloat,
+    (a, b): (CFIndex, CFIndex),
+    cut: bool,
+) -> Option<(CGFloat, CGFloat)> {
+    let key: *const CFString = ellipsis_key();
+    let mut ends: Option<[(CFIndex, CFRange); 2]> = None;
+    // SAFETY: the line's own run array (of CTRuns); an immutable key of ours.
+    let runs = unsafe { line.glyph_runs() };
+    for i in 0..runs.count() {
+        // SAFETY: an index within the array, and a valid run.
+        let range = unsafe {
+            let run = &*runs.value_at_index(i).cast::<CTRun>();
+            if run.glyph_count() <= 0 {
+                continue;
+            }
+            if run.status().contains(CTRunStatus::RightToLeft)
+                || cut && run.attributes().contains_ptr_key(key.cast())
+            {
+                return None;
+            }
+            run.string_range()
+        };
+        if a.max(range.location) < b.min(range.location + range.length) {
+            ends = Some([ends.map_or((i, range), |[first, _]| first), (i, range)]);
+        }
+    }
+    let [first, last] = ends?;
+    let span = |(i, range): (CFIndex, CFRange)| {
+        // SAFETY: a run of the line's, which has a glyph.
+        let (place, space) = unsafe {
+            let run = &*runs.value_at_index(i).cast::<CTRun>();
+            let (first, width) = run_place(run);
+            ((first, width), space_before_run(&runs, i, first, width))
+        };
+        let left = x + place.0 - space;
+        // SAFETY: a valid line; no secondary offset wanted.
+        let caret = |i| x + unsafe { line.offset_for_string_index(i, std::ptr::null_mut()) };
+        // The run's own edges, not the offsets of the characters beyond it,
+        // which belong to the next run.
+        let from = if a <= range.location { left } else { caret(a) };
+        let to = if b >= range.location + range.length {
+            left + place.1
+        } else {
+            caret(b)
+        };
+        (from.min(to), from.max(to))
+    };
+    let (left, right) = span(first);
+    if first.0 == last.0 {
+        return Some((left, right));
+    }
+    // Both ends of both: the offset inside a character of several units, as
+    // an emoji, can be left of the runs before it.
+    let (last_left, last_right) = span(last);
+    Some((left.min(last_left), right.max(last_right)))
+}
+
 /// Returns `(left, width)` relative to the line's origin for glyph `range` in
 /// `run` (`range.length == 0` measures the whole run), reusing `positions`.
 /// Returns `None` when the run has no glyphs or zero width.
@@ -519,6 +732,7 @@ pub fn run_underline(
         thickness,
         style,
         shift: 0.0,
+        space: 0.0,
         extend: 0.0,
     }
 }
@@ -533,6 +747,8 @@ pub struct RunUnderline {
     pub style: i32,
     /// The run's baseline shift (up), which its line goes with.
     pub shift: CGFloat,
+    /// The space before the run's glyphs ([`space_before_run`]).
+    pub space: CGFloat,
     /// How much longer the line of the stretch that ends the run on the
     /// right is drawn: to the left edge of the next run sharing its line,
     /// across the room CoreText leaves between a CJK and a Latin run
@@ -564,6 +780,12 @@ impl RunUnderline {
 /// other way around) puts its own lower or thinner, and the line would
 /// step where the font changes.
 pub fn line_underlines(line: &CTLine) -> Vec<Option<RunUnderline>> {
+    underlines(line, true)
+}
+
+/// [`line_underlines`], without looking for the runs' `space` and `extend`
+/// (both 0) unless `edges`.
+fn underlines(line: &CTLine, edges: bool) -> Vec<Option<RunUnderline>> {
     // Each run's own, whether it takes the default position, and its left
     // and right edges.
     type Own = Option<(RunUnderline, bool, (CGFloat, CGFloat))>;
@@ -613,17 +835,17 @@ pub fn line_underlines(line: &CTLine) -> Vec<Option<RunUnderline>> {
             } else {
                 offset + thickness / 2.0
             };
-            let whole = CFRange {
-                location: 0,
-                length: 0,
-            };
-            let (left, width) = run_visual_span(run, whole, &mut positions).unwrap_or((0.0, 0.0));
+            let (left, width, space) = edges
+                .then(|| whole_run_span(&runs, i, &mut positions))
+                .flatten()
+                .unwrap_or((0.0, 0.0, 0.0));
             own.push(Some((
                 RunUnderline {
                     below,
                     thickness,
                     style,
                     shift,
+                    space,
                     extend: 0.0,
                 },
                 default,
@@ -677,7 +899,7 @@ pub fn line_underlines(line: &CTLine) -> Vec<Option<RunUnderline>> {
 /// How far the underlines of `line` reach below its baseline
 /// ([`RunUnderline::reach`]; 0 when none is underlined).
 pub fn line_underline_reach(line: &CTLine) -> CGFloat {
-    line_underlines(line)
+    underlines(line, false)
         .iter()
         .flatten()
         .map(RunUnderline::reach)
@@ -5011,6 +5233,216 @@ mod cjk_latin_kern_tests {
                     "{text:?} with {kern}: {kerned}, not {none}"
                 );
             }
+        }
+    }
+
+    /// The x of a run's first glyph, its width, the space before it and the
+    /// UTF-16 offsets it is for.
+    type Place = (CGFloat, CGFloat, CGFloat, CFRange);
+
+    /// The runs of `line` and their places.
+    fn runs(line: &CTLine) -> (CFRetained<CFArray>, Vec<Place>) {
+        // SAFETY: the line's own run array (of CTRuns, none empty).
+        unsafe {
+            let runs = line.glyph_runs();
+            let places = (0..runs.count())
+                .map(|i| {
+                    let run = &*runs.value_at_index(i).cast::<CTRun>();
+                    let (first, width) = run_place(run);
+                    let space = space_before_run(&runs, i, first, width);
+                    (first, width, space, run.string_range())
+                })
+                .collect();
+            (runs, places)
+        }
+    }
+
+    const WHOLE: CFRange = CFRange {
+        location: 0,
+        length: 0,
+    };
+
+    /// A run goes from the caret before it to the caret after it, with the
+    /// space before its glyphs, if it has one (`spaced`), counted once.
+    #[test]
+    fn a_runs_edges_are_its_carets() {
+        for (text, spaced) in [
+            ("中hz", true),
+            ("hz中", false),
+            ("中hz中", true),
+            ("你可以复测120hz的 AVATAR效果", true),
+            ("中文，“排版” hz（a）", true),
+            // The last glyph of `。，` is as wide as its advance and the
+            // space before the run.
+            ("中API。，", true),
+            ("hz", false),
+            ("中文", false),
+        ] {
+            let whole = 0..text.encode_utf16().count();
+            let string = in_system_font(text, "zh-Hans", std::slice::from_ref(&whole), None);
+            // SAFETY: a valid attributed string.
+            let line = unsafe { CTLine::with_attributed_string(&string) };
+            let caret = |i| {
+                // SAFETY: a valid line; the secondary offset may be null.
+                unsafe { line.offset_for_string_index(i, std::ptr::null_mut()) }
+            };
+            let mut space = 0.0_f64;
+            let mut positions = Vec::new();
+            let (all, places) = runs(&line);
+            for (i, (first, width, before, range)) in places.into_iter().enumerate() {
+                // SAFETY: a run of the line.
+                let span =
+                    unsafe { whole_run_span(&all, i as CFIndex, &mut positions) }.expect("glyphs");
+                let (left, right) = (first - before, first - before + width);
+                let (start, end) = (caret(range.location), caret(range.location + range.length));
+                assert!(
+                    (left - start).abs() < 0.001 && (right - end).abs() < 0.001,
+                    "{text:?} at {}: {left}..{right}, not {start}..{end}",
+                    range.location
+                );
+                assert!(
+                    (span.0 - left).abs() < 0.001 && (span.1 - width).abs() < 0.001,
+                    "{text:?} at {}: {span:?}",
+                    range.location
+                );
+                space = space.max(before);
+            }
+            assert_eq!(space > 1.0, spaced, "{text:?}: {space}");
+        }
+    }
+
+    /// Measuring only the runs a stretch starts and ends in gives what all of
+    /// its runs give, and lines with right-to-left runs are left to the
+    /// caller.
+    #[test]
+    fn a_stretch_goes_as_far_as_its_runs() {
+        let line = |text: &str| {
+            let whole = 0..text.encode_utf16().count();
+            let string = in_system_font(text, "zh-Hans", std::slice::from_ref(&whole), None);
+            // SAFETY: a valid attributed string.
+            unsafe { CTLine::with_attributed_string(&string) }
+        };
+        for text in [
+            "复测120hz的AVATAR",
+            "hz",
+            "120😀中e\u{301}a\u{308}",
+            "中👩‍👩‍👧ภาษาไทยที่hz中",
+        ] {
+            let line = line(text);
+            let length = text.encode_utf16().count() as CFIndex;
+            // SAFETY: a valid line; the secondary offset may be null.
+            let caret = |i| 5.0 + unsafe { line.offset_for_string_index(i, std::ptr::null_mut()) };
+            for a in 0..length {
+                for b in a + 1..=length {
+                    let (mut from, mut to) = (CGFloat::INFINITY, CGFloat::NEG_INFINITY);
+                    for (first, width, space, range) in runs(&line).1 {
+                        let left = 5.0 + first - space;
+                        let end = range.location + range.length;
+                        if a.max(range.location) >= b.min(end) {
+                            continue;
+                        }
+                        for x in [
+                            if a <= range.location { left } else { caret(a) },
+                            if b >= end { left + width } else { caret(b) },
+                        ] {
+                            (from, to) = (from.min(x), to.max(x));
+                        }
+                    }
+                    let got =
+                        left_to_right_extent(&line, 5.0, (a, b), false).expect("left to right");
+                    assert!(
+                        (got.0 - from).abs() < 1e-6 && (got.1 - to).abs() < 1e-6,
+                        "{text:?} {a}..{b}: {got:?}, not {from}..{to}"
+                    );
+                }
+            }
+            assert_eq!(
+                left_to_right_extent(&line, 5.0, (length, length), false),
+                None
+            );
+        }
+        assert_eq!(
+            left_to_right_extent(&line("中hz שלום"), 0.0, (0, 3), false),
+            None
+        );
+    }
+
+    /// In a justified line the advances of a run's glyphs do not add up to
+    /// its width: it still starts at its first glyph.
+    #[test]
+    fn a_justified_run_has_no_space_for_being_wider_than_its_glyphs() {
+        for text in [
+            "e\u{301}a\u{308}e\u{301}a\u{308}क्षत्रियAPI",
+            "中文 API क्षत्रिय 中文，한국 ไทยที่",
+        ] {
+            let whole = 0..text.encode_utf16().count();
+            let string = in_system_font(text, "en", std::slice::from_ref(&whole), None);
+            // SAFETY: a valid attributed string.
+            let line = unsafe { CTLine::with_attributed_string(&string) };
+            let width = line_width(&line) + 30.0;
+            // SAFETY: a valid line.
+            let line = unsafe { line.justified_line(1.0, width) }.expect("justified");
+            let mut off = 0.0_f64;
+            let (all, places) = runs(&line);
+            for (i, (first, width, space, _)) in places.into_iter().enumerate() {
+                // SAFETY: a run of the line, and a buffer of its glyph count.
+                let advances = unsafe {
+                    let run = &*all.value_at_index(i as CFIndex).cast::<CTRun>();
+                    let mut advances = vec![CGSize::ZERO; run.glyph_count() as usize];
+                    let buffer = NonNull::new(advances.as_mut_ptr()).expect("a buffer");
+                    run.advances(WHOLE, buffer);
+                    advances
+                };
+                let glyphs: CGFloat = advances.iter().map(|a| a.width).sum();
+                off = off.max((width - glyphs).abs());
+                assert_eq!(space, 0.0, "{text:?}: the run at {first}");
+            }
+            assert!(off > 0.1, "{text:?}: every run is as wide as its glyphs");
+        }
+    }
+
+    /// Justified, a run can be wider than its advances, start apart from the
+    /// run before it, or have a last glyph wider than its advance, and still
+    /// have no space: in each of these lines, the run at an offset has all
+    /// but one of the signs of a space.
+    #[test]
+    fn a_justified_run_with_some_signs_of_a_space_has_none() {
+        for (text, width, at) in [
+            ("👩‍👩‍👧设定", 50.0, 0),
+            (" e\u{301}a\u{308}👩‍👩‍👧「かな」", 113.0, 5),
+            ("😀\u{202e}ab中\u{202c}\u{202e}ab中\u{202c}", 104.0, 2),
+            ("中e\u{301}a\u{308}设定效果 ", 93.0, 1),
+        ] {
+            let whole = 0..text.encode_utf16().count();
+            let string = in_system_font(text, "yue", std::slice::from_ref(&whole), None);
+            // SAFETY: a valid attributed string.
+            let line = unsafe { CTLine::with_attributed_string(&string) };
+            // SAFETY: a valid line.
+            let line = unsafe { line.justified_line(1.0, width) }.expect("justified");
+            let places = runs(&line).1;
+            let run = places.iter().find(|(.., range)| range.location == at);
+            let (first, _, space, _) = run.expect("a run at the offset");
+            assert_eq!(*space, 0.0, "{text:?}: the run at {first}");
+        }
+    }
+
+    /// Places are one up to a millionth of a point, on either side.
+    #[test]
+    fn places_apart_by_rounding_are_one() {
+        let mut seed = 7_u64;
+        for i in 0..2000 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            // Up to 1% off the limit, at up to 1000 points.
+            let part = |bits: u64| (bits & 0xffff) as f64 / 65535.0;
+            let (at, off) = (
+                part(seed >> 40) * 1000.0,
+                1e-6 * (0.99 + part(seed >> 20) * 0.02),
+            );
+            if (off / 1e-6 - 1.0).abs() < 1e-4 {
+                continue;
+            }
+            let other = if i % 2 == 0 { at + off } else { at - off };
+            assert_eq!(same_place(at, other), off < 1e-6, "{at} and {other}");
         }
     }
 

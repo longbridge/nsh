@@ -22,11 +22,12 @@ use nsh_platform_apple::{
         CutLine, DeviceScale, LINE_HEIGHT_SLACK, LineExtent, TruncationGrowthCache, background_key,
         clamped_last_line, decoration_key, ellipsis_key, ellipsis_reaching_past, ellipsis_token,
         ends_paragraph, fallback_system_font, fallback_ui_font, fixed_line_tops, flush_factor,
-        is_near_natural_line_height, line_ends_at_break, line_ends_paragraph, line_metrics,
-        line_underlines, measure_last_line_deficit, placed_line_ascent, reaches_past,
-        run_visual_span, segment_content_end, slant_fallbacks, starts_rtl, strikethrough_key,
-        stroke_decoration, stroke_underline, strut_baseline, styled_face, trailing_whitespace,
-        trimmed_line_width, truncated_line_growth, truncated_rest, underline_key,
+        is_near_natural_line_height, left_to_right_extent, line_ends_at_break, line_ends_paragraph,
+        line_metrics, line_underlines, measure_last_line_deficit, placed_line_ascent, reaches_past,
+        run_visual_span, segment_content_end, slant_fallbacks, space_before_run, starts_rtl,
+        strikethrough_key, stroke_decoration, stroke_underline, strut_baseline, styled_face,
+        trailing_whitespace, trimmed_line_width, truncated_line_growth, truncated_rest,
+        underline_key, whole_run_span,
     },
     generations::Generations,
 };
@@ -1747,10 +1748,7 @@ fn paragraph_start_x(line: &CTLine, paragraph: Range<CFIndex>, rtl: bool) -> Opt
         let run = unsafe { &*runs.value_at_index(i).cast::<CTRun>() };
         // SAFETY: a valid run.
         let (range, glyphs) = unsafe { (run.string_range(), run.glyph_count()) };
-        if glyphs <= 0
-            || range.location >= paragraph.end
-            || range.location + range.length <= paragraph.start
-        {
+        if glyphs <= 0 {
             continue;
         }
         let mut origin = CGPoint::new(0.0, 0.0);
@@ -1771,7 +1769,12 @@ fn paragraph_start_x(line: &CTLine, paragraph: Range<CFIndex>, rtl: bool) -> Opt
                 std::ptr::null_mut(),
             )
         };
-        let (left, right) = (origin.x, origin.x + width);
+        if range.location >= paragraph.end || range.location + range.length <= paragraph.start {
+            continue;
+        }
+        // SAFETY: a run of the line's, which has a glyph.
+        let left = origin.x - unsafe { space_before_run(&runs, i, origin.x, width) };
+        let right = left + width;
         edges = Some(edges.map_or((left, right), |(l, r)| (l.min(left), r.max(right))));
     }
     edges.map(|(left, right)| if rtl { right } else { left })
@@ -3651,6 +3654,7 @@ fn draw_backgrounds(
                 let (mut ascent, mut descent) = (0.0, 0.0);
                 let width =
                     run.typographic_bounds(WHOLE, &mut ascent, &mut descent, std::ptr::null_mut());
+                let space = space_before_run(&runs, i, first.x, width);
                 let index = run.string_range().location.max(0) as u32;
                 // An attachment's placeholder is as tall as it: the text
                 // around it sets the box.
@@ -3663,7 +3667,7 @@ fn draw_backgrounds(
                     (ascent, descent) = (ascent + first.y, descent - first.y);
                 }
                 pieces.push(nsh_core::LinePiece {
-                    x: Points((line.origin.x + first.x) as f32),
+                    x: Points((line.origin.x + first.x - space) as f32),
                     width: Points(width as f32),
                     background: text.background_at(index),
                     ascent: Points(ascent as f32),
@@ -3713,6 +3717,8 @@ struct LineBox<'a> {
     end: CFIndex,
     /// `end` without a hard break's characters: the last caret position.
     content_end: CFIndex,
+    /// Whether it was cut short: only then can it have an ellipsis.
+    cut: bool,
     /// The x of its origin.
     x: CGFloat,
     top: CGFloat,
@@ -3733,6 +3739,7 @@ impl<'a> LineBox<'a> {
             start,
             end,
             content_end: end.saturating_sub(l.break_len).max(start),
+            cut: l.hit_end > l.range.location + l.range.length,
             x: l.origin.x,
             // As `TextEngine::lines` places it.
             top: layout.height - (l.origin.y + extent.ascent),
@@ -3855,6 +3862,10 @@ impl<'a> LineBox<'a> {
         spans.clear();
         let past = b > self.end;
         let (a, b) = (a.max(self.start), b.min(self.end));
+        if let Some(extent) = left_to_right_extent(self.line, self.x, (a, b), self.cut) {
+            spans.push(extent);
+            return;
+        }
         let (mut text_left, mut text_right) = (CGFloat::INFINITY, CGFloat::NEG_INFINITY);
         let (mut first_rtl, mut last_rtl, mut any_rtl) = (false, false, false);
         // SAFETY: the line's own run array (of CTRuns).
@@ -3869,10 +3880,10 @@ impl<'a> LineBox<'a> {
                     run.string_range(),
                     run.status(),
                     run.glyph_count(),
-                    run.attributes().contains_ptr_key(key.cast()),
+                    self.cut && run.attributes().contains_ptr_key(key.cast()),
                 )
             };
-            if token || glyphs <= 0 {
+            if glyphs <= 0 {
                 continue;
             }
             let mut origin = CGPoint::new(0.0, 0.0);
@@ -3893,7 +3904,13 @@ impl<'a> LineBox<'a> {
                     std::ptr::null_mut(),
                 )
             };
-            let (left, right) = (self.x + origin.x, self.x + origin.x + width);
+            if token {
+                continue;
+            }
+            // SAFETY: a run of the line's, which has a glyph.
+            let space = unsafe { space_before_run(&runs, i, origin.x, width) };
+            let left = self.x + origin.x - space;
+            let right = left + width;
             let rtl = status.contains(CTRunStatus::RightToLeft);
             any_rtl |= rtl;
             text_left = text_left.min(left);
@@ -5382,6 +5399,10 @@ fn draw_decorations(cx: &CGContext, line: &LaidLine, stretches: &mut Stretches<'
                 .and_then(|n| n.as_cgfloat())
                 .unwrap_or(0.0);
             let mut positions = Vec::new();
+            let space = match under {
+                Some(under) => under.space,
+                None => whole_run_span(&runs, i, &mut positions).map_or(0.0, |(.., space)| space),
+            };
             // The run's right edge: the stretch that ends there draws its
             // underline on to the next run's (`RunUnderline::extend`).
             let whole = CFRange {
@@ -5391,13 +5412,19 @@ fn draw_decorations(cx: &CGContext, line: &LaidLine, stretches: &mut Stretches<'
             let right = under
                 .filter(|u| u.extend > 0.0)
                 .and_then(|_| run_visual_span(run, whole, &mut positions))
-                .map_or(CGFloat::MAX, |(left, width)| left + width);
+                .map_or(CGFloat::MAX, |(left, width)| left - space + width);
             stretches.each(run, |range, span| {
                 if span.hidden {
                     return;
                 }
                 let Some((left, width)) = run_visual_span(run, range, &mut positions) else {
                     return;
+                };
+                // The space is before the run, not before a glyph inside it.
+                let left = if range.location == 0 {
+                    left - space
+                } else {
+                    left
                 };
                 let mut piece = DecorationPiece {
                     span: std::ptr::from_ref(span),
@@ -6440,13 +6467,19 @@ mod tests {
     /// `underline_overflow` more, top down, row by row; and the box's
     /// bottom (pixels).
     fn painted(text: &AttributedText) -> (Vec<Vec<u8>>, usize) {
+        painted_with(text, text)
+    }
+
+    /// [`painted`] with the layout of `typeset`, which differs from `text`
+    /// only in its colors.
+    fn painted_with(typeset: &AttributedText, text: &AttributedText) -> (Vec<Vec<u8>>, usize) {
         use objc2_core_foundation::{CGAffineTransform, CGFloat};
         use objc2_core_graphics::{
             CGBitmapContextCreate, CGBitmapContextGetBytesPerRow, CGBitmapContextGetData,
             CGColorSpace, CGContext, CGImageAlphaInfo, CGImageByteOrderInfo, kCGColorSpaceSRGB,
         };
         let engine = CoreTextEngine::default();
-        let prepared = engine.prepare(text);
+        let prepared = engine.prepare(typeset);
         let size = engine.measure(&prepared, None);
         let layout = engine.layout(&prepared, size);
         let below = super::underline_overflow(&layout);
@@ -6566,6 +6599,235 @@ mod tests {
         let gaps: Vec<usize> = (first..=last).filter(|&x| !inked(x)).collect();
         assert!(gaps.is_empty(), "gaps at {gaps:?}");
         assert!(last - first > rows[0].len() * 9 / 10, "{first}..{last}");
+    }
+
+    /// `中`, `hz` and `中` in 32 points, each in its own style and a color
+    /// of its own, and the x of the caret before `hz` and after it.
+    fn hz_between_cjk(
+        style: impl Fn(usize) -> ResolvedTextStyle,
+        color: impl Fn(usize) -> u32,
+    ) -> (AttributedText, f64, f64) {
+        let mut text = AttributedText {
+            // Its text has the space whatever the user's languages are.
+            locale: nsh_core::platform::Locale::parse("yue"),
+            ..Default::default()
+        };
+        for (i, word) in ["中", "hz", "中"].into_iter().enumerate() {
+            text.push(
+                word,
+                ResolvedTextStyle {
+                    font_size: Points(32.0),
+                    color: nsh_core::Color(color(i)),
+                    ..style(i)
+                },
+            );
+        }
+        let engine = CoreTextEngine::default();
+        let prepared = engine.prepare(&text);
+        let layout = engine.layout(&prepared, engine.measure(&prepared, None));
+        let caret = |offset| {
+            let position = nsh_core::TextPosition::new(offset, Default::default());
+            f64::from(engine.caret_rect(&layout, position).unwrap().origin.x.0)
+        };
+        let (from, to) = (caret(1), caret(3));
+        let mut alone = AttributedText::default();
+        let style = ResolvedTextStyle {
+            font_size: Points(32.0),
+            ..Default::default()
+        };
+        alone.push("hz", style);
+        let alone = engine.measure(&engine.prepare(&alone), None).width.0;
+        assert!(to - from - f64::from(alone) > 3.0, "no space beside CJK");
+        (text, from, to)
+    }
+
+    /// From where to where (points) `row`, at 2x, is inked.
+    fn inked(row: &[u8]) -> (f64, f64) {
+        let at = |x: Option<usize>| x.expect("inked") as f64;
+        let ink = |&a: &u8| a > 60;
+        let from = at(row.iter().position(ink));
+        (from / 2.0, (at(row.iter().rposition(ink)) + 1.0) / 2.0)
+    }
+
+    fn half_black(node: u32) -> Option<nsh_core::TextBackground> {
+        Some(nsh_core::TextBackground {
+            color: nsh_core::Color(0x0000_0080),
+            radius: Points(0.0),
+            node,
+            top: Points(0.0),
+            bottom: Points(0.0),
+        })
+    }
+
+    /// A word's background, underline and strikethrough between CJK
+    /// characters go from caret to caret, with the space on both sides.
+    #[test]
+    fn a_word_between_cjk_is_decorated_from_caret_to_caret() {
+        let near = |what: &str, got: (f64, f64), from: f64, to: f64| {
+            assert!(
+                (got.0 - from).abs() <= 0.75 && (got.1 - to).abs() <= 0.75,
+                "{what}: {got:?}, not {from}..{to}"
+            );
+        };
+        let (text, from, to) = hz_between_cjk(
+            |i| ResolvedTextStyle {
+                background: (i == 1).then(|| half_black(1)).flatten(),
+                ..Default::default()
+            },
+            |_| 0,
+        );
+        let (rows, box_bottom) = painted(&text);
+        near("background", inked(&rows[box_bottom / 2]), from, to);
+        for underline in [true, false] {
+            let (text, from, to) = hz_between_cjk(
+                |i| ResolvedTextStyle {
+                    decoration: nsh_core::TextDecoration {
+                        underline: underline && i == 1,
+                        line_through: !underline && i == 1,
+                    },
+                    ..Default::default()
+                },
+                |i| if i == 1 { 0x0000_00ff } else { 0 },
+            );
+            let (rows, _) = painted(&text);
+            // The row with the longest line.
+            let count = |row: &&Vec<u8>| row.iter().filter(|&&a| a > 128).count();
+            let row = rows.iter().max_by_key(count).expect("rows");
+            near(
+                if underline {
+                    "underline"
+                } else {
+                    "strikethrough"
+                },
+                inked(row),
+                from,
+                to,
+            );
+        }
+    }
+
+    /// The space before a word is before its first character only: the line
+    /// of a later part of the word, in a color of its own, stays under it.
+    #[test]
+    fn a_part_of_a_word_after_cjk_is_underlined_at_its_place() {
+        let text = |parts: &[(&str, u32)]| {
+            let mut text = AttributedText {
+                locale: nsh_core::platform::Locale::parse("yue"),
+                ..Default::default()
+            };
+            for &(part, color) in parts {
+                let style = ResolvedTextStyle {
+                    font_size: Points(32.0),
+                    color: nsh_core::Color(color),
+                    decoration: nsh_core::TextDecoration {
+                        underline: part != "中",
+                        line_through: false,
+                    },
+                    ..Default::default()
+                };
+                text.push(part, style);
+            }
+            text
+        };
+        let typeset = text(&[("中", 0), ("hz", 0xff)]);
+        let engine = CoreTextEngine::default();
+        let prepared = engine.prepare(&typeset);
+        let layout = engine.layout(&prepared, engine.measure(&prepared, None));
+        let caret = |offset| {
+            let position = nsh_core::TextPosition::new(offset, Default::default());
+            f64::from(engine.caret_rect(&layout, position).unwrap().origin.x.0)
+        };
+        let (start, end) = (caret(2), caret(3));
+        let (rows, _) = painted_with(&typeset, &text(&[("中", 0), ("h", 0), ("z", 0xff)]));
+        let count = |row: &&Vec<u8>| row.iter().filter(|&&a| a > 128).count();
+        let (from, to) = inked(rows.iter().max_by_key(count).expect("rows"));
+        assert!(
+            (from - start).abs() <= 0.75 && (to - end).abs() <= 0.75,
+            "{from}..{to}, not {start}..{end}"
+        );
+    }
+
+    /// A justified run can be wider than its advances, start apart from the
+    /// width of the run before it, and still have no space: it starts where
+    /// that run's last glyph ends.
+    #[test]
+    fn a_justified_run_that_touches_the_glyphs_before_it_has_no_space() {
+        use super::{CFRange, CGPoint, CTRun, CoreTextLayout, NonNull, WHOLE, space_before_run};
+        let mut text = AttributedText {
+            locale: nsh_core::platform::Locale::parse("ja"),
+            align: nsh_core::TextAlign::Justify,
+            writing_direction: Some(true),
+            ..Default::default()
+        };
+        for (word, font_weight) in [
+            ("😀\u{202e}ab中\u{202c}", 400),
+            ("\u{202e}ab中\u{202c}😀", 800),
+            ("）", 400),
+        ] {
+            text.push(
+                word,
+                ResolvedTextStyle {
+                    font_size: Points(14.0),
+                    font_weight,
+                    ..Default::default()
+                },
+            );
+        }
+        let engine = CoreTextEngine::default();
+        let prepared = engine.prepare(&text);
+        let layout = engine.layout(&prepared, Size::new(Points(104.0), Points(100.0)));
+        let layout = layout
+            .downcast::<CoreTextLayout>()
+            .expect("a CoreText layout");
+        // SAFETY: the line's own run array (of CTRuns).
+        let runs = unsafe { layout.lines[0].line.glyph_runs() };
+        let mut found = false;
+        for i in 0..runs.count() {
+            // SAFETY: a run of the line, which has a glyph, one position into
+            // a one-point buffer, and null out pointers, which are allowed.
+            let (at, space) = unsafe {
+                let run = &*runs.value_at_index(i).cast::<CTRun>();
+                let mut first = CGPoint::new(0.0, 0.0);
+                let one = CFRange {
+                    location: 0,
+                    length: 1,
+                };
+                run.positions(one, NonNull::from(&mut first));
+                let null = std::ptr::null_mut;
+                let width = run.typographic_bounds(WHOLE, null(), null(), null());
+                let space = space_before_run(&runs, i, first.x, width);
+                (run.string_range().location, space)
+            };
+            if at == 2 {
+                found = true;
+                assert_eq!(space, 0.0);
+            }
+        }
+        assert!(found, "no run at the second character");
+    }
+
+    /// One background across CJK and Latin runs has no gap, and those of
+    /// neighboring spans meet: no gap, and no overlap, which would be darker.
+    #[test]
+    fn backgrounds_meet_beside_cjk() {
+        for spans in [[1, 1, 1], [1, 2, 3]] {
+            let (text, ..) = hz_between_cjk(
+                |i| ResolvedTextStyle {
+                    background: half_black(spans[i]),
+                    ..Default::default()
+                },
+                |_| 0,
+            );
+            let (rows, box_bottom) = painted(&text);
+            let row = &rows[box_bottom / 2];
+            // Where two meet inside a pixel, each covers a part of it.
+            let least = if spans[1] == 1 { 127 } else { 110 };
+            let inner = &row[1..row.len() - 3];
+            assert!(
+                inner.iter().all(|a| (least..=129).contains(a)),
+                "{spans:?}: {inner:?}"
+            );
+        }
     }
 
     /// A layout typeset for one text draws another that differs only in
@@ -9132,6 +9394,32 @@ mod cut_lines {
         }
     }
 
+    /// Its start is the caret's, not past it by the space CoreText adds
+    /// between `中` and `hz`.
+    #[test]
+    fn a_cut_right_to_left_line_that_starts_with_cjk_starts_at_its_edge() {
+        let width = 160.0;
+        let text = AttributedText {
+            locale: nsh_core::platform::Locale::parse("yue"),
+            writing_direction: Some(true),
+            max_lines: 1,
+            ellipsize: EllipsizeMode::Clip,
+            ..Default::default()
+        };
+        let (engine, laid) = lay(text, "中hz برنامج المساء التجريبي الطويل", width);
+        let line = &engine.lines(&laid)[0];
+        assert!(line.width.0 > width, "the line overflows");
+        // The caret after `中hz`, the first word, is on the right of it.
+        let mut rects = Vec::new();
+        engine.range_rects(&laid, 0..3, &mut rects);
+        let right = rects[0].origin.x.0 + rects[0].size.width.0;
+        assert!((right - width).abs() < 0.05, "it starts at {right}");
+        assert!(
+            (line.x.0 + line.width.0 - width).abs() < 0.05,
+            "{line:?} ends at the edge"
+        );
+    }
+
     #[test]
     fn a_clipped_line_of_two_paragraphs_keeps_the_first_in_view() {
         // Clipped at a hard break, only the first paragraph draws on the
@@ -9944,6 +10232,115 @@ mod cjk_locale_shaping {
             // A box as narrow as the text measured holds it in one line.
             let again = engine.measure(&prepared, Some(size.width));
             assert_eq!(again.height, size.height, "{locale}");
+        }
+    }
+
+    /// In a line with right-to-left text too, whose runs are taken one by
+    /// one.
+    #[test]
+    fn a_selection_beside_right_to_left_text_goes_from_caret_to_caret() {
+        let engine = CoreTextEngine::default();
+        let mut text = AttributedText {
+            // Its text has the space whatever the user's languages are.
+            locale: nsh_core::platform::Locale::parse("yue"),
+            ..Default::default()
+        };
+        text.push(
+            "中hz中 שלום",
+            ResolvedTextStyle {
+                font_size: Points(32.0),
+                ..Default::default()
+            },
+        );
+        let prepared = engine.prepare(&text);
+        let layout = engine.layout(&prepared, engine.measure(&prepared, None));
+        let caret = |offset| {
+            let position = TextPosition::new(offset, Default::default());
+            engine.caret_rect(&layout, position).unwrap().origin.x.0
+        };
+        for (a, b) in [(0, 1), (1, 3), (0, 3), (3, 4), (0, 4)] {
+            let mut rects = Vec::new();
+            engine.range_rects(&layout, a..b, &mut rects);
+            assert_eq!(rects.len(), 1, "{a}..{b}");
+            let (left, width) = (rects[0].origin.x.0, rects[0].size.width.0);
+            let (from, to) = (caret(a), caret(b));
+            assert!(
+                (left - from).abs() < 0.05 && (left + width - to).abs() < 0.05,
+                "{a}..{b}: {left} and {width} wide, not {from}..{to}"
+            );
+        }
+    }
+
+    /// Any part of a line is selected from the caret before it to the one
+    /// after it, beside a CJK character too, where CoreText adds a space.
+    #[test]
+    fn a_selection_goes_from_caret_to_caret() {
+        let engine = CoreTextEngine::default();
+        for locale in ["en", "yue", "ja"] {
+            for (align, spacing) in [
+                (TextAlign::Left, 0.0),
+                (TextAlign::Center, 0.0),
+                (TextAlign::Right, 0.0),
+                (TextAlign::Justify, 0.0),
+                (TextAlign::Left, 2.0),
+            ] {
+                for words in ["中hz中", "hz中hz", "你可以复测120hz的 AVATAR效果（b）"]
+                {
+                    let mut text = AttributedText {
+                        locale: nsh_core::platform::Locale::parse(locale),
+                        align,
+                        ..Default::default()
+                    };
+                    text.push(
+                        words,
+                        ResolvedTextStyle {
+                            font_size: Points(14.0),
+                            letter_spacing: Points(spacing),
+                            ..Default::default()
+                        },
+                    );
+                    let length = text.spans.last().unwrap().end;
+                    let prepared = engine.prepare(&text);
+                    let size = engine.measure(&prepared, None);
+                    let size = Size::new(size.width + Points(40.0), size.height);
+                    let layout = engine.layout(&prepared, size);
+                    let caret = |offset| {
+                        let position = TextPosition::new(offset, Default::default());
+                        engine.caret_rect(&layout, position).unwrap().origin.x.0
+                    };
+                    let mut rects = Vec::new();
+                    for a in 0..length {
+                        for b in a + 1..=length {
+                            rects.clear();
+                            engine.range_rects(&layout, a..b, &mut rects);
+                            let what = format!("{words:?} {locale} {align:?} {spacing}, {a}..{b}");
+                            assert_eq!(rects.len(), 1, "{what}");
+                            let (left, right) = (
+                                rects[0].origin.x.0,
+                                rects[0].origin.x.0 + rects[0].size.width.0,
+                            );
+                            let (from, to) = (caret(a), caret(b));
+                            if spacing > 0.0 {
+                                // CoreText's caret is in the middle of the
+                                // letter spacing: the parts meet instead.
+                                if b < length {
+                                    engine.range_rects(&layout, b..length, &mut rects);
+                                    let next = rects[1].origin.x.0;
+                                    assert!((right - next).abs() < 0.05, "{what}: {right}, {next}");
+                                } else {
+                                    let line = engine.lines(&layout)[0].width.0;
+                                    assert!(right <= line + 0.05, "{what}: {right} of {line}");
+                                }
+                                continue;
+                            }
+                            assert!(
+                                (left - from).abs() < 0.05 && (right - to).abs() < 0.05,
+                                "{what}: {left}..{right}, not {from}..{to}"
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 }
