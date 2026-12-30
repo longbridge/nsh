@@ -39,7 +39,9 @@ link-gates = ["nsh-core/shader-gate"]
 
 # The native WebSocket client (tokio-tungstenite, rustls). Without it
 # `connect` of `websocket` rejects with ERR_FEATURE_UNAVAILABLE_ON_PLATFORM.
-websocket = ["nsh-core/websocket", "nsh-js?/websocket"]
+# `nsh-js` follows `nsh-core`'s feature (`__if_websocket!`): naming it here,
+# weakly too, would lock the JS engine for apps without JS.
+websocket = ["nsh-core/websocket"]
 # App self-updates (`nsh/updater`). Without it a check finds no update.
 updater = ["nsh-core/updater"]
 

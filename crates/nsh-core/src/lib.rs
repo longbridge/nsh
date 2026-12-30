@@ -110,6 +110,35 @@ macro_rules! __require_svg {
     };
 }
 
+/// The first block's items in a build with the native WebSocket client (the
+/// feature `websocket`, off the web), else the second's. `nsh-js` follows
+/// this crate's feature with it: were it a feature of its own, `nsh-engine`'s
+/// `websocket` would have to name `nsh-js?/websocket`, and Cargo resolves and
+/// locks a crate named so even for an app without JS (#9079).
+#[doc(hidden)]
+#[macro_export]
+#[cfg(all(not(target_arch = "wasm32"), feature = "websocket"))]
+macro_rules! __if_websocket {
+    ({ $($yes:tt)* } else { $($no:tt)* }) => { $($yes)* };
+}
+#[doc(hidden)]
+#[macro_export]
+#[cfg(not(all(not(target_arch = "wasm32"), feature = "websocket")))]
+macro_rules! __if_websocket {
+    ({ $($yes:tt)* } else { $($no:tt)* }) => { $($no)* };
+}
+
+/// The native WebSocket client's crates, for `nsh-js`'s global `WebSocket`
+/// ([`__if_websocket!`]).
+#[doc(hidden)]
+#[cfg(all(not(target_arch = "wasm32"), feature = "websocket"))]
+pub mod __websocket {
+    pub use futures_util;
+    pub use rustls;
+    pub use rustls_platform_verifier;
+    pub use tokio_tungstenite;
+}
+
 /// Declares thread-local statics as std's `thread_local!` does; on Android
 /// they share one OS key (`pooled_tls`). NSH's crates that an Android app
 /// links declare every thread-local with it.

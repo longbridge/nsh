@@ -485,12 +485,13 @@ pub mod gates {
         modules.crypto_init = Some(std::hint::black_box(super::init_crypto as InitFn));
     }
 
-    /// Enables the native global `WebSocket` transport (called from
-    /// `nsh_have_feature_websocket`).
-    #[cfg(all(not(target_arch = "wasm32"), feature = "websocket"))]
-    pub fn enable_websocket() {
-        super::websocket::enable_native();
-    }
+    nsh_core::__if_websocket!({
+        /// Enables the native global `WebSocket` transport (called from
+        /// `nsh_have_feature_websocket`).
+        pub fn enable_websocket() {
+            super::websocket::enable_native();
+        }
+    } else {});
 
     #[cfg(feature = "zlib")]
     fn load_zlib_real<'js>(cx: Ctx<'js>, name: &str) -> Result<Module<'js>> {
