@@ -55,7 +55,7 @@ use std::{
     sync::Arc,
 };
 
-use gtk4::{self as gtk, cairo, gdk, glib, graphene, prelude::*};
+use gtk4::{self as gtk, cairo, gdk, glib, graphene, gsk, prelude::*};
 use nsh_core::{
     Color,
     animation::AnimationValue,
@@ -135,10 +135,6 @@ pub(crate) struct CanvasState {
     dirty_tiles: RefCell<DirtyTiles>,
     /// Out of sight with something to draw ([`reveal`]).
     hidden: Cell<bool>,
-    /// Last sub-pixel offset applied to multi-tile rendering ([`reveal`]).
-    tile_offset: Cell<(f32, f32)>,
-    /// Whether this canvas is registered in [`TILED`].
-    tiled_tracked: Cell<bool>,
     /// Finds what animated slots paint, and the slots that changed (reused).
     scan: DamageScan,
     changed: Vec<u16>,
@@ -160,12 +156,38 @@ impl Default for CanvasState {
             dirty: Cell::new(Damage::All),
             dirty_tiles: RefCell::default(),
             hidden: Cell::new(false),
-            tile_offset: Cell::new((0.0, 0.0)),
-            tiled_tracked: Cell::new(false),
             scan: DamageScan::default(),
             changed: Vec::new(),
         }
     }
+}
+
+/// How a [`Raster`]'s pixels are handed to GSK in [`draw`].
+///
+/// Adjacent `GskTextureNode` tiles antialias their shared edges under
+/// `SOURCE_OVER` whenever a canvas lands on fractional device pixels
+/// (fractional display scales, CSD window shadows, sliding parents), leaking
+/// ~20–25% of the backdrop as a 1 px seam. Presenting a single texture
+/// (built directly for static drawings, or joined from the animated tile
+/// grid once per dirty frame at integer device coordinates) eliminates
+/// interior edges at every position, scale and transform.
+enum Presented {
+    /// Touching tiles of an animated raster, not yet joined for the current
+    /// pixels (or dropped on [`unrealize`]).
+    Pending,
+    /// Nothing painted.
+    Empty,
+    /// One texture covering `bounds` (in view points). `gpu` is true when
+    /// the texture came from a GPU [`gsk::Renderer::render_texture`] and must
+    /// be dropped on [`unrealize`].
+    Single {
+        texture: gdk::Texture,
+        bounds: graphene::Rect,
+        gpu: bool,
+    },
+    /// Multiple non-touching tiles: draw [`Raster::tiles`] directly without
+    /// joining (no shared edge, no seam, no extra texture).
+    Disjoint,
 }
 
 /// A canvas' pixels: the surface it is drawn into, at the display's scale,
@@ -173,35 +195,41 @@ impl Default for CanvasState {
 struct Raster {
     surface: cairo::ImageSurface,
     scale: f64,
-    /// The surface's pixels in tiles of [`TILE`] pixels, row by row: a
-    /// partial redraw makes the textures of the tiles it touches again,
-    /// and GSK keeps the others on the GPU. A tile with no painted pixel
-    /// has no texture.
+    /// For animated canvases (`split < ops.len()`), the surface's pixels in
+    /// tiles of [`TILE`] pixels, row by row: a partial redraw makes only the
+    /// touched tiles' textures again, and GSK keeps the others on the GPU. A
+    /// tile with no painted pixel has no texture. Empty for static drawings,
+    /// whose single texture lives in `presented`.
     tiles: Vec<Option<gdk::Texture>>,
+    /// What [`draw`] appends to the snapshot.
+    presented: Presented,
     /// What the operations before the first one reading a slot painted,
     /// when some do and some do not.
     prefix: Option<cairo::ImageSurface>,
 }
 
+/// Drops any GPU-joined canvas texture bound to the window's renderer before
+/// the widget unrealizes. The CPU tile textures stay intact and are joined
+/// again on the next draw.
+pub(crate) fn unrealize(view: &NshView) {
+    let state = view.state();
+    let Some(canvas) = state.canvas.as_ref() else {
+        return;
+    };
+    if let Some(raster) = canvas.raster.borrow_mut().as_mut()
+        && matches!(raster.presented, Presented::Single { gpu: true, .. })
+    {
+        raster.presented = Presented::Pending;
+    }
+}
+
 thread_local! {
     /// Canvases out of sight with something to draw ([`reveal`]).
     static HIDDEN: RefCell<Vec<glib::WeakRef<NshView>>> = RefCell::default();
-    /// Multi-tile canvases whose device-pixel alignment must stay current when
-    /// an ancestor moves without redrawing the canvas ([`reveal`]).
-    static TILED: RefCell<Vec<glib::WeakRef<NshView>>> = RefCell::default();
 }
 
-/// Registers `view` in [`TILED`] so [`reveal`] updates its tile alignment if
-/// an ancestor moves without redrawing the canvas.
-fn track_tiled(view: &NshView, canvas: &CanvasState) {
-    if canvas.tiled_tracked.replace(true) {
-        return;
-    }
-    TILED.with(|t| t.borrow_mut().push(view.downgrade()));
-}
-
-/// Draws the canvases that came into sight and re-aligns multi-tile canvases
-/// whose ancestor moved (called every frame, after layout).
+/// Draws the canvases that came into sight (called every frame, after
+/// layout): those still out of sight wait.
 pub(crate) fn reveal() {
     let shown: Vec<NshView> = HIDDEN.with(|h| {
         let mut shown = Vec::new();
@@ -223,49 +251,6 @@ pub(crate) fn reveal() {
             c.hidden.set(false);
         }
         view.changed();
-    }
-
-    let moved: Vec<NshView> = TILED.with(|t| {
-        let mut moved = Vec::new();
-        t.borrow_mut().retain(|weak| {
-            let Some(view) = weak.upgrade() else {
-                return false;
-            };
-            let state = view.state();
-            let Some(c) = state.canvas.as_ref() else {
-                return false;
-            };
-            let scale = c
-                .raster
-                .borrow()
-                .as_ref()
-                .filter(|r| r.tiles.len() > 1)
-                .map(|r| r.scale as f32)
-                .or_else(|| {
-                    c.panned
-                        .borrow()
-                        .as_ref()
-                        .filter(|p| p.tiles.len() > 1)
-                        .map(|p| p.scale as f32)
-                });
-            let Some(scale) = scale else {
-                c.tiled_tracked.set(false);
-                return false;
-            };
-            if !view.is_mapped() {
-                return true;
-            }
-            let next = tile_origin_offset(&view, scale);
-            if next != c.tile_offset.get() {
-                c.tile_offset.set(next);
-                moved.push(view.clone());
-            }
-            true
-        });
-        moved
-    });
-    for view in moved {
-        view.queue_draw();
     }
 }
 
@@ -615,8 +600,7 @@ pub(crate) fn draw(snapshot: &gtk::Snapshot, view: &NshView, state: &ViewState, 
         (h as f64 * scale).ceil() as i32,
     );
     if let Some(pan) = canvas.pan {
-        let (visible, offset) = in_sight_with_offset(view, scale as f32);
-        if !visible {
+        if !in_sight(view) {
             hide(view, canvas);
             return;
         }
@@ -630,7 +614,6 @@ pub(crate) fn draw(snapshot: &gtk::Snapshot, view: &NshView, state: &ViewState, 
             (w, h),
             (pw, ph),
             scale,
-            offset,
         );
         if let Some(started) = started {
             crate::fps::rasterized(started.elapsed());
@@ -648,8 +631,8 @@ pub(crate) fn draw(snapshot: &gtk::Snapshot, view: &NshView, state: &ViewState, 
         hide(view, canvas);
         // What it showed until now stays: a canvas misjudged out of sight
         // for a frame shows its last pixels, not nothing, until revealed.
-        if let Some(raster) = &*raster {
-            append_raster(snapshot, view, canvas, raster);
+        if let Some(raster) = raster.as_mut() {
+            append_raster(snapshot, view, raster);
         }
         return;
     }
@@ -680,164 +663,187 @@ pub(crate) fn draw(snapshot: &gtk::Snapshot, view: &NshView, state: &ViewState, 
             }
         }
     }
-    if let Some(raster) = &*raster {
-        append_raster(snapshot, view, canvas, raster);
+    if let Some(raster) = raster.as_mut() {
+        append_raster(snapshot, view, raster);
     }
 }
 
-/// Appends `raster` to `snapshot`. Single-tile canvases skip tree walks and
-/// extra transform nodes completely; multi-tile canvases align to whole device
-/// pixels in the native surface and register in [`TILED`] so parent moves keep
-/// the alignment current.
-fn append_raster(snapshot: &gtk::Snapshot, view: &NshView, canvas: &CanvasState, raster: &Raster) {
-    if raster.tiles.len() <= 1 {
-        canvas.tile_offset.set((0.0, 0.0));
-        if let Some(texture) = raster.tiles.first().and_then(Option::as_ref) {
+/// Maximum joined texture side (device pixels) for GPU-side
+/// [`gsk::Renderer::render_texture`]; larger surfaces fall back to a
+/// [`gdk::MemoryTexture`], which GSK slices to hardware limits automatically.
+const MAX_GPU_JOIN: i32 = 8192;
+
+/// Appends `raster` to `snapshot` without interior tile seams.
+fn append_raster(snapshot: &gtk::Snapshot, view: &NshView, raster: &mut Raster) {
+    if matches!(raster.presented, Presented::Pending) {
+        raster.presented = join_raster(view, raster);
+    }
+    match &raster.presented {
+        Presented::Empty | Presented::Pending => {}
+        Presented::Single {
+            texture, bounds, ..
+        } => snapshot.append_texture(texture, bounds),
+        Presented::Disjoint => {
             let s = raster.scale as f32;
-            snapshot.append_texture(
+            let size = (raster.surface.width(), raster.surface.height());
+            for (texture, area) in raster.tiles.iter().zip(tiles(size)) {
+                let Some(texture) = texture else { continue };
+                let [x, y, w, h] = area.map(|v| v as f32 / s);
+                snapshot.append_texture(texture, &graphene::Rect::new(x, y, w, h));
+            }
+        }
+    }
+}
+
+/// Joins touching tiles of an animated `raster` into one texture covering
+/// their tight bounding box in device pixels.
+///
+/// On a GPU renderer (`!CairoRenderer`) within [`MAX_GPU_JOIN`], tiles are
+/// composited at exact integer device coordinates with `render_texture` so
+/// untouched tiles stay cached on the GPU and only dirty tiles upload.
+/// Otherwise (software Cairo renderer, oversized canvas, or unrealized test
+/// widget), one [`gdk::MemoryTexture`] is copied directly from
+/// `raster.surface`.
+fn join_raster(view: &NshView, raster: &mut Raster) -> Presented {
+    let size = (raster.surface.width(), raster.surface.height());
+    let mut bx0 = i32::MAX;
+    let mut by0 = i32::MAX;
+    let mut bx1 = 0;
+    let mut by1 = 0;
+    for (texture, [x, y, w, h]) in raster.tiles.iter().zip(tiles(size)) {
+        if texture.is_some() {
+            bx0 = bx0.min(x);
+            by0 = by0.min(y);
+            bx1 = bx1.max(x + w);
+            by1 = by1.max(y + h);
+        }
+    }
+    if bx0 >= bx1 || by0 >= by1 {
+        return Presented::Empty;
+    }
+    // Keep a 1 px transparent apron when trimming inside the surface so
+    // bilinear filtering under rotation/fractional scales samples transparent
+    // pixels at the outer edge instead of clamping to painted content.
+    let bx0 = (bx0 - 1).max(0);
+    let by0 = (by0 - 1).max(0);
+    let bx1 = (bx1 + 1).min(size.0);
+    let by1 = (by1 + 1).min(size.1);
+    let (bw, bh) = (bx1 - bx0, by1 - by0);
+    let s = raster.scale as f32;
+    let bounds = graphene::Rect::new(bx0 as f32 / s, by0 as f32 / s, bw as f32 / s, bh as f32 / s);
+    if bw <= MAX_GPU_JOIN
+        && bh <= MAX_GPU_JOIN
+        && let Some(renderer) = view.native().and_then(|n| n.renderer())
+        && !renderer.is::<gsk::CairoRenderer>()
+    {
+        let snap = gtk::Snapshot::new();
+        for (texture, [x, y, w, h]) in raster.tiles.iter().zip(tiles(size)) {
+            let Some(texture) = texture else { continue };
+            snap.append_texture(
                 texture,
-                &graphene::Rect::new(
-                    0.0,
-                    0.0,
-                    raster.surface.width() as f32 / s,
-                    raster.surface.height() as f32 / s,
-                ),
+                &graphene::Rect::new((x - bx0) as f32, (y - by0) as f32, w as f32, h as f32),
             );
         }
-        return;
+        if let Some(node) = snap.to_node() {
+            let texture = renderer.render_texture(
+                &node,
+                Some(&graphene::Rect::new(0.0, 0.0, bw as f32, bh as f32)),
+            );
+            return Presented::Single {
+                texture,
+                bounds,
+                gpu: true,
+            };
+        }
     }
-    track_tiled(view, canvas);
-    let offset = tile_origin_offset(view, raster.scale as f32);
-    canvas.tile_offset.set(offset);
-    append_tiles(snapshot, raster, offset);
-}
-
-/// Checks visibility and computes the device-pixel alignment offset in one
-/// walk up the widget tree (used by panned canvases to avoid walking twice).
-fn in_sight_with_offset(view: &NshView, scale: f32) -> (bool, (f32, f32)) {
-    let mut b = graphene::Rect::new(0.0, 0.0, view.width() as f32, view.height() as f32);
-    let mut at: gtk::Widget = view.clone().upcast();
-    let mut ox = 0.0_f32;
-    let mut oy = 0.0_f32;
-    let mut pure_translate = true;
-    while let Some(ancestor) = at.parent() {
-        let Some(m) = at.compute_transform(&ancestor) else {
-            return (true, (0.0, 0.0));
-        };
-        if pure_translate {
-            pure_translate = m.is_2d()
-                && m.value(0, 0) == 1.0
-                && m.value(1, 1) == 1.0
-                && m.value(0, 1) == 0.0
-                && m.value(1, 0) == 0.0;
-            if pure_translate {
-                ox += m.value(3, 0);
-                oy += m.value(3, 1);
+    raster.surface.flush();
+    match raster.surface.data() {
+        Ok(data) => {
+            let stride = data.len() / size.1.max(1) as usize;
+            let texture = memory_texture(&data, stride, [bx0, by0, bw, bh]);
+            Presented::Single {
+                texture,
+                bounds,
+                gpu: false,
             }
         }
-        b = m.transform_bounds(&b);
-        let below = std::mem::replace(&mut at, ancestor);
-        if let Some(a) = at.downcast_ref::<NshView>() {
-            let (clips, content_scale) = {
-                let s = a.state();
-                (s.clips(), s.content_scale())
+        Err(_) => Presented::Disjoint,
+    }
+}
+
+/// Classifies an animated raster's tile grid: empty, single non-empty tile,
+/// disjoint non-touching tiles, or touching tiles needing a join.
+fn classify_tiles(
+    tiles_vec: &[Option<gdk::Texture>],
+    (pw, ph): (i32, i32),
+    scale: f64,
+) -> Presented {
+    let cols = ((pw + TILE - 1) / TILE).max(0) as usize;
+    let rows = ((ph + TILE - 1) / TILE).max(0) as usize;
+    let mut count = 0usize;
+    let mut single: Option<(gdk::Texture, [i32; 4])> = None;
+    let mut touching = false;
+    for r in 0..rows {
+        for c in 0..cols {
+            let Some(tex) = tiles_vec.get(r * cols + c).and_then(Option::as_ref) else {
+                continue;
             };
-            if let Some((k, o)) = content_scale {
-                pure_translate = false;
-                b = graphene::Rect::new(
-                    o.x.0 + k * b.x(),
-                    o.y.0 + k * b.y(),
-                    k * b.width(),
-                    k * b.height(),
-                );
-            }
-            let root = at.parent().is_none_or(|p| !p.is::<NshView>());
-            if root || clips {
-                let (w, h) = (a.width() as f32, a.height() as f32);
-                if b.x() >= w || b.y() >= h || b.x() + b.width() <= 0.0 || b.y() + b.height() <= 0.0
+            count += 1;
+            if count == 1 {
+                let (x, y) = (c as i32 * TILE, r as i32 * TILE);
+                single = Some((tex.clone(), [x, y, TILE.min(pw - x), TILE.min(ph - y)]));
+            } else if !touching {
+                let has = |rr: usize, cc: usize| {
+                    tiles_vec.get(rr * cols + cc).is_some_and(Option::is_some)
+                };
+                if (c > 0 && has(r, c - 1))
+                    || (r > 0
+                        && (has(r - 1, c)
+                            || (c > 0 && has(r - 1, c - 1))
+                            || (c + 1 < cols && has(r - 1, c + 1))))
                 {
-                    let visible = root && crate::popup::any_open() && crate::popup::shows(&below);
-                    return (visible, (0.0, 0.0));
+                    touching = true;
                 }
             }
         }
-        if at.is::<gtk::Native>() {
-            if pure_translate {
-                let (tx, ty) = at
-                    .downcast_ref::<gtk::Native>()
-                    .unwrap()
-                    .surface_transform();
-                return (true, snap_offset((ox + tx as f32, oy + ty as f32), scale));
+    }
+    match count {
+        0 => Presented::Empty,
+        1 => {
+            let (texture, [x, y, w, h]) = single.unwrap();
+            let s = scale as f32;
+            Presented::Single {
+                texture,
+                bounds: graphene::Rect::new(x as f32 / s, y as f32 / s, w as f32 / s, h as f32 / s),
+                gpu: false,
             }
-            return (true, (0.0, 0.0));
         }
+        _ if !touching => Presented::Disjoint,
+        _ => Presented::Pending,
     }
-    (true, (0.0, 0.0))
 }
 
-/// Sub-pixel offset (in points) that aligns `view`'s origin to the nearest
-/// device pixel in its native surface (including `native.surface_transform()`,
-/// the room GTK reserves for CSD window shadows) so adjacent 256 px canvas
-/// tiles abut on whole device pixels and do not leave Porter-Duff antialiasing
-/// seams at fractional scales or fractional widget origins.
-fn tile_origin_offset(view: &NshView, scale: f32) -> (f32, f32) {
-    let Some(native) = view.native() else {
-        return (0.0, 0.0);
+/// Tightest full-width row band `[0, y0, pw, y1 - y0]` containing any
+/// non-zero byte (premultiplied ARGB32), or `None` when the surface is
+/// completely transparent. Keeping `x = 0, w = pw` preserves the
+/// single-`memcpy` fast path in [`memory_texture`].
+fn non_empty_rows(data: &[u8], stride: usize, pw: i32, ph: i32) -> Option<[i32; 4]> {
+    if pw <= 0 || ph <= 0 {
+        return None;
+    }
+    let row_bytes = pw as usize * 4;
+    let has_pixels = |y: usize| {
+        let start = y * stride;
+        data[start..start + row_bytes].iter().any(|&b| b != 0)
     };
-    let Some(m) = view.compute_transform(&native) else {
-        return (0.0, 0.0);
-    };
-    let pure_translate = m.is_2d()
-        && m.value(0, 0) == 1.0
-        && m.value(1, 1) == 1.0
-        && m.value(0, 1) == 0.0
-        && m.value(1, 0) == 0.0;
-    if !pure_translate {
-        return (0.0, 0.0);
-    }
-    let (tx, ty) = native.surface_transform();
-    snap_offset(
-        (m.value(3, 0) + tx as f32, m.value(3, 1) + ty as f32),
-        scale,
-    )
-}
-
-fn snap_offset((ox, oy): (f32, f32), scale: f32) -> (f32, f32) {
-    let s = scale.max(1.0);
-    let dx = (ox * s).round() / s - ox;
-    let dy = (oy * s).round() / s - oy;
-    (
-        if dx.abs() < 1e-4 { 0.0 } else { dx },
-        if dy.abs() < 1e-4 { 0.0 } else { dy },
-    )
-}
-
-/// Appends `raster`'s tiles at the size it was drawn at, aligned to whole
-/// device pixels via `offset`.
-fn append_tiles(snapshot: &gtk::Snapshot, raster: &Raster, (dx, dy): (f32, f32)) {
-    let s = raster.scale as f32;
-    let size = (raster.surface.width(), raster.surface.height());
-    if dx == 0.0 && dy == 0.0 && s == 1.0 {
-        for (texture, area) in raster.tiles.iter().zip(tiles(size)) {
-            let Some(texture) = texture else { continue };
-            let [x, y, w, h] = area.map(|v| v as f32);
-            snapshot.append_texture(texture, &graphene::Rect::new(x, y, w, h));
-        }
-        return;
-    }
-    snapshot.save();
-    if dx != 0.0 || dy != 0.0 {
-        snapshot.translate(&graphene::Point::new(dx, dy));
-    }
-    if s != 1.0 {
-        snapshot.scale(1.0 / s, 1.0 / s);
-    }
-    for (texture, area) in raster.tiles.iter().zip(tiles(size)) {
-        let Some(texture) = texture else { continue };
-        let [x, y, w, h] = area.map(|v| v as f32);
-        snapshot.append_texture(texture, &graphene::Rect::new(x, y, w, h));
-    }
-    snapshot.restore();
+    let y0 = (0..ph as usize).find(|&y| has_pixels(y))?;
+    let y1 = (y0..ph as usize).rev().find(|&y| has_pixels(y)).unwrap() + 1;
+    // Keep a 1 px transparent apron when trimming inside the surface so
+    // bilinear filtering under rotation/fractional scales samples transparent
+    // pixels at the outer edge instead of clamping to painted content.
+    let y0 = y0.saturating_sub(1);
+    let y1 = (y1 + 1).min(ph as usize);
+    Some([0, y0 as i32, pw, (y1 - y0) as i32])
 }
 
 /// Puts canvas `view`, out of sight with something to draw, in [`HIDDEN`]
@@ -988,24 +994,47 @@ fn rasterize(
     };
     let data = surface.data().map_err(|e| e.to_string())?;
     let stride = data.len() / ph.max(1) as usize;
-    let mut old = kept.unwrap_or_default().into_iter();
-    let tiles = tiles((pw, ph))
-        .map(|[x, y, w, h]| {
-            let touched = redrawn
-                .iter()
-                .any(|&[x0, y0, x1, y1]| x < x1 && x + w > x0 && y < y1 && y + h > y0);
-            match old.next() {
-                Some(texture) if !touched => texture,
-                _ => (!transparent(&data, stride, [x, y, w, h]))
-                    .then(|| memory_texture(&data, stride, [x, y, w, h])),
+    let (tiles, presented) = if canvas.split < ops.len() {
+        let mut old = kept.unwrap_or_default().into_iter();
+        let tiles: Vec<Option<gdk::Texture>> = tiles((pw, ph))
+            .map(|[x, y, w, h]| {
+                let touched = redrawn
+                    .iter()
+                    .any(|&[x0, y0, x1, y1]| x < x1 && x + w > x0 && y < y1 && y + h > y0);
+                match old.next() {
+                    Some(texture) if !touched => texture,
+                    _ => (!transparent(&data, stride, [x, y, w, h]))
+                        .then(|| memory_texture(&data, stride, [x, y, w, h])),
+                }
+            })
+            .collect();
+        let presented = classify_tiles(&tiles, (pw, ph), scale);
+        (tiles, presented)
+    } else {
+        let presented = match non_empty_rows(&data, stride, pw, ph) {
+            Some(area) => {
+                let s = scale as f32;
+                Presented::Single {
+                    texture: memory_texture(&data, stride, area),
+                    bounds: graphene::Rect::new(
+                        area[0] as f32 / s,
+                        area[1] as f32 / s,
+                        area[2] as f32 / s,
+                        area[3] as f32 / s,
+                    ),
+                    gpu: false,
+                }
             }
-        })
-        .collect();
+            None => Presented::Empty,
+        };
+        (Vec::new(), presented)
+    };
     drop(data);
     Ok(Raster {
         surface,
         scale,
         tiles,
+        presented,
         prefix,
     })
 }
@@ -1029,7 +1058,9 @@ struct Panned {
     /// The pixels drawn at `at` (x0, y0, x1, y1): all of the surface, or
     /// only the view's part after a frame that drew it again (a zoom).
     valid: [i32; 4],
-    tiles: Vec<gdk::Texture>,
+    /// Single texture covering `valid` (`[x, y, w, h]` in surface pixels) so
+    /// panning never exposes tile seams at fractional positions or scales.
+    texture: Option<(gdk::Texture, [i32; 4])>,
     /// Strips being replayed on a worker thread for a re-centering
     /// ([`Recentre`]).
     pending: Option<Recentre>,
@@ -1067,7 +1098,6 @@ fn draw_panned(
     (w, h): (f32, f32),
     (pw, ph): (i32, i32),
     scale: f64,
-    (dx, dy): (f32, f32),
 ) -> Result<(), String> {
     let CanvasOp::Translate(x, y) = drawing.ops[pan] else {
         return Err("a pan that is not a translate".into());
@@ -1106,7 +1136,7 @@ fn draw_panned(
             Some([px(m), px(m), px(pw), px(ph)]),
         )?;
         *panned = Some(Panned {
-            tiles: Vec::new(),
+            texture: None,
             surface,
             spare: None,
             scale,
@@ -1140,7 +1170,7 @@ fn draw_panned(
         p.spare = Some(std::mem::replace(&mut p.surface, target));
         p.at = r.at;
         p.valid = [0, 0, sw, sh];
-        p.tiles.clear();
+        p.texture = None;
         shift = (
             ((now.0 - p.at.0) * scale).round() as i32,
             ((now.1 - p.at.1) * scale).round() as i32,
@@ -1229,48 +1259,33 @@ fn draw_panned(
         p.spare = Some(std::mem::replace(&mut p.surface, target));
         p.at = at;
         p.valid = [0, 0, sw, sh];
-        p.tiles.clear();
+        p.texture = None;
         shift = (0, 0);
     }
-    if p.tiles.is_empty() {
+    if p.texture.is_none() {
         p.surface.flush();
         let data = p.surface.data().map_err(|e| e.to_string())?;
         let stride = data.len() / sh.max(1) as usize;
-        p.tiles = tiles((sw, sh))
-            .map(|area| memory_texture(&data, stride, area))
-            .collect();
-    }
-    let s = scale as f32;
-    if p.tiles.len() > 1 {
-        track_tiled(widget, canvas);
-        canvas.tile_offset.set((dx, dy));
-    } else {
-        canvas.tile_offset.set((0.0, 0.0));
-    }
-    let (ox, oy) = ((shift.0 - m) as f32, (shift.1 - m) as f32);
-    snapshot.push_clip(&graphene::Rect::new(0.0, 0.0, w, h));
-    let transformed = dx != 0.0 || dy != 0.0 || s != 1.0;
-    if transformed {
-        snapshot.save();
-        if dx != 0.0 || dy != 0.0 {
-            snapshot.translate(&graphene::Point::new(dx, dy));
-        }
-        if s != 1.0 {
-            snapshot.scale(1.0 / s, 1.0 / s);
+        let area = [
+            p.valid[0],
+            p.valid[1],
+            p.valid[2] - p.valid[0],
+            p.valid[3] - p.valid[1],
+        ];
+        if area[2] > 0 && area[3] > 0 {
+            p.texture = Some((memory_texture(&data, stride, area), area));
         }
     }
-    for (texture, area) in p.tiles.iter().zip(tiles((sw, sh))) {
-        let [x, y, tw, th] = area.map(|v| v as f32);
-        let (x, y) = (x + ox, y + oy);
-        if x / s >= w || y / s >= h || (x + tw) / s <= 0.0 || (y + th) / s <= 0.0 {
-            continue;
-        }
-        snapshot.append_texture(texture, &graphene::Rect::new(x, y, tw, th));
+    if let Some((texture, [ax, ay, aw, ah])) = &p.texture {
+        let s = scale as f32;
+        let (ox, oy) = ((shift.0 - m + ax) as f32 / s, (shift.1 - m + ay) as f32 / s);
+        snapshot.push_clip(&graphene::Rect::new(0.0, 0.0, w, h));
+        snapshot.append_texture(
+            texture,
+            &graphene::Rect::new(ox, oy, *aw as f32 / s, *ah as f32 / s),
+        );
+        snapshot.pop();
     }
-    if transformed {
-        snapshot.restore();
-    }
-    snapshot.pop();
     Ok(())
 }
 
@@ -3443,115 +3458,257 @@ mod tests {
     }
 
     #[test]
-    fn append_tiles_have_no_seam_at_fractional_scales() {
-        use gtk4::gsk;
+    fn canvas_has_no_seams_at_fractional_scales_and_transforms() {
+        use nsh_core::{MountItem, ROOT_ID, ViewKind};
+
         crate::gtk_test::run(|| {
-            let window = gtk::Window::new();
-            window.set_default_size(400, 400);
-            window.present();
-            assert!(crate::gtk_test::wait_until(|| window.surface().is_some()));
-            let surface = window.surface().unwrap();
+            let surface = crate::gtk_test::surface();
+            surface.root.state_mut().frame = crate::gtk_test::frame(0.0, 0.0, 400.0, 400.0);
+            let canvas_id = 9100;
+            crate::gtk_test::apply(
+                &surface,
+                &[
+                    MountItem::Create {
+                        id: canvas_id,
+                        kind: ViewKind::Canvas,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: canvas_id,
+                        before: None,
+                    },
+                    MountItem::Frame {
+                        id: canvas_id,
+                        frame: crate::gtk_test::frame(0.0, 0.0, 400.0, 400.0),
+                    },
+                ],
+            );
+            let view = crate::gtk_test::view(&surface, canvas_id);
+            let window = crate::gtk_test::show(&surface);
+            assert!(crate::gtk_test::wait_until(|| view.is_mapped()
+                && view.width() > 0
+                && window.surface().is_some()));
+            let gdk_surface = window.surface().unwrap();
 
             let mut renderers: Vec<gsk::Renderer> = Vec::new();
             let cairo = gsk::CairoRenderer::new().upcast::<gsk::Renderer>();
-            cairo.realize(Some(&surface)).expect("cairo renderer");
+            cairo.realize(Some(&gdk_surface)).expect("cairo renderer");
             renderers.push(cairo);
-            let ngl = gsk::NglRenderer::new().upcast::<gsk::Renderer>();
-            if ngl.realize(Some(&surface)).is_ok() {
-                renderers.push(ngl);
-            }
-            if let Some(default_r) = gsk::Renderer::for_surface(&surface) {
+            if let Some(default_r) = gsk::Renderer::for_surface(&gdk_surface) {
                 renderers.push(default_r);
             }
 
-            // Transparent canvas with an opaque light-gray bar crossing x=256px and y=256px.
             let c = Num::Const;
-            let drawing = Arc::new(Drawing {
+            // Three patterns crossing x = 256 px and y = 256 px: opaque fill,
+            // 50% translucent fill, and antialiased diagonal/horizontal strokes.
+            let static_patterns: Vec<(&str, Arc<Drawing>)> = vec![
+                (
+                    "static-opaque",
+                    Arc::new(Drawing {
+                        ops: vec![
+                            CanvasOp::FillStyle(Paint::Color(Color(0xe6e4e0ff))),
+                            CanvasOp::FillRect([c(20.0), c(20.0), c(360.0), c(360.0)]),
+                        ],
+                        ..Drawing::default()
+                    }),
+                ),
+                (
+                    "static-alpha50",
+                    Arc::new(Drawing {
+                        ops: vec![
+                            CanvasOp::FillStyle(Paint::Color(Color(0xe6e4e080))),
+                            CanvasOp::FillRect([c(20.0), c(20.0), c(360.0), c(360.0)]),
+                        ],
+                        ..Drawing::default()
+                    }),
+                ),
+                (
+                    "static-stroke",
+                    Arc::new(Drawing {
+                        ops: vec![
+                            CanvasOp::StrokeStyle(Paint::Color(Color(0xe6e4e0ff))),
+                            CanvasOp::LineWidth(c(12.0)),
+                            CanvasOp::BeginPath,
+                            CanvasOp::Path(PathOp::MoveTo(c(20.0), c(20.0))),
+                            CanvasOp::Path(PathOp::LineTo(c(380.0), c(380.0))),
+                            CanvasOp::Path(PathOp::MoveTo(c(20.0), c(200.0))),
+                            CanvasOp::Path(PathOp::LineTo(c(380.0), c(200.0))),
+                            CanvasOp::Stroke(None),
+                        ],
+                        ..Drawing::default()
+                    }),
+                ),
+            ];
+
+            // Animated multi-tile drawing (keeps 256 px tiles and joins them).
+            let animated_drawing = Arc::new(Drawing {
                 ops: vec![
+                    CanvasOp::FillStyle(Paint::Color(Color(0xe6e4e080))),
+                    CanvasOp::FillRect([c(20.0), c(20.0), c(360.0), c(360.0)]),
+                    CanvasOp::FillStyle(Paint::Color(Color(0xe6e4e0ff))),
+                    CanvasOp::FillRect([c(20.0), c(120.0), c(360.0), c(160.0)]),
+                    CanvasOp::FillStyle(Paint::Color(Color(0xff4040ff))),
+                    CanvasOp::BeginPath,
+                    CanvasOp::Path(PathOp::Arc {
+                        x: c(60.0),
+                        y: c(60.0),
+                        radius: Num::Slot(0),
+                        start: c(0.0),
+                        end: c(TAU as f32),
+                        ccw: false,
+                    }),
+                    CanvasOp::Fill(None, FillRule::NonZero),
+                ],
+                ..Drawing::default()
+            });
+
+            // Panned drawing crossing tile boundaries.
+            let panned_drawing = Arc::new(Drawing {
+                ops: vec![
+                    CanvasOp::Translate(Num::Slot(0), Num::Slot(1)),
                     CanvasOp::FillStyle(Paint::Color(Color(0xe6e4e0ff))),
                     CanvasOp::FillRect([c(20.0), c(20.0), c(360.0), c(360.0)]),
                 ],
                 ..Drawing::default()
             });
 
+            let download = |renderer: &gsk::Renderer, snap: gtk::Snapshot, bw: f32, bh: f32| {
+                let tex = renderer.render_texture(
+                    snap.to_node().unwrap(),
+                    Some(&graphene::Rect::new(0.0, 0.0, bw, bh)),
+                );
+                let mut dl = gdk::TextureDownloader::new(&tex);
+                dl.set_format(gdk::MemoryFormat::R8g8b8a8Premultiplied);
+                let (bytes, _) = dl.download_bytes();
+                bytes.to_vec()
+            };
+
             let mut failures = Vec::new();
             for scale in [
                 1.0_f64, 1.1, 1.15, 1.2, 1.25, 1.3333334, 1.5, 1.6, 1.75, 2.0,
             ] {
+                let s = scale as f32;
                 let (pw, ph) = ((400.0 * scale).ceil() as i32, (400.0 * scale).ceil() as i32);
-                let canvas = CanvasState::default();
-                let raster = rasterize(
-                    &canvas,
-                    &drawing,
-                    None,
-                    Damage::All,
-                    &DirtyTiles::default(),
-                    (pw, ph),
-                    scale,
-                )
-                .unwrap();
 
-                for renderer in &renderers {
-                    for (label, ox_pt, oy_pt) in [
-                        ("snapped(0,0)", 0.0_f32, 0.0_f32),
-                        (
-                            "snapped(0,45)",
-                            crate::view::snap(0.0, scale as f32),
-                            crate::view::snap(45.0, scale as f32),
-                        ),
-                        ("unsnapped(0,45)", 0.0_f32, 45.0_f32),
-                        ("unsnapped(13.3,7.7)", 13.3_f32, 7.7_f32),
-                    ] {
-                        let s = scale as f32;
-                        let snapshot = gtk::Snapshot::new();
-                        let bw = ((ox_pt + 400.0) * s).ceil();
-                        let bh = ((oy_pt + 400.0) * s).ceil();
-                        snapshot.append_color(
-                            &gdk::RGBA::new(0.08, 0.08, 0.08, 1.0),
-                            &graphene::Rect::new(0.0, 0.0, bw, bh),
-                        );
-                        snapshot.scale(s, s);
-                        snapshot.translate(&graphene::Point::new(ox_pt, oy_pt));
-                        append_tiles(&snapshot, &raster, snap_offset((ox_pt, oy_pt), s));
-                        let tex = renderer.render_texture(
-                            snapshot.to_node().unwrap(),
-                            Some(&graphene::Rect::new(0.0, 0.0, bw, bh)),
-                        );
-                        let mut dl = gdk::TextureDownloader::new(&tex);
-                        dl.set_format(gdk::MemoryFormat::R8g8b8a8Premultiplied);
-                        let (bytes, stride) = dl.download_bytes();
+                // Helper checking `draw` against an exact single-texture reference.
+                let mut check_drawing =
+                    |name: &str,
+                     drawing: &Arc<Drawing>,
+                     args: &[(u16, AnimationValue)],
+                     extra_partial: Option<f32>| {
+                        set(&surface, &view, drawing.clone());
+                        if !args.is_empty() {
+                            set_args(&view, args);
+                        }
+                        // Initial draw populates raster/panned and joins if needed.
+                        {
+                            let init = gtk::Snapshot::new();
+                            draw(&init, &view, &view.state(), scale);
+                        }
+                        if let Some(next_r) = extra_partial {
+                            set_args(&view, &[(0, AnimationValue::Number(next_r))]);
+                            let partial = gtk::Snapshot::new();
+                            draw(&partial, &view, &view.state(), scale);
+                        }
 
-                        let ox = ((ox_pt + 24.0) * s).ceil() as usize;
-                        let oy = ((oy_pt + 24.0) * s).ceil() as usize;
-                        let ex = ((ox_pt + 376.0) * s).floor() as usize;
-                        let ey = ((oy_pt + 376.0) * s).floor() as usize;
-                        let mut worst = 0_u8;
-                        let mut worst_pos = (0, 0);
-                        let mut worst_px = [0_u8; 4];
-                        for y in oy..ey {
-                            for x in ox..ex {
-                                let i = y * stride + x * 4;
-                                let px = [bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]];
-                                let diff = px[0]
-                                    .abs_diff(0xe6)
-                                    .max(px[1].abs_diff(0xe4))
-                                    .max(px[2].abs_diff(0xe0));
-                                if diff > worst {
-                                    worst = diff;
-                                    worst_pos = (x, y);
-                                    worst_px = px;
+                        // Reference single texture directly from Cairo surface.
+                        let ref_tex = {
+                            let st = view.state();
+                            let canvas = st.canvas.as_ref().unwrap();
+                            if canvas.pan.is_some() {
+                                let mut p = canvas.panned.borrow_mut();
+                                let panned = p.as_mut().unwrap();
+                                panned.surface.flush();
+                                let sh = panned.surface.height() as usize;
+                                let data = panned.surface.data().unwrap();
+                                let stride = data.len() / sh.max(1);
+                                memory_texture(&data, stride, [PAN_MARGIN, PAN_MARGIN, pw, ph])
+                            } else {
+                                let mut r = canvas.raster.borrow_mut();
+                                let r = r.as_mut().unwrap();
+                                r.surface.flush();
+                                let data = r.surface.data().unwrap();
+                                let stride = data.len() / ph as usize;
+                                memory_texture(&data, stride, [0, 0, pw, ph])
+                            }
+                        };
+
+                        for renderer in &renderers {
+                            for (label, ox_pt, oy_pt, angle) in [
+                                ("origin(0,0)", 0.0_f32, 0.0_f32, 0.0_f32),
+                                ("origin(0,45)", 0.0_f32, 45.0_f32, 0.0_f32),
+                                ("origin(13.3,7.7)", 13.3_f32, 7.7_f32, 0.0_f32),
+                                ("rotated(13.3,7.7)", 13.3_f32, 7.7_f32, 12.0_f32),
+                            ] {
+                                let bw = ((ox_pt + 440.0) * s).ceil();
+                                let bh = ((oy_pt + 440.0) * s).ceil();
+                                let make = |inner: &dyn Fn(&gtk::Snapshot)| {
+                                    let snap = gtk::Snapshot::new();
+                                    snap.append_color(
+                                        &gdk::RGBA::new(0.08, 0.08, 0.08, 1.0),
+                                        &graphene::Rect::new(0.0, 0.0, bw, bh),
+                                    );
+                                    snap.scale(s, s);
+                                    snap.translate(&graphene::Point::new(ox_pt, oy_pt));
+                                    if angle != 0.0 {
+                                        snap.translate(&graphene::Point::new(200.0, 200.0));
+                                        snap.rotate(angle);
+                                        snap.translate(&graphene::Point::new(-200.0, -200.0));
+                                    }
+                                    inner(&snap);
+                                    download(renderer, snap, bw, bh)
+                                };
+                                let got = make(&|snap| {
+                                    draw(snap, &view, &view.state(), scale);
+                                });
+                                let expected = make(&|snap| {
+                                    snap.append_texture(
+                                        &ref_tex,
+                                        &graphene::Rect::new(
+                                            0.0,
+                                            0.0,
+                                            pw as f32 / s,
+                                            ph as f32 / s,
+                                        ),
+                                    );
+                                });
+                                let worst = got
+                                    .iter()
+                                    .zip(&expected)
+                                    .map(|(a, b)| a.abs_diff(*b))
+                                    .max()
+                                    .unwrap_or(0);
+                                let limit = if angle == 0.0 { 1 } else { 2 };
+                                if worst > limit {
+                                    failures.push(format!(
+                                        "{name} {} scale={scale} {label}: max_diff={worst}",
+                                        renderer.type_().name()
+                                    ));
                                 }
                             }
                         }
-                        if worst > 2 {
-                            failures.push(format!(
-                                "{} scale={scale} {label}: diff={worst} at {worst_pos:?} px={worst_px:?}",
-                                renderer.type_().name()
-                            ));
-                        }
-                    }
+                    };
+
+                for (name, drawing) in &static_patterns {
+                    check_drawing(name, drawing, &[], None);
                 }
+                check_drawing(
+                    "animated-partial",
+                    &animated_drawing,
+                    &[(0, AnimationValue::Number(10.0))],
+                    Some(18.0),
+                );
+                check_drawing(
+                    "panned",
+                    &panned_drawing,
+                    &[
+                        (0, AnimationValue::Number(0.0)),
+                        (1, AnimationValue::Number(0.0)),
+                    ],
+                    None,
+                );
             }
+
             for r in renderers {
                 r.unrealize();
             }
@@ -3564,15 +3721,14 @@ mod tests {
     }
 
     #[test]
-    fn moving_parent_updates_tile_alignment_without_seams() {
-        use gtk4::gsk;
-        use nsh_core::{MountItem, ROOT_ID, ViewKind};
+    fn moving_parent_keeps_canvas_seam_free() {
+        use nsh_core::{MountItem, ROOT_ID, Transform, TransformKind, ViewKind};
 
         crate::gtk_test::run(|| {
             let surface = crate::gtk_test::surface();
             surface.root.state_mut().frame = crate::gtk_test::frame(0.0, 0.0, 440.0, 440.0);
-            let parent_id = 9101;
-            let canvas_id = 9102;
+            surface.root.state_mut().style.background_color = Color(0x0000_00ff);
+            let (parent_id, canvas_id) = (9101, 9102);
             crate::gtk_test::apply(
                 &surface,
                 &[
@@ -3606,85 +3762,215 @@ mod tests {
             );
             let parent = crate::gtk_test::view(&surface, parent_id);
             let view = crate::gtk_test::view(&surface, canvas_id);
+            let window = gtk::Window::new();
+            window.set_default_size(440, 440);
+            window.set_child(Some(&surface.root));
+            crate::surface::reveal_on_frames(window.upcast_ref());
+            window.present();
+            assert!(crate::gtk_test::wait_until(|| view.is_mapped()
+                && view.width() > 0
+                && window.renderer().is_some()));
+
+            let frames = |count: usize| {
+                let clock = window.frame_clock().unwrap();
+                let from = clock.frame_counter();
+                assert!(crate::gtk_test::wait_until(|| {
+                    clock.request_phase(gdk::FrameClockPhase::PAINT);
+                    clock.frame_counter() >= from + count as i64
+                }));
+            };
+            let move_parent = |px: f32, py: f32| {
+                let mut t = Transform::default();
+                t.push(TransformKind::TranslateX, px);
+                t.push(TransformKind::TranslateY, py);
+                parent.state_mut().style.transform = t;
+                parent.moved();
+            };
+
+            let c = Num::Const;
+            let cases = [
+                (
+                    "static",
+                    Arc::new(Drawing {
+                        ops: vec![
+                            CanvasOp::FillStyle(Paint::Color(Color(0xffffffff))),
+                            CanvasOp::FillRect([c(0.0), c(0.0), c(360.0), c(360.0)]),
+                        ],
+                        ..Drawing::default()
+                    }),
+                    vec![],
+                ),
+                (
+                    "animated",
+                    Arc::new(Drawing {
+                        ops: vec![
+                            CanvasOp::FillStyle(Paint::Color(Color(0xffffffff))),
+                            CanvasOp::FillRect([c(0.0), c(0.0), c(360.0), c(360.0)]),
+                            CanvasOp::FillRect([c(0.0), c(0.0), Num::Slot(0), c(10.0)]),
+                        ],
+                        ..Drawing::default()
+                    }),
+                    vec![(0, AnimationValue::Number(16.0))],
+                ),
+                (
+                    "panned",
+                    Arc::new(Drawing {
+                        ops: vec![
+                            CanvasOp::Translate(Num::Slot(0), Num::Slot(1)),
+                            CanvasOp::FillStyle(Paint::Color(Color(0xffffffff))),
+                            CanvasOp::FillRect([c(0.0), c(0.0), c(360.0), c(360.0)]),
+                        ],
+                        ..Drawing::default()
+                    }),
+                    vec![
+                        (0, AnimationValue::Number(0.0)),
+                        (1, AnimationValue::Number(0.0)),
+                    ],
+                ),
+            ];
+
+            let renderer = window.renderer().unwrap();
+            let render_scale = 1.5_f32;
+            for (kind, drawing, args) in cases {
+                set(&surface, &view, drawing);
+                if !args.is_empty() {
+                    set_args(&view, &args);
+                }
+
+                for (phase, px, py) in [
+                    ("mid-slide fractional", 7.3_f32, 4.7_f32),
+                    ("slid to whole pixel", 10.0_f32, 10.0_f32),
+                    ("moved to fractional", 13.3_f32, 7.7_f32),
+                ] {
+                    move_parent(px, py);
+                    // Let GTK run real frame clock layout + paint (never call
+                    // `canvas::draw` directly): inspect the cached render node
+                    // GTK itself produced for the window.
+                    frames(2);
+                    let snap = gtk::Snapshot::new();
+                    snap.scale(render_scale, render_scale);
+                    gtk::WidgetPaintable::new(Some(&surface.root))
+                        .current_image()
+                        .snapshot(&snap, 440.0, 440.0);
+                    let bw = (440.0 * render_scale).ceil();
+                    let bh = (440.0 * render_scale).ceil();
+                    let tex = renderer.render_texture(
+                        snap.to_node().unwrap(),
+                        Some(&graphene::Rect::new(0.0, 0.0, bw, bh)),
+                    );
+                    let mut dl = gdk::TextureDownloader::new(&tex);
+                    dl.set_format(gdk::MemoryFormat::R8g8b8a8Premultiplied);
+                    let (bytes, stride) = dl.download_bytes();
+
+                    let ox = ((px + 4.0) * render_scale).ceil() as usize;
+                    let oy = ((py + 4.0) * render_scale).ceil() as usize;
+                    let ex = ((px + 356.0) * render_scale).floor() as usize;
+                    let ey = ((py + 356.0) * render_scale).floor() as usize;
+                    let mut min_val = 255_u8;
+                    let mut worst = (0, 0);
+                    for y in oy..ey {
+                        for x in ox..ex {
+                            let i = y * stride + x * 4;
+                            let v = bytes[i].min(bytes[i + 1]).min(bytes[i + 2]);
+                            if v < min_val {
+                                min_val = v;
+                                worst = (x, y);
+                            }
+                        }
+                    }
+                    assert!(
+                        min_val >= 253,
+                        "{kind} {phase}: seam pixel {min_val} at {worst:?}"
+                    );
+                }
+            }
+
+            window.destroy();
+        });
+    }
+
+    #[test]
+    fn unrealize_drops_gpu_joined_texture_and_redraw_rejoins() {
+        use nsh_core::{MountItem, ROOT_ID, ViewKind};
+
+        crate::gtk_test::run(|| {
+            let surface = crate::gtk_test::surface();
+            surface.root.state_mut().frame = crate::gtk_test::frame(0.0, 0.0, 360.0, 360.0);
+            let id = 9103;
+            crate::gtk_test::apply(
+                &surface,
+                &[
+                    MountItem::Create {
+                        id,
+                        kind: ViewKind::Canvas,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: id,
+                        before: None,
+                    },
+                    MountItem::Frame {
+                        id,
+                        frame: crate::gtk_test::frame(0.0, 0.0, 360.0, 360.0),
+                    },
+                ],
+            );
+            let view = crate::gtk_test::view(&surface, id);
+            let c = Num::Const;
+            let animated = Arc::new(Drawing {
+                ops: vec![
+                    CanvasOp::FillStyle(Paint::Color(Color(0xe6e4e0ff))),
+                    CanvasOp::FillRect([c(0.0), c(0.0), c(360.0), c(360.0)]),
+                    CanvasOp::FillRect([c(0.0), c(0.0), Num::Slot(0), c(10.0)]),
+                ],
+                ..Drawing::default()
+            });
+            set(&surface, &view, animated);
+            set_args(&view, &[(0, AnimationValue::Number(16.0))]);
+
             let window = crate::gtk_test::show(&surface);
             assert!(crate::gtk_test::wait_until(
                 || view.is_mapped() && view.width() > 0
             ));
-
-            let c = Num::Const;
-            let white = Arc::new(Drawing {
-                ops: vec![
-                    CanvasOp::FillStyle(Paint::Color(Color(0xffffffff))),
-                    CanvasOp::FillRect([c(0.0), c(0.0), c(360.0), c(360.0)]),
-                ],
-                ..Drawing::default()
-            });
-            crate::canvas::set(&surface, &view, white);
-
-            let gdk_surface = window.surface().unwrap();
-            let scale = gdk_surface.scale() as f32;
-            let cairo = gsk::CairoRenderer::new().upcast::<gsk::Renderer>();
-            cairo.realize(Some(&gdk_surface)).expect("cairo renderer");
-
-            let check_no_seam = |label: &str, px_pt: f32, py_pt: f32| {
-                // Move ONLY the parent view via a fractional transform (as a
-                // page slide does), then run `reveal()` as the frame clock does
-                // after layout.
-                let t = gsk::Transform::new().translate(&graphene::Point::new(px_pt, py_pt));
-                parent.allocate(360, 360, -1, Some(t));
-                reveal();
-
-                let (tx, ty) = window.surface_transform();
-                let snapshot = gtk::Snapshot::new();
-                let bw = ((440.0 + tx as f32) * scale).ceil();
-                let bh = ((440.0 + ty as f32) * scale).ceil();
-                snapshot.append_color(
-                    &gdk::RGBA::new(0.0, 0.0, 0.0, 1.0),
-                    &graphene::Rect::new(0.0, 0.0, bw, bh),
-                );
-                snapshot.scale(scale, scale);
-                snapshot.translate(&graphene::Point::new(tx as f32, ty as f32));
-                snapshot.translate(&graphene::Point::new(px_pt, py_pt));
-                draw(&snapshot, &view, &view.state(), scale as f64);
-
-                let tex = cairo.render_texture(
-                    snapshot.to_node().unwrap(),
-                    Some(&graphene::Rect::new(0.0, 0.0, bw, bh)),
-                );
-                let mut dl = gdk::TextureDownloader::new(&tex);
-                dl.set_format(gdk::MemoryFormat::R8g8b8a8Premultiplied);
-                let (bytes, stride) = dl.download_bytes();
-
-                let ox = ((tx as f32 + px_pt + 4.0) * scale).ceil() as usize;
-                let oy = ((ty as f32 + py_pt + 4.0) * scale).ceil() as usize;
-                let ex = ((tx as f32 + px_pt + 356.0) * scale).floor() as usize;
-                let ey = ((ty as f32 + py_pt + 356.0) * scale).floor() as usize;
-                let mut min_val = 255_u8;
-                let mut worst = (0, 0);
-                for y in oy..ey {
-                    for x in ox..ex {
-                        let i = y * stride + x * 4;
-                        let v = bytes[i].min(bytes[i + 1]).min(bytes[i + 2]);
-                        if v < min_val {
-                            min_val = v;
-                            worst = (x, y);
-                        }
-                    }
-                }
-                assert!(
-                    min_val >= 253,
-                    "{label}: seam pixel {min_val} at {worst:?} (scale={scale}, surface_transform=({tx},{ty}))"
-                );
+            let snap = gtk::Snapshot::new();
+            draw(&snap, &view, &view.state(), 1.0);
+            let had_gpu = {
+                let st = view.state();
+                let r = st.canvas.as_ref().unwrap().raster.borrow();
+                let r = r.as_ref().unwrap();
+                assert_eq!(r.tiles.len(), 4);
+                matches!(r.presented, Presented::Single { gpu: true, .. })
             };
 
-            // 1. Drawn mid-slide at a fractional position.
-            check_no_seam("mid-slide fractional", 7.3, 4.7);
-            // 2. Parent slides to rest at a whole pixel (previously left stale offset).
-            check_no_seam("slid to whole pixel", 10.0, 10.0);
-            // 3. Parent moves from rest to a new fractional position.
-            check_no_seam("moved to fractional", 13.3, 7.7);
+            // Detaching unrealizes the view: any GPU-joined texture is dropped,
+            // while CPU tile textures stay intact for the next realize/draw.
+            window.set_child(gtk::Widget::NONE);
+            assert!(!view.is_realized());
+            {
+                let st = view.state();
+                let r = st.canvas.as_ref().unwrap().raster.borrow();
+                let r = r.as_ref().unwrap();
+                assert_eq!(r.tiles.len(), 4);
+                if had_gpu {
+                    assert!(matches!(r.presented, Presented::Pending));
+                }
+            }
 
-            cairo.unrealize();
+            window.set_child(Some(&surface.root));
+            assert!(crate::gtk_test::wait_until(
+                || view.is_mapped() && view.width() > 0
+            ));
+            let snap = gtk::Snapshot::new();
+            draw(&snap, &view, &view.state(), 1.0);
+            assert!(snap.to_node().is_some());
+            {
+                let st = view.state();
+                let r = st.canvas.as_ref().unwrap().raster.borrow();
+                assert!(matches!(
+                    r.as_ref().unwrap().presented,
+                    Presented::Single { .. }
+                ));
+            }
             window.destroy();
         });
     }
