@@ -73,7 +73,8 @@ fn selection_rects_follow_the_clamped_sink() {
 fn the_sink_waits_for_the_end_of_a_scroll() {
     let mut app = start_labelled(paragraphs(&["line"; 64]), "Message");
     let tops = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let (into, mut sink) = (tops.clone(), None);
+    let place = Arc::new(std::sync::Mutex::new(None));
+    let (into, into_place, mut sink) = (tops.clone(), place.clone(), None);
     app.observe(move |_, batch| {
         for item in &batch.items {
             match item {
@@ -81,6 +82,7 @@ fn the_sink_waits_for_the_end_of_a_scroll() {
                     if props.accessibility.label.as_deref() == Some("Message") =>
                 {
                     sink = Some(*id);
+                    *into_place.lock().unwrap() = props.scrolled_place;
                 }
                 nsh_core::MountItem::Frame { id, frame } if Some(*id) == sink => {
                     into.lock().unwrap().push(frame.origin.y);
@@ -100,6 +102,18 @@ fn the_sink_waits_for_the_end_of_a_scroll() {
     app.scroll("id:editor", px(50.0)).unwrap();
     let expected = [caret - px(10.0), caret - px(50.0)];
     assert_eq!(*tops.lock().unwrap(), expected, "at its start and its end");
+    // Where a platform finds the caret while the sink waits.
+    let place = place.lock().unwrap().expect("the place it follows");
+    assert!(place.vertical.is_some());
+    let sizes = (
+        Size::new(px(1.0), px(20.0)),
+        Size::new(px(600.0), px(400.0)),
+    );
+    let at = |y| place.at(Point::new(px(0.0), px(y)), sizes.0, sizes.1).y;
+    for (y, expected) in [10.0, 50.0].into_iter().zip(expected) {
+        // The frames are on whole pixels.
+        assert!((at(y) - expected).abs() < px(0.5), "{:?} at {y}", at(y));
+    }
 }
 
 #[test]

@@ -4693,6 +4693,11 @@ pub enum Prop {
     /// (`Element::__document_line`), never by JS.
     #[doc(hidden)]
     DocumentLine(Option<u32>),
+    /// The point of scrolled content the view follows from outside
+    /// ([`crate::ViewProps::scrolled_place`]). Set by components
+    /// (`Element::__scrolled_place`), never by JS.
+    #[doc(hidden)]
+    ScrolledPlace(Option<crate::ScrolledPlace>),
     /// The view's children take its own position among its siblings
     /// (`first:`, `last:`, `odd:`, `even:`, `only:`), not theirs among
     /// its children: a node that only wraps its content. In a text it is

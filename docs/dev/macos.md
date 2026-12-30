@@ -230,7 +230,10 @@ before each redirect and cancels one the grant does not allow, reporting it to t
   commit first). Since `setBoundsOrigin:` walks the subtree, views without inputs also wait for a quiet frame,
   up to a second. With inputs, a continuing animation must not delay the commit: AppKit can leave a newly visible
   field's text blank until the bounds catch up. Editing, composing or hosting an input pad above transforms needs
-  live bounds instead (a caretless keyboard sink rides the layer until composition). Zoomable views update the
+  live bounds instead (a caretless keyboard sink rides the layer until composition).
+  An editor's sink lies beside its scroll views and waits where it is while they scroll: `firstRectForCharacterRange:`
+  adds how far the caret it follows is from it by then (`text_input::scrolled_on`, `ViewProps::scrolled_place`).
+  Zoomable views update the
   bounds (their size is the frame's over the zoom scale) on each move and zoom. `view.rs` tracks
   inputs and nested scroll views as subtrees are inserted and removed, without
   searching descendants on scroll frames. Views that clip

@@ -2586,6 +2586,15 @@ define_text_view!(
         #[unsafe(method(firstRectForCharacterRange:actualRange:))]
         fn first_rect(&self, range: NSRange, actual: *mut NSRange) -> NSRect {
             commit_for_input_method(self);
+            // An editor leaves its sink behind while its text scrolls, and
+            // hears of the key only after the candidates opened.
+            let (right, down) = scrolled_on(self);
+            let follows = |mut rect: NSRect| {
+                rect.origin.x += right;
+                // The screen's y runs up.
+                rect.origin.y -= down;
+                rect
+            };
             // SAFETY: NSTextView's own method (NSTextInputClient); `actual`
             // is the caller's.
             let rect: NSRect = unsafe {
@@ -2596,20 +2605,20 @@ define_text_view!(
                 || range.location > length
                 || range.length > length - range.location
             {
-                return rect;
+                return follows(rect);
             }
             let visible = self.visibleRect();
             let Some(window) = self.window() else {
-                return rect;
+                return follows(rect);
             };
             if visible.size.width <= 0.0 || visible.size.height <= 0.0 {
-                return rect;
+                return follows(rect);
             }
             if !actual.is_null() {
                 // SAFETY: the caller supplies a writable range pointer or null.
                 unsafe { actual.write(range) };
             }
-            window.convertRectToScreen(self.convertRect_toView(visible, None))
+            follows(window.convertRectToScreen(self.convertRect_toView(visible, None)))
         }
 
         /// The spelling checker answered, a little after the text changed:
@@ -7045,6 +7054,34 @@ fn commit_for_input_method(area: &TextArea) {
     {
         crate::scroll::commit_ancestors(&view);
     }
+}
+
+/// How far right and down of `area` the place it follows in scroll views
+/// beside it is by now ([`ViewProps::scrolled_place`]): its editor's caret.
+/// The scroll views are ahead of what the core last placed.
+///
+/// [`ViewProps::scrolled_place`]: nsh_core::ViewProps::scrolled_place
+fn scrolled_on(area: &TextArea) -> (f64, f64) {
+    let on = || {
+        let ns = area.ivars().get()?.view.load()?;
+        let view = NshView::from_ns(&ns)?;
+        let place = view.state().props().scrolled_place?;
+        let surface = view.surface()?;
+        // Not while a batch is being applied, whose frames are the core's.
+        let mounter = surface.mounter.try_borrow().ok()?;
+        let offset = |id: Option<NodeId>| {
+            let scroll = id.and_then(|id| mounter.views.get(&id))?;
+            let state = scroll.state();
+            state.scroll.as_ref().map(|s| (s.x, s.y))
+        };
+        let x = offset(place.horizontal).map_or(0.0, |o| o.0);
+        let y = offset(place.vertical).map_or(0.0, |o| o.1);
+        let parent = view.parent_view()?.state().frame.size;
+        let frame = view.state().frame;
+        let by = place.at(Point::new(px(x), px(y)), frame.size, parent) - frame.origin;
+        Some((f64::from(by.x.0), f64::from(by.y.0)))
+    };
+    on().unwrap_or_default()
 }
 
 /// Clips a replacement to the characters left by the selected range.

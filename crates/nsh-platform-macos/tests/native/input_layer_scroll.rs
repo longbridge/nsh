@@ -8,7 +8,9 @@
 //! A keyboard sink (a caretless multiline input, as RichEditor and Editor
 //! type through) keeps riding the transform while it composes nothing; an
 //! input method's query commits the offset first, and its composition
-//! scrolls live (nsh#5621).
+//! scrolls live (nsh#5621). One beside the scroll views, which its editor
+//! leaves where it is through a scroll, answers an input method with where
+//! the text it follows is by then.
 
 use std::{
     cell::RefCell,
@@ -32,6 +34,8 @@ use objc2_core_graphics::{
 };
 
 const SIZE: (f64, f64) = (400.0, 300.0);
+/// Where the sink beside the scroll view follows its content.
+const FOLLOWS: f64 = 260.0;
 
 #[component]
 fn Page() -> impl IntoElement {
@@ -40,7 +44,26 @@ fn Page() -> impl IntoElement {
         [Keyframe::new(0.0), Keyframe::new(40.0)],
         KeyframeTiming::new(800.0).infinite(),
     );
+    let scrolls = element_ref();
+    let beside = input()
+        .test_id("beside")
+        .multiline(true)
+        .caret(false)
+        .text_size(px(14.0))
+        .absolute()
+        .left(px(300.0))
+        .top(px(200.0))
+        .w(px(40.0))
+        .h(px(20.0))
+        .__scrolled_place(move || {
+            Some(nsh_core::ScrolledPlace {
+                vertical: scrolls.node(),
+                horizontal: None,
+                origin: Point::new(px(300.0), px(FOLLOWS as f32)),
+            })
+        });
     let fields = scroll()
+        .element_ref(&scrolls)
         .flex_1()
         .child(
             input()
@@ -82,7 +105,7 @@ fn Page() -> impl IntoElement {
                 .mx(px(20.0)),
         )
         .child(view().h(px(2000.0)));
-    view().flex_1().child(fields).child(
+    view().flex_1().child(fields).child(beside).child(
         view()
             .test_id("motion")
             .absolute()
@@ -606,6 +629,63 @@ pub(super) fn run() {
     if text.string().to_string() != "拼" {
         fail(format!("the sink holds {:?}", text.string().to_string()));
     }
+
+    // 4. A sink beside the scroll view, which nothing moves meanwhile.
+    let beside = view_with_id(&root, "beside").expect("the sink beside the scroll view");
+    let place = drawn(&window, &beside);
+    click(
+        &window,
+        place.origin.x + place.size.width / 2.0,
+        place.origin.y + place.size.height / 2.0,
+    );
+    let beside_text = || {
+        window
+            .firstResponder()
+            .and_then(|r| r.downcast::<objc2_app_kit::NSTextView>().ok())
+            .filter(|t| t.isDescendantOf(&beside))
+    };
+    until("the focus of the sink beside", || beside_text().is_some());
+    let text = beside_text().unwrap();
+    // The first field is at the content's start.
+    let asked = |what: &str| {
+        // SAFETY: NSTextInputClient's query on the main thread.
+        let rect = unsafe {
+            text.firstRectForCharacterRange_actualRange(text.selectedRange(), std::ptr::null_mut())
+        };
+        let offset = -drawn(&window, &view_with_id(&root, "top").unwrap())
+            .origin
+            .y;
+        let to = (FOLLOWS - offset).clamp(0.0, SIZE.1 - 20.0);
+        let expected = on_screen(
+            &window,
+            NSRect::new(NSPoint::new(300.0, to), NSSize::new(40.0, 20.0)),
+        );
+        let mid = rect.origin.y + rect.size.height / 2.0;
+        println!("input layer scroll: {what}: offset {offset}, {rect:?} in {expected:?}");
+        if mid < expected.origin.y - 1.0 || mid > expected.origin.y + 21.0 {
+            fail(format!(
+                "{what}: an input method opens at {rect:?}, not in {expected:?}"
+            ));
+        }
+        if (drawn(&window, &beside).origin.y - 200.0).abs() > 0.5 {
+            fail(format!("{what}: the sink moved itself"));
+        }
+        offset
+    };
+    let before = asked("at rest");
+    send(0, 1);
+    for _ in 0..4 {
+        send(20, 2);
+    }
+    let after = asked("scrolled");
+    if after - before < 40.0 {
+        fail(format!("the scroll went from {before} to {after} only"));
+    }
+    for _ in 0..14 {
+        send(20, 2);
+    }
+    asked("scrolled past the top");
+    send(0, 4);
 
     surface.stop();
     window.close();

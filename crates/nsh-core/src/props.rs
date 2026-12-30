@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use crate::{
     element::PropEnum,
-    geometry::{Edges, Point, Points, px},
+    geometry::{Edges, Point, Points, Size, px},
     js::host::HostProps,
 };
 
@@ -640,6 +640,46 @@ pub struct ViewProps {
     /// the element the app names; `None` when it names none or that element
     /// is gone.
     pub scroll_edge_element: Option<ScrollEdgeElement>,
+    /// Where a view beside scroll views follows a point in them, for the
+    /// platform to work out between the core's frames
+    /// (`Element::__scrolled_place`). Hidden: only components set it.
+    #[doc(hidden)]
+    pub scrolled_place: Option<ScrolledPlace>,
+}
+
+/// The point of scrolled content a view follows from outside its scroll
+/// views ([`ViewProps::scrolled_place`]): an editor's keyboard sink, which
+/// the editor leaves where it is while its text scrolls. It stays the same
+/// through a scroll, so a scroll sends nothing; a platform that is asked
+/// where the view belongs meanwhile (an input method opening its
+/// candidates) takes the scroll views' offsets from it.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScrolledPlace {
+    /// The scroll view that moves the content vertically.
+    pub vertical: Option<crate::NodeId>,
+    /// The one that moves it horizontally.
+    pub horizontal: Option<crate::NodeId>,
+    /// The view's origin in its parent with both at their start, before it
+    /// is held inside the parent's box.
+    pub origin: Point<Points>,
+}
+
+impl ScrolledPlace {
+    /// Where a view of `size` belongs in its parent of size `parent`, the
+    /// scroll views at `offset`.
+    pub fn at(
+        &self,
+        offset: Point<Points>,
+        size: Size<Points>,
+        parent: Size<Points>,
+    ) -> Point<Points> {
+        let at = self.origin - offset;
+        Point::new(
+            at.x.min(parent.width - size.width).max(Points::ZERO),
+            at.y.min(parent.height - size.height).max(Points::ZERO),
+        )
+    }
 }
 
 /// The edge of a scroll view a view floating over it sits at

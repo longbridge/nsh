@@ -2387,6 +2387,13 @@ impl<M: TextEngine> Core<M> {
                     flags |= dirty::VIEW_PROPS;
                 }
             }
+            Prop::ScrolledPlace(place) => {
+                let props = node.props.get_or_insert_default();
+                if props.scrolled_place != place {
+                    props.scrolled_place = place;
+                    flags |= dirty::VIEW_PROPS;
+                }
+            }
             Prop::ContinuesText(value) => {
                 let props = node.props.get_or_insert_default();
                 if props.continues_text != value {
