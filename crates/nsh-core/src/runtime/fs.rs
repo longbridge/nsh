@@ -526,6 +526,7 @@ pub(crate) struct Grant {
 /// The directory in the app's data directory that NSH keeps installed updates
 /// and their record in. Apps may read it and never write it, whatever
 /// `capabilities.fs.write` grants: NSH runs what it finds there.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) const UPDATES: &str = "updates";
 
 /// Whether `path`, absolute, is the [`UPDATES`] of the data directory `data`,
