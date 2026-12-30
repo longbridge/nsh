@@ -2214,13 +2214,16 @@ impl ApplyError {
 /// which only grows at its end until the round is over.
 #[derive(Default)]
 struct Retags {
-    /// The views whose `Create` is among the items looked at.
-    made: rustc_hash::FxHashSet<NodeId>,
+    /// The views whose `Create` is among the items looked at, and where.
+    made: rustc_hash::FxHashMap<NodeId, u32>,
     /// The items looked at.
     seen: usize,
-    /// The views that took another kind, with the number of items then:
-    /// their `Create` and `Insert` before that go.
-    retagged: rustc_hash::FxHashMap<NodeId, usize>,
+    /// The views that took another kind and left their place, or wait to be
+    /// made again, with the number of items then: their `Create` and
+    /// `Insert` before that go.
+    unmade: rustc_hash::FxHashMap<NodeId, usize>,
+    /// Where the `Create`s that go are.
+    gone: Vec<u32>,
     /// Last `(parent, pos)` looked up during in-place retags: sequential
     /// sibling retags find their index in O(1) without allocating a map.
     last_pos: Option<(Key, usize)>,
@@ -2481,9 +2484,9 @@ pub struct Core<M: TextEngine> {
     /// `url_scheme` that serves a URL of the app's own scheme, so they are
     /// checked when their props go out ([`Self::settle_web_urls`]).
     web_unchecked: rustc_hash::FxHashSet<(Key, NodeId)>,
-    /// Shader transitions this commit starts ([`MountItem::ShaderTransition`]),
-    /// put first in its batch.
-    transition_starts: Vec<MountItem>,
+    /// Shader transitions whose `value` was set since the last commit, which
+    /// starts them ([`Core::start_transitions`]).
+    transition_values: Vec<NodeId>,
     /// The shader views whose layers read pictures (`sample_content`, ...).
     pictured: rustc_hash::FxHashSet<NodeId>,
     /// The parents views left this commit, while any shader reads
@@ -2613,6 +2616,12 @@ pub struct Core<M: TextEngine> {
     resized: Vec<Key>,
     /// Nodes that lost a child while `scoped_layout` waits.
     restructured: Vec<Key>,
+    /// Nodes this commit inserted from outside the tree with a view made
+    /// before: a scoped layout animation may be asked for after them.
+    put_back: Vec<NodeId>,
+    /// Those nodes while a commit places its frames, empty between commits
+    /// (`layout_scope.rs`).
+    put_back_keys: layout_scope::Keys,
     /// The nodes whose padding or margin uses `env()` (`Node::env`).
     env_styled: rustc_hash::FxHashSet<NodeId>,
     /// The nodes whose corners follow their parent's (`Node::parent_corners`).

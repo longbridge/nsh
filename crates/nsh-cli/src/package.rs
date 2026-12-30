@@ -341,10 +341,10 @@ pub(crate) struct AppConfig {
     /// drops a value they would refuse.
     pub(crate) data_dir: Option<String>,
     /// The directory of the packaged app's log files (`"logDir":
-    /// "${homeDir}/.myapp/logs/ui"`), in place of `logs` in its data
-    /// directory. Spelled and checked like [`Self::data_dir`]; written into
-    /// `app.json` for the desktop release runners, and [`read_config`] drops
-    /// a value they would refuse.
+    /// "${homeDir}/.myapp/logs/ui"`), in place of
+    /// [`nsh_engine::logging::log_directory`]'s default. Spelled and checked
+    /// like [`Self::data_dir`]; written into `app.json` for the desktop
+    /// release runners, and [`read_config`] drops a value they would refuse.
     pub(crate) log_dir: Option<String>,
     /// Gives the app's address (`UrlScheme.setUrl`) to the system on iOS
     /// and macOS (`"handoff": true`), so Handoff continues it on the user's
@@ -2518,7 +2518,7 @@ fn trimmed_runner(entry: &Path, target: PackageTarget) -> bool {
     }
 }
 
-struct PackageIconPng(PathBuf);
+pub(crate) struct PackageIconPng(PathBuf);
 
 impl Drop for PackageIconPng {
     fn drop(&mut self) {
@@ -2567,10 +2567,161 @@ fn render_package_svg(bytes: &[u8]) -> anyhow::Result<image::RgbaImage> {
     Ok(canvas)
 }
 
-/// Checks the selected target's icon and rasterizes SVGs. Existing PNGs
-/// go to their original packagers, as Android's adaptive layers do, SVGs
-/// included.
-fn prepare_package_icon(
+fn ios_transparent_icon_error(path: &Path) -> anyhow::Error {
+    anyhow::anyhow!(
+        "{}: iOS app icons cannot have transparent pixels (App Store Connect rejects them with ITMS-90717); fill the background or set an opaque `icon.ios` (or `.icon`) in nsh.json",
+        path.display()
+    )
+}
+
+/// Checks that an RGBA iOS icon has no transparent pixels and strips its
+/// unused alpha channel.
+fn opaque_ios_rgba_icon(image: image::RgbaImage, path: &Path) -> anyhow::Result<image::RgbImage> {
+    if image.pixels().any(|p| p[3] != u8::MAX) {
+        return Err(ios_transparent_icon_error(path));
+    }
+    Ok(image::DynamicImage::ImageRgba8(image).into_rgb8())
+}
+
+const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+
+/// Copies raw PNG color-space ancillary chunks (`iCCP`, `sRGB`, `gAMA`,
+/// `cHRM`, `cICP`) from before the first `IDAT` chunk so stripping an unused
+/// alpha channel preserves the source image's colorimetry verbatim.
+fn extract_png_color_chunks(bytes: &[u8]) -> Vec<u8> {
+    const COLOR_CHUNKS: [[u8; 4]; 5] = [*b"iCCP", *b"sRGB", *b"gAMA", *b"cHRM", *b"cICP"];
+
+    let mut kept = Vec::new();
+    if !bytes.starts_with(PNG_SIGNATURE) {
+        return kept;
+    }
+    let mut pos = PNG_SIGNATURE.len();
+    while let Some(header) = bytes.get(pos..pos + 8) {
+        let len = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as usize;
+        let kind = [header[4], header[5], header[6], header[7]];
+        let Some(end) = pos.checked_add(12).and_then(|n| n.checked_add(len)) else {
+            break;
+        };
+        let Some(chunk) = bytes.get(pos..end) else {
+            break;
+        };
+        if kind == *b"IDAT" || kind == *b"IEND" {
+            break;
+        }
+        if COLOR_CHUNKS.contains(&kind) {
+            kept.extend_from_slice(chunk);
+        }
+        pos = end;
+    }
+    kept
+}
+
+/// Checks that an iOS app icon PNG has no transparent pixels and, if it
+/// carries an unused alpha channel, returns the opaque pixels with the alpha
+/// channel removed (plus any raw PNG color-space chunks) so `actool` receives
+/// an alpha-free PNG accepted by App Store Connect (ITMS-90717). Returns
+/// `None` when the file already has no alpha channel and can be copied
+/// verbatim.
+fn prepare_opaque_ios_png(path: &Path) -> anyhow::Result<Option<(image::DynamicImage, Vec<u8>)>> {
+    use image::{DynamicImage, ImageDecoder as _, ImageFormat, ImageReader};
+
+    let read = || format!("read {}", path.display());
+    let file = fs::File::open(path).with_context(read)?;
+    let reader = ImageReader::new(std::io::BufReader::new(file))
+        .with_guessed_format()
+        .with_context(read)?;
+    if reader.format() != Some(ImageFormat::Png) {
+        bail!(
+            "{} is not a PNG: iOS app icons must be an opaque PNG, SVG or Icon Composer .icon",
+            path.display()
+        );
+    }
+    let decoder = reader.into_decoder().with_context(read)?;
+    if !decoder.color_type().has_alpha() {
+        return Ok(None);
+    }
+    let image = DynamicImage::from_decoder(decoder).with_context(read)?;
+    let opaque = match image {
+        DynamicImage::ImageRgba8(img) => DynamicImage::ImageRgb8(opaque_ios_rgba_icon(img, path)?),
+        DynamicImage::ImageRgba16(img) => {
+            if img.pixels().any(|p| p[3] != u16::MAX) {
+                return Err(ios_transparent_icon_error(path));
+            }
+            DynamicImage::ImageRgb16(DynamicImage::ImageRgba16(img).into_rgb16())
+        }
+        DynamicImage::ImageLumaA8(img) => {
+            if img.pixels().any(|p| p[1] != u8::MAX) {
+                return Err(ios_transparent_icon_error(path));
+            }
+            DynamicImage::ImageLuma8(DynamicImage::ImageLumaA8(img).into_luma8())
+        }
+        DynamicImage::ImageLumaA16(img) => {
+            if img.pixels().any(|p| p[1] != u16::MAX) {
+                return Err(ios_transparent_icon_error(path));
+            }
+            DynamicImage::ImageLuma16(DynamicImage::ImageLumaA16(img).into_luma16())
+        }
+        DynamicImage::ImageRgba32F(img) => {
+            if img.pixels().any(|p| p[3] < 1.0) {
+                return Err(ios_transparent_icon_error(path));
+            }
+            DynamicImage::ImageRgb8(DynamicImage::ImageRgba32F(img).into_rgb8())
+        }
+        other => other,
+    };
+    let color_chunks = extract_png_color_chunks(&fs::read(path).with_context(read)?);
+    Ok(Some((opaque, color_chunks)))
+}
+
+/// Writes an alpha-free PNG to `dest`, preserving any raw PNG color-space
+/// chunks (`iCCP`, `sRGB`, `gAMA`, `cHRM`, `cICP`) from the source image.
+fn write_opaque_png(
+    dest: &Path,
+    image: &image::DynamicImage,
+    color_chunks: &[u8],
+) -> anyhow::Result<()> {
+    use image::ImageEncoder as _;
+
+    let mut encoded = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut encoded)
+        .write_image(
+            image.as_bytes(),
+            image.width(),
+            image.height(),
+            image.color().into(),
+        )
+        .with_context(|| format!("encode {}", dest.display()))?;
+    if !color_chunks.is_empty()
+        && encoded.starts_with(PNG_SIGNATURE)
+        && let Some(ihdr_len_bytes) = encoded.get(8..12)
+    {
+        let ihdr_len = u32::from_be_bytes([
+            ihdr_len_bytes[0],
+            ihdr_len_bytes[1],
+            ihdr_len_bytes[2],
+            ihdr_len_bytes[3],
+        ]) as usize;
+        let after_ihdr = PNG_SIGNATURE.len() + 12 + ihdr_len;
+        if after_ihdr <= encoded.len() {
+            let mut with_chunks = Vec::with_capacity(encoded.len() + color_chunks.len());
+            with_chunks.extend_from_slice(&encoded[..after_ihdr]);
+            with_chunks.extend_from_slice(color_chunks);
+            with_chunks.extend_from_slice(&encoded[after_ihdr..]);
+            encoded = with_chunks;
+        }
+    }
+    fs::write(dest, &encoded).with_context(|| format!("write {}", dest.display()))?;
+    Ok(())
+}
+
+/// Checks the selected target's icon, rasterizes SVGs, and prepares an
+/// alpha-free PNG for iOS device packages (`PackageTarget::Ios`, rejecting
+/// transparent pixels and stripping unused alpha channels once before
+/// building). Simulator builds (`PackageTarget::IosSimulator`, including Rust
+/// apps under `nsh run --target ios`), existing alpha-free PNGs, and non-iOS
+/// PNGs go straight to their original packagers, as Android's adaptive layers
+/// do, SVGs included.
+pub(crate) fn prepare_package_icon(
     config: &mut AppConfig,
     target: PackageTarget,
     dir: &Path,
@@ -2582,6 +2733,25 @@ fn prepare_package_icon(
             "{}: .icon is only for iOS and macOS; set a per-platform icon in nsh.json or pass --icon with a PNG or SVG",
             icon.display()
         );
+    }
+    if target == PackageTarget::Ios {
+        let Some(icon) = config.icon(target).filter(|path| !is_composer_icon(path)) else {
+            return Ok(None);
+        };
+        let prepared = if is_svg(icon) {
+            let rgb = opaque_ios_rgba_icon(render_svg_icon(icon)?, icon)?;
+            Some((image::DynamicImage::ImageRgb8(rgb), Vec::new()))
+        } else {
+            prepare_opaque_ios_png(icon)?
+        };
+        let Some((image, color_chunks)) = prepared else {
+            return Ok(None);
+        };
+        fs::create_dir_all(dir)?;
+        let path = dir.join(format!("icon-ios-opaque-{}.png", std::process::id()));
+        write_opaque_png(&path, &image, &color_chunks)?;
+        config.icon = Some(AppIcon::All(path.clone()));
+        return Ok(Some(PackageIconPng(path)));
     }
     let Some(png) = config.svg_icon_png(target, dir)? else {
         return Ok(None);
@@ -7820,6 +7990,445 @@ pub(crate) mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    fn png_chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
+        let mut crc = flate2::Crc::new();
+        crc.update(kind);
+        crc.update(data);
+        let mut out = Vec::with_capacity(12 + data.len());
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(data);
+        out.extend_from_slice(&crc.sum().to_be_bytes());
+        out
+    }
+
+    fn parse_png_chunks(bytes: &[u8]) -> Vec<([u8; 4], Vec<u8>)> {
+        assert!(bytes.starts_with(PNG_SIGNATURE));
+        let mut chunks = Vec::new();
+        let mut pos = PNG_SIGNATURE.len();
+        while pos + 8 <= bytes.len() {
+            let len = u32::from_be_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+            let kind: [u8; 4] = bytes[pos + 4..pos + 8].try_into().unwrap();
+            let data = bytes[pos + 8..pos + 8 + len].to_vec();
+            let expected_crc =
+                u32::from_be_bytes(bytes[pos + 8 + len..pos + 12 + len].try_into().unwrap());
+            let mut crc = flate2::Crc::new();
+            crc.update(&kind);
+            crc.update(&data);
+            assert_eq!(crc.sum(), expected_crc, "bad CRC for chunk {:?}", kind);
+            chunks.push((kind, data));
+            pos += 12 + len;
+        }
+        chunks
+    }
+
+    fn write_indexed_trns_png(path: &Path, trns_alpha: u8) {
+        use std::io::Write as _;
+
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&4u32.to_be_bytes());
+        ihdr.extend_from_slice(&4u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 3, 0, 0, 0]); // 8-bit indexed color
+
+        let mut raw = Vec::new();
+        for _ in 0..4 {
+            raw.push(0); // filter: None
+            raw.extend_from_slice(&[0; 4]);
+        }
+        let mut zlib = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        zlib.write_all(&raw).unwrap();
+        let idat = zlib.finish().unwrap();
+
+        let mut bytes = Vec::from(*PNG_SIGNATURE);
+        bytes.extend_from_slice(&png_chunk(b"IHDR", &ihdr));
+        bytes.extend_from_slice(&png_chunk(b"PLTE", &[0x12, 0x34, 0x56]));
+        bytes.extend_from_slice(&png_chunk(b"tRNS", &[trns_alpha]));
+        bytes.extend_from_slice(&png_chunk(b"IDAT", &idat));
+        bytes.extend_from_slice(&png_chunk(b"IEND", &[]));
+        fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn ios_icon_accepts_opaque_png_and_strips_unused_alpha() {
+        use image::ImageDecoder as _;
+
+        let dir = std::env::temp_dir().join(format!("nsh-ios-opaque-icon-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Pure RGB8 PNG has no alpha channel and is kept verbatim (None).
+        let rgb = dir.join("rgb.png");
+        image::RgbImage::from_pixel(16, 16, image::Rgb([10, 20, 30]))
+            .save(&rgb)
+            .unwrap();
+        assert!(prepare_opaque_ios_png(&rgb).unwrap().is_none());
+        let mut config = AppConfig {
+            icon: Some(AppIcon::All(rgb.clone())),
+            ..Default::default()
+        };
+        assert!(
+            prepare_package_icon(&mut config, PackageTarget::Ios, &dir.join(".nsh"))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(config.icon(PackageTarget::Ios), Some(rgb.as_path()));
+
+        // Opaque RGBA8 PNG strips the unused alpha channel once into a temp
+        // RGB8 PackageIconPng for device packages without modifying the source
+        // file on disk.
+        let rgba = dir.join("rgba-opaque.png");
+        image::RgbaImage::from_pixel(16, 16, image::Rgba([40, 50, 60, 255]))
+            .save(&rgba)
+            .unwrap();
+        let source_bytes = fs::read(&rgba).unwrap();
+        let mut config = AppConfig {
+            icon: Some(AppIcon::All(rgba.clone())),
+            ..Default::default()
+        };
+        let generated = prepare_package_icon(&mut config, PackageTarget::Ios, &dir.join(".nsh"))
+            .unwrap()
+            .unwrap();
+        let staged = config.icon(PackageTarget::Ios).unwrap().to_owned();
+        assert_ne!(staged, rgba);
+        let decoder = image::ImageReader::open(&staged)
+            .unwrap()
+            .with_guessed_format()
+            .unwrap()
+            .into_decoder()
+            .unwrap();
+        assert!(!decoder.color_type().has_alpha());
+        assert_eq!(
+            image::open(&staged).unwrap().into_rgb8().get_pixel(0, 0).0,
+            [40, 50, 60]
+        );
+        drop(generated);
+        assert!(!staged.exists());
+        assert_eq!(fs::read(&rgba).unwrap(), source_bytes);
+
+        // Opaque RGBA16 and Grayscale+Alpha PNGs also strip their alpha channels.
+        let rgba16 = dir.join("rgba16-opaque.png");
+        image::ImageBuffer::<image::Rgba<u16>, Vec<u16>>::from_pixel(
+            8,
+            8,
+            image::Rgba([1000, 2000, 3000, u16::MAX]),
+        )
+        .save(&rgba16)
+        .unwrap();
+        let (stripped16, _) = prepare_opaque_ios_png(&rgba16).unwrap().unwrap();
+        assert_eq!(stripped16.color(), image::ColorType::Rgb16);
+
+        let la8 = dir.join("la8-opaque.png");
+        image::GrayAlphaImage::from_pixel(8, 8, image::LumaA([128, 255]))
+            .save(&la8)
+            .unwrap();
+        let (stripped_la, _) = prepare_opaque_ios_png(&la8).unwrap().unwrap();
+        assert_eq!(stripped_la.color(), image::ColorType::L8);
+
+        // Indexed PNG with an all-opaque tRNS chunk strips to alpha-free RGB8;
+        // a transparent tRNS entry is rejected.
+        let pal_opaque = dir.join("pal-trns-opaque.png");
+        write_indexed_trns_png(&pal_opaque, 255);
+        let (stripped_pal, _) = prepare_opaque_ios_png(&pal_opaque).unwrap().unwrap();
+        assert_eq!(stripped_pal.color(), image::ColorType::Rgb8);
+
+        let pal_trans = dir.join("pal-trns-trans.png");
+        write_indexed_trns_png(&pal_trans, 0);
+        let err = prepare_opaque_ios_png(&pal_trans).unwrap_err().to_string();
+        assert!(err.contains("ITMS-90717"), "{err}");
+
+        // Non-PNG input fails clearly.
+        let bad = dir.join("not-a-png.png");
+        fs::write(&bad, b"not a png").unwrap();
+        let err = prepare_opaque_ios_png(&bad).unwrap_err().to_string();
+        assert!(err.contains("not a PNG"), "{err}");
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn ios_icon_strips_unused_alpha_and_preserves_color_chunks() {
+        use std::io::Write as _;
+
+        use image::ImageDecoder as _;
+
+        let dir = std::env::temp_dir().join(format!("nsh-ios-color-chunks-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Build a valid opaque RGBA8 PNG tagged with iCCP, sRGB, gAMA, cHRM and cICP.
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&4u32.to_be_bytes());
+        ihdr.extend_from_slice(&4u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]); // 8-bit RGBA
+
+        let row = [
+            0u8, 0x12, 0x34, 0x56, 0xff, 0x12, 0x34, 0x56, 0xff, 0x12, 0x34, 0x56, 0xff, 0x12,
+            0x34, 0x56, 0xff,
+        ];
+        let mut raw = Vec::with_capacity(row.len() * 4);
+        for _ in 0..4 {
+            raw.extend_from_slice(&row);
+        }
+        let mut zlib = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        zlib.write_all(&raw).unwrap();
+        let idat = zlib.finish().unwrap();
+
+        let mut iccp_payload = Vec::from(*b"Display P3\0\0");
+        let mut icc_zlib = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        icc_zlib.write_all(b"dummy-icc-profile").unwrap();
+        iccp_payload.extend_from_slice(&icc_zlib.finish().unwrap());
+        let srgb_payload = vec![0u8]; // Perceptual
+        let gama_payload = 45455u32.to_be_bytes().to_vec(); // 1 / 2.2
+        let chrm_payload: Vec<u8> = [
+            31270u32, 32900, 68000, 32000, 26500, 69000, 15000, 6000, // Display P3 primaries
+        ]
+        .into_iter()
+        .flat_map(u32::to_be_bytes)
+        .collect();
+        let cicp_payload = vec![12u8, 13, 0, 1]; // Display P3 / sRGB transfer / full range
+
+        let make_tagged_rgba = |extra_chunks: &[([u8; 4], &[u8])]| -> Vec<u8> {
+            let mut bytes = Vec::from(*PNG_SIGNATURE);
+            bytes.extend_from_slice(&png_chunk(b"IHDR", &ihdr));
+            for (kind, data) in extra_chunks {
+                bytes.extend_from_slice(&png_chunk(kind, data));
+            }
+            bytes.extend_from_slice(&png_chunk(b"IDAT", &idat));
+            bytes.extend_from_slice(&png_chunk(b"IEND", &[]));
+            bytes
+        };
+
+        // Test both spec-compliant combinations:
+        // 1) sRGB + gAMA + cHRM + cICP (no iCCP)
+        // 2) iCCP + gAMA + cHRM + cICP
+        let srgb_chunks = [
+            (*b"sRGB", srgb_payload.as_slice()),
+            (*b"gAMA", gama_payload.as_slice()),
+            (*b"cHRM", chrm_payload.as_slice()),
+            (*b"cICP", cicp_payload.as_slice()),
+        ];
+        let iccp_chunks = [
+            (*b"iCCP", iccp_payload.as_slice()),
+            (*b"gAMA", gama_payload.as_slice()),
+            (*b"cHRM", chrm_payload.as_slice()),
+            (*b"cICP", cicp_payload.as_slice()),
+        ];
+        let cases = [
+            ("srgb-tagged.png", &srgb_chunks[..]),
+            ("iccp-tagged.png", &iccp_chunks[..]),
+        ];
+
+        for (file_name, expected_chunks) in cases {
+            let src = dir.join(file_name);
+            fs::write(&src, make_tagged_rgba(expected_chunks)).unwrap();
+
+            let mut config = AppConfig {
+                icon: Some(AppIcon::All(src)),
+                ..Default::default()
+            };
+            let generated =
+                prepare_package_icon(&mut config, PackageTarget::Ios, &dir.join(".nsh"))
+                    .unwrap()
+                    .unwrap();
+            let staged = config.icon(PackageTarget::Ios).unwrap().to_owned();
+
+            let decoder = image::ImageReader::open(&staged)
+                .unwrap()
+                .with_guessed_format()
+                .unwrap()
+                .into_decoder()
+                .unwrap();
+            assert_eq!(decoder.color_type(), image::ColorType::Rgb8);
+            assert_eq!(
+                image::open(&staged).unwrap().into_rgb8().get_pixel(0, 0).0,
+                [0x12, 0x34, 0x56]
+            );
+
+            let out_chunks = parse_png_chunks(&fs::read(&staged).unwrap());
+            let idat_pos = out_chunks
+                .iter()
+                .position(|(kind, _)| kind == b"IDAT")
+                .unwrap();
+            assert_eq!(out_chunks[0].0, *b"IHDR");
+            for &(expected_kind, expected_data) in expected_chunks {
+                let matches: Vec<_> = out_chunks
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (kind, _))| *kind == expected_kind)
+                    .collect();
+                assert_eq!(matches.len(), 1, "{file_name} chunk {:?}", expected_kind);
+                let (idx, (_, data)) = matches[0];
+                assert!(
+                    idx > 0 && idx < idat_pos,
+                    "{file_name} chunk {:?} order",
+                    expected_kind
+                );
+                assert_eq!(
+                    data.as_slice(),
+                    expected_data,
+                    "{file_name} chunk {:?} payload",
+                    expected_kind
+                );
+            }
+
+            drop(generated);
+        }
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn ios_icon_rejects_transparent_png_pixels() {
+        let dir =
+            std::env::temp_dir().join(format!("nsh-ios-transparent-icon-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let semi = dir.join("semi.png");
+        let mut img = image::RgbaImage::from_pixel(16, 16, image::Rgba([255, 0, 0, 255]));
+        img.put_pixel(15, 15, image::Rgba([255, 0, 0, 254]));
+        img.save(&semi).unwrap();
+
+        let clear = dir.join("clear.png");
+        let mut img = image::RgbaImage::from_pixel(16, 16, image::Rgba([255, 0, 0, 255]));
+        img.put_pixel(0, 0, image::Rgba([0, 0, 0, 0]));
+        img.save(&clear).unwrap();
+
+        for icon in [&semi, &clear] {
+            let mut config = AppConfig {
+                icon: Some(AppIcon::All(icon.clone())),
+                ..Default::default()
+            };
+            let err = prepare_package_icon(&mut config, PackageTarget::Ios, &dir.join(".nsh"))
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(
+                err.contains(&icon.display().to_string())
+                    && err.contains("ITMS-90717")
+                    && err.contains("`icon.ios`"),
+                "{err}"
+            );
+        }
+
+        // Simulator builds and non-iOS platforms continue to accept transparent PNGs untouched.
+        for target in [
+            PackageTarget::IosSimulator,
+            PackageTarget::Macos,
+            PackageTarget::Windows,
+            PackageTarget::Linux,
+            PackageTarget::Android,
+            PackageTarget::Web,
+        ] {
+            let mut config = AppConfig {
+                icon: Some(AppIcon::All(clear.clone())),
+                ..Default::default()
+            };
+            assert!(
+                prepare_package_icon(&mut config, target, &dir.join(".nsh"))
+                    .unwrap()
+                    .is_none()
+            );
+        }
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn ios_svg_icon_strips_unused_alpha_and_rejects_transparency() {
+        use image::ImageDecoder as _;
+
+        let dir = std::env::temp_dir().join(format!("nsh-ios-svg-icon-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let scratch = dir.join(".nsh");
+
+        // An opaque square SVG rasterizes to an alpha-free RGB8 PNG for iOS device builds.
+        let opaque_svg = dir.join("opaque.svg");
+        fs::write(
+            &opaque_svg,
+            br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+                <rect width="64" height="64" fill="#112233"/>
+            </svg>"##,
+        )
+        .unwrap();
+        let mut config = AppConfig {
+            icon: Some(AppIcon::All(opaque_svg.clone())),
+            ..Default::default()
+        };
+        let generated = prepare_package_icon(&mut config, PackageTarget::Ios, &scratch)
+            .unwrap()
+            .unwrap();
+        let png = config.icon(PackageTarget::Ios).unwrap().to_owned();
+        let decoder = image::ImageReader::open(&png)
+            .unwrap()
+            .with_guessed_format()
+            .unwrap()
+            .into_decoder()
+            .unwrap();
+        assert_eq!(decoder.color_type(), image::ColorType::Rgb8);
+        assert_eq!(
+            image::open(&png).unwrap().into_rgb8().get_pixel(512, 512).0,
+            [0x11, 0x22, 0x33]
+        );
+        drop(generated);
+
+        // A transparent SVG fails for iOS device packages naming the original
+        // SVG path, while simulator builds and non-iOS targets keep straight alpha.
+        let trans_svg = dir.join("transparent.svg");
+        fs::write(
+            &trans_svg,
+            br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+                <circle cx="32" cy="32" r="20" fill="#112233"/>
+            </svg>"##,
+        )
+        .unwrap();
+        let trans_scratch = dir.join(".nsh-trans");
+        let mut config = AppConfig {
+            icon: Some(AppIcon::All(trans_svg.clone())),
+            ..Default::default()
+        };
+        let err = prepare_package_icon(&mut config, PackageTarget::Ios, &trans_scratch)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            err.contains(&trans_svg.display().to_string()) && err.contains("ITMS-90717"),
+            "{err}"
+        );
+        assert!(!trans_scratch.exists());
+
+        for target in [PackageTarget::IosSimulator, PackageTarget::Web] {
+            let mut config = AppConfig {
+                icon: Some(AppIcon::All(trans_svg.clone())),
+                ..Default::default()
+            };
+            let generated = prepare_package_icon(&mut config, target, &scratch)
+                .unwrap()
+                .unwrap();
+            let png = config.icon(target).unwrap().to_owned();
+            assert_eq!(image::open(&png).unwrap().color(), image::ColorType::Rgba8);
+            drop(generated);
+        }
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn ios_icon_alpha_check_skips_composer_documents() {
+        let mut config = AppConfig {
+            icon: Some(AppIcon::All(PathBuf::from("Notes.icon"))),
+            ..Default::default()
+        };
+        for target in [PackageTarget::Ios, PackageTarget::IosSimulator] {
+            assert!(
+                prepare_package_icon(&mut config, target, Path::new("."))
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+
     #[test]
     fn nsh_json_icon_is_one_for_every_target_or_one_per_platform() {
         let dir = std::env::temp_dir().join(format!("nsh-icon-config-{}", std::process::id()));
@@ -8550,6 +9159,91 @@ pub(crate) mod tests {
         fs::remove_file(app.join("Assets.car")).unwrap();
         assert!(compile(None).unwrap().is_empty());
         assert!(app.join("Assets.car").is_file());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires Xcode"]
+    fn ios_package_icon_strips_opaque_alpha_for_actool_and_rejects_transparency() {
+        let dir = std::env::temp_dir().join(format!("nsh-ios-actool-alpha-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let app = dir.join("Notes.app");
+        let scratch = dir.join(".nsh");
+        fs::create_dir_all(&app).unwrap();
+
+        let catalog = dir.join("Assets.xcassets");
+        write_icon_set(&catalog, "Sunset", [240, 110, 20]);
+
+        let rgba_opaque = dir.join("opaque-rgba.png");
+        image::RgbaImage::from_pixel(1024, 1024, image::Rgba([20, 120, 220, 255]))
+            .save(&rgba_opaque)
+            .unwrap();
+        let mut config = AppConfig {
+            icon: Some(AppIcon::All(rgba_opaque.clone())),
+            ..Default::default()
+        };
+        let staged = prepare_package_icon(&mut config, PackageTarget::Ios, &scratch)
+            .unwrap()
+            .unwrap();
+        let keys = compile_assets(
+            config.icon(PackageTarget::Ios),
+            None,
+            Some(&catalog),
+            &app,
+            "iphoneos",
+            IOS_MINIMUM,
+        )
+        .unwrap();
+        drop(staged);
+        let icons = keys["CFBundleIcons"].as_dictionary().unwrap();
+        assert_eq!(
+            icons["CFBundlePrimaryIcon"].as_dictionary().unwrap()["CFBundleIconName"].as_string(),
+            Some("AppIcon")
+        );
+        assert!(
+            icons["CFBundleAlternateIcons"]
+                .as_dictionary()
+                .unwrap()
+                .contains_key("Sunset")
+        );
+        let info = Command::new("xcrun")
+            .args(["assetutil", "--info"])
+            .arg(app.join("Assets.car"))
+            .output()
+            .unwrap();
+        assert!(info.status.success());
+        let assets: Vec<serde_json::Value> = serde_json::from_slice(&info.stdout).unwrap();
+        let app_icons: Vec<_> = assets
+            .iter()
+            .filter(|item| {
+                item.get("Name").and_then(serde_json::Value::as_str) == Some("AppIcon")
+                    && item.get("AssetType").and_then(serde_json::Value::as_str)
+                        == Some("Icon Image")
+            })
+            .collect();
+        assert!(!app_icons.is_empty());
+        assert!(
+            app_icons
+                .iter()
+                .all(|item| item.get("Opaque") == Some(&serde_json::Value::Bool(true))),
+            "{app_icons:?}"
+        );
+
+        let rgba_trans = dir.join("transparent-rgba.png");
+        let mut img = image::RgbaImage::from_pixel(1024, 1024, image::Rgba([20, 120, 220, 255]));
+        img.put_pixel(0, 0, image::Rgba([0, 0, 0, 0]));
+        img.save(&rgba_trans).unwrap();
+        let mut trans_config = AppConfig {
+            icon: Some(AppIcon::All(rgba_trans)),
+            ..Default::default()
+        };
+        let err = prepare_package_icon(&mut trans_config, PackageTarget::Ios, &scratch)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("ITMS-90717"), "{err}");
+
         fs::remove_dir_all(dir).unwrap();
     }
 

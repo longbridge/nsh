@@ -536,9 +536,10 @@ fn sketch() -> impl IntoElement {
 }
 ```
 
-How it runs: a view with any touch or responder handler listens to touches natively; the platform reports the touches on it (and inside it) with the path of listening views, and the negotiation runs in NSH's Rust core, asking the claims and calling your handlers in order: the captures from the outermost view inwards, then the others from the target outwards. Two consequences:
+How it runs: a view with any touch or responder handler listens to touches natively; the platform reports the touches on it (and inside it) with the path of listening views, and the negotiation runs in NSH's Rust core, asking the claims and calling your handlers in order: the captures from the outermost view inwards, then the others from the target outwards. Three consequences:
 
 - **Native scroll views and responders compete.** While a responder blocks them, the scroll views and pans around it stop taking the touches until it ends: a drag on a list's index does not drag the sheet it is in. If a native scroll view starts dragging first, it wins: the responder gets the terminate handler and the touch handlers a cancel. A pan that started first is cancelled instead, and does not start again until the finger lifts.
+- **A responder that takes over a moving finger ends the presses inside it.** A button in a carousel gets its press-up handler and no press when the carousel claims the drag, even if the finger lifts on the button. A view that claims as the finger goes down leaves the presses inside it be.
 - **Each move is an event to your code.** Responder-driven drags are as smooth as your code is fast; for drags that only move views, prefer [bound values](#native-gestures-pan-pinch-and-rotation).
 
 ## PanResponder

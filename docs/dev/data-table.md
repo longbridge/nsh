@@ -17,7 +17,7 @@ supplies padding, colors, borders and state feedback through `classes` and `styl
 | `axis.rs` | `Axis`: one axis's real extent against the extent the scroll views get (see "Huge tables") |
 | `columns.rs` | `Columns`: the columns' order (a hidden column keeps its place), widths and prefix sums, the fixed ones, finding the column at an x, resizing, moving |
 | `selection.rs` | `Selection`, `Selectable` (gpui-component's `rowSelectable`, `columnSelectable`, `cellSelectable`), and `Nav`: what a key moves the selection to |
-| `controller.rs` | `Dt` and `State`: props and the ref's work, revisions bindings subscribe to, presses, keys, resizing, moving, fitting, copying |
+| `controller.rs` | `Dt`, the shared handle most closures keep, of the `Table` and its `State`: props and the ref's work, revisions bindings subscribe to, presses, keys, resizing, moving, fitting, copying |
 | `view.rs` | The view, in layers (below) |
 
 ## Choosing cell content
@@ -29,6 +29,12 @@ custom or native path; tables with no renderer anywhere skip it. Native cells ge
 (`Renderer`'s `JsValue`, nsh-core's `Kind::JsData`): JS calls it again for each value, as a prop's function. A
 `columns` value decoded again holds new renderers, so its custom cells render again.
 `tests/base/data_table.rs` and `tests/compat/cases/base/base-data-table-render.tsx` cover it.
+
+For `renderCell`, a row hash covers fields the app may read even if no column shows them. A sparse table
+indexes its field names and dense columns on the first hash. Later hashes visit those columns and only the
+loose cells in the requested row. Each value is hashed with its field name or array position. The field hashes
+are added in any order, so swapping the first occurrences of two names in other rows leaves this row alone.
+Replacing a column through a Rust builder invalidates the index.
 
 ## Layers
 

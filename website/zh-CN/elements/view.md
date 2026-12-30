@@ -198,6 +198,8 @@ view()
 
 监听 `onFileDrop` 的视图也会在 `onFileDragEnter` 和 `onFileDrop` 的 `links` 字段中收到从浏览器拖入的网页链接（Rust 中为 `FileDragEvent::links` 和 `FileDropEvent::links`）。`uris` 仍然只包含本地 `file:` URL。只有带主机名的绝对 `http:` 和 `https:` URL 才算网页链接。Native Shell 会忽略其他协议（`javascript:`、`data:`、`ftp:`）、相对 URL 和纯文本。同一拖动项同时提供文件（本地文件、承诺文件或图片数据）和 URL 时，只按文件送达。同一次拖动中的多个项各自落入对应字段，并保持拖动顺序。macOS（AppKit）、Linux（GTK）、Windows（Win32）和 Web 支持接收链接，iOS、Android 和 GPUI 后端上 `links` 目前为空。在 Win32 上，从浏览器拖入的本地 `file:` 链接会和 `CF_HDROP` 一样落在 `uris` 中，承诺提供的虚拟文件和以图片数据拖入的图片落在 `files` 中。在 Linux 上，从浏览器拖出的图片会作为链接出现在 `links` 中。在 Web 和 Windows 上，带有文件的拖动只送达文件。浏览器在松手前隐藏拖动数据，因此 Web 上的 `onFileDragEnter` 给出空的 `links`。
 
+在 Windows 上，提醒对话框或操作表打开后，所在窗口暂停接收拖放。若此时拖动正停留在该窗口的目标上，目标会收到 `onFileDragLeave`。其他窗口仍可接收拖放。
+
 `onFileDragOver` 告诉应用拖动在目标中的位置（`position`）和按住的修饰键（`modifiers`）：拖动进入、移动，或者停留时按下、松开某个键，都会触发。`onFileDrop` 的 `modifiers` 是松手那一刻按住的键，因此实际操作与提示一致：
 
 ```tsx
