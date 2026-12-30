@@ -357,6 +357,8 @@ pub(crate) struct Surface {
     /// Keyboard focus of custom views, and their raw key events
     /// ([`crate::keyboard`]).
     pub(crate) keyboard: crate::keyboard::Keyboard,
+    /// The touch keyboard over its window ([`crate::touch_keyboard`]).
+    pub(crate) touch_keyboard: crate::touch_keyboard::TouchKeyboard,
     /// Native file-drop destinations.
     pub(crate) file_drop: crate::file_drop::State,
     engine: RefCell<Option<Engine>>,
@@ -641,6 +643,7 @@ impl Surface {
             nav: RefCell::default(),
             input: Default::default(),
             keyboard: Default::default(),
+            touch_keyboard: Default::default(),
             file_drop: Default::default(),
             engine: RefCell::new(None),
             control: RefCell::new(None),
