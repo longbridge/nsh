@@ -88,7 +88,7 @@ view styles apply):
 
 | Prop | Rust | Type | Default | Description |
 |---|---|---|---|---|
-| `keyboardType` | `.keyboard_type(KeyboardType::Email)` | `"default" \| "number-pad" \| "decimal-pad" \| "numeric" \| "numbers-and-punctuation" \| "email-address" \| "phone-pad" \| "url"` | `"default"` | The keyboard layout ([the values](../docs/forms-and-keyboard.md#keyboards-and-autofill); `numbers-and-punctuation` has a minus sign on iOS). |
+| `keyboardType` | `.keyboard_type(KeyboardType::Email)` | `"default" \| "number-pad" \| "decimal-pad" \| "numeric" \| "numbers-and-punctuation" \| "ascii-capable" \| "email-address" \| "phone-pad" \| "url"` | `"default"` | The keyboard layout ([the values](../docs/forms-and-keyboard.md#keyboards-and-autofill); `numbers-and-punctuation` has a minus sign on iOS). |
 | `returnKeyType` | `.return_key_type(ReturnKeyType::Next)` | `"default" \| "done" \| "go" \| "next" \| "search" \| "send"` | `"default"` | The label of the return key. |
 | `autoCapitalize` | `.auto_capitalize(AutoCapitalize::None)` | `"none" \| "sentences" \| "words" \| "characters"` | `"sentences"` | Automatic capitalization. |
 | `autoCorrect` | `.auto_correct(..)` | `boolean` | `true` | The system's autocorrection and, on iOS and macOS, smart quotes, dashes and text replacement. Turn it off for code and identifiers. Spelling is `spellCheck`'s. |
@@ -229,9 +229,11 @@ view()
 - On macOS, single-line text, placeholders and carets share the native field's font metrics and are centered together
   inside the content box. `lineHeight` participates in layout; multiline editors also use it for paragraph spacing.
 - On iOS and Mac Catalyst, a multiline input lays its lines out as `onContentSizeChange` measures them, `lineHeight`
-  included, so an input as tall as its text does not scroll while the text fits. With a font that has a leading of its
-  own (Times New Roman) and a `lineHeight`, the lines after the first stay as far apart as the first is tall, about a
-  point closer than in a `Text`.
+  included, so an input as tall as its text does not scroll while the text fits.
+- On Android, multiline inputs round explicit `lineHeight` to whole device pixels so `EditText` matches layout
+  measurement without per-line spans on Android 9+ (up to ±0.5 px per line from a `Text` with the same fractional
+  `lineHeight`). On Android 8 (API 26–27), an empty last line after a trailing newline keeps the font's natural height
+  until a character is typed on it.
 - Inputs inside a [scroll view](./scroll.md#keyboard) are kept clear of the keyboard natively. Elsewhere use
   a bottom padding or margin of [`env(keyboard-inset-height)`](./keyboard.md).
 - `disabled` disables the input (no focus) as well as applying the disabled styles; a `readonly` input keeps its

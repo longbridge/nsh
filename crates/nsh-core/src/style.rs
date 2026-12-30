@@ -3075,6 +3075,18 @@ impl std::hash::Hash for PropertyValue {
         fn raw(length: taffy::CompactLength) -> (usize, u32) {
             (length.tag(), length.value().to_bits())
         }
+        /// A grid line or span: its kind, number and name.
+        fn placement<H: std::hash::Hasher>(p: &taffy::GridPlacement<String>, state: &mut H) {
+            use taffy::GridPlacement as P;
+            discriminant(p).hash(state);
+            match p {
+                P::Auto => {}
+                P::Line(line) => line.as_i16().hash(state),
+                P::Span(tracks) => tracks.hash(state),
+                P::NamedLine(name, n) => (name, n).hash(state),
+                P::NamedSpan(name, n) => (name, n).hash(state),
+            }
+        }
         discriminant(self).hash(state);
         match self {
             V::Default | V::CurrentColor => {}
@@ -3165,8 +3177,11 @@ impl std::hash::Hash for PropertyValue {
             V::GridTemplate(t) => t.0.0.len().hash(state),
             V::GridTracks(l) => l.len().hash(state),
             V::GridAutoFlow(f) => discriminant(f).hash(state),
-            V::GridLine(l) => (discriminant(&l.start), discriminant(&l.end)).hash(state),
-            V::GridPlacement(p) => discriminant(p).hash(state),
+            V::GridLine(l) => {
+                placement(&l.start, state);
+                placement(&l.end, state);
+            }
+            V::GridPlacement(p) => placement(p, state),
         }
     }
 }
@@ -6107,6 +6122,29 @@ mod tests {
         );
         assert_eq!(a, b);
         assert_eq!(hash(&a), hash(&b));
+        // The lines and spans of a grid item differ in their number or name.
+        let lines = [
+            "auto",
+            "2",
+            "3",
+            "-2",
+            "span 2",
+            "span 3",
+            "2 / 4",
+            "2 / 5",
+            "2 / span 2",
+            "a",
+            "b",
+            "a 2",
+            "span a",
+            "span a 2",
+            "span b",
+        ];
+        let hashes = lines
+            .map(|v| hash(&StyleKey::GridRow.parse_value(StyleValue::Str(v)).unwrap()))
+            .into_iter()
+            .collect::<std::collections::HashSet<_>>();
+        assert_eq!(hashes.len(), lines.len());
     }
 
     #[test]

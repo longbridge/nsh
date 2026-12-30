@@ -5859,7 +5859,7 @@ mod tests {
     fn styles_that_differ_in_a_value_hash_apart() {
         use std::hash::BuildHasher;
         let hash = |s: &StyleRefinement| rustc_hash::FxBuildHasher.hash_one(s);
-        let styles: [fn(f32) -> StyleRefinement; 9] = [
+        let styles: [fn(f32) -> StyleRefinement; 13] = [
             |v| s().w(px(v)),
             |v| s().h(relative(v / 100.0)),
             |v| s().p(px(v)),
@@ -5869,6 +5869,10 @@ mod tests {
             |v| s().gap(px(v)),
             |v| s().text_size(px(v)),
             |v| s().line_height(LineHeight::Multiple(v / 10.0)),
+            |v| s().row_start(v as i16),
+            |v| s().row_end(v as i16),
+            |v| s().col_start(v as i16),
+            |v| s().col_end(v as i16),
         ];
         for style in styles {
             let hashes = (1..=64)

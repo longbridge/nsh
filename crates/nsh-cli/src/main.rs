@@ -18,6 +18,7 @@ mod dev_port;
 mod elf;
 mod entry;
 mod extension;
+mod git;
 mod headless;
 mod icon_resize;
 mod init;
@@ -179,9 +180,9 @@ enum Command {
         /// whose `nsh.json` `"entry"` is the entry (default: its `App.tsx`).
         #[arg(default_value = ".")]
         entry: PathBuf,
-        /// Output directory.
-        #[arg(short, long, default_value = ".nsh/out")]
-        out: PathBuf,
+        /// Output directory (default: `.nsh/out`).
+        #[arg(short, long)]
+        out: Option<PathBuf>,
         /// Minify and strip debug info.
         #[arg(long)]
         release: bool,
@@ -310,12 +311,12 @@ enum Command {
         /// the host's bundle id (a wildcard profile signs any).
         #[arg(long)]
         profile: Vec<PathBuf>,
-        /// With `--target macos` or `gpui`: the display the apps' windows
-        /// open on, centered: 1 is the primary display (on macOS the one with
-        /// the menu bar), 2 the next, and so on; the main one when there is
-        /// no such display. Default: the first display besides the primary
-        /// one (not a mirror of it), so that a run keeps off the screen in
-        /// use; the primary one when there is no other.
+        /// With `--target macos`, `windows` or `gpui`: the display the apps'
+        /// windows open on, centered: 1 is the primary display (on macOS the
+        /// one with the menu bar), 2 the next, and so on; the primary one when
+        /// there is no such display. Default: the first display besides the
+        /// primary one (not a mirror of it), so that a run keeps off the screen
+        /// in use; the primary one when there is no other.
         #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
         display: Option<u32>,
         /// With `--target macos`, `windows`, `gpui` or `linux`: lets the apps
@@ -417,6 +418,13 @@ enum Command {
             value_parser = clap::builder::BoolishValueParser::new()
         )]
         auto_reload: bool,
+        /// Answer every device on the network, without asking for the app's
+        /// token (the `?token=…` of the addresses printed for this
+        /// network). Anyone on the network can then read the app's source
+        /// and act as one of its hosts: only for a network you trust, with
+        /// a host whose address cannot carry the token.
+        #[arg(long)]
+        without_token: bool,
     },
     /// Package an installable app from the prebuilt runtime (no Rust
     /// needed). Metadata comes from `nsh.json` next to the entry, overridden
@@ -535,6 +543,13 @@ enum Command {
             value_parser = clap::builder::BoolishValueParser::new()
         )]
         auto_reload: bool,
+        /// Answer every device on the network, without asking for the app's
+        /// token (the `?token=…` of the addresses printed for this
+        /// network). Anyone on the network can then read the app's source
+        /// and act as one of its hosts: only for a network you trust, with
+        /// a host whose address cannot carry the token.
+        #[arg(long)]
+        without_token: bool,
     },
     /// Create a signing key: `<name>.secret` (keep it offline for a root)
     /// and `<name>.pub` (what apps trust, for a root).
@@ -1265,7 +1280,7 @@ fn warn_of_stale_checkout() {
     let Some(dir) = exe.as_deref().and_then(checkout_of) else {
         return;
     };
-    let Ok(output) = std::process::Command::new("git")
+    let Ok(output) = git::command()
         .current_dir(dir)
         .args(["rev-parse", "HEAD"])
         .output()
@@ -1747,6 +1762,7 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
             split,
         } => {
             check::advise(&entry);
+            let out = output_dir::of(out, Path::new(""))?;
             build::build(&entry, &out, release, split)
         }
         Command::Check {
@@ -1817,9 +1833,11 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
             device,
             server_only,
             auto_reload,
+            without_token,
         } => {
             no_limits_for_rust(&entry, limits)?;
             dev::set_auto_reload(auto_reload);
+            dev::set_without_token(without_token);
             let listen = dev_listen(port, target, server_only, host);
             if server_only {
                 let session = dev::DevSession::start(&entry, listen, release, limits, None)?;
@@ -1921,12 +1939,14 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
             profile,
             extensions,
             auto_reload,
+            without_token,
         } => {
             no_limits_for_rust(&entry, limits)?;
             if target == run::Target::Ios {
                 ios_device::set_signing(sign.clone(), profile);
             }
             dev::set_auto_reload(auto_reload);
+            dev::set_without_token(without_token);
             extension::set_dev_entries(
                 extensions
                     .iter()
@@ -2170,6 +2190,20 @@ mod command_tests {
             "--auto-reload",
             "--server-only"
         ]));
+    }
+
+    #[test]
+    fn other_machines_need_the_token_unless_told_otherwise() {
+        let without = |args: &[&str]| match Cli::try_parse_from(args).unwrap().command {
+            Command::Run { without_token, .. } | Command::Dev { without_token, .. } => {
+                without_token
+            }
+            _ => unreachable!(),
+        };
+        for command in ["run", "dev"] {
+            assert!(!without(&["nsh", command]), "{command}");
+            assert!(without(&["nsh", command, "--without-token"]), "{command}");
+        }
     }
 
     #[test]
@@ -2420,14 +2454,12 @@ mod command_tests {
     #[test]
     fn generated_outputs_default_to_the_project_cache() {
         let cli = Cli::try_parse_from(["nsh", "build"]).unwrap();
-        assert!(
-            matches!(cli.command, Command::Build { out, .. } if out == std::path::Path::new(".nsh/out"))
-        );
+        assert!(matches!(cli.command, Command::Build { out: None, .. }));
         let cli = Cli::try_parse_from(["nsh", "package", "--target", "web"]).unwrap();
         assert!(matches!(cli.command, Command::Package(args) if args.out.is_none()));
         let cli = Cli::try_parse_from(["nsh", "build", "--out", "custom"]).unwrap();
         assert!(
-            matches!(cli.command, Command::Build { out, .. } if out == std::path::Path::new("custom"))
+            matches!(cli.command, Command::Build { out: Some(out), .. } if out == std::path::Path::new("custom"))
         );
     }
 
