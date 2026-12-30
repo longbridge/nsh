@@ -1920,6 +1920,43 @@ fn typing_while_an_incomplete_completion_is_in_flight_re_requests_on_answer() {
 }
 
 #[test]
+fn explicit_completion_range_only_grows_by_the_typing_at_its_own_caret() {
+    let mut item = EditorCompletionItem::new("print");
+    item.range = Some(first_line(0, 1));
+    let mut app = start(HarnessProps {
+        items: Some(vec![item]),
+        ..props("x, x;")
+    });
+    typed(&mut app, "");
+    app.press_key("ctrl+home").unwrap();
+    app.press_key("mod+shift+l").unwrap();
+    typed(&mut app, "p");
+    see(&mut app, "Request 1 [p] typing at 1 from 0");
+    typed(&mut app, "r");
+    see(&mut app, &value("pr, pr;"));
+    see(&mut app, "Requests 1");
+    app.press_key("enter").unwrap();
+    see(&mut app, &value("print, print;"));
+    app.press_key("ctrl+z").unwrap();
+    see(&mut app, &value("pr, pr;"));
+}
+
+#[test]
+fn explicit_completion_range_without_extra_edits_still_clamps_utf16_columns() {
+    let mut item = EditorCompletionItem::new("print");
+    item.range = Some(first_line(99, 2));
+    let mut app = start(HarnessProps {
+        items: Some(vec![item]),
+        ..props("😀")
+    });
+    typed_at_end(&mut app, "p");
+    see(&mut app, "print");
+    typed(&mut app, "r");
+    app.press_key("enter").unwrap();
+    see(&mut app, &value("😀print"));
+}
+
+#[test]
 fn explicit_completion_range_carries_across_characters_typed_since_request() {
     let mut item = EditorCompletionItem::new("print");
     item.insert_text = Some(".print".into());

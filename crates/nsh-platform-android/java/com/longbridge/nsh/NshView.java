@@ -952,16 +952,15 @@ public class NshView extends FrameLayout {
     }
 
     /**
-     * Hands the app the URL {@code intent} carries, if it is an {@code ACTION_VIEW} intent with one ({@link #openUrl}).
-     * The activity showing this view calls it from {@code onCreate} (with the launch intent, when it is not being
-     * recreated) and {@code onNewIntent}. Does nothing for a launch from the recent apps list, which repeats the
-     * intent the task started with.
+     * Hands the app the URL {@code intent} carries, if it is an {@code ACTION_VIEW} intent with one ({@link #openUrl}),
+     * or ChromeOS's own of a link opened from its browser. The activity showing this view calls it from {@code
+     * onCreate} (with the launch intent, when it is not being recreated) and {@code onNewIntent}. Does nothing for a
+     * launch from the recent apps list, which repeats the intent the task started with.
      *
      * @param intent the activity's intent
      */
     public void handleUrlSchemeIntent(android.content.Intent intent) {
-        if (intent == null || !android.content.Intent.ACTION_VIEW.equals(intent.getAction())) return;
-        if ((intent.getFlags() & android.content.Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return;
+        if (intent == null || !LinkIntents.opens(intent.getAction(), intent.getFlags())) return;
         android.net.Uri data = intent.getData();
         if (data != null) openUrl(data.toString());
     }
@@ -1029,7 +1028,7 @@ public class NshView extends FrameLayout {
         // Joining the engine needs no Java lock.
         if (taken != 0) Native.destroy(taken);
         mounter.closeModals();
-        mounter.destroyComponents();
+        mounter.destroyComponents(false);
         mounter.cancelAnimations();
         endShaders();
     }
@@ -1079,7 +1078,7 @@ public class NshView extends FrameLayout {
      */
     void appStopped() {
         toUi(() -> {
-            mounter.destroyComponents();
+            mounter.destroyComponents(true);
             mounter.cancelAnimations();
             endShaders();
             mounter.forgetViews();
@@ -2069,6 +2068,7 @@ public class NshView extends FrameLayout {
     void engineFailed(String message) {
         NshAppError error = new NshAppError(NshAppError.Kind.LOAD, message, null);
         toUi(() -> {
+            mounter.settleLeft();
             if (appErrorListener != null) appErrorListener.onAppError(error);
         });
     }
@@ -2077,6 +2077,8 @@ public class NshView extends FrameLayout {
         String text = error.text();
         android.util.Log.e("nsh", text);
         toUi(() -> {
+            // No batch of this app comes to do it.
+            if (error.isFatal()) mounter.settleLeft();
             if (errorListener != null) errorListener.onError(text);
             if (appErrorListener != null) appErrorListener.onAppError(error);
         });

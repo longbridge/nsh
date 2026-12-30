@@ -13,6 +13,9 @@ use std::{
 };
 
 use block2::RcBlock;
+use dispatch2::{
+    DispatchQueue, DispatchQueueGlobalPriority, GlobalQueueIdentifier, MainThreadBound,
+};
 use nsh_core::{
     AlertDialogRequest, DialogButtonStyle, EventKind, EventPayload, PayloadValue, StatusBarConfig,
     StatusBarStyle,
@@ -39,6 +42,7 @@ use objc2_ui_kit::{
     UIInterfaceOrientation, UIInterfaceOrientationMask, UIPopoverArrowDirection,
     UIStatusBarAnimation, UIStatusBarStyle, UITextField, UITextFieldTextDidChangeNotification,
     UITextInput, UIUserInterfaceIdiom, UIUserInterfaceStyle, UIView, UIViewController,
+    UIViewControllerTransitionCoordinator, UIViewControllerTransitionCoordinatorContext, UIWindow,
     UIWindowSceneGeometryPreferencesIOS,
 };
 
@@ -63,9 +67,11 @@ thread_local! {
     /// The embedding app's appearance (`AppView::set_appearance`), which
     /// stands in for the system's under [`APPEARANCE`]'s `Unspecified`.
     static HOST_APPEARANCE: Cell<UIUserInterfaceStyle> = const { Cell::new(UIUserInterfaceStyle::Unspecified) };
-    /// The orientations the page shown asked for (`supportedOrientations`;
-    /// empty: the app's), one per process like the status bar.
-    static ORIENTATIONS: Cell<UIInterfaceOrientationMask> = const { Cell::new(UIInterfaceOrientationMask(0)) };
+    /// The orientations the page shown in each view asked for
+    /// (`supportedOrientations`), by the view's [`AskedOrientations`]; the
+    /// last to ask decides, with none the app's own apply. Per process like
+    /// the status bar: UIKit asks controllers, which may be the host's.
+    static ORIENTATIONS: RefCell<Vec<(*const Asker, UIInterfaceOrientationMask)>> = const { RefCell::new(Vec::new()) };
     /// How the app's own pages (no page's setting) showed the screen when
     /// a page's setting came, to turn back to when it goes and the device
     /// says nothing (lying flat). Like `ORIENTATIONS` and `TURNING`, one
@@ -380,16 +386,148 @@ pub(crate) fn orientation_mask(bits: u8) -> UIInterfaceOrientationMask {
 /// The orientations the page shown asked for, for view controllers'
 /// `supportedInterfaceOrientations` (`None`: the controller's own).
 pub(crate) fn page_orientations() -> Option<UIInterfaceOrientationMask> {
-    let mask = ORIENTATIONS.get();
-    (!mask.is_empty()).then_some(mask)
+    ORIENTATIONS.with_borrow(|asked| asked.last().map(|&(_, mask)| mask))
 }
 
-/// Applies the page's `supportedOrientations` ([`nsh_core::Command::Orientations`]):
-/// asks the controllers of `view`'s window to rotate to them.
-pub(crate) fn set_orientations(bits: u8, view: &UIView) {
-    let mask = orientation_mask(bits);
-    let was_own = ORIENTATIONS.get().is_empty();
-    ORIENTATIONS.set(mask);
+/// The orientations the apps of one view ask for, one app after the other.
+/// They outlast the app: one started in its place in the same turn of the
+/// main queue says in its first batch what it wants, so a reload does not
+/// turn the screen away and back ([`crate::mount::Mounter::ask_orientations`]).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct AskedOrientations(Rc<Asker>);
+
+#[derive(Debug, Default)]
+struct Asker {
+    /// The view's apps running now: one at most, but while one replaces
+    /// another.
+    apps: Cell<usize>,
+    /// The window the view was in last, which it leaves before it goes.
+    window: RefCell<objc2::rc::Weak<UIWindow>>,
+}
+
+impl AskedOrientations {
+    /// Whether an app of the view set orientations that still apply to it.
+    fn any(&self) -> bool {
+        let asker = Rc::as_ptr(&self.0);
+        // An app can stop as the process exits, after the list is gone.
+        ORIENTATIONS
+            .try_with(|asked| asked.borrow().iter().any(|&(by, _)| by == asker))
+            .unwrap_or(false)
+    }
+
+    /// The view is in `window` now.
+    pub(crate) fn moved_to(&self, window: &UIWindow) {
+        *self.0.window.borrow_mut() = objc2::rc::Weak::new(window);
+    }
+
+    /// Applies the page's `supportedOrientations`
+    /// ([`nsh_core::Command::Orientations`]) for the view `view` is in.
+    pub(crate) fn set(&self, bits: u8, view: &UIView) {
+        let was_own = page_orientations().is_none();
+        self.replace(orientation_mask(bits));
+        turn_screen(was_own, view);
+    }
+
+    fn replace(&self, mask: UIInterfaceOrientationMask) {
+        let asker = Rc::as_ptr(&self.0);
+        ORIENTATIONS.with_borrow_mut(|asked| {
+            asked.retain(|&(by, _)| by != asker);
+            if !mask.is_empty() {
+                asked.push((asker, mask));
+            }
+        });
+    }
+
+    /// An app of the view starts; true when the one before it left
+    /// orientations it has to give back unless it asks for its own.
+    pub(crate) fn app_started(&self) -> bool {
+        self.0.apps.update(|n| n + 1);
+        self.any()
+    }
+
+    /// An app of the view stopped. Without another one by the next turn of
+    /// the main queue, its orientations are given back. Not at once: the
+    /// view can go as its host's controller does, which UIKit must not
+    /// reach then.
+    pub(crate) fn app_stopped(&self, mtm: MainThreadMarker) {
+        self.0.apps.update(|n| n - 1);
+        if self.any() {
+            self.release_later(mtm);
+        }
+    }
+
+    fn release_later(&self, mtm: MainThreadMarker) {
+        let asked = MainThreadBound::new(self.clone(), mtm);
+        DispatchQueue::main().exec_async(move || {
+            let mtm = MainThreadMarker::new().expect("main queue");
+            asked.into_inner(mtm).release(mtm);
+        });
+    }
+
+    /// The other views' orientations, or the host's, apply again, unless an
+    /// app of the view runs. After a transition under way, as
+    /// `Mounter::apply_orientations`: a turn can make UIKit cancel it.
+    fn release(self, mtm: MainThreadMarker) {
+        if self.0.apps.get() > 0 || !self.any() {
+            return;
+        }
+        let window = self.0.window.borrow().load();
+        let root = window.as_ref().and_then(|w| w.rootViewController());
+        if let Some(moving) = root.and_then(|c| c.transitionCoordinator()) {
+            let asked = self.clone();
+            let done = RcBlock::new(
+                move |_: NonNull<
+                    ProtocolObject<dyn UIViewControllerTransitionCoordinatorContext>,
+                >| asked.release_later(mtm),
+            );
+            // Refused when the transition is already ending.
+            if moving.animateAlongsideTransition_completion(None, Some(&done)) {
+                return;
+            }
+        }
+        self.replace(UIInterfaceOrientationMask::empty());
+        if page_orientations().is_none() && WATCHING.replace(false) {
+            UIDevice::currentDevice(mtm).endGeneratingDeviceOrientationNotifications();
+        }
+        if let Some(window) = window {
+            match controller_to_ask(&window) {
+                Some(root) => drop(ask_controllers(root)),
+                None => attempt_rotation(mtm),
+            }
+        }
+    }
+}
+
+/// `window`'s root controller where UIKit has each controller say when its
+/// orientations change (iOS 16); before, one call has it ask them all
+/// ([`attempt_rotation`]).
+fn controller_to_ask(window: &UIWindow) -> Option<Retained<UIViewController>> {
+    window.rootViewController().filter(|c| {
+        c.respondsToSelector(objc2::sel!(setNeedsUpdateOfSupportedInterfaceOrientations))
+    })
+}
+
+fn attempt_rotation(mtm: MainThreadMarker) {
+    #[allow(deprecated)]
+    UIViewController::attemptRotationToDeviceOrientation(mtm);
+}
+
+/// Has UIKit ask `controller` and those presented over it for their
+/// orientations again; returns the top one.
+fn ask_controllers(mut controller: Retained<UIViewController>) -> Retained<UIViewController> {
+    loop {
+        controller.setNeedsUpdateOfSupportedInterfaceOrientations();
+        match controller.presentedViewController() {
+            Some(next) => controller = next,
+            None => return controller,
+        }
+    }
+}
+
+/// Asks the controllers of `view`'s window to rotate to the orientations
+/// that apply now. `was_own`: none applied before.
+fn turn_screen(was_own: bool, view: &UIView) {
+    let mask = page_orientations().unwrap_or(UIInterfaceOrientationMask::empty());
     // How the device is held, to turn back to when the orientations widen
     // again: reported while a page's setting applies, read before the
     // reports stop.
@@ -402,23 +540,15 @@ pub(crate) fn set_orientations(bits: u8, view: &UIView) {
         device.endGeneratingDeviceOrientationNotifications();
     }
     let Some(window) = view.window() else { return };
-    let mut controller = window.rootViewController();
-    // iOS 16 asks each controller again; before, one call for the window.
-    if !controller.as_ref().is_some_and(|c| {
-        c.respondsToSelector(objc2::sel!(setNeedsUpdateOfSupportedInterfaceOrientations))
-    }) {
-        #[allow(deprecated)]
-        UIViewController::attemptRotationToDeviceOrientation(view.mtm());
-        return;
-    }
+    let Some(root) = controller_to_ask(&window) else {
+        return attempt_rotation(view.mtm());
+    };
     // iOS 16 only turns the screen when its orientation is no longer
     // allowed: when the orientations widen again (back from a landscape
     // page), the screen would stay as the page turned it. NSH turns it
     // itself, only in its own window (a host app's turns as its
     // controllers say).
-    let own = controller
-        .as_ref()
-        .is_some_and(|c| c.isKindOfClass(crate::app::RootController::class()));
+    let own = root.isKindOfClass(crate::app::RootController::class());
     let scene = window.windowScene().filter(|_| own);
     if let Some(scene) = &scene
         && was_own
@@ -434,15 +564,8 @@ pub(crate) fn set_orientations(bits: u8, view: &UIView) {
             APP_ORIENTATION.set(shown);
         }
     }
-    let mut top = None;
-    while let Some(c) = controller {
-        c.setNeedsUpdateOfSupportedInterfaceOrientations();
-        controller = c.presentedViewController();
-        top = Some(c);
-    }
-    let (Some(top), Some(scene)) = (top, scene) else {
-        return;
-    };
+    let top = ask_controllers(root);
+    let Some(scene) = scene else { return };
     // The way the device is held, as iOS did before 16 (a device turned
     // left shows the interface turned right, and back); a device lying
     // flat says nothing, so back on the app's own pages the screen turns
@@ -485,14 +608,20 @@ pub(crate) fn set_orientations(bits: u8, view: &UIView) {
 
 /// The controller to present over: the top one of `view`'s window.
 pub(crate) fn top_controller(view: &UIView) -> Option<Retained<UIViewController>> {
-    let mut top = view.window()?.rootViewController()?;
+    Some(top_presented(view.window()?.rootViewController()?))
+}
+
+/// The top one of `root` and what is presented over it, without what is
+/// leaving.
+pub(crate) fn top_presented(root: Retained<UIViewController>) -> Retained<UIViewController> {
+    let mut top = root;
     while let Some(next) = top.presentedViewController() {
         if next.isBeingDismissed() {
             break;
         }
         top = next;
     }
-    Some(top)
+    top
 }
 
 /// Reports one dialog's answer, once.
@@ -1188,6 +1317,19 @@ fn items(board: &objc2_ui_kit::UIPasteboard) -> Vec<Item> {
 }
 
 impl Item {
+    /// This item's data of the type `kind`, as `board` holds it.
+    fn data(
+        &self,
+        board: &objc2_ui_kit::UIPasteboard,
+        kind: &NSString,
+    ) -> Option<Retained<NSData>> {
+        // SAFETY: UIPasteboard's documented getter (iOS 3), read on the
+        // user's paste.
+        let data: Option<Retained<NSArray<NSData>>> =
+            unsafe { msg_send![board, dataForPasteboardType: kind, inItemSet: &*self.set] };
+        data?.firstObject()
+    }
+
     /// The type of the file this item is, if it is one: an item that is no
     /// text, link or image gives its first file type (a document copied in
     /// Files offers `com.adobe.pdf` or `org.openxmlformats.spreadsheetml.sheet`,
@@ -1228,11 +1370,7 @@ fn pasted_files(board: &objc2_ui_kit::UIPasteboard, max_size: Option<u64>) -> Ve
         .into_iter()
         .filter_map(|item| {
             let kind = item.file_type()?;
-            // SAFETY: UIPasteboard's documented getter (iOS 3), read on the
-            // user's paste.
-            let data: Option<Retained<NSArray<NSData>>> =
-                unsafe { msg_send![board, dataForPasteboardType: &*kind, inItemSet: &*item.set] };
-            let data = data?.firstObject()?;
+            let data = item.data(board, &kind)?;
             let (mime, extension) = crate::file_drop::mime_and_extension(&kind);
             let name =
                 crate::file_drop::pasted_name(item.suggested.as_deref(), extension.as_deref());
@@ -1267,11 +1405,7 @@ pub(crate) fn pasted_text(board: &objc2_ui_kit::UIPasteboard) -> Option<Retained
                 .types
                 .iter()
                 .find(|kind| crate::file_drop::conforms(kind, "public.plain-text"))?;
-            // SAFETY: UIPasteboard's documented getter (iOS 3), read on the
-            // user's paste.
-            let data: Option<Retained<NSArray<NSData>>> =
-                unsafe { msg_send![board, dataForPasteboardType: &*kind, inItemSet: &*item.set] };
-            let bytes = data?.firstObject()?.to_vec();
+            let bytes = item.data(board, &kind)?.to_vec();
             Some(
                 archived_string(&bytes)
                     .unwrap_or_else(|| NSString::from_str(&decode_text(&bytes, None))),
@@ -1402,9 +1536,63 @@ fn decode_text(bytes: &[u8], encoding: Option<&str>) -> String {
         .to_owned()
 }
 
-/// `Clipboard.readFiles`: the `file:` URLs on the general pasteboard
-/// (files copied in the Finder, on Mac Catalyst).
-pub(crate) fn read_clipboard_files(id: u32) -> EventPayload {
+/// A file a pasteboard held as data, read from it.
+struct HeldFile {
+    name: String,
+    data: Retained<NSData>,
+}
+
+// SAFETY: `data` is the immutable object the pasteboard made for this read;
+// nothing else here keeps it, and Foundation's immutable objects may be used
+// and released on any thread.
+unsafe impl Send for HeldFile {}
+
+/// The files `board` holds as data ([`Item::file_type`]: a document copied in
+/// Files; images are `readImage`'s), in the items' order.
+fn held_files(board: &objc2_ui_kit::UIPasteboard) -> Vec<HeldFile> {
+    items(board)
+        .into_iter()
+        .filter_map(|item| {
+            let kind = item.file_type()?;
+            let data = item.data(board, &kind)?;
+            let (_, extension) = crate::file_drop::mime_and_extension(&kind);
+            let name =
+                crate::file_drop::pasted_name(item.suggested.as_deref(), extension.as_deref());
+            Some(HeldFile { name, data })
+        })
+        .collect()
+}
+
+/// Writes `held` into the app's temporary directory: the copies' `file:` URLs,
+/// in their order, without those that could not be written. Not on the main
+/// thread: a video takes a while.
+fn write_files(held: &[HeldFile]) -> Vec<String> {
+    let Some(dir) = crate::file_drop::drop_directory() else {
+        return Vec::new();
+    };
+    held.iter()
+        .enumerate()
+        .filter_map(|(index, file)| {
+            // Files of one name do not collide.
+            let item_dir = dir.join(index.to_string());
+            std::fs::create_dir_all(&item_dir).ok()?;
+            let path = NSString::from_str(&item_dir.join(&file.name).to_string_lossy());
+            if !file.data.writeToFile_atomically(&path, false) {
+                log::warn!("a file on the pasteboard could not be copied");
+                return None;
+            }
+            let url = objc2_foundation::NSURL::fileURLWithPath(&path);
+            Some(url.absoluteString()?.to_string())
+        })
+        .collect()
+}
+
+/// `Clipboard.readFiles`, request `id`: gives `answer` the `file:` URLs on the
+/// general pasteboard (files copied in the Finder, on Mac Catalyst), else
+/// those of copies of the files it holds as data. The pasteboard is read here,
+/// on the main thread; the copies are written, and `answer` called, on a
+/// background queue.
+pub(crate) fn read_clipboard_files(id: u32, answer: impl FnOnce(EventPayload) + Send + 'static) {
     let board = objc2_ui_kit::UIPasteboard::generalPasteboard();
     // SAFETY: plain getters.
     let urls = unsafe { board.hasURLs().then(|| board.URLs()).flatten() };
@@ -1417,7 +1605,19 @@ pub(crate) fn read_clipboard_files(id: u32) -> EventPayload {
                 .collect()
         })
         .unwrap_or_default();
-    clipboard::files_answer(id, &files)
+    let held = if files.is_empty() {
+        held_files(&board)
+    } else {
+        Vec::new()
+    };
+    if held.is_empty() {
+        answer(clipboard::files_answer(id, &files));
+        return;
+    }
+    DispatchQueue::global_queue(GlobalQueueIdentifier::Priority(
+        DispatchQueueGlobalPriority::Default,
+    ))
+    .exec_async(move || answer(clipboard::files_answer(id, &write_files(&held))));
 }
 
 /// `announce`: VoiceOver reads `text`.
@@ -1446,8 +1646,91 @@ pub(crate) fn accessibility_focus(view: &UIView) {
 #[cfg(test)]
 mod tests {
     use nsh_core::element::AdaptiveColor;
+    use objc2::MainThreadMarker;
+    use objc2_ui_kit::UIInterfaceOrientationMask as Mask;
 
-    use super::{alert_tint, alert_tint_color, observe_memory};
+    use super::{
+        AskedOrientations, alert_tint, alert_tint_color, observe_memory, page_orientations,
+    };
+
+    /// The files a pasteboard held as data are copied in their order, each
+    /// into a directory of its own, so that two of one name are both there.
+    #[test]
+    fn files_held_as_data_are_copied_in_order() {
+        use objc2_foundation::{NSData, NSString, NSURL};
+
+        let files: [(&str, &[u8]); 3] = [
+            ("report.pdf", b"%PDF-1.4 first"),
+            ("notes.csv", b"a,b\n1,2\n"),
+            ("notes.csv", b"c,d\n3,4\n"),
+        ];
+        let held: Vec<super::HeldFile> = files
+            .iter()
+            .map(|(name, bytes)| super::HeldFile {
+                name: (*name).to_owned(),
+                data: NSData::with_bytes(bytes),
+            })
+            .collect();
+        let paths: Vec<std::path::PathBuf> = super::write_files(&held)
+            .iter()
+            .map(|url| {
+                let url = NSURL::URLWithString(&NSString::from_str(url)).expect("a file URL");
+                url.path().expect("a path").to_string().into()
+            })
+            .collect();
+        assert_eq!(paths.len(), files.len());
+        for (path, (name, bytes)) in paths.iter().zip(files) {
+            assert!(path.ends_with(name), "{path:?}");
+            assert_eq!(std::fs::read(path).expect("the copy"), bytes);
+        }
+        assert_ne!(paths[1], paths[2]);
+        if let Some(drop) = paths[0].parent().and_then(|item| item.parent()) {
+            let _ = std::fs::remove_dir_all(drop);
+        }
+    }
+
+    /// Each view's orientations are its own: the last to ask decides, and
+    /// one that goes leaves the others' in force, or the host's.
+    #[test]
+    fn a_view_that_goes_gives_back_its_orientations_only() {
+        // SAFETY: nothing here reaches UIKit: no view is in a window.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let (first, second) = (AskedOrientations::default(), AskedOrientations::default());
+        first.replace(Mask::Landscape);
+        second.replace(Mask::Portrait);
+        assert_eq!(page_orientations(), Some(Mask::Portrait));
+
+        first.clone().release(mtm);
+        assert_eq!(page_orientations(), Some(Mask::Portrait));
+        first.replace(Mask::Landscape);
+        assert_eq!(page_orientations(), Some(Mask::Landscape));
+
+        // A page of the second view goes: the first's still applies.
+        second.replace(Mask::empty());
+        assert_eq!(page_orientations(), Some(Mask::Landscape));
+        first.clone().release(mtm);
+        assert_eq!(page_orientations(), None);
+        assert!(!first.any() && !second.any());
+    }
+
+    /// An app started in the place of another hears what that one left; what
+    /// it asked for stays while an app of the view runs.
+    #[test]
+    fn a_view_keeps_its_orientations_while_an_app_runs_in_it() {
+        // SAFETY: as above.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let view = AskedOrientations::default();
+        assert!(!view.app_started());
+        view.replace(Mask::Landscape);
+        // The next app starts before the first is counted out.
+        assert!(view.app_started());
+        view.0.apps.set(1);
+        view.clone().release(mtm);
+        assert_eq!(page_orientations(), Some(Mask::Landscape));
+        view.0.apps.set(0);
+        view.release(mtm);
+        assert_eq!(page_orientations(), None);
+    }
 
     /// A surface's alert tint comes from its own tokens alone (each
     /// `Mounter` keeps its own): a themed surface tints with its `primary`,

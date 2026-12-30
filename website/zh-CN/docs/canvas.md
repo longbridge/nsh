@@ -237,7 +237,7 @@ fn heart(size: f32, color: Rgba) -> impl IntoElement {
 }
 ```
 
-`Path2D` 拥有与上下文相同的路径方法（`moveTo`、`arc`、`roundRect` 等）以及 `addPath(other)`。`new Path2D(other)` 复制一条路径。
+`Path2D` 拥有与上下文相同的路径方法（`moveTo`、`arc`、`roundRect` 等）以及 `addPath(other)`。`new Path2D(other)` 复制一条路径。如果路径会超出应用的画布上限（未设置时约为 800 万个录制的数值），两者都会抛出 `RangeError`。
 
 ## 渐变
 
