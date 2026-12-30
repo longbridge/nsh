@@ -1956,6 +1956,66 @@ fn a_watch_ignore_takes_its_events_out() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// A file saved while the app builds is a change for the wait after that
+/// build, which starts watching only then: the build may have read the file
+/// before the save.
+#[test]
+fn an_edit_during_a_build_is_seen_after_it() {
+    let dir = std::env::temp_dir().join(format!("nsh-edit-in-build-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("native/src")).unwrap();
+    let lib = dir.join("native/src/lib.rs");
+    std::fs::write(&lib, "fn a() {}").unwrap();
+    let app = app(&dir, &[("app_native", dir.join("native"))], None);
+    let seen = |app: &RustApp| {
+        // Past the events of what was written before the watcher.
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        app.wait_for_change(|| Ok(std::time::Instant::now() > until))
+            .unwrap()
+    };
+    app.before_build();
+    std::fs::write(&lib, "fn b() {}").unwrap();
+    assert!(seen(&app));
+    // Written again as it was, by a `build.rs` say: no edit.
+    app.before_build();
+    std::fs::write(&lib, "fn b() {}").unwrap();
+    assert!(!seen(&app));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A build that writes another content into the sources each time does not
+/// make the session build forever; an edit beside it still counts.
+#[test]
+fn what_every_build_writes_is_no_edit() {
+    use std::collections::HashMap;
+    let files = |generated: u64, lib: u64| {
+        HashMap::from([
+            (PathBuf::from("gen.rs"), generated),
+            (PathBuf::from("lib.rs"), lib),
+        ])
+    };
+    let build = |edits: &mut super::BuildEdits, before, after| {
+        edits.before = Some(before);
+        edits.edited(&after)
+    };
+    let mut edits = super::BuildEdits::default();
+    let writes = u64::from(super::BUILD_WRITES);
+    for n in 1..writes {
+        assert!(build(&mut edits, files(n - 1, 0), files(n, 0)));
+    }
+    for n in writes..writes + 3 {
+        assert!(!build(&mut edits, files(n - 1, 0), files(n, 0)));
+    }
+    assert!(build(&mut edits, files(98, 0), files(99, 1)));
+    // A file made or removed is one too.
+    let mut edits = super::BuildEdits::default();
+    assert!(build(&mut edits, HashMap::new(), files(5, 1)));
+    assert!(build(&mut edits, files(5, 1), HashMap::new()));
+    // Nothing was built.
+    assert!(!edits.edited(&files(9, 9)));
+}
+
 /// The app's Rust code keeps the web view, sound and media features by
 /// the names it spells; what it does not spell leaves them out.
 #[test]

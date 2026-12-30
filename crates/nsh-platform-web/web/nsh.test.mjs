@@ -16404,3 +16404,300 @@ test("reduced transparency promotes >=40% solid backdrop fills on style updates 
     for (const name of Object.keys(rules)) CLASSES.rules.delete(name);
   }
 });
+
+test("read-only inputs do not fire onSubmitEditing, blur on Enter, or dispatch onPaste", async () => {
+  const { player, sent } = fakePlayer();
+  player.wasm.nsh_key = () => -1;
+  player.wasm.nsh_key_takes_typed = () => 0;
+  let pasteCalls = 0;
+  player.wasm.nsh_paste = () => {
+    pasteCalls += 1;
+    return -1;
+  };
+  let blurred = 0;
+  const listeners = {};
+  const field = {
+    tagName: "INPUT",
+    value: "readonly",
+    readOnly: true,
+    _count: 1,
+    addEventListener: (type, listener) => (listeners[type] = listener),
+    blur: () => (blurred += 1),
+  };
+  const el = { _id: 9, _field: field, _events: new Set(["onSubmitEditing", "onPaste"]), _config: { editable: false, submit: "blurAndSubmit" } };
+  player.wireInput(el, field);
+
+  const pressEnter = () => {
+    let prevented = false;
+    listeners.keydown({
+      key: "Enter",
+      keyCode: 13,
+      isComposing: false,
+      shiftKey: false,
+      altKey: false,
+      preventDefault: () => (prevented = true),
+    });
+    return prevented;
+  };
+
+  assert.equal(pressEnter(), false);
+  assert.equal(sent.filter(([name]) => name === "onSubmitEditing").length, 0);
+  assert.equal(blurred, 0);
+
+  let fileRead = 0;
+  let pastePrevented = 0;
+  const pasteEvent = {
+    preventDefault() {
+      pastePrevented += 1;
+    },
+    clipboardData: {
+      getData: (t) => (t === "text/plain" ? "clip" : ""),
+      files: [{ name: "a.png", type: "image/png", size: 2, arrayBuffer: () => { fileRead += 1; return Promise.resolve(new Uint8Array([1, 2]).buffer); } }],
+    },
+  };
+  player.pasted(el, pasteEvent);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(pasteCalls, 0);
+  assert.equal(fileRead, 0);
+  assert.equal(pastePrevented, 0);
+
+  // Announced-only `accessibilityState={{ disabled: true }}` on an editable input
+  // still honors `pasteBehavior="report"` (`pasteInserts: false`) and dispatches `onPaste`.
+  field.readOnly = false;
+  el._config.editable = true;
+  el._config.pasteInserts = false;
+  el._props = { disabled: true };
+  player.pasted(el, pasteEvent);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(pastePrevented, 1);
+  assert.equal(pasteCalls, 1);
+  assert.equal(fileRead, 1);
+
+  // Once editable and enabled, Enter submits and blurs, and paste dispatches onPaste.
+  el._props = {};
+  el._config.pasteInserts = true;
+  assert.equal(pressEnter(), true);
+  assert.equal(sent.filter(([name]) => name === "onSubmitEditing").length, 1);
+  assert.equal(blurred, 1);
+
+  player.pasted(el, pasteEvent);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(pasteCalls, 2);
+  assert.equal(fileRead, 2);
+});
+
+test("a disabled input blocks pointer and direct focus, while accessibilityState.disabled alone does not", () => {
+  const { player, sent } = fakePlayer();
+  player.wasm.nsh_states = () => -1;
+  const focused = [];
+  const blurred = [];
+  const inserted = [];
+  const listeners = {};
+  const otherField = {
+    classList: { contains: (c) => c === "nsh-field" },
+    blur: () => blurred.push("other"),
+  };
+  const field = {
+    tagName: "INPUT",
+    value: "keep",
+    selectionStart: 4,
+    selectionEnd: 4,
+    classList: { contains: (c) => c === "nsh-field" },
+    addEventListener: (type, listener) => (listeners[type] = listener),
+    focus: () => {
+      focused.push("field");
+      listeners.focus?.();
+    },
+    blur: () => {
+      blurred.push("field");
+      listeners.blur?.();
+    },
+    setRangeText(...args) {
+      inserted.push(args);
+      this.value = this.value.slice(0, args[1]) + args[0] + this.value.slice(args[2]);
+    },
+    dispatchEvent() {},
+  };
+  const parent = { _id: 1, _props: {}, parentElement: null };
+  const inputView = { _id: 2, _kind: "input", _props: { disabled: true, viewDisabled: true }, _field: field, _events: new Set(["onFocus", "onBlur"]), parentElement: parent };
+  player.wireInput(inputView, field);
+  player.editable = (target) => target === field;
+  player.view = () => inputView;
+  player.viewOf = (target) => (target === field || target === inputView ? inputView : target === otherField ? { _kind: "input" } : null);
+  player.ancestors = (v) => (v === inputView ? [inputView, parent] : [v]);
+
+  const savedDocument = globalThis.document;
+  const savedWindow = globalThis.window;
+  globalThis.window = { focus() {} };
+  globalThis.document = { activeElement: otherField, hasFocus: () => true, execCommand: () => false };
+  try {
+    // Clicking the field or its padding while disabled prevents browser focus and blurs another active field.
+    for (const target of [field, inputView]) {
+      let prevented = false;
+      player.mouseDown({ target, button: 0, preventDefault: () => (prevented = true) });
+      assert.equal(prevented, true);
+    }
+    assert.deepEqual(focused, []);
+    assert.deepEqual(blurred, ["other", "other"]);
+
+    // Same when disabled via an ancestor view's `disabled` prop.
+    inputView._props = {};
+    parent._props = { disabled: true, viewDisabled: true };
+    for (const target of [field, inputView]) {
+      let prevented = false;
+      player.mouseDown({ target, button: 0, preventDefault: () => (prevented = true) });
+      assert.equal(prevented, true);
+    }
+    assert.deepEqual(focused, []);
+
+    // A focus event that still reaches a disabled field immediately blurs without firing onFocus or onBlur.
+    listeners.focus();
+    assert.deepEqual(sent, []);
+    assert.equal(blurred.filter((b) => b === "field").length, 1);
+
+    // insertText on a disabled input still inserts text while the focus guard suppresses onFocus/onBlur.
+    player.op_cmd([0, 2, "insertText", "x"]);
+    assert.equal(field.value, "keepx");
+    assert.equal(inserted.length, 1);
+    assert.deepEqual(sent, []);
+
+    // Announced-only `accessibilityState={{ disabled: true }}` (without `viewDisabled`) keeps pointer focus working.
+    focused.length = 0;
+    parent._props = {};
+    inputView._props = { disabled: true };
+    let fieldPrevented = false;
+    player.mouseDown({ target: field, button: 0, preventDefault: () => (fieldPrevented = true) });
+    assert.equal(fieldPrevented, false);
+    let paddingPrevented = false;
+    player.mouseDown({ target: inputView, button: 0, preventDefault: () => (paddingPrevented = true) });
+    assert.equal(paddingPrevented, true);
+    assert.deepEqual(focused, ["field"]);
+    assert.deepEqual(sent.map(([name]) => name), ["onFocus"]);
+  } finally {
+    if (savedDocument === undefined) delete globalThis.document;
+    else globalThis.document = savedDocument;
+    if (savedWindow === undefined) delete globalThis.window;
+    else globalThis.window = savedWindow;
+  }
+});
+
+test("pointerUp suppresses onPress and onLongPress when target becomes disabled, hidden, inert, or detached mid-press", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  inPage(() => {
+    globalThis.document.elementFromPoint = () => null;
+    const { player, sent } = dialogPlayer(false);
+    player.editable = () => false;
+    CLASSES.hidden.add("nsh-test-hidden-cls");
+    try {
+      const makeView = (id, events, parent = player.root) => {
+        const classes = new Set();
+        return {
+          _id: id,
+          _events: new Set(events),
+          _props: {},
+          _tracked: 0,
+          _class: null,
+          isConnected: true,
+          parentNode: parent,
+          style: {},
+          classList: { contains: (c) => classes.has(c), add: (c) => classes.add(c), remove: (c) => classes.delete(c) },
+          getBoundingClientRect: () => ({ left: 100, top: 100, right: 200, bottom: 140 }),
+          // What the browser finds in the tree and in the computed styles.
+          closest() {
+            for (let v = this; v && v !== player.root; v = v.parentNode) if (v.inert || v._props.pointerEvents === "none") return v;
+            return null;
+          },
+          checkVisibility() {
+            for (let v = this; v && v !== player.root; v = v.parentNode) {
+              if (v.style.display === "none" || v.style.visibility === "hidden"
+                  || v.classList.contains("nsh-hidden") || CLASSES.hidden.has(v._class)) return false;
+            }
+            return true;
+          },
+        };
+      };
+
+      const runCase = (mutate) => {
+        sent.length = 0;
+        const container = makeView(1, [], player.root);
+        const button = makeView(2, ["onPressIn", "onPressOut", "onPress", "onLongPress"], container);
+        player.viewOf = () => button;
+        player.ancestors = () => [button, container];
+        const e = { pointerId: 1, pointerType: "mouse", button: 0, buttons: 1, clientX: 150, clientY: 120, target: button };
+        player.pointerDown(e);
+        mutate(button, container);
+        t.mock.timers.tick(600);
+        player.pointerUp({ ...e, buttons: 0 }, false);
+        return sent.map(([name]) => name);
+      };
+
+      assert.deepEqual(runCase(() => {}), ["onPressIn", "onLongPress", "onPressOut"]);
+      // Short press completes normally, including with pointerEvents="box-none" on self or ancestor.
+      const runShort = (mutate) => {
+        sent.length = 0;
+        const container = makeView(1, [], player.root);
+        const button = makeView(2, ["onPressIn", "onPressOut", "onPress"], container);
+        player.viewOf = () => button;
+        player.ancestors = () => [button, container];
+        const e = { pointerId: 1, pointerType: "mouse", button: 0, buttons: 1, clientX: 150, clientY: 120, target: button };
+        player.pointerDown(e);
+        mutate(button, container);
+        player.pointerUp({ ...e, buttons: 0 }, false);
+        return sent.map(([name]) => name);
+      };
+
+      assert.deepEqual(runShort(() => {}), ["onPressIn", "onPressOut", "onPress"]);
+      assert.deepEqual(runShort((b, c) => { b._props.pointerEvents = "box-none"; c._props.pointerEvents = "box-none"; }), ["onPressIn", "onPressOut", "onPress"]);
+      // Ancestor disabled (from the start or toggled mid-press) and ancestor `box-only`
+      // still complete the press, matching `pickPress` on `main`.
+      assert.deepEqual(runShort((_b, c) => { c._props.disabled = true; }), ["onPressIn", "onPressOut", "onPress"]);
+      assert.deepEqual(runCase((_b, c) => { c._props.disabled = true; }), ["onPressIn", "onLongPress", "onPressOut"]);
+      assert.deepEqual(runShort((_b, c) => { c._props.pointerEvents = "box-only"; }), ["onPressIn", "onPressOut", "onPress"]);
+      {
+        sent.length = 0;
+        const disabledParent = makeView(10, [], player.root);
+        disabledParent._props.disabled = true;
+        const childButton = makeView(11, ["onPressIn", "onPressOut", "onPress"], disabledParent);
+        player.viewOf = () => childButton;
+        player.ancestors = () => [childButton, disabledParent];
+        const e = { pointerId: 3, pointerType: "mouse", button: 0, buttons: 1, clientX: 150, clientY: 120, target: childButton };
+        player.pointerDown(e);
+        player.pointerUp({ ...e, buttons: 0 }, false);
+        assert.deepEqual(sent.map(([name]) => name), ["onPressIn", "onPressOut", "onPress"]);
+      }
+
+      // Disabling the target itself, hiding, inerting, pointerEvents="none", or detachment
+      // suppresses onPress and onLongPress, while still reporting onPressOut.
+      const suppressed = [
+        ["self disabled", (b) => { b._props.disabled = true; }],
+        ["self nsh-hidden", (b) => { b.classList.add("nsh-hidden"); }],
+        ["ancestor style hidden class", (_b, c) => { c._class = "nsh-test-hidden-cls"; }],
+        ["ancestor visibility hidden", (_b, c) => { c.style.visibility = "hidden"; }],
+        ["self display none", (b) => { b.style.display = "none"; }],
+        ["self pointerEvents none", (b) => { b._props.pointerEvents = "none"; }],
+        ["ancestor pointerEvents none", (_b, c) => { c._props.pointerEvents = "none"; }],
+        ["ancestor inert", (_b, c) => { c.inert = true; }],
+        ["self detached", (b) => { b.isConnected = false; }],
+        ["ancestor removing", (_b, c) => { c._removing = true; }],
+      ];
+      for (const [label, mutate] of suppressed) {
+        assert.deepEqual(runShort(mutate), ["onPressIn", "onPressOut"], `short press: ${label}`);
+        assert.deepEqual(runCase(mutate), ["onPressIn", "onPressOut"], `long press: ${label}`);
+      }
+
+      // Link press checks its host view's live state as well.
+      sent.length = 0;
+      const textView = makeView(3, [], player.root);
+      const run = { _link: { node: 4, events: new Set(["onPressIn", "onPressOut", "onPress"]) } };
+      player.viewOf = () => textView;
+      player.ancestors = () => [textView];
+      const le = { pointerId: 2, pointerType: "mouse", button: 0, buttons: 1, clientX: 150, clientY: 120, target: run };
+      player.pointerDown(le);
+      textView._props = { disabled: true };
+      player.pointerUp({ ...le, buttons: 0 }, false);
+      assert.deepEqual(sent.map(([name]) => name), ["onPressIn", "onPressOut"]);
+    } finally {
+      CLASSES.hidden.delete("nsh-test-hidden-cls");
+    }
+  });
+});

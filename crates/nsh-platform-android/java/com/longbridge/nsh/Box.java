@@ -760,7 +760,11 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         if (child != shaderTexture && child != gpuTexture && child != content) {
             Box owner = scaling();
             if (owner == null) {
-                if (BACKDROPS && Backdrop.recording && Backdrop.drawKept(canvas, this, child)) return false;
+                if (BACKDROPS && Backdrop.recording
+                        && (Backdrop.flattening && Backdrop.drawWithoutNode(canvas, this, child)
+                                || Backdrop.drawKept(canvas, this, child))) {
+                    return false;
+                }
                 return super.drawChild(canvas, child, drawingTime);
             }
             // A shared element's move scales the children it laid out at their size to its current one,
@@ -773,7 +777,10 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
             canvas.restore();
             return more;
         }
-        if (child == content) return super.drawChild(canvas, child, drawingTime);
+        if (child == content) {
+            if (BACKDROPS && Backdrop.flattening && Backdrop.drawWithoutNode(canvas, this, child)) return false;
+            return super.drawChild(canvas, child, drawingTime);
+        }
         Rect bounds = shaderBounds();
         bounds.set(0, 0, getWidth(), getHeight());
         canvas.save();
@@ -800,8 +807,13 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
      * the same until an invalidation in it, or of it, is reported.
      */
     boolean contained() {
-        return getClass() == Box.class && getVisibility() == VISIBLE && !Effects.layered(this) && !hasShader() && !screen()
-                && gpuTexture == null && getAnimation() == null && (clip && content == null || spilling == 0);
+        return getClass() == Box.class && getVisibility() == VISIBLE && drawsOnlyViews()
+                && (clip && content == null || spilling == 0);
+    }
+
+    /** Whether it draws nothing but its {@link Decor} and its children, as they are and where they are. */
+    boolean drawsOnlyViews() {
+        return !Effects.layered(this) && !hasShader() && !screen() && gpuTexture == null && getAnimation() == null;
     }
 
     /** Its node is deleted: its shader goes, with its pictures and the surface it drew over. */
@@ -891,20 +903,20 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
 
     // --- Children clipped to their bounds ------------------------------------------------
     //
-    // Boxes draw their children unclipped (`setClipChildren(false)`), as CSS's `overflow: visible` does, and HWUI
-    // then counts any change of a child as damage without bounds (`RenderNode::damageSelf`: a node that does not
+    // Ordinary boxes draw their children unclipped (`setClipChildren(false)`), as CSS's `overflow: visible` does, and
+    // HWUI then counts any change of a child as damage without bounds (`RenderNode::damageSelf`: a node that does not
     // clip to its bounds dirties everything up to the nearest one that does), so one small animation (a progress
     // bar, a spinner) redraws the whole scroll view or window on every frame. A box whose children all draw only
     // inside their bounds, which lie inside the box, clips them: that clips nothing, and their damage stays theirs.
     // `ViewGroup.setClipChildren` sets every child's `clipToBounds`, so it is all children or none.
     //
-    // A box with children stays inside when they all do, or when it clips them (`overflow: hidden`). A change deep
-    // down does not always reach the boxes above: `View.invalidate` reports nothing from a view that is not
-    // attached, or that is empty (a 0 × 0 box holding cells placed outside it, as a DataTable's are), and a box
-    // clipping such a child would hide them all. So a box tells its parent itself whenever it comes to draw past
-    // its bounds or stops ({@link #reportInside}), and counts its children again whenever it records (which a
-    // layout, a new child or a style change brings); between recordings it counts from what they report: their
-    // moves, transforms and styles ({@link #onDescendantInvalidated}).
+    // A component box overrides this ({@link ComponentBox#shouldClipChildren}). A box with children stays inside when
+    // they all do, or when it clips them (`overflow: hidden`). A change deep down does not always reach the boxes
+    // above: `View.invalidate` reports nothing from a view that is not attached, or that is empty (a 0 × 0 box holding
+    // cells placed outside it, as a DataTable's are), and a box clipping such a child would hide them all. So a box
+    // tells its parent itself whenever it comes to draw past its bounds or stops ({@link #reportInside}), and counts its
+    // children again whenever it records (which a layout, a new child or a style change brings); between recordings it
+    // counts from what they report: their moves, transforms and styles ({@link #onDescendantInvalidated}).
 
     /** Tag of a child of a box whose drawing may reach past its bounds or the box's ({@link #spilling}). */
     private static final int R_SPILLS = 0x7f0e7f03;
@@ -996,9 +1008,14 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         clipChildren();
     }
 
-    private void clipChildren() {
-        setClipChildren(spilling == 0);
+    void clipChildren() {
+        setClipChildren(shouldClipChildren());
         reportInside();
+    }
+
+    /** Whether its children are clipped to its bounds. */
+    boolean shouldClipChildren() {
+        return spilling == 0;
     }
 
     /** Whether this box counted as drawing inside its bounds ({@link #drawsInside}) when its parent last heard. */
@@ -1042,16 +1059,17 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
      * Whether {@code v} draws only inside its bounds: a box (its children clipped or all inside it), a canvas, an
      * image or a text whose glyphs were measured inside it ({@link TextBox#drawsInside}: glyphs may reach past their
      * line boxes, as in CSS), without an outer shadow or outline, a filter or layer of its own, a shader (which may
-     * reach past the box) or Material elevation. Views NSH does not draw itself (components, widgets, web views) are
-     * not known to.
+     * reach past the box) or Material elevation. A component box draws inside when it clips its view
+     * ({@link ComponentBox#shouldClipChildren}); views NSH does not draw itself (widgets, web views) are not known to.
      */
     static boolean drawsInside(View v) {
         if (Effects.layered(v) || v.getElevation() != 0) return false;
         if (v instanceof ImageBox) return ((ImageBox) v).decor.drawsInside();
         if (v instanceof TextBox) return ((TextBox) v).drawsInside();
-        if (!(v instanceof Box) || v instanceof ComponentBox || v instanceof WidgetBox) return false;
+        if (!(v instanceof Box) || v instanceof WidgetBox) return false;
         Box b = (Box) v;
         if (!b.decor.drawsInside() || b.hasShader() || b.screen()) return false;
+        if (b instanceof ComponentBox) return ((ComponentBox) b).shouldClipChildren();
         // Its children clipped to its shape, or all of them inside it ({@link #spilling}, which it reports).
         return b.getChildCount() == 0 || b.clip && b.content == null || b.spilling == 0;
     }
@@ -1384,6 +1402,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
     void setStyleClip(boolean clips) {
         styleClip = clips;
         clip = clips || followMove != null;
+        piecesStale = true;
         updateClip();
     }
 
@@ -1400,6 +1419,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         followWidth = width;
         followHeight = height;
         clip = styleClip || move != null;
+        piecesStale = true;
         updateClip();
         if (content != null) content.invalidate();
     }
@@ -1454,6 +1474,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
             System.arraycopy(decor.radii, 0, content.decor.radii, 0, 4);
             content.decor.continuous = decor.continuous;
             content.clip = true;
+            piecesStale = true;
             content.decor.clip(content, true);
             decor.clip(this, false);
         } else {
@@ -1511,9 +1532,27 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         drawChildren(canvas);
     }
 
+    /** The most pieces {@link #drawInCorners} draws the children in: three bands and four corners. */
+    static final int PIECES = 7;
+
+    /**
+     * Whether a box's corners or clip changed, or a backdrop came or went, since {@link Backdrop} looked for one that
+     * draws in pieces. Looking at every recording took 0.1 ms a frame. Here, as {@link Backdrop} needs API 31.
+     */
+    static boolean piecesStale = true;
+
+    /** Whether it may draw its children in pieces ({@link #drawInCorners}). */
+    boolean drawsInPieces() {
+        return clip && decor.clipsContinuous();
+    }
+
     /** Draws the children as they are. */
     private void drawChildren(Canvas canvas) {
-        clearSkipped();
+        // Into a backdrop, the children are drawn once, not in pieces: each piece would hold their blurs again
+        // ({@link Backdrop#bound}). What its own display list left out, it still does.
+        boolean once = BACKDROPS && Backdrop.recording
+                && (Backdrop.flattening && Backdrop.drawsFlat(this) || !canvas.isHardwareAccelerated());
+        if (!once) clearSkipped();
         recheckAll();
         // The outline clips at the border's outer edge, so children would cover
         // the border at the corners: like CSS, a uniform border clips inside it.
@@ -1525,18 +1564,18 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
             // draws it that way (SIGTRAP in `WebViewFunctor::drawVk`, WebView 157 on Android
             // 17). A box holding one clips to the path instead, which draws its children once.
             // Nor while a shared element's move scales the children: the pieces take their unscaled bounds.
-            if (decor.clipsContinuous() && canvas.isHardwareAccelerated() && !StackBox.showsWebView(this) && scaling() == null
+            if (!once && decor.clipsContinuous() && canvas.isHardwareAccelerated() && !StackBox.showsWebView(this) && scaling() == null
                     && outside(shape, inset)) {
                 drawInCorners(canvas);
                 return;
             }
-            culledCorners = false;
+            if (!once) culledCorners = false;
             canvas.save();
             canvas.clipPath(shape);
             super.dispatchDraw(canvas);
             canvas.restore();
         } else {
-            culledCorners = false;
+            if (!once) culledCorners = false;
             super.dispatchDraw(canvas);
         }
     }

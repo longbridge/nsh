@@ -71,7 +71,7 @@ impl<M: TextEngine> Core<M> {
                     want: Want {
                         size,
                         scale,
-                        mode: node.rare().object_fit.unwrap_or_default(),
+                        mode: node.rare().image_fit.object_fit.unwrap_or_default(),
                     },
                     frames: Frames::All,
                     priority: Priority::Visible,
