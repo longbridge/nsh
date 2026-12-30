@@ -12,7 +12,7 @@ use std::{
 
 use nsh_base::{TerminalEmulator, TerminalEmulatorFactory, VtEmulator, terminal};
 use nsh_core::{
-    EventKind, EventPayload, NodeId, PayloadValue, Size, ViewKind, element::measure_text,
+    Command, EventKind, EventPayload, NodeId, PayloadValue, Size, ViewKind, element::measure_text,
     prelude::*,
 };
 use nsh_engine::EngineConfig;
@@ -396,6 +396,113 @@ fn a_software_keyboards_delete_is_the_programs_backspace() {
         EventPayload::Map(vec![("key", PayloadValue::Str("Backspace".to_owned()))]),
     );
     assert_sent(&mut app, &["ab", "\u{7f}", "\u{7f}", "\u{7f}"]);
+}
+
+/// Return empties the hidden input, which the platform's field carries out
+/// later: lines typed before it has must not read as the user deleting.
+#[test]
+fn lines_typed_before_the_field_is_emptied_send_no_backspace() {
+    let mut app = start("$ abc");
+    let mut sink = Sink::of(&app);
+    app.clear_commands();
+    let mut field = String::new();
+    for line in ["a", "b"] {
+        field.push_str(line);
+        sink.change(&mut app, &field);
+        submit(&mut app, &mut sink);
+    }
+    field.push('c');
+    sink.change(&mut app, &field);
+    empty(&mut app, &mut sink, &mut field);
+    assert_sent(&mut app, &["a", "\r", "b", "\r", "c"]);
+    // The next line's Return empties what is left, and deleting reaches
+    // the program again.
+    submit(&mut app, &mut sink);
+    empty(&mut app, &mut sink, &mut field);
+    assert_eq!(field, "");
+    field.push_str("de");
+    sink.change(&mut app, &field);
+    field.pop();
+    sink.change(&mut app, &field);
+    assert_sent(&mut app, &["a", "\r", "b", "\r", "c", "\r", "de", "\u{7f}"]);
+}
+
+/// A field that composes, or has no focus, is left as it is: that emptying
+/// is never reported, and a later line's Return sends another.
+#[test]
+fn an_emptying_that_may_be_lost_is_sent_again() {
+    let mut app = start("$ abc");
+    let mut sink = Sink::of(&app);
+    sink.change(&mut app, "a");
+    app.clear_commands();
+    submit(&mut app, &mut sink);
+    assert_eq!(emptyings(&app, &sink), 1);
+    for event in [EventKind::CompositionChange, EventKind::Focus] {
+        app.clear_commands();
+        submit(&mut app, &mut sink);
+        assert_eq!(emptyings(&app, &sink), 0, "one is under way");
+        if event == EventKind::Focus {
+            app.engine()
+                .control()
+                .dispatch_event(sink.id, event, EventPayload::None);
+            app.wait(Duration::from_millis(20)).unwrap();
+        } else {
+            sink.compose(&mut app, true, "b");
+            sink.compose(&mut app, false, "");
+        }
+        app.clear_commands();
+        submit(&mut app, &mut sink);
+        assert_eq!(emptyings(&app, &sink), 1, "{event:?}");
+    }
+}
+
+/// How many times the terminal asked to empty its hidden input.
+fn emptyings(app: &Headless, sink: &Sink) -> usize {
+    app.screen()
+        .commands()
+        .iter()
+        .filter(|(id, c)| *id == sink.id && matches!(c, Command::InsertText(_)))
+        .count()
+}
+
+/// A software keyboard's return in the hidden input.
+fn submit(app: &mut Headless, sink: &mut Sink) {
+    sink.count += 1;
+    app.engine().control().dispatch_event(
+        sink.id,
+        EventKind::SubmitEditing,
+        EventPayload::Text {
+            text: String::new(),
+            count: sink.count,
+        },
+    );
+    app.wait(Duration::from_millis(20)).unwrap();
+}
+
+/// The platform's field carrying out the terminal's commands, in order: it
+/// reports each edit that changes its (ASCII) text.
+fn empty(app: &mut Headless, sink: &mut Sink, field: &mut String) {
+    let commands: Vec<_> = app.screen().commands().to_vec();
+    app.clear_commands();
+    let mut selected = 0..0;
+    for (id, command) in commands {
+        if id != sink.id {
+            continue;
+        }
+        match command {
+            Command::SetSelection { start, end } => {
+                selected = (start as usize).min(field.len())..(end as usize).min(field.len());
+            }
+            Command::InsertText(text) => {
+                let before = field.clone();
+                field.replace_range(selected.clone(), &text);
+                if *field != before {
+                    sink.change(app, field);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// A hardware Backspace is the key binding's, sent once, also on an
