@@ -18,6 +18,7 @@ function App() {
   const listAt = signal(0);
   const zooms = signal(false);
   const bar = signal(40);
+  const growsInDrag = signal(false);
   const titled = signal(false);
   const scroll = createAnimatedValue(0);
   const titleEnd = scroll.diffClamp(0, 120, { snap: true }).mul(-1).add(120);
@@ -31,6 +32,7 @@ function App() {
         <Button id="fifth" onPress={() => list.scrollToIndex({ index: 5, animated: false })} />
         <Button id="end" onPress={() => list.scrollToEnd({ animated: false })} />
         <Button id="bar" onPress={() => bar.set(96)} />
+        <Button id="bar in a drag" onPress={() => growsInDrag.set(true)} />
         <Button id="titled" onPress={() => titled.set(true)} />
       </View>
       <Scroll
@@ -52,7 +54,10 @@ function App() {
         stickyHeaderIndices={[0]}
         stickyHeaderOffset={titled() ? titleEnd : bar()}
         contentInset={{ top: bar(), bottom: 32 }}
-        onScroll={(e) => listAt.set(Math.round(e.offset.y))}
+        onScroll={(e) => {
+          listAt.set(Math.round(e.offset.y));
+          if (growsInDrag() && e.offset.y > 120) setTimeout(() => bar.set(96), 1000);
+        }}
         scrollValue={scroll}
         style={{ height: 304, backgroundColor: "#ccc" }}
       >

@@ -161,6 +161,13 @@ impl Headless {
         self.finger_lifted(finger);
     }
 
+    /// Whether the finger [`Self::drag_and_hold`] left down scrolls `view`.
+    pub(super) fn held_scroll(&self, view: NodeId) -> bool {
+        self.finger
+            .as_ref()
+            .is_some_and(|finger| matches!(finger.mode, Mode::Scroll(id, ..) if id == view))
+    }
+
     fn drag_from(
         &mut self,
         selector: &str,

@@ -1740,7 +1740,10 @@ impl Headless {
             }
         }
         for id in self.screen.take_rested() {
-            self.animator.scroll_ended(id, &mut self.screen);
+            // One a finger drags comes to rest as it lifts.
+            if !self.held_scroll(id) {
+                self.animator.scroll_ended(id, &mut self.screen);
+            }
         }
         for modal in self.screen.take_presented() {
             self.send(modal, EventKind::Show, EventPayload::None);
@@ -6302,25 +6305,47 @@ mod tests {
             )
     }
 
+    /// `HidingTitle` on `os`, and how far its title is hidden.
+    fn title_over_page(os: Os) -> (Headless, impl Fn(&Headless) -> Points) {
+        let mut config = EngineConfig::new(crate::windowed_root::<HidingTitle>());
+        config.environment.os = os;
+        let mut app = Headless::start(config).unwrap();
+        app.first_render().unwrap();
+        let Pick::One(title) = app.screen().view(&Selector::parse("Title").unwrap()) else {
+            panic!("one title");
+        };
+        let top = move |app: &Headless| app.screen().drawn_bounds_in_root(title).unwrap().top();
+        let shown = top(&app);
+        (app, move |app| shown - top(app))
+    }
+
     #[test]
     fn a_hidden_title_stays_hidden_as_the_content_inset_grows() {
         for os in [Os::MacOs, Os::Ios, Os::Android] {
-            let mut config = EngineConfig::new(crate::windowed_root::<HidingTitle>());
-            config.environment.os = os;
-            let mut app = Headless::start(config).unwrap();
-            app.first_render().unwrap();
-            let Pick::One(title) = app.screen().view(&Selector::parse("Title").unwrap()) else {
-                panic!("one title");
-            };
-            let top = |app: &Headless| app.screen().drawn_bounds_in_root(title).unwrap().top();
-            let shown = top(&app);
+            let (mut app, hidden) = title_over_page(os);
             app.scroll("id:page", px(240.0)).unwrap();
             app.settle();
-            assert_eq!(top(&app), shown - px(56.0), "{os:?}");
+            assert_eq!(hidden(&app), px(56.0), "{os:?}");
             app.press("Grow").unwrap();
             app.settle();
-            assert_eq!(top(&app), shown - px(56.0), "{os:?}");
+            assert_eq!(hidden(&app), px(56.0), "{os:?}");
         }
+    }
+
+    #[test]
+    fn a_title_follows_a_held_page_and_settles_as_the_finger_lifts() {
+        let (mut app, hidden) = title_over_page(Os::Android);
+        let up = point(px(0.0), px(-240.0));
+        app.drag_and_hold("id:page", up, DragOptions::default())
+            .unwrap();
+        assert_eq!(hidden(&app), px(56.0));
+        // The page moves down by 20 under the finger, and the title with it.
+        app.press("Grow").unwrap();
+        app.settle();
+        assert_eq!(hidden(&app), px(36.0));
+        app.drop_held().unwrap();
+        app.settle();
+        assert_eq!(hidden(&app), px(56.0));
     }
 
     /// Rows whose app moves the list 1000 points on as it passes 100 and
