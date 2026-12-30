@@ -237,6 +237,7 @@ and sets `items` with the results, `loading` while it waits.
 
 - The list has the role `"listbox"`, named by `accessibilityLabel`; each row is an `"option"` named by its item's
   label, checked and disabled as its item is; a section's header is a `"header"`, a separator is hidden.
+  With `searchable={false}` the command itself, which takes the keyboard focus, is that list.
 - The search field is a text field named by `searchAccessibilityLabel` (else `accessibilityLabel`); its placeholder is
   a hint shown while it is empty.
 - The search field keeps the keyboard focus while the arrow keys move the highlight, and screen readers hear the
