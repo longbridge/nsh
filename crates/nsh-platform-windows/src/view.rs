@@ -32,7 +32,10 @@ use nsh_core::{
 };
 use rustc_hash::FxHashSet;
 
-use crate::{geom::Mat4, render::DrawCx};
+use crate::{
+    geom::{Mat4, Upright},
+    render::DrawCx,
+};
 
 /// A pointer event a hosted item gets, in its own coordinates.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -236,6 +239,9 @@ pub(crate) struct ViewState {
     pub(crate) style: Box<ViewStyle>,
     /// Native animation values.
     pub(crate) anim: AnimValues,
+    /// A running driver changed `anim`'s scales in the last frame
+    /// ([`crate::animation::UiAnimation::write`]).
+    pub(crate) anim_scaling: bool,
     /// Events JS listens to.
     pub(crate) events: EventMask,
     /// Touch, accessibility and test properties.
@@ -292,6 +298,7 @@ impl ViewState {
             frame: Bounds::default(),
             style: Box::default(),
             anim: AnimValues::default(),
+            anim_scaling: false,
             events: EventMask::default(),
             props: Box::default(),
             tracked: 0,
@@ -375,16 +382,6 @@ impl ViewState {
     /// Its transform (static entries, overridden by animated ones) around
     /// its transform origin, or `None` when it has none.
     pub(crate) fn transform(&self) -> Option<Mat4> {
-        self.compose_transform(false)
-    }
-
-    /// The same transform at unit positive scale. Keep translations in list
-    /// order, including fractional ones and the transition's vertical shift.
-    pub(crate) fn text_reference(&self) -> Option<Mat4> {
-        self.compose_transform(true)
-    }
-
-    fn compose_transform(&self, unit_scale: bool) -> Option<Mat4> {
         let t = &self.style.transform;
         let animated = self.anim.transform.iter().any(Option::is_some);
         let extra = self.live.as_ref().and_then(|l| l.extra());
@@ -401,15 +398,6 @@ impl ViewState {
         let mut m = Mat4::new().translate_3d(ox, oy, oz);
         for op in t.animated_ops(&self.anim.transform) {
             let v = op.value;
-            if unit_scale
-                && v > 0.0
-                && matches!(
-                    op.kind,
-                    TransformKind::Scale | TransformKind::ScaleX | TransformKind::ScaleY
-                )
-            {
-                continue;
-            }
             m = match op.kind {
                 TransformKind::TranslateX => m.translate(v, 0.0),
                 TransformKind::TranslateY => m.translate(0.0, v),
@@ -426,13 +414,96 @@ impl ViewState {
                 TransformKind::Perspective => m.perspective(v),
             };
         }
-        if let Some(mut extra) = extra {
-            if unit_scale && extra.scale > 0.0 {
-                extra.scale = 1.0;
-            }
+        if let Some(extra) = extra {
             m = crate::transition::apply_extra(extra, m, h);
         }
         Some(m.translate_3d(-ox, -oy, -oz))
+    }
+
+    /// While its scale moves, its transform with the scale to come to rest
+    /// at instead.
+    /// An animated value is taken to come to rest at the style's own scale,
+    /// a transition at its target's, an entrance, exit or keyframe animation
+    /// at no scale of its own.
+    ///
+    /// `None` for a scale that stands still, whatever else of the view
+    /// animates, and under a turn, a skew, a perspective or a mirroring.
+    pub(crate) fn resting_scale(&self) -> Option<Upright> {
+        let live = self.live.as_ref();
+        if !self.anim_scaling && live.is_none() {
+            return None;
+        }
+        let own = &self.style.transform;
+        let extra = live.and_then(|l| l.extra()).unwrap_or_default();
+        if extra.scale < 0.0 || extra.rotate.0 != 0.0 {
+            return None;
+        }
+        let target = live.and_then(|l| l.style_target()).map(|to| &to.transform);
+        let mut moves = extra.scale != 1.0;
+        let (w, h) = (self.frame.size.width.0, self.frame.size.height.0);
+        let (mut sx, mut sy, mut x, mut y) = (1.0, 1.0, 0.0, 0.0);
+        for (i, (now, op)) in own
+            .animated_ops(&self.anim.transform)
+            .zip(own.ops())
+            .enumerate()
+        {
+            let v = now.value;
+            match op.kind {
+                TransformKind::TranslateX => x += sx * v,
+                TransformKind::TranslateY => y += sy * v,
+                TransformKind::TranslateXFraction => x += sx * v * w,
+                TransformKind::TranslateYFraction => y += sy * v * h,
+                TransformKind::Scale | TransformKind::ScaleX | TransformKind::ScaleY => {
+                    let rest = match target {
+                        _ if v != op.value => {
+                            if self.anim_scaling {
+                                op.value
+                            } else {
+                                v
+                            }
+                        }
+                        Some(to) => to
+                            .ops()
+                            .get(i)
+                            .filter(|to| to.kind == op.kind)
+                            .map_or(1.0, |to| to.value),
+                        None => v,
+                    };
+                    if v < 0.0 {
+                        return None;
+                    }
+                    moves |= rest != v;
+                    // On its way to nothing there is no pixel to align to.
+                    let rest = if rest > 0.0 { rest } else { 1.0 };
+                    if op.kind != TransformKind::ScaleY {
+                        sx *= rest;
+                    }
+                    if op.kind != TransformKind::ScaleX {
+                        sy *= rest;
+                    }
+                }
+                _ if v == 0.0 => {}
+                _ => return None,
+            }
+        }
+        y += sy * extra.shift_y.0 * h;
+        if !moves {
+            return None;
+        }
+        // The point the scale leaves in place: any, for a scale of 1.
+        if (sx, sy) != (1.0, 1.0) {
+            let o = self.style.transform_origin;
+            let at = |l: DefiniteLength, side: f32| {
+                l.to_points(AbsoluteLength::Points(Points(side)), REM_SIZE)
+                    .0
+            };
+            x += (1.0 - sx) * at(o.x, w);
+            y += (1.0 - sy) * at(o.y, h);
+        }
+        Some(Upright {
+            scale: (sx, sy),
+            origin: (x, y),
+        })
     }
 
     /// Where a child at `frame` (with its `shift`) goes in this view's

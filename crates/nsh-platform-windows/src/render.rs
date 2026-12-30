@@ -79,7 +79,7 @@ pub(crate) use self::motion_cache::{
 pub(crate) use self::motion_cache::{motion_cache_bypassed_for_test, motion_cache_bytes_for_test};
 use crate::{
     compose::{Composition, Placement},
-    geom::Mat4,
+    geom::{Mat4, Upright},
     gfx::{self, Gfx, SwapChain},
     surface::Surface,
     view::{Hosted, NshView, ViewState},
@@ -158,9 +158,11 @@ pub(crate) struct DrawCx<'a> {
     /// The world transform of the view being drawn (its coordinates to
     /// the target's DIPs).
     pub(crate) transform: Mat4,
-    /// Origin in target DIPs with positive view scales removed, scoped to
-    /// the current subtree. The device context always uses the real world.
-    pub(crate) text_origin: Option<(f32, f32)>,
+    /// While a scale moves, the world transform with the scale it comes to
+    /// rest at ([`text_reference`]): text aligns to device pixels in it, so
+    /// it moves with its view and stays in place on the last frame. Scoped to
+    /// the current subtree; the device context always uses the real world.
+    pub(crate) text_reference: Option<Upright>,
     /// Pixels per point.
     pub(crate) scale: f32,
     /// The surface draws in its dark appearance.
@@ -304,7 +306,7 @@ impl<'a> DrawCx<'a> {
             dc,
             text_params,
             transform: Mat4::new(),
-            text_origin: None,
+            text_reference: None,
             scale,
             dark,
             now,
@@ -709,12 +711,8 @@ impl<'a> DrawCx<'a> {
 
     /// Only for aligning ink. Visibility, clipping and drawing use the world matrix.
     pub(crate) fn text_transform(&self) -> Matrix3x2 {
-        match self.text_origin {
-            Some((x, y)) => Matrix3x2 {
-                M31: x,
-                M32: y,
-                ..Matrix3x2::identity()
-            },
+        match self.text_reference {
+            Some(reference) => reference.to_3x2(),
             None => self.transform.to_3x2(),
         }
     }
@@ -1568,50 +1566,36 @@ pub(crate) fn cached_geometry(
 /// Draws `view` and its subtree; `parent` is the world transform of the
 /// parent's coordinates and `origin` where the view goes in them.
 pub(crate) fn draw_view(cx: &mut DrawCx<'_>, view: &NshView, parent: Mat4, place: Mat4) {
-    let saved = cx.text_origin;
+    let saved = cx.text_reference;
     draw_view_inner(cx, view, parent, place, false);
-    cx.text_origin = saved;
+    cx.text_reference = saved;
 }
 
-/// Carry layout and scroll translations through a chain of positive view scales.
-/// Other transforms keep their existing device-space snapping rules.
-fn text_origin(
-    inherited: Option<(f32, f32)>,
+/// Where `state`'s text aligns ([`DrawCx::text_reference`]), or `None` where
+/// no scale moves or a turn, a skew or a mirroring leaves nothing to align to.
+fn text_reference(
+    inherited: Option<Upright>,
     state: &ViewState,
     parent: &Mat4,
     place: &Mat4,
     transform: Option<&Mat4>,
-) -> Option<(f32, f32)> {
-    if inherited.is_none() && transform.is_none_or(Mat4::is_pure_translation) {
-        return None;
-    }
-    let [mut x, mut y, ..] = place.m[3];
-    if !place.is_pure_translation() {
-        return None;
-    }
-    if let Some(t) = transform {
-        // A scale about a pivot contributes to the translation row too.
-        // Replay only at the scaling node, never per descendant or glyph.
-        let reference = if t.is_pure_translation() {
-            *t
-        } else {
-            if t.m[0][0] <= 0.0 || t.m[1][1] <= 0.0 || t.m[0][1] != 0.0 || t.m[1][0] != 0.0 {
-                return None;
-            }
-            state.text_reference()?
-        };
-        if !reference.is_pure_translation() {
-            return None;
-        }
-        x += reference.m[3][0];
-        y += reference.m[3][1];
-    }
-    let (px, py) = inherited.or_else(|| {
-        parent
-            .is_pure_translation()
-            .then_some((parent.m[3][0], parent.m[3][1]))
-    })?;
-    Some((x + px, y + py))
+) -> Option<Upright> {
+    let own = match transform {
+        Some(t) if !t.is_pure_translation() => match state.resting_scale() {
+            Some(resting) => resting,
+            None if inherited.is_none() => return None,
+            None => t.upright()?,
+        },
+        // Most views: nothing above them scales, and neither do they.
+        _ if inherited.is_none() => return None,
+        Some(t) => t.upright()?,
+        None => Upright::IDENTITY,
+    };
+    let outer = match inherited {
+        Some(outer) => outer,
+        None => parent.upright()?,
+    };
+    Some(own.then(place.upright()?).then(outer))
 }
 
 fn draw_view_inner(
@@ -1635,8 +1619,14 @@ fn draw_view_inner(
     } else {
         state.transform()
     };
-    cx.text_origin = text_origin(cx.text_origin, &state, &parent, &place, transform.as_ref());
-    let local = transform.map_or(place, |t| Mat4::mul(&t, &place));
+    cx.text_reference = text_reference(
+        cx.text_reference,
+        &state,
+        &parent,
+        &place,
+        transform.as_ref(),
+    );
+    let local = transform.map_or(place, |t| t.placed(&place));
     let world = Mat4::mul(&local, &parent);
     if !flatten_self && crate::decor::backface_away(&state, &world) {
         drop(state);

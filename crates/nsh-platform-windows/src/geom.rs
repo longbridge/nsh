@@ -26,6 +26,47 @@ pub(crate) fn rect(x: f32, y: f32, width: f32, height: f32) -> Bounds<Points> {
     }
 }
 
+/// A map of the plane that only scales, by positive amounts, and moves.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Upright {
+    /// Along x and y.
+    pub(crate) scale: (f32, f32),
+    /// Where `(0, 0)` goes.
+    pub(crate) origin: (f32, f32),
+}
+
+impl Upright {
+    /// Leaves every point where it is.
+    pub(crate) const IDENTITY: Upright = Upright {
+        scale: (1.0, 1.0),
+        origin: (0.0, 0.0),
+    };
+
+    /// This map, then `outer`.
+    pub(crate) fn then(self, outer: Upright) -> Upright {
+        let (sx, sy) = outer.scale;
+        Upright {
+            scale: (self.scale.0 * sx, self.scale.1 * sy),
+            origin: (
+                self.origin.0 * sx + outer.origin.0,
+                self.origin.1 * sy + outer.origin.1,
+            ),
+        }
+    }
+
+    /// As Direct2D's 3x2 matrix.
+    pub(crate) fn to_3x2(self) -> Matrix3x2 {
+        Matrix3x2 {
+            M11: self.scale.0,
+            M12: 0.0,
+            M21: 0.0,
+            M22: self.scale.1,
+            M31: self.origin.0,
+            M32: self.origin.1,
+        }
+    }
+}
+
 /// A 4x4 transform (row-vector convention: `m[row][col]`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Mat4 {
@@ -64,6 +105,25 @@ impl Mat4 {
             }
         }
         Mat4 { m: out }
+    }
+
+    /// [`Mat4::mul`]`(self, place)`, without the whole product for a `place`
+    /// that only translates, as layout's mostly do.
+    pub(crate) fn placed(&self, place: &Mat4) -> Mat4 {
+        const ROWS: [[f32; 4]; 3] = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+        ];
+        if place.m[..3] != ROWS || place.m[3][3] != 1.0 || !self.is_affine() || self.m[2][3] != 0.0
+        {
+            return Mat4::mul(self, place);
+        }
+        let mut out = *self;
+        for (v, by) in out.m[3].iter_mut().zip(place.m[3]).take(3) {
+            *v += by;
+        }
+        out
     }
 
     /// `op` applied to points before `self`.
@@ -162,6 +222,16 @@ impl Mat4 {
             && self.m[0][1] == 0.0
             && self.m[1][0] == 0.0
             && self.m[1][1] == 1.0
+    }
+
+    /// The plane's map as [`Upright`], when it is one.
+    pub(crate) fn upright(&self) -> Option<Upright> {
+        let m = &self.m;
+        (self.is_affine() && m[0][1] == 0.0 && m[1][0] == 0.0 && m[0][0] > 0.0 && m[1][1] > 0.0)
+            .then(|| Upright {
+                scale: (m[0][0], m[1][1]),
+                origin: (m[3][0], m[3][1]),
+            })
     }
 
     /// The plane's affine map as Direct2D's 3x2 matrix (exact when
