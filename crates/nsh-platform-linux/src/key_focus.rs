@@ -3486,7 +3486,9 @@ mod tests {
         }
         apply(surface, &items);
         view(surface, 8).set_native(&gtk::Entry::new(), frame(0.0, 0.0, 100.0, 30.0));
-        props(surface, 5, |props| props.tab_after = Some(3));
+        props(surface, 5, |props| {
+            props.tab_after = Some(nsh_core::TabAfter::View(3))
+        });
     }
 
     /// The node Tab, or Shift+Tab, moves the focus to.

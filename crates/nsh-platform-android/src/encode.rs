@@ -776,6 +776,7 @@ pub(crate) fn encode(
                         e.bool(block);
                     }
                     Command::ClearJsResponder => e.int(15),
+                    Command::EndPresses => e.int(77),
                     Command::SetSelection { start, end } => {
                         e.int(16);
                         e.int(start as i32);

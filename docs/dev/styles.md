@@ -312,7 +312,7 @@
   styles keep their own.
 - **Effects** (styles and classes; `effects.rs`): `boxShadow` (CSS syntax, several, `inset`; also `shadow-*` / `ring-*`; a style also takes its layers, `[{ x, y, blur, spread, color, inset }]`, which `nsh-js`'s `shadow_list` writes as the same CSS, so both forms mean one thing),
   `backgroundClip: "text"` (`Effects::background_clip_text`; the web emits CSS `background-clip: text`, GPUI skips the
-  background box and colors the glyphs with the first visible gradient stop, Windows uses only the top layer, a terminal colors each glyph with the background sampled at its Cells; Apple, Android and Linux clip every layer to the glyphs),
+  background box and colors the glyphs with the first visible gradient stop, a terminal colors each glyph with the background sampled at its Cells; Apple, Android, Linux and Windows clip every layer to the glyphs),
   `backgroundImage` (linear / radial / conic gradients and their `repeating-` forms,
   drawn over `backgroundColor` as in CSS; `GradientSize::radii` resolves a radial gradient's size keyword or explicit
   radii against the box, for both painting and the line length. A circle takes one length for both axes; an ellipse

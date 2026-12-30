@@ -2833,7 +2833,7 @@ fn a_resize_does_not_anchor_virtual_spacers_or_offscreen_rows() {
 /// scroll view keeps it in place through the drag and the commit after it.
 #[test]
 fn a_scroll_view_keeps_what_it_shows_through_a_resize() {
-    let mut c = Core::new(
+    let mut c = Core::any(
         WordsEngine {
             greedy: true,
             ..WordsEngine::default()
@@ -2993,7 +2993,7 @@ fn inserting_culled_text_in_overscan_above_viewport_does_not_scroll() {
 
     // Part 1: recreating a Text inside an `items-baseline` row above the
     // viewport (in OVERSCAN) when real baseline differs from the `"x"` sample.
-    let mut c = Core::new(FallbackBaselineEngine, size_pt(320.0, 200.0));
+    let mut c = Core::any(FallbackBaselineEngine, size_pt(320.0, 200.0));
     apply(
         &mut c,
         vec![
@@ -3106,7 +3106,7 @@ fn inserting_culled_text_in_overscan_above_viewport_does_not_scroll() {
     // Part 2: inserting a wrapping Text in OVERSCAN above the viewport whose
     // real wrapped height differs from `estimate_text` matches culling off.
     let run_wrap = |culling: bool| -> f32 {
-        let mut c = Core::new(
+        let mut c = Core::any(
             WordsEngine {
                 greedy: true,
                 ..WordsEngine::default()
@@ -3196,7 +3196,7 @@ fn inserting_culled_text_in_overscan_above_viewport_does_not_scroll() {
 /// from its committed estimate still anchors visible content via `ScrollBy`.
 #[test]
 fn scrolling_to_previously_committed_culled_text_still_anchors() {
-    let mut c = Core::new(
+    let mut c = Core::any(
         WordsEngine {
             greedy: true,
             ..WordsEngine::default()
@@ -3291,7 +3291,7 @@ fn scrolling_to_previously_committed_culled_text_still_anchors() {
 #[test]
 fn resize_with_new_culled_text_in_overscan_anchors_only_for_resize() {
     let run = |culling: bool| -> f32 {
-        let mut c = Core::new(
+        let mut c = Core::any(
             WordsEngine {
                 greedy: true,
                 ..WordsEngine::default()
@@ -3416,7 +3416,7 @@ fn resize_with_new_culled_text_in_overscan_anchors_only_for_resize() {
 /// does not double-scroll.
 #[test]
 fn edge_pinned_scroll_keeps_offset_in_sync_when_round_two_reconciles_anchor() {
-    let mut c = Core::new(
+    let mut c = Core::any(
         WordsEngine {
             greedy: true,
             ..WordsEngine::default()
