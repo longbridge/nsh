@@ -1982,6 +1982,10 @@ fn resolve_percentages(style: &mut Style, width: f32) {
 /// shrinks out of its maximum, and leaves out the basis of one that grows and
 /// does not shrink, so a container with either is left as it was.
 ///
+/// A container whose own style gives its main size, as a layout root's does
+/// (a dialog, a page), does not take that step for a maximum: its items'
+/// percentages are of that size (#9274).
+///
 /// `around` is [`View::nest`] while `node`'s parent is laid out.
 fn compute_flex_layout<C, M>(
     view: &mut View<'_, C, M>,
@@ -2114,7 +2118,15 @@ where
                         .any(|m| !m.is_auto() && *m != LengthPercentageAuto::length(0.0));
             }
         }
-        limited &= !understated;
+        let (own, parent) = if vertical {
+            (n.style.size.height, inputs.parent_size.height)
+        } else {
+            (n.style.size.width, inputs.parent_size.width)
+        };
+        // Measuring its content, Taffy leaves the container's own size out.
+        let sized = inputs.sizing_mode == SizingMode::InherentSize
+            && is_definite_dim(own.into_raw(), parent.is_some());
+        limited &= !understated && !sized;
     }
     if let AvailableSpace::Definite(space) = available
         && (grows || limited)
