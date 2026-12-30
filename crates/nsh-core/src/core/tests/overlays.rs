@@ -2404,12 +2404,17 @@ fn an_open_overlay_follows_an_attachment_that_moves_between_text_blocks() {
 
 /// The `onPosition` events overlay 90 was told since the last ones taken.
 fn told_positions(c: &mut Core<FakeEngine>) -> usize {
+    told_positions_of(c, 90)
+}
+
+/// How often `onPosition` of overlay `id` was told since the last time.
+fn told_positions_of(c: &mut Core<FakeEngine>, id: NodeId) -> usize {
     let mut events = Vec::new();
     c.take_events(&mut events);
     let told = |event: &crate::element::JsEvent| {
         matches!(
             event,
-            crate::element::JsEvent::Event(90, EventKind::Position, _)
+            crate::element::JsEvent::Event(of, EventKind::Position, _) if *of == id
         )
     };
     events.iter().filter(|event| told(event)).count()
@@ -3199,6 +3204,83 @@ fn a_layout_leaves_an_open_overlay_where_a_sticky_view_holds_its_anchor() {
         (origin.x.0, origin.y.0),
         (20.0, 20.0 + 300.0 - 200.0 + 34.0)
     );
+}
+
+/// [`sectioned_page`] with popup 90 below its trigger, and popup 94 below
+/// that one, told of its places.
+fn popup_of_a_popup() -> Core<FakeEngine> {
+    use StyleValue::Number;
+    let mut c = sectioned_page();
+    popup_below(&mut c, crate::overlay::OverlayAnchor::Node(10));
+    add(&mut c, 94, Tag::Overlay, ROOT_ID, &[]);
+    let size = [("width", Number(30.0)), ("height", Number(16.0))];
+    add(&mut c, 96, Tag::View, 94, &size);
+    let anchor = crate::overlay::OverlayAnchor::Node(92);
+    apply(
+        &mut c,
+        vec![
+            overlay_prop(94, crate::OverlayProp::Anchor(anchor)),
+            Op::Listen {
+                id: 94,
+                event: EventKind::Position,
+                enabled: true,
+            },
+        ],
+    );
+    c
+}
+
+#[test]
+fn a_layout_moves_an_overlay_the_way_nothing_holds_its_anchor() {
+    use StyleValue::Str;
+    let mut c = popup_of_a_popup();
+    apply(&mut c, vec![style_op(8, &[("alignSelf", Str("flex-end"))])]);
+    popup_after_scroll(&mut c, 2, 0.0, 200.0);
+    let before = shown_at(&c, 94).origin;
+    told_positions_of(&mut c, 94);
+    // Both are laid out again, as large as they were.
+    let mut size = c.viewport;
+    size.width += px(30.0);
+    c.set_viewport(size);
+    apply(&mut c, vec![style_op(2, &at(0.0, 20.0, 350.0, 400.0))]);
+    c.commit();
+    assert_eq!(shown_at(&c, 94).origin.x.0, before.x.0 + 30.0);
+    assert_eq!(told_positions_of(&mut c, 94), 1);
+}
+
+#[test]
+fn a_layout_in_less_room_moves_an_overlay_by_a_held_anchor_at_once() {
+    let mut c = popup_of_a_popup();
+    popup_after_scroll(&mut c, 2, 0.0, 200.0);
+    let (at, nested) = (shown_at(&c, 90), shown_at(&c, 94));
+    told_positions_of(&mut c, 94);
+    // No room below the trigger, which stays where it is.
+    let mut size = c.viewport;
+    size.height = at.bottom() - px(1.0);
+    c.set_viewport(size);
+    c.commit();
+    assert!(shown_at(&c, 90).origin.y < at.origin.y);
+    assert_ne!(shown_at(&c, 94).origin, nested.origin);
+    assert_eq!(told_positions_of(&mut c, 94), 1);
+}
+
+#[test]
+fn an_overlay_by_a_held_anchor_is_in_its_root_view_again_without_an_area() {
+    let mut c = sectioned_page();
+    popup_below(&mut c, crate::overlay::OverlayAnchor::Node(10));
+    popup_after_scroll(&mut c, 2, 0.0, 200.0);
+    let beyond = |c: &Core<FakeEngine>| c.overlay(c.key(90).unwrap()).unwrap().beyond_root;
+    let area = Bounds {
+        origin: Point::default(),
+        size: c.viewport,
+    };
+    c.set_overlay_area(Some(area));
+    c.commit();
+    c.commit();
+    assert!(beyond(&c));
+    c.set_overlay_area(None);
+    c.commit();
+    assert!(!beyond(&c));
 }
 
 #[test]

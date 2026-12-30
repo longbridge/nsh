@@ -475,12 +475,12 @@ impl<M: TextEngine> Core<M> {
     }
 
     pub(super) fn set_frame(&mut self, key: Key, frame: Bounds<Points>) {
-        let node = &mut self.nodes[key as usize];
+        let node = &self.nodes[key as usize];
         if node.frame != frame {
             let resized = node.frame.size != frame.size;
             let has_fractions = node.view_style.transform.has_fractions();
             let moved = (node.frame.top(), node.frame.bottom()) != (frame.top(), frame.bottom());
-            node.frame = frame;
+            self.nodes.set_frame(key, frame);
             if moved {
                 self.selected_texts_changed(key);
             }

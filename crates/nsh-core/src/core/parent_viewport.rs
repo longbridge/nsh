@@ -615,7 +615,7 @@ impl<M: TextEngine> Core<M> {
             return false;
         }
         (before.iter().chain(after)).any(|r| {
-            self.key(r.cell).is_ok_and(|key| paths.contains(&key))
+            self.key(r.cell).is_ok_and(|key| paths.contains(key))
                 && cells(before, r.cell) != cells(after, r.cell)
         })
     }

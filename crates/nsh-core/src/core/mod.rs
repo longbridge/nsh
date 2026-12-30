@@ -2425,7 +2425,7 @@ pub struct Core<M: TextEngine> {
     anchor_paths_epoch: u64,
     /// The anchors looked up in this epoch and the views around them
     /// ([`Core::anchor_path`]).
-    anchor_paths: std::cell::RefCell<rustc_hash::FxHashSet<Key>>,
+    anchor_paths: std::cell::RefCell<measure::AnchorPaths>,
     /// What makes the views' bars when the app draws them with the
     /// built-in one ([`Core::set_builtin_scrollbars`]).
     builtin_scrollbars: Option<(crate::element::ScrollbarSource, crate::element::AnyValue)>,

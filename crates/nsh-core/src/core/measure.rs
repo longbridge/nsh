@@ -270,6 +270,53 @@ impl Nodes {
     pub(super) fn invalidate_pages(&mut self) {
         self.epoch += 1;
     }
+
+    /// What overlay `key` goes by, to change it: no page origin depends on
+    /// it, so those remembered stay.
+    pub(super) fn overlay_mut(&mut self, key: Key) -> Option<&mut super::overlay::OverlayState> {
+        (self.slab.get_mut(key as usize)?.root.as_mut())
+            .and_then(|root| root.overlay.as_deref_mut())
+    }
+
+    /// Sets the frame of node `key`. Its page origin is remembered with that
+    /// of any node in it, so when it is not, no remembered one is stale.
+    pub(super) fn set_frame(&mut self, key: Key, frame: Bounds<Points>) {
+        let epoch = self.epoch;
+        if (self.pages.get_mut().get(key as usize)).is_some_and(|page| page.epoch == epoch) {
+            self.epoch += 1;
+        }
+        self.slab[key as usize].frame = frame;
+    }
+}
+
+/// Which views are around the anchors looked up: one bit for the keys that
+/// share it, as cheap to note as to look for. It may take another view for one
+/// of them, and the overlays then look again for nothing.
+#[derive(Debug, Default)]
+pub(super) struct AnchorPaths([u64; 8]);
+
+impl AnchorPaths {
+    fn bit(key: Key) -> (usize, u64) {
+        (key as usize / 64 % 8, 1 << (key % 64))
+    }
+
+    pub(super) fn insert(&mut self, key: Key) {
+        let (word, bit) = Self::bit(key);
+        self.0[word] |= bit;
+    }
+
+    pub(super) fn contains(&self, key: Key) -> bool {
+        let (word, bit) = Self::bit(key);
+        self.0[word] & bit != 0
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.0 == [0; 8]
+    }
+
+    fn clear(&mut self) {
+        self.0 = [0; 8];
+    }
 }
 
 /// A view styled sticky or list row `key` (node `cell`) that the scroll view
@@ -1242,7 +1289,7 @@ impl<M: TextEngine> Core<M> {
     pub(super) fn anchor_path_changed(&mut self, key: Key) {
         let paths = self.anchor_paths.get_mut();
         if !paths.is_empty()
-            && (self.overlay_state.shown_overlays.is_empty() || paths.contains(&key))
+            && (self.overlay_state.shown_overlays.is_empty() || paths.contains(key))
         {
             self.forget_anchor_paths();
         }

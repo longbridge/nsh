@@ -1308,7 +1308,7 @@ impl<M: TextEngine> Core<M> {
                 && child.parent == key
             {
                 child.parent = NO_KEY;
-                around_anchor |= self.anchor_paths.get_mut().contains(&c);
+                around_anchor |= self.anchor_paths.get_mut().contains(c);
                 if marked && child.positional.has(Positional::PLACEMENT) {
                     self.components.placement_roots.push(child.id);
                 }
