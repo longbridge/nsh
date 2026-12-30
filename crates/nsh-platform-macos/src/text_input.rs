@@ -1673,9 +1673,7 @@ fn tab_walk(surface: &Surface, from: &NSView, backward: bool, leave: bool) -> bo
         {
             return go(&target, stop);
         }
-        if !backward
-            && let Some((text, stop)) = ours.and_then(|host| in_leaves(&host, None))
-        {
+        if !backward && let Some((text, stop)) = ours.and_then(|host| in_leaves(&host, None)) {
             return go(text.ns(), stop);
         }
         at = next;
