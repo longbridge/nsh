@@ -106,7 +106,8 @@ expect Inside dark
 tap id:light
 expect Inside light
 expect Main light
-covers [props] Window.colorScheme
+covers [nsh/desktop] Window
+covers [nsh] colorScheme
 # tray-click
 tap id:case-tray-click
 expect Tray clicks: none
