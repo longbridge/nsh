@@ -76,7 +76,14 @@ server client, log forwarding, the error overlay: `dev.rs`). The host turns on `
 - **Window composition for web views** (`compose.rs`). A window without web views or composed components has one
   swap chain. The first web view makes a DirectComposition target on the window that layers each web view's visual
   between swap-chain layers of what NSH paints before and after it, so later siblings, dialogs and the dev overlay
-  draw above web views, for any number of them. Windows without web views or composed components pay nothing for it;
+  draw above web views, for any number of them. A layer's swap chain presents at once and the tree changes with
+  `Commit`, so a frame that changes the number of layers, moving what is drawn after a web view to another layer or
+  between a layer and the window's swap chain, goes on screen in two steps, neither waiting on the window's thread: a
+  layer in the tree takes the frame in its spare swap chain and visual, which the same `Commit` swaps in (made the
+  first time, let go after `SPARE_FRAMES` frames without a change); the visuals the layers had stay at the bottom, and
+  with the first layers the window's swap chain holds back its picture, until a thread's `DwmFlush` returns and the
+  window paints again. What changes shows twice for that frame at most, never not at all (`compose_bench.rs`
+  measures these frames). Windows without web views or composed components pay nothing for it;
   the composition lives as long as a web view or a composed component holds it (`Surface::compose`). A registered
   native component may bring a visual of its own the same way (`NativeComponent::composed` / `visual`, `native.rs`):
   content another device draws, such as a swap chain of the app's own. The first frame that draws its view in a

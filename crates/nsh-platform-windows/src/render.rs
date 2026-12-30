@@ -2686,25 +2686,35 @@ pub(crate) fn frame(surface: &Rc<Surface>) -> FrameResult {
     let painted = started.map(|s| s.elapsed());
     match drawn {
         Ok(drawn) => {
-            if let Some(c) = &composition
-                && let Err(err) = c.present(drawn.layers.len())
-            {
-                log::warn!("present failed: {err}");
-                drop(swap);
-                if is_device_lost(&err) {
-                    device_lost(surface, Some(hwnd));
-                    return FrameResult::Retry;
-                }
-                surface.invalidate_damage();
-                return if is_transient_recoverable(&err) {
-                    FrameResult::Retry
-                } else {
-                    FrameResult::Failed
-                };
-            }
+            // Whether the window's swap chain presents now: not while the
+            // first layers that took part of its picture are not shown yet
+            // ([`crate::compose::Composition::present`]).
+            let window_now = match &composition {
+                Some(c) => match c.present(&gfx, drawn.layers.len(), hwnd) {
+                    Ok(now) => now,
+                    Err(err) => {
+                        log::warn!("present failed: {err}");
+                        drop(swap);
+                        if is_device_lost(&err) {
+                            device_lost(surface, Some(hwnd));
+                            return FrameResult::Retry;
+                        }
+                        surface.invalidate_damage();
+                        return if is_transient_recoverable(&err) {
+                            FrameResult::Retry
+                        } else {
+                            FrameResult::Failed
+                        };
+                    }
+                },
+                None => true,
+            };
             let shown = std::time::Instant::now();
             let was_partial = changed.is_some();
-            if let Err(err) = chain.present(changed) {
+            if !window_now {
+                // Drawn whole again when it paints next.
+                surface.invalidate_damage();
+            } else if let Err(err) = chain.present(changed) {
                 log::warn!("present failed: {err}");
                 if is_device_lost(&err) {
                     *swap = None;
@@ -2721,7 +2731,7 @@ pub(crate) fn frame(surface: &Rc<Surface>) -> FrameResult {
                 }
                 return FrameResult::Failed;
             }
-            if let (Some(fps), Some(painted)) = (&fps, painted) {
+            if window_now && let (Some(fps), Some(painted)) = (&fps, painted) {
                 fps.painted(
                     painted,
                     shown.elapsed(),
@@ -2735,7 +2745,11 @@ pub(crate) fn frame(surface: &Rc<Surface>) -> FrameResult {
                 base.backdrops_placed(&drawn.backdrops);
             }
             surface.keep_backdrops(drawn.backdrops);
-            FrameResult::Done
+            if window_now {
+                FrameResult::Done
+            } else {
+                FrameResult::Deferred
+            }
         }
         Err(err) if is_device_lost(&err) => {
             *swap = None;
@@ -3231,26 +3245,33 @@ pub(crate) fn window_frame(surface: &Rc<Surface>, frame: WindowFrame<'_>) -> Fra
     };
     match drawn {
         Ok(drawn) => {
-            if let Some(c) = composition
-                && let Err(err) = c.present(drawn.layers.len())
-            {
-                log::warn!("present failed: {err}");
-                if is_device_lost(&err) {
-                    *swap = None;
-                    drop(swap);
-                    device_lost(surface, Some(hwnd));
-                    return FrameResult::Retry;
-                }
-                damage.whole();
-                return if is_transient_recoverable(&err) {
-                    FrameResult::Retry
-                } else {
-                    FrameResult::Failed
-                };
-            }
+            // As the main window's ([`frame`]).
+            let window_now = match composition {
+                Some(c) => match c.present(&gfx, drawn.layers.len(), hwnd) {
+                    Ok(now) => now,
+                    Err(err) => {
+                        log::warn!("present failed: {err}");
+                        if is_device_lost(&err) {
+                            *swap = None;
+                            drop(swap);
+                            device_lost(surface, Some(hwnd));
+                            return FrameResult::Retry;
+                        }
+                        damage.whole();
+                        return if is_transient_recoverable(&err) {
+                            FrameResult::Retry
+                        } else {
+                            FrameResult::Failed
+                        };
+                    }
+                },
+                None => true,
+            };
             let shown = std::time::Instant::now();
             let was_partial = changed.is_some();
-            if let Err(err) = chain.present(changed) {
+            if !window_now {
+                damage.whole();
+            } else if let Err(err) = chain.present(changed) {
                 log::warn!("present failed: {err}");
                 if is_device_lost(&err) {
                     *swap = None;
@@ -3266,7 +3287,7 @@ pub(crate) fn window_frame(surface: &Rc<Surface>, frame: WindowFrame<'_>) -> Fra
                 }
                 return FrameResult::Failed;
             }
-            if let (Some(fps), Some(painted)) = (&fps, painted) {
+            if window_now && let (Some(fps), Some(painted)) = (&fps, painted) {
                 fps.painted(
                     painted,
                     shown.elapsed(),
@@ -3286,7 +3307,11 @@ pub(crate) fn window_frame(surface: &Rc<Surface>, frame: WindowFrame<'_>) -> Fra
                 base.backdrops_placed(&drawn.backdrops);
             }
             surface.keep_backdrops(drawn.backdrops);
-            FrameResult::Done
+            if window_now {
+                FrameResult::Done
+            } else {
+                FrameResult::Deferred
+            }
         }
         Err(err) if is_device_lost(&err) => {
             *swap = None;

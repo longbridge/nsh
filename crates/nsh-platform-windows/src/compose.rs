@@ -34,6 +34,27 @@
 //! with their opacity; the root is arranged again only when the order of
 //! its visuals changed, and the whole change is one `Commit`.
 //!
+//! A layer's swap chain presents at once, while a change of the tree waits
+//! for `Commit`: in the frame the number of layers changes, what is drawn
+//! after a web view moves to another layer, or between a layer and the
+//! window's own swap chain, and it would show twice or not at all for a
+//! frame. That frame goes on screen in two steps, neither of which waits
+//! on the window's thread ([`Composition::present`]):
+//!
+//! - A layer already in the tree keeps what it showed: what was drawn for
+//!   it is copied into its spare swap chain, shown by a visual of its own,
+//!   which the same `Commit` puts in its place. The spare is made the first
+//!   time and kept for the next change, until the layers stay as they are
+//!   for [`SPARE_FRAMES`] frames.
+//! - Until DirectComposition composed that `Commit` (a thread waits for it
+//!   in `DwmFlush`, then the window paints again), the visuals the layers
+//!   had stay at the bottom of the tree with their last pictures, as what
+//!   they showed may have gone into the window's swap chain; and when the
+//!   first layers come, the window's swap chain does not present the
+//!   picture without what they took.
+//!
+//! So for a frame some of it shows twice, and none of it goes missing.
+//!
 //! The layers' swap chains are made on the thread's Direct3D device and
 //! made again after it is lost ([`crate::gfx::generation`]); the
 //! DirectComposition device has no rendering device of its own (no
@@ -54,18 +75,24 @@
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use windows::{
     Win32::{
-        Foundation::HWND,
+        Foundation::{HWND, LPARAM, WPARAM},
         Graphics::{
             Direct2D::{Common::D2D_RECT_F, ID2D1Bitmap1},
+            Direct3D11::ID3D11Resource,
             DirectComposition::{
                 DCompositionCreateDevice2, IDCompositionDesktopDevice, IDCompositionRectangleClip,
                 IDCompositionTarget, IDCompositionVisual, IDCompositionVisual2,
                 IDCompositionVisual3,
             },
+            Dwm::DwmFlush,
             Dxgi::{
                 Common::{
                     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_UNKNOWN,
@@ -76,6 +103,7 @@ use windows::{
                 DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIFactory2, IDXGISurface, IDXGISwapChain1,
             },
         },
+        UI::WindowsAndMessaging::PostMessageW,
     },
     core::{Interface, Result},
 };
@@ -130,6 +158,10 @@ impl Placement {
 /// Unique monotonic identifier for each [`Composition`] device instance.
 static NEXT_COMPOSITION_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+/// How many frames the layers stay as they are before their spare swap
+/// chains are let go ([`Layer::spare`]).
+pub(crate) const SPARE_FRAMES: u32 = 60;
+
 /// The DirectComposition tree of one surface's window. Made with its first
 /// web view or composed component, or at creation for a transparent
 /// window and a child window of an NSH host's
@@ -155,8 +187,13 @@ pub(crate) struct Composition {
     /// The layers made so far: layer `i` holds what is drawn after the
     /// `i`-th web view that something is drawn after.
     layers: RefCell<Vec<Layer>>,
-    /// The root's visuals as last arranged, bottom to top.
+    /// The root's visuals as last arranged, bottom to top (with what a
+    /// change keeps for now: [`Change::kept`]).
     order: RefCell<Vec<IDCompositionVisual2>>,
+    /// A change of the layers not composed yet ([`Composition::present`]).
+    change: RefCell<Option<Change>>,
+    /// Frames since the last change of the layers.
+    stable: Cell<u32>,
     /// A transparent window's swap chain, below everything else
     /// ([`Composition::set_base`]).
     base: RefCell<Option<IDCompositionVisual2>>,
@@ -182,10 +219,141 @@ struct Layer {
     size: (u32, u32),
     /// The device generation `swap` was made in.
     generation: u64,
+    /// A swap chain and visual of the same size, in no tree, that take what
+    /// was drawn in a frame the layers change ([`Layer::switch`]).
+    spare: Option<Spare>,
     /// Monotonic count of swap chains allocated for this layer, for tests
     /// verifying re-allocation without depending on COM heap address reuse.
     #[cfg(test)]
     swap_allocs: u64,
+}
+
+/// A layer's other swap chain and visual ([`Layer::spare`]).
+struct Spare {
+    visual: IDCompositionVisual2,
+    swap: IDXGISwapChain1,
+    size: (u32, u32),
+    generation: u64,
+}
+
+/// A change of the layers shown in two steps ([`Composition::present`]):
+/// the first one in the frame it is drawn, the second once DirectComposition
+/// composed it.
+struct Change {
+    /// Set by the thread that waits for the composition.
+    composed: Arc<AtomicBool>,
+    /// The window that paints again then.
+    hwnd: HWND,
+    /// The wait started (after the first step's `Commit`).
+    waiting: bool,
+    /// The window's own swap chain presents in the second step: the first
+    /// layers took part of its picture.
+    window_later: bool,
+    /// The visuals the layers had, kept at the bottom of the tree with
+    /// their last pictures until the second step: some of what they showed
+    /// may have gone into the window's swap chain.
+    kept: Vec<IDCompositionVisual2>,
+}
+
+impl Layer {
+    /// Moves what was just drawn into the spare swap chain, shown by the
+    /// spare visual, which no tree holds yet: the visual in the tree keeps
+    /// what it showed until a `Commit` takes it out. The swap chain and
+    /// visual the layer had become its spare, and its visual is returned.
+    /// `reuse`: the spare may be taken again (no tree still shows it).
+    fn switch(
+        &mut self,
+        gfx: &Gfx,
+        device: &IDCompositionDesktopDevice,
+        reuse: bool,
+    ) -> Result<Option<IDCompositionVisual2>> {
+        let Some(drawn) = self.swap.clone() else {
+            return Ok(None);
+        };
+        let (size, generation) = (self.size, self.generation);
+        let spare = match self
+            .spare
+            .take()
+            .filter(|s| reuse && s.size == size && s.generation == generation)
+        {
+            Some(spare) => spare,
+            None => {
+                let swap = composition_swap_chain(gfx, size, DXGI_SWAP_CHAIN_FLAG(0))?;
+                // SAFETY: plain calls on the live device and objects made here.
+                let visual = unsafe {
+                    let visual = device.CreateVisual()?;
+                    visual.SetContent(&swap)?;
+                    visual
+                };
+                #[cfg(test)]
+                {
+                    self.swap_allocs += 1;
+                }
+                Spare {
+                    visual,
+                    swap,
+                    size,
+                    generation,
+                }
+            }
+        };
+        // SAFETY: COM calls on live objects of this thread; both back buffers
+        // have the same size and format, and the drawing into `drawn` ended
+        // (`EndDraw`).
+        unsafe {
+            let from: ID3D11Resource = drawn.GetBuffer(0)?;
+            let to: ID3D11Resource = spare.swap.GetBuffer(0)?;
+            gfx.d3d.GetImmediateContext()?.CopyResource(&to, &from);
+        }
+        let old = std::mem::replace(&mut self.visual, spare.visual);
+        self.swap = Some(spare.swap);
+        // The bitmap was the old swap chain's.
+        self.target = None;
+        self.spare = Some(Spare {
+            visual: old.clone(),
+            swap: drawn,
+            size,
+            generation,
+        });
+        Ok(Some(old))
+    }
+}
+
+/// Paints `hwnd` again once DirectComposition composed what was committed
+/// before (`DwmFlush`, on a thread of its own: the window's never waits),
+/// setting `composed` first.
+fn after_composition(hwnd: HWND, composed: Arc<AtomicBool>) {
+    let hwnd = hwnd.0 as isize;
+    let wake = move |composed: &AtomicBool| {
+        composed.store(true, Ordering::Release);
+        // SAFETY: posting to a window of another thread is allowed; a
+        // destroyed one just fails.
+        let _ = unsafe {
+            PostMessageW(
+                Some(HWND(hwnd as *mut _)),
+                crate::window::WM_NSH_PAINT,
+                WPARAM(0),
+                LPARAM(0),
+            )
+        };
+    };
+    let waited = composed.clone();
+    let spawned = std::thread::Builder::new()
+        .name("nsh-composed".into())
+        .spawn(move || {
+            // SAFETY: a plain call; it returns once DWM composed the
+            // updates outstanding when it was made, the `Commit` before it
+            // among them.
+            if let Err(err) = unsafe { DwmFlush() } {
+                log::debug!("compose: waiting for a composition failed: {err}");
+            }
+            wake(&waited);
+        });
+    if let Err(err) = spawned {
+        // The second step comes with the next paint instead.
+        log::warn!("compose: no thread to wait for a composition: {err}");
+        wake(&composed);
+    }
 }
 
 impl Composition {
@@ -249,6 +417,8 @@ impl Composition {
             root,
             layers: RefCell::default(),
             order: RefCell::default(),
+            change: RefCell::default(),
+            stable: Cell::new(0),
             base: RefCell::default(),
             backdrops: RefCell::default(),
             backdrops_failed: Cell::new(false),
@@ -299,6 +469,7 @@ impl Composition {
                 scale: 0.0,
                 size: (0, 0),
                 generation: 0,
+                spare: None,
                 #[cfg(test)]
                 swap_allocs: 0,
             });
@@ -362,9 +533,69 @@ impl Composition {
         &self.device
     }
 
-    /// Shows what was drawn into the first `used` layers.
-    pub(crate) fn present(&self, used: usize) -> Result<()> {
-        for layer in self.layers.borrow().iter().take(used) {
+    /// Shows what was drawn into the first `used` layers of `hwnd`'s frame;
+    /// whether the window's own swap chain presents its part of the frame
+    /// now (false: once the layers show it, and `hwnd` paints again then).
+    ///
+    /// With a layer more or less, the frame goes on screen in two steps
+    /// (the module's documentation): the layers in the tree switch to their
+    /// spares, and the visuals they had stay at the bottom; or, when the
+    /// first layers come, the window's swap chain waits.
+    pub(crate) fn present(&self, gfx: &Gfx, used: usize, hwnd: HWND) -> Result<bool> {
+        let mut layers = self.layers.borrow_mut();
+        let pending = self
+            .change
+            .borrow()
+            .as_ref()
+            .map(|c| (c.composed.load(Ordering::Acquire), c.window_later));
+        let window_now = match pending {
+            // The second step: the frame is arranged without what was kept.
+            Some((true, _)) => {
+                self.change.take();
+                true
+            }
+            Some((false, window_later)) => !window_later,
+            None => {
+                self.stable.set(self.stable.get().saturating_add(1));
+                let shown = {
+                    let order = self.order.borrow();
+                    layers
+                        .iter()
+                        .take_while(|l| order.iter().any(|v| v.as_raw() == l.visual.as_raw()))
+                        .count()
+                };
+                if shown == used {
+                    if self.stable.get() > SPARE_FRAMES {
+                        for layer in layers.iter_mut() {
+                            layer.spare = None;
+                        }
+                    }
+                    true
+                } else {
+                    // No tree shows a spare once the change before was
+                    // composed and arranged out, two frames on.
+                    let reuse = self.stable.get() > 2;
+                    let mut kept = Vec::with_capacity(shown);
+                    for (index, layer) in layers.iter_mut().take(shown).enumerate() {
+                        if index < used {
+                            kept.extend(layer.switch(gfx, &self.device, reuse)?);
+                        } else {
+                            kept.push(layer.visual.clone());
+                        }
+                    }
+                    self.stable.set(0);
+                    *self.change.borrow_mut() = Some(Change {
+                        composed: Arc::default(),
+                        hwnd,
+                        waiting: false,
+                        window_later: shown == 0,
+                        kept,
+                    });
+                    shown != 0
+                }
+            }
+        };
+        for layer in layers.iter().take(used) {
             if let Some(swap) = &layer.swap {
                 // Not synchronized: the window's own swap chain paces the
                 // frames of all of them (`gfx::SwapChain::ready`).
@@ -372,7 +603,7 @@ impl Composition {
                 unsafe { swap.Present(0, DXGI_PRESENT(0)).ok()? };
             }
         }
-        Ok(())
+        Ok(window_now)
     }
 
     /// Monotonic identifier unique to this DirectComposition instance.
@@ -386,9 +617,18 @@ impl Composition {
     /// their index for layer ordering without inserting a foreign visual.
     /// Commits the frame's changes (the visuals' placements too).
     pub(crate) fn arrange(&self, portals: &[Option<IDCompositionVisual2>], layers: &[usize]) {
+        let mut change = self.change.borrow_mut();
         let order: Vec<IDCompositionVisual2> = {
             let made = self.layers.borrow();
             let mut out = Vec::with_capacity(portals.len() + layers.len());
+            // What a change keeps, at the bottom, over the window's own swap
+            // chain: until it is composed.
+            if let Some(c) = change
+                .as_ref()
+                .filter(|c| !c.composed.load(Ordering::Acquire))
+            {
+                out.extend(c.kept.iter().cloned());
+            }
             let mut next = 0;
             for (i, portal) in portals.iter().enumerate() {
                 if let Some(portal) = portal {
@@ -440,6 +680,11 @@ impl Composition {
             if let Err(err) = self.device.Commit() {
                 log::warn!("compose: commit failed: {err}");
             }
+        }
+        // A change's first step is committed: its second waits for it.
+        if let Some(c) = change.as_mut().filter(|c| !c.waiting) {
+            c.waiting = true;
+            after_composition(c.hwnd, c.composed.clone());
         }
     }
 
@@ -587,6 +832,7 @@ impl Composition {
         for layer in self.layers.borrow_mut().iter_mut() {
             layer.target = None;
             layer.swap = None;
+            layer.spare = None;
             // SAFETY: a plain call on a live visual.
             let _ = unsafe { layer.visual.SetContent(None) };
         }
@@ -605,6 +851,7 @@ impl Composition {
             changed = true;
         }
         for layer in self.layers.borrow_mut().iter_mut() {
+            layer.spare = None;
             let had_target = layer.target.take().is_some();
             let had_swap = layer.swap.take().is_some();
             if had_target || had_swap {
@@ -1182,6 +1429,99 @@ mod tests {
         assert!(nested.nested());
         assert!(!c.nested());
         nested.detach();
+        app.stop();
+        // SAFETY: the test's own window.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
+    }
+
+    /// A frame that changes the number of layers goes on screen in two
+    /// steps: the window's swap chain gives up what the first layers took
+    /// once they show; a layer in the tree switches to its spare, the visual
+    /// it had staying at the bottom until DirectComposition composed the
+    /// change. The spare is taken again, and let go once the layers stay.
+    #[test]
+    fn a_change_of_the_layers_shows_in_two_steps() {
+        let Ok(gfx) = crate::gfx::get() else {
+            return;
+        };
+        let (app, c) = see_through();
+        let hwnd = app.hwnd();
+        let raw = |v: &IDCompositionVisual2| v.as_raw();
+        let visual = |index: usize| c.layers.borrow()[index].visual.clone();
+        let order = || c.order.borrow().iter().map(raw).collect::<Vec<_>>();
+        let frame = |used: usize| {
+            for index in 0..used {
+                drop(c.layer_target(&gfx, index, (64, 64), 1.0).unwrap());
+            }
+            let window_now = c.present(&gfx, used, hwnd).unwrap();
+            let above: Vec<usize> = (1..=used).collect();
+            c.arrange(&vec![None; used], &above);
+            window_now
+        };
+        // Waits on the thread's flag alone: a frame of the window's own
+        // would arrange its tree too.
+        let composed = || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while c
+                .change
+                .borrow()
+                .as_ref()
+                .is_some_and(|change| !change.composed.load(Ordering::Acquire))
+            {
+                assert!(std::time::Instant::now() < deadline, "never composed");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+
+        assert!(!frame(1), "the window waits for the first layer");
+        assert_eq!(order(), [raw(&visual(0))]);
+        composed();
+        assert!(frame(1), "then it presents");
+        assert!(c.change.borrow().is_none());
+
+        let first = visual(0);
+        assert!(frame(2));
+        assert_ne!(
+            raw(&visual(0)),
+            raw(&first),
+            "the layer switched to its spare"
+        );
+        assert_eq!(
+            order(),
+            [raw(&first), raw(&visual(0)), raw(&visual(1))],
+            "the visual it had stays at the bottom"
+        );
+        assert_eq!(c.layer_state_for_test(0).unwrap().1, Some(2));
+        composed();
+        assert!(frame(2));
+        assert_eq!(order(), [raw(&visual(0)), raw(&visual(1))]);
+
+        for _ in 0..3 {
+            frame(2);
+        }
+        let (second, removed) = (visual(0), visual(1));
+        assert!(frame(1));
+        assert_eq!(raw(&visual(0)), raw(&first), "the spare is taken again");
+        assert_eq!(
+            c.layer_state_for_test(0).unwrap().1,
+            Some(2),
+            "not made again"
+        );
+        assert_eq!(order(), [raw(&second), raw(&removed), raw(&first)]);
+        composed();
+        frame(1);
+        assert_eq!(order(), [raw(&first)]);
+
+        assert!(frame(0), "the window takes the layer's part at once");
+        assert_eq!(order(), [raw(&first)], "the layer stays until then");
+        composed();
+        frame(0);
+        assert!(order().is_empty());
+
+        for _ in 0..=SPARE_FRAMES {
+            frame(0);
+        }
+        assert!(c.layers.borrow().iter().all(|layer| layer.spare.is_none()));
         app.stop();
         // SAFETY: the test's own window.
         let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
