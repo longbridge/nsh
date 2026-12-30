@@ -640,7 +640,7 @@ struct Drawn {
     elements: u64,
     /// A pattern: a fill and a stroke for each paint, as in [`MarkerTarget`].
     paints: u64,
-    /// A marker: for each vertex, and at both ends.
+    /// A marker: at both ends, and for each vertex if a rule may name one there.
     markers: u64,
 }
 
@@ -722,6 +722,8 @@ struct TextScan<'a, 'input> {
     /// Whether a resource that is converted counts as an element of what it
     /// draws, as rules may name others for it.
     counts_resources: bool,
+    /// Whether rules name a marker for each vertex, not just for both ends.
+    has_middle: bool,
     /// The referenced elements being expanded, as [`Target::Id`], to end a
     /// cycle.
     visiting: Vec<u32>,
@@ -738,6 +740,7 @@ impl<'a, 'input> TextScan<'a, 'input> {
         Self {
             references,
             counts_resources: false,
+            has_middle: false,
             visiting: Vec::new(),
             cut: usize::MAX,
             counted: 0,
@@ -780,7 +783,9 @@ impl<'a, 'input> TextScan<'a, 'input> {
         // What usvg caches is laid out once, whatever rules are for.
         let mut chars = u64::from(total.chars);
         let mut last = u32::MAX;
-        for &SheetName { resource, .. } in &names {
+        for name in &names {
+            let resource = name.resource;
+            self.has_middle |= name.is_middle;
             if std::mem::replace(&mut last, resource) == resource {
                 continue;
             }
@@ -823,7 +828,7 @@ impl<'a, 'input> TextScan<'a, 'input> {
                     Drawn {
                         elements: total.nodes.into(),
                         paints: 2 * target.paints,
-                        markers: target.vertices + 2 * target.shapes,
+                        markers: self.markers(target.vertices, target.shapes),
                     }
                 };
                 added = Added::default();
@@ -859,10 +864,11 @@ impl<'a, 'input> TextScan<'a, 'input> {
         // shapes in an image are not among those of the filter.
         let has_shapes = resource != Some(ResourceKind::Filter);
         let markers = if has_shapes && out.again - own == u64::from(out.nodes) {
-            out.vertices + 2 * u64::from(out.shapes)
+            self.markers(out.vertices, out.shapes.into())
         } else {
             let most = u64::from(self.references.most_vertices);
-            out.again.saturating_mul(most + 2)
+            let most = self.markers(most, 1);
+            out.again.saturating_mul(most)
         };
         Drawn {
             elements: out.again,
@@ -870,6 +876,11 @@ impl<'a, 'input> TextScan<'a, 'input> {
             paints: 2 * (out.again + 4 * u64::from(out.chars)),
             markers,
         }
+    }
+
+    /// How many markers rules may add to so many shapes, with all their vertices.
+    fn markers(&self, vertices: u64, shapes: u64) -> u64 {
+        2 * shapes + if self.has_middle { vertices } else { 0 }
     }
 
     /// The most of each kind that one rule names, of the `names` with that
@@ -1062,9 +1073,6 @@ impl<'a, 'input> TextScan<'a, 'input> {
             return Err(Error::TooManyNodes);
         }
         self.step()?;
-        if node.is_text() {
-            return self.text_node(node, in_text);
-        }
         if !node.is_element() {
             return Ok(Expansion::default());
         }
@@ -1092,22 +1100,35 @@ impl<'a, 'input> TextScan<'a, 'input> {
         }
     }
 
-    fn text_node(
+    /// Adds what the children of `node` expand to. About every other one is a
+    /// text, most often the spaces between two elements.
+    #[inline(always)]
+    fn add_children(
         &mut self,
+        out: &mut Expansion,
         node: roxmltree::Node<'a, 'input>,
         in_text: bool,
-    ) -> Result<Expansion, Error> {
-        if !in_text {
-            return Ok(Expansion::default());
+        expanded: bool,
+        depth: u32,
+    ) -> Result<(), Error> {
+        for child in node.children() {
+            if !child.is_text() {
+                out.add(self.expand(child, in_text, expanded, depth + 1)?)?;
+                continue;
+            }
+            if depth >= MAX_DEPTH {
+                return Err(Error::TooManyNodes);
+            }
+            self.step()?;
+            if in_text {
+                out.has_text = true;
+                out.chars += count_chars(child);
+                if out.chars as usize > MAX_TEXT_CHARS {
+                    return Err(Error::TooMuchText);
+                }
+            }
         }
-        let mut out = Expansion::default();
-        out.add(Expansion {
-            chars: count_chars(node),
-            nodes: 0,
-            has_text: true,
-            ..Expansion::default()
-        })?;
-        Ok(out)
+        Ok(())
     }
 
     fn expand_text(
@@ -1121,9 +1142,7 @@ impl<'a, 'input> TextScan<'a, 'input> {
             has_text: true,
             ..Expansion::default()
         };
-        for child in node.children() {
-            out.add(self.expand(child, true, false, depth + 1)?)?;
-        }
+        self.add_children(&mut out, node, true, false, depth)?;
         let element = self.element(node, "text");
         self.add_references(&mut out, element, None, depth)?;
         Ok(out)
@@ -1188,9 +1207,7 @@ impl<'a, 'input> TextScan<'a, 'input> {
             vertices,
             ..Expansion::default()
         };
-        for child in node.children() {
-            out.add(self.expand(child, in_text, false, depth + 1)?)?;
-        }
+        self.add_children(&mut out, node, in_text, false, depth)?;
         let mut target = None;
         // Only an `<feImage>` has a target here.
         if !matches!(element.target, Target::None) {
@@ -1305,9 +1322,7 @@ impl<'a, 'input> TextScan<'a, 'input> {
             if let Some(linked) = scan.references.linked(index) {
                 body.add(scan.resource_body(linked, depth + 4)?)?;
             }
-            for child in node.children() {
-                body.add(scan.expand(child, false, true, depth + 1)?)?;
-            }
+            scan.add_children(&mut body, node, false, true, depth)?;
             // A clip path can name another clip path in `clip-path`, and a
             // mask another mask in `mask`; usvg converts the linked resource
             // too.

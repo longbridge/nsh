@@ -2903,6 +2903,29 @@ fn svg_safety_markers_of_shapes_in_a_marker_are_counted() {
 }
 
 #[test]
+fn svg_safety_markers_a_stylesheet_names_for_vertices_are_counted() {
+    // One at an end is drawn once for a path, however many points that has.
+    let doc = |sheets: &str| {
+        let text = "a".repeat(1000);
+        let points = "h1".repeat(100);
+        format!(
+            r#"{OPEN}{sheets}<marker id="m"><text y="9">{text}</text></marker><path d="M0 0{points}"/></svg>"#
+        )
+    };
+    for property in ["marker-start", "marker-end"] {
+        let sheet = format!("<style>path{{{property}: url(#m)}}</style>");
+        assert_eq!(check(&doc(&sheet)), Ok(true), "{property}");
+    }
+    for sheets in [
+        "<style>path{marker-mid:url(#m)}</style>",
+        "<style>path{marker:url(#m)}</style>",
+        "<style>path{marker-end:url(#m)}</style><style>path{marker-mid:url(#m)}</style>",
+    ] {
+        assert_eq!(check(&doc(sheets)), Err(Error::TooMuchText), "{sheets}");
+    }
+}
+
+#[test]
 fn svg_safety_filters_a_stylesheet_lists_are_counted() {
     // usvg converts each of the list, also one that it has again.
     let doc = |times: usize| {

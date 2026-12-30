@@ -177,6 +177,8 @@ pub(super) struct SheetName {
     /// The number of the rule, among those of all sheets.
     pub(super) rule: u32,
     pub(super) reach: Reach,
+    /// It is a marker that may be at each vertex, not just at an end.
+    pub(super) is_middle: bool,
 }
 
 /// What a rule that names a resource may be for.
@@ -246,7 +248,7 @@ pub(super) struct Cut {
 /// What [`Id::known`] is for the first of [`References::cuts`].
 const CUTS: u32 = 1 << 31;
 
-/// The places a list of resources begins with. Many have more than the four that
+/// The places a list of names begins with. Many have more than the four that
 /// it would have, and making it longer takes as long as reading a few of them.
 const FEW: usize = 8;
 
@@ -457,9 +459,6 @@ impl<'a, 'input> References<'a, 'input> {
             if main && let Some(kind) = ResourceKind::of(node.tag_name().name()) {
                 self.has_markers |= kind == ResourceKind::Marker;
                 self.has_patterns |= kind == ResourceKind::Pattern;
-                if self.resources.is_empty() {
-                    self.resources.reserve(FEW);
-                }
                 self.resources.push(Resource {
                     kind,
                     node,
@@ -575,7 +574,8 @@ impl<'a, 'input> References<'a, 'input> {
                 return Styled::Unknown;
             }
             let all = 0..self.resources.len() as u32;
-            names = all.map(|resource| SheetName::new(0, resource, 0)).collect();
+            let name = |resource| SheetName::new(0, resource, 0, true);
+            names = all.map(name).collect();
         }
         let mut count = 0;
         for name in &names {
@@ -614,6 +614,8 @@ impl<'a, 'input> References<'a, 'input> {
             }
             let text = style_text(style);
             let mut at = 0;
+            // What follows the last of them is not read.
+            let mut is_done = false;
             // The selectors of the rule before, its declarations, and its name with
             // the place in these.
             let mut before: Option<(&str, &str, usize, usize)> = None;
@@ -648,9 +650,10 @@ impl<'a, 'input> References<'a, 'input> {
                     name.reach = reach.of(kind);
                     name.rule = rule;
                 }
-                true
+                is_done = at == names.len();
+                !is_done
             });
-            if !is_read {
+            if !is_read && !is_done {
                 // Any of them may be in one value.
                 rule += 1;
                 for name in names {
@@ -762,7 +765,9 @@ impl<'a, 'input> References<'a, 'input> {
                             names.reserve(FEW);
                         }
                         // The sheet stands for the rule until that is known.
-                        names.push(SheetName::new(at as u32, resource, sheet));
+                        let kind = self.resources[resource as usize].kind;
+                        let is_middle = kind == ResourceKind::Marker && !is_at_end(text, at);
+                        names.push(SheetName::new(at as u32, resource, sheet, is_middle));
                     }
                 }
                 Mention::Long => return false,
@@ -1372,6 +1377,15 @@ fn mention(text: &str, at: usize) -> Mention<'_> {
     }
 }
 
+/// Whether the `#` before `at` is in the value of `marker-start` or `marker-end`,
+/// written as most are: any other may be for `marker-mid`.
+fn is_at_end(text: &str, at: usize) -> bool {
+    let value = text.as_bytes()[..at - 1].strip_suffix(b"url(");
+    value.map(<[u8]>::trim_ascii_end).is_some_and(|before| {
+        before.ends_with(b"marker-end:") || before.ends_with(b"marker-start:")
+    })
+}
+
 /// Calls `f` with where the selectors and the declarations of each rule are in a
 /// stylesheet, without those in an at-rule, which simplecss skips. `false` if it
 /// is one that may be read in another way, with a sign in a comment, an escape, a
@@ -1478,12 +1492,13 @@ fn end_of_at_rule(rule: &[u8]) -> Option<usize> {
 }
 
 impl SheetName {
-    fn new(at: u32, resource: u32, rule: u32) -> Self {
+    fn new(at: u32, resource: u32, rule: u32, is_middle: bool) -> Self {
         Self {
             at,
             resource,
             rule,
             reach: Reach::Resource,
+            is_middle,
         }
     }
 
@@ -2011,6 +2026,23 @@ mod tests {
     }
 
     #[test]
+    fn svg_references_tell_a_marker_at_an_end() {
+        for (sheet, expected) in [
+            ("a{marker-end:url(#a)}", true),
+            ("a{marker-start: url(#a)}", true),
+            ("a{marker-mid:url(#a)}", false),
+            ("a{marker:url(#a)}", false),
+            ("a{marker-mid:/*marker-end:*/url(#a)}", false),
+            // Any that is not read counts for each vertex.
+            ("a{marker-end:url('#a')}", false),
+            ("a{marker-end :url(#a)}", false),
+        ] {
+            let at = sheet.find('#').unwrap() + 1;
+            assert_eq!(is_at_end(sheet, at), expected, "{sheet}");
+        }
+    }
+
+    #[test]
     fn svg_references_look_for_inherit_in_a_stylesheet() {
         let long = "x".repeat(64);
         for (sheet, expected) in [
@@ -2139,7 +2171,12 @@ mod tests {
             (&[".x[x=\"] .y[y\"]{mask:url(#a)}"], "a Resource"),
             (&["[x{mask:url(#a)}"], "a Resource"),
             (&["text:lang(x){mask:url(#a)}"], "a Resource"),
-            (&[".x{mask:url(#a)}}"], "a Resource"),
+            // What follows the last name does not matter.
+            (&[".x{mask:url(#a)}}"], "a Outside"),
+            (
+                &[".x{mask:url(#a)}}.y{mask:url(#b)}"],
+                "a Resource, b Resource",
+            ),
         ] {
             assert_eq!(reach(sheets, "").as_deref(), Some(expected), "{sheets:?}");
         }
