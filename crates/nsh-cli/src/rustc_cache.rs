@@ -41,8 +41,8 @@ const FORMAT_VERSION: &str = "nsh-rustc-cache-v1";
 /// What the cached outputs may take on the disk, sccache's default.
 pub(crate) const LIMIT: u64 = 10 << 30;
 
-/// In the cache from when an entry is stored to the next [`trim`].
-const GROWN: &str = "grown";
+/// In the cache from a [`trim`] to when an entry is stored next.
+const TRIMMED: &str = "trimmed";
 
 /// Default cache root under NSH's home (`~/.nsh/cache/rustc`).
 pub(crate) fn cache_dir() -> Option<PathBuf> {
@@ -56,7 +56,7 @@ pub(crate) fn cache_dir() -> Option<PathBuf> {
 /// Another `nsh` may build at the same time: it compiles what it misses.
 pub(crate) fn trim(cache_root: &Path, limit: u64) {
     // First, so that what another `nsh` stores from here on counts next time.
-    if fs::remove_file(cache_root.join(GROWN)).is_err() {
+    if fs::File::create_new(cache_root.join(TRIMMED)).is_err() {
         return;
     }
     let list = |dir: PathBuf| fs::read_dir(dir).into_iter().flatten().flatten();
@@ -597,7 +597,7 @@ fn store_entry(
         }
         outputs.push((filename, sha));
     }
-    let _ = fs::write(cache_root.join(GROWN), "");
+    let _ = fs::remove_file(cache_root.join(TRIMMED));
 
     let dep_info_name = dep_info_path.file_name()?.to_str()?.to_owned();
     let mut dep_info_content = dep_info_raw.replace(&*out_str, "$OUT_DIR");
@@ -897,8 +897,8 @@ mod tests {
             .unwrap()
             .path();
         set_used(&entry, 0);
-        let grown = cache.join(GROWN);
-        fs::remove_file(&grown).expect("storing says that the cache grew");
+        let trimmed = cache.join(TRIMMED);
+        trim(&cache, LIMIT);
 
         // Run 2 (hit in a brand-new out2): restores artifacts and rewrites .d!
         assert_eq!(
@@ -917,7 +917,7 @@ mod tests {
         );
         let used = fs::metadata(&entry).unwrap().modified().unwrap();
         assert!(used > SystemTime::UNIX_EPOCH, "a hit counts as a use");
-        assert!(!grown.exists(), "a hit takes no room");
+        assert!(trimmed.exists(), "a hit stores nothing");
 
         // Editing source inside the racy window must invalidate and recompile.
         fs::write(&src, "pub fn answer() -> u32 { 99 }\n").unwrap();
@@ -928,6 +928,7 @@ mod tests {
         );
         let after_entries = fs::read_dir(cache.join("entries")).unwrap().count();
         assert_eq!(after_entries, before_entries + 1);
+        assert!(!trimmed.exists(), "what was stored is to be checked");
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -981,8 +982,6 @@ mod tests {
         blob("dd");
         let all = ["aa", "bb", "cc", "dd", "middle", "newest", "oldest"];
         assert_eq!(left(), all);
-        let grown = || fs::write(dir.join(GROWN), "").unwrap();
-        grown();
         trim(&dir, 400);
         assert_eq!(left(), all, "400 bytes are within the limit");
         trim(&dir, 0);
@@ -990,7 +989,7 @@ mod tests {
 
         // Room for two of the outputs. `bb` is the newest entry's, too, and
         // no entry names `dd`.
-        grown();
+        fs::remove_file(dir.join(TRIMMED)).unwrap();
         trim(&dir, 300);
         assert_eq!(left(), ["bb", "cc", "middle", "newest"]);
         let _ = fs::remove_dir_all(&dir);
