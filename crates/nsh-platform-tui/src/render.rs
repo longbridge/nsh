@@ -359,14 +359,25 @@ impl Painter<'_> {
         pointer: bool,
         press: Option<(NodeId, Point<Points>)>,
     ) {
-        let open = self
-            .tree
-            .get(id)
-            .and_then(|view| view.props.href.as_deref())
-            .and_then(|href| crate::link::open(id, href));
-        let outer = match open {
-            Some(open) => self.link.replace(open),
-            None => self.link.clone(),
+        let disabled = layer.disabled
+            || self.tree.get(id).is_some_and(|view| {
+                view.props.accessibility.state.disabled || view.states & state::DISABLED != 0
+            });
+        let open = (!disabled)
+            .then(|| {
+                self.tree
+                    .get(id)
+                    .and_then(|view| view.props.href.as_deref())
+                    .and_then(|href| crate::link::open(id, href))
+            })
+            .flatten();
+        let outer = if disabled {
+            self.link.take()
+        } else {
+            match open {
+                Some(open) => self.link.replace(open),
+                None => self.link.clone(),
+            }
         };
         self.view_content(id, origin, clip, opacity, ground, layer, pointer, press);
         self.link = outer;
@@ -432,7 +443,7 @@ impl Painter<'_> {
         // Any input group, which a line of its own may frame.
         let field_box = input_group(self.tree, id);
         // Such a group whose field has the keys shows it on its band.
-        let group_focused = holds_field && focused_field_in(self.tree, id, 3);
+        let group_focused = !layer.disabled && holds_field && focused_field_in(self.tree, id, 3);
         let rule_box = holds_rule(self.tree, id, 3);
         // A row of lines among marks (a slider's track), anything in a
         // progress bar (its track, empty at 0) and anything in a picture (a
@@ -510,9 +521,12 @@ impl Painter<'_> {
         let cell_origin = bounds.origin(cells, area);
 
         let pointer = pointer && view.props.pointer_events != PointerEvents::None;
+        let disabled = layer.disabled
+            || view.props.accessibility.state.disabled
+            || view.states & state::DISABLED != 0;
         let press = if pointer
             && view.props.pointer_events != PointerEvents::BoxNone
-            && !view.props.accessibility.state.disabled
+            && !disabled
             // The terminal's mouse holds no long press: a view that
             // listens only to `onLongPress` leaves the clicks to the one
             // around it.
@@ -687,7 +701,9 @@ impl Painter<'_> {
             Some(_) => {
                 !layer.field_group
                     && (view.states | view.projected) & state::FOCUSED != 0
+                    && !layer.disabled
                     && !view.props.accessibility.state.disabled
+                    && view.states & state::DISABLED == 0
             }
             None => group && group_focused,
         };
@@ -728,7 +744,9 @@ impl Painter<'_> {
         // its characters are drawn.
         if let (Some(content), Some((layout, _)), Some(text_bounds)) =
             (&view.text_content, &view.text, text_bounds)
+            && !layer.disabled
             && !view.props.accessibility.state.disabled
+            && view.states & state::DISABLED == 0
             && let Some(layout) = layout.downcast::<CellLayout>()
             && content.links.iter().any(|link| link.focus_stop)
         {
@@ -1119,12 +1137,15 @@ impl Painter<'_> {
                 };
                 let rule = rule_axis(layout, view, ground, layer.handle || layer.rule)
                     .filter(|_| !layer.track);
+                let disabled = layer.disabled
+                    || view.props.accessibility.state.disabled
+                    || view.states & state::DISABLED != 0;
                 let cells = TextCells {
                     text: &mut self.text_cells,
                     links: &mut self.links,
-                    link: self.link.as_ref(),
+                    link: (!disabled).then_some(self.link.as_ref()).flatten(),
                 };
-                text(self.buffer, cells, place, view, ground);
+                text(self.buffer, cells, place, view, ground, disabled);
                 if let Some(down) = rule {
                     let drawn = text_bounds.clipped(visible);
                     let glyph = if down { "│" } else { "─" };
@@ -1550,6 +1571,7 @@ impl Painter<'_> {
                 popup: popup_item,
                 lined_group: layer.lined_group,
                 pointer_focus: self.tree.pointer_focus,
+                disabled: layer.disabled,
             };
             match ground.ramp {
                 Some(ramp) => mark_surface(
@@ -1566,6 +1588,7 @@ impl Painter<'_> {
                     layer.modal,
                     layer.pane,
                     self.tree.pointer_focus,
+                    layer.disabled,
                 ),
                 None => mark_state(
                     self.buffer,
@@ -2147,6 +2170,7 @@ fn text(
     place: TextPlace<'_>,
     view: &NshView,
     ground: Ground,
+    disabled: bool,
 ) {
     let TextCells {
         text: text_cells,
@@ -2163,7 +2187,8 @@ fn text(
     } = place;
     let visible = bounds.clipped(visible);
     let mut inline_links = None;
-    if let Some(text) = &view.text_content
+    if !disabled
+        && let Some(text) = &view.text_content
         && !text.link_hrefs.is_empty()
     {
         let mut pending = Vec::with_capacity(text.link_hrefs.len());
@@ -2904,12 +2929,14 @@ fn input_group(tree: &Mounter, id: NodeId) -> bool {
 /// Whether a text field down to `depth` levels below `id` has the keys.
 fn focused_field_in(tree: &Mounter, id: NodeId, depth: usize) -> bool {
     tree.get(id).is_some_and(|view| {
-        (view.input.is_some() && view.states & state::FOCUSED != 0)
-            || depth > 0
-                && view
-                    .children
-                    .iter()
-                    .any(|&child| focused_field_in(tree, child, depth - 1))
+        !view.props.accessibility.state.disabled
+            && view.states & state::DISABLED == 0
+            && ((view.input.is_some() && view.states & state::FOCUSED != 0)
+                || (depth > 0
+                    && view
+                        .children
+                        .iter()
+                        .any(|&child| focused_field_in(tree, child, depth - 1))))
     })
 }
 
@@ -2937,6 +2964,8 @@ struct Marks {
     lined_group: bool,
     /// The pointer moved the focus (`Mounter::pointer_focus`).
     pointer_focus: bool,
+    /// Inside a disabled view (`Layer::disabled`): disabled with no band.
+    disabled: bool,
 }
 
 /// The states a view's marks show: its own and those projected on it as
@@ -2966,7 +2995,8 @@ fn mark_state(
     // A part shows its control's states as its own (a list's highlighted
     // option is focused while the keys stay in the search field).
     let flags = shown_states(view, marks.pointer_focus);
-    let disabled = view.props.accessibility.state.disabled || flags & state::DISABLED != 0;
+    let disabled =
+        marks.disabled || view.props.accessibility.state.disabled || flags & state::DISABLED != 0;
     let selected = banded(view);
     let field = view.input.is_some();
     let adjustable = matches!(
@@ -3135,11 +3165,14 @@ fn mark_surface(
     dialog: bool,
     pane: bool,
     pointer_focus: bool,
+    ancestor_disabled: bool,
 ) {
     // A part shows its control's states as its own (a list's highlighted
     // option is focused while the keys stay in the search field).
     let flags = shown_states(view, pointer_focus);
-    let disabled = view.props.accessibility.state.disabled || flags & state::DISABLED != 0;
+    let disabled = ancestor_disabled
+        || view.props.accessibility.state.disabled
+        || flags & state::DISABLED != 0;
     let selected = banded(view);
     let field = view.input.is_some();
     let tab = view.props.accessibility.role == AccessibilityRole::Tab;

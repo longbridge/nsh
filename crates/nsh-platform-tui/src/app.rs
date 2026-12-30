@@ -1330,7 +1330,8 @@ impl AppView {
             return None;
         }
         let id = key_event::target(&self.tree, self.keyboard.focused)?;
-        if !key_event::listens(&self.tree, id) {
+        if crate::keyboard::disabled_in_tree(&self.tree, id) || !key_event::listens(&self.tree, id)
+        {
             return None;
         }
         Some((id, key_event::captures(&self.tree, id, stroke)))
@@ -1442,8 +1443,8 @@ impl AppView {
         let id = self.keyboard.focused?;
         let view = self.tree.get(id)?;
         (view.input.as_ref().is_some_and(|config| config.editable)
-            && !view.props.accessibility.state.disabled)
-            .then_some(id)
+            && !crate::keyboard::disabled_in_tree(&self.tree, id))
+        .then_some(id)
     }
 
     fn handle_field_copy(
@@ -1594,7 +1595,9 @@ impl AppView {
             && let Some((mut press, origin, cells)) = self.field_press.take()
         {
             let page = crate::input::page_point(mouse, self.area, self.options.cells);
-            let fire = self.tree.get(press.node).is_some() && cells.contains(position);
+            let fire = self.tree.get(press.node).is_some()
+                && !crate::keyboard::disabled_in_tree(&self.tree, press.node)
+                && cells.contains(position);
             for event in press.press_out(fire) {
                 crate::input::dispatch(&control, &press, event, page, origin);
             }
@@ -1666,7 +1669,7 @@ impl AppView {
         let id = hit.map(|hit| hit.node).filter(|&id| {
             self.tree.get(id).is_some_and(|view| {
                 view.input.as_ref().is_some_and(|config| config.editable)
-                    && !view.props.accessibility.state.disabled
+                    && !crate::keyboard::disabled_in_tree(&self.tree, id)
             })
         });
         self.press_focus = None;

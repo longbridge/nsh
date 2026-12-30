@@ -4,7 +4,7 @@ use nsh_core::{
     EventKind, EventPayload, NodeId, PayloadValue, Point, ROOT_ID, ViewKind,
     input::{has_press, next_states},
     keymap::{KeyFocus, KeyMatch, Keystroke},
-    tailwind::state::{FOCUS_WITHIN, FOCUSED},
+    tailwind::state::{DISABLED, FOCUS_WITHIN, FOCUSED},
 };
 use nsh_engine::EngineControl;
 use ratatui_core::layout::Position;
@@ -39,6 +39,24 @@ fn parent(tree: &Mounter, id: NodeId) -> Option<NodeId> {
         Some(view) => view.parent,
         None => tree.spans.get(&id).map(|span| span.view),
     }
+}
+
+/// Whether `id` or an ancestor within its root/modal scope is disabled.
+pub(crate) fn disabled_in_tree(tree: &Mounter, id: NodeId) -> bool {
+    let mut cur = Some(host(tree, id));
+    while let Some(c) = cur {
+        let Some(view) = tree.get(c) else {
+            return false;
+        };
+        if view.props.accessibility.state.disabled || (view.states & DISABLED != 0) {
+            return true;
+        }
+        if view.kind == ViewKind::Modal {
+            break;
+        }
+        cur = view.parent;
+    }
+    false
 }
 
 /// Where stop `id` comes in the focus order: its view's place in the tree,
@@ -266,6 +284,7 @@ impl Keyboard {
                 // A text's link: while its text is a part of the scope.
                 if let Some(span) = tree.spans.get(&g.id) {
                     return input_scope(tree, span.view) == scope
+                        && !disabled_in_tree(tree, span.view)
                         && g.bounds.right > g.bounds.left
                         && g.bounds.bottom > g.bounds.top;
                 }
@@ -280,7 +299,7 @@ impl Keyboard {
                         // as on the other platforms (including when
                         // read-only and explicitly focusable); a control
                         // without Cells is not there.
-                        !view.props.accessibility.state.disabled
+                        !disabled_in_tree(tree, g.id)
                             && view.props.focus_stop(has_press(view.events) || editable)
                             && (subcell_input
                                 || (g.bounds.right > g.bounds.left
@@ -802,7 +821,7 @@ impl Keyboard {
         // and the terminal's scroll step only apply to native scrolling.
         if let Some(((id, view), takes)) = nsh_core::input::wheel_listener(
             path.clone(),
-            |(_, v)| v.events.contains(EventKind::Wheel) && !v.props.accessibility.state.disabled,
+            |&(id, v)| v.events.contains(EventKind::Wheel) && !disabled_in_tree(tree, id),
             |(_, v)| v.scroll.is_some(),
         ) && let Some(g) = cx.geometry.get(view.geometry_index)
             && g.id == id
@@ -886,12 +905,11 @@ impl Keyboard {
         let mut focus = KeyFocus::default();
         if let Some(id) = self.focused {
             if let Some(span) = tree.spans.get(&id) {
-                focus.control = has_press(span.events);
+                focus.control = !disabled_in_tree(tree, span.view) && has_press(span.events);
             } else if let Some(view) = tree.get(id) {
-                focus.editing = view.kind == ViewKind::Input;
-                focus.control = !focus.editing
-                    && !view.props.accessibility.state.disabled
-                    && has_press(view.events);
+                let enabled = !disabled_in_tree(tree, id);
+                focus.editing = enabled && view.kind == ViewKind::Input;
+                focus.control = enabled && !focus.editing && has_press(view.events);
             }
         }
         focus
