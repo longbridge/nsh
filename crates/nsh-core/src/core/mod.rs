@@ -2417,7 +2417,8 @@ pub struct Core<M: TextEngine> {
     pinning_scrolls: usize,
     /// Moves on when the views around an overlay's anchor, or which of them
     /// may stick, may be others than before
-    /// ([`Core::anchor_path_changed`]), or a scroll view holds other rows. A
+    /// ([`Core::anchor_path_changed`]), or one of them got or lost its sticky
+    /// range ([`Core::holds_others`]). A
     /// view put in the tree does not move it, as what is around an anchor
     /// already there stays the same, nor does a range that only moves: it is
     /// read as an overlay is placed.

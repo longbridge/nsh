@@ -586,11 +586,11 @@ impl<M: TextEngine> Core<M> {
                 })
                 .collect();
             let holds = usize::from(holds_any(&all));
+            let others = self.holds_others(&scroll.page_sticky, &all);
             let sent = &mut (self.nodes[view as usize].scroll.as_mut())
                 .expect("scroll")
                 .page_sticky;
             let held = usize::from(holds_any(sent));
-            let others = !all.iter().map(|r| r.cell).eq(sent.iter().map(|r| r.cell));
             *sent = all;
             self.pinning_scrolls = self.pinning_scrolls + holds - held;
             if others {
@@ -598,6 +598,26 @@ impl<M: TextEngine> Core<M> {
             }
             self.mount.push(MountItem::StickyCells { id, cells });
         }
+    }
+
+    /// Whether a view of `anchor_paths` can stick with only one of `before`
+    /// and `after`, a scroll view's ranges: ranges that only move, and those
+    /// of other views, leave what holds the overlays' anchors as it is.
+    fn holds_others(&self, before: &[StickyRange], after: &[StickyRange]) -> bool {
+        let cells = |ranges: &[StickyRange], cell| ranges.iter().any(|r| r.cell == cell);
+        let paths = self.anchor_paths.borrow();
+        if paths.is_empty()
+            || before
+                .iter()
+                .map(|r| r.cell)
+                .eq(after.iter().map(|r| r.cell))
+        {
+            return false;
+        }
+        (before.iter().chain(after)).any(|r| {
+            self.key(r.cell).is_ok_and(|key| paths.contains(&key))
+                && cells(before, r.cell) != cells(after, r.cell)
+        })
     }
 
     /// Node `key`, a view parent-viewport lists were virtualized against,

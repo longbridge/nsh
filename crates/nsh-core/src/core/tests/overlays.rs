@@ -2796,9 +2796,7 @@ fn an_open_overlay_keeps_no_stale_sticky_ancestors() {
                 c.commit();
                 let anchor = c.key(TRIGGER).unwrap();
                 let mut around = Vec::new();
-                c.anchor_path(anchor, |key, may_stick| {
-                    around.extend(may_stick.then_some(key));
-                });
+                c.anchor_path(anchor, |_, pin| around.extend(pin));
                 held += usize::from(c.pinned_shift(&around).is_some());
             }
         }
@@ -3163,6 +3161,113 @@ fn an_overlay_leaves_out_a_shift_the_core_does_not_know() {
     for (y, bottom) in [(0.0, 130.0), (80.0, 50.0), (120.0, 10.0)] {
         assert_eq!(popup_after_scroll(&mut c, 2, 0.0, y), (0.0, bottom), "{y}");
     }
+}
+
+#[test]
+fn a_layout_leaves_an_open_overlay_where_a_sticky_view_holds_its_anchor() {
+    use StyleValue::Number;
+    let mut c = sectioned_page();
+    popup_below(&mut c, crate::overlay::OverlayAnchor::Node(10));
+    // The heading sticks 10 below the top, its trigger 10 further down.
+    let held = (20.0, 20.0 + 10.0 + 10.0 + 24.0);
+    assert_eq!(popup_after_scroll(&mut c, 2, 0.0, 200.0), held);
+    let moves = |batch: Option<MountBatch>| {
+        let items = batch.map(|b| b.items).unwrap_or_default();
+        items
+            .iter()
+            .filter(|item| matches!(item, MountItem::Frame { id: 90, .. }))
+            .count()
+    };
+    // The heading is laid out elsewhere, and still sticks where it did.
+    let epoch = c.anchor_paths_epoch;
+    for height in [110.0, 120.0, 100.0] {
+        apply(&mut c, vec![style_op(3, &[("height", Number(height))])]);
+        assert_eq!(moves(c.commit()), 0, "{height}");
+        let origin = shown_at(&c, 90).origin;
+        assert_eq!((origin.x.0, origin.y.0), held, "{height}");
+    }
+    // Its range moved, which is no other pin around the trigger.
+    assert_eq!(c.anchor_paths_epoch, epoch);
+    // A popup of another size, and one whose heading no longer sticks.
+    let size = [("width", Number(30.0)), ("height", Number(26.0))];
+    apply(&mut c, vec![style_op(92, &size)]);
+    assert_eq!(moves(c.commit()), 1);
+    apply(&mut c, vec![style_op(3, &[("height", Number(300.0))])]);
+    assert_eq!(moves(c.commit()), 1);
+    let origin = shown_at(&c, 90).origin;
+    assert_eq!(
+        (origin.x.0, origin.y.0),
+        (20.0, 20.0 + 300.0 - 200.0 + 34.0)
+    );
+}
+
+#[test]
+fn an_overlay_beside_a_held_view_follows_its_own_padding() {
+    use StyleValue::Number;
+
+    use crate::overlay::{OverlayAnchor, Placement};
+    let mut c = sectioned_page();
+    popup_below(&mut c, OverlayAnchor::Beside { node: 10, edges: 6 });
+    let right = crate::OverlayProp::Placement(Placement::Right);
+    apply(&mut c, vec![overlay_prop(90, right)]);
+    let (_, y) = popup_after_scroll(&mut c, 2, 0.0, 200.0);
+    // Its first row, not its edge, stays level with the trigger, also while
+    // the popup keeps its size.
+    let size = |height: f32, top: f32, bottom: f32| {
+        vec![
+            style_op(92, &[("height", Number(height))]),
+            style_op(
+                90,
+                &[
+                    ("paddingTop", Number(top)),
+                    ("paddingBottom", Number(bottom)),
+                ],
+            ),
+        ]
+    };
+    for (top, bottom) in [(6.0, 0.0), (2.0, 4.0), (0.0, 6.0)] {
+        apply(&mut c, size(10.0, top, bottom));
+        c.commit();
+        let popup = shown_at(&c, 90);
+        assert_eq!((popup.size.height.0, popup.origin.y.0), (16.0, y - top));
+    }
+}
+
+#[test]
+fn an_open_overlay_does_not_stay_by_a_held_anchor_that_is_gone() {
+    use StyleValue::Number;
+    let mut c = sectioned_page();
+    popup_below(&mut c, crate::overlay::OverlayAnchor::Node(10));
+    popup_after_scroll(&mut c, 2, 0.0, 200.0);
+    // Its trigger goes as the popup is laid out again, no larger than before.
+    let (parent, child) = (8, 10);
+    let size = [
+        ("width", Number(30.0)),
+        ("height", Number(16.0)),
+        ("paddingTop", Number(2.0)),
+    ];
+    apply(
+        &mut c,
+        vec![Op::Remove { parent, child }, style_op(92, &size)],
+    );
+    c.commit();
+    assert_eq!(shown_at(&c, 90).origin, Point::default());
+}
+
+#[test]
+fn an_open_overlay_looks_for_pins_again_only_when_those_around_its_anchor_change() {
+    let mut c = popup_by_a_list(&[0, 10], Some(Some(3)));
+    let mut stick = |rows: &[u32]| {
+        let before = c.anchor_paths_epoch;
+        apply(&mut c, vec![prop_op(2, Prop::StickyIndices(rows.to_vec()))]);
+        c.commit();
+        c.anchor_paths_epoch != before
+    };
+    assert!(!stick(&[0, 2, 10]), "another row sticks");
+    assert!(!stick(&[0]), "other rows no longer stick");
+    assert!(stick(&[0, 3]), "the anchor's row sticks");
+    assert!(!stick(&[1, 3]), "another row sticks beside it");
+    assert!(stick(&[1]), "the anchor's row no longer sticks");
 }
 
 /// A list with sticky rows `sticky` (2), and the popup (90) of a trigger ten

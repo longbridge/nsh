@@ -197,7 +197,8 @@ impl<M: TextEngine> Core<M> {
             ratio,
         );
         if node.is_overlay() {
-            frame.origin = self.overlay_origin(key, frame, true);
+            let anchor = self.resolved_anchor(key);
+            frame.origin = self.overlay_origin(key, frame, anchor, true);
         }
         // A multiline input's bar: over it, laid out on its own.
         let beside = self.nodes[key as usize].rare().beside;

@@ -272,6 +272,16 @@ impl Nodes {
     }
 }
 
+/// A view styled sticky or list row `key` (node `cell`) that the scroll view
+/// `view` may hold in place: `NO_KEY` while the view has no sticky range
+/// ([`Core::anchor_path`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct Pin {
+    pub(super) key: Key,
+    cell: NodeId,
+    view: Key,
+}
+
 impl std::ops::Deref for Nodes {
     type Target = Slab<super::Node>;
 
@@ -530,9 +540,19 @@ impl<M: TextEngine> Core<M> {
     /// from where it is laid out. An animated inset or a mirrored horizontal
     /// list makes this shift unknown.
     fn pin_shift(&self, key: Key) -> Option<(f32, f32)> {
-        let Some((view, scroll, range)) = self.pin_range(key) else {
-            return Some((0.0, 0.0));
-        };
+        match self.pin_range(key) {
+            Some((view, scroll, range)) => self.range_shift(view, scroll, range),
+            None => Some((0.0, 0.0)),
+        }
+    }
+
+    /// [`Self::pin_shift`] of the view with sticky range `range` in `view`.
+    fn range_shift(
+        &self,
+        view: &Node,
+        scroll: &ScrollState,
+        range: &StickyRange,
+    ) -> Option<(f32, f32)> {
         let horizontal = scroll.horizontal;
         if range.offset.is_some() || (horizontal && view.list.as_ref().is_some_and(|l| l.mirrored))
         {
@@ -1190,18 +1210,24 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// Calls `f` with `key` and the views around it up to its root view, and
-    /// whether a scroll view may hold the view in place: views styled sticky,
-    /// and list rows with a sticky range.
-    pub(super) fn anchor_path(&self, mut key: Key, mut f: impl FnMut(Key, bool)) {
+    /// the [`Pin`] of one a scroll view may hold in place: views styled
+    /// sticky, and list rows with a sticky range.
+    pub(super) fn anchor_path(&self, mut key: Key, mut f: impl FnMut(Key, Option<Pin>)) {
         loop {
             let node = &self.nodes[key as usize];
             let last = node.parent == NO_KEY || node.is_overlay() || self.own_root_view(key);
-            let may_stick = !last
-                && match node.kind {
-                    Kind::Cell => self.pin_range(key).is_some(),
-                    _ => (node.rare.as_ref()).is_some_and(|rare| rare.sticky.is_some()),
-                };
-            f(key, may_stick);
+            let row = node.kind == Kind::Cell;
+            let sticky = || (node.rare.as_ref()).is_some_and(|rare| rare.sticky.is_some());
+            let pin = if !last && (row || sticky()) {
+                let view = (self.pin_range(key))
+                    .and_then(|(view, ..)| self.key(view.id).ok())
+                    .unwrap_or(NO_KEY);
+                let cell = node.id;
+                (!row || view != NO_KEY).then_some(Pin { key, cell, view })
+            } else {
+                None
+            };
+            f(key, pin);
             if last {
                 return;
             }
@@ -1232,16 +1258,19 @@ impl<M: TextEngine> Core<M> {
     /// innermost first, from where they are laid out, in their root view;
     /// `None` when there are none. A shift [`Self::pin_shift`] does not know is
     /// left out.
-    pub(super) fn pinned_shift(&self, may_stick: &[Key]) -> Option<Point<Points>> {
+    pub(super) fn pinned_shift(&self, may_stick: &[Pin]) -> Option<Point<Points>> {
         if may_stick.is_empty() {
             return None;
         }
         let mut shift = Point::<Points>::default();
-        for &key in may_stick {
-            if let Some((x, y)) = self.pin_shift(key)
+        for pin in may_stick {
+            if let Some(view) = self.nodes.get(pin.view as usize)
+                && let Some(scroll) = view.scroll.as_deref()
+                && let Some(range) = scroll.page_sticky.iter().find(|r| r.cell == pin.cell)
+                && let Some((x, y)) = self.range_shift(view, scroll, range)
                 && (x, y) != (0.0, 0.0)
             {
-                let scale = self.page_origin(key).scale;
+                let scale = self.page_origin(pin.key).scale;
                 shift.x += Points(x * scale);
                 shift.y += Points(y * scale);
             }
