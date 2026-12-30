@@ -248,7 +248,7 @@ impl SinkText {
     /// of it already (Return pressed twice): one more would change nothing,
     /// and its change never come.
     fn clear(&mut self) -> Option<u32> {
-        if self.sent.len() <= self.clearing.iter().sum() {
+        if self.sent.len() <= self.clearing.iter().sum::<usize>() {
             return None;
         }
         self.clearing.push_back(self.sent.len());
