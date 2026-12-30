@@ -261,7 +261,8 @@ static BUILD_EDITS: std::sync::LazyLock<std::sync::Mutex<BuildEdits>> =
     std::sync::LazyLock::new(Default::default);
 
 /// A file that changed during this many builds in a row is written by them
-/// (a `build.rs` that writes into the crate's sources), not edited.
+/// (a `build.rs` that writes into the crate's sources), not edited: without
+/// a limit, one that writes other content each time restarts the app forever.
 const BUILD_WRITES: u32 = 5;
 
 /// The app's Rust code before a build, to tell what was edited while it ran:
@@ -529,7 +530,10 @@ impl RustApp {
                 let path = entry.path();
                 let name = entry.file_name();
                 if entry.file_type().is_ok_and(|t| t.is_dir()) {
-                    if name != "target"
+                    // Not what builds write, which is large.
+                    let built = name == "target" && self.watched.contains(&dir)
+                        || target.as_ref() == Some(&path);
+                    if !built
                         && name != "node_modules"
                         && !name.to_string_lossy().starts_with('.')
                     {
