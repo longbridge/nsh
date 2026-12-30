@@ -115,6 +115,10 @@ mod keymap_ime;
 #[cfg(target_os = "macos")]
 mod layout_animation_bench;
 #[cfg(target_os = "macos")]
+mod link_tab_stops;
+#[cfg(target_os = "macos")]
+mod list_fast_fling;
+#[cfg(target_os = "macos")]
 mod mask_corners;
 #[cfg(target_os = "macos")]
 mod menu_backspace;
@@ -140,6 +144,8 @@ mod navigation_unmount;
 mod nested_bounce;
 #[cfg(target_os = "macos")]
 mod nested_indicator;
+#[cfg(target_os = "macos")]
+mod nested_reveal;
 #[cfg(target_os = "macos")]
 mod nested_run_loop;
 #[cfg(target_os = "macos")]
@@ -319,6 +325,10 @@ fn main() {
                 layout_animation_bench::run();
             } else if std::env::var_os("NSH_RGBA_PAGES_BENCH").is_some() {
                 rgba_pages_bench::run();
+            } else if std::env::var_os("NSH_LIST_FAST_FLING_BENCH").is_some()
+                || std::env::var_os("NSH_LIST_FAST_FLING_CHECK_ONLY").is_some()
+            {
+                list_fast_fling::run();
             } else if std::env::var_os("NSH_WINDOW_ESCAPE_CHECK_ONLY").is_some() {
                 window_escape::run();
             } else if std::env::var_os("NSH_TAP_FEEDBACK_CHECK_ONLY").is_some() {
@@ -489,6 +499,8 @@ fn main() {
                 input_line_height::run();
             } else if std::env::var_os("NSH_INPUT_TAB_STOPS_CHECK_ONLY").is_some() {
                 input_tab_stops::run();
+            } else if std::env::var_os("NSH_LINK_TAB_STOPS_CHECK_ONLY").is_some() {
+                link_tab_stops::run();
             } else if std::env::var_os("NSH_COMPONENT_FOCUS_CHECK_ONLY").is_some() {
                 component_focus::run();
             } else if std::env::var_os("NSH_NATIVE_LAYOUT_CHECK_ONLY").is_some() {
@@ -499,6 +511,8 @@ fn main() {
                 raised_input_tab::run();
             } else if std::env::var_os("NSH_RIGHT_TO_LEFT_TAB_CHECK_ONLY").is_some() {
                 right_to_left_tab::run();
+            } else if std::env::var_os("NSH_NESTED_REVEAL_CHECK_ONLY").is_some() {
+                nested_reveal::run();
             } else if std::env::var_os("NSH_FITTING_INPUT_CHECK_ONLY").is_some() {
                 fitting_input::run();
             } else if std::env::var_os("NSH_FPS_COLLAPSE_CHECK_ONLY").is_some() {
@@ -734,11 +748,13 @@ fn main() {
                 ime::run();
                 input_hidden::run();
                 input_tab_stops::run();
+                link_tab_stops::run();
                 component_focus::run();
                 mount::native_layout();
                 disabled_region_tab::run();
                 raised_input_tab::run();
                 right_to_left_tab::run();
+                nested_reveal::run();
                 input_clip::run();
                 inserted_text::run();
                 image_filter_transition::run();

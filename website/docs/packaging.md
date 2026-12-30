@@ -341,7 +341,8 @@ unfolded foldable shows the app in any orientation: lay its pages out for both.
 
 Leave the key out to omit the attribute and keep Android's default behavior. `nsh run --target android` applies the same
 setting to the development host. A page's [`supportedOrientations`](../elements/nav-stack.md#navpage-props) still
-overrides the activity's orientation while that page is shown and restores it on exit.
+overrides the activity's orientation while that page is shown and restores it on exit, and
+[`setSupportedOrientations`](../modules/nsh-mobile.md#setsupportedorientations) overrides it for the app while it runs.
 
 ### Plain HTTP
 

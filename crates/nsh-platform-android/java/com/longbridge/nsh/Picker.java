@@ -180,18 +180,7 @@ final class Picker {
                 return;
             }
             pending.remove(code);
-            List<Uri> uris = new ArrayList<>();
-            if (result == Activity.RESULT_OK && data != null) {
-                ClipData clip = data.getClipData();
-                if (clip != null) {
-                    for (int i = 0; i < clip.getItemCount(); i++) {
-                        Uri uri = clip.getItemAt(i).getUri();
-                        if (uri != null) uris.add(uri);
-                    }
-                } else if (data.getData() != null) {
-                    uris.add(data.getData());
-                }
-            }
+            List<Uri> uris = result == Activity.RESULT_OK ? uris(data) : new ArrayList<>();
             if (uris.size() > request.limit) uris = uris.subList(0, request.limit);
             Context context = getActivity().getApplicationContext();
             ContentResolver resolver = getActivity().getContentResolver();
@@ -214,11 +203,26 @@ final class Picker {
         }
     }
 
+    /** The URIs in a picker's answer. */
+    static List<Uri> uris(Intent data) {
+        List<Uri> uris = new ArrayList<>();
+        ClipData clip = data != null ? data.getClipData() : null;
+        if (clip != null) {
+            for (int i = 0; i < clip.getItemCount(); i++) {
+                Uri uri = clip.getItemAt(i).getUri();
+                if (uri != null) uris.add(uri);
+            }
+        } else if (data != null && data.getData() != null) {
+            uris.add(data.getData());
+        }
+        return uris;
+    }
+
     /**
      * Those of {@code uris} the picker could hand over ({@link #pickable}). It is whichever app took the intent, and
      * what it answers with is read with this app's access. Not on the UI thread: it asks the system about each.
      */
-    private static List<Uri> picked(Context context, List<Uri> uris) {
+    static List<Uri> picked(Context context, List<Uri> uris) {
         if (uris.isEmpty()) return uris;
         Set<String> own = ShareReceiver.ownAuthorities(context);
         List<Uri> picked = new ArrayList<>();
