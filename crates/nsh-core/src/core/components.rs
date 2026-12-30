@@ -11128,8 +11128,8 @@ impl<M: TextEngine> Core<M> {
             }
             EventKind::BackPress => {
                 // The top overlay listening to it in the root view that
-                // heard it takes it first: the surface's, or a dialog's,
-                // which listens for its overlays alone.
+                // heard it takes it first: the surface's, another window's
+                // or a dialog's, which listen for their overlays alone.
                 if self.overlay_cancel(id, true) {
                     return true;
                 }
@@ -11146,10 +11146,13 @@ impl<M: TextEngine> Core<M> {
                         return false;
                     }
                 }
-                let _ = self.apply_op(Op::Command {
-                    id: crate::ROOT_ID,
-                    command: Command::Back,
-                });
+                // In the window it was pressed in, unless that has closed.
+                if let Ok(key) = self.key(id) {
+                    let _ = self.apply_op(Op::Command {
+                        id: self.key_window(key),
+                        command: Command::Back,
+                    });
+                }
                 true
             }
             EventKind::BackProgress if id == crate::ROOT_ID => {

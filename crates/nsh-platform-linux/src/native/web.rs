@@ -1230,16 +1230,20 @@ fn history_key(key: gdk::Key, modifiers: gdk::ModifierType) -> Option<History> {
     }
 }
 
-/// Goes `way` in the page's history, or back in the app when the page
-/// has none: whether something took it.
+/// Goes `way` in the page's history, or back in the page's window when the
+/// page has none: whether something took it.
 fn go(web: &WebView, surface: &std::rc::Weak<Surface>, way: History) -> bool {
     match way {
         History::Back if web.can_go_back() => web.go_back(),
         History::Forward if web.can_go_forward() => web.go_forward(),
         History::Back => {
-            return surface
-                .upgrade()
-                .is_some_and(|s| crate::navigation::go_back(&s));
+            let view = web
+                .ancestor(NshView::static_type())
+                .and_downcast::<NshView>();
+            return surface.upgrade().zip(view).is_some_and(|(surface, view)| {
+                let window = crate::window::root_of(&surface, &view).id();
+                crate::navigation::go_back_in(&surface, window)
+            });
         }
         History::Forward => return false,
     }

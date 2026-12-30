@@ -977,10 +977,10 @@ dialog around it (`Modal`). It is the one mechanism popups are built on (`nsh/ba
   while no dialog is shown above its root view, whose own close takes the key first (`Core::under_dialog`): the
   core binds Escape in the root's table, one binding in each window showing such an overlay, scoped to that window
   like a view's `on_key` (`KeyBinding::window`), its id derived from the window (`overlay::escape_binding`), so
-  Escape goes to the top overlay of the window it is pressed in; the back button, which only the main window sends,
-  goes to the top overlay of the root view in front, the newest dialog's or without one the surface's, before the
-  dialog and the views' and JS's listeners: that root view listens to `BackPress` meanwhile (`watch::BACK`), and the
-  platform asks it before it closes the dialog). Whether to close is the app's or `nsh/base`'s.
+  Escape goes to the top overlay of the window it is pressed in; so does the back button (on the desktops the mouse's
+  and the keys that go back), to that of the root view in front there, the newest dialog's or without one the window's,
+  before the dialog and the views' and JS's listeners: that root view listens to `BackPress` meanwhile
+  (`watch::BACK`), and the platform asks it first). Whether to close is the app's or `nsh/base`'s.
 - **Shown beyond the root view**: a platform that shows a root view's anchored overlays outside it gives the core
   the area they may take, in that root view's coordinates (`Core::set_overlay_area` for the surface's root view,
   `Core::set_root_overlay_area` for any; `None` takes it back, and a window root forgets its area as it goes). The

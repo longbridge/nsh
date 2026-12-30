@@ -1483,12 +1483,13 @@ impl Nav {
         }
     }
 
-    /// Going back: the overlays in the newest modal hear it first
-    /// (`BackPress`, while its root view listens for one), else a stack
-    /// inside that modal pops, else the modal asks to close; without a
-    /// modal the app's `onBackPress` hears it first when it listens (it
-    /// sends `Command::Back` when no listener takes it), else the innermost
-    /// stack pops. Whether something took it.
+    /// Going back in the window the input is in (the main one or one of the
+    /// app's own): the root view in front hears it first when it listens
+    /// (the newest modal's or the window's for the overlays in it, the main
+    /// window's for `onBackPress` too; `Command::Back` comes when none
+    /// takes it). Else a stack inside the newest modal pops, else the modal
+    /// asks to close; without a modal the innermost stack pops. Whether
+    /// something took it.
     fn go_back(&mut self, surface: &Rc<Surface>) -> bool {
         let window = Self::input_window(surface);
         let front = self.focus_scope_in(surface, window.clone());
