@@ -7,6 +7,10 @@
 //! (423 views took one 87 ms frame on macOS). Lists pace their overscan
 //! cells already ([`Core::take_paced_list_binds`]), one cell at a time;
 //! this paces the views inside them, and the content of scroll views.
+//! A list's sight includes one step of its scroll lookahead
+//! (`ListState::sight_span`, matching scroll views' `SIGHT_STEPS`) on turns
+//! that scrolled, so views entering on the next frame materialize with their
+//! cells while further-ahead views pace nearest-first within `PACE_VIEWS`.
 //!
 //! Once a turn has made [`PACE_AFTER`] views, a view about to be made
 //! under a scroll view or a list cell waits instead, culled as content
@@ -95,7 +99,7 @@ pub(super) struct Pace {
     started: Option<Instant>,
     /// The engine says when a turn begins ([`Core::begin_mount_turn`]):
     /// otherwise each commit is one.
-    in_turn: bool,
+    pub(super) in_turn: bool,
     /// Every view about to be made waits (while [`Core::sync_paced`]
     /// makes one: its children are ranked on their own).
     holding: bool,
@@ -104,6 +108,9 @@ pub(super) struct Pace {
     pub(super) waiting: Vec<(Key, crate::NodeId)>,
     /// Content culling left views it would have made for the budget.
     pub(super) culled_waiting: bool,
+    /// Monotonic turn counter; lists only widen `Core::sight` on active
+    /// scroll turns (`turn <= ListState::sight_until`).
+    pub(super) turn: u64,
 }
 
 impl Default for Pace {
@@ -118,6 +125,7 @@ impl Default for Pace {
             holding: false,
             waiting: Vec::new(),
             culled_waiting: false,
+            turn: 1,
         }
     }
 }
@@ -135,6 +143,7 @@ impl<M: TextEngine> Core<M> {
     /// one budget of views. Without it, every commit is a turn.
     pub fn begin_mount_turn(&mut self) {
         self.pace.in_turn = true;
+        self.pace.turn += 1;
         self.reset_pace();
         self.reset_list_motion();
     }
@@ -255,7 +264,10 @@ impl<M: TextEngine> Core<M> {
     /// that cannot be told (it is empty, or a zoom or a transform of no
     /// known reach is between it and the viewport), so it is made now; the
     /// most when it has no frame (not laid out). A transform whose reach is
-    /// known (`Core::reach_of`) widens its rectangle by as much.
+    /// known (`Core::reach_of`) widens its rectangle by as much. On turns
+    /// that scrolled, a list's sight widens by one step ahead in the scroll
+    /// direction (`ListState::sight_span`, matching scroll views'
+    /// `SIGHT_STEPS`); idle lists use their viewport alone.
     fn sight(&self, key: Key) -> f32 {
         let node = &self.nodes[key as usize];
         let f = node.frame;
@@ -291,14 +303,23 @@ impl<M: TextEngine> Core<M> {
             let (w, h) = (f.size.width.0, f.size.height.0);
             let (mut ox, mut oy) = (0.0, 0.0);
             if let Some(list) = n.list.as_ref().filter(|l| !l.parent) {
-                // A list's cells are placed in its content.
+                // A list's cells are placed in its content; on a turn that
+                // scrolled, one step ahead counts as in sight (matching
+                // `Kind::Scroll`'s `SIGHT_STEPS`), while idle lists use
+                // their viewport alone so views out of sight obey `PACE_VIEWS`.
                 let inf = f32::INFINITY;
+                let vp = if list.horizontal { w } else { h };
+                let (start, end) = if self.pace.turn <= list.sight_until {
+                    list.sight_span(vp)
+                } else {
+                    (list.offset, list.offset + vp)
+                };
                 let view = if list.horizontal {
                     ox = list.offset;
-                    (list.offset, -inf, list.offset + w, inf)
+                    (start, -inf, end, inf)
                 } else {
                     oy = list.offset;
-                    (-inf, list.offset, inf, list.offset + h)
+                    (-inf, start, inf, end)
                 };
                 far = far.max(gap(r, view));
             } else if n.kind == Kind::Scroll {
