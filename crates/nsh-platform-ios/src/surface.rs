@@ -428,13 +428,15 @@ define_class!(
 
         /// Hardware keys no responder inside handled: the app's shortcuts
         /// (`nsh/keymap`) take those they bind, then Tab with no focused
-        /// view moves to the first stop ([`crate::keyboard::root_tab`]).
+        /// view moves to the first stop ([`crate::keyboard::root_tab`]) and
+        /// Escape closes a dialog ([`crate::keyboard::root_escape`]).
         #[unsafe(method(pressesBegan:withEvent:))]
         fn presses_began(&self, presses: &NSSet<UIPress>, event: Option<&UIPressesEvent>) {
             let consumed = self.target().is_some_and(|target| {
                 crate::keymap::root_began(&target, presses)
                     || crate::keyboard::root_raw(self, &target, presses, true)
                     || crate::keyboard::root_tab(self, &target, presses)
+                    || crate::keyboard::root_escape(self, presses)
             });
             if !consumed {
                 // SAFETY: calling the superclass implementation.
