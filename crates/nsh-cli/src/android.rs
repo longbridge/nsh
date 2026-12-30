@@ -707,6 +707,7 @@ pub(crate) fn build_apk(sdk: &Sdk, apk: &Apk<'_>, out: &Path) -> anyhow::Result<
 pub(crate) fn build(sdk: &Sdk, apk: &Apk<'_>, format: Format, out: &Path) -> anyhow::Result<()> {
     let work = out.with_extension(format!("{}-work", format.extension()));
     let dir = out.parent().context("output directory")?;
+    crate::output_dir::check(dir, out)?;
     crate::output_dir::remove(dir, &work)?;
     fs::create_dir_all(&work)?;
 
@@ -875,6 +876,7 @@ pub(crate) fn build(sdk: &Sdk, apk: &Apk<'_>, format: Format, out: &Path) -> any
         let unsigned = work.join("unsigned.aab");
         write_bundle(&base, &unsigned, apk, &java, compressed)?;
         sign_bundle(&apk.signing, &unsigned)?;
+        crate::output_dir::check(dir, out)?;
         fs::rename(&unsigned, out)?;
         crate::output_dir::remove(dir, &work)?;
         return Ok(());
@@ -890,6 +892,7 @@ pub(crate) fn build(sdk: &Sdk, apk: &Apk<'_>, format: Format, out: &Path) -> any
         .arg(&unaligned)
         .arg(&aligned))?;
     sign(sdk, &apk.signing, &aligned)?;
+    crate::output_dir::check(dir, out)?;
     fs::rename(&aligned, out)?;
     crate::output_dir::remove(dir, &work)?;
     Ok(())
@@ -1539,11 +1542,17 @@ fn manifest_xml(
         r#"<?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="{package}">{permissions}
     <!-- Text actions (Translate and the like) the selection menu offers,
-        as TextView's: Android 11+ hides other apps' activities otherwise. -->
+        as TextView's, and the apps a file of no known type opens in
+        (`SystemUi.openPath`): Android 11+ hides other apps' activities
+        otherwise. -->
     <queries>
         <intent>
             <action android:name="android.intent.action.PROCESS_TEXT" />
             <data android:mimeType="text/plain" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="content" android:mimeType="application/octet-stream" />
         </intent>{queries}
     </queries>
     <application android:label="{label}"{icon}{cleartext}{backup}
@@ -3294,7 +3303,10 @@ mod tests {
                 ..apk(false, false)
             });
             assert!(!none.contains("action.SEND"), "{none}");
-            assert!(!none.contains("action.VIEW"), "{none}");
+            // Beside the filters, `queries` names what `openPath` starts.
+            let filters = &none[none.find("<application").unwrap()..];
+            assert!(!filters.contains("action.VIEW"), "{none}");
+            assert_eq!(none.matches("action.VIEW").count(), 1, "{none}");
             assert!(!none.contains("SHARE_MIME_TYPES"), "{none}");
             assert!(!none.contains("singleTask"), "{none}");
         }
@@ -3864,11 +3876,17 @@ mod tests {
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <!-- Text actions (Translate and the like) the selection menu offers,
-        as TextView's: Android 11+ hides other apps' activities otherwise. -->
+        as TextView's, and the apps a file of no known type opens in
+        (`SystemUi.openPath`): Android 11+ hides other apps' activities
+        otherwise. -->
     <queries>
         <intent>
             <action android:name="android.intent.action.PROCESS_TEXT" />
             <data android:mimeType="text/plain" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="content" android:mimeType="application/octet-stream" />
         </intent>
     </queries>
     <application android:label="App"
