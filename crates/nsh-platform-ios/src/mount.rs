@@ -2172,6 +2172,15 @@ impl Mounter {
                     let moves = match update {
                         // Views that already had a frame move; new ones appear.
                         Some(t) if !self.appears(id) && from != CGSize::ZERO => {
+                            let to = CGSize::new(
+                                frame.size.width.0 as CGFloat,
+                                frame.size.height.0 as CGFloat,
+                            );
+                            if let Native::Text(text) = &s.native
+                                && from != to
+                            {
+                                text.pin();
+                            }
                             let target = view.retain();
                             // A shared element's content follows the move
                             // until it ends ([`Mounter::content_followed`]).

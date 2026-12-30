@@ -4,7 +4,9 @@ const slow = { type: "linear", duration: 12000 } as const;
 
 /** Texts whose boxes a slow layout animation makes larger or smaller. Their
  * words fit the box at both ends, so on the way they are as wide as at rest.
- * The bar (black) shows where the boxes are. `large` says how they begin. */
+ * The bar (black) shows where the boxes are. The green line changes sides as
+ * its box begins to change, and the yellow one's box changes by its padding
+ * alone, so no new lines come with it. `large` says how they begin. */
 function App() {
   const large = signal(host.params.large === true);
   const box = () => ({ position: "absolute", left: 20, width: large() ? 340 : 100 }) as const;
@@ -33,10 +35,24 @@ function App() {
         <Text>Toggle</Text>
       </View>
       <View style={{ ...box(), top: 110, height: 4, backgroundColor: "#000000" }} />
-      <Line top={130} color="#ff00ff" />
-      <Line top={180} color="#00ffff" align="center" />
-      <Line top={230} color="#0000ff" align="right" />
-      <Line top={280} color="#ff0000" words="שששש" />
+      <Line top={120} color="#ff00ff" />
+      <Line top={152} color="#00ffff" align="center" />
+      <Line top={184} color="#0000ff" align="right" />
+      <Line top={216} color="#ff0000" words="שששש" />
+      <Line top={248} color="#00ff00" align={large() ? "right" : "left"} />
+      <Text
+        style={{
+          position: "absolute",
+          left: 20,
+          top: 280,
+          paddingRight: large() ? 240 : 0,
+          color: "#ffff00",
+          fontSize: 20,
+          fontWeight: "700",
+        }}
+      >
+        HHHH
+      </Text>
     </View>
   );
 }

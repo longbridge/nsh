@@ -16,13 +16,16 @@ interface Box {
 }
 
 // The simulator's pictures are in Display P3: magenta is about (234, 51,
-// 247), cyan (117, 250, 254), blue (0, 0, 245) and red (234, 51, 35).
+// 247), cyan (117, 250, 254), blue (0, 0, 245), red (234, 51, 35), green
+// (117, 251, 76) and yellow (255, 255, 84).
 const colors = {
   box: (r: number, g: number, b: number) => r < 40 && g < 40 && b < 40,
   start: (r: number, g: number, b: number) => r > 180 && g < 120 && b > 180,
   center: (r: number, g: number, b: number) => r < 160 && g > 200 && b > 200,
   right: (r: number, g: number, b: number) => r < 80 && g < 80 && b > 180,
   hebrew: (r: number, g: number, b: number) => r > 180 && g < 120 && b < 120,
+  turned: (r: number, g: number, b: number) => r < 160 && g > 200 && b < 120,
+  padded: (r: number, g: number, b: number) => r > 200 && g > 200 && b < 120,
 };
 type Boxes = Record<keyof typeof colors, Box>;
 
@@ -113,8 +116,8 @@ for (const way of ["larger", "smaller"]) {
     // On the way, and not where it was or will be.
     expect(width(moving.box)).toBeGreaterThan(110);
     expect(width(moving.box)).toBeLessThan(330);
-    const names = ["start", "center", "right", "hebrew"] as const;
-    for (const name of names) {
+    const names = ["start", "center", "right", "hebrew", "padded"] as const;
+    for (const name of [...names, "turned"] as const) {
       const [was, is] = [rest[name], moving[name]];
       const isKept = isSame(width(is), width(was)) && isSame(height(is), height(was));
       expect({ name, isKept }).toEqual({ name, isKept: true });
@@ -126,9 +129,14 @@ for (const way of ["larger", "smaller"]) {
       center: middle(at.center) - middle(at.box),
       right: at.box.right - at.right.right,
       hebrew: at.box.right - at.hebrew.right,
+      padded: at.padded.left - at.box.left,
     });
     const [was, is] = [side(rest), side(moving)];
     for (const name of names)
       expect({ name, isAtSide: isSame(is[name], was[name]) }).toEqual({ name, isAtSide: true });
+    // The same letters as the line that was at its new side all along.
+    const beside = way === "larger" ? "right" : "start";
+    const isBeside = isSame(moving.turned.left, moving[beside].left);
+    expect({ beside, isBeside }).toEqual({ beside, isBeside: true });
   });
 }

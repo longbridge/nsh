@@ -256,6 +256,8 @@ pub(crate) struct TextViewIvars {
     /// its delegate. `overflow` is visible; `overflow-hidden` clips the
     /// view's sublayers.
     overflow: RefCell<Option<(Retained<CALayer>, Retained<OverflowDrawer>)>>,
+    /// Whether a layout animation resized the text ([`TextView::pin`]).
+    pinned: std::cell::Cell<bool>,
 }
 
 define_class!(
@@ -667,20 +669,29 @@ impl TextView {
             msg_send![super(this), initWithFrame: CGRect::new(CGPoint::ZERO, CGSize::ZERO)]
         };
         view.setOpaque(false);
-        view.pin(UIViewContentMode::TopLeft);
+        // Text can arrive before the view's frame (a list cell laid out
+        // before it is placed): draw again when the size changes.
+        view.setContentMode(UIViewContentMode::Redraw);
         view
     }
 
-    /// Keeps its picture at `side` of its box and in its own size. A layout
-    /// animation draws the text once, at the size it ends with: stretched
-    /// over the box, as `UIViewContentMode::Redraw` has it, the letters would
-    /// be out of shape on the way.
-    ///
-    /// Text can arrive before the view's frame (a list cell laid out before
-    /// it is placed): it draws again when the size changes, which setting a
-    /// content mode turns off.
-    fn pin(&self, side: UIViewContentMode) {
-        self.setContentMode(side);
+    /// Keeps its picture in its own size from now on, at the side of its box
+    /// its lines are flush with. For a layout animation about to resize the
+    /// text: UIKit draws it once, at the size it ends with, and
+    /// `UIViewContentMode::Redraw` would stretch that over the box, with the
+    /// letters out of shape on the way.
+    pub(crate) fn pin(&self) {
+        self.ivars().pinned.set(true);
+        let text = self.ivars().text.borrow();
+        // `set_layout` comes back here with the first one.
+        let Some(text) = text.as_ref() else { return };
+        let rtl = paragraph_is_rtl(text.writing_direction, &text.text, 0);
+        self.setContentMode(match flush_factor(text.align, text.rtl, rtl) {
+            0.0 => UIViewContentMode::TopLeft,
+            1.0 => UIViewContentMode::TopRight,
+            _ => UIViewContentMode::Top,
+        });
+        // Setting a content mode turns this off.
         self.layer().setNeedsDisplayOnBoundsChange(true);
     }
 
@@ -758,18 +769,13 @@ impl TextView {
             .borrow()
             .as_ref()
             .is_none_or(|t| t.text != text.text);
-        // The side its lines are flush with.
-        let rtl = paragraph_is_rtl(text.writing_direction, &text.text, 0);
-        let side = match flush_factor(text.align, text.rtl, rtl) {
-            0.0 => UIViewContentMode::TopLeft,
-            1.0 => UIViewContentMode::TopRight,
-            _ => UIViewContentMode::Top,
-        };
-        if self.contentMode() != side {
-            self.pin(side);
-        }
         *self.ivars().layout.borrow_mut() = Some((layout, content));
         *self.ivars().text.borrow_mut() = Some(text);
+        // A batch brings a text's new size before its new lines, which may
+        // be flush with the other side.
+        if self.ivars().pinned.get() {
+            self.pin();
+        }
         if selectable || self.ivars().selection.is_on() {
             self.set_selectable(selectable, color, changed);
         }
