@@ -65,8 +65,8 @@ use std::{
 
 use block2::RcBlock;
 use nsh_core::{
-    Bounds, Color, EventKind, EventPayload, FontSmoothing, InputConfig, Matrix, PayloadValue,
-    Points, SubmitBehavior, TextAlign, ViewKind,
+    Bounds, Color, EventKind, EventPayload, FontSmoothing, InputConfig, Matrix, NodeId,
+    PayloadValue, Points, SubmitBehavior, TabAfter, TextAlign, ViewKind,
     geometry::{Point, Size, px},
     platform::Os,
     tailwind::state,
@@ -915,7 +915,7 @@ impl Ctx {
                     placeholder(
                         &config,
                         &crate::text::ns_font(&config.style),
-                        alignment(config.align),
+                        alignment(&config),
                     )
                 });
                 drop(config);
@@ -1421,7 +1421,7 @@ impl KeyLoop {
             return order;
         }
         let root = crate::input::event_root(surface);
-        let panels = crate::popup::overlays_of(&root);
+        let mut panels = crate::popup::overlays_of(&root);
         // A nested panel can follow a view in another panel. All their
         // loops need to be current before we read the first link.
         for view in std::iter::once(&root).chain(&panels) {
@@ -1431,11 +1431,16 @@ impl KeyLoop {
                 recalculate(surface, &other);
             }
         }
+        // A panel after a list is joined before those after a view in one
+        // of its rows: they come between.
+        panels.sort_by_key(|panel| {
+            matches!(panel.state().props().tab_after, Some(TabAfter::List(_)))
+        });
         // Insert from the last back so panels with the same predecessor
         // keep their order.
         for overlay in panels.into_iter().rev() {
             let first = overlay.ns();
-            if let Some(after) = tab_predecessor(surface, &overlay)
+            if let Some(after) = order.predecessor(surface, &overlay)
                 && let Some(next) = order.next(&after, false)
                 && let Some(last) = order.next(first, true)
             {
@@ -1462,12 +1467,32 @@ impl KeyLoop {
             }
         }
     }
+
+    /// The view of the loop the overlay's panel comes after
+    /// ([`nsh_core::ViewProps::tab_after`]).
+    fn predecessor(&self, surface: &Surface, overlay: &NshView) -> Option<Retained<NSView>> {
+        let after = overlay.state().props().tab_after?;
+        let (TabAfter::View(id) | TabAfter::List(id)) = after;
+        let view = key_loop_view(surface, id)?;
+        if matches!(after, TabAfter::View(_)) {
+            return Some(view);
+        }
+        let mut last = view.clone();
+        // The loop is finite, but a broken one must not hang.
+        for _ in 0..1 << 16 {
+            match self.next(&last, false) {
+                Some(next) if next != view && next.isDescendantOf(&view) => last = next,
+                _ => break,
+            }
+        }
+        Some(last)
+    }
 }
 
-/// The last view before the overlay in the app's tree can be just a
-/// layer (often the trigger's text). Its parent is in the key view loop.
-fn tab_predecessor(surface: &Surface, overlay: &NshView) -> Option<Retained<NSView>> {
-    let id = overlay.state().props().tab_after?;
+/// The view of node `id` in the key view loop: the last view before an
+/// overlay in the app's tree can be just a layer (often the trigger's
+/// text), whose parent is.
+fn key_loop_view(surface: &Surface, id: NodeId) -> Option<Retained<NSView>> {
     let mut view = surface.mounter.try_borrow().ok()?.views.get(&id)?.clone();
     while view.is_leaf_layer() {
         view = view.parent_view()?;
@@ -4455,7 +4480,7 @@ impl InputState {
         self.pending_placeholder.set(false);
         let config = self.config.borrow();
         let font = crate::text::ns_font(&config.style);
-        let align = alignment(config.align);
+        let align = alignment(&config);
         let hint = placeholder(&config, &font, align);
         drop(config);
         self.restyling.set(true);
@@ -4534,10 +4559,7 @@ impl InputState {
         let Editor::Line { field, .. } = &*editor else {
             return;
         };
-        if !matches!(
-            view.alignment(),
-            NSTextAlignment::Left | NSTextAlignment::Natural | NSTextAlignment::Justified
-        ) {
+        if view.alignment() != NSTextAlignment::Left {
             return;
         }
         // SAFETY: AppKit's getter on the main thread.
@@ -5103,7 +5125,7 @@ pub(crate) fn config(surface: &Rc<Surface>, view: &NshView, config: &InputConfig
     let editor = input.editor.borrow().clone();
     let font = crate::text::ns_font(&config.style);
     let color = ns_color(input.anim_color.get().unwrap_or(config.style.color));
-    let align = alignment(config.align);
+    let align = alignment(config);
     let direction = if config.rtl {
         NSWritingDirection::RightToLeft
     } else {
@@ -5336,8 +5358,20 @@ pub(crate) fn scroll_to(view: &NshView, y: Points, animated: bool) {
 
 /// The horizontal alignment of the text; natural follows the writing
 /// direction.
-fn alignment(align: TextAlign) -> NSTextAlignment {
-    match align {
+///
+/// Only in a text view: in a single-line field, natural and justified text
+/// starts at the side of the language AppKit runs the app in, whatever the
+/// field's writing direction. So a field gets the side its own direction
+/// starts at.
+fn alignment(config: &InputConfig) -> NSTextAlignment {
+    match config.align {
+        TextAlign::Auto | TextAlign::Justify if !config.multiline => {
+            if config.rtl {
+                NSTextAlignment::Right
+            } else {
+                NSTextAlignment::Left
+            }
+        }
         TextAlign::Auto => NSTextAlignment::Natural,
         TextAlign::Left => NSTextAlignment::Left,
         TextAlign::Center => NSTextAlignment::Center,

@@ -825,7 +825,7 @@ fn a_placeholder_nothing_culls_asks_for_its_row_at_once() {
 /// value, and a text layer on top of it would paint it twice (#5971).
 #[test]
 fn an_input_far_off_screen_through_a_resize_is_not_mounted_as_text() {
-    let mut c = Core::new(
+    let mut c = Core::any(
         WordsEngine {
             greedy: true,
             ..WordsEngine::default()
@@ -1018,9 +1018,9 @@ impl TextEngine for InputMetricsEngine {
     }
 }
 
-fn assert_no_prepared_handles(c: &Core<InputMetricsEngine>) {
+fn assert_no_prepared_handles(c: &Core<AnyEngine>) {
     assert_eq!(
-        c.text_engine.live.get(),
+        c.text_engine.get::<InputMetricsEngine>().live.get(),
         0,
         "all TextContext::prepared handles must be released after commit"
     );
@@ -1085,7 +1085,7 @@ fn single_line_input_typing_skips_relayout_across_sizing_modes() {
         zero_measure,
     } in cases
     {
-        let mut c = Core::new(InputMetricsEngine::new(uniform), size_pt(320.0, 200.0));
+        let mut c = Core::any(InputMetricsEngine::new(uniform), size_pt(320.0, 200.0));
         apply(
             &mut c,
             vec![
@@ -1107,7 +1107,7 @@ fn single_line_input_typing_skips_relayout_across_sizing_modes() {
         let root_layout = c.nodes[c.root as usize].layout.unwrap();
         for (i, text) in ["a", "ab", "abc", "abcd"].into_iter().enumerate() {
             let layouts_before = c.work_counts().layouts;
-            let measures_before = c.text_engine.measures.get();
+            let measures_before = c.text_engine.get::<InputMetricsEngine>().measures.get();
             let cull_epoch_before = c.cull_epoch;
 
             c.input_changed(2, text, i as u32 + 1);
@@ -1130,7 +1130,7 @@ fn single_line_input_typing_skips_relayout_across_sizing_modes() {
             );
             if zero_measure {
                 assert_eq!(
-                    c.text_engine.measures.get(),
+                    c.text_engine.get::<InputMetricsEngine>().measures.get(),
                     measures_before,
                     "{label}: typing {text:?} should avoid measuring value text"
                 );
@@ -1146,7 +1146,7 @@ fn single_line_input_relayouts_when_non_uniform_line_height_grows() {
     let mut engine = InputMetricsEngine::new(false);
     // Simulate a fallback CJK / emoji glyph making the line 8pt taller.
     engine.tall_char = Some(('漢', 8.0));
-    let mut c = Core::new(engine, size_pt(320.0, 200.0));
+    let mut c = Core::any(engine, size_pt(320.0, 200.0));
     apply(
         &mut c,
         vec![
@@ -1216,12 +1216,15 @@ fn single_line_input_relayouts_when_non_uniform_line_height_grows() {
     // On fixed height 40pt input (default minHeight: 0), even a taller fallback
     // glyph skips both measurement and relayout.
     let layouts_before = c.work_counts().layouts;
-    let measures_before = c.text_engine.measures.get();
+    let measures_before = c.text_engine.get::<InputMetricsEngine>().measures.get();
     c.input_changed(4, "hello漢", 1);
     assert!(!c.needs_layout);
     assert!(c.commit().is_none());
     assert_eq!(c.work_counts().layouts, layouts_before);
-    assert_eq!(c.text_engine.measures.get(), measures_before);
+    assert_eq!(
+        c.text_engine.get::<InputMetricsEngine>().measures.get(),
+        measures_before
+    );
     assert_no_prepared_handles(&c);
 
     // Deleting the fallback glyph shrinks node 2 back to 30pt: must relayout.
@@ -1235,7 +1238,7 @@ fn single_line_input_relayouts_when_non_uniform_line_height_grows() {
 #[test]
 fn multiline_input_skips_unchanged_and_max_height_relayouts_and_grows_or_shrinks_on_wrap() {
     use StyleValue::Number;
-    let mut c = Core::new(InputMetricsEngine::new(false), size_pt(200.0, 400.0));
+    let mut c = Core::any(InputMetricsEngine::new(false), size_pt(200.0, 400.0));
     apply(
         &mut c,
         vec![
@@ -1318,7 +1321,7 @@ fn multiline_input_skips_unchanged_and_max_height_relayouts_and_grows_or_shrinks
 #[test]
 fn skipped_relayout_still_reports_content_size_change_and_ime_settle() {
     use StyleValue::Number;
-    let mut c = Core::new(InputMetricsEngine::new(false), size_pt(320.0, 200.0));
+    let mut c = Core::any(InputMetricsEngine::new(false), size_pt(320.0, 200.0));
     apply(
         &mut c,
         vec![
@@ -1362,7 +1365,7 @@ fn skipped_relayout_still_reports_content_size_change_and_ime_settle() {
             },
         ],
     );
-    let content_sizes = |c: &mut Core<InputMetricsEngine>, target: NodeId| {
+    let content_sizes = |c: &mut Core<AnyEngine>, target: NodeId| {
         js_events(c)
             .into_iter()
             .filter(|(id, kind, _)| *id == target && *kind == EventKind::ContentSizeChange)
@@ -1437,7 +1440,7 @@ fn baseline_aligned_input_relayouts_when_baseline_changes_and_skips_when_unchang
     for uniform in [false, true] {
         let mut engine = InputMetricsEngine::new(uniform);
         engine.baseline_shift_char = Some(('g', 4.0));
-        let mut c = Core::new(engine, size_pt(320.0, 200.0));
+        let mut c = Core::any(engine, size_pt(320.0, 200.0));
         apply(
             &mut c,
             vec![
@@ -1519,7 +1522,7 @@ fn baseline_aligned_input_relayouts_when_baseline_changes_and_skips_when_unchang
 #[test]
 fn input_font_placeholder_and_multiline_prop_changes_still_relayout() {
     use StyleValue::Number;
-    let mut c = Core::new(InputMetricsEngine::new(false), size_pt(200.0, 400.0));
+    let mut c = Core::any(InputMetricsEngine::new(false), size_pt(200.0, 400.0));
     apply(
         &mut c,
         vec![
@@ -1586,7 +1589,7 @@ fn shrinking_fixed_height_input_relayouts_when_auto_min_size_grows() {
     // automatic min-size (18pt -> clamped to container 30pt) on 1 line, then
     // must grow to 54pt when 3 lines push its CSS Flexbox §4.5 automatic
     // min-size above 30pt.
-    let mut c = Core::new(InputMetricsEngine::new(false), size_pt(200.0, 200.0));
+    let mut c = Core::any(InputMetricsEngine::new(false), size_pt(200.0, 200.0));
     apply(
         &mut c,
         vec![
@@ -1696,8 +1699,9 @@ fn spell_check_prop_decodes_and_reaches_the_input_config() {
 
 #[test]
 fn multiline_input_rounds_line_height_through_text_engine_and_remounts() {
-    use StyleValue::Number;
     use std::cell::{Cell, RefCell};
+
+    use StyleValue::Number;
 
     struct RoundingEngine {
         density: Cell<f32>,
@@ -1733,7 +1737,7 @@ fn multiline_input_rounds_line_height_through_text_engine_and_remounts() {
         density: Cell::new(2.625),
         measured_line_heights: RefCell::new(Vec::new()),
     };
-    let mut c = Core::new(engine, size_pt(320.0, 400.0));
+    let mut c = Core::any(engine, size_pt(320.0, 400.0));
     at_ratio(&mut c, 2.625);
     apply(
         &mut c,
@@ -1795,12 +1799,16 @@ fn multiline_input_rounds_line_height_through_text_engine_and_remounts() {
     // Two lines measured at rounded 60 px / 2.625 (pixel_ratio = 2.625).
     assert!(
         c.text_engine
+            .get::<RoundingEngine>()
             .measured_line_heights
             .borrow()
             .iter()
             .any(|&h| (h - expected_2625).abs() < 1e-4),
         "initial prepare did not receive rounded lineHeight: {:?}",
-        c.text_engine.measured_line_heights.borrow()
+        c.text_engine
+            .get::<RoundingEngine>()
+            .measured_line_heights
+            .borrow()
     );
     assert!(
         (frame_of(&batch, 2).unwrap().size.height.0 - 2.0 * expected_2625).abs() < 0.05,
@@ -1809,9 +1817,13 @@ fn multiline_input_rounds_line_height_through_text_engine_and_remounts() {
     );
 
     // Changing density + remounting must re-round BOTH measurement and mounted Input config.
-    c.text_engine.density.set(2.0);
+    c.text_engine.get::<RoundingEngine>().density.set(2.0);
     at_ratio(&mut c, 2.0);
-    c.text_engine.measured_line_heights.borrow_mut().clear();
+    c.text_engine
+        .get::<RoundingEngine>()
+        .measured_line_heights
+        .borrow_mut()
+        .clear();
     c.remount();
     let batch2 = c.commit().unwrap();
     // 22.75 * 2.0 = 45.5 -> 46 px -> 23.0 dp.
@@ -1822,12 +1834,16 @@ fn multiline_input_rounds_line_height_through_text_engine_and_remounts() {
     assert_eq!(multi_lh2, Some(23.0));
     assert!(
         c.text_engine
+            .get::<RoundingEngine>()
             .measured_line_heights
             .borrow()
             .iter()
             .any(|&h| (h - 23.0).abs() < 1e-4),
         "remount did not re-measure input with new rounded lineHeight: {:?}",
-        c.text_engine.measured_line_heights.borrow()
+        c.text_engine
+            .get::<RoundingEngine>()
+            .measured_line_heights
+            .borrow()
     );
     assert!(
         (frame_of(&batch2, 2).unwrap().size.height.0 - 46.0).abs() < 0.05,
@@ -1836,7 +1852,11 @@ fn multiline_input_rounds_line_height_through_text_engine_and_remounts() {
     );
 
     // Changing ui_scale must round in platform points (22.75 * 1.25 * 2.0 = 56.875 -> 57 px -> 28.5 platform dp).
-    c.text_engine.measured_line_heights.borrow_mut().clear();
+    c.text_engine
+        .get::<RoundingEngine>()
+        .measured_line_heights
+        .borrow_mut()
+        .clear();
     c.set_ui_scale(1.25);
     let batch3 = c.commit().unwrap();
     let multi_lh3 = batch3.items.iter().rev().find_map(|i| match i {
@@ -1849,11 +1869,15 @@ fn multiline_input_rounds_line_height_through_text_engine_and_remounts() {
     );
     assert!(
         c.text_engine
+            .get::<RoundingEngine>()
             .measured_line_heights
             .borrow()
             .iter()
             .any(|&h| (h - 28.5).abs() < 1e-4),
         "ui_scale did not measure at rounded platform lineHeight 28.5: {:?}",
-        c.text_engine.measured_line_heights.borrow()
+        c.text_engine
+            .get::<RoundingEngine>()
+            .measured_line_heights
+            .borrow()
     );
 }

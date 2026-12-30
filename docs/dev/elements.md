@@ -409,7 +409,8 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   trigger (before it, on Shift+Tab), however the menu opened: the key stops at the menu, whose popup is a window of
   its own on the desktops, and the core focuses the trigger's neighbour in its own tree order
   (`ElementRef::focus_past`: the window's or the dialog's stops, wrapping around at the ends). The core
-  sets `ViewProps::tab_after` on each shown overlay (the view it follows), and the platforms that order Tab
+  sets `ViewProps::tab_after` on each shown overlay (the view it follows, or the list whose rows all come before it:
+  the cells of a list are recycled, so none of them is named), and the platforms that order Tab
   themselves walk with `nsh_core::input::tab_order`: the headless driver, Windows and GPUI; the TUI orders Tab by
   `MountItem::TreeOrder`, which has overlays there already. The web gets it as `tabAfter` and places the overlay
   in the same walk over the DOM, where an overlay's view is the last of its root view; the browser moves the focus
