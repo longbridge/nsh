@@ -863,21 +863,13 @@ mount(() => (
     std::fs::write(dir.join("Speaker.tsx"), speaker).unwrap();
     std::fs::write(dir.join("App.tsx"), app).unwrap();
 
-    let mut bundle =
-        nsh_bundler::bundle_hot(&dir.join("App.tsx"), &[nsh_base::registry().into()]).unwrap();
-    let (code, map) = bundle.script();
-    let bytecode =
-        nsh_js::compile_bytecode_with(&code, nsh_js::Strip::Source, &[nsh_base::registry().into()])
-            .unwrap();
+    let (started, mut builds) = Builds::start(&dir);
     let (tx, rx) = crossbeam_channel::unbounded();
     let (failed_tx, failed) = crossbeam_channel::unbounded();
     let (errors_tx, errors) = crossbeam_channel::unbounded();
     let config = EngineConfig {
         viewport: Size::new(px(390.0), px(844.0)),
-        // SAFETY: compiled just now by this runtime.
-        ..EngineConfig::new(nsh_engine::App::Js(
-            unsafe { Bundle::bytecode(bytecode) }.with_source_map(map.unwrap()),
-        ))
+        ..EngineConfig::new(started)
     };
     let engine = Engine::start(
         config,
@@ -926,7 +918,7 @@ mount(() => (
             .replace("${name}: ${props.line}", "${name} says ${props.line}"),
     )
     .unwrap();
-    control.hot_update(update(&dir, &mut bundle, 1).unwrap());
+    control.hot_update(builds.update(&dir, 1));
     drain(&rx, &mut screen);
     assert_eq!(
         screen.texts(),
@@ -944,7 +936,7 @@ mount(() => (
         app.replace("note ${tag}:", "note ${tag}!"),
     )
     .unwrap();
-    control.hot_update(update(&dir, &mut bundle, 2).unwrap());
+    control.hot_update(builds.update(&dir, 2));
     drain(&rx, &mut screen);
     assert_eq!(
         screen.texts(),
@@ -1038,18 +1030,16 @@ fn entry_edits_keep_the_first_windows_launch_defaults() {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("App.tsx"), &app).unwrap();
-        let mut bundle =
-            nsh_bundler::bundle_hot(&dir.join("App.tsx"), &[nsh_base::registry().into()]).unwrap();
-        let (code, map) = bundle.script();
+        let (nsh_engine::App::Js(bundle), mut builds) = Builds::start(&dir) else {
+            unreachable!("a TSX app");
+        };
         let (tx, rx) = crossbeam_channel::unbounded();
         let (failed_tx, _failed) = crossbeam_channel::unbounded();
         let (errors_tx, errors) = crossbeam_channel::unbounded();
         let mut config = EngineConfig {
             viewport: Size::new(px(720.0), px(540.0)),
             ..EngineConfig::new(nsh_engine::App::Js(
-                Bundle::source(code)
-                    .with_source_map(map.unwrap())
-                    .with_main_window(Some(
+                bundle.with_main_window(Some(
                         r#"{"title":"Notes","defaultSize":{"width":900,"height":600},"titleBar":{"style":"hidden","height":44}}"#,
                     )),
             ))
@@ -1088,9 +1078,7 @@ fn entry_edits_keep_the_first_windows_launch_defaults() {
         // Twice: the window that replaced the first is replaced in turn.
         for (edit, text) in [(1, "two"), (2, "three")] {
             std::fs::write(dir.join("App.tsx"), app.replace("one", text)).unwrap();
-            engine
-                .control()
-                .hot_update(update(&dir, &mut bundle, edit).unwrap());
+            engine.control().hot_update(builds.update(&dir, edit));
             assert_eq!(opened(&batches()), expected, "{mount} update {edit}");
         }
         assert_eq!(errors.try_iter().collect::<Vec<_>>(), Vec::<String>::new());
@@ -1099,7 +1087,7 @@ fn entry_edits_keep_the_first_windows_launch_defaults() {
 }
 
 const FORM: &str = r#"
-import { mount, signal, Text, View } from "nsh";
+import { type InputRef, mount, signal, Text, View } from "nsh";
 import { Input } from "nsh/base";
 
 const name = signal("");
@@ -1121,7 +1109,7 @@ mount(App);
 /// A form in a development bundle, its first or second input typed in.
 struct Form {
     dir: std::path::PathBuf,
-    bundle: nsh_bundler::HotBundle,
+    builds: Builds,
     updates: u32,
     engine: Engine,
     batches: Receiver<MountBatch>,
@@ -1133,22 +1121,11 @@ impl Form {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("App.tsx"), FORM).unwrap();
-        let bundle =
-            nsh_bundler::bundle_hot(&dir.join("App.tsx"), &[nsh_base::registry().into()]).unwrap();
-        let (code, map) = bundle.script();
-        let bytecode = nsh_js::compile_bytecode_with(
-            &code,
-            nsh_js::Strip::Source,
-            &[nsh_base::registry().into()],
-        )
-        .unwrap();
+        let (app, builds) = Builds::start(&dir);
         let (tx, batches) = crossbeam_channel::unbounded();
         let config = EngineConfig {
             viewport: Size::new(px(390.0), px(844.0)),
-            // SAFETY: compiled just now by this runtime.
-            ..EngineConfig::new(nsh_engine::App::Js(
-                unsafe { Bundle::bytecode(bytecode) }.with_source_map(map.unwrap()),
-            ))
+            ..EngineConfig::new(app)
         };
         let engine = Engine::start(
             config,
@@ -1162,7 +1139,7 @@ impl Form {
         .unwrap();
         let form = Form {
             dir,
-            bundle,
+            builds,
             updates: 0,
             engine,
             batches,
@@ -1215,7 +1192,7 @@ impl Form {
         }
         std::fs::write(self.dir.join("App.tsx"), source).unwrap();
         self.updates += 1;
-        update(&self.dir, &mut self.bundle, self.updates).unwrap()
+        self.builds.update(&self.dir, self.updates)
     }
 }
 
@@ -1236,10 +1213,16 @@ fn field(items: &[MountItem], placeholder: &str) -> NodeId {
         .unwrap_or_else(|| panic!("no {placeholder} in {items:?}"))
 }
 
+/// The commands of `items`, but the `blur()` of the input an update removed:
+/// on ts-lite it is there, out of the window, until it is collected.
 fn commands(items: &[MountItem]) -> Vec<(NodeId, nsh_core::Command)> {
     items
         .iter()
         .filter_map(|item| match item {
+            MountItem::Command {
+                command: nsh_core::Command::Blur,
+                ..
+            } if crate::vm::ts_lite() => None,
             MountItem::Command { id, command } => Some((*id, command.clone())),
             _ => None,
         })
@@ -1360,7 +1343,7 @@ fn a_hot_update_leaves_the_focus_to_the_app_that_moves_it() {
     let items = form.save(&[
         (
             "function App() {",
-            "function App() {\n  let email_ref;\n  queueMicrotask(() => email_ref.focus());",
+            "function App() {\n  let email_ref: InputRef;\n  queueMicrotask(() => email_ref.focus());",
         ),
         (
             r#"<Input placeholder="Email""#,

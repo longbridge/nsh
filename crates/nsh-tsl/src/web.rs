@@ -93,6 +93,31 @@ impl Web {
             source.data = Some(data);
         }
     }
+
+    /// A source of `<Video>` naming a blob URL, with its bytes and their
+    /// type, which the platforms' players cannot ask for (as nsh-js's
+    /// `resolve_video_source`).
+    pub(crate) fn resolve_video_source(&self, prop: &mut Prop) {
+        use nsh_core::{ImageSource, NativeProp, WebSource};
+        let Prop::Native(NativeProp::Src(Some(url)) | NativeProp::Source(WebSource::Uri(url))) =
+            prop
+        else {
+            return;
+        };
+        if !url.starts_with("blob:") {
+            return;
+        }
+        let key = url.split('#').next().unwrap_or(url);
+        let Some(entry) = self.blob_urls.iter().find(|e| e.url == key) else {
+            return;
+        };
+        let source = ImageSource {
+            uri: format!("{url}#nsh-type={}", entry.mime).into(),
+            data: Some(entry.data.clone()),
+            ..Default::default()
+        };
+        *prop = Prop::Source(Some(source));
+    }
 }
 
 /// The bytes of a blob Rust made, held by the script's `Blob`.
@@ -267,8 +292,9 @@ fn read_form(body: &[u8], boundary: &str) -> Option<String> {
 }
 
 /// The request `fetchStart` gets besides its body: JSON `{ method, url,
-/// headers: [[name, value], ...], redirect, cache, streamed }`.
-fn request_of(json: &str, body: Vec<u8>) -> Result<HttpRequest, HostError> {
+/// headers: [[name, value], ...], redirect, cache, credentials, streamed
+/// }`.
+fn request_of(json: &str, body: HttpBody) -> Result<FetchOp, HostError> {
     let v: Value =
         serde_json::from_str(json).map_err(|e| HostError::type_error(format!("fetch: {e}")))?;
     let text = |key: &str| v.get(key).and_then(Value::as_str).unwrap_or_default();
@@ -277,7 +303,7 @@ fn request_of(json: &str, body: Vec<u8>) -> Result<HttpRequest, HostError> {
     } else if body.is_empty() {
         HttpBody::Empty
     } else {
-        HttpBody::Bytes(body)
+        body
     };
     let headers = v
         .get("headers")
@@ -294,13 +320,17 @@ fn request_of(json: &str, body: Vec<u8>) -> Result<HttpRequest, HostError> {
                 .collect()
         })
         .unwrap_or_default();
-    Ok(HttpRequest {
+    let request = HttpRequest {
         method: text("method").to_owned(),
         url: text("url").to_owned(),
         headers,
         body,
         follow_redirects: text("redirect") == "follow",
         cache: HttpCache::parse(text("cache")).unwrap_or_default(),
+    };
+    Ok(match text("credentials") {
+        "omit" => FetchOp::StartWithoutCookies(request),
+        _ => FetchOp::Start(request),
     })
 }
 
@@ -332,9 +362,13 @@ fn requests(module: HostModule, shared: &Rc<RefCell<Shared>>) -> HostModule {
               end: f64,
               body: Vec<u8>|
               -> Result<(), HostError> {
-            let data = blob_or_bytes(blob, start, end, body);
-            let request = request_of(&request, data.to_vec())?;
-            let op = FetchOp::Start(request);
+            // (A blob's bytes are shared with it: a file's may be mapped
+            // into memory, which a copy would load whole.)
+            let body = match blob {
+                Some(_) => HttpBody::Shared(blob_or_bytes(blob, start, end, body)),
+                None => HttpBody::Bytes(body),
+            };
+            let op = request_of(&request, body)?;
             s.borrow_mut().web.net.push((id as u32, op));
             Ok(())
         },
@@ -344,9 +378,9 @@ fn requests(module: HostModule, shared: &Rc<RefCell<Shared>>) -> HostModule {
     let module = module.func("fetchCancel", move |id: f64| {
         let id = id as u32;
         let net = &mut s.borrow_mut().web.net;
-        let queued = net
-            .iter()
-            .any(|(r, op)| *r == id && matches!(op, FetchOp::Start(_)));
+        let queued = net.iter().any(|(r, op)| {
+            *r == id && matches!(op, FetchOp::Start(_) | FetchOp::StartWithoutCookies(_))
+        });
         net.retain(|(r, _)| *r != id);
         if !queued {
             net.push((id, FetchOp::Cancel));

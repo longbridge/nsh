@@ -36,7 +36,7 @@ import {
   untracked,
   write,
 } from "nsh-reactive";
-import { ViewNode, element, insert, live, prop, remove, rootNode, setHandler } from "nsh:dom";
+import { ViewNode, closestToEvent, element, insert, live, prop, remove, rootNode, setHandler } from "nsh:dom";
 import type {
   CloseReason,
   Display,
@@ -86,7 +86,10 @@ function displayWith(id: string | null): Display | null {
 class Reported {
   state: WindowState;
   display: string | null;
-  constructor(value: any) {
+  /** All of it, to tell whether another is the same. */
+  text: string;
+  constructor(value: any, text: string) {
+    this.text = text;
     const display: any = value.display;
     this.display = typeof display === "string" ? display : null;
     this.state = {
@@ -137,6 +140,8 @@ class Own {
 let list: Own[] = [];
 /** Counts changes to the list: `windows()` reads it. */
 const version: Cell<number> = new Cell<number>(0, null, false);
+/** The window with the keyboard focus. */
+const focused: Cell<WindowRef | null> = new Cell<WindowRef | null>(null, null, false);
 /** The node of the implicit first window `mount` has not opened yet
  * (0: none). */
 let opening = 0;
@@ -145,6 +150,19 @@ const current: object = {};
 
 function changed(): void {
   write(version, version.value + 1);
+}
+
+/** The focus may have moved. */
+function syncFocused(): void {
+  let ref: WindowRef | null = null;
+  for (const w of list) {
+    const last = w.last;
+    if (last !== null && last.state.focused) {
+      ref = w.ref;
+      break;
+    }
+  }
+  write(focused, ref);
 }
 
 function byNode(id: number): Own | null {
@@ -185,8 +203,9 @@ function unregister(w: Own): void {
   list = list.filter((o: Own): boolean => o !== w);
   batch((): void => {
     write(w.state, null);
-    write(w.titleBar, noTitleBar());
+    if (w.titleBar.value.height !== 0) write(w.titleBar, noTitleBar());
     changed();
+    syncFocused();
   });
   fire(w.node.id, "close", undefined);
   listeners = listeners.filter((l: Listener): boolean => l.window !== w.node.id);
@@ -285,13 +304,21 @@ setWindowListener((what: string, id: number, value: any): void => {
   const w = byNode(id);
   if (w === null) return;
   if (what === "titleBar") {
+    const area = w.titleBar.value;
+    if (area.height === value.height && area.left === value.left && area.right === value.right) return;
     write(w.titleBar, { height: value.height, left: value.left, right: value.right });
     return;
   }
-  const next = new Reported(value);
+  // (Reported as it was: its readers do not run again.)
+  const text = JSON.stringify(value);
   const old = w.last;
+  if (old !== null && old.text === text) return;
+  const next = new Reported(value, text);
   w.last = next;
-  write(w.state, next.state);
+  batch((): void => {
+    write(w.state, next.state);
+    syncFocused();
+  });
   if (old !== null) stateChanged(id, old, next);
 });
 
@@ -447,14 +474,8 @@ export function windows(): WindowRef[] {
 
 /** The window with the keyboard focus, or `null` (reactive). */
 export function focusedWindow(): WindowRef | null {
-  track(version);
-  let focused: WindowRef | null = null;
-  // Every state is read, so a change of any of them runs the reader again.
-  for (const w of list) {
-    const state = stateOf(w);
-    if (focused === null && state !== null && state.focused) focused = w.ref;
-  }
-  return focused;
+  track(focused);
+  return focused.value;
 }
 
 /** The node of the focused window (0: none): where Windows shows a popup
@@ -487,13 +508,38 @@ export function titleBar(): TitleBarArea {
 }
 
 /** The node of the `<Window>` or `Window.open` window the code renders in
- * (0: none, as at the app root): `keymap.bind`'s default scope. */
+ * (0: none, as at the app root; -1: one that is the app's one surface, off
+ * the desktops): `keymap.bind`'s default scope. */
 export function currentWindowNode(): number {
   if (currentOwner() === null) return 0;
   const ref = contextRef();
   if (ref === null || ref === implicitRef) return 0;
+  if (!windowsSupported()) return -1;
   const w = byKey(ref.id);
   return w === null ? 0 : w.node.id;
+}
+
+/** The node of the window the focus is in where `keymap.bind` binds the keys
+ * of a view with the focus (0: none): the one the code renders in, else the
+ * one around the view, or the component, whose event runs. Such keys are of
+ * that window on the desktops, which keeps its focus while another one has
+ * the keyboard. */
+export function focusWindow(): number {
+  if (!windowsSupported()) return 0;
+  if (currentOwner() === null) return closestToEvent((id: number): boolean => id === ROOT || byNode(id) !== null);
+  const ref = contextRef();
+  if (ref === null) return 0;
+  const w = byKey(ref.id);
+  return w === null || w.ref !== ref ? 0 : w.node.id;
+}
+
+/** What waits for the implicit first window, which renders now, to open. */
+let firstWaits: ((id: number) => void)[] = [];
+
+/** Calls `f` with the implicit first window's node once it opens, when the
+ * code running renders in it and it has not. */
+export function whenFirstWindowOpens(f: (id: number) => void): void {
+  if (opening !== 0 && currentOwner() !== null && contextRef() === implicitRef) firstWaits.push(f);
 }
 
 // ----- opening -----
@@ -568,7 +614,17 @@ function windowComponent(): WindowComponent {
     // (The scene follows the value, not each run of the expression.)
     const open = memo<boolean>((): boolean => lets(p), null, false);
     if (!windowsSupported()) {
-      return live(memo<JSX.Element>((): JSX.Element => (open() ? props.children : undefined), null, true));
+      // (What renders in it is told so: `keymap.bind`'s scope.)
+      const view = (): JSX.Element =>
+        memo<JSX.Element>(
+          (): JSX.Element => {
+            provide(current, surface);
+            return memo<JSX.Element>((): JSX.Element => props.children, null, true);
+          },
+          null,
+          false,
+        );
+      return live(memo<JSX.Element>((): JSX.Element => (open() ? view() : undefined), null, true));
     }
     // Closed by the user while `open` stayed true, until the app follows.
     let closed = false;
@@ -686,6 +742,7 @@ export function mountRoot(render: () => any): void {
   const ref = new Handle("main", id, null);
   implicitRef = ref;
   opening = id;
+  firstWaits = [];
   beginMainWindow(id);
   provide(current, ref);
   declared = 0;
@@ -711,4 +768,7 @@ export function mountRoot(render: () => any): void {
   // Unmounted (closed, hot reloaded or disposed): out of the list.
   onCleanup((): void => unregister(w));
   changed();
+  const waits = firstWaits;
+  firstWaits = [];
+  for (const f of waits) f(id);
 }

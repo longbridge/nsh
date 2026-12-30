@@ -1332,8 +1332,16 @@ opt-level = \"s\"
                     .map(|c| c.package()),
             );
         }
-        for package in DEV_OPTIMIZED_CRATES
-            .iter()
+        // (GPUI's workspace has its one host on either VM.)
+        let has_ts_lite = match gpui {
+            true => crate::tsl::packages_apps(),
+            false => self.nsh.has_ts_lite_hosts(),
+        };
+        let ts_lite: &[&str] = match has_ts_lite {
+            true => TS_LITE_OPTIMIZED_CRATES,
+            false => &[],
+        };
+        for package in (DEV_OPTIMIZED_CRATES.iter().chain(ts_lite))
             .copied()
             .filter(|package| !changing.contains(package))
         {
@@ -1539,10 +1547,14 @@ opt-level = \"s\"
         // only those the app uses ([`runner_feature_args`]); by default,
         // all of them.
         let release = dir.ends_with("-app");
-        // Desktop development hosts (`macos-host`, `windows-host`) also answer
+        // Desktop development hosts (`macos-host`, `windows-host`, and those
+        // on ts-lite) also answer
         // `--nsh-describe` so `nsh run` / `nsh dev` compiles and links one
         // binary instead of building a separate `describe` executable first.
-        let self_describe = matches!(dir, "macos-host" | "windows-host");
+        let self_describe = matches!(
+            dir,
+            "macos-host" | "windows-host" | "macos-host-tsl" | "windows-host-tsl"
+        );
         let (lib_dep, base_dep, platform_dep, features) = if release {
             let all = runner_features(platform);
             let forward: String = all

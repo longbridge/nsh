@@ -8,7 +8,7 @@
 // starts a load; the effect's cleanup aborts the load and marks it as no
 // longer counting, so a load superseded or orphaned changes nothing when it
 // ends. The load's `signal` is an `AbortController`'s (`nsh:globals`).
-import { batch, Cell, computation, derive, lookup, memo, notify, onCleanup, provide, renderEffect, runNew as runComputation, settle, track, untracked, write } from "nsh-reactive";
+import { batch, Cell, Computation, computation, derive, lookup, memo, notify, onCleanup, parkable, provide, runNew as runComputation, settle, track, untracked, write } from "nsh-reactive";
 import type { Resource, ResourceInfo, ResourceState } from "nsh:decl.d.ts";
 import type { JSX } from "nsh:types";
 
@@ -32,10 +32,27 @@ class Loader<T> {
   loads: boolean = false;
   /** The boundary the first load holds, until it ends. */
   held: Cell<number> | null = null;
+  /** What starts the loads, once it stopped ([`parkable`]). */
+  parked: Computation | null = null;
 
   constructor(initial: T | undefined, hasInitial: boolean) {
     this.value = new Cell<T | undefined>(initial, null, false);
     this.state = new Cell<ResourceState>(hasInitial ? "ready" : "unresolved", null, false);
+  }
+
+  /** `c` starts the loads: it may stop when nothing follows them. */
+  from(c: Computation): void {
+    parkable(c, [this.value, this.error, this.state], (): void => {
+      this.parked = c;
+    });
+  }
+
+  /** Has what starts the loads, if it stopped, start them again. */
+  private follows(): void {
+    const c = this.parked;
+    if (c === null) return;
+    this.parked = null;
+    untracked((): void => settle(c));
   }
 
   /** Makes the `<Loading>` boundary around wait for the first load. */
@@ -114,24 +131,29 @@ class Loader<T> {
   /** The resource object: a function with the controls. */
   face(): Resource<T> {
     const read = (): T | undefined => {
+      this.follows();
       track(this.value);
       return this.value.value;
     };
     read.loading = (): boolean => {
+      this.follows();
       track(this.state);
       return this.state.value === "pending" || this.state.value === "refreshing";
     };
     read.error = (): unknown => {
+      this.follows();
       track(this.error);
       return this.error.value;
     };
     read.state = (): ResourceState => {
+      this.follows();
       track(this.state);
       return this.state.value;
     };
     read.refetch = (): void => {
       this.refetching = true;
       write(this.trigger, this.trigger.value + 1);
+      this.follows();
     };
     read.mutate = (value: T): T => {
       write(this.value, value);
@@ -153,7 +175,7 @@ export function resource(a: any, b?: any, c?: any): any {
   const fetcher: (s: unknown, info: ResourceInfo) => unknown = withSource ? b : (s: unknown, info: ResourceInfo): unknown => a(info);
   const read: () => unknown = !withSource ? (): unknown => true : typeof a === "function" ? a : (): unknown => a;
   loader.hold();
-  renderEffect((): void => {
+  const loads = computation((): void => {
     track(loader.trigger);
     const s = read();
     if (s === undefined || s === null || s === false) {
@@ -170,7 +192,9 @@ export function resource(a: any, b?: any, c?: any): any {
       return;
     }
     loader.follow(result, run.current);
-  });
+  }, false);
+  runComputation(loads);
+  loader.from(loads);
   return loader.face();
 }
 
@@ -237,6 +261,7 @@ export function computedOrResource<T, A>(
   runComputation(c);
   const made = loader as Loader<unknown> | null;
   if (made === null) {
+    parkable(c, [cell]);
     return (): T => {
       settle(c);
       track(cell);
@@ -244,6 +269,7 @@ export function computedOrResource<T, A>(
     };
   }
   made.hold();
+  made.from(c);
   return made.face();
 }
 

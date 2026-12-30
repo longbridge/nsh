@@ -251,10 +251,12 @@ pub(crate) fn module(shared: &Rc<RefCell<Shared>>) -> HostModule {
         "bind",
         move |keys: String, options: String, window: f64| -> Result<f64, HostError> {
             let options = parse_options(&options)?;
-            let window = Some(window as NodeId).filter(|&w| w != 0);
+            // (Negative: in a `<Window>` that is the app's one surface.)
+            let one_surface = window < 0.0;
+            let window = (window > 0.0).then_some(window as NodeId);
             let window = match options.scope {
                 Some(Scope::App) => None,
-                Some(Scope::Window) if window.is_none() => {
+                Some(Scope::Window) if window.is_none() && !one_surface => {
                     return Err(error(
                         "keymap.bind: scope \"window\" needs a window: bind it in a component \
                          inside <Window>, or use scope \"app\"",
@@ -297,6 +299,22 @@ pub(crate) fn module(shared: &Rc<RefCell<Shared>>) -> HostModule {
             Ok(f64::from(first))
         },
     );
+    // The bindings with ids `first..first + count` are those of `window`.
+    let s = shared.clone();
+    let module = module.func("scopeTo", move |first: f64, count: f64, window: f64| {
+        let ids = first as u32..(first + count) as u32;
+        let mut s = s.borrow_mut();
+        let mut found = false;
+        for b in &mut s.keymap.bindings {
+            if ids.contains(&b.id) {
+                b.window = Some(window as NodeId);
+                found = true;
+            }
+        }
+        if found {
+            send(&mut s);
+        }
+    });
     // Removes the bindings with ids `first..first + count` (once: later
     // calls find none).
     let s = shared.clone();

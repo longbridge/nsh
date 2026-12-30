@@ -3729,8 +3729,26 @@ fn generated_hosts_optimize_interaction_dependencies_in_debug() {
                 "{file} must keep {package} fast in debug builds"
             );
         }
+        // ts-lite where a host runs apps on it: here, not GPUI's.
+        let wanted = file == "Cargo.toml" && cfg!(feature = "tsl");
+        for package in super::TS_LITE_OPTIMIZED_CRATES {
+            let table = format!("[profile.dev.package.{package}]\nopt-level = 3");
+            assert_eq!(manifest.contains(&table), wanted, "{file}: {package}");
+        }
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// ts-lite is as fast in an app's own hosts as in nsh's.
+#[test]
+fn ts_lite_is_optimized_in_debug_as_in_nsh_s_own_builds() {
+    let manifest = include_str!("../../../../Cargo.toml");
+    let (_, ours) = manifest
+        .split_once("# ts-lite compiles an app when it starts")
+        .unwrap();
+    let ours = ours.split("[profile.dev.package.").skip(1);
+    let ours: Vec<&str> = ours.filter_map(|t| Some(t.split_once(']')?.0)).collect();
+    assert_eq!(ours, super::TS_LITE_OPTIMIZED_CRATES);
 }
 
 #[test]
@@ -6089,7 +6107,13 @@ fn desktop_dev_hosts_support_nsh_describe_in_one_binary() {
     write_crate(&native, "app-native", "", "");
     let app = app(&dir, &[("app-native", native)], None);
     app.write_workspace().unwrap();
-    for host in ["macos-host", "windows-host"] {
+    let ts_lite = app.nsh.has_ts_lite_hosts();
+    assert_eq!(ts_lite, cfg!(feature = "tsl"));
+    // (`nsh run --vm tsl` describes the app with its own hosts.)
+    let ts_lite_hosts = ["macos-host-tsl", "windows-host-tsl"];
+    for host in (["macos-host", "windows-host"].into_iter())
+        .chain(ts_lite_hosts.into_iter().filter(|_| ts_lite))
+    {
         let manifest =
             std::fs::read_to_string(app.workspace.join(host).join("Cargo.toml")).unwrap();
         assert!(

@@ -66,6 +66,10 @@ const names: WeakMap<object, string> = new WeakMap<object, string>();
 const defaults: WeakMap<object, Default> = new WeakMap<object, Default>();
 /** By module: what undoes what its top-level code did, and what it mounted. */
 const undos: Map<string, (() => void)[]> = new Map<string, (() => void)[]>();
+/** By module: what parks what its top-level code made ([`parkable`]), and
+ * that of the versions before. */
+const parks: Map<string, (() => boolean)[]> = new Map<string, (() => boolean)[]>();
+let superseded: (() => boolean)[] = [];
 const mounts: Map<string, Mounted[]> = new Map<string, Mounted[]>();
 /** What the version before of the module running now mounted: its next
  * `mount` call of the same component keeps the first. */
@@ -111,6 +115,12 @@ setHotHooks({
     if (all === undefined) undos.set(current, [undo]);
     else all.push(undo);
   },
+  made(park: () => boolean): void {
+    if (current === null) return;
+    const all = parks.get(current);
+    if (all === undefined) parks.set(current, [park]);
+    else all.push(park);
+  },
   running(): boolean {
     return current !== null;
   },
@@ -153,6 +163,9 @@ export function begin(id: string, again: boolean): void {
   const undo = undos.get(id);
   undos.delete(id);
   if (undo !== undefined) for (const f of undo) run(f);
+  const old = parks.get(id);
+  parks.delete(id);
+  if (old !== undefined) superseded.push(...old);
 }
 
 /** Module `id` ran. */
@@ -169,10 +182,21 @@ export function finish(): void {
   if (current !== null) end(current);
   const again = stale;
   stale = [];
-  if (again.length === 0) return;
-  batch((): void => {
-    for (const c of again) write(c.version, c.version.value + 1);
-  });
+  if (again.length > 0) {
+    batch((): void => {
+      for (const c of again) write(c.version, c.version.value + 1);
+    });
+  }
+  // What the versions before made and nothing follows, now that the stale
+  // components follow the new ones, is parked. (One that parks may be all
+  // that followed another, made before it.)
+  superseded.reverse();
+  let before = -1;
+  while (superseded.length !== before) {
+    before = superseded.length;
+    superseded = superseded.filter((park: () => boolean): boolean => !park());
+  }
+  superseded.reverse();
 }
 setHotFailed(finish);
 

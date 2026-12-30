@@ -212,13 +212,23 @@ export type MediaSessionAction = "play" | "pause" | "stop";
 /** How the app's playback stands (`nsh`'s `MediaSession.playbackState`, `set_media_playback_state`(crate::prelude::set_media_playback_state)). */
 export type MediaSessionPlaybackState = "none" | "playing" | "paused";
 
+/** A button of a notification. */
+export interface NotificationAction {
+  /** What `press` reports as its `action`: the app's name for it, never the label, which changes with the app's language. */
+  id: string;
+  /** What it says. */
+  label: string;
+}
+
 /** Whether the user lets the app show notifications. */
 export type NotificationPermission = "default" | "granted" | "denied" | "unavailable";
 
-/** A notification the user pressed (the `press` event). */
+/** A press of a notification or of one of its buttons. */
 export interface NotificationPress {
-  /** Its `id`. */
+  /** The notification's `id`. */
   id: string;
+  /** The pressed button's `id`, or `null` for the notification itself. */
+  action: string | null;
 }
 
 /** `Notifications.on`'s events. */
@@ -324,6 +334,10 @@ export interface ShowNotificationOptions {
   silent?: boolean | null;
   /** A sound the app ships (an asset's path or `asset:/` URI, an imported sound), played instead of the system's default; `silent` wins. Apple platforms play `.caf`, `.aiff` and `.wav` of at most 30 s, Android `.ogg`, `.mp3` and `.wav`; Windows (unpackaged), the web and a platform that cannot read it play the default. */
   sound?: string | null;
+  /** The image beside its text, such as the sender's photo: an imported image, a file path, a `blob:` or `data:` URL, or one from the network. macOS and iOS show it as a thumbnail, Android as the large icon, Windows before the text; a Linux desktop may show it, or not, or in place of the app's icon, and Safari shows none. The notification waits for it, and shows without it when it does not load. */
+  icon?: string | ImageAsset | null;
+  /** Its buttons, in order: `press` reports the one pressed as its `action`. Pressing one brings the app to the front and removes the notification. Systems show only the first few (three on Android), so put the important ones first, and let pressing the notification itself lead to them too: the web and some Linux desktops show none. */
+  actions?: (NotificationAction)[] | null;
 }
 
 /** An entry changed elsewhere (the `change` event). */
@@ -440,7 +454,7 @@ export interface NotificationsModule {
   permission(): Promise<NotificationPermission>;
   /** Asks the user to let the app show notifications, with the system's prompt the first time, and resolves with the permission. Ask when the user does something that needs them: browsers refuse a prompt the user did not cause, and iOS and Android ask only once. Rejects with `ERR_ACCESS_DENIED` when the `notifications` capability is not granted. */
   requestPermission(): Promise<NotificationPermission>;
-  /** Shows a notification, resolving with whether the system took it (`false` without the permission). They also show while the app is in front. Showing another with the same `id` replaces it. Rejects with `ERR_ACCESS_DENIED` when the `notifications` capability is not granted, and with a `RangeError` for an empty `id` or `title`. */
+  /** Shows a notification, resolving with whether the system took it (`false` without the permission). They also show while the app is in front. Showing another with the same `id` replaces it. Rejects with `ERR_ACCESS_DENIED` when the `notifications` capability is not granted, and with a `RangeError` for an empty `id` or `title`, its own or one of its `actions`' (`id` and `label`). */
   show(options: ShowNotificationOptions): Promise<boolean>;
   /** Removes the notification called `id`, if it still shows. Rejects with `ERR_ACCESS_DENIED` when the `notifications` capability is not granted. */
   close(id: string): Promise<void>;
@@ -448,7 +462,7 @@ export interface NotificationsModule {
   closeAll(): Promise<void>;
   /** Shows `count` on the app's icon, and `0` clears it: the Dock on macOS, an installed web app's icon, the home screen on iOS, which needs the permission (`requestPermission`). Android has no count to set: launchers mark an app that has notifications showing, and `count` goes with those shown after this. On Windows, the taskbar button. Elsewhere nothing happens. Rejects with `ERR_ACCESS_DENIED` when the `notifications` capability is not granted, and with a `RangeError` for a count that is not a whole number from 0. */
   setBadge(count: number): Promise<void>;
-  /** Listens to `event`. `press`: the user pressed a notification (the app comes to the front), the one that started the app included, which waits for the first listener. Returns a function that stops listening. Throws `ERR_ACCESS_DENIED` when the `notifications` capability is not granted. */
+  /** Listens to `event`. `press`: the user pressed a notification or one of its `actions` (the app comes to the front), the one that started the app included, which waits for the first listener. Returns a function that stops listening. Throws `ERR_ACCESS_DENIED` when the `notifications` capability is not granted. */
   on(event: NotificationsEvent, listener: (press: NotificationPress) => void): () => void;
 }
 
@@ -466,23 +480,23 @@ export interface PickerModule {
 /** The system's picker. */
 export declare const Picker: PickerModule;
 
-/** The app's key-value storage: strings by string key, kept on the device across launches (up to 5 MB). Calls run in order, so a read after a write sees it. */
+/** The app's key-value storage: strings by string key, kept on the device across launches (up to 5 MB). Calls run in order, so a read after a write sees it, awaited or not. The promise of a change settles once the change is on the device. */
 export interface StorageModule {
   /** The value of `key`, `null` when it has none. */
   getItem(key: string): Promise<string | null>;
-  /** Sets `key` to `value`; rejects with `ERR_NSH_QUOTA_EXCEEDED` when the storage would be full or the device refuses the value (the browser's own quota, storage the user blocked): the value is not set. */
+  /** Sets `key` to `value`; rejects with `ERR_NSH_QUOTA_EXCEEDED` when the storage would be full or the device refuses the value (the browser's own quota, storage the user blocked): the value is not set. Rejects with the I/O error's code (`ENOSPC`, `EACCES`) when the disk could not be written: `getItem` reads the value while the app runs, and the next change writes it too, if the disk takes it. */
   setItem(key: string, value: string): Promise<void>;
-  /** Removes `key`. */
+  /** Removes `key`; rejects when the disk could not be written, as `setItem` does. */
   removeItem(key: string): Promise<void>;
   /** Every key, in order. */
   keys(): Promise<(string)[]>;
-  /** Removes every key. */
+  /** Removes every key; rejects when the disk could not be written, as `setItem` does. */
   clear(): Promise<void>;
   /** Listens to `event`. `change`: the entries were changed elsewhere, by another window or view of the app sharing its storage, or on the web by another tab of the app; `getItem` reads the change already. The app's own changes here do not come, nor one that leaves an entry as it was; changes made while nothing listened are not kept. Returns a function that stops listening. */
   on(event: StorageEvent, listener: (change: StorageChangeEvent) => void): () => void;
 }
 
-/** The app's key-value storage: strings by string key, kept on the device across launches (up to 5 MB). Calls run in order, so a read after a write sees it. */
+/** The app's key-value storage: strings by string key, kept on the device across launches (up to 5 MB). Calls run in order, so a read after a write sees it, awaited or not. The promise of a change settles once the change is on the device. */
 export declare const Storage: StorageModule;
 
 /** The links that open the app. */
@@ -520,7 +534,7 @@ export interface hostModule {
 
 /** A player of long audio, streamed from its source as it plays: music, voice messages, recordings. Nothing loads until `play()` or `preload()`. Stops and frees what plays it with `dispose()`, or when what made it goes (a component): keep it while it plays. */
 export declare class AudioPlayer {
-  /** A player of `src` (a bundled asset's path, `file:`, or an `http(s)` URL `network` grants). Throws `ERR_ACCESS_DENIED` when the `audio` capability (or `network`, for a remote source) is not granted, a `RangeError` for a volume or rate out of range. */
+  /** A player of `src` (a bundled asset's path, `file:`, `data:`, `blob:`, or an `http(s)` URL `network` grants). Throws `ERR_ACCESS_DENIED` when the `audio` capability (or `network`, for a remote source) is not granted, a `RangeError` for a volume or rate out of range. */
   constructor(src: string, options?: AudioPlayerOptions | null);
   /** Resolves with whether sound plays here (`Sound.available()`). */
   static available(): Promise<boolean>;
@@ -562,13 +576,13 @@ export declare class AudioPlayer {
   [Symbol.dispose](): void;
 }
 
-/** A short sound decoded into memory, played any number of times, overlapping: feedback, alerts, notices. Load it ahead with `Sound.load`, then `play()` starts at once. Sounds are at most 5 s long and 8 MB encoded; longer audio is an `AudioPlayer`'s. Freed by `dispose()`, or when what loaded it goes (a component). */
+/** A short sound decoded into memory, played any number of times, overlapping: feedback, alerts, notices. Load it ahead with `Sound.load`, then `play()` starts at once. Sounds are at most 5 s long and 8 MB encoded; longer audio is an `AudioPlayer`'s. `dispose()` stops its plays and frees it, unless another `Sound` holds the same source; when nothing refers to it any more or what loaded it goes (a component), its plays end first. */
 export declare class Sound {
   /** Made by the class's members only. */
   private constructor();
   /** Resolves with whether sound plays here: `false` where nothing plays it, and `load` then rejects with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`. */
   static available(): Promise<boolean>;
-  /** Loads a sound and decodes it into memory: from `src`, a bundled asset's path, `file:`, `data:`, or an `http(s)` URL `network` grants, or the encoded bytes of a sound file (a `Uint8Array`: one the app made or downloaded), whose format is read from them. Loading a source (or bytes) loaded already shares it. Rejects with `ERR_ACCESS_DENIED` when the `audio` capability (or `network`, for a remote source) is not granted, `ERR_NSH_QUOTA_EXCEEDED` past a limit (8 MB encoded, 5 s long, 64 sounds, 16 MB decoded in all), `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` where nothing plays sound, and an `Error` with `code` `"network"`, `"decode"` or `"not-supported"` when it cannot be read or decoded. */
+  /** Loads a sound and decodes it into memory: from `src`, a bundled asset's path, `file:`, `data:`, `blob:`, or an `http(s)` URL `network` grants, or the encoded bytes of a sound file (a `Uint8Array`: one the app made or downloaded), whose format is read from them. Loading a source (or bytes) loaded already shares it. Rejects with `ERR_ACCESS_DENIED` when the `audio` capability (or `network`, for a remote source) is not granted, `ERR_NSH_QUOTA_EXCEEDED` past a limit (8 MB encoded, 5 s long, 64 sounds, 16 MB decoded in all), `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` where nothing plays sound, and an `Error` with `code` `"network"`, `"decode"` or `"not-supported"` when it cannot be read or decoded. */
   static load(src: string | Uint8Array): Promise<Sound>;
   /** Plays the sound over what plays, at `volume` (0 to 1, 1 when not given) and `rate` (0.5 to 2, 1 when not given; the pitch goes with it). Throws a `RangeError` for a value out of range; a muted device is silence, not an error. Nothing once it was freed. */
   play(options?: PlayOptions | null): void;
@@ -1528,8 +1542,15 @@ export type NativeComponentProps<P, E> = Omit<ViewProps, "children" | "ref"> & {
 /** The props of a GPU view (`gpuView`): a view's, with its children over
  * what the renderer draws, the renderer's own props `P` (numbers and
  * colors may be animated values, which reach it without JS) and handlers
- * of its events `E`. */
-export type GpuViewProps<P, E> = Omit<ViewProps, "ref"> & { ref?: ViewRef | ((node: ViewRef) => void) } & { [K in keyof P]: NonNullable<P[K]> extends number | string ? P[K] | AnimatedNode : P[K] } & NativeEventHandlers<E>;
+ * of its events `E`. A renderer's own `onError` prop or event takes
+ * precedence over the framework handler. */
+export type GpuViewProps<P, E> = Omit<ViewProps, "ref"> & { ref?: ViewRef | ((node: ViewRef) => void) } & { [K in keyof P]: NonNullable<P[K]> extends number | string ? P[K] | AnimatedNode : P[K] } & NativeEventHandlers<E> & Omit<{
+  /** No renderer was registered under this name, the GPU could not start,
+   * or the renderer panicked on a native platform. Losing a running device
+   * does not trigger this callback. GPUI does not draw GPU views or report
+   * rendering errors. */
+  onError?: (e: { message: string }) => void;
+}, keyof P | keyof NativeEventHandlers<E>>;
 
 /** What a native component takes and emits. */
 export interface NativeComponentSpec<P, E> {
@@ -1559,6 +1580,7 @@ export declare function nativeComponent<P extends object = {}, E extends object 
  * an animated value reaches it on every frame it changes, without JS) and
  * handlers of the events `E` it emits. Where nothing is registered under
  * `name`, or the device has no GPU, it draws nothing of its own.
+ * Use `onError` to show a fallback.
  */
 export declare function gpuView<P extends object = {}, E extends object = {}>(name: string, spec: NativeComponentSpec<P, E>): (props: GpuViewProps<P, E>) => JSX.Element;
 
@@ -2249,7 +2271,9 @@ export interface KeyBindingOptions {
    * (`onPress`), and other bindings of those keys give way to it; a
    * `forFocus` binding takes them first. Bind it while your view has the
    * focus (`onFocus`) and remove it as the focus leaves (`onBlur`): a tile
-   * whose Space flips its switch and whose Return opens it. */
+   * whose Space flips its switch and whose Return opens it. On the desktops
+   * it fires only in that view's window, which keeps its focus while another
+   * window has the keyboard. */
   forFocus?: boolean;
   /** What the binding takes from the control with the keyboard focus
    * (default false: a focused component's own binding of the keystroke and
@@ -2274,7 +2298,8 @@ export interface KeyBindingOptions {
   overFocused?: boolean | "pointer";
   /** Where the binding fires. By default it fires in the window it is bound
    * in (a component inside `<Window>`), and in every window when it is bound
-   * in the app root. `"app"`: every window, even when bound inside one.
+   * in the app root (a `forFocus` binding: in the window of the view with
+   * the focus). `"app"`: every window, even when bound inside one.
    * `"window"`: only the window it is bound in; binding it in the app root
    * is an error. */
   scope?: "app" | "window";

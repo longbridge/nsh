@@ -2,6 +2,8 @@
 //! menus and tray, against the ops they queue and the events the platform
 //! reports.
 
+mod common;
+
 use nsh_core::{
     Command, EventKind, EventPayload, NodeId, Op, PayloadValue, Prop, ROOT_ID,
     desktop::{
@@ -30,12 +32,6 @@ fn start(example: &str, env: &Environment) -> nsh_tsl::App {
         Ok(app) => app,
         Err(e) => panic!("{e}"),
     }
-}
-
-fn take(app: &mut nsh_tsl::App) -> Vec<Op> {
-    let mut ops = Vec::new();
-    app.take_ops(&mut ops);
-    ops
 }
 
 fn commands(ops: &[Op]) -> Vec<(NodeId, DesktopCommand)> {
@@ -116,7 +112,7 @@ fn last_tray(ops: &[Op]) -> Option<Tray> {
 #[test]
 fn desktop_sets_its_window_and_menus() {
     let mut app = start("desktop/App.tsx", &desktop());
-    let ops = take(&mut app);
+    let ops = common::take(&mut app);
     let commands = commands(&ops);
     // `win.set({ title })` while the window's content renders, and the
     // title bar the effect sets after, on its node.
@@ -167,14 +163,14 @@ fn desktop_sets_its_window_and_menus() {
     assert!(!action(&menu, "Save").unwrap().enabled);
     // A choice runs the item's `onSelect`.
     choose(&mut app, new.id);
-    let ops = take(&mut app);
+    let ops = common::take(&mut app);
     assert!(texts(&ops).iter().any(|t| t == "File > New"), "{ops:#?}");
     // A checked item's `onSelect` changes the signal the menu reads: the
     // menu is set again with the new check mark.
     let wrap = action(&menu, "Word Wrap").unwrap();
     assert_eq!(wrap.checked, Some(true));
     choose(&mut app, wrap.id);
-    let ops = take(&mut app);
+    let ops = common::take(&mut app);
     let again = self::commands(&ops)
         .into_iter()
         .find_map(|(_, c)| match c {
@@ -185,13 +181,17 @@ fn desktop_sets_its_window_and_menus() {
     assert_eq!(action(&again, "Word Wrap").unwrap().checked, Some(false));
     // A choice of the replaced menu still runs.
     choose(&mut app, new.id);
-    assert!(texts(&take(&mut app)).iter().any(|t| t == "File > New"));
+    assert!(
+        texts(&common::take(&mut app))
+            .iter()
+            .any(|t| t == "File > New")
+    );
 }
 
 #[test]
 fn popup_menus_answer() {
     let mut app = start("../crates/nsh-tsl/tests/fixtures/menu.tsx", &desktop());
-    let ops = take(&mut app);
+    let ops = common::take(&mut app);
     let (items, at) = commands(&ops)
         .into_iter()
         .find_map(|(id, c)| match c {
@@ -204,17 +204,21 @@ fn popup_menus_answer() {
     assert_eq!(at, Some(point(Points(10.0), Points(20.0))));
     assert!(!action(&items, "Off").unwrap().enabled);
     choose(&mut app, action(&items, "Say hello").unwrap().id);
-    assert!(texts(&take(&mut app)).iter().any(|t| t == "said hello"));
+    assert!(
+        texts(&common::take(&mut app))
+            .iter()
+            .any(|t| t == "said hello")
+    );
     // The promise resolves once the menu closes.
     menu_event(&mut app, vec![("closed", PayloadValue::Bool(true))]);
-    let ops = take(&mut app);
+    let ops = common::take(&mut app);
     assert!(texts(&ops).iter().any(|t| t == "closed"), "{ops:#?}");
 }
 
 #[test]
 fn desktop_follows_the_title_bar() {
     let mut app = start("desktop/App.tsx", &desktop());
-    let main = main_window(&take(&mut app));
+    let main = main_window(&common::take(&mut app));
     let area = Edges {
         top: Points(40.0),
         right: Points(138.0),
@@ -222,14 +226,14 @@ fn desktop_follows_the_title_bar() {
         left: Points(0.0),
     };
     window_event(&mut app, main, WindowEvent::TitleBar(area));
-    let ops = take(&mut app);
+    let ops = common::take(&mut app);
     assert!(texts(&ops).iter().any(|t| t == "138"), "{ops:#?}");
 }
 
 #[test]
 fn tray_sets_its_icon_and_answers() {
     let mut app = start("tray/App.tsx", &desktop());
-    let ops = take(&mut app);
+    let ops = common::take(&mut app);
     let main = main_window(&ops);
     let tray = last_tray(&ops).expect("the tray");
     assert_eq!(tray.tooltip, "Focus");
@@ -245,20 +249,32 @@ fn tray_sets_its_icon_and_answers() {
             reason: CloseReason::CloseButton,
         },
     );
-    assert!(requested(&take(&mut app), main, &WindowRequest::Hide));
+    assert!(requested(
+        &common::take(&mut app),
+        main,
+        &WindowRequest::Hide
+    ));
     // The menu's item and the icon's click focus it.
     choose(&mut app, show.id);
-    assert!(requested(&take(&mut app), main, &WindowRequest::Focus));
+    assert!(requested(
+        &common::take(&mut app),
+        main,
+        &WindowRequest::Focus
+    ));
     menu_event(
         &mut app,
         vec![("id", PayloadValue::Number(f64::from(tray.click)))],
     );
-    assert!(requested(&take(&mut app), main, &WindowRequest::Focus));
+    assert!(requested(
+        &common::take(&mut app),
+        main,
+        &WindowRequest::Focus
+    ));
     // The window shows: the menu follows `state()`.
     let mut state = WindowState::default();
     state.visible = true;
     window_event(&mut app, main, WindowEvent::State(Box::new(state)));
-    let tray = last_tray(&take(&mut app)).expect("the tray again");
+    let tray = last_tray(&common::take(&mut app)).expect("the tray again");
     assert!(action(&tray.menu, "Hide Focus").is_some(), "{tray:#?}");
 }
 
@@ -296,7 +312,7 @@ fn windows_open_follow_and_close() {
         ..desktop()
     };
     let mut app = start("../crates/nsh-tsl/tests/fixtures/windows.tsx", &macos);
-    let first = take(&mut app);
+    let first = common::take(&mut app);
     let main = main_window(&first);
     shows(&first, "main none");
     shows(&first, "windows main");
@@ -335,9 +351,9 @@ fn windows_open_follow_and_close() {
             ("registered", PayloadValue::Bool(true)),
         ],
     );
-    shows(&take(&mut app), "log registered true");
+    shows(&common::take(&mut app), "log registered true");
     choose(&mut app, shortcut);
-    shows(&take(&mut app), "log shortcut");
+    shows(&common::take(&mut app), "log shortcut");
 
     // The element's context menu.
     let copy = first
@@ -351,19 +367,19 @@ fn windows_open_follow_and_close() {
         })
         .expect("the context menu");
     choose(&mut app, copy);
-    shows(&take(&mut app), "log copied");
+    shows(&common::take(&mut app), "log copied");
 
     // Its state, as the platform reports it.
     let mut state = WindowState::default();
     state.focused = true;
     window_event(&mut app, main, WindowEvent::State(Box::new(state)));
-    let ops = take(&mut app);
+    let ops = common::take(&mut app);
     shows(&ops, "main true");
     shows(&ops, "focused main");
 
     let bounds = nsh_core::geometry::Bounds::default();
     app.set_displays(&[Display::new(Default::default(), bounds, bounds, true)]);
-    shows(&take(&mut app), "displays 1");
+    shows(&common::take(&mut app), "displays 1");
 
     let press = |app: &mut nsh_tsl::App, label: &str| {
         app.dispatch_event(
@@ -371,7 +387,7 @@ fn windows_open_follow_and_close() {
             EventKind::Press,
             &EventPayload::None,
         );
-        take(app)
+        common::take(app)
     };
     // `<Window open>`: opened by the app, closed by the user, opened again.
     let ops = press(&mut app, "settings");
@@ -385,7 +401,7 @@ fn windows_open_follow_and_close() {
             cause: WindowCloseCause::ClosePress,
         },
     );
-    let ops = take(&mut app);
+    let ops = common::take(&mut app);
     shows(&ops, "log settings false closePress");
     shows(&ops, "windows main");
     assert!(
@@ -418,5 +434,5 @@ fn windows_open_follow_and_close() {
         })
         .expect("the Dock's menu");
     choose(&mut app, dock);
-    shows(&take(&mut app), "log dock");
+    shows(&common::take(&mut app), "log dock");
 }

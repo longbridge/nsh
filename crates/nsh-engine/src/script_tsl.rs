@@ -334,8 +334,19 @@ impl Script {
         }
     }
 
-    /// (The app's calls are the core's, which gets their answers.)
-    pub(crate) fn host_reply(&self, _: u64, _: Result<nsh_core::JsonValue, String>) {}
+    /// (Of a stand-in's calls: the app's own are the core's, which gets
+    /// their answers.)
+    pub(crate) fn host_reply(&self, id: u64, result: Result<nsh_core::JsonValue, String>) {
+        if let Some(mut app) = self.call() {
+            app.answer_fake(id, result.map_err(Into::into));
+        }
+    }
+
+    pub(crate) fn throw_module_fake(&self, id: u64, e: &nsh_core::element::Exception) {
+        if let Some(mut app) = self.call() {
+            app.answer_fake(id, Err(e.clone()));
+        }
+    }
 
     pub(crate) fn animations_finished(&self, finished: &[nsh_core::animation::Finished]) {
         if let Some(mut app) = self.call() {
@@ -464,6 +475,17 @@ impl Script {
         self.app.borrow_mut().collect_garbage();
     }
 
+    /// Does some of what the script would have to stop for soon; `false`:
+    /// there is nothing.
+    pub(crate) fn work_while_idle(&self) -> bool {
+        self.app.borrow_mut().work_while_idle()
+    }
+
+    /// Whether a collection freed nodes the core still has.
+    pub(crate) fn has_released(&self) -> bool {
+        self.app.borrow().has_released()
+    }
+
     pub(crate) fn trim_memory(&self) {
         self.app.borrow_mut().trim_memory();
     }
@@ -492,6 +514,12 @@ impl Script {
 
     pub(crate) fn fatal(&self) -> Option<String> {
         self.app.borrow().fatal()
+    }
+
+    /// Whether stopping the engine cut the app's code off.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn cut_off(&self) -> bool {
+        self.app.borrow().cut_off()
     }
 
     pub(crate) fn stop(&self, reason: String) {

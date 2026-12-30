@@ -2274,7 +2274,9 @@ mount(() => {
         None,
     );
     let batch = rx.recv_timeout(Duration::from_secs(5)).unwrap();
-    assert!(batch.items.iter().any(
-        |i| matches!(i, MountItem::ScrollBehavior { behavior, .. } if behavior.smooth_wheel)
-    ));
+    assert!(
+        batch.items.iter().any(
+            |i| matches!(i, MountItem::ScrollBehavior { behavior, .. } if behavior.smooth_wheel)
+        )
+    );
 }

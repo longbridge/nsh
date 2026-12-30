@@ -1,12 +1,13 @@
 //! `computed(async fn)`, `resource`, `linkedSignal` and `<Loading>`
 //! (`runtime/resource.ts`): loads, their states, the boundary's fallback.
 
+mod common;
+
 use nsh_core::Op;
 
 fn texts(app: &mut nsh_tsl::App) -> Vec<String> {
-    let mut ops = Vec::new();
-    app.take_ops(&mut ops);
-    ops.into_iter()
+    common::take(app)
+        .into_iter()
         .filter_map(|op| match op {
             Op::CreateText { text, .. } | Op::SetText { text, .. } => Some(text),
             _ => None,

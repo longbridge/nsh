@@ -28,6 +28,14 @@ function change(): void {
     next.push("a", "a", "b");
   } else if (step === 4) {
     next.length = 0;
+  } else if (step % 25 === 12) {
+    // Many, in any order, some of them there before and some twice.
+    next.length = 0;
+    for (let i = 0; i < 60; i++) next.push(`n${random(80)}`);
+  } else if (step % 25 > 12 && step % 25 < 16) {
+    // Scrolled.
+    next.splice(0, 3);
+    for (let i = 0; i < 3; i++) next.push(`n${random(80)}`);
   } else {
     for (let i = random(4); i > 0; i--) next.splice(random(next.length + 1), 0, `n${made++ % 40}`);
     for (let i = random(4); i > 0 && next.length > 0; i--) next.splice(random(next.length), 1);

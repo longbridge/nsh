@@ -2,8 +2,9 @@
 //!
 //! The context (`CanvasRenderingContext2D`, `Path2D`, gradients) records in
 //! TypeScript into a flat list of codes and arguments, as nsh-js's natives
-//! record into a Rust list; the list (`drawCanvas`) is read into [`Rec`]s and decoded by the core's
-//! [`nsh_core::js::canvas::decode`] into an [`Op::Draw`].
+//! record into a Rust list; the core's [`nsh_core::js::canvas::decode`]
+//! reads the list (`drawCanvas`) where it is ([`Drawn`]) into an
+//! [`Op::Draw`].
 //!
 //! The recording methods and properties that only push their code and
 //! arguments are generated from the core's specs (`CanvasOp`'s and
@@ -65,8 +66,97 @@ impl App {
     }
 }
 
-/// A recorded value, as the core's decoder reads it (read once, then
-/// shared).
+/// A recorded value, as the core's decoder reads it: the runtime's own.
+#[derive(Clone, Copy)]
+struct Drawn<'a>(ValueRef<'a>);
+
+/// A recorded list of the runtime's, read by index.
+struct DrawnList<'a>(ValueRef<'a>);
+
+impl<'a> HostList for DrawnList<'a> {
+    type Item = Drawn<'a>;
+
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn item(&self, index: usize) -> Option<Drawn<'a>> {
+        self.0.item(index).map(Drawn)
+    }
+}
+
+impl<'a> HostInput for Drawn<'a> {
+    type List = DrawnList<'a>;
+
+    fn is_nullish(&self) -> bool {
+        use ValueView::{Null, Object, Other, Undefined};
+        // (An object that is no animated value reads as nothing.)
+        match self.0.view() {
+            Undefined | Null | Other => true,
+            Object => self.animated_node().is_none(),
+            _ => false,
+        }
+    }
+
+    fn is_object(&self) -> bool {
+        matches!(self.0.view(), ValueView::Array)
+    }
+
+    fn as_bool(&self) -> Option<bool> {
+        match self.0.view() {
+            ValueView::Bool(b) => Some(b),
+            _ => None,
+        }
+    }
+
+    fn as_number(&self) -> Option<f64> {
+        match self.0.view() {
+            ValueView::Number(n) => Some(n),
+            _ => None,
+        }
+    }
+
+    fn as_string(&self) -> Option<String> {
+        match self.0.view() {
+            ValueView::Str(s) => Some(s.into_owned()),
+            _ => None,
+        }
+    }
+
+    fn field(&self, _: &str) -> Option<Self> {
+        None
+    }
+
+    fn as_list(&self) -> Option<DrawnList<'a>> {
+        self.is_object().then_some(DrawnList(self.0))
+    }
+
+    fn entries(&self) -> Vec<(String, Self)> {
+        Vec::new()
+    }
+
+    fn truthy(&self) -> bool {
+        match self.0.view() {
+            ValueView::Bool(b) => b,
+            ValueView::Number(n) => n != 0.0 && !n.is_nan(),
+            ValueView::Str(s) => !s.is_empty(),
+            _ => !self.is_nullish(),
+        }
+    }
+
+    fn canvas_path(&self) -> Option<Path> {
+        match self.0.view() {
+            ValueView::Str(data) => Some(shared_svg_path(&data)),
+            _ => None,
+        }
+    }
+
+    fn animated_node(&self) -> Option<nsh_core::animation::NodeId> {
+        Js(self.0).animated()
+    }
+}
+
+/// What the app recorded, kept: for what looks into it more than once.
 #[derive(Clone, Debug)]
 enum Rec {
     Null,
@@ -102,7 +192,7 @@ impl Rec {
 
 /// The path of SVG data `data` (`new Path2D("M0 0 …")`): parsed once while a
 /// drawing has it, so that copies and redraws share it.
-fn shared_svg_path(data: &Rc<str>) -> Path {
+fn shared_svg_path(data: &str) -> Path {
     type Parsed = std::collections::HashMap<Rc<str>, std::sync::Weak<[PathOp]>>;
     thread_local! {
         static PARSED: std::cell::RefCell<Parsed> = Default::default();
@@ -115,7 +205,7 @@ fn shared_svg_path(data: &Rc<str>) -> Path {
         if parsed.len() == parsed.capacity() {
             parsed.retain(|_, path| path.strong_count() > 0);
         }
-        parsed.insert(data.clone(), Arc::downgrade(&path));
+        parsed.insert(data.into(), Arc::downgrade(&path));
         path
     })
 }
@@ -407,7 +497,7 @@ pub(crate) fn module(shared: &Rc<RefCell<Shared>>) -> HostModule {
     let module = module.func(
         "drawCanvas",
         move |cx: &mut HostCx, id: f64, recorded: AnyValue| -> Result<bool, HostError> {
-            let (list, animated) = crate::value::with_animated(|| Rec::list(recorded.read(cx)));
+            let list = DrawnList(recorded.read(cx));
             let len = list.len();
             {
                 let s = s.borrow();
@@ -421,8 +511,8 @@ pub(crate) fn module(shared: &Rc<RefCell<Shared>>) -> HostModule {
                     return Err(HostError::range_error(reason));
                 }
             }
-            let drawing = decode(&RecList(list), 0, len)
-                .map_err(|e| HostError::type_error(format!("nsh canvas: {e}")))?;
+            let (drawing, animated) = crate::value::with_animated(|| decode(&list, 0, len));
+            let drawing = drawing.map_err(|e| HostError::type_error(format!("nsh canvas: {e}")))?;
             s.borrow_mut().ops.push(Op::Draw {
                 id: id as NodeId,
                 drawing: Arc::new(drawing),
@@ -442,7 +532,7 @@ pub(crate) fn module(shared: &Rc<RefCell<Shared>>) -> HostModule {
               mime: String,
               scale: Option<f64>|
               -> Result<f64, HostError> {
-            let list = Rec::list(recorded.read(cx));
+            let list = DrawnList(recorded.read(cx));
             let len = list.len();
             let max = s.borrow().max_canvas_ops;
             if len > max {
@@ -451,7 +541,7 @@ pub(crate) fn module(shared: &Rc<RefCell<Shared>>) -> HostModule {
                 )));
             }
             let mut request = RenderRequest::default();
-            request.drawing = decode(&RecList(list), 0, len)
+            request.drawing = decode(&list, 0, len)
                 .map_err(|e| HostError::type_error(format!("nsh canvas: {e}")))?;
             request.size = nsh_core::Size::new(Points(width as f32), Points(height as f32));
             request.scale = scale.map(|scale| scale as f32);

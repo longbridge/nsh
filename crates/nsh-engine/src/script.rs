@@ -652,6 +652,16 @@ mod imp {
             self.host.collect_garbage();
         }
 
+        /// (QuickJS counts references: little waits for a collection.)
+        pub(crate) fn work_while_idle(&self) -> bool {
+            false
+        }
+
+        /// (They come with the next commit.)
+        pub(crate) fn has_released(&self) -> bool {
+            false
+        }
+
         /// (QuickJS frees what it can when it collects.)
         pub(crate) fn trim_memory(&self) {}
 
@@ -873,6 +883,14 @@ mod stub {
         }
 
         pub(crate) fn collect_garbage(&self) {
+            match *self {}
+        }
+
+        pub(crate) fn work_while_idle(&self) -> bool {
+            match *self {}
+        }
+
+        pub(crate) fn has_released(&self) -> bool {
             match *self {}
         }
 

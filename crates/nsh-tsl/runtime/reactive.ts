@@ -6,9 +6,10 @@
 // effects run before user effects, an owner before what it made, and a memo
 // before what reads it, in whatever order they were queued.
 //
-// A source and the computation reading it each keep the place of the link in
-// the other's list, so unlinking swaps the last link in instead of searching:
-// a signal may have thousands of readers. A computation that runs again
+// That a computation reads a source is one object, in a list of each: so
+// unlinking needs no search (a signal may have thousands of readers), and a
+// signal or an effect, of which an app has very many with a link or two,
+// allocates nothing else. A computation that runs again
 // keeps its links as long as it reads the same sources in the same order,
 // as most do; those from the first other one on are made anew.
 
@@ -41,19 +42,42 @@ export class Owner {
 
 /** Something computations read: a signal, or a memo's value. */
 export class Source {
-  observers: Computation[] = [];
-  /** By observer, the link's index in its `sources`. */
-  observerSlots: number[] = [];
+  /** What reads it, in the order it began to. */
+  observers: Link | null = null;
+  lastObserver: Link | null = null;
   /** The computation that sets it (a memo's). */
   from: Computation | null = null;
+}
+
+/** That `target` read `source` when it last ran. */
+export class Link {
+  source: Source;
+  target: Computation;
+  /** How many sources `target` read before. */
+  slot: number;
+  /** The one it read next. */
+  nextSource: Link | null = null;
+  previousObserver: Link | null;
+  nextObserver: Link | null = null;
+  constructor(source: Source, target: Computation, slot: number) {
+    this.source = source;
+    this.target = target;
+    this.slot = slot;
+    const last = source.lastObserver;
+    this.previousObserver = last;
+    if (last === null) source.observers = this;
+    else last.nextObserver = this;
+    source.lastObserver = this;
+  }
 }
 
 /** A function run again when what it read changes. */
 export class Computation extends Owner {
   fn: () => void;
-  sources: Source[] = [];
-  /** By source, the link's index in its `observers`. */
-  sourceSlots: number[] = [];
+  /** What it read, in order. */
+  sources: Link | null = null;
+  /** While it runs, the link of what it read last. */
+  lastRead: Link | null = null;
   /** While it runs, how many of its sources it has read: the links after
    * them are of the run before, and a write to those does not concern it. */
   reads: number = ALL;
@@ -61,6 +85,9 @@ export class Computation extends Owner {
   output: Source | null = null;
   /** A user effect: runs after memos and render effects. */
   user: boolean;
+  /** It reads for several props at once: a write of what it read cannot be
+   * told to be for one of them ([`edited`]). */
+  shared: boolean = false;
   constructor(owner: Owner | null, fn: () => void, user: boolean) {
     super(owner);
     this.fn = fn;
@@ -124,19 +151,18 @@ export function currentOwner(): Owner | null {
 export function track(s: Source): void {
   const l = listener;
   if (l === null || l.disposed) return;
-  const sources = l.sources;
-  const n = l.reads;
+  const last = l.lastRead;
   // Reading the same source again and again makes one link.
-  if (n > 0 && sources[n - 1] === s) return;
-  l.reads = n + 1;
-  if (n < sources.length) {
-    if (sources[n] === s) return;
-    unlink(l, n);
+  if (last !== null && last.source === s) return;
+  let link = last === null ? l.sources : last.nextSource;
+  if (link === null || link.source !== s) {
+    if (link !== null) unlink(l, last);
+    link = new Link(s, l, l.reads);
+    if (last === null) l.sources = link;
+    else last.nextSource = link;
   }
-  l.sourceSlots.push(s.observers.length);
-  s.observerSlots.push(n);
-  sources.push(s);
-  s.observers.push(l);
+  l.lastRead = link;
+  l.reads = link.slot + 1;
 }
 
 function queue(c: Computation): void {
@@ -146,11 +172,9 @@ function queue(c: Computation): void {
 
 /** Marks what reads `s`, itself or through memos, pending. */
 function markDownstream(s: Source): void {
-  const observers = s.observers;
-  const slots = s.observerSlots;
-  for (let i = 0; i < observers.length; i++) {
-    const o = observers[i];
-    if (o.state !== CLEAN || o.disposed || slots[i] >= o.reads) continue;
+  for (let link = s.observers; link !== null; link = link.nextObserver) {
+    const o = link.target;
+    if (o.state !== CLEAN || o.disposed || link.slot >= o.reads) continue;
     o.state = PENDING;
     queue(o);
     const out = o.output;
@@ -161,11 +185,9 @@ function markDownstream(s: Source): void {
 /** Marks what read `s` stale and, outside a batch, runs it. */
 export function notify(s: Source): void {
   // (Marking only queues: the list does not change here.)
-  const observers = s.observers;
-  const slots = s.observerSlots;
-  for (let i = 0; i < observers.length; i++) {
-    const o = observers[i];
-    if (o.disposed || slots[i] >= o.reads) continue;
+  for (let link = s.observers; link !== null; link = link.nextObserver) {
+    const o = link.target;
+    if (o.disposed || link.slot >= o.reads) continue;
     const clean = o.state === CLEAN;
     o.state = STALE;
     if (clean) {
@@ -178,7 +200,11 @@ export function notify(s: Source): void {
 }
 
 export function write<T>(cell: Cell<T>, value: T): void {
-  if (!cell.changes(value)) return;
+  if (edits.length > 0) noteWritten(cell);
+  if (!cell.changes(value)) {
+    if (edits.length > 0) settleRound();
+    return;
+  }
   cell.value = value;
   notify(cell);
 }
@@ -226,26 +252,34 @@ export function settle(c: Computation): void {
   if (c.state === PENDING && !c.disposed) {
     c.state = CLEAN;
     // (A memo that changes marks `c` stale; one may also dispose it.)
-    for (let i = 0; i < c.sources.length && c.state === CLEAN; i++) {
-      const from = c.sources[i].from;
+    for (let link = c.sources; link !== null && c.state === CLEAN; link = link.nextSource) {
+      const from = link.source.from;
       if (from !== null && from.state !== CLEAN) update(from);
     }
   }
   if (c.state === STALE && !c.disposed) run(c);
 }
 
-/** Removes `c` from the observers of its sources from the `from`th on. */
-function unlink(c: Computation, from: number): void {
-  while (c.sources.length > from) {
-    const s = c.sources.pop()!;
-    const at = c.sourceSlots.pop()!;
-    const last = s.observers.pop()!;
-    const slot = s.observerSlots.pop()!;
-    if (at < s.observers.length) {
-      s.observers[at] = last;
-      s.observerSlots[at] = slot;
-      last.sourceSlots[slot] = at;
-    }
+/** Removes `c` from the observers of what it read after `last` (`null`: of
+ * all). */
+function unlink(c: Computation, last: Link | null): void {
+  let link: Link | null;
+  if (last === null) {
+    link = c.sources;
+    c.sources = null;
+  } else {
+    link = last.nextSource;
+    last.nextSource = null;
+  }
+  while (link !== null) {
+    const { source, previousObserver, nextObserver, nextSource } = link;
+    if (previousObserver === null) source.observers = nextObserver;
+    else previousObserver.nextObserver = nextObserver;
+    if (nextObserver === null) source.lastObserver = previousObserver;
+    else nextObserver.previousObserver = previousObserver;
+    // (What goes through its sources now ends here.)
+    link.nextSource = null;
+    link = nextSource;
   }
 }
 
@@ -259,18 +293,22 @@ function clean(o: Owner): void {
   const owned = o.owned;
   if (owned !== null) {
     o.owned = null;
-    for (const child of owned) dispose(child);
+    for (let i = owned.length - 1; i >= 0; i--) dispose(owned[i]);
   }
   const cleanups = o.cleanups;
   if (cleanups !== null) {
     o.cleanups = null;
-    for (const f of cleanups) {
+    // (Untracked: what disposes `o` may be a run that tracks.)
+    const outer = listener;
+    listener = null;
+    for (let i = cleanups.length - 1; i >= 0; i--) {
       try {
-        f();
+        cleanups[i]();
       } catch (e) {
         if (uncaught === null) uncaught = e;
       }
     }
+    listener = outer;
   }
 }
 
@@ -370,10 +408,93 @@ function settleRound(): void {
     batchDepth--;
     flush();
   }
+  if (edits.length > 0) rewrite();
   const e = uncaught;
   if (e !== null) {
     uncaught = null;
     throw e;
+  }
+}
+
+// ----- edits -----
+
+/** The user typed over the text an input is given by `text`. */
+class Edit {
+  text: Computation;
+  /** Gives the input its text again. */
+  send: () => void;
+  /** What `text` reads was written since. */
+  written: boolean = false;
+  constructor(text: Computation, send: () => void) {
+    this.text = text;
+    this.send = send;
+  }
+}
+
+/** The edits no write answered yet (nearly always none). A write that leaves
+ * a value as it was runs nothing again, so the graph alone would never tell
+ * an input to go back to the text the app gives it. */
+let edits: Edit[] = [];
+
+/** The user typed over the text effect `text` gives: once something it reads,
+ * itself or through memos, is written, whatever is written, `send` gives the
+ * text again, unless `text` gave another one meanwhile ([`answered`]). An edit
+ * nothing is written for stays as it is: the app may take it later. */
+export function edited(text: Computation, send: () => void): void {
+  // (What was written before this edit was written without it.)
+  edits = edits.filter((e: Edit): boolean => e.text !== text && !e.text.disposed);
+  if (!text.disposed && text.sources !== null) edits.push(new Edit(text, send));
+}
+
+/** Effect `text` gave its input another text, which replaced what the user
+ * typed. */
+export function answered(text: Computation): void {
+  if (edits.length > 0) edits = edits.filter((e: Edit): boolean => e.text !== text);
+}
+
+/** Text effect `text` gives an input its text in place of `old`, which went
+ * with the run that made it. An edit over the old one's text is over the new
+ * one's when that is the `same`; another text replaced what the user typed. */
+export function rebound(old: Computation, text: Computation, send: () => void, same: boolean): void {
+  if (edits.length === 0) return;
+  edits = edits.filter((e: Edit): boolean => {
+    if (e.text !== old) return true;
+    e.text = text;
+    e.send = send;
+    return same && (e.written || text.sources !== null);
+  });
+}
+
+function noteWritten(s: Source): void {
+  for (const e of edits) if (!e.written && readsOf(e.text, s, new Set<Computation>())) e.written = true;
+}
+
+/** Whether `c` read `s`, itself or through the memos in what it read, but for
+ * those reading for several props. */
+function readsOf(c: Computation, s: Source, seen: Set<Computation>): boolean {
+  if (c.shared || seen.has(c)) return false;
+  seen.add(c);
+  for (let link = c.sources; link !== null; link = link.nextSource) {
+    if (link.source === s) return true;
+    const from = link.source.from;
+    if (from !== null && readsOf(from, s, seen)) return true;
+  }
+  return false;
+}
+
+/** Gives the texts again whose effects had nothing to give, what they read
+ * being what it was. */
+function rewrite(): void {
+  const written = edits.filter((e: Edit): boolean => e.written);
+  if (written.length === 0) return;
+  edits = edits.filter((e: Edit): boolean => !e.written);
+  for (const e of written) {
+    if (e.text.disposed) continue;
+    try {
+      e.send();
+    } catch (error) {
+      if (!caughtFor(e.text, error) && uncaught === null) uncaught = error;
+    }
   }
 }
 
@@ -389,7 +510,10 @@ export function recover(): void {
 }
 
 export function dispose(o: Owner): void {
-  if (o instanceof Computation) unlink(o, 0);
+  if (o instanceof Computation) {
+    unlink(o, null);
+    o.lastRead = null;
+  }
   clean(o);
   o.disposed = true;
 }
@@ -398,7 +522,8 @@ export function run(c: Computation): void {
   // (It may run inside its own run: a memo that reads itself.)
   const nested = c.reads !== ALL;
   c.reads = 0;
-  clean(c);
+  c.lastRead = null;
+  if (c.owned !== null || c.cleanups !== null) clean(c);
   c.state = CLEAN;
   const prevListener = listener;
   const prevOwner = owner;
@@ -410,8 +535,12 @@ export function run(c: Computation): void {
   } catch (e) {
     if (!caughtFor(c, e) && uncaught === null) uncaught = e;
   } finally {
-    if (c.reads < c.sources.length) unlink(c, c.reads);
-    c.reads = nested ? c.sources.length : ALL;
+    const last = c.lastRead;
+    if ((last === null ? c.sources : last.nextSource) !== null) unlink(c, last);
+    if (!nested) {
+      c.reads = ALL;
+      c.lastRead = null;
+    }
     running--;
     listener = prevListener;
     owner = prevOwner;
@@ -439,6 +568,19 @@ export function derive(out: Source, fn: () => void): Computation {
 /** Runs `fn` now and again when what it read changes. */
 export function renderEffect(fn: () => void): void {
   runNew(computation(fn, false));
+}
+
+/** Runs `fn` now and again when what it read changes, what it throws being
+ * the caller's to follow: its computation. */
+export function textEffect(fn: () => void): Computation {
+  const c = computation(fn, false);
+  runNew(c);
+  return c;
+}
+
+/** The computation running reads for several props at once from now on. */
+export function sharesReads(): void {
+  if (listener !== null) listener.shared = true;
 }
 
 /** Runs `c`, just made. */
@@ -545,6 +687,10 @@ export interface HotHooks {
   /** `undo` undoes what the module running now did: it runs when a new
    * version of the module does. */
   undo(undo: () => void): void;
+  /** The module running now made something others may follow, which `park`
+   * stops unless something does (whether it did): once a new version of the
+   * module ran. */
+  made(park: () => boolean): void;
   /** Whether a module's top-level code runs now. */
   running(): boolean;
   /** `mount(app)` is called: what removes the tree a version of the module
@@ -557,6 +703,22 @@ export interface HotHooks {
 }
 
 let hot: HotHooks | null = null;
+
+/** `c`, just made, sets `outs`: made by a module's top-level code, it goes on
+ * once a new version of the module ran only while something follows them (a
+ * component whose code did not change, a signal kept with its value). What
+ * reads one later has it run again ([`settle`]); `parked` is told. */
+export function parkable(c: Computation, outs: Source[], parked?: () => void): void {
+  if (hot === null || owner !== null || !hot.running()) return;
+  hot.made((): boolean => {
+    for (const out of outs) if (out.observers !== null) return false;
+    clean(c);
+    unlink(c, null);
+    c.state = STALE;
+    parked?.();
+    return true;
+  });
+}
 
 export function hotHooks(): HotHooks | null {
   return hot;

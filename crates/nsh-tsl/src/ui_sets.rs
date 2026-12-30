@@ -46,13 +46,13 @@ impl Specs {
         let Some(spec) = self.by_name.get(name) else {
             return String::new();
         };
-        let keys: Vec<_> = spec
+        let (keys, own): (Vec<_>, Vec<_>) = spec
             .props
             .iter()
             .filter(|p| matches!(p.kind, PropKind::Value | PropKind::Renderer))
-            .map(|p| json!([p.name, p.decode.is_some()]))
-            .chain(spec.host_props().map(|h| json!([h, false])))
-            .collect();
+            .map(|p| (p.name, p.decode.is_some()))
+            .chain(spec.host_props().map(|h| (h, false)))
+            .unzip();
         json!({
             "name": spec.name,
             "export": spec.export,
@@ -64,6 +64,7 @@ impl Specs {
             "lazy": spec.lazy_children,
             "renders": spec.renderers().next().is_some(),
             "keys": keys,
+            "own": own,
         })
         .to_string()
     }

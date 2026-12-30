@@ -7,7 +7,9 @@ import {
   createPlaceholder,
   setText,
   insertNode,
+  insertText,
   removeNode,
+  setFunctionProp,
   setProp,
   listen,
   measureNode,
@@ -16,10 +18,10 @@ import {
   setForget,
   Held,
 } from "native:nsh";
-import { Owner, currentOwner, memo, renderEffect, untracked } from "nsh-reactive";
+import { Computation, Owner, answered, currentOwner, edited, memo, rebound, renderEffect, runWithOwner, textEffect, untracked } from "nsh-reactive";
 import { platformApplies } from "native:nsh-desktop";
 import { MenuFunctions, forgetMenus, setMenuProp } from "nsh:menus";
-import { forgetTouches, isTouchHandler, setPanGated, touchHandlerChanged, touchRemoved, touchesFollowed } from "nsh:touch";
+import { forgetTouches, isTouchHandler, setPanGated, touchHandlerChanged, terminateRemoved, touchRemoved, touchesFollowed } from "nsh:touch";
 import type { Bounds, InputRef, JSX, ListRef, NativeComponentRef, Point, RevealOptions, ScrollRef, VideoRef, WebViewRef } from "nsh:types";
 
 /** The calls waiting for the core's answers, by number (settled by
@@ -36,8 +38,32 @@ export function awaitReply<R>(call: number): Promise<R> {
   });
 }
 
+/** A `Blob` or `File` of the bytes Rust holds. */
+type Blobs = (handle: number, size: number, type: string, name: string | null, lastModified: number) => any;
+let blobs: Blobs | undefined;
+/** `make` makes the files Rust gives (`nsh:fetch`'s, in apps that say they
+ * use them; others see what is known of one). */
+export function setBlobs(make: Blobs): void {
+  blobs = make;
+}
+export function blobOf(handle: number, size: number, type: string, name: string | null, lastModified: number): any {
+  return blobs?.(handle, size, type, name, lastModified) ?? { size, type, name, lastModified };
+}
+
 /** A host element (or text) the core knows by its id: what `ref` gets
  * (`ViewRef` and the refs of the elements). */
+/** An event handler of a view, and its next one: few have more than some. */
+class Handler {
+  name: string;
+  call: any;
+  next: Handler | null;
+  constructor(name: string, call: any, next: Handler | null) {
+    this.name = name;
+    this.call = call;
+    this.next = next;
+  }
+}
+
 export class ViewNode implements InputRef, ScrollRef, ListRef, NativeComponentRef, WebViewRef, VideoRef {
   id: number;
   tag: string;
@@ -49,8 +75,8 @@ export class ViewNode implements InputRef, ScrollRef, ListRef, NativeComponentRe
   last: ViewNode | null = null;
   next: ViewNode | null = null;
   previous: ViewNode | null = null;
-  /** Its event handlers, by name. */
-  handlers: Map<string, any> | null = null;
+  /** Its event handlers. */
+  handlers: Handler | null = null;
   /** The owner they were made under: what they throw goes to its error
    * boundary. */
   owner: Owner | null = null;
@@ -64,6 +90,8 @@ export class ViewNode implements InputRef, ScrollRef, ListRef, NativeComponentRe
   /** The view a `<Scroll>`'s children are in, when the app styles it
    * (`contentStyle`). */
   content: ViewNode | null = null;
+  /** Where it is among the nodes its place is given ([`replace`]). */
+  at: number = 0;
   constructor(id: number, tag: string, held: Held | null) {
     this.id = id;
     this.tag = tag;
@@ -192,16 +220,21 @@ export class ViewNode implements InputRef, ScrollRef, ListRef, NativeComponentRe
 export const rootNode: ViewNode = new ViewNode(1, "root", null);
 let nextId = 2;
 
-function newId(): number {
+/** The first of the ids of `count` nodes, which follow each other. */
+export function newIds(count: number): number {
   const id = nextId;
-  nextId += 2;
+  nextId += 2 * count;
   return id;
+}
+
+function newId(): number {
+  return newIds(1);
 }
 
 export function element(tag: string): ViewNode {
   const id = newId();
   create(id, tag);
-  return new ViewNode(id, tag, new Held(id));
+  return new ViewNode(id, tag, new Held(id, 1));
 }
 
 function textOf(v: any): string {
@@ -212,7 +245,7 @@ function textOf(v: any): string {
 export function text(value: any): ViewNode {
   const id = newId();
   createText(id, textOf(value));
-  return new ViewNode(id, "#text", new Held(id));
+  return new ViewNode(id, "#text", new Held(id, 1));
 }
 
 /** A row of an `<Each>` not rendered yet: what renders it, where its
@@ -222,8 +255,6 @@ interface PendingRow {
   render: () => ViewNode | null;
   node: ViewNode;
   place: Shown | null;
-  /** Its index there. */
-  at: number;
 }
 
 /** The rows waiting, by their placeholders' ids. */
@@ -234,14 +265,32 @@ const pendingRows: Map<number, PendingRow> = new Map<number, PendingRow>();
 export function placeholder(render: () => ViewNode | null): ViewNode {
   const id = newId();
   createPlaceholder(id);
-  const node = new ViewNode(id, "#placeholder", new Held(id));
-  pendingRows.set(id, { render, node, place: null, at: 0 });
+  const node = new ViewNode(id, "#placeholder", new Held(id, 1));
+  pendingRows.set(id, { render, node, place: null });
   return node;
 }
 
 /** The row of placeholder `node` goes without having been rendered. */
 export function dropPlaceholder(node: ViewNode): void {
   pendingRows.delete(node.id);
+}
+
+/** Where `node` is in `nodes` (-1: nowhere), looked for from `near` on in
+ * both directions: rows are rendered next to each other. */
+function indexNear(nodes: ViewNode[], node: ViewNode, near: number): number {
+  let after = Math.min(near, nodes.length);
+  let before = after - 1;
+  while (after < nodes.length || before >= 0) {
+    if (after < nodes.length) {
+      if (nodes[after] === node) return after;
+      after++;
+    }
+    if (before >= 0) {
+      if (nodes[before] === node) return before;
+      before--;
+    }
+  }
+  return -1;
 }
 
 /** Renders the rows of placeholders `ids`, each in its place. */
@@ -252,10 +301,13 @@ export function renderRows(ids: number[]): void {
     pendingRows.delete(id);
     const node = row.render();
     const place = row.place;
-    if (node === null || place === null || place.nodes[row.at] !== row.node) continue;
+    if (node === null || place === null) continue;
+    const at = indexNear(place.nodes, row.node, place.rendered + 1);
+    if (at < 0) continue;
+    place.rendered = at;
     insertBefore(place.parent, node, row.node);
     remove(place.parent, row.node);
-    place.nodes[row.at] = node;
+    place.nodes[at] = node;
   }
 }
 
@@ -295,11 +347,18 @@ function scrollContent(node: ViewNode): ViewNode {
   return content;
 }
 
-/** Puts `child` in `parent` before `before` (`null`: at the end), wherever
- * it was. */
-export function insertBefore(into: ViewNode, child: ViewNode, before: ViewNode | null): void {
-  const parent = holderOf(into, child);
-  unlink(child);
+/** New node `child` is the last one of `parent` (which the core knows). */
+export function placed(parent: ViewNode, child: ViewNode): void {
+  const previous = parent.last;
+  child.parent = parent;
+  child.previous = previous;
+  if (previous === null) parent.first = child;
+  else previous.next = child;
+  parent.last = child;
+}
+
+/** Links `child`, which is in no node, into `parent` before `before`. */
+function link(parent: ViewNode, child: ViewNode, before: ViewNode | null): void {
   const previous = before === null ? parent.last : before.previous;
   child.parent = parent;
   child.next = before;
@@ -308,6 +367,23 @@ export function insertBefore(into: ViewNode, child: ViewNode, before: ViewNode |
   else previous.next = child;
   if (before === null) parent.last = child;
   else before.previous = child;
+}
+
+/** A new text in `parent`, before `before` (`null`: at the end). */
+function textIn(parent: ViewNode, value: any, before: ViewNode | null): ViewNode {
+  const id = newId();
+  insertText(parent.id, id, before === null ? 0 : before.id, textOf(value));
+  const node = new ViewNode(id, "#text", new Held(id, 1));
+  link(parent, node, before);
+  return node;
+}
+
+/** Puts `child` in `parent` before `before` (`null`: at the end), wherever
+ * it was. */
+export function insertBefore(into: ViewNode, child: ViewNode, before: ViewNode | null): void {
+  const parent = holderOf(into, child);
+  unlink(child);
+  link(parent, child, before);
   insertNode(parent.id, child.id, before === null ? 0 : before.id);
 }
 
@@ -318,6 +394,23 @@ export function remove(from: ViewNode, child: ViewNode): void {
   if (touchesFollowed()) touchRemoved(child);
   unlink(child);
   removeNode(parent.id, child.id);
+  if (changing === 0) terminateRemoved();
+}
+
+/** How many changes of children are being made, one inside the other: a
+ * touch responder that goes with one is told once all are complete. */
+let changing = 0;
+
+/** Makes the change `make` of children, which runs no app code until it is
+ * complete. */
+function change(make: () => void): void {
+  changing++;
+  try {
+    make();
+  } finally {
+    changing--;
+    if (changing === 0) terminateRemoved();
+  }
 }
 
 export function isAncestor(node: ViewNode, of: ViewNode): boolean {
@@ -336,6 +429,9 @@ function isText(v: any): boolean {
   return t === "string" || t === "number";
 }
 
+/** No nodes; never changed. */
+const NONE: ViewNode[] = [];
+
 /** The nodes `value` renders (functions called, arrays flattened). */
 function collect(value: any, out: ViewNode[]): void {
   if (value === undefined || value === null || value === true || value === false) return;
@@ -349,7 +445,10 @@ function collect(value: any, out: ViewNode[]): void {
   }
   if (Array.isArray(value)) {
     const items: any[] = value;
-    for (const item of items) collect(item, out);
+    for (const item of items) {
+      if (item instanceof ViewNode) out.push(item);
+      else collect(item, out);
+    }
     return;
   }
   if (isText(value)) {
@@ -358,8 +457,11 @@ function collect(value: any, out: ViewNode[]): void {
   }
 }
 
-/** Which of `positions` (distinct) are a longest increasing run of them. */
-function increasing(positions: number[]): boolean[] {
+/** A longest increasing run of `positions` (distinct). */
+function increasing(positions: number[]): number[] {
+  let ordered = 1;
+  while (ordered < positions.length && positions[ordered - 1] < positions[ordered]) ordered++;
+  if (ordered >= positions.length) return positions;
   // `tails[k]`: the index of the smallest last position of a run of `k + 1`;
   // `before[i]`: the index before `i` in its run.
   const tails: number[] = [];
@@ -367,6 +469,8 @@ function increasing(positions: number[]): boolean[] {
   for (let i = 0; i < positions.length; i++) {
     let low = 0;
     let high: number = tails.length;
+    // (Mostly it goes on with the longest run.)
+    if (high > 0 && positions[tails[high - 1]] < positions[i]) low = high;
     while (low < high) {
       const mid = (low + high) >> 1;
       if (positions[tails[mid]] < positions[i]) low = mid + 1;
@@ -376,27 +480,53 @@ function increasing(positions: number[]): boolean[] {
     if (low === tails.length) tails.push(i);
     else tails[low] = i;
   }
-  const stays: boolean[] = positions.map((): boolean => false);
-  let at = tails.length === 0 ? -1 : tails[tails.length - 1];
+  const run: number[] = [];
+  let at = tails[tails.length - 1];
   while (at >= 0) {
-    stays[at] = true;
+    run.push(positions[at]);
     at = before[at];
   }
-  return stays;
+  run.reverse();
+  return run;
 }
 
-/** Puts `next` in `parent` where `current` was (before `marker`), moving as
- * few nodes as it takes. */
-function replace(parent: ViewNode, current: ViewNode[], next: ViewNode[], marker: ViewNode | null): void {
+/** Puts `next` in `place`'s parent where `place.nodes` were (before its
+ * marker), moving as few nodes as it takes. */
+function replace(place: Shown, next: ViewNode[]): void {
+  const parent = place.parent;
+  const current = place.nodes;
   let start = 0;
   let from = current.length;
   let to = next.length;
-  while (start < from && start < to && current[start] === next[start]) start++;
-  while (from > start && to > start && current[from - 1] === next[to - 1]) {
+  let before = place.marker;
+  while (true) {
+    while (start < from && start < to && current[start] === next[start]) start++;
+    while (from > start && to > start && current[from - 1] === next[to - 1]) {
+      from--;
+      to--;
+      before = next[to];
+    }
+    if (from - start < 3 || to - start < 3) break;
+    // The first and the last in each other's place.
+    const first = current[start];
+    const last = current[from - 1];
+    if (first !== next[to - 1] || last !== next[start]) break;
+    const second = current[start + 1];
+    const holder = holderOf(parent, first);
+    if (first.parent !== holder || last.parent !== holder || second.parent !== holder) break;
+    insertBefore(parent, last, second);
+    insertBefore(parent, first, before);
+    before = first;
+    start++;
     from--;
     to--;
   }
-  let before = to < next.length ? next[to] : marker;
+  if (pendingRows.size > 0) {
+    for (let i = start; i < to; i++) {
+      const row = next[i].tag === "#placeholder" ? pendingRows.get(next[i].id) : undefined;
+      if (row !== undefined) row.place = place;
+    }
+  }
   if (start === from) {
     for (let i = start; i < to; i++) insertBefore(parent, next[i], before);
     return;
@@ -405,51 +535,34 @@ function replace(parent: ViewNode, current: ViewNode[], next: ViewNode[], marker
     for (let i = start; i < from; i++) remove(parent, current[i]);
     return;
   }
-  const places: Map<ViewNode, number> = new Map<ViewNode, number>();
-  for (let i = start; i < to; i++) places.set(next[i], i);
+  // (A node that does not stay may say a place too: another's.)
+  for (let i = start; i < to; i++) next[i].at = i;
   // The new places of the nodes that stay, in their present order.
   const kept: number[] = [];
   for (let i = start; i < from; i++) {
     const c = current[i];
-    const place = places.get(c);
-    if (place === undefined) remove(parent, c);
-    else if (c.parent === holderOf(parent, c)) kept.push(place);
+    const at = c.at;
+    if (at < start || at >= to || next[at] !== c) remove(parent, c);
+    else if (c.parent === holderOf(parent, c)) kept.push(at);
   }
-  const stays = increasing(kept);
-  const fixed: boolean[] = [];
-  for (let i = start; i < to; i++) fixed.push(false);
-  for (let i = 0; i < kept.length; i++) if (stays[i]) fixed[kept[i] - start] = true;
+  const fixed = increasing(kept);
+  let last = fixed.length - 1;
   for (let i = to - 1; i >= start; i--) {
-    if (!fixed[i - start]) insertBefore(parent, next[i], before);
+    if (last >= 0 && fixed[last] === i) last--;
+    else insertBefore(parent, next[i], before);
     before = next[i];
   }
-}
-
-function reconcile(parent: ViewNode, value: any, current: ViewNode[], marker: ViewNode | null): ViewNode[] {
-  if (isText(value)) {
-    const s = textOf(value);
-    if (current.length === 1 && current[0].tag === "#text") {
-      setText(current[0].id, s);
-      return current;
-    }
-    const t = text(s);
-    replace(parent, current, [t], marker);
-    return [t];
-  }
-  const next: ViewNode[] = [];
-  collect(value, next);
-  replace(parent, current, next, marker);
-  return next;
 }
 
 /** Whether `value` changes: a function, or a list holding one (consecutive
  * dynamic children share an `insert`; a component among them may give an
  * accessor, as `Dialog` does). */
 function changes(value: any): boolean {
+  if (value instanceof ViewNode) return false;
   if (typeof value === "function") return true;
   if (!Array.isArray(value)) return false;
   const items: any[] = value;
-  for (const item of items) if (changes(item)) return true;
+  for (const item of items) if (!(item instanceof ViewNode) && changes(item)) return true;
   return false;
 }
 
@@ -473,7 +586,9 @@ export function slotContent(value: any): any {
 
 /** The nodes a place of a parent shows now. */
 class Shown {
-  nodes: ViewNode[] = [];
+  nodes: ViewNode[] = NONE;
+  /** Where the row rendered last is ([`renderRows`]). */
+  rendered: number = -1;
   parent: ViewNode;
   marker: ViewNode | null;
   constructor(parent: ViewNode, marker: ViewNode | null) {
@@ -481,17 +596,29 @@ class Shown {
     this.marker = marker;
   }
   show(value: any): void {
-    const nodes = reconcile(this.parent, value, this.nodes, this.marker);
-    this.nodes = nodes;
-    if (pendingRows.size === 0) return;
-    for (let i = 0; i < nodes.length; i++) {
-      if (nodes[i].tag !== "#placeholder") continue;
-      const row = pendingRows.get(nodes[i].id);
-      if (row !== undefined) {
-        row.place = this;
-        row.at = i;
-      }
+    const current = this.nodes;
+    const next: ViewNode[] = [];
+    if (!isText(value)) {
+      collect(value, next);
+    } else if (current.length === 0) {
+      const parent = this.parent;
+      this.nodes = [textIn(parent.content === null ? parent : parent.content, value, this.marker)];
+      return;
+    } else if (current.length === 1 && current[0].tag === "#text") {
+      setText(current[0].id, textOf(value));
+      return;
+    } else {
+      next.push(text(value));
     }
+    if (touchesFollowed()) {
+      change((): void => {
+        replace(this, next);
+        this.nodes = next;
+      });
+      return;
+    }
+    replace(this, next);
+    this.nodes = next;
   }
 }
 
@@ -599,23 +726,36 @@ export function setRootHandler(name: string, value: any): void {
   setHandler(rootNode, name, value);
 }
 
+/** Handler `name` of `node`, if it has it. */
+export function handlerOf(node: ViewNode, name: string): any {
+  for (let h = node.handlers; h !== null; h = h.next) if (h.name === name) return h.call;
+  return undefined;
+}
+
 export function setHandler(node: ViewNode, name: string, value: any): void {
   const id = node.id;
-  let map = node.handlers;
-  const had = map !== null && map.has(name);
-  const has = typeof value === "function";
-  if (has) {
-    if (map === null) {
-      map = new Map<string, any>();
-      node.handlers = map;
-      node.owner = currentOwner();
-      if (node !== rootNode) listening.set(id, new WeakRef<ViewNode>(node));
-    }
-    map.set(name, value);
-  } else if (map !== null) {
-    map.delete(name);
+  let last: Handler | null = null;
+  let at = node.handlers;
+  while (at !== null && at.name !== name) {
+    last = at;
+    at = at.next;
   }
-  if (had === has) return;
+  const has = typeof value === "function";
+  if (at !== null) {
+    if (has) {
+      at.call = value;
+      return;
+    }
+    if (last === null) node.handlers = at.next;
+    else last.next = at.next;
+  } else {
+    if (!has) return;
+    if (node.owner === null) {
+      node.owner = currentOwner();
+      if (node !== rootNode) crossed(node);
+    }
+    node.handlers = new Handler(name, value, node.handlers);
+  }
   if (isTouchHandler(name)) {
     // The touch and responder handlers: the view listens to touches
     // (`onTouch`) while it has any.
@@ -625,13 +765,33 @@ export function setHandler(node: ViewNode, name: string, value: any): void {
   listen(id, name, has);
 }
 
+/** What a prop is, by its name. */
+const PLAIN = 0;
+const HANDLER = 1;
+const SPECIAL = 2;
+const HOLDS = 4;
+
+/** What the props set so far are. */
+const kinds: Map<string, number> = new Map<string, number>();
+
+function kindOf(name: string): number {
+  const known = kinds.get(name);
+  if (known !== undefined) return known;
+  let kind = PLAIN;
+  if (isHandler(name)) kind = HANDLER;
+  else kind = (special.has(name) ? SPECIAL : 0) | (HELD.has(name) ? HOLDS : 0);
+  kinds.set(name, kind);
+  return kind;
+}
+
 export function prop(node: ViewNode, name: string, value: any): void {
-  if (isHandler(name)) {
+  const kind = kindOf(name);
+  if (kind === HANDLER) {
     setHandler(node, name, value);
     return;
   }
-  if (special.has(name) && specialProp(node, name, value)) return;
-  const held = HELD.has(name);
+  if ((kind & SPECIAL) !== 0 && specialProp(node, name, value)) return;
+  const held = (kind & HOLDS) !== 0;
   if (held) keep(node, name, value);
   // (What reads animated values keeps them: `style={{ opacity: v }}`.)
   const animated = setProp(node.id, name, value);
@@ -669,9 +829,50 @@ function setAgain(name: string, value: any): boolean {
   return typeof value === "function" && (name === "tooltip" || name === "dragPreview");
 }
 
+/** The props whose value is an element. Reading one builds it
+ * (`tooltip={<Tooltip>…</Tooltip>}` is a getter in a props object), so what
+ * reads a whole props object in one effect leaves these to a binding of their
+ * own: read with the others, the element would be built again each time any of
+ * them changed, and a `Tooltip` on screen would go with the one replaced. */
+export function takesElement(name: string): boolean {
+  return name === "tooltip" || name === "dragPreview";
+}
+
+/** The element props an effect reading all of `node`'s left to bindings of
+ * their own ([`bindElement`]), whose owner is the view's: made with this. */
+/** What follows the parts of a merged props object (`merge` of `nsh:rt`)
+ * that may get props they did not have, by the object. */
+export const growing: WeakMap<object, () => void> = new WeakMap<object, () => void>();
+
+/** The computation running reads all props of `props`: it runs again when
+ * there are others. */
+export function followProps(props: object): void {
+  const follow = growing.get(props);
+  if (follow !== undefined) follow();
+}
+
+export class Elements {
+  private node: ViewNode;
+  private owner: Owner | null = currentOwner();
+  private bound: string[] = [];
+  constructor(node: ViewNode) {
+    this.node = node;
+  }
+  /** Prop `name` follows `get` from the first call on. */
+  bind(name: string, get: () => any): void {
+    if (this.bound.includes(name)) return;
+    this.bound.push(name);
+    runWithOwner<void>(this.owner, (): void => bindProp(this.node, name, get));
+  }
+  has(name: string): boolean {
+    return this.bound.includes(name);
+  }
+}
+
 /** The props not sent as they are. */
 const special: Set<string> = new Set<string>([
   "ref",
+  "canDrop",
   "tooltip",
   "dragPreview",
   "contentStyle",
@@ -718,6 +919,10 @@ function specialProp(node: ViewNode, name: string, value: any): boolean {
         setProp(node.id, name, shown);
       });
       return true;
+    case "canDrop":
+      if (typeof value !== "function") return false;
+      setFunctionProp(node.id, name, value, node);
+      return true;
     case "contentStyle":
     case "contentClass":
       if (node.tag !== "scroll") return false;
@@ -758,6 +963,10 @@ function platformProps(node: ViewNode, name: string, value: any): void {
  * call (`style={{ … }}`): never the one before, which is not kept for the
  * view's life to compare with. */
 export function bindProp(node: ViewNode, name: string, get: () => any, made?: boolean): void {
+  if (name === "value" && node.tag === "input") {
+    new InputText(node).follow(get);
+    return;
+  }
   if (made === true) {
     renderEffect((): void => prop(node, name, get()));
     return;
@@ -773,24 +982,137 @@ export function bindProp(node: ViewNode, name: string, get: () => any, made?: bo
   });
 }
 
+// ----- events -----
+
+/** The view, or the Rust component, whose event runs (0: none does). */
+let eventView = 0;
+
+/** Runs the handler `f` of an event of node `id`. */
+export function inEventOf(id: number, f: () => void): void {
+  const before = eventView;
+  eventView = id;
+  try {
+    f();
+  } finally {
+    eventView = before;
+  }
+}
+
+/** The closest of the node whose event runs and the nodes it is in that `is`
+ * accepts: its id (0: none). */
+export function closestToEvent(is: (id: number) => boolean): number {
+  let at: ViewNode | null = nodeOf(eventView) ?? null;
+  while (at !== null && !is(at.id)) at = at.parent;
+  return at === null ? 0 : at.id;
+}
+
+// ----- what the user types -----
+
+/** What gives an input (or a component with one inside) its text. */
+export interface Text {
+  text: Computation;
+  /** Gives it again. */
+  send: () => void;
+}
+
+/** What gives the inputs their `value`s, where the app binds them. */
+const texts: WeakMap<ViewNode, Text[]> = new WeakMap<ViewNode, Text[]>();
+/** The texts of a component's node, once the user typed into an input in it
+ * (`runtime/components.ts`). */
+let textsOf: ((node: ViewNode) => Text[]) | null = null;
+
+export function setTextsOf(find: (node: ViewNode) => Text[]): void {
+  textsOf = find;
+}
+
+/** The user typed into input `id`, or into one in the component there: from
+ * here on, its own handler first, a write of what its `value` reads, if it is
+ * bound, puts it back to that value, one that changes nothing too. */
+export function typed(id: number): void {
+  const node = nodeOf(id);
+  if (node === undefined) return;
+  const all = texts.get(node) ?? textsOf?.(node);
+  if (all !== undefined) for (const t of all) edited(t.text, t.send);
+}
+
+/** What gives input `node` its `value`: an effect of its own, as what the
+ * other props read has no part in the text. (An `undefined` never sent is
+ * left out, as in [`spread`].) */
+class InputText {
+  private node: ViewNode;
+  private text: Computation | null = null;
+  /** What it gave last. */
+  last: any = undefined;
+  constructor(node: ViewNode) {
+    this.node = node;
+    // (Found by its id when the user types, handlers or not.)
+    crossed(node);
+  }
+  /** The text is what `get` returns from now on. (A function's props are
+   * others on each call: the effect before went with the run that made it.) */
+  follow(get: () => any): void {
+    const before: any = this.last;
+    const old = this.text;
+    let text: Computation | null = null;
+    text = textEffect((): void => {
+      const value: any = get();
+      if (value === this.last) return;
+      this.last = value;
+      prop(this.node, "value", value);
+      if (text !== null) answered(text);
+    });
+    this.text = text;
+    const send = (): void => prop(this.node, "value", this.last);
+    texts.set(this.node, [{ text, send }]);
+    if (old !== null) rebound(old, text, send, this.last === before);
+  }
+}
+
+/** Whether `props`' own prop `name` is read by a getter. */
+function isGetter(props: any, name: string): boolean {
+  const own = Object.getOwnPropertyDescriptor(props, name);
+  return own !== undefined && own.get !== undefined;
+}
+
 export function spread(node: ViewNode, source: any, skip?: any): void {
+  const followed = typeof source !== "function";
+  const input = node.tag === "input";
+  const ownText = followed && input && isGetter(source, "value");
+  const text = input && !followed ? new InputText(node) : null;
+  const elements = new Elements(node);
   // The values sent, by prop: those that differ are, and those gone are
   // unset. (An `undefined` never sent is left out: a props object has every
   // property its type declares, which would reset and warn of each.)
   let sent: Map<string, any> = new Map<string, any>();
   renderEffect((): void => {
     const s: any = typeof source === "function" ? source() : source;
+    if (followed && s !== undefined && s !== null) followProps(s);
     const next: Map<string, any> = new Map<string, any>();
+    let given = false;
     for (const k in s) {
       if (k === "children") continue;
       if (skip !== undefined && skip !== null && skip[k] !== undefined) continue;
+      if (text !== null && k === "value") {
+        given = true;
+        text.follow((): any => s.value);
+        continue;
+      }
+      if (ownText && k === "value") continue;
+      // (Not one a function gives as a plain value: that is of this call of
+      // it, as the handlers beside it are.)
+      if (takesElement(k) && (elements.has(k) || isGetter(s, k))) {
+        elements.bind(k, (): any => (followed ? source : source())?.[k]);
+        continue;
+      }
       const value: any = s[k];
       if (value === undefined && !sent.has(k)) continue;
       next.set(k, value);
       if (sent.has(k) && sent.get(k) === value && !setAgain(k, value)) continue;
       prop(node, k, value);
     }
-    for (const k of sent.keys()) if (!next.has(k)) prop(node, k, undefined);
+    for (const k of sent.keys()) if (!next.has(k) && !elements.has(k)) prop(node, k, undefined);
+    if (text !== null && !given && text.last !== undefined) text.follow((): any => undefined);
     sent = next;
   });
+  if (ownText) new InputText(node).follow((): any => source.value);
 }

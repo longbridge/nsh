@@ -89,6 +89,7 @@ impl Script {
         fn set_lazy_rows(&self, lazy: bool);
         fn host_event(&self, name: &str, data: JsonValue);
         fn host_reply(&self, id: u64, result: Result<JsonValue, String>);
+        fn throw_module_fake(&self, id: u64, e: &nsh_core::element::Exception);
         fn animations_finished(&self, finished: &[nsh_core::animation::Finished]);
         fn take_ops(&self, out: &mut Vec<Op>, runs: &mut Vec<Range<usize>>);
         fn run_posted(&self);
@@ -112,6 +113,8 @@ impl Script {
         fn fetch_event(&self, id: RequestId, event: crate::FetchEvent);
         fn fetch_refused(&self, id: RequestId, message: &str, url: &str);
         fn collect_garbage(&self);
+        fn work_while_idle(&self) -> bool;
+        fn has_released(&self) -> bool;
         fn trim_memory(&self);
         fn take_auto_gcs(&self) -> (u32, Duration);
         fn keeps_garbage(&self) -> bool;
@@ -123,6 +126,7 @@ impl Script {
 
     #[cfg(not(target_arch = "wasm32"))]
     both! {
+        fn cut_off(&self) -> bool;
         fn install_extension_done(
             &self,
             request_id: u64,

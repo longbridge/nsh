@@ -73,24 +73,25 @@ function roundRect(
   h: CanvasNumber,
   radii?: CanvasNumber | CanvasNumber[],
 ): void {
-  const list: CanvasNumber[] = [];
+  if (r.closed) return;
+  let a: CanvasNumber = 0;
+  let b: CanvasNumber = 0;
+  let c: CanvasNumber = 0;
+  let d: CanvasNumber = 0;
   if (Array.isArray(radii)) {
     const all: CanvasNumber[] = radii;
-    for (let i = 0; i < all.length && i < 4; i++) list.push(all[i]);
+    const n = all.length;
+    if (n > 0) a = all[0] ?? 0;
+    b = n > 1 ? (all[1] ?? 0) : a;
+    c = n > 2 ? (all[2] ?? 0) : a;
+    d = n > 3 ? (all[3] ?? 0) : b;
   } else if (radii !== undefined) {
-    const one: CanvasNumber = radii;
-    list.push(one);
+    a = radii;
+    b = radii;
+    c = radii;
+    d = radii;
   }
-  const get = (i: number): CanvasNumber => {
-    const v: CanvasNumber | undefined = i < list.length ? list[i] : undefined;
-    return v === undefined ? 0 : v;
-  };
-  let corners: CanvasNumber[];
-  if (list.length >= 4) corners = [get(0), get(1), get(2), get(3)];
-  else if (list.length === 3) corners = [get(0), get(1), get(2), get(1)];
-  else if (list.length === 2) corners = [get(0), get(1), get(0), get(1)];
-  else corners = [get(0), get(0), get(0), get(0)];
-  record(r, [CV_ROUND_RECT, x, y, w, h, corners[0], corners[1], corners[2], corners[3]]);
+  r.recorded.push(CV_ROUND_RECT, x, y, w, h, a, b, c, d);
 }
 
 /**

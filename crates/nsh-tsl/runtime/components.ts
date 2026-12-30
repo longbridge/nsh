@@ -25,12 +25,15 @@ import {
 } from "native:nsh";
 import { AnimatedValue } from "nsh:animated";
 import { list } from "nsh:list";
-import { ViewNode, awaitReply, crossed, element, insert, insertBefore, nodeOf, prop, remove, renderRows, replies, spread } from "nsh:dom";
+import { Elements, Text, ViewNode, awaitReply, blobOf, crossed, element, followProps, inEventOf, insert, insertBefore, nodeOf, prop, remove, renderRows, replies, setTextsOf, spread, takesElement } from "nsh:dom";
 import {
   Cell,
+  Computation,
   Owner,
+  answered,
   batch,
   currentOwner,
+  dispose,
   flushWrites,
   guarded,
   memo,
@@ -39,19 +42,35 @@ import {
   renderEffect,
   root,
   runWithOwner,
+  textEffect,
   track,
   untracked,
   write,
 } from "nsh-reactive";
 
-const specs: Map<string, any> = new Map<string, any>();
+/** What a component written in Rust takes (`Specs::describe`). */
+interface Spec {
+  slots: string[];
+  items: any;
+  events: string[];
+  /** Its ref's methods: names, and whether they return promises. */
+  methods: any[];
+  children: boolean;
+  lazy: boolean;
+  /** The props that are values. */
+  keys: string[];
+  /** Of each of `keys`, whether it is the component's own (else a view's). */
+  own: boolean[];
+}
 
-function specOf(name: string): any {
+const specs: Map<string, Spec> = new Map<string, Spec>();
+
+function specOf(name: string): Spec {
   let spec = specs.get(name);
   if (spec === undefined) {
     const text = componentSpec(name);
     if (text === "") throw new Error(`no component ${name}`);
-    spec = JSON.parse(text);
+    spec = JSON.parse<Spec>(text);
     specs.set(name, spec);
   }
   return spec;
@@ -104,29 +123,175 @@ class Rendered {
   }
 }
 
+/** What a component with lazy children does: nothing of them is shown, they
+ * are, or they are on their way out. */
+const GONE = 0;
+const SHOWN = 1;
+const CLOSING = 2;
+/** The event a popup reports as the user opens or closes it. */
+const OPEN_CHANGE = "openChange";
+
 /** What the core's events of a component need. */
 class ComponentHost {
   node: ViewNode;
+  name: string;
+  spec: Spec;
   props: any;
+  /** The values of `spec.keys` sent last. */
+  sent: any[] = [];
+  /** What gives it its texts, by the index of their keys, once the user typed
+   * into an input in it. */
+  texts: Map<number, Text> | null = null;
   /** What it was made under: its handlers' failures go to the error
    * boundary there, and what its render functions make sees its context. */
   owner: Owner | null = currentOwner();
   /** What its render functions rendered, by slot (prop U+001F key). */
   renders: Map<string, Rendered> = new Map<string, Rendered>();
-  /** Whether the core places its lazy children. */
-  children: Cell<boolean> | null = null;
-  constructor(node: ViewNode, props: any) {
+  /** Whether the core places its lazy children: `GONE`, `SHOWN` or
+   * `CLOSING`. */
+  children: Cell<number> | null = null;
+  constructor(node: ViewNode, name: string, spec: Spec, props: any) {
     this.node = node;
+    this.name = name;
+    this.spec = spec;
     this.props = props;
   }
 
   listens(name: string): boolean {
+    if (this.children !== null && name === OPEN_CHANGE) return true;
     return typeof this.props[handlerName(name)] === "function";
   }
 
   event(name: string, data: any): void {
-    const handler: any = this.props[handlerName(name)];
-    if (typeof handler === "function") handler(data);
+    // Its lazy children hear that it closed before the app, which may clear
+    // what they read, and that it opened after it, which may set that.
+    const children = name === OPEN_CHANGE ? this.children : null;
+    const open: any = children === null ? undefined : data?.open;
+    if (open === false) this.opened(false);
+    try {
+      const handler: any = this.props[handlerName(name)];
+      if (typeof handler === "function") handler(data);
+    } finally {
+      if (open === true) this.opened(true);
+    }
+  }
+
+  /** The component said that it is open, or not, while its children are
+   * there. */
+  private opened(open: boolean): void {
+    const children = this.children;
+    if (children !== null && children.value !== GONE) write<number>(children, open ? SHOWN : CLOSING);
+  }
+
+  /** Whether it is closed already, on its way out: by its `open` when the app
+   * gives one, else by the last `openChange` it reported. */
+  private closing(children: Cell<number>): boolean {
+    const open: any = this.props.open;
+    if (open !== undefined && open !== null) return !open;
+    track(children);
+    return children.value === CLOSING;
+  }
+
+  /** What it shows as its lazy children: `props.children` while they are
+   * shown, read again when what the expression reads changes, but not while
+   * it closes: `user.set(null)` closes `<Sheet open={user() !==
+   * null}>{card(user()!)}</Sheet>`, whose child has no user to show then. The
+   * child stays as it is until the component is gone, or is read again when it
+   * opens again before. */
+  lazyChildren(children: Cell<number>): () => any {
+    const when = memo<boolean>(
+      (): boolean => {
+        track(children);
+        return children.value !== GONE;
+      },
+      null,
+      false,
+    );
+    // What the children were made under. Not the memo's own: a run of the
+    // memo would dispose them before it knows that they stay.
+    let made: Owner | null = null;
+    const release = (): void => {
+      const o = made;
+      made = null;
+      if (o !== null) dispose(o);
+    };
+    onCleanup(release);
+    return memo<any>(
+      (last: any): any => {
+        if (!when()) {
+          release();
+          return undefined;
+        }
+        // (Untracked: opening again reads children that stayed as they are
+        // only when something they read changed meanwhile. Then something
+        // did: tracked, so that opening again runs this again.)
+        if (made !== null && untracked<boolean>((): boolean => this.closing(children))) {
+          this.closing(children);
+          return last;
+        }
+        release();
+        const o = new Owner(currentOwner());
+        try {
+          const shown: any = runWithOwner<any>(o, (): any => this.props.children);
+          made = o;
+          return shown;
+        } catch (e) {
+          dispose(o);
+          throw e;
+        }
+      },
+      null,
+      false,
+    );
+  }
+
+  /** Sends the value of prop `i` of `spec.keys`. */
+  send(i: number, value: any): void {
+    const key = this.spec.keys[i];
+    if (this.spec.own[i]) setRustProp(this.node.id, this.name, key, value, this.node);
+    else if (value !== undefined || i < this.sent.length) prop(this.node, key, value);
+  }
+
+  /** The user typed into an input in it: from here on, a write of what a text
+   * or a number the app gives it reads gives it to the component again. One
+   * effect reads all the props and cannot tell which of them a write was for,
+   * so each of these gets an effect of its own, the first time the user types
+   * with it given: a component no one types into has none. */
+  typed(): Text[] {
+    let texts = this.texts;
+    if (texts === null) {
+      texts = new Map<number, Text>();
+      this.texts = texts;
+    }
+    for (let i = 0; i < this.sent.length; i++) {
+      const kind = typeof this.sent[i];
+      if (!this.spec.own[i] || (kind !== "string" && kind !== "number") || texts.has(i)) continue;
+      texts.set(i, this.textOf(i));
+    }
+    return [...texts.values()];
+  }
+
+  private textOf(i: number): Text {
+    const key = this.spec.keys[i];
+    let last: any = undefined;
+    let text: Computation | null = null;
+    // (It gives nothing: the effect of all the props does.)
+    text = runWithOwner<Computation>(this.owner, (): Computation =>
+      textEffect((): void => {
+        const value: any = this.props[key];
+        if (value !== last && text !== null) answered(text);
+        last = value;
+      }),
+    );
+    const send = (): void => {
+      beginProps();
+      try {
+        this.send(i, last);
+      } finally {
+        endProps();
+      }
+    };
+    return { text, send };
   }
 
   /** Renders `value` for `slot` with `given`, a function the component
@@ -242,7 +407,7 @@ setEventListener(
     return host !== undefined && host.listens(name);
   },
   (id: number, name: string, data: any): void => {
-    onHost(id, (host: ComponentHost): void => host.event(name, data));
+    onHost(id, (host: ComponentHost): void => inEventOf(id, (): void => host.event(name, data)));
   },
 );
 
@@ -258,10 +423,12 @@ setRenderListeners(
   (id: number, placed: boolean): void => {
     onHost(id, (host: ComponentHost): void => {
       const children = host.children;
-      if (children !== null) write<boolean>(children, placed);
+      if (children !== null) write<number>(children, placed ? SHOWN : GONE);
     });
   },
 );
+
+setTextsOf((node: ViewNode): Text[] => componentHosts.get(node)?.typed() ?? []);
 
 // The rows of `<Each>`s the core asks for.
 setRowsListener((ids: number[]): void => batch((): void => renderRows(ids)));
@@ -301,13 +468,14 @@ function itemsOf(props: any, slot: string): ViewNode {
 }
 
 export function rustComponent(name: string, props: any, makeRef?: (node: ViewNode) => unknown): ViewNode {
-  const spec: any = specOf(name);
+  const spec = specOf(name);
+  const given: Set<string> = new Set<string>(Object.keys(props));
   const node = element("view");
   prop(node, "component", name);
   let anchor: ViewNode | undefined = undefined;
-  const slots: string[] = spec.slots;
+  const slots = spec.slots;
   for (const slot of slots) {
-    if (!hasProp(props, slot)) continue;
+    if (!given.has(slot)) continue;
     const holder = element("view");
     prop(holder, "componentSlot", slot);
     insert(holder, memo<any>((): any => props[slot], null, true));
@@ -319,20 +487,20 @@ export function rustComponent(name: string, props: any, makeRef?: (node: ViewNod
     insertBefore(node, holder, null);
     if (anchor === undefined) anchor = holder;
   }
-  const events: string[] = spec.events;
+  const events = spec.events;
   let handles = false;
   for (const e of events) {
-    if (hasProp(props, handlerName(e))) handles = true;
+    if (given.has(handlerName(e))) handles = true;
   }
   // (The core tells other Rust components too that the app listens.)
   if (handles) setListened(node.id, true);
-  const takesChildren: boolean = spec.children && hasProp(props, "children");
+  const takesChildren: boolean = spec.children && given.has("children");
   const lazy: boolean = spec.lazy && takesChildren;
   // (Any may be asked to render: with a function in a prop's data, a table
   // column's `renderCell`, or one an object it is given holds, the node
   // views of an editor.)
-  const host = new ComponentHost(node, props);
-  if (lazy) host.children = new Cell<boolean>(false, null, false);
+  const host = new ComponentHost(node, name, spec, props);
+  if (lazy) host.children = new Cell<number>(GONE, null, false);
   componentHosts.set(node, host);
   crossed(node);
   onCleanup((): void => {
@@ -341,28 +509,35 @@ export function rustComponent(name: string, props: any, makeRef?: (node: ViewNod
     if (handles) setListened(node.id, false);
   });
   // One effect reads every prop and sends those that changed.
-  const keys: any[] = spec.keys;
-  const prev: any[] = [];
+  const keys = spec.keys;
+  const own = spec.own;
+  const prev = host.sent;
+  const elements = new Elements(node);
   renderEffect((): void => {
     // (What one update writes, the component sees at once.)
     // (A prop whose conversion fails holds back no other: its error comes
     // after them.)
+    followProps(props);
     let failed: Error | undefined = undefined;
     beginProps();
     try {
       for (let i = 0; i < keys.length; i++) {
-        const key: string = keys[i][0];
-        const decoded: boolean = keys[i][1];
+        const key = keys[i];
+        if (!own[i] && takesElement(key)) {
+          if (given.has(key) || hasProp(props, key)) elements.bind(key, (): any => props[key]);
+          prev[i] = undefined;
+          continue;
+        }
         const value: any = props[key];
         if (i < prev.length && prev[i] === value) continue;
-        if (decoded) {
+        if (own[i]) {
           try {
-            setRustProp(node.id, name, key, value);
+            host.send(i, value);
           } catch (e) {
             failed ??= e;
           }
-        } else if (value !== undefined || i < prev.length) {
-          prop(node, key, value);
+        } else {
+          host.send(i, value);
         }
         prev[i] = value;
       }
@@ -387,18 +562,7 @@ export function rustComponent(name: string, props: any, makeRef?: (node: ViewNod
     // (A memo: it runs again only when what the children's expression reads
     // changes, not each time what they show does.)
     const placed = host.children;
-    const children = memo<any>(
-      (): any => {
-        if (placed !== null) {
-          track(placed);
-          if (!placed.value) return undefined;
-        }
-        return props.children;
-      },
-      null,
-      true,
-    );
-    insert(node, children, anchor);
+    insert(node, placed === null ? memo<any>((): any => props.children, null, true) : host.lazyChildren(placed), anchor);
   }
   return node;
 }
@@ -524,15 +688,6 @@ function invoke(v: any, name: string, args: any[]): any {
   }
 }
 
-/** A `Blob` or `File` of the bytes Rust holds. */
-type Blobs = (handle: number, size: number, type: string, name: string | null, lastModified: number) => any;
-let blobs: Blobs | undefined;
-/** `make` makes the files Rust gives (`nsh:fetch`'s, in apps that say they
- * use them; others see what is known of one). */
-export function setBlobs(make: Blobs): void {
-  blobs = make;
-}
-
 setMakers({
   bytes: (): any => new Uint8Array(__adoptBytes(takeBytes())),
   date: (ms: number): any => new Date(ms),
@@ -572,7 +727,7 @@ setMakers({
     return make(id);
   },
   blob: (handle: number, type: string, size: number, name: string | null, lastModified: number): any =>
-    blobs?.(handle, size, type, name, lastModified) ?? { size, type, name, lastModified },
+    blobOf(handle, size, type, name, lastModified),
   crossed: (node: any): void => crossed(node),
   node: (id: number): any => nodeOf(id) ?? null,
   animated: (id: number, kept: number): any => AnimatedValue.wrap(id, new HeldValue("kept", kept)),
@@ -593,6 +748,10 @@ setMakers({
       (e: any): void => settled(id, false, e),
     );
   },
+  then: (p: any): any => {
+    const promise: Promise<any> = p;
+    return (done: any, failed: any): any => promise.then(done, failed);
+  },
   handled: (p: any): void => {
     const promise: Promise<any> = p;
     promise.catch((): void => {});
@@ -610,7 +769,9 @@ setReplyListener((call: number, ok: boolean, value: any): void => {
 /** A promise of the core's answer to the call `run` makes. */
 export function later<R>(run: () => any): Promise<R> {
   try {
-    const call: number = run();
+    const call: any = run();
+    // (A test's stand-in for it, in an array: `src/calls.rs`' `stand_in`.)
+    if (typeof call !== "number") return Promise.resolve(call[0]);
     return awaitReply<R>(call);
   } catch (e) {
     return Promise.reject(e);

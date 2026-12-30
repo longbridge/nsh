@@ -180,7 +180,7 @@ impl Js<'_> {
     }
 
     /// [`PropValue::to_json`] of a value nested up to `left` deep.
-    pub(crate) fn json_within(&self, left: u32) -> Value {
+    fn json_within(&self, left: u32) -> Value {
         if left == 0 {
             refuse(HostError::range_error("nsh: a value is nested too deeply"));
             return Value::Null;
@@ -263,7 +263,11 @@ impl<'a> HostInput for Js<'a> {
     type List = JsList<'a>;
 
     fn is_nullish(&self) -> bool {
-        matches!(self.kind(), Kind::Null)
+        // (`Infinity` is a number here, as in nsh-js; a style's is none.)
+        matches!(
+            self.0.view(),
+            ValueView::Undefined | ValueView::Null | ValueView::Other
+        )
     }
     fn is_object(&self) -> bool {
         matches!(self.kind(), Kind::List | Kind::Object)
@@ -275,7 +279,10 @@ impl<'a> HostInput for Js<'a> {
         }
     }
     fn as_number(&self) -> Option<f64> {
-        self.number()
+        match self.0.view() {
+            ValueView::Number(n) => Some(n),
+            _ => None,
+        }
     }
     fn as_string(&self) -> Option<String> {
         match self.kind() {
@@ -296,7 +303,7 @@ impl<'a> HostInput for Js<'a> {
     }
     fn truthy(&self) -> bool {
         match self.kind() {
-            Kind::Null => false,
+            Kind::Null => self.as_number().is_some_and(|n| !n.is_nan()),
             Kind::Bool(b) => b,
             Kind::Number(n) => n != 0.0,
             Kind::Str(s) => !s.is_empty(),

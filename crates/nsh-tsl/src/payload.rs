@@ -5,7 +5,7 @@
 //! hold, the closest JSON is noted `(not JSON: …)`.
 
 use nsh_core::{
-    EventKind, EventPayload, PayloadValue, TouchPhase,
+    EventKind, EventPayload, ImageData, PayloadValue, TouchPhase,
     geometry::{Bounds, Point, Points, Size},
     keymap::Modifiers,
 };
@@ -164,9 +164,18 @@ pub(crate) fn payload_json(payload: &EventPayload) -> Option<Value> {
             // file promises).
             obj.insert("files".into(), json!([]));
             obj.insert("links".into(), json!([]));
-            if let EventPayload::FileDropAt { page_position, .. } = payload {
-                obj.insert("pagePosition".into(), point_object(*page_position));
-            }
+            let modifiers = match payload {
+                EventPayload::FileDropAt {
+                    page_position,
+                    modifiers,
+                    ..
+                } => {
+                    obj.insert("pagePosition".into(), point_object(*page_position));
+                    *modifiers
+                }
+                _ => Default::default(),
+            };
+            obj.insert("modifiers".into(), modifiers_object(&modifiers));
         }
         // `PickedFile`s: each read one's `File` holds the dropped bytes.
         EventPayload::FileContents(drop) => {
@@ -194,7 +203,7 @@ pub(crate) fn payload_json(payload: &EventPayload) -> Option<Value> {
                             .map_or_else(now_ms, |d| d.as_millis() as f64);
                         entry.insert(
                             "file".into(),
-                            file_object(&file.name, &file.mime, file.data.bytes(), modified),
+                            file_object(&file.name, &file.mime, file.data.bytes().len(), modified),
                         );
                         entry.insert("status".into(), json!("read"));
                     }
@@ -208,6 +217,7 @@ pub(crate) fn payload_json(payload: &EventPayload) -> Option<Value> {
             if let Some(at) = drop.page_position {
                 obj.insert("pagePosition".into(), point_object(at));
             }
+            obj.insert("modifiers".into(), modifiers_object(&drop.modifiers));
         }
         EventPayload::TextDrop(drop) => {
             obj.insert("text".into(), json!(drop.text));
@@ -221,7 +231,7 @@ pub(crate) fn payload_json(payload: &EventPayload) -> Option<Value> {
             let files: Vec<Value> = paste
                 .files
                 .iter()
-                .map(|file| file_object(&file.name, &file.mime, &file.data, now_ms()))
+                .map(|file| file_object(&file.name, &file.mime, file.data.len(), now_ms()))
                 .collect();
             obj.insert("files".into(), Value::Array(files));
             let too_large: Vec<Value> = paste
@@ -473,17 +483,29 @@ fn map_object(fields: &[(&'static str, PayloadValue)]) -> Value {
     Value::Object(obj)
 }
 
-/// A dropped or pasted file. (not JSON: nsh-js makes a `File` over the
-/// bytes; here its fields, `lastModified` included, with the bytes as an
-/// array of numbers.)
-fn file_object(name: &str, mime: &str, bytes: &[u8], last_modified: f64) -> Value {
+/// What is known of a dropped or pasted file of `size` bytes: the runtime
+/// makes a `File` of it, over the bytes [`files`] gives in this order.
+fn file_object(name: &str, mime: &str, size: usize, last_modified: f64) -> Value {
     json!({
         "name": name,
         "type": mime,
-        "size": bytes.len() as f64,
+        "size": size as f64,
         "lastModified": last_modified,
-        "bytes": bytes,
     })
+}
+
+/// The bytes of the files `payload` brings, in the order its value has them.
+pub(crate) fn files(payload: &EventPayload) -> Vec<ImageData> {
+    match payload {
+        EventPayload::Paste(paste) => (paste.files.iter())
+            .map(|file| file.data.clone().into())
+            .collect(),
+        EventPayload::FileContents(drop) => (drop.files.iter())
+            .filter(|file| file.status != nsh_core::picker::PickedStatus::TooLarge)
+            .map(|file| file.data.clone())
+            .collect(),
+        _ => Vec::new(),
+    }
 }
 
 /// Milliseconds since the Unix epoch, as a `File`'s default `lastModified`.

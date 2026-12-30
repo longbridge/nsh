@@ -22,11 +22,12 @@ use nsh_core::{
     ImageData, JsonValue, NodeId, Op, StylePatch,
     animation::AnimationOp,
     element::{
-        CallbackHandle, ClassInstance, Exception, JsCall, JsClass, JsHost, JsIn, JsKind, JsRaw,
-        Locals, Posts, PropError, RustCall, RustOp, System, TaskStart, Thrown,
+        CallbackHandle, ClassInstance, Exception, JsCall, JsClass, JsHost, JsIn, JsKind,
+        JsPrimitive, JsRaw, Locals, Posts, PropError, RowField, RustCall, RustOp, SharedString,
+        System, TaskStart, Thrown,
     },
 };
-use ts_lite::{AnyValue, GcRef as _, HostCx, HostError, Root, TsValue as _, ValueView};
+use ts_lite::{AnyValue, GcRef as _, HostCx, HostError, Root, RootOf, TsValue as _, ValueView};
 
 use crate::{
     Shared,
@@ -199,7 +200,7 @@ impl Bridge {
         }
     }
 
-    fn next_id(&self) -> u64 {
+    pub(crate) fn next_id(&self) -> u64 {
         self.last_id.set(self.last_id.get() + 1);
         self.last_id.get()
     }
@@ -224,15 +225,33 @@ impl Bridge {
         })
     }
 
-    /// Function `f`, kept for Rust to call.
-    pub(crate) fn callback(
+    /// Function `f` of a prop of view `view` (its object), kept for Rust to
+    /// call while the view lives: a function that reaches the view goes with
+    /// it (as nsh-js's `new_view_callback`).
+    pub(crate) fn view_callback(
         self: &Rc<Self>,
         cx: &mut HostCx<'_>,
+        view: &AnyValue,
         f: &AnyValue,
     ) -> Rc<dyn CallbackHandle> {
         Rc::new(Kept {
-            root: Root::new(cx, f),
+            keep: Keep::of(cx, view, f),
             bridge: Rc::downgrade(self),
+        })
+    }
+
+    /// [`Bridge::host`] for a prop of view `view`: the functions in it live
+    /// as long as the view ([`Bridge::view_callback`]).
+    pub(crate) fn host_of_view<R>(
+        self: &Rc<Self>,
+        cx: &mut HostCx<'_>,
+        view: AnyValue,
+        f: impl FnOnce(&ValueHost) -> R,
+    ) -> R {
+        cx.as_current(|| {
+            let mut host = ValueHost::new(self);
+            host.view = Some(view);
+            f(&host)
         })
     }
 
@@ -422,9 +441,11 @@ impl Bridge {
         let function = (callback.as_ref() as &dyn Any)
             .downcast_ref::<Kept>()
             .filter(|kept| kept.of(self))
-            .map(|kept| kept.root.get());
+            .and_then(|kept| kept.keep.get());
         let Some(function) = function else {
-            call.reply(Err("the function belongs to another VM".to_owned().into()));
+            call.reply(Err("the function is gone or belongs to another VM"
+                .to_owned()
+                .into()));
             return;
         };
         let host = ValueHost::new(self);
@@ -522,6 +543,41 @@ impl Bridge {
         self.make("error", &args)
             .unwrap_or_else(|_| cx(|cx| AnyValue::string(cx, message)))
     }
+
+    /// The error `e` was where the test's function threw it: its class,
+    /// message and properties. (What was no `Error` becomes one.)
+    pub(crate) fn thrown_error(&self, e: &nsh_core::element::Exception) -> AnyValue {
+        let fields = e.thrown.as_ref().and_then(JsonValue::as_object);
+        let name = fields
+            .and_then(|f| f.get("name"))
+            .and_then(JsonValue::as_str);
+        let class = name
+            .filter(|name| matches!(*name, "TypeError" | "RangeError"))
+            .unwrap_or("Error");
+        let own = |key: &str| key != "message" && !(key == "name" && name == Some(class));
+        let args = cx(|cx| {
+            let fields = fields.into_iter().flatten();
+            let fields = fields.filter(|(k, _)| own(k)).map(|(k, v)| (k.as_str(), v));
+            [
+                AnyValue::string(cx, class),
+                AnyValue::string(cx, &e.message),
+                json_object(cx, fields),
+            ]
+        });
+        self.make("error", &args)
+            .unwrap_or_else(|_| cx(|cx| AnyValue::string(cx, &e.message)))
+    }
+}
+
+/// `v` as a primitive.
+fn primitive(v: &ts_lite::ValueRef<'_>) -> JsPrimitive {
+    match v.view() {
+        ValueView::Bool(b) => JsPrimitive::Bool(b),
+        ValueView::Number(n) => JsPrimitive::Number(n),
+        ValueView::Str(s) => JsPrimitive::String(s.into_owned()),
+        ValueView::Object => v.date().map_or(JsPrimitive::Other, JsPrimitive::Date),
+        _ => JsPrimitive::Other,
+    }
 }
 
 /// Whether `v` is a promise.
@@ -582,8 +638,29 @@ fn json_object<'a>(
 /// A TypeScript value Rust keeps: a function it calls, or any value it
 /// hands back later.
 struct Kept {
-    root: Root<AnyValue>,
+    keep: Keep,
     bridge: Weak<Bridge>,
+}
+
+/// How long Rust keeps a value.
+enum Keep {
+    Always(Root<AnyValue>),
+    /// While its view lives.
+    OfView(RootOf<AnyValue>),
+}
+
+impl Keep {
+    /// `v` while `view` lives.
+    fn of(cx: &mut HostCx<'_>, view: &AnyValue, v: &AnyValue) -> Self {
+        RootOf::new(cx, view, v).map_or_else(|_| Self::Always(Root::new(cx, v)), Self::OfView)
+    }
+
+    fn get(&self) -> Option<AnyValue> {
+        match self {
+            Self::Always(root) => Some(root.get()),
+            Self::OfView(root) => root.get(),
+        }
+    }
 }
 
 impl Kept {
@@ -595,8 +672,10 @@ impl Kept {
 
 impl CallbackHandle for Kept {
     fn value(&self, host: &dyn JsHost) -> Option<JsRaw> {
-        host.owns_retained(self)
-            .then(|| JsRaw([self.root.get().raw(), 0]))
+        if !host.owns_retained(self) {
+            return None;
+        }
+        Some(JsRaw([self.keep.get()?.raw(), 0]))
     }
 
     fn call_now(&self, call: JsCall) {
@@ -637,6 +716,8 @@ pub(crate) struct ValueHost {
     /// The call's arguments (an array).
     args: AnyValue,
     this: AnyValue,
+    /// The view whose prop it reads ([`Bridge::host_of_view`]).
+    view: Option<AnyValue>,
     /// The length of [`Bridge::made`] before the host's.
     mark: usize,
     /// What reading a value threw (a getter): the call rethrows it.
@@ -656,6 +737,7 @@ impl ValueHost {
             bridge: bridge.clone(),
             args: AnyValue::UNDEFINED,
             this: AnyValue::UNDEFINED,
+            view: None,
             mark: bridge.made.borrow().len(),
             pending: RefCell::default(),
         }
@@ -688,6 +770,11 @@ impl ValueHost {
         // (Reading a data property runs nothing.)
         if let Some(found) = cx(|cx| v.field(cx, key)) {
             return Ok(found);
+        }
+        // (An app that calls no `then` of its own is compiled without the
+        // method as a value: what looks for one is told of it.)
+        if key == "then" && is_promise(v) {
+            return self.bridge.make("then", &[v]);
         }
         self.bridge
             .running(|cx| v.get(cx, key))
@@ -874,6 +961,87 @@ impl JsHost for ValueHost {
         Ok(cx(|cx| value(v).keys(cx)))
     }
 
+    fn primitives(&self, v: JsRaw) -> Result<Option<Vec<JsPrimitive>>, PropError> {
+        Ok(cx(|cx| {
+            let v = value(v);
+            let v = v.read(cx);
+            (v.view() == ValueView::Array).then(|| {
+                (0..v.len())
+                    .map(|i| {
+                        v.item(i)
+                            .map_or(JsPrimitive::Other, |item| primitive(&item))
+                    })
+                    .collect()
+            })
+        }))
+    }
+
+    fn row_fields(
+        &self,
+        v: JsRaw,
+        len: usize,
+        keys: &mut Vec<SharedString>,
+        visit: &mut dyn FnMut(usize, usize, RowField<'_>),
+    ) -> Result<(), PropError> {
+        let key_of = |keys: &mut Vec<SharedString>, name: &str| {
+            keys.iter().position(|k| **k == *name).unwrap_or_else(|| {
+                keys.push(SharedString::from(name.to_owned()));
+                keys.len() - 1
+            })
+        };
+        // The keys of the fields of the row before: most rows have the same.
+        let mut shape: Vec<usize> = Vec::new();
+        for i in 0..len {
+            // In place, unless getters are to run.
+            let whole = cx(|cx| {
+                let Some(row) = value(v).read(cx).item(i) else {
+                    return true;
+                };
+                if row.view() != ValueView::Object {
+                    return true;
+                }
+                if row.has_accessors() {
+                    return false;
+                }
+                let mut at = 0;
+                row.each_field(|name, field| {
+                    let key = match shape.get(at) {
+                        Some(&key) if *keys[key] == *name => key,
+                        _ => {
+                            let key = key_of(keys, name);
+                            shape.truncate(at);
+                            shape.push(key);
+                            key
+                        }
+                    };
+                    at += 1;
+                    match field.view() {
+                        ValueView::Number(n) => visit(i, key, RowField::Number(n)),
+                        ValueView::Str(text) => visit(i, key, RowField::String(&text)),
+                        _ => {}
+                    }
+                });
+                true
+            });
+            if whole {
+                continue;
+            }
+            let row = self.index(v, i)?;
+            for name in self.keys(row)? {
+                let field = self.field(row, &name)?;
+                let key = key_of(keys, &name);
+                if let Some(n) = self.number(field) {
+                    visit(i, key, RowField::Number(n));
+                } else if self.kind(field) == JsKind::String
+                    && let Some(text) = self.string(field)
+                {
+                    visit(i, key, RowField::String(&text));
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn date(&self, v: JsRaw) -> Option<f64> {
         cx(|cx| value(v).read(cx).date())
     }
@@ -1031,7 +1199,10 @@ impl JsHost for ValueHost {
             let _ = self.bridge.make("handled", &[value(v)]);
         }
         Some(Rc::new(Kept {
-            root: cx(|cx| Root::new(cx, &value(v))),
+            keep: cx(|cx| match &self.view {
+                Some(view) => Keep::of(cx, view, &value(v)),
+                None => Keep::Always(Root::new(cx, &value(v))),
+            }),
             bridge: Rc::downgrade(&self.bridge),
         }))
     }

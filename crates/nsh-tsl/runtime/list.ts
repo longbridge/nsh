@@ -18,7 +18,7 @@ import {
   untracked,
   write,
 } from "nsh-reactive";
-import { ViewNode, element, insert, insertBefore, prop, remove, setHandler, slotContent } from "nsh:dom";
+import { Elements, ViewNode, element, insert, insertBefore, prop, remove, setHandler, slotContent, takesElement } from "nsh:dom";
 import type { JSX } from "nsh:types";
 import type { ListProps, ListSlot, ReadonlyListSource, ViewToken } from "nsh:decl.d.ts";
 
@@ -294,13 +294,15 @@ class VirtualList<T> implements BoundList {
       sent.set(name, value);
       prop(this.node, name, value);
     };
+    const elements = new Elements(this.node);
     renderEffect((): void => {
       const props: any = this.props;
       send("viewport", props.viewport);
       for (const [name, value] of DEFAULTS) send(name, props[name] ?? value);
       for (const name in props) {
         if (OWN.has(name) || DEFAULTS.some((d: [string, number]): boolean => d[0] === name)) continue;
-        send(name, props[name]);
+        if (takesElement(name)) elements.bind(name, (): any => props[name]);
+        else send(name, props[name]);
       }
     });
   }

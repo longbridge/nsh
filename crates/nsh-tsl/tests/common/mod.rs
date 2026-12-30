@@ -27,6 +27,9 @@ impl Tree {
 
     pub(crate) fn follow(&mut self, op: &Op) {
         match *op {
+            Op::CreateTemplate { id, ref template } => {
+                assert!(template.for_each_op(id, |op| self.apply(op)));
+            }
             Op::Create { id, .. } => assert!(self.alive.insert(id)),
             Op::CreateText { id, ref text } => {
                 assert!(self.alive.insert(id));
@@ -111,6 +114,22 @@ impl Tree {
         self.words(id, &mut words);
         words.concat()
     }
+}
+
+/// The ops `app` has made, with those templates stand for in their place.
+pub(crate) fn take(app: &mut nsh_tsl::App) -> Vec<Op> {
+    let mut sent = Vec::new();
+    app.take_ops(&mut sent);
+    let mut ops = Vec::new();
+    for op in sent {
+        match op {
+            Op::CreateTemplate { id, template } => {
+                assert!(template.for_each_op(id, |op| ops.push(op)));
+            }
+            op => ops.push(op),
+        }
+    }
+    ops
 }
 
 /// Event `name` of a Rust component, without data.

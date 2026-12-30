@@ -3,8 +3,11 @@
 
 use nsh_core::{
     Op,
-    element::{JsEvent, RustCall},
+    element::{
+        JsEvent, JsHost, JsIn, JsOwned, JsValue, PropError, Registry, Rows, RustCall, TsTypes,
+    },
     platform::Environment,
+    prelude::*,
 };
 
 fn take(app: &mut nsh_tsl::App) -> Vec<Op> {
@@ -63,4 +66,66 @@ fn sync_calls_ops_and_answers() {
         result: Err(nsh_core::element::Thrown::Type("no actions".into())),
     });
     assert_eq!(texts(&take(&mut app)), ["TypeError"]);
+}
+
+/// The rows a chart is given (whose own type is a component's `T[]`).
+pub struct Given(Rows);
+
+impl JsValue for Given {
+    fn ts_type(_: &mut TsTypes) -> String {
+        "any".into()
+    }
+    fn from_js(value: JsIn<'_>) -> Result<Self, PropError> {
+        Rows::from_js(value).map(Given)
+    }
+    fn to_js<'a>(&self, host: &'a dyn JsHost) -> Result<JsOwned<'a>, PropError> {
+        self.0.to_js(host)
+    }
+}
+
+/// What a chart reads of rows.
+#[module]
+pub struct Table;
+
+#[module]
+impl Table {
+    /// The columns of `rows` (its numbers, as its keys come first).
+    pub fn columns(rows: Given) -> String {
+        let rows = rows.0;
+        let columns = rows
+            .keys()
+            .map(|k| format!("{k}:{:?}", rows.column(k).unwrap()));
+        columns.collect::<Vec<_>>().join(" ")
+    }
+}
+
+/// Rows of one shape and of others, with getters, made one property at a
+/// time, and no objects at all.
+#[test]
+fn rows_are_read_by_their_keys() {
+    let source = r#"
+import { mount, Text } from "nsh";
+import { Table } from "test/table";
+interface Row { a: number; b: string; c?: number }
+const rows: Row[] = [{ a: 1, b: "x", c: 2 }, { a: 3, b: "y" }, { c: 5, a: 4, b: "z" }];
+let runs = 0;
+const live = [{ a: 1 }, { a: 2, get twice() { runs++; return this.a * 2; } }];
+const made: any = {};
+made.a = 7;
+made.d = 8;
+made.b = null;
+const mixed: any[] = [made, 5, null, [1], { a: 9 }];
+mount(() => <Text>{`${Table.columns(rows)}|${Table.columns(live)} ${runs}|${Table.columns(mixed)}`}</Text>);
+"#;
+    let mut ui = Registry::ui_set("test/table");
+    ui.module::<Table>();
+    let app = nsh_tsl::App::start_with("Rows.tsx", source, &[ui], &Environment::default());
+    let mut app = app.unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        texts(&take(&mut app)),
+        [
+            "a:[1.0, 3.0, 4.0] c:[2.0, NaN, 5.0]|a:[1.0, 2.0] twice:[NaN, 4.0] 1|\
+             a:[7.0, NaN, NaN, NaN, 9.0] d:[8.0, NaN, NaN, NaN, NaN]"
+        ]
+    );
 }

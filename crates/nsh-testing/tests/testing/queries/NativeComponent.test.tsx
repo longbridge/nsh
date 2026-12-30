@@ -9,7 +9,7 @@ test("a native component's name and last props are read, and its events emitted"
   expect(app.nativeProps("id:missing")).toBeNull();
   await app.nativeEvent("id:wifi", "change", { checked: true });
   expect(app.shows("text:on")).toBe(true);
-  expect(app.nativeProps("id:wifi")!.props.checked).toBe(true);
+  expect((app.nativeProps("id:wifi")!.props as { checked: boolean }).checked).toBe(true);
   expect(app.nativeCommands("id:wifi")).toEqual([{ name: "ack", args: { checked: true } }]);
   await app.press("Untitle");
   expect(app.nativeProps("id:wifi")!.props).toEqual({ checked: true });

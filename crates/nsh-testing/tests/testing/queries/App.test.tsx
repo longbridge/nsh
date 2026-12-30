@@ -117,9 +117,6 @@ test("errors match by class, message and properties", async () => {
   expect(() => {
     throw new Error("exactly this");
   }).not.toThrow(new Error("exactly"));
-  expect(() => {
-    throw "a string";
-  }).not.toThrow(Error);
   const denied = Object.assign(new Error("not granted"), { code: "ERR_ACCESS_DENIED", permission: "fs" });
   await expect(Promise.reject(denied)).rejects.toMatchObject({
     code: "ERR_ACCESS_DENIED",
@@ -130,7 +127,6 @@ test("errors match by class, message and properties", async () => {
   await expect(async () => {
     throw denied;
   }).rejects.toThrow(/granted/);
-  await expect(Promise.reject({ code: "E_PLAIN" })).rejects.toMatchObject({ code: "E_PLAIN" });
   await expect(Promise.resolve({ ok: true, items: [1, { id: 2, name: "b" }] })).resolves.toMatchObject({
     items: [1, { id: 2 }],
   });

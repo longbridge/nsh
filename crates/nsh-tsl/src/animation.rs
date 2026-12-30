@@ -33,12 +33,12 @@ use ts_lite::{AnyValue, HostError, HostModule, Root, TsFunc};
 
 use crate::{
     App, Json, Shared,
-    value::{Js, PropValue, reading},
+    value::{Js, Kind, PropValue, reading},
 };
 
 /// The function the runtime gives the ends of animations and value reads
-/// to: `[[id, finished, value], ...]` as JSON.
-type FinishedListener = TsFunc<(String,), ()>;
+/// to: of each its id, 1 if it finished, and the value read (or 0).
+type FinishedListener = TsFunc<(Vec<f64>,), ()>;
 
 /// The animations' part of [`Shared`].
 #[derive(Default)]
@@ -88,11 +88,11 @@ impl App {
         let Some(listener) = self.shared.borrow_mut().animations.listener.take() else {
             return;
         };
-        let list: Vec<Value> = finished
-            .iter()
-            .map(|f| json!([f.animation, f.finished, f.value]))
-            .collect();
-        let result = listener.call(&mut self.vm, (Value::Array(list).to_string(),));
+        let ends = finished.iter().flat_map(|f| {
+            let value = f64::from(f.value.unwrap_or(0.0));
+            [f64::from(f.animation), f64::from(f.finished), value]
+        });
+        let result = listener.call(&mut self.vm, (ends.collect(),));
         self.shared.borrow_mut().animations.listener = Some(listener);
         if let Err(e) = result {
             crate::failed(&self.shared, e.is_interrupt(), &e.to_string());
@@ -110,21 +110,18 @@ fn parse(json: &str) -> Result<Value, HostError> {
 }
 
 /// The values of an encoded operation, read in order.
-struct Reader<'a> {
-    items: &'a [Value],
-    pos: usize,
+struct Reader<V> {
+    items: std::vec::IntoIter<V>,
 }
 
-impl<'a> Reader<'a> {
-    fn value(&mut self) -> &'a Value {
-        let v = self.items.get(self.pos).unwrap_or(&Value::Null);
-        self.pos += 1;
-        v
+impl<V: PropValue> Reader<V> {
+    fn value(&mut self) -> Option<V> {
+        self.items.next()
     }
 
     fn number(&mut self) -> Result<f32, HostError> {
         self.value()
-            .as_f64()
+            .and_then(|v| v.number())
             .map(|n| n as f32)
             .ok_or_else(|| error("expected a number"))
     }
@@ -133,33 +130,56 @@ impl<'a> Reader<'a> {
         Ok(self.number()? as u32)
     }
 
-    fn string(&mut self) -> &'a str {
-        self.value().as_str().unwrap_or_default()
+    fn string(&mut self) -> String {
+        self.value().and_then(|v| string(&v)).unwrap_or_default()
     }
 
     /// A node (`{ __av }`) or a number.
     fn operand(&mut self) -> Result<Operand, HostError> {
         let v = self.value();
-        match v.animated() {
+        match v.as_ref().and_then(PropValue::animated) {
             Some(node) => Ok(Operand::Node(node)),
             None => v
-                .as_f64()
+                .and_then(|v| v.number())
                 .map(|n| Operand::Const(n as f32))
                 .ok_or_else(|| error("expected an animated node or a number")),
         }
     }
 }
 
-/// How deep an operation is nested at most: a composite of composites.
-const MAX_NESTING: u32 = 256;
+fn string(v: &impl PropValue) -> Option<String> {
+    match v.kind() {
+        Kind::Str(s) => Some(s.into_owned()),
+        _ => None,
+    }
+}
+
+fn boolean(v: &impl PropValue) -> Option<bool> {
+    match v.kind() {
+        Kind::Bool(b) => Some(b),
+        _ => None,
+    }
+}
+
+/// The items of `v` when it is a list.
+fn list<V: PropValue>(v: &V) -> Option<Vec<V>> {
+    matches!(v.kind(), Kind::List).then(|| v.list())
+}
+
+fn easing(v: &impl PropValue) -> Option<Easing> {
+    decode::easing(&Json(v.to_json()))
+}
 
 /// Decodes encoded operation `op` (`[ANIMATION_*, node, ...]`).
 fn decode_op(cx: &mut ts_lite::HostCx, op: &AnyValue) -> Result<AnimationOp, HostError> {
-    let value = reading(|| Js(op.read(cx)).json_within(MAX_NESTING))?;
-    let items = value
-        .as_array()
-        .ok_or_else(|| error("expected an operation"))?;
-    let mut r = Reader { items, pos: 0 };
+    reading(|| operation(&Js(op.read(cx))))?
+}
+
+fn operation(op: &impl PropValue) -> Result<AnimationOp, HostError> {
+    let items = list(op).ok_or_else(|| error("expected an operation"))?;
+    let mut r = Reader {
+        items: items.into_iter(),
+    };
     let code = r.number()? as i32;
     let node = r.id()?;
     Ok(match code {
@@ -171,10 +191,10 @@ fn decode_op(cx: &mut ts_lite::HostCx, op: &AnyValue) -> Result<AnimationOp, Hos
             let input = r.id()?;
             let input_range = r
                 .value()
-                .as_array()
+                .and_then(|v| list(&v))
                 .ok_or_else(|| error("interpolate: inputRange must be an array"))?
                 .iter()
-                .map(|v| v.as_f64().unwrap_or(0.0) as f32)
+                .map(|v| v.number().unwrap_or(0.0) as f32)
                 .collect();
             let output = output(r.value())?;
             let extrapolate = |name: &str| match name {
@@ -182,8 +202,8 @@ fn decode_op(cx: &mut ts_lite::HostCx, op: &AnyValue) -> Result<AnimationOp, Hos
                 "identity" => Extrapolate::Identity,
                 _ => Extrapolate::Clamp,
             };
-            let extrapolate_left = extrapolate(r.string());
-            let extrapolate_right = extrapolate(r.string());
+            let extrapolate_left = extrapolate(&r.string());
+            let extrapolate_right = extrapolate(&r.string());
             AnimationOp::CreateInterpolate {
                 node,
                 input,
@@ -191,11 +211,11 @@ fn decode_op(cx: &mut ts_lite::HostCx, op: &AnyValue) -> Result<AnimationOp, Hos
                 output,
                 extrapolate_left,
                 extrapolate_right,
-                easing: decode::easing(&Json(r.value().clone())).unwrap_or(Easing::Linear),
+                easing: r.value().and_then(|e| easing(&e)).unwrap_or(Easing::Linear),
             }
         }
         ANIMATION_MATH => {
-            let op = match r.string() {
+            let op = match r.string().as_str() {
                 "add" => MathOp::Add,
                 "sub" => MathOp::Sub,
                 "mul" => MathOp::Mul,
@@ -214,7 +234,7 @@ fn decode_op(cx: &mut ts_lite::HostCx, op: &AnyValue) -> Result<AnimationOp, Hos
             input: r.id()?,
             min: r.operand()?,
             max: r.operand()?,
-            snap: r.value().as_bool().unwrap_or(false),
+            snap: r.value().and_then(|v| boolean(&v)).unwrap_or(false),
         },
         ANIMATION_SET => AnimationOp::Set {
             node,
@@ -250,22 +270,22 @@ fn decode_op(cx: &mut ts_lite::HostCx, op: &AnyValue) -> Result<AnimationOp, Hos
 
 /// An interpolation's `outputRange`: numbers, angles (`"45deg"`, `"1rad"`,
 /// in degrees) or colors.
-fn output(outputs: &Value) -> Result<Output, HostError> {
+fn output(outputs: Option<impl PropValue>) -> Result<Output, HostError> {
     let items = outputs
-        .as_array()
+        .and_then(|v| list(&v))
         .ok_or_else(|| error("interpolate: outputRange must be an array"))?;
-    let Some(first) = items.first().and_then(Value::as_str) else {
+    let Some(first) = items.first().and_then(string) else {
         return Ok(Output::Numbers(
             items
                 .iter()
-                .map(|v| v.as_f64().unwrap_or(0.0) as f32)
+                .map(|v| v.number().unwrap_or(0.0) as f32)
                 .collect(),
         ));
     };
     if first.ends_with("deg") || first.ends_with("rad") {
         let mut degrees = Vec::with_capacity(items.len());
-        for item in items {
-            let item = item.as_str().unwrap_or_default();
+        for item in &items {
+            let item = string(item).unwrap_or_default();
             let value = match (item.strip_suffix("deg"), item.strip_suffix("rad")) {
                 (Some(d), _) => d.trim().parse::<f32>().ok(),
                 (_, Some(r)) => r.trim().parse::<f32>().ok().map(f32::to_degrees),
@@ -277,10 +297,9 @@ fn output(outputs: &Value) -> Result<Output, HostError> {
         return Ok(Output::Numbers(degrees));
     }
     let mut colors = Vec::with_capacity(items.len());
-    for item in items {
-        let color = item
-            .as_str()
-            .and_then(Color::parse)
+    for item in &items {
+        let color = string(item)
+            .and_then(|c| Color::parse(&c))
             .ok_or_else(|| error("interpolate: invalid color in outputRange"))?;
         colors.push(color.0);
     }
@@ -290,23 +309,27 @@ fn output(outputs: &Value) -> Result<Output, HostError> {
 /// A driver: `{ kind, to, config }` (`to` read from `config.toValue` when
 /// absent), the config's fields as `Animated`'s and a value's methods
 /// take them.
-fn driver(spec: &Value) -> Result<Driver, HostError> {
-    let config = spec.get("config").unwrap_or(&Value::Null);
-    let num = |key: &str| config.get(key).and_then(Value::as_f64).map(|v| v as f32);
-    let to = spec
-        .get("to")
-        .and_then(Value::as_f64)
+fn driver<V: PropValue>(spec: Option<V>) -> Result<Driver, HostError> {
+    let of = |key: &str| spec.as_ref()?.get(key);
+    let config = of("config");
+    let get = |key: &str| config.as_ref()?.get(key);
+    let num = |key: &str| get(key)?.number().map(|v| v as f32);
+    let to = of("to")
+        .and_then(|to| to.number())
         .map(|v| v as f32)
         .or_else(|| num("toValue"))
         .unwrap_or(0.0);
     Ok(
-        match spec.get("kind").and_then(Value::as_str).unwrap_or_default() {
+        match of("kind")
+            .and_then(|k| string(&k))
+            .unwrap_or_default()
+            .as_str()
+        {
             "timing" => Driver::Timing {
                 to,
                 duration_ms: num("duration").unwrap_or(300.0),
-                easing: config
-                    .get("easing")
-                    .and_then(|e| decode::easing(&Json(e.clone())))
+                easing: get("easing")
+                    .and_then(|e| easing(&e))
                     .unwrap_or(Easing::EaseInOut),
                 delay_ms: num("delay").unwrap_or(0.0),
                 frame_rate: num("frameRate"),
@@ -322,13 +345,15 @@ fn driver(spec: &Value) -> Result<Driver, HostError> {
             "decay" => Driver::Decay {
                 velocity: num("velocity"),
                 deceleration: num("deceleration").unwrap_or(0.998),
-                clamp: match config.get("clamp") {
-                    Some(Value::Array(bounds)) if bounds.len() == 2 => Some((
-                        bounds[0].as_f64().unwrap_or(0.0) as f32,
-                        bounds[1].as_f64().unwrap_or(0.0) as f32,
-                    )),
-                    None | Some(Value::Null) => None,
-                    Some(_) => return Err(error("decay: `clamp` must be [min, max]")),
+                clamp: match get("clamp").filter(|c| !matches!(c.kind(), Kind::Null)) {
+                    None => None,
+                    Some(clamp) => match list(&clamp).as_deref() {
+                        Some([min, max]) => Some((
+                            min.number().unwrap_or(0.0) as f32,
+                            max.number().unwrap_or(0.0) as f32,
+                        )),
+                        _ => return Err(error("decay: `clamp` must be [min, max]")),
+                    },
                 },
                 bounce: num("bounce").unwrap_or(0.0),
                 frame_rate: num("frameRate"),
@@ -363,55 +388,50 @@ fn motion_with(motion: &Value, options: &Value) -> Value {
 }
 
 /// A composite: `{ type, ... }` as `runtime/animated.ts` describes it.
-fn composite(spec: &Value, depth: u32) -> Result<Composite, HostError> {
-    if depth > 64 || !spec.is_object() {
-        return Err(error("invalid composite"));
-    }
-    let children = |key: &str| -> Result<Vec<Composite>, HostError> {
-        spec.get(key)
-            .and_then(Value::as_array)
-            .map(|list| list.iter().map(|c| composite(c, depth + 1)).collect())
-            .unwrap_or(Ok(Vec::new()))
+fn composite<V: PropValue>(spec: Option<V>, depth: u32) -> Result<Composite, HostError> {
+    let spec = spec
+        .filter(|s| depth <= 64 && matches!(s.kind(), Kind::Object))
+        .ok_or_else(|| error("invalid composite"))?;
+    let children = || -> Result<Vec<Composite>, HostError> {
+        let children = spec.get("children").and_then(|c| list(&c));
+        let children = children.into_iter().flatten();
+        children.map(|c| composite(Some(c), depth + 1)).collect()
     };
-    let node = || spec.get("node").and_then(Value::as_f64).unwrap_or(0.0) as NodeId;
+    let number = |key: &str| spec.get(key)?.number();
+    let flag = |key: &str| boolean(&spec.get(key)?);
+    let json = |key: &str| spec.get(key).map_or(Value::Null, |v| v.to_json());
+    let node = || number("node").unwrap_or(0.0) as NodeId;
     Ok(
-        match spec.get("type").and_then(Value::as_str).unwrap_or_default() {
+        match spec
+            .get("type")
+            .and_then(|t| string(&t))
+            .unwrap_or_default()
+            .as_str()
+        {
             "run" => Composite::Run {
                 node: node(),
-                driver: driver(spec.get("driver").unwrap_or(&Value::Null))?,
+                driver: driver(spec.get("driver"))?,
             },
-            "sequence" => Composite::Sequence(children("children")?),
+            "sequence" => Composite::Sequence(children()?),
             "parallel" => Composite::Parallel {
-                children: children("children")?,
-                stop_together: spec
-                    .get("stopTogether")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(true),
+                children: children()?,
+                stop_together: flag("stopTogether").unwrap_or(true),
             },
-            "delay" => {
-                Composite::Delay(spec.get("ms").and_then(Value::as_f64).unwrap_or(0.0) as f32)
-            }
+            "delay" => Composite::Delay(number("ms").unwrap_or(0.0) as f32),
             "loop" => Composite::Loop {
-                child: Box::new(composite(
-                    spec.get("child").unwrap_or(&Value::Null),
-                    depth + 1,
-                )?),
-                iterations: spec
-                    .get("iterations")
-                    .and_then(Value::as_f64)
-                    .filter(|n| *n >= 0.0)
-                    .map(|n| n as u32),
-                reset: spec.get("reset").and_then(Value::as_bool).unwrap_or(true),
+                child: Box::new(composite(spec.get("child"), depth + 1)?),
+                iterations: number("iterations").filter(|n| *n >= 0.0).map(|n| n as u32),
+                reset: flag("reset").unwrap_or(true),
             },
             // `Animated.keyframes` / `value.keyframes`: the tree is made
             // natively from the config (with `keyframes` given apart).
             "keyframes" => {
-                let mut config = match spec.get("config") {
-                    Some(Value::Object(o)) => o.clone(),
+                let mut config = match json("config") {
+                    Value::Object(o) => o,
                     _ => serde_json::Map::new(),
                 };
                 if let Some(frames) = spec.get("keyframes") {
-                    config.insert("keyframes".into(), frames.clone());
+                    config.insert("keyframes".into(), frames.to_json());
                 }
                 decode::keyframes_composite(&Json(Value::Object(config)), node())
             }
@@ -419,25 +439,14 @@ fn composite(spec: &Value, depth: u32) -> Result<Composite, HostError> {
             // `MotionChannel::ALL`), the motion and its options; `reduced`
             // lands it at its end without moving.
             "motion" => {
-                let nodes = spec.get("nodes").and_then(Value::as_array);
+                let nodes = spec.get("nodes").and_then(|n| list(&n)).unwrap_or_default();
                 let nodes: [NodeId; 9] = std::array::from_fn(|i| {
-                    nodes
-                        .and_then(|n| n.get(i))
-                        .and_then(Value::as_f64)
-                        .unwrap_or(0.0) as NodeId
+                    nodes.get(i).and_then(|n| n.number()).unwrap_or(0.0) as NodeId
                 });
-                let motion = motion_with(
-                    spec.get("motion").unwrap_or(&Value::Null),
-                    spec.get("options").unwrap_or(&Value::Null),
-                );
+                let motion = motion_with(&json("motion"), &json("options"));
                 let motion = decode::motion_spec(&Json(motion))
                     .ok_or_else(|| error("motion: unknown motion"))?;
-                motion.composite(
-                    &nodes,
-                    spec.get("reduced")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false),
-                )
+                motion.composite(&nodes, flag("reduced").unwrap_or(false))
             }
             other => return Err(error(format!("unknown composite `{other}`"))),
         },
@@ -550,7 +559,7 @@ pub(crate) fn module(shared: &Rc<RefCell<Shared>>) -> HostModule {
     let module = module.func(
         "sampleDriver",
         |json: String, from: f64, fps: f64| -> Result<String, HostError> {
-            let driver = driver(&parse(&json)?)?;
+            let driver = driver(Some(&parse(&json)?))?;
             let step = 1.0 / fps.clamp(1.0, 1000.0);
             Ok(numbers(&nsh_core::animation::sample_driver(
                 driver,

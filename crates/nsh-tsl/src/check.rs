@@ -50,8 +50,8 @@ pub fn check(entry: &Path, sets: &[SetDescription]) -> Result<Checked, Error> {
         .filter(|r| r.specifier().is_some_and(|s| RUNTIME_MODULES.contains(&s)))
         .collect();
     let manifest = Manifest::read(&path);
-    let mut vm: Vm = new_vm(&shared, &manifest, None)?;
-    add_sources(&mut vm, &manifest, |known| {
+    let mut vm: Vm = new_vm(&shared, &manifest)?;
+    add_sources(&mut vm, &manifest, None, |known| {
         let mut modules = ui_sets::modules(&runtime, known);
         let sets = ui_sets::described(sets, known);
         // (`nsh/base` stands in where the app is given no such set.)

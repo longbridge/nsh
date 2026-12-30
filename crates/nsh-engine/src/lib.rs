@@ -188,6 +188,10 @@ const IDLE_GC_QUIET: Duration = Duration::from_millis(300);
 /// The longest time between idle collections, quiet or not.
 const IDLE_GC_LONGEST: Duration = Duration::from_secs(5);
 
+/// The same for the first one on a VM that keeps all garbage until it collects
+/// ([`Script::keeps_garbage`]): what starting the app took is given back soon.
+const IDLE_GC_LONGEST_STARTING: Duration = Duration::from_secs(2);
+
 /// The longest time between idle collections of a VM that keeps garbage
 /// ([`Script::keeps_garbage`]) for code that ran, no nodes made or detached:
 /// [`IDLE_GC_LONGEST`] at first, and twice as long after each that freed
@@ -3752,6 +3756,12 @@ fn drive<M: TextEngine + 'static>(driver: &mut Driver<M>, rx: &Receiver<Message>
             if rx.is_empty() || driver.collection_overdue() {
                 driver.collect_if_idle();
             }
+            // What the next turns would stop for is done while nothing
+            // waits, a fraction of a millisecond at a time.
+            while rx.is_empty() && driver.work_while_idle() {}
+            if rx.is_empty() {
+                driver.release_collected();
+            }
             true
         });
         if !running {
@@ -5612,10 +5622,12 @@ impl<M: TextEngine + 'static> Driver<M> {
     }
 
     /// The longest wait between idle collections now: [`IDLE_GC_LONGEST`],
-    /// or [`IDLE_GC_LONGEST_ANIMATING`] while display frames come one after
-    /// another.
+    /// [`IDLE_GC_LONGEST_ANIMATING`] while display frames come one after
+    /// another, or [`IDLE_GC_LONGEST_STARTING`] for the first.
     fn gc_longest(&self) -> Duration {
-        if self.animating() && self.settled {
+        if !self.settled && (self.script.as_ref()).is_some_and(|script| script.keeps_garbage()) {
+            IDLE_GC_LONGEST_STARTING
+        } else if self.animating() && self.settled {
             IDLE_GC_LONGEST_ANIMATING
         } else {
             IDLE_GC_LONGEST
@@ -5635,6 +5647,13 @@ impl<M: TextEngine + 'static> Driver<M> {
     /// would otherwise never collect.
     fn collection_overdue(&self) -> bool {
         self.last_gc.elapsed() >= self.gc_longest()
+    }
+
+    /// Does some of what the script would have to stop for soon (a
+    /// collection); `false`: there is nothing.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn work_while_idle(&self) -> bool {
+        (self.script.as_ref()).is_some_and(|script| script.work_while_idle())
     }
 
     /// Collects cycles when the engine has been idle long enough after
@@ -5694,6 +5713,19 @@ impl<M: TextEngine + 'static> Driver<M> {
         self.read_memory();
         self.last_gc = Instant::now();
         self.state.nodes_changed_since_gc = false;
+        self.commit_released();
+    }
+
+    /// Frees the nodes that collections while idle found, before the next
+    /// turn has to.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn release_collected(&mut self) {
+        if (self.script.as_ref()).is_some_and(|script| script.has_released()) {
+            self.commit_released();
+        }
+    }
+
+    fn commit_released(&mut self) {
         let batch = self.state.commit(self.script.as_ref());
         self.state.submit_mount(&*self.sink, batch);
         self.state.run_on_main_thread(&*self.sink);

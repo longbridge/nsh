@@ -254,15 +254,14 @@ export function context<T>(defaultValue: T): Context<T> {
     );
   }
   read.key = key;
-  // `<Ctx.Provider value={…}>`: an owner that sets the value, then reads
-  // the children under it (once: they do not run it again).
+  // `<Ctx.Provider value={…}>`: an owner that sets the value (once), then
+  // reads the children under it, again when an expression among them changes.
   read.Provider = (props: { value: T; children?: JSX.Element }): JSX.Element =>
     memo<JSX.Element>(
-      (): JSX.Element =>
-        untrackedFn((): JSX.Element => {
-          provide(key, props.value);
-          return props.children;
-        }),
+      (): JSX.Element => {
+        provide(key, untrackedFn((): T => props.value));
+        return props.children;
+      },
       null,
       false,
     );

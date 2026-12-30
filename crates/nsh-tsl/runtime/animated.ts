@@ -289,16 +289,13 @@ function wait<T>(
   return p;
 }
 
-/** The core's reports: `[[id, finished, value], ...]`. A `start` callback
- * that throws is rethrown once all settled. */
-setFinishedListener((list: string): void => {
-  const ends: any = JSON.parse(list);
+/** The core's reports: of each its id, 1 if it finished, and the value read
+ * (or 0). A `start` callback that throws is rethrown once all settled. */
+setFinishedListener((ends: number[]): void => {
   let failure: Error | undefined = undefined;
-  const count: number = ends.length;
-  for (let i = 0; i < count; i++) {
-    const id: number = ends[i][0];
-    const finished: boolean = ends[i][1];
-    const value: any = ends[i][2];
+  for (let i = 0; i < ends.length; i += 3) {
+    const id = ends[i];
+    const finished = ends[i + 1] !== 0;
     const end = pending.get(id);
     if (end === undefined) continue;
     pending.delete(id);
@@ -310,7 +307,7 @@ setFinishedListener((list: string): void => {
     } catch (e) {
       if (failure === undefined) failure = e instanceof Error ? e : new Error(String(e));
     }
-    if (end.read) end.resolve(typeof value === "number" ? value : 0);
+    if (end.read) end.resolve(ends[i + 2]);
     else end.resolve({ finished: finished });
   }
   if (failure !== undefined) throw failure;

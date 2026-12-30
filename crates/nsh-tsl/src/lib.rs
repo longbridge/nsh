@@ -12,11 +12,11 @@
 use std::{cell::RefCell, collections::HashMap, path::PathBuf, rc::Rc, sync::Arc};
 
 use nsh_core::{
-    EventKind, EventPayload, NodeId, Op, Prop, Tag,
+    EventKind, EventPayload, NodeId, Op, Prop, Tag, TemplateProp,
     js::host::{HostCx, HostInput, HostList, HostProps},
     platform::{ColorScheme, Environment, Idiom},
 };
-use ts_lite::{AnyValue, HostModule, Project, Root, Transforms, TsFunc, Vm};
+use ts_lite::{AnyValue, CompiledModule, HostModule, Project, Root, Transforms, TsFunc, Vm};
 
 mod animation;
 mod assets;
@@ -99,6 +99,41 @@ const RUNTIME_MODULES: &[&str] = &[
     "nsh/desktop",
 ];
 
+/// After how many calls a function is compiled once the app has started: what
+/// it does in every frame then is native within its first moments.
+const CALLS_ONCE_STARTED: u32 = 20;
+
+/// The same for functions whose native code is in the app's package: it only
+/// has to be put in place, which takes as long as a few calls.
+const READY_CALLS_ONCE_STARTED: u32 = 2;
+
+/// About how many bytes of native code a package has: all functions of most
+/// apps, which then need not compile them while they run.
+const NATIVE_BYTES: usize = 8 << 20;
+
+/// Gives `module`, of a release, native code. Without it, which is no error,
+/// the app compiles what it uses often, as it does in development.
+fn add_native_code(vm: &Vm, module: &mut CompiledModule) {
+    if let Err(e) = vm.make_native(module, NATIVE_BYTES, &native_order) {
+        log::warn!("the package has no native code: {e}");
+    }
+}
+
+/// Which files' functions get native code first in a package that has no
+/// room for that of all: of what every app does all the time.
+fn native_order(file: &str) -> u32 {
+    match file {
+        "nsh:components" => 2,
+        _ if file.starts_with("nsh") => 0,
+        _ if file.starts_with("<prelude:") => 1,
+        _ => 2,
+    }
+}
+
+/// From how many views taken out (and a quarter of the app's) the next idle
+/// moment frees them ([`App::work_while_idle`]).
+const MANY_REMOVED: usize = 256;
+
 /// The function the runtime gives events to: `(id, handler name, payload
 /// as JSON)`.
 type Dispatcher = TsFunc<(f64, String, String), ()>;
@@ -110,9 +145,16 @@ struct Shared {
     /// Where in `ops` each update of a component's props begins and ends.
     runs: nsh_core::PropRuns,
     /// The tags of the elements made, for decoding their props.
-    tags: HashMap<NodeId, Tag>,
+    tags: rustc_hash::FxHashMap<NodeId, Tag>,
+    /// The static parts of the app's JSX that were made more than once
+    /// (`keepTemplate`), and the one described last.
+    templates: Vec<Rc<nsh_core::Template>>,
+    template: nsh_core::Template,
     /// The nodes collected since the last [`App::take_ops`].
     released: Released,
+    /// How many views were taken out since a collection for them
+    /// ([`App::work_while_idle`]).
+    removed: usize,
     /// Told of the nodes collected, for what the runtime keeps by id.
     forget: Option<Root<TsFunc<(Vec<f64>,), ()>>>,
     dispatcher: Option<Root<Dispatcher>>,
@@ -170,8 +212,13 @@ struct Shared {
     /// The UI sets' module functions, by module and name.
     /// The files of the event being dispatched ([`brought_files`]).
     brought: Vec<String>,
+    /// And their bytes, of those it brings whole ([`payload::files`]).
+    brought_data: Vec<nsh_core::ImageData>,
     /// By name, and whether it is a setter.
     functions: HashMap<String, HashMap<(String, bool), nsh_core::element::FunctionCall>>,
+    /// The stand-ins `nsh test` gives module functions and static members of
+    /// classes, by module (or class: [`ui_sets::class_key`]) and name.
+    fakes: HashMap<(String, String), nsh_core::host_channel::ModuleFake>,
     /// The calls between Rust and TypeScript.
     calls: calls::Calls,
     /// What outlives such a call.
@@ -220,15 +267,18 @@ impl Shared {
 type Released = Rc<RefCell<Vec<NodeId>>>;
 
 /// What an element or text of the runtime holds (`ViewNode.held`): dropped
-/// when it is collected, it has the core free the node.
+/// when it is collected, it has the core free the node, and those of its
+/// template the runtime has no object for.
 struct Held {
-    id: NodeId,
+    /// The ids of the nodes: every other one.
+    ids: std::ops::Range<NodeId>,
     released: Released,
 }
 
 impl Drop for Held {
     fn drop(&mut self) {
-        self.released.borrow_mut().push(self.id);
+        let ids = self.ids.clone().step_by(2);
+        self.released.borrow_mut().extend(ids);
     }
 }
 
@@ -347,27 +397,34 @@ impl ts_lite::Clock for AppClock {
 }
 
 /// The VM apps run in, with the host modules. To compile one it needs the
-/// runtime's modules too ([`add_sources`]).
-fn new_vm(
-    shared: &Rc<RefCell<Shared>>,
-    manifest: &Manifest,
-    hot: Option<&hot::Sources>,
-) -> Result<Vm, Error> {
+/// runtime's modules too, and to know the project ([`add_sources`]).
+fn new_vm(shared: &Rc<RefCell<Shared>>, manifest: &Manifest) -> Result<Vm, Error> {
     let budget = shared.borrow().budget.clone();
     let mut vm = Vm::with_config(ts_lite::VmConfig {
         interruptible: true,
-        // (Most of an app's functions run a few hundred times at most: their
-        // native code would take more memory than it saves time.)
-        jit_tier_calls: 1000,
+        // (While it starts, an app runs most of its functions a few times, and
+        // a small one that then waits for the user need not load the code
+        // generator, some megabytes. Later: `CALLS_ONCE_STARTED`.)
+        jit_tier_calls: 200,
+        jit_ready_calls: 200,
+        // (Until its first frame is there: compiling takes the machine from
+        // that. One that computes for long goes on in native code.)
+        jit_hold: std::time::Duration::from_millis(50),
         max_heap: budget.max_heap(),
         // (An app on the screen makes little garbage, and all the time: it is
         // not worth megabytes.)
         gc: ts_lite::GcConfig {
             min_heap: 512 << 10,
+            // (But what it makes while it starts is there to stay.)
+            start_heap: 4 << 20,
             ..Default::default()
         },
         ..Default::default()
     });
+    // (The engine puts the code in place while it waits: `work_while_idle`.)
+    if let Some(wake) = shared.borrow().wake.clone() {
+        vm.on_compiled(move || wake());
+    }
     vm.set_clock(AppClock);
     let watched = Rc::downgrade(shared);
     vm.set_watch(move || {
@@ -384,6 +441,46 @@ fn new_vm(
         .map_err(|e| Error(e.to_string()))?;
     vm.register_extension(tsl_std_zlib::entry)
         .map_err(|e| Error(e.to_string()))?;
+    vm.set_console(|error, line| {
+        if error {
+            log::error!(target: "js", "{line}");
+        } else {
+            log::info!(target: "js", "{line}");
+        }
+    });
+    vm.register_module(native_module(shared))
+        .map_err(|e| Error(e.to_string()))?;
+    vm.register_module(desktop::module(shared))
+        .map_err(|e| Error(e.to_string()))?;
+    vm.register_module(canvas::module(shared))
+        .map_err(|e| Error(e.to_string()))?;
+    vm.register_module(animation::module(shared))
+        .map_err(|e| Error(e.to_string()))?;
+    vm.register_module(keymap::module(shared))
+        .map_err(|e| Error(e.to_string()))?;
+    vm.register_module(extensions::module(shared))
+        .map_err(|e| Error(e.to_string()))?;
+    vm.register_module(i18n::module(shared))
+        .map_err(|e| Error(e.to_string()))?;
+    if manifest.coverage.is_some() {
+        vm.register_module(coverage::module(shared))
+            .map_err(|e| Error(e.to_string()))?;
+    }
+    vm.set_intl(intl::AppIntl(Rc::downgrade(shared)));
+    vm.register_module(web::module(shared))
+        .map_err(|e| Error(e.to_string()))?;
+    Ok(vm)
+}
+
+/// Tells `vm` how apps are compiled, and adds the modules they are compiled
+/// with: the runtime's, and those `generated` makes of the UI sets, given the modules whose names their
+/// declarations may use ([`ui_sets::modules`]).
+fn add_sources(
+    vm: &mut Vm,
+    manifest: &Manifest,
+    hot: Option<&hot::Sources>,
+    generated: impl FnOnce(&[(&str, std::collections::HashSet<String>)]) -> Vec<(String, String)>,
+) -> Result<(), Error> {
     // Asset imports, from the app's directory.
     let root = hot.map_or(&manifest.dir, hot::Sources::root).clone();
     let globals = module_globals();
@@ -422,45 +519,6 @@ fn new_vm(
         global_files: vec!["nsh:globals".into()],
         ..Default::default()
     });
-    vm.set_console(|error, line| {
-        if error {
-            log::error!(target: "js", "{line}");
-        } else {
-            log::info!(target: "js", "{line}");
-        }
-    });
-    vm.register_module(native_module(shared))
-        .map_err(|e| Error(e.to_string()))?;
-    vm.register_module(desktop::module(shared))
-        .map_err(|e| Error(e.to_string()))?;
-    vm.register_module(canvas::module(shared))
-        .map_err(|e| Error(e.to_string()))?;
-    vm.register_module(animation::module(shared))
-        .map_err(|e| Error(e.to_string()))?;
-    vm.register_module(keymap::module(shared))
-        .map_err(|e| Error(e.to_string()))?;
-    vm.register_module(extensions::module(shared))
-        .map_err(|e| Error(e.to_string()))?;
-    vm.register_module(i18n::module(shared))
-        .map_err(|e| Error(e.to_string()))?;
-    if manifest.coverage.is_some() {
-        vm.register_module(coverage::module(shared))
-            .map_err(|e| Error(e.to_string()))?;
-    }
-    vm.set_intl(intl::AppIntl(Rc::downgrade(shared)));
-    vm.register_module(web::module(shared))
-        .map_err(|e| Error(e.to_string()))?;
-    Ok(vm)
-}
-
-/// Adds the modules apps are compiled with to `vm`: the runtime's, and those
-/// `generated` makes of the UI sets, given the modules whose names their
-/// declarations may use ([`ui_sets::modules`]).
-fn add_sources(
-    vm: &mut Vm,
-    manifest: &Manifest,
-    generated: impl FnOnce(&[(&str, std::collections::HashSet<String>)]) -> Vec<(String, String)>,
-) -> Result<(), Error> {
     if manifest.coverage.is_some() {
         vm.register_ts_module("nsh:coverage", coverage::RUNTIME)
             .map_err(|e| Error(format!("nsh:coverage: {e}")))?;
@@ -524,7 +582,6 @@ fn add_sources(
         ("nsh:impl".to_owned(), nsh_impl.clone()),
         ("nsh/desktop:impl".to_owned(), desktop_impl.clone()),
     ];
-    let globals = module_globals();
     for (name, source) in generated
         .into_iter()
         .chain(runtime)
@@ -692,6 +749,9 @@ fn module_globals() -> Vec<nsh_jsx::Global> {
         of("process", "process", "default"),
         // (`JSX.Element`, in a module without `import type { JSX }`.)
         nsh_jsx::Global::named("JSX", "nsh"),
+        // (As values: a tag `<If>` is compiled to what it does.)
+        nsh_jsx::Global::named("If", "nsh:rt"),
+        nsh_jsx::Global::named("Each", "nsh:rt"),
         // (Declared by `nsh:globals`; the runtime runs their callbacks.)
         of("cancelAnimationFrame", "nsh", ""),
         of("requestAnimationFrame", "nsh", ""),
@@ -863,6 +923,8 @@ impl Package {
 pub struct App {
     vm: Vm,
     shared: Rc<RefCell<Shared>>,
+    /// Whether it has waited for something to do ([`App::work_while_idle`]).
+    started: bool,
 }
 
 /// Why an app did not start: its diagnostics or the error it threw.
@@ -1056,7 +1118,10 @@ impl App {
                 .map(|(module, _)| module),
             None => vm.compile(path, source),
         }
-        .and_then(|module| module.to_bytes())
+        .and_then(|mut module| {
+            add_native_code(&vm, &mut module);
+            module.to_bytes()
+        })
         .map_err(|e| Error(e.to_string()))?;
         Ok(Package {
             path: path.to_owned(),
@@ -1128,7 +1193,11 @@ impl App {
         shared.borrow().budget.begin_load();
         vm.load_bytes_without(package.module.clone(), &package.without)
             .map_err(|e| Error(e.to_string()))?;
-        Ok(App { vm, shared })
+        Ok(App {
+            vm,
+            shared,
+            started: false,
+        })
     }
 
     /// Goes on with `package`, the app compiled again ([`hot`]) while this
@@ -1147,6 +1216,9 @@ impl App {
         let package = extended.as_ref().unwrap_or(package);
         let budget = self.shared.borrow().budget.clone();
         budget.begin_load();
+        // The input being typed in keeps the focus (the core's
+        // `hot_focus.rs`).
+        self.shared.borrow_mut().ops.push(Op::HotUpdate);
         match (self.vm).replace_bytes(package.module.clone(), &package.without) {
             Ok(()) => Ok(true),
             Err(ts_lite::Error::State(why) | ts_lite::Error::Binary(why)) => {
@@ -1218,6 +1290,9 @@ impl App {
                 classes.insert(ui_sets::class_key(set, c.name), c.def);
             }
         }
+        let fakes = (options.host.as_ref())
+            .map(|host| calls::fakes(&**host, ui_sets))
+            .unwrap_or_default();
         let limits = (options.limits).unwrap_or_else(nsh_core::js::Limits::standalone);
         let shared = Rc::new(RefCell::new(Shared {
             specs: Rc::new(ui_sets::Specs::new(ui_sets)),
@@ -1233,6 +1308,7 @@ impl App {
             budget: Rc::new(limits::Budget::new(limits, options.stop)),
             brought: Vec::new(),
             functions,
+            fakes,
             classes,
             ..Shared::default()
         }));
@@ -1243,9 +1319,11 @@ impl App {
             s.desktop.displays = options.displays;
             s.desktop.inline_root = options.inline_root;
         }
-        let mut vm = new_vm(&shared, manifest, hot)?;
+        let mut vm = new_vm(&shared, manifest)?;
         if compiles {
-            add_sources(&mut vm, manifest, |known| ui_sets::modules(ui_sets, known))?;
+            add_sources(&mut vm, manifest, hot, |known| {
+                ui_sets::modules(ui_sets, known)
+            })?;
         }
         Ok((vm, shared))
     }
@@ -1332,7 +1410,11 @@ impl App {
             t.jit,
             t.init
         );
-        Ok(App { vm, shared })
+        Ok(App {
+            vm,
+            shared,
+            started: false,
+        })
     }
 
     /// Moves the ops queued since the last call to `out`.
@@ -1391,9 +1473,15 @@ impl App {
         if self.desktop_event(id, kind, payload) {
             return;
         }
-        self.shared.borrow_mut().brought = brought_files(kind, payload);
+        {
+            let mut s = self.shared.borrow_mut();
+            s.brought = brought_files(kind, payload);
+            s.brought_data = payload::files(payload);
+        }
         self.dispatch(id, handler_key(kind), payload_json(kind, payload));
-        self.shared.borrow_mut().brought.clear();
+        let mut s = self.shared.borrow_mut();
+        s.brought.clear();
+        s.brought_data.clear();
     }
 
     /// Ends a call of the runtime: what it threw is reported, and the
@@ -1629,6 +1717,11 @@ impl App {
         self.shared.borrow().budget.begin_call()
     }
 
+    /// Whether code of the app was cut off because the engine stops.
+    pub fn cut_off(&self) -> bool {
+        self.shared.borrow().budget.cut_off()
+    }
+
     /// Why the app was stopped, if it was: over its heap's limit, or a
     /// quota. Its views stay as they are.
     pub fn fatal(&self) -> Option<String> {
@@ -1672,7 +1765,32 @@ impl App {
 
     /// Collects garbage now.
     pub fn collect_garbage(&mut self) {
+        self.shared.borrow_mut().removed = 0;
         self.vm.collect_gc();
+    }
+
+    /// Does some of what the app would have to stop for soon (a fraction of a
+    /// millisecond of collecting garbage, putting compiled code in place),
+    /// while it has nothing to do; `false`: there is nothing.
+    pub fn work_while_idle(&mut self) -> bool {
+        if !std::mem::replace(&mut self.started, true) {
+            self.vm
+                .compile_after(CALLS_ONCE_STARTED, READY_CALLS_ONCE_STARTED);
+        }
+        {
+            let mut s = self.shared.borrow_mut();
+            if s.removed >= MANY_REMOVED.max(s.tags.len() / 4) {
+                s.removed = 0;
+                self.vm.collect_soon();
+            }
+        }
+        self.vm.work_while_idle()
+    }
+
+    /// Whether nodes were collected that the core still has: the next
+    /// [`App::take_ops`] releases them.
+    pub fn has_released(&self) -> bool {
+        !self.shared.borrow().released.borrow().is_empty()
     }
 
     /// Gives the memory that is free after a collection back to the system:
@@ -1716,8 +1834,8 @@ fn native_module(shared: &Rc<RefCell<Shared>>) -> HostModule {
     // (Constructed for each node made: the core frees it with the object.)
     let released = s.borrow().released.clone();
     let module = module.class(ts_lite::HostClass::<Held>::new("Held").constructor(
-        move |id: f64| Held {
-            id: id as NodeId,
+        move |id: f64, count: f64| Held {
+            ids: id as NodeId..(id + 2.0 * count) as NodeId,
             released: released.clone(),
         },
     ));
@@ -1733,6 +1851,62 @@ fn native_module(shared: &Rc<RefCell<Shared>>) -> HostModule {
         let mut s = s.borrow_mut();
         s.tags.insert(id, tag);
         s.ops.push(Op::Create { id, tag });
+    });
+    // The nodes of a template (`Template` of `runtime/rt.ts`), the root first
+    // (its parent is -1).
+    let s = shared.clone();
+    let module = module.func(
+        "templateElement",
+        move |cx: &mut ts_lite::HostCx, parent: f64, tag: String, props: AnyValue| {
+            let tag = Tag::from_name(&tag).unwrap_or(Tag::View);
+            let mut s = s.borrow_mut();
+            if parent < 0.0 {
+                s.template = nsh_core::Template::new();
+            }
+            let queued = s.ops.len();
+            let read = value::reading(|| {
+                for (name, value) in Js(props.read(cx)).entries() {
+                    decode_prop(&mut s, 0, Some(tag), &name, value);
+                }
+            });
+            let made = s.ops.drain(queued..).filter_map(|op| match op {
+                Op::SetStyle { style, patch, .. } => Some(TemplateProp::Style(style, patch)),
+                Op::SetProp { prop, .. } => Some(TemplateProp::Prop(prop)),
+                _ => None,
+            });
+            let props = made.collect();
+            let parent = (parent >= 0.0).then_some(parent as u32);
+            s.template.push_element(parent, tag, props);
+            read
+        },
+    );
+    let s = shared.clone();
+    let module = module.func("templateText", move |parent: f64, text: String| {
+        s.borrow_mut().template.push_text(parent as u32, text);
+    });
+    // Keeps the template described last; the number it is given.
+    let s = shared.clone();
+    let module = module.func("keepTemplate", move || {
+        let s = &mut *s.borrow_mut();
+        s.templates.push(Rc::new(std::mem::take(&mut s.template)));
+        s.templates.len() as f64
+    });
+    // Makes what template `which` describes (0: the one described last), its
+    // root having `id`.
+    let s = shared.clone();
+    let module = module.func("createTemplate", move |id: f64, which: f64| {
+        let s = &mut *s.borrow_mut();
+        let template = match which as usize {
+            0 => Rc::new(std::mem::take(&mut s.template)),
+            n => s.templates[n - 1].clone(),
+        };
+        let id = id as NodeId;
+        for (n, (_, tag)) in (0..).zip(template.nodes()) {
+            if let Some(tag) = tag {
+                s.tags.insert(id + 2 * n, tag);
+            }
+        }
+        s.ops.push(Op::CreateTemplate { id, template });
     });
     // A row of an `<Each>` rendered once the core asks for it
     // (`JsEvent::Rows`), while it culls what is far from the viewport.
@@ -1783,9 +1957,26 @@ fn native_module(shared: &Rc<RefCell<Shared>>) -> HostModule {
             before: (before != 0.0).then_some(before as NodeId),
         });
     });
+    // `createText` and `insertNode` in one.
+    let s = shared.clone();
+    let module = module.func(
+        "insertText",
+        move |parent: f64, id: f64, before: f64, text: String| {
+            let mut s = s.borrow_mut();
+            let child = id as NodeId;
+            s.ops.push(Op::CreateText { id: child, text });
+            s.ops.push(Op::Insert {
+                parent: parent as NodeId,
+                child,
+                before: (before != 0.0).then_some(before as NodeId),
+            });
+        },
+    );
     let s = shared.clone();
     let module = module.func("removeNode", move |parent: f64, child: f64| {
-        s.borrow_mut().ops.push(Op::Remove {
+        let mut s = s.borrow_mut();
+        s.removed += 1;
+        s.ops.push(Op::Remove {
             parent: parent as NodeId,
             child: child as NodeId,
         });
@@ -1818,24 +2009,30 @@ fn native_module(shared: &Rc<RefCell<Shared>>) -> HostModule {
               value: AnyValue|
               -> Result<bool, ts_lite::HostError> {
             let id = id as NodeId;
-            // (A function some prop takes: `canDrop`.)
-            let function = value.read(cx).is_function().then(|| {
-                let bridge = s.borrow().bridge.clone();
-                value::Function(bridge.callback(cx, &value))
-            });
             let mut s = s.borrow_mut();
             let tag = s.tags.get(&id).copied();
             let queued = s.ops.len();
             let (read, animated) = value::with_animated(|| {
-                value::reading(|| match function {
-                    Some(f) => decode_host_prop(&mut s, id, tag, &name, &f),
-                    None => decode_prop(&mut s, id, tag, &name, Js(value.read(cx))),
-                })
+                value::reading(|| decode_prop(&mut s, id, tag, &name, Js(value.read(cx))))
             });
             if read.is_err() {
                 s.ops.truncate(queued);
             }
             read.map(|()| animated)
+        },
+    );
+    let s = shared.clone();
+    // A function some prop takes (`canDrop`), of `view`'s, which it lives
+    // as long as.
+    let module = module.func(
+        "setFunctionProp",
+        move |cx: &mut ts_lite::HostCx, id: f64, name: String, f: AnyValue, view: AnyValue| {
+            let bridge = s.borrow().bridge.clone();
+            let function = value::Function(bridge.view_callback(cx, &view, &f));
+            let id = id as NodeId;
+            let mut s = s.borrow_mut();
+            let tag = s.tags.get(&id).copied();
+            decode_host_prop(&mut s, id, tag, &name, &function);
         },
     );
     let s = shared.clone();
@@ -2041,13 +2238,23 @@ fn native_module(shared: &Rc<RefCell<Shared>>) -> HostModule {
     });
     let s = shared.clone();
     // The event being dispatched has a handler: the app may read the files
-    // the user pasted or dropped with it.
+    // the user pasted or dropped with it. The handles of those it brings
+    // whole (`NativeBlob`).
     let module = module.func("deliversFiles", move || {
         let (bridge, uris) = {
             let mut s = s.borrow_mut();
             (s.bridge.clone(), std::mem::take(&mut s.brought))
         };
         bridge.grant_files(&uris);
+        let mut s = s.borrow_mut();
+        let data = std::mem::take(&mut s.brought_data);
+        data.into_iter()
+            .map(|data| {
+                let id = bridge.next_id();
+                s.web.blobs.insert(id, data);
+                id as f64
+            })
+            .collect::<Vec<f64>>()
     });
     let s = shared.clone();
     let module = module.func("clearJsResponder", move || {
@@ -2074,7 +2281,10 @@ fn native_module(shared: &Rc<RefCell<Shared>>) -> HostModule {
     let module = module.func(
         "setHotFailed",
         move |cx: &mut ts_lite::HostCx, f: TsFunc<(), ()>| {
-            s.borrow_mut().hot_failed = Some(Root::new(cx, &f));
+            let mut s = s.borrow_mut();
+            // (Only a development build has `nsh:hot`.)
+            s.ops.push(Op::TakeHotUpdates);
+            s.hot_failed = Some(Root::new(cx, &f));
         },
     );
     let s = shared.clone();
@@ -2309,6 +2519,9 @@ fn decode_host_prop<V: HostInput>(
         Some(Some(mut prop)) => {
             // A `blob:` URL's bytes are here: they go with the source.
             s.web.resolve_image_source(&mut prop);
+            if tag == Some(Tag::Video) {
+                s.web.resolve_video_source(&mut prop);
+            }
             s.ops.push(Op::SetProp { id, prop });
         }
         Some(None) => {}

@@ -232,17 +232,17 @@ fn an_app_without_capabilities_follows_redirects_as_fetch_says() {
     let network = Arc::new(StatusNetwork::default());
     let app = r#"
         const end = "https://a.example/end";
-        const send = (method, status, to) => fetch(`https://a.example/${status}/to/${to}`, {
-          method, headers: { Authorization: "T" },
-          body: method === "DELETE" ? undefined : method === "PATCH" ? new Blob(["blob"]) : "hi",
-        });
         (async () => {
-          for (const [method, status, to] of [
-            ["POST", 302, end], ["POST", 307, end], ["PUT", 302, end], ["DELETE", 308, end],
-            ["PATCH", 307, end],
-            ["POST", 307, "https://b.example/end"],
+          for (const { method, status, to } of [
+            { method: "POST", status: 302, to: end }, { method: "POST", status: 307, to: end },
+            { method: "PUT", status: 302, to: end }, { method: "DELETE", status: 308, to: end },
+            { method: "PATCH", status: 307, to: end },
+            { method: "POST", status: 307, to: "https://b.example/end" },
           ]) {
-            const r = await send(method, status, to);
+            const r = await fetch(`https://a.example/${status}/to/${to}`, {
+              method, headers: { Authorization: "T" },
+              body: method === "DELETE" ? undefined : method === "PATCH" ? new Blob(["blob"]) : "hi",
+            });
             if (!r.redirected || r.url !== to) throw Error(`${method} ${status}: ${r.url}`);
           }
           await fetch("https://a.example/done");
@@ -250,7 +250,7 @@ fn an_app_without_capabilities_follows_redirects_as_fetch_says() {
     "#;
     let config = EngineConfig {
         network: Some(network.clone()),
-        ..EngineConfig::new(Bundle::source(app.into()))
+        ..EngineConfig::new(crate::vm::source(app.into()))
     };
     let (tx, _rx) = mpsc::channel();
     let _engine = Engine::start(config, || ApproxTextEngine, Sink(tx)).unwrap();
@@ -315,7 +315,7 @@ fn a_request_that_omits_credentials_goes_without_the_stacks_cookies() {
     "#;
     let config = EngineConfig {
         network: Some(network.clone()),
-        ..EngineConfig::new(Bundle::source(app.into()))
+        ..EngineConfig::new(crate::vm::source(app.into()))
     };
     let (tx, _rx) = mpsc::channel();
     let _engine = Engine::start(config, || ApproxTextEngine, Sink(tx)).unwrap();

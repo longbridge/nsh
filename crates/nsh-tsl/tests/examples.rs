@@ -55,8 +55,7 @@ fn state_styles_and_header_styles_are_props() {
         .stack_size(1 << 30)
         .spawn(|| {
             let mut app = start("hopper/App.tsx");
-            let mut ops = Vec::new();
-            app.take_ops(&mut ops);
+            let ops = common::take(&mut app);
             let has = |f: fn(&nsh_core::Prop) -> bool| {
                 ops.iter()
                     .any(|op| matches!(op, Op::SetProp { prop, .. } if f(prop)))
@@ -78,8 +77,7 @@ fn state_styles_and_header_styles_are_props() {
 #[test]
 fn keyboard_capture_lists_key_events() {
     let mut app = start("keyboard-capture/App.tsx");
-    let mut ops = Vec::new();
-    app.take_ops(&mut ops);
+    let ops = common::take(&mut app);
     let downs = listened(&ops, EventKind::KeyDown);
     assert_eq!(downs.len(), 1, "{ops:#?}");
     let mut key = KeyEvent::default();
@@ -87,8 +85,7 @@ fn keyboard_capture_lists_key_events() {
     key.code = "KeyA".into();
     key.modifiers.shift = true;
     app.dispatch_event(downs[0], EventKind::KeyDown, &EventPayload::Key(key));
-    let mut ops = Vec::new();
-    app.take_ops(&mut ops);
+    let ops = common::take(&mut app);
     let texts = texts(&ops);
     assert!(texts.iter().any(|t| t == "down a KeyA shift"), "{ops:#?}");
 }
@@ -96,8 +93,7 @@ fn keyboard_capture_lists_key_events() {
 #[test]
 fn base_components_render_and_answer() {
     let mut app = start("../crates/nsh-tsl/tests/fixtures/base.tsx");
-    let mut ops = Vec::new();
-    app.take_ops(&mut ops);
+    let ops = common::take(&mut app);
     let rust_props: Vec<_> = ops
         .iter()
         .filter_map(|op| match op {
@@ -119,8 +115,7 @@ fn base_components_render_and_answer() {
     for _ in 0..3 {
         common::component_event(&mut app, button, "press");
     }
-    let mut ops = Vec::new();
-    app.take_ops(&mut ops);
+    let ops = common::take(&mut app);
     assert!(texts(&ops).iter().any(|t| t == "3"), "{ops:#?}");
     // `disabled` follows the count.
     assert!(
@@ -198,8 +193,7 @@ fn implicit_window(ops: &[Op]) -> Option<u32> {
 #[test]
 fn a_view_is_passed_to_a_component() {
     let mut app = start("../crates/nsh-tsl/tests/fixtures/view_ref.tsx");
-    let mut ops = Vec::new();
-    app.take_ops(&mut ops);
+    let ops = common::take(&mut app);
     let scroll = created(&ops, nsh_core::Tag::Scroll);
     assert_eq!(scroll.len(), 1, "{}", brief(&ops));
     let target = ops.iter().find_map(|op| match op {
@@ -217,12 +211,7 @@ fn a_view_is_passed_to_a_component() {
 #[test]
 fn navigation_pushes_pops_and_closes() {
     let mut app = start("../crates/nsh-tsl/tests/fixtures/nav.tsx");
-    let take = |app: &mut nsh_tsl::App| {
-        let mut ops = Vec::new();
-        app.take_ops(&mut ops);
-        ops
-    };
-    let ops = take(&mut app);
+    let ops = common::take(&mut app);
     let stacks = created(&ops, nsh_core::Tag::Stack);
     assert_eq!(stacks.len(), 1, "{}", brief(&ops));
     let stack = stacks[0];
@@ -278,7 +267,7 @@ fn navigation_pushes_pops_and_closes() {
     };
     let push = path[2];
     press(&mut app, push);
-    let ops = take(&mut app);
+    let ops = common::take(&mut app);
     let detail = created(&ops, nsh_core::Tag::Screen);
     assert_eq!(detail.len(), 1, "{}", brief(&ops));
     let detail = detail[0];
@@ -301,7 +290,7 @@ fn navigation_pushes_pops_and_closes() {
 
     // The user pops it natively: the route goes, the app hears it.
     app.dispatch_event(detail, EventKind::Dismiss, &EventPayload::None);
-    let ops = take(&mut app);
+    let ops = common::take(&mut app);
     assert!(removed(&ops, detail), "{}", brief(&ops));
     // The page under it stays where it is.
     assert!(
@@ -315,19 +304,19 @@ fn navigation_pushes_pops_and_closes() {
 
     // Pushed again (a new page), then popped by the app.
     press(&mut app, push);
-    let ops = take(&mut app);
+    let ops = common::take(&mut app);
     let again = created(&ops, nsh_core::Tag::Screen);
     assert!(again.len() == 1 && again[0] != detail, "{}", brief(&ops));
     let pop = text_path(&ops, "Detail page")[2];
     press(&mut app, pop);
-    let ops = take(&mut app);
+    let ops = common::take(&mut app);
     assert!(removed(&ops, again[0]), "{}", brief(&ops));
     assert!(texts(&ops).iter().any(|t| t == "home"), "{}", brief(&ops));
 
     // Escape on the dialog closes it (`onOpenChange`), which removes it
     // (and it alone).
     app.dispatch_event(modal[0], EventKind::RequestClose, &EventPayload::None);
-    let ops = take(&mut app);
+    let ops = common::take(&mut app);
     let removals: Vec<_> = ops
         .iter()
         .filter_map(|op| match op {
@@ -431,8 +420,7 @@ fn survey_website_demos() {
         let source = std::fs::read_to_string(&path).unwrap();
         match nsh_tsl::App::start_with(&path, &source, &[nsh_base::registry()], &desktop()) {
             Ok(mut app) => {
-                let mut ops = Vec::new();
-                app.take_ops(&mut ops);
+                let mut ops = common::take(&mut app);
                 let first = ops.len();
                 if std::env::var_os("NSH_DEMO_OPS").is_some() {
                     let mut kinds: std::collections::BTreeMap<String, usize> = Default::default();
@@ -476,8 +464,7 @@ fn survey_website_demos() {
                     for id in ids {
                         app.dispatch_event(id, EventKind::Layout, &EventPayload::Layout(frame));
                     }
-                    ops.clear();
-                    app.take_ops(&mut ops);
+                    ops = common::take(&mut app);
                     total += ops.len();
                 }
                 started += 1;
@@ -523,8 +510,7 @@ fn one() {
             let _entered = context.enter();
             match nsh_tsl::App::start_with(&path, &source, &sets, &desktop()) {
                 Ok(mut app) => {
-                    let mut ops = Vec::new();
-                    app.take_ops(&mut ops);
+                    let ops = common::take(&mut app);
                     println!("started: {} ops", ops.len());
                     for op in &ops {
                         if let nsh_core::Op::CreateText { text, .. }
@@ -547,8 +533,7 @@ fn one() {
                     for id in listened(&ops, EventKind::Layout) {
                         app.dispatch_event(id, EventKind::Layout, &EventPayload::Layout(frame));
                     }
-                    let mut ops = Vec::new();
-                    app.take_ops(&mut ops);
+                    let ops = common::take(&mut app);
                     for op in &ops {
                         if let nsh_core::Op::Draw { id, drawing } = op {
                             println!("  draw {id}: {} ops", drawing.ops.len());

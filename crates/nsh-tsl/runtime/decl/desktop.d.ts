@@ -208,8 +208,7 @@ export type MenuItem =
        * menu bar show their titles alone, and so do GPUI's native menus on
        * macOS. GTK's menus show no icon beside a label: GTK draws a menu
        * item's icon only when it has no text. A terminal shows no images.
-       * Android's own selection menu shows none either;
-       * some manufacturers' versions show them in its overflow.
+       * Android's selection menu shows them in its overflow.
        * For an SF Symbol name in iOS header menus and macOS menus, use
        * `symbol` instead. */
       icon?: ImageAsset | string;
@@ -485,6 +484,9 @@ export interface WindowAttributes {
   shadow: boolean;
   /** It shows in screen captures and recordings. */
   capture: boolean;
+  /** A mouse wheel's notches glide in its scroll views, the built-in
+   * components' included; one that sets its own `smoothWheel` keeps it. */
+  smoothWheel: boolean;
   /** Progress on its taskbar button or the Dock's icon. */
   progress: WindowProgress | null;
 }

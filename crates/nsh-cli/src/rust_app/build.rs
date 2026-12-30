@@ -2619,6 +2619,45 @@ pub(super) fn web_runtime_file(kind: crate::runtime::WebKind, rust: bool) -> &'s
 pub(super) const DEV_OPTIMIZED_CRATES: &[&str] =
     &["quickjs-jit-sys", "taffy", "objc2", "objc2-encode"];
 
+/// The same where the workspace has hosts on ts-lite
+/// ([`Nsh::has_ts_lite_hosts`]): they compile the app from its TypeScript when
+/// it starts, which takes minutes with an unoptimized compiler. nsh's own
+/// `Cargo.toml` optimizes the same ones (a test checks).
+pub(super) const TS_LITE_OPTIMIZED_CRATES: &[&str] = &[
+    "ts-lite",
+    "nsh-jsx",
+    "tsl-abi",
+    "tsl-bytecode",
+    "tsl-diagnostics",
+    "tsl-driver",
+    "tsl-gc",
+    "tsl-hir",
+    "tsl-interp",
+    "tsl-jit",
+    "tsl-mir",
+    "tsl-native",
+    "tsl-regex",
+    "tsl-runtime",
+    "tsl-syntax",
+    "tsl-types",
+    "tsl-std-path",
+    "tsl-std-crypto",
+    "tsl-std-zlib",
+    "cranelift-codegen",
+    "cranelift-frontend",
+    "cranelift-entity",
+    "cranelift-bforest",
+    "cranelift-bitset",
+    "cranelift-control",
+    "cranelift-module",
+    "cranelift-jit",
+    "regalloc2",
+    "oxc_parser",
+    "oxc_ast",
+    "oxc_allocator",
+    "oxc_syntax",
+];
+
 /// The profile the generated workspace builds release runners with
 /// (`nsh package`): `release` with fat LTO over one codegen unit and no
 /// symbol table.

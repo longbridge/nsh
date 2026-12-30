@@ -33,6 +33,19 @@ pub fn bundle(
         // (Its engine reads the app's clock: `set_performance_now`.)
         source = source.replace(crate::run::PERFORMANCE, "");
     }
+    // A test file's entry may be written anywhere: it is compiled as a file
+    // of the app's directory, which imported files are named from.
+    let path = match test_file(&path, &source) {
+        Some((line, file)) if kind == Entry::TestFile => {
+            let dir = dunce::canonicalize(app_dir).unwrap_or_else(|_| app_dir.to_owned());
+            let spec = crate::run::import_specifier(&dir, &file);
+            let spec = serde_json::to_string(&spec).map_err(|e| e.to_string())?;
+            source = source.replacen(&line, &format!("import {spec};"), 1);
+            let name = file.strip_prefix(&dir).unwrap_or(&file).to_string_lossy();
+            dir.join(name.replace(['/', '\\', ':'], "-") + ".run.js")
+        }
+        _ => path,
+    };
     let path = path.to_string_lossy().replace('\\', "/");
     let bundle = Bundle::ts_lite(path, source)
         .with_coverage_of(coverage)
@@ -46,6 +59,42 @@ pub fn bundle(
         }
     });
     compiled.map(|()| bundle)
+}
+
+/// The line of entry `entry`, whose code is `source`, that imports the test
+/// file it was made for, and that file.
+fn test_file(entry: &Path, source: &str) -> Option<(String, PathBuf)> {
+    let line = source.lines().find(|line| line.starts_with("import \""))?;
+    let spec = line.strip_prefix("import ")?.strip_suffix(';')?;
+    let spec = serde_json::from_str::<String>(spec).ok()?;
+    let file = crate::run::resolve_import_specifier(entry.parent()?, &spec);
+    Some((line.to_owned(), file))
+}
+
+/// `stack` of an error thrown on ts-lite as a source map gives one: the
+/// frames of the app's files, those in the working directory by their names
+/// in it, without the runtime's (`nsh:components`, `<prelude:promise>`).
+pub(crate) fn own_frames(stack: &str) -> String {
+    let here = std::env::current_dir().map(|dir| format!("({}/", dir.display()));
+    let mut out = String::with_capacity(stack.len());
+    for line in stack.lines() {
+        let frame = line.trim_start().strip_prefix("at ");
+        let runtimes = |frame: &str| {
+            let at = frame.rsplit_once(" (").map_or(frame, |(_, at)| at);
+            at.starts_with("nsh") || at.starts_with('<')
+        };
+        if frame.is_some_and(runtimes) {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        match &here {
+            Ok(here) if frame.is_some() => out.push_str(&line.replacen(here, "(", 1)),
+            _ => out.push_str(line),
+        }
+    }
+    out
 }
 
 /// Runs `compile`, which keeps what it compiles of `entry` in `cache`, the

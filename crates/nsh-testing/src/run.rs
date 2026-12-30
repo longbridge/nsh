@@ -631,6 +631,11 @@ fn drive(
                             .take()
                             .map(|stack| nsh_engine::symbolicate(map, &stack));
                     }
+                    #[cfg(feature = "tsl")]
+                    if source_map.is_none() {
+                        let stack = failure.stack.take();
+                        failure.stack = stack.map(|stack| crate::ts_lite::own_frames(&stack));
+                    }
                     if failure.location.is_none() {
                         failure.location = failure.stack.as_deref().and_then(extract_location);
                     }
@@ -733,7 +738,7 @@ fn entry_path(work_dir: &Path, file: &Path) -> PathBuf {
 /// normalized paths (`//...` / `//?/UNC/...`) are treated as external URLs by
 /// Rolldown, so cross-root UNC targets keep native backslash UNC form
 /// (`\\server\share\...`) with any verbatim `\\?\UNC\` prefix stripped.
-fn import_specifier(from_dir: &Path, to_file: &Path) -> String {
+pub(crate) fn import_specifier(from_dir: &Path, to_file: &Path) -> String {
     if let Some(rel) = relative_import(from_dir, to_file) {
         return rel;
     }
@@ -803,8 +808,8 @@ fn relative_import(from_dir: &Path, to_file: &Path) -> Option<String> {
 /// Resolves a relative POSIX import specifier (from [`import_specifier`])
 /// against `base_dir` lexically before canonicalizing, because Win32 verbatim
 /// paths (`\\?\...`) do not normalize `..` or `/` themselves.
-#[cfg(feature = "bundle")]
-fn resolve_import_specifier(base_dir: &Path, spec: &str) -> PathBuf {
+#[cfg(any(feature = "bundle", feature = "tsl"))]
+pub(crate) fn resolve_import_specifier(base_dir: &Path, spec: &str) -> PathBuf {
     if spec.starts_with("./") || spec.starts_with("../") {
         let mut resolved = base_dir.to_path_buf();
         for part in spec.split('/') {

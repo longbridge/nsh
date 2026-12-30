@@ -5,15 +5,22 @@
 
 use std::{
     cell::RefCell,
+    collections::HashMap,
     panic::{AssertUnwindSafe, catch_unwind},
     rc::Rc,
 };
 
 use nsh_core::{
     NodeId, Op,
-    element::{FunctionCall, JsEvent, JsRaw, MemberCall, MemberKind, RustCall, RustOp, Thrown},
+    element::{
+        ClassDef, FunctionCall, JsEvent, JsHost as _, JsRaw, MemberCall, MemberKind, Registry,
+        RustCall, RustOp, Thrown,
+    },
+    host_channel::{HostBridge, ModuleFake},
 };
-use ts_lite::{AnyValue, HostCx, HostError, HostModule, HostRef, Root, TsFunc, TsValue as _};
+use ts_lite::{
+    AnyValue, GcRef as _, HostCx, HostError, HostModule, HostRef, Root, TsFunc, TsValue as _,
+};
 
 use crate::{
     App, Shared,
@@ -102,6 +109,98 @@ fn run(
         s.ops.push(Op::Rust(RustOp { call, run }));
         call
     };
+    Ok(AnyValue::number(cx, f64::from(call)))
+}
+
+/// The stand-ins `host` gives functions of `sets`' modules and static
+/// members of their classes ([`Shared::fakes`]).
+pub(crate) fn fakes(
+    host: &dyn HostBridge,
+    sets: &[&Registry],
+) -> HashMap<(String, String), ModuleFake> {
+    let mut out = HashMap::new();
+    for set in sets.iter().flat_map(|r| r.sets()) {
+        let specifier = set.specifier().unwrap_or_default();
+        for (path, fake) in host.module_fakes(specifier) {
+            let function = |module: &nsh_core::element::ModuleSpec, name: &str| {
+                module.functions.iter().any(|f| f.name == name)
+            };
+            let modules = set.module_specs();
+            let of = match path.split_once('.') {
+                // (A flat module's functions are exports of their own.)
+                None => (modules.iter())
+                    .find(|m| m.flat && function(m, &path))
+                    .map(|m| (m.name.to_owned(), path.clone())),
+                Some((export, name)) => (modules.iter())
+                    .find(|m| m.name == export && function(m, name))
+                    .map(|m| m.name.to_owned())
+                    .or_else(|| {
+                        let of = |c: &&ClassDef| {
+                            let mut members = c.members.iter();
+                            c.name == export
+                                && members.any(|m| m.kind == MemberKind::Static && m.name == name)
+                        };
+                        let classes = set.class_specs();
+                        let class = classes.iter().map(|c| c.def).find(of)?;
+                        Some(crate::ui_sets::class_key(set, class.name))
+                    })
+                    .map(|of| (of, name.to_owned())),
+            };
+            match of {
+                Some(of) => {
+                    out.insert(of, fake);
+                }
+                None => log::warn!(
+                    target: "js",
+                    "nsh/test: `{specifier}` has no function `{path}` for open's `modules` to fake"
+                ),
+            }
+        }
+    }
+    out
+}
+
+/// Answers a call of `name` with its stand-in `fake`, as [`run`] does; a
+/// value a promise is of comes in an array. `sync`: the function gives its
+/// value at once.
+fn stand_in(
+    shared: &Rc<RefCell<Shared>>,
+    cx: &mut HostCx<'_>,
+    name: &str,
+    fake: &ModuleFake,
+    args: AnyValue,
+    wait: bool,
+    sync: bool,
+) -> Result<AnyValue, HostError> {
+    let test = match fake {
+        ModuleFake::Value(value) => {
+            let value = crate::bridge::json_value(cx, value);
+            return Ok(match wait {
+                true => AnyValue::array(cx, &[value]),
+                false => value,
+            });
+        }
+        ModuleFake::Call(test) => test,
+        _ => return Ok(AnyValue::UNDEFINED),
+    };
+    if sync {
+        return Err(HostError::type_error(format!(
+            "`{name}` gives its value at once: open's `modules` takes a value for it, not a function"
+        )));
+    }
+    let (host, bridge, call) = {
+        let mut s = shared.borrow_mut();
+        (s.host.clone(), s.bridge.clone(), s.next_call())
+    };
+    let data = bridge
+        .host_call(cx, args, AnyValue::UNDEFINED, |host| {
+            host.to_json(JsRaw([args.raw(), 0]))
+        })
+        .map_err(|e| HostError::type_error(e.0))?;
+    if let Some(host) = host {
+        host.call_module_fake(u64::from(call), test, data)
+            .map_err(HostError::type_error)?;
+    }
     Ok(AnyValue::number(cx, f64::from(call)))
 }
 
@@ -201,6 +300,16 @@ pub(crate) fn natives(module: HostModule, shared: &Rc<RefCell<Shared>>) -> HostM
     let module = module.func(
         "moduleCall",
         move |cx: &mut HostCx, module: String, name: String, args: AnyValue, wait: bool| {
+            if !s.borrow().fakes.is_empty() {
+                let key = (module.clone(), name.clone());
+                let fake = s.borrow().fakes.get(&key).cloned();
+                if let Some(fake) = fake {
+                    let sync = (s.borrow().functions.get(&module))
+                        .and_then(|m| m.get(&(name.clone(), false)))
+                        .is_some_and(|f| matches!(f, FunctionCall::Sync(_)));
+                    return stand_in(&s, cx, &name, &fake, args, wait, sync);
+                }
+            }
             let call = s
                 .borrow()
                 .functions
@@ -250,6 +359,14 @@ pub(crate) fn natives(module: HostModule, shared: &Rc<RefCell<Shared>>) -> HostM
                     .iter()
                     .find(|m| m.kind == kind && (kind == MemberKind::Constructor || m.name == name))
             });
+            if kind == MemberKind::Static && !s.borrow().fakes.is_empty() {
+                let key = (class.clone(), name.clone());
+                let fake = s.borrow().fakes.get(&key).cloned();
+                if let Some(fake) = fake {
+                    let sync = member.is_some_and(|m| matches!(m.call, MemberCall::Sync(_)));
+                    return stand_in(&s, cx, &name, &fake, args, wait, sync);
+                }
+            }
             run(&s, cx, args, this, wait, |host| {
                 let member = member.ok_or_else(|| {
                     let class = class.rsplit(':').next().unwrap_or_default();
@@ -291,20 +408,21 @@ pub(crate) fn natives(module: HostModule, shared: &Rc<RefCell<Shared>>) -> HostM
     });
     let s = shared.clone();
     // Prop `key` of component `name` on `id` is `value` (`undefined`: its
-    // default).
+    // default); `view` is its object.
     let module = module.func(
         "setRustProp",
         move |cx: &mut HostCx,
               id: f64,
               name: String,
               key: String,
-              value: AnyValue|
+              value: AnyValue,
+              view: AnyValue|
               -> Result<(), HostError> {
             let (specs, bridge) = {
                 let s = s.borrow();
                 (s.specs.clone(), s.bridge.clone())
             };
-            let op = bridge.host(cx, |host| {
+            let op = bridge.host_of_view(cx, view, |host| {
                 specs.set_rust_prop(id as NodeId, &name, &key, value, host)
             });
             match op {
@@ -357,11 +475,36 @@ impl App {
             .ok()
     }
 
+    /// A test's answer to call `id` of a stand-in ([`stand_in`]): its
+    /// promise settles.
+    pub fn answer_fake(
+        &mut self,
+        id: u64,
+        result: Result<nsh_core::JsonValue, nsh_core::element::Exception>,
+    ) {
+        let listener = self.shared.borrow().calls.replies.as_ref().map(Root::get);
+        let Some(listener) = listener else {
+            return;
+        };
+        let result = self.with_host(|bridge, host| {
+            let (ok, value) = match result {
+                Ok(value) => match host.json(&value) {
+                    Ok(value) => (true, AnyValue::from_raw(value.0[0])),
+                    Err(e) => (false, bridge.error_value(&Thrown::Type(e.0))),
+                },
+                Err(e) => (false, bridge.thrown_error(&e)),
+            };
+            bridge.call_listener(|cx| listener.call(cx, (id as f64, ok, value)))
+        });
+        self.finish(result);
+    }
+
     /// What the core tells JS: events, and the answers of calls (their
     /// promises settle).
     pub fn deliver(&mut self, event: JsEvent) {
         match event {
             JsEvent::Event(id, kind, payload) => self.dispatch_event(id, kind, &payload),
+            JsEvent::Typed { host } => self.dispatch(host, "$typed", String::new()),
             JsEvent::Reply { call, result } => {
                 let listener = self.shared.borrow().calls.replies.as_ref().map(Root::get);
                 let Some(listener) = listener else {

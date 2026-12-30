@@ -587,6 +587,7 @@ impl Builder {
         state.extensions = before.extensions.clone();
         state.linking.modules = before.linking.modules.clone();
         state.linking.shapes = before.linking.shapes.clone();
+        state.linking.variables = before.linking.variables.clone();
         state.link();
         self.hot = next.hot;
         self.compile(state, None)
@@ -664,7 +665,8 @@ impl Builder {
         let linking = std::mem::take(&mut state.linking);
         // (Maps have no order.)
         let shapes: BTreeMap<_, _> = linking.shapes.iter().collect();
-        let linked = extensions::hash(&(&linking.modules, shapes));
+        let variables: BTreeSet<_> = linking.variables.iter().collect();
+        let linked = extensions::hash(&(&linking.modules, shapes, variables));
         let sources = Sources {
             root: state.manifest.dir.clone(),
             prefix: String::new(),
@@ -690,7 +692,7 @@ impl Builder {
         }
         let name = format!("{dir}$app.ts");
         let root = state.root(&self.path, self.hot);
-        let module = match &cache {
+        let mut module = match &cache {
             Some(dir) => vm
                 .compile_cached(
                     &name,
@@ -724,6 +726,9 @@ impl Builder {
             used
         });
         state.linking = module.linking().unwrap_or_default();
+        if !self.hot {
+            crate::add_native_code(&vm, &mut module);
+        }
         let package = Package {
             path: self.path.clone(),
             manifest: state.manifest.clone(),

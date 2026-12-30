@@ -17,7 +17,7 @@ function Files() {
             pasted.set("empty");
             return;
           }
-          void file.text().then((body) => {
+          void file.text().then((body: string) => {
             pasted.set(`${file.name}|${file.type}|${file.size}|${body}`);
           });
         }}

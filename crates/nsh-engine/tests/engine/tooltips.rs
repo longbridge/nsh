@@ -21,14 +21,14 @@ use crate::{ChannelSink, components::app_config};
 /// What every app here starts with: `Hint`, a tooltip that says which one
 /// of its name it is, and the signals the apps' timers write. `ticks() < 0`
 /// is always false: what a prop reads changes, not its value.
-const PRELUDE: &str = r#"import { mount, signal, Text, View } from "nsh";
-import { Button, Tooltip } from "nsh/base";
+const PRELUDE: &str = r#"import { type JSX, mount, signal, Text, View, type ViewProps } from "nsh";
+import { Button, type ButtonProps, Tooltip } from "nsh/base";
 
 const ticks = signal(0);
 const saves = signal(0);
 const on = signal(true);
-const built = {};
-function Hint(props) {
+const built: Record<string, number> = {};
+function Hint(props: { name: string; children?: JSX.Element }) {
   const nth = (built[props.name] = (built[props.name] ?? 0) + 1);
   return <Tooltip><Text>{`${props.name} ${nth}`}</Text>{props.children}</Tooltip>;
 }
@@ -241,10 +241,10 @@ mount(() => (
 #[test]
 fn a_shown_tooltip_among_spread_props_stays_when_another_changes() {
     const APP: &str = r#"
-function ToolbarButton(props) {
+function ToolbarButton(props: ButtonProps) {
   return <Button {...props} />;
 }
-function Card(props) {
+function Card(props: ViewProps) {
   return <View {...props} />;
 }
 setTimeout(() => ticks.set(1), 1000);

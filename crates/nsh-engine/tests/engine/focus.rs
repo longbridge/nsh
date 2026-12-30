@@ -376,8 +376,8 @@ fn a_view_put_back_hears_its_blur_without_a_new_focused_state() {
     until_log(&rx, "log focus|blur|focus|blur");
 }
 
-const FOCUS_ON_LAYOUT: &str = r#"import { mount, signal, Text, View } from "nsh";
-import { Input, type InputRef } from "nsh/base";
+const FOCUS_ON_LAYOUT: &str = r#"import { type InputRef, mount, signal, Text, View } from "nsh";
+import { Input } from "nsh/base";
 
 function App() {
   const gap = signal(0);

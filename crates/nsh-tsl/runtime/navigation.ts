@@ -358,13 +358,13 @@ class Insets {
   }
 }
 
-/** `children` read once, with `insets` provided to what they render (as
+/** `children`, followed, with `insets` provided to what they render (as
  * `any`: see `screen`). */
 function withInsets(insets: Insets, children: () => any): Accessor<any> {
   return memo<any>(
     (): any => {
       provide(insetsKey, insets.read);
-      return untracked(children);
+      return children();
     },
     null,
     false,

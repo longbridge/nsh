@@ -36,7 +36,11 @@ function App() {
     URL.revokeObjectURL(url);
     await blob;
     await Notifications.show({ id: "g", title: "T", icon: "" });
-    await Notifications.show({ id: "h", title: "T", icon: 3 }).catch((e) => say(e.name));
+    try {
+      await Notifications.show({ id: "h", title: "T", icon: 3 as any });
+    } catch (e) {
+      say(e.name);
+    }
     const actions = [{ id: "reply", label: "Reply" }];
     for (const bad of [{ id: "", label: "L" }, { id: "x", label: "" }])
       await Notifications.show({ id: "i", title: "T", actions: [bad] }).catch((e) => say(`action:${e.name}`));
@@ -174,7 +178,12 @@ fn the_platform_answers_the_app() {
         text.contains("RangeError RangeError RangeError granted"),
         "{text}"
     );
-    assert!(text.contains("shown:true RangeError"), "{text}");
+    // (Its press may come before the next call's answer.)
+    assert!(
+        text.contains("shown:true RangeError")
+            || text.contains("shown:true pressed:a/null RangeError"),
+        "{text}"
+    );
     assert!(text.contains("TypeError"), "{text}");
     assert!(text.contains("shown:true"), "{text}");
     assert!(text.contains("pressed:a/null"), "{text}");

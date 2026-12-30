@@ -4,7 +4,7 @@
 // with the content it rendered (one mount), as other props re-running do.
 // A window the user closed stays closed while `open` stays true, and opens
 // again once the app follows (`onOpenChange`) and opens it.
-import { computed, mount, signal, Text, View } from "nsh";
+import { computed, mount, type Signal, signal, Text, View } from "nsh";
 import { Window } from "nsh/desktop";
 
 const tick = signal(0);
@@ -12,9 +12,9 @@ const stillTrue = computed(() => tick() >= 0);
 const keptOpen = signal(true);
 const names = ["plain", "memo", "other", "kept"] as const;
 type Name = (typeof names)[number];
-const refs = { plain: signal(0), memo: signal(0), other: signal(0), kept: signal(0) };
-const mounts = { plain: signal(0), memo: signal(0), other: signal(0), kept: signal(0) };
-const counted = (counts: Record<Name, { (): number }>) => names.map((name) => `${name}=${counts[name]()}`).join(" ");
+const refs: Record<Name, Signal<number>> = { plain: signal(0), memo: signal(0), other: signal(0), kept: signal(0) };
+const mounts: Record<Name, Signal<number>> = { plain: signal(0), memo: signal(0), other: signal(0), kept: signal(0) };
+const counted = (counts: Record<Name, Signal<number>>) => names.map((name) => `${name}=${counts[name]()}`).join(" ");
 
 function Button(props: { id: string; label: string; onPress: () => void }) {
   return (

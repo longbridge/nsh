@@ -24,6 +24,8 @@ pub(crate) struct Budget {
     tripped: Cell<Option<Duration>>,
     /// Why no code of the app runs any more.
     fatal: RefCell<Option<String>>,
+    /// See [`Budget::cut_off`].
+    cut_off: Cell<bool>,
 }
 
 impl Default for Budget {
@@ -40,6 +42,7 @@ impl Budget {
             deadline: Cell::new(None),
             tripped: Cell::new(None),
             fatal: RefCell::new(None),
+            cut_off: Cell::new(false),
         }
     }
 
@@ -77,6 +80,11 @@ impl Budget {
             .is_some_and(|stop| stop.load(Ordering::Relaxed))
     }
 
+    /// Code of the app was cut off because the engine stops.
+    pub(crate) fn cut_off(&self) -> bool {
+        self.cut_off.get()
+    }
+
     /// Stops the app for `reason` (the first one stays).
     pub(crate) fn stop(&self, reason: String) {
         self.fatal.borrow_mut().get_or_insert(reason);
@@ -90,6 +98,7 @@ impl Budget {
     /// has made.
     pub(crate) fn why_stop(&self, ops: usize) -> Option<String> {
         if self.stopping() {
+            self.cut_off.set(true);
             return Some("the app was stopped".to_owned());
         }
         if ops > self.limits.max_op_values {

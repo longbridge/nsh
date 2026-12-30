@@ -9,7 +9,7 @@
 // activates its pan (`activated`).
 import { clearJsResponder, deliversFiles, setDispatcher, setJsResponder, uncaught } from "native:nsh";
 import { batch, caughtFor, guarded, untracked } from "nsh-reactive";
-import { ViewNode, isAncestor, nodeOf } from "nsh:dom";
+import { ViewNode, blobOf, handlerOf, inEventOf, isAncestor, nodeOf, rootNode, typed } from "nsh:dom";
 import type { CoalescedSample, GestureResponderEvent, Modifiers, PointerType, ResponderGestureState, TouchPoint } from "nsh:types";
 
 const TOUCH_HANDLERS: Set<string> = new Set<string>([
@@ -293,9 +293,7 @@ function isAncestorOf(id: number, of: number): boolean {
 
 function touchHandler(id: number, name: string): any {
   const node = nodeOf(id);
-  if (node === undefined) return undefined;
-  const map = node.handlers;
-  return map === null ? undefined : map.get(name);
+  return node === undefined ? undefined : handlerOf(node, name);
 }
 
 function runTouch(id: number, name: string, e: ResponderEvent): any {
@@ -460,8 +458,12 @@ export function touchesFollowed(): boolean {
   return responder !== null || touchPaths.size > 0;
 }
 
+/** The responder that left the tree, told by [`terminateRemoved`], and the
+ * touch it is told of. */
+let removed: { id: number; event: any } | null = null;
+
 /** Node `subtree` leaves the tree: its views leave the fingers' paths, and
- * a responder in it is terminated. */
+ * a responder in it is one no more: [`terminateRemoved`] tells it. */
 export function touchRemoved(subtree: ViewNode): void {
   const within = (id: number): boolean => {
     const node = nodeOf(id);
@@ -479,7 +481,31 @@ export function touchRemoved(subtree: ViewNode): void {
   if (r === null || !within(r)) return;
   release();
   const e = lastTouch;
-  if (e !== null) runTouch(r, "onResponderTerminate", e);
+  if (e !== null) removed = { id: r, event: e };
+}
+
+/** Tells a responder that was removed so, once the change that removed it is
+ * complete: its handler may read or change what the change was of. */
+export function terminateRemoved(): void {
+  const gone = removed;
+  if (gone === null) return;
+  removed = null;
+  untracked((): void => runTouch(gone.id, "onResponderTerminate", gone.event));
+}
+
+/** Makes the files `event` tells of `File`s, over the bytes of `handles`
+ * (one for each file it brings whole, in their order). */
+function bringFiles(event: any, handles: number[]): void {
+  if (event === undefined || handles.length === 0) return;
+  let next = 0;
+  const file = (f: any): any => blobOf(handles[next++], f.size, f.type, f.name, f.lastModified);
+  const files: any[] = event.files;
+  for (let i = 0; i < files.length; i++) {
+    const f: any = files[i];
+    // (A dropped one's `file`, null when it was too large to read.)
+    if (f.status === undefined) files[i] = file(f);
+    else if (f.file !== null) f.file = file(f.file);
+  }
 }
 
 /** The core's events, delivered to the node's handler (`onPress`). */
@@ -493,13 +519,20 @@ setDispatcher((id: number, name: string, payload: string): void => {
     });
     return;
   }
+  // (Before its handler, whose writes answer this edit, and without one: any
+  // write after the edit counts.)
+  if (name === "onChange" || name === "$typed") typed(id);
   const handler = touchHandler(id, name);
   if (typeof handler !== "function") return;
-  if (name === "onPaste" || name === "onFileDrop") deliversFiles();
+  const node = nodeOf(id);
+  const owner = node === undefined ? null : node.owner;
+  // (The focus a view had as it went for good: nsh-js frees the view then,
+  // and nothing hears of it.)
+  if (name === "onBlur" && node !== undefined && owner !== null && owner.disposed && !isAncestor(rootNode, node)) return;
   // An empty payload is `undefined` (a press's default event comes encoded).
   const event: any = payload === "" ? undefined : JSON.parse(payload);
-  const node = nodeOf(id);
-  guarded(node === undefined ? null : node.owner, (): void => {
-    handler(event);
+  if (name === "onPaste" || name === "onFileDrop") bringFiles(event, deliversFiles());
+  guarded(owner, (): void => {
+    inEventOf(id, (): void => handler(event));
   });
 });

@@ -1,6 +1,6 @@
 // The reactive graph (`runtime/reactive.ts`): each check adds a line.
 import { batch, computed, mount, signal, Text, View } from "nsh";
-import { Cell, Computation, memo, onCleanup, renderEffect, root, Source, track, userEffect, write } from "nsh-reactive";
+import { Cell, Computation, Link, memo, onCleanup, renderEffect, root, Source, track, userEffect, write } from "nsh-reactive";
 
 const lines: string[] = [];
 const cell = (v: number): Cell<number> => new Cell<number>(v, null, false);
@@ -9,17 +9,28 @@ const get = (c: Cell<number>): number => {
   return c.value;
 };
 
+/** How many links to `s` there are. */
+function readers(s: Source): number {
+  let n = 0;
+  for (let link = s.observers; link !== null; link = link.nextObserver) n++;
+  return n;
+}
+
 /** What is wrong with the links of `sources`, both ways. */
 function broken(sources: Source[]): string {
   for (const s of sources) {
-    if (s.observers.length !== s.observerSlots.length) return "lengths of a source";
-    for (let i = 0; i < s.observers.length; i++) {
-      const o: Computation = s.observers[i];
+    let last: Link | null = null;
+    for (let link = s.observers; link !== null; link = link.nextObserver) {
+      if (link.source !== s || link.previousObserver !== last) return "a source's list";
+      const o: Computation = link.target;
       if (o.disposed) return "a disposed observer";
-      if (o.sources.length !== o.sourceSlots.length) return "lengths of a computation";
-      const at = s.observerSlots[i];
-      if (o.sources[at] !== s || o.sourceSlots[at] !== i) return "a link's place";
+      if (o.lastRead !== null) return "a computation that seems to run";
+      let at = o.sources;
+      for (let i = 0; i < link.slot && at !== null; i++) at = at.nextSource;
+      if (at !== link) return "a link's place";
+      last = link;
     }
+    if (s.lastObserver !== last) return "the end of a source's list";
   }
   return "ok";
 }
@@ -140,11 +151,11 @@ function broken(sources: Source[]): string {
     }
   });
   write(a, 1);
-  const before = a.observers.length;
+  const before = readers(a);
   const stop = end as (() => void) | null;
   if (stop !== null) stop();
   write(a, 2);
-  lines.push(`dispose: ${before} then ${a.observers.length}, cleaned ${cleaned}`);
+  lines.push(`dispose: ${before} then ${readers(a)}, cleaned ${cleaned}`);
 }
 
 // An effect writes a signal before it reads it: only a write after the read
@@ -187,7 +198,7 @@ function broken(sources: Source[]): string {
   set(go, 4);
   set(late, 4);
   set(go, 5);
-  lines.push(`own writes: ${counts.join(" ")}, links ${broken([go, own, late])} ${go.observers.length + own.observers.length + late.observers.length}`);
+  lines.push(`own writes: ${counts.join(" ")}, links ${broken([go, own, late])} ${readers(go) + readers(own) + readers(late)}`);
 }
 
 // Random graphs whose memos read other sources at each run, against the same
@@ -243,7 +254,7 @@ function broken(sources: Source[]): string {
       if (b !== "ok") links = b;
     }
     owner();
-    for (const c of cells) if (c.observers.length > 0) links = "left after dispose";
+    for (const c of cells) if (readers(c) > 0) links = "left after dispose";
   }
   lines.push(`random: ${bad} wrong, links ${links}`);
 }

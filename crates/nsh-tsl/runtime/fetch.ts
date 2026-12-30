@@ -27,7 +27,7 @@ import {
   setFetchListener,
 } from "native:web";
 import { URL as WhatwgURL, URLSearchParams } from "url";
-import { setBlobs } from "nsh:components";
+import { setBlobs } from "nsh:dom";
 import { bytesOf, utf8 } from "nsh:encoding";
 import { ReadableByteStreamController, ReadableStream, ReadableStreamDefaultReader, ReadRequest } from "nsh:streams";
 
@@ -1155,6 +1155,7 @@ export function fetch(input: string | WhatwgURL | Request, init?: RequestInit): 
       headers,
       redirect: request.redirect,
       cache: request.cache,
+      credentials: request.credentials,
       streamed: upload !== null,
     });
     const blob = body.bytes;

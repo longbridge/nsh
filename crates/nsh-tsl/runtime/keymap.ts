@@ -12,11 +12,12 @@ import {
   load as loadTable,
   offAction,
   onAction as onActionId,
+  scopeTo,
   unbind,
 } from "native:nsh-keymap";
 import { undoWithOwner } from "nsh-reactive";
 import { setRootHandler } from "nsh:rt";
-import { currentWindowNode } from "nsh:windows";
+import { currentWindowNode, focusWindow, whenFirstWindowOpens } from "nsh:windows";
 // The declarations' types (the module imports `nsh:impl`, which imports
 // this one: types only).
 import type { ActionEvent, KeyBindingOptions, Keymap, KeymapSection } from "nsh:decl.d.ts";
@@ -123,8 +124,12 @@ function bindAny(first: any, second: any, third: any): (() => void) | null {
       throw new TypeError(`keymap.bind: the handler of ${JSON.stringify(keys[i])} is not a function`);
     }
   }
-  const firstId = bindKeys(JSON.stringify(keys), json, currentWindowNode());
+  const focus = options !== undefined && options !== null && !!options.forFocus && (options.scope === undefined || options.scope === null);
+  const firstId = bindKeys(JSON.stringify(keys), json, focus ? focusWindow() : currentWindowNode());
   const count = keys.length;
+  // (Bound as the implicit first window renders, before it is one: the keys
+  // of a focus are of that window once it opens.)
+  if (focus) whenFirstWindowOpens((id: number): void => scopeTo(firstId, count, id));
   for (let i = 0; i < count; i++) {
     bindings.set(firstId + i, new Binding(firstId + i, keys[i], handlers[i]));
   }

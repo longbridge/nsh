@@ -631,6 +631,14 @@ fn a_closing_dialog_keeps_what_its_components_were_given() {
         }
     }
     assert_eq!(removed, [modal]);
+    // (ts-lite frees what nothing holds when it collects.)
+    while crate::vm::ts_lite() && !given.iter().all(|id| deleted.contains(id)) {
+        let batch = rx.recv_timeout(Duration::from_secs(5)).expect("a batch");
+        deleted.extend(batch.items.iter().filter_map(|i| match i {
+            MountItem::Delete { id } => Some(*id),
+            _ => None,
+        }));
+    }
     assert!(given.iter().all(|id| deleted.contains(id)), "{deleted:?}");
 }
 

@@ -3,16 +3,12 @@
 //! responder once its pan moved far enough, follows the gesture and is
 //! released when the finger lifts.
 
+mod common;
+
 use nsh_core::{
     Command, EventKind, EventPayload, NodeId, Op, PointerType, TouchEvent, TouchPhase, TouchPoint,
     geometry::{point, px},
 };
-
-fn take(app: &mut nsh_tsl::App) -> Vec<Op> {
-    let mut ops = Vec::new();
-    app.take_ops(&mut ops);
-    ops
-}
 
 fn text(ops: &[Op]) -> Option<String> {
     ops.iter()
@@ -56,7 +52,7 @@ fn touches_and_pan_responder() {
         Ok(app) => app,
         Err(e) => panic!("{e}"),
     };
-    let ops = take(&mut app);
+    let ops = common::take(&mut app);
     let listening: Vec<NodeId> = ops
         .iter()
         .filter_map(|op| match op {
@@ -81,7 +77,7 @@ fn touches_and_pan_responder() {
     let mut all = Vec::new();
     let send = |app: &mut nsh_tsl::App, all: &mut Vec<Op>, phase, x, t| {
         app.dispatch_event(inner, EventKind::Touch, &touch(phase, x, t, &path));
-        let ops = take(app);
+        let ops = common::take(app);
         let shown = text(&ops);
         all.extend(ops);
         shown

@@ -390,6 +390,12 @@ impl Script {
         self.0.fetch_refused(id, message, url);
     }
     pub(crate) fn collect_garbage(&self) {}
+    pub(crate) fn work_while_idle(&self) -> bool {
+        false
+    }
+    pub(crate) fn has_released(&self) -> bool {
+        false
+    }
     pub(crate) fn trim_memory(&self) {}
     pub(crate) fn take_auto_gcs(&self) -> (u32, std::time::Duration) {
         (0, std::time::Duration::ZERO)
