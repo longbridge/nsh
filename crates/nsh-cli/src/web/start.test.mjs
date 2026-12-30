@@ -274,6 +274,23 @@ test("the app shows in the language chosen last, though the one before is still 
   assert.deepEqual(seen, ["0", "", "0", "0", ""]);
 });
 
+test("an app still waiting for its language shows once it chooses one that is here", async () => {
+  let locales, root;
+  const page = startIn(["en-US"], {
+    ...held(),
+    createPlayer: (element, options) => {
+      ({ locales } = options);
+      root = element;
+      return starts(async ({ setLocale }) => setLocale("de"))(element, options);
+    },
+  });
+  while (root?.style.opacity !== "0") await turn();
+  await turn();
+  locales.chosen("en");
+  assert.equal(root.style.opacity, "");
+  await page;
+});
+
 test("an app that waits for something else as it starts shows once its language is there", async () => {
   const files = held();
   let during;

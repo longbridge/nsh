@@ -157,7 +157,7 @@ const locales = app.locales && {
       if (tag === null) localStorage.removeItem(localeKey);
       else localStorage.setItem(localeKey, `${tag} ${navigator.languages}`);
     } catch { /* Storage is off: the next visit downloads it once it is chosen. */ }
-    if (!starting) return;
+    if (!starting && !awaited) return;
     const file = tag === null ? undefined : fileOf(tag) ?? fileOf("en");
     if (file === awaited) return;
     show();
