@@ -453,8 +453,20 @@ pub struct ComponentContext {
     /// from any thread.
     surface: u64,
     ui: crate::window::UiThread,
-    /// [`Self::set_cursor`]'s handle (0: none), which its view reads.
-    cursor: Arc<AtomicIsize>,
+    /// [`Self::set_cursor`]'s handle, which its view reads.
+    cursor: Arc<OwnCursor>,
+}
+
+/// A component's own cursor ([`ComponentContext::set_cursor`]), shared by
+/// its context and its view alone: a new one for each component.
+#[derive(Debug, Default)]
+struct OwnCursor {
+    /// The handle the component set (0: none).
+    set: AtomicIsize,
+    /// The one its view last gave the window to show (0: another cursor):
+    /// still shown after `set` changed on another thread, until the UI
+    /// thread takes the new one.
+    shown: AtomicIsize,
 }
 
 impl std::fmt::Debug for ComponentContext {
@@ -551,15 +563,16 @@ impl ComponentContext {
         let handle = cursor
             .filter(|c| !c.is_invalid())
             .map_or(0, |c| c.0 as isize);
-        let old = self.cursor.swap(handle, Ordering::AcqRel);
-        let key = self.surface;
-        if self.ui.is_current() {
-            if let Some(surface) = Surface::by_key(key) {
-                crate::window::cursor_set_now(&surface);
-            }
-            crate::window::release_cursor(old, handle);
-            return;
+        let old = self.cursor.set.swap(handle, Ordering::AcqRel);
+        if self.ui.is_current() && crate::window::release_cursor(old, handle) {
+            self.cursor.shown.store(handle, Ordering::Release);
         }
+        // What is under the mouse is asked once the UI thread is back in
+        // its loop, there too: the component may be setting it from its
+        // own `pointer`, taken out of its view while that runs
+        // (`ComponentItem::with_component`), so a hit test now would miss
+        // it and show the cursor of the view below.
+        let key = self.surface;
         self.ui.invoke(move || {
             if let Some(surface) = Surface::by_key(key) {
                 crate::window::refresh_cursor(&surface);
@@ -998,9 +1011,9 @@ pub(crate) fn component(surface: &Rc<Surface>, view: &NshView, name: &Arc<str>) 
     // The one it replaces may have set a cursor of its own, which goes with
     // it (shown no more before it is dropped below), and a context it kept
     // (on another thread) sets this one's no more.
-    let cursor = Arc::<AtomicIsize>::default();
+    let cursor = Arc::<OwnCursor>::default();
     let old = std::mem::replace(&mut *item.cursor.borrow_mut(), cursor.clone());
-    item.cursor_gone(old.load(Ordering::Acquire));
+    item.cursor_gone(&old);
     // Made with no borrow held: the app's code may reach the surface.
     let made = factory(ComponentContext {
         id: view.id(),
@@ -1278,7 +1291,7 @@ struct ComponentItem {
     window: Cell<Option<HWND>>,
     /// The cursor the component set ([`ComponentContext::set_cursor`]),
     /// shared with its context alone: a new one for each component.
-    cursor: RefCell<Arc<AtomicIsize>>,
+    cursor: RefCell<Arc<OwnCursor>>,
     focus_watch: Cell<Option<crate::keyboard::FocusWatch>>,
     /// The window it is a child of: the one its view shows in.
     parent: Cell<Option<HWND>>,
@@ -1350,18 +1363,25 @@ impl ComponentItem {
             })
     }
 
-    /// The cursor of its own a component had (`old`, 0: none) goes with the
-    /// component, which may destroy it as it is dropped: it is shown no more
-    /// before ([`crate::window::release_cursor`]), and the window shows what
-    /// is under the mouse.
-    fn cursor_gone(&self, old: isize) {
-        if old == 0 {
+    /// The cursors of its own a component had (`old`) go with the
+    /// component, which may destroy them as it is dropped: the one it set
+    /// and the one the window took last, another while a refresh posted
+    /// from another thread waits, are shown no more before
+    /// ([`crate::window::release_cursor`]), and the window shows what is
+    /// under the mouse. A context it kept sets nothing on screen after.
+    fn cursor_gone(&self, old: &OwnCursor) {
+        let set = old.set.swap(0, Ordering::AcqRel);
+        let shown = old.shown.swap(0, Ordering::AcqRel);
+        if set == 0 && shown == 0 {
             return;
         }
         if let Some(surface) = self.surface.upgrade() {
             crate::window::cursor_set_now(&surface);
         }
-        crate::window::release_cursor(old, 0);
+        crate::window::release_cursor(set, 0);
+        if shown != set {
+            crate::window::release_cursor(shown, 0);
+        }
     }
 
     /// Takes the component out while `f` runs so re-entrant callbacks cannot
@@ -1597,7 +1617,7 @@ impl ComponentItem {
         // The component destroys its cursor with it, and a context it kept
         // sets none here.
         let old = std::mem::take(&mut *self.cursor.borrow_mut());
-        self.cursor_gone(old.load(Ordering::Acquire));
+        self.cursor_gone(&old);
         self.clear_binding();
         if let Some(surface) = self.surface.upgrade() {
             surface.note_host_closed();
@@ -1684,7 +1704,14 @@ impl Hosted for ComponentItem {
     }
 
     fn cursor(&self, x: f32, y: f32) -> Option<crate::input::Cursor> {
-        let handle = self.cursor.borrow().load(Ordering::Acquire);
+        let handle = {
+            let own = self.cursor.borrow();
+            let handle = own.set.load(Ordering::Acquire);
+            // The window shows what this returns: the handle to take off
+            // the screen should the component go before it shows another.
+            own.shown.store(handle, Ordering::Release);
+            handle
+        };
         if handle != 0 {
             return Some(crate::input::Cursor::Native(handle));
         }
@@ -2951,8 +2978,9 @@ mod tests {
     /// Fingers down at once are told apart, and from the mouse and a pen.
     #[test]
     fn a_pointer_tells_its_contact() {
-        use crate::input::PointerKind as K;
         use nsh_core::PointerType;
+
+        use crate::input::PointerKind as K;
         let mouse = Pointer::new(&event(K::Down, 12.0));
         assert_eq!((mouse.id, mouse.pointer_type), (1, PointerType::Mouse));
         let finger = |id: u32| {
@@ -2989,13 +3017,13 @@ mod tests {
         assert_eq!(it.cursor(10.0, 5.0), Some(Shown::Text));
         assert_eq!(it.cursor(90.0, 5.0), None);
         let kept = it.cursor.borrow().clone();
-        kept.store(0x51, Ordering::Release);
+        kept.set.store(0x51, Ordering::Release);
         assert_eq!(it.cursor(10.0, 5.0), Some(Shown::Native(0x51)));
         assert_eq!(it.cursor(90.0, 5.0), Some(Shown::Native(0x51)));
         it.close();
         assert_eq!(it.cursor(10.0, 5.0), None);
         // A context kept on another thread sets it after the view went.
-        kept.store(0x52, Ordering::Release);
+        kept.set.store(0x52, Ordering::Release);
         assert_eq!(it.cursor(10.0, 5.0), None);
     }
 
@@ -3098,12 +3126,21 @@ mod tests {
     fn component_app(
         names: &[&'static str],
     ) -> (Rc<crate::app::AppView>, Rc<RefCell<Vec<ComponentContext>>>) {
-        use nsh_core::{MountBatch, MountItem, ViewKind};
-
         struct Plain;
         impl NativeComponent for Plain {
             fn set_prop(&mut self, _: &str, _: Option<&JsonValue>) {}
         }
+        component_app_with(names, |_| Box::new(Plain))
+    }
+
+    /// [`component_app`] whose components `make` makes.
+    fn component_app_with(
+        names: &[&'static str],
+        make: impl Fn(ComponentContext) -> Box<dyn NativeComponent> + 'static,
+    ) -> (Rc<crate::app::AppView>, Rc<RefCell<Vec<ComponentContext>>>) {
+        use nsh_core::{MountBatch, MountItem, ViewKind};
+
+        let make = Rc::new(make);
         let app = crate::app::AppView::new(
             None,
             crate::app::AppOptions {
@@ -3115,12 +3152,12 @@ mod tests {
         .unwrap();
         let made: Rc<RefCell<Vec<ComponentContext>>> = Rc::default();
         for &name in names {
-            let made = made.clone();
+            let (made, make) = (made.clone(), make.clone());
             app.register_component(
                 name,
                 Rc::new(move |cx| {
-                    made.borrow_mut().push(cx);
-                    Box::new(Plain)
+                    made.borrow_mut().push(cx.clone());
+                    make(cx)
                 }),
             );
         }
@@ -3161,8 +3198,7 @@ mod tests {
     fn a_cursor_the_component_replaces_can_be_destroyed_at_once() {
         use nsh_core::{MountBatch, MountItem};
         use windows::Win32::UI::WindowsAndMessaging::{
-            CopyIcon, DestroyCursor, DestroyWindow, GetCursor, HICON, IDC_CROSS, IDC_HAND,
-            LoadCursorW, SetCursor,
+            DestroyCursor, DestroyWindow, GetCursor, IDC_CROSS, IDC_HAND, SetCursor,
         };
 
         if crate::gfx::get().is_err() {
@@ -3170,18 +3206,7 @@ mod tests {
         }
         let (app, made) = component_app(&["test/own-cursor-a", "test/own-cursor-b"]);
         let surface = app.surface();
-        // Handles of its own, as `CreateIconIndirect` makes them: copies of
-        // system cursors, which can be destroyed.
-        let own = |shape| -> HCURSOR {
-            // SAFETY: a copy of a shared system cursor, destroyed below.
-            unsafe {
-                HCURSOR(
-                    CopyIcon(HICON(LoadCursorW(None, shape).unwrap().0))
-                        .unwrap()
-                        .0,
-                )
-            }
-        };
+        let own = own_cursor;
         // SAFETY: plain calls on this thread's cursor.
         let shown = || unsafe { GetCursor() };
         // As the window shows it over the component, under the mouse.
@@ -3235,6 +3260,360 @@ mod tests {
         app.stop();
         // SAFETY: the test's own window.
         let _ = unsafe { DestroyWindow(app.hwnd()) };
+    }
+
+    /// A handle of a component's own, as `CreateIconIndirect` makes them:
+    /// a copy of system cursor `shape`, which can be destroyed.
+    fn own_cursor(shape: windows::core::PCWSTR) -> HCURSOR {
+        use windows::Win32::UI::WindowsAndMessaging::{CopyIcon, HICON, LoadCursorW};
+        // SAFETY: a copy of a shared system cursor, the caller's to destroy.
+        unsafe {
+            HCURSOR(
+                CopyIcon(HICON(LoadCursorW(None, shape).unwrap().0))
+                    .unwrap()
+                    .0,
+            )
+        }
+    }
+
+    /// Dispatches what this thread's queue holds: the calls posted to the
+    /// UI thread run.
+    fn pump() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
+        };
+        let mut msg = MSG::default();
+        // SAFETY: dispatching messages taken from this thread's queue.
+        unsafe {
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+    }
+
+    /// A component's context sets a cursor of its own from another thread,
+    /// and the component goes before the UI thread took it (the refresh
+    /// `set_cursor` posted has not run): neither that one nor the one the
+    /// window showed until then is shown as the component is dropped, so
+    /// it destroys both in its `Drop`. A new handle as another component
+    /// replaces it, `None` as its view goes.
+    #[test]
+    fn a_cursor_set_on_another_thread_can_be_destroyed_as_the_component_goes() {
+        use nsh_core::{MountBatch, MountItem};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DestroyCursor, DestroyWindow, GetCursor, IDC_CROSS, IDC_HAND, SetCursor,
+        };
+
+        type Destroyed = Rc<RefCell<Vec<(HCURSOR, bool)>>>;
+        /// Destroys the handles made for it as it is dropped, and tells
+        /// whether each could be.
+        struct Owner {
+            owned: Rc<RefCell<Vec<HCURSOR>>>,
+            destroyed: Destroyed,
+        }
+        impl NativeComponent for Owner {
+            fn set_prop(&mut self, _: &str, _: Option<&JsonValue>) {}
+        }
+        impl Drop for Owner {
+            fn drop(&mut self) {
+                for cursor in self.owned.take() {
+                    // SAFETY: made by the test for this component, which goes.
+                    let ok = unsafe { DestroyCursor(cursor) }.is_ok();
+                    self.destroyed.borrow_mut().push((cursor, ok));
+                }
+            }
+        }
+
+        if crate::gfx::get().is_err() {
+            return;
+        }
+        let owned: Rc<RefCell<Vec<HCURSOR>>> = Rc::default();
+        let destroyed: Destroyed = Rc::default();
+        let (app, made) = component_app_with(&["test/off-thread-a", "test/off-thread-b"], {
+            let (owned, destroyed) = (owned.clone(), destroyed.clone());
+            move |_| {
+                Box::new(Owner {
+                    owned: owned.clone(),
+                    destroyed: destroyed.clone(),
+                })
+            }
+        });
+        let surface = app.surface();
+        // SAFETY: a plain call on this thread's cursor.
+        let shown = || unsafe { GetCursor() };
+        let saved = shown();
+        let elsewhere = |cx: &ComponentContext, cursor: Option<HCURSOR>| {
+            let (cx, handle) = (cx.clone(), cursor.map(|c| c.0 as isize));
+            std::thread::spawn(move || cx.set_cursor(handle.map(|h| HCURSOR(h as *mut _))))
+                .join()
+                .unwrap();
+        };
+        // What the window does under a mouse resting over the component
+        // (`WM_SETCURSOR`): it shows the cursor the component's item gives.
+        let show_over = || {
+            let item = component_item(surface, 90).unwrap();
+            crate::window::set_cursor(app.hwnd(), item.cursor(10.0, 10.0).unwrap());
+        };
+
+        let (old, new) = (own_cursor(IDC_CROSS), own_cursor(IDC_HAND));
+        owned.borrow_mut().extend([old, new]);
+        let first = made.borrow()[0].clone();
+        elsewhere(&first, Some(old));
+        show_over();
+        assert_eq!(shown(), old, "the window shows it over the component");
+        elsewhere(&first, Some(new));
+        assert_eq!(shown(), old, "until the UI thread takes the new one");
+        surface.apply(&MountBatch {
+            items: vec![MountItem::Component {
+                id: 90,
+                name: "test/off-thread-b".into(),
+            }],
+        });
+        assert_eq!(destroyed.take(), vec![(old, true), (new, true)]);
+
+        let last = own_cursor(IDC_CROSS);
+        owned.borrow_mut().push(last);
+        let second = made.borrow()[1].clone();
+        elsewhere(&second, Some(last));
+        show_over();
+        assert_eq!(shown(), last);
+        elsewhere(&second, None);
+        assert_eq!(shown(), last);
+        surface.apply(&MountBatch {
+            items: vec![MountItem::Remove { id: 90 }, MountItem::Delete { id: 90 }],
+        });
+        assert_eq!(destroyed.take(), vec![(last, true)]);
+
+        // The refreshes the contexts posted find their components gone.
+        pump();
+        // SAFETY: the cursor this thread showed before; the test's window.
+        unsafe {
+            SetCursor((!saved.is_invalid()).then_some(saved));
+        }
+        app.stop();
+        // SAFETY: the test's own window.
+        let _ = unsafe { DestroyWindow(app.hwnd()) };
+    }
+
+    /// A component sets cursors of its own in its `pointer`, as a remote
+    /// screen's pointer changes under the mouse: the handle it replaces is
+    /// shown no more as `set_cursor` returns there, so it destroys it at
+    /// once, and once the refresh it posted runs the window shows the one
+    /// it set, not the cursor of the view below (the component is out of
+    /// its view while `pointer` runs: a hit test in `set_cursor` would miss
+    /// it). A new handle at each move, then the same one again; the last
+    /// one it destroys as its view goes.
+    #[test]
+    #[ignore = "requires an interactive Windows desktop; moves and restores the mouse"]
+    fn a_cursor_set_in_the_components_pointer_shows_over_it() {
+        use std::time::{Duration, Instant};
+
+        use nsh_core::{MountBatch, MountItem};
+        use windows::Win32::{
+            Foundation::{LPARAM, WPARAM},
+            Graphics::Gdi::ClientToScreen,
+            UI::{
+                Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, SetCapture},
+                WindowsAndMessaging::{
+                    CURSORINFO, DestroyCursor, DestroyWindow, GetCursor, GetCursorInfo,
+                    HWND_TOPMOST, IDC_CROSS, IDC_HAND, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
+                    SendMessageW, SetCursor, SetCursorPos, SetWindowPos, WM_MOUSEMOVE,
+                    WindowFromPoint,
+                },
+            },
+        };
+
+        #[derive(Default)]
+        struct Moves {
+            /// The test sent the next move (the mouse's own, as it was
+            /// placed, may come at any time: it sets nothing).
+            armed: Cell<bool>,
+            /// Each move sets a new handle, else the one it has again.
+            fresh: Cell<bool>,
+            /// For each move, the handle it set and whether the one before
+            /// was no longer shown as `set_cursor` returned, and destroyed.
+            set: RefCell<Vec<(isize, bool)>>,
+            /// Whether its last handle could be destroyed as it was dropped.
+            dropped: Cell<Option<bool>>,
+        }
+        struct Remote {
+            cx: ComponentContext,
+            now: isize,
+            moves: Rc<Moves>,
+        }
+        impl NativeComponent for Remote {
+            fn set_prop(&mut self, _: &str, _: Option<&JsonValue>) {}
+            fn hit(&self, _x: f32, _y: f32, _size: (f32, f32)) -> bool {
+                true
+            }
+            fn pointer(&mut self, event: &Pointer) -> bool {
+                if event.kind != PointerKind::Move || !self.moves.armed.take() {
+                    return false;
+                }
+                let count = self.moves.set.borrow().len();
+                let next = if self.now == 0 || self.moves.fresh.get() {
+                    // Another shape each time, so the window shows a change.
+                    own_cursor([IDC_CROSS, IDC_HAND][count % 2]).0 as isize
+                } else {
+                    self.now
+                };
+                let old = std::mem::replace(&mut self.now, next);
+                self.cx.set_cursor(Some(HCURSOR(next as *mut _)));
+                let gone = old == 0
+                    || old == next
+                    // SAFETY: this thread's cursor; `old` was made for this
+                    // component, which set another one in its place.
+                    || unsafe {
+                        GetCursor().0 as isize != old
+                            && DestroyCursor(HCURSOR(old as *mut _)).is_ok()
+                    };
+                self.moves.set.borrow_mut().push((next, gone));
+                false
+            }
+        }
+        impl Drop for Remote {
+            fn drop(&mut self) {
+                if self.now != 0 {
+                    // SAFETY: made for this component, which goes.
+                    let ok = unsafe { DestroyCursor(HCURSOR(self.now as *mut _)) }.is_ok();
+                    self.moves.dropped.set(Some(ok));
+                }
+            }
+        }
+        fn on_screen() -> CURSORINFO {
+            let mut info = CURSORINFO {
+                cbSize: std::mem::size_of::<CURSORINFO>() as u32,
+                ..Default::default()
+            };
+            // SAFETY: the output structure declares its size.
+            unsafe { GetCursorInfo(&mut info) }.unwrap();
+            info
+        }
+        /// Gives the mouse back where it was, with the cursor this thread
+        /// showed, also when an assertion fails.
+        struct Restore(CURSORINFO);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                // SAFETY: plain calls; the position and cursor were the
+                // system's before the test.
+                unsafe {
+                    let _ = ReleaseCapture();
+                    let _ = SetCursorPos(self.0.ptScreenPos.x, self.0.ptScreenPos.y);
+                    SetCursor(Some(self.0.hCursor));
+                }
+            }
+        }
+
+        if crate::gfx::get().is_err() {
+            return;
+        }
+        let moves: Rc<Moves> = Rc::default();
+        let (app, _made) = component_app_with(&["test/remote-pointer"], {
+            let moves = moves.clone();
+            move |cx| {
+                Box::new(Remote {
+                    cx,
+                    now: 0,
+                    moves: moves.clone(),
+                })
+            }
+        });
+        let (surface, hwnd) = (app.surface(), app.hwnd());
+        let _restore = Restore(on_screen());
+        crate::window::show(hwnd);
+        // The mouse rests over the component (client pixels (10, 10), in
+        // its 120 x 80 points at any scale), on this thread's window.
+        let mut at = POINT { x: 10, y: 10 };
+        // SAFETY: the test's window, of this thread, and a point in it.
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+            )
+            .unwrap();
+            ClientToScreen(hwnd, &mut at).ok().unwrap();
+            SetCursorPos(at.x, at.y).unwrap();
+        }
+        pump();
+        // SAFETY: plain calls on the test's window.
+        unsafe {
+            assert_eq!(
+                WindowFromPoint(at),
+                hwnd,
+                "the window must be under the mouse"
+            );
+            // The mouse's input stays on this thread, whatever is in front.
+            SetCapture(hwnd);
+            assert_eq!(GetCapture(), hwnd);
+        }
+        // SAFETY: a plain call on this thread's cursor.
+        let shown = || unsafe { GetCursor().0 as isize };
+        let mut x = 10;
+        let mut move_once = || {
+            moves.armed.set(true);
+            x += 2;
+            // SAFETY: the test's window, of this thread: a move over the
+            // component, at client pixels.
+            unsafe {
+                SendMessageW(
+                    hwnd,
+                    WM_MOUSEMOVE,
+                    Some(WPARAM(0)),
+                    Some(LPARAM(((10 << 16) | x) as isize)),
+                );
+            }
+            assert!(!moves.armed.get(), "the component had the move");
+            let (set, gone) = *moves.set.borrow().last().unwrap();
+            assert!(
+                gone,
+                "the one it replaced is shown no more as set_cursor returns"
+            );
+            pump();
+            assert_eq!(
+                shown(),
+                set,
+                "the window shows the component's, not the view's"
+            );
+            set
+        };
+
+        moves.fresh.set(true);
+        let first = move_once();
+        // The screen takes this thread's cursor once the mouse's move
+        // reached the window.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while on_screen().hCursor.0 as isize != first && Instant::now() < deadline {
+            pump();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(on_screen().hCursor.0 as isize, first);
+        let mut before = first;
+        for _ in 0..4 {
+            let set = move_once();
+            assert_ne!(set, before, "a new handle");
+            assert_eq!(on_screen().hCursor.0 as isize, set);
+            before = set;
+        }
+        moves.fresh.set(false);
+        for _ in 0..3 {
+            assert_eq!(move_once(), before, "the same handle");
+            assert_eq!(on_screen().hCursor.0 as isize, before);
+        }
+
+        surface.apply(&MountBatch {
+            items: vec![MountItem::Remove { id: 90 }, MountItem::Delete { id: 90 }],
+        });
+        assert_eq!(moves.dropped.get(), Some(true), "its last one goes with it");
+        pump();
+        app.stop();
+        // SAFETY: the test's own window.
+        let _ = unsafe { DestroyWindow(hwnd) };
     }
 
     /// `ComponentContext::shortcut` offers a key down the component's own

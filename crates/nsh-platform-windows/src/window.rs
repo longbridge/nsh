@@ -3755,10 +3755,10 @@ pub(crate) fn refresh_cursor(surface: &Rc<Surface>) {
     }
 }
 
-/// A native component's own cursor changed on the UI thread
-/// ([`crate::native::ComponentContext::set_cursor`]): the window shows what
-/// is under a resting mouse now, as [`refresh_cursor`] does, or as the batch
-/// being applied ends (what the mouse is over may be half made then).
+/// A native component went with cursors of its own ([`crate::native`]): the
+/// window shows what is under a resting mouse now, as [`refresh_cursor`]
+/// does, or as the batch being applied ends (what the mouse is over may be
+/// half made then).
 pub(crate) fn cursor_set_now(surface: &Rc<Surface>) {
     if surface.mounter.try_borrow_mut().is_ok() {
         refresh_cursor(surface);
@@ -3774,16 +3774,16 @@ pub(crate) fn cursor_set_now(surface: &Rc<Surface>) {
 /// Else `instead` takes its place: the handle the component set in its
 /// stead (shown where `old` was, over the component), or with 0 (the
 /// component goes) an arrow until the window shows what is under the
-/// mouse.
-pub(crate) fn release_cursor(old: isize, instead: isize) {
+/// mouse. Whether it took `old`'s place.
+pub(crate) fn release_cursor(old: isize, instead: isize) -> bool {
     if old == 0 || old == instead {
-        return;
+        return false;
     }
     // SAFETY: plain calls on this thread's cursor; `instead` is a handle its
     // component keeps alive, the arrow a shared system cursor.
     unsafe {
         if GetCursor().0 as isize != old {
-            return;
+            return false;
         }
         if instead != 0 {
             SetCursor(Some(HCURSOR(instead as *mut _)));
@@ -3791,6 +3791,7 @@ pub(crate) fn release_cursor(old: isize, instead: isize) {
             SetCursor(Some(arrow));
         }
     }
+    true
 }
 
 /// Sets the cursor shown over the window.
