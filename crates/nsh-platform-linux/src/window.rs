@@ -978,6 +978,9 @@ fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
         view.unparent();
     }
     crate::navigation::release(surface, id);
+    // An app window carries its own modality on the `gtk::Window` below,
+    // not as an in-window modal overlay on its root view.
+    view.reset_property(gtk::AccessibleProperty::Modal);
     // A modal presented after it in the main window turned its `can-focus`
     // off (`ScreenNav::scope_focus`), which only resets the children of a
     // window's root, never the root: GTK would refuse a click's focus to

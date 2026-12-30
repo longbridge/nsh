@@ -60,7 +60,7 @@ use std::collections::hash_map::Entry;
 
 use rustc_hash::FxHashMap;
 
-use super::{Core, Kind, NO_KEY, components::Instance};
+use super::{Core, Key, Kind, NO_KEY, components::Instance};
 use crate::{
     EventKind, EventMask, NodeId, Op, Prop, TextEngine,
     element::{Attrs, ElNode, SharedString},
@@ -403,6 +403,19 @@ impl<M: TextEngine> Core<M> {
         Some(self.nodes[parent as usize].id).filter(|&p| self.is_slot_holder(p))
     }
 
+    /// What slot holder `key` holds of the app's: its children but the hint
+    /// overlay of the `tooltip` its component gives it, which it shows
+    /// itself while it has no one element.
+    pub(super) fn slot_content(&self, key: Key) -> impl Iterator<Item = Key> + '_ {
+        let node = &self.nodes[key as usize];
+        let tooltip = self.overlay_state.tooltips.get(&node.id);
+        let hint = tooltip.and_then(|t| self.key(t.overlay).ok());
+        node.children
+            .iter()
+            .copied()
+            .filter(move |&c| Some(c) != hint)
+    }
+
     /// The node slot holder `holder`'s props go to: its one element (a
     /// component's host by the id its view makes the node under), through
     /// the holders of the slots it was passed on from, else itself (no
@@ -415,10 +428,11 @@ impl<M: TextEngine> Core<M> {
                 return holder;
             };
             self.flush_detached_node(k);
-            let node = &self.nodes[k as usize];
-            let [child] = node.children[..] else {
+            let mut content = self.slot_content(k);
+            let (Some(child), None) = (content.next(), content.next()) else {
                 return holder;
             };
+            let node = &self.nodes[k as usize];
             let child = &self.nodes[child as usize];
             if node.kind == Kind::List
                 || child.kind == Kind::RawText

@@ -3628,6 +3628,165 @@ fn an_attachment_sized_by_a_text_sized_by_it_settles() {
     }
 }
 
+#[test]
+fn inline_attachment_keeps_its_frame_inside_the_space_left_for_it() {
+    let mut c = core();
+    let mut ops = text_block(2, "");
+    ops.push(style_op(2, &[("width", StyleValue::Number(200.0))]));
+    let style = |width, left, right| {
+        [
+            ("width", StyleValue::Number(width)),
+            ("height", StyleValue::Number(12.0)),
+            ("marginLeft", StyleValue::Number(left)),
+            ("marginRight", StyleValue::Number(right)),
+        ]
+    };
+    ops.extend(styled_view(4, 2, &style(40.0, 6.0, 10.0)));
+    apply(&mut c, ops);
+    let batch = c.commit().unwrap();
+    assert_eq!(
+        text_item(&batch).unwrap().attachments[0].width,
+        Points(56.0)
+    );
+    let frame = frame_of(&batch, 4).unwrap();
+    assert_eq!(frame.origin.x, Points(6.0));
+    assert_eq!(frame.size.width, Points(40.0));
+
+    // Both changes leave the placeholder's width at 56.
+    for (width, left, right) in [(40.0, 10.0, 6.0), (30.0, 10.0, 16.0)] {
+        apply(&mut c, vec![style_op(4, &style(width, left, right))]);
+        let frame = frame_of(&c.commit().unwrap(), 4).unwrap();
+        assert_eq!(frame.origin.x, Points(left));
+        assert_eq!(frame.size.width, Points(width));
+    }
+}
+
+#[test]
+fn inline_attachment_is_placed_when_refitting_preserves_its_slot() {
+    let mut c = core();
+    let mut ops = text_block(2, "");
+    ops.push(style_op(2, &[("width", StyleValue::Number(100.0))]));
+    ops.extend(styled_view(
+        4,
+        2,
+        &[
+            ("maxWidth", StyleValue::Number(100.0)),
+            ("marginHorizontal", StyleValue::Str("10%")),
+        ],
+    ));
+    ops.extend(styled_view(
+        5,
+        4,
+        &[
+            ("width", StyleValue::Number(120.0)),
+            ("height", StyleValue::Number(12.0)),
+        ],
+    ));
+    apply(&mut c, ops);
+    let batch = c.commit().unwrap();
+    // The initial 100 points become 10 + 80 + 10 on the final pass.
+    assert_eq!(
+        text_item(&batch).unwrap().attachments[0].width,
+        Points(100.0)
+    );
+    let frame = frame_of(&batch, 4).unwrap();
+    assert_eq!(frame.origin.x, Points(10.0));
+    assert_eq!(frame.size.width, Points(80.0));
+}
+
+#[test]
+fn inline_attachment_auto_width_rounds_from_the_resolved_left_margin() {
+    let mut c = core();
+    let mut ops = text_block(2, "");
+    ops.push(style_op(2, &[("width", StyleValue::Number(105.0))]));
+    ops.extend(styled_view(
+        4,
+        2,
+        &[("marginHorizontal", StyleValue::Str("10%"))],
+    ));
+    ops.extend(styled_view(
+        5,
+        4,
+        &[
+            ("width", StyleValue::Number(84.0)),
+            ("height", StyleValue::Number(12.0)),
+        ],
+    ));
+    apply(&mut c, ops);
+    let batch = c.commit().unwrap();
+    assert_eq!(
+        text_item(&batch).unwrap().attachments[0].width,
+        Points(105.0)
+    );
+    assert_eq!(frame_of(&batch, 4).unwrap().origin.x, Points(11.0));
+}
+
+#[test]
+fn inline_attachment_margins_round_at_the_edges_of_the_view() {
+    let mut c = core();
+    let mut ops = text_block(2, "");
+    ops.push(style_op(2, &[("width", StyleValue::Number(105.0))]));
+    ops.extend(styled_view(
+        4,
+        2,
+        &[
+            ("width", StyleValue::Number(84.0)),
+            ("height", StyleValue::Number(12.0)),
+            ("marginHorizontal", StyleValue::Str("10%")),
+        ],
+    ));
+    apply(&mut c, ops);
+    let batch = c.commit().unwrap();
+    assert_eq!(
+        text_item(&batch).unwrap().attachments[0].width,
+        Points(105.0)
+    );
+    assert_eq!(frame_of(&batch, 4).unwrap().origin.x, Points(11.0));
+}
+
+#[test]
+fn an_attachment_with_display_none_leaves_no_margin() {
+    for class in ["hidden mx-2", "hidden w-10 mx-2"] {
+        let mut c = core();
+        let mut ops = text_block(2, "");
+        ops.extend(styled_view(4, 2, &[]));
+        ops.push(class_op(4, class));
+        apply(&mut c, ops);
+        let batch = c.commit().unwrap();
+        assert_eq!(
+            text_item(&batch).unwrap().attachments[0].width,
+            Points::ZERO
+        );
+    }
+}
+
+#[test]
+fn an_auto_width_attachment_resolves_margins_in_the_text_width() {
+    let mut c = core();
+    let mut ops = text_block(2, "");
+    ops.push(style_op(2, &[("width", StyleValue::Number(200.0))]));
+    ops.extend(styled_view(
+        4,
+        2,
+        &[("marginHorizontal", StyleValue::Str("10%"))],
+    ));
+    ops.extend(styled_view(
+        5,
+        4,
+        &[
+            ("width", StyleValue::Number(40.0)),
+            ("height", StyleValue::Number(12.0)),
+        ],
+    ));
+    apply(&mut c, ops);
+    let batch = c.commit().unwrap();
+    assert_eq!(
+        text_item(&batch).unwrap().attachments[0].width,
+        Points(80.0)
+    );
+    assert_eq!(frame_of(&batch, 4).unwrap().origin.x, Points(20.0));
+}
+
 /// An attachment is laid out in the width of its text's content box, as
 /// CSS lays out an `inline-block` in its containing block: a percentage
 /// width is of that width, content wider than it wraps, and content

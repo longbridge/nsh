@@ -558,15 +558,20 @@ enum Command {
         /// Path and name of the key files, e.g. `keys/root`.
         name: PathBuf,
     },
-    /// Upgrade this nsh itself to the latest release, or to the latest
-    /// nightly build of `main` (`nsh upgrade nightly`), as `bun upgrade`
-    /// upgrades Bun; it stays on the channel it was installed from unless
-    /// one is named.
+    /// Upgrade this nsh itself to the latest release (`--stable`) or the
+    /// latest nightly build of `main` (`--nightly`); it stays on the channel
+    /// it was installed from unless one is named. Both stay installed, so
+    /// switching back downloads only what is newer.
     Upgrade {
-        /// `stable` (the releases) or `nightly` (every night `main` changes);
-        /// default: the channel this nsh is on.
-        #[arg(value_enum)]
+        /// The same as `--stable` or `--nightly`.
+        #[arg(value_enum, conflicts_with_all = ["stable", "nightly"])]
         channel: Option<self_update::Channel>,
+        /// Use the latest release.
+        #[arg(long, conflicts_with = "nightly")]
+        stable: bool,
+        /// Use the latest nightly build, made every night `main` changes.
+        #[arg(long)]
+        nightly: bool,
     },
     /// Add an nshm (NSH module) to the app in this directory (or the nearest
     /// one above it with `nsh.json`): a package of components, modules and
@@ -1653,6 +1658,7 @@ fn run(mut command: Command) -> anyhow::Result<ExitCode> {
     }
     let needs_describe = needs_describe(&app, types, target, &command);
     let describe_host = describe_host_platform(&app, &command);
+    let watches = matches!(command, Command::Run { .. } | Command::Dev { .. });
     let mut restarted = false;
     loop {
         if ui::stop_requested() {
@@ -1663,6 +1669,9 @@ fn run(mut command: Command) -> anyhow::Result<ExitCode> {
         // anew, `ios.linkerArgs` and the `Info.plist` keys with it.
         module_meta::clear_cache();
         rust_app::clear_metadata_cache();
+        if watches {
+            app.before_build();
+        }
         if needs_describe {
             match app.describe_with(describe_host) {
                 Ok((sets, splits)) => set_app_sets(sets, splits),
@@ -1980,7 +1989,11 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
             )
         }
         Command::Keygen { name } => sign::keygen(&name),
-        Command::Upgrade { channel } => self_update::update(channel),
+        Command::Upgrade {
+            channel,
+            stable,
+            nightly,
+        } => self_update::update(channel.or(self_update::Channel::from_flags(stable, nightly))),
         Command::Add {
             source,
             path,
@@ -2452,6 +2465,32 @@ mod command_tests {
                 assert_eq!(rest, ")\n");
             }
         }
+    }
+
+    #[test]
+    fn upgrade_names_a_channel_by_flag_or_word() {
+        use crate::self_update::Channel::{self, Nightly, Stable};
+
+        let channel = |args: &[&str]| {
+            let args = ["nsh", "upgrade"].iter().chain(args);
+            match Cli::try_parse_from(args).map(|cli| cli.command) {
+                Ok(Command::Upgrade {
+                    channel,
+                    stable,
+                    nightly,
+                }) => Ok(channel.or(Channel::from_flags(stable, nightly))),
+                Ok(_) => panic!("another command"),
+                Err(e) => Err(e.kind()),
+            }
+        };
+        assert_eq!(channel(&[]), Ok(None));
+        assert_eq!(channel(&["--stable"]), Ok(Some(Stable)));
+        assert_eq!(channel(&["--nightly"]), Ok(Some(Nightly)));
+        assert_eq!(channel(&["stable"]), Ok(Some(Stable)));
+        assert_eq!(channel(&["nightly"]), Ok(Some(Nightly)));
+        let conflict = Err(clap::error::ErrorKind::ArgumentConflict);
+        assert_eq!(channel(&["--stable", "--nightly"]), conflict);
+        assert_eq!(channel(&["stable", "--nightly"]), conflict);
     }
 
     #[test]

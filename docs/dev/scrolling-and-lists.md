@@ -24,6 +24,11 @@
   title), so a floor there would leave it a range to scroll over content that fits. The cross axis keeps the
   viewport's length, which the content spans, except in a zoomable view with `centerContent`: there the content's own
   extent on both axes is what every platform centers (an image narrower than the viewport).
+- **Offsets** count from the start of the content (UIKit's `contentOffset`), in what a platform reports and in what it
+  is told (`ScrollTo`): a view at its start is at minus the `contentInset` before the content. The desktops and Android
+  keep positions that count from the start of that room, and convert as they report and as they take a command
+  (`ScrollState::reported`, `ScrollBox.offsetX` / `offsetY`). An Android host's `NshScrollHandle` keeps the position of
+  the view it wraps, 0 at the start.
 - **Programmatic end scrolls**: `scrollToEnd` resolves in the core to the end of the content's zoomed extent plus
   its trailing inset, clamped at the negative leading inset, and keeps the cross-axis offset.
 - **Scrolling**: `pagingEnabled`, `snapToInterval` / `snapToOffsets` / `snapToAlignment`, `disableIntervalMomentum`,
@@ -119,8 +124,8 @@
   zooms when it changes, `bouncesZoom`, `zoomable`, `centerContent` (content smaller than the viewport is centered);
   ref `zoomTo({ scale, x, y, animated })` (content point `x`, `y` in the middle); `onScroll` reports `zoomScale` and the zoomed
   content size. A first `zoomScale` is a zoom command, and the platforms zoom only a view their behavior item made
-  zoomable: a scroll view made after layout (culled until then, such as a pager's page) sends its behavior with its
-  creation, before the commands of that round. iOS: the children live in a `NshZoomView` (`zoom.rs`) that UIKit scales
+  zoomable: what a view made after layout (culled until then, such as a pager's page) was made with goes out before a
+  command for it (`commit_round`). iOS: the children live in a `NshZoomView` (`zoom.rs`) that UIKit scales
   (`viewForZoomingInScrollView:`), its bounds the unzoomed content size, so the core's frames stay valid; when a zoom
   ends, texts and canvases are drawn again at the zoomed resolution and images that need no download decoded again at
   their zoomed size (`Mounter::sharpen_zoomed_images`; one from a file or the app only once it is in sight, after the
@@ -223,8 +228,9 @@ origin, while an ordinary one translates by `clamp(offset + value - start, 0, en
   and those below it move, as in a list that is not inverted; a row measured for the first time (scrolled in at the
   top) and one the top cuts through grow upwards, keeping the rows under them.
 - **Prefetch** (`ListState::prefetch`, raised by the core for lists that listen): after a window update, the
-  6 rows (`PREFETCH_LOOKAHEAD`) just past the render window in the direction of travel (the sign of
-  `ListState::lead`; towards the end until the user scrolls back) less the rows the last lookahead held, as
+  6 rows (`PREFETCH_LOOKAHEAD`) just past the render window in the direction of travel (`ListState::forward`;
+  towards the end until the user scrolls back, preserved when `lead` decays to zero at rest) less the rows the last
+  lookahead held, as
   `onPrefetch({ first, last })` item ranges, at most two (a lookahead grown on both sides). The list keeps only the
   last lookahead and the count it was taken at: an idle list reports nothing, a row that leaves and comes back is
   reported again, and a change of the items starts over. The event goes out with the commit's other events, after its
@@ -273,8 +279,9 @@ origin, while an ordinary one translates by `clamp(offset + value - start, 0, en
   `contentInset`: `-inset.leading ..= content * zoom + inset.trailing - viewport`); a scroll view already where it would go
   gets none, even at an offset outside that range (insets UIKit adds that the core does not know). `nearest` places the
   view in what `contentInset` leaves of the viewport, as the scroll to a view that gets the focus does
-  (`scroll::reveal_focus_delta`); not on the web, whose host keeps no room for it, nor on Android, whose offsets count
-  from after the leading inset. `start` / `end` are
+  (`scroll::reveal`: a focused view longer than that part moves by the least that fills it, and stays while it does; one
+  longer than the whole viewport stays when any of it shows; a mirrored list counts the view from its right, as its
+  offset does); not on the web, whose host keeps no room for it. `start` / `end` are
   physical along `horizontal` (left / right, RTL too). It walks the frames as `measure()` does: transforms and a `zoomTo`
   not reported yet are not taken into account. Lists are passed through (their offsets are their rows', `scrollToIndex`'s); platforms
   never see the command.
@@ -326,9 +333,29 @@ origin, while an ordinary one translates by `clamp(offset + value - start, 0, en
   component's list binds its first window's viewport alone and its overscan in the next round of the same commit, within
   the cap the viewport's rows set; the overscan's views are paced as any list's (`pace.rs`). So costly rows do not fill
   the full window with cells first. Lowering the cap later keeps the cells made for a wider window for recycling.
+  Unmeasured rows count at `estimatedItemSize` in the window, so where rows are far taller than it a jump, or a fling
+  into rows never shown, would add many times the rows that fit. When the rows a round adds come to more than 128 views
+  (`BURST_VIEWS`) by what the rows shown cost, and those average over 4 times the estimate (`BURST_TALL`), the round
+  adds as many as fit at that average (`ListState::burst_range`), walking from the target of an instant
+  `scrollToEnd` / `scrollToIndex`, the edge the list scrolls away from, or the end it rests at. The rounds after it know
+  the size of those rows and add the rest, each counting new rows at a quarter of the size of the round before, down to
+  the estimate: short rows below a very tall one fill the viewport within the commit. `update_cost` keeps both means, so
+  other rounds only compare two numbers, and cells bound already are never let go for it. A component's list binds its
+  window within the commit and shows no blank rows while it scrolls: it does this only after a jump, and takes its whole
+  window at an ordinary step.
 - **Paced binding** (the runtime's lists): what shows binds in the commit that assigns it (the viewport, sticky items,
   cells whose item moved); the rest of the overscan is bound by the engine over the following turns and frames
   within a budget. Cells assigned but not bound yet are moved out of sight like unassigned ones. Rust components'
-  lists bind in the core, unpaced.
+  lists bind in the core, unpaced. On turns that scrolled, `pace.rs::sight` widens a list's visible span by one step
+  ahead in the scroll direction (`ListState::sight_span`, matching scroll views' `SIGHT_STEPS` and mirrored for
+  inverted lists), so views entering on the next frame materialize with their cells while views further ahead in the
+  lookahead still pace nearest-first within `PACE_VIEWS`; idle lists use their viewport alone, and `lead` decays to
+  zero when updates arrive without new scroll reports (or on `ScrollEnd`, while keeping `forward` updated from the
+  latest step). Multiple scroll reports coalesced before a commit accumulate their turn displacement
+  (`ListState::turn_step`) into `sight_lead` (consulted only by `pace.rs::sight` when views actually wait in
+  `pace.waiting`, so the first heavy-row turn of a fling still materializes one full turn step ahead), while
+  updating `lead` (`urgent_span`) from the coalesced sum only when `pace.waiting` was non-empty when the turn's
+  first scroll report arrived so plain lists with no waiting views keep per-report cell binding; a single report
+  longer than the viewport stays a jump and binds only the viewport.
 - **Rust components**: the same props are `Scrollable`'s methods (`scroll()`, `list(..)`) and
   `List`'s (header, footer, empty view, separators, sticky rows, viewability); `docs/dev/components.md`.

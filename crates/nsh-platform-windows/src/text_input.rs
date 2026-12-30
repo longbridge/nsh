@@ -279,6 +279,8 @@ impl NativeLine {
 pub(crate) struct AccessibleText {
     units: Vec<u16>,
     continuations: OnceLock<Vec<u64>>,
+    // A field can change its paragraph direction without changing its text.
+    directions: [OnceLock<Vec<std::ops::Range<u32>>>; 2],
 }
 
 impl AccessibleText {
@@ -287,6 +289,44 @@ impl AccessibleText {
             units,
             ..Self::default()
         }
+    }
+
+    /// Logical runs with a uniform direction for single-line UIA geometry.
+    /// The common left-to-right case needs no run table.
+    pub(crate) fn direction_runs(&self, rtl: bool) -> &[std::ops::Range<u32>] {
+        use unicode_bidi::{BidiClass, Level, utf16::ParagraphBidiInfo};
+        self.directions[usize::from(rtl)].get_or_init(|| {
+            if !rtl
+                && !char::decode_utf16(self.units.iter().copied())
+                    .flatten()
+                    .any(|c| {
+                        c >= '\u{590}'
+                            && matches!(
+                                unicode_bidi::bidi_class(c),
+                                BidiClass::R
+                                    | BidiClass::AL
+                                    | BidiClass::AN
+                                    | BidiClass::RLE
+                                    | BidiClass::RLO
+                                    | BidiClass::RLI
+                            )
+                    })
+            {
+                return Vec::new();
+            }
+            let base = if rtl { Level::rtl() } else { Level::ltr() };
+            let info = ParagraphBidiInfo::new(&self.units, Some(base));
+            let mut runs = Vec::new();
+            let mut start = 0;
+            for (i, pair) in info.levels.windows(2).enumerate() {
+                if pair[0] != pair[1] {
+                    runs.push(start..i as u32 + 1);
+                    start = i as u32 + 1;
+                }
+            }
+            runs.push(start..self.units.len() as u32);
+            runs
+        })
     }
 
     /// Set a bit at each UTF-16 offset inside a cluster. ASCII fields

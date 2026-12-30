@@ -6,6 +6,7 @@ use std::{
     ptr::NonNull,
     rc::Rc,
     sync::Arc,
+    time::Duration,
 };
 
 use block2::RcBlock;
@@ -943,6 +944,8 @@ pub(crate) struct Mounter {
     /// what reads its height) may still come: the content moves once it
     /// came ([`Mounter::keyboard_settled`]).
     keyboard_pending: bool,
+    /// Where the keyboard is, for the pages of web views.
+    web_keyboard: Rc<crate::web::KeyboardEdge>,
     /// Animates the frames, insertions and removals of the current batch.
     layout_animation: Option<LayoutAnimation>,
     /// How the content of a view follows its next frame
@@ -996,8 +999,11 @@ pub(crate) struct Mounter {
     /// after the batch's pushes and pops, and after any transition under
     /// way (a turn started during a push can make UIKit cancel the push).
     orientations: Option<u8>,
-    /// Where it asks for them, with the view's earlier apps.
-    asked_orientations: Option<crate::system::AskedOrientations>,
+    /// What it asks of the controllers around the view, with the view's
+    /// earlier apps.
+    asked: Option<crate::system::Asked>,
+    /// What the last of them left that this one has not answered yet.
+    left: crate::system::Left,
     /// Whether applying them waits for a transition to end.
     orientations_waiting: bool,
     /// Screens whose header changed in the current batch.
@@ -1190,6 +1196,7 @@ impl Mounter {
             avoiding: None,
             panned: None,
             keyboard_pending: false,
+            web_keyboard: Rc::default(),
             layout_animation: None,
             frame_content: None,
             carried: Vec::new(),
@@ -1216,7 +1223,8 @@ impl Mounter {
             bottom_bar_dirty: false,
             deferred_stacks: Vec::new(),
             orientations: None,
-            asked_orientations: None,
+            asked: None,
+            left: Default::default(),
             orientations_waiting: false,
             dirty_headers: Vec::new(),
             following_scroll: Vec::new(),
@@ -1256,12 +1264,41 @@ impl Mounter {
         self.handoff.get_or_insert_default();
     }
 
-    /// Asks for orientations as the view's apps before did, with `asked`.
-    /// What the last one left applies until the first batch (or the error
-    /// that comes instead) says what this app wants, or gives it back.
-    pub(crate) fn ask_orientations(&mut self, asked: crate::system::AskedOrientations) {
-        self.orientations = asked.app_started().then_some(0);
-        self.asked_orientations = Some(asked);
+    /// Asks the controllers around the view as its apps before did, with
+    /// `asked`. What the last one left applies until the first batch (or the
+    /// error that comes instead) says what this app wants, or gives it back.
+    pub(crate) fn ask_as(&mut self, asked: crate::system::Asked) {
+        self.left = asked.app_started();
+        self.asked = Some(asked);
+    }
+
+    /// Gives back what the view's app before left and this one did not ask
+    /// for in its first batch.
+    pub(crate) fn give_back_left(&mut self) {
+        if self.left == Default::default() {
+            return;
+        }
+        let left = std::mem::take(&mut self.left);
+        if left.orientations && self.orientations.is_none() {
+            self.orientations = Some(0);
+        }
+        if let Some(asked) = self.asked.clone()
+            && let Some(root) = self.ui_view(nsh_core::ROOT_ID)
+        {
+            if left.appearance {
+                Self::with_app_appearance(&root, || asked.give_back_appearance(&root));
+            }
+            if left.status_bar {
+                asked.give_back_status_bar(&root);
+            }
+        }
+    }
+
+    fn with_app_appearance(root: &UIView, apply: impl FnOnce()) {
+        match root.downcast_ref::<crate::surface::RootView>() {
+            Some(root) => root.with_app_appearance(apply),
+            None => apply(),
+        }
     }
 
     /// Measures the surface's frames and commits with a performance
@@ -1323,6 +1360,7 @@ impl Mounter {
         self.stale_values.clear();
         self.finish_navigation();
         self.batch_motion = 0.0;
+        self.give_back_left();
         self.apply_orientations();
         if backdrop_changed {
             self.animated_backdrop = None;
@@ -1858,6 +1896,7 @@ impl Mounter {
                         id,
                         self.control.clone(),
                         self.access.clone(),
+                        self.web_keyboard.clone(),
                     ))),
                     ViewKind::Native => Native::Component(Box::new(
                         crate::component::ComponentHost::new(NshView::new(self.mtm)),
@@ -2357,13 +2396,12 @@ impl Mounter {
             }
             MountItem::Events { id, events } => self.set_events(id, events),
             MountItem::Appearance { appearance } => {
-                if let Some(root) = self.slot(nsh_core::ROOT_ID) {
+                self.left.appearance = false;
+                if let Some(asked) = &self.asked
+                    && let Some(root) = self.slot(nsh_core::ROOT_ID)
+                {
                     let view = root.native.view();
-                    let apply = || crate::system::set_appearance(appearance, view);
-                    match view.downcast_ref::<crate::surface::RootView>() {
-                        Some(root) => root.with_app_appearance(apply),
-                        None => apply(),
-                    }
+                    Self::with_app_appearance(view, || asked.set_appearance(appearance, view));
                 }
             }
             MountItem::LayoutDirection { rtl } => {
@@ -2979,6 +3017,8 @@ impl Mounter {
             (Command::Blur, Native::Input(input)) => {
                 input.editor_view().resignFirstResponder();
             }
+            (Command::Focus, Native::Web(web)) => web.focus(),
+            (Command::Blur, Native::Web(web)) => web.blur(),
             // `ref.focus()` / `ref.blur()` on a view that is not an input:
             // the keyboard focus moves to it as Tab does, if it is a stop.
             (Command::Focus | Command::FocusInPlace, native) if id != nsh_core::ROOT_ID => {
@@ -3044,7 +3084,10 @@ impl Mounter {
                 }
             }
             (Command::StatusBar(config), native) if id == nsh_core::ROOT_ID => {
-                crate::system::set_status_bar(config, native.view());
+                if let Some(asked) = &self.asked {
+                    asked.set_status_bar(config, native.view());
+                }
+                self.left.status_bar = false;
             }
             (Command::Dialog(dialog), native) if id == nsh_core::ROOT_ID => {
                 crate::system::show_dialog(
@@ -3552,6 +3595,7 @@ impl Mounter {
             // Hiding: what moved up comes back down with the keyboard.
             self.avoid_keyboard(&motion);
             self.pan_for_keyboard(&motion);
+            self.scroll_pages(&motion);
         } else {
             // Showing: the app may make room for the keyboard itself, in
             // the batch it answers with ([`Mounter::keyboard_settled`]). A
@@ -3573,7 +3617,28 @@ impl Mounter {
             let motion = self.keyboard_motion.clone();
             self.avoid_keyboard(&motion);
             self.pan_for_keyboard(&motion);
+            self.scroll_pages(&motion);
         }
+    }
+
+    /// The pages of web views that the keyboard covers, which do not scroll
+    /// for the user, show their focused field.
+    fn scroll_pages(&self, motion: &KeyboardMotion) {
+        let top = (self.keyboard > 0.0).then(|| self.keyboard_top()).flatten();
+        self.web_keyboard.settled(top, |page, to| {
+            let target = page.retain();
+            let block = block2::RcBlock::new(move || target.setContentOffset(to));
+            motion.aligned(page, || {
+                UIView::animateWithDuration_delay_options_animations_completion(
+                    motion.duration,
+                    0.0,
+                    motion.options(),
+                    &block,
+                    None,
+                    self.mtm,
+                )
+            });
+        });
     }
 
     /// Where the keyboard's top is, in window coordinates.
@@ -4379,16 +4444,22 @@ impl Mounter {
     /// An interaction state of `id` changed: tells the core if it reads it
     /// (the focus always: `nsh_core::input::reported_states`).
     fn report_state(&mut self, id: NodeId, bit: u16, on: bool) {
-        let Some(s) = self.slot_mut(id) else { return };
+        if let Some(states) = self.change_state(id, bit, on) {
+            self.control.set_states(id, states);
+        }
+    }
+
+    /// Notes an interaction state of `id`: the states to tell the core, if
+    /// it changed one it reads.
+    fn change_state(&mut self, id: NodeId, bit: u16, on: bool) -> Option<u16> {
+        let s = self.slot_mut(id)?;
         let states = if on { s.states | bit } else { s.states & !bit };
         if states == s.states {
-            return;
+            return None;
         }
         s.states = states;
         let reported = nsh_core::input::reported_states(s.tracked);
-        if reported & bit != 0 {
-            self.control.set_states(id, states & reported);
-        }
+        (reported & bit != 0).then_some(states & reported)
     }
 
     /// A pointer (an iPad's, a Mac's mouse) entered (`Began`), moved over
@@ -6125,8 +6196,8 @@ impl Mounter {
             self.orientations_waiting = false;
         }
         self.orientations = None;
-        if let Some(asked) = &self.asked_orientations {
-            asked.set(bits, &root);
+        if let Some(asked) = &self.asked {
+            asked.set_orientations(bits, &root);
         }
     }
 
@@ -7167,9 +7238,21 @@ impl Mounter {
         }
     }
 
-    /// A finger went down on (or left) a pressable view.
-    pub(crate) fn press_changed(&mut self, id: NodeId, pressed: bool, at: PressAt) {
-        self.report_state(id, nsh_core::tailwind::state::PRESSED, pressed);
+    /// A finger went down on (or left) a pressable view, whose pressed look
+    /// stays for `hold` more.
+    pub(crate) fn press_changed(
+        &mut self,
+        id: NodeId,
+        pressed: bool,
+        hold: Option<Duration>,
+        at: PressAt,
+    ) {
+        let states = self.change_state(id, nsh_core::tailwind::state::PRESSED, pressed);
+        match (states, hold) {
+            (Some(states), Some(hold)) => self.control.release_states_after(id, states, hold),
+            (Some(states), None) => self.control.set_states(id, states),
+            (None, _) => {}
+        }
         let Some(s) = self.slot(id) else { return };
         let event = if pressed {
             EventKind::PressDown
@@ -8719,7 +8802,7 @@ impl Drop for Mounter {
     fn drop(&mut self) {
         // The app stopped: the host's handles to its scroll views die.
         self.scrolls.clear(&self.scroll_watchers);
-        if let Some(asked) = &self.asked_orientations {
+        if let Some(asked) = &self.asked {
             asked.app_stopped(self.mtm);
         }
         // Its application menu goes, as `setApplicationMenu(null)` does.
@@ -9411,6 +9494,9 @@ fn apply_dynamic(slot: &mut Slot, animator: &Animator, force: bool) -> (bool, bo
                 bg
             };
             slot.decor.set_background(view, box_bg);
+            if let Native::Web(web) = &slot.native {
+                web.set_background(bg);
+            }
             changed = true;
         }
     }

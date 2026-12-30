@@ -327,12 +327,15 @@ A name is lower-case letters, digits and dashes, starting with a letter. With no
 
 ## nsh upgrade
 
-Updates an installed `nsh` to the latest build of its channel; naming one, as `rustup update nightly`
-does, switches channels ([Installation](./installation.md#updating)).
+Updates an installed `nsh` to the latest build of its channel; `--stable` or `--nightly` switches channels ([Installation](./installation.md#updating)).
 
 ```sh
-nsh upgrade [stable|nightly]
+nsh upgrade             # the latest build of the current channel
+nsh upgrade --stable    # the latest release
+nsh upgrade --nightly   # the latest nightly build
 ```
+
+Each channel keeps its own installation, components included, so switching back downloads only what is newer. `nsh upgrade stable` and `nsh upgrade nightly` do the same.
 
 The command reports a timeout if the release server or proxy stops responding.
 

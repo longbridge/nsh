@@ -2,6 +2,8 @@
 //! gesture actions, pull-to-refresh, scroll view and text input delegate
 //! calls and display link ticks. Views are identified by their `tag` (the node id).
 
+use std::time::Duration;
+
 use dispatch2::{DispatchQueue, MainThreadBound};
 use nsh_core::{
     EventKind, EventMask, EventPayload, KeyboardTaps, NodeId, SubmitBehavior,
@@ -1006,9 +1008,16 @@ impl EventTarget {
         }
     }
 
-    /// A finger went down on (or left) pressable view `id`.
-    pub(crate) fn press_changed(&self, id: NodeId, pressed: bool, at: PressAt) {
-        self.with_mounter(move |m| m.press_changed(id, pressed, at));
+    /// A finger went down on (or left) pressable view `id`, whose pressed look
+    /// stays for `hold` more.
+    pub(crate) fn press_changed(
+        &self,
+        id: NodeId,
+        pressed: bool,
+        hold: Option<Duration>,
+        at: PressAt,
+    ) {
+        self.with_mounter(move |m| m.press_changed(id, pressed, hold, at));
     }
 
     /// A press of the current touch became a long press.
