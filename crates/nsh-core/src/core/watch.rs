@@ -285,21 +285,28 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
-    /// Notes that `child`, of no parent, came into `parent`: what an order
-    /// watch knows to be out of the tree may be back. A group that left
-    /// whole comes with what holds it, or is taken out of that first
-    /// ([`Self::note_departure`]).
+    /// Notes that a node of no parent, `marked` or not
+    /// ([`Positional::PLACEMENT`]), came into `parent`: what an order watch
+    /// knows to be out of the tree may be back. Every node that leads to a
+    /// group that left whole is marked ([`Self::is_back`]), so one taken out
+    /// of another, or left by one released, is known here too.
     #[inline]
-    pub(super) fn note_arrival(&mut self, parent: Key, child: Key) {
-        let counts = &self.components.placement_counts;
-        if counts.whole.get() > 0
-            && (counts.stale.get() || counts.is_top(self.nodes[child as usize].id))
-        {
-            counts.stale.set(true);
-            self.note_relinked(parent);
-        } else if counts.apart.get() > 0 {
-            self.note_relinked(parent);
+    pub(super) fn note_arrival(&mut self, parent: Key, marked: bool) {
+        if marked || self.components.placement_counts.apart.get() > 0 {
+            self.note_awaited_arrival(parent, marked);
         }
+    }
+
+    /// Out of line: every view inserted passes [`Self::note_arrival`].
+    #[cold]
+    fn note_awaited_arrival(&mut self, parent: Key, marked: bool) {
+        let counts = &self.components.placement_counts;
+        if marked && counts.whole.get() > 0 {
+            counts.stale.set(true);
+        } else if counts.apart.get() == 0 {
+            return;
+        }
+        self.note_relinked(parent);
     }
 
     /// Notes that node `id` was asked to take the focus or to scroll: out of
@@ -431,7 +438,7 @@ impl<M: TextEngine> Core<M> {
     /// or into, or an ancestor of one. The order of nodes changes only
     /// among the children of a parent a node moved in or out of, so
     /// elements below none of those parents keep theirs.
-    fn dirty_moved_orders(&self, watches: &Watches, moved: &[NodeId]) {
+    fn dirty_moved_orders(&mut self, watches: &Watches, moved: &[NodeId]) {
         // A parent gone since (released in the same round) leaves its
         // ancestors unknown: every watch looks again.
         let all = moved.iter().any(|&id| self.key(id).is_err());
@@ -483,27 +490,29 @@ impl<M: TextEngine> Core<M> {
     ///
     /// The containers on the way up are marked, so the other watches are
     /// not asked, however many there are.
-    fn dirty_relinked_orders(&self, watches: &Watches, relinked: &[NodeId]) {
+    fn dirty_relinked_orders(&mut self, watches: &Watches, relinked: &[NodeId]) {
         // Most rounds have one parent that is still there: a set is made for
         // the second.
         let mut seen: Option<FxHashSet<Key>> = None;
-        let live = relinked.iter().filter_map(|&id| self.key(id).ok());
-        for (n, mut key) in live.enumerate() {
-            if n == 1 {
+        let mut first = true;
+        for &id in relinked {
+            let Ok(mut key) = self.key(id) else {
+                continue;
+            };
+            if !std::mem::take(&mut first) && seen.is_none() {
                 seen = Some(FxHashSet::with_capacity_and_hasher(28, Default::default()));
             }
             // What was seen already has its ancestors seen too.
             while seen.as_mut().is_none_or(|seen| seen.insert(key)) {
-                let node = &self.nodes[key as usize];
-                if node.positional.has(Positional::PLACEMENT) {
-                    watches.dirty_contained(node.id);
+                let node = &mut self.nodes[key as usize];
+                if node.positional.has(Positional::PLACEMENT)
+                    && !watches.dirty_contained(node.id)
+                    && watches.counts.whole.get() == 0
+                {
+                    // No container any more, and no group is out.
+                    node.positional.remove(Positional::PLACEMENT);
                 }
                 if node.parent == NO_KEY {
-                    // What moved out of the tree may have taken a group from
-                    // what held it.
-                    if key != self.root {
-                        watches.counts.stale.set(true);
-                    }
                     break;
                 }
                 key = node.parent;
@@ -522,12 +531,11 @@ impl<M: TextEngine> Core<M> {
     /// Once what holds a group that left whole may have changed
     /// (`PlacementCounts::stale`), finds where each of those is now and
     /// marks the watches of those that are back.
-    fn dirty_returned_orders(&self, watches: &Watches) {
+    fn dirty_returned_orders(&mut self, watches: &Watches) {
         let counts = &watches.counts;
         if !counts.stale.replace(false) || counts.whole.get() == 0 {
             return;
         }
-        counts.tops.borrow_mut().clear();
         for order in &watches.orders {
             if order.placement
                 && order.away
@@ -541,16 +549,18 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// Whether the container `key` of a group that left whole is in the
-    /// tree; if not, what holds it is noted (`PlacementCounts::tops`).
-    fn is_back(&self, mut key: Key) -> bool {
-        while self.nodes[key as usize].parent != NO_KEY {
-            key = self.nodes[key as usize].parent;
-        }
-        if key == self.root {
+    /// tree; if not, what leads to it is marked, so that only a move of one
+    /// of those has the group looked for ([`Self::note_arrival`]).
+    fn is_back(&mut self, key: Key) -> bool {
+        if self.in_tree(key) {
             return true;
         }
-        let top = self.nodes[key as usize].id;
-        self.components.placement_counts.add_top(top);
+        let mut at = key;
+        while at != NO_KEY {
+            let node = &mut self.nodes[at as usize];
+            node.positional |= Positional::PLACEMENT;
+            at = node.parent;
+        }
         false
     }
 

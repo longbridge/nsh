@@ -324,8 +324,10 @@ impl<M: TextEngine> Core<M> {
         self.invalidate_column(parent);
         self.selected_texts_changed(parent);
         self.nodes[parent as usize].children[pos] = new_key;
-        self.nodes[new_key as usize].parent = parent;
-        self.note_arrival(parent, new_key);
+        let new = &mut self.nodes[new_key as usize];
+        new.parent = parent;
+        let marked = new.positional.has(Positional::PLACEMENT);
+        self.note_arrival(parent, marked);
         // The placeholder's key is freed below: what the parent settled of
         // its children's positions names the row now.
         self.child_replaced_in_place(parent, old_key, new_key);
@@ -563,9 +565,11 @@ impl<M: TextEngine> Core<M> {
             // where it goes (in a text, its block decides again).
             self.set_hidden_in_text(child, false);
         }
-        self.nodes[child as usize].parent = parent;
+        let node = &mut self.nodes[child as usize];
+        node.parent = parent;
         if from == NO_KEY {
-            self.note_arrival(parent, child);
+            let marked = node.positional.has(Positional::PLACEMENT);
+            self.note_arrival(parent, marked);
         }
         self.group_readers_linked(child, true);
         if child_kind == Kind::Overlay {
@@ -1289,9 +1293,6 @@ impl<M: TextEngine> Core<M> {
                 .watches
                 .borrow()
                 .dirty_contained(id);
-        }
-        if self.components.placement_counts.is_top(id) {
-            self.components.placement_counts.stale.set(true);
         }
         // Children are released by their own ops (the whole subtree became
         // unreachable in JS); orphan them so they never point at a dead key.

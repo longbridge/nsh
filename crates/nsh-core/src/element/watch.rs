@@ -39,10 +39,7 @@
 //! Such a watch costs a walk up its element's ancestors at the end of each
 //! commit round.
 
-use std::{
-    cell::{Cell, RefCell},
-    rc::Rc,
-};
+use std::{cell::Cell, rc::Rc};
 
 use crate::{
     Measurement, NodeId,
@@ -143,12 +140,9 @@ pub(crate) struct PlacementCounts {
     pub(crate) apart: Cell<usize>,
     /// Those whose elements are all away with their container.
     pub(crate) whole: Cell<usize>,
-    /// The nodes with no parent that hold those containers, each once: a
-    /// container is back only once one of these is put somewhere, or a node
-    /// is taken out of one.
-    pub(crate) tops: RefCell<Vec<NodeId>>,
-    /// Whether one of `tops` was put somewhere or released since they were
-    /// found.
+    /// Whether one of the nodes that lead to those containers
+    /// (`Positional::PLACEMENT`) was put somewhere this round: a container
+    /// is back only after that.
     pub(crate) stale: Cell<bool>,
 }
 
@@ -165,20 +159,7 @@ impl PlacementCounts {
         Self::change(&self.apart, apart(before), apart(after));
         Self::change(&self.whole, whole(before), whole(after));
         if whole(before) && self.whole.get() == 0 {
-            self.tops.borrow_mut().clear();
             self.stale.set(false);
-        }
-    }
-
-    /// Whether `node`, which has no parent, holds a group that is away.
-    pub(crate) fn is_top(&self, node: NodeId) -> bool {
-        self.whole.get() > 0 && self.tops.borrow().contains(&node)
-    }
-
-    pub(crate) fn add_top(&self, node: NodeId) {
-        let mut tops = self.tops.borrow_mut();
-        if !tops.contains(&node) {
-            tops.push(node);
         }
     }
 }
@@ -325,15 +306,18 @@ impl Watches {
     }
 
     /// Marks the placement watches whose container is `node`, which a node
-    /// left or came to, or which is gone.
-    pub(crate) fn dirty_contained(&self, node: NodeId) {
+    /// left or came to, or which is gone. Whether there is one.
+    pub(crate) fn dirty_contained(&self, node: NodeId) -> bool {
         let first = self.containers.partition_point(|&(at, _)| at < node);
         let contained = self.containers[first..].iter();
+        let mut any = false;
         for &(_, id) in contained.take_while(|&&(at, _)| at == node) {
+            any = true;
             if let Some(i) = self.order_at(id) {
                 self.dirty_order(&self.orders[i]);
             }
         }
+        any
     }
 
     /// Whether an order watch waits to be looked at; none does after.
