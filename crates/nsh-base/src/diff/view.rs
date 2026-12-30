@@ -197,12 +197,12 @@ fn side(dv: Dv, column: Column, rows: Memo<Vec<usize>>) -> View {
 
 /// A cell's row, kept up to date.
 fn cell_memo(dv: &Dv, row: usize, column: Column) -> Memo<Option<RowCell>> {
-    let dv = dv.clone();
+    let (rev, hl_rev, props, st) = (dv.rev, dv.hl_rev, dv.props, dv.st.clone());
     computed(move || {
-        dv.rev.get();
-        dv.hl_rev.get();
-        let inline = dv.props.inline.get();
-        dv.st.borrow_mut().cell(row, column.side(), inline)
+        rev.get();
+        hl_rev.get();
+        let inline = props.inline.get();
+        st.borrow_mut().cell(row, column.side(), inline)
     })
 }
 
@@ -331,13 +331,14 @@ fn gutter(dv: Dv, column: Column, rows: Memo<Vec<usize>>) -> impl IntoElement {
 /// The box of row `row`'s lines (its `part`), kept up to date, which
 /// reports the pointer over it.
 fn row_place(dv: &Dv, row: usize, column: Column, part: HoverPart) -> View {
-    let (top, height, hover_in, hover_out) = (dv.clone(), dv.clone(), dv.clone(), dv.clone());
+    let (top, height) = (dv.placing(), dv.placing());
+    let (hover_in, hover_out) = (dv.clone(), dv.clone());
     view()
         .absolute()
         .left_0()
         .right_0()
-        .top(move || Length::from(top.row_top(row)))
-        .h(move || Length::from(height.row_height(row)))
+        .top(move || Length::from(top.top(row)))
+        .h(move || Length::from(height.height(row)))
         .on_mouse_enter(move |_: &MouseEvent| hover_in.hover_in(row, part, column.side()))
         .on_mouse_leave(move |_: &MouseEvent| hover_out.hover_out(row, part))
 }
@@ -859,12 +860,12 @@ fn separator(
     lh: impl Fn() -> Points + Clone + 'static,
 ) -> impl IntoElement {
     let props = dv.props;
-    let top = dv.clone();
+    let top = dv.placing();
     let place = move |el: View| {
         el.absolute()
             .left_0()
             .right_0()
-            .top(move || Length::from(top.row_top(item.with(|item| item.row))))
+            .top(move || Length::from(top.top(item.with(|item| item.row))))
             .h(move || Length::from(lh()))
     };
     let (lines, header) = match item.get_untracked().content {

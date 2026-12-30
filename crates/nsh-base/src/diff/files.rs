@@ -23,6 +23,7 @@
 //! next one's.
 
 use std::{
+    borrow::Cow,
     cell::OnceCell,
     hash::{Hash, Hasher},
     ops::Range,
@@ -31,7 +32,7 @@ use std::{
 
 use nsh_core::prelude::*;
 use ropey::Rope;
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 
 use super::{
     DiffFile, DiffFileStatus, DiffHunk, DiffSide, DiffViewPart,
@@ -389,28 +390,36 @@ fn summary(file: &FilePatch, status: DiffFileStatus) -> Option<SharedString> {
     if !file.hunks.is_empty() {
         return None;
     }
-    let mut parts = Vec::new();
+    let mut parts: Vec<Cow<'static, str>> = Vec::new();
     match status {
-        DiffFileStatus::Added => parts.push("Added".to_string()),
-        DiffFileStatus::Deleted => parts.push("Deleted".to_string()),
+        DiffFileStatus::Added => parts.push("Added".into()),
+        DiffFileStatus::Deleted => parts.push("Deleted".into()),
         DiffFileStatus::Renamed | DiffFileStatus::Copied => {
             let action = if file.renamed { "Renamed" } else { "Copied" };
             parts.push(match file.similarity {
-                Some(score) => format!("{action} ({score}%)"),
-                None => action.to_string(),
+                Some(score) => format!("{action} ({score}%)").into(),
+                None => action.into(),
             });
         }
         DiffFileStatus::Modified => {}
     }
     if file.binary {
-        parts.push("Binary file".to_string());
+        parts.push("Binary file".into());
     }
     match (&file.old_mode, &file.new_mode) {
-        (Some(old), Some(new)) => parts.push(format!("Mode {old} → {new}")),
-        (Some(mode), None) | (None, Some(mode)) => parts.push(format!("Mode {mode}")),
+        (Some(old), Some(new)) => parts.push(format!("Mode {old} → {new}").into()),
+        (Some(mode), None) | (None, Some(mode)) => parts.push(format!("Mode {mode}").into()),
         (None, None) => {}
     }
-    (!parts.is_empty()).then(|| parts.join(" · ").into())
+    match parts.len() {
+        0 => None,
+        // Most often a fixed text, which a patch of many such files shares.
+        1 => parts.pop().map(|part| match part {
+            Cow::Borrowed(text) => text.into(),
+            Cow::Owned(text) => text.into(),
+        }),
+        _ => Some(parts.join(" · ").into()),
+    }
 }
 
 fn file_name(old_path: Option<&str>, path: &SharedString) -> SharedString {
@@ -427,9 +436,9 @@ pub(crate) struct Files {
     /// The paths of the collapsed files: they stay collapsed when a new
     /// patch still has them.
     collapsed: FxHashSet<String>,
-    /// How many files before each have its path, counted once asked: only
-    /// the rows NSH draws itself ([`Self::id`]) need it.
-    occurrences: OnceCell<Vec<u32>>,
+    /// Each file's `hash` and `occurrence` ([`FileId`]), found once asked:
+    /// only the rows NSH draws itself ([`Self::id`]) need them.
+    ids: OnceCell<Vec<(u32, u32)>>,
 }
 
 impl Files {
@@ -440,7 +449,13 @@ impl Files {
             self.collapsed.retain(|path| paths.contains(path.as_str()));
         }
         self.sections = sections;
-        self.occurrences = OnceCell::new();
+        self.ids = OnceCell::new();
+    }
+
+    /// Frees what [`Self::id`] keeps, before another patch is read: it is
+    /// found again if asked.
+    pub(crate) fn forget_ids(&mut self) {
+        self.ids.take();
     }
 
     /// Whether the texts are a patch's files.
@@ -631,20 +646,34 @@ impl Files {
     /// What tells file `index` from the others, wherever it is in the patch.
     pub(crate) fn id(&self, index: usize) -> Option<FileId> {
         let path = self.sections.get(index)?.file.path.clone();
-        let occurrences = self.occurrences.get_or_init(|| {
-            let mut seen: FxHashMap<&str, u32> =
+        let ids = self.ids.get_or_init(|| {
+            let hash_of = |f: &FileSection| {
+                let mut hash = FxHasher::default();
+                f.file.path.as_str().hash(&mut hash);
+                hash.finish() as u32
+            };
+            if let [only] = self.sections.as_slice() {
+                return vec![(hash_of(only), 0)];
+            }
+            // Counted by hash: two paths with one hash are still told apart.
+            let mut seen: FxHashMap<u32, u32> =
                 FxHashMap::with_capacity_and_hasher(self.sections.len(), Default::default());
             let files = self.sections.iter();
             files
                 .map(|f| {
-                    let count = seen.entry(f.file.path.as_str()).or_default();
+                    let hash = hash_of(f);
+                    let count = seen.entry(hash).or_default();
                     *count += 1;
-                    *count - 1
+                    (hash, *count - 1)
                 })
                 .collect()
         });
-        let occurrence = occurrences[index];
-        Some(FileId { path, occurrence })
+        let (hash, occurrence) = ids[index];
+        Some(FileId {
+            hash,
+            occurrence,
+            path,
+        })
     }
 
     /// The file hunk header `gap` belongs to and the header's index in it;
@@ -696,10 +725,18 @@ pub(crate) fn file_row(rows: &[Row], index: usize) -> Option<usize> {
 }
 
 /// A file of a patch by its path; a patch may have a path twice.
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct FileId {
-    path: SharedString,
+    /// The path's, taken once a patch: every scroll hashes the rows in view.
+    hash: u32,
     occurrence: u32,
+    path: SharedString,
+}
+
+impl Hash for FileId {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        (u64::from(self.hash) << 32 | u64::from(self.occurrence)).hash(state);
+    }
 }
 
 /// What a header or summary row shows, which is also its key: a new patch
@@ -718,8 +755,9 @@ enum FileRow {
     /// The app's header: its renderer gets the whole file.
     Custom(DiffFile),
     Summary {
-        /// The file, when it has a header.
-        id: Option<FileId>,
+        /// Its file's place in the patch, when that has a header. Not the
+        /// file: the row does not show it, so another file's does as well.
+        file: Option<usize>,
         text: SharedString,
     },
 }
@@ -731,8 +769,10 @@ impl Hash for FileRow {
         match self {
             Self::Header { id, .. } => (0u8, id).hash(state),
             Self::Custom(file) => (1u8, file.index).hash(state),
-            Self::Summary { id: Some(id), .. } => (2u8, id).hash(state),
-            Self::Summary { id: None, text } => (3u8, text).hash(state),
+            Self::Summary {
+                file: Some(file), ..
+            } => (2u8, file).hash(state),
+            Self::Summary { file: None, text } => (3u8, text).hash(state),
         }
     }
 }
@@ -753,12 +793,13 @@ pub(crate) fn headers(dv: Dv, rows: Memo<Vec<usize>>) -> impl IntoElement {
                         }
                         Row::File { file } => Some((row, st.files.header(*file)?)),
                         Row::Summary { text } => {
-                            let id = match row.checked_sub(1).and_then(|above| st.rows.get(above)) {
-                                Some(Row::File { file }) => st.files.id(*file),
+                            let file = match row.checked_sub(1).and_then(|above| st.rows.get(above))
+                            {
+                                Some(Row::File { file }) => Some(*file),
                                 _ => None,
                             };
                             let text = text.clone();
-                            Some((row, FileRow::Summary { id, text }))
+                            Some((row, FileRow::Summary { file, text }))
                         }
                         _ => None,
                     })
@@ -777,8 +818,8 @@ fn header(dv: Dv, item: ReadSignal<(usize, FileRow)>) -> AnyElement {
     let props = dv.props;
     let lh = super::view::line_height(&dv);
     let top = {
-        let dv = dv.clone();
-        move || dv.row_top(item.with(|(row, _)| *row))
+        let placing = dv.placing();
+        move || placing.top(item.with(|(row, _)| *row))
     };
     let place = view()
         .absolute()
