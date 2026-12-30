@@ -2416,6 +2416,22 @@ expect Office 17:30
 expect Inverted 12:00
 type label:Inverted 08
 expect Inverted 08:00
+# A step the app takes stays (the minutes, after the typed hour).
+event label:Appointment onFocus
+key up
+expect Appointment 09:01
+prop label:Appointment value 09:01
+event label:Appointment onBlur
+# One it refuses goes at once, a typed time when the field is left.
+prop label:Refused value 10:00
+event label:Refused onFocus
+key up
+expect Asked 11:00
+prop label:Refused value 10:00
+type label:Refused 08
+expect Asked 08:00
+event label:Refused onBlur
+prop label:Refused value 10:00
 covers [nsh/base] TimeField
 covers [props] value
 covers [props] TimeField.min
@@ -4638,7 +4654,7 @@ expect Reported: none
 frame id:sidebar 0 0 150 100
 frame id:main 151 0 249 100
 frame id:aside 0 0 0 0
-prop label:Resize role adjustable
+prop label:Resize role splitter
 frame label:Resize 146 0 9 100
 style parent:parent:parent:text:"Grip 0 horizontal idle" backgroundColor #ff0000ff
 style parent:parent:parent:text:"Grip 0 horizontal idle" opacity 0.5
