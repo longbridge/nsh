@@ -5311,7 +5311,10 @@ mod language_ranges_tests {
             let text = format!("{word}中文");
             let width = |range: std::ops::Range<usize>| {
                 let ranges = std::slice::from_ref(&range);
-                let string = super::in_system_font(&text, "zh", ranges, None);
+                // A kern keeps out the space CoreText adds beside CJK
+                // where the user's languages have none that is CJK.
+                let kern = Some(super::NO_SPACE_KERN);
+                let string = super::in_system_font(&text, "zh", ranges, kern);
                 // SAFETY: a valid attributed string.
                 let line = unsafe { super::CTLine::with_attributed_string(&string) };
                 super::line_width(&line)
