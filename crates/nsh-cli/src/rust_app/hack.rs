@@ -16,6 +16,14 @@ pub(super) fn hack_key_line(key: &str, manifest: &[u8]) -> String {
     format!("{key} {}", crate::hex(&Sha256::digest(manifest)))
 }
 
+/// The entries of the Cargo.lock `lock` but that of the hack's package
+/// `hack`, which is made from the others and made again over time.
+pub(super) fn lock_without_hack<'a>(lock: &'a str, hack: &str) -> impl Iterator<Item = &'a str> {
+    let hack = format!("name = {hack:?}\n");
+    lock.split("[[package]]\n")
+        .filter(move |entry| !entry.starts_with(&hack))
+}
+
 /// The packages the describing program builds on its own, as
 /// `(name, version)`: `cargo tree -p <describe>` resolves its features
 /// alone, as `cargo build -p` does, with the hack empty.
@@ -501,11 +509,8 @@ impl RustApp {
             }
         }
         let lock = fs::read_to_string(ws.join("Cargo.lock")).unwrap_or_default();
-        let hack = format!("name = {:?}\n", self.bin("hack"));
-        for entry in lock.split("[[package]]\n") {
-            if !entry.starts_with(&hack) {
-                hash.update(entry);
-            }
+        for entry in lock_without_hack(&lock, &self.bin("hack")) {
+            hash.update(entry);
         }
         crate::hex(&hash.finalize())
     }
