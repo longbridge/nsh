@@ -4326,6 +4326,175 @@ fn text_a_hair_over_a_pixel_wide_keeps_its_line() {
     }
 }
 
+/// A one-line text (3) cut in a box a fraction of a pixel too narrow for it,
+/// which starts between two pixels: its frame is as wide as the whole text's.
+/// Given room, it is typeset again though its frame stays.
+#[test]
+fn a_text_cut_by_a_fraction_of_a_pixel_is_whole_once_it_has_room() {
+    // Its five characters take 38.5 points.
+    let style = [
+        ("flexShrink", StyleValue::Number(1.0)),
+        ("numberOfLines", StyleValue::Number(1.0)),
+    ];
+    let (mut c, batch) = text_in_box(crate::text::ApproxTextEngine, "label", 38.1, &style);
+    assert_eq!(frame_of(&batch, 3).unwrap().size.width, px(38.5));
+    assert_eq!(texts_mounted(&batch), 1);
+    c.apply(box_width(200.0)).unwrap();
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 3), None);
+    assert_eq!(texts_mounted(&batch), 1);
+    // More room changes nothing about it.
+    c.apply(box_width(210.0)).unwrap();
+    assert!(c.commit().is_none_or(|batch| texts_mounted(&batch) == 0));
+}
+
+/// A text (3) in a row (2) of `width`, `style`d, on a screen of 2 pixels a
+/// point.
+fn text_in_box<M: TextEngine + 'static>(
+    engine: M,
+    words: &str,
+    width: f32,
+    style: &[(&str, StyleValue<'_>)],
+) -> (Core<M>, MountBatch) {
+    let mut c = Core::new(engine, size_pt(640.0, 480.0));
+    at_ratio(&mut c, 2.0);
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::View,
+            },
+            Op::Create {
+                id: 3,
+                tag: Tag::Text,
+            },
+            Op::CreateText {
+                id: 4,
+                text: words.into(),
+            },
+            Op::Insert {
+                parent: 3,
+                child: 4,
+                before: None,
+            },
+            Op::Insert {
+                parent: 2,
+                child: 3,
+                before: None,
+            },
+            box_width(width),
+            style_op(3, style),
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    (c, batch)
+}
+
+/// The width of the box of [`text_in_box`], which starts between two pixels.
+fn box_width(width: f32) -> Op {
+    style_op(
+        2,
+        &[
+            ("flexDirection", StyleValue::Str("row")),
+            ("alignSelf", StyleValue::Str("flex-start")),
+            ("marginLeft", StyleValue::Number(0.2)),
+            ("width", StyleValue::Number(width)),
+        ],
+    )
+}
+
+/// How many times `batch` mounts the text of [`text_in_box`].
+fn texts_mounted(batch: &MountBatch) -> usize {
+    let text = |i: &&MountItem| matches!(i, MountItem::Text { id: 3, .. });
+    batch.items.iter().filter(text).count()
+}
+
+/// A resize in steps below a pixel typesets and mounts a text again only with
+/// another frame, whatever its alignment, its limit or how the engine breaks lines.
+#[test]
+fn a_resize_below_a_pixel_typesets_text_only_with_another_frame() {
+    use StyleValue::{Number, Str};
+    let words = "aaaa bbbb cccc dddd eeee ffff gggg hhhh";
+    let cases: &[(&str, &[(&str, StyleValue<'_>)])] = &[
+        ("label", &[]),
+        ("label", &[("textAlign", Str("center"))]),
+        ("label", &[("textAlign", Str("right"))]),
+        ("label", &[("numberOfLines", Number(1.0))]),
+        ("label", &[("numberOfLines", Number(2.0))]),
+        ("\u{5d0}\u{5d1}\u{5d2}", &[]),
+        (words, &[]),
+        (words, &[("textAlign", Str("center"))]),
+        (words, &[("textAlign", Str("justify"))]),
+        // As many lines as its limit.
+        ("aaaa bbbb cccc dddd", &[("numberOfLines", Number(2.0))]),
+        // Cut in every box, and by the height of the text.
+        (words, &[("numberOfLines", Number(1.0))]),
+        (words, &[("height", Number(20.0))]),
+    ];
+    for greedy in [false, true] {
+        for (words, style) in cases {
+            let engine = WordsEngine {
+                greedy,
+                ..WordsEngine::default()
+            };
+            let layouts = engine.layouts.clone();
+            // As wide as its box.
+            let mut style = style.to_vec();
+            style.extend([("flexGrow", Number(1.0)), ("flexBasis", Number(0.0))]);
+            let (mut c, _) = text_in_box(engine, words, 100.0, &style);
+            let (mut frames, mut kept) = (0, 0);
+            for step in 1..=100 {
+                c.apply(box_width(100.0 + step as f32 * 0.1)).unwrap();
+                let before = layouts.get();
+                let Some(batch) = c.commit() else {
+                    assert_eq!(layouts.get(), before);
+                    kept += 1;
+                    continue;
+                };
+                let framed = usize::from(frame_of(&batch, 3).is_some());
+                assert!(framed > 0 || layouts.get() == before);
+                frames += framed;
+                kept += 1 - framed;
+                assert!(
+                    texts_mounted(&batch) <= framed,
+                    "{words:?} {style:?}, greedy {greedy}, step {step}"
+                );
+            }
+            assert!(frames > 0 && kept > 0, "{frames} frames, {kept} kept");
+        }
+    }
+}
+
+/// A text wrapped by a fraction of a pixel, in a box that rounds to the
+/// width of its line, is on one line once it has room, though its frame
+/// stays.
+#[test]
+fn a_text_wrapped_by_a_fraction_of_a_pixel_unwraps_once_it_has_room() {
+    for greedy in [false, true] {
+        let engine = WordsEngine {
+            greedy,
+            ..WordsEngine::default()
+        };
+        // One line of its words takes 72 points.
+        let style = [
+            ("height", StyleValue::Number(40.0)),
+            ("flexShrink", StyleValue::Number(1.0)),
+        ];
+        let (mut c, batch) = text_in_box(engine, "aaaa bbbb", 71.6, &style);
+        assert_eq!(frame_of(&batch, 3).unwrap().size.width, px(72.0));
+        c.apply(box_width(200.0)).unwrap();
+        let batch = c.commit().unwrap();
+        assert_eq!(frame_of(&batch, 3), None);
+        assert_eq!(texts_mounted(&batch), 1, "greedy {greedy}");
+    }
+}
+
 #[test]
 fn padded_text_as_wide_as_its_content_keeps_its_line_at_fractional_ratios() {
     // A bordered and padded label (a stamp on a tile), absolutely placed at
