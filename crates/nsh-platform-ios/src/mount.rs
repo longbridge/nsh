@@ -943,6 +943,9 @@ pub(crate) struct Mounter {
     /// what reads its height) may still come: the content moves once it
     /// came ([`Mounter::keyboard_settled`]).
     keyboard_pending: bool,
+    /// The inputs made in the current batch with `autoFocus`, which take the
+    /// focus once it is applied ([`Mounter::take_auto_focus`]).
+    auto_focus: Vec<NodeId>,
     /// Animates the frames, insertions and removals of the current batch.
     layout_animation: Option<LayoutAnimation>,
     /// How the content of a view follows its next frame
@@ -1190,6 +1193,7 @@ impl Mounter {
             avoiding: None,
             panned: None,
             keyboard_pending: false,
+            auto_focus: Vec::new(),
             layout_animation: None,
             frame_content: None,
             carried: Vec::new(),
@@ -1306,6 +1310,7 @@ impl Mounter {
             }
             animation_changed |= self.apply_item(item, &initial_inputs, previews.as_ref());
         }
+        self.take_auto_focus();
         if !self.dirty_sticky.is_empty() {
             let mut dirty = std::mem::take(&mut self.dirty_sticky);
             for id in dirty.drain() {
@@ -2783,8 +2788,11 @@ impl Mounter {
                     ..
                 }) = self.slot_mut(id)
                 {
-                    input.configure(*config, &target, mtm);
+                    let asks_focus = input.configure(*config, &target, mtm);
                     input.set_accessory(accessory.as_deref(), false);
+                    if asks_focus {
+                        self.auto_focus.push(id);
+                    }
                 }
             }
             MountItem::InputValue { id, text, count } => {
@@ -2896,7 +2904,28 @@ impl Mounter {
         false
     }
 
+    /// Gives the inputs the batch made with `autoFocus` the focus. UIKit
+    /// scrolls to a field as it takes the focus, to where the field is at
+    /// that moment, and the frames around a new input may come after its
+    /// configuration: in the middle of the batch a list would scroll away
+    /// from the field (#9182).
+    fn take_auto_focus(&mut self) {
+        for id in std::mem::take(&mut self.auto_focus) {
+            if let Some(Slot {
+                native: Native::Input(input),
+                ..
+            }) = self.slot(id)
+            {
+                crate::input::auto_focus_now(input.editor_view());
+            }
+        }
+    }
+
     fn command(&mut self, id: NodeId, command: Command) {
+        // What the app asks for in the batch comes after `autoFocus`, and
+        // wins: a `focus()` or a selection elsewhere, a scroll to a place.
+        // The core sends commands after the frames.
+        self.take_auto_focus();
         if let Command::Native { name, args } = &command {
             if let Some(Slot {
                 native: Native::Component(host),
