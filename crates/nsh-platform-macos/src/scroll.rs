@@ -4900,7 +4900,7 @@ fn reveal_with(surface: &Rc<Surface>, target: &NshView, rect_in: impl Fn(&NshVie
             continue;
         }
         let bounds = rect_in(&view);
-        let (base, p, lims, lead, dims, whole) = {
+        let (base, p, lims, lead, dims, whole, mirrored) = {
             let state = view.state();
             let Some(s) = &state.scroll else { continue };
             let base = match s.live.phase {
@@ -4916,17 +4916,23 @@ fn reveal_with(surface: &Rc<Surface>, target: &NshView, rect_in: impl Fn(&NshVie
                 whole.x - inset.left - inset.right,
                 whole.y - inset.top - inset.bottom,
             );
-            (base, pos(s), limits(&state), lead, dims, whole)
+            let mirrored = s.horizontal && s.mirrored;
+            (base, pos(s), limits(&state), lead, dims, whole, mirrored)
         };
         // Along both axes: the limits keep a view where it does not move.
         let reveal = |start: f64, len: f64, moved: f32, horizontal: bool| {
-            // Pending animations count from where they are headed.
-            let start = start as f32
-                - moved
-                - (base.along(horizontal) - p.along(horizontal))
-                - lead.along(horizontal);
-            let end = start + len as f32;
+            let (start, len) = (start as f32 - moved, len as f32);
             let (dim, whole) = (dims.along(horizontal), whole.along(horizontal));
+            // A mirrored view counts from its right.
+            let start = if horizontal && mirrored {
+                whole - start - len
+            } else {
+                start
+            };
+            // Pending animations count from where they are headed.
+            let start =
+                start - (base.along(horizontal) - p.along(horizontal)) - lead.along(horizontal);
+            let end = start + len;
             base.along(horizontal) + focus_delta(start, end, dim, whole)
         };
         let (o, size) = (bounds.origin, bounds.size);
@@ -4940,7 +4946,12 @@ fn reveal_with(surface: &Rc<Surface>, target: &NshView, rect_in: impl Fn(&NshVie
         if base.distance(to) < 0.5 {
             continue;
         }
-        moved_x += to.x - base.x;
+        // A mirrored view's content follows the offset to the right.
+        moved_x += if mirrored {
+            base.x - to.x
+        } else {
+            to.x - base.x
+        };
         moved_y += to.y - base.y;
         interrupt(surface, &view);
         animate_to(surface, &view, to, ANIMATION, false, true);
