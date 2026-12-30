@@ -1547,6 +1547,8 @@ pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
         | Command::SetStatusBar(_)
         | Command::LayoutAnimation(_)
         | Command::CancelPress
+        // `SetJsResponder` ends them.
+        | Command::EndPresses
         // The caret stays where the focus before it put it.
         | Command::SetSelectionAt(_)
         // The app's address: this platform keeps none.
@@ -1917,6 +1919,9 @@ fn overlays_of(surface: &Surface) -> Vec<OverlayKind> {
 /// The batch is applied: overlays stay over items hosted on the root
 /// since (they are drawn in the order hosted).
 pub(crate) fn end_batch(surface: &Surface) {
+    if surface.root.state().natives.is_empty() {
+        return;
+    }
     let ours: Vec<Rc<dyn Hosted>> = overlays_of(surface).iter().map(|k| k.item()).collect();
     if ours.is_empty() {
         return;

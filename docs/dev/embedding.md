@@ -6,7 +6,10 @@
   `ios` / `macos` `infoPlist` keys and `entitlements` (`crates/nsh-cli/src/apple.rs`: JSON as property list values,
   the keys NSH sets refused with what to set instead; `MinimumOSVersion` / `LSMinimumSystemVersion` are the runtime's
   minimum, `IOS_MINIMUM` / `MACOS_MINIMUM`, which an app may raise but not lower (checked when `nsh.json` is read;
-  `actool` compiles Icon Composer `.icon` directories (iOS and macOS), iOS PNG icons, the
+  `actool` compiles Icon Composer `.icon` directories (iOS and macOS), iOS PNG icons (`prepare_package_icon` rejects
+  transparent pixels for ITMS-90717 and strips unused alpha channels—preserving PNG color-space chunks—on fully opaque
+  PNGs/SVGs for `PackageTarget::Ios` device builds, leaving `PackageTarget::IosSimulator`, TSX/Rust `nsh run --target
+  ios` and `test_ios`'s `.icon`-only shared test host untouched), the
   `ios.launchScreen` color and image named in `UILaunchScreen` and the app's own `ios/Assets.xcassets`, whose icon sets
   are alternate icons (`--include-all-app-icons`), for the version
   declared, and the app's Rust builds for iOS and macOS compile for it unless the environment sets the deployment
@@ -411,6 +414,18 @@
   menus and context menus, alerts, pickers, the edit menu, scroll bars of the platform, title bars, carets and
   selection handles, pull-to-refresh spinners; the content of web views keeps its page zoom (the view's frame grows)
   and a shader's uniforms are the app's numbers.
+
+  A window's frame stays in the screen's points, as the displays are, whatever the scale: `defaultSize`,
+  `defaultPosition`, `minSize`, `maxSize`, `setBounds`, `setPlacement`, the bounds in `WindowState` and `displays()`, so
+  a zoom does not move or resize a window. A window that fits its content (`sizeToContent`) is sized to it in the
+  screen's points too: the content's size times the scale, rounded up once to whole points without the error of `f32`
+  (`Core::fit_window`; at 1.0 as it was). What a window command or report measures of the content is in the app's
+  points: `titleBar`'s `height` and `controlsOffset`, the areas of `titleBar()`, a popup menu's anchor
+  (`ui_scale::desktop_command`, on its way to a window backend too, `EventPayload::unscale`). The core sends the bar and
+  the fitted size again when the scale changes (`Core::resend_window_lengths`), and the engine reports each open
+  window's last title bar area again (`reapply_title_bars`, which forgets the windows closed since: nothing of it runs
+  with a commit), as the platform has nothing new to say: an app that draws its own title bar has the window's buttons
+  where its bar is.
 - **The host's own floating UI** (the safe area): a host that draws its own UI over the view (a tab bar floating over
   the content) adds it to the safe area, so the app's content scrolls under that UI and still ends clear of it
   (`safeAreaInsets()`, `env(safe-area-inset-*)`). On iOS that is UIKit's own: the surface reads the view's

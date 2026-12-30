@@ -3174,7 +3174,7 @@ pub(crate) fn draw(snapshot: &gtk::Snapshot, state: &ViewState, cut: Option<Edge
         .selection
         .as_ref()
         .and_then(|s| s.range.get())
-        .or(state.area_selection);
+        .or(state.area_selection.map(|(start, end)| (start, end.get())));
     if let Some(range) = range
         && let Some(layout) = drawn.layout.downcast::<LinuxLayout>()
     {
@@ -5626,6 +5626,18 @@ mod tests {
                 (ink(&whole), ink(&shown), shown == whole)
             };
             assert_eq!(past("W", Some(10.0), false), (true, false, false));
+            // Without a font for it, Pango draws a box, wider than its
+            // advance as well, which GSK's Cairo renderer may leave unclipped.
+            let icon = shadowed("\u{f07c}", None, None, |_| {});
+            let missing = icon.state().text.as_ref().is_some_and(|drawn| {
+                let layout = drawn.layout.downcast::<LinuxLayout>().unwrap();
+                let mut glyphs = layout.runs.iter().flat_map(|run| run.glyphs.iter());
+                glyphs.any(|g| g.id & GLYPH_UNKNOWN_FLAG != 0)
+            });
+            if missing {
+                eprintln!("skipped: no font has the icon");
+                return;
+            }
             // The folder icon of Nerd Fonts: alone, after and before a letter,
             // and first in a right-to-left line.
             for s in ["\u{f07c}", "i\u{f07c}", "\u{f07c} i", "\u{f07c}\u{5d5}"] {

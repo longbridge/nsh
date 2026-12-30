@@ -1613,6 +1613,7 @@ fn pressed_current_and_level_decode_from_js() {
         ("dialog", R::Dialog),
         ("alertdialog", R::AlertDialog),
         ("tabpanel", R::TabPanel),
+        ("splitter", R::Splitter),
     ] {
         assert_eq!(role(name), r);
     }

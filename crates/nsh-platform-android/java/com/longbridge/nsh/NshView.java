@@ -2064,6 +2064,11 @@ public class NshView extends FrameLayout {
         return null;
     }
 
+    /** The video or sound {@code uri}, for a player to prepare. */
+    MediaSources media(String uri) {
+        return new MediaSources(this, handle, uri);
+    }
+
     /**
      * Points a media player at a URL or an {@code asset:/…} URI (streamed from
      * the dev server, read from the asset directory or from the APK).
