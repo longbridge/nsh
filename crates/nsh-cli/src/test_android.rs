@@ -186,7 +186,18 @@ fn start(
     let env = crate::run::android_app_env(&config);
     let mut start =
         crate::android::dev_start("com.longbridge.nsh.host/com.longbridge.nsh.DevActivity");
-    start.extend(["--es", "url", &url, "--es", "dataDir", &data]);
+    // `testSession` lets the development host register the test agent's own components.
+    start.extend([
+        "--es",
+        "url",
+        &url,
+        "--es",
+        "dataDir",
+        &data,
+        "--ez",
+        "testSession",
+        "true",
+    ]);
     start.extend(env.iter().map(String::as_str));
     if target.fps {
         start.extend(crate::run::ANDROID_FPS_EXTRA);
