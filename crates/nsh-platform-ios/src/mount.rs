@@ -10905,11 +10905,11 @@ mod tests {
         assert_eq!(spring(LayoutCurve::Linear), LayoutCurve::Linear);
     }
 
-    /// While UIKit resizes the surface in an animation, a view's new frame
-    /// moves for what is left of it, and one made meanwhile is in its place
-    /// at once. Afterwards frames apply at once again.
+    /// Frames follow the surface's resize until its time is over, not after,
+    /// and are in place either way. That UIKit animates them shows only in a
+    /// window: it adds no animation to the views here.
     #[test]
-    fn frames_move_along_with_the_surfaces_resize() {
+    fn frames_follow_the_surfaces_resize_until_it_ends() {
         use dispatch2::MainThreadBound;
         use nsh_core::prelude::*;
 
@@ -10935,14 +10935,12 @@ mod tests {
         )
         .expect("engine starts");
         let root = UIView::new(mtm);
-        let tree = crate::test_tree::TestTree::new();
-        tree.hold(&root.layer());
         let shared = SharedMounter::new(MainThreadBound::new(RefCell::new(None), mtm));
         let mut mounter = Mounter::new(
             mtm,
             root,
             &engine,
-            shared,
+            shared.clone(),
             None,
             std::sync::Arc::new(nsh_engine::Access::default()),
             crate::component::Components::default(),
@@ -10965,32 +10963,39 @@ mod tests {
             id,
             frame: Bounds::new(point(px(x), px(0.0)), size(px(100.0), px(50.0))),
         };
-        let moving = |mounter: &Mounter, id| {
-            let layer = mounter.ui_view(id).expect("mounted").layer();
-            layer.animationKeys().is_some_and(|keys| keys.len() > 0)
-        };
+        let x = |mounter: &Mounter, id| mounter.ui_view(id).expect("mounted").frame().origin.x;
         let mut items = made(old).to_vec();
         items.push(frame(old, 0.0));
         mounter.apply(MountBatch { items });
-        assert!(!moving(&mounter, old));
+        assert!(mounter.resizing.is_none());
 
         // Longer than any busy machine takes to get here.
         mounter.resizes(100.0);
         let mut items = made(new).to_vec();
         items.extend([frame(old, 300.0), frame(new, 300.0)]);
         mounter.apply(MountBatch { items });
-        objc2_quartz_core::CATransaction::flush();
-        assert!(moving(&mounter, old));
-        assert!(!moving(&mounter, new));
-        let view = mounter.ui_view(old).expect("mounted");
-        assert_eq!(view.frame().origin.x, 300.0);
+        let followed = mounter.resizing.is_some();
+        let during = (x(&mounter, old), x(&mounter, new));
 
-        view.layer().removeAllAnimations();
         mounter.resizes(0.0);
         mounter.apply(MountBatch {
             items: vec![frame(old, 0.0)],
         });
-        assert!(!moving(&mounter, old));
+        let ended = mounter.resizing.is_none();
+        let after = x(&mounter, old);
+
+        // Taken apart before the checks: a `MainThreadBound` dropped off the
+        // main thread waits for it, which a failed check would leave waiting.
+        drop(mounter);
+        drop(engine);
+        if let Ok(bound) = std::sync::Arc::try_unwrap(shared) {
+            let _ = bound.into_inner(mtm);
+        }
+
+        assert!(followed, "a batch in the middle does not end it");
+        assert_eq!(during, (300.0, 300.0));
+        assert!(ended, "the first batch after its time does");
+        assert_eq!(after, 0.0);
     }
 
     /// A page the app takes out of a stack shows with what is in it, and in
