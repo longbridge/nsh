@@ -816,8 +816,8 @@ impl NativeComponent for ImageView {
 }
 ```
 
-Fingers reach `pointer` too, each with its own `id`, so a component tells the contacts of a pinch apart; `touch` is a
-finger rather than the mouse or a pen (whose `id`s are their own too).
+Fingers and pens reach `pointer` too, each with its own `id`, so a component tells the contacts of a pinch apart;
+`pointer_type` (`nsh_core::PointerType`: `Mouse`, `Pen`, `Touch`) tells what kind of input made the contact.
 
 A cursor the system has no name for (the pointer a remote screen sends, a brush) is a handle the component makes
 (`CreateIconIndirect`) and sets with `ComponentContext::set_cursor`: it shows wherever the component hits, in place of
@@ -860,8 +860,7 @@ leaves alone. To the bindings' `when` the key is typed into a focused text input
 not among them: they hear the window's own keys.
 
 A composed component places its visual with `Placement::matrix`, a `windows_numerics::Matrix3x2` for
-`SetTransformMatrix`. `nsh_platform_windows::windows_numerics` is that crate, so the component needs no dependency of
-its own on the version `windows` uses.
+`SetTransformMatrix` (depend on `windows-numerics = "0.3"` to match the `windows` crate).
 
 ## Registering on Android (Rust)
 

@@ -376,8 +376,8 @@ pub struct Pointer {
     pub alt: bool,
     /// The contact: fingers down at the same time have ids of their own.
     pub id: u32,
-    /// A finger rather than the mouse or a pen.
-    pub touch: bool,
+    /// What kind of input made the contact (mouse, pen, or touch).
+    pub pointer_type: nsh_core::PointerType,
 }
 
 impl Pointer {
@@ -403,7 +403,13 @@ impl Pointer {
             ctrl: event.modifiers.ctrl,
             alt: event.modifiers.alt,
             id: event.pointer,
-            touch: event.touch,
+            pointer_type: if event.touch {
+                nsh_core::PointerType::Touch
+            } else if event.pen {
+                nsh_core::PointerType::Pen
+            } else {
+                nsh_core::PointerType::Mouse
+            },
         }
     }
 }
@@ -2946,20 +2952,24 @@ mod tests {
     #[test]
     fn a_pointer_tells_its_contact() {
         use crate::input::PointerKind as K;
+        use nsh_core::PointerType;
         let mouse = Pointer::new(&event(K::Down, 12.0));
-        assert_eq!((mouse.id, mouse.touch), (1, false));
+        assert_eq!((mouse.id, mouse.pointer_type), (1, PointerType::Mouse));
         let finger = |id: u32| {
             let mut e = event(K::Down, 12.0);
             (e.pointer, e.touch) = (id, true);
             Pointer::new(&e)
         };
-        assert_eq!((finger(7).id, finger(7).touch), (7, true));
+        assert_eq!(
+            (finger(7).id, finger(7).pointer_type),
+            (7, PointerType::Touch)
+        );
         assert_ne!(finger(7).id, finger(8).id);
         let mut pen = event(K::Down, 12.0);
         (pen.pointer, pen.pen) = (3, true);
         assert_eq!(
-            (Pointer::new(&pen).id, Pointer::new(&pen).touch),
-            (3, false)
+            (Pointer::new(&pen).id, Pointer::new(&pen).pointer_type),
+            (3, PointerType::Pen)
         );
     }
 
