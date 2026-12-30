@@ -1,6 +1,8 @@
 // An `autoFocus` input that opens in view in a list row: the list stays
 // where it is. UIKit scrolls to a field as it takes the focus, and in the
 // middle of its batch the field still lay at the top of its row (#9182).
+// The jump only shows with a hardware keyboard attached: with the software
+// keyboard the list stays in place either way.
 import { expect, open, test } from "nsh/test";
 
 test("an autoFocus input opening in view leaves the list where it is", async () => {
