@@ -571,11 +571,12 @@ final class TextLayouts {
         }
 
         private boolean singleParagraph() {
-            return TextUtils.indexOf(text, '\n') < 0;
+            // The string itself: `TextUtils.indexOf` asks a `PrecomputedText` for one character at a time.
+            return text.toString().indexOf('\n') < 0;
         }
 
         private boolean hasTab() {
-            return TextUtils.indexOf(text, '\t') >= 0;
+            return text.toString().indexOf('\t') >= 0;
         }
 
         /** Whether {@link #lineWidth} reads the measured widths (-1: not known yet). */
