@@ -2586,7 +2586,7 @@ fn named_steps_read_their_tokens() {
 
     // A changed value resolves them again, as other classes naming tokens.
     let mut tailwind = Tailwind::new();
-    tailwind.set_tokens(&tokens);
+    tailwind.set_tokens(&tokens, crate::geometry::REM_SIZE);
     let list = tailwind.get("rounded-md text-sm").0;
     let s = applied(tailwind.theme(), &list, false);
     assert_eq!(
@@ -2595,7 +2595,10 @@ fn named_steps_read_their_tokens() {
     );
     tokens.set_number("radius-md", 12.0);
     tokens.set_number("text-sm", 15.0);
-    assert_eq!(tailwind.set_tokens(&tokens), Some(deps::THEME));
+    assert_eq!(
+        tailwind.set_tokens(&tokens, crate::geometry::REM_SIZE),
+        Some(deps::THEME)
+    );
     let list = tailwind.get("rounded-md text-sm").0;
     let s = applied(tailwind.theme(), &list, false);
     assert_eq!(
@@ -2712,7 +2715,7 @@ fn text_steps_read_their_line_height_tokens() {
     // A changed value, or the same value of another kind, resolves them
     // again.
     let mut tailwind = Tailwind::new();
-    tailwind.set_tokens(&tokens);
+    tailwind.set_tokens(&tokens, crate::geometry::REM_SIZE);
     let line = |tailwind: &mut Tailwind| {
         let list = tailwind.get("text-sm").0;
         let s = applied(tailwind.theme(), &list, false);
@@ -2720,13 +2723,22 @@ fn text_steps_read_their_line_height_tokens() {
     };
     assert_eq!(line(&mut tailwind), (Some(px(20.0)), None));
     tokens.set_number("text-sm--line-height", 1.5);
-    assert_eq!(tailwind.set_tokens(&tokens), Some(deps::THEME));
+    assert_eq!(
+        tailwind.set_tokens(&tokens, crate::geometry::REM_SIZE),
+        Some(deps::THEME)
+    );
     assert_eq!(line(&mut tailwind), (Some(px(1.5)), None));
     tokens.mark_unitless("text-sm--line-height");
-    assert_eq!(tailwind.set_tokens(&tokens), Some(deps::THEME));
+    assert_eq!(
+        tailwind.set_tokens(&tokens, crate::geometry::REM_SIZE),
+        Some(deps::THEME)
+    );
     assert_eq!(line(&mut tailwind), (None, Some(1.5)));
     tokens.set_number("text-sm--line-height", 24.0);
-    assert_eq!(tailwind.set_tokens(&tokens), Some(deps::THEME));
+    assert_eq!(
+        tailwind.set_tokens(&tokens, crate::geometry::REM_SIZE),
+        Some(deps::THEME)
+    );
     assert_eq!(line(&mut tailwind), (Some(px(24.0)), None));
 }
 
@@ -3421,7 +3433,7 @@ fn calc_in_arbitrary_length() {
 
     // Live token updates through `Tailwind::set_tokens`.
     let mut tailwind = Tailwind::new();
-    tailwind.set_tokens(&tokens);
+    tailwind.set_tokens(&tokens, crate::geometry::REM_SIZE);
     let before = tailwind.get("rounded-[calc(var(--radius-ui)*0.8)]").0;
     assert!(before.unknown().is_empty(), "{:?}", before.unknown());
     assert_eq!(
@@ -3429,7 +3441,10 @@ fn calc_in_arbitrary_length() {
         px(8.0)
     );
     tokens.set_number("radius-ui", 15.0);
-    assert_eq!(tailwind.set_tokens(&tokens), Some(deps::THEME));
+    assert_eq!(
+        tailwind.set_tokens(&tokens, crate::geometry::REM_SIZE),
+        Some(deps::THEME)
+    );
     let after = tailwind.get("rounded-[calc(var(--radius-ui)*0.8)]").0;
     assert!(after.unknown().is_empty(), "{:?}", after.unknown());
     assert_eq!(
@@ -3676,7 +3691,7 @@ fn cached_tokens_follow_theme_token_generations() {
         crate::element::AdaptiveColor::rgb(0x00ff00, 0x00ff00),
     );
     let mut tailwind = Tailwind::new();
-    tailwind.set_tokens(&tokens);
+    tailwind.set_tokens(&tokens, crate::geometry::REM_SIZE);
 
     let list = tailwind.get("bg-brand").0;
     assert!(list.unknown().is_empty(), "{:?}", list.unknown());
@@ -3690,7 +3705,10 @@ fn cached_tokens_follow_theme_token_generations() {
         "brand",
         crate::element::AdaptiveColor::rgb(0xff0000, 0xff0000),
     );
-    assert_eq!(tailwind.set_tokens(&tokens), Some(deps::THEME));
+    assert_eq!(
+        tailwind.set_tokens(&tokens, crate::geometry::REM_SIZE),
+        Some(deps::THEME)
+    );
     let list = tailwind.get("bg-brand").0;
     assert!(list.unknown().is_empty(), "{:?}", list.unknown());
     let after = background(tailwind.theme(), &list, false);
@@ -3702,7 +3720,10 @@ fn cached_tokens_follow_theme_token_generations() {
         "other",
         crate::element::AdaptiveColor::rgb(0x0000ff, 0x0000ff),
     );
-    assert_eq!(tailwind.set_tokens(&renamed), Some(u16::MAX));
+    assert_eq!(
+        tailwind.set_tokens(&renamed, crate::geometry::REM_SIZE),
+        Some(u16::MAX)
+    );
     let list = tailwind.get("bg-other").0;
     assert!(list.unknown().is_empty(), "{:?}", list.unknown());
 }
@@ -3712,13 +3733,16 @@ fn token_values_reparse_previously_unknown_substitutions() {
     let mut tokens = crate::element::Tokens::default();
     tokens.set_number("width", -1.0);
     let mut tailwind = Tailwind::new();
-    tailwind.set_tokens(&tokens);
+    tailwind.set_tokens(&tokens, crate::geometry::REM_SIZE);
     let list = tailwind.get("w-(--width)").0;
     assert_eq!(list.unknown().len(), 1);
     assert_ne!(list.deps() & deps::THEME, 0);
 
     tokens.set_number("width", 4.0);
-    assert_eq!(tailwind.set_tokens(&tokens), Some(deps::THEME));
+    assert_eq!(
+        tailwind.set_tokens(&tokens, crate::geometry::REM_SIZE),
+        Some(deps::THEME)
+    );
     let list = tailwind.get("w-(--width)").0;
     assert!(list.unknown().is_empty(), "{:?}", list.unknown());
     let style = applied(tailwind.theme(), &list, false);
@@ -3730,7 +3754,7 @@ fn merged_class_lists_keep_their_union_of_dependencies() {
     let mut tokens = crate::element::Tokens::default();
     tokens.set_number("width", -1.0);
     let mut tailwind = Tailwind::new();
-    tailwind.set_tokens(&tokens);
+    tailwind.set_tokens(&tokens, crate::geometry::REM_SIZE);
     let base = tailwind.get("p-4").0;
     let over = tailwind.get("w-(--width)").0;
     assert_eq!(over.unknown().len(), 1);
@@ -3749,7 +3773,7 @@ fn selective_token_invalidation_keeps_only_token_independent_cache_entries() {
         crate::element::AdaptiveColor::rgb(0x00ff00, 0x00ff00),
     );
     let mut tailwind = Tailwind::new();
-    tailwind.set_tokens(&tokens);
+    tailwind.set_tokens(&tokens, crate::geometry::REM_SIZE);
     tailwind.get("p-4");
     tailwind.get("bg-brand");
     tailwind.get("nope-1");
@@ -3764,7 +3788,10 @@ fn selective_token_invalidation_keeps_only_token_independent_cache_entries() {
         "brand",
         crate::element::AdaptiveColor::rgb(0xff0000, 0xff0000),
     );
-    assert_eq!(tailwind.set_tokens(&tokens), Some(deps::THEME));
+    assert_eq!(
+        tailwind.set_tokens(&tokens, crate::geometry::REM_SIZE),
+        Some(deps::THEME)
+    );
     assert_eq!(tailwind.token_cache.entries.len(), 1);
     assert!(matches!(
         tailwind.token_cache.entries.get("p-4"),
