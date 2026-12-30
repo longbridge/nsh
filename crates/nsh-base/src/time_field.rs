@@ -747,6 +747,8 @@ pub(crate) fn field(
             typing.replace(true);
             let (deleted, inserted) = held.with(|held| edit_of(held, text));
             held.replace(vec![text.to_owned()]);
+            // Also what changes no time: a step before it settles no more.
+            edits.replace(edits.get().wrapping_add(1));
             if inserted.is_empty() && deleted > 0 {
                 edit(&SegmentEditor::clear_segment);
             }

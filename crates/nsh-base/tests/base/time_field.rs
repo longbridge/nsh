@@ -481,6 +481,22 @@ fn what_is_typed_before_a_step_is_refused_stays() {
 }
 
 #[test]
+fn a_digit_that_changes_nothing_counts_as_typed() {
+    let mut app = start(HarnessProps {
+        controlled: true,
+        from: at(8, 45),
+        ..props()
+    });
+    // 08:30 is refused, 08:45 is what the user goes on to.
+    app.press("text:09").unwrap();
+    app.press_keys(&["down", "8"]).unwrap();
+    see(&mut app, "30^");
+    app.press_key("4").unwrap();
+    app.press_key("5").unwrap();
+    see(&mut app, "Value: 08:45:00");
+}
+
+#[test]
 fn am_pm_the_app_refuses_goes_back() {
     let mut app = start(HarnessProps {
         controlled: true,
