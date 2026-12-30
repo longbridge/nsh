@@ -1167,6 +1167,15 @@ impl Dv {
         };
         follower.scroll_to(point(x, px(0.0)), false);
     }
+
+    /// Put the horizontal scroll panes and shared offset back at 0 when the
+    /// layout switches between split and unified.
+    pub(crate) fn reset_hscroll(&self) {
+        self.hscroll_x.set(px(0.0));
+        for side in &self.hscroll {
+            side.scroll_to(point(px(0.0), px(0.0)), false);
+        }
+    }
 }
 
 #[cfg(test)]

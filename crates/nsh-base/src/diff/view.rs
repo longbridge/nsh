@@ -576,6 +576,8 @@ fn content(dv: Dv, column: Column, rows: Memo<Vec<usize>>) -> impl IntoElement {
         el = el
             .element_ref(&dv.hscroll[index])
             .on_scroll(move |e: &ScrollEvent| scrolled.side_scrolled(side, e.offset.x));
+    } else {
+        el = el.element_ref(&dv.hscroll[0]);
     }
     // One side's box tells the width lines wrap at (the split sides are
     // as wide).

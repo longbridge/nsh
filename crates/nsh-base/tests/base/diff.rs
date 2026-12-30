@@ -4886,3 +4886,193 @@ fn bench_diff_header_and_separator_reuse() {
         );
     }
 }
+
+/// Switching from split to unified and back while scrolled sideways resets the
+/// horizontal scroll of both sides so they stay in step and subsequent sideways
+/// scrolling continues to move them together.
+#[test]
+fn split_sides_stay_in_step_after_switching_to_unified_and_back() {
+    #[component]
+    fn SplitHscrollApp() -> impl IntoElement {
+        let layout = signal(DiffLayout::Split);
+        let long = |w: &str| format!("start {}\n", format!("{w} ").repeat(120));
+        view()
+            .w(px(800.0))
+            .h(px(360.0))
+            .child(
+                view().w(px(800.0)).h(px(300.0)).child(
+                    diff_view()
+                        .layout(move || layout.get())
+                        .old_value(long("old"))
+                        .new_value(long("new"))
+                        .size_full(),
+                ),
+            )
+            .child(
+                view()
+                    .test_id("unified")
+                    .w(px(80.0))
+                    .h(px(24.0))
+                    .child(text("Unified"))
+                    .on_press(move || layout.set(DiffLayout::Unified)),
+            )
+            .child(
+                view()
+                    .test_id("split")
+                    .w(px(80.0))
+                    .h(px(24.0))
+                    .child(text("Split"))
+                    .on_press(move || layout.set(DiffLayout::Split)),
+            )
+    }
+
+    let mut app = Headless::start(EngineConfig {
+        viewport: Size::new(px(800.0), px(360.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<SplitHscrollApp>())
+    })
+    .expect("the engine starts");
+
+    let old_text = format!("start {}", "old ".repeat(120));
+    let new_text = format!("start {}", "new ".repeat(120));
+    let old_sel = format!("text:{old_text}");
+    let new_sel = format!("text:{new_text}");
+    let (old_sel, new_sel) = (old_sel.as_str(), new_sel.as_str());
+    let x_of = |app: &Headless, sel: &str| -> f32 {
+        app.screen()
+            .layout(sel)
+            .unwrap()
+            .unwrap_or_else(|| panic!("missing `{sel}`"))
+            .bounds
+            .origin
+            .x
+            .0
+    };
+    app.wait_until("both split sides lay out", Duration::from_secs(5), |s| {
+        s.layout(old_sel).ok().flatten().is_some() && s.layout(new_sel).ok().flatten().is_some()
+    })
+    .unwrap();
+
+    let init_old = x_of(&app, old_sel);
+    let init_new = x_of(&app, new_sel);
+
+    // Scroll the old side 200pt sideways; the new side follows.
+    app.scroll(old_sel, px(200.0)).unwrap();
+    app.wait_until("both sides scrolled in step", Duration::from_secs(5), |s| {
+        let ox = s
+            .layout(old_sel)
+            .ok()
+            .flatten()
+            .map(|l| l.bounds.origin.x.0);
+        let nx = s
+            .layout(new_sel)
+            .ok()
+            .flatten()
+            .map(|l| l.bounds.origin.x.0);
+        ox.zip(nx).is_some_and(|(o, n)| {
+            let old_shift = init_old - o;
+            let new_shift = init_new - n;
+            old_shift > 100.0 && (old_shift - new_shift).abs() < 1.0
+        })
+    })
+    .unwrap();
+
+    // Switch Split -> Unified -> Split: both sides reset to the start in step.
+    app.press("id:unified").unwrap();
+    app.wait_until("switched to unified", Duration::from_secs(5), |s| {
+        let ox = s
+            .layout(old_sel)
+            .ok()
+            .flatten()
+            .map(|l| l.bounds.origin.x.0);
+        let nx = s
+            .layout(new_sel)
+            .ok()
+            .flatten()
+            .map(|l| l.bounds.origin.x.0);
+        ox.zip(nx).is_some_and(|(o, n)| (o - n).abs() < 1.0)
+    })
+    .unwrap();
+    app.press("id:split").unwrap();
+    app.wait_until(
+        "both split sides reset to initial x",
+        Duration::from_secs(5),
+        |s| {
+            let ox = s
+                .layout(old_sel)
+                .ok()
+                .flatten()
+                .map(|l| l.bounds.origin.x.0);
+            let nx = s
+                .layout(new_sel)
+                .ok()
+                .flatten()
+                .map(|l| l.bounds.origin.x.0);
+            ox.is_some_and(|x| (x - init_old).abs() < 1.0)
+                && nx.is_some_and(|x| (x - init_new).abs() < 1.0)
+        },
+    )
+    .unwrap();
+
+    // Scrolling sideways again still moves both sides together (no stale hscroll_x).
+    app.scroll(old_sel, px(200.0)).unwrap();
+    app.wait_until(
+        "both sides scroll together again",
+        Duration::from_secs(5),
+        |s| {
+            let ox = s
+                .layout(old_sel)
+                .ok()
+                .flatten()
+                .map(|l| l.bounds.origin.x.0);
+            let nx = s
+                .layout(new_sel)
+                .ok()
+                .flatten()
+                .map(|l| l.bounds.origin.x.0);
+            ox.zip(nx).is_some_and(|(o, n)| {
+                let old_shift = init_old - o;
+                let new_shift = init_new - n;
+                old_shift > 100.0 && (old_shift - new_shift).abs() < 1.0
+            })
+        },
+    )
+    .unwrap();
+
+    // Scrolling sideways in Unified and switching back to Split also keeps both sides aligned.
+    app.press("id:unified").unwrap();
+    app.wait_until("unified ready", Duration::from_secs(5), |s| {
+        let ox = s
+            .layout(old_sel)
+            .ok()
+            .flatten()
+            .map(|l| l.bounds.origin.x.0);
+        let nx = s
+            .layout(new_sel)
+            .ok()
+            .flatten()
+            .map(|l| l.bounds.origin.x.0);
+        ox.zip(nx).is_some_and(|(o, n)| (o - n).abs() < 1.0)
+    })
+    .unwrap();
+    app.scroll(old_sel, px(200.0)).unwrap();
+    app.press("id:split").unwrap();
+    app.wait_until(
+        "split sides aligned after scrolling in unified",
+        Duration::from_secs(5),
+        |s| {
+            let ox = s
+                .layout(old_sel)
+                .ok()
+                .flatten()
+                .map(|l| l.bounds.origin.x.0);
+            let nx = s
+                .layout(new_sel)
+                .ok()
+                .flatten()
+                .map(|l| l.bounds.origin.x.0);
+            ox.is_some_and(|x| (x - init_old).abs() < 1.0)
+                && nx.is_some_and(|x| (x - init_new).abs() < 1.0)
+        },
+    )
+    .unwrap();
+}

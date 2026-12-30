@@ -1853,14 +1853,18 @@ impl Dv {
         // The patch effect above laid the rows out with these props on its
         // first run.
         let first = std::cell::Cell::new(true);
+        let prev_layout = std::cell::Cell::new(self.props.layout.get_untracked());
         effect(move || {
-            dv.props.layout.get();
+            let layout = dv.props.layout.get();
             dv.props.context_lines.get();
             dv.props.expand_all.get();
             dv.props.soft_wrap.get();
             dv.props.render_file_header.get();
             if first.replace(false) {
                 return;
+            }
+            if prev_layout.replace(layout) != layout {
+                dv.reset_hscroll();
             }
             dv.st.borrow_mut().relayout(&dv.props);
             dv.bump();
