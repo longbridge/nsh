@@ -33,6 +33,8 @@ struct TriggerProps {
     which: u32,
     /// The popup style's `min_w`.
     least: Option<f32>,
+    /// The popup style's padding.
+    padding: f32,
 }
 
 /// A trigger 160 points wide in a scroll view (`id:page`) at (0, 0), its
@@ -40,10 +42,13 @@ struct TriggerProps {
 #[component]
 fn Zoomed(props: TriggerProps) -> impl IntoElement {
     let shown = signal(true);
-    let least = props.least;
-    let style = move |s: StyleRefinement| match least {
-        Some(least) => s.min_w(px(least)),
-        None => s,
+    let (least, padding) = (props.least, props.padding);
+    let style = move |s: StyleRefinement| {
+        let s = s.p(px(padding));
+        match least {
+            Some(least) => s.min_w(px(least)),
+            None => s,
+        }
     };
     let trigger = || view().w(px(160.0)).h(px(24.0));
     let field: AnyElement = match ALL[props.which as usize] {
@@ -130,12 +135,17 @@ fn popup_width(app: &Headless) -> f32 {
 }
 
 fn open(which: Which, least: Option<f32>) -> Headless {
+    open_padded(which, least, 0.0)
+}
+
+fn open_padded(which: Which, least: Option<f32>, padding: f32) -> Headless {
     crate::menu::capture_warnings();
     let mut app = start(move || {
         EngineConfig::new(nsh_testing::windowed_root_with::<Zoomed>(move || {
             TriggerProps {
                 which: which as u32,
                 least,
+                padding,
             }
         }))
     });
@@ -223,6 +233,37 @@ fn the_apps_minimum_width_wins_at_every_zoom() {
             zoom(&mut app, scale);
             let shown: f32 = 160.0 * scale;
             assert_eq!(popup_width(&app), shown.max(200.0), "{which:?} at {scale}");
+        }
+    }
+    no_warning();
+}
+
+/// A list with a smaller minimum of the app's makes up for its trigger's width
+/// inside the popup's padding, also when it opens in a zoomed view, and when
+/// the trigger showed no wider than the padding in between.
+#[test]
+fn a_padded_list_is_as_wide_as_its_trigger_shows() {
+    for which in [Which::Select, Which::Combobox] {
+        let mut app = open_padded(which, Some(60.0), 12.0);
+        for scale in [1.0, 2.0, 0.1, 2.0, 1.0] {
+            zoom(&mut app, scale);
+            let width = popup_width(&app);
+            let shown: f32 = 160.0 * scale;
+            if scale < 1.0 {
+                assert!((60.0..100.0).contains(&width), "{which:?}: {width}");
+            } else {
+                assert_eq!(width, shown, "{which:?} at {scale}");
+            }
+        }
+        for scale in [2.0, 1.0] {
+            toggle(&mut app);
+            zoom(&mut app, scale);
+            toggle(&mut app);
+            assert_eq!(
+                popup_width(&app),
+                160.0 * scale,
+                "{which:?} opens at {scale}"
+            );
         }
     }
     no_warning();

@@ -968,6 +968,12 @@ struct Trigger {
     scale: f32,
 }
 
+impl Trigger {
+    fn shown(self) -> Option<Points> {
+        self.laid.map(|width| width * self.scale)
+    }
+}
+
 impl TriggerWidth {
     pub(crate) fn new() -> Self {
         Self(signal(Trigger {
@@ -991,18 +997,25 @@ impl TriggerWidth {
 
     /// As it shows; `None` before it is laid out.
     pub(crate) fn shown(self) -> Option<Points> {
-        let Trigger { laid, scale } = self.0.get();
-        laid.map(|width| width * scale)
+        self.0.get().shown()
+    }
+
+    /// [`Self::shown`], subscribing nothing.
+    pub(crate) fn shown_untracked(self) -> Option<Points> {
+        self.0.get_untracked().shown()
     }
 
     /// Follows the zoom `trigger` shows at until the current owner is
-    /// disposed.
-    fn follow_zoom(self, trigger: &ElementRef) {
+    /// disposed; `then` hears how wide it shows at each other one. For what a
+    /// dropdown's popup holds: a sheet is as wide as the window.
+    pub(crate) fn follow_zoom(self, trigger: &ElementRef, then: impl Fn(Points) + 'static) {
         trigger.watch_shown_scale(self.0.get_untracked().scale, move |scale| {
-            self.0.set(Trigger {
+            let trigger = Trigger {
                 scale,
                 ..self.0.get_untracked()
-            });
+            };
+            self.0.set(trigger);
+            then(trigger.shown().unwrap_or_default());
         });
     }
 }
@@ -1013,7 +1026,8 @@ impl TriggerWidth {
 /// and as wide as its content needs up to the room on its side, unless the
 /// app's popup style sets its width; or a sheet at the bottom over a
 /// backdrop, as the frame's `presentation` has it ([`dropdown_is_sheet`]).
-/// It holds what `content` makes (`true` in a sheet). The popup comes in
+/// It holds what `content` makes (`true` in a sheet), which follows the zoom
+/// in a popup ([`TriggerWidth::follow_zoom`]). The popup comes in
 /// and goes with the app's transitions between its look and its states' looks
 /// ([`PopupPresence`]), the sheet with its motion.
 ///
@@ -1162,11 +1176,6 @@ fn presented(
         // Each opening lays its own cover view out again.
         if let Some(cover) = cover {
             cover.shown.set(false);
-        }
-        // Followed only while the popup is there; a sheet is as wide as the
-        // window.
-        if !sheet {
-            width.follow_zoom(&anchor);
         }
         let content = content(sheet);
         let cancel = {
