@@ -12,11 +12,10 @@
 //!
 //! The window (sparse prefix sums over measured row deltas) renders one extra screen above
 //! and below the viewport, at most [`MAX_OVERSCAN`], less once its rows are
-//! laid out and cost many native views ([`ListState::update_cost`]). A list
-//! with measured items far taller than the estimate caps the unmeasured rows it
-//! binds per round by the measured stride; scroll reports keep per-report lead
-//! when no paced views wait and coalesce into one per-turn lead while paced
-//! views are waiting. The core asks JS to bind cells with
+//! laid out and cost many native views ([`ListState::update_cost`]). A round
+//! about to add a burst of rows far taller than the estimate adds as many as
+//! fit at the size of the rows shown ([`ListState::burst_range`]). The core
+//! asks JS to bind cells with
 //! `__nsh_list(listId, [slot, index, …])`; JS updates a cell's content inside
 //! `batch` and then sets its `cellIndex` to confirm, and only confirmed cells
 //! are measured and positioned. New cells are created with their first
@@ -399,218 +398,19 @@ fn find_in_uniform_span(y: f64, lower: u32, upper: u32, pd: f64, base: f64) -> u
     r
 }
 
-/// Single-item multiple above [`ListState::estimated`] that lazily allocates
-/// [`TallSizes`]. Ordinary variable-height lists (such as 40–200 pt rows on
-/// the 50 pt default estimate) stay at or below `4 × estimated` (`200 pt`),
-/// keeping `tall: None` and paying only a null-pointer check on mutations and
-/// window updates; genuinely tall rows (chats, rich cards) activate at once.
-const TALL_ACTIVATE_MULTIPLIER: f32 = 4.0;
-/// Measured-mean multiple above [`ListState::estimated`] at which an active
-/// [`TallSizes`] caps unmeasured binds per round in
-/// [`ListState::cap_unmeasured_range`].
-const CAP_MEAN_MULTIPLIER: f32 = 3.0;
-
-/// Running sum and recent-measurement window for [`SparseSizes`], allocated
-/// lazily once a measured item exceeds `estimated * TALL_ACTIVATE_MULTIPLIER`.
-/// Lists whose rows stay near the estimate keep `tall: None` and pay only a
-/// null-pointer check on mutations and window updates.
-#[derive(Debug, Clone)]
-struct TallSizes {
-    /// Sum of [`SparseSizes::items`]' sanitized values, kept in step with every mutation.
-    measured_sum: f64,
-    /// Up to four most recently measured `(index, size)` entries (oldest first,
-    /// newest last), kept keyed by item index so removals and splices evict
-    /// dropped items and shift surviving keys without overwriting the window.
-    recent: [(u32, f32); 4],
-    recent_len: u8,
-}
-
-impl TallSizes {
-    fn push_recent(&mut self, i: u32, safe: f32) {
-        let len = usize::from(self.recent_len);
-        if let Some(pos) = self.recent[..len].iter().position(|&(k, _)| k == i) {
-            self.recent.copy_within(pos + 1..len, pos);
-            self.recent[len - 1] = (i, safe);
-        } else if len == 4 {
-            self.recent.copy_within(1..4, 0);
-            self.recent[3] = (i, safe);
-        } else {
-            self.recent[len] = (i, safe);
-            self.recent_len += 1;
-        }
-    }
-
-    fn record(&mut self, i: u32, prev: Option<f32>, safe: f32) {
-        if let Some(prev) = prev {
-            self.measured_sum -= f64::from(prev);
-        }
-        self.measured_sum += f64::from(safe);
-        self.push_recent(i, safe);
-    }
-
-    /// Updates [`Self::recent`] in place: keeps entries whose index maps to
-    /// `Some(new_index)` and evicts those mapping to `None`.
-    fn retain_recent(&mut self, mut map: impl FnMut(u32) -> Option<u32>) {
-        let len = usize::from(self.recent_len);
-        let mut write = 0usize;
-        for read in 0..len {
-            let (k, s) = self.recent[read];
-            if let Some(new_k) = map(k) {
-                self.recent[write] = (new_k, s);
-                write += 1;
-            }
-        }
-        self.recent_len = write as u8;
-    }
-}
-
 /// Sparse measured item sizes and per-row prefix-delta index.
 #[derive(Debug, Default, Clone)]
 struct SparseSizes {
     /// Measured main-axis sizes of items; unmeasured items are absent.
     items: BTreeMap<u32, f32>,
-    /// Lazily allocated once a measured item exceeds `estimated * TALL_ACTIVATE_MULTIPLIER`.
-    tall: Option<Box<TallSizes>>,
-    /// Set in O(1) if `set_estimated` lowers the estimate while `tall` is
-    /// `None` and measurements already exist; checked once on the next cap check.
-    maybe_tall: bool,
     /// Row deltas (`row_size(r) - estimated`) for rows differing from `estimated`.
     row_deltas: SparseRowDeltas,
 }
 
-/// A measured size as the sums and recent window count it: finite and
-/// non-negative; NaN and infinities count as zero.
-fn safe_size(size: f32) -> f32 {
-    if size.is_finite() { size.max(0.0) } else { 0.0 }
-}
-
 impl SparseSizes {
-    fn insert(&mut self, i: u32, size: f32, threshold: f32) {
-        // Fast path for ordinary lists whose rows stay within the estimate's
-        // normal band: IEEE-754 comparisons also reject NaN, infinities and
-        // negatives in two instructions, matching a bare `BTreeMap::insert`.
-        if self.tall.is_none() && size >= 0.0 && size <= threshold {
-            self.items.insert(i, size);
-            return;
-        }
-        let safe = safe_size(size);
-        let prev = self.items.insert(i, safe);
-        if let Some(tall) = self.tall.as_deref_mut() {
-            tall.record(i, prev, safe);
-        } else if safe > threshold {
-            self.activate_tall(i, safe);
-        }
-    }
-
-    #[cold]
-    fn activate_tall(&mut self, newest_i: u32, newest_safe: f32) {
-        self.maybe_tall = false;
-        let measured_sum = self.items.values().map(|&s| f64::from(s)).sum();
-        let mut tall = Box::new(TallSizes {
-            measured_sum,
-            recent: [(0, 0.0); 4],
-            recent_len: 0,
-        });
-        tall.push_recent(newest_i, newest_safe);
-        self.tall = Some(tall);
-    }
-
-    /// One-shot check after `set_estimated` lowered the estimate while
-    /// measurements already existed.
-    #[cold]
-    fn check_tall(&mut self, threshold: f32) {
-        self.maybe_tall = false;
-        if self.tall.is_some() || self.items.is_empty() {
-            return;
-        }
-        let mut sum = 0.0f64;
-        let mut any_tall = false;
-        for &s in self.items.values() {
-            sum += f64::from(s);
-            any_tall |= s > threshold;
-        }
-        if any_tall {
-            self.tall = Some(Box::new(TallSizes {
-                measured_sum: sum,
-                recent: [(0, 0.0); 4],
-                recent_len: 0,
-            }));
-        }
-    }
-
-    fn remove(&mut self, i: u32) {
-        if self.tall.is_none() {
-            self.items.remove(&i);
-            return;
-        }
-        if let Some(prev) = self.items.remove(&i)
-            && let Some(tall) = self.tall.as_deref_mut()
-        {
-            if self.items.is_empty() {
-                self.tall = None;
-                self.maybe_tall = false;
-            } else {
-                tall.measured_sum = (tall.measured_sum - f64::from(prev)).max(0.0);
-                tall.retain_recent(|k| (k != i).then_some(k));
-            }
-        }
-    }
-
-    /// Drops measured entries with keys `>= from` in O(log M + k_dropped),
-    /// updating [`TallSizes`] only when tall-row tracking is active.
-    fn truncate(&mut self, from: u32) {
-        if self.tall.is_none() {
-            let _ = self.items.split_off(&from);
-            return;
-        }
-        if self.items.last_key_value().is_none_or(|(&k, _)| k < from) {
-            return;
-        }
-        let dropped = self.items.split_off(&from);
-        if let Some(tall) = self.tall.as_deref_mut() {
-            if self.items.is_empty() {
-                self.tall = None;
-                self.maybe_tall = false;
-            } else {
-                for s in dropped.into_values() {
-                    tall.measured_sum -= f64::from(s);
-                }
-                if tall.measured_sum < 0.0 {
-                    tall.measured_sum = 0.0;
-                }
-                tall.retain_recent(|k| (k < from).then_some(k));
-            }
-        }
-    }
-
     fn clear(&mut self) {
         self.items.clear();
-        self.tall = None;
-        self.maybe_tall = false;
         self.row_deltas.clear();
-    }
-
-    /// Mean measured item size to cap unmeasured binds with: the smaller of
-    /// the all-measured mean and the recent-window mean, or `None` when
-    /// tall-row tracking is inactive or no items are measured. Exits before
-    /// reading the recent window once the global mean already sits at or
-    /// below `threshold`.
-    fn effective_measured(&self, threshold: f32) -> Option<f32> {
-        let tall = self.tall.as_deref()?;
-        if self.items.is_empty() {
-            return None;
-        }
-        let global = (tall.measured_sum / self.items.len() as f64) as f32;
-        if global <= threshold || tall.recent_len == 0 {
-            return Some(global);
-        }
-        let len = usize::from(tall.recent_len);
-        let recent_mean = (tall.recent[..len]
-            .iter()
-            .map(|&(_, s)| f64::from(s))
-            .sum::<f64>()
-            / f64::from(tall.recent_len)) as f32;
-        Some(global.min(recent_mean))
     }
 }
 
@@ -643,9 +443,16 @@ const MIN_OVERSCAN: f32 = 200.0;
 /// when a scroll speeds up.
 const URGENT_STEPS: f32 = 4.0;
 /// What the step [`ListState::urgent_span`] reads keeps of a longer one
-/// before it, per consumed turn, while the scroll goes the same way: one
-/// slow frame between fast ones does not shrink the span.
+/// before it, per report, while the scroll goes the same way: one slow
+/// frame between fast ones does not shrink the span. While paced views
+/// wait, the reports of a turn count as one.
 const LEAD_DECAY: f32 = 0.75;
+/// How many times the estimate the rows shown have to average for a round
+/// to count new rows at that length ([`ListState::burst_range`]).
+const BURST_TALL: f32 = 4.0;
+/// Views, by what the rows shown cost, a round's new rows have to come to
+/// for that: twice what a turn makes before views out of sight wait.
+const BURST_VIEWS: f32 = 2.0 * super::pace::PACE_AFTER as f32;
 /// Default `loadMoreThreshold`, in viewports.
 const END_THRESHOLD: f32 = 1.0;
 /// Default `loadMoreAtStartThreshold`, in viewports.
@@ -1037,6 +844,10 @@ pub(super) struct ListState {
     /// The most overscan on each side, in points: [`MAX_OVERSCAN`], less
     /// for costly rows ([`Self::update_cost`]).
     max_overscan: f32,
+    /// The mean main-axis size and views of the items shown, as of the last
+    /// [`Self::update_cost`]; zero before.
+    shown_size: f32,
+    shown_views: f32,
     /// A cell was laid out since [`Self::update_cost`] last costed the
     /// rows.
     cost_stale: bool,
@@ -1130,6 +941,15 @@ pub(super) struct ListState {
     /// A jump longer than the viewport set `lead`; the next continuous
     /// report starts over from zero instead of keeping it.
     lead_jumped: bool,
+    /// The list went where it is by a jump: a scroll command, or a report
+    /// further than the viewport. Until its whole window is taken there, a
+    /// component's list limits the rows it binds a round
+    /// ([`Self::burst_range`]).
+    jumped: bool,
+    /// Rounds in a row that left part of the window for the next one, those
+    /// before since measured: each counts new rows shorter
+    /// ([`Self::burst_range`]).
+    burst_rounds: u8,
     /// Highest `Pace::turn` through which `Core::sight` widens to
     /// [`Self::sight_span`] and `consume_turn_lead` keeps `lead` undecayed
     /// across follow-up rounds of the same scrolling turn.
@@ -1228,6 +1048,8 @@ impl ListState {
             held: 0.0,
             start_threshold: START_THRESHOLD,
             max_overscan: MAX_OVERSCAN,
+            shown_size: 0.0,
+            shown_views: 0.0,
             cost_stale: false,
             cost_first: false,
             windowed: false,
@@ -1254,6 +1076,8 @@ impl ListState {
             forward: true,
             sight_lead: 0.0,
             lead_jumped: false,
+            jumped: false,
+            burst_rounds: 0,
             sight_until: 0,
             turn_step: 0.0,
             turn_coalesced: false,
@@ -1414,47 +1238,19 @@ impl ListState {
                     self.update_row_delta(old_count.div_ceil(self.columns) - 1);
                 }
             } else if inserted == 0 && at + removed == old_count {
-                // Pure truncate at end: drop only trailing measured entries in O(log M + k).
-                self.sizes.truncate(at);
+                // Pure truncate at end: drop only trailing measured entries.
+                self.sizes.items.split_off(&at);
                 self.sizes.row_deltas.truncate(self.row_count());
                 if self.columns > 1 && self.count > 0 {
                     self.update_row_delta(self.row_count() - 1);
                 }
             } else {
-                // General splice: keep `< at`, drop `[at, at + removed)`, shift `>= at + removed`
-                // without rewriting `recent` (shifted items were not newly measured).
+                // General splice: keep `< at`, drop `[at, at + removed)`, shift `>= at + removed`.
                 let tail = self.sizes.items.split_off(&at);
                 let removed_end = at + removed;
-                if let Some(tall) = self.sizes.tall.as_deref_mut() {
-                    for (i, s) in tail {
-                        if i >= removed_end {
-                            self.sizes.items.insert(i - removed + inserted, s);
-                        } else {
-                            tall.measured_sum -= f64::from(s);
-                        }
-                    }
-                    if self.sizes.items.is_empty() {
-                        self.sizes.tall = None;
-                        self.sizes.maybe_tall = false;
-                    } else {
-                        if tall.measured_sum < 0.0 {
-                            tall.measured_sum = 0.0;
-                        }
-                        tall.retain_recent(|k| {
-                            if k < at {
-                                Some(k)
-                            } else if k >= removed_end {
-                                Some(k - removed + inserted)
-                            } else {
-                                None
-                            }
-                        });
-                    }
-                } else {
-                    for (i, s) in tail {
-                        if i >= removed_end {
-                            self.sizes.items.insert(i - removed + inserted, s);
-                        }
+                for (i, s) in tail {
+                    if i >= removed_end {
+                        self.sizes.items.insert(i - removed + inserted, s);
                     }
                 }
                 self.rebuild_offsets();
@@ -1571,30 +1367,12 @@ impl ListState {
         let anchor = self.reorder_anchor(diff, at);
         let natural_before = self.natural_offset();
         let mut next_items = BTreeMap::new();
-        if let Some(tall) = self.sizes.tall.as_deref_mut() {
-            let mut next_sum = 0.0f64;
-            for (&i, &size) in &self.sizes.items {
-                if let Some(to) = at(i) {
-                    next_items.insert(to, size);
-                    next_sum += f64::from(size);
-                }
+        for (&i, &size) in &self.sizes.items {
+            if let Some(to) = at(i) {
+                next_items.insert(to, size);
             }
-            self.sizes.items = next_items;
-            if self.sizes.items.is_empty() {
-                self.sizes.tall = None;
-                self.sizes.maybe_tall = false;
-            } else {
-                tall.measured_sum = next_sum;
-                tall.retain_recent(at);
-            }
-        } else {
-            for (&i, &size) in &self.sizes.items {
-                if let Some(to) = at(i) {
-                    next_items.insert(to, size);
-                }
-            }
-            self.sizes.items = next_items;
         }
+        self.sizes.items = next_items;
         self.count = diff.new_len;
         self.follow_items(at);
         self.kept.sort_unstable();
@@ -2024,8 +1802,14 @@ impl ListState {
             let step = if self.inverted { -step } else { step };
             let first_in_turn = !self.turn_scrolled;
             self.forward = step >= 0.0;
-            self.turn_scrolled = true;
-            if self.viewport > 0.0 && step.abs() > self.viewport {
+            // A component's list binds its window whole and never paces it:
+            // the turn's steps have nothing to widen there.
+            self.turn_scrolled = self.paced;
+            self.jumped |= step.abs() > self.viewport;
+            self.burst_rounds = 0;
+            if !self.paced {
+                self.lead = next_lead(self.lead, step, self.viewport);
+            } else if self.viewport > 0.0 && step.abs() > self.viewport {
                 self.lead = 0.0;
                 self.sight_lead = 0.0;
                 self.lead_jumped = true;
@@ -2165,6 +1949,7 @@ impl ListState {
         // lands may be near the start, and other rows are read there.
         self.moved_by_scroll = true;
         self.kept_item = None;
+        self.burst_rounds = 0;
         self.pin = target.map(|target| Pin {
             target,
             at: offset,
@@ -2342,21 +2127,6 @@ impl ListState {
             })
     }
 
-    /// Sum of the measured item sizes, for tests of the incremental sum.
-    #[cfg(test)]
-    pub(super) fn measured_sum(&self) -> f64 {
-        self.sizes.tall.as_ref().map_or_else(
-            || self.sizes.items.values().map(|&s| f64::from(s)).sum(),
-            |tall| tall.measured_sum,
-        )
-    }
-
-    /// Whether lazy tall-row tracking (`TallSizes`) is active.
-    #[cfg(test)]
-    pub(super) fn is_tall_tracking(&self) -> bool {
-        self.sizes.tall.is_some()
-    }
-
     // --- Geometry ----------------------------------------------------------
 
     fn effective(&self, i: u32) -> f32 {
@@ -2477,9 +2247,6 @@ impl ListState {
     /// the estimate at least: those lists are rebuilt.
     fn estimate_changed(&mut self, from: f32) {
         let to = self.estimated;
-        if to < from && self.sizes.tall.is_none() && !self.sizes.items.is_empty() {
-            self.sizes.maybe_tall = true;
-        }
         if self.columns == 1
             && from.max(to) <= SHIFTED_ESTIMATE_MAX
             && self.sizes.row_deltas.len() == self.sizes.items.len()
@@ -2720,7 +2487,7 @@ impl ListState {
             self.prefetched = None;
         }
         if count < old && !self.sizes.items.is_empty() {
-            self.sizes.truncate(count);
+            self.sizes.items.split_off(&count);
             self.sizes.row_deltas.truncate(self.row_count());
         }
         let kept_rows = old.div_ceil(self.columns).min(self.row_count());
@@ -2998,10 +2765,9 @@ impl ListState {
             self.inverted && !unseen && row_start + before <= natural + self.viewport;
         let keep = (above_viewport || read_from_its_top) && self.keeps_visible_rows_at(natural);
         if size.is_nan() {
-            self.sizes.remove(i);
+            self.sizes.items.remove(&i);
         } else {
-            self.sizes
-                .insert(i, size, self.estimated * TALL_ACTIVATE_MULTIPLIER);
+            self.sizes.items.insert(i, size);
         }
         let after = self.row_size(row);
         let delta = after - before;
@@ -3049,8 +2815,7 @@ impl ListState {
         let keep = self.above_kept_item(row) && self.keeps_visible_rows();
         let before = self.row_size(row);
         let (end, leading) = (self.own_end(), self.leading());
-        self.sizes
-            .insert(i, size, self.estimated * TALL_ACTIVATE_MULTIPLIER);
+        self.sizes.items.insert(i, size);
         let after = self.row_size(row);
         if after != before {
             self.sizes
@@ -3254,9 +3019,9 @@ impl ListState {
     pub(super) fn jump(&mut self, offset: f32) {
         self.offset = offset;
         self.lead = 0.0;
-        self.forward = true;
         self.sight_lead = 0.0;
         self.lead_jumped = false;
+        self.jumped = true;
         self.sight_until = 0;
         self.turn_step = 0.0;
         self.turn_coalesced = false;
@@ -3402,191 +3167,72 @@ impl ListState {
         Some((first, last))
     }
 
-    /// Natural position of row `row`'s start.
-    fn row_start(&self, row: u32) -> f32 {
-        self.item_at(row.saturating_mul(self.columns))
-    }
-
-    /// Caps a render window's item range when measured items average much
-    /// taller than the estimate (`effective_measured`): from the pinned
-    /// target row or the viewport edge in the scroll direction, unmeasured
-    /// rows count at the measured mean stride (`effective_stride`) only as
-    /// far as the window extends, with one spare row on each side. Measured
-    /// rows the walk reaches keep it going. Exits in O(1) when all items
-    /// are measured, items are not significantly taller than the estimate,
-    /// or the window already holds no more rows than the measured stride
-    /// allows.
-    fn cap_unmeasured_range(
-        &mut self,
-        at: f32,
-        win_start: f32,
-        win_end: f32,
-        range: (u32, u32),
-    ) -> (u32, u32) {
-        if self.sizes.tall.is_none() {
-            if !self.sizes.maybe_tall {
-                return range;
-            }
-            self.sizes
-                .check_tall(self.estimated * TALL_ACTIVATE_MULTIPLIER);
-            if self.sizes.tall.is_none() {
-                return range;
-            }
-        }
-        if self.sizes.items.len() >= self.count as usize {
-            return range;
-        }
-        let threshold = self.estimated * CAP_MEAN_MULTIPLIER;
-        let Some(mean) = self.sizes.effective_measured(threshold) else {
-            return range;
-        };
-        if mean <= threshold {
-            return range;
-        }
-        let first_row = self.row_of(range.0);
-        let last_row = self.row_of(range.1);
-        if first_row >= last_row {
-            return range;
-        }
+    /// The part of the window `start..end` (natural coordinates; the items
+    /// `first..=last`) a round takes when it would add a burst of items, with
+    /// the viewport at `at`. Rows with no size yet count at the estimate in
+    /// the window; here they count at the mean of the rows shown, walking
+    /// from the row that stays in place: the target of an instant scroll, the
+    /// edge the list scrolls away from, or the end it rests at. The rest
+    /// waits for the next round, which knows their size. One very tall row
+    /// can keep the mean far above the rows that come, so every further round
+    /// counts them at a quarter of the round before, down to the estimate:
+    /// the window is whole after a few.
+    #[cold]
+    fn burst_range(&self, at: f32, start: f32, end: f32, (first, last): (u32, u32)) -> (u32, u32) {
+        let (first_row, last_row) = (self.row_of(first), self.row_of(last));
         let body = self.blocks().body;
-        let gap = self.main_gap();
-        let effective_stride = mean + gap;
-        let items_end = body + self.items_len();
-        let span = (win_end.min(items_end) - win_start.max(body)).max(0.0);
-        if (last_row - first_row + 1) as f32 <= (span / effective_stride).ceil() + 2.0 {
-            return range;
-        }
-
-        // Pivot at an instant pinned scroll target when present in the window
-        // (`scrollToEnd`, `scrollToIndex`), at the end when resting there, or
-        // at the viewport edge in the direction of scroll. Animated pins leave
-        // `offset` where the user is still reading, so they pivot on the
-        // viewport rather than the far destination.
-        let last_list_row = self.row_count().saturating_sub(1);
-        let pin_row = self
-            .pin
-            .filter(|pin| !pin.animating)
-            .and_then(|pin| match pin.target {
-                PinTarget::End => (first_row..=last_row)
-                    .contains(&last_list_row)
-                    .then_some(last_list_row),
-                PinTarget::Index { index, .. } => {
-                    let r = self.row_of(index.min(self.count - 1));
-                    (first_row..=last_row).contains(&r).then_some(r)
-                }
-            });
-        let pivot_row = if let Some(r) = pin_row {
-            r
-        } else if self.lead < 0.0 {
-            self.find_row((at + self.viewport - body).max(0.0) as f64)
-                .clamp(first_row, last_row)
-        } else if self.lead == 0.0 && at + self.viewport >= items_end - PIN_SLACK {
-            last_row
-        } else {
-            self.find_row((at - body).max(0.0) as f64)
+        let row_at = |y: f32| {
+            self.find_row(f64::from((y - body).max(0.0)))
                 .clamp(first_row, last_row)
         };
+        // An animated scroll's offset is still where the user reads.
+        let pinned = self.pin.filter(|pin| !pin.animating).map(|pin| {
+            self.row_of(match pin.target {
+                PinTarget::End => self.count - 1,
+                PinTarget::Index { index, .. } => index.min(self.count - 1),
+            })
+        });
+        let bottom = at + self.viewport;
+        let from = match pinned.filter(|row| (first_row..=last_row).contains(row)) {
+            Some(row) => row,
+            None if !self.jumped && self.lead < 0.0 => row_at(bottom),
+            None if bottom >= body + self.items_len() - PIN_SLACK => last_row,
+            None => row_at(at),
+        };
 
-        let pivot_start = self.row_start(pivot_row);
-        let pivot_end = pivot_start + self.row_size(pivot_row);
         let cols = self.columns;
-        let pivot_item = pivot_row.saturating_mul(cols);
-
-        // Downward walk from `pivot_row` using a single BTreeMap range scan
-        // (no per-row prefix-delta or map lookups).
-        let last_item_end = (last_row + 1).saturating_mul(cols).min(self.count);
-        let mut fwd = self.sizes.items.range(pivot_item..last_item_end).peekable();
-        let target_down = (win_end - pivot_start).max(0.0);
-        let mut covered = 0.0f32;
-        let mut margin = 1usize;
-        let mut capped_last = pivot_row;
-        for r in pivot_row..=last_row {
-            let row_start_item = r.saturating_mul(cols);
-            let row_end_item = row_start_item.saturating_add(cols).min(self.count);
-            let mut measured_count = 0u32;
-            let mut max_measured = 0.0f32;
-            while let Some(&(&i, &s)) = fwd.peek() {
-                if i >= row_end_item {
+        let items = &self.sizes.items;
+        let gap = self.main_gap();
+        let quarters = self.burst_rounds.saturating_sub(1);
+        let new_size = (self.shown_size * 0.25f32.powi(i32::from(quarters))).max(self.estimated);
+        // The rows of `rows` that fill `length`.
+        let fill = |rows: &mut dyn Iterator<Item = u32>, length: f32| {
+            let (mut filled, mut to) = (0.0, from);
+            for row in rows {
+                if filled >= length {
                     break;
                 }
-                fwd.next();
-                if i >= row_start_item {
-                    measured_count += 1;
-                    max_measured = max_measured.max(s);
-                }
+                let start = row * cols;
+                let mut of_row = start..start.saturating_add(cols);
+                let measured = of_row.any(|i| items.contains_key(&i));
+                filled += gap
+                    + if measured {
+                        self.row_size(row)
+                    } else {
+                        new_size
+                    };
+                to = row;
             }
-            if measured_count > 0 {
-                let size = if measured_count < row_end_item - row_start_item {
-                    max_measured.max(self.estimated)
-                } else {
-                    max_measured
-                };
-                covered += size + if r > pivot_row { gap } else { 0.0 };
-                capped_last = r;
-            } else if covered < target_down {
-                covered += effective_stride;
-                capped_last = r;
-            } else if margin > 0 {
-                margin -= 1;
-                covered += effective_stride;
-                capped_last = r;
-            } else {
-                break;
-            }
-        }
-
-        // Upward walk from `pivot_row` using a single reverse range scan.
-        let first_item = first_row.saturating_mul(cols);
-        let pivot_item_end = pivot_item.saturating_add(cols).min(self.count);
-        let mut rev = self
-            .sizes
-            .items
-            .range(first_item..pivot_item_end)
-            .rev()
-            .peekable();
-        let target_up = (pivot_end - win_start).max(0.0);
-        covered = 0.0;
-        margin = 1;
-        let mut capped_first = pivot_row;
-        for r in (first_row..=pivot_row).rev() {
-            let row_start_item = r.saturating_mul(cols);
-            let row_end_item = row_start_item.saturating_add(cols).min(self.count);
-            let mut measured_count = 0u32;
-            let mut max_measured = 0.0f32;
-            while let Some(&(&i, &s)) = rev.peek() {
-                if i < row_start_item {
-                    break;
-                }
-                rev.next();
-                if i < row_end_item {
-                    measured_count += 1;
-                    max_measured = max_measured.max(s);
-                }
-            }
-            if measured_count > 0 {
-                let size = if measured_count < row_end_item - row_start_item {
-                    max_measured.max(self.estimated)
-                } else {
-                    max_measured
-                };
-                covered += size + if r < pivot_row { gap } else { 0.0 };
-                capped_first = r;
-            } else if covered < target_up {
-                covered += effective_stride;
-                capped_first = r;
-            } else if margin > 0 {
-                margin -= 1;
-                covered += effective_stride;
-                capped_first = r;
-            } else {
-                break;
-            }
-        }
-
-        (
-            capped_first.saturating_mul(cols),
-            ((capped_last + 1).saturating_mul(cols) - 1).min(self.count - 1),
-        )
+            to
+        };
+        let top = self.item_at(from * cols);
+        let down = fill(&mut (from..=last_row), end - top);
+        let up = fill(
+            &mut (first_row..=from).rev(),
+            top + self.row_size(from) - start,
+        );
+        let end = down.saturating_add(1).saturating_mul(cols);
+        (up * cols, end.min(self.count) - 1)
     }
 
     /// How far beyond the viewport, on each side, items stay rendered.
@@ -3616,7 +3262,7 @@ impl ListState {
         if !self.cost_stale {
             return;
         }
-        let (mut views, mut length) = (0u64, 0.0f64);
+        let (mut views, mut length, mut items) = (0u64, 0.0f64, 0u32);
         for s in &self.slots {
             if let Some(i) = s.ready()
                 && s.views > 0
@@ -3624,6 +3270,7 @@ impl ListState {
             {
                 views += u64::from(s.views);
                 length += f64::from(size);
+                items += 1;
             }
         }
         // Cells laid out before they show their item or are measured count
@@ -3632,6 +3279,8 @@ impl ListState {
             return;
         }
         self.cost_stale = false;
+        self.shown_size = (length / f64::from(items)) as f32;
+        self.shown_views = views as f32 / items as f32;
         // Items side by side share their row's length.
         let length = length / f64::from(self.columns.max(1));
         let cap = (f64::from(OVERSCAN_VIEWS) * length / views as f64) as f32;
@@ -3650,7 +3299,7 @@ impl ListState {
     }
 
     /// The span of content (main axis, content coordinates) whose items
-    /// are rendered: the viewport and the overscan on each side.
+    /// are rendered: the viewport and the overscan around it.
     pub(super) fn render_window(&self) -> (f32, f32) {
         let overscan = self.overscan();
         (
@@ -3675,11 +3324,11 @@ impl ListState {
 
     /// The natural span whose items are bound with the viewport at `at`:
     /// the viewport and the overscan on each side. Near an end, the part of
-    /// the overscan the items leave empty there (the list's start, a header)
-    /// goes to the other side, at most the window's own length: the list
-    /// keeps about as many cells wherever it is, so scrolling away from an
-    /// end binds cells made in the idle frames before it rather than making
-    /// new ones as it goes.
+    /// the overscan the items leave empty there (the list's start, a
+    /// header) goes to the other side, at most the window's own length: the
+    /// list keeps about as many cells wherever it is, so scrolling away from
+    /// an end binds cells made in the idle frames before it rather than
+    /// making new ones as it goes.
     fn item_window(&self, at: f32) -> (f32, f32) {
         let overscan = self.overscan();
         let (start, end) = (at - overscan, at + self.viewport + overscan);
@@ -3780,7 +3429,9 @@ impl ListState {
         binds: &mut Vec<(u32, u32)>,
         turn: u64,
     ) -> Edges {
-        self.consume_turn_lead(turn);
+        if self.paced {
+            self.consume_turn_lead(turn);
+        }
         self.update_cost();
         self.dirty = false;
         // Cells whose item moved: the runtime learns their new index (cheap:
@@ -3796,9 +3447,7 @@ impl ListState {
         }
         let at = self.natural_offset();
         let (start, end) = self.item_window(at);
-        let raw_range = self.items_in(start, end);
-        let range = raw_range.map(|r| self.cap_unmeasured_range(at, start, end, r));
-        let capped = range != raw_range;
+        let range = self.items_in(start, end);
         let sticky = self.active_sticky();
         // And the one before it: scrolled back, it shows at once, pushed by
         // the pinned one, before a round of binding could render it.
@@ -3808,25 +3457,48 @@ impl ListState {
                 .copied()
         });
         let kept = std::mem::take(&mut self.kept);
-        // When `cap_unmeasured_range` trims the window, keep already-bound
-        // rows that still overlap the viewport so rows inserted in view (or
-        // an animated scroll) never unbind visible cells and drop their state.
-        let wanted = |i: u32| {
-            range.is_some_and(|(f, l)| (f..=l).contains(&i))
-                || sticky == Some(i)
-                || before == Some(i)
-                || kept.contains(&i)
-        };
-
+        let mut shown = 0;
         for slot in 0..self.slots.len() as u32 {
-            if let Some(i) = self.slots[slot as usize].index
-                && !wanted(i)
-                && !(capped
-                    && raw_range.is_some_and(|(rf, rl)| (rf..=rl).contains(&i))
-                    && self.item_overlaps(i, at, at + self.viewport))
-            {
+            let Some(i) = self.slots[slot as usize].index else {
+                continue;
+            };
+            if range.is_some_and(|(f, l)| (f..=l).contains(&i)) {
+                shown += 1;
+            } else if sticky != Some(i) && before != Some(i) && !kept.contains(&i) {
                 self.unbind(slot);
             }
+        }
+        // The items of the window that have no cell yet: most rounds none.
+        let new_items = range.map_or(0, |(first, last)| last - first + 1 - shown);
+        // Where rows are far taller than the estimate, a jump or a fling into
+        // rows never shown would add many times the rows that fit. A
+        // component's list binds what it adds within this commit, so an
+        // ordinary step takes them as they come.
+        let mut range = range;
+        let mut held = false;
+        if self.shown_size > self.estimated * BURST_TALL
+            && (self.paced || self.jumped)
+            && new_items as f32 * self.shown_views > BURST_VIEWS
+            && let Some((first, last)) = range
+        {
+            // Cells of the round before still to be measured: what they
+            // leave to fill is not known yet.
+            let waits = (first..=last)
+                .any(|i| self.by_index.contains_key(&i) && !self.sizes.items.contains_key(&i));
+            if !waits {
+                self.burst_rounds = self.burst_rounds.saturating_add(1);
+            }
+            let (from, to) = self.burst_range(at, start, end, (first, last));
+            // With nothing to add, what is left only touches the window.
+            held = (from, to) != (first, last)
+                && (waits || (from..=to).any(|i| !self.by_index.contains_key(&i)));
+            if held {
+                range = Some((from, to));
+            }
+        }
+        if !held {
+            self.jumped = false;
+            self.burst_rounds = 0;
         }
         // First the items whose own cell is free and still shows them (the
         // window shrank and grew back: a dock showed and went, the window
@@ -3886,7 +3558,9 @@ impl ListState {
             &[true, false]
         };
         for &own in passes {
-            if let Some((first, last)) = range {
+            if new_items > 0
+                && let Some((first, last)) = range
+            {
                 for i in first..=last {
                     bind(self, i, own);
                 }
@@ -3928,7 +3602,7 @@ impl ListState {
         self.kept = kept;
         // The overscan binds the next round, once the viewport's rows are
         // laid out.
-        self.dirty |= hold;
+        self.dirty |= hold || held;
 
         let total = self.blocks().total;
         let near_end = at + self.viewport >= total - self.viewport * self.end_threshold;

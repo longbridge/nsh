@@ -6815,6 +6815,7 @@ fn inverted_list_sight_span_looks_ahead_in_the_negated_content_direction() {
     l.viewport = 400.0;
     l.offset = 4000.0;
     l.set_inverted(true);
+    l.paced = true;
     let mut binds = Vec::new();
     // Platform offset increases by 100: natural lead is -100, content lead
     // +100, so one-step sight extends 100 pt after the viewport.
@@ -6835,121 +6836,6 @@ fn inverted_list_sight_span_looks_ahead_in_the_negated_content_direction() {
         (3300.0, 4500.0),
         "inverted list bound window remains symmetric during fast flings"
     );
-}
-
-/// A list estimated at 50 pt with one measured 600 pt row still fills the
-/// whole viewport when scrolling into unmeasured 50 pt rows: the cap binds
-/// a few rows per round, and their measurements let the next rounds of the
-/// same commit loop reach the whole viewport.
-#[test]
-fn capped_unmeasured_rows_fill_the_viewport_across_commit_rounds() {
-    const VIEWPORT: f32 = 800.0;
-    let mut l = ListState::new();
-    l.set_estimated(50.0);
-    l.set_count(100);
-    l.viewport = VIEWPORT;
-    l.measured(0, 600.0);
-    l.reported(1000.0, 0);
-    let mut binds = Vec::new();
-    let mut requested = [false; 100];
-    let mut rounds = 0;
-    let mut settled = false;
-    for _ in 0..8 {
-        binds.clear();
-        l.update_window(&mut binds);
-        if binds.is_empty() {
-            settled = true;
-            break;
-        }
-        rounds += 1;
-        let mut to_measure = Vec::new();
-        for &(slot, index) in &binds {
-            l.add_slot_cell(CellSlot::Item(slot), 100 + slot);
-            l.rendered(100 + slot, index);
-            requested[index as usize] = true;
-            to_measure.push(index);
-        }
-        for index in to_measure {
-            let size = if index == 0 { 600.0 } else { 50.0 };
-            l.measured(index, size);
-        }
-    }
-    assert!(rounds > 1, "the first round binds only part of the window");
-    assert!(settled, "the window settles within one commit's rounds");
-    // Row 0 is 600 pt; the rows after it are 50 pt, so offset 1000..=1800
-    // covers rows 9..=24.
-    for index in 9..=24 {
-        assert!(
-            requested[index as usize],
-            "viewport item {index} was not bound after {rounds} rounds"
-        );
-    }
-    assert!(
-        l.viewport_measured(),
-        "the viewport is fully measured after {rounds} rounds"
-    );
-}
-
-/// Ten tall measured rows followed by unmeasured short rows must not starve
-/// the viewport: the recent-measurement mean releases the cap once short rows
-/// are measured, so the viewport fills in a few rounds.
-#[test]
-fn skewed_tall_rows_do_not_starve_unmeasured_short_rows_in_viewport() {
-    const VIEWPORT: f32 = 800.0;
-    let mut l = ListState::new();
-    l.set_estimated(50.0);
-    l.set_count(100);
-    l.viewport = VIEWPORT;
-    for i in 0..10 {
-        l.measured(i, 2000.0);
-    }
-    l.reported(20_000.0, 0);
-    let mut binds = Vec::new();
-    let mut requested = [false; 100];
-    let mut rounds = 0;
-    let mut filled = false;
-    for _ in 0..8 {
-        binds.clear();
-        l.update_window(&mut binds);
-        if binds.is_empty() {
-            filled = l.viewport_measured();
-            break;
-        }
-        rounds += 1;
-        let mut to_measure = Vec::new();
-        for &(slot, index) in &binds {
-            l.add_slot_cell(CellSlot::Item(slot), 100 + slot);
-            l.rendered(100 + slot, index);
-            requested[index as usize] = true;
-            to_measure.push(index);
-        }
-        for index in to_measure {
-            let size = if index < 10 { 2000.0 } else { 40.0 };
-            l.measured(index, size);
-        }
-        if l.viewport_measured() {
-            filled = true;
-            break;
-        }
-    }
-    assert!(
-        filled,
-        "the viewport was not measured within 8 commit rounds"
-    );
-    assert!(
-        rounds <= 4,
-        "tall measured rows starved the viewport for {rounds} rounds"
-    );
-    assert!(
-        l.viewport_measured(),
-        "the viewport is fully measured after {rounds} rounds"
-    );
-    for index in 10..=29 {
-        assert!(
-            requested[index as usize],
-            "viewport row {index} was not bound after {rounds} rounds"
-        );
-    }
 }
 
 /// A jump followed by a small step in the same turn stays a jump and binds
@@ -7122,556 +7008,206 @@ fn same_turn_jump_and_small_step_does_not_inherit_pre_jump_lead() {
     );
 }
 
-/// Lazy tall-row tracking stays inactive while measured sizes stay within
-/// `4 × estimated`, activates once a tall row is measured (or when
-/// `set_estimated` lowers the estimate below existing tall rows), and keeps
-/// `measured_sum` exact through every mutation path.
-#[test]
-fn measured_sum_stays_exact_across_mutations() {
-    use std::collections::BTreeMap;
-
-    fn splice_sizes(m: &mut BTreeMap<u32, f32>, at: u32, removed: u32, inserted: u32) {
-        let tail: Vec<(u32, f32)> = m.range(at..).map(|(&i, &s)| (i, s)).collect();
-        m.retain(|&i, _| i < at);
-        for (i, s) in tail {
-            if i >= at + removed {
-                m.insert(i - removed + inserted, s);
-            }
-        }
-    }
-
+/// A list of rows of 20 views estimated at 50 pt, its viewport 800 pt.
+fn tall_list(count: u32, paced: bool) -> ListState {
     let mut l = ListState::new();
     l.set_estimated(50.0);
-    l.set_count(20);
-    l.viewport = 400.0;
-    let mut sizes: BTreeMap<u32, f32> = BTreeMap::new();
-    let check = |l: &ListState, sizes: &BTreeMap<u32, f32>, tag: &str| {
-        let expected: f64 = sizes.values().map(|&s| f64::from(s)).sum();
-        assert!(
-            (l.measured_sum() - expected).abs() < 1e-3,
-            "{tag}: measured_sum {} != {expected}",
-            l.measured_sum()
-        );
-    };
-
-    // Sizes within 4x estimated (<= 200) keep lazy tall tracking inactive.
-    for (i, size) in [(0, 60.0), (1, 75.0), (2, 90.0), (3, 200.0), (17, 40.0)] {
-        l.measured(i, size);
-        sizes.insert(i, size);
-    }
-    assert!(
-        !l.is_tall_tracking(),
-        "ordinary sizes (<= 4x estimated) must not activate tall-row tracking"
-    );
-    check(&l, &sizes, "measured ordinary");
-
-    // Measuring a tall row (> 200) activates tall tracking with the full sum.
-    l.measured(6, 250.0);
-    sizes.insert(6, 250.0);
-    assert!(
-        l.is_tall_tracking(),
-        "a row taller than 4x estimated activates tall-row tracking"
-    );
-    check(&l, &sizes, "measured activates tall tracking");
-
-    l.measured(1, 20.0);
-    sizes.insert(1, 20.0);
-    check(&l, &sizes, "measured replace");
-
-    l.measured(2, f32::NAN);
-    sizes.remove(&2);
-    check(&l, &sizes, "measured NaN removes");
-
-    l.measured(3, -10.0);
-    sizes.insert(3, 0.0);
-    check(&l, &sizes, "measured negative clamps");
-
-    l.measured(3, f32::INFINITY);
-    sizes.insert(3, 0.0);
-    check(&l, &sizes, "measured infinite zeroes");
-
-    l.measured(3, 55.5);
-    sizes.insert(3, 55.5);
-    check(&l, &sizes, "measured finite");
-
-    l.measured_unknown(4, 80.0);
-    sizes.insert(4, 80.0);
-    check(&l, &sizes, "measured_unknown");
-
-    l.measured_unknown(4, 999.0);
-    check(&l, &sizes, "measured_unknown existing ignored");
-
-    l.measured_unknown(5, -5.0);
-    sizes.insert(5, 0.0);
-    check(&l, &sizes, "measured_unknown negative clamps");
-
-    l.measured_unknown(30, 20.0);
-    check(&l, &sizes, "measured_unknown past count ignored");
-
-    l.splice(0, 0, 2);
-    splice_sizes(&mut sizes, 0, 0, 2);
-    check(&l, &sizes, "splice insert");
-
-    l.splice(4, 2, 1);
-    splice_sizes(&mut sizes, 4, 2, 1);
-    check(&l, &sizes, "splice replace");
-
-    let old_count = l.count;
-    l.splice(old_count - 2, 2, 0);
-    splice_sizes(&mut sizes, old_count - 2, 2, 0);
-    check(&l, &sizes, "splice truncate");
-
-    let old_count = l.count;
-    l.splice(old_count, 0, 3);
-    check(&l, &sizes, "splice append");
-
-    let old_count = l.count;
-    l.splice(0, old_count, 5);
-    sizes.clear();
-    assert!(!l.is_tall_tracking(), "full replace resets tall tracking");
-    check(&l, &sizes, "splice full replace");
-
-    l.set_count(20);
-    for (i, size) in [(1, 30.0), (4, 70.0), (10, 250.0), (19, 40.0)] {
-        l.measured(i, size);
-        sizes.insert(i, size);
-    }
-    assert!(l.is_tall_tracking());
-    check(&l, &sizes, "measured after full replace");
-
-    let old: Vec<u32> = (0..l.count).collect();
-    let new: Vec<u32> = old.iter().rev().copied().collect();
-    let diff = crate::list_diff::ListDiff::new(&old, &new).unwrap();
-    l.reorder(&diff);
-    let reordered: BTreeMap<u32, f32> = sizes
-        .iter()
-        .filter_map(|(&i, &s)| diff.new_index(i).map(|(to, _)| (to, s)))
-        .collect();
-    sizes = reordered;
-    check(&l, &sizes, "reorder");
-
-    l.set_count(10);
-    sizes.retain(|&i, _| i < 10);
-    check(&l, &sizes, "set_count shrink");
-
-    l.set_columns(2);
-    sizes.clear();
-    assert!(!l.is_tall_tracking(), "set_columns clears tall tracking");
-    check(&l, &sizes, "set_columns clears");
-
-    l.measured(0, 33.0);
-    sizes.insert(0, 33.0);
-    check(&l, &sizes, "measured after set_columns");
-
-    l.set_columns(2);
-    check(&l, &sizes, "set_columns unchanged keeps measurements");
-
-    l.set_columns(3);
-    sizes.clear();
-    check(&l, &sizes, "set_columns change clears again");
-
-    // Lowering `estimated` after rows were measured lazily activates tall
-    // tracking on the next window update with the exact sum.
-    let mut lowered = ListState::new();
-    lowered.set_estimated(500.0);
-    lowered.set_count(100);
-    lowered.viewport = 800.0;
-    for i in 0..4 {
-        lowered.measured(i, 700.0);
-    }
-    assert!(
-        !lowered.is_tall_tracking(),
-        "700 pt rows under 500 pt estimate do not activate tall tracking"
-    );
-    lowered.set_estimated(50.0);
-    let mut binds = Vec::new();
-    lowered.update_window(&mut binds);
-    assert!(
-        lowered.is_tall_tracking(),
-        "lowering estimated to 50 pt activates tall tracking on window update"
-    );
-    assert!(
-        (lowered.measured_sum() - 2800.0).abs() < 1e-3,
-        "lazy activation after set_estimated preserves exact sum: {}",
-        lowered.measured_sum()
-    );
+    l.set_count(count);
+    l.viewport = 800.0;
+    l.paced = paced;
+    l
 }
 
-/// `cap_unmeasured_range` works with multiple columns, row gaps, zero-height
-/// measured rows (#5905) and inverted lists: unmeasured binds stay bounded,
-/// zero-height measured rows are never dropped, and the viewport is fully
-/// measured within 8 rounds.
-#[test]
-fn cap_unmeasured_range_handles_columns_gaps_zero_height_and_inverted() {
-    use std::collections::BTreeSet;
-
-    const VIEWPORT: f32 = 800.0;
-
-    // Multi-column inverted list with a row gap, tall measured rows and
-    // zero-height measured rows at the edge of the unmeasured region.
-    let mut l = ListState::new();
-    l.set_estimated(50.0);
-    l.set_columns(2);
-    l.set_content(crate::ListContentStyle {
-        row_gap: px(12.0),
-        ..crate::ListContentStyle::default()
-    });
-    l.set_count(100);
-    l.viewport = VIEWPORT;
-    l.set_inverted(true);
-    l.anchor_end(0.0);
-    // Measure the zero-height rows first, then the tall rows, so the recent
-    // measurement ring still holds tall sizes when scrolling starts.
-    let mut kept = 0.0f32;
-    for i in [20, 21, 22, 23] {
-        kept += l.measured(i, 0.0);
-    }
-    l.offset += kept;
-    let spliced = l.take_splice_anchor();
-    l.anchor_end(kept + spliced);
-    let mut kept = 0.0f32;
-    for i in 0..20 {
-        kept += l.measured(i, 2000.0);
-    }
-    l.offset += kept;
-    let spliced = l.take_splice_anchor();
-    l.anchor_end(kept + spliced);
-
-    // Rows 0..=9 are 2000 pt tall; rows 10 and 11 are measured zero-height
-    // rows at natural offset 20_120, the start of the unmeasured region.
-    let target = 20_120.0;
-    l.reported(l.content_len() - target - VIEWPORT, 0);
-
-    let zero_items = [20u32, 21, 22, 23];
-    let mut measured = [false; 100];
-    measured[..20].fill(true);
-    for i in [20, 21, 22, 23] {
-        measured[i] = true;
-    }
-    let mut bound = [false; 100];
-    let mut fill_round = None;
-    let mut first_unmeasured = None;
-    let mut settled = false;
-    for round in 1..=8 {
+/// Runs a commit's rounds until none binds, at most 8: what each round
+/// binds is rendered with `views` views and measured at `height`, and the
+/// overscan a paced list leaves for later is not asked for. The list stays
+/// at `target`, as a commit keeps it at a pin. The items of each round.
+fn bind_rounds(
+    l: &mut ListState,
+    target: Option<PinTarget>,
+    views: u32,
+    height: impl Fn(u32) -> f32,
+) -> Vec<Vec<u32>> {
+    let mut rounds = Vec::new();
+    loop {
         let mut binds = Vec::new();
         l.update_window(&mut binds);
-        if binds.is_empty() {
-            settled = true;
-            break;
+        if binds.is_empty() || rounds.len() == 8 {
+            return rounds;
         }
-        let mut new_rows = BTreeSet::new();
-        let mut to_measure = Vec::new();
         for &(slot, index) in &binds {
             l.add_slot_cell(CellSlot::Item(slot), 100 + slot);
             l.rendered(100 + slot, index);
-            bound[index as usize] = true;
-            if !measured[index as usize] {
-                new_rows.insert(index / l.columns);
-            }
-            to_measure.push(index);
+            l.cell_laid_out(slot, views);
         }
-        if round == 1 {
-            first_unmeasured = Some(new_rows.len());
-        }
-        assert!(
-            new_rows.len() <= 8,
-            "round {round} bound {} unmeasured rows: {new_rows:?}",
-            new_rows.len()
-        );
-        for &i in &zero_items {
-            assert!(bound[i as usize], "zero-height item {i} was dropped");
-            assert!(
-                l.slots
-                    .iter()
-                    .any(|s| s.index == Some(i) && s.requested == Some(i)),
-                "zero-height item {i} lost its cell in round {round}"
-            );
-        }
-        let mut kept = 0.0f32;
-        for index in to_measure {
-            let size = if (20..24).contains(&index) {
-                0.0
-            } else if index < 20 {
-                2000.0
-            } else {
-                200.0
-            };
-            kept += l.measured(index, size);
-            measured[index as usize] = true;
+        let mut kept = 0.0;
+        for &(_, index) in &binds {
+            kept += l.measured(index, height(index));
         }
         l.offset += kept;
         let spliced = l.take_splice_anchor();
         l.anchor_end(kept + spliced);
-        if l.viewport_measured() && fill_round.is_none() {
-            fill_round = Some(round);
+        if let Some(pin) = target {
+            l.jump(l.target_offset(pin));
         }
-    }
-    assert!(
-        settled,
-        "the inverted multi-column list did not settle within 8 rounds"
-    );
-    assert!(
-        first_unmeasured.is_some_and(|n| n <= 3),
-        "the capped first round bound {first_unmeasured:?} unmeasured rows"
-    );
-    assert!(
-        fill_round.is_some_and(|r| r <= 8),
-        "the inverted viewport was not measured within 8 rounds"
-    );
-    assert!(l.viewport_measured(), "the inverted viewport is measured");
-    for &i in &zero_items {
-        assert!(
-            l.slots
-                .iter()
-                .any(|s| s.index == Some(i) && s.requested == Some(i)),
-            "zero-height item {i} was dropped by the end"
-        );
-    }
-
-    // Gap-free consecutive zero-height measured rows sharing their offset
-    // with the next unmeasured row (#5905).
-    let mut l = ListState::new();
-    l.set_estimated(50.0);
-    l.set_columns(2);
-    l.set_count(160);
-    l.viewport = VIEWPORT;
-    for i in [20, 21, 22, 23] {
-        l.measured(i, 0.0);
-    }
-    for i in 0..20 {
-        l.measured(i, 2000.0);
-    }
-    // Rows 0..=9 are 2000 pt tall; zero-height rows 10 and 11 sit at offset
-    // 20_000, sharing it with unmeasured row 12 (#5905).
-    l.reported(20_000.0, 0);
-    let mut measured = [false; 160];
-    measured[..20].fill(true);
-    for i in [20, 21, 22, 23] {
-        measured[i] = true;
-    }
-    let mut bound = [false; 160];
-    let mut fill_round = None;
-    let mut first_unmeasured = None;
-    let mut settled = false;
-    for round in 1..=8 {
-        let mut binds = Vec::new();
-        l.update_window(&mut binds);
-        if binds.is_empty() {
-            settled = true;
-            break;
-        }
-        let mut new_rows = BTreeSet::new();
-        let mut to_measure = Vec::new();
-        for &(slot, index) in &binds {
-            l.add_slot_cell(CellSlot::Item(slot), 200 + slot);
-            l.rendered(200 + slot, index);
-            bound[index as usize] = true;
-            if !measured[index as usize] {
-                new_rows.insert(index / l.columns);
-            }
-            to_measure.push(index);
-        }
-        if round == 1 {
-            first_unmeasured = Some(new_rows.len());
-        }
-        assert!(
-            new_rows.len() <= 8,
-            "round {round} bound {} unmeasured rows: {new_rows:?}",
-            new_rows.len()
-        );
-        for &i in &zero_items {
-            assert!(bound[i as usize], "zero-height item {i} was dropped");
-            assert!(
-                l.slots
-                    .iter()
-                    .any(|s| s.index == Some(i) && s.requested == Some(i)),
-                "zero-height item {i} lost its cell in round {round}"
-            );
-        }
-        for index in to_measure {
-            let size = if (20..24).contains(&index) {
-                0.0
-            } else if index < 20 {
-                2000.0
-            } else {
-                200.0
-            };
-            l.measured(index, size);
-            measured[index as usize] = true;
-        }
-        if l.viewport_measured() && fill_round.is_none() {
-            fill_round = Some(round);
-        }
-    }
-    assert!(
-        settled,
-        "the zero-height multi-column list did not settle within 8 rounds"
-    );
-    assert!(
-        first_unmeasured.is_some_and(|n| n <= 3),
-        "the capped first round bound {first_unmeasured:?} unmeasured rows"
-    );
-    assert!(
-        fill_round.is_some_and(|r| r <= 8),
-        "the zero-height viewport was not measured within 8 rounds"
-    );
-    assert!(
-        l.viewport_measured(),
-        "the zero-height viewport is measured"
-    );
-    for &i in &zero_items {
-        assert!(
-            l.slots
-                .iter()
-                .any(|s| s.index == Some(i) && s.requested == Some(i)),
-            "zero-height item {i} was dropped by the end"
-        );
+        rounds.push(binds.iter().map(|b| b.1).collect());
     }
 }
 
-/// Jumping to the end (`scrollToEnd`) or bottom-aligned index
-/// (`scrollToIndex` with `viewPosition: 1`) of a tall unmeasured list must
-/// pivot on the command target and settle the viewport in one round instead
-/// of walking down from the estimated viewport top across 5–12 rounds.
+/// A jump over rows twelve times as tall as the estimate binds about as many
+/// as fit, not the window's worth at the estimate (48 rows, or the
+/// viewport's 16 in a paced list), and fills the viewport in this commit.
 #[test]
-fn scroll_to_end_and_index_converge_in_one_round_on_tall_unmeasured_list() {
-    let check_jump =
-        |label: &str, count: u32, row_h: f32, vp: f32, cmd: Command, target_idx: u32| {
-            let mut c = core();
-            c.set_viewport(size_pt(1000.0, vp));
-            apply(
-                &mut c,
-                vec![
-                    Op::Create {
-                        id: 2,
-                        tag: Tag::List,
-                    },
-                    style_op(
-                        2,
-                        &[
-                            ("width", StyleValue::Number(1000.0)),
-                            ("height", StyleValue::Number(vp)),
-                        ],
-                    ),
-                    Op::SetProp {
-                        id: 2,
-                        prop: Prop::EstimatedItemSize(px(50.0)),
-                    },
-                    Op::SetProp {
-                        id: 2,
-                        prop: Prop::Count(count),
-                    },
-                    Op::Insert {
-                        parent: ROOT_ID,
-                        child: 2,
-                        before: None,
-                    },
-                ],
-            );
-            c.commit();
-            let (mut next_id, mut cells) = (100u32, Vec::new());
-            // Measure only the initial rows at the top at `row_h`.
-            for _ in 0..16 {
-                let n = render_binds(&mut c, &mut next_id, &mut cells, row_h);
-                let b = c.commit();
-                if n == 0 && b.is_none() {
-                    break;
+fn a_jump_over_tall_rows_binds_what_fits() {
+    for paced in [false, true] {
+        for target in [
+            None,
+            Some(PinTarget::End),
+            Some(PinTarget::Index {
+                index: 700,
+                view_position: 0.5,
+                view_offset: 0.0,
+            }),
+        ] {
+            let mut l = tall_list(1000, paced);
+            bind_rounds(&mut l, None, 20, |_| 600.0);
+            match target {
+                None => l.reported(30_000.0, 0),
+                Some(pin) => {
+                    let at = l.target_offset(pin);
+                    l.pin(Some(pin), at, false);
+                    l.jump(at);
                 }
             }
-            c.apply(Op::Command {
-                id: 2,
-                command: cmd,
-            })
-            .unwrap();
-            c.commit();
-            let mut rounds = 0usize;
-            let mut total_binds = 0usize;
-            for _ in 0..8 {
-                let n = render_binds(&mut c, &mut next_id, &mut cells, row_h);
-                if n == 0 {
-                    break;
-                }
-                rounds += 1;
-                total_binds += n;
-                c.commit();
+            let rounds = bind_rounds(&mut l, target, 20, |_| 600.0);
+            let case = format!("paced {paced}, {target:?}: {rounds:?}");
+            assert!(rounds[0].len() <= 7, "{case}");
+            assert!(rounds.concat().len() <= 10, "{case}");
+            assert!(l.viewport_measured(), "{case}");
+            if let Some(PinTarget::Index { index, .. }) = target {
+                assert!(rounds[0].contains(&index), "{case}");
             }
-            let list = c.nodes[c.key(2).unwrap() as usize]
-                .list
-                .as_ref()
-                .expect("list 2");
-            assert_eq!(
-                rounds, 1,
-                "{label}: expected 1 bind round, got {rounds} ({total_binds} binds)"
-            );
-            assert!(
-                total_binds <= 8,
-                "{label}: expected bounded binds on jump, got {total_binds}"
-            );
-            assert!(
-                list.viewport_measured(),
-                "{label}: viewport must be fully measured after {rounds} round"
-            );
-            assert!(
-                bound_items(&c, 2).contains(&target_idx),
-                "{label}: target row {target_idx} must be bound"
-            );
-        };
+        }
+    }
+}
 
-    check_jump(
-        "scrollToEnd 1000x600 vp800",
-        1000,
-        600.0,
-        800.0,
-        Command::ScrollToEnd { animated: false },
-        999,
-    );
-    check_jump(
-        "scrollToIndex(999, vp=1) 1000x600 vp800",
-        1000,
-        600.0,
-        800.0,
-        Command::ScrollToIndex {
-            index: 999,
-            animated: false,
-            view_position: crate::geometry::Percentage(1.0),
-            view_offset: px(0.0),
-        },
-        999,
-    );
-    check_jump(
-        "scrollToIndex(500, vp=1) 1000x600 vp800",
-        1000,
-        600.0,
-        800.0,
-        Command::ScrollToIndex {
-            index: 500,
-            animated: false,
-            view_position: crate::geometry::Percentage(1.0),
-            view_offset: px(0.0),
-        },
-        500,
-    );
-    check_jump(
-        "scrollToEnd 1000x1200 vp1600",
-        1000,
-        1200.0,
-        1600.0,
-        Command::ScrollToEnd { animated: false },
-        999,
-    );
-    check_jump(
-        "scrollToIndex(500, vp=1) 1000x1200 vp1600",
-        1000,
-        1200.0,
-        1600.0,
-        Command::ScrollToIndex {
-            index: 500,
-            animated: false,
-            view_position: crate::geometry::Percentage(1.0),
-            view_offset: px(0.0),
-        },
-        500,
-    );
+/// Rows of the estimate's size after tall ones fill the viewport in the
+/// commit of the jump too: once some show, they count at what they measure.
+#[test]
+fn a_jump_from_tall_rows_to_short_ones_fills_the_viewport() {
+    for paced in [false, true] {
+        for columns in [1, 2] {
+            let mut l = tall_list(400, paced);
+            l.set_columns(columns);
+            let height = |i| match i {
+                0..=99 => 2000.0,
+                100..=103 => 0.0,
+                _ => 40.0,
+            };
+            bind_rounds(&mut l, None, 20, height);
+            l.reported(8_000.0, 0);
+            let rounds = bind_rounds(&mut l, None, 20, height);
+            assert!(
+                l.viewport_measured(),
+                "paced {paced}, {columns} columns: {rounds:?}"
+            );
+        }
+    }
+}
+
+/// A very tall row that stays in the window keeps the mean of the rows shown
+/// far above the short ones below it: they fill the viewport all the same,
+/// within the rounds of the commit.
+#[test]
+fn short_rows_below_a_very_tall_one_fill_the_viewport() {
+    for paced in [false, true] {
+        for (before, tall, short) in [
+            (600.0, 6_000.0, 40.0),
+            (2_000.0, 6_000.0, 40.0),
+            (600.0, 12_000.0, 24.0),
+        ] {
+            let height = |i| match i {
+                0..500 => before,
+                500 => tall,
+                _ => short,
+            };
+            let mut l = tall_list(1000, paced);
+            bind_rounds(&mut l, None, 20, height);
+            let row = PinTarget::Index {
+                index: 500,
+                view_position: 0.0,
+                view_offset: 0.0,
+            };
+            // The viewport starts 25 pt from the end of the tall row.
+            l.reported(l.target_offset(row) + 25.0, 0);
+            let rounds = bind_rounds(&mut l, None, 20, height);
+            assert!(
+                l.viewport_measured(),
+                "paced {paced}, {before} {tall} {short}: {rounds:?}"
+            );
+        }
+    }
+}
+
+/// A row that only touches the end of the window is no burst: it binds, and
+/// a list at rest has nothing left to update.
+#[test]
+fn a_row_at_the_edge_of_the_window_binds_at_rest() {
+    let mut l = tall_list(100, true);
+    let mut binds = Vec::new();
+    for _ in 0..12 {
+        bind_rounds(&mut l, None, 130, |_| 600.0);
+        binds.clear();
+        while l.take_paced(100, &mut binds) > 0 {}
+        for &(slot, index) in &binds {
+            l.add_slot_cell(CellSlot::Item(slot), 100 + slot);
+            l.rendered(100 + slot, index);
+            l.cell_laid_out(slot, 130);
+            l.measured(index, 600.0);
+        }
+    }
+    binds.clear();
+    l.update_window(&mut binds);
+    assert!(binds.is_empty(), "{binds:?}");
+    assert!(!l.dirty, "nothing is left for a next round");
+}
+
+/// A small report after a jump, before the window is taken, is part of it.
+#[test]
+fn a_small_report_after_a_jump_keeps_the_limit_of_a_component_list() {
+    let mut l = tall_list(1000, false);
+    bind_rounds(&mut l, None, 20, |_| 600.0);
+    l.reported(30_000.0, 0);
+    l.reported(30_030.0, 0);
+    let rounds = bind_rounds(&mut l, None, 20, |_| 600.0);
+    assert!(rounds[0].len() <= 7, "{rounds:?}");
+}
+
+/// A component's list takes its whole window at an ordinary scroll step,
+/// however tall its rows; so does a list of rows of few views after a jump.
+#[test]
+fn ordinary_steps_and_light_rows_take_the_whole_window() {
+    let mut l = tall_list(1000, false);
+    bind_rounds(&mut l, None, 20, |_| 600.0);
+    l.reported(20_000.0, 0);
+    let mut at = 20_000.0;
+    let mut most = 0;
+    for _ in 0..40 {
+        // A viewport at once is a step still.
+        at += 800.0;
+        l.reported(at, 0);
+        let rounds = bind_rounds(&mut l, None, 20, |_| 600.0);
+        assert!(rounds.len() <= 1, "{rounds:?}");
+        most = most.max(rounds.concat().len());
+    }
+    // About 800 pt at the estimate, not the two rows of 600 pt that fit.
+    assert!(most > 10, "{most}");
+
+    let mut l = tall_list(1000, false);
+    bind_rounds(&mut l, None, 2, |_| 600.0);
+    l.reported(30_000.0, 0);
+    let rounds = bind_rounds(&mut l, None, 2, |_| 600.0);
+    assert!(rounds[0].len() > 40, "{rounds:?}");
 }
 
 /// After scrolling stops, the render window stays symmetric, `lead` decays
@@ -7684,6 +7220,7 @@ fn idle_list_restores_symmetric_window_and_paces_lookahead_views() {
     l.set_estimated(50.0);
     l.set_count(1000);
     l.viewport = 800.0;
+    l.paced = true;
     let mut binds = Vec::new();
     l.offset = 4000.0;
     l.update_window(&mut binds);
@@ -7712,10 +7249,9 @@ fn idle_list_restores_symmetric_window_and_paces_lookahead_views() {
         (6000.0, 6800.0),
         "idle updates decay sight lookahead back to the viewport"
     );
-    // With `paced = true`, decaying `lead` to 0 leaves newly spliced rows
+    // Decaying `lead` to 0 leaves newly spliced rows
     // in the old ahead overscan (rows 136..146 at y 6800..7300) pending
     // instead of binding them urgently.
-    l.paced = true;
     l.splice(136, 10, 10);
     binds.clear();
     l.update_window(&mut binds);
@@ -7922,62 +7458,6 @@ fn idle_list_restores_symmetric_window_and_paces_lookahead_views() {
     assert!(
         !c.nodes[tail_key as usize].created,
         "views added in the old lookahead band on an idle turn must stay paced"
-    );
-}
-
-/// Prepending rows via `splice` shifts existing measurements without writing
-/// shifted rows into the recent-measurement ring, so a chat of 700 pt rows
-/// whose last four rows are 60 pt keeps its unmeasured-bind cap active after
-/// loading 200 older messages.
-#[test]
-fn prepending_rows_preserves_recent_measurement_ring_for_unmeasured_cap() {
-    let mut l = ListState::new();
-    l.set_estimated(50.0);
-    l.viewport = 800.0;
-    l.set_count(100);
-    // Measure the 4 short rows at the end first, then 96 tall rows so the
-    // recent-measurement ring genuinely holds 700 pt.
-    for i in 96..100 {
-        l.measured(i, 60.0);
-    }
-    for i in 0..96 {
-        l.measured(i, 700.0);
-    }
-    l.offset = 500.0;
-    l.splice(0, 0, 200);
-    let _ = l.take_splice_anchor();
-    // Scroll up into the 200 newly prepended unmeasured rows (offsets 0..10_000).
-    l.reported(9200.0, 0);
-    let mut binds = Vec::new();
-    l.update_window(&mut binds);
-    let unmeasured_bound = binds.iter().filter(|&&(_, idx)| idx < 200).count();
-    assert!(
-        unmeasured_bound <= 6,
-        "prepending 200 rows must not clobber the recent-measurement ring with trailing 60 pt rows (bound {unmeasured_bound} unmeasured rows)"
-    );
-
-    // Removing/truncating four recently measured 60 pt rows at the end of a
-    // 700 pt list must evict them from the recent window so the unmeasured
-    // cap stays active for the remaining tall rows.
-    let mut trunc = ListState::new();
-    trunc.set_estimated(50.0);
-    trunc.viewport = 800.0;
-    trunc.set_count(300);
-    for i in 0..96 {
-        trunc.measured(i, 700.0);
-    }
-    for i in 296..300 {
-        trunc.measured(i, 60.0);
-    }
-    // Truncate away the 4 short rows at the end.
-    trunc.splice(296, 4, 0);
-    trunc.reported(96.0 * 700.0, 0);
-    binds.clear();
-    trunc.update_window(&mut binds);
-    let unmeasured_after_trunc = binds.iter().filter(|&&(_, idx)| idx >= 96).count();
-    assert!(
-        unmeasured_after_trunc <= 6,
-        "truncating 4 short rows must evict them from the recent window (bound {unmeasured_after_trunc} unmeasured rows)"
     );
 }
 

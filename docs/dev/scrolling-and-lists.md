@@ -327,17 +327,16 @@ origin, while an ordinary one translates by `clamp(offset + value - start, 0, en
   component's list binds its first window's viewport alone and its overscan in the next round of the same commit, within
   the cap the viewport's rows set; the overscan's views are paced as any list's (`pace.rs`). So costly rows do not fill
   the full window with cells first. Lowering the cap later keeps the cells made for a wider window for recycling.
-  When tall-row tracking is active and measured items average well above `estimatedItemSize` (over 3×),
-  `ListState::update_window` bounds the unmeasured rows bound per round around an instant pinned target
-  (`scrollToEnd` / `scrollToIndex`, not animated pins whose offset still shows the reading viewport) or the viewport
-  edge in the scroll direction by the measured mean stride (`cap_unmeasured_range`), keeping any already-bound rows
-  that still overlap the viewport bound so rows inserted in view never drop visible cells. Tracking (`TallSizes`:
-  the running sum and a four-entry recent-measurement window keyed by item index) is allocated lazily only once a
-  measured item exceeds 4× `estimatedItemSize` (or after `set_estimated` lowers the estimate), so ordinary
-  variable-height lists (such as 40–200 pt rows on the 50 pt default estimate) pay a single null check and exit
-  `cap_unmeasured_range` in O(1); `SparseSizes::effective_measured` takes the smaller of the all-measured mean and
-  the recent-window mean (evicting removed entries and shifting surviving keys on splices/reorders), letting
-  mixed-height lists where tall outliers are followed by short rows converge quickly.
+  Unmeasured rows count at `estimatedItemSize` in the window, so where rows are far taller than it a jump, or a fling
+  into rows never shown, would add many times the rows that fit. When the rows a round adds come to more than 128 views
+  (`BURST_VIEWS`) by what the rows shown cost, and those average over 4 times the estimate (`BURST_TALL`), the round
+  adds as many as fit at that average (`ListState::burst_range`), walking from the target of an instant
+  `scrollToEnd` / `scrollToIndex`, the edge the list scrolls away from, or the end it rests at. The rounds after it know
+  the size of those rows and add the rest, each counting new rows at a quarter of the size of the round before, down to
+  the estimate: short rows below a very tall one fill the viewport within the commit. `update_cost` keeps both means, so
+  other rounds only compare two numbers, and cells bound already are never let go for it. A component's list binds its
+  window within the commit and shows no blank rows while it scrolls: it does this only after a jump, and takes its whole
+  window at an ordinary step.
 - **Paced binding** (the runtime's lists): what shows binds in the commit that assigns it (the viewport, sticky items,
   cells whose item moved); the rest of the overscan is bound by the engine over the following turns and frames
   within a budget. Cells assigned but not bound yet are moved out of sight like unassigned ones. Rust components'
