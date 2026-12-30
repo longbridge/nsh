@@ -4536,6 +4536,15 @@ mod tests {
                 }
             }
         }
+        // One asked for while the last still runs counts from where that ends:
+        // the fifth view after the fourth moves one view on, back to back.
+        let mut s = scroll_state((1200.0, 40.0), true);
+        s.mirrored = true;
+        let host = TestHost::new(s);
+        reveal(&host, Points(-100.0), Points(100.0));
+        assert_eq!(host.state.borrow().pos().x, 0.0);
+        reveal(&host, Points(-200.0), Points(100.0));
+        assert_eq!(host.state.borrow().headed().x, 216.0);
     }
 
     #[test]
