@@ -207,10 +207,9 @@ pub(crate) fn band(
         })
         // A terminal shows no pointer's shape, and its layout knows a
         // divider by its cursor: a disabled band stays one Cell there.
-        .style_when(
-            move || disabled.get() && cell.is_none(),
-            |s| s.cursor(Cursor::Default),
-        )
+        .when(cell.is_none(), |v| {
+            v.disabled_style(|s| s.cursor(Cursor::Default))
+        })
         .when(!is_desktop(), |v| {
             let slop = match axis {
                 Axis::Horizontal => Edges {
