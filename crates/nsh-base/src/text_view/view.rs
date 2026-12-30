@@ -1623,10 +1623,23 @@ impl Cx {
         };
         let task = item.checked.is_some();
         let done = item.checked == Some(true);
+        // Before the content when a box, inside it (placed over the
+        // indent) when a bullet or a number.
+        // In a terminal the marker is text before the content, always.
+        let (before, inside) = if task || terminal {
+            (Some(marker), None)
+        } else {
+            (None, Some(marker))
+        };
         let content = view()
             .flex_col()
             .flex_1()
             .gap(px(if loose { BLOCK_GAP } else { ITEM_GAP }))
+            // The marker (a bullet or a number) sits inside the content
+            // without taking room: an item with nothing else is 0 tall and
+            // its marker would overlap the next item's. Hold one line for
+            // it, as an item with text has (#9171).
+            .when(inside.is_some(), |c| c.min_h(px(BODY_SIZE * BODY_LINE)))
             .when(done, |v| {
                 v.text_color(move || theme().muted_foreground)
                     .line_through()
@@ -1651,14 +1664,6 @@ impl Cx {
                     }
                 }
             });
-        // Before the content when a box, inside it (placed over the
-        // indent) when a bullet or a number.
-        // In a terminal the marker is text before the content, always.
-        let (before, inside) = if task || terminal {
-            (Some(marker), None)
-        } else {
-            (None, Some(marker))
-        };
         // Inside, it is the content's first child: a selection takes
         // the texts in tree order, and a marker comes before the
         // item's text and its nested lists, as it reads.

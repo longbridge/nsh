@@ -4509,6 +4509,41 @@ fn ordered_list_indent_expands_for_multi_digit_markers() {
 }
 
 #[test]
+fn an_empty_list_item_holds_a_line_for_its_marker() {
+    #[component]
+    fn EmptyMiddleItem() -> impl IntoElement {
+        view()
+            .overflow_hidden()
+            .w(px(360.0))
+            .h(px(600.0))
+            .child(text_view().markdown("1. one\n2.\n3. three"))
+    }
+
+    let mut config = EngineConfig::new(nsh_testing::windowed_root::<EmptyMiddleItem>());
+    config.environment.os = Os::MacOs;
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("text:three").unwrap();
+
+    let bounds =
+        |app: &mut Headless, selector: &str| app.screen().layout(selector).unwrap().unwrap().bounds;
+    let marker_y = |app: &mut Headless, selector: &str| f32::from(bounds(app, selector).origin.y);
+    let one_y = marker_y(&mut app, "text:1.");
+    let two_y = marker_y(&mut app, "text:2.");
+    let three_y = marker_y(&mut app, "text:3.");
+
+    assert!(
+        two_y - one_y >= 25.0,
+        "2. sits a line under 1.: {two_y} - {one_y}"
+    );
+    // The empty item holds its marker's line: before the fix it was 0
+    // tall and "3." started over its marker, one items' gap below it.
+    assert!(
+        three_y - two_y >= 25.0,
+        "3. starts a line under the empty item's marker: {three_y} - {two_y}"
+    );
+}
+
+#[test]
 fn streaming_ordered_list_widens_indent_when_crossing_ten_items() {
     use nsh_base::text_view::MarkdownOptions;
 
