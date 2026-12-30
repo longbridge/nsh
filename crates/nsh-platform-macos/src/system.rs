@@ -1151,7 +1151,9 @@ pub(crate) fn command(surface: &Rc<Surface>, id: NodeId, command: &Command) {
         Command::StatusBar(_)
         | Command::SetStatusBar(_)
         | Command::LayoutAnimation(_)
-        | Command::CancelPress => {}
+        | Command::CancelPress
+        // `SetJsResponder` ends them.
+        | Command::EndPresses => {}
         // The app's design tokens, for the platform's own controls: here
         // they are AppKit's (`NSAlert`, `NSMenu`), drawn in the system's
         // look, and the app's views already have the tokens resolved.
@@ -2236,8 +2238,7 @@ mod tests {
 
     /// A private pasteboard holding `bytes` as `kind`.
     fn board(kind: &str, bytes: &[u8]) -> objc2::rc::Retained<NSPasteboard> {
-        let board = NSPasteboard::pasteboardWithUniqueName();
-        board.clearContents();
+        let board = crate::test_appkit::pasteboard();
         board.setData_forType(Some(&NSData::with_bytes(bytes)), &NSString::from_str(kind));
         board
     }
@@ -2307,12 +2308,14 @@ mod tests {
 
     #[test]
     fn html_as_browsers_copy_it() {
+        let _appkit = crate::test_appkit::lock();
         let board = board("public.html", b"<p>a <b>b</b></p>");
         assert_eq!(pasted_html(&board).as_deref(), Some("<p>a <b>b</b></p>"));
     }
 
     #[test]
     fn web_archive_main_resource() {
+        let _appkit = crate::test_appkit::lock();
         let html = "<p>caf\u{e9} <b>b</b></p>";
         let main = NSDictionary::<NSString, AnyObject>::from_slices(
             &[
@@ -2344,6 +2347,7 @@ mod tests {
 
     #[test]
     fn rtf_as_html_with_inline_styles() {
+        let _appkit = crate::test_appkit::lock();
         let rtf = br"{\rtf1\ansi{\fonttbl\f0 Helvetica;}\f0 a \b bold\b0  \i it\i0\par}";
         let board = board("public.rtf", rtf);
         let html = pasted_html(&board).unwrap();
@@ -2354,15 +2358,16 @@ mod tests {
 
     #[test]
     fn no_formatted_content() {
+        let _appkit = crate::test_appkit::lock();
         let board = board("public.utf8-plain-text", b"plain");
         assert_eq!(pasted_html(&board), None);
     }
 
     #[test]
     fn pasted_falls_back_to_inline_image_when_file_url_is_unreadable() {
+        let _appkit = crate::test_appkit::lock();
         let board_of = |entries: &[(&str, &[u8])]| {
-            let board = NSPasteboard::pasteboardWithUniqueName();
-            board.clearContents();
+            let board = crate::test_appkit::pasteboard();
             let item = NSPasteboardItem::new();
             for (kind, bytes) in entries {
                 let _ = item.setData_forType(&NSData::with_bytes(bytes), &NSString::from_str(kind));
@@ -2413,8 +2418,8 @@ mod tests {
 
     #[test]
     fn pasteboard_types_include_custom_and_exclude_empty() {
-        let empty = NSPasteboard::pasteboardWithUniqueName();
-        empty.clearContents();
+        let _appkit = crate::test_appkit::lock();
+        let empty = crate::test_appkit::pasteboard();
         assert!(!has_pasted_types(&empty));
 
         let custom = board("com.example.custom-content", br#"{"text":"hi"}"#);

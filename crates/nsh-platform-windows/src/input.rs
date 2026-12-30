@@ -263,6 +263,10 @@ pub(crate) enum Cursor {
     Move,
     /// Not allowed.
     NotAllowed,
+    /// A magnifier with a plus.
+    ZoomIn,
+    /// A magnifier with a minus.
+    ZoomOut,
     /// Resize left and right.
     ResizeEw,
     /// Resize up and down.
@@ -1332,8 +1336,8 @@ pub(crate) fn css_cursor(cursor: nsh_core::Cursor) -> Option<Cursor> {
         C::Grab => Cursor::Hand,
         C::Grabbing => Cursor::Move,
         C::NotAllowed => Cursor::NotAllowed,
-        // Nor zoom cursors.
-        C::ZoomIn | C::ZoomOut => Cursor::Crosshair,
+        C::ZoomIn => Cursor::ZoomIn,
+        C::ZoomOut => Cursor::ZoomOut,
         // Nor single-arrow or barred resize cursors: each resize cursor
         // shows its axis's double arrow.
         C::ColResize | C::EwResize | C::EResize | C::WResize => Cursor::ResizeEw,
@@ -6148,6 +6152,8 @@ mod tests {
         assert_eq!(css_cursor(C::NwseResize), Some(Cursor::ResizeNwse));
         assert_eq!(css_cursor(C::NeswResize), Some(Cursor::ResizeNesw));
         assert_eq!(css_cursor(C::VerticalText), Some(Cursor::VerticalText));
+        assert_eq!(css_cursor(C::ZoomIn), Some(Cursor::ZoomIn));
+        assert_eq!(css_cursor(C::ZoomOut), Some(Cursor::ZoomOut));
     }
 
     #[test]

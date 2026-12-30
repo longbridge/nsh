@@ -10959,17 +10959,13 @@ mod fit_content {
 
 #[cfg(test)]
 mod selection_layer_tests {
-    use std::{
-        rc::Rc,
-        sync::{Arc, Mutex, MutexGuard},
-    };
+    use std::{rc::Rc, sync::Arc};
 
     use nsh_core::{
         AttributedText, Bounds, Color, MountBatch, MountItem, Point, Points, ROOT_ID,
         ResolvedTextStyle, Size, TextBackground, TextEngine, ViewKind, ViewStyle,
     };
     use nsh_engine::Environment;
-    use objc2::MainThreadMarker;
     use objc2_core_foundation::{CGPoint, CGRect, CGSize};
     use objc2_core_graphics::{
         CGBitmapContextCreate, CGBitmapContextGetBytesPerRow, CGBitmapContextGetData,
@@ -10979,15 +10975,10 @@ mod selection_layer_tests {
     use objc2_quartz_core::CALayer;
 
     use super::{CoreTextEngine, UNIT_RECT, is_below_in_host, raster, set_area_range};
-
-    fn lock_detached() -> MutexGuard<'static, ()> {
-        static LOCK: Mutex<()> = Mutex::new(());
-        LOCK.lock().unwrap_or_else(|e| e.into_inner())
-    }
+    use crate::test_appkit::lock as lock_detached;
 
     fn mounted_surface(width: f32, height: f32) -> Rc<crate::surface::Surface> {
-        // SAFETY: detached view hierarchy confined to the test thread.
-        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let mtm = crate::test_appkit::marker();
         let surface = crate::surface::Surface::detached_for_tests(mtm, Environment::default());
         surface.root.set_test_top_shown(true);
         let frame = CGRect::new(CGPoint::ZERO, CGSize::new(width as f64, height as f64));

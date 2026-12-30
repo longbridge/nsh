@@ -150,13 +150,18 @@ bundle otherwise. Several saves before you reload make one prompt with the lates
 form while you, or an agent, edit the code. A build error still shows the [error overlay](#the-error-overlay) at once, and
 the app keeps running the last build that worked.
 
+NSH builds once your files stop changing, so a branch switch, a formatter or an agent that writes many files makes one
+build rather than one per file. It waits for 200 ms without a change to TSX, assets and configuration, and for 1 second
+without any change when Rust code changed too; files that never stop changing are built after 2 and 10 seconds. What changes while the
+Rust code builds beside the running app is built once more when that build ends.
+
 Test sessions apply each build at once: `nsh test` runs its own, and a host `nsh test --attach` drives applies the build
 that waits before each step. The desktop hosts (macOS, Linux, Windows and the GPUI backend) ask first; iOS, Android, the web and the terminal
 host still apply each build as it comes.
 
 To have the desktop hosts apply each build as it comes too, run with `--auto-reload` (or set `NSH_AUTO_RELOAD=1`):
 `nsh run --auto-reload`, `nsh dev --auto-reload`. There is no prompt then, and a change to the app's Rust code restarts
-the app at once. It is off by default; use it for quick layout iteration, or as a way out when the prompt cannot be
+the app by itself. It is off by default; use it for quick layout iteration, or as a way out when the prompt cannot be
 reached.
 
 ## Rust edits
@@ -165,7 +170,7 @@ Rust is compiled: a change to an app's crate, or to a crate it depends on by pat
 that asks before reloading is connected, `nsh run` builds the new code while the running app stays open and usable, then
 the host shows the same **Update ready · Reload** prompt; reloading starts the app again with the new code. A build
 error is printed in the terminal and shown in the app, which keeps running; the next save that compiles offers the
-reload. Without such a host, `nsh run` restarts the app as soon as the code changed. The app's state starts afresh
+reload. Without such a host, `nsh run` restarts the app once the code stops changing. The app's state starts afresh
 after a restart; keep what must survive one in [storage](../modules/nsh.md#storage). In an app with TSX and Rust, TSX
 edits stay hot updates (below).
 
@@ -173,7 +178,8 @@ edits stay hot updates (below).
 
 TSX development builds keep one module per source file. When you save, NSH rebuilds, compares the modules with the last
 good build and sends a **patch** with only the modules that changed. The host applies it in place in well under a
-millisecond; from saving a file to seeing the change takes roughly 120 ms.
+millisecond; from saving a file to seeing the change takes roughly 300 ms, 200 ms of it
+waiting for the save's other files.
 
 What happens to your app:
 

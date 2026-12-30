@@ -1005,7 +1005,7 @@ reaches it and it would hold the first values (an image's pixels) for as long as
   (`place(|h| h.px_4())`) or gives it props or listeners makes a node of the nested view's own with them around them,
   which lays one node out through while the place styles none of its layout, as JS's holders. That node is a holder
   as JS's are (`Core::reconcile_wrapper`, `Components::fill_holders`): its styles stay on it, the rest goes to the
-  fill's one element (the same rule: not raw text, a list or another holder), combined with what
+  fill's one element (the same rule: not raw text or a list), combined with what
   the placing view gives that element as JS's side is (`Core::apply_target_attrs`, `Core::target_events`), and follows
   the fill's nodes as they are placed and released. So a component's `on_focus` / `on_blur` on its trigger hear the
   focus of a Rust app's element, which only the focused element gets, as they do a TSX app's. An overlay placed against
@@ -1020,7 +1020,16 @@ reaches it and it would hold the first values (an image's pixels) for as long as
   goes before that place's node is deleted. A view passes a slot it is given on to a nested component's slot by
   filling that one with the place (`.fill("corner", props.corner.place(|c| c))`): the deeper fill's part is what
   fills the passing view's slot (`FillPart::Filled`, also inside the place's region), resolved through it as deep as
-  it goes, and a change to the outer fill reaches the deeper slot (`Fill::forwarded`).
+  it goes, and a change to the outer fill reaches the deeper slot (`Fill::forwarded`). Passed on so, JS's holder, or the
+  node a place that gives it something makes, is in the deeper slot's holder. What each place on the way gives goes
+  through the holders to the one element in the innermost (`Core::slot_target_of`), so a press on a button passed
+  through a styled popover to the one it is built on opens it. The element keeps the holders whose part it takes
+  (`slots::Adopted`), innermost first: the deeper component's values win over those of the one passing the slot on,
+  which win over the app's; each one's ref is on the element, and all their listeners run, the deepest component's
+  first. A change in any of the holders moves the parts of all those around it (`Core::retarget_slot`). A holder whose
+  element JS takes away between two commits gets its part as the next one starts (`Core::settle_slots`), as mostly
+  another element is there by then or the holder goes too. A holder passed on stays its own component's slot while it is
+  empty (`Core::is_passed_to`), so that one hears when the app fills it again.
 - Rows: the JS face makes a `List` of the app's data and row renderer and hands it to the host as the slot of the
   `Items` prop. The view places it like a slot and sends its layout (`ListConfig`: estimated size, columns,
   direction, padding, gaps; its bound parts as `Patch::Layout`). Each item cell of that list gets the component's row
@@ -1445,7 +1454,9 @@ changes no state otherwise. `TimeField`'s `renderSegment` likewise gets a
 `TimeField` (`time_field.rs`) is `gpui-base`'s `SegmentEditor` over one
 transparent native text field, as `OtpInput`'s (its `diff` / `echoed`): what the field gains or loses goes to the
 selected segment, then the field holds the time again; a value the app sets is shown unless it is the user's change
-coming back.
+coming back. An edit the app refuses goes once it answered (`settle`): at once after a step or AM / PM, as in a
+`NumberInput`, and when the field is left or disabled after typing. A `DatePicker`'s time is a draft of its own, which
+the field keeps showing.
 
 `Sheet` wraps its two overlays in a dialog's modal root (`nsh_base::dialog()`, named by `accessibilityLabel`) with no
 platform animation, closing or swipe of its own, reaching under Android's status bar as the root view does, on every
