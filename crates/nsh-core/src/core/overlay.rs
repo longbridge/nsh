@@ -3139,6 +3139,69 @@ impl<M: TextEngine> Core<M> {
         self.emit_frames(key);
     }
 
+    /// How far the sticky views and rows around what overlay `key` is placed
+    /// against hold that from where it is laid out; `None` when none of them
+    /// can. Between two views, as the anchor's bounds take a side from each.
+    fn anchor_shift(
+        &self,
+        key: Key,
+        anchor: OverlayAnchor,
+        placement: Placement,
+    ) -> Option<Point<Points>> {
+        match anchor {
+            OverlayAnchor::Node(id) => self.held_by(key, 0, id),
+            OverlayAnchor::Content(id) => self.held_by(key, 0, self.content_anchor(id)),
+            OverlayAnchor::Beside { node, edges } => {
+                let n = self.held_by(key, 0, node);
+                if self.shown_bounds(edges).is_none() {
+                    return n;
+                }
+                let e = self.held_by(key, 1, edges);
+                if n.is_none() && e.is_none() {
+                    return None;
+                }
+                let (n, e) = (n.unwrap_or_default(), e.unwrap_or_default());
+                Some(if placement.is_horizontal() {
+                    point(e.x, n.y)
+                } else {
+                    point(n.x, e.y)
+                })
+            }
+            OverlayAnchor::None | OverlayAnchor::Point(_) | OverlayAnchor::Bounds(_) => None,
+        }
+    }
+
+    /// How far the sticky views and rows around view `id` hold it, for
+    /// overlay `key`, which keeps them in `slot`.
+    fn held_by(&self, key: Key, slot: usize, id: NodeId) -> Option<Point<Points>> {
+        let anchor = self.key(id).ok()?;
+        let pins = &mut self.overlay(key)?.anchor_pins.borrow_mut()[slot];
+        if pins.anchor != anchor || pins.epoch != self.pins_epoch {
+            pins.anchor = anchor;
+            pins.epoch = self.pins_epoch;
+            self.pin_ancestors(anchor, &mut pins.ancestors);
+        }
+        // Not in the benchmarks, which are release builds.
+        #[cfg(all(test, debug_assertions))]
+        {
+            let mut now = Vec::new();
+            self.pin_ancestors(anchor, &mut now);
+            assert_eq!(pins.ancestors, now, "the epoch missed a change");
+        }
+        (!pins.ancestors.is_empty()).then(|| self.pinned_shift(&pins.ancestors))
+    }
+
+    /// Checks that `pinning_scrolls` counts the scroll views with sticky
+    /// ranges.
+    #[cfg(all(test, debug_assertions))]
+    fn check_pinning_scrolls(&self) {
+        let pins = |node: &super::Node| {
+            (node.scroll.as_ref()).is_some_and(|scroll| !scroll.page_sticky.is_empty())
+        };
+        let count = self.nodes.iter().filter(|(_, node)| pins(node)).count();
+        assert_eq!(self.pinning_scrolls, count);
+    }
+
     /// Where overlay `key` of `frame` (as laid out in its root view) goes:
     /// against its anchor when it has one it can find. Reports a new
     /// placement to `onPosition`.
@@ -3162,32 +3225,6 @@ impl<M: TextEngine> Core<M> {
             .then(|| state.native_anchor.map(|anchor| anchor.bounds))
             .flatten();
         let resolved_anchor = self.resolved_anchor(key);
-        // `bounds` of view `anchor`, where the sticky views and rows around
-        // it hold it.
-        let held = |slot: usize, anchor: Key, bounds: Option<Bounds<Points>>| {
-            let mut bounds = bounds?;
-            let pins = &mut state.anchor_pins.borrow_mut()[slot];
-            if pins.anchor != anchor || pins.epoch != self.pins_epoch {
-                pins.anchor = anchor;
-                pins.epoch = self.pins_epoch;
-                self.pin_ancestors(anchor, &mut pins.ancestors);
-            }
-            // Not in the benchmarks, which are release builds.
-            #[cfg(all(test, debug_assertions))]
-            {
-                let mut now = Vec::new();
-                self.pin_ancestors(anchor, &mut now);
-                assert_eq!(pins.ancestors, now, "the epoch missed a change");
-            }
-            if !pins.ancestors.is_empty() {
-                self.shift_pinned_bounds(&mut bounds, &pins.ancestors);
-            }
-            Some(bounds)
-        };
-        let shown = |id, slot| {
-            let anchor = self.key(id).ok()?;
-            held(slot, anchor, self.shown_bounds(anchor))
-        };
         let anchor = match resolved_anchor {
             OverlayAnchor::None => None,
             // In a terminal the pointer is on a Cell, not a point: the
@@ -3206,20 +3243,31 @@ impl<M: TextEngine> Core<M> {
                 },
             }),
             OverlayAnchor::Bounds(bounds) => Some(bounds),
-            OverlayAnchor::Node(id) => shown(id, 0),
-            OverlayAnchor::Content(id) => self
-                .key(self.content_anchor(id))
-                .ok()
-                .and_then(|anchor| held(0, anchor, self.content_bounds(anchor))),
-            OverlayAnchor::Beside { node, edges } => match (shown(node, 0), shown(edges, 1)) {
-                (Some(n), Some(e)) => Some(if config.placement.is_horizontal() {
-                    rect(e.origin.x.0, n.origin.y.0, e.size.width.0, n.size.height.0)
-                } else {
-                    rect(n.origin.x.0, e.origin.y.0, n.size.width.0, e.size.height.0)
-                }),
-                (n, _) => n,
-            },
+            OverlayAnchor::Node(id) => self.shown_bounds(id),
+            OverlayAnchor::Content(id) => self.content_bounds(self.content_anchor(id)),
+            OverlayAnchor::Beside { node, edges } => {
+                match (self.shown_bounds(node), self.shown_bounds(edges)) {
+                    (Some(n), Some(e)) => Some(if config.placement.is_horizontal() {
+                        rect(e.origin.x.0, n.origin.y.0, e.size.width.0, n.size.height.0)
+                    } else {
+                        rect(n.origin.x.0, e.origin.y.0, n.size.width.0, e.size.height.0)
+                    }),
+                    (n, _) => n,
+                }
+            }
         };
+        #[cfg(all(test, debug_assertions))]
+        self.check_pinning_scrolls();
+        let shift = match anchor {
+            Some(_) if self.pinning_scrolls > 0 => {
+                self.anchor_shift(key, resolved_anchor, config.placement)
+            }
+            _ => None,
+        };
+        let anchor = anchor.map(|mut bounds| {
+            bounds.origin += shift.unwrap_or_default();
+            bounds
+        });
         let anchor = match resolved_anchor {
             OverlayAnchor::None => None,
             _ => anchor.or(last_anchor),
@@ -3418,12 +3466,7 @@ impl<M: TextEngine> Core<M> {
         let state = self.overlay_mut(key).expect("overlay");
         // Sticky ranges are updated after layout. Report the placement
         // against those ranges when the overlay is placed again.
-        let defer_position = during_layout
-            && state
-                .anchor_pins
-                .get_mut()
-                .iter()
-                .any(|pins| !pins.ancestors.is_empty());
+        let defer_position = during_layout && shift.is_some();
         if !defer_position && state.placed != Some((placed, bounds)) {
             state.placed = Some((placed, bounds));
             if listens {
@@ -3881,13 +3924,14 @@ impl<M: TextEngine> Core<M> {
         Some(at)
     }
 
-    /// The box around what view `key` draws in its root view, as large as
+    /// The box around what view `id` draws in its root view, as large as
     /// it shows there ([`Self::shown_bounds`]): around its
     /// children's frames, or its own while it has none (laid out ones only).
     /// Only along an axis its style leaves the size `auto` (a wrapper its
     /// parent stretches): along one it sets (a trigger 28 points tall with
     /// its label centered), its own box is what shows.
-    fn content_bounds(&self, key: Key) -> Option<Bounds<Points>> {
+    fn content_bounds(&self, id: NodeId) -> Option<Bounds<Points>> {
+        let key = self.key(id).ok()?;
         let (own, zoom) = self.shown(key)?;
         let mut out: Option<(f32, f32, f32, f32)> = None;
         let count = self.nodes[key as usize].children.len();

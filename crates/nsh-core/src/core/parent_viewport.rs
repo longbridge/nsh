@@ -579,12 +579,14 @@ impl<M: TextEngine> Core<M> {
                     pinned: r.pinned,
                 })
                 .collect();
-            self.nodes[view as usize]
-                .scroll
-                .as_mut()
+            let pins = usize::from(!all.is_empty());
+            let sent = &mut (self.nodes[view as usize].scroll.as_mut())
                 .expect("scroll")
-                .page_sticky = all;
-            self.pins_epoch += 1;
+                .page_sticky;
+            let pinned = usize::from(!sent.is_empty());
+            *sent = all;
+            self.pinning_scrolls = self.pinning_scrolls + pins - pinned;
+            self.pins_changed();
             self.mount.push(MountItem::StickyCells { id, cells });
         }
     }

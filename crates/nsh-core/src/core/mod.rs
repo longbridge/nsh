@@ -2411,12 +2411,20 @@ pub struct Core<M: TextEngine> {
     sticky_nodes: Vec<Key>,
     /// The scroll views their ranges were last sent to.
     sticky_scrollers: Vec<Key>,
-    /// Moves on when what holds a view in place may be others than before:
-    /// a view got a parent, a scroll view was sent other sticky ranges, or
-    /// a header item started or stopped being a root view of its own.
-    /// Overlays look up the sticky views around their anchors again then
-    /// ([`Core::pin_ancestors`]), and not for a layout or a scroll.
+    /// How many scroll views have sticky ranges
+    /// ([`ScrollState::page_sticky`]): while none has, no view is held in
+    /// place and overlays do not look for what holds their anchors.
+    pinning_scrolls: usize,
+    /// Moves on when what holds an overlay's anchor in place may be others
+    /// than before ([`Core::pins_changed`]): a view of `anchor_paths` left
+    /// its parent or became one of another kind, a scroll view was sent
+    /// other sticky ranges, or a header item started or stopped being a root
+    /// view of its own. Not for a view put in the tree: what is around an
+    /// anchor already in it stays the same.
     pins_epoch: u64,
+    /// The anchors whose sticky views were looked up in this `pins_epoch`,
+    /// and the views around them ([`Core::pin_ancestors`]).
+    anchor_paths: std::cell::RefCell<rustc_hash::FxHashSet<Key>>,
     /// What makes the views' bars when the app draws them with the
     /// built-in one ([`Core::set_builtin_scrollbars`]).
     builtin_scrollbars: Option<(crate::element::ScrollbarSource, crate::element::AnyValue)>,

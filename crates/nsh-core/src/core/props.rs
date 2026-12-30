@@ -2660,7 +2660,7 @@ impl<M: TextEngine> Core<M> {
                     if changes_boundary && !self.native_header() {
                         // A drawn header shares its screen's ancestors.
                         // A slot change can cross that boundary without layout.
-                        self.pins_epoch += 1;
+                        self.pins_changed();
                     }
                     if parent != NO_KEY {
                         self.mark(parent, dirty::SCREEN);

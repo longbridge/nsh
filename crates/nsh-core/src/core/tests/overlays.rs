@@ -2444,8 +2444,26 @@ fn an_open_overlay_keeps_no_stale_sticky_ancestors() {
         popup_below(&mut c, crate::overlay::OverlayAnchor::Node(TRIGGER));
         for _ in 0..60 {
             let view = VIEWS[random(5) as usize];
-            match random(5) {
-                0 | 1 => {
+            match random(6) {
+                // Taken out and put back, in one commit or two.
+                0 => {
+                    let child = if random(2) == 0 { TRIGGER } else { view };
+                    let parent = parents[&child];
+                    apply(&mut c, vec![Op::Remove { parent, child }]);
+                    if random(2) == 0 {
+                        c.commit();
+                    }
+                    let before = None;
+                    apply(
+                        &mut c,
+                        vec![Op::Insert {
+                            parent,
+                            child,
+                            before,
+                        }],
+                    );
+                }
+                1 | 2 => {
                     let child = if random(2) == 0 { TRIGGER } else { view };
                     let parent = [ROOT_ID, 2, 4, 20, 22, 24, 26, 28][random(8) as usize];
                     let mut around = Some(parent);
@@ -2466,7 +2484,7 @@ fn an_open_overlay_keeps_no_stale_sticky_ancestors() {
                         );
                     }
                 }
-                2 => {
+                3 => {
                     let position = ["sticky", "relative"][random(2) as usize];
                     let style = [
                         ("position", Str(position)),
@@ -2475,7 +2493,7 @@ fn an_open_overlay_keeps_no_stale_sticky_ancestors() {
                     ];
                     apply(&mut c, vec![style_op(view, &style)]);
                 }
-                3 => {
+                4 => {
                     let height = Number(40.0 + random(60) as f32);
                     apply(&mut c, vec![style_op(TRIGGER, &[("height", height)])]);
                 }
@@ -2924,56 +2942,87 @@ fn bench_scroll_beside_an_open_overlay() {
     }
 }
 
-/// What one layout costs with a popup open: of a view beside the list or the
-/// scroll view its trigger is in, and of what the popup shows.
+/// What a commit costs with a popup open that lays out a view beside the list
+/// or scroll view its trigger is in, lays out what the popup shows, puts a view
+/// in the page in place of another, or opens and closes the popup.
 ///
-/// `cargo test --release -p nsh-core --lib bench_lay_out_under_an_open_overlay
+/// `cargo test --release -p nsh-core --lib bench_commits_under_an_open_overlay
 /// -- --ignored --nocapture`
 #[test]
 #[ignore]
-fn bench_lay_out_under_an_open_overlay() {
+fn bench_commits_under_an_open_overlay() {
     use StyleValue::{Number, Str};
-    let lists = [
-        ("no overlay", &[0, 10][..], None),
-        ("outside the list", &[0, 10], Some(None)),
-        ("in a row of a list without sticky rows", &[], Some(Some(3))),
-        ("in a plain row", &[0, 10], Some(Some(3))),
-        ("in a sticky row", &[0, 10], Some(Some(0))),
+    let page = |position| {
+        let mut c = core();
+        add(
+            &mut c,
+            2,
+            Tag::Scroll,
+            ROOT_ID,
+            &[("height", Number(400.0))],
+        );
+        let heading = [
+            ("position", Str(position)),
+            ("top", Number(0.0)),
+            ("height", Number(40.0)),
+        ];
+        add(&mut c, 6, Tag::View, 2, &heading);
+        add(&mut c, 12, Tag::View, 2, &[("height", Number(2000.0))]);
+        popup_of_a_deep_trigger(&mut c, 6);
+        c
+    };
+    let cases = [
+        ("no overlay", popup_by_a_list(&[0, 10], None)),
+        ("in a page without sticky views", page("relative")),
+        ("outside the list", popup_by_a_list(&[0, 10], Some(None))),
+        (
+            "in a row of a list without sticky rows",
+            popup_by_a_list(&[], Some(Some(3))),
+        ),
+        ("in a plain row", popup_by_a_list(&[0, 10], Some(Some(3)))),
+        ("in a sticky row", popup_by_a_list(&[0, 10], Some(Some(0)))),
+        ("in a sticky view", page("sticky")),
     ];
-    let mut cases: Vec<_> = (lists.into_iter())
-        .map(|(name, sticky, row)| (name, popup_by_a_list(sticky, row), 100.0))
-        .collect();
-    let mut page = core();
-    add(
-        &mut page,
-        2,
-        Tag::Scroll,
-        ROOT_ID,
-        &[("height", Number(400.0))],
-    );
-    let heading = [
-        ("position", Str("sticky")),
-        ("top", Number(0.0)),
-        ("height", Number(40.0)),
-    ];
-    add(&mut page, 6, Tag::View, 2, &heading);
-    add(&mut page, 12, Tag::View, 2, &[("height", Number(2000.0))]);
-    popup_of_a_deep_trigger(&mut page, 6);
-    cases.push(("in a sticky view", page, 100.0));
-    for (name, mut c, y) in cases {
+    for (name, mut c) in cases {
         add(&mut c, 96, Tag::View, ROOT_ID, &[("height", Number(10.0))]);
-        c.set_scroll_offset(2, point(px(0.0), px(y)), u32::MAX);
+        c.set_scroll_offset(2, point(px(0.0), px(100.0)), u32::MAX);
         c.commit();
-        for (what, id) in [("the page", 96), ("the popup", 92)] {
-            if id == 92 && name == "no overlay" {
-                continue;
+        let lay_out = |c: &mut Core<FakeEngine>, id, i| {
+            let height = Number(10.0 + (i % 2) as f32);
+            apply(c, vec![style_op(id, &[("height", height)])]);
+            std::hint::black_box(c.commit());
+        };
+        bench_steps(&format!("{name}, layout"), &mut c, |c, i| lay_out(c, 96, i));
+        bench_steps(&format!("{name}, insert"), &mut c, |c, i| {
+            let (id, last) = (200_000 + i % 2 * 2, 200_002 - i % 2 * 2);
+            if c.key(last).is_ok() {
+                apply(c, vec![Op::Release { id: last }]);
             }
-            bench_steps(&format!("{name}, {what}"), &mut c, |c, i| {
-                let height = Number(10.0 + (i % 2) as f32);
-                apply(c, vec![style_op(id, &[("height", height)])]);
-                std::hint::black_box(c.commit());
-            });
+            add(c, id, Tag::View, ROOT_ID, &[("height", Number(10.0))]);
+            std::hint::black_box(c.commit());
+        });
+        if name == "no overlay" {
+            continue;
         }
+        bench_steps(&format!("{name}, popup layout"), &mut c, |c, i| {
+            lay_out(c, 92, i);
+        });
+        bench_steps(&format!("{name}, open or close"), &mut c, |c, i| {
+            let (parent, child) = (ROOT_ID, 90);
+            let before = None;
+            apply(
+                c,
+                vec![match i % 2 {
+                    0 => Op::Remove { parent, child },
+                    _ => Op::Insert {
+                        parent,
+                        child,
+                        before,
+                    },
+                }],
+            );
+            std::hint::black_box(c.commit());
+        });
     }
 }
 

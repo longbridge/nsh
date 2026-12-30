@@ -1173,21 +1173,26 @@ impl<M: TextEngine> Core<M> {
         self.measure_in_root(id).map(|(m, _)| m)
     }
 
-    /// The box view `key` takes up in its root view: from where
+    /// The box view `id` takes up in its root view: from where
     /// [`Self::measure`] places it, as large as the zoom of the scroll
     /// views around it shows it (`Measurement::frame` keeps the size it is
     /// laid out at). What is placed against the view goes by this.
-    pub(super) fn shown_bounds(&self, key: Key) -> Option<Bounds<Points>> {
-        self.shown(key).map(|(bounds, _)| bounds)
+    pub(super) fn shown_bounds(&self, id: NodeId) -> Option<Bounds<Points>> {
+        self.shown(self.key(id).ok()?).map(|(bounds, _)| bounds)
     }
 
     /// Collects the views and rows with published sticky ranges that can
-    /// hold `key` in its root view.
+    /// hold `key` in its root view, and notes the views on the way, `key`
+    /// too, in `anchor_paths`.
     pub(super) fn pin_ancestors(&self, mut key: Key, ancestors: &mut Vec<Key>) {
         ancestors.clear();
+        let mut paths = self.anchor_paths.borrow_mut();
         loop {
             let node = &self.nodes[key as usize];
-            if self.pin_range(key).is_some() {
+            paths.insert(key);
+            let may_stick = node.kind == Kind::Cell
+                || (node.rare.as_ref()).is_some_and(|rare| rare.sticky.is_some());
+            if may_stick && self.pin_range(key).is_some() {
                 ancestors.push(key);
             }
             if node.parent == NO_KEY || node.is_overlay() || self.own_root_view(key) {
@@ -1197,17 +1202,27 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
-    /// Moves `bounds` with the sticky views and rows around the anchor.
-    pub(super) fn shift_pinned_bounds(&self, bounds: &mut Bounds<Points>, ancestors: &[Key]) {
+    /// What holds an anchor in place may be others than before: overlays look
+    /// it up again.
+    pub(super) fn pins_changed(&mut self) {
+        self.pins_epoch += 1;
+        self.anchor_paths.get_mut().clear();
+    }
+
+    /// How far sticky views and rows `ancestors`, each around the one before,
+    /// move what is in the first of them in its root view.
+    pub(super) fn pinned_shift(&self, ancestors: &[Key]) -> Point<Points> {
+        let mut shift = Point::default();
         for &key in ancestors {
             if let Some((x, y)) = self.pin_shift(key)
                 && (x, y) != (0.0, 0.0)
             {
                 let scale = self.page_origin(key).scale;
-                bounds.origin.x += Points(x * scale);
-                bounds.origin.y += Points(y * scale);
+                shift.x += Points(x * scale);
+                shift.y += Points(y * scale);
             }
         }
+        shift
     }
 
     /// [`Self::shown_bounds`] of node `key`, with the scale it shows at.

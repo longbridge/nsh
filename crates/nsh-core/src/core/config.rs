@@ -111,7 +111,9 @@ impl<M: TextEngine> Core<M> {
             sticky_views: Vec::new(),
             sticky_nodes: Vec::new(),
             sticky_scrollers: Vec::new(),
+            pinning_scrolls: 0,
             pins_epoch: 0,
+            anchor_paths: Default::default(),
             builtin_scrollbars: None,
             scrollbars_pending: Vec::new(),
             watched_inputs: Vec::new(),
@@ -263,7 +265,7 @@ impl<M: TextEngine> Core<M> {
         if self.header_heights.replace((normal, large)) != (normal, large) {
             // Whether a screen's header slot is a root view of its own.
             self.nodes.invalidate_pages();
-            self.pins_epoch += 1;
+            self.pins_changed();
             self.needs_layout = true;
         }
     }

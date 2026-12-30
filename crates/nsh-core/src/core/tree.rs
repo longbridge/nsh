@@ -317,11 +317,11 @@ impl<M: TextEngine> Core<M> {
         self.dirty_overlay_listeners();
         self.rust_rows.remove(&old_id);
         self.group_readers_linked(old_key, false);
+        self.left_parent(old_key);
         self.nodes[old_key as usize].parent = NO_KEY;
 
         // Swap the slot in place in both logical and layout child vectors.
         self.cull_epoch += 1;
-        self.pins_epoch += 1;
         self.invalidate_column(parent);
         self.selected_texts_changed(parent);
         self.nodes[parent as usize].children[pos] = new_key;
@@ -569,7 +569,6 @@ impl<M: TextEngine> Core<M> {
             // where it goes (in a text, its block decides again).
             self.set_hidden_in_text(child, false);
         }
-        self.pins_epoch += 1;
         let node = &mut self.nodes[child as usize];
         node.parent = parent;
         if from != parent {
@@ -838,6 +837,14 @@ impl<M: TextEngine> Core<M> {
         self.unlink_inner(key, emit_remove, false, true)
     }
 
+    /// Node `key` leaves its parent, or becomes one of another kind: the
+    /// overlays whose anchor it is around look for what holds that again.
+    pub(super) fn left_parent(&mut self, key: Key) {
+        if self.anchor_paths.get_mut().contains(&key) {
+            self.pins_changed();
+        }
+    }
+
     pub(super) fn unlink_inner(
         &mut self,
         key: Key,
@@ -923,6 +930,7 @@ impl<M: TextEngine> Core<M> {
         }
         let was_inline = self.nodes[key as usize].inline;
         self.group_readers_linked(key, false);
+        self.left_parent(key);
         self.nodes[key as usize].parent = NO_KEY;
         if child_overlays > 0 {
             self.queue_subtree_overlays(key);
@@ -1255,6 +1263,7 @@ impl<M: TextEngine> Core<M> {
             self.release_relator(key);
         }
         if let Some(scroll) = node.scroll.as_ref() {
+            self.pinning_scrolls -= usize::from(!scroll.page_sticky.is_empty());
             if !scroll.dependents.is_empty() {
                 self.outer_released(&scroll.dependents);
             }
@@ -1299,15 +1308,20 @@ impl<M: TextEngine> Core<M> {
         }
         // Children are released by their own ops (the whole subtree became
         // unreachable in JS); orphan them so they never point at a dead key.
+        let mut around_anchor = false;
         for &c in &node.children {
             if let Some(child) = self.nodes.get_mut(c as usize)
                 && child.parent == key
             {
                 child.parent = NO_KEY;
+                around_anchor |= self.anchor_paths.get_mut().contains(&c);
                 if marked && child.positional.has(Positional::PLACEMENT) {
                     self.components.placement_roots.push(child.id);
                 }
             }
+        }
+        if around_anchor {
+            self.pins_changed();
         }
         if node.states & crate::tailwind::state::FOCUS_WITHIN != 0 {
             // The focus went with it, or is inside a child no longer in
