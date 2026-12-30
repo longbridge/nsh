@@ -573,11 +573,8 @@ fn content(dv: Dv, column: Column, rows: Memo<Vec<usize>>) -> impl IntoElement {
         .flex_1()
         .on_scroll(move |e: &ScrollEvent| scrolled.side_scrolled(side, e.offset.x));
     if let Some(side) = side {
-        let index = match side {
-            DiffSide::Old => 0,
-            DiffSide::New => 1,
-        };
-        el = el.element_ref(&dv.hscroll[index]);
+        el = el.element_ref(&dv.hscroll[side as usize]);
+        dv.hscroll_told.borrow_mut()[side as usize].clear();
     }
     // Another layout goes on where the text is scrolled. The unified text
     // and the old side are one scroll view, which keeps its place
