@@ -361,7 +361,7 @@ export class Values {
         if (i === length) return known;
       }
       const name = text(ptr, length);
-      if (length <= 32) {
+      if (length <= 32 && name.length === length) {
         if (names.size === 1024) names.clear();
         names.set(ptr, name);
       }
