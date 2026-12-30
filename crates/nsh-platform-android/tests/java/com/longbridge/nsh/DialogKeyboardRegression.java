@@ -173,8 +173,13 @@ public final class DialogKeyboardRegression extends Instrumentation {
             });
             return comes[0];
         }, "page, taken out: the keyboard did not come");
-        runOnMainSync(() -> window.getWindowInsetsController().hide(IME));
-        Thread.sleep(1200);
+        // As in `move`: the system may ignore a request.
+        boolean[] stays = {true};
+        for (int i = 0; i < 5 && stays[0]; i++) {
+            runOnMainSync(() -> window.getWindowInsetsController().hide(IME));
+            Thread.sleep(1200);
+            runOnMainSync(() -> stays[0] = window.getRootWindowInsets().isVisible(IME));
+        }
         runOnMainSync(() -> parent.addView(app));
         Thread.sleep(1200);
         runOnMainSync(() -> {
