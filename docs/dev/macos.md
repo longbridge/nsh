@@ -67,7 +67,7 @@ NSH_DELETED_TRACKING_CHECK_ONLY=1 cargo test -p nsh-platform-macos --features de
 NSH_STICKY_LOOKUP_CHECK_ONLY=1 cargo test -p nsh-platform-macos --features dev --test native -- --ignored
 # A nested horizontal scroll view keeps its bar on the visible part's bottom (tests/native/nested_indicator.rs):
 NSH_NESTED_INDICATOR_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored
-# A glide or a spring back that ends past content that shrank meanwhile goes back to its end (tests/native/shrunk_scroll.rs):
+# A glide, a spring back or fingers on content that shrinks meanwhile go on from its new end (tests/native/shrunk_scroll.rs):
 NSH_SHRUNK_SCROLL_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored
 # One app's tray removal leaves the tray another app took over (tests/native/tray_owner.rs):
 NSH_TRAY_OWNER_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored
