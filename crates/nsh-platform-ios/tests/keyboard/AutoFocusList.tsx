@@ -41,7 +41,7 @@ function App() {
                   <Input testID="field" autoFocus onFocus={() => focused.set(true)} style={{ height: 44 }} />
                 </View>
               ) : null}
-              <View style={{ height: 900 }} />
+              <View style={{ height: 1500 }} />
             </View>
           )
         }
