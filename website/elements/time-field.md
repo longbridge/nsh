@@ -70,6 +70,11 @@ The value is a time of day on a 24-hour clock, as an HTML `<input type="time">`'
 reports each edit with `onChange({ value })`; the app sets `value` to follow it. Left out, the field keeps its own
 time, from `defaultValue` at first (default `00:00`).
 
+An app that refuses an edit (a slot taken, a time between the quarter hours) leaves `value` as it is, and the field goes
+back to it: at once after a step or a press on AM / PM (with what was typed before it), and when the field is left (or
+disabled) after typing, as a time is typed a segment at a time. An app that takes an edit later, after a request, sets `value` first and puts it back if
+the request fails.
+
 `precision` is the smallest unit the field edits, `"minute"` (the default) or `"second"`. `hourCycle` is how it counts
 the hours: `"h23"` (the default) from 00 to 23, `"h12"` from 12 to 11 with an AM/PM segment after the numbers. The
 user's is `"h12"` where `localeSettings().hourCycle` is `"h11"` or `"h12"`, else `"h23"`
