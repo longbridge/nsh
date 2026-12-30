@@ -18969,8 +18969,32 @@ class Player {
       _id: link.node,
       _events: link.events,
       _props: view._props,
+      _view: view,
       getBoundingClientRect: () => view.getBoundingClientRect(),
     };
+  }
+
+  /** Whether press target `press` is still eligible to complete a press:
+   * connected, live, enabled, visible, and accepting pointer events along
+   * its ancestor chain (matching Linux `can_release_press`). */
+  canReleasePress(press) {
+    const dom = press?._view ?? press;
+    if (!dom || dom.isConnected === false) return false;
+    if (press._props?.disabled || dom.closest?.("[inert], .nsh-inert")) return false;
+    for (let v = dom; v && v !== this.root; v = v.parentElement ?? v.parentNode) {
+      if (v._removing || v._dying || v._removedFrom || v._leaving || v._popping) return false;
+      if (v.inert || v.hasAttribute?.("inert")) return false;
+      const p = v._props;
+      if (p?.disabled || p?.pointerEvents === "none") return false;
+      if (v !== dom && p?.pointerEvents === "box-only") return false;
+      if (v.hidden || v.classList?.contains("nsh-hidden") || v.classList?.contains("nsh-inert")
+          || (v._class && CLASSES.hidden.has(v._class))
+          || v.style?.visibility === "hidden" || v.style?.display === "none"
+          || v.style?.pointerEvents === "none") {
+        return false;
+      }
+    }
+    return true;
   }
 
   pressIn(p) {
@@ -18980,6 +19004,7 @@ class Player {
     const long = p.longPress ?? el;
     if (long._events.has("onLongPress")) {
       p.longTimer = setTimeout(() => {
+        if (!this.canReleasePress(long)) return;
         p.long = true;
         this.event(long._id, "onLongPress", this.pressPayload(p));
       }, long._props?.longPressDelay ?? 500);
@@ -19420,13 +19445,17 @@ class Player {
       }
       this.glide(p.scroll, glide[0], glide[1]);
     } else if (p.press) {
-      const rect = p.press.getBoundingClientRect();
-      // A release counts 8 points past the view's hit slop, which a press may have gone down in.
-      const slop = p.press._props?.hitSlop ?? [0, 0, 0, 0];
-      const z = slop.some((v) => v > 0) && p.press instanceof Element ? this.cssZoom(p.press) : 1;
-      const [top, right, bottom, left] = slop.map((v) => Math.max(0, v) * z + 8);
-      const inside = e.clientX >= rect.left - left && e.clientX <= rect.right + right && e.clientY >= rect.top - top && e.clientY <= rect.bottom + bottom;
-      this.pressOut(p, inside && !cancelled);
+      const canRelease = !cancelled && this.canReleasePress(p.press);
+      let inside = false;
+      if (canRelease) {
+        const rect = p.press.getBoundingClientRect();
+        // A release counts 8 points past the view's hit slop, which a press may have gone down in.
+        const slop = p.press._props?.hitSlop ?? [0, 0, 0, 0];
+        const z = slop.some((v) => v > 0) && p.press instanceof Element ? this.cssZoom(p.press) : 1;
+        const [top, right, bottom, left] = slop.map((v) => Math.max(0, v) * z + 8);
+        inside = e.clientX >= rect.left - left && e.clientX <= rect.right + right && e.clientY >= rect.top - top && e.clientY <= rect.bottom + bottom;
+      }
+      this.pressOut(p, inside);
     }
   }
 

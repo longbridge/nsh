@@ -16404,3 +16404,96 @@ test("reduced transparency promotes >=40% solid backdrop fills on style updates 
     for (const name of Object.keys(rules)) CLASSES.rules.delete(name);
   }
 });
+
+test("pointerUp suppresses onPress and onLongPress when target becomes disabled, hidden, inert, or detached mid-press", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  inPage(() => {
+    globalThis.document.elementFromPoint = () => null;
+    const { player, sent } = dialogPlayer(false);
+    player.editable = () => false;
+    CLASSES.hidden.add("nsh-test-hidden-cls");
+    try {
+      const makeView = (id, events, parent = player.root) => {
+        const classes = new Set();
+        return {
+          _id: id,
+          _events: new Set(events),
+          _props: {},
+          _tracked: 0,
+          _class: null,
+          isConnected: true,
+          parentElement: parent,
+          style: {},
+          classList: { contains: (c) => classes.has(c), add: (c) => classes.add(c), remove: (c) => classes.delete(c) },
+          getBoundingClientRect: () => ({ left: 100, top: 100, right: 200, bottom: 140 }),
+          closest: () => null,
+        };
+      };
+
+      const runCase = (mutate) => {
+        sent.length = 0;
+        const container = makeView(1, [], player.root);
+        const button = makeView(2, ["onPressIn", "onPressOut", "onPress", "onLongPress"], container);
+        player.viewOf = () => button;
+        player.ancestors = () => [button, container];
+        const e = { pointerId: 1, pointerType: "mouse", button: 0, buttons: 1, clientX: 150, clientY: 120, target: button };
+        player.pointerDown(e);
+        mutate(button, container);
+        t.mock.timers.tick(600);
+        player.pointerUp({ ...e, buttons: 0 }, false);
+        return sent.map(([name]) => name);
+      };
+
+      assert.deepEqual(runCase(() => {}), ["onPressIn", "onLongPress", "onPressOut"]);
+      // Short press completes normally, including with pointerEvents="box-none" on self or ancestor.
+      const runShort = (mutate) => {
+        sent.length = 0;
+        const container = makeView(1, [], player.root);
+        const button = makeView(2, ["onPressIn", "onPressOut", "onPress"], container);
+        player.viewOf = () => button;
+        player.ancestors = () => [button, container];
+        const e = { pointerId: 1, pointerType: "mouse", button: 0, buttons: 1, clientX: 150, clientY: 120, target: button };
+        player.pointerDown(e);
+        mutate(button, container);
+        player.pointerUp({ ...e, buttons: 0 }, false);
+        return sent.map(([name]) => name);
+      };
+
+      assert.deepEqual(runShort(() => {}), ["onPressIn", "onPressOut", "onPress"]);
+      assert.deepEqual(runShort((b, c) => { b._props.pointerEvents = "box-none"; c._props.pointerEvents = "box-none"; }), ["onPressIn", "onPressOut", "onPress"]);
+
+      // Any disabling, hiding, inerting, box-only ancestor, or detachment suppresses onPress and onLongPress, while still reporting onPressOut.
+      const suppressed = [
+        ["self disabled", (b) => { b._props.disabled = true; }],
+        ["ancestor disabled", (_b, c) => { c._props.disabled = true; }],
+        ["self nsh-hidden", (b) => { b.classList.add("nsh-hidden"); }],
+        ["ancestor style hidden class", (_b, c) => { c._class = "nsh-test-hidden-cls"; }],
+        ["ancestor visibility hidden", (_b, c) => { c.style.visibility = "hidden"; }],
+        ["self display none", (b) => { b.style.display = "none"; }],
+        ["self pointerEvents none", (b) => { b._props.pointerEvents = "none"; }],
+        ["ancestor pointerEvents box-only", (_b, c) => { c._props.pointerEvents = "box-only"; }],
+        ["ancestor inert", (_b, c) => { c.inert = true; }],
+        ["self detached", (b) => { b.isConnected = false; }],
+        ["ancestor removing", (_b, c) => { c._removing = true; }],
+      ];
+      for (const [label, mutate] of suppressed) {
+        assert.deepEqual(runShort(mutate), ["onPressIn", "onPressOut"], `short press: ${label}`);
+        assert.deepEqual(runCase(mutate), ["onPressIn", "onPressOut"], `long press: ${label}`);
+      }
+
+      // Link press checks its host view's live state as well.
+      sent.length = 0;
+      const textView = makeView(3, [], player.root);
+      const run = { _link: { node: 4, events: new Set(["onPressIn", "onPressOut", "onPress"]) } };
+      player.viewOf = () => textView;
+      player.ancestors = () => [textView];
+      const le = { pointerId: 2, pointerType: "mouse", button: 0, buttons: 1, clientX: 150, clientY: 120, target: run };
+      player.pointerDown(le);
+      textView._props = { disabled: true };
+      player.pointerUp({ ...le, buttons: 0 }, false);
+      assert.deepEqual(sent.map(([name]) => name), ["onPressIn", "onPressOut"]);
+    } finally {
+      CLASSES.hidden.delete("nsh-test-hidden-cls");
+    }
+  });
+});
