@@ -377,9 +377,8 @@ impl Columns {
 
     /// The widths shown: the bases, and while they leave room free, the
     /// columns that grow share it by their `grow`, each up to its `max`
-    /// (what one cannot take goes to the others). Shares are whole points,
-    /// the last column that grows taking what rounding leaves, so the
-    /// columns fill the room exactly.
+    /// (what one cannot take goes to the others). Round shares down to
+    /// whole points and give the remainder to the last columns with room.
     fn grow(&mut self) {
         self.widths.clone_from(&self.bases);
         let total: f64 = self
@@ -393,7 +392,7 @@ impl Columns {
         let mut growing: Vec<usize> = (0..self.specs.len())
             .filter(|&i| !self.specs[i].hidden && self.specs[i].grow > 0.0 && !self.settled[i])
             .collect();
-        while free >= 1.0 && !growing.is_empty() {
+        while free > 0.0 && !growing.is_empty() {
             let weight: f64 = growing.iter().map(|&i| self.specs[i].grow as f64).sum();
             // A column its share would take past its `max` takes up to it,
             // and the others share the rest.
@@ -404,20 +403,26 @@ impl Columns {
             if let Some(at) = capped {
                 let i = growing.remove(at);
                 let max = self.specs[i].max.max(self.specs[i].min);
-                free -= (max - self.widths[i]) as f64;
+                free -= max as f64 - self.widths[i] as f64;
                 self.widths[i] = max;
                 continue;
             }
-            let last = growing.len() - 1;
-            let mut given = 0.0;
-            for (k, &i) in growing.iter().enumerate() {
-                let share = if k == last {
-                    free - given
-                } else {
-                    (free * self.specs[i].grow as f64 / weight).floor()
-                };
+            let mut left = free;
+            for &i in &growing[..growing.len() - 1] {
+                let share = (free * self.specs[i].grow as f64 / weight).floor();
                 self.widths[i] += share as f32;
-                given += share;
+                left -= share;
+            }
+            // The last column's share fits, but the points left by rounding
+            // the others down may take it past its maximum.
+            for &i in growing.iter().rev() {
+                let width = self.widths[i] as f64;
+                let extra = left.min(self.specs[i].max as f64 - width);
+                self.widths[i] = (width + extra) as f32;
+                left -= extra;
+                if left <= 0.0 {
+                    break;
+                }
             }
             break;
         }
@@ -525,6 +530,31 @@ mod tests {
         ]);
         c.set_room(130.5);
         assert_eq!(c.widths(), [43.0, 43.0, 44.0]);
+    }
+
+    #[test]
+    fn rounding_cannot_grow_columns_past_their_max() {
+        let column = Spec {
+            max: 101.0,
+            ..growing(100.0, 1.0)
+        };
+        let mut c = Columns::new(vec![column; 3]);
+        c.set_room(302.0);
+        assert_eq!(c.widths(), [100.0, 101.0, 101.0]);
+        assert_eq!(c.total(), 302.0);
+
+        // A remainder can need more than two columns.
+        let mut c = Columns::new(vec![column; 4]);
+        c.set_room(403.0);
+        assert_eq!(c.widths(), [100.0, 101.0, 101.0, 101.0]);
+    }
+
+    #[test]
+    fn a_fractional_max_leaves_the_rest_for_other_growing_columns() {
+        let mut c = Columns::new(vec![growing(100.0, 3.0), growing(100.0, 1.0)]);
+        c.specs[0].max = 100.5;
+        c.set_room(201.0);
+        assert_eq!(c.widths(), [100.5, 100.5]);
     }
 
     #[test]

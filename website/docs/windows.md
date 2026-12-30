@@ -360,6 +360,8 @@ Different, or not supported:
   automatic wraps. Moving by paragraph still follows the line breaks in the text.
   In a non-password `Input` or an alert's text field, a screen reader can also ask which end of a selection
   holds the caret and whether the field has keyboard focus.
+  In an alert's text field, it can locate text under the pointer, read the visible part of a long value
+  and scroll a range into view without changing the selection.
 - **Input accessory views** and the **status bar** (no desktop equivalent).
 
 ## See also

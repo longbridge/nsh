@@ -1832,7 +1832,7 @@ pub enum Orientation {
 }
 
 impl Orientation {
-    fn bits(self) -> u8 {
+    pub(crate) fn bits(self) -> u8 {
         use crate::ModalConfig as M;
         match self {
             Orientation::Portrait => M::PORTRAIT,

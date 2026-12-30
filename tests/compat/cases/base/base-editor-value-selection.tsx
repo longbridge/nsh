@@ -8,15 +8,22 @@ import { Editor, type EditorRef } from "nsh/base";
 export default function BaseEditorValueSelection() {
   const value = signal("one\ntwo");
   const read = signal("none");
+  const primary = signal(0);
   let editor!: EditorRef;
   const select = (line: number, start: number, end: number) =>
     editor.setSelections([{ anchor: { line, column: start }, head: { line, column: end } }]);
   return (
     <View>
       <View style={{ height: 100 }}>
-        <Editor ref={r => (editor = r)} value={value()} style={{ flex: 1 }} />
+        <Editor
+          ref={r => (editor = r)}
+          value={value()}
+          onSelectionChange={({ selections }) => primary.set(selections[selections.length - 1].head.column)}
+          style={{ flex: 1 }}
+        />
       </View>
       <Text>{() => `Value selection: ${read()}`}</Text>
+      <Text>{() => `Primary column: ${primary()}`}</Text>
       <View testID="select" style={{ height: 20 }} onPress={() => select(1, 0, 3)} />
       <View testID="add-line" style={{ height: 20 }} onPress={() => value.set("zero\none\ntwo")} />
       <View
@@ -29,6 +36,11 @@ export default function BaseEditorValueSelection() {
       />
       <View testID="wide" style={{ height: 20 }} onPress={() => value.set("a中a")} />
       <View testID="next" style={{ height: 20 }} onPress={() => editor.run("selectNextOccurrence")} />
+      <View
+        testID="swap"
+        style={{ height: 20 }}
+        onPress={async () => editor.setSelections((await editor.selections()).reverse())}
+      />
       <View
         testID="read"
         style={{ height: 20 }}

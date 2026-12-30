@@ -73,6 +73,7 @@ use rustc_hash::FxHashMap;
 
 use crate::{
     decor::cg_color,
+    links::Stop,
     surface::{Next, Surface},
     view::{Container, NshView, ViewObj, ns_rect},
 };
@@ -225,6 +226,8 @@ struct FocusBefore {
     /// The input, Tab stop or web view; held weakly, as the app may remove
     /// it meanwhile.
     view: objc2::rc::Weak<ViewObj>,
+    /// Which of the stops of `view` had it: a link of its text is one.
+    stop: Stop,
     /// The page of `view`, a web view, had it rather than the view (a
     /// `focusable` web view is a stop itself).
     page: bool,
@@ -530,13 +533,15 @@ fn focused(root: &NshView) -> Option<FocusBefore> {
     let mut at = responder.clone();
     while &*at != root {
         if let Some(view) = NshView::from_ns(&at)
+            && let stop = crate::links::focused_stop(&view)
             && (view.kind() == ViewKind::Input
                 || view.kind() == ViewKind::WebView && view.state().props().focus_stop(true)
-                || crate::input::is_key_stop(&view))
+                || crate::links::takes(&view, stop))
         {
             let obj: &ViewObj = &view;
             return Some(FocusBefore {
                 view: objc2::rc::Weak::from(obj),
+                stop,
                 page: view.kind() == ViewKind::WebView && at != responder,
             });
         }
@@ -567,7 +572,7 @@ fn restore_focus(surface: &Rc<Surface>, scope: &NSView, before: Option<FocusBefo
     let at_root = crate::popup::focus_window(&window)
         .firstResponder()
         .is_none_or(|r| r.downcast_ref::<NSView>().is_none_or(|v| v == root.ns()));
-    if !at_root || view.ns().window().is_none() || !view.is_within(scope) {
+    if !at_root || crate::access::hosting(view.ns()).window().is_none() || !view.is_within(scope) {
         return;
     }
     if view.kind() == ViewKind::Input {
@@ -581,8 +586,8 @@ fn restore_focus(surface: &Rc<Surface>, scope: &NSView, before: Option<FocusBefo
         }
     } else if before.page {
         crate::native::focus_page(surface, &view, false);
-    } else if crate::input::is_key_stop(&view) {
-        crate::popup::make_first_responder(&window, Some(view.ns()));
+    } else if crate::links::takes(&view, before.stop) {
+        crate::links::move_to(&window, view.ns(), before.stop);
     }
 }
 

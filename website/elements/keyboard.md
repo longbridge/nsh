@@ -201,6 +201,8 @@ fn message_bar() -> impl IntoElement {
 
 The height is the part of the keyboard that overlaps the NSH surface. When the window itself shrinks for the keyboard
 (an Android activity that resizes), or when NSH is embedded in a view that ends above the keyboard, the height is 0.
+On Windows it is the docked touch keyboard's, followed from the first touch of a finger or a pen, and as the window moves
+or changes size under it; an undocked touch keyboard floats over the content, as on iPadOS, and the height stays 0.
 
 > [!NOTE]
 > To keep content above the keyboard, `env(keyboard-inset-height)` is the simpler form: it animates with the keyboard

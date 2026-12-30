@@ -24,6 +24,21 @@ headless process per opening and closing):
 
 As many Markdown paragraphs or TSX buttons take the same instructions as before (within 1%).
 
+RichEditor search offsets (`nsh-base` `rich_editor/extensions/search.rs`, 2026-12-30, Windows, dev profile,
+against `82edd0fc5`). Finding `a` in one paragraph of `"中 " + "a ".repeat(n)` counts UTF-16 units from the
+previous match instead of from the start of the paragraph. The timings cover `editor.run(query)` with the editor
+and `query = setSearchState({ search: "a" })` prepared in advance. Medians of four alternating pairs of
+`nsh test --trace` runs, five calls per size after one warm-up in each run.
+
+| Matches | Before | After |
+|---:|---:|---:|
+| 500 | 3.24 ms | 0.51 ms |
+| 1,000 | 11.61 ms | 1.06 ms |
+| 2,000 | 44.15 ms | 2.27 ms |
+
+With the same 2,000 matches in ASCII alone, 7.58 ms to 2.19 ms. The benchmark app mounted 95 items (90 ops,
+23 nodes) on both builds.
+
 DataTable plain text copies (`nsh-base` `data_table/data.rs`, 2026-12-29, Apple M5, against `eb705aec5`).
 Writing each number directly into the output buffer took the median commit for `copy()` on a selected
 column of 100,000 integers (0 through 99,999) from 19.28 ms to 14.87 ms. Both sent one clipboard command

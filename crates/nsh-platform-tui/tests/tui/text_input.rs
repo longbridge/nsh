@@ -972,3 +972,69 @@ fn escape_and_c_g_report_their_key_press_before_leaving_the_field() {
     draw_until(&mut view, &mut terminal, &rx, "key:Escape");
     assert!(!terminal.backend().cursor_visible(), "C-g still leaves");
 }
+
+#[test]
+fn killing_in_a_secure_field_deletes_text_without_writing_to_the_kill_ring() {
+    let code = nsh_bundler::compile_module(
+        "App.tsx",
+        r#"
+        import { mount, signal, View, Text } from "nsh";
+        import { Input } from "nsh/base";
+        const secret = signal(""), plain = signal("");
+        mount(() => <View>
+            <Input masked style={{ width: 160, height: 16 }}
+                onChange={({ value }) => secret.set(value)} />
+            <Input style={{ width: 160, height: 16 }}
+                onChange={({ value }) => plain.set(value)} />
+            <Text>secret:{JSON.stringify(secret())} plain:{JSON.stringify(plain())}</Text>
+        </View>);
+    "#,
+        &[],
+    )
+    .unwrap();
+    let (mut view, rx) = surface();
+    let mut terminal = Terminal::new(TestBackend::new(60, 8)).unwrap();
+    view.load(Bundle::source(code)).unwrap();
+    draw_until(&mut view, &mut terminal, &rx, "secret:\"\" plain:\"\"");
+
+    // Focus the secure field and kill via C-w, M-d, C-k, and C-u: each deletes
+    // text from the field without populating the shared kill ring.
+    view.handle(key("Tab"));
+    view.handle(Input::Paste("alpha beta gamma".into()));
+    draw_until(&mut view, &mut terminal, &rx, "secret:\"alpha beta gamma\"");
+
+    view.handle(modified("w", true, false, false));
+    draw_until(&mut view, &mut terminal, &rx, "secret:\"alpha beta \"");
+
+    view.handle(modified("a", true, false, false));
+    view.handle(modified("d", false, true, false));
+    draw_until(&mut view, &mut terminal, &rx, "secret:\" beta \"");
+
+    view.handle(modified("k", true, false, false));
+    draw_until(&mut view, &mut terminal, &rx, "secret:\"\"");
+
+    view.handle(Input::Paste("token".into()));
+    draw_until(&mut view, &mut terminal, &rx, "secret:\"token\"");
+    view.handle(modified("u", true, false, false));
+    draw_until(&mut view, &mut terminal, &rx, "secret:\"\"");
+
+    // Yanking in the plain field inserts nothing because the kill ring is still empty.
+    view.handle(key("Tab"));
+    view.handle(modified("y", true, false, false));
+    view.handle(key("X"));
+    draw_until(&mut view, &mut terminal, &rx, "plain:\"X\"");
+
+    // A kill in the plain field still populates the kill ring, and a subsequent
+    // kill in the secure field does not overwrite it.
+    view.handle(modified("u", true, false, false));
+    draw_until(&mut view, &mut terminal, &rx, "plain:\"\"");
+    view.handle(modified("Tab", false, false, true));
+    view.handle(Input::Paste("password".into()));
+    draw_until(&mut view, &mut terminal, &rx, "secret:\"password\"");
+    view.handle(modified("u", true, false, false));
+    draw_until(&mut view, &mut terminal, &rx, "secret:\"\"");
+
+    view.handle(key("Tab"));
+    view.handle(modified("y", true, false, false));
+    draw_until(&mut view, &mut terminal, &rx, "plain:\"X\"");
+}

@@ -48,6 +48,7 @@ mod image;
 mod input;
 mod keyboard;
 mod keymap;
+mod links;
 mod login_item;
 mod mount;
 mod native;
@@ -69,6 +70,8 @@ mod surface;
 #[cfg(feature = "dev")]
 mod synth;
 mod system;
+#[cfg(test)]
+mod test_appkit;
 mod text;
 mod text_input;
 mod transition;

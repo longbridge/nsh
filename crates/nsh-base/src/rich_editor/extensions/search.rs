@@ -285,54 +285,37 @@ fn expand(replace: &str, groups: &[Option<String>]) -> String {
     out
 }
 
-/// A run of adjacent text nodes in one textblock: its text and where each
-/// node's text starts in the document.
+/// Adjacent text nodes occupy consecutive UTF-16 positions even when
+/// marks split them. A non-text node starts a new run.
 #[derive(Default)]
 struct Run {
     text: String,
-    /// `(start in text in UTF-16 units, document position, length)`, per
-    /// text node.
-    nodes: Vec<(usize, usize, usize)>,
+    start: usize,
 }
 
 impl Run {
     fn push(&mut self, text: &str, doc: usize) {
-        let start = utf16_len(&self.text);
+        if self.text.is_empty() {
+            self.start = doc;
+        }
         self.text.push_str(text);
-        self.nodes.push((start, doc, utf16_len(text)));
-    }
-
-    /// The document position of `offset` in the text (UTF-16 units).
-    fn position(&self, offset: usize) -> usize {
-        for (start, doc, len) in &self.nodes {
-            if offset <= start + len {
-                return doc + offset.saturating_sub(*start);
-            }
-        }
-        match self.nodes.last() {
-            Some((start, doc, len)) => doc + (*len).min(offset.saturating_sub(*start)),
-            None => 0,
-        }
-    }
-
-    /// The byte offset in the text of the first char at or after document
-    /// position `pos`.
-    fn byte_at(&self, pos: usize) -> usize {
-        let mut units = 0;
-        for (i, c) in self.text.char_indices() {
-            if self.position(units) >= pos {
-                return i;
-            }
-            units += c.len_utf16();
-        }
-        self.text.len()
     }
 
     /// Its matches starting at or after document position `from`: the scan
     /// starts there, so a match starting before `from` does not hide one
     /// overlapping it.
     fn find(&self, regex: &Regex, query: &SearchQuery, from: usize, found: &mut Vec<SearchResult>) {
-        let mut at = self.byte_at(from);
+        // Round up a starting position inside a surrogate pair.
+        let mut pos = self.start;
+        let mut first = 0;
+        while pos < from {
+            let Some(c) = self.text[first..].chars().next() else {
+                return;
+            };
+            first += c.len_utf8();
+            pos += c.len_utf16();
+        }
+        let mut at = first;
         // Where the last match ended: an empty match right there is the
         // empty rest of that match, not one of its own.
         let mut last_end = None;
@@ -345,10 +328,14 @@ impl Run {
             let accepted = !(range.is_empty() && last_end == Some(range.start))
                 && (!query.whole_word || is_whole_word(&self.text, range.start, range.end));
             if accepted {
+                // Accepted matches never overlap. Count only the gap since
+                // the previous match and the text of this one.
+                let start = pos + utf16_len(&self.text[last_end.unwrap_or(first)..range.start]);
+                pos = start + utf16_len(m.as_str());
                 last_end = Some(range.end);
                 found.push(SearchResult {
-                    from: self.position(utf16_len(&self.text[..range.start])),
-                    to: self.position(utf16_len(&self.text[..range.end])),
+                    from: start,
+                    to: pos,
                     groups: captures
                         .iter()
                         .map(|g| g.map(|g| g.as_str().to_owned()))
@@ -1023,6 +1010,32 @@ mod tests {
         assert_eq!(found("lo"), vec![(4, 6), (8, 10)]);
         // Never across the boundary of two blocks.
         assert_eq!(found("olo"), Vec::new());
+    }
+
+    #[test]
+    fn utf16_positions_follow_matches_across_marks_and_restart_after_a_break() {
+        let doc = starter::schema()
+            .node_from_json(&json!({"type": "doc", "content": [
+                {"type": "paragraph", "content": [
+                    {"type": "text", "text": "😀中"},
+                    {"type": "text", "text": "a😀", "marks": [{"type": "bold"}]},
+                    {"type": "text", "text": "中a"},
+                    {"type": "hardBreak"},
+                    {"type": "text", "text": "中a"},
+                ]},
+            ]}))
+            .unwrap();
+        let ranges = |pattern, from, to| {
+            SearchQuery::new(pattern)
+                .regexp(true)
+                .find_all(&doc, from, to)
+                .into_iter()
+                .map(|m| (m.from, m.to))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ranges("中a", 2, 12), [(3, 5), (7, 9), (10, 12)]);
+        assert_eq!(ranges("😀|中a", 6, 11), [(7, 9)]);
+        assert_eq!(ranges("z?", 4, 8), [(4, 4), (5, 5), (7, 7), (8, 8)]);
     }
 
     #[test]

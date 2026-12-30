@@ -147,6 +147,11 @@ jobs:
       - name: Check macOS without optional features
         if: runner.os == 'macOS'
         run: cargo clippy -p nsh-macos-app --locked --no-default-features --features js -- -D warnings
+      # `cargo xtask dist` builds the release runners with `link-gates`, where
+      # shaders and GPU views go through nsh-engine's `shader_gates`: a method
+      # missing there compiles everywhere else and fails the release.
+      - name: Check the release runner
+        run: cargo check -p ${{ runner.os == 'macOS' && 'nsh-macos-app' || runner.os == 'Windows' && 'nsh-windows-app' || 'nsh-linux-app' }} --features link-gates --locked
       # nsh-platform-apple's C with the iOS SDK: iOS's clippy runs on Linux and
       # compiles no C.
       - name: Check the Apple backends' C for iOS

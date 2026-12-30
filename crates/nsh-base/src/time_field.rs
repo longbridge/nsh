@@ -21,6 +21,8 @@
 //!   `"HH:MM:SS"` (24-hour, whatever the field shows), or the field's own
 //!   from `defaultValue`. A value the app sets is shown unless it is the
 //!   user's change coming back (a key or more behind, as `OtpInput`'s).
+//!   Where the app refuses an edit the field goes back to `value`: at once
+//!   after a step or AM / PM, when it is left (or disabled) after typing.
 //! - **`min` and `max`** bound the time (both optional). A step that would
 //!   go past a bound lands on it, and a typed time is held to the range
 //!   when its segment completes (or the field is left). A `min` after
@@ -322,6 +324,50 @@ impl SegmentEditor {
         self.select_segment(*next)
     }
 
+    /// The bound a step by `delta` crosses when it would otherwise wrap
+    /// past the segment's end: e.g. stepping `23:30` up with `max = 23:45`
+    /// lands on `23:45` rather than wrapping to `00:30` and clamping to
+    /// `min`.
+    fn bound_crossed(&self, delta: i32) -> Option<NaiveTime> {
+        match self.segment {
+            TimeSegment::Hour => {
+                let raw = (self.time.hour() as i32).saturating_add(delta);
+                if delta > 0 && raw > 23 {
+                    self.max
+                } else if delta < 0 && raw < 0 {
+                    self.min
+                } else {
+                    None
+                }
+            }
+            TimeSegment::Minute => {
+                let raw = (self.time.minute() as i32).saturating_add(delta);
+                if delta > 0 && raw > 59 {
+                    self.max.filter(|max| self.time.hour() >= max.hour())
+                } else if delta < 0 && raw < 0 {
+                    self.min.filter(|min| self.time.hour() <= min.hour())
+                } else {
+                    None
+                }
+            }
+            TimeSegment::Second => {
+                let raw = (self.time.second() as i32).saturating_add(delta);
+                if delta > 0 && raw > 59 {
+                    self.max.filter(|max| {
+                        (self.time.hour(), self.time.minute()) >= (max.hour(), max.minute())
+                    })
+                } else if delta < 0 && raw < 0 {
+                    self.min.filter(|min| {
+                        (self.time.hour(), self.time.minute()) <= (min.hour(), min.minute())
+                    })
+                } else {
+                    None
+                }
+            }
+            TimeSegment::Period => None,
+        }
+    }
+
     /// Steps the selected segment by `delta`, wrapping within it; a step
     /// past a bound lands on it.
     ///
@@ -336,6 +382,12 @@ impl SegmentEditor {
             || (delta < 0 && self.min.is_some_and(|min| self.time <= min))
         {
             return false;
+        }
+        if let Some(bound) = self.bound_crossed(delta) {
+            let before = self.time;
+            self.time = bound;
+            self.hold();
+            return self.time != before;
         }
         let before = self.time;
         if self.segment == TimeSegment::Hour && self.hour_cycle == HourCycle::H12 {
@@ -547,8 +599,34 @@ pub(crate) fn field(
     // text is the correction's to set.
     let typing = stored(false);
     let echoes = stored(Vec::<String>::new());
+    // The edits so far, for `settle` to tell a later one.
+    let edits = stored(0_u32);
     let focused = signal(false);
     let field_ref = element_ref();
+    let time = computed(time);
+
+    // Shows the app's time again once it answered the last edit, where it
+    // refused it: as in a `NumberInput`, a step it refuses goes at once, and
+    // what was typed stays until the field is left (a time is typed a
+    // segment at a time, through times the app may not take).
+    let owner = Owner::current();
+    let settle = move || {
+        let last = edits.get();
+        owner.run(|| {
+            after_answer(move || {
+                // Edited since: that edit's to settle.
+                if edits.get() != last {
+                    return;
+                }
+                // The app may still set a refused time: no echo then.
+                echoes.with(Vec::clear);
+                let mut e = editor.get_untracked();
+                if e.set_time(time.get_untracked()) {
+                    editor.set(e);
+                }
+            });
+        });
+    };
 
     effect(move || {
         let (precision, cycle) = (config.precision.get(), config.hour_cycle.get());
@@ -556,7 +634,7 @@ pub(crate) fn field(
     });
     // A time the app sets shows unless it is the user's own coming back.
     effect(move || {
-        let t = time();
+        let t = time.get();
         untracked(|| {
             let key = t.to_string();
             if echoes.with(|e| echoed(e, &key)) {
@@ -604,6 +682,7 @@ pub(crate) fn field(
                 if focused.get() {
                     focused.set(false);
                     field_ref.blur();
+                    settle();
                 }
             });
         }
@@ -615,6 +694,9 @@ pub(crate) fn field(
         e.set_bounds(min, max);
         let did = f(&mut e);
         editor.set(e);
+        if did || e.pending_digit.is_some() {
+            edits.replace(edits.get().wrapping_add(1));
+        }
         if did {
             let key = e.time.to_string();
             echoes.with(|echoes| {
@@ -626,6 +708,18 @@ pub(crate) fn field(
             changed(e.time);
         }
     });
+    // For what is no typing (a step, AM / PM pressed): what the app refuses
+    // goes at once.
+    let step: Edit = {
+        let edit = edit.clone();
+        Rc::new(move |f| {
+            let before = edits.get();
+            edit(f);
+            if edits.get() != before {
+                settle();
+            }
+        })
+    };
 
     // What the user typed into the native field goes to the segment.
     let typed = {
@@ -684,14 +778,14 @@ pub(crate) fn field(
 
     // The keys while the field has the focus: bound again only when the
     // focus or `disabled` change, not on every edit.
-    let keys_edit = edit.clone();
+    let (keys_edit, keys_step) = (edit.clone(), step.clone());
     effect(move || {
         if !focused.get() || config.disabled.get() {
             return;
         }
-        let up = keys_edit.clone();
+        let up = keys_step.clone();
         bind_key("up", true, move || up(&|e| e.step(1)));
-        let down = keys_edit.clone();
+        let down = keys_step.clone();
         bind_key("down", true, move || down(&|e| e.step(-1)));
         let left = keys_edit.clone();
         bind_key("left", true, move || {
@@ -750,7 +844,8 @@ pub(crate) fn field(
         }
     });
 
-    // Leaving the field holds a half-typed time to the bounds.
+    // Leaving the field holds a half-typed time to the bounds, and drops
+    // what the app refused.
     let commit = edit.clone();
     let native = input()
         .element_ref(&field_ref)
@@ -801,6 +896,7 @@ pub(crate) fn field(
                 return;
             }
             commit(&SegmentEditor::hold);
+            settle();
         })
         .into_element();
 
@@ -808,7 +904,7 @@ pub(crate) fn field(
     // edit updates their texts, it makes no views.
     let list = computed(move || editor.with(|e| e.segments()));
     let segments = dynamic(move || {
-        let edit = edit.clone();
+        let (edit, step) = (edit.clone(), step.clone());
         let list = list.get();
         let mut out = Vec::with_capacity(list.len() * 2);
         for (ix, &segment) in list.iter().enumerate() {
@@ -829,6 +925,7 @@ pub(crate) fn field(
                 field_ref,
                 segment,
                 edit.clone(),
+                step.clone(),
             ));
         }
         out
@@ -857,6 +954,7 @@ fn segment_view(
     field_ref: ElementRef,
     segment: TimeSegment,
     edit: Edit,
+    step: Edit,
 ) -> AnyElement {
     // What the segment shows, apart from its state: a move between the
     // segments or the focus changes only `selected`, which draws nothing.
@@ -882,7 +980,7 @@ fn segment_view(
                 return;
             }
             if selected.get_untracked() && segment == TimeSegment::Period {
-                edit(&|e| {
+                step(&|e| {
                     let pm = e.value(TimeSegment::Period) == 0;
                     e.input_period(pm)
                 });
@@ -986,6 +1084,71 @@ mod tests {
         assert_eq!(e.time, t(0, 0, 0));
         e.step(-1);
         assert_eq!(e.time, t(23, 0, 0));
+    }
+
+    #[test]
+    fn bounded_steps_land_on_the_bound_instead_of_wrapping_past_it() {
+        for cycle in [HourCycle::H23, HourCycle::H12] {
+            // 23:30 + 1h with max = 23:45 lands on 23:45 instead of wrapping
+            // to 00:30 and clamping back to min = 09:00.
+            let mut up = SegmentEditor::new(t(23, 30, 0), TimePrecision::Minute, cycle);
+            up.set_bounds(Some(t(9, 0, 0)), Some(t(23, 45, 0)));
+            assert!(up.step(1));
+            assert_eq!(up.time, t(23, 45, 0));
+            assert!(!up.step(1));
+
+            // Single-sided max only: still lands on 23:45 instead of 00:30.
+            let mut max_only = SegmentEditor::new(t(23, 30, 0), TimePrecision::Minute, cycle);
+            max_only.set_bounds(None, Some(t(23, 45, 0)));
+            assert!(max_only.step(1));
+            assert_eq!(max_only.time, t(23, 45, 0));
+
+            // 00:30 - 1h with min = 00:15 lands on 00:15 instead of wrapping
+            // to 23:30 and clamping up to max = 17:00.
+            let mut down = SegmentEditor::new(t(0, 30, 0), TimePrecision::Minute, cycle);
+            down.set_bounds(Some(t(0, 15, 0)), Some(t(17, 0, 0)));
+            assert!(down.step(-1));
+            assert_eq!(down.time, t(0, 15, 0));
+            assert!(!down.step(-1));
+
+            // Single-sided min only: still lands on 00:15 instead of 23:30.
+            let mut min_only = SegmentEditor::new(t(0, 30, 0), TimePrecision::Minute, cycle);
+            min_only.set_bounds(Some(t(0, 15, 0)), None);
+            assert!(min_only.step(-1));
+            assert_eq!(min_only.time, t(0, 15, 0));
+        }
+
+        // Minute in the bound's edge hour lands on the bound instead of
+        // wrapping 59 minutes in the opposite direction.
+        let mut min_edge = SegmentEditor::new(t(9, 0, 30), TimePrecision::Second, HourCycle::H23);
+        min_edge.set_bounds(Some(t(9, 0, 0)), Some(t(17, 45, 0)));
+        min_edge.select_segment(TimeSegment::Minute);
+        assert!(min_edge.step(-1));
+        assert_eq!(min_edge.time, t(9, 0, 0));
+        assert!(!min_edge.step(-1));
+
+        let mut max_edge = SegmentEditor::new(t(17, 59, 10), TimePrecision::Second, HourCycle::H23);
+        max_edge.set_bounds(Some(t(9, 0, 0)), Some(t(17, 59, 30)));
+        max_edge.select_segment(TimeSegment::Minute);
+        assert!(max_edge.step(1));
+        assert_eq!(max_edge.time, t(17, 59, 30));
+        assert!(!max_edge.step(1));
+
+        // Away from the bound's edge hour, Minute still wraps within its hour.
+        let mut inner_hour =
+            SegmentEditor::new(t(10, 0, 30), TimePrecision::Second, HourCycle::H23);
+        inner_hour.set_bounds(Some(t(9, 0, 0)), Some(t(17, 59, 30)));
+        inner_hour.select_segment(TimeSegment::Minute);
+        assert!(inner_hour.step(-1));
+        assert_eq!(inner_hour.time, t(10, 59, 30));
+
+        // Sub-precision seconds on max do not cause a wrap back to 00.
+        let mut sub_precision =
+            SegmentEditor::new(t(17, 59, 0), TimePrecision::Minute, HourCycle::H23);
+        sub_precision.set_bounds(Some(t(9, 0, 0)), Some(t(17, 59, 30)));
+        sub_precision.select_segment(TimeSegment::Minute);
+        assert!(!sub_precision.step(1));
+        assert_eq!(sub_precision.time, t(17, 59, 0));
     }
 
     #[test]
