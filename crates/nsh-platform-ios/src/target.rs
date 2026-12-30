@@ -43,6 +43,8 @@ pub(crate) struct TargetIvars {
     /// reported since ([`EventTarget::with_mounter`]). While it holds
     /// anything, a turn of the main queue is on its way to run it.
     deferred: std::cell::RefCell<std::collections::VecDeque<Deferred>>,
+    /// Whether `deferred` holds anything: every report of UIKit asks.
+    waiting: std::cell::Cell<bool>,
     /// Scrolls the core asked for that each scroll view applied, reported
     /// with its offsets (`EngineControl::scroll`).
     scrolls_applied: std::cell::RefCell<rustc_hash::FxHashMap<NodeId, u32>>,
@@ -803,6 +805,7 @@ impl EventTarget {
             control,
             mounter,
             deferred: Default::default(),
+            waiting: Default::default(),
             scrolls_applied: Default::default(),
             scrolling_to: Default::default(),
             discrete_scroll: Default::default(),
@@ -1002,12 +1005,12 @@ impl EventTarget {
 
     /// Reports `event` of node `id`, after what waits for the mounter.
     pub(crate) fn dispatch(&self, id: NodeId, event: EventKind, payload: EventPayload) {
-        let mut deferred = self.ivars().deferred.borrow_mut();
-        if deferred.is_empty() {
-            drop(deferred);
-            self.ivars().control.dispatch_event(id, event, payload);
+        let ivars = self.ivars();
+        if ivars.waiting.get() {
+            let event = Deferred::Event(id, event, payload);
+            ivars.deferred.borrow_mut().push_back(event);
         } else {
-            deferred.push_back(Deferred::Event(id, event, payload));
+            ivars.control.dispatch_event(id, event, payload);
         }
     }
 
@@ -1317,10 +1320,10 @@ impl EventTarget {
         mtm: MainThreadMarker,
         f: impl FnOnce(&mut crate::mount::Mounter) + Send + 'static,
     ) {
-        if !self.run_deferred(mtm) {
-            return self.defer(mtm, Deferred::Call(Box::new(f)));
-        }
-        if let Ok(mut guard) = self.ivars().mounter.get(mtm).try_borrow_mut() {
+        let ivars = self.ivars();
+        if (!ivars.waiting.get() || self.run_deferred(mtm))
+            && let Ok(mut guard) = ivars.mounter.get(mtm).try_borrow_mut()
+        {
             if let Some(m) = guard.as_mut() {
                 f(m);
             }
@@ -1331,10 +1334,10 @@ impl EventTarget {
 
     /// Adds `item` to what waits for the mounter, run at the latest on the
     /// next turn of the main queue.
+    #[cold]
     fn defer(&self, mtm: MainThreadMarker, item: Deferred) {
-        let mut deferred = self.ivars().deferred.borrow_mut();
-        deferred.push_back(item);
-        if deferred.len() == 1 {
+        self.ivars().deferred.borrow_mut().push_back(item);
+        if !self.ivars().waiting.replace(true) {
             self.schedule_deferred(mtm);
         }
     }
@@ -1352,15 +1355,18 @@ impl EventTarget {
 
     /// Runs what waits for the mounter, in order; false while the mounter
     /// is busy. What these calls make UIKit report joins the end.
+    #[cold]
     fn run_deferred(&self, mtm: MainThreadMarker) -> bool {
         let ivars = self.ivars();
-        while !ivars.deferred.borrow().is_empty() {
+        while ivars.waiting.get() {
             let Ok(mut guard) = ivars.mounter.get(mtm).try_borrow_mut() else {
                 return false;
             };
-            let Some(item) = ivars.deferred.borrow_mut().pop_front() else {
-                break;
-            };
+            let mut deferred = ivars.deferred.borrow_mut();
+            let item = deferred.pop_front();
+            ivars.waiting.set(!deferred.is_empty());
+            drop(deferred);
+            let Some(item) = item else { break };
             match item {
                 Deferred::Call(f) => {
                     if let Some(m) = guard.as_mut() {
