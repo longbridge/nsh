@@ -28,6 +28,8 @@
 //! while any canvas draws so) and Metal work per layer, which a canvas
 //! redrawn now and then (a chart updated every few seconds) gains nothing
 //! from.
+//! The first canvas of the process to move there waits until those threads
+//! are ready ([`warm`]).
 //!
 //! A canvas drawn there again as a whole ([`CanvasState::may_flatten`]) may
 //! be kept as coverage and one color, and Core Graphics then draws one shape
@@ -65,6 +67,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 mod lines;
 mod offscreen;
 pub(crate) mod tiles;
+pub(crate) mod warm;
 
 pub(crate) use offscreen::render as render_offscreen;
 
