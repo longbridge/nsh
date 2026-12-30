@@ -151,6 +151,7 @@ impl<M: TextEngine> Core<M> {
             cx.cache = None;
             cx.baseline = None;
             cx.same_lines = None;
+            cx.whole = 0.0;
             cx.no_ahead = false;
             cx.laid_out = None;
             if let Some(p) = &mut cx.pretty {

@@ -1133,6 +1133,10 @@ Things that were found the hard way. Read the section of the area you change bef
   layouts of Gboard delete with `deleteSurroundingText`, and the input runs empty: with `setText`, the held Delete
   stopped at each 128 bytes and at the start of each textblock. Others send `KEYCODE_DEL`, which the engine takes, and
   the input still holds the text deleted: with `setText`, it stopped after one character.
+- **Android, handwriting gestures**: `Layout.getRangeForRect` (Android 14 and later) throws
+  `ArrayIndexOutOfBoundsException` for an area by the space that ends a right-to-left line after a left-to-right word.
+  `TextView` calls it for a stylus gesture (select, delete), inside the input method's call, so it would end the app:
+  `ClipEditText`'s input connection fails such a gesture instead (`tests/input-composition/run.py`).
 - **Android, multiline input `lineHeight`**: `EditText` does not take `lineHeight` on its own, and bare
   `setLineSpacing` / `setLineHeight` put all extra space below each line (no top half-leading, no space on the last
   line, and no shrinking below the font's height). Conversely, a single `LineHeightSpan` across the whole `Editable`
