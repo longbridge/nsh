@@ -119,8 +119,8 @@
   zooms when it changes, `bouncesZoom`, `zoomable`, `centerContent` (content smaller than the viewport is centered);
   ref `zoomTo({ scale, x, y, animated })` (content point `x`, `y` in the middle); `onScroll` reports `zoomScale` and the zoomed
   content size. A first `zoomScale` is a zoom command, and the platforms zoom only a view their behavior item made
-  zoomable: a scroll view made after layout (culled until then, such as a pager's page) sends its behavior with its
-  creation, before the commands of that round. iOS: the children live in a `NshZoomView` (`zoom.rs`) that UIKit scales
+  zoomable: what a view made after layout (culled until then, such as a pager's page) was made with goes out before a
+  command for it (`commit_round`). iOS: the children live in a `NshZoomView` (`zoom.rs`) that UIKit scales
   (`viewForZoomingInScrollView:`), its bounds the unzoomed content size, so the core's frames stay valid; when a zoom
   ends, texts and canvases are drawn again at the zoomed resolution and images that need no download decoded again at
   their zoomed size (`Mounter::sharpen_zoomed_images`; one from a file or the app only once it is in sight, after the

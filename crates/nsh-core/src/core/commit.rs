@@ -596,6 +596,15 @@ impl<M: TextEngine> Core<M> {
             if !self.nodes[key as usize].created && !self.uncull(key) {
                 continue;
             }
+            // Views made since this round's flush (here, or as they waited
+            // for their frames) have only marked what they were made with.
+            // It goes out before a command for them, as it does for the
+            // others: a platform builds a scroll view again for its axis,
+            // which loses a scroll applied before, zooms only within the
+            // limits it knows and focuses only what takes the focus.
+            if !self.queue.is_empty() {
+                self.flush_dirty();
+            }
             let node = &self.nodes[key as usize];
             if id != crate::ROOT_ID
                 && let Some(backend) = &self.window_backend
