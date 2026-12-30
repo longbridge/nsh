@@ -533,9 +533,7 @@ impl RustApp {
                     // Not what builds write, which is large.
                     let built = name == "target" && self.watched.contains(&dir)
                         || target.as_ref() == Some(&path);
-                    if !built
-                        && name != "node_modules"
-                        && !name.to_string_lossy().starts_with('.')
+                    if !built && name != "node_modules" && !name.to_string_lossy().starts_with('.')
                     {
                         dirs.push(path);
                     }
