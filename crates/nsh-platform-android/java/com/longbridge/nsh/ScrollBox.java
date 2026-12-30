@@ -287,8 +287,6 @@ final class ScrollBox extends FrameLayout implements Node {
             // Layout may clamp against a mixture of old and new pixel
             // sizes. Report only after restoring the logical offset.
             if (rescaling) return;
-            // Backdrop needs API 31; checking first keeps older systems from loading it.
-            if (Build.VERSION.SDK_INT >= 31) Backdrop.scrolled();
             if (stickyCells.length > 0) pinSticky();
             if (dispatching && touching && !dragging) {
                 dragging = true;
@@ -304,6 +302,9 @@ final class ScrollBox extends FrameLayout implements Node {
             postDelayed(settled, 120);
             if (x != ox || y != oy) for (NshScrollListener l : hostListeners) l.onScroll(x, y, x - ox, y - oy);
             if (y != oy && headerScrollListener != null) headerScrollListener.accept(y);
+            // Last: sticky cells and values that follow the offset have moved what is in them.
+            // Backdrop needs API 31; checking first keeps older systems from loading it.
+            if (Build.VERSION.SDK_INT >= 31) Backdrop.scrolled();
         });
         addView(scroller, 0, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
         // Built again after this view was placed (its axis changed): Box.place

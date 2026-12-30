@@ -7,7 +7,6 @@ import android.graphics.Rect;
 import android.graphics.RectF;
 import android.graphics.RenderNode;
 import android.view.View;
-import java.util.function.Consumer;
 
 /**
  * The part of a web view around what the window shows of it, in a layer that the window and the backdrops over the page
@@ -62,14 +61,14 @@ final class WebLayer {
         return from <= Math.max(0, start - more) && to >= Math.min(size, end + more) && to <= size;
     }
 
-    /** Draws {@code web} on the layer with {@code page}, and the layer on {@code canvas}, its display list's. */
-    void draw(Canvas canvas, View web, Consumer<Canvas> page) {
+    /** Draws the page of {@code web} on the layer, and the layer on {@code canvas}, its display list's. */
+    void draw(Canvas canvas, WebBox.Page web) {
         // The canvas is moved by how far the page is scrolled, the layer lies still in the view.
         int x = web.getScrollX(), y = web.getScrollY();
         Canvas own = node.beginRecording();
         own.translate(-part.left - x, -part.top - y);
         try {
-            page.accept(own);
+            web.drawPage(own);
         } finally {
             node.endRecording();
         }

@@ -111,6 +111,9 @@ public final class WebBackdropRegression extends Instrumentation {
             onMain(host::finish);
             waitForIdleSync();
             longPage(intent, HostActivity::makeShared);
+            onMain(host::finish);
+            waitForIdleSync();
+            longPage(intent, HostActivity::makeSticky);
             result.putString("stream",
                     "WebBackdropRegression: PASS (pixels, blur, shared layer lifetime, long pages)\n");
         } catch (Throwable error) {
@@ -144,6 +147,7 @@ public final class WebBackdropRegression extends Instrumentation {
         }
         glide(0);
         assertRows(0);
+        glide(most);
     }
 
     /** The long page, scrolled to {@code at}, is painted there and comes to rest. */
@@ -357,7 +361,8 @@ public final class WebBackdropRegression extends Instrumentation {
 
         /** Whether the page's layer holds what the window shows of the page. */
         boolean layerHoldsWindow() {
-            float top = scroller.hostScrollY() / scale, bottom = top + scroller.getHeight() / scale;
+            float top = (scroller.hostScrollY() - box.getTranslationY()) / scale;
+            float bottom = top + scroller.getHeight() / scale;
             Rect part = box.captureLayer().part;
             return part.top <= top && part.bottom >= Math.min(bottom, web.getHeight());
         }
@@ -383,6 +388,13 @@ public final class WebBackdropRegression extends Instrumentation {
             frame.bottom = height;
             Box.place(box);
             shared.follow(new ValueAnimator(), true, width, height);
+        }
+
+        /** Sticky: it stays where it is in the window until half of its length is scrolled. */
+        void makeSticky() {
+            owner.mounter().views.put(4, box);
+            float half = box.getHeight() / 2f;
+            scroller.setSticky(new int[] {4}, new float[] {0}, new float[] {half}, new boolean[] {false});
         }
 
         /** Rows striped on the left half, each of a color of its own on the right. */

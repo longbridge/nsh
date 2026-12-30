@@ -286,7 +286,12 @@ final class WebBox extends WidgetBox {
         public void draw(Canvas canvas) {
             WebLayer layer = box == null ? null : box.layer;
             if (layer == null || !canvas.isHardwareAccelerated()) super.draw(canvas);
-            else layer.draw(canvas, this, super::draw);
+            else layer.draw(canvas, this);
+        }
+
+        /** The page itself, on the canvas of its layer. */
+        void drawPage(Canvas canvas) {
+            super.draw(canvas);
         }
     }
 
