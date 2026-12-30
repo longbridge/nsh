@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Checks on a device that videos and sounds are redirected only where `capabilities.network` reaches.
 
-Packages the app and serves it a silent MP3 under two names of the same server, of which `nsh.json` grants `127.0.0.1`
-and `/granted` of `localhost`. Fails when `localhost` is asked for anything else, or a source does not go as expected.
+Packages the app and serves it a silent MP3 under three names of the same server, of which `nsh.json` grants
+`127.0.0.1`, `0.0.0.0` and `/granted` of `localhost`. Fails when `localhost` is asked for anything else, or a source
+does not go as expected.
 
 `ANDROID_SERIAL` selects the device, `NSH` the CLI (`nsh` by default), `APK` an app packaged before.
 """
@@ -53,6 +54,13 @@ EXPECTED = {
     "video/once": "played",
     # The player follows it.
     "video/same-host": "sought in 60",
+    # To another host that is granted, which the player gets unasked.
+    "video/to-host": "sought in 60",
+    "video/to-host-twice": "sought in 60",
+    "video/to-host-refused": REFUSED,
+    "video/to-once": "played",
+    # Through another host, which redirects back to where a cookie then lets it in.
+    "video/there-and-back": "sought in 60",
     # On a host that is granted in part, where NSH asks first.
     "video/granted-direct": "sought in 60",
     "video/granted-cookie": "sought in 60",
@@ -73,7 +81,7 @@ for kind in ("audio", "video"):
     EXPECTED[f"{kind}/late-refused"] = r"media error .*|redirect to http://localhost:8787/refused-late is not granted"
 
 # Loaded with the requests of the player alone: a file that stays on its host.
-UNPROBED = ("/audio/direct", "/video/direct", "/video/once", "/video/same-host", "/video/sound.mp3")
+UNPROBED = ("/audio/direct", "/video/direct", "/video/once", "/video/same-host", "/video/sound.mp3", "/host.mp3", "/host/once")
 
 reports = {}
 refused = []
@@ -129,6 +137,15 @@ class Media(http.server.BaseHTTPRequestHandler):
             self.redirect(f"http://localhost:{PORT}/granted/{to}")
         elif name == "same-host":
             self.redirect("sound.mp3")
+        elif name in ("to-host", "to-once", "to-host-twice", "to-host-refused"):
+            to = {"to-host": "host.mp3", "to-once": "host/once", "to-host-twice": "twice", "to-host-refused": "to-refused"}
+            self.redirect(f"http://0.0.0.0:{PORT}/{to[name]}")
+        elif name == "twice":
+            self.redirect(f"http://127.0.0.1:{PORT}/video/sound.mp3")
+        elif name == "there-and-back" and "seen=1" not in self.headers.get("Cookie", ""):
+            self.redirect(f"http://localhost:{PORT}/granted/back", cookie=True)
+        elif name == "back":
+            self.redirect(f"http://127.0.0.1:{PORT}/video/there-and-back")
         elif name == "cookie":
             self.redirect("needs-cookie", cookie=True)
         elif (name == "once" and not first) or (name == "needs-cookie" and "seen=1" not in self.headers.get("Cookie", "")):

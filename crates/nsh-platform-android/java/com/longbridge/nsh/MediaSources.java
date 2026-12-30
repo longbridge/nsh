@@ -23,8 +23,8 @@ import java.util.function.Consumer;
  * it reaches. {@link MediaPlayer} follows redirects itself and tells nobody, so:
  *
  * <ul>
- *   <li>The player gets a file at once, told not to leave its host. If it fails, the redirects are followed here, each
- *       checked as an image's are, and a new player gets the URL they end at.
+ *   <li>The player gets a file at once, told not to leave its host. If it fails, a redirect is followed here, checked
+ *       as an image's are, and a new player gets the URL it leads to the same way.
  *   <li>A playlist (HLS), whose segments may be on any host, and a file on a host that is granted in part only, have
  *       their redirects followed here before the player gets them.
  * </ul>
@@ -55,8 +55,13 @@ final class MediaSources {
     private final String uri;
     /** Whether the redirects of {@link #uri} are checked. */
     private final boolean checked;
-    /** Where they end, once followed. */
+    /** Where they led so far, once followed. */
     private String target;
+    private int hops;
+    /** Whether {@link #target} is known to redirect no further, */
+    private boolean ended;
+    /** and its server answered with the media. */
+    private boolean answered;
     private boolean following;
     private volatile boolean cancelled;
     /** The request that is running. */
@@ -85,14 +90,16 @@ final class MediaSources {
 
     /**
      * The player failed with {@code message} before it was prepared: whether that may be a redirect it was told not to
-     * follow. Then {@code again} runs once the redirects are followed, to {@link #prepare} a new player, or
+     * follow. Then {@code again} runs once that is followed, to {@link #prepare} a new player, or
      * {@code failed} hears why not.
      */
     boolean redirected(String message, Runnable again, Consumer<String> failed) {
         if (following) return true; // A player can repeat its error.
-        if (!checked || target != null) return false;
+        if (!checked || ended) return false;
+        String from = target == null ? uri : target;
         follow(end -> {
-            if (end.equals(uri)) {
+            // The same URL may play now: a cookie the player was given can have ended the redirects.
+            if (end.equals(from) && !answered) {
                 failed.accept(message);
                 return;
             }
@@ -127,15 +134,16 @@ final class MediaSources {
         }
     }
 
-    /** Follows the redirects on a thread of their own; {@code found} hears where they end, or {@code failed} why not. */
+    /** Follows the redirects on a thread of their own; {@code found} hears where they led, or {@code failed} why not. */
     private void follow(Consumer<String> found, Consumer<String> failed) {
         following = true;
+        String from = target == null ? uri : target;
         long own = Native.retain(handle);
         POOL.execute(() -> {
             String end = null;
             String error = null;
             try {
-                end = resolve(own);
+                end = resolve(own, from);
             } catch (IOException | RuntimeException e) {
                 error = String.valueOf(e.getMessage());
             } finally {
@@ -153,26 +161,35 @@ final class MediaSources {
     }
 
     /**
-     * Follows the redirects of the source; throws for one the app is not granted, which is not requested. A server that
-     * does not answer here is left to the player, which plays it or says what is wrong: only its redirects are refused.
+     * Follows the redirects of {@code from}, to their end or to a host that is granted; throws for one the app is not
+     * granted, which is not requested. A server that does not answer here is left to the player, which plays it or says
+     * what is wrong: only its redirects are refused.
      */
-    private String resolve(long handle) throws IOException {
+    private String resolve(long handle, String from) throws IOException {
         keepCookies();
-        String url = uri;
-        for (int hops = 0; ; hops++) {
+        String url = from;
+        while (true) {
             HttpURLConnection c = ask(url);
-            if (c == null) return url;
+            if (c == null) {
+                ended = true;
+                return url;
+            }
             String location;
             try {
-                if (!redirects(c.getResponseCode())) return url;
+                if (!redirects(c.getResponseCode())) {
+                    ended = answered = true;
+                    return url;
+                }
                 location = c.getHeaderField("Location");
             } finally {
                 finish(c);
             }
-            if (location == null || hops >= MAX_REDIRECTS) throw new IOException("redirect from " + url);
+            if (location == null || hops++ >= MAX_REDIRECTS) throw new IOException("redirect from " + url);
             String next = Native.mediaRedirect(handle, url, location);
             if (next == null) throw new IOException("redirect to " + location + " is not granted");
             url = next;
+            // Not asked here, as it may answer only once. If it redirects again the player fails, and this goes on.
+            if (!playlist(uri) && Native.grantsHost(handle, url)) return url;
         }
     }
 

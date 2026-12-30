@@ -1381,12 +1381,15 @@ fn grants_host(access: &nsh_core::access::Access, url: &str) -> bool {
         return false;
     };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    if authority.contains('\\') {
+        return false;
+    }
     let at = authority.rsplit_once('@').map_or(authority, |(_, at)| at);
     let host = match at.find(']') {
         Some(end) => &at[..=end],
         None => at.split(':').next().unwrap_or(at),
     };
-    if host.is_empty() || host.contains(['\\', '%']) {
+    if host.is_empty() || host.contains('%') {
         return false;
     }
     let grants = |capabilities: &nsh_core::access::Capabilities| {

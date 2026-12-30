@@ -9,6 +9,11 @@ const videos = [
   ...files,
   "once",
   "same-host",
+  "to-host",
+  "to-host-twice",
+  "to-host-refused",
+  "to-once",
+  "there-and-back",
   "granted-direct",
   "granted-to-refused",
   // Servers that refuse the requests NSH makes first, or do not answer them.
@@ -41,7 +46,7 @@ function follow(name: string, seek: (time: number) => void, next?: () => void) {
       if (name.includes("m3u8")) {
         // Into the second segment.
         if (time > 5) report("played");
-      } else if (name.endsWith("/once")) {
+      } else if (name.endsWith("once")) {
         if (time > 0) report("played");
       } else if (sought && time > 40) report(`sought in ${Math.round(duration)}`);
       else if (!sought && time > 0) {

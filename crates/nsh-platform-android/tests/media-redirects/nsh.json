@@ -4,7 +4,7 @@
   "capabilities": {
     "audio": true,
     "network": {
-      "hosts": ["127.0.0.1"],
+      "hosts": ["127.0.0.1", "0.0.0.0"],
       "http": [{ "host": "localhost", "pathPrefix": "/granted" }]
     }
   },
