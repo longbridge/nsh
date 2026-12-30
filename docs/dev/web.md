@@ -1596,7 +1596,13 @@ again, and Return and Space press it as they press a view (`focusedLinkPress`). 
 (`LINK_SELECTOR`): a plain click presses the link through its text (`linkPress`), a click with a modifier key or the
 middle button is the browser's alone; its context menu is the browser's unless its text listens for `onContextMenu` or
 the text is inside a `ContextMenu`'s trigger, as for a `Link`.
-`text-browser.test.mjs` checks that the `a` sits where the span would.
+A link's elements stay in the page as its text is drawn again (`textLinks`): in place when the runs with links hold the
+same characters (`updateRuns`), else moved into the new runs (`replaceRuns`). The browser looks once for what a press
+lands on, then sends it `pointerover`, where a `hover:` style draws the text again, and `pointerdown`: with no mouse
+move before the press (a link that scrolled under a resting mouse), an element that left the page in between would lose
+it.
+`text-browser.test.mjs` checks that the `a` sits where the span would, `click-browser.test.mjs` that such a press
+reaches the link.
 
 **The page's head.** `nsh/web` is a native module like the platform modules (`nsh_core::js::NATIVE_MODULES`): the
 QuickJS hosts serve `nsh-js`'s `web_page.rs` (`Head` renders nothing), the browser runtime its
