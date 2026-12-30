@@ -1334,6 +1334,7 @@ impl Mounter {
             preview_anim_updated = self.apply_animations(AnimSource::Batch);
         }
         self.lay_out_untransformed();
+        self.shaders.moved();
         let finished_flushed = self.report_finished();
         if previews.as_ref().is_none_or(|p| !p.has_live()) {
             self.clear_preview_anim_tracking();
@@ -8274,7 +8275,7 @@ impl Mounter {
         self.pin_sticky(id);
         // Shader and GPU views scrolled back into sight render what fell
         // due.
-        self.shaders.revisit();
+        self.shaders.scrolled();
         self.gpu.reveal();
         if self.shaders.pictured()
             && let Some(s) = self.views.get(id as usize)
@@ -8586,6 +8587,7 @@ impl Mounter {
             self.anim_scratch_views.clear();
         }
         self.lay_out_untransformed();
+        self.shaders.moved();
         if backdrop_dirty && let Some((id, previous)) = self.animated_backdrop {
             self.follow_animated_background(id, previous);
         }

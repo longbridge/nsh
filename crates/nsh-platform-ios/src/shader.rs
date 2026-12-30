@@ -77,6 +77,23 @@ pub(crate) const SHADER_Z: CGFloat = -1024.0 + 0.75;
 /// Above every child: the frames of an effect show instead of them.
 const OVER: CGFloat = 1.0e6;
 
+/// How often the link looks whether a shader out of sight is back, while no
+/// other wants a frame, in Hz: what NSH moves wakes it at once
+/// ([`Shaders::moved`]), so this is for what UIKit or the host app moves.
+const LOOK_HZ: f32 = 4.0;
+
+/// The ticks at the screen's rate after a shader comes, or a page is about to
+/// show, before the link slows to [`LOOK_HZ`]: UIKit puts a page in the
+/// window, and moves it, some frames after saying so. As long as a push or a
+/// pop takes, at 120 Hz.
+const ARRIVING_TICKS: u8 = 72;
+
+/// Whether the link only looks for shaders out of sight, `ticks` of
+/// [`ARRIVING_TICKS`] being left.
+fn only_looks(in_sight: bool, ticks: u8) -> bool {
+    !in_sight && ticks == 0
+}
+
 /// The shader views of one surface and the GPU device they render with.
 pub(crate) struct Shaders {
     /// Set once the device opened, the first time a shader is mounted
@@ -93,6 +110,10 @@ pub(crate) struct Shaders {
     /// before their views go ([`Shaders::hold`]).
     held: Vec<Held>,
     link: Link,
+    /// The link was last asked for [`LOOK_HZ`], not the screen's rate.
+    looking: bool,
+    /// What is left of [`ARRIVING_TICKS`].
+    arriving: u8,
     /// Where backdrops shared by several readers are drawn
     /// ([`Shaders::share_backdrops`]), kept for the next.
     shared_canvas: Option<Canvas>,
@@ -121,6 +142,8 @@ struct ShaderState {
     backdrop_stale: bool,
     /// The children are masked: the frames show instead ([`hides`]).
     masked: bool,
+    /// It was due and out of sight when last looked at ([`Shaders::moved`]).
+    hidden: bool,
     /// Where the children's pictures are drawn, kept for the next.
     canvas: Option<Canvas>,
     /// Where the backdrop's pictures are drawn, kept for the next.
@@ -139,6 +162,8 @@ impl Shaders {
             overlays: Vec::new(),
             held: Vec::new(),
             link,
+            looking: false,
+            arriving: 0,
             shared_canvas: None,
         }
     }
@@ -318,6 +343,7 @@ impl Shaders {
             stale: false,
             backdrop_stale: false,
             masked: false,
+            hidden: false,
             canvas: None,
             backdrop_canvas: None,
         };
@@ -422,6 +448,7 @@ impl Shaders {
             return;
         };
         self.open();
+        self.arriving = ARRIVING_TICKS;
         if self
             .views
             .get(&id)
@@ -647,7 +674,31 @@ impl Shaders {
     /// Views may be back in a window (a page shown again, the surface
     /// moved): the link runs if a picture or a frame is due.
     pub(crate) fn revisit(&mut self) {
+        self.arriving = ARRIVING_TICKS;
         self.wake();
+    }
+
+    /// A scroll view moved: a shader back in sight renders what fell due.
+    pub(crate) fn scrolled(&mut self) {
+        self.moved();
+        self.wake();
+    }
+
+    /// Views moved (a batch, a scroll, an animation): a shader that comes
+    /// into sight renders on the next refresh. Where the link runs at the
+    /// screen's rate, its tick finds that out.
+    pub(crate) fn moved(&mut self) {
+        if !self.looking {
+            return;
+        }
+        let mut shows = false;
+        for state in self.views.values_mut().filter(|s| s.hidden) {
+            state.hidden = !crate::sight::shown(&state.host);
+            shows |= !state.hidden;
+        }
+        if shows {
+            self.wake();
+        }
     }
 
     /// The values of the animated slots of shader view `id`.
@@ -763,17 +814,19 @@ impl Shaders {
             return;
         };
         let now = Instant::now();
-        let mut wants = false;
+        let (mut wants, mut in_sight) = (false, false);
         let mut masks = Vec::new();
         Self::share_backdrops(&mut self.views, &mut self.shared_canvas, renderer);
         for (&id, state) in &mut self.views {
             if !state.due() {
+                state.hidden = false;
                 continue;
             }
             // Out of sight (out of every window, hidden, or clipped away by
             // an ancestor): defer rendering and taking pictures until visible.
             // Collapsed views already retired their frames synchronously in layout.
-            if !crate::sight::shown(&state.host) {
+            state.hidden = !crate::sight::shown(&state.host);
+            if state.hidden {
                 wants |= state.view.wants_frame();
                 continue;
             }
@@ -805,7 +858,7 @@ impl Shaders {
             {
                 masks.push(children.clone());
             }
-            wants |= state.due();
+            in_sight |= state.due();
         }
         for children in masks {
             self.sync_mask(&children);
@@ -813,8 +866,9 @@ impl Shaders {
         let layers: Vec<Retained<CALayer>> =
             self.overlays.iter().map(|o| o.layer.clone()).collect();
         self.overlays.retain_mut(|o| o.tick(renderer, now, &layers));
-        wants |= !self.overlays.is_empty();
-        self.link.set_running(wants);
+        in_sight |= !self.overlays.is_empty();
+        self.arriving = self.arriving.saturating_sub(1);
+        self.run(wants || in_sight, in_sight);
     }
 
     /// Its link rests while the scene is in the background
@@ -827,6 +881,21 @@ impl Shaders {
     fn wake(&mut self) {
         let wants = matches!(self.renderer.get(), Some(Some(_)))
             && (self.views.values().any(ShaderState::due) || !self.overlays.is_empty());
+        // One out of sight that changes meanwhile is still looked for.
+        let in_sight = !self.looking
+            || !self.overlays.is_empty()
+            || self.views.values().any(|s| !s.hidden && s.due());
+        self.run(wants, in_sight);
+    }
+
+    /// Runs the link or pauses it: at the screen's rate, or at [`LOOK_HZ`]
+    /// while all that want a frame are out of sight.
+    fn run(&mut self, wants: bool, in_sight: bool) {
+        let looking = wants && only_looks(in_sight, self.arriving);
+        if looking != self.looking {
+            self.looking = looking;
+            self.link.set_rate(looking.then_some(LOOK_HZ));
+        }
         self.link.set_running(wants);
     }
 }
@@ -1507,6 +1576,21 @@ mod tests {
         let mut view = ShaderView::default();
         view.set_layer(Some(Arc::new(layer)));
         view
+    }
+
+    /// Out of sight, the link slows down once a page had the time to come in;
+    /// a shader that comes, a page about to show or one back in sight has it
+    /// at the screen's rate again.
+    #[test]
+    fn the_link_slows_down_only_for_shaders_that_stay_out_of_sight() {
+        assert!(only_looks(false, 0));
+        assert!(!only_looks(false, 1), "a page may be on its way in");
+        assert!(!only_looks(true, 0));
+        assert!(!only_looks(true, 1));
+        assert!(
+            f32::from(ARRIVING_TICKS) / 120.0 >= 0.5,
+            "a push takes about half a second"
+        );
     }
 
     #[test]

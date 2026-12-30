@@ -80,6 +80,11 @@ impl Link {
         self.suspended.get()
     }
 
+    /// Has it fire at `rate` Hz ([`rate_range`]).
+    pub(crate) fn set_rate(&self, rate: Option<f32>) {
+        set_rate(&self.link, rate);
+    }
+
     fn follow(&self) {
         self.link
             .setPaused(!self.running.get() || self.suspended.get());
@@ -207,7 +212,7 @@ impl Animator {
             let rate = self.graph.frame_rate();
             if rate != self.rate {
                 self.rate = rate;
-                set_rate(&self.link.link, rate);
+                self.link.set_rate(rate);
             }
         }
         self.link.set_running(animating);
