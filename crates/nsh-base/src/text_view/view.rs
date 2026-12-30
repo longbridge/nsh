@@ -1663,11 +1663,12 @@ impl Cx {
         // the texts in tree order, and a marker comes before the
         // item's text and its nested lists, as it reads.
         // With nothing else in it, it is a line high (the marker takes no
-        // room), and the caret goes on that line.
+        // room), and the caret goes on that line. A zero-width space: a text
+        // of nothing is not as high as a line of the document's.
         let line = item
             .children
             .is_empty()
-            .then(|| self.caret_after(self.chrome(text("")), tail));
+            .then(|| self.caret_after(self.chrome(text("\u{200b}")), tail));
         let content = content.child(inside).child(line);
         let in_done = self.in_done.replace(done);
         let content = self.blocks(content, &item.children, key, tail);
