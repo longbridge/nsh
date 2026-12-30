@@ -55,6 +55,7 @@ mod nesting;
 mod references;
 mod root;
 mod sniff;
+mod spans;
 #[cfg(test)]
 mod tests;
 
@@ -63,11 +64,12 @@ use self::{
     limits::CssRead,
     nesting::Nesting,
     references::{
-        Cut, Element, Expanded, Link, Reach, References, Resource, ResourceKind, SheetName, Styled,
-        Target, layout_cost,
+        Cut, Element, Expanded, Link, ROUND_VERTICES, Reach, References, Resource, ResourceKind,
+        Rounds, SheetName, Styled, Target, layout_cost,
     },
     root::root_alone,
     sniff::sniff_text,
+    spans::{MAX_LAYOUT, Rest},
 };
 
 /// How much of a compressed SVG (`.svgz`) [`sniff`] inflates to find the
@@ -82,7 +84,8 @@ pub const MAX_BYTES: usize = 16 << 20;
 /// outlines every glyph while parsing, before the layer estimate runs, and
 /// each glyph costs most of a kilobyte and time quadratic in the text
 /// length; a document over this is refused rather than stalling a decode
-/// thread or exhausting memory.
+/// thread or exhausting memory. So is one with fewer characters in too many
+/// spans, as each takes as long as all the text around it.
 pub const MAX_TEXT_CHARS: usize = 64 * 1024;
 
 /// The deepest nesting usvg parses: its `parse_xml_node` refuses a document
@@ -144,7 +147,8 @@ pub enum Error {
     /// The document is larger than [`MAX_BYTES`] (a `.svgz` once inflated), or
     /// its XML entities repeat too much text.
     TooLarge,
-    /// The document holds more than [`MAX_TEXT_CHARS`] characters of text.
+    /// The document holds more than [`MAX_TEXT_CHARS`] characters of text, or
+    /// fewer in more `<tspan>` and `<a>` elements than can be laid out in time.
     TooMuchText,
     /// The SVG has no area: a width or height of zero or less, or neither a
     /// size, a `viewBox` nor anything drawn to measure it by.
@@ -181,7 +185,8 @@ impl fmt::Display for Error {
             ),
             Error::TooMuchText => write!(
                 f,
-                "the SVG holds more than {MAX_TEXT_CHARS} characters of text"
+                "the SVG holds more than {MAX_TEXT_CHARS} characters of text, or too many elements \
+                 in a text"
             ),
             Error::NoArea => write!(
                 f,
@@ -505,18 +510,25 @@ fn parse_tree(
 /// The walk adds up more than usvg may lay out, but does not look for what only
 /// the place an element is drawn at, or a stylesheet, tells. With resources, a
 /// document that has such, or for which it adds up too much, is counted once
-/// more by [`exact`].
+/// more by [`exact`]. So is one whose texts take too long to lay out if none of
+/// their characters has a position, which begins a new chunk: see [`spans`].
 fn check_text(doc: &roxmltree::Document<'_>, css: Option<&CssRead>) -> Result<bool, Error> {
     let mut sheets = matching::Sheets::default();
     let mut references = References::of(doc, &mut sheets);
     matching::check(doc, &sheets, css, |id| references.first(id))?;
     let mut scan = TextScan::of(references);
+    scan.has_styles = !sheets.styles.is_empty();
     let references = &mut scan.references;
     if references.is_plain() {
         return Ok(false);
     }
     if references.resources.is_empty() {
-        return Ok(scan.document(doc)?.has_text);
+        let total = scan.document(doc)?;
+        if u64::from(total.layout) <= MAX_LAYOUT {
+            return Ok(total.layout > 0);
+        }
+        drop(scan);
+        return exact::check_text(doc);
     }
     let styled = if sheets.styles.is_empty() {
         Styled::Nothing
@@ -543,7 +555,9 @@ const MAX_STEPS: u32 = 8 * layers::MAX_VISITS;
 struct Expansion {
     chars: u32,
     nodes: u32,
-    has_text: bool,
+    /// What laying out its text takes, as [`spans::layout_bound`] measures it: 0
+    /// only without text. For a part of a `<text>`, the text nodes in it.
+    layout: u32,
     /// What it takes if usvg caches no resource, which it does not if one draws
     /// nothing: the elements, and the text of resources as so many.
     again: u64,
@@ -586,7 +600,7 @@ impl Expansion {
         // These cannot overflow: each of the nodes adds what a `u32` holds.
         self.shapes += other.shapes;
         self.vertices += other.vertices;
-        self.has_text |= other.has_text;
+        self.layout = self.layout.saturating_add(other.layout);
         Ok(())
     }
 
@@ -599,9 +613,17 @@ impl Expansion {
             again: self.again.saturating_mul(multiplier).min(u32::MAX.into()),
             ..Expansion::default()
         };
+        if multiplier == 1 {
+            return Ok(Self {
+                again: again.again,
+                shapes: 0,
+                vertices: 0,
+                ..self
+            });
+        }
         // No text, no text-layout cost to bound. A text-free arrow marker on
         // many paths must not be refused as if its paths were glyphs.
-        if self.chars == 0 && multiplier > 1 {
+        if self.chars == 0 {
             return Ok(again);
         }
         let chars = u64::from(self.chars).saturating_mul(multiplier);
@@ -612,12 +634,18 @@ impl Expansion {
         if nodes > u64::from(layers::MAX_VISITS) {
             return Err(Error::TooManyNodes);
         }
+        let layout = u64::from(self.layout).saturating_mul(multiplier);
         Ok(Self {
             chars: chars as u32,
             nodes: nodes as u32,
-            has_text: self.has_text,
+            layout: layout.min(u32::MAX.into()) as u32,
             ..again
         })
+    }
+
+    /// What laying out its text once more takes, as [`layout_cost`] measures it.
+    fn layout_again(&self) -> u64 {
+        layout_cost(self.chars as usize, self.layout.into())
     }
 }
 
@@ -627,8 +655,9 @@ struct Load {
     /// See [`Expansion::again`].
     again: u64,
     layout: u64,
-    /// The characters, if usvg does not cache it.
+    /// The characters, if usvg does not cache it, and what laying them out takes.
     chars: u64,
+    chars_layout: u64,
     /// What it draws that rules may name others for.
     draws: Drawn,
 }
@@ -650,6 +679,7 @@ impl Load {
             again: self.again.max(other.again),
             layout: self.layout.max(other.layout),
             chars: self.chars.max(other.chars),
+            chars_layout: self.chars_layout.max(other.chars_layout),
             draws: Drawn {
                 elements: self.draws.elements.max(other.draws.elements),
                 paints: self.draws.paints.max(other.draws.paints),
@@ -664,12 +694,30 @@ impl Load {
             again: self.again.saturating_add(other.again),
             layout: self.layout.saturating_add(other.layout),
             chars: self.chars.saturating_add(other.chars),
+            chars_layout: self.chars_layout.saturating_add(other.chars_layout),
             draws: self.draws.with(other.draws, 1),
+        }
+    }
+
+    fn round(self, rounds: Rounds) -> Self {
+        let times = |all: u64| all.saturating_mul(rounds.all);
+        Self {
+            again: times(self.again),
+            layout: times(self.layout),
+            chars: times(self.chars),
+            chars_layout: times(self.chars_layout),
+            draws: self.draws.round(rounds),
         }
     }
 }
 
 impl Drawn {
+    fn round(self, rounds: Rounds) -> Self {
+        let mut all = Self::default().with(self, rounds.all);
+        all.markers = all.markers.saturating_mul(rounds.vertices);
+        all
+    }
+
     /// And `times` the other.
     fn with(self, other: Self, times: u64) -> Self {
         let add = |all: u64, more: u64| all.saturating_add(more.saturating_mul(times));
@@ -689,6 +737,7 @@ type Loads = [Load; 5];
 struct Added {
     again: u64,
     chars: u64,
+    chars_layout: u64,
     layouts: u64,
 }
 
@@ -710,6 +759,7 @@ impl Added {
             let add = |all: u64, more: u64| all.saturating_add(more.saturating_mul(times));
             self.again = add(self.again, load.again);
             self.chars = add(self.chars, load.chars);
+            self.chars_layout = add(self.chars_layout, load.chars_layout);
             self.layouts = add(self.layouts, load.layout);
             draws = draws.with(load.draws, times);
         }
@@ -733,6 +783,13 @@ struct TextScan<'a, 'input> {
     counted: u32,
     visits: u32,
     steps: u32,
+    has_styles: bool,
+    /// What [`spans::layout`] says of the texts it was needed for.
+    layouts: rustc_hash::FxHashMap<roxmltree::NodeId, u64>,
+    /// What [`spans::may_hide`] says of the document, once a text needs it.
+    may_hide: Option<bool>,
+    /// What [`spans::layout`] may say of all texts that it did not see yet.
+    enough: u64,
 }
 
 impl<'a, 'input> TextScan<'a, 'input> {
@@ -746,6 +803,10 @@ impl<'a, 'input> TextScan<'a, 'input> {
             counted: 0,
             visits: 0,
             steps: 0,
+            has_styles: true,
+            layouts: Default::default(),
+            may_hide: None,
+            enough: MAX_LAYOUT,
         }
     }
 
@@ -782,6 +843,7 @@ impl<'a, 'input> TextScan<'a, 'input> {
         };
         // What usvg caches is laid out once, whatever rules are for.
         let mut chars = u64::from(total.chars);
+        let mut layout = u64::from(total.layout);
         let mut last = u32::MAX;
         for name in &names {
             let resource = name.resource;
@@ -791,31 +853,36 @@ impl<'a, 'input> TextScan<'a, 'input> {
             }
             let index = resource as usize;
             let body = self.resource_body(index, 0).ok()?;
-            total.has_text |= body.has_text;
+            total.layout |= u32::from(body.layout > 0);
             if body.chars > 0
                 && !self.references.resources[index].counted
                 && self.references.is_cached(index)
             {
                 self.references.resources[index].counted = true;
                 chars += u64::from(body.chars);
+                layout += u64::from(body.layout);
             }
         }
         if !self.references.is_sure() {
             return None;
         }
+        self.references.marks_round |= self.has_middle;
+        let rounds = self.references.rounds();
         let is_little = |added: Added| {
-            let again = total.again.saturating_add(added.again);
+            let most = |own: u64, more: u64| own.saturating_mul(rounds.all).saturating_add(more);
+            let again = most(total.again, added.again);
             again <= layers::MAX_VISITS.into()
-                && chars.saturating_add(added.chars) <= MAX_TEXT_CHARS as u64
+                && most(chars, added.chars) <= MAX_TEXT_CHARS as u64
+                && most(layout, added.chars_layout) <= MAX_LAYOUT
                 && again.saturating_add(added.layouts) <= exact::MAX_REPEATED
         };
         let mut added = Added::default();
         let mut is_bound = is_little(added);
         if is_bound && !names.is_empty() {
-            let drawn = self.drawn(&total, None);
+            let drawn = self.drawn(&total, None).round(rounds);
             // Each leads into a resource, and usvg may draw one in itself again,
             // but not a third time.
-            let loads = self.loads(&names, Reach::Resource);
+            let loads = self.loads(&names, Reach::Resource, rounds);
             added = Self::spread(added.add(drawn, &loads), added, &loads, 2 * count - 1);
             is_bound = is_little(added);
             if !is_bound && !inherits {
@@ -830,17 +897,18 @@ impl<'a, 'input> TextScan<'a, 'input> {
                         paints: 2 * target.paints,
                         markers: self.markers(target.vertices, target.shapes),
                     }
+                    .round(rounds)
                 };
                 added = Added::default();
-                let next = added.add(drawn, &self.loads(&names, Reach::Outside));
+                let next = added.add(drawn, &self.loads(&names, Reach::Outside, rounds));
                 if nested > 0 {
-                    let loads = self.loads(&names, Reach::Drawn);
+                    let loads = self.loads(&names, Reach::Drawn, rounds);
                     added = Self::spread(next, added, &loads, 2 * nested);
                 }
                 is_bound = is_little(added);
             }
         }
-        is_bound.then_some(Ok(total.has_text))
+        is_bound.then_some(Ok(total.layout > 0))
     }
 
     /// Adds what the `drawn` may have of `loads`, and what those draw, for so
@@ -885,7 +953,7 @@ impl<'a, 'input> TextScan<'a, 'input> {
 
     /// The most of each kind that one rule names, of the `names` with that
     /// [`Reach`] or more. Their content is counted.
-    fn loads(&mut self, names: &[SheetName], reach: Reach) -> Loads {
+    fn loads(&mut self, names: &[SheetName], reach: Reach, rounds: Rounds) -> Loads {
         let has_all = reach == Reach::Resource;
         // Whether a rule may be for the resources themselves.
         let is_own = has_all || names.iter().any(|name| name.reach == Reach::Resource);
@@ -912,6 +980,9 @@ impl<'a, 'input> TextScan<'a, 'input> {
             }
             most[kind as usize] = most[kind as usize].most(load);
         }
+        if rounds.vertices > 1 {
+            most = most.map(|load| load.round(rounds));
+        }
         most
     }
 
@@ -927,9 +998,10 @@ impl<'a, 'input> TextScan<'a, 'input> {
             ..Load::default()
         };
         if body.chars > 0 {
-            load.layout = layout_cost(body.chars as usize);
+            load.layout = body.layout_again();
             if !self.references.is_cached(index) {
                 load.chars = body.chars.into();
+                load.chars_layout = body.layout.into();
             }
         }
         // What is in a filter is no element that has any, but for an image. It is
@@ -1121,7 +1193,7 @@ impl<'a, 'input> TextScan<'a, 'input> {
             }
             self.step()?;
             if in_text {
-                out.has_text = true;
+                out.layout += 1;
                 out.chars += count_chars(child);
                 if out.chars as usize > MAX_TEXT_CHARS {
                     return Err(Error::TooMuchText);
@@ -1139,13 +1211,114 @@ impl<'a, 'input> TextScan<'a, 'input> {
         let mut out = Expansion {
             nodes: 1,
             again: 1,
-            has_text: true,
             ..Expansion::default()
         };
-        self.add_children(&mut out, node, true, false, depth)?;
+        self.add_text(&mut out, node, depth + 1)?;
+        let mut layout = u64::from(out.layout) * u64::from(out.chars);
+        if layout > MAX_LAYOUT {
+            layout = self.layout(node, out.layout.into(), out.chars.into())?;
+        }
+        out.layout = layout.clamp(1, u32::MAX.into()) as u32;
         let element = self.element(node, "text");
         self.add_references(&mut out, element, None, depth)?;
         Ok(out)
+    }
+
+    /// Adds what `text` holds at `depth`. Without resources, its parts refer to
+    /// nothing, and it goes through all of them at once.
+    fn add_text(
+        &mut self,
+        out: &mut Expansion,
+        text: roxmltree::Node<'a, 'input>,
+        mut depth: u32,
+    ) -> Result<(), Error> {
+        let is_short = text.first_child() == text.last_child();
+        if is_short || !self.references.resources.is_empty() {
+            return self.add_children(out, text, true, false, depth - 1);
+        }
+        let mut nodes = text.descendants();
+        let mut around = text;
+        let mut last = nodes.next();
+        while let Some(node) = nodes.next() {
+            let parent = node.parent();
+            if parent == last {
+                around = last.unwrap_or(text);
+                depth += u32::from(around != text);
+            }
+            while Some(around) != parent {
+                around = around.parent().unwrap_or(text);
+                depth -= 1;
+            }
+            last = Some(node);
+            if depth > MAX_DEPTH {
+                return Err(Error::TooManyNodes);
+            }
+            if node.is_text() {
+                self.step()?;
+                out.chars = out.chars.saturating_add(count_chars(node));
+                if out.chars as usize > MAX_TEXT_CHARS {
+                    return Err(Error::TooMuchText);
+                }
+                out.layout = out.layout.saturating_add(1);
+            } else if matches!(node.tag_name().name().as_bytes(), b"tspan" | b"a") {
+                self.step()?;
+                self.visits += 1;
+                if self.visits > layers::MAX_VISITS {
+                    return Err(Error::TooManyNodes);
+                }
+                out.nodes += 1;
+                out.again += 1;
+            } else {
+                out.add(self.expand(node, true, false, depth)?)?;
+                if let Some(within) = node.descendants().len().checked_sub(2) {
+                    nodes.nth(within);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// What laying out the `<text>` `node` takes, going by its positions. It has
+    /// so many `spans` and `chars`.
+    #[inline(never)]
+    fn layout(
+        &mut self,
+        node: roxmltree::Node<'a, 'input>,
+        spans: u64,
+        chars: u64,
+    ) -> Result<u64, Error> {
+        if let Some(&layout) = self.layouts.get(&node.id()) {
+            return Ok(layout);
+        }
+        let may_hide = match self.may_hide {
+            Some(may_hide) => may_hide,
+            None => *self
+                .may_hide
+                .insert(spans::may_hide(node.document(), self.has_styles)),
+        };
+        // So all of them are little enough together.
+        self.enough /= 4;
+        let rest = Rest {
+            spans,
+            chars,
+            enough: 3 * self.enough,
+        };
+        // It has as many characters where a `<tref>` is as that refers to.
+        if !may_hide && !self.references.has_trefs {
+            let most = spans::lines_bound(node, rest.enough);
+            if most <= rest.enough {
+                self.layouts.insert(node.id(), most);
+                return Ok(most);
+            }
+        }
+        let layout = spans::layout(node, may_hide, Some(rest), |tref| {
+            let Target::Id(target) = self.element(tref, "tref").target else {
+                return Ok(0);
+            };
+            self.text_chars(target).map(u64::from)
+        })?;
+        self.layouts.insert(node.id(), layout);
+        Ok(layout)
     }
 
     fn expand_tref(
@@ -1164,7 +1337,7 @@ impl<'a, 'input> TextScan<'a, 'input> {
             chars,
             nodes: 1,
             again: 1,
-            has_text: chars > 0,
+            layout: u32::from(chars > 0),
             ..Expansion::default()
         };
         self.add_references(&mut out, element, None, depth)?;
@@ -1207,7 +1380,11 @@ impl<'a, 'input> TextScan<'a, 'input> {
             vertices,
             ..Expansion::default()
         };
-        self.add_children(&mut out, node, in_text, false, depth)?;
+        if in_text {
+            self.add_text(&mut out, node, depth + 1)?;
+        } else {
+            self.add_children(&mut out, node, false, false, depth)?;
+        }
         let mut target = None;
         // Only an `<feImage>` has a target here.
         if !matches!(element.target, Target::None) {
@@ -1295,7 +1472,10 @@ impl<'a, 'input> TextScan<'a, 'input> {
             });
         }
         let mut body = self.resource_body(index, depth + 4)?;
-        body.again += layout_cost(body.chars as usize);
+        // Most are drawn on a path alone, which is not round.
+        let may_be_round = target.shapes != 1 || target.vertices <= ROUND_VERTICES.into();
+        self.references.marks_round |= middle && may_be_round;
+        body.again += body.layout_again();
         // Not when a cycle ended in it: see `expand_unknown`.
         let cached = self.references.is_cached(index);
         let whole = self.references.is_whole(index);
@@ -1361,7 +1541,16 @@ impl<'a, 'input> TextScan<'a, 'input> {
 
 /// The characters of a text node. A document has fewer than a `u32` counts.
 fn count_chars(node: roxmltree::Node<'_, '_>) -> u32 {
-    node.text().unwrap_or_default().chars().count() as u32
+    char_count(node.text().unwrap_or_default()) as u32
+}
+
+/// The characters of `text`, for which a short one takes less this way.
+fn char_count(text: &str) -> usize {
+    if text.is_ascii() {
+        text.len()
+    } else {
+        text.chars().count()
+    }
 }
 
 /// The id a `<use>`, `<tref>` or resource `href` refers to, when it is in

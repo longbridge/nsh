@@ -194,6 +194,25 @@ pub(super) enum Reach {
     Resource,
 }
 
+/// How many times more a document may take than was counted.
+#[derive(Clone, Copy)]
+pub(super) struct Rounds {
+    /// The vertices of a shape.
+    pub(super) vertices: u64,
+    /// What is drawn, without what rules add.
+    pub(super) all: u64,
+}
+
+/// The largest radii of the round shapes in a document with markers.
+#[derive(Clone, Copy, Default)]
+struct Radii {
+    /// Of a `<circle>` that [`is_near`] the origin.
+    even: f64,
+    any: f64,
+    /// As a percentage.
+    percent: f64,
+}
+
 /// The values a child that says `inherit` gets, those usvg keeps, by
 /// [`Property`]. `clip-path`, `mask` and `filter` are not inherited otherwise: a
 /// child gets the value of its parent only, which may say `inherit` itself.
@@ -363,10 +382,19 @@ pub(super) struct References<'a, 'input> {
     pub(super) most_vertices: u32,
     /// Whether what was read may miss a reference that usvg finds.
     pub(super) unsure: bool,
+    /// Whether a middle marker is drawn on a shape that may be round:
+    /// then [`vertex_bound`] may be less than its vertices.
+    pub(super) marks_round: bool,
+    /// How many `<svg>` were read, in a document with markers.
+    svgs: u32,
+    /// The radii that were read, but for small ones.
+    radii: Radii,
     /// Whether an element inherits a clip path, a mask or a filter.
     inherits: bool,
     /// Whether there is a `<use>`, once it was read.
     has_uses: bool,
+    /// Whether there is a `<tref>`, once it was read.
+    pub(super) has_trefs: bool,
     /// Whether there is an `<feImage>` of an element, once it was read.
     pub(super) has_images: bool,
     /// By [`NodeId`]: whether an element or one around it names a marker or a
@@ -411,8 +439,12 @@ impl<'a, 'input> References<'a, 'input> {
             has_patterns: false,
             most_vertices: 0,
             unsure: false,
+            marks_round: false,
+            svgs: 0,
+            radii: Radii::default(),
             inherits: false,
             has_uses: false,
+            has_trefs: false,
             has_images: false,
             painted: Vec::new(),
             first_painted: None,
@@ -889,6 +921,65 @@ impl<'a, 'input> References<'a, 'input> {
         !self.unsure && !(self.inherits && self.has_uses)
     }
 
+    /// What large round shapes make more than was counted.
+    pub(super) fn rounds(&self) -> Rounds {
+        let Radii { even, any, percent } = self.radii;
+        if !self.marks_round || even.max(any).max(percent) == 0.0 {
+            return Rounds {
+                vertices: 1,
+                all: 1,
+            };
+        }
+        let of_side = if percent > 0.0 {
+            percent / 100.0 * self.most_side()
+        } else {
+            0.0
+        };
+        // `vertex_bound` has two for each quarter.
+        let most = curves(even, true).max(curves(any.max(of_side), false));
+        let vertices = u64::from(most.div_ceil(2));
+        let mut all = 1;
+        if vertices > 1 && self.links.iter().any(|link| link.middle) {
+            // Again for each marker, as one may be drawn on a shape in another.
+            let resources = self.resources.iter();
+            let markers = resources.filter(|of| of.kind == ResourceKind::Marker);
+            all = vertices.saturating_pow(markers.count() as u32);
+        }
+        Rounds { vertices, all }
+    }
+
+    /// See [`most_side`]. In most documents, all is in one `<svg>`.
+    fn most_side(&self) -> f64 {
+        if self.has_uses || self.svgs != 1 {
+            return most_side(self.doc.descendants());
+        }
+        most_side(std::iter::once(self.doc.root_element()))
+    }
+
+    /// Reads the radius `value` of `node`, for the most of all.
+    #[inline(always)]
+    fn read_radius(&mut self, node: Node<'_, '_>, value: &str, is_circle: bool) {
+        match digits(value) {
+            Some(radius) if is_circle && is_near(node, radius) => {
+                self.radii.even = self.radii.even.max(radius);
+            }
+            Some(radius) => self.radii.any = self.radii.any.max(radius),
+            None => self.read_odd_radius(node, value, is_circle),
+        }
+    }
+
+    #[inline(never)]
+    fn read_odd_radius(&mut self, node: Node<'_, '_>, value: &str, is_circle: bool) {
+        let radii = &mut self.radii;
+        if let Some(percent) = value.strip_suffix('%').and_then(number) {
+            radii.percent = radii.percent.max(percent.abs());
+        } else if is_circle && number(value).is_some_and(|radius| is_near(node, radius)) {
+            radii.even = radii.even.max(most_points(value, None));
+        } else {
+            radii.any = radii.any.max(most_points(value, None));
+        }
+    }
+
     /// Whether the content of the resource is known, all of it.
     pub(super) fn is_whole(&self, index: usize) -> bool {
         let Resource { id, .. } = self.resources[index];
@@ -1025,6 +1116,7 @@ impl<'a, 'input> References<'a, 'input> {
                 }
                 _ => named.first,
             };
+            self.has_trefs |= tag == "tref";
             element.target = match place.checked_sub(1) {
                 Some(place) => Target::Id(self.ids[place as usize].first),
                 None => Target::Missing,
@@ -1033,12 +1125,13 @@ impl<'a, 'input> References<'a, 'input> {
         if self.resources.is_empty() {
             return element;
         }
-        if self.has_markers {
-            element.vertices = vertex_bound(node, tag);
-            self.most_vertices = self.most_vertices.max(element.vertices);
-        }
         let start = self.value_links.len();
-        self.read_values(node, None);
+        let length = self.read_values(node, None);
+        if self.has_markers {
+            element.vertices = vertex_bound(tag, length);
+            self.most_vertices = self.most_vertices.max(element.vertices);
+            self.svgs += u32::from(tag == "svg");
+        }
         element.values = Span::since(start, &self.value_links);
         element
     }
@@ -1047,13 +1140,23 @@ impl<'a, 'input> References<'a, 'input> {
     /// value counts, but a child inherits the one usvg keeps, which goes into
     /// `kept`: the first attribute, then the declarations of the
     /// first `style`, each in place of the one before unless that is important.
+    /// Returns the length of its path data or points.
     #[inline(always)]
-    fn read_values(&mut self, node: Node<'a, 'input>, mut kept: Option<&mut Kept>) {
+    fn read_values(&mut self, node: Node<'a, 'input>, mut kept: Option<&mut Kept>) -> usize {
         let mut styled = false;
+        let mut length = 0;
         for attribute in node.attributes() {
-            if attribute.name() == "style" {
+            let name = attribute.name();
+            if name == "style" {
                 styled = true;
-            } else if let Some(property) = Property::of(attribute.name())
+            } else if matches!(name.as_bytes(), b"d" | b"points") {
+                length = length.max(attribute.value().len());
+            } else if matches!(name.as_bytes(), [b'r'] | [b'r', b'x' | b'y']) {
+                // Most are small: it takes less to see that than to read them.
+                if self.has_markers && !is_small(attribute.value()) {
+                    self.read_radius(node, attribute.value(), name.len() == 1);
+                }
+            } else if let Some(property) = Property::of(name)
                 && is_read(&attribute)
             {
                 let value = self.value(node, property, attribute.value(), false);
@@ -1065,6 +1168,7 @@ impl<'a, 'input> References<'a, 'input> {
         if styled {
             self.read_styles(node, kept);
         }
+        length
     }
 
     #[inline(never)]
@@ -1218,17 +1322,194 @@ pub(super) fn attribute<'a>(node: Node<'a, '_>, name: &str) -> Option<&'a str> {
 }
 
 /// An upper bound on the vertices a shape has, for counting middle markers:
-/// the length of its path data or points list, as counting characters cannot
-/// overrun the number of vertices. 0 for an element no marker is drawn on.
-fn vertex_bound(node: Node<'_, '_>, tag: &str) -> u32 {
-    let length = |name| attribute(node, name).map_or(1, |text| text.len().max(1) as u32);
+/// the `length` of its path data or points list, as counting characters cannot
+/// overrun the number of vertices. 0 for an element no marker is drawn on. One
+/// with a large radius can have more: see [`References::rounds`].
+fn vertex_bound(tag: &str, length: usize) -> u32 {
     match tag.as_bytes() {
-        b"path" => length("d"),
-        b"polyline" | b"polygon" => length("points"),
+        b"path" | b"polyline" | b"polygon" => length.max(1) as u32,
         b"line" => 2,
-        b"rect" | b"circle" | b"ellipse" => 8,
+        b"rect" => ROUND_VERTICES,
+        b"circle" | b"ellipse" => ROUND_VERTICES - 4,
         _ => 0,
     }
+}
+
+/// The most vertices of a round shape that is not large: two curves for each
+/// quarter, as what a quarter is can be rounded up, and the sides of a `<rect>`.
+pub(super) const ROUND_VERTICES: u32 = 12;
+
+/// Whether `value`, a radius, surely is less than 180. Up to there, [`curves`]
+/// says two for any shape.
+fn is_small(value: &str) -> bool {
+    let is_digit = u8::is_ascii_digit;
+    match value.as_bytes() {
+        [a] => is_digit(a),
+        [a, b] => is_digit(a) && (is_digit(b) || *b == b'.'),
+        [b'1', b'0'..=b'7', c] => is_digit(c),
+        [a, b'.', rest @ ..] => is_digit(a) && rest.iter().all(is_digit),
+        [a, b, b'.', rest @ ..] => is_digit(a) && is_digit(b) && rest.iter().all(is_digit),
+        _ => false,
+    }
+}
+
+/// An upper bound on the vertices of a round shape, which may be large. `side`
+/// is at most the sides of what a percentage is of.
+pub(super) fn round_vertices(node: Node<'_, '_>, side: impl FnOnce() -> f64) -> u32 {
+    let mut most = radius(node, None);
+    if most.is_infinite() {
+        most = radius(node, Some(side()));
+    }
+    4 * curves(most, is_even(node))
+        + if node.tag_name().name() == "rect" {
+            4
+        } else {
+            0
+        }
+}
+
+/// The most curves that kurbo makes of a quarter of a shape of at most `radius`:
+/// one if it is small, and more of a large one with the sixth root. A quarter can
+/// be rounded up to a little more, and to much more if it is not `is_even`.
+fn curves(radius: f64, is_even: bool) -> u32 {
+    if radius <= if is_even { 21_000.0 } else { 180.0 } {
+        return 2;
+    }
+    let radius = radius.min(f32::MAX.into());
+    let (radius, of_parts) = if is_even {
+        (1.01 * radius, 1.01 / 4.0)
+    } else {
+        // An `f32` may be too coarse for it: then the arc is up to half of an
+        // ellipse, which may be larger too.
+        (2.0 * radius, 1.0 / 2.0)
+    };
+    // The parts of an ellipse for an error of a tenth: `n` are enough up to this.
+    let most = |n: u32| (f64::from(n) / of_parts).powi(6) / 11.163;
+    if let Some(few) = (2..8).find(|&n| radius <= most(n)) {
+        return few;
+    }
+    ((11.163 * radius).powf(1.0 / 6.0) * of_parts).ceil() as u32
+}
+
+/// Whether the quarters of a `<circle>` or an `<ellipse>` surely are equal: see
+/// [`is_near`].
+fn is_even(node: Node<'_, '_>) -> bool {
+    let is_near = |name| {
+        let radius = attribute(node, name).and_then(number);
+        radius.is_some_and(|radius| is_near(node, radius))
+    };
+    match node.tag_name().name() {
+        "circle" => is_near("r"),
+        "ellipse" => is_near("rx") && is_near("ry"),
+        _ => false,
+    }
+}
+
+/// Whether the center of `node` surely is not so far from the origin for its
+/// `radius` that its quarters are not equal.
+fn is_near(node: Node<'_, '_>, radius: f64) -> bool {
+    radius.is_finite()
+        && node.attributes().all(|attribute| {
+            !matches!(attribute.name().as_bytes(), [b'c', b'x' | b'y'])
+                || number(attribute.value()).is_some_and(|center| center.abs() <= 1000.0 * radius)
+        })
+}
+
+/// At most the radius of a round shape, the larger one of two. `side` is at most
+/// the sides of what a percentage is of: without it, that is infinite.
+fn radius(node: Node<'_, '_>, side: Option<f64>) -> f64 {
+    let length = |name| attribute(node, name).map(|value| most_points(value, side));
+    let radii = || {
+        let (rx, ry) = (length("rx"), length("ry"));
+        // One that is not given, or not valid, is as the other.
+        let most = rx.unwrap_or(0.0).max(ry.unwrap_or(0.0));
+        (most, most)
+    };
+    match node.tag_name().name().as_bytes() {
+        b"circle" => length("r").unwrap_or(0.0),
+        b"ellipse" => radii().0,
+        b"rect" => {
+            let (rx, ry) = radii();
+            if rx <= 180.0 {
+                return rx;
+            }
+            // Not more than half a side.
+            let half = |name| length(name).unwrap_or(0.0) / 2.0;
+            rx.min(half("width")).max(ry.min(half("height")))
+        }
+        _ => 0.0,
+    }
+}
+
+/// At most the points of a length, whatever its sign: infinite if that takes
+/// more than its number and `side`, what a percentage is of.
+fn most_points(value: &str, side: Option<f64>) -> f64 {
+    if let Some(number) = digits(value) {
+        return number;
+    }
+    let value = value.trim_ascii();
+    let number = value.trim_end_matches(|c: char| c == '%' || c.is_ascii_alphabetic());
+    let unit = &value[number.len()..];
+    let Ok(number) = number.parse::<f64>().map(f64::abs) else {
+        return f64::INFINITY;
+    };
+    match unit {
+        "" | "px" => number,
+        "in" | "cm" | "mm" | "pt" | "pc" => 96.0 * number,
+        "%" => side.map_or(f64::INFINITY, |side| number / 100.0 * side),
+        _ => f64::INFINITY,
+    }
+}
+
+fn number(value: &str) -> Option<f64> {
+    digits(value).or_else(|| value.parse().ok())
+}
+
+/// The number that `value` is if it is a few digits, which takes less than to
+/// parse any.
+#[inline]
+fn digits(value: &str) -> Option<f64> {
+    if value.is_empty() || value.len() > 9 {
+        return None;
+    }
+    let mut number = 0u32;
+    for byte in value.bytes() {
+        let digit = byte.wrapping_sub(b'0');
+        if digit > 9 {
+            return None;
+        }
+        number = 10 * number + u32::from(digit);
+    }
+    Some(number.into())
+}
+
+/// At most the sides of what percentages in a document of `nodes` are of: that is what a
+/// `viewBox` or the size of an `<svg>` says.
+pub(super) fn most_side<'a, 'input: 'a>(nodes: impl Iterator<Item = Node<'a, 'input>>) -> f64 {
+    let mut most = 100f64;
+    for node in nodes {
+        let tag = node.tag_name().name();
+        if !matches!(tag, "svg" | "use" | "symbol" | "marker" | "pattern") {
+            continue;
+        }
+        for attribute in node.attributes() {
+            let value = attribute.value();
+            let side = match attribute.name() {
+                "viewBox" => value
+                    .split([' ', ',', '\t', '\n', '\r'])
+                    .filter(|number| !number.is_empty())
+                    .fold(0.0, |most, number| most_points(number, None).max(most)),
+                // Of the sides around it, which count themselves.
+                "width" | "height" if value == "100%" => continue,
+                "width" | "height" if matches!(tag, "svg" | "use" | "symbol") => {
+                    most_points(value, None)
+                }
+                _ => continue,
+            };
+            most = most.max(side);
+        }
+    }
+    most
 }
 
 /// Whether a declaration in `style` may name a resource or `inherit` a value, by
@@ -1785,10 +2066,13 @@ const IS_SIGN: [bool; 256] = {
 };
 
 /// What laying out a text of `chars` characters once more takes, as so many
-/// elements: more for each character of a long one.
-pub(super) fn layout_cost(chars: usize) -> u64 {
+/// elements: more for each character of a long one, and what [`layout`] is more
+/// than if it was all in one span.
+///
+/// [`layout`]: super::spans::layout
+pub(super) fn layout_cost(chars: usize, layout: u64) -> u64 {
     let chars = chars as u64;
-    4 * chars + chars * chars / 256
+    4 * chars + chars * chars / 256 + layout.saturating_sub(chars) / 2
 }
 
 #[cfg(test)]

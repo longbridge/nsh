@@ -1088,6 +1088,136 @@ fn svg_safety_inherited_markers_are_bounded() {
 }
 
 #[test]
+fn svg_safety_text_in_markers_on_large_circles_is_bounded() {
+    // usvg makes more curves of a large circle than of a small one.
+    let text = "a".repeat(2000);
+    let doc = |shape: &str| {
+        format!(
+            r#"{OPEN}<marker id="m"><text>{text}</text></marker><g marker-mid="url(#m)"><{shape}/></g></svg>"#
+        )
+    };
+    for shape in [
+        r#"circle r="9e9""#,
+        r#"circle r="9e9%""#,
+        r#"circle r="9e9em""#,
+        r#"circle r="9e8in""#,
+        r#"ellipse rx="1" ry="9e9""#,
+        r#"rect width="9" height="9e9" ry="9e9""#,
+        r#"rect width="9e9" height="9" rx="9e9%""#,
+    ] {
+        assert_eq!(check(&doc(shape)), Err(Error::TooMuchText), "{shape}");
+    }
+    // Not where the radius is small, or cut to half of a side.
+    for shape in [
+        r#"circle r="100""#,
+        r#"circle r="5000" cx="5000""#,
+        r#"circle r="50%""#,
+        r#"ellipse rx="9""#,
+        r#"rect width="9" height="9" rx="9e9""#,
+        r#"rect width="9e9" height="9e9""#,
+        r#"rect width="9e9" height="9e9" rx="50%""#,
+    ] {
+        assert_eq!(check(&doc(shape)), Ok(true), "{shape}");
+    }
+    // So is a marker without text, and one with text that usvg does not keep.
+    let paths = r#"<path d="M0 0L1 1"/>"#.repeat(300);
+    let hidden = "\u{a0}".repeat(2000);
+    let mask = r#"<rect mask="url(#t)" width="1" height="1"/>"#;
+    for (before, content) in [
+        (String::new(), &paths[..]),
+        (
+            format!(
+                r#"<mask id="t" maskUnits="userSpaceOnUse"><text>{hidden}</text></mask>{mask}"#
+            ),
+            mask,
+        ),
+    ] {
+        let doc = |radius: &str| {
+            format!(
+                r#"{OPEN}{before}<marker id="m">{content}</marker><circle r="{radius}" marker-mid="url(#m)"/></svg>"#
+            )
+        };
+        assert_eq!(check(&doc("9e30")), Err(Error::TooManyNodes), "{content}");
+        assert!(check(&doc("100")).is_ok(), "{content}");
+    }
+    // The same where a stylesheet names the marker.
+    let styled = |shape: &str| {
+        format!(
+            r#"{OPEN}<style>.a{{marker-mid:url(#m)}}</style><marker id="m"><text>{text}</text></marker><{shape} class="a"/></svg>"#
+        )
+    };
+    assert_eq!(check(&styled(r#"circle r="9e9""#)), Err(Error::TooMuchText));
+    assert_eq!(check(&styled(r#"circle r="100""#)), Ok(true));
+}
+
+#[test]
+fn svg_safety_spans_of_a_text_are_bounded() {
+    // usvg lays out a text again for each of its text nodes.
+    let text = |span: &str, times: usize| {
+        let spans = span.repeat(times);
+        format!(r#"<text id="t" y="9">{spans}</text>"#)
+    };
+    let doc =
+        |body: &str| format!(r#"{OPEN}<g xmlns:s="http://www.w3.org/2000/svg">{body}</g></svg>"#);
+    for span in [
+        "<a>a</a>",
+        r#"<tspan fill="red">a</tspan>"#,
+        "a<!-- -->",
+        r#"<tspan dx="1">a</tspan>"#,
+        r#"<tspan x="1" display="none">a</tspan><a>a</a>"#,
+        r#"<tspan x="" s:x="1">a</tspan>"#,
+    ] {
+        assert_eq!(check(&doc(&text(span, 1000))), Ok(true), "{span}");
+        assert_eq!(
+            check(&doc(&text(span, 2500))),
+            Err(Error::TooMuchText),
+            "{span}"
+        );
+    }
+    // Those with a position are laid out alone.
+    assert_eq!(
+        check(&doc(&text(r#"<tspan x="1">a</tspan>"#, 9000))),
+        Ok(true)
+    );
+    let lines = r#"<tspan x="1" y="2"><a>a </a><a>b </a><a>c</a></tspan>"#;
+    assert_eq!(check(&doc(&text(lines, 3000))), Ok(true));
+
+    // Every time a text is laid out counts: 500 times 500 for each.
+    let text = text("<a>a</a>", 500);
+    let rects = |attribute: &str, times: usize| {
+        format!(r#"<rect width="9" height="9" {attribute}="url(#m)"/>"#).repeat(times)
+    };
+    let points = |times: usize| "1 ".repeat(times);
+    let copies = |times: usize| {
+        [
+            format!(
+                "<defs>{text}</defs>{}",
+                r##"<use href="#t"/>"##.repeat(times)
+            ),
+            format!(r#"<mask id="m">{text}</mask>{}"#, rects("mask", times)),
+            format!(
+                r#"<style>rect{{mask:url(#m)}}</style><mask id="m">{text}</mask>{}"#,
+                rects("class", times)
+            ),
+            format!(
+                r#"<marker id="m">{text}</marker><polyline points="{}" marker-mid="url(#m)"/>"#,
+                points(times)
+            ),
+        ]
+    };
+    for (few, many) in copies(4).iter().zip(&copies(60)) {
+        assert_eq!(check(&doc(few)), Ok(true), "{few}");
+        assert_eq!(check(&doc(many)), Err(Error::TooMuchText), "{many}");
+    }
+    // One that is converted once is laid out once.
+    let once = format!(
+        r#"<clipPath id="m">{text}</clipPath>{}"#,
+        rects("clip-path", 9)
+    );
+    assert_eq!(check(&doc(&once)), Ok(true));
+}
+
+#[test]
 fn svg_safety_linked_resources_are_bounded() {
     // A clip path can name another one; usvg converts the linked clip path,
     // including its text, so the walk follows that link too.
