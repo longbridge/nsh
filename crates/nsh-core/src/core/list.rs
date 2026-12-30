@@ -1741,6 +1741,16 @@ impl ListState {
     /// one turn step instead of each decaying `lead` on its own.
     pub(super) fn reported_scroll(&mut self, offset: f32, applied: u32, coalesce: bool) {
         self.pending.retain(|&(n, _)| n > applied);
+        if self.rescaled {
+            // Where the old scale left the platform, or where it clamped to
+            // the content's new size: the list keeps its offset, not sent
+            // yet. Unless the platform applied a scroll the list did not
+            // count, one the app made while the list was hidden.
+            if applied <= self.issued {
+                return;
+            }
+            self.rescaled = false;
+        }
         // Any uncommitted splice anchor shifts the pending coordinate frame
         // after every already-issued scroll until `commit` emits its ScrollBy.
         let at = replay(offset, &self.pending) + self.splice_anchor;

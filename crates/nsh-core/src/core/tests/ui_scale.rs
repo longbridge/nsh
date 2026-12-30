@@ -566,6 +566,42 @@ fn a_list_keeps_the_rows_it_shows() {
     }
 }
 
+/// A report of where the platform was before the change, which the engine
+/// divides by the new scale, does not move the list, also while it is hidden
+/// and its layout waits. A scroll of the app's meanwhile does.
+#[test]
+fn a_report_from_before_the_scale_does_not_move_a_list() {
+    let mut list = ZoomedList::new(vec![], Some(1000.0));
+    list.c.set_ui_scale(2.0);
+    let old = point(px(0.0), px(500.0));
+    list.c.set_scroll_offset(2, old, list.applied);
+    list.settle(&|_| 50.0);
+    assert_eq!(list.y, 2000.0);
+    list.assert_agrees();
+
+    let display = |v: &'static str| style_op(2, &[("display", StyleValue::Str(v))]);
+    for (app, shown) in [(None, 1000.0), (Some(300.0), 300.0)] {
+        let mut list = ZoomedList::new(vec![], Some(1000.0));
+        list.c.apply(display("none")).unwrap();
+        list.settle(&|_| 50.0);
+        list.zoom(0.5);
+        let mut at = 700.0;
+        if let Some(y) = app {
+            let (x, y, animated) = (px(0.0), px(y), false);
+            let command = Command::ScrollTo { x, y, animated };
+            list.c.apply(Op::Command { id: 2, command }).unwrap();
+            list.settle(&|_| 50.0);
+            at = list.shown();
+        }
+        let at = point(px(0.0), px(at));
+        list.c.set_scroll_offset(2, at, list.applied);
+        list.c.apply(display("flex")).unwrap();
+        list.settle(&|_| 50.0);
+        assert_eq!(list.shown(), shown);
+        list.assert_agrees();
+    }
+}
+
 /// At its start a list has nothing to keep: it gets no scroll.
 #[test]
 fn a_list_at_its_start_is_not_scrolled() {
