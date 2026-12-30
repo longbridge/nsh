@@ -537,15 +537,31 @@ impl DisplayMap {
     pub(crate) fn blocks_in(&self, rows: Range<usize>) -> Vec<PlacedBlock> {
         let mut out = Vec::new();
         let count = self.rows.len();
+        if self.blocks.is_empty() || rows.is_empty() || rows.start >= count {
+            return out;
+        }
+        // Anchor order is line order. Include both edge lines in full:
+        // a stack belongs to one side of a line, even when it wraps.
+        let first = self.rows[rows.start].line;
+        let last = self.row(rows.end - 1).line;
+        let from = self.blocks.partition_point(|b| b.line < first);
+        let mut blocks = &self.blocks[from..];
+
         // The bottom of the last block placed, and its line and side: the
         // next of that line and side goes below it.
         let mut stack: Option<(usize, bool, f32)> = None;
-        for block in &self.blocks {
-            let height = self.block_height(block);
-            if height <= 0.0 || self.is_hidden(block.line) {
+        while let Some((block, rest)) = blocks.split_first() {
+            if block.line > last {
+                break;
+            }
+            if let Some(fold) = self.hiding_fold(block.line) {
+                // Two adjacent rows in view can straddle a large fold.
+                blocks = &rest[rest.partition_point(|b| b.line <= fold.end)..];
                 continue;
             }
-            if !block.above && self.is_folded(block.line) {
+            blocks = rest;
+            let height = self.block_height(block);
+            if height <= 0.0 || (!block.above && self.is_folded(block.line)) {
                 continue;
             }
             let row = match block.above {
@@ -3835,6 +3851,38 @@ mod tests {
     }
 
     #[test]
+    fn a_window_uses_the_first_and_last_wrap_for_whole_stacks() {
+        let buffer = Buffer::new("a\naaaa aaaa aaaa\n\nc");
+        let mut map = map(&buffer, Some(60.0), vec![]);
+        with_blocks(
+            &mut map,
+            &buffer,
+            &[
+                (1, false, 7.0),
+                (2, true, 5.0),
+                (0, true, 4.0),
+                (1, true, 3.0),
+                (1, false, 0.0),
+                (1, false, 11.0),
+                (2, false, 9.0),
+                (3, true, 1.0),
+            ],
+        );
+        assert_eq!(map.row_count(), 6);
+        let all = map.blocks_in(0..6);
+        assert_eq!(
+            all.iter().map(|b| b.item).collect::<Vec<_>>(),
+            [2, 3, 0, 5, 1, 6, 7]
+        );
+        assert_eq!(map.blocks_in(1..3), all[1..2]);
+        assert!(map.blocks_in(2..3).is_empty());
+        assert_eq!(map.blocks_in(2..5), all[2..6]);
+        assert_eq!(map.blocks_in(4..usize::MAX), all[4..]);
+        assert!(map.blocks_in(3..3).is_empty());
+        assert!(map.blocks_in(6..8).is_empty());
+    }
+
+    #[test]
     fn a_fold_hides_the_blocks_inside_it() {
         let buffer = Buffer::new("a\nb\nc\nd");
         // Folded: lines 1 and 2 hide under line 0.
@@ -3852,12 +3900,14 @@ mod tests {
         );
         // Above the fold's line, and above the line after it.
         assert_eq!(placed(&map), vec![(0, 0.0, 10.0), (4, 30.0, 50.0)]);
+        assert_eq!(map.blocks_in(1..2), &map.blocks_in(0..2)[1..]);
         assert_eq!(map.row_top(1), px(80.0));
         assert_eq!(map.rows_height(), px(100.0));
         // Unfolded, all show.
         map.set_folds(vec![]);
         map.rebuild(&buffer);
         assert_eq!(placed(&map).len(), 5);
+        assert_eq!(map.blocks_in(1..3), &map.blocks_in(0..4)[2..4]);
         assert_eq!(map.rows_height(), px(230.0));
     }
 

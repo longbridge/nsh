@@ -274,8 +274,9 @@ origin, while an ordinary one translates by `clamp(offset + value - start, 0, en
   `contentInset`: `-inset.leading ..= content * zoom + inset.trailing - viewport`); a scroll view already where it would go
   gets none, even at an offset outside that range (insets UIKit adds that the core does not know). `nearest` places the
   view in what `contentInset` leaves of the viewport, as the scroll to a view that gets the focus does
-  (`scroll::reveal_focus_delta`); not on the web, whose host keeps no room for it, nor on Android, whose offsets count
-  from after the leading inset. `start` / `end` are
+  (`scroll::reveal`: a focused view longer than that part moves by the least that fills it, and stays while it does; one
+  longer than the whole viewport stays when any of it shows); not on the web, whose host keeps no room for it, nor on
+  Android, whose offsets count from after the leading inset. `start` / `end` are
   physical along `horizontal` (left / right, RTL too). It walks the frames as `measure()` does: transforms and a `zoomTo`
   not reported yet are not taken into account. Lists are passed through (their offsets are their rows', `scrollToIndex`'s); platforms
   never see the command.
