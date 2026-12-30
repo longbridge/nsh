@@ -751,3 +751,16 @@ fn the_set_declares_push() {
         assert!(ts.contains(declared), "{declared} is not declared:\n{ts}");
     }
 }
+
+#[test]
+fn a_press_carries_the_button_and_the_text_typed_into_it() {
+    let mut reply = RemoteNotification::new("4F1C", "chat-42", payload("42"));
+    let plain = PushPress::from(reply.clone());
+    assert_eq!((plain.action, plain.text), (None, None));
+    reply.action = Some("reply".into());
+    reply.text = Some("Hi".into());
+    let press = PushPress::from(reply);
+    assert_eq!(press.id, "4F1C");
+    assert_eq!(press.action.as_deref(), Some("reply"));
+    assert_eq!(press.text.as_deref(), Some("Hi"));
+}

@@ -129,11 +129,13 @@ impl ForeignNotificationHandler for Foreign {
 }
 
 fn remote(notification: &ForeignNotification) -> RemoteNotification {
-    RemoteNotification::new(
-        notification.id.clone(),
-        notification.thread_id.clone(),
-        notification.user_info.clone(),
-    )
+    RemoteNotification {
+        id: notification.id.clone(),
+        thread_id: notification.thread_id.clone(),
+        payload: notification.user_info.clone(),
+        action: notification.action.clone(),
+        text: notification.text.clone(),
+    }
 }
 
 /// Asks the system to register the device: the delegate hears the answer.
