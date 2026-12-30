@@ -2743,7 +2743,7 @@ fn a_selection_keeps_an_end_that_scrolled_out_of_view() {
 /// same words repeat, so the text of a piece cannot say where it belongs.
 #[test]
 fn a_long_line_copies_across_unmounted_wraps_in_both_directions() {
-    let line = format!("FIRST {}LAST", "long text ".repeat(2000));
+    let line = format!("FIRST {}LAST", "long text ".repeat(6000));
     for layout in [DiffLayout::Split, DiffLayout::Unified] {
         let mut app = start(HarnessProps {
             layout,
@@ -2786,8 +2786,23 @@ fn a_long_line_copies_across_unmounted_wraps_in_both_directions() {
 }
 
 #[test]
+fn a_medium_line_keeps_all_its_wraps_mounted() {
+    for words in [649, 1999] {
+        let line = format!("FIRST {}LAST", "long text ".repeat(words));
+        let mut app = start(HarnessProps {
+            soft_wrap: true,
+            ..texts("short\n", &format!("short\n{line}\n"))
+        });
+        wait_rows_height(&mut app, "wrapped", |h| h > 2600.);
+        let texts = app.screen().texts();
+        assert!(texts.iter().any(|s| s.starts_with("FIRST")));
+        assert!(texts.iter().any(|s| s.ends_with("LAST")));
+    }
+}
+
+#[test]
 fn a_long_line_keeps_all_its_wraps_for_browser_selection() {
-    let line = format!("FIRST {}LAST", "long text ".repeat(800));
+    let line = format!("FIRST {}LAST", "long text ".repeat(6000));
     let mut app = start_on(
         HarnessProps {
             soft_wrap: true,
@@ -2796,7 +2811,7 @@ fn a_long_line_keeps_all_its_wraps_for_browser_selection() {
         Os::Web,
         Idiom::Desktop,
     );
-    wait_rows_height(&mut app, "wrapped", |h| h > 2800.);
+    wait_rows_height(&mut app, "wrapped", |h| h > 6000.);
     let shown = app.screen().texts();
     assert!(shown.iter().any(|s| s.starts_with("FIRST")));
     assert!(shown.iter().any(|s| s.ends_with("LAST")));
@@ -2804,7 +2819,7 @@ fn a_long_line_keeps_all_its_wraps_for_browser_selection() {
 
 #[test]
 fn a_long_line_rewraps_in_the_middle_and_keeps_its_annotation_below_it() {
-    let line = format!("FIRST {}LAST", "long text ".repeat(2000));
+    let line = format!("FIRST {}LAST", "long text ".repeat(6000));
     let mut app = start(HarnessProps {
         soft_wrap: true,
         frame: Frame::Fluid,

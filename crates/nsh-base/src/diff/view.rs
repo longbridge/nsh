@@ -33,9 +33,9 @@ pub(crate) const ADDED: AdaptiveColor = AdaptiveColor::rgb(0x16a34a, 0x4ade80);
 pub(crate) const DELETED: AdaptiveColor = AdaptiveColor::rgb(0xdc2626, 0xf87171);
 /// The width of a bar indicator.
 const BAR: f32 = 3.0;
-/// Ordinary lines mount in one pass. Reserve a second window for rows
-/// longer than several screens of code.
-const FULL_WRAPS: usize = 128;
+/// On medium lines replacing wraps while scrolling can cost more
+/// than mounting the line once.
+const FULL_WRAPS: usize = 512;
 /// The room around a gutter's numbers and before a line's text.
 pub(crate) const PAD: f32 = 8.0;
 
@@ -718,10 +718,11 @@ fn line_row(
         .child(tint_el)
 }
 
-/// The same reach ahead as the window of logical rows. Intersect with
-/// this side's text: the other side and the annotations can be taller.
+/// Follow a small scroll a wrap at a time instead of mounting a screen
+/// of text at once. The other side and the annotations can be taller,
+/// so intersect the window with this side's text.
 fn visible_wraps(dv: Dv, row: usize, count: usize) -> Memo<Vec<usize>> {
-    let window = crate::window::RowWindow::default();
+    let window = crate::window::RowWindow::following(10);
     computed(move || {
         let y = dv.content_scroll_y.get() - dv.content_inset().top - dv.row_top(row);
         let lh = dv.st.borrow().font.line_height.max(px(1.0));
