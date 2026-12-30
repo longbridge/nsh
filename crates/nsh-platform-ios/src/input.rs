@@ -1867,17 +1867,9 @@ fn backspace_on_empty(view: &UIView) {
     }
 }
 
-/// Explicit composition state for a focused custom view listening with
-/// `onTextInput` via its hidden [`CustomImeField`].
-#[derive(Default)]
-enum CustomImeState {
-    #[default]
-    Idle,
-    Composing(String),
-}
-
 pub(crate) struct CustomImeIvars {
-    state: RefCell<CustomImeState>,
+    /// The text being composed as the app knows it, empty while none is.
+    composed: RefCell<String>,
     detaching: Cell<bool>,
 }
 
@@ -1902,60 +1894,41 @@ define_class!(
             CGRect::new(CGPoint::ZERO, CGSize::new(0.0, 1.0))
         }
 
-        #[unsafe(method(setMarkedText:selectedRange:))]
-        fn set_marked_text(&self, text: Option<&NSString>, selected: NSRange) {
-            let owner = self
-                .owner()
-                .filter(|owner| owner.events().contains(EventKind::TextInput));
-            // Before `super`, which may call the other overrides: they see
-            // the new state.
-            let change = owner
-                .as_ref()
-                .and_then(|_| self.mark(text.map(|t| t.to_string()).unwrap_or_default()));
-            // SAFETY: UITextField implements UITextInput on the main thread.
-            let _: () = unsafe {
-                msg_send![super(self), setMarkedText: text, selectedRange: selected]
-            };
-            if let Some(owner) = owner
-                && let Some((composing, text)) = change
-            {
-                self.send_composition(&owner, composing, text);
+        /// `UIControlEventEditingChanged`: the user edited the field, which
+        /// holds only what the app has not heard yet. UIKit has several
+        /// methods to edit a text field, which of them it calls depends on the
+        /// keyboard, and some are private: so none is overridden, and the text
+        /// they leave is read.
+        #[unsafe(method(nshTextChanged))]
+        fn text_changed(&self) {
+            let text = self.text().map(|t| t.to_string()).unwrap_or_default();
+            // An input method may have converted the first part already: the
+            // app gets it with the rest.
+            if marked_text(self).is_some() {
+                self.compose(text);
+                return;
             }
+            if !text.is_empty() {
+                self.setText(None);
+            }
+            // A Tab that finds no other stop is typed too, but is no text.
+            let text = text.replace(char::is_control, "");
+            let was_composing = self.take_composition();
+            self.commit(text, was_composing);
         }
 
-        /// The composition is finished with its text as it is: the text is
-        /// committed as if it were inserted. What cancels a composition
-        /// takes it first, so this commits nothing then.
-        #[unsafe(method(unmarkText))]
-        fn unmark_text(&self) {
-            let composed = self.take_composition();
-            // SAFETY: UITextField implements UITextInput on the main thread.
-            let _: () = unsafe { msg_send![super(self), unmarkText] };
-            self.setText(None);
-            if let Some(text) = composed {
-                self.commit(text, true);
-            }
+        /// None: what it holds is not the app's text, and a paste is not
+        /// typed. The app hears Command-V as a key.
+        #[unsafe(method(canPerformAction:withSender:))]
+        fn can_perform(&self, _action: Sel, _sender: Option<&AnyObject>) -> bool {
+            false
         }
 
-        #[unsafe(method(insertText:))]
-        fn insert_text(&self, text: &NSString) {
-            let was_composing = self.take_composition().is_some();
-            self.setText(None);
-            self.commit(text.to_string(), was_composing);
-        }
-
-        #[unsafe(method(deleteBackward))]
-        fn delete_backward(&self) {
-            if self.is_composing_state() {
-                // SAFETY: UITextField implements UIKeyInput on the main thread.
-                let _: () = unsafe { msg_send![super(self), deleteBackward] };
-                // It edits the marked text without `setMarkedText`.
-                if let Some((composing, text)) = self.mark(self.marked_text())
-                    && let Some(owner) = self.owner()
-                {
-                    self.send_composition(&owner, composing, text);
-                }
-            }
+        /// None: undoing would edit text that has left the field, which
+        /// UIKit answers with an exception.
+        #[unsafe(method_id(undoManager))]
+        fn undo_manager(&self) -> Option<Retained<AnyObject>> {
+            None
         }
 
         #[unsafe(method(becomeFirstResponder))]
@@ -1974,7 +1947,7 @@ define_class!(
 
         #[unsafe(method(resignFirstResponder))]
         fn resign_first_responder(&self) -> bool {
-            // Before `super`, whose `unmarkText` would commit the text.
+            // Before `super`, which would commit the text.
             self.cancel_composition();
             let owner = self.owner();
             if let Some(owner) = &owner {
@@ -2045,7 +2018,7 @@ define_class!(
 impl CustomImeField {
     pub(crate) fn new(mtm: MainThreadMarker) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(CustomImeIvars {
-            state: RefCell::new(CustomImeState::Idle),
+            composed: RefCell::default(),
             detaching: Cell::new(false),
         });
         let frame = CGRect::new(CGPoint::ZERO, CGSize::new(1.0, 1.0));
@@ -2056,6 +2029,15 @@ impl CustomImeField {
         field.setAlpha(0.0);
         field.setIsAccessibilityElement(false, mtm);
         field.setAccessibilityElementsHidden(true, mtm);
+        // SAFETY: the field implements the action, and a control does not
+        // retain its target.
+        unsafe {
+            field.addTarget_action_forControlEvents(
+                Some(&field),
+                sel!(nshTextChanged),
+                UIControlEvents::EditingChanged,
+            );
+        }
         // SAFETY: UITextField adopts UITextInputTraits; each setter takes
         // the NSInteger-backed enum passed here.
         unsafe {
@@ -2074,12 +2056,22 @@ impl CustomImeField {
                 sel!(setSpellCheckingType:),
                 UITextSpellCheckingType::No.0,
             );
+            send(
+                &field,
+                sel!(setSmartQuotesType:),
+                UITextSmartQuotesType::No.0,
+            );
+            send(
+                &field,
+                sel!(setSmartDashesType:),
+                UITextSmartDashesType::No.0,
+            );
         }
         field
     }
 
     pub(crate) fn is_composing_state(&self) -> bool {
-        matches!(*self.ivars().state.borrow(), CustomImeState::Composing(_))
+        !self.ivars().composed.borrow().is_empty()
     }
 
     fn owner(&self) -> Option<Retained<crate::native_view::NshView>> {
@@ -2087,47 +2079,19 @@ impl CustomImeField {
             .and_then(|v| v.downcast::<crate::native_view::NshView>().ok())
     }
 
-    /// The composed text is now `text`: updates the state and returns what
-    /// `onCompositionChange` reports of it, if it changed.
-    fn mark(&self, text: String) -> Option<(bool, String)> {
-        let mut state = self.ivars().state.borrow_mut();
-        let previous = match &*state {
-            CustomImeState::Idle => "",
-            CustomImeState::Composing(text) => text,
-        };
-        if previous == text {
-            return None;
-        }
-        *state = if text.is_empty() {
-            CustomImeState::Idle
-        } else {
-            CustomImeState::Composing(text.clone())
-        };
-        Some((!text.is_empty(), text))
-    }
-
-    /// The text UIKit has marked in the field.
-    fn marked_text(&self) -> String {
-        // SAFETY: UITextInput's methods on the main thread, with a range of
-        // this field's own.
-        unsafe {
-            let range: Option<Retained<AnyObject>> = msg_send![self, markedTextRange];
-            range
-                .and_then(|range| -> Option<Retained<NSString>> {
-                    msg_send![self, textInRange: &*range]
-                })
-                .map(|text| text.to_string())
-                .unwrap_or_default()
+    /// `text` is being composed now: tells the app if it is new.
+    fn compose(&self, text: String) {
+        if self.ivars().composed.replace(text.clone()) != text
+            && let Some(owner) = self.owner()
+        {
+            self.send_composition(&owner, true, text);
         }
     }
 
-    /// Ends the composition in the state and returns its text; what it means
-    /// to the app is the caller's to report.
-    fn take_composition(&self) -> Option<String> {
-        match self.ivars().state.take() {
-            CustomImeState::Idle => None,
-            CustomImeState::Composing(text) => Some(text),
-        }
+    /// Ends the composition in the state, if any, and returns whether there
+    /// was one; what that means to the app is the caller's to report.
+    fn take_composition(&self) -> bool {
+        !self.ivars().composed.take().is_empty()
     }
 
     /// Reports `text` as `onTextInput`, then the end of the composition it
@@ -2169,10 +2133,11 @@ impl CustomImeField {
     /// Cancels an active composition exactly once and clears UIKit's marked
     /// text session.
     pub(crate) fn cancel_composition(&self) {
-        if self.take_composition().is_some() {
-            // SAFETY: UITextField implements UITextInput on the main thread.
-            let _: () = unsafe { msg_send![super(self), unmarkText] };
+        if self.take_composition() {
+            // Before it is unmarked, which would commit it.
             self.setText(None);
+            // SAFETY: UITextField implements UITextInput on the main thread.
+            let _: () = unsafe { msg_send![self, unmarkText] };
             if let Some(owner) = self.owner() {
                 self.send_composition(&owner, false, String::new());
             }
