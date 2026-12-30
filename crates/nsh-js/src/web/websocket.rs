@@ -138,6 +138,9 @@ fn deliver(cx: Ctx, obj: Raw, kind: &str, data: Raw) -> R<()> {
                 s.protocol = protocol;
             }
             "close" => s.state = CLOSED,
+            // As a browser's, a socket that is no longer open drops what
+            // arrives, also what the transport had already read.
+            "message" if s.state != OPEN => return Ok(()),
             _ => {}
         }
         s.array_buffers
