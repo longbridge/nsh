@@ -723,6 +723,13 @@ impl Composition {
         }
     }
 
+    /// Whether its tree holds what [`Composition::arrange`] put there, or a
+    /// change of its layers is not over: a frame that composes nothing still
+    /// arranges it, to take out what a change kept.
+    pub(crate) fn holds_arranged(&self) -> bool {
+        !self.order.borrow().is_empty() || self.change.borrow().is_some()
+    }
+
     /// How many visuals the last `arrange` put in the tree.
     #[cfg(test)]
     pub(crate) fn arranged_count(&self) -> usize {
@@ -1654,6 +1661,115 @@ mod tests {
         app.stop();
         // SAFETY: the test's own window.
         let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
+    }
+
+    /// The window's frames take a layer from one to none: the first step
+    /// keeps it at the bottom of the tree, and the frame of the second,
+    /// which composes nothing any more, takes it out.
+    #[test]
+    fn the_last_layer_leaves_the_tree_through_the_frames() {
+        use nsh_core::{Color, ViewKind};
+        use windows::Win32::{
+            Graphics::Dwm::DwmFlush,
+            UI::WindowsAndMessaging::{
+                DestroyWindow, DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, SW_SHOWNOACTIVATE,
+                ShowWindow, TranslateMessage,
+            },
+        };
+
+        use crate::view::{Hosted, Native, NshView};
+
+        /// A composed item: a visual of its own, nothing drawn.
+        struct Composed(IDCompositionVisual2);
+        impl Hosted for Composed {
+            fn draw(&self, _cx: &mut crate::render::DrawCx<'_>, _size: (f32, f32)) {}
+            fn composed(&self) -> bool {
+                true
+            }
+            fn visual(&self) -> Option<IDCompositionVisual2> {
+                Some(self.0.clone())
+            }
+        }
+
+        if crate::gfx::get().is_err() {
+            return;
+        }
+        let app = crate::app::AppView::new(
+            None,
+            crate::app::AppOptions {
+                size: (320, 200),
+                skip_taskbar: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        // Shown: the window paints the second step it asks for.
+        // SAFETY: the test's own window, shown without the focus.
+        let _ = unsafe { ShowWindow(app.hwnd(), SW_SHOWNOACTIVATE) };
+        let surface = app.surface().clone();
+        let c = surface.compose().unwrap();
+        let (width, height) = surface.pixel_size();
+        let scale = surface.scale();
+        let (w, h) = (width as f32 / scale, height as f32 / scale);
+        surface.root.state_mut().frame = crate::geom::rect(0.0, 0.0, w, h);
+        let view = |id: u32, color: Option<Color>| {
+            let view = NshView::new(id, ViewKind::View);
+            let mut state = view.state_mut();
+            state.frame = crate::geom::rect(0.0, 0.0, w, h);
+            if let Some(color) = color {
+                state.style.background_color = color;
+            }
+            drop(state);
+            view
+        };
+        let content = view(11, Some(Color::rgba(37, 99, 235, 160)));
+        content.insert_before(&surface.root, None);
+        let item = view(20, None);
+        // SAFETY: a visual on the window's own composition device.
+        let visual = unsafe { c.device().CreateVisual() }.unwrap();
+        item.state_mut().natives.push(Native {
+            item: Rc::new(Composed(visual)) as Rc<dyn Hosted>,
+            rect: crate::geom::rect(0.0, 0.0, w / 2.0, h / 2.0),
+        });
+        // Runs the window's frames, the ones it asks for, until `done`.
+        let settle = |done: &dyn Fn() -> bool, what: &str| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            loop {
+                // SAFETY: a plain call; it returns after DWM's next
+                // composition.
+                let _ = unsafe { DwmFlush() };
+                let mut msg = MSG::default();
+                // SAFETY: dispatching messages of this thread's queue.
+                unsafe {
+                    while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                }
+                if done() {
+                    return;
+                }
+                assert!(std::time::Instant::now() < deadline, "{what}");
+            }
+        };
+        let over = || c.change.borrow().is_none();
+
+        // The item goes below the content, which goes into a layer.
+        item.insert_before(&surface.root, Some(&content));
+        surface.paint();
+        settle(&|| over() && c.active.get() == 1, "one layer shown");
+        assert!(c.holds_arranged());
+        // The item goes: the layer is kept until that was composed, and
+        // the frame after composes nothing.
+        item.unparent();
+        surface.paint();
+        settle(&over, "the change composed");
+        settle(&|| c.arranged_count() == 0, "the layer taken out");
+        assert!(!c.holds_arranged());
+        app.stop();
+        drop(c);
+        // SAFETY: the test's own window.
+        let _ = unsafe { DestroyWindow(app.hwnd()) };
     }
 
     /// A layer switched back to its spare draws into the spare's bitmap

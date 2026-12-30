@@ -3026,7 +3026,10 @@ pub(crate) fn composed_placed(
         &mut *last.borrow_mut(),
         composed.iter().map(|c| c.item.clone()).collect(),
     );
-    if old.is_empty() && composed.is_empty() {
+    // With nothing composed before or now, the tree is arranged still while
+    // it holds something: the layer a change from one to none kept goes in
+    // the frame of its second step, which composes nothing.
+    if old.is_empty() && composed.is_empty() && !composition.is_some_and(|c| c.holds_arranged()) {
         return;
     }
     for item in &old {

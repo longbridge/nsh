@@ -6,10 +6,16 @@
 //! thread, how long the frames it caused took in all (the frame and the
 //! ones it asked for while DWM composed it), and how many frames it asked
 //! for that way (`WM_NSH_PAINT`: the second step of a change, none on a
-//! window that waits for the composition instead); then the frames of a
-//! window whose layers stay as they are; then the peak memory of the process
-//! and of the graphics adapter. The window shows, without taking the focus:
-//! a hidden one does not paint what it asks for.
+//! window that waits for the composition instead). It does so for changes
+//! one right after the other, then with three frames between them (a layer
+//! takes its spare swap chain again only then); then it prints the frames of
+//! a window whose layers stay as they are, and the peak memory of the
+//! process and of the graphics adapter.
+//!
+//! The window shows, without taking the focus: a hidden one does not paint
+//! what it asks for. Each frame is painted as the window paints one it asked
+//! for: the `WM_PAINT` the change queued is let go first, or it would draw
+//! the frame again.
 //!
 //! Ignored by default: run it in release on a Windows desktop, on the code
 //! to compare.
@@ -33,6 +39,7 @@ use windows::{
                 DXGI_MEMORY_SEGMENT_GROUP, DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
                 DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, IDXGIAdapter3, IDXGIDevice,
             },
+            Gdi::ValidateRect,
         },
         System::{
             ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
@@ -52,6 +59,9 @@ use crate::view::{Hosted, Native, NshView};
 const SIZE: (i32, i32) = (3840, 2160);
 /// Rounds measured, after one to warm up.
 const ROUNDS: usize = 40;
+/// The frames between changes in the second pass: more than the two after
+/// which a layer takes its spare swap chain again.
+const GAP: usize = 3;
 
 /// A composed item: a visual of its own, nothing drawn.
 struct Composed(IDCompositionVisual2);
@@ -150,33 +160,54 @@ fn layer_changes() {
         ("2 → 1", &|| remove(1)),
         ("1 → 0", &|| remove(0)),
     ];
+    let hwnd = app.hwnd();
+    // A frame as the window paints one it asked for (`WM_NSH_PAINT`): the
+    // `WM_PAINT` queued by what changed would only draw it again.
+    let paint = || {
+        // SAFETY: a plain call on the benchmark's own window.
+        let _ = unsafe { ValidateRect(Some(hwnd), None) };
+        surface.paint();
+    };
+    // A frame of the whole window with nothing changed.
+    let again = || {
+        surface.invalidate_damage();
+        paint();
+    };
     let mut memory = Memory::new(&gfx);
-    surface.paint();
+    paint();
     settle();
     memory.sample();
     let at_start = memory.clone();
-    let mut changes: Vec<Vec<(Duration, Duration, usize)>> = vec![Vec::new(); steps.len()];
-    for round in 0..=ROUNDS {
-        for (index, (_, change)) in steps.iter().enumerate() {
-            change();
-            let started = Instant::now();
-            surface.paint();
-            let frame = started.elapsed();
-            let (waited, asked) = settle_counting();
-            memory.sample();
-            if round > 0 {
-                changes[index].push((frame, frame + waited, asked));
+    let mut passes = Vec::new();
+    for gap in [0, GAP] {
+        let mut changes: Vec<Vec<(Duration, Duration, usize)>> = vec![Vec::new(); steps.len()];
+        for round in 0..=ROUNDS {
+            for (index, (_, change)) in steps.iter().enumerate() {
+                change();
+                let started = Instant::now();
+                paint();
+                let frame = started.elapsed();
+                let (waited, asked) = settle_counting();
+                memory.sample();
+                if round > 0 {
+                    changes[index].push((frame, frame + waited, asked));
+                }
+                for _ in 0..gap {
+                    again();
+                    settle();
+                }
             }
         }
+        passes.push((gap, changes));
     }
     // A window whose layers stay as they are: one layer, painted again.
     add(0);
-    surface.paint();
+    paint();
     settle();
     let mut steady = Vec::with_capacity(ROUNDS);
     for _ in 0..ROUNDS {
         let started = Instant::now();
-        surface.paint();
+        again();
         steady.push(started.elapsed());
         settle();
         memory.sample();
@@ -184,16 +215,19 @@ fn layer_changes() {
     println!(
         "compose_bench: a window of {width} × {height} pixels, {ROUNDS} rounds (ms: p50 / p95 / max)"
     );
-    for ((name, _), measured) in steps.iter().zip(&changes) {
-        let frames: Vec<Duration> = measured.iter().map(|m| m.0).collect();
-        let caused: Vec<Duration> = measured.iter().map(|m| m.1).collect();
-        let asked: usize = measured.iter().map(|m| m.2).sum();
-        println!(
-            "  {name} layers: its frame {}; the frames it caused {}; frames it asked for {asked} in {} changes",
-            spread(&frames),
-            spread(&caused),
-            measured.len()
-        );
+    for (gap, changes) in &passes {
+        println!("  {gap} frames between changes:");
+        for ((name, _), measured) in steps.iter().zip(changes) {
+            let frames: Vec<Duration> = measured.iter().map(|m| m.0).collect();
+            let caused: Vec<Duration> = measured.iter().map(|m| m.1).collect();
+            let asked: usize = measured.iter().map(|m| m.2).sum();
+            println!(
+                "    {name} layers: its frame {}; the frames it caused {}; frames it asked for {asked} in {} changes",
+                spread(&frames),
+                spread(&caused),
+                measured.len()
+            );
+        }
     }
     println!("  1 layer, no change: a frame {}", spread(&steady));
     println!(
