@@ -1048,7 +1048,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
      * image or a text whose glyphs were measured inside it ({@link TextBox#drawsInside}: glyphs may reach past their
      * line boxes, as in CSS), without an outer shadow or outline, a filter or layer of its own, a shader (which may
      * reach past the box) or Material elevation. A component box draws inside when it clips its view
-     * ({@link ComponentBox#clipsComponent}); views NSH does not draw itself (widgets, web views) are not known to.
+     * ({@link ComponentBox#shouldClipChildren}); views NSH does not draw itself (widgets, web views) are not known to.
      */
     static boolean drawsInside(View v) {
         if (Effects.layered(v) || v.getElevation() != 0) return false;
@@ -1057,7 +1057,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         if (!(v instanceof Box) || v instanceof WidgetBox) return false;
         Box b = (Box) v;
         if (!b.decor.drawsInside() || b.hasShader() || b.screen()) return false;
-        if (b instanceof ComponentBox) return ((ComponentBox) b).clipsComponent();
+        if (b instanceof ComponentBox) return ((ComponentBox) b).shouldClipChildren();
         // Its children clipped to its shape, or all of them inside it ({@link #spilling}, which it reports).
         return b.getChildCount() == 0 || b.clip && b.content == null || b.spilling == 0;
     }

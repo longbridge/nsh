@@ -32,13 +32,9 @@ final class ComponentBox extends Box {
         invalidate();
     }
 
-    boolean clipsComponent() {
-        return !overflowVisible;
-    }
-
     @Override
     boolean shouldClipChildren() {
-        return clipsComponent();
+        return !overflowVisible;
     }
 
     /**
