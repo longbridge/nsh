@@ -19,6 +19,7 @@
 //! mount items, the signing commands' lines).
 
 use std::{
+    borrow::Cow,
     fmt::Display,
     io::{BufRead as _, BufReader, IsTerminal as _, Write as _},
     path::Path,
@@ -328,6 +329,21 @@ pub(crate) fn path(path: &Path) -> String {
         Ok(Ok(rest)) if rest.as_os_str().is_empty() => ".".to_owned(),
         Ok(Ok(rest)) => rest.display().to_string(),
         _ => path.display().to_string(),
+    }
+}
+
+/// `path` as one word of a command line a message suggests: quoted when a
+/// shell would split or expand it, in double quotes on Windows, which its
+/// command prompt and PowerShell both read.
+pub(crate) fn word(path: &str) -> Cow<'_, str> {
+    let plain =
+        |c: char| c.is_alphanumeric() || "._-/".contains(c) || cfg!(windows) && "\\:".contains(c);
+    if path.chars().all(plain) {
+        path.into()
+    } else if cfg!(windows) {
+        format!("\"{path}\"").into()
+    } else {
+        crate::run::shell_quote(path).into()
     }
 }
 

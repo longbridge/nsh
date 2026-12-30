@@ -148,6 +148,7 @@ impl<M: TextEngine> Core<M> {
     pub fn set_scroll_offset(&mut self, id: NodeId, offset: Point<Points>, applied: u32) {
         let (x, y) = (offset.x.0, offset.y.0);
         let Ok(key) = self.key(id) else { return };
+        let coalesce = !self.pace.waiting.is_empty();
         let node = &mut self.nodes[key as usize];
         let horizontal = node.scroll.as_ref().is_some_and(|s| s.horizontal);
         let mut dependents = false;
@@ -175,7 +176,7 @@ impl<M: TextEngine> Core<M> {
             }
         }
         if let Some(list) = node.list.as_mut() {
-            list.reported(if horizontal { x } else { y }, applied);
+            list.reported_scroll(if horizontal { x } else { y }, applied, coalesce);
         }
         if moved {
             self.edge_reported(key, applied);

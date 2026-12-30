@@ -147,6 +147,10 @@ impl<M: TextEngine> Core<M> {
         }
         let node = &mut self.nodes[key as usize];
         let input = node.kind == Kind::Input;
+        // Only a native component takes an explicit `overflow: "visible"`.
+        if view.overflow_visible && node.kind != Kind::Native {
+            view.overflow_visible = false;
+        }
         let directed = key != self.root && node.direction != direction;
         if directed {
             node.direction = direction;
@@ -169,7 +173,7 @@ impl<M: TextEngine> Core<M> {
                 animated,
                 sticky,
                 perspective,
-                object_fit: pending.object_fit,
+                image_fit: pending.image_fit,
                 wants_fixed: pending.fixed_position,
                 env: pending.env,
                 z_index,
@@ -192,17 +196,25 @@ impl<M: TextEngine> Core<M> {
         resolved: &classes::ResolvedClassStyle,
     ) {
         self.set_class_props_shared(key, resolved.props.as_ref());
+        let view = if self.nodes[key as usize].kind == Kind::Native {
+            resolved
+                .overflow_visible_view
+                .clone()
+                .or_else(|| resolved.view.clone())
+        } else {
+            resolved.view.clone()
+        };
         self.install_style(
             key,
             StyleRecord {
                 layout: resolved.layout.clone(),
-                view: resolved.view.clone(),
+                view,
                 text: resolved.text.clone(),
                 paint: resolved.paint.clone(),
                 animated: Vec::new(),
                 sticky: resolved.sticky,
                 perspective: resolved.perspective,
-                object_fit: resolved.object_fit,
+                image_fit: resolved.image_fit,
                 wants_fixed: resolved.wants_fixed,
                 env: crate::style::EnvEdges::default(),
                 z_index: resolved.z_index,
@@ -229,7 +241,7 @@ impl<M: TextEngine> Core<M> {
             animated,
             sticky,
             perspective,
-            object_fit,
+            image_fit,
             wants_fixed,
             env,
             z_index,
@@ -259,14 +271,17 @@ impl<M: TextEngine> Core<M> {
             }
         }
         let node = &mut self.nodes[key as usize];
-        if node.rare().object_fit != object_fit {
-            node.set_rare(object_fit, |r| &mut r.object_fit);
+        let fit_before = node.rare().image_fit;
+        let fit_changed = fit_before != image_fit;
+        if fit_changed {
+            node.set_rare(image_fit, |r| &mut r.image_fit);
             if node.rare().image.is_some() {
                 self.mark(key, dirty::IMAGE);
-            } else if let Some(control) = node.rare.as_deref_mut().and_then(|r| r.control.as_mut())
+            } else if fit_before.object_fit != image_fit.object_fit
+                && let Some(control) = node.rare.as_deref_mut().and_then(|r| r.control.as_mut())
             {
                 // A video is contained by default.
-                let fit = object_fit.unwrap_or(ResizeMode::Contain);
+                let fit = image_fit.object_fit.unwrap_or(ResizeMode::Contain);
                 apply_native(control, NativeProp::VideoResizeMode(fit));
                 self.mark(key, dirty::NATIVE);
             }
@@ -347,17 +362,14 @@ impl<M: TextEngine> Core<M> {
         // nothing visual: the comparisons below are skipped.
         let view_same = view.same(&node.view_style);
         let new_view = view.get();
-        // `objectPosition` and `imageRendering` are the image's
-        // (`MountItem::Image`), not the view's.
-        let position_changed = !view_same
-            && (node.view_style.object_position != new_view.object_position
-                || node.view_style.image_rendering != new_view.image_rendering);
+        // `objectPosition` is the image's (`MountItem::Image`), not the view's.
+        let position_changed =
+            !view_same && node.view_style.object_position != new_view.object_position;
         let view_changed = !view_same
             && (!position_changed
                 || node.view_style
                     != ViewStyle {
                         object_position: node.view_style.object_position,
-                        image_rendering: node.view_style.image_rendering,
                         ..new_view.clone()
                     });
         // A span's background and visibility are part of its block's text.
@@ -379,14 +391,15 @@ impl<M: TextEngine> Core<M> {
         let passed_color = |node: &Node, text: &TextStyle| text.color.or(node.inherits.color);
         let color_passed =
             !text_same && passed_color(node, &node.text_style) != passed_color(node, text.get());
-        let animation_changed = node.rare().animated != animated;
-        let paint_changed = !opt_rc_eq(node.rare().paint.as_ref(), paint.as_ref());
+        let rare = node.rare();
+        let animation_changed = rare.animated != animated;
+        let paint_changed = !opt_rc_eq(rare.paint.as_ref(), paint.as_ref());
         let z_changed = node.z_index != z_index;
         // An attachment's place in its line is part of its block's text,
         // and so is a span's baseline shift.
-        let align_changed = node.rare().vertical_align != vertical_align && node.inline;
+        let align_changed = rare.vertical_align != vertical_align && node.inline;
         // ... and so is the content's of a render placed there.
-        let content_align_changed = node.rare().vertical_align != vertical_align && !node.inline;
+        let content_align_changed = rare.vertical_align != vertical_align && !node.inline;
         let accent_changed = !view_same && node.view_style.accent_color != new_view.accent_color;
         // The color transition the texts inside ease their inherited color
         // with ([`Inherited::color_transition`]).
@@ -487,7 +500,8 @@ impl<M: TextEngine> Core<M> {
                 flags |= dirty::CANVAS;
             }
         }
-        if position_changed && self.nodes[key as usize].rare().image.is_some() {
+        // One whose fit changed too is marked already.
+        if position_changed && !fit_changed && self.nodes[key as usize].rare().image.is_some() {
             flags |= dirty::IMAGE;
         }
         if accent_changed {

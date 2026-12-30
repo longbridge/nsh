@@ -9335,6 +9335,54 @@ fn picks_need_the_capability() {
     assert_eq!(shown.last().unwrap(), "picked 0 []");
 }
 
+/// Sets the app's orientations, and gives them back, from Rust.
+#[component]
+fn OrientationSetter() -> impl IntoElement {
+    use crate::{element::Orientation, mobile::set_supported_orientations};
+    let turned = signal(false);
+    view().child(view().h(px(10.0)).on_press(move |_: &()| {
+        turned.update(|t| *t = !*t);
+        if turned.get_untracked() {
+            set_supported_orientations([Orientation::Landscape]);
+        } else {
+            set_supported_orientations([]);
+        }
+    }))
+}
+
+#[test]
+fn rust_sets_the_apps_orientations() {
+    let mut c = core();
+    c.mount_root(&crate::element::Root::new::<OrientationSetter>(|| ()));
+    let batch = c.commit().unwrap();
+    let button = batch
+        .items
+        .iter()
+        .find_map(|i| match i {
+            MountItem::Events { id, events } if events.contains(EventKind::Press) => Some(*id),
+            _ => None,
+        })
+        .expect("the button");
+    let landscape = ModalConfig::LANDSCAPE_LEFT | ModalConfig::LANDSCAPE_RIGHT;
+    for expected in [landscape, 0] {
+        assert!(c.component_event(button, EventKind::Press, &EventPayload::None));
+        c.run_component_tasks();
+        let batch = c.commit().expect("the orientations are sent");
+        let sent: Vec<_> = batch
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                MountItem::Command {
+                    id: ROOT_ID,
+                    command: Command::Orientations(bits),
+                } => Some(*bits),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sent, [expected]);
+    }
+}
+
 /// Asks whether the app's settings page opens here and opens it when
 /// its button is pressed; shows both answers.
 #[component]
@@ -11909,6 +11957,7 @@ fn StatefulSpans() -> impl IntoElement {
                 text("the docs")
                     .on_press(|_: &()| {})
                     .hover(|s| s.underline())
+                    .focus(|s| s.italic())
                     .active(|s| s.text_color(rgb(0xff0000))),
             )
             .child(" or ")
@@ -11980,6 +12029,16 @@ fn a_span_takes_its_hover_and_press_styles_where_the_pointer_is() {
     assert!(style_at(&t, 5).decoration.underline);
     assert!(!style_at(&t, 4).decoration.underline, "only the span's run");
     assert!(!style_at(&t, 17).decoration.underline);
+    // The keyboard focus coming and going under the pointer: nothing else
+    // of a platform's report counts for a link.
+    c.set_states(docs.node, crate::tailwind::state::FOCUSED);
+    let t = paragraph(&mut c).expect("the span focused");
+    assert!(style_at(&t, 5).decoration.underline);
+    assert!(style_at(&t, 5).italic);
+    c.set_states(docs.node, 0);
+    let t = paragraph(&mut c).expect("the focus moved on");
+    assert!(style_at(&t, 5).decoration.underline);
+    assert!(!style_at(&t, 5).italic);
 
     let press = EventPayload::Press(crate::PressEvent::default());
     c.component_event(docs.node, EventKind::PressDown, &press);

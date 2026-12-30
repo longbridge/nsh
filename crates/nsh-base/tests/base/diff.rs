@@ -2244,6 +2244,78 @@ fn distinct_colors(runs: &[(String, String)]) -> usize {
 }
 
 #[test]
+fn changing_a_patch_language_keeps_the_line_selection() {
+    const PATCH: &str = concat!(
+        "diff --git a/main.rs b/main.rs\n--- a/main.rs\n+++ b/main.rs\n",
+        "@@ -1 +1 @@\n-fn before() {}\n+fn after() {}\n",
+        "diff --git a/notes.txt b/notes.txt\n--- a/notes.txt\n+++ b/notes.txt\n",
+        "@@ -10 +42 @@\n-let value = 1;\n+let value = 2;\n",
+        "@@ -20,0 +53 @@\n+let other = 3;\n",
+    );
+    const OTHER: &str = "--- a/main.rs\n+++ b/main.rs\n@@ -1 +1 @@\n-old\n+changed\n";
+
+    #[component]
+    fn PatchLanguage() -> impl IntoElement {
+        let step = signal(0usize);
+        let selected = signal(String::from("-"));
+        view()
+            .child(
+                view().w(px(800.0)).h(px(300.0)).child(
+                    diff_view()
+                        .layout(DiffLayout::Unified)
+                        .inline(DiffInline::None)
+                        .patch(move || {
+                            SharedString::from(if step.get() < 3 { PATCH } else { OTHER })
+                        })
+                        .language(move || (step.get() == 1).then(|| SharedString::from("rs")))
+                        .on_line_selection_change(move |r: &Option<DiffLineRange>| {
+                            selected.set(range_text(*r));
+                        })
+                        .size_full(),
+                ),
+            )
+            .child(text(move || format!("Selected {}", selected.get())))
+            .child(
+                view()
+                    .test_id("next")
+                    .w(px(20.0))
+                    .h(px(20.0))
+                    .on_press(move || step.update(|s| *s += 1)),
+            )
+    }
+
+    let config = EngineConfig {
+        viewport: Size::new(px(800.0), px(400.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<PatchLanguage>())
+    };
+    let mut app = Headless::start(config).expect("the engine starts");
+    see(&mut app, "let value = 2;");
+    app.press("text:42").unwrap();
+    see(&mut app, "Selected New 1-1");
+    // Only the second file changes language when overriding both with Rust.
+    for rust in [true, false] {
+        app.press("id:next").unwrap();
+        app.wait_until(
+            "both sides follow the language override and return to their files' languages",
+            Duration::from_secs(5),
+            |s| {
+                syntax_runs(s, "fn after() {}").is_some_and(|runs| distinct_colors(&runs) >= 2)
+                    && ["let value = 1;", "let value = 2;", "let other = 3;"]
+                        .iter()
+                        .all(|line| {
+                            syntax_runs(s, line)
+                                .is_some_and(|runs| (distinct_colors(&runs) >= 2) == rust)
+                        })
+            },
+        )
+        .unwrap();
+        see(&mut app, "Selected New 1-1");
+    }
+    app.press("id:next").unwrap();
+    see(&mut app, "Selected none");
+}
+
+#[test]
 fn syntax_colors_follow_a_switch_between_a_patch_and_two_texts_with_a_language() {
     // One line changed, the same in the patch, in Rust and in Python. Each
     // step waits for the line to show its colors again after the switch, and
@@ -4292,6 +4364,87 @@ fn a_culled_diff_numbers_every_line_it_scrolls_to() {
         (first..=last).collect::<Vec<_>>(),
         "every line between {first} and {last} has its number"
     );
+}
+
+#[derive(Clone, PartialEq, Props)]
+struct StopsProps {
+    patch: Option<SharedString>,
+}
+
+/// A diff of one change (or `patch`) before a view that says when it has the
+/// focus.
+#[component]
+fn Stops(props: StopsProps) -> impl IntoElement {
+    let past = signal(false);
+    let old = numbered(20);
+    let mut new = old.clone();
+    new[9] = "line ten".into();
+    let mut diff = diff_view().w(px(800.0)).h(px(600.0));
+    diff = match &props.patch {
+        Some(patch) => diff.patch(patch.clone()),
+        None => diff.old_value(old.join("\n")).new_value(new.join("\n")),
+    };
+    view()
+        .child(view().test_id("diff").child(diff))
+        .child(
+            view()
+                .focusable(true)
+                .on_focus(move || past.set(true))
+                .size(px(20.0)),
+        )
+        .child(text(move || format!("past:{}", past.get())))
+}
+
+/// The presses of Tab from the top until the view after the diff has the
+/// focus, and the labels of the diff's buttons.
+fn tab_stops(props: StopsProps, shown: &str) -> (usize, Vec<String>) {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(900.0), px(900.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<Stops>(move || {
+            props.clone()
+        }))
+    };
+    config.environment.os = Os::MacOs;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).expect("the engine starts");
+    see(&mut app, shown);
+    let nodes = app.screen().accessibility(Some("id:diff")).unwrap();
+    let buttons = nodes
+        .expect("the diff")
+        .children
+        .into_iter()
+        .filter(|n| n.role == Some(AccessibilityRole::Button))
+        .map(|n| n.label.unwrap_or_default())
+        .collect();
+    for presses in 1..10 {
+        app.press_key("tab").unwrap();
+        app.wait(Duration::from_millis(50)).unwrap();
+        if app.shows("past:true") {
+            return (presses, buttons);
+        }
+    }
+    panic!("Tab never left the diff");
+}
+
+/// On a desktop only the marks of hidden lines are stops of Tab, buttons that
+/// say what they show; the line numbers, which the mouse presses, are none
+/// (#8659).
+#[test]
+fn the_marks_of_hidden_lines_are_the_only_stops_and_have_names() {
+    let (presses, buttons) = tab_stops(StopsProps::default(), "line ten");
+    assert_eq!(buttons, ["Show 6 hidden lines", "Show 7 hidden lines"]);
+    assert_eq!(presses, 3, "the two marks, then the view after the diff");
+}
+
+/// A patch does not have the lines its hunk headers stand for: they are no
+/// buttons and no stops.
+#[test]
+fn a_patchs_hunk_headers_are_no_stops() {
+    let patch = "--- a/a\n+++ b/a\n@@ -10,2 +10,2 @@ fn main() {\n a\n-b\n+c\n";
+    let patch = Some(patch.into());
+    let (presses, buttons) = tab_stops(StopsProps { patch }, "fn main() {");
+    assert!(buttons.is_empty(), "{buttons:?}");
+    assert_eq!(presses, 1);
 }
 
 #[test]
