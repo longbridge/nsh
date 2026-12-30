@@ -263,7 +263,7 @@ fn image(bytes: &CGContext) -> Result<CFRetained<CGImage>, RenderFailure> {
 /// canvas's (its pixels, y up), and is told how it is painted ([`Sums`])
 /// and which paints to leave out: those whose index the function says no
 /// to. It is called once, or for floats once for every band of rows, each
-/// into a small bitmap of its own, one after the other.
+/// into a small bitmap of its own, one after the other in the same memory.
 pub fn offscreen(
     ops: &[CanvasOp],
     (width, height): (usize, usize),
@@ -271,15 +271,24 @@ pub fn offscreen(
     paint: impl FnMut(&CGContext, Depth, &dyn Fn(usize) -> bool),
 ) -> Result<CFRetained<CGImage>, RenderFailure> {
     let rows = (BAND_PIXELS / width.max(1)).max(1);
-    in_bands(ops, (width, height), scale, rows, paint)
+    in_bands(
+        ops,
+        (width, height),
+        scale,
+        rows,
+        &SpareFloats::empty(),
+        paint,
+    )
 }
 
-/// [`offscreen`], floats `rows` rows at a time.
+/// [`offscreen`], floats `rows` rows at a time, in memory from `floats`. It
+/// keeps none of it.
 fn in_bands(
     ops: &[CanvasOp],
     (width, height): (usize, usize),
     scale: f32,
     rows: usize,
+    floats: &SpareFloats,
     mut paint: impl FnMut(&CGContext, Depth, &dyn Fn(usize) -> bool),
 ) -> Result<CFRetained<CGImage>, RenderFailure> {
     // Each band is cut as often as the drawing takes it.
@@ -315,16 +324,19 @@ fn in_bands(
         for i in index.paints_in(area) {
             wanted[i] = true;
         }
-        // A new one: a drawing may leave states saved and clips set.
-        let cx = float_context(width, tall)?;
-        // Rows are stored top first, and y goes up.
-        let below = height - first - tall;
-        CGContext::translate_ctm(Some(&cx), 0.0, -(below as CGFloat));
-        paint(&cx, depth, &|i| i == 0 || wanted[i]);
-        let within = band.start - first..band.end - first;
-        narrow(&cx, within, &bytes, band.start)?;
+        // As tall for every band, so the memory of the last one fits.
+        floats.painted(width, tall, |cx| {
+            // Rows are stored top first, and y goes up.
+            let below = height - first - tall;
+            CGContext::translate_ctm(Some(cx), 0.0, -(below as CGFloat));
+            paint(cx, depth, &|i| i == 0 || wanted[i]);
+            let within = band.start - first..band.end - first;
+            narrow(cx, within, &bytes, band.start)
+        })?;
         top = band.end;
     }
+    // Before the image, which may need memory of its own.
+    floats.clear();
     image(&bytes)
 }
 
@@ -418,8 +430,9 @@ unsafe extern "C-unwind" fn context_gone(share: *mut c_void, _data: *mut c_void)
 }
 
 /// The memory of the float bitmaps a canvas's tiles were painted into, kept
-/// for its next ones. A new bitmap costs a page fault for every page it is
-/// painted on, and a canvas that moves needs hundreds a second.
+/// for its next ones, or that of an offscreen canvas's bands, for the next
+/// band. A new bitmap costs a page fault for every page it is painted on,
+/// and a canvas that moves needs hundreds a second.
 ///
 /// It keeps as many as were painted at once, up to 8. Whoever owns it calls
 /// [`clear`](Self::clear) when no more are to come; [`trim`] clears all.
@@ -429,6 +442,9 @@ pub struct SpareFloats {
     /// The pages mapped for it and not given back yet.
     #[cfg(test)]
     mapped: Arc<std::sync::atomic::AtomicUsize>,
+    /// How often pages were mapped for it.
+    #[cfg(test)]
+    maps: std::sync::atomic::AtomicUsize,
 }
 
 /// Those of every canvas, for [`trim`] to reach: each belongs to its canvas.
@@ -461,6 +477,8 @@ impl SpareFloats {
             free: Mutex::default(),
             #[cfg(test)]
             mapped: Arc::default(),
+            #[cfg(test)]
+            maps: Default::default(),
         }
     }
 
@@ -479,15 +497,30 @@ impl SpareFloats {
         if depth != Depth::Float {
             return rasterized(depth, width, height, paint);
         }
+        self.painted(width, height, |cx| {
+            paint(cx);
+            let bytes = bitmap_context(width, height)?;
+            narrow(cx, 0..height, &bytes, 0)?;
+            Ok(bytes)
+        })
+        .and_then(|bytes| image(&bytes))
+    }
+
+    /// Runs `paint` with a transparent float bitmap in memory kept here,
+    /// which is kept again after it unless it fails.
+    fn painted<T>(
+        &self,
+        width: usize,
+        height: usize,
+        paint: impl FnOnce(&CGContext) -> Result<T, RenderFailure>,
+    ) -> Result<T, RenderFailure> {
         let pages = Arc::new(self.take(width, height)?);
-        // A new context for every tile: a drawing may leave states saved
-        // and clips set.
+        // A new context every time: a drawing may leave states saved and
+        // clips set.
         // SAFETY: `take` gives zero pages of that size, its own; they are
         // kept again only once the context's share is back.
         let cx = unsafe { float_context_in(Some(&pages), width, height) }?;
-        paint(&cx);
-        let bytes = bitmap_context(width, height)?;
-        narrow(&cx, 0..height, &bytes, 0)?;
+        let painted = paint(&cx)?;
         drop(cx);
         // Not if something still has the context: it frees them later.
         if let Some(pages) = Arc::into_inner(pages) {
@@ -496,7 +529,7 @@ impl SpareFloats {
                 free.push(pages);
             }
         }
-        image(&bytes)
+        Ok(painted)
     }
 
     /// Zero pages for `width` × `height` pixels.
@@ -510,7 +543,10 @@ impl SpareFloats {
         }
         let pages = Pages::new(len).ok_or_else(|| too_large(width, height))?;
         #[cfg(test)]
-        let pages = pages.counted(&self.mapped);
+        let pages = {
+            self.maps.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            pages.counted(&self.mapped)
+        };
         Ok(pages)
     }
 
@@ -867,7 +903,15 @@ mod tests {
         // Four bands are cut four times as often.
         let depth_of = |ops: &[CanvasOp]| {
             let mut used = None;
-            in_bands(ops, (8, 400), 1.0, 100, |_, depth, _| used = Some(depth)).unwrap();
+            in_bands(
+                ops,
+                (8, 400),
+                1.0,
+                100,
+                &SpareFloats::empty(),
+                |_, depth, _| used = Some(depth),
+            )
+            .unwrap();
             used.unwrap()
         };
         assert_eq!(depth_of(&turns(MAX_CUTS / 4)), Depth::Float);
@@ -923,7 +967,7 @@ mod tests {
                 CGContext::fill_rect(c, CGRect::new(CGPoint::new(2.0, y), CGSize::new(5.0, 5.0)));
             }
         };
-        let image = in_bands(&ops, (8, 1000), 1.0, 250, paint).unwrap();
+        let image = in_bands(&ops, (8, 1000), 1.0, 250, &SpareFloats::empty(), paint).unwrap();
         assert_eq!(calls.get(), 4);
         let row = CGImage::bytes_per_row(Some(&image));
         let pixels = pixels(&image);
@@ -948,7 +992,7 @@ mod tests {
             assert_eq!(wanted(2), bands.get() == 3, "band {}", bands.get());
             bands.set(bands.get() + 1);
         };
-        in_bands(&ops, (8, 1000), 1.0, 250, paint).unwrap();
+        in_bands(&ops, (8, 1000), 1.0, 250, &SpareFloats::empty(), paint).unwrap();
         assert_eq!(bands.get(), 4);
     }
 
@@ -1114,6 +1158,106 @@ mod tests {
                 assert!(pixels(&taken) == want, "read first {read_first}, {round}");
             }
         }
+    }
+
+    /// A translucent drawing of `size` in bands of 100 rows from `floats`.
+    /// Every other band is painted over and left untidy ([`untidy`]), the
+    /// others get one square. `each` is told of every context.
+    fn banded(
+        floats: &SpareFloats,
+        size: (usize, usize),
+        mut each: impl FnMut(usize, &CGContext),
+    ) -> Vec<u8> {
+        let mut band = 0;
+        let image = in_bands(&[fill(0x1122_3380)], size, 1.0, 100, floats, |cx, d, _| {
+            assert_eq!(d, Depth::Float);
+            each(band, cx);
+            // From the bitmap's corner, wherever the band is.
+            let at = CGContext::ctm(Some(cx));
+            CGContext::translate_ctm(Some(cx), -at.tx, -at.ty);
+            if band % 2 == 0 {
+                let c = Some(cx);
+                let color = 0x0f0f_0f0f_u32.wrapping_mul(band as u32 * 2 + 1) | 0x80;
+                let cg = crate::canvas_colors::srgb(Color(color));
+                CGContext::set_fill_color_with_color(c, Some(&cg));
+                let all = CGSize::new(size.0 as f64, size.1 as f64);
+                CGContext::fill_rect(c, CGRect::new(CGPoint::ZERO, all));
+                untidy(color)(cx);
+            } else {
+                middle(cx);
+            }
+            band += 1;
+        });
+        pixels(&image.unwrap())
+    }
+
+    /// [`banded`] with new memory for every band: each context is held.
+    fn banded_in_new_memory(size: (usize, usize)) -> Vec<u8> {
+        let floats = SpareFloats::empty();
+        let mut held = Vec::new();
+        let image = banded(&floats, size, |band, cx| {
+            // None of the contexts before gave its memory back.
+            assert_eq!((floats.len(), mapped(&floats)), (0, band + 1));
+            // SAFETY: a live context, retained once more.
+            held.push(unsafe { CFRetained::retain(NonNull::from(cx)) });
+        });
+        assert_eq!(held.len(), size.1.div_ceil(100));
+        assert_eq!((floats.len(), mapped(&floats)), (0, held.len()));
+        drop(held);
+        assert_eq!(mapped(&floats), 0);
+        image
+    }
+
+    #[test]
+    fn bands_in_the_same_memory_have_nothing_of_the_last_one() {
+        // Wide and narrow, with a last band as tall as the others, of a few
+        // rows, and of one.
+        for size in [(64, 500), (61, 437), (300, 401), (97, 101)] {
+            let want = banded_in_new_memory(size);
+            assert!(want.iter().any(|&b| b != 0) && want.contains(&0));
+            let floats = SpareFloats::empty();
+            let image = banded(&floats, size, |band, _| {
+                assert_eq!((floats.len(), mapped(&floats)), (0, 1), "band {band}");
+            });
+            assert!(image == want, "{size:?}");
+            // One mapping for all bands, and nothing is kept past the call.
+            assert_eq!(floats.maps.load(std::sync::atomic::Ordering::SeqCst), 1);
+            assert_eq!((floats.len(), mapped(&floats)), (0, 0), "{size:?}");
+        }
+    }
+
+    #[test]
+    fn bands_painted_within_a_band_have_memory_of_their_own() {
+        let (outer, inner) = ((64, 437), (61, 301));
+        let (want, want_inner) = (banded_in_new_memory(outer), banded_in_new_memory(inner));
+        let floats = SpareFloats::empty();
+        let image = banded(&floats, outer, |_, _| {
+            // As an app's canvas would, and even from the same memory.
+            assert!(banded(&SpareFloats::empty(), inner, |_, _| {}) == want_inner);
+            assert!(banded(&floats, inner, |_, _| {}) == want_inner);
+        });
+        assert!(image == want);
+        assert_eq!((floats.len(), mapped(&floats)), (0, 0));
+    }
+
+    #[test]
+    fn a_band_that_fails_leaves_no_memory_behind() {
+        let floats = SpareFloats::empty();
+        let size = (64, 437);
+        // Painting itself reports nothing; it can only panic.
+        let painted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            banded(&floats, size, |band, _| assert!(band < 2, "stops here"))
+        }));
+        assert!(painted.is_err());
+        assert_eq!((floats.len(), mapped(&floats)), (0, 0));
+        // And an error after some was painted.
+        let failed = floats.painted(64, 132, |cx| {
+            untidy(0x3366_99ff)(cx);
+            Err::<(), _>(RenderFailure::from("fails"))
+        });
+        assert!(failed.is_err());
+        assert_eq!((floats.len(), mapped(&floats)), (0, 0));
+        assert!(banded(&floats, size, |_, _| {}) == banded_in_new_memory(size));
     }
 
     #[test]
