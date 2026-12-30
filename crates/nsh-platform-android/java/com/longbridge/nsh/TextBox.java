@@ -528,6 +528,13 @@ final class TextBox extends android.view.ViewGroup implements Node {
         return -1;
     }
 
+    /** Whether a tap at ({@code x}, {@code y}) presses a link: one may have only a hint or a hover style. */
+    boolean tapsLink(float x, float y) {
+        int i = linkAt(x, y);
+        long taps = 1L << Native.PRESS | 1L << Native.PRESS_IN | 1L << Native.PRESS_OUT;
+        return i >= 0 && (linkEvents[i] & taps) != 0;
+    }
+
     boolean linkWants(int node, int kind) {
         int i = linkIndex(node);
         return i >= 0 && (linkEvents[i] & (1L << kind)) != 0;
