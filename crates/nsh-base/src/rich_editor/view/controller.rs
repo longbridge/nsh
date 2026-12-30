@@ -2872,13 +2872,7 @@ impl Rv {
         let start = p.start(p.depth);
         let text = inline_text(p.parent());
         let off = head - start;
-        let words = word_bounds(&text);
-        let found = if dir > 0 {
-            words.iter().map(|w| w.1).find(|end| *end > off)
-        } else {
-            words.iter().rev().map(|w| w.0).find(|s| *s < off)
-        };
-        match found {
+        match word_edge(&text, off, dir) {
             Some(o) => Some(self.past_concealed(start + o, -dir)),
             None => self
                 .char_step(doc, &TextSelection::new(p.clone(), p).into(), dir)
@@ -5933,18 +5927,29 @@ fn backspace_code_point(text: &str, off: usize) -> Option<usize> {
     (taken.len() < cluster.len()).then(|| utf16_len(taken))
 }
 
-/// The words of `text` (UTF-16 ranges).
-fn word_bounds(text: &str) -> Vec<(usize, usize)> {
-    let mut out = Vec::new();
+/// The first word end after `off` or the last word start before it (UTF-16).
+/// Segment in document order in both directions so a word containing the
+/// caret keeps its full context. Only the last start is needed going back.
+fn word_edge(text: &str, off: usize, dir: i32) -> Option<usize> {
     let mut at = 0;
-    for w in text.split_word_bounds() {
-        let len = w.encode_utf16().count();
-        if w.chars().any(|c| c.is_alphanumeric()) {
-            out.push((at, at + len));
+    let mut previous = None;
+    for word in text.split_word_bounds() {
+        let start = at;
+        at += utf16_len(word);
+        if dir > 0 {
+            if at > off && word.chars().any(char::is_alphanumeric) {
+                return Some(at);
+            }
+        } else {
+            if start < off && word.chars().any(char::is_alphanumeric) {
+                previous = Some(start);
+            }
+            if at >= off {
+                break;
+            }
         }
-        at += len;
     }
-    out
+    previous
 }
 
 /// The platform's dictionary word (UTF-16 range) at UTF-16 offset `off` of
@@ -6590,8 +6595,45 @@ mod tests {
     }
 
     #[test]
-    fn words_skip_punctuation() {
-        assert_eq!(word_bounds("hi, you"), [(0, 2), (4, 7)]);
+    fn word_steps_skip_punctuation_and_use_strict_edges() {
+        let text = "hi, you!";
+        assert_eq!(word_edge(text, 2, 1), Some(7));
+        assert_eq!(word_edge(text, 4, -1), Some(0));
+        assert_eq!(word_edge(text, 5, -1), Some(4));
+        assert_eq!(word_edge(text, 7, 1), None);
+        assert_eq!(word_edge(text, 0, -1), None);
+    }
+
+    #[test]
+    fn word_steps_match_the_full_word_list_at_every_utf16_offset() {
+        for text in [
+            "",
+            "...",
+            "a.b don't 3.14",
+            "中日 é 👩‍💻 hello",
+            "אבג\u{fffc}𐐀x",
+            "one\r\ntwo",
+        ] {
+            let mut at = 0;
+            let mut words = Vec::new();
+            for word in text.split_word_bounds() {
+                let start = at;
+                at += word.encode_utf16().count();
+                if word.chars().any(char::is_alphanumeric) {
+                    words.push(start..at);
+                }
+            }
+            for off in 0..=at + 1 {
+                let next = words.iter().map(|w| w.end).find(|&end| end > off);
+                let prev = words
+                    .iter()
+                    .rev()
+                    .map(|w| w.start)
+                    .find(|&start| start < off);
+                assert_eq!(word_edge(text, off, 1), next, "{text:?} at {off}");
+                assert_eq!(word_edge(text, off, -1), prev, "{text:?} at {off}");
+            }
+        }
     }
 
     #[test]
