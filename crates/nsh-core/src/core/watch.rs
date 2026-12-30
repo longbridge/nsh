@@ -15,8 +15,7 @@ use crate::{
     element::{
         ElementRef, ScrollEvent, caught, untracked,
         watch::{
-            FocusHandler, MeasureHandler, Order, OrderElements, OrderHandler, ScrollHandler,
-            Watches,
+            FocusHandler, MeasureHandler, OrderElements, OrderHandler, ScrollHandler, Watches,
         },
     },
     geometry::{Points, Size},
@@ -436,37 +435,9 @@ impl<M: TextEngine> Core<M> {
         // A parent gone since (released in the same round) leaves its
         // ancestors unknown: every watch looks again.
         let all = moved.iter().any(|&id| self.key(id).is_err());
-        self.dirty_orders_above(watches, watches.orders.iter(), moved, all);
-    }
-
-    /// [`Self::dirty_moved_orders`] for the watches that follow their
-    /// elements' placement, of the parents nodes left or came to. One
-    /// released since is skipped: as it went, the parent it left was noted.
-    /// Elements that leave with what holds them all (a page with its groups,
-    /// a popup's items) are not noticed, nor is their return, unless the watch
-    /// looked meanwhile. So a page or a panel that comes and goes costs its
-    /// groups nothing. Nothing in them
-    /// has changed by then: their order is the same, and the core blurs a
-    /// focus among them (`blur_detached_focus`). The watch looks again when
-    /// one of them is asked for ([`Self::note_reached`]).
-    fn dirty_relinked_orders(&self, watches: &Watches, relinked: &[NodeId]) {
-        let placed = watches.orders.iter().filter(|o| o.placement);
-        self.dirty_orders_above(watches, placed, relinked, false);
-    }
-
-    /// Marks those of `orders` whose container is one of `parents` or above
-    /// one, or all of them; and those whose elements left together and are
-    /// back with their container, wherever what holds it went.
-    fn dirty_orders_above<'a>(
-        &self,
-        watches: &Watches,
-        orders: impl Iterator<Item = &'a Order>,
-        parents: &[NodeId],
-        all: bool,
-    ) {
         // Room for most trees: growing it costs more than the walk.
         let mut above: FxHashSet<Key> = FxHashSet::with_capacity_and_hasher(28, Default::default());
-        for &id in parents {
+        for &id in moved {
             let Ok(mut key) = self.key(id) else {
                 continue;
             };
@@ -475,18 +446,7 @@ impl<M: TextEngine> Core<M> {
                 key = self.nodes[key as usize].parent;
             }
         }
-        // What moved out of the tree may have taken a group from what held
-        // it: where each is now is found again.
-        let counts = &watches.counts;
-        let stirred = counts.whole.get() > 0
-            && (counts.stale.replace(false)
-                || parents
-                    .iter()
-                    .any(|&id| self.key(id).is_ok_and(|key| !self.in_tree(key))));
-        if stirred {
-            counts.tops.borrow_mut().clear();
-        }
-        for order in orders {
+        for order in &watches.orders {
             if order.dirty.get() {
                 continue;
             }
@@ -494,10 +454,85 @@ impl<M: TextEngine> Core<M> {
                 || order
                     .container
                     .and_then(|id| self.key(id).ok())
-                    .is_none_or(|key| {
-                        above.contains(&key) || stirred && order.away && self.is_back(key)
-                    });
+                    .is_none_or(|key| above.contains(&key));
             if reached {
+                watches.dirty_order(order);
+            }
+        }
+        let out = || {
+            let mut moved = moved.iter().filter_map(|&id| self.key(id).ok());
+            moved.any(|key| !self.in_tree(key))
+        };
+        if watches.counts.whole.get() > 0 && out() {
+            watches.counts.stale.set(true);
+        }
+        self.dirty_returned_orders(watches);
+    }
+
+    /// Marks the watches that follow their elements' placement whose
+    /// container is one of `relinked`, the parents nodes left or came to, or
+    /// above one. One released since is skipped: as it went, the parent it
+    /// left was noted.
+    /// Elements that leave with what holds them all (a page with its groups,
+    /// a popup's items) are not noticed, nor is their return, unless the watch
+    /// looked meanwhile. So a page or a panel that comes and goes costs its
+    /// groups nothing. Nothing in them
+    /// has changed by then: their order is the same, and the core blurs a
+    /// focus among them (`blur_detached_focus`). The watch looks again when
+    /// one of them is asked for ([`Self::note_reached`]).
+    ///
+    /// The containers on the way up are marked, so the other watches are
+    /// not asked, however many there are.
+    fn dirty_relinked_orders(&self, watches: &Watches, relinked: &[NodeId]) {
+        let several = relinked.len() > 1;
+        let mut seen: FxHashSet<Key> = FxHashSet::default();
+        for &id in relinked {
+            let Ok(mut key) = self.key(id) else {
+                continue;
+            };
+            // What was seen already has its ancestors seen too.
+            while !several || seen.insert(key) {
+                let node = &self.nodes[key as usize];
+                if node.positional.has(Positional::PLACEMENT) {
+                    watches.dirty_contained(node.id);
+                }
+                if node.parent == NO_KEY {
+                    // What moved out of the tree may have taken a group from
+                    // what held it.
+                    if key != self.root {
+                        watches.counts.stale.set(true);
+                    }
+                    break;
+                }
+                key = node.parent;
+            }
+        }
+        if watches.some_uncontained() {
+            for order in &watches.orders {
+                if order.placement && order.container.is_none() && !order.dirty.get() {
+                    watches.dirty_order(order);
+                }
+            }
+        }
+        self.dirty_returned_orders(watches);
+    }
+
+    /// Once what holds a group that left whole may have changed
+    /// (`PlacementCounts::stale`), finds where each of those is now and
+    /// marks the watches of those that are back.
+    fn dirty_returned_orders(&self, watches: &Watches) {
+        let counts = &watches.counts;
+        if !counts.stale.replace(false) || counts.whole.get() == 0 {
+            return;
+        }
+        counts.tops.borrow_mut().clear();
+        for order in &watches.orders {
+            if order.placement
+                && order.away
+                && !order.dirty.get()
+                && let Some(key) = order.container.and_then(|id| self.key(id).ok())
+                && self.is_back(key)
+            {
                 watches.dirty_order(order);
             }
         }
