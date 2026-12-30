@@ -24,6 +24,11 @@ On [macOS](./macos.md) the web view has no scroll view of its own: with `scrolla
 trackpad scroll the app's scroll views around it instead of the page, which still scrolls with its keyboard and its
 own scripts.
 
+On [iOS](./ios.md) WebKit moves the page up to show its focused field as the keyboard comes. With `scrollable={false}`
+it does so only where the keyboard covers the web view. A web view the app ends above the keyboard
+(`paddingBottom: "env(keyboard-inset-height)"` on the view around it) keeps its page in place, for pages that lay
+themselves out in the view: the page fits what is left.
+
 On [Linux](./linux.md) a web view is a WebKitGTK page drawn inside its view: NSH content over it (a dialog, a sheet)
 covers it, and its parents clip it. The `webview` capability also applies to the navigations of frames there (an
 `iframe` of a host that is not granted stays empty), and `scrollable: false` stops the page itself from scrolling
@@ -480,7 +485,7 @@ spawn(async move { input.set(web_input_available().await) });
 
 ### Giving a page the keyboard
 
-On the web, `focus()` on the web view's ref gives its page the keyboard, as a click into the page does, and `blur()` takes it back: call it when a layer of the app over the page closes, or for a document the app has just opened. The page hears its window's `focus` event, and puts its caret there: a browser lets a page focus a field of its own only once it has the keyboard, and forgets the field it had when the keyboard leaves.
+On iOS, Android, macOS, Windows and the web, `focus()` on the web view's ref gives its page the keyboard, as a click into the page does, and `blur()` takes it back: call it when a layer of the app over the page closes, or for a document the app has just opened. The page hears its window's `focus` event, and puts its caret there: on the web, a browser lets a page focus a field of its own only once it has the keyboard, and forgets the field it had when the keyboard leaves.
 
 ```html
 <textarea></textarea>
@@ -489,7 +494,7 @@ On the web, `focus()` on the web view's ref gives its page the keyboard, as a cl
 </script>
 ```
 
-A web view with `focusable={false}`, or in a disabled view, does not take the keyboard. One with `focusable` is a stop of Tab of its own on the web: `focus()` focuses the view, not its page.
+A web view with `focusable={false}`, or in a disabled view, does not take the keyboard. One with `focusable` is a stop of Tab of its own on the web: `focus()` focuses the view, not its page. On iOS and Android this is the hardware keyboard; without one, a field focused in the page may bring up the software keyboard.
 
 ### Website data
 

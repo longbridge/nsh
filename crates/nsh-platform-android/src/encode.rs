@@ -1368,7 +1368,13 @@ fn view_style(e: &mut Encoded, s: &ViewStyle) {
         BorderStyle::Dotted => 2,
     });
     e.float(s.opacity);
-    e.bool(s.overflow_hidden);
+    e.int(if s.overflow_hidden {
+        1
+    } else if s.overflow_visible {
+        2
+    } else {
+        0
+    });
     for v in view_transform(&s.transform, |_| None) {
         e.float(v);
     }

@@ -285,6 +285,9 @@ fn gutter(dv: Dv, column: Column, rows: Memo<Vec<usize>>) -> impl IntoElement {
         props,
         DiffViewPart::Gutter,
     )
+    // The mouse alone presses it on the desktops: no stop of Tab, and no
+    // button to assistive technologies, which read its numbers.
+    .when(desktop, |v| v.focusable(false).accessible(false))
     .on(EventKind::PressDown, move |p: &EventPayload| {
         if let (true, EventPayload::Press(e)) = (desktop, p) {
             let (side, either) = pick(e.position.x);
@@ -894,11 +897,17 @@ fn separator(
         props,
         DiffViewPart::Separator,
     )
-    .on_press(move || {
-        if expandable {
-            let gap = item.with_untracked(|item| item.gap);
-            dv.expand(gap, DiffExpand::All, 0);
-        }
+    // A patch's hunk header has no lines to show: no button.
+    .when(expandable, |v| {
+        v.role(AccessibilityRole::Button)
+            .label(match lines {
+                1 => "Show 1 hidden line".to_owned(),
+                lines => format!("Show {lines} hidden lines"),
+            })
+            .on_press(move || {
+                let gap = item.with_untracked(|item| item.gap);
+                dv.expand(gap, DiffExpand::All, 0);
+            })
     })
     .into_element()
 }
