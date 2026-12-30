@@ -1633,8 +1633,11 @@ fn explicit_overflow_visible_class_is_dropped_for_plain_views() {
 fn views_with_an_overflow_visible_class_share_one_style() {
     let mut c = core();
     let mut ops = Vec::new();
-    for id in 2..6 {
-        ops.push(Op::Create { id, tag: Tag::View });
+    for id in 2..8 {
+        ops.push(Op::Create {
+            id,
+            tag: if id % 2 == 0 { Tag::View } else { Tag::Native },
+        });
         ops.push(class_op(id, "overflow-visible bg-white"));
         ops.push(Op::Insert {
             parent: ROOT_ID,
@@ -1648,8 +1651,13 @@ fn views_with_an_overflow_visible_class_share_one_style() {
         let key = c.key(id).unwrap();
         c.nodes[key as usize].view_style.0.clone().unwrap()
     };
-    let first = style(2);
-    for id in 3..6 {
-        assert!(std::rc::Rc::ptr_eq(&first, &style(id)), "view {id}");
+    let plain = style(2);
+    assert!(!plain.overflow_visible);
+    let native = style(3);
+    assert!(native.overflow_visible);
+    assert_eq!(plain.background_color, native.background_color);
+    for id in 4..8 {
+        let shared = if id % 2 == 0 { &plain } else { &native };
+        assert!(std::rc::Rc::ptr_eq(shared, &style(id)), "view {id}");
     }
 }

@@ -196,14 +196,11 @@ impl<M: TextEngine> Core<M> {
         resolved: &classes::ResolvedClassStyle,
     ) {
         self.set_class_props_shared(key, resolved.props.as_ref());
-        let view = if resolved.overflow_visible && self.nodes[key as usize].kind == Kind::Native {
-            let mut view = resolved
-                .view
-                .as_deref()
-                .unwrap_or(&ViewStyle::DEFAULT)
-                .clone();
-            view.overflow_visible = true;
-            Some(Rc::new(view))
+        let view = if self.nodes[key as usize].kind == Kind::Native {
+            resolved
+                .overflow_visible_view
+                .clone()
+                .or_else(|| resolved.view.clone())
         } else {
             resolved.view.clone()
         };
