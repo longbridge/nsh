@@ -710,6 +710,34 @@ fn a_held_delete_keeps_the_sink_of_a_long_line() {
     }
 }
 
+/// A view made on a session whose caret is in a text: the sink holds the text
+/// before it from the start, as the keyboard `auto_focus` opens with the view
+/// reads there whether a sentence begins (capitals), and the first edit goes
+/// in at the caret.
+#[test]
+fn the_sink_starts_with_the_text_before_the_caret() {
+    for (os, apple_keyboard, held) in [
+        (Os::Android, false, "hello"),
+        (Os::Ios, true, "hello"),
+        (Os::MacOs, true, "hello"),
+        (Os::Linux, false, ""),
+    ] {
+        let made = || {
+            let made = session(paragraphs(&["hello there"]));
+            let state = made.state();
+            let at = state.doc().resolve(6).unwrap();
+            let mut tr = state.tr();
+            tr.set_selection(TextSelection::new(at.clone(), at).into());
+            made.dispatch(tr).unwrap();
+            made
+        };
+        let mut app = start_session(made, os, apple_keyboard, Idiom::Desktop);
+        assert_eq!(sink(&app).as_deref(), Some(held), "{os:?}");
+        sink_text(&mut app, &format!("{held},"));
+        see(&mut app, &doc("hello, there"));
+    }
+}
+
 /// On iOS a transaction the app dispatches through the session (a toolbar
 /// button inserting text at the caret) refills the sink with the text
 /// before the caret: UIKit's next Delete acts on what the sink holds, so a
