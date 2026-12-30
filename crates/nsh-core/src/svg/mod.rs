@@ -43,7 +43,6 @@ use resvg::{tiny_skia, usvg};
 
 use crate::geometry::{DevicePixels, Points, Size};
 
-mod arcs;
 mod drawing;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod drawings;
@@ -53,6 +52,7 @@ mod limits;
 mod matching;
 mod nesting;
 mod references;
+mod root;
 mod sniff;
 #[cfg(test)]
 mod tests;
@@ -65,6 +65,7 @@ use self::{
         Cut, Element, Expanded, Link, References, Resource, ResourceKind, Target, attribute,
         func_iris,
     },
+    root::root_alone,
     sniff::sniff_text,
 };
 
@@ -160,9 +161,8 @@ pub enum Error {
     /// lead: a `<use>` target counts at each use, and shared patterns, masks
     /// and clip paths count each time they are drawn. Also an element of more
     /// than 1024 attributes, more or longer namespaces than a drawing needs,
-    /// styles that take the CSS parser seconds, and an arc of a radius over
-    /// 1e14 points. Its [`drawing`] may also exceed the limit on path
-    /// segments stored or replayed.
+    /// and styles that take the CSS parser seconds. Its [`drawing`] may also
+    /// exceed the limit on path segments stored or replayed.
     TooManyNodes,
     /// The parser or the renderer panicked on it.
     Panicked,
@@ -196,7 +196,7 @@ impl fmt::Display for Error {
                 f,
                 "walking or drawing the SVG would visit more than {} nodes or too many path \
                  segments, or nest more than {MAX_DEPTH} elements deep, or its attributes, \
-                 namespaces or styles take too long to read, or an arc is too large",
+                 namespaces or styles take too long to read",
                 layers::MAX_VISITS
             ),
             Error::Panicked => write!(f, "the SVG renderer panicked on this document"),
@@ -249,6 +249,14 @@ fn guarded<T: Send>(
     bytes: &[u8],
     f: impl FnOnce(Checked<'_>, &str) -> Result<T, Error> + Send,
 ) -> Result<T, Error> {
+    guarded_nesting(bytes, |checked, text, _| f(checked, text))
+}
+
+/// [`guarded`], with how deep the document nests.
+fn guarded_nesting<T: Send>(
+    bytes: &[u8],
+    f: impl FnOnce(Checked<'_>, &str, Nesting) -> Result<T, Error> + Send,
+) -> Result<T, Error> {
     // Nothing `f` touches outlives it, so a half-done parse or drawing is
     // never seen again.
     fn caught<T>(f: impl FnOnce() -> Result<T, Error>) -> Result<T, Error> {
@@ -260,19 +268,13 @@ fn guarded<T: Send>(
         let nesting = Nesting::of(&checked.doc)
             .filter(|nesting| nesting.levels <= MAX_LEVELS)
             .ok_or(Error::TooManyNodes)?;
-        let f = |checked: Checked<'_>, text: &str| {
-            if nesting.arcs.any() {
-                arcs::check(&checked.doc, &nesting)?;
-            }
-            f(checked, text)
-        };
         #[cfg(not(target_arch = "wasm32"))]
         if nesting.cyclic || nesting.levels > MAX_INLINE_LEVELS {
             return std::thread::scope(|scope| {
                 std::thread::Builder::new()
                     .name("nsh-svg".into())
                     .stack_size(MIN_DEEP_STACK + nesting.levels as usize * LEVEL_STACK)
-                    .spawn_scoped(scope, || caught(|| f(checked, text)))
+                    .spawn_scoped(scope, || caught(|| f(checked, text, nesting)))
                     .map_err(|error| {
                         log::warn!("svg: no thread to draw a deeply nested document: {error}");
                         Error::TooManyNodes
@@ -281,7 +283,7 @@ fn guarded<T: Send>(
                     .unwrap_or(Err(Error::Panicked))
             });
         }
-        f(checked, text)
+        f(checked, text, nesting)
     })
 }
 
@@ -1242,7 +1244,19 @@ fn points(size: usvg::Size) -> Size<Points> {
 /// the `viewBox`'s aspect ratio), else the `viewBox`'s size. An SVG with
 /// neither a size nor a `viewBox` reaches as far as what it draws.
 pub fn size(bytes: &[u8]) -> Result<Size<Points>, Error> {
-    guarded(bytes, |doc, text| Ok(points(parse(doc, text)?.size())))
+    guarded_nesting(bytes, |checked, text, nesting| {
+        let Some(root) = root_alone(&checked.doc, text, nesting) else {
+            return Ok(points(parse(checked, text)?.size()));
+        };
+        // What is too much to draw has no size either.
+        check_text(&checked.doc, checked.css.as_ref())?;
+        // Not held beside the next one, which has no stylesheet.
+        drop(checked);
+        let doc = xml_checked(&root)?;
+        let checked = Checked { doc, css: None };
+        let tree = parse_tree(checked, &root, &usvg::Options::default(), &resolvers())?;
+        Ok(points(tree.size()))
+    })
 }
 
 /// The size `onLoad` and `Image.getSize` report for an SVG of `size`

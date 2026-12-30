@@ -1228,9 +1228,15 @@ fn add_overlay(surface: &Rc<Surface>, serial: u64, kind: OverlayKind) {
             kind: kind.clone(),
         })
     });
+    // Leave the covered drop target now, even if the pointer rests. Keep
+    // the offer so DragOver can pick a target again after dismissal.
+    if let Some(root) = window_root(surface, window) {
+        crate::file_drop::invalidate_subtree(surface, &root);
+    }
     // Suspend any focused background text field so RichEdit/TSF has one active
     // editor in `window` while the modal dialog shows.
     crate::text_input::suspend_for_dialog(surface, window);
+    crate::input::interrupt_wheel(surface, window);
     // Its keys (Return, Escape) are the window's, not a page's.
     crate::native::take_keyboard(surface, window);
     d.activate_field(surface);
@@ -2225,15 +2231,7 @@ impl DialogField {
     }
 
     fn selected_text(&self) -> Option<String> {
-        let (start, end) = self.selection();
-        let (start, end) = (start as usize, end as usize);
-        if start >= end {
-            return None;
-        }
-        let units = self.utf16();
-        let start = start.min(units.len());
-        let end = end.min(units.len());
-        (start < end).then(|| String::from_utf16_lossy(&units[start..end]))
+        self.editor.as_ref()?.selected_text()
     }
 
     fn replace_selection(&self, text: &str) {

@@ -345,7 +345,8 @@
   (`svg::rasterize_oversampled`), since they cache one bitmap per location. The premultiplied RGBA raster then takes
   the bitmap path (blur, color matrix, tint through alpha, cache). `onLoad` and `Image.getSize` report the intrinsic
   size in whole points (`svg::size`: `width` / `height`, one of them plus the `viewBox`'s ratio, or the `viewBox`;
-  `svg::reported_size` rounds it), measured off the main thread; layout and fitting use it unrounded, and a file
+  `svg::reported_size` rounds it; usvg converts the root's tag alone for it, but the whole document where what is
+  drawn or a stylesheet has a say in the size, or where usvg may refuse the document: `svg/root.rs`), measured off the main thread; layout and fitting use it unrounded, and a file
   name's `@2x` does not apply. The bundler sizes `.svg` imports with the same `svg::size` and warns (`nsh::build`)
   about animation (SMIL elements, CSS `animation` and `@keyframes`), an `<image>` that references a file, URL or
   nested SVG, and `<foreignObject>`, which the native rasterizer leaves out. A canvas draws an SVG as the raster its
@@ -371,10 +372,8 @@
   icons are, cannot take the parsers far and skips this. For every document, `svg/matching.rs` then bounds what usvg
   takes to match the rules of the stylesheets with the elements and to apply them, about two seconds and 256 MiB: it
   matches them with an element that counts, but only if a quick bound does not already tell that there is little to
-  do. It recurses along a selector as simplecss does, so it runs after `svg/nesting.rs`, on the same stack. usvg
-  makes more curves of an arc the larger its radius is, so `svg/arcs.rs` refuses one of more than 1e14 points, of a
-  path, `<circle>`, `<ellipse>` or `<rect rx>`; few documents have a number that makes it look closer. What usvg takes
-  to convert shared resources is not bounded.
+  do. It recurses along a selector as simplecss does, so it runs after `svg/nesting.rs`, on the same stack. What usvg
+  takes to convert shared resources is not bounded.
   A document is at most `svg::MAX_BYTES` (16 MiB; a `.svgz` inflates that far and no further), its `<text>` is at
   most `svg::MAX_TEXT_CHARS` (64 Ki) characters as usvg expands `<use>`, `<tref>` and resource references (each
   reference counts what it copies; a clip path, mask, pattern, marker or filter lays out its text where it is used,

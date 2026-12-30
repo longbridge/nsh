@@ -20,10 +20,7 @@ use std::{
 
 use roxmltree::{Document, Node, NodeId};
 
-use super::{
-    arcs,
-    limits::{self, has_word},
-};
+use super::limits::{self, has_word};
 
 /// The levels a reference takes, for the calls that convert and draw what it
 /// refers to: more than a nested element's.
@@ -56,11 +53,8 @@ pub(super) struct Nesting {
     /// Whether elements may refer to each other in a cycle. usvg cuts those,
     /// some of them only once they are [`MAX_NESTED`] deep.
     pub(super) cyclic: bool,
-    /// What [`arcs::check`] goes by.
-    pub(super) arcs: arcs::Found,
-    /// How deep elements are in each other, with the copies of `<use>` but not
-    /// what a resource holds: only if `arcs` has any.
-    pub(super) depth: u64,
+    /// Whether a `<use>` copies an element, of which usvg may make any number.
+    pub(super) uses: bool,
 }
 
 impl Nesting {
@@ -76,13 +70,7 @@ impl Nesting {
         {
             return Some(nesting);
         }
-        let Self { arcs, depth, .. } = nesting;
-        let closer = Self::by_class(doc, &sheets);
-        Some(closer.map_or(nesting, |closer| Self {
-            arcs,
-            depth,
-            ..closer
-        }))
+        Some(Self::by_class(doc, &sheets).unwrap_or(nesting))
     }
 
     /// A closer bound for a document with many classes, that takes longer.
@@ -297,10 +285,10 @@ struct Graph<'a> {
     anywhere: HashSet<usize>,
     /// Whether a shape's paint may be drawn in its marker (`context-fill`).
     context: bool,
+    /// See [`Nesting::uses`].
+    uses: bool,
     /// How many vertices and references there are, up to [`MAX_LINKS`].
     links: usize,
-    /// See [`Nesting::arcs`].
-    arcs: arcs::Found,
 }
 
 /// The methods that return an [`Option`] have none past [`MAX_LINKS`].
@@ -400,7 +388,6 @@ impl<'a> Graph<'a> {
         };
         let mut inherit = false;
         for text in &sheets.texts {
-            self.arcs.add_font();
             inherit |= has_word(text, "inherit") && OWN.iter().any(|name| has_word(text, name));
             self.context |= is_context(text);
             if rules.is_none() && has_url(text) {
@@ -412,8 +399,7 @@ impl<'a> Graph<'a> {
         }
         let mut containers = HashSet::new();
         for node in doc.descendants().filter(Node::is_element) {
-            let tag = node.tag_name().name();
-            let is_use = tag == "use";
+            let is_use = node.tag_name().name() == "use";
             let is_container =
                 LazyCell::new(|| is_use || node.children().any(|child| child.is_element()));
             let mut refer = |graph: &mut Self, name: &str, value: &'a str| -> Option<()> {
@@ -455,29 +441,9 @@ impl<'a> Graph<'a> {
             };
             for attribute in node.attributes() {
                 let value = attribute.value();
-                // A digit, as many are.
-                if value.len() < 2 && value != "#" {
-                    continue;
-                }
-                match (attribute.name(), tag) {
-                    // Neither data nor a radius holds a reference.
-                    ("d", "path") | ("path", "textPath") => {
-                        // The rules change nothing of it.
-                        if rules.is_none() {
-                            self.arcs.add_path(value);
-                        }
-                        continue;
-                    }
+                if attribute.name() == "d" {
                     // It may be long, and usvg takes nothing but a path from it.
-                    ("d", _) => continue,
-                    ("r" | "rx" | "ry", "circle" | "ellipse" | "rect") => {
-                        self.arcs.add_radius(value);
-                        continue;
-                    }
-                    ("font-size" | "style", _) => self.arcs.add_font(),
-                    _ => {}
-                }
-                if attribute.name() == "style" {
+                } else if attribute.name() == "style" {
                     self.context |= is_context(value);
                     if has_url(value) || has_word(value, "inherit") {
                         // Read as usvg does, with the same crate.
@@ -515,6 +481,7 @@ impl<'a> Graph<'a> {
         if inherit {
             self.anywhere.extend(containers);
         }
+        self.uses = !self.copied.is_empty();
         Some(())
     }
 
@@ -639,15 +606,6 @@ impl<'a> Graph<'a> {
     }
 
     fn nesting(&self) -> Nesting {
-        if let [root] = &*self.vertices {
-            // Nothing is referred to.
-            return Nesting {
-                levels: root.levels,
-                cyclic: false,
-                arcs: self.arcs,
-                depth: root.levels,
-            };
-        }
         let into = |longest: &[u64], elements: &mut dyn Iterator<Item = usize>| {
             elements.map(|to| REFERENCE + longest[to]).sum::<u64>()
         };
@@ -694,8 +652,7 @@ impl<'a> Graph<'a> {
         Nesting {
             levels,
             cyclic,
-            arcs: self.arcs,
-            depth: if self.arcs.any() { self.copies()[0] } else { 0 },
+            uses: self.uses,
         }
     }
 

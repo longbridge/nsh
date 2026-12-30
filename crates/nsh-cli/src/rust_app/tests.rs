@@ -2141,6 +2141,148 @@ fn apple_builds_set_the_deployment_target_the_user_has_not() {
     assert!(cmd.get_envs().next().is_none());
 }
 
+/// Stripping a host macOS `SDKROOT` for an iOS cross-build leaves `BuiltOnce`'s
+/// fingerprint and `rerun-if-env-changed=SDKROOT` digest identical to a build
+/// with `SDKROOT` unset, while an explicit non-macOS `SDKROOT` (or a macOS
+/// build keeping its `SDKROOT`) still hashes its value and invalidates on change.
+#[test]
+fn built_once_hash_matches_effective_sdkroot_after_ios_sanitization() {
+    use std::{
+        ffi::{OsStr, OsString},
+        process::Command,
+    };
+
+    let base = std::env::temp_dir().join(format!("nsh-built-ios-sdkroot-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let ws = base.join("ws");
+    let ios_app = ws.join("ios-app");
+    std::fs::create_dir_all(&ios_app).unwrap();
+    std::fs::write(
+        ws.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"ios-app\"]\n",
+    )
+    .unwrap();
+    std::fs::write(ws.join("Cargo.lock"), "").unwrap();
+    std::fs::write(
+        ios_app.join("Cargo.toml"),
+        "[package]\nname = \"ios-app\"\n",
+    )
+    .unwrap();
+    let profile = ws.join("target").join("aarch64-apple-ios").join("release");
+    let binary = profile.join("ios-app");
+    std::fs::create_dir_all(profile.join("build").join("apple-01")).unwrap();
+    std::fs::write(&binary, b"ios binary").unwrap();
+    std::fs::write(
+        profile.join("build").join("apple-01").join("output"),
+        "cargo:rerun-if-env-changed=SDKROOT\n",
+    )
+    .unwrap();
+    let canon = |p: &Path| dunce::canonicalize(p).unwrap();
+
+    let make_once = |triple: Option<&str>, sdkroot: Option<&str>| {
+        let process_env: Vec<(OsString, OsString)> = sdkroot
+            .map(|v| (OsString::from("SDKROOT"), OsString::from(v)))
+            .into_iter()
+            .collect();
+        let mut cmd = Command::new("cargo");
+        crate::runtime::clear_macos_sdkroot_for_ios(&mut cmd, triple, |name| {
+            process_env
+                .iter()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.clone())
+        });
+        cmd.arg("build")
+            .arg("--manifest-path")
+            .arg(ws.join("Cargo.toml"))
+            .args(["-p", "ios-app"]);
+        if let Some(triple) = triple {
+            cmd.args(["--target", triple]);
+        }
+        let once = BuiltOnce::of_in_env(&ws, "ios-app", &cmd, None, &process_env).unwrap();
+        (once, process_env)
+    };
+    fn lookup<'a>(
+        process_env: &'a [(OsString, OsString)],
+    ) -> impl Fn(&OsStr) -> Option<OsString> + 'a {
+        move |name: &OsStr| {
+            process_env
+                .iter()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.clone())
+        }
+    }
+
+    let (unset, unset_env) = make_once(Some("aarch64-apple-ios"), None);
+    let (clt, clt_env) = make_once(
+        Some("aarch64-apple-ios"),
+        Some("/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk"),
+    );
+    let (xcode_macos, xcode_macos_env) = make_once(
+        Some("aarch64-apple-ios"),
+        Some(
+            "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX15.2.sdk",
+        ),
+    );
+    let (ios_sdk, ios_sdk_env) = make_once(
+        Some("aarch64-apple-ios"),
+        Some(
+            "/Applications/Xcode.app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS18.2.sdk",
+        ),
+    );
+
+    // Stripped macOS SDKROOT values produce the same fingerprint and effective
+    // `SDKROOT` (`None`) as an unset environment, so the cache hits cleanly.
+    assert_eq!(clt.fingerprint, unset.fingerprint);
+    assert_eq!(xcode_macos.fingerprint, unset.fingerprint);
+    assert_eq!(clt.var_in(OsStr::new("SDKROOT"), &lookup(&clt_env)), None);
+    assert_eq!(
+        xcode_macos.var_in(OsStr::new("SDKROOT"), &lookup(&xcode_macos_env)),
+        None
+    );
+
+    unset.record_in(&binary, std::slice::from_ref(&profile), &|k| {
+        unset.var_in(k, &lookup(&unset_env))
+    });
+    assert_eq!(
+        clt.built_in(&|k| clt.var_in(k, &lookup(&clt_env))),
+        Some(canon(&binary))
+    );
+    assert_eq!(
+        xcode_macos.built_in(&|k| xcode_macos.var_in(k, &lookup(&xcode_macos_env))),
+        Some(canon(&binary))
+    );
+
+    // An explicit iOS SDKROOT is preserved in the fingerprint and tracked env,
+    // so it misses the unset cache record instead of returning a stale binary.
+    assert_ne!(ios_sdk.fingerprint, unset.fingerprint);
+    assert_eq!(
+        ios_sdk.var_in(OsStr::new("SDKROOT"), &lookup(&ios_sdk_env)),
+        Some(OsString::from(
+            "/Applications/Xcode.app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS18.2.sdk"
+        ))
+    );
+    assert_eq!(
+        ios_sdk.built_in(&|k| ios_sdk.var_in(k, &lookup(&ios_sdk_env))),
+        None
+    );
+
+    // A native macOS build keeps its macOS SDKROOT in the fingerprint.
+    let (macos_unset, _) = make_once(None, None);
+    let (macos_clt, macos_clt_env) = make_once(
+        None,
+        Some("/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk"),
+    );
+    assert_ne!(macos_clt.fingerprint, macos_unset.fingerprint);
+    assert_eq!(
+        macos_clt.var_in(OsStr::new("SDKROOT"), &lookup(&macos_clt_env)),
+        Some(OsString::from(
+            "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk"
+        ))
+    );
+
+    std::fs::remove_dir_all(&base).unwrap();
+}
+
 #[test]
 fn describing_alone_builds_with_an_empty_hack() {
     let dir = std::env::temp_dir().join(format!("nsh-rust-web-hack-{}", std::process::id()));
@@ -4337,7 +4479,7 @@ fn a_patched_crates_io_dependency_uses_the_patched_checkout() {
         ],
         vec!["tag", "nightly"],
     ] {
-        let output = std::process::Command::new("git")
+        let output = crate::git::command()
             .args(args)
             .current_dir(&repo)
             .output()
@@ -4410,7 +4552,7 @@ fn unresolved_git_dependencies_do_not_count_as_crates_io() {
             "fixture",
         ],
     ] {
-        let output = std::process::Command::new("git")
+        let output = crate::git::command()
             .args(args)
             .current_dir(&repo)
             .output()
@@ -4470,7 +4612,7 @@ fn git_dependencies_use_the_locked_checkout_and_patch_both_sources() {
             "fixture",
         ],
     ] {
-        let output = std::process::Command::new("git")
+        let output = crate::git::command()
             .args(args)
             .current_dir(&repo)
             .output()
