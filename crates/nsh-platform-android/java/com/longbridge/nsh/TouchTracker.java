@@ -275,6 +275,11 @@ final class TouchTracker {
         feedback.clear();
     }
 
+    /** A responder took the touches on {@code v} as they moved: the pressed styles and ripples in it end. */
+    void endFeedback(View v) {
+        for (Feedback f : feedback) if (Mounter.within(f.view, v)) f.press.cancel();
+    }
+
     /** A native gesture took the touches: JS gets a cancel and no more of them. */
     void cancelAll() {
         cancelFeedback();

@@ -1151,7 +1151,8 @@ pub(crate) struct WindowRecord {
     pub(crate) sent: WindowAttributes,
     /// Set since the last commit (merged over `sent`).
     pub(crate) pending: WindowAttributes,
-    /// The content size last sent for `sizeToContent`.
+    /// The content size last sent for `sizeToContent`, in the screen's
+    /// points (the content's times the UI scale).
     pub(crate) fitted: Option<Size<Points>>,
     /// The size it opened at, its content's until the platform reports
     /// it (`Core::set_root_size`).
