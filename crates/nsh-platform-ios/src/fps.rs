@@ -52,7 +52,7 @@ define_class!(
 
     impl LinkTarget {
         #[unsafe(method(refresh:))]
-    fn refresh(&self, link: &CADisplayLink) {
+        fn refresh(&self, link: &CADisplayLink) {
             if let Some(fps) = self.ivars().borrow().upgrade() {
                 fps.refresh(link);
             }
