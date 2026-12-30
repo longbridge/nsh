@@ -11291,6 +11291,21 @@ class Player {
   replayCanvas(cx, ops, slots, image) {
     cx.save();
     const v = (n) => (Array.isArray(n) && n[0] === "$" ? (slots?.[n[1]] ?? 0) : n);
+    // The transform the caller gave the context: the view's points in the
+    // canvas's pixels (the pixel ratio `draw` set, or `renderCanvas`'s scale).
+    // A drawing's `setTransform` is relative to the view, never to the device
+    // (as `CanvasOp::SetTransform` puts it; macOS composes the two with
+    // `concat_ctm`), so its own transform has to keep this one. Read only once
+    // a drawing sets a transform: a context may count its calls.
+    let base;
+    const viewBase = () => {
+      if (base !== undefined) return base;
+      const view = cx.getTransform?.();
+      base = view && Number.isFinite(view.a) && Number.isFinite(view.d)
+        ? [view.a, view.b ?? 0, view.c ?? 0, view.d, view.e ?? 0, view.f ?? 0]
+        : null;
+      return base;
+    };
     const paint = (p) => {
       if (Array.isArray(p) && p[0] === "$") return slots?.[p[1]] ?? "transparent";
       if (p && typeof p === "object" && p.g) {
@@ -11343,6 +11358,14 @@ class Player {
           );
         } else if (name === "fillText" || name === "strokeText") {
           cx[name](args[0], ...args.slice(1).map(v));
+        } else if (name === "setTransform") {
+          const b = viewBase();
+          if (b) {
+            cx.setTransform(...b);
+            cx.transform(...args.map(v));
+          } else {
+            cx.setTransform(...args.map(v));
+          }
         } else if (name === "setLineDash") {
           cx.setLineDash(args[0]);
         } else if (typeof cx[name] === "function") {
