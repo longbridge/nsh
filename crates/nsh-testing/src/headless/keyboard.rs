@@ -878,12 +878,8 @@ impl Headless {
             ) else {
                 continue;
             };
-            // Between the content insets, where bars may float; the browser
-            // host keeps no room for them.
-            let inset = match self.environment.os {
-                Os::Web => Default::default(),
-                _ => scroll.behavior.content_inset,
-            };
+            // Between the content insets, where bars may float.
+            let inset = self.screen.scroll_room(view);
             let (start, len, clear, whole, offset) = if scroll.horizontal {
                 (
                     target.origin.x - viewport.origin.x - inset.left,
