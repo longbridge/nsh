@@ -247,14 +247,20 @@ fn is_brief_without_arc(data: &[u8]) -> bool {
 fn look_at(bytes: &[u8]) -> bool {
     let mut padded = [0; PADDED];
     let data = Data::new(bytes, &mut padded);
-    let (has_arc, has_exponent) = letters(data);
-    if !has_arc {
-        return false;
-    }
-    // An outline of a map is long, and may have an arc in it.
-    if bytes.len() > LONG && has_few_small_arcs(bytes) {
-        return false;
-    }
+    let has_exponent = if bytes.len() > LONG {
+        // An outline of a map is long, and may have an arc in it.
+        let first = find::<0x20>(bytes, b'a');
+        if first.is_none_or(|first| has_few_small_arcs(bytes, first)) {
+            return false;
+        }
+        find::<0x20>(bytes, b'e').is_some()
+    } else {
+        let (has_arc, has_exponent) = letters(data);
+        if !has_arc {
+            return false;
+        }
+        has_exponent
+    };
     let has_power = has_exponent && has_power(data);
     if !has_power && !has_five_digits(data) {
         // A negative one makes a small number.
@@ -402,7 +408,7 @@ fn has_five_digits_or_other_power(data: Data<'_>) -> bool {
 }
 
 /// [`has_digits`], or whether `is_other` is true for some of the bytes. Those at the
-/// end, of which there are fewer than `PLACES`, are not looked at with it.
+/// end, of which there are fewer than `PLACES`, may not be looked at with it.
 #[inline(always)]
 fn has_digits_or<const PLACES: usize, const LONG: usize, const SHORT: usize>(
     data: Data<'_>,
@@ -468,7 +474,7 @@ pub(super) fn find<const WITH: u8>(data: &[u8], wanted: u8) -> Option<usize> {
 /// The highest bit of each byte that is `wanted` with the bits `with`. The first one
 /// is right, whatever follows it.
 #[inline(always)]
-fn find_in(bytes: &[u8; 8], wanted: u8, with: u8) -> u64 {
+pub(super) fn find_in(bytes: &[u8; 8], wanted: u8, with: u8) -> u64 {
     // With a 0 for what is wanted.
     let bytes = (u64::from_le_bytes(*bytes) | u64::from_ne_bytes([with; 8]))
         ^ u64::from_ne_bytes([wanted; 8]);
@@ -512,11 +518,19 @@ fn find_far<const WITH: u8>(data: &[u8], wanted: u8) -> Option<usize> {
     find_near(&data[at..], wanted, WITH).map(|found| at + found)
 }
 
-/// Whether there are few arcs (see [`FEW`]), and none has a radius over
-/// [`MAX_RADIUS`] for certain. Where one starts that ends at a place is read too:
+/// Whether there are few arcs (see [`FEW`]) from the `first` on, and none has a radius
+/// over [`MAX_RADIUS`] for certain. Where one starts that ends at a place is read too:
 /// from the command before it, if that leads to a place as well.
-fn has_few_small_arcs(data: &[u8]) -> bool {
-    let (mut count, mut at) = (0, 0);
+fn has_few_small_arcs(data: &[u8], first: usize) -> bool {
+    // Where they are close together, none has to be read to tell.
+    if let Some(near) = data[first..].first_chunk::<APART>() {
+        let is_arc = |byte: &u8| u16::from(byte | 0x20 == b'a');
+        let near = near.iter().map(is_arc).sum::<u16>();
+        if usize::from(near) > FEW + 1 + first / APART {
+            return false;
+        }
+    }
+    let (mut count, mut at) = (0, first);
     while let Some(next) = find::<0x20>(&data[at..], b'a') {
         at += next;
         let is_relative = data[at] == b'a';
@@ -1250,8 +1264,12 @@ mod tests {
     #[test]
     fn svg_few_arcs_are_counted() {
         for (count, are_few) in [(0, true), (2, true), (3, false), (20, false)] {
-            let data = format!("M9 9{}", "L1 1A1 1 0 0 1 9 9".repeat(count));
-            assert_eq!(has_few_small_arcs(data.as_bytes()), are_few, "{count}");
+            for after in ["", &" ".repeat(APART)] {
+                let data = format!("M9 9{}{after}", "L1 1A1 1 0 0 1 9 9".repeat(count));
+                let first = data.find('A').unwrap_or(data.len());
+                let found = has_few_small_arcs(data.as_bytes(), first);
+                assert_eq!(found, are_few, "{count}");
+            }
         }
         for (arc, is_large) in [
             ("a1e30 1e30 0 1 1 9 9", true),

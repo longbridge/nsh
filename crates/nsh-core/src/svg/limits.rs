@@ -5,12 +5,16 @@
 use std::{
     borrow::Cow,
     cell::LazyCell,
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap},
 };
 
 use resvg::usvg::roxmltree::{Document, Node};
 
-use super::{Error, MAX_BYTES, MAX_DEPTH, SVG_NS, arcs::find, href, layers, matching};
+use super::{
+    Error, MAX_BYTES, MAX_DEPTH, SVG_NS,
+    arcs::{find, find_in},
+    href, layers, matching,
+};
 
 /// The attributes of one element: the XML parser compares each with all the
 /// others, by the namespaces of those with one local name.
@@ -203,18 +207,25 @@ fn has_long_tag(text: &str) -> bool {
     const LOT: usize = 256;
     const { assert!(SHORT.is_multiple_of(LOT)) };
 
-    let is_tag = |byte: &u8| *byte == b'<';
     let mut rest = text.as_bytes();
     while rest.len() > SHORT {
         // The last one there is. Several bytes at a time, as there may be none.
-        let (_, parts) = rest[1..=SHORT].as_rchunks::<LOT>();
-        let has_tag = |part: &[u8; LOT]| part.iter().fold(false, |found, it| found | is_tag(it));
-        let part = parts.iter().rev().position(has_tag);
-        let end = part.map(|part| 1 + SHORT - LOT * part);
-        match end.and_then(|end| rest[..end].iter().rposition(is_tag)) {
-            Some(at) if at > 0 => rest = &rest[at..],
-            _ => return true,
-        }
+        let (_, lots) = rest[1..=SHORT].as_rchunks::<LOT>();
+        let has_tag = |lot: &[u8; LOT]| {
+            // With a 0 for a tag, which takes fewer instructions than to compare.
+            let least = lot.iter().map(|byte| byte ^ b'<');
+            least.fold(u8::MAX, u8::min) == 0
+        };
+        let Some(lot) = lots.iter().rposition(has_tag) else {
+            return true;
+        };
+        let (words, _) = lots[lot].as_chunks::<8>();
+        let Some(word) = words.iter().rposition(|word| find_in(word, b'<', 0) != 0) else {
+            return true;
+        };
+        let byte = words[word].iter().rposition(|byte| *byte == b'<');
+        let byte = byte.unwrap_or(0);
+        rest = &rest[1 + LOT * lot + 8 * word + byte..];
     }
     false
 }
@@ -223,7 +234,8 @@ fn has_long_tag(text: &str) -> bool {
 /// of all those around it. Entities may add `repeated` declarations, and
 /// `entity` bytes for each reference.
 fn check_namespaces(text: &str, repeated: usize, entity: usize) -> Result<(), Error> {
-    let mut prefixes = HashSet::new();
+    // A hash takes more for so few.
+    let mut prefixes = BTreeSet::new();
     let mut count = 0usize;
     let mut next = 0;
     while let Some(at) = find_namespace(&text[next..]) {
