@@ -8304,6 +8304,7 @@ impl Mounter {
     }
 
     pub(crate) fn scrolled(&mut self, id: NodeId, offset: CGPoint, discrete: bool) {
+        self.spare_web.scrolled();
         let start = self.fps.is_some().then(Instant::now);
         self.follow_scroll(id, offset, discrete);
         if let (Some(fps), Some(start)) = (&self.fps, start) {

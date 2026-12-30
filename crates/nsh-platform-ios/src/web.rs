@@ -674,45 +674,79 @@ fn web_view(
 /// `<webview>`: starting WebKit's processes takes most of the time until a
 /// page shows, and they end with the last web view.
 ///
-/// It is made when a web view goes, to take its place: an app that never
-/// closes a page, or never shows one, has none. Its processes take some 130
-/// MB, so it goes too when no web view takes it for a while
-/// ([`Self::WAIT`]), in the background and under memory pressure.
+/// It is made when the surface's last web view goes, to take its place: an
+/// app that never closes a page, or never shows one, has none, and none waits
+/// beside a page that shows. It keeps WebKit's processes, so it goes too when
+/// no web view takes it for a while ([`Self::WAIT`]), in the background and
+/// under memory pressure.
 #[derive(Default)]
 pub(crate) struct SpareWeb {
     web: RefCell<Option<(Kind, Retained<AnyObject>)>>,
-    /// Makes the next one, then ends it ([`Self::make_later`]).
+    /// Makes the next one, then ends it ([`Self::closed`]).
     timer: RefCell<Option<Retained<NSTimer>>>,
+    /// How many web views the surface has.
+    open: Cell<usize>,
+    /// A view scrolled since the timer last looked.
+    scrolled: Cell<bool>,
 }
 
 impl SpareWeb {
-    /// How long after a web view went the spare is made, in seconds: past
-    /// the transition it went with.
+    /// How long after the last web view went the spare is made, in seconds:
+    /// past the transition it went with.
     const DELAY: f64 = 0.5;
 
-    /// How long the spare waits for a web view to take it, in seconds.
-    const WAIT: f64 = 30.0;
+    /// How long no view has scrolled when the spare is made, in seconds.
+    const STILL: f64 = 0.1;
 
-    /// The spare, if it is of `kind`, for the web view that takes it alone.
-    fn take(&self, kind: Kind) -> Option<Retained<AnyObject>> {
-        self.web
-            .borrow_mut()
-            .take_if(|(made, _)| *made == kind)
+    /// How long the spare waits for a web view to take it, in seconds.
+    const WAIT: f64 = 10.0;
+
+    /// The spare, for the web view that opens and takes it alone, if it is
+    /// of `kind`. One of another kind goes, as does one on its way.
+    fn take(&self, kind: Option<Kind>) -> Option<Retained<AnyObject>> {
+        let spare = self.web.take();
+        self.clear();
+        spare
+            .filter(|(made, _)| Some(*made) == kind)
             .map(|(_, web)| web)
     }
 
-    /// Makes a spare of `kind` a moment from now, in place of one of another
-    /// kind, unless the app is in the background by then.
-    fn make_later(self: &Rc<Self>, kind: Kind) {
-        self.after(Self::DELAY, move |spare, mtm| {
+    /// A web view opened.
+    fn opened(&self) {
+        self.open.set(self.open.get() + 1);
+    }
+
+    /// A web view went. A spare of its `kind`, if one could take its place,
+    /// follows the last one.
+    fn closed(self: &Rc<Self>, kind: Option<Kind>) {
+        self.open.set(self.open.get().saturating_sub(1));
+        if let Some(kind) = kind
+            && self.open.get() == 0
+        {
+            self.scrolled.set(false);
+            self.make_in(Self::DELAY, kind);
+        }
+    }
+
+    /// A view scrolled.
+    pub(crate) fn scrolled(&self) {
+        self.scrolled.set(true);
+    }
+
+    /// Makes a spare of `kind` in `seconds`, or once no view scrolls: it
+    /// takes the main thread longer than a frame. In the background it makes
+    /// none.
+    fn make_in(self: &Rc<Self>, seconds: f64, kind: Kind) {
+        self.after(seconds, move |spare, mtm| {
             if crate::surface::lifecycle(mtm) == Lifecycle::Background {
                 return;
             }
-            let ready = spare.web.borrow().as_ref().is_some_and(|(k, _)| *k == kind);
-            if !ready {
-                let web = web_view(mtm, kind, &[]);
-                spare.web.replace(web.map(|(web, _)| (kind, web)));
+            if spare.scrolled.take() {
+                spare.make_in(Self::STILL, kind);
+                return;
             }
+            let web = web_view(mtm, kind, &[]);
+            spare.web.replace(web.map(|(web, _)| (kind, web)));
             spare.after(Self::WAIT, |spare, _| spare.clear());
         });
     }
@@ -726,8 +760,8 @@ impl SpareWeb {
                 then(&spare, mtm);
             }
         });
-        // Scheduled in the run loop's default mode: making a web view takes
-        // the main thread some milliseconds, which wait while a finger scrolls.
+        // Scheduled in the run loop's default mode, which waits while a
+        // finger scrolls.
         // SAFETY: the block runs on this run loop's thread, the main one.
         let timer =
             unsafe { NSTimer::scheduledTimerWithTimeInterval_repeats_block(seconds, false, &run) };
@@ -952,12 +986,8 @@ impl WebHost {
             return;
         }
         let kind = Kind::of(p);
-        let spare = if p.url_schemes.is_empty() {
-            self.spare.take(kind)
-        } else {
-            None
-        };
-        let web = match spare {
+        // One with URL schemes of its own is always made anew.
+        let web = match self.spare.take(p.url_schemes.is_empty().then_some(kind)) {
             Some(web) => web,
             None => {
                 let made = web_view(self.handler.mtm(), kind, &p.url_schemes);
@@ -991,6 +1021,7 @@ impl WebHost {
         }
         self.evaluations.set_web(Some(&web));
         self.web = Some(web);
+        self.spare.opened();
         self.paint_background();
     }
 
@@ -1201,10 +1232,58 @@ impl Drop for WebHost {
                 msg_send![&content, removeScriptMessageHandlerForName: &*NSString::from_str("nsh")];
         }
         let _ = &self.handler;
-        // An app that closed one page is likely to open another. One with URL
-        // schemes of its own could not take a spare.
-        if self.props.url_schemes.is_empty() {
-            self.spare.make_later(Kind::of(&self.props));
+        // An app that closed one page is likely to open another.
+        let plain = self.props.url_schemes.is_empty();
+        self.spare.closed(plain.then(|| Kind::of(&self.props)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PLAIN: Kind = Kind {
+        incognito: false,
+        zoomable: false,
+    };
+
+    #[test]
+    fn a_spare_web_view_follows_only_the_last_one_that_went() {
+        let spare = Rc::new(SpareWeb::default());
+        let on_its_way = || spare.timer.borrow().is_some();
+        spare.opened();
+        spare.opened();
+        spare.closed(Some(PLAIN));
+        assert!(!on_its_way(), "a page still shows");
+        spare.closed(Some(PLAIN));
+        assert!(on_its_way());
+        // The page that opens before it is made has its place.
+        assert!(spare.take(Some(PLAIN)).is_none());
+        assert!(!on_its_way());
+        // One with URL schemes of its own went last.
+        spare.opened();
+        spare.closed(None);
+        assert!(!on_its_way());
+    }
+
+    #[test]
+    fn a_spare_web_view_goes_to_a_page_of_its_kind_only() {
+        let spare = SpareWeb::default();
+        let made = || Retained::into_super(NSObject::new()).into();
+        for (kind, taken) in [
+            (Some(PLAIN), true),
+            (
+                Some(Kind {
+                    incognito: true,
+                    ..PLAIN
+                }),
+                false,
+            ),
+            (None, false),
+        ] {
+            spare.web.replace(Some((PLAIN, made())));
+            assert_eq!(spare.take(kind).is_some(), taken, "{kind:?}");
+            assert!(spare.web.borrow().is_none(), "none stays beside a page");
         }
     }
 }

@@ -1110,15 +1110,18 @@ same web view.
 
 iOS starts a web content process with each `WKWebView`, and the GPU and networking
 processes when no other web view keeps them running: most of the time until a page shows.
-They end with the last web view. So when one goes, `web.rs` in `nsh-platform-ios` makes
-the next half a second later (`SpareWeb`, one per surface), with nothing loaded and with
-the props a configuration fixes (`incognito`, `zoomable`) as the last one had them. The
-next web view of that kind takes it; one with URL schemes of its own is always made anew.
-An `incognito` spare has a data store of its own, like any other web view. An app that
-never closes a page has no spare. The spare keeps two processes running, about 130 MB, so
-it ends when no web view takes it within 30 seconds, when the app goes to the background
-and at a memory warning. macOS starts these processes with the first load instead, so its
-spare ([First native views](macos.md#first-native-views)) saves only the making.
+They end with the last web view. So when a surface's last one goes, `web.rs` in
+`nsh-platform-ios` makes the next half a second later (`SpareWeb`, one per surface), with
+nothing loaded and with the props a configuration fixes (`incognito`, `zoomable`) as the
+last one had them. Making it takes the main thread longer than a frame, so it waits until
+no view scrolls. The next web view of that kind takes it; one with URL schemes of its own
+is always made anew. An `incognito` spare has a data store of its own, like any other web
+view. An app that never closes a page has no spare, and none waits beside a page that
+shows, so a page opened in place of another is as slow and as large as without it. The
+spare keeps WebKit's processes running, so it ends when no web view takes it within 10
+seconds, when the app goes to the background and at a memory warning. macOS starts these
+processes with the first load instead, so its spare
+([First native views](macos.md#first-native-views)) saves only the making.
 
 `injectedJavaScriptBeforeContentLoaded` runs as each document starts: WebKit's user scripts and WebView2's
 document-created scripts do this themselves. Android's framework has no such script, but the WebView package offers
