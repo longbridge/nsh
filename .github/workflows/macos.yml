@@ -27,6 +27,7 @@ on:
       - "crates/nsh-testing/**"
       - "examples/gallery/tests/smoke.test.tsx"
       - "examples/gallery/tests/fixtures/smoke-*.tsx"
+      - "examples/gallery/tests/fps-press.test.tsx"
       - "crates/nsh-js/src/keymap.rs"
       - "examples/gallery/tests/keymap-defaults.test.tsx"
       - "examples/gallery/tests/fixtures/keymap-defaults.tsx"
@@ -99,6 +100,8 @@ jobs:
         run: ./target/debug/nsh test examples/gallery/tests/smoke.test.tsx --target macos
       - name: Run the smoke set in AppKit windows off the screen
         run: ./target/debug/nsh test examples/gallery/tests/smoke.test.tsx --target macos --headless
+      - name: Press a row under the FPS panel
+        run: ./target/debug/nsh test examples/gallery/tests/fps-press.test.tsx --target macos --headless --fps
       # The default keymap with AppKit's key input: the platform's defaults,
       # an app's rebinding and unbinding (Windows and Linux run it in their
       # examples jobs).
