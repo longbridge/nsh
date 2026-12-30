@@ -31,8 +31,8 @@ const SPLIT: &str = "__nsh_native_module_split";
 /// [`ENTRY`]: the crate's set without the components it registers directly.
 /// Nothing looks one up by name there, and Rust code makes each by type, so
 /// registering them would only link the ones the app never uses. It is the
-/// whole set when the rest of the function uses the registry other than to
-/// register on it ([`Split::reads`]); keep in sync with `rust_app.rs`.
+/// whole set when the rest of the function does anything but register
+/// ([`Split::only_registers`]); keep in sync with `rust_app.rs`.
 const RUST: &str = "__nsh_native_module_rust";
 
 /// The prefix of the hidden function of each part of a set
@@ -206,7 +206,7 @@ fn parts(specifier: &LitStr, item: &ItemFn) -> TokenStream2 {
         uses,
         rest,
         components,
-        reads,
+        only_registers,
     } = split;
     // The function's own lints hold for its statements wherever they go.
     let lints = lint_attrs(&item.attrs);
@@ -263,15 +263,15 @@ fn parts(specifier: &LitStr, item: &ItemFn) -> TokenStream2 {
     }
     let (names, part_fns): (Vec<String>, Vec<syn::Ident>) = parts.into_iter().unzip();
     // The rest alone could do something else than after the components.
-    let rust_set = if reads {
-        quote!(#public())
-    } else {
+    let rust_set = if only_registers {
         quote! {{
             let mut registry = #ui::Registry::ui_set(#specifier);
             registry.defined_by(#set_crate);
             #rest_call
             registry
         }}
+    } else {
+        quote!(#public())
     };
     quote! {
         #(#fns)*
@@ -354,10 +354,10 @@ struct Split {
     uses: Vec<syn::Stmt>,
     rest: Vec<syn::Stmt>,
     components: Vec<(syn::Type, Span)>,
-    /// Whether `rest` names the parameter other than in a chain of the
-    /// registry's own methods on it, so it may read what the components
-    /// registered (`registry.specs()`, a helper given the registry).
-    reads: bool,
+    /// Whether each statement of `rest` is a chain of the registry's own
+    /// methods on the parameter, which registers the same without the
+    /// components. Any other may read what they registered.
+    only_registers: bool,
 }
 
 /// The methods of the registry that register into it and return it
@@ -418,8 +418,7 @@ fn split_body(item: &ItemFn) -> Option<Split> {
     let mut rest = Vec::new();
     let mut components = Vec::new();
     let mut macros = false;
-    let mut reads = false;
-    let registers = |stmt: &syn::Stmt| !mentions(quote!(#stmt), &param) || on_param(stmt, &param);
+    let mut only_registers = true;
     for stmt in &item.block.stmts {
         match stmt {
             syn::Stmt::Item(Item::Use(_)) => {
@@ -442,14 +441,14 @@ fn split_body(item: &ItemFn) -> Option<Split> {
                     match link {
                         Link::Component(ty, at) => components.push((ty, at)),
                         Link::Call(stmt) => {
-                            reads |= !registers(&stmt);
+                            only_registers &= on_param(&stmt, &param);
                             rest.push(stmt);
                         }
                     }
                 }
             }
             None => {
-                reads |= !registers(stmt);
+                only_registers &= on_param(stmt, &param);
                 rest.push(stmt.clone());
             }
         }
@@ -462,7 +461,7 @@ fn split_body(item: &ItemFn) -> Option<Split> {
         uses,
         rest,
         components,
-        reads,
+        only_registers,
     })
 }
 
@@ -574,8 +573,6 @@ fn mentions(tokens: TokenStream2, ident: &syn::Ident) -> bool {
     tokens.into_iter().any(|t| match t {
         proc_macro2::TokenTree::Ident(i) => i == *ident,
         proc_macro2::TokenTree::Group(g) => mentions(g.stream(), ident),
-        // A format string captures it: `"{registry:?}"`.
-        proc_macro2::TokenTree::Literal(l) => l.to_string().contains(&format!("{{{ident}")),
         _ => false,
     })
 }

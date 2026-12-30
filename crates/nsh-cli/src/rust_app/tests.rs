@@ -5555,7 +5555,7 @@ fn the_generated_code_calls_the_entry_of_each_crate() {
         };
         let entry = rust_on.map_or("__nsh_native_module()".to_owned(), |platform| {
             format!(
-                "if {platform}::RUNS_JS {{ __nsh_native_module() }} else {{ __nsh_native_module_rust() }}"
+                "if ::{platform}::RUNS_JS {{ __nsh_native_module() }} else {{ __nsh_native_module_rust() }}"
             )
         });
         for (name, package) in [("app_charts", "charts"), ("app_app_storage", "app-storage")] {

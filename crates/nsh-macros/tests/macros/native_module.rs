@@ -605,8 +605,7 @@ mod own_info {
 /// to register, replaces it, returns early through a macro, or asserts
 /// what it has) is split, but the set its parts make differs from the
 /// function's, or making it panics: nsh's describe program finds it, and
-/// links the set whole. A Rust app's runners make it whole too wherever the
-/// rest of the function reads the set.
+/// links the set whole. A Rust app's runners make it whole too.
 #[test]
 fn a_split_that_registers_otherwise_is_found_when_described() {
     let sets: [Case; 6] = [
@@ -626,10 +625,7 @@ fn a_split_that_registers_otherwise_is_found_when_described() {
             made.is_err() || made.unwrap() != Some(registered(registry())),
             "{specifier}"
         );
-        // `own_info` leaves early: its rest never names the registry.
-        if specifier != "macros-test/own-info" {
-            assert_eq!(registered(rust()), registered(registry()), "{specifier}");
-        }
+        assert_eq!(registered(rust()), registered(registry()), "{specifier}");
     }
 }
 

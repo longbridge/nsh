@@ -1840,7 +1840,7 @@ pub(super) fn set_fns(cfg: &str, crates: &[&AppCrate], rust_on: Option<&str>) ->
     }
     let call = match rust_on {
         Some(platform) => {
-            format!("if {platform}::RUNS_JS {{ {ENTRY}() }} else {{ {RUST_ENTRY}() }}")
+            format!("if ::{platform}::RUNS_JS {{ {ENTRY}() }} else {{ {RUST_ENTRY}() }}")
         }
         None => format!("{ENTRY}()"),
     };
