@@ -1149,7 +1149,7 @@ fn reveal(surface: &Rc<Surface>, root: &NshView, focus: &gtk::Widget) {
 }
 
 /// A key reached the window: whether it scrolled a view.
-fn key_pressed(
+pub(crate) fn key_pressed(
     surface: &Rc<Surface>,
     root: &NshView,
     key: gdk::Key,

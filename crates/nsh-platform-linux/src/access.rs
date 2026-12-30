@@ -21,9 +21,8 @@
 //!   action, exposed by GTK through AT-SPI's Action interface.
 //!
 //! Not yet supported: `accessible={true}` grouping (children stay
-//! separate elements; buttons still read the text inside them),
-//! `accessibilityActions` and live regions, which are
-//! emulated by announcing a changed label or text
+//! separate elements; buttons still read the text inside them) and live
+//! regions, which are emulated by announcing a changed label or text
 //! (`gtk_accessible_announce`).
 //!
 //! Every update is diffed against what was last given to GTK
@@ -41,8 +40,13 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{surface::Surface, view::NshView};
 
-/// Views with `accessibilityControls` relations on one surface, applied at
-/// the end of each batch once every widget and input editor exists.
+/// Views with `accessibilityControls` or `accessibilityActiveDescendant`
+/// relations on one surface, applied at the end of each batch once every
+/// widget and input editor exists.
+///
+/// GTK 4.22's AT-SPI bridge does not export `ActiveDescendant` changes, so
+/// [`crate::app::initial_environment`] keeps `reads_active_descendants` false
+/// until GTK bridges it while `GtkATContext` still tracks the relation here.
 #[derive(Default)]
 pub(crate) struct Relations {
     /// Views whose `accessibilityControls` is currently non-empty.
@@ -51,8 +55,13 @@ pub(crate) struct Relations {
     changed: FxHashSet<NodeId>,
     /// Targets created, deleted, or whose input editor changed in this batch.
     rebound: FxHashSet<NodeId>,
-    /// Any subtree visibility or mount change requires re-evaluating controllers.
+    /// Any subtree visibility or mount change requires re-evaluating relations.
     refresh_all: bool,
+    /// Views whose `accessibilityActiveDescendant` is currently `Some`,
+    /// mapped to their target `NodeId`.
+    active_descendant: FxHashMap<NodeId, NodeId>,
+    /// Views whose GTK `ACTIVE_DESCENDANT` relation needs to be re-applied.
+    active_changed: FxHashSet<NodeId>,
 }
 
 /// Whether `view` is mounted and visible to assistive technologies as a
@@ -80,14 +89,16 @@ fn is_target_exposed(view: &NshView) -> bool {
     true
 }
 
-/// Applies the `CONTROLS` relations changed in the batch.
+/// Applies the `CONTROLS` and `ACTIVE_DESCENDANT` relations changed in the batch.
 pub(crate) fn end_batch(surface: &Surface, views: &FxHashMap<NodeId, NshView>) {
-    let changed = {
+    let (changed, active_changed) = {
         let mut rel_guard = surface.relations.borrow_mut();
         let rel = &mut *rel_guard;
         if std::mem::take(&mut rel.refresh_all) {
             rel.rebound.clear();
             rel.changed.extend(rel.controllers.iter().copied());
+            rel.active_changed
+                .extend(rel.active_descendant.keys().copied());
         } else if !rel.rebound.is_empty() {
             let rebound = std::mem::take(&mut rel.rebound);
             let matched: Vec<NodeId> = rel
@@ -107,11 +118,23 @@ pub(crate) fn end_batch(surface: &Surface, views: &FxHashMap<NodeId, NshView>) {
                 })
                 .collect();
             rel.changed.extend(matched);
+            let active_matched: Vec<NodeId> = rel
+                .active_descendant
+                .iter()
+                .filter_map(|(&source, &target)| {
+                    (!rel.active_changed.contains(&source) && rebound.contains(&target))
+                        .then_some(source)
+                })
+                .collect();
+            rel.active_changed.extend(active_matched);
         }
-        if rel.changed.is_empty() {
+        if rel.changed.is_empty() && rel.active_changed.is_empty() {
             return;
         }
-        rel.changed.drain().collect::<Vec<_>>()
+        (
+            rel.changed.drain().collect::<Vec<_>>(),
+            rel.active_changed.drain().collect::<Vec<_>>(),
+        )
     };
     let accessible = |view: &NshView| -> gtk::Accessible {
         crate::text_input::text_box(view)
@@ -141,24 +164,44 @@ pub(crate) fn end_batch(surface: &Surface, views: &FxHashMap<NodeId, NshView>) {
             }
         }
     }
+    for id in active_changed {
+        if let Some(view) = views.get(&id) {
+            let source = accessible(view);
+            let target_id = view.state().props.accessibility.active_descendant;
+            let target = target_id
+                .and_then(|target_id| views.get(&target_id))
+                .filter(|v| is_target_exposed(v))
+                .map(accessible);
+            match target {
+                Some(target) => {
+                    source.update_relation(&[accessible::Relation::ActiveDescendant(&target)]);
+                }
+                None => {
+                    source.reset_relation(gtk::AccessibleRelation::ActiveDescendant);
+                }
+            }
+        }
+    }
 }
 
-/// Marks tracked controllers for refresh after a subtree mount, removal, or
+/// Marks tracked relations for refresh after a subtree mount, removal, or
 /// visibility change.
 pub(crate) fn tree_changed(surface: &Surface) {
     let mut rel = surface.relations.borrow_mut();
-    if !rel.controllers.is_empty() {
+    if !rel.controllers.is_empty() || !rel.active_descendant.is_empty() {
         rel.refresh_all = true;
     }
 }
 
-/// Forgets a deleted view's pending `CONTROLS` tracking and marks any
-/// controllers targeting it for refresh.
+/// Forgets a deleted view's pending relation tracking and marks any
+/// sources targeting it for refresh.
 pub(crate) fn deleted(surface: &Surface, id: NodeId) {
     let mut rel = surface.relations.borrow_mut();
     rel.controllers.remove(&id);
     rel.changed.remove(&id);
-    if !rel.controllers.is_empty() {
+    rel.active_descendant.remove(&id);
+    rel.active_changed.remove(&id);
+    if !rel.controllers.is_empty() || !rel.active_descendant.is_empty() {
         rel.rebound.insert(id);
     }
 }
@@ -246,28 +289,180 @@ impl ActivationGroup {
     fn new(surface: &Rc<Surface>, view: &NshView) -> Self {
         use gtk::glib::subclass::prelude::*;
         let group: Self = gtk::glib::Object::new();
+        let imp = group.imp();
         assert!(
-            group
-                .imp()
-                .target
+            imp.target
                 .set((Rc::downgrade(surface), view.downgrade()))
                 .is_ok()
         );
+        if let Some(initial) = activation_group::snapshot_state(surface, view) {
+            *imp.state.borrow_mut() = initial;
+        }
+        let weak_surface = Rc::downgrade(surface);
+        let weak_group = group.downgrade();
+        view.connect_map(move |v| {
+            if let (Some(surface), Some(group)) = (weak_surface.upgrade(), weak_group.upgrade()) {
+                group.sync(&surface, v);
+            }
+        });
+        let weak_surface = Rc::downgrade(surface);
+        let weak_group = group.downgrade();
+        view.connect_unmap(move |v| {
+            if let (Some(surface), Some(group)) = (weak_surface.upgrade(), weak_group.upgrade()) {
+                group.sync(&surface, v);
+            }
+        });
         group
+    }
+
+    fn sync(&self, surface: &Surface, view: &NshView) {
+        use gtk::glib::subclass::prelude::*;
+        let Some(next) = activation_group::snapshot_state(surface, view) else {
+            return;
+        };
+        let (removed, added, toggled) = {
+            let mut cur = self.imp().state.borrow_mut();
+            let old_names = activation_group::action_names(cur.offers_activate, &cur.actions);
+            let new_names = activation_group::action_names(next.offers_activate, &next.actions);
+            let removed: Vec<String> = old_names
+                .iter()
+                .filter(|n| !new_names.contains(n))
+                .cloned()
+                .collect();
+            let added: Vec<String> = new_names
+                .iter()
+                .filter(|n| !old_names.contains(n))
+                .cloned()
+                .collect();
+            let toggled: Vec<(String, bool)> = new_names
+                .iter()
+                .filter(|n| old_names.contains(n))
+                .filter_map(|n| {
+                    let old_on = cur.enabled.get(n.as_str()).copied()?;
+                    let new_on = next.enabled.get(n.as_str()).copied()?;
+                    (old_on != new_on).then(|| (n.clone(), new_on))
+                })
+                .collect();
+            *cur = next;
+            (removed, added, toggled)
+        };
+        for name in removed {
+            self.action_removed(&name);
+        }
+        for name in added {
+            self.action_added(&name);
+        }
+        for (name, enabled) in toggled {
+            self.action_enabled_changed(&name, enabled);
+        }
     }
 }
 
 mod activation_group {
-    use std::{cell::OnceCell, rc::Weak};
+    use std::{
+        cell::{OnceCell, RefCell},
+        rc::Weak,
+    };
 
     use gio::subclass::prelude::*;
     use gtk::{gio, glib};
 
     use super::*;
 
+    // GTK4 `gio::ActionGroup` exposes action names only; there is no per-instance
+    // localized label field alongside each action name.
+    #[derive(Clone, PartialEq, Eq)]
+    pub(super) struct CustomAction {
+        pub(super) gio_name: String,
+        pub(super) original_name: String,
+    }
+
+    #[derive(Default)]
+    pub(super) struct GroupState {
+        pub(super) offers_activate: bool,
+        pub(super) actions: Vec<CustomAction>,
+        pub(super) enabled: FxHashMap<String, bool>,
+    }
+
+    /// Maps an arbitrary `AccessibilityActionDef.name` to a valid GLib action
+    /// name (`[A-Za-z0-9.-]+`, non-empty) deterministically while preserving
+    /// `"activate"` directly.
+    pub(super) fn gio_action_name(name: &str) -> String {
+        if name == "activate"
+            || (!name.is_empty()
+                && !name.starts_with("x-")
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.'))
+        {
+            name.to_owned()
+        } else {
+            use std::fmt::Write;
+            let mut out = String::with_capacity(2 + name.len() * 2);
+            out.push_str("x-");
+            for b in name.bytes() {
+                let _ = write!(out, "{b:02x}");
+            }
+            out
+        }
+    }
+
+    pub(super) fn action_names(offers_activate: bool, actions: &[CustomAction]) -> Vec<String> {
+        let mut names = Vec::with_capacity(actions.len() + usize::from(offers_activate));
+        if offers_activate && !actions.iter().any(|a| a.gio_name == "activate") {
+            names.push("activate".to_owned());
+        }
+        for action in actions {
+            names.push(action.gio_name.clone());
+        }
+        names
+    }
+
+    pub(super) fn snapshot_state(surface: &Surface, view: &NshView) -> Option<GroupState> {
+        let (offers_press_or_control, listens_custom, raw_actions) = {
+            let s = view.try_state().ok()?;
+            (
+                s.events.contains(EventKind::Press) || s.props.window_control.is_some(),
+                s.events.contains(EventKind::AccessibilityAction),
+                s.props.accessibility.actions.clone(),
+            )
+        };
+        let mut seen = FxHashSet::default();
+        let mut actions = Vec::with_capacity(raw_actions.len());
+        for action in raw_actions {
+            let gio_name = gio_action_name(&action.name);
+            if seen.insert(gio_name.clone()) {
+                actions.push(CustomAction {
+                    gio_name,
+                    original_name: action.name.as_ref().to_owned(),
+                });
+            }
+        }
+        let has_custom_activate = actions.iter().any(|a| a.gio_name == "activate");
+        let offers_activate = offers_press_or_control || has_custom_activate;
+        let interactable = is_interactable_inner(surface, view, false);
+        let activate_enabled =
+            (offers_press_or_control || (has_custom_activate && listens_custom)) && interactable;
+        let mut enabled = FxHashMap::default();
+        if offers_activate {
+            enabled.insert("activate".to_owned(), activate_enabled);
+        }
+        for action in &actions {
+            if action.gio_name != "activate" {
+                enabled.insert(action.gio_name.clone(), interactable && listens_custom);
+            }
+        }
+        Some(GroupState {
+            offers_activate,
+            actions,
+            enabled,
+        })
+    }
+
     #[derive(Default)]
     pub(crate) struct Group {
         pub(super) target: OnceCell<(Weak<Surface>, glib::WeakRef<NshView>)>,
+        pub(super) state: RefCell<GroupState>,
     }
 
     #[glib::object_subclass]
@@ -284,20 +479,22 @@ mod activation_group {
             let (surface, view) = self.target.get()?;
             Some((surface.upgrade()?, view.upgrade()?))
         }
-
-        fn enabled(&self) -> bool {
-            self.target()
-                .is_some_and(|(surface, view)| can_activate(&surface, &view))
-        }
     }
 
     impl ActionGroupImpl for Group {
         fn list_actions(&self) -> Vec<String> {
-            vec!["activate".into()]
+            let state = self.state.borrow();
+            action_names(state.offers_activate, &state.actions)
         }
-        // Keep this local name owned even when blocked: do not fall through to a parent.
+        // Keep `"activate"` owned locally even when blocked: do not fall through to a parent.
         fn has_action(&self, name: &str) -> bool {
             name == "activate"
+                || self
+                    .state
+                    .borrow()
+                    .actions
+                    .iter()
+                    .any(|a| a.gio_name == name)
         }
         fn query_action(
             &self,
@@ -309,14 +506,83 @@ mod activation_group {
             Option<glib::Variant>,
             Option<glib::Variant>,
         )> {
-            (name == "activate").then(|| (self.enabled(), None, None, None, None))
+            if name == "activate" {
+                let has_custom_activate = self
+                    .state
+                    .borrow()
+                    .actions
+                    .iter()
+                    .any(|a| a.gio_name == "activate");
+                let enabled = self.target().is_some_and(|(surface, view)| {
+                    if has_custom_activate {
+                        let listens_custom_activate = view.try_state().is_ok_and(|s| {
+                            s.events.contains(EventKind::AccessibilityAction)
+                                && s.props
+                                    .accessibility
+                                    .actions
+                                    .iter()
+                                    .any(|a| gio_action_name(&a.name) == "activate")
+                        });
+                        (listens_custom_activate && is_interactable(&surface, &view))
+                            || can_activate(&surface, &view)
+                    } else {
+                        can_activate(&surface, &view)
+                    }
+                });
+                return Some((enabled, None, None, None, None));
+            }
+            let is_known = self
+                .state
+                .borrow()
+                .actions
+                .iter()
+                .any(|a| a.gio_name == name);
+            is_known.then(|| {
+                let enabled = self.target().is_some_and(|(surface, view)| {
+                    let listens = view
+                        .try_state()
+                        .is_ok_and(|s| s.events.contains(EventKind::AccessibilityAction));
+                    listens && is_interactable(&surface, &view)
+                });
+                (enabled, None, None, None, None)
+            })
         }
         fn change_action_state(&self, _: &str, _: &glib::Variant) {}
         fn activate_action(&self, name: &str, parameter: Option<&glib::Variant>) {
-            if name == "activate"
-                && parameter.is_none()
-                && let Some((surface, view)) = self.target()
-            {
+            if parameter.is_some() {
+                return;
+            }
+            let Some((surface, view)) = self.target() else {
+                return;
+            };
+            let custom_original = self
+                .state
+                .borrow()
+                .actions
+                .iter()
+                .find(|a| a.gio_name == name)
+                .map(|a| a.original_name.clone());
+            if let Some(original_name) = custom_original {
+                let (id, listens) = match view.try_state() {
+                    Ok(s) => (s.id, s.events.contains(EventKind::AccessibilityAction)),
+                    Err(_) => return,
+                };
+                if listens {
+                    if !is_interactable(&surface, &view) {
+                        return;
+                    }
+                    surface.event(
+                        id,
+                        EventKind::AccessibilityAction,
+                        nsh_core::EventPayload::Map(vec![(
+                            "actionName",
+                            nsh_core::PayloadValue::Str(original_name),
+                        )]),
+                    );
+                } else if name == "activate" {
+                    activate(&surface, &view);
+                }
+            } else if name == "activate" {
                 activate(&surface, &view);
             }
         }
@@ -382,7 +648,7 @@ pub(crate) fn created(surface: &Surface, view: &NshView) {
         view.update_property(&[accessible::Property::Modal(true)]);
     }
     let mut rel = surface.relations.borrow_mut();
-    if !rel.controllers.is_empty() {
+    if !rel.controllers.is_empty() || !rel.active_descendant.is_empty() {
         rel.rebound.insert(id);
     }
 }
@@ -405,6 +671,18 @@ pub(crate) fn props_changed(surface: &Rc<Surface>, view: &NshView) {
                 rel.changed.insert(id);
             }
         }
+        let active_target = s.props.accessibility.active_descendant;
+        if rel.active_descendant.get(&id).copied() != active_target {
+            match active_target {
+                Some(target) => {
+                    rel.active_descendant.insert(id, target);
+                }
+                None => {
+                    rel.active_descendant.remove(&id);
+                }
+            }
+            rel.active_changed.insert(id);
+        }
         let was_hidden = s
             .access
             .spec
@@ -412,7 +690,7 @@ pub(crate) fn props_changed(surface: &Rc<Surface>, view: &NshView) {
             .is_some_and(|spec| spec.flag(FLAG_HIDDEN));
         let is_hidden = s.props.accessibility.hidden || s.style.hidden;
         if (was_hidden != is_hidden || s.access.accessible != s.props.accessibility.accessible)
-            && !rel.controllers.is_empty()
+            && (!rel.controllers.is_empty() || !rel.active_descendant.is_empty())
         {
             rel.refresh_all = true;
         }
@@ -428,15 +706,19 @@ pub(crate) fn props_changed(surface: &Rc<Surface>, view: &NshView) {
     events_changed(surface, view);
 }
 
-/// The view's event listeners changed: views with press handlers are
-/// buttons.
+/// The view's event listeners or actions changed: views with press handlers,
+/// window controls, or `accessibilityActions` expose an `nsh` action group.
 pub(crate) fn events_changed(surface: &Rc<Surface>, view: &NshView) {
-    let install = {
+    let (needs_group, existing) = {
         let s = view.state();
-        (s.events.contains(EventKind::Press) || s.props.window_control.is_some())
-            && s.access.activation.is_none()
+        let needs = s.events.contains(EventKind::Press)
+            || s.props.window_control.is_some()
+            || !s.props.accessibility.actions.is_empty();
+        (needs, s.access.activation.clone())
     };
-    if install {
+    if let Some(group) = existing {
+        group.sync(surface, view);
+    } else if needs_group {
         let group = ActivationGroup::new(surface, view);
         view.insert_action_group("nsh", Some(&group));
         view.state_mut().access.activation = Some(group);
@@ -444,22 +726,29 @@ pub(crate) fn events_changed(surface: &Rc<Surface>, view: &NshView) {
     update(view);
 }
 
-fn can_activate(surface: &Surface, view: &NshView) -> bool {
-    let (Ok(mounter), Ok(state)) = (surface.mounter.try_borrow(), view.try_state()) else {
+fn is_interactable(surface: &Surface, view: &NshView) -> bool {
+    is_interactable_inner(surface, view, true)
+}
+
+fn is_interactable_inner(surface: &Surface, view: &NshView, require_mounter: bool) -> bool {
+    let Ok(state) = view.try_state() else {
         return false;
     };
+    let live_in_mounter = match surface.mounter.try_borrow() {
+        Ok(mounter) => mounter.views.get(&state.id) == Some(view),
+        Err(_) if !require_mounter => view.parent().is_some() || state.id == nsh_core::ROOT_ID,
+        Err(_) => false,
+    };
     let a = &state.props.accessibility;
-    if !(state.events.contains(EventKind::Press) || state.props.window_control.is_some())
-        || a.state.disabled
+    if a.state.disabled
         || a.accessible == Some(false)
         || !view.is_sensitive()
         || !view.is_mapped()
-        || mounter.views.get(&state.id) != Some(view)
+        || !live_in_mounter
     {
         return false;
     }
     drop(state);
-    drop(mounter);
     if crate::system::blocks_activation(view)
         || !crate::navigation::in_focus_scope(surface, view)
         || crate::window::blocked_by_modal(surface, view)
@@ -484,6 +773,13 @@ fn can_activate(surface: &Surface, view: &NshView) -> bool {
         at = view.parent_view();
     }
     true
+}
+
+fn can_activate(surface: &Surface, view: &NshView) -> bool {
+    let has_press_or_control = view.try_state().is_ok_and(|state| {
+        state.events.contains(EventKind::Press) || state.props.window_control.is_some()
+    });
+    has_press_or_control && is_interactable(surface, view)
 }
 
 fn activate(surface: &Rc<Surface>, view: &NshView) {
@@ -758,7 +1054,10 @@ pub(crate) fn editor_replaced(surface: &Surface, view: &NshView, text_box: &gtk:
     if rel.controllers.contains(&id) {
         rel.changed.insert(id);
     }
-    if !rel.controllers.is_empty() {
+    if rel.active_descendant.contains_key(&id) {
+        rel.active_changed.insert(id);
+    }
+    if !rel.controllers.is_empty() || !rel.active_descendant.is_empty() {
         rel.rebound.insert(id);
     }
 }
@@ -1156,6 +1455,671 @@ pub(crate) fn label(view: &NshView, label: &Option<Arc<str>>) {
         s.props.accessibility.label = label.clone();
     }
     update(view);
+}
+
+#[cfg(test)]
+mod phase2_tests {
+    use nsh_core::{AccessibilityActionDef, EventPayload, InputConfig, PayloadValue};
+
+    use super::*;
+    use crate::gtk_test::{apply, flush, run, surface, view, wait_until};
+
+    struct Phase2Window(gtk::Window);
+
+    impl Drop for Phase2Window {
+        fn drop(&mut self) {
+            self.0.destroy();
+        }
+    }
+
+    type Recorded = Arc<std::sync::Mutex<Vec<(EventKind, EventPayload)>>>;
+
+    struct Phase2Recorder(Recorded);
+
+    #[nsh_core::element::component]
+    fn CustomActionsTarget() -> impl nsh_core::element::IntoElement {
+        use nsh_core::prelude::*;
+
+        let events = engine_context::<Phase2Recorder>().unwrap().0.clone();
+        let on_action = events.clone();
+        let on_press = events.clone();
+        let on_fallback_press = events.clone();
+        let target = view()
+            .test_id("actions-target")
+            .label("Actions")
+            .w(px(100.0))
+            .h(px(40.0))
+            .accessibility_actions(vec![
+                AccessibilityActionDef {
+                    name: "delete".into(),
+                    label: Some("Delete".into()),
+                },
+                AccessibilityActionDef {
+                    name: "move_up".into(),
+                    label: Some("Move up".into()),
+                },
+                AccessibilityActionDef {
+                    name: "share:link".into(),
+                    label: None,
+                },
+                AccessibilityActionDef {
+                    name: "🚀".into(),
+                    label: None,
+                },
+                AccessibilityActionDef {
+                    name: "x-custom".into(),
+                    label: None,
+                },
+            ])
+            .on(
+                EventKind::AccessibilityAction,
+                move |payload: &EventPayload| {
+                    on_action
+                        .lock()
+                        .unwrap()
+                        .push((EventKind::AccessibilityAction, payload.clone()));
+                },
+            )
+            .on(EventKind::Press, move |payload: &EventPayload| {
+                on_press
+                    .lock()
+                    .unwrap()
+                    .push((EventKind::Press, payload.clone()));
+            });
+        let fallback = view()
+            .test_id("fallback-activate")
+            .label("Fallback")
+            .w(px(100.0))
+            .h(px(40.0))
+            .accessibility_actions(vec![AccessibilityActionDef {
+                name: "activate".into(),
+                label: None,
+            }])
+            .on(EventKind::Press, move |payload: &EventPayload| {
+                on_fallback_press
+                    .lock()
+                    .unwrap()
+                    .push((EventKind::Press, payload.clone()));
+            });
+        view().child(target).child(fallback)
+    }
+
+    #[test]
+    fn active_descendant_tracks_set_switch_hide_delete_and_recreate() {
+        use gtk::glib::translate::from_glib_full;
+
+        run(|| {
+            let s = surface();
+            for (id, role) in [(2, Role::Listbox), (4, Role::Option), (6, Role::Option)] {
+                let mut props = nsh_core::ViewProps::default();
+                props.accessibility.role = role;
+                apply(
+                    &s,
+                    &[
+                        MountItem::Create {
+                            id,
+                            kind: ViewKind::View,
+                        },
+                        MountItem::Insert {
+                            parent: nsh_core::ROOT_ID,
+                            child: id,
+                            before: None,
+                        },
+                        MountItem::ViewProps {
+                            id,
+                            props: Box::new(props),
+                        },
+                    ],
+                );
+            }
+
+            let has_active = |surface: &Surface| -> bool {
+                let views = &surface.mounter.borrow().views;
+                let src = views[&2].upcast_ref::<gtk::Accessible>().as_ptr();
+                // SAFETY: `src` is a live `GtkAccessible`.
+                unsafe {
+                    gtk::ffi::gtk_test_accessible_has_relation(
+                        src,
+                        gtk::ffi::GTK_ACCESSIBLE_RELATION_ACTIVE_DESCENDANT,
+                    ) != 0
+                }
+            };
+            let check_active = |surface: &Surface, target: NodeId| -> Option<String> {
+                let views = &surface.mounter.borrow().views;
+                let src = views[&2].upcast_ref::<gtk::Accessible>().as_ptr();
+                let dst = views[&target].upcast_ref::<gtk::Accessible>().as_ptr();
+                // SAFETY: `src` and `dst` are live `GtkAccessible` objects.
+                unsafe {
+                    from_glib_full::<_, Option<gtk::glib::GString>>(
+                        gtk::ffi::gtk_test_accessible_check_relation(
+                            src,
+                            gtk::ffi::GTK_ACCESSIBLE_RELATION_ACTIVE_DESCENDANT,
+                            dst,
+                        ),
+                    )
+                    .map(Into::into)
+                }
+            };
+
+            let set_active = |target: Option<NodeId>| {
+                let mut props = nsh_core::ViewProps::default();
+                props.accessibility.role = Role::Listbox;
+                props.accessibility.active_descendant = target;
+                apply(
+                    &s,
+                    &[MountItem::ViewProps {
+                        id: 2,
+                        props: Box::new(props),
+                    }],
+                );
+                s.mounter.borrow_mut().end_batch(&s);
+            };
+
+            // Initially unset.
+            s.mounter.borrow_mut().end_batch(&s);
+            assert!(!has_active(&s));
+
+            // Set to option 4, then switch to option 6.
+            set_active(Some(4));
+            assert!(has_active(&s));
+            assert_eq!(check_active(&s, 4), None);
+
+            set_active(Some(6));
+            assert_eq!(check_active(&s, 6), None);
+
+            // Hiding target 6 clears the relation; unhiding restores it.
+            for (hidden, expect_present) in [(true, false), (false, true)] {
+                let mut props = nsh_core::ViewProps::default();
+                props.accessibility.role = Role::Option;
+                props.accessibility.hidden = hidden;
+                apply(
+                    &s,
+                    &[MountItem::ViewProps {
+                        id: 6,
+                        props: Box::new(props),
+                    }],
+                );
+                s.mounter.borrow_mut().end_batch(&s);
+                assert_eq!(has_active(&s), expect_present);
+                if expect_present {
+                    assert_eq!(check_active(&s, 6), None);
+                }
+            }
+
+            // Deleting target 6 resets the relation; recreating under id 6 rebinds it.
+            apply(
+                &s,
+                &[MountItem::Remove { id: 6 }, MountItem::Delete { id: 6 }],
+            );
+            s.mounter.borrow_mut().end_batch(&s);
+            assert!(!has_active(&s));
+
+            let mut props = nsh_core::ViewProps::default();
+            props.accessibility.role = Role::Option;
+            apply(
+                &s,
+                &[
+                    MountItem::Create {
+                        id: 6,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Insert {
+                        parent: nsh_core::ROOT_ID,
+                        child: 6,
+                        before: None,
+                    },
+                    MountItem::ViewProps {
+                        id: 6,
+                        props: Box::new(props),
+                    },
+                ],
+            );
+            s.mounter.borrow_mut().end_batch(&s);
+            assert!(has_active(&s));
+            assert_eq!(check_active(&s, 6), None);
+
+            // Clearing active_descendant resets it; reset() clears relation state cleanly.
+            set_active(None);
+            assert!(!has_active(&s));
+            tree_changed(&s);
+            reset(&s);
+            assert!(s.relations.borrow().active_descendant.is_empty());
+        });
+    }
+
+    #[test]
+    fn active_descendant_rebinds_across_editor_replaced() {
+        use gtk::glib::translate::from_glib_full;
+
+        run(|| {
+            let s = surface();
+            let mut input_props = nsh_core::ViewProps::default();
+            input_props.accessibility.active_descendant = Some(12);
+            let mut option_props = nsh_core::ViewProps::default();
+            option_props.accessibility.role = Role::Option;
+            apply(
+                &s,
+                &[
+                    MountItem::Create {
+                        id: 10,
+                        kind: ViewKind::Input,
+                    },
+                    MountItem::Insert {
+                        parent: nsh_core::ROOT_ID,
+                        child: 10,
+                        before: None,
+                    },
+                    MountItem::ViewProps {
+                        id: 10,
+                        props: Box::new(input_props),
+                    },
+                    MountItem::Create {
+                        id: 12,
+                        kind: ViewKind::Input,
+                    },
+                    MountItem::Insert {
+                        parent: nsh_core::ROOT_ID,
+                        child: 12,
+                        before: None,
+                    },
+                    MountItem::ViewProps {
+                        id: 12,
+                        props: Box::new(option_props),
+                    },
+                ],
+            );
+            s.mounter.borrow_mut().end_batch(&s);
+
+            let check_input_rel = || -> Option<String> {
+                let views = &s.mounter.borrow().views;
+                let src_box = crate::text_input::text_box(&views[&10]).unwrap();
+                let dst_box = crate::text_input::text_box(&views[&12]).unwrap();
+                let src = src_box.upcast_ref::<gtk::Accessible>().as_ptr();
+                let dst = dst_box.upcast_ref::<gtk::Accessible>().as_ptr();
+                // SAFETY: `src` and `dst` are live `GtkAccessible` text boxes.
+                unsafe {
+                    from_glib_full::<_, Option<gtk::glib::GString>>(
+                        gtk::ffi::gtk_test_accessible_check_relation(
+                            src,
+                            gtk::ffi::GTK_ACCESSIBLE_RELATION_ACTIVE_DESCENDANT,
+                            dst,
+                        ),
+                    )
+                    .map(Into::into)
+                }
+            };
+            assert_eq!(check_input_rel(), None);
+
+            // Replace source editor (single-line -> multiline).
+            let multi = InputConfig {
+                multiline: true,
+                ..Default::default()
+            };
+            apply(
+                &s,
+                &[MountItem::Input {
+                    id: 10,
+                    config: Box::new(multi.clone()),
+                }],
+            );
+            s.mounter.borrow_mut().end_batch(&s);
+            assert!(
+                crate::text_input::text_box(&view(&s, 10))
+                    .unwrap()
+                    .is::<gtk::TextView>()
+            );
+            assert_eq!(check_input_rel(), None);
+
+            // Replace target editor (single-line -> multiline).
+            apply(
+                &s,
+                &[MountItem::Input {
+                    id: 12,
+                    config: Box::new(multi),
+                }],
+            );
+            s.mounter.borrow_mut().end_batch(&s);
+            assert!(
+                crate::text_input::text_box(&view(&s, 12))
+                    .unwrap()
+                    .is::<gtk::TextView>()
+            );
+            assert_eq!(check_input_rel(), None);
+        });
+    }
+
+    #[test]
+    fn accessibility_actions_encode_signal_and_dispatch() {
+        run(|| {
+            let s = surface();
+            let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let mut config =
+                nsh_engine::EngineConfig::new(nsh_engine::Root::of::<CustomActionsTarget>());
+            config.context = config.context.with(Phase2Recorder(recorded.clone()));
+            s.start(config);
+            let _window = Phase2Window(crate::gtk_test::show(&s));
+
+            let mut target = None;
+            assert!(wait_until(|| {
+                target = s
+                    .mounter
+                    .borrow()
+                    .views
+                    .values()
+                    .find(|v| v.state().props.test_id.as_deref() == Some("actions-target"))
+                    .filter(|v| v.is_mapped())
+                    .cloned();
+                target.is_some()
+            }));
+            let target = target.unwrap();
+            let group = target
+                .state()
+                .access
+                .activation
+                .clone()
+                .expect("activation group attached");
+
+            let listed = group.list_actions();
+            assert!(
+                listed
+                    .iter()
+                    .all(|name| gtk::gio::Action::name_is_valid(name))
+            );
+            assert!(listed.iter().any(|name| name == "activate"));
+            assert!(listed.iter().any(|name| name == "delete"));
+            let encoded_move = activation_group::gio_action_name("move_up");
+            let encoded_colon = activation_group::gio_action_name("share:link");
+            let encoded_emoji = activation_group::gio_action_name("🚀");
+            let encoded_x = activation_group::gio_action_name("x-custom");
+            assert_ne!(encoded_move, "move_up");
+            assert_ne!(encoded_x, "x-custom");
+            assert!(listed.iter().any(|name| name == &encoded_move));
+            assert!(listed.iter().any(|name| name == &encoded_colon));
+            assert!(listed.iter().any(|name| name == &encoded_emoji));
+            assert!(listed.iter().any(|name| name == &encoded_x));
+
+            // Activating valid and encoded actions preserves exact original actionName.
+            for gio_name in [
+                "delete",
+                encoded_move.as_str(),
+                encoded_colon.as_str(),
+                encoded_emoji.as_str(),
+                encoded_x.as_str(),
+            ] {
+                assert!(group.has_action(gio_name));
+                assert!(group.is_action_enabled(gio_name));
+                target
+                    .activate_action(&format!("nsh.{gio_name}"), None)
+                    .unwrap();
+            }
+            flush(&s);
+            assert_eq!(
+                *recorded.lock().unwrap(),
+                vec![
+                    (
+                        EventKind::AccessibilityAction,
+                        EventPayload::Map(vec![("actionName", PayloadValue::Str("delete".into()))])
+                    ),
+                    (
+                        EventKind::AccessibilityAction,
+                        EventPayload::Map(vec![(
+                            "actionName",
+                            PayloadValue::Str("move_up".into())
+                        )])
+                    ),
+                    (
+                        EventKind::AccessibilityAction,
+                        EventPayload::Map(vec![(
+                            "actionName",
+                            PayloadValue::Str("share:link".into())
+                        )])
+                    ),
+                    (
+                        EventKind::AccessibilityAction,
+                        EventPayload::Map(vec![("actionName", PayloadValue::Str("🚀".into()))])
+                    ),
+                    (
+                        EventKind::AccessibilityAction,
+                        EventPayload::Map(vec![(
+                            "actionName",
+                            PayloadValue::Str("x-custom".into())
+                        )])
+                    ),
+                ]
+            );
+            recorded.lock().unwrap().clear();
+
+            // Without custom "activate" in actions, nsh.activate preserves Press behavior.
+            target.activate_action("nsh.activate", None).unwrap();
+            flush(&s);
+            assert_eq!(
+                *recorded.lock().unwrap(),
+                vec![(EventKind::Press, EventPayload::None)]
+            );
+            recorded.lock().unwrap().clear();
+
+            // Dynamic action_added / action_removed / action_enabled_changed signals.
+            let added = Rc::new(RefCell::new(Vec::<String>::new()));
+            let removed = Rc::new(RefCell::new(Vec::<String>::new()));
+            let toggled = Rc::new(RefCell::new(Vec::<(String, bool)>::new()));
+            let a = added.clone();
+            group.connect_action_added(None, move |_, name| a.borrow_mut().push(name.to_owned()));
+            let r = removed.clone();
+            group.connect_action_removed(None, move |_, name| r.borrow_mut().push(name.to_owned()));
+            let t = toggled.clone();
+            group.connect_action_enabled_changed(None, move |_, name, on| {
+                t.borrow_mut().push((name.to_owned(), on))
+            });
+
+            let mut props = target.state().props.clone();
+            props.accessibility.actions = vec![
+                AccessibilityActionDef {
+                    name: "activate".into(),
+                    label: None,
+                },
+                AccessibilityActionDef {
+                    name: "archive".into(),
+                    label: Some("Archive".into()),
+                },
+            ];
+            apply(
+                &s,
+                &[MountItem::ViewProps {
+                    id: target.id(),
+                    props: props.clone(),
+                }],
+            );
+            assert!(added.borrow().contains(&"archive".to_owned()));
+            assert!(removed.borrow().contains(&"delete".to_owned()));
+            assert!(removed.borrow().contains(&encoded_move));
+            // Custom "activate" routes through EventKind::AccessibilityAction.
+            target.activate_action("nsh.activate", None).unwrap();
+            flush(&s);
+            assert_eq!(
+                *recorded.lock().unwrap(),
+                vec![(
+                    EventKind::AccessibilityAction,
+                    EventPayload::Map(vec![("actionName", PayloadValue::Str("activate".into()))])
+                )]
+            );
+            recorded.lock().unwrap().clear();
+
+            // Disabling emits action_enabled_changed and blocks execution.
+            props.accessibility.state.disabled = true;
+            apply(
+                &s,
+                &[MountItem::ViewProps {
+                    id: target.id(),
+                    props: props.clone(),
+                }],
+            );
+            assert!(toggled.borrow().contains(&("archive".to_owned(), false)));
+            assert!(toggled.borrow().contains(&("activate".to_owned(), false)));
+            target.activate_action("nsh.archive", None).unwrap();
+            flush(&s);
+            assert!(recorded.lock().unwrap().is_empty());
+
+            props.accessibility.state.disabled = false;
+            apply(
+                &s,
+                &[MountItem::ViewProps {
+                    id: target.id(),
+                    props,
+                }],
+            );
+            assert!(toggled.borrow().contains(&("archive".to_owned(), true)));
+
+            // Custom-actions-only view (without Press) excludes "activate" from list_actions
+            // while keeping has_action("activate") true and disabled.
+            let mut action_only_props = nsh_core::ViewProps::default();
+            action_only_props.accessibility.actions = vec![AccessibilityActionDef {
+                name: "dismiss".into(),
+                label: Some("Dismiss".into()),
+            }];
+            let mut action_events = EventMask::default();
+            action_events.set(EventKind::AccessibilityAction, true);
+            apply(
+                &s,
+                &[
+                    MountItem::Create {
+                        id: 910,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::ViewProps {
+                        id: 910,
+                        props: Box::new(action_only_props),
+                    },
+                    MountItem::Events {
+                        id: 910,
+                        events: action_events,
+                    },
+                    MountItem::Insert {
+                        parent: nsh_core::ROOT_ID,
+                        child: 910,
+                        before: None,
+                    },
+                ],
+            );
+            let only = view(&s, 910);
+            assert!(wait_until(|| only.is_mapped()));
+            let only_group = only.state().access.activation.clone().unwrap();
+            assert_eq!(only_group.list_actions(), ["dismiss"]);
+            assert!(only_group.has_action("activate"));
+            assert!(!only_group.is_action_enabled("activate"));
+            assert!(only_group.is_action_enabled("dismiss"));
+            // Removing EventKind::AccessibilityAction emits action_enabled_changed("dismiss", false)
+            // because mapping already synced the cached enabled state to true.
+            let only_toggled = Rc::new(RefCell::new(Vec::<(String, bool)>::new()));
+            let ot = only_toggled.clone();
+            only_group.connect_action_enabled_changed(None, move |_, name, on| {
+                ot.borrow_mut().push((name.to_owned(), on));
+            });
+            apply(
+                &s,
+                &[MountItem::Events {
+                    id: 910,
+                    events: EventMask::default(),
+                }],
+            );
+            assert!(!only_group.is_action_enabled("dismiss"));
+            assert_eq!(*only_toggled.borrow(), vec![("dismiss".to_owned(), false)]);
+
+            // Duplicate, empty, and NUL action names deduplicate and preserve exact payload.
+            let encoded_empty = activation_group::gio_action_name("");
+            let encoded_nul = activation_group::gio_action_name("a\0b");
+            assert!(gtk::gio::Action::name_is_valid(&encoded_empty));
+            assert!(gtk::gio::Action::name_is_valid(&encoded_nul));
+            let mut edge_props = target.state().props.clone();
+            edge_props.accessibility.actions = vec![
+                AccessibilityActionDef {
+                    name: "dup".into(),
+                    label: None,
+                },
+                AccessibilityActionDef {
+                    name: "dup".into(),
+                    label: Some("Second".into()),
+                },
+                AccessibilityActionDef {
+                    name: "".into(),
+                    label: None,
+                },
+                AccessibilityActionDef {
+                    name: "a\0b".into(),
+                    label: None,
+                },
+            ];
+            apply(
+                &s,
+                &[MountItem::ViewProps {
+                    id: target.id(),
+                    props: edge_props,
+                }],
+            );
+            let edge_listed = group.list_actions();
+            assert_eq!(edge_listed.iter().filter(|n| *n == "dup").count(), 1);
+            assert!(edge_listed.iter().any(|n| n == &encoded_empty));
+            assert!(edge_listed.iter().any(|n| n == &encoded_nul));
+            recorded.lock().unwrap().clear();
+            target
+                .activate_action(&format!("nsh.{encoded_empty}"), None)
+                .unwrap();
+            target
+                .activate_action(&format!("nsh.{encoded_nul}"), None)
+                .unwrap();
+            flush(&s);
+            assert_eq!(
+                *recorded.lock().unwrap(),
+                vec![
+                    (
+                        EventKind::AccessibilityAction,
+                        EventPayload::Map(vec![("actionName", PayloadValue::Str(String::new()))])
+                    ),
+                    (
+                        EventKind::AccessibilityAction,
+                        EventPayload::Map(vec![("actionName", PayloadValue::Str("a\0b".into()))])
+                    ),
+                ]
+            );
+
+            // View with Press + custom "activate" WITHOUT AccessibilityAction listener
+            // falls back to Press activation.
+            let fallback_view = s
+                .mounter
+                .borrow()
+                .views
+                .values()
+                .find(|v| v.state().props.test_id.as_deref() == Some("fallback-activate"))
+                .cloned()
+                .unwrap();
+            assert!(wait_until(|| fallback_view.is_mapped()));
+            let fallback_group = fallback_view.state().access.activation.clone().unwrap();
+            assert!(fallback_group.is_action_enabled("activate"));
+            recorded.lock().unwrap().clear();
+            fallback_view.activate_action("nsh.activate", None).unwrap();
+            flush(&s);
+            assert_eq!(
+                *recorded.lock().unwrap(),
+                vec![(EventKind::Press, EventPayload::None)]
+            );
+
+            // LongPress / PressDown only views without accessibilityActions keep activation None.
+            for (id, event) in [(911, EventKind::LongPress), (912, EventKind::PressDown)] {
+                let mut events = EventMask::default();
+                events.set(event, true);
+                apply(
+                    &s,
+                    &[
+                        MountItem::Create {
+                            id,
+                            kind: ViewKind::View,
+                        },
+                        MountItem::Events { id, events },
+                    ],
+                );
+                assert!(view(&s, id).state().access.activation.is_none());
+            }
+        });
+    }
 }
 
 #[cfg(test)]
