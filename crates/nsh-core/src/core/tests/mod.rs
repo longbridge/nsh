@@ -1,5 +1,7 @@
 use std::cell::Cell;
 
+use any_engine::AnyEngine;
+
 use super::*;
 use crate::{
     Color, EventKind, IMAGE_SCALES, ImageScales, StyleValue,
@@ -1846,6 +1848,8 @@ fn access_errors(c: &mut Core<FakeEngine>, view: NodeId) -> Vec<String> {
         .collect()
 }
 
+/// One type for the engines fewer tests use.
+pub(super) mod any_engine;
 mod components;
 
 /// Rust components' touches and responder (`touch.rs`).
@@ -3746,7 +3750,7 @@ impl TextEngine for BreaksWordsEngine {
 /// absolutely positioned child), as #5252 shows it: the room the text is
 /// measured in is the zero width of that view less the text's inset.
 fn text_in_empty_view(words: &str, style: &[(&str, StyleValue<'_>)]) -> Size<Points> {
-    let mut c = Core::new(BreaksWordsEngine, size_pt(320.0, 480.0));
+    let mut c = Core::any(BreaksWordsEngine, size_pt(320.0, 480.0));
     apply(
         &mut c,
         vec![
@@ -4964,12 +4968,12 @@ fn request_woff() {
 
 /// A core whose runtime has no WOFF decoder until it asks for it, as a web
 /// runtime published without the decoder's gate; the fonts it registers.
-fn core_without_woff_decoder() -> (Core<FontEngine>, RegisteredFonts) {
+fn core_without_woff_decoder() -> (Core<AnyEngine>, RegisteredFonts) {
     crate::text::woff::reset_for_test(None, Some(request_woff));
     WOFF_REQUESTS.with(|r| r.set(0));
     let engine = FontEngine::default();
     let fonts = engine.fonts.clone();
-    (Core::new(engine, size_pt(320.0, 480.0)), fonts)
+    (Core::any(engine, size_pt(320.0, 480.0)), fonts)
 }
 
 /// What `answer` resolved to, if it did.
@@ -4984,7 +4988,7 @@ fn answer_now<T>(answer: &mut crate::element::Answer<T>) -> Option<T> {
 /// `register_font(data)` in a task of `c`'s, as `registerFont` asks for it
 /// (`Action::RegisterFont`, applied as the core runs its tasks).
 fn register_font_answer(
-    c: &mut Core<FontEngine>,
+    c: &mut Core<AnyEngine>,
     data: &[u8],
 ) -> crate::element::Answer<Result<String, String>> {
     let answer = {
@@ -5129,8 +5133,8 @@ impl TextEngine for CountingPreparedEngine {
 fn kept_text_column(
     engine: &CountingPreparedEngine,
     count: u32,
-) -> (Core<CountingPreparedEngine>, Vec<(NodeId, NodeId)>) {
-    let mut c = Core::new(engine.clone(), Size::new(Points(400.0), Points(300.0)));
+) -> (Core<AnyEngine>, Vec<(NodeId, NodeId)>) {
+    let mut c = Core::any(engine.clone(), Size::new(Points(400.0), Points(300.0)));
     let mut ops = Vec::new();
     let mut ids = Vec::new();
     for i in 0..count {

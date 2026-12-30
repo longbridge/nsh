@@ -4634,7 +4634,7 @@ fn shown_texts(batch: Option<MountBatch>) -> Vec<String> {
 }
 
 /// A text of node 2, `width` wide and `class`ed, in view 6, on a desktop.
-fn clamped(class: &str, width: f32, idiom: crate::platform::Idiom) -> Core<ClampingEngine> {
+fn clamped(class: &str, width: f32, idiom: crate::platform::Idiom) -> Core<AnyEngine> {
     clamped_in(class, width, idiom).0
 }
 
@@ -4643,8 +4643,8 @@ fn clamped_in(
     class: &str,
     width: f32,
     idiom: crate::platform::Idiom,
-) -> (Core<ClampingEngine>, MountBatch) {
-    let mut c = Core::new(ClampingEngine, Default::default());
+) -> (Core<AnyEngine>, MountBatch) {
+    let mut c = Core::any(ClampingEngine, Default::default());
     c.set_viewport(size_pt(400.0, 300.0));
     c.set_environment(crate::element::Environment {
         os: crate::platform::Os::Linux,
@@ -4691,7 +4691,7 @@ fn clamped_in(
 }
 
 /// The pointer comes to text 2 (or leaves it) and rests past the delay.
-fn rest_on(c: &mut Core<ClampingEngine>, clock: &crate::time::Clock, kind: EventKind) {
+fn rest_on(c: &mut Core<AnyEngine>, clock: &crate::time::Clock, kind: EventKind) {
     c.component_event(2, kind, &EventPayload::None);
     c.run_component_tasks();
     clock.advance_to(crate::time::now() + std::time::Duration::from_secs(2));
@@ -4820,7 +4820,7 @@ fn a_cut_text_with_many_children_changes_under_the_pointer() {
     let clock = crate::time::Clock::manual(std::time::SystemTime::UNIX_EPOCH);
     let _clock = clock.enter();
     let mut c = clamped("truncate", 60.0, crate::platform::Idiom::Desktop);
-    let append = |c: &mut Core<ClampingEngine>, id: NodeId| {
+    let append = |c: &mut Core<AnyEngine>, id: NodeId| {
         for op in [
             Op::CreateText {
                 id,
