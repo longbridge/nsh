@@ -171,6 +171,14 @@ The back button is handled by the top dialog first, then the back listeners (mos
 
 See [nsh/mobile](../modules/nsh-mobile.md#haptics).
 
+#### setSupportedOrientations (iOS, Android)
+
+| Rust | TSX | Description |
+|---|---|---|
+| `set_supported_orientations([Orientation::Landscape])` | `setSupportedOrientations(["landscape"])` | The orientations the screen may take while no page shown sets its own; an empty list gives back the ones the app declares. |
+
+See [nsh/mobile](../modules/nsh-mobile.md#setsupportedorientations).
+
 #### InputAccessoryView (iOS)
 
 | Rust | TSX | Description |

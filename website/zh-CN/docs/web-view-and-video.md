@@ -23,6 +23,9 @@ Web 视图和视频播放器把平台自己的网页引擎和媒体播放器作�
 在 [macOS](./macos.md) 上，Web 视图没有自己的滚动视图：`scrollable={false}` 时，鼠标滚轮和触控板滚动的是它外面的应用滚动视图，
 而不是页面；页面仍可用键盘和它自己的脚本滚动。
 
+在 [iOS](./ios.md) 上，键盘弹出时 WebKit 会把页面整个上移，露出聚焦的输入框。`scrollable={false}` 时，只有键盘盖住了 Web 视图才会这样。
+应用让 Web 视图止于键盘上方时（给它外面的视图设 `paddingBottom: "env(keyboard-inset-height)"`），页面停在原位，适合自己按视图大小排版的页面：页面就排在剩下的区域里。
+
 在 [Linux](./linux.md) 上，Web 视图是绘制在它的视图之内的 WebKitGTK 页面：绘制在它上方的 NSH 内容（对话框、sheet）会遮住它，父视图会裁剪它。
 那里的 `webview` 权限同样作用于框架的导航（未获授权的主机的 `iframe` 保持空白），`scrollable: false` 让页面本身不滚动（页面中的元素仍可滚动）。
 应用需要装有 WebKitGTK 6.0；没有它时，Web 视图显示中性的占位视图。视频能播放哪些格式取决于已安装的
@@ -470,7 +473,7 @@ spawn(async move { input.set(web_input_available().await) });
 
 ### 把键盘交给页面
 
-在 Web 上，对网页视图的 ref 调用 `focus()` 会把键盘交给其中的页面，和点进页面一样，`blur()` 再把键盘收回。适合在页面上方的应用浮层关闭之后，或应用刚打开一篇文档时调用。页面会收到自己窗口的 `focus` 事件，在这里放好光标：浏览器只允许已经拿到键盘的页面聚焦自己的输入框，键盘离开后也不会记住原来的输入框。
+在 iOS、Android、macOS、Windows 和 Web 上，对网页视图的 ref 调用 `focus()` 会把键盘交给其中的页面，和点进页面一样，`blur()` 再把键盘收回。适合在页面上方的应用浮层关闭之后，或应用刚打开一篇文档时调用。页面会收到自己窗口的 `focus` 事件，在这里放好光标：在 Web 上，浏览器只允许已经拿到键盘的页面聚焦自己的输入框，键盘离开后也不会记住原来的输入框。
 
 ```html
 <textarea></textarea>
@@ -479,7 +482,7 @@ spawn(async move { input.set(web_input_available().await) });
 </script>
 ```
 
-设了 `focusable={false}`，或位于禁用视图中的网页视图不会拿到键盘。设了 `focusable` 的网页视图在 Web 上自己就是 Tab 的停靠点：`focus()` 聚焦的是视图，不是其中的页面。
+设了 `focusable={false}`，或位于禁用视图中的网页视图不会拿到键盘。设了 `focusable` 的网页视图在 Web 上自己就是 Tab 的停靠点：`focus()` 聚焦的是视图，不是其中的页面。在 iOS 和 Android 上交出的是实体键盘；没接实体键盘时，页面里聚焦着输入框会弹出软键盘。
 
 ### 网站数据
 

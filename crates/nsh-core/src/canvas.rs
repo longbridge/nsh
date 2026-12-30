@@ -568,13 +568,23 @@ const MARK: &str = "x";
 /// CSS), so a run of spaces measures 0 and `"a "` as `"a"`: such a text is
 /// measured with a mark after it, less the mark.
 fn advance(engine: &impl crate::text::TextEngine, font: &CanvasFont, text: &str) -> Points {
+    styled_advance(engine, font.text_style(), text)
+}
+
+/// [`advance`] in a text style, which can say more than a canvas font (a
+/// letter spacing, font features).
+pub(crate) fn styled_advance(
+    engine: &impl crate::text::TextEngine,
+    style: crate::text::ResolvedTextStyle,
+    text: &str,
+) -> Points {
     let width = |text: &str| {
         let mut attributed = crate::text::AttributedText {
             no_wrap: true,
             max_lines: 1,
             ..Default::default()
         };
-        attributed.push(text, font.text_style());
+        attributed.push(text, style);
         let prepared = engine.prepare(&attributed);
         engine.measure_advance(&prepared)
     };

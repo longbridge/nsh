@@ -1672,9 +1672,13 @@ impl<M: TextEngine> Core<M> {
             let Some(l) = self.nodes[a as usize].layout else {
                 continue;
             };
-            let size = self.rounded_layout(l).size;
+            // Its placeholder is its margin box.
+            let (size, margin) = self.attachment_box(l);
             let (x, y) = match points.get(i).copied().flatten() {
-                Some(p) => (content.origin.x.0 + p.x.0, content.origin.y.0 + p.y.0),
+                Some(p) => (
+                    content.origin.x.0 + p.x.0 + margin.left,
+                    content.origin.y.0 + p.y.0 + margin.top,
+                ),
                 // Far away, like unbound list cells.
                 None => (-100_000.0, 0.0),
             };
