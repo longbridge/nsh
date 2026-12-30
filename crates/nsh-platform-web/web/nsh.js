@@ -4235,10 +4235,18 @@ class Player {
     }, 0);
   }
 
-  /** The engine is due again in `delay` ms (-1: only for input). */
+  /** The engine is due again in `delay` ms (-1: only for input). Clamped to
+   * the signed 32-bit `setTimeout` ceiling (~24.85 days) so longer timers do
+   * not overflow to 0 ms and spin `nsh_pump`; when the clamped timer fires,
+   * `nsh_pump` schedules the remaining duration. */
   schedule(delay) {
     clearTimeout(this.timer);
-    if (delay >= 0) this.timer = setTimeout(() => this.call((w) => w.nsh_pump()), Math.max(0, delay));
+    if (delay >= 0) {
+      this.timer = setTimeout(
+        () => this.call((w) => w.nsh_pump()),
+        Math.min(0x7fffffff, Math.max(0, delay)),
+      );
+    }
   }
 
   /**
@@ -6551,6 +6559,7 @@ class Player {
     el._props = props;
     // A shown overlay's place in the Tab order (`overlayTab`).
     el._tabAfter = props.tabAfter ?? null;
+    el._tabAfterList = props.tabAfterList ?? false;
     if (el._tabAfter == null) this.tabAfters?.delete(el);
     else (this.tabAfters ??= new Set()).add(el);
     // A list in its parent's viewport: its cells are read in screen order.
@@ -6781,6 +6790,16 @@ class Player {
   keysOff(el) {
     for (let v = el; v && v !== this.root; v = v.parentElement) {
       if (v._props?.disabled) return true;
+    }
+    return false;
+  }
+
+  /** Whether view `el` or a view it is in has the `disabled` prop itself
+   * (`ViewProps::disabled`), as distinct from `accessibilityState.disabled`
+   * alone (`keysOff`), which only informs assistive technologies. */
+  inputDisabled(el) {
+    for (let v = el; v && v !== this.root; v = v.parentElement) {
+      if (v._props?.viewDisabled) return true;
     }
     return false;
   }
@@ -11655,7 +11674,7 @@ class Player {
       // commits an input method's composition never submits.
       const submit = el._config?.submit ?? "blurAndSubmit";
       const lineBreak = field.tagName === "TEXTAREA" && (submit === "newline" || e.shiftKey || e.altKey);
-      if (e.key === "Enter" && !lineBreak && !e.isComposing && e.keyCode !== 229 && !taken) {
+      if (e.key === "Enter" && !field.readOnly && !lineBreak && !e.isComposing && e.keyCode !== 229 && !taken) {
         e.preventDefault();
         this.event(el._id, "onSubmitEditing", { text: field.value, count: field._count });
         if (submit === "blurAndSubmit") field.blur();
@@ -11684,6 +11703,15 @@ class Player {
     });
     field.addEventListener("focus", () => {
       if (field._refocusing) return;
+      if (this.inputDisabled(el)) {
+        field._refocusing = true;
+        try {
+          field.blur();
+        } finally {
+          field._refocusing = false;
+        }
+        return;
+      }
       this.setState(el, FOCUSED, true);
       this.event(el._id, "onFocus");
       if (el._config?.selectTextOnFocus && !field._shiftPress) {
@@ -11760,7 +11788,9 @@ class Player {
    * after each edit. An input method's composition, whose text the page
    * cannot cut, stays within `maxLength` characters that way: a character
    * of one unit leaves the limit as it was, one of two (an emoji) raises it
-   * by one. */
+   * by one. Clamped to the signed 32-bit WebIDL `long` ceiling so large
+   * `u32` limits (or surrogate pairs near `i32::MAX`) never wrap negative
+   * and throw `IndexSizeError`. */
   fieldLimit(field) {
     const max = field._maxLength;
     if (max == null) {
@@ -11768,7 +11798,7 @@ class Player {
       return;
     }
     const value = field.value;
-    field.maxLength = value.length + Math.max(0, max - charLength(value));
+    field.maxLength = Math.min(0x7fffffff, value.length + Math.max(0, max - charLength(value)));
   }
 
   /** Before the user's insertion of known text (typing, a paste, a drop, the
@@ -11787,7 +11817,7 @@ class Player {
     const start = field.selectionStart ?? value.length;
     const end = field.selectionEnd ?? start;
     const kept = value.slice(0, start) + value.slice(end);
-    field.maxLength = kept.length + clipChars(text, max - charLength(kept)).length;
+    field.maxLength = Math.min(0x7fffffff, kept.length + clipChars(text, max - charLength(kept)).length);
   }
 
   textChanged(el, field) {
@@ -11828,6 +11858,7 @@ class Player {
    * own paste of the text unless `pasteBehavior` is `"report"`. The browser
    * gives the clipboard only to this event, the user's paste. */
   pasted(el, e) {
+    if (el._field?.readOnly) return;
     if (el._config?.pasteInserts === false) e.preventDefault();
     if (!el._events.has("onPaste")) return;
     const data = e.clipboardData;
@@ -16958,8 +16989,9 @@ class Player {
    * in its `reading-order` where the browser reads it so: not in a
    * sleeping view, `orderReading`), with overlays placed after the view
    * their `tabAfter` names when `placed`, as `nsh_core::input::tab_order`
-   * walks: right after it, before its children; one whose view is not met
-   * stays where it is. */
+   * walks: right after it, before its children, or after all in it when it
+   * is a list (`_tabAfterList`); one whose view is not met stays where it
+   * is. */
   tabStops(scope, placed) {
     const out = [];
     const waiting = new Map();
@@ -16997,11 +17029,13 @@ class Player {
         else waiting.set(after, [child]);
       }
       const own = waiting.get(el);
+      const past = own?.filter((overlay) => overlay._tabAfterList);
       if (own) {
         waiting.delete(el);
-        for (const overlay of own) visit(overlay);
+        for (const overlay of own) if (!overlay._tabAfterList) visit(overlay);
       }
       for (const child of rest) visit(child);
+      if (past) for (const overlay of past) visit(overlay);
       // Not met under this view: where they are.
       for (const [after, overlay] of overlays) {
         const list = waiting.get(after);
@@ -18364,11 +18398,22 @@ class Player {
       e.preventDefault();
       return;
     }
+    const targetView = this.viewOf(e.target);
+    if (targetView?._field && this.inputDisabled(targetView)) {
+      e.preventDefault();
+      const focus = document.activeElement;
+      if (e.button === 0 && focus?.classList?.contains("nsh-field") && this.viewOf(focus)
+          && !this.ancestors(targetView).some((v) => v._props?.focusable === false)) {
+        focus.blur();
+      }
+      if (!document.hasFocus()) window.focus();
+      return;
+    }
     if (this.editable(e.target)) return;
     // A press on an input around its field (its padding) is the field's,
     // as on Linux and Windows: it takes the focus there, from a click as it
     // goes down and from a tap as the finger lifts, as on the field itself.
-    const field = this.viewOf(e.target)?._field;
+    const field = targetView?._field;
     if (field && e.button === 0) {
       e.preventDefault();
       if (!document.hasFocus()) window.focus();
@@ -18857,6 +18902,7 @@ class Player {
     }
     // A press anywhere on an input (its field or the padding around it).
     const field = target._field ?? null;
+    const focusField = field && !this.inputDisabled(target) ? field : null;
     const chain = this.ancestors(target);
     // Its positions are in the coordinates of the root view it went down on.
     const layer = this.windowLayer(e.target);
@@ -18890,7 +18936,7 @@ class Player {
       ...penButtons(e),
       touchPath: chain.filter((v) => v._events.has("onTouch")).map((v) => v._id),
       ...press,
-      field,
+      field: focusField,
       // What presses report: the modifier keys at the press and its clicks.
       modifiers: { control: e.ctrlKey, alt: e.altKey, shift: e.shiftKey, platform: e.metaKey },
       clicks: e.pointerType === "touch" ? this.tapCount(press.press, x, y, now) : this.clickCount(x, y, now),
@@ -18921,7 +18967,7 @@ class Player {
     // A field in a draggable view still takes focus: preventing the default
     // would keep the browser from focusing it (and, around the field, keep
     // the mouse events that do from coming).
-    if ((p.scroll || p.pans.length) && !field) e.preventDefault();
+    if ((p.scroll || p.pans.length) && !focusField) e.preventDefault();
   }
 
   /** The press of the views in `chain` (innermost first): `{ press,
@@ -18955,8 +19001,22 @@ class Player {
       _id: link.node,
       _events: link.events,
       _props: view._props,
+      _view: view,
       getBoundingClientRect: () => view.getBoundingClientRect(),
     };
+  }
+
+  /** Whether press target `press` is still eligible to complete a press:
+   * in the tree, enabled (on the target itself, matching `pickPress`),
+   * visible, and accepting pointer events along its ancestor chain
+   * (`pointerEvents="none"` is `nsh-inert`). */
+  canReleasePress(press) {
+    const dom = press?._view ?? press;
+    if (!dom || dom.isConnected === false) return false;
+    if (press._props?.disabled || dom._props?.disabled) return false;
+    if (dom.closest?.("[inert], .nsh-inert")) return false;
+    if (!(dom.checkVisibility?.({ visibilityProperty: true }) ?? true)) return false;
+    return !this.leavingTree(dom);
   }
 
   pressIn(p) {
@@ -18966,6 +19026,7 @@ class Player {
     const long = p.longPress ?? el;
     if (long._events.has("onLongPress")) {
       p.longTimer = setTimeout(() => {
+        if (!this.canReleasePress(long)) return;
         p.long = true;
         this.event(long._id, "onLongPress", this.pressPayload(p));
       }, long._props?.longPressDelay ?? 500);
@@ -19406,13 +19467,17 @@ class Player {
       }
       this.glide(p.scroll, glide[0], glide[1]);
     } else if (p.press) {
-      const rect = p.press.getBoundingClientRect();
-      // A release counts 8 points past the view's hit slop, which a press may have gone down in.
-      const slop = p.press._props?.hitSlop ?? [0, 0, 0, 0];
-      const z = slop.some((v) => v > 0) && p.press instanceof Element ? this.cssZoom(p.press) : 1;
-      const [top, right, bottom, left] = slop.map((v) => Math.max(0, v) * z + 8);
-      const inside = e.clientX >= rect.left - left && e.clientX <= rect.right + right && e.clientY >= rect.top - top && e.clientY <= rect.bottom + bottom;
-      this.pressOut(p, inside && !cancelled);
+      const canRelease = !cancelled && this.canReleasePress(p.press);
+      let inside = false;
+      if (canRelease) {
+        const rect = p.press.getBoundingClientRect();
+        // A release counts 8 points past the view's hit slop, which a press may have gone down in.
+        const slop = p.press._props?.hitSlop ?? [0, 0, 0, 0];
+        const z = slop.some((v) => v > 0) && p.press instanceof Element ? this.cssZoom(p.press) : 1;
+        const [top, right, bottom, left] = slop.map((v) => Math.max(0, v) * z + 8);
+        inside = e.clientX >= rect.left - left && e.clientX <= rect.right + right && e.clientY >= rect.top - top && e.clientY <= rect.bottom + bottom;
+      }
+      this.pressOut(p, inside);
     }
   }
 

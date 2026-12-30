@@ -304,7 +304,8 @@ The other targets build none of its Rust: here `nsh run --target web` and `nsh p
 web runtime. `nsh.lock` is the same on every target. `nsh run`, `nsh dev` and `nsh package` link the nshm for the
 target they build, and `nsh test` for the one it runs on (this machine's OS when headless). `nsh check`, `nsh build`,
 `nsh publish` and `nsh dev --server-only` serve every target and link every nshm, so the app's TSX is checked against
-its declarations, and `.nsh/types` keeps them when a command for another target runs.
+its declarations, and `.nsh/types` keeps them when a command for another target runs. In a fresh checkout, where nothing
+is written yet, that command writes the declarations of what it links.
 
 On a target that leaves the nshm out, its module is not there. A static `import` of it fails the build, unless
 `"resolve"` `"alias"` gives the specifier a stand-in, as above: only the targets without the nshm use it, and the
@@ -326,7 +327,7 @@ crate, imported from `nsh-extra` in TSX and called as `nsh_extra::<module>` in R
 |---|---|---|
 | `camera` | `Camera` | Takes a photo with the system's camera on iOS and Android |
 | `location` | `Location` | Reads the device's position once the user allows it, on macOS, iOS, Android, Windows and the web |
-| `photos` | `Photos` | Reads the user's recent photos on iOS, once the user allows it, and lets the user pick a video |
+| `photos` | `Photos` | Reads the user's recent photos on iOS, once the user allows it, and lets the user pick a video on iOS and Android |
 | `push` | `Push` | Receives remote notifications from any push service on iOS, and on Android through the service's binding |
 | `share` | `Share` | Hands text, a link or local files to the system's share sheet on iOS, Android, macOS, Windows and the web |
 | `speech` | `Speech` | Turns what the user says into text as they speak, on macOS, iOS, Android, Windows and the web |
@@ -497,12 +498,15 @@ function Clip() {
   megabytes does not fill the app's memory, and the file goes once the app holds the `File` no longer. Revoke its object
   URL when it is not needed.
 - The video can hold the place it was filmed at, as its other metadata. Remove it before others get the video.
-- The promise resolves after the picker has closed, so show that the app is waiting. A video stored only in iCloud is
-  downloaded first. One in HEVC is converted to H.264, which takes a while for a long video.
+- `duration` is 0 when the file does not say how long it is, as some screen recordings on Android.
+- The promise resolves after the picker has closed, so show that the app is waiting. A video stored only in the cloud is
+  downloaded first. iOS converts one in HEVC to H.264, which takes a while for a long video. On Android the video comes
+  as it is, so another device may not play its format.
 - It rejects when the video cannot be read, with the code `ENOSPC` when the device has no room for it. A cancel is always
   `null`. One picker shows at a time.
-- It is available on iOS. Elsewhere it rejects with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`. Desktop apps choose a video
-  with `FileDialog.openFile`, web apps with `Picker.pickFiles`.
+- It is available on iOS and Android. An Android device without the system's photo picker shows its file picker with
+  videos. Elsewhere it rejects with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`. Desktop apps choose a video with
+  `FileDialog.openFile`, web apps with `Picker.pickFiles`.
 - It needs the `picker` capability, as the rest of `Photos` does.
 
 Rust code calls `nsh_extra::photos::pick_video`, whose `PickedVideo` has the `file`, with its bytes and its size in

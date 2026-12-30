@@ -18,11 +18,11 @@ use nsh_dev::{
     protocol::{HOST_TOKEN_QUERY, HostPlatform, WS_PATH},
 };
 
-use crate::{build, logger, ui};
-
-/// File events arriving within this window are coalesced into one rebuild,
-/// or into a restart when one of them changes the app's Rust code.
-const DEBOUNCE: Duration = Duration::from_millis(30);
+use crate::{
+    build,
+    debounce::{Action, Changes},
+    logger, ui,
+};
 
 /// A running dev server plus the source watcher feeding it.
 pub(crate) struct DevSession {
@@ -371,6 +371,10 @@ impl DevSession {
             ui::debug(format!("watching {}", ui::path(&self.app_dir)));
         }
         self.watch_imports(&mut watcher, &mut imported_dirs)?;
+        let mut changes = Changes::default();
+        if rust.as_ref().is_some_and(|app| app.edited_in_build()) {
+            changes.rust(Instant::now());
+        }
         loop {
             if ui::stop_requested() || stop()? {
                 return Ok(());
@@ -379,47 +383,39 @@ impl DevSession {
             if self.devices.reload.swap(false, Ordering::Relaxed) {
                 return Err(crate::rust_app::Restart.into());
             }
-            let Ok(event) = rx.recv_timeout(Duration::from_millis(200)) else {
+            match changes.take_due(Instant::now()) {
+                Some(Action::Rust) => {
+                    if let Some(app) = &rust {
+                        match self.rust_changed(app) {
+                            RustChange::Restart => return Err(crate::rust_app::Restart.into()),
+                            RustChange::Wait => {}
+                            RustChange::Failed => changes.rust_failed(Instant::now()),
+                        }
+                    }
+                }
+                Some(Action::Source(paths)) => {
+                    self.rebuild_with(Some(&paths));
+                    self.watch_imports(&mut watcher, &mut imported_dirs)?;
+                }
+                None => {}
+            }
+            let Ok(event) = rx.recv_timeout(changes.wait(Instant::now())) else {
                 continue;
             };
-            // inotify reports reads too (FSEvents does not): the build's
-            // own would start the next one, forever.
-            if matches!(event.kind, notify::EventKind::Access(_)) {
-                continue;
-            }
-            if let Some(app) = &rust
-                && event
-                    .paths
-                    .iter()
-                    .any(|p| app.is_rust(p) && !app.in_watch_ignore(p))
-            {
-                if self.rust_changed(app) == RustChange::Restart {
-                    return Err(crate::rust_app::Restart.into());
+            // All that is queued counts before the changes are due: a build
+            // blocks this loop, and what changed meanwhile is one more build.
+            for event in std::iter::once(event).chain(rx.try_iter()) {
+                // inotify reports reads too (FSEvents does not): the build's
+                // own would start the next one, forever.
+                if matches!(event.kind, notify::EventKind::Access(_)) {
+                    continue;
                 }
-                continue;
-            }
-            if !self.should_rebuild(&event) {
-                continue;
-            }
-            // A Rust change saved with this one (a checkout, a formatter)
-            // starts the session again, which builds the TSX too: built
-            // now, it would check its imports against the old UI sets.
-            let deadline = Instant::now() + DEBOUNCE;
-            let mut changed_paths = event.paths.clone();
-            let is_rust = |p: &Path| {
-                rust.as_ref()
-                    .is_some_and(|app| app.is_rust(p) && !app.in_watch_ignore(p))
-            };
-            if collect_until_deadline(&rx, deadline, is_rust, &mut changed_paths)
-                && let Some(app) = &rust
-            {
-                if self.rust_changed(app) == RustChange::Restart {
-                    return Err(crate::rust_app::Restart.into());
+                if rust.as_ref().is_some_and(|app| app.is_change(&event)) {
+                    changes.rust(Instant::now());
+                } else if self.should_rebuild(&event) {
+                    changes.source(event.paths, Instant::now());
                 }
-                continue;
             }
-            self.rebuild_with(Some(&changed_paths));
-            self.watch_imports(&mut watcher, &mut imported_dirs)?;
         }
     }
 
@@ -898,10 +894,6 @@ fn start_server(
     })
 }
 
-/// Waits out the debounce of a source change: whether one of the events
-/// arriving until `deadline` changes the app's Rust code (`is_rust`; the
-/// first that does ends the wait). Reads change nothing, as in the watch
-/// loop.
 /// What a change to the app's Rust code does to a development session.
 #[derive(Debug, PartialEq, Eq)]
 enum RustChange {
@@ -909,6 +901,8 @@ enum RustChange {
     Restart,
     /// It keeps running until a host reloads ([`ClientEvent::Reload`]).
     Wait,
+    /// It keeps running the last build: this one failed.
+    Failed,
 }
 
 /// A change to the app's Rust code with `prompting` hosts that ask before
@@ -924,37 +918,15 @@ fn rust_change(
         return RustChange::Restart;
     }
     match prebuild() {
-        Ok(()) => ready(),
-        Err(error) => failed(error),
-    }
-    RustChange::Wait
-}
-
-fn collect_until_deadline(
-    rx: &mpsc::Receiver<notify::Event>,
-    deadline: Instant,
-    is_rust: impl Fn(&Path) -> bool,
-    changed_paths: &mut Vec<PathBuf>,
-) -> bool {
-    while let Ok(event) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-        if !matches!(event.kind, notify::EventKind::Access(_)) {
-            if event.paths.iter().any(|p| is_rust(p)) {
-                return true;
-            }
-            changed_paths.extend(event.paths);
+        Ok(()) => {
+            ready();
+            RustChange::Wait
+        }
+        Err(error) => {
+            failed(error);
+            RustChange::Failed
         }
     }
-    false
-}
-
-#[cfg(test)]
-fn rust_changed_until(
-    rx: &mpsc::Receiver<notify::Event>,
-    deadline: Instant,
-    is_rust: impl Fn(&Path) -> bool,
-) -> bool {
-    let mut ignored = Vec::new();
-    collect_until_deadline(rx, deadline, is_rust, &mut ignored)
 }
 
 /// Match canonical watcher paths even when an ignored directory does not
@@ -1401,36 +1373,6 @@ mod tests {
             "iOS Simulator (iPad Air)".to_owned(),
         ];
         assert_eq!(super::short_name(&two, &two[1]), "iOS Simulator (iPad Air)");
-    }
-
-    #[test]
-    fn a_rust_change_right_after_a_tsx_change_is_not_lost() {
-        use std::{path::Path, time::Instant};
-
-        use notify::{
-            Event, EventKind,
-            event::{AccessKind, DataChange, ModifyKind},
-        };
-
-        let saved = |path: &str| {
-            Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Content)))
-                .add_path(path.into())
-        };
-        let is_rust = |path: &Path| path.extension().is_some_and(|e| e == "rs");
-        let (tx, rx) = std::sync::mpsc::channel();
-        // `App.tsx`, then `src/lib.rs` within the debounce (a checkout, a
-        // formatter): the session starts again.
-        tx.send(saved("/app/App.tsx")).unwrap();
-        tx.send(saved("/app/src/lib.rs")).unwrap();
-        let deadline = Instant::now() + super::DEBOUNCE;
-        assert!(super::rust_changed_until(&rx, deadline, is_rust));
-        // A read of the Rust code (inotify reports a build's own) is no
-        // change: only the TSX is built again.
-        tx.send(saved("/app/App.tsx")).unwrap();
-        tx.send(Event::new(EventKind::Access(AccessKind::Read)).add_path("/app/src/lib.rs".into()))
-            .unwrap();
-        let deadline = Instant::now() + super::DEBOUNCE;
-        assert!(!super::rust_changed_until(&rx, deadline, is_rust));
     }
 
     #[test]
@@ -1979,7 +1921,7 @@ mod tests {
                 || panic!(),
                 |e| reported = Some(e.to_string())
             ),
-            RustChange::Wait
+            RustChange::Failed
         );
         assert_eq!(reported.as_deref(), Some("error[E0308]"));
         // The host's reload is what ends it.

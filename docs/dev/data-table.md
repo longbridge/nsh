@@ -30,6 +30,12 @@ custom or native path; tables with no renderer anywhere skip it. Native cells ge
 `columns` value decoded again holds new renderers, so its custom cells render again.
 `tests/base/data_table.rs` and `tests/compat/cases/base/base-data-table-render.tsx` cover it.
 
+For `renderCell`, a row hash covers fields the app may read even if no column shows them. A sparse table
+indexes its field names and dense columns on the first hash. Later hashes visit those columns and only the
+loose cells in the requested row. Each value is hashed with its field name or array position. The field hashes
+are added in any order, so swapping the first occurrences of two names in other rows leaves this row alone.
+Replacing a column through a Rust builder invalidates the index.
+
 ## Layers
 
 The table is a body, a hit layer over it and a header (`view.rs`), from the bottom:
@@ -230,6 +236,12 @@ text input edits or a control inside the table has the focus; a terminal binds t
 "Interaction"). A press,
 `focus()` and `blur()` set the same flag. Tab stops at pressables and `focusable(true)` views on macOS and the web
 (`ViewProps::focus_stop`).
+
+The hit layer is a `RowGroup` with the table's label: a grid may hold row groups, so the stop has a name without a
+second grid inside the first (on iOS and Android it is no element, `voice_over` and `rows_read_in_scroll`). A sort
+button is named `Sort by` and its column's title, with the direction as its value; the title's cell then has a label of
+its own, as its content's name would hold the button's. `PointerOnly` hides the resize handles from
+assistive technologies, which cannot drag them.
 
 ### App-owned selection checkboxes
 

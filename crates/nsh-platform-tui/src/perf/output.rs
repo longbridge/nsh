@@ -50,14 +50,22 @@ impl<B: Backend> Backend for MeasuredBackend<B> {
         if !links.is_empty() || graphics {
             // The diff decided which Cells to draw from their plain
             // symbols; only what is written for a linked one changes.
-            let content: Vec<_> = content.collect();
+            let mut content: Vec<(u16, u16, &Cell)> = content.collect();
+            let carrier = self.output.carrier.take();
+            if graphics
+                && content.is_empty()
+                && let Some((x, y, cell)) = &carrier
+            {
+                content.push((*x, *y, cell));
+            }
             let mut wrapped: Vec<_> = content
                 .iter()
                 .map(|&(x, y, cell)| links.get(&(x, y)).map(|open| crate::link::wrap(cell, open)))
                 .collect();
             // Images go to the terminal ahead of the Cells that show them
             // (`crate::image`), with the first Cell drawn: a frame that
-            // draws none keeps them for the next.
+            // draws none keeps them for the next, unless a picture still
+            // showing has a Cell to carry them.
             if graphics && let Some(&(_, _, cell)) = content.first() {
                 let commands = std::mem::take(&mut *self.output.graphics.borrow_mut());
                 let first = wrapped[0].take().unwrap_or_else(|| cell.clone());

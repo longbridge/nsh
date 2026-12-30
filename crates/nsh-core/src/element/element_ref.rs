@@ -511,7 +511,8 @@ impl ElementRef {
     /// Focuses an input (showing the keyboard), or gives a view that takes
     /// presses the keyboard focus where Tab stops at it (macOS, the web),
     /// as Tab does: `focus:` styles, `on_focus`. A view `focusable(false)`,
-    /// disabled or hidden stays unfocused.
+    /// disabled or hidden stays unfocused. On iOS and Android a web view
+    /// gives its page the hardware keyboard.
     pub fn focus(&self) {
         self.send(Command::Focus);
     }
@@ -622,7 +623,8 @@ impl ElementRef {
     /// moves in the next commit: its own and its subtree's, its siblings'
     /// and those of its ancestors' siblings, which its size pushes along
     /// (and the content of those that change size). The commit's other
-    /// frames change at once, as do its insertions and removals: a region
+    /// frames change at once, as do its insertions and removals and what
+    /// comes back into the tree with them: a region
     /// that grows (a reveal) springs, while a list updating in the same
     /// commit elsewhere does not. [`super::animate_layout`] animates the
     /// whole commit instead, and wins when both are asked for.

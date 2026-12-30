@@ -3022,6 +3022,124 @@ fn the_page_shown_decides_the_orientations() {
     }
 }
 
+const APP_ORIENTATIONS: &str = r#"
+import { cleanup, mount, signal, View } from "nsh";
+import { createNavStack, NavPage, NavStack } from "nsh/base";
+import { setSupportedOrientations } from "nsh/mobile";
+
+const playing = signal(true);
+
+/// Holds landscape-right while it is there.
+function Player() {
+  setSupportedOrientations(["landscape-right"]);
+  cleanup(() => setSupportedOrientations([]));
+  return <View />;
+}
+
+const stack = createNavStack<"home" | "viewer">(["home"]);
+const steps = [
+  () => playing.set(false),
+  () => setSupportedOrientations(["landscape"]),
+  () => stack.push("viewer"),
+  () => {
+    // Under a page that decides: kept for when the page goes.
+    setSupportedOrientations(["portrait", "landscape-left"]);
+    // What is no list of orientations throws and changes nothing.
+    for (const wrong of [["sideways"], ["landscape", "sideways"], [1], [["landscape"]], "landscape", undefined]) {
+      let refused = false;
+      try {
+        setSupportedOrientations(wrong as never);
+      } catch (e) {
+        refused = e instanceof TypeError;
+      }
+      if (!refused) throw new Error(`accepted ${wrong}`);
+    }
+    stack.pop();
+  },
+  () => setSupportedOrientations([]),
+];
+let step = 0;
+
+mount(() => (
+  <View style={{ flex: 1 }}>
+    <View onPress={() => steps[step++]()} />
+    <If when={playing()}>
+      <Player />
+    </If>
+    <NavStack state={stack} style={{ flex: 1 }}>
+      {(route) => (
+        <NavPage ios={{ supportedOrientations: route === "viewer" ? ["portrait"] : undefined }}>
+          <View />
+        </NavPage>
+      )}
+    </NavStack>
+  </View>
+));
+"#;
+
+/// `setSupportedOrientations` decides while no page shown sets its own, is
+/// kept under one that does, and `[]` gives back the app's.
+#[test]
+fn the_app_decides_the_orientations_under_the_pages() {
+    use nsh_core::{ModalConfig as M, platform::Os};
+
+    let (engine, rx) = start_in(
+        APP_ORIENTATIONS,
+        Environment {
+            os: Os::Ios,
+            ..Environment::default()
+        },
+    );
+    let orientation = |item: &MountItem| match item {
+        MountItem::Command {
+            id: ROOT_ID,
+            command: Command::Orientations(bits),
+        } => Some(*bits),
+        _ => None,
+    };
+    let first = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("first frame");
+    let next = first
+        .items
+        .iter()
+        .find_map(|item| match item {
+            MountItem::Events { id, events } if events.contains(EventKind::Press) => Some(*id),
+            _ => None,
+        })
+        .expect("the step trigger");
+    // Set while the app mounts, given back by the component's cleanup.
+    assert_eq!(
+        first
+            .items
+            .iter()
+            .filter_map(orientation)
+            .collect::<Vec<_>>(),
+        [M::LANDSCAPE_RIGHT]
+    );
+    let landscape = M::LANDSCAPE_LEFT | M::LANDSCAPE_RIGHT;
+    for expected in [
+        0,
+        landscape,
+        M::PORTRAIT,
+        M::PORTRAIT | M::LANDSCAPE_LEFT,
+        0,
+    ] {
+        engine
+            .control()
+            .dispatch_event(next, EventKind::Press, EventPayload::None);
+        let batches = until(&rx, |batch| {
+            batch.items.iter().any(|item| orientation(item).is_some())
+        });
+        let sent: Vec<_> = batches
+            .iter()
+            .flat_map(|batch| &batch.items)
+            .filter_map(orientation)
+            .collect();
+        assert_eq!(sent, [expected]);
+    }
+}
+
 const SYSTEM_BARS: &str = r##"import { mount, signal, View } from "nsh";
 import { Dialog, NavPage, NavStack, createNavStack } from "nsh/base";
 
@@ -6289,6 +6407,107 @@ function App() {
 
 mount(App);
 "##;
+
+const REVEALED_ROWS: &str = r##"import { mount, signal, View, type ViewRef } from "nsh";
+import { Collapsible } from "nsh/base";
+
+const open = signal(true);
+const rows = signal(["a", "b"]);
+const content = (
+  <View testID="content">
+    <Each of={rows()} key={(row) => row}>
+      {(row) => <View testID={row()} style={{ height: 20 }} />}
+    </Each>
+  </View>
+);
+let region: ViewRef | undefined;
+const toggle = () => { TOGGLE };
+mount(() => (
+  <View>
+    <View testID="toggle" onPress={toggle} />
+    <View testID="prepend" onPress={() => rows.set(["new", ...rows()])} />
+    REGION
+    <View testID="after" style={{ height: 20 }} />
+  </View>
+));
+"##;
+
+/// #8703, from TSX: rows that moved while a region was closed show at their
+/// new places as it opens, with what follows it still moving along. The
+/// content goes back into the tree before a component's `animate_layout`
+/// command runs, as it does before an `animateLayout` that comes after the
+/// signal's `set`.
+#[test]
+fn rows_changed_while_a_region_was_closed_show_at_their_new_places() {
+    const COLLAPSIBLE: &str = "<Collapsible reveal open={open()} content={content} />";
+    const OWN: &str =
+        "<View ref={(view) => { region = view; }}><If when={open()}>{content}</If></View>";
+    for (toggle, region) in [
+        ("open.set(!open());", COLLAPSIBLE),
+        ("region?.animateLayout(); open.set(!open());", OWN),
+        // Out of a handler, whose writes wait for its end.
+        (
+            "setTimeout(() => { open.set(!open()); region?.animateLayout(); }, 0);",
+            OWN,
+        ),
+    ] {
+        let app = (REVEALED_ROWS.replace("TOGGLE", toggle)).replace("REGION", region);
+        let (engine, rx) = start(&app);
+        let first = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("first frame");
+        let by_test_id = |test_id: &str| {
+            let view = first.items.iter().find_map(|i| match i {
+                MountItem::ViewProps { id, props } if props.test_id.as_deref() == Some(test_id) => {
+                    Some(*id)
+                }
+                _ => None,
+            });
+            view.expect(test_id)
+        };
+        let press = |test_id: &str| {
+            let view = by_test_id(test_id);
+            (engine.control()).dispatch_event(view, EventKind::Press, EventPayload::None);
+        };
+        press("toggle");
+        let has =
+            |batch: &MountBatch, wanted: fn(&MountItem) -> bool| batch.items.iter().any(wanted);
+        let closed = until(&rx, |b| has(b, |i| matches!(i, MountItem::Remove { .. })));
+        assert!(has(closed.last().unwrap(), |i| matches!(
+            i,
+            MountItem::Remove { .. }
+        )));
+        press("prepend");
+        press("toggle");
+        // The top of each frame, and whether it animates.
+        let mut frames = std::collections::HashMap::new();
+        until(&rx, |batch| {
+            let mut animates = false;
+            for item in &batch.items {
+                match item {
+                    MountItem::LayoutAnimation(a) => animates = a.update.is_some(),
+                    MountItem::Frame { id, frame } => {
+                        frames.insert(*id, (frame.origin.y.0, animates));
+                    }
+                    _ => {}
+                }
+            }
+            frames.contains_key(&by_test_id("a"))
+        });
+        assert_eq!(
+            frames.get(&by_test_id("a")),
+            Some(&(20.0, false)),
+            "{toggle}"
+        );
+        assert_eq!(
+            frames.get(&by_test_id("b")),
+            Some(&(40.0, false)),
+            "{toggle}"
+        );
+        let after = frames.get(&by_test_id("after"));
+        assert_eq!(after, Some(&(60.0, true)), "{toggle}: it is pushed along");
+    }
+}
 
 /// `nsh/base`'s `Collapsible`: its children always, its `content` after
 /// them only while the app's `open` holds, made once and kept, so what is in
@@ -9678,6 +9897,26 @@ fn the_tab_bar_is_the_systems_component_on_ios_and_android() {
             },
         );
         let batches = until(&rx, |batch| batch.items.iter().any(is_tab_bar));
+        let bar = batches
+            .iter()
+            .flat_map(|batch| &batch.items)
+            .find_map(|item| match item {
+                MountItem::Component { id, .. } if is_tab_bar(item) => Some(*id),
+                _ => None,
+            })
+            .expect("the system bar");
+        let opts_out = batches.iter().flat_map(|batch| &batch.items).any(|item| {
+            matches!(
+                item,
+                MountItem::ViewStyle { id, style }
+                    if *id == bar && style.overflow_visible
+            )
+        });
+        assert_eq!(
+            opts_out,
+            os == Os::Android,
+            "the bar opts out of the Android box clip ({os:?})"
+        );
         let props = batches.iter().find_map(|batch| {
             batch.items.iter().find_map(|i| match i {
                 MountItem::ComponentProps { props, .. } => Some(props.clone()),

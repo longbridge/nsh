@@ -777,6 +777,7 @@ pub(crate) fn encode(
                         e.bool(block);
                     }
                     Command::ClearJsResponder => e.int(15),
+                    Command::EndPresses => e.int(77),
                     Command::SetSelection { start, end } => {
                         e.int(16);
                         e.int(start as i32);
@@ -1368,7 +1369,13 @@ fn view_style(e: &mut Encoded, s: &ViewStyle) {
         BorderStyle::Dotted => 2,
     });
     e.float(s.opacity);
-    e.bool(s.overflow_hidden);
+    e.int(if s.overflow_hidden {
+        1
+    } else if s.overflow_visible {
+        2
+    } else {
+        0
+    });
     for v in view_transform(&s.transform, |_| None) {
         e.float(v);
     }

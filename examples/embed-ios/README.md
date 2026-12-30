@@ -85,5 +85,5 @@ loads from `nsh dev` instead and reloads on every change.
 `NshAppView` is main-actor isolated; `NshTrust` is thread-safe. The host view controller can forward
 the app's status bar: `NshAppView.preferredStatusBarStyle`, `.prefersStatusBarHidden`,
 `.preferredStatusBarUpdateAnimation`, its home indicator: `.prefersHomeIndicatorAutoHidden`, and the
-orientations of the page shown:
-`NshAppView.supportedInterfaceOrientations` (`nil` when no page sets them).
+orientations of the page shown, or of the app:
+`NshAppView.supportedInterfaceOrientations` (`nil` when neither sets them).
