@@ -1641,6 +1641,27 @@ impl ListState {
         // after every already-issued scroll until `commit` emits its ScrollBy.
         let at = replay(offset, &self.pending) + self.splice_anchor;
         self.moved_to(at, self.settled());
+        if !self.pending.is_empty() {
+            self.land_in_place(offset, 0.0);
+        }
+    }
+
+    /// Ends the pin of an animated scroll to where the list is already, with
+    /// nothing left to measure there: a platform reports no scroll that
+    /// moves nothing, so none may tell of the landing. The platform's last
+    /// report tells where that is (`offset` is where an animation goes),
+    /// with the scrolls sent since and the `anchor` to be sent, no further
+    /// than a platform scrolls.
+    pub(super) fn land_in_place(&mut self, reported: f32, anchor: f32) {
+        // The view around a list in its parent's viewport scrolls, not it.
+        if !self.parent
+            && self.viewport > 0.0
+            && let Some(pin) = self.pin.filter(|pin| pin.animating)
+            && (self.clamped(self.shown_offset(reported) + anchor) - pin.at).abs() <= PIN_SLACK
+            && self.viewport_measured()
+        {
+            self.pin = None;
+        }
     }
 
     /// Where `reported`, the platform's last reported offset, shows the

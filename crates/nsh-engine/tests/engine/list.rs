@@ -1738,3 +1738,118 @@ mount(App);
     assert_eq!(last_text(&after_noop, "sizes:"), None);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// UIKit, Android and browsers tell only of offsets that change. An animated
+/// scroll to where the list rests keeps no target it would wait for: the list
+/// follows its end as its viewport shrinks.
+#[test]
+fn a_list_follows_its_end_after_an_animated_scroll_that_moved_nothing() {
+    assert_eq!(end_after_scroll_in_place(&["show"]), (1600.0, 1668.0));
+}
+
+/// The same for a row added in the same update: the list goes to its new end
+/// by itself too, and the animation has nothing left to move.
+#[test]
+fn a_list_follows_its_end_after_an_animated_scroll_to_a_row_just_added() {
+    assert_eq!(end_after_scroll_in_place(&["add"]), (1650.0, 1718.0));
+    // The second time the platform has an anchoring scroll behind it that
+    // was past its end, and did not report it either.
+    let twice = end_after_scroll_in_place(&["add", "add"]);
+    assert_eq!(twice, (1700.0, 1768.0));
+}
+
+/// Where a list at its end is after `buttons` scroll it to where it is, and
+/// after its viewport shrinks by 68.
+fn end_after_scroll_in_place(buttons: &[&str]) -> (f32, f32) {
+    use nsh_core::{Command, EventKind, EventPayload, geometry::point};
+
+    let mut app = Paced::start(
+        r#"
+import { List, Text, View, mount, signal } from "nsh";
+const rows = signal(Array.from({ length: 40 }, (_, i) => i));
+const log = signal("");
+const bar = signal(false);
+let list;
+function App() {
+  return <View style={{ flex: 1 }}>
+    <Text>{log()}</Text>
+    <View testID="show" onPress={() => list.scrollToIndex({ index: 39, viewOffset: 350, animated: true })} />
+    <View testID="bar" onPress={() => bar.set(true)} />
+    <View testID="add" onPress={() => {
+      const index = rows().length;
+      rows.update(r => [...r, index]);
+      list.scrollToIndex({ index, viewOffset: 350, animated: true });
+    }} />
+    <List ref={r => (list = r)} testID="list" each={rows()} estimatedItemSize={50} alignment="bottom"
+          style={{ height: bar() ? 332 : 400 }} onScroll={e => log.update(s => s + e.offset.y + " ")}
+          maintainVisibleContentPosition={{ autoscrollToBottomThreshold: 40 }}>
+      {() => <View style={{ height: 50 }} />}
+    </List>
+  </View>;
+}
+mount(App);
+"#,
+    );
+    let control = app.engine.control();
+    let id = |app: &Paced, name: &str| {
+        app.items
+            .iter()
+            .find_map(|item| match item {
+                MountItem::ViewProps { id, props } if props.test_id.as_deref() == Some(name) => {
+                    Some(*id)
+                }
+                _ => None,
+            })
+            .unwrap()
+    };
+    // The platform: it applies the scrolls it is sent and reports as UIKit,
+    // Android and browsers do.
+    let (mut read, mut offset, mut applied) = (0, 0.0_f32, 0);
+    let mut platform = |app: &mut Paced, content: f32, height: f32| {
+        for _ in 0..20 {
+            app.settle(|_, _| {});
+            let list = id(app, "list");
+            let sent = read;
+            read = app.items.len();
+            for item in &app.items[sent..] {
+                let to = match item {
+                    MountItem::ScrollBy { id, dy, .. } if *id == list => offset + dy.0,
+                    MountItem::Command {
+                        id,
+                        command: Command::ScrollTo { y, .. },
+                    } if *id == list => y.0,
+                    _ => continue,
+                };
+                applied += 1;
+                let to = to.clamp(0.0, content - height);
+                let at = point(px(0.0), px(to));
+                if to != offset {
+                    offset = to;
+                    control.scroll(list, at, applied);
+                }
+            }
+            if read == app.items.len() && sent == read {
+                break;
+            }
+        }
+        offset
+    };
+    let press = |app: &Paced, name: &str| {
+        app.engine
+            .control()
+            .dispatch_event(id(app, name), EventKind::Press, EventPayload::None);
+    };
+    assert_eq!(platform(&mut app, 2000.0, 400.0), 1600.0);
+    let heard = app.texts.values().cloned().collect::<Vec<_>>();
+    let (mut content, mut there) = (2000.0, 0.0);
+    for button in buttons {
+        press(&app, button);
+        content += if *button == "add" { 50.0 } else { 0.0 };
+        there = platform(&mut app, content, 400.0);
+    }
+    if content == 2000.0 {
+        assert_eq!(app.texts.values().cloned().collect::<Vec<_>>(), heard);
+    }
+    press(&app, "bar");
+    (there, platform(&mut app, content, 332.0))
+}
