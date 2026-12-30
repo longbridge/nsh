@@ -31,7 +31,9 @@ use nsh_core::{
     element::{
         Root,
         desktop::{open_window, window},
+        next_frame,
     },
+    keyboard::KeyEvent,
     platform::{CONTEXT_MENU_COMPONENT, Idiom, Os},
     prelude::*,
 };
@@ -1585,6 +1587,150 @@ fn an_item_made_again_under_a_still_pointer_leaves_the_keys_a_start() {
     app.app.press_key("down").unwrap();
     app.app.press_key("space").unwrap();
     app.app.wait_for("text:chose:Open").unwrap();
+}
+
+/// A menu whose app moves the focus itself: F5 makes the items again and
+/// focuses the first, F6 makes them again and focuses the last, F7 focuses
+/// the middle one as it is. The texts say the item chosen last, the one the
+/// app focused last, and how often the items were made.
+#[component]
+fn RemadeMenu() -> impl IntoElement {
+    let (chose, at) = (signal("none"), signal("none"));
+    let made = signal(1u32);
+    let (open, save, quit) = (element_ref(), element_ref(), element_ref());
+    let focus = move |label: &'static str, node: ElementRef, again: bool| {
+        if again {
+            made.update(|n| *n += 1);
+        }
+        drop(spawn(async move {
+            next_frame().await;
+            node.focus();
+            next_frame().await;
+            at.set(label);
+        }));
+    };
+    let item = move |label: &'static str, node: ElementRef| {
+        menu_item()
+            .element_ref(&node)
+            .accessibility_label(label)
+            .on_select(move || chose.set(label))
+            .child(text(label))
+    };
+    view()
+        .pt(px(100.0))
+        .pl(px(40.0))
+        .child(
+            menu()
+                .trigger(view().w(px(80.0)).h(px(30.0)).child(text("File")))
+                .child(
+                    view()
+                        .on_key_down(move |e: &KeyEvent| match e.key.as_str() {
+                            "F5" | "f5" => focus("Open", open, true),
+                            "F6" | "f6" => focus("Quit", quit, true),
+                            "F7" | "f7" => focus("Save", save, false),
+                            _ => {}
+                        })
+                        .child(dynamic(move || {
+                            made.get();
+                            view()
+                                .child(item("Open", open))
+                                .child(item("Save", save))
+                                .child(item("Quit", quit))
+                        })),
+                ),
+        )
+        .child(text(move || format!("chose:{}", chose.get())))
+        .child(text(move || format!("at:{}", at.get())))
+        .child(text(move || format!("made:{}", made.get())))
+}
+
+/// [`RemadeMenu`], opened from the keyboard: the focus is on Open. On
+/// Linux, whose test platform sends the key presses to the focused view.
+fn open_remade_menu() -> App {
+    let mut app = start_on(nsh_testing::windowed_root::<RemadeMenu>(), Os::Linux);
+    app.app.press_key("tab").unwrap();
+    app.app.press_key("enter").unwrap();
+    app.app.wait_for("Open").unwrap();
+    app
+}
+
+#[test]
+fn a_key_that_stays_on_its_item_leaves_nothing_for_a_later_return() {
+    // The keys before the last ask for the item that has the focus
+    // already, so no focus comes for them. The app then moves the focus,
+    // with or without making the items again: Return chooses the item with
+    // the focus, not the one those keys asked for.
+    for (keys, chosen) in [
+        (&["home", "f5"][..], "Open"),
+        (&["pageup", "f5"][..], "Open"),
+        (&["end", "end", "f6"][..], "Quit"),
+        (&["end", "pagedown", "f6"][..], "Quit"),
+        (&["home", "f7"][..], "Save"),
+        (&["pageup", "f7"][..], "Save"),
+        (&["end", "end", "f7"][..], "Save"),
+        (&["end", "pagedown", "f7"][..], "Save"),
+    ] {
+        let mut app = open_remade_menu();
+        for key in keys {
+            app.app.press_key(key).unwrap();
+        }
+        app.app
+            .wait_for(&format!("text:at:{chosen}"))
+            .unwrap_or_else(|e| panic!("{keys:?}: {e}"));
+        app.app.press_key("enter").unwrap();
+        app.app
+            .wait_for(&format!("text:chose:{chosen}"))
+            .unwrap_or_else(|e| panic!("{keys:?}: {e}"));
+    }
+}
+
+#[test]
+fn return_chooses_the_focused_item_when_the_one_the_keys_moved_to_is_gone() {
+    // Down and F5 in one batch: the item Down moves to is made again
+    // before the focus comes to it, and the app focuses the first one.
+    let mut app = open_remade_menu();
+    app.app.press_keys(&["down", "f5"]).unwrap();
+    app.app.wait_for("text:made:2").unwrap();
+    app.app.wait_for("text:at:Open").unwrap();
+    app.app.press_key("enter").unwrap();
+    app.app.wait_for("text:chose:Open").unwrap();
+}
+
+#[test]
+fn return_typed_ahead_chooses_the_item_the_last_key_moves_to() {
+    // One batch: no focus has come when Return is pressed. Up and Home
+    // come back to Open, which still has it.
+    for (keys, chosen) in [
+        (&["down", "enter"][..], "Save"),
+        (&["end", "enter"][..], "Quit"),
+        (&["home", "down", "enter"][..], "Save"),
+        (&["down", "up", "enter"][..], "Open"),
+        (&["down", "home", "enter"][..], "Open"),
+        (&["down", "home", "down", "enter"][..], "Save"),
+    ] {
+        let mut app = open_remade_menu();
+        app.app.press_keys(keys).unwrap();
+        app.app
+            .wait_for(&format!("text:chose:{chosen}"))
+            .unwrap_or_else(|e| panic!("{keys:?}: {e}"));
+    }
+}
+
+#[test]
+fn keys_typed_there_and_back_leave_nothing_for_a_later_return() {
+    // Down and Up in one batch, back to the item with the focus.
+    for (key, chosen) in [("f5", "Open"), ("f7", "Save")] {
+        let mut app = open_remade_menu();
+        app.app.press_keys(&["down", "up"]).unwrap();
+        app.app.press_key(key).unwrap();
+        app.app
+            .wait_for(&format!("text:at:{chosen}"))
+            .unwrap_or_else(|e| panic!("{key}: {e}"));
+        app.app.press_key("enter").unwrap();
+        app.app
+            .wait_for(&format!("text:chose:{chosen}"))
+            .unwrap_or_else(|e| panic!("{key}: {e}"));
+    }
 }
 
 /// A document whose context menu's first item is disabled: New
