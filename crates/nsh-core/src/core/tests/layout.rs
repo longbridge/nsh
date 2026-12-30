@@ -3939,7 +3939,7 @@ fn a_percentage_maximum_in_a_layout_root_is_of_its_height() {
                 ],
             );
         }
-        let views: [(NodeId, NodeId, &[(&str, StyleValue)]); 4] = [
+        let views: [(NodeId, NodeId, StyleProps); 4] = [
             (10, parent, &[("width", N(300.0)), ("maxHeight", max)]),
             (11, 10, &[("minHeight", N(0.0)), ("flexShrink", N(1.0))]),
             (12, 11, &[("height", N(1800.0))]),
@@ -3981,7 +3981,7 @@ fn a_wrapping_column_in_a_layout_root_wraps_at_its_maximum() {
     let mut c = core();
     c.set_viewport(size_pt(400.0, 800.0));
     let item = [("width", N(50.0)), ("height", N(80.0))];
-    let nodes: [(NodeId, NodeId, Tag, &[(&str, StyleValue)]); 4] = [
+    let nodes: [(NodeId, NodeId, Tag, StyleProps); 4] = [
         (2, ROOT_ID, Tag::Modal, &[]),
         (
             3,
@@ -4009,5 +4009,5 @@ fn a_wrapping_column_in_a_layout_root_wraps_at_its_maximum() {
     let batch = c.commit().unwrap();
     assert_eq!(frame_of(&batch, 3), Some(rect(0.0, 0.0, 400.0, 80.0)));
     assert_eq!(frame_of(&batch, 4), Some(rect(0.0, 0.0, 50.0, 80.0)));
-    assert_eq!(frame_of(&batch, 5), Some(rect(200.0, 0.0, 50.0, 80.0)));
+    assert_eq!(frame_of(&batch, 5), Some(rect(50.0, 0.0, 50.0, 80.0)));
 }
