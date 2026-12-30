@@ -1929,7 +1929,7 @@ where
             }
         }
     }
-    let n = view.node(node);
+    let mut n = view.node(node);
     let (known, available) = if vertical {
         (
             inputs.known_dimensions.height,
@@ -1938,21 +1938,12 @@ where
     } else {
         (inputs.known_dimensions.width, inputs.available_space.width)
     };
-    if n.marks & mark::FLEX_FRACTION != 0
-        && known.is_none()
-        && let Some(size) = flex_fraction_size(view, node, &inputs, vertical)
-    {
-        if vertical {
-            inputs.known_dimensions.height = Some(size);
-            // Percentages have nothing to be of in a height the content gives.
-            inputs.known_dimensions_are_definite.height = false;
-        } else {
-            inputs.known_dimensions.width = Some(size);
-            inputs.known_dimensions_are_definite.width = true;
+    if n.marks & mark::FLEX_FRACTION != 0 && known.is_none() {
+        if let Some(output) = flex_fraction_layout(view, node, inputs, vertical) {
+            return output;
         }
-        return flexbox(view, node, inputs);
+        n = view.node(node);
     }
-    let n = view.node(node);
     let (mut grows, mut limited, mut understated) = (false, false, false);
     if known.is_none()
         && matches!(available, AvailableSpace::Definite(_))
@@ -2036,6 +2027,32 @@ where
         }
     }
     flexbox(view, node, inputs)
+}
+
+/// Lays a marked container out at its [`flex_fraction_size`], where it has
+/// one. Out of line: only the few marked containers come here, and the
+/// layout of every other one would pay for its frame.
+#[cold]
+#[inline(never)]
+fn flex_fraction_layout<C, M>(
+    view: &mut View<'_, C, M>,
+    node: NodeId,
+    mut inputs: LayoutInput,
+    vertical: bool,
+) -> Option<LayoutOutput>
+where
+    M: FnMut(LayoutInput, NodeId, Option<&mut C>, &Style, Aligned) -> LayoutOutput,
+{
+    let size = flex_fraction_size(view, node, &inputs, vertical)?;
+    if vertical {
+        inputs.known_dimensions.height = Some(size);
+        // Percentages have nothing to be of in a height the content gives.
+        inputs.known_dimensions_are_definite.height = false;
+    } else {
+        inputs.known_dimensions.width = Some(size);
+        inputs.known_dimensions_are_definite.width = true;
+    }
+    Some(flexbox(view, node, inputs))
 }
 
 /// The main size of a flex container marked to size it from its items'
