@@ -21,8 +21,8 @@ use windows::{
 };
 
 use super::{
-    Target, Var, bounds_to_uia_rect, dialog_input_provider, none, not_available, not_supported,
-    simple, surface_of, target,
+    Target, Var, dialog_input_provider, none, not_available, not_supported, simple, surface_of,
+    target,
 };
 use crate::text_input::{AccessibleText, AccessibleUtf16};
 
@@ -220,25 +220,22 @@ impl ITextProvider_Impl for Text_Impl {
 
     fn GetVisibleRanges(&self) -> Result<*mut SAFEARRAY> {
         let r = resolve(self.key, self.source)?;
-        match &r {
-            Resolved::View(t) => {
-                // The keyboard sink's own text does not represent the editor's rows.
-                if crate::access::is_editor_sink(&t.view.state()) {
-                    return ranges(&[self.DocumentRange()?]);
-                }
-                let (w, _) = content(&r);
-                let visible = geometry::visible(t, &w);
-                if visible.is_empty() {
-                    return ranges(&[range(self.key, self.source, 0, 0)]);
-                }
-                let providers: Vec<_> = visible
-                    .into_iter()
-                    .map(|span| range(self.key, self.source, span.start, span.end))
-                    .collect();
-                ranges(&providers)
-            }
-            Resolved::Dialog(_, _) => ranges(&[self.DocumentRange()?]),
+        // The keyboard sink's own text does not represent the editor's rows.
+        if let Resolved::View(t) = &r
+            && crate::access::is_editor_sink(&t.view.state())
+        {
+            return ranges(&[self.DocumentRange()?]);
         }
+        let (w, _) = content(&r);
+        let visible = geometry::visible(&r, &w);
+        if visible.is_empty() {
+            return ranges(&[range(self.key, self.source, 0, 0)]);
+        }
+        let providers: Vec<_> = visible
+            .into_iter()
+            .map(|span| range(self.key, self.source, span.start, span.end))
+            .collect();
+        ranges(&providers)
     }
 
     fn RangeFromChild(&self, _child: Ref<IRawElementProviderSimple>) -> Result<ITextRangeProvider> {
@@ -251,10 +248,7 @@ impl ITextProvider_Impl for Text_Impl {
         }
         let r = resolve(self.key, self.source)?;
         let (w, (caret, _)) = content(&r);
-        let at = match &r {
-            Resolved::View(t) => geometry::at_point(t, &w, point).unwrap_or(caret),
-            Resolved::Dialog(_, _) => caret,
-        };
+        let at = geometry::at_point(&r, &w, point).unwrap_or(caret);
         Ok(range(self.key, self.source, at, at))
     }
 
@@ -412,18 +406,7 @@ impl ITextRangeProvider_Impl for Range_Impl {
 
     fn GetBoundingRectangles(&self) -> Result<*mut SAFEARRAY> {
         let (r, w) = self.text()?;
-        let values = match &r {
-            Resolved::View(t) => geometry::rectangles(t, &w, self.start.get()..self.end.get()),
-            Resolved::Dialog(surface, d) => d
-                .input
-                .as_ref()
-                .and_then(|i| i.rect)
-                .map(|rect| {
-                    let uia = bounds_to_uia_rect(surface, d.window, rect);
-                    vec![uia.left, uia.top, uia.width, uia.height]
-                })
-                .unwrap_or_default(),
-        };
+        let values = geometry::rectangles(&r, &w, self.start.get()..self.end.get());
         array(VT_R8, values.len(), |array| {
             for (i, value) in values.iter().enumerate() {
                 // SAFETY: one f64 per VT_R8 element, copied by SafeArrayPutElement.
@@ -565,9 +548,7 @@ impl ITextRangeProvider_Impl for Range_Impl {
 
     fn ScrollIntoView(&self, top: BOOL) -> Result<()> {
         let (r, w) = self.text()?;
-        if let Resolved::View(t) = &r {
-            geometry::scroll_into_view(t, &w, self.start.get()..self.end.get(), top.as_bool());
-        }
+        geometry::scroll_into_view(&r, &w, self.start.get()..self.end.get(), top.as_bool());
         Ok(())
     }
 

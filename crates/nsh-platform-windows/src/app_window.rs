@@ -1831,6 +1831,7 @@ pub(crate) fn enter(surface: &Surface, id: NodeId) -> Option<InputRoot<'_>> {
 
 /// [`enter`] for window `id`, the main one too: the input then goes to
 /// its views wherever it went before. `None` when the window is gone.
+#[cfg(feature = "webview")]
 pub(crate) fn enter_any(surface: &Surface, id: NodeId) -> Option<InputRoot<'_>> {
     if id == ROOT_ID {
         return Some(enter_main(surface));
@@ -1885,6 +1886,15 @@ pub(crate) fn primary(surface: &Surface) -> Option<(Size<Points>, f32)> {
         .borrow()
         .iter()
         .find_map(|w| w.reported.get().map(|size| (size, w.scale.get())))
+}
+
+/// The native window of [`primary`].
+pub(crate) fn primary_hwnd(surface: &Surface) -> Option<HWND> {
+    surface
+        .windows
+        .borrow()
+        .iter()
+        .find_map(|w| w.reported.get().map(|_| w.hwnd))
 }
 
 /// Closes every window of the app's own (the app stopped).
