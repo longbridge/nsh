@@ -507,7 +507,8 @@ enum Command {
         /// never becomes the active app, as `nsh test` runs its apps. Its
         /// window shows (behind the active app's), the keyboard stays with
         /// the app in use, and input sent to its windows still reaches it
-        /// (TSX entries).
+        /// (TSX entries). With `--target ios`: the simulator's window does
+        /// not come to the front.
         #[arg(long)]
         background: bool,
         /// Nothing of the app shows on this machine's screen: it runs as
