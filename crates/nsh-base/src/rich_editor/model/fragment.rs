@@ -31,9 +31,9 @@ pub struct Fragment {
 /// level (thousands of blocks) is where positions are resolved by search.
 const INDEX_MIN_CHILDREN: usize = 32;
 
-/// How many children [`Fragment::text_between_with`] passes one by one
-/// before it searches the index for the range's first child: up to about
-/// here that costs less than the search.
+/// How many children [`Fragment::text_between_with`] and [`Fragment::cut`]
+/// pass one by one before they search the index: up to about here that costs
+/// less than the search.
 const SEARCH_FROM: usize = 12;
 
 /// How many of `ends`, ascending, are up to `pos`. The first few are looked
@@ -43,6 +43,24 @@ fn count_ending_by(ends: &[usize], pos: usize) -> usize {
         Some(&end) if end <= pos => ends.partition_point(|&end| end <= pos),
         _ => ends.iter().take_while(|&&end| end <= pos).count(),
     }
+}
+
+/// [`IndexedFragment::overlapping`] by a walk from the first child.
+fn overlapping_linear(nodes: &[Node], from: usize, to: usize) -> (&[Node], usize, usize) {
+    let mut start = 0;
+    let mut first = 0;
+    let mut end = nodes[0].node_size();
+    while end <= from {
+        start = end;
+        first += 1;
+        end += nodes[first].node_size();
+    }
+    let mut last = first;
+    while end < to {
+        last += 1;
+        end += nodes[last].node_size();
+    }
+    (&nodes[first..=last], start, end)
 }
 
 /// A fragment's children: shared as they are when few, with the end offset
@@ -64,25 +82,14 @@ struct IndexedFragment {
 }
 
 impl IndexedFragment {
-    /// [`Fragment::cut`] of a range that is not empty and ends in the
-    /// fragment. The children in it are found by search and counted first:
-    /// neither the document's length nor the range's says how few they are.
-    fn cut(&self, from: usize, to: usize) -> Vec<Node> {
+    /// The children that overlap a range that is not empty and ends in the
+    /// fragment, and the offsets where the first starts and the last ends,
+    /// found by search.
+    fn overlapping(&self, from: usize, to: usize) -> (&[Node], usize, usize) {
         let first = count_ending_by(&self.ends, from);
         let last = first + count_ending_by(&self.ends[first..], to - 1);
-        let mut pos = first.checked_sub(1).map_or(0, |i| self.ends[i]);
-        self.nodes[first..=last]
-            .iter()
-            .map(|child| {
-                let start = pos;
-                pos += child.node_size();
-                if start >= from && pos <= to {
-                    child.clone()
-                } else {
-                    cut_child(child, start, from, to)
-                }
-            })
-            .collect()
+        let start = first.checked_sub(1).map_or(0, |i| self.ends[i]);
+        (&self.nodes[first..=last], start, self.ends[last])
     }
 
     /// [`Fragment::nodes_between`], the first child found by search.
@@ -439,32 +446,66 @@ impl Fragment {
         if from >= to {
             return Self::empty();
         }
-        let mut result;
-        if let Storage::Indexed(indexed) = &self.storage {
-            result = indexed.cut(from, to);
-        } else {
-            result = Vec::with_capacity(self.nodes().len().min(to - from));
-            let mut pos = 0;
-            for child in self.nodes().iter() {
-                if pos >= to {
-                    break;
+        self.cut_part(from, to)
+    }
+
+    /// [`Fragment::cut`] of a range that is not empty, ends in the fragment
+    /// and leaves some of it out. On its own, so that a whole fragment's cut,
+    /// only a clone, does not set up the registers this needs.
+    #[inline(never)]
+    fn cut_part(&self, from: usize, to: usize) -> Fragment {
+        // The children to keep are counted first: neither the document's
+        // length nor the range's says how few they are.
+        let (mut children, start, mut end) = match &self.storage {
+            Storage::Indexed(indexed) => indexed.overlapping(from, to),
+            Storage::Small(nodes) => overlapping_linear(nodes, from, to),
+        };
+        // Only the first and the last can cross the range. The last is cut on
+        // both sides, for when it is the first too.
+        let mut size = end - start;
+        let mut cut_last = None;
+        if end > to {
+            let (last, rest) = children.split_last().expect("the range is not empty");
+            let full = last.node_size();
+            let part = cut_child(last, end - full, from, to);
+            size -= full - part.node_size();
+            cut_last = Some(part).filter(|part| part.node_size() > 0);
+            if cut_last.is_none() {
+                // A text cut down to half a surrogate pair.
+                children = rest;
+                end -= full;
+                if rest.is_empty() {
+                    return Self::empty();
                 }
-                let end = pos + child.node_size();
-                if end > from {
-                    result.push(if pos < from || end > to {
-                        cut_child(child, pos, from, to)
-                    } else {
-                        child.clone()
-                    });
-                }
-                pos = end;
             }
         }
-        // Only the last text can end inside a surrogate pair.
-        if result.last().is_some_and(|node| node.node_size() == 0) {
-            result.pop();
+        let last = children.len() - 1;
+        let mut cut_first = None;
+        if start < from && (last > 0 || end <= to) {
+            let part = cut_child(&children[0], start, from, to);
+            size -= children[0].node_size() - part.node_size();
+            cut_first = Some(part);
         }
-        Fragment::from_joined(result)
+        // The parts are moved in: a clone to replace would cost two atomic
+        // operations each.
+        let kept = children.iter().enumerate().map(|(i, child)| {
+            let part = if i == 0 && cut_first.is_some() {
+                cut_first.take()
+            } else if i == last {
+                cut_last.take()
+            } else {
+                None
+            };
+            part.unwrap_or_else(|| child.clone())
+        });
+        if children.len() >= INDEX_MIN_CHILDREN {
+            return Self::from_joined(kept.collect());
+        }
+        // Collected where they stay, without a `Vec` in between.
+        Self {
+            storage: Storage::Small(kept.collect()),
+            size,
+        }
     }
 
     /// The children `from..to`.
@@ -674,6 +715,41 @@ mod tests {
     }
 
     #[test]
+    fn a_cut_drops_half_a_surrogate_pair() {
+        let s = schema();
+        let em = s.mark("em", None).unwrap();
+        // One text, a few, enough for the index, and around as many kept.
+        for (count, first) in [(1, 0), (5, 1), (40, 36), (40, 9), (40, 8), (40, 1)] {
+            let texts = (0..count).map(|i| {
+                let marks = if i % 2 == 0 { vec![] } else { vec![em.clone()] };
+                s.text("a😀", marks)
+            });
+            let f = Fragment::from(texts.collect::<Vec<_>>());
+            // Up to the middle of the last text's pair, then that half alone.
+            let cut = f.cut(first * 3, f.size() - 1);
+            assert_eq!(cut.child_count(), count - first);
+            assert_eq!(cut.last_child().unwrap().text(), Some("a"));
+            let cut = f.cut(f.size() - 2, f.size() - 1);
+            assert_eq!((cut.child_count(), cut.size()), (0, 0));
+            // The first is cut as well.
+            let cut = f.cut(first * 3 + 1, f.size() - 1);
+            assert_eq!(cut.size(), (count - first) * 3 - 3);
+            let halves = (0..count).map(|i| {
+                let marks = if i % 2 == 0 { vec![] } else { vec![em.clone()] };
+                s.text("😀", marks)
+            });
+            let f = Fragment::from(halves.collect::<Vec<_>>());
+            let cut = f.cut(first * 2, f.size() - 1);
+            assert_eq!(cut.child_count(), count - first - 1);
+            assert_eq!(cut.size(), (count - first - 1) * 2);
+        }
+        // The last left out and the first cut.
+        let f = Fragment::from(vec![s.text("ab", vec![]), s.text("😀", vec![em])]);
+        let cut = f.cut(1, 3);
+        assert_eq!((cut.to_string().as_str(), cut.size()), ("<\"b\">", 1));
+    }
+
+    #[test]
     fn a_cut_finds_the_children_it_overlaps() {
         let s = schema();
         // With the offset index and without, more children than are looked at
@@ -707,6 +783,8 @@ mod tests {
                         pos = end;
                     }
                     assert_eq!(cut.child_count(), overlap.len(), "{count}: {from}..{to}");
+                    let size: usize = cut.iter().map(Node::node_size).sum();
+                    assert_eq!(cut.size(), size, "{count}: {from}..{to}");
                     for (got, (child, whole)) in cut.iter().zip(overlap) {
                         assert!(got.same_markup(child));
                         assert!(!whole || got == child, "{count}: {from}..{to}");
