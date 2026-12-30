@@ -57,6 +57,7 @@
 //! combobox of several values toggles the item and stays open.
 
 use std::{
+    cell::Cell,
     cmp::Reverse,
     collections::BinaryHeap,
     hash::{Hash, Hasher},
@@ -1517,6 +1518,8 @@ fn sizer(
     parts: Parts,
 ) -> AnyElement {
     let floor = signal(Points::ZERO);
+    // The padding and border as last laid out.
+    let around = Cell::new(None);
     let entry = computed(move || {
         lb.items.with(|items| {
             let at = widest(items.iter().map(|i| &*i.title).enumerate())?;
@@ -1551,8 +1554,11 @@ fn sizer(
             };
             inside.set(Some(laid));
             let trigger = width.shown_untracked().unwrap_or_default();
-            // With a floor, also for another padding or border.
-            if floor.get_untracked() > Points::ZERO || laid.is_narrower(trigger) {
+            // What the child asks for is by the padding and border as they were.
+            let reframed = around
+                .replace(Some(laid.around))
+                .is_some_and(|before| before != laid.around);
+            if reframed || floor.get_untracked() > Points::ZERO || laid.is_narrower(trigger) {
                 floor.set(trigger - laid.around);
             }
         })

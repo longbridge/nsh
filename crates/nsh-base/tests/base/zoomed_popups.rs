@@ -326,22 +326,27 @@ fn an_open_popup_follows_its_triggers_width_through_zooms() {
 }
 
 /// A popup as wide as its trigger stays so when the app gives it a border and
-/// takes it away.
+/// takes it away, also after the trigger became wider.
 #[test]
 fn a_popup_as_wide_as_its_trigger_stays_so_with_a_border() {
     for which in [Which::Select, Which::Combobox] {
-        let mut app = open_padded(which, Some(60.0), 12.0);
-        for scale in [1.0, 2.0] {
-            zoom(&mut app, scale);
-            for border in ["none", "one", "none again"] {
-                assert_eq!(
-                    popup_width(&app),
-                    160.0 * scale,
-                    "{which:?} at {scale}, {border}"
-                );
-                if border != "none again" {
-                    app.press("id:border").unwrap();
-                    app.idle(Duration::from_millis(50)).unwrap();
+        for (least, padding) in [(None, 0.0), (Some(60.0), 12.0)] {
+            for scale in [1.0, 2.0] {
+                let mut app = open_padded(which, least, padding);
+                zoom(&mut app, scale);
+                for wide in [160.0, 240.0] {
+                    resize(&mut app, wide);
+                    for border in ["none", "one", "none again"] {
+                        assert_eq!(
+                            popup_width(&app),
+                            wide * scale,
+                            "{which:?} min {least:?}, {wide} wide at {scale}, border: {border}"
+                        );
+                        if border != "none again" {
+                            app.press("id:border").unwrap();
+                            app.idle(Duration::from_millis(50)).unwrap();
+                        }
+                    }
                 }
             }
         }
