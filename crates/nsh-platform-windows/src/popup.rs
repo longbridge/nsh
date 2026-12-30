@@ -25,7 +25,9 @@
 //!   The popup covers what the overlay draws as it draws it now (its frame,
 //!   transform, shadows and outline: [`crate::render::drawn_area`]), with
 //!   room for motion, and follows it as each frame moves or grows it (a
-//!   layout animation, an enter transition), between batches too.
+//!   layout animation, an enter transition), between batches too. For a
+//!   drag preview the popup moves with the pointer, keeping the previous
+//!   frame aligned until the next one is presented.
 //! - **Input**: the popup never activates (`WS_EX_NOACTIVATE`,
 //!   `MA_NOACTIVATE`): its window keeps the keyboard. Over the overlay's
 //!   frame its mouse, touch and pen input is its window's at the same point
@@ -336,6 +338,8 @@ struct Popup {
     /// The popup's rectangle, in screen pixels, and its scale.
     rect: Cell<RECT>,
     scale: Cell<f32>,
+    /// The frame origin that moved with the popup at its last placement.
+    tracked: Cell<Option<POINT>>,
     /// The change stamp of the view its last frame drew
     /// ([`NshView::changes`]), the surface's whole-window change then
     /// ([`Surface::whole_change`]), and the host client origin in screen pixels;
@@ -532,18 +536,48 @@ pub(crate) fn sync(surface: &Rc<Surface>) {
     }
 }
 
-/// Moves and sizes `popup` to cover what its overlay draws now, when its
-/// rectangle no longer does (or is much larger than it); it is drawn whole
-/// again then.
+/// A pointer-transparent overlay anchored at a point (a drag preview)
+/// follows the pointer. Track its placed frame in client pixels, including
+/// any adjustment the core made at the edge of the display.
+fn tracked_origin(view: &NshView, scale: f32) -> Option<POINT> {
+    let state = view.state();
+    let anchor = state.props.overlay_anchor?;
+    if state.props.pointer_events != nsh_core::PointerEvents::None
+        || anchor.node.is_some()
+        || anchor.bounds.size != Size::default()
+    {
+        return None;
+    }
+    Some(POINT {
+        x: (state.frame.origin.x.0 * scale).round() as i32,
+        y: (state.frame.origin.y.0 * scale).round() as i32,
+    })
+}
+
+/// Moves and sizes `popup` to cover what its overlay draws now.
 fn follow(surface: &Surface, popup: &Popup) {
     let scale = popup.host.scale(surface);
     let needed = needed_rect(&popup.view, client_origin(popup.host.hwnd), scale);
     let current = popup.rect.get();
     let rescaled = (popup.scale.replace(scale) - scale).abs() > f32::EPSILON;
-    if !rescaled && contains(&current, &needed) && !much_larger(&current, &needed) {
+    // SetWindowPos can move the last presented bitmap before the swap
+    // chain accepts the next frame. Moving inside MOTION_ROOM and then
+    // recentering would briefly show that bitmap at the old inset.
+    let mut rect = current;
+    let at = tracked_origin(&popup.view, scale);
+    if let (Some(from), Some(to)) = (popup.tracked.replace(at), at) {
+        let (dx, dy) = (to.x - from.x, to.y - from.y);
+        rect.left += dx;
+        rect.right += dx;
+        rect.top += dy;
+        rect.bottom += dy;
+    }
+    if rescaled || !contains(&rect, &needed) || much_larger(&rect, &needed) {
+        rect = roomy(needed, scale);
+    }
+    if !rescaled && rect == current {
         return;
     }
-    let rect = roomy(needed, scale);
     popup.rect.set(rect);
     place(popup.hwnd, rect);
     popup.drawn.set(None);
@@ -1017,6 +1051,7 @@ fn open(
         target_scale: Cell::new(0.0),
         rect: Cell::new(rect),
         scale: Cell::new(scale),
+        tracked: Cell::new(tracked_origin(view, scale)),
         drawn: Cell::new(None),
         shown: Cell::new(false),
     }))
@@ -1519,6 +1554,50 @@ mod tests {
 
         clear(&surface, view.hwnd());
         // SAFETY: destroys the test host window owned by this thread.
+        unsafe { DestroyWindow(view.hwnd()).unwrap() };
+    }
+
+    #[test]
+    fn a_drag_preview_keeps_its_inset_between_presents() {
+        let view = crate::AppView::new(None, Default::default()).unwrap();
+        let surface = view.surface().clone();
+        // SAFETY: shows the test host without taking focus so it can host a popup.
+        unsafe {
+            let _ = ShowWindow(view.hwnd(), SW_SHOWNOACTIVATE);
+        }
+        let overlay = NshView::new(44, nsh_core::ViewKind::View);
+        overlay.state_mut().props.beyond_root = true;
+        overlay.state_mut().props.pointer_events = nsh_core::PointerEvents::None;
+        overlay.insert_before(&surface.root, None);
+        let origin = client_origin(view.hwnd());
+        let scale = surface.scale();
+        let move_to = |px: i32, py: i32| {
+            let x = px as f32 / scale;
+            let y = py as f32 / scale;
+            {
+                let mut state = overlay.state_mut();
+                state.frame = crate::geom::rect(x, y, 64.0, 28.0);
+                state.props.overlay_anchor = Some(nsh_core::overlay::PlacedAnchor {
+                    bounds: crate::geom::rect(x, y, 0.0, 0.0),
+                    node: None,
+                    placement: nsh_core::overlay::Placement::Bottom,
+                });
+            }
+            sync(&surface);
+            let popup = surface.popups.list.borrow()[0].clone();
+            let mut rect = RECT::default();
+            // SAFETY: the popup window is live on this thread.
+            unsafe { GetWindowRect(popup.hwnd, &mut rect).unwrap() };
+            (origin.x + px - rect.left, origin.y + py - rect.top)
+        };
+        // A move within the motion room, then one well past it before
+        // the next present. The previous bitmap must still line up.
+        let initial = move_to(100, 200);
+        assert_eq!(move_to(107, 209), initial);
+        assert_eq!(move_to(180, 240), initial);
+        assert_eq!(move_to(114, 184), initial);
+        clear(&surface, view.hwnd());
+        // SAFETY: destroys the test window owned by this thread.
         unsafe { DestroyWindow(view.hwnd()).unwrap() };
     }
 
