@@ -10,6 +10,7 @@ import android.os.SystemClock;
 import android.view.MotionEvent;
 import android.view.ViewTreeObserver;
 import android.widget.FrameLayout;
+import android.widget.ScrollView;
 import android.widget.TextView;
 import java.util.ArrayList;
 import java.util.List;
@@ -26,7 +27,8 @@ import java.util.concurrent.atomic.AtomicReference;
  * shows blurred must be stretched as well (#8049): an edge that goes on under
  * the overlay is at the same height in it as beside it. At rest a label
  * changing under one or several blurs must only schedule one traversal.
- * In motion only the window's draw may advance the scroll offset.
+ * In motion only the window's draw may advance the scroll offset, and a fling
+ * that reaches an end must start its stretch without a stalled window.
  */
 public final class ScrollStretchBackdropRegression extends Instrumentation {
     /** How much further apart than at rest the rows must be while the drag is held (0.01 = 1%). */
@@ -98,9 +100,11 @@ public final class ScrollStretchBackdropRegression extends Instrumentation {
             require(Math.abs(after[0] - still[0]) <= 1 && Math.abs(after[1] - still[1]) <= 1,
                     "both edges must go back once let go: " + after[0] + ", " + after[1]);
             checkScrollDuringRecording();
+            long flingDelay = checkFlingStretch();
             result.putString("stream", "ScrollStretchBackdropRegression: PASS (held stretch " + percent
                     + " under a blurred overlay, contrast " + Math.round(blurred) + ", edge moved " + shift
-                    + " px, blurred " + follows + " px, one traversal per label update, no scroll during recording)\n");
+                    + " px, blurred " + follows + " px, one traversal per label update, no scroll during recording,"
+                    + " fling stretch in " + flingDelay + " ms)\n");
         } catch (Throwable error) {
             result.putString("stream", "ScrollStretchBackdropRegression: FAIL " + android.util.Log.getStackTraceString(error));
             status = Activity.RESULT_CANCELED;
@@ -108,6 +112,48 @@ public final class ScrollStretchBackdropRegression extends Instrumentation {
             if (host != null) onMain(host::finish);
         }
         finish(status, result);
+    }
+
+    /**
+     * A fling that runs into the end hands its leftover velocity to the platform ScrollView, whose edge effect
+     * stretches on the next draw. A backdrop recording the scroll view into its render node must not consume that
+     * draw: the stretch has to start without a stalled window (#9262).
+     */
+    private long checkFlingStretch() throws Exception {
+        ScrollView scroller = (ScrollView) host.scroll.scroller();
+        AtomicInteger maxY = new AtomicInteger();
+        onMain(() -> {
+            host.scroll.scrollToPx(0, Math.max(0, host.scroll.content.contentHeight
+                    - host.scroll.getHeight() - Math.round(240 * host.density)), false);
+        });
+        afterFrame();
+        onMain(() -> maxY.set(Math.max(0, scroller.getChildAt(0).getHeight()
+                - (scroller.getHeight() - scroller.getPaddingTop() - scroller.getPaddingBottom()))));
+        onMain(() -> scroller.fling(12000));
+        long edgeAt = 0;
+        long stretchAt = 0;
+        long deadline = SystemClock.uptimeMillis() + 3000;
+        int[] y = new int[1];
+        boolean[] stretched = new boolean[1];
+        while (SystemClock.uptimeMillis() < deadline) {
+            onMain(() -> {
+                y[0] = scroller.getScrollY();
+                stretched[0] = host.scroll.stretching();
+            });
+            long now = SystemClock.uptimeMillis();
+            if (edgeAt == 0 && y[0] >= maxY.get()) edgeAt = now;
+            if (edgeAt != 0 && stretched[0]) {
+                stretchAt = now;
+                break;
+            }
+            SystemClock.sleep(5);
+        }
+        require(edgeAt != 0, "the fling did not reach the end");
+        require(stretchAt != 0, "the fling at the end never stretched");
+        long delay = stretchAt - edgeAt;
+        require(delay <= 150, "the stretch started " + delay + " ms after the fling reached the end");
+        for (int i = 0; i < 60 && stretching(); i++) frame();
+        return delay;
     }
 
     /** Even a time-based scroller that finishes on schedule must not move during pre-draw. */

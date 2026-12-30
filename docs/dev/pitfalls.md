@@ -985,7 +985,10 @@ Things that were found the hard way. Read the section of the area you change bef
   A software picture leaves `PFLAG_INVALIDATED` alone. Invalidating again would schedule another traversal
   even for a label change in a resting scroll view, since a descendant invalidation also makes it dirty
   (#8876, checked in the same stretch test). `ZScroll` flushes in `dispatchDraw` because a `FrameLayout`
-  with no background keeps `PFLAG_SKIP_DRAW` and Android skips `draw(Canvas)`.
+  with no background keeps `PFLAG_SKIP_DRAW` and Android skips `draw(Canvas)`. When a bounded `Glide` reaches an
+  end, the leftover velocity starts the platform `ScrollView` fling (`super.fling(left)`) whose `EdgeEffect`
+  stretch needs the frame's own draw; mark `deferredScroll` there, because the next hardware backdrop recording
+  can consume the invalidation and leave the platform fling stalled until an unrelated frame (#9262).
 - **Android, covered `StackBox` screens and pop transitions**: HWUI drops the display list of a RenderNode no longer
   drawn, and `setVisibility` tells every view under the one that changes, whose background `Drawable.setVisible`
   calls `invalidateSelf`. `Decor.setVisible` does not invalidate (#519), and `StackBox` slides both screens as

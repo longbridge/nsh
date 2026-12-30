@@ -1065,7 +1065,12 @@ final class ScrollBox extends FrameLayout implements Node {
                 // Run into the end: the platform's fling takes the velocity left, from the end, into its
                 // edge effect (the stretch, the glow before Android 12), as its own fling does
                 int left = glide.absorb(getScrollY());
-                if (left != 0) super.fling(left);
+                if (left != 0) {
+                    super.fling(left);
+                    // The edge effect draws on a later frame; a backdrop recording that frame into a render node
+                    // must still let the frame's own draw advance the platform fling (#9262).
+                    deferredScroll = true;
+                }
             }
         }
 
@@ -1203,7 +1208,11 @@ final class ScrollBox extends FrameLayout implements Node {
                 // Run into the end: the platform's fling takes the velocity left, from the end, into its
                 // edge effect (the stretch, the glow before Android 12), as its own fling does
                 int left = glide.absorb(getScrollX());
-                if (left != 0) super.fling(left);
+                if (left != 0) {
+                    super.fling(left);
+                    // As VScroll: a backdrop recording must still leave the platform fling a frame of its own.
+                    deferredScroll = true;
+                }
             }
         }
 
