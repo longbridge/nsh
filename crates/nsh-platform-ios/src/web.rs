@@ -1269,7 +1269,7 @@ mod tests {
     #[test]
     fn a_spare_web_view_goes_to_a_page_of_its_kind_only() {
         let spare = SpareWeb::default();
-        let made = || Retained::into_super(NSObject::new()).into();
+        let made = || Retained::into_super(NSObject::new());
         for (kind, taken) in [
             (Some(PLAIN), true),
             (
