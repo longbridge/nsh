@@ -263,32 +263,34 @@ impl SinkText {
         if self.clearing.is_empty() || text.starts_with(self.sent.as_str()) {
             return;
         }
-        let dropped = if self.sent.ends_with(text) {
-            self.sent.len() - text.len()
-        } else if self.sent.starts_with(text) {
-            // So does a software keyboard's Delete.
-            return;
-        } else {
+        // What each of them leaves of what was sent, the first ones first.
+        let kept = |landed: usize| {
+            let taken: usize = self.clearing.iter().take(landed).sum();
+            self.sent.get(taken.min(self.sent.len())..)
+        };
+        let all = 1..=self.clearing.len();
+        let landed = match all.clone().find(|&n| kept(n) == Some(text)) {
+            Some(landed) => landed,
+            // A software keyboard's Delete, before any landed.
+            None if self.sent.starts_with(text) => return,
             // Typed on since, in the same change (what a composition
             // committed after the line was dropped).
-            let mut taken = 0;
-            let Some(dropped) = self.clearing.iter().find_map(|clearing| {
-                taken = (taken + clearing).min(self.sent.len());
-                let kept = self.sent.get(taken..)?;
-                text.starts_with(kept).then_some(taken)
-            }) else {
-                return;
-            };
-            dropped
+            None => {
+                let on = |n: &usize| kept(*n).is_some_and(|kept| text.starts_with(kept));
+                let Some(landed) = all.clone().find(on) else {
+                    return;
+                };
+                landed
+            }
         };
+        let taken: usize = self.clearing.drain(..landed).sum();
+        let dropped = taken.min(self.sent.len());
         let characters = self.sent[..dropped].chars().count();
         self.composed_from = self.composed_from.saturating_sub(characters);
         self.sent.drain(..dropped);
-        let mut left = dropped;
-        while left > 0
-            && let Some(clearing) = self.clearing.pop_front()
-        {
-            left = left.saturating_sub(clearing);
+        // The others find nothing to delete: no change comes of them.
+        if text.is_empty() {
+            self.clearing.clear();
         }
     }
 
@@ -1565,6 +1567,25 @@ mod tests {
                 assert_eq!(field.got, "xx\u{7f}", "{keys:?}, {after} late");
             }
         }
+    }
+
+    #[test]
+    fn deletes_before_an_emptying_lands_are_the_programs() {
+        // Not taken for the emptying of the line, of the same characters.
+        let mut field = Field::default();
+        field.type_in("aa\na<");
+        assert_eq!(field.got, "aa\na\u{7f}");
+        field.land();
+        assert_eq!(field.got, "aa\na\u{7f}");
+        assert!(field.sink.clearing.is_empty());
+        // The second emptying has nothing left to delete.
+        let mut field = Field::default();
+        field.type_in("ls\na\n<");
+        field.land();
+        field.land();
+        field.type_in("x<");
+        assert_eq!(field.got, "ls\na\n\u{7f}x\u{7f}");
+        assert!(field.sink.clearing.is_empty());
     }
 
     #[test]
