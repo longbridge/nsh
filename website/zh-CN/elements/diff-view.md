@@ -77,7 +77,7 @@ const PATCH = `diff --git a/src/total.rs b/src/total.rs
 
 ## 补丁中的文件
 
-指定文件时，请使用 `files()` 返回的路径。`path` 和 `oldPath` 会去掉 Git 添加的 `a/` 和 `b/` 前缀。如果用 `git diff --no-prefix` 生成补丁，路径中原有的 `a` 和 `b` 目录会保留；应用这样的补丁要用 `git apply -p0`。
+指定文件时，请使用 `files()` 返回的路径。`path` 和 `oldPath` 会去掉 Git 添加的 `a/` 和 `b/` 前缀。用 `--src-prefix=before/ --dst-prefix=after/` 自定义前缀时，文件名中的空格也会保留。如果用 `git diff --no-prefix` 生成补丁，路径中原有的 `a` 和 `b` 目录会保留；应用这样的补丁要用 `git apply -p0`。
 
 视图会列出 `git apply` 会改动的每个文件。如果 `git format-patch` 邮件的提交说明里有一段完整的 diff，Git 也会应用它，所以其中的文件会一起列出。
 

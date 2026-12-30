@@ -620,6 +620,17 @@ fn git_halves(names: &str) -> Option<(&str, &str)> {
         .then(|| (&names[..half], &names[half + 1..]))
 }
 
+/// With unequal prefixes the space between the two names can be off center.
+/// In `before/path after/path` the slash after `after` is still the middle
+/// slash once the first prefix is gone, even if the path contains ` b/`.
+fn same_git_path(names: &str) -> Option<&str> {
+    let (src, rest) = names.split_once('/')?;
+    let (at, _) = rest.match_indices('/').nth(rest.matches('/').count() / 2)?;
+    let path = &rest[at + 1..];
+    let dst = rest[..at].strip_prefix(path)?.strip_prefix(' ')?;
+    (!src.is_empty() && !dst.is_empty() && !dst.contains('/') && !path.is_empty()).then_some(path)
+}
+
 /// The names of `diff --git a/x b/x`, without their prefixes.
 fn git_names(names: &str) -> Option<(String, String)> {
     let paths = |old: &str, new: &str| {
@@ -641,6 +652,9 @@ fn git_names(names: &str) -> Option<(String, String)> {
         && without_prefix(old) == without_prefix(new)
     {
         return paths(old, new);
+    }
+    if let Some(path) = same_git_path(names) {
+        return Some((path.to_owned(), path.to_owned()));
     }
     if let Some(at) = names.find(" b/") {
         return paths(&names[..at], &names[at + 1..]);
@@ -1346,6 +1360,25 @@ new mode 100755
         );
         assert_eq!(listed(&patch), [modified("config")]);
         assert_eq!(one(&patch).new_mode.as_deref(), Some("100755"));
+    }
+
+    #[test]
+    fn mode_changes_with_unequal_git_prefixes_keep_spaces_in_the_path() {
+        // A mode-only diff has no --- / +++ lines to supply the name.
+        for path in ["docs/start here.sh", "one two", "dir b/start here.sh"] {
+            let patch = format!(
+                "diff --git before/{path} after/{path}\nold mode 100644\nnew mode 100755\n"
+            );
+            assert_eq!(listed(&patch), [(Some(path.into()), Some(path.into()), 0)]);
+        }
+    }
+
+    #[test]
+    fn git_names_keep_a_new_directory_in_the_destination() {
+        assert_eq!(
+            git_names("a/start.sh b/docs/start.sh"),
+            Some(("start.sh".into(), "docs/start.sh".into()))
+        );
     }
 
     #[test]

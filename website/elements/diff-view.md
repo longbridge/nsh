@@ -95,8 +95,8 @@ const PATCH = `diff --git a/src/total.rs b/src/total.rs
 ## Files of a patch
 
 Use the paths from `files()` to address files. For a Git patch, `path` and `oldPath` omit Git's `a/` and `b/`
-prefixes. With `git diff --no-prefix`, a directory named `a` or `b` stays in the path; applying such a patch takes
-`git apply -p0`.
+prefixes. Custom prefixes such as `--src-prefix=before/ --dst-prefix=after/` also work with spaces in a file name.
+With `git diff --no-prefix`, a directory named `a` or `b` stays in the path. Apply that patch with `git apply -p0`.
 
 The view lists every file that `git apply` would change. If the commit message of a `git format-patch` mail contains a
 complete diff, Git applies that diff too, so its files are listed with the others.
