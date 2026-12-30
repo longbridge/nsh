@@ -2,7 +2,7 @@ import { mount, signal, Text, View } from "nsh";
 import { Slider } from "nsh/base";
 import { Window } from "nsh/desktop";
 
-/** Controls the keyboard focuses, one that is no control, and a text. */
+/** Controls the keyboard focuses, one that is no control, a text and an empty part of the page. */
 function App() {
   const value = signal(25);
   const focused = signal("none");
@@ -17,6 +17,9 @@ function App() {
       <View testID="button" focusable onPress={() => {}} {...heard("button")} style={{ width: 200, height: 30, backgroundColor: "#8ac" }} />
       <View testID="chart" focusable {...heard("chart")} style={{ width: 200, height: 30, backgroundColor: "#ac8" }} />
       <View testID="page" style={{ width: 200, height: 30 }} />
+      <View selectable>
+        <Text testID="text" style={{ width: 200, height: 30 }}>Selectable</Text>
+      </View>
       <View {...heard("slider")}>
         <Slider
           testID="slider"
