@@ -1400,11 +1400,6 @@ mod imp {
             }
         }
 
-        fn unrealize(&self) {
-            crate::canvas::unrealize(&self.obj());
-            self.parent_unrealize();
-        }
-
         fn snapshot(&self, snapshot: &gtk::Snapshot) {
             // The root's snapshot is the whole tree's that changed, which
             // the performance monitor reports ([`crate::fps`]).
