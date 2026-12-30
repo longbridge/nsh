@@ -238,6 +238,52 @@ fn labelled(id: NodeId, label: &str) -> Vec<Op> {
     ops
 }
 
+/// A view that is cut in a box that only wraps it gets the room that a wider
+/// window leaves it.
+#[test]
+fn a_wrapped_view_with_a_maximum_gets_wider_with_the_window() {
+    const HOLDER: NodeId = 40;
+    let shown = |window: f32, around: &str| {
+        let mut c = Core::new(LongestLine, size_pt(window, 480.0));
+        let mut ops = Vec::new();
+        ops.extend(create(1000, Tag::View, around));
+        ops.extend(create(TEXT, Tag::Text, "text-[10px]"));
+        ops.extend(create(HOLDER, Tag::View, ""));
+        ops.push(Op::SetProp {
+            id: HOLDER,
+            prop: Prop::PassPosition(true),
+        });
+        ops.extend(create(VIEW, Tag::View, "max-w-full"));
+        ops.extend(create(LABEL, Tag::Text, "text-[10px]"));
+        ops.extend([
+            raw(LABEL_TEXT, LABELS[4]),
+            insert(LABEL, LABEL_TEXT),
+            insert(VIEW, LABEL),
+            insert(HOLDER, VIEW),
+            insert(TEXT, HOLDER),
+            insert(1000, TEXT),
+            insert(ROOT_ID, 1000),
+        ]);
+        apply(&mut c, ops);
+        let batch = settled(&mut c);
+        (c, batch)
+    };
+    for around in ["", "items-start"] {
+        let (mut c, mut sent) = shown(200.0, around);
+        for window in [250.0, 400.0, 600.0, 160.0, 300.0] {
+            c.set_viewport(size_pt(window, 480.0));
+            while let Some(next) = c.commit() {
+                sent.items.extend(next.items);
+            }
+            assert_eq!(
+                frames(&sent),
+                frames(&shown(window, around).1),
+                "{around:?} {window}"
+            );
+        }
+    }
+}
+
 /// Each of several views gets the room it needs, whichever of them change.
 #[test]
 fn views_beside_each_other_size_the_text_together() {

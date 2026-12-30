@@ -987,13 +987,17 @@ impl<M: TextEngine> Core<M> {
         }
         let (block_id, created, block_layout) = (block.id, block.created, block.layout);
         let hidden = created && self.displays_none(key);
-        let mut width = block_layout.and_then(|l| self.text_cx(l).attachment_width);
+        let (mut width, had_need) = block_layout.map_or((None, f32::INFINITY), |l| {
+            let cx = self.text_cx(l);
+            (cx.attachment_width, cx.attachments_need)
+        });
         let old = self.nodes[key as usize]
             .rare
             .as_deref_mut()
             .map(|r| std::mem::take(&mut r.attached))
             .unwrap_or_default();
         let mut unplaced = false;
+        let (mut need, mut stay) = (0.0f32, false);
         for &a in keys {
             let id = self.nodes[a as usize].id;
             let new = !old.contains(&id);
@@ -1010,28 +1014,57 @@ impl<M: TextEngine> Core<M> {
             let dirty = self.layout.dirty(layout);
             if dirty {
                 let before = self.layout.unrounded_layout(layout).margin;
-                let laid = self.layout_attachment(a, layout, width);
+                let sized =
+                    |core: &Self| block_layout.is_some_and(|l| core.layout.width_from_content(l));
+                // Those of a text sized by them fitted in it: at the width of
+                // its content it is as in the text's, or the text gets wider.
+                let free = width.filter(|&w| had_need <= w && sized(self));
+                let mut laid =
+                    self.layout_attachment(a, layout, if free.is_some() { None } else { width });
+                let mut wider = free.is_some_and(|w| laid.needs > w);
+                if wider && laid.needs.is_infinite() {
+                    // It takes a share of the text's width.
+                    laid = self.layout_attachment(a, layout, width);
+                    wider = false;
+                }
                 unplaced |= created && self.layout.unrounded_layout(layout).margin != before;
-                if width.is_some()
-                    && let Some(l) = block_layout
-                    && self.text_cx(l).attachments_fit
+                if !wider
+                    && width.is_some()
+                    && block_layout.is_some_and(|l| self.text_cx(l).attachments_fit)
                     && self.is_squeezed(layout, &laid)
-                    && self.layout.width_from_content(l)
+                    && sized(self)
                 {
+                    laid = self.layout_attachment(a, layout, None);
+                    wider = true;
+                }
+                if wider && let Some(l) = block_layout {
                     // What is around the text did not cut its views, and the
                     // width it got from what was in it is no limit to what is
                     // in it now: they are fitted again in the one it then has.
                     self.text_cx(l).attachment_width = None;
                     width = None;
-                    self.layout_attachment(a, layout, None);
                     // Also where the text comes out as it was.
                     unplaced |= created;
                 }
+                need = need.max(laid.needs);
+            } else if new {
+                // Laid out for another text, or for none.
+                need = f32::INFINITY;
+            } else {
+                stay = true;
             }
             if created && (dirty || new) {
                 // Its own frame follows the text; its subtree's now.
                 self.emit_attachment_frames(a, hidden);
             }
+        }
+        if let Some(l) = block_layout {
+            let cx = self.text_cx(l);
+            cx.attachments_need = if stay {
+                need.max(cx.attachments_need)
+            } else {
+                need
+            };
         }
         // Views that left the block and were not moved natively elsewhere.
         for id in old {
@@ -1067,6 +1100,11 @@ impl<M: TextEngine> Core<M> {
         };
         let cx = self.text_cx(l);
         let last = cx.attachment_width.replace(width);
+        if cx.attachments_need <= width {
+            // They fit as they are.
+            cx.attachments_fit = true;
+            return false;
+        }
         if last == Some(width) {
             return false;
         }
@@ -1081,7 +1119,7 @@ impl<M: TextEngine> Core<M> {
             // again (`update_attachments`).
             return false;
         }
-        let mut fit = true;
+        let (mut fit, mut need) = (true, 0.0f32);
         let attached = self.nodes[key as usize]
             .rare
             .as_deref_mut()
@@ -1099,6 +1137,7 @@ impl<M: TextEngine> Core<M> {
             let laid = self.layout_attachment(a, layout, Some(width));
             let now = placed(self.layout.unrounded_layout(layout));
             fit &= !self.is_squeezed(layout, &laid);
+            need = need.max(laid.needs);
             let size = |(at, size)| rounded_size(at, size, ratio);
             if laid.margins_changed || now != before && size(now) != size(before) {
                 resized = true;
@@ -1113,7 +1152,8 @@ impl<M: TextEngine> Core<M> {
             }
         }
         self.nodes[key as usize].set_rare(attached, |r| &mut r.attached);
-        self.text_cx(l).attachments_fit = fit;
+        let cx = self.text_cx(l);
+        (cx.attachments_fit, cx.attachments_need) = (fit, need);
         resized = resized || moved && self.baselines_moved(key, l);
         if resized {
             // Mounted also where the text comes out equal, as when a view gives
@@ -1150,17 +1190,22 @@ impl<M: TextEngine> Core<M> {
     fn layout_attachment(&mut self, key: Key, layout: LayoutId, width: Option<f32>) -> LaidOut {
         use taffy::MaybeResolve;
 
-        let (mut held, mut restyled) = (false, None);
-        if let Some(width) = width
-            && let Some(content) = self.attachment_content(key)
+        let (mut held, mut takes_share, mut restyled) = (false, false, None);
+        if let Some(content) = self.attachment_content(key)
             && let Some(content) = self.nodes[content as usize].layout
         {
-            held = self.layout.has_percent_maximum(content);
-            restyled = self.layout.fix_percentages(content, width);
+            takes_share = self.layout.has_shares(content);
+            if let Some(width) = width {
+                held = self.layout.has_percent_maximum(content);
+                if takes_share {
+                    restyled = self.layout.fix_percentages(content, width);
+                }
+            }
         }
         // Looked up once: every text with views in it comes here.
         let inline = self.layout.inline_box(layout);
         let reads_width = inline.reads_width;
+        takes_share |= inline.takes_share;
         let max_w = inline
             .style
             .max_size
@@ -1170,7 +1215,8 @@ impl<M: TextEngine> Core<M> {
             // maximum of 100% of its own.
             .or(width.filter(|_| held))
             .map(|w| w.max(0.0));
-        let fits = inline.style.size.width.is_auto() && (width.is_some() || max_w.is_some());
+        let auto = inline.style.size.width.is_auto();
+        let fits = auto && (width.is_some() || max_w.is_some());
         // Few have margins.
         let margins = inline.has_margin.then(|| {
             let before = self.layout.unrounded_layout(layout).margin;
@@ -1206,10 +1252,24 @@ impl<M: TextEngine> Core<M> {
             }
             None => reads_width,
         };
+        let mut needs = f32::INFINITY;
+        if auto && !takes_share {
+            let own = if fits {
+                natural_width
+            } else {
+                self.layout.unrounded_layout(layout).size.width
+            };
+            let own = own + margins.map_or(0.0, |(_, now)| now.kept.horizontal_axis_sum());
+            // One that is held may be cut where it is as wide as the text.
+            if width.is_none_or(|width| own < width || own == width && !held) {
+                needs = own;
+            }
+        }
         LaidOut {
             shares,
             margins_changed: margins.is_some_and(|(before, now)| before != now.kept),
             natural_width,
+            needs,
         }
     }
 
