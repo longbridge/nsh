@@ -5971,6 +5971,7 @@ mod tests {
     /// also stretched past its end; a viewport that grew takes the view back.
     #[test]
     fn rows_kept_in_place_stay_while_the_view_moves() {
+        let _appkit = crate::test_appkit::lock();
         use nsh_core::{Bounds, MountItem, Point};
 
         let short = Size::new(Points(300.0), Points(900.0));
@@ -6018,6 +6019,7 @@ mod tests {
     /// shorter from its new end, one to one back in and a twentieth out.
     #[test]
     fn fingers_go_on_from_the_end_of_shorter_content() {
+        let _appkit = crate::test_appkit::lock();
         for (dy, at) in [(-20.0, 780.0), (80.0, 804.0)] {
             let (surface, view) = shortened(3200.0, held(3200.0));
             wheel(&surface, &view, 0.0, dy, false, now(&surface));
@@ -6035,6 +6037,7 @@ mod tests {
     /// end, not past the start.
     #[test]
     fn momentum_that_ends_rests_at_the_end_of_shorter_content() {
+        let _appkit = crate::test_appkit::lock();
         let (surface, view) = shortened(3200.0, |now| Phase::Coast {
             start: now - 20.0,
             x: Motion::Still(0.0),
@@ -6061,6 +6064,7 @@ mod tests {
     /// target stops there too.
     #[test]
     fn animated_scrolls_stop_at_the_end_of_shorter_content() {
+        let _appkit = crate::test_appkit::lock();
         for (from, target, start_at, stop_at) in [
             (3200.0, 5000.0, 800.0, 800.0),
             (700.0, 5000.0, 700.0, 800.0),
