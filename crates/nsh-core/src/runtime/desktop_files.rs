@@ -61,7 +61,18 @@ fn removable(sys: &System, path: &str) -> Result<String, JsError> {
     };
     let folder = crate::access::canonicalize(folder)
         .map_err(|error| JsError::from(error).with("path", path))?;
-    let real = folder.join(name).display().to_string();
+    let real = folder.join(name);
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(data) = &sys.data_dir
+        && super::fs::is_kept(data, &real, true)
+    {
+        return Err(JsError::access_denied(
+            format!("cannot trash `{path}`: installed updates are not the app's to change"),
+            "fs",
+            path,
+        ));
+    }
+    let real = real.display().to_string();
     super::fs::grant(sys, &real, true)?;
     Ok(real)
 }

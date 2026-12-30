@@ -519,7 +519,67 @@ pub(crate) struct Grant {
     name: String,
     /// The path as the call gave it (an error's `path`).
     path: String,
+    /// The app's data directory, whose [`UPDATES`] a write is kept out of.
+    data: Option<PathBuf>,
 }
+
+/// The directory in the app's data directory that NSH keeps installed updates
+/// and their record in. Apps may read it and never write it, whatever
+/// `capabilities.fs.write` grants: NSH runs what it finds there.
+pub(crate) const UPDATES: &str = "updates";
+
+/// Whether `path`, absolute, is the [`UPDATES`] of the data directory `data`,
+/// or in it, or, when `moved`, a directory that holds it. Told by what the disk
+/// has there, not by the text; a link as the last component is itself.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn is_kept(data: &Path, path: &Path, moved: bool) -> bool {
+    /// As disks that ignore case compare names, and as Windows reads them.
+    fn folded(path: &Path) -> Vec<String> {
+        path.components()
+            .map(|part| {
+                let name = part.as_os_str().to_string_lossy().to_uppercase();
+                #[cfg(windows)]
+                if matches!(part, std::path::Component::Normal(_)) {
+                    let name = name.split(':').next().unwrap_or_default();
+                    return name.trim_end_matches(['.', ' ']).to_owned();
+                }
+                name
+            })
+            .collect()
+    }
+    let real = |path: &Path| {
+        let link = std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_symlink());
+        match (path.parent(), path.file_name()) {
+            (Some(parent), Some(name)) if link => resolved(parent).map(|p| p.join(name)),
+            _ => resolved(path),
+        }
+    };
+    if !data.is_absolute() {
+        return false;
+    }
+    // Nothing can be written through what the disk does not resolve: its text
+    // is enough.
+    let data = resolved(data).unwrap_or_else(|_| lexical(data));
+    let path = real(path).unwrap_or_else(|_| lexical(path));
+    let kept = folded(&data.join(UPDATES));
+    let path = folded(&path);
+    path.starts_with(&kept) || (moved && kept.starts_with(&path))
+}
+
+/// The error of a write into [`UPDATES`], until [`Grant::error`] names it.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug)]
+struct Kept;
+
+#[cfg(not(target_arch = "wasm32"))]
+impl std::fmt::Display for Kept {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("installed updates are not the app's to change")
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl std::error::Error for Kept {}
 
 /// One VM's granted roots, resolved: the canonical form of each root path
 /// (the anchors and the manifest's root expanded), made the first time a
@@ -815,6 +875,7 @@ pub(crate) fn grant(sys: &System, path: &str, write: bool) -> Result<Grant, JsEr
                     search: true,
                     name: name.display().to_string(),
                     path: path.to_owned(),
+                    data: sys.data_dir.clone(),
                 });
             }
         }
@@ -845,6 +906,7 @@ pub(crate) fn grant(sys: &System, path: &str, write: bool) -> Result<Grant, JsEr
                     search: true,
                     name: name.display().to_string(),
                     path: path.to_owned(),
+                    data: sys.data_dir.clone(),
                 });
             }
         }
@@ -883,6 +945,7 @@ pub(crate) fn grant(sys: &System, path: &str, write: bool) -> Result<Grant, JsEr
                     search: false,
                     name,
                     path: path.to_owned(),
+                    data: sys.data_dir.clone(),
                 });
             }
         }
@@ -954,6 +1017,7 @@ pub(crate) fn grant(sys: &System, path: &str, write: bool) -> Result<Grant, JsEr
                 search: false,
                 name,
                 path: path.to_owned(),
+                data: sys.data_dir.clone(),
             });
         }
     }
@@ -1373,6 +1437,7 @@ impl Grant {
                     } else {
                         through_links_without_dangling(root, relative, follow)
                     }?;
+                    self.refuse_kept(&root.join(&relative), false)?;
                     return Ok((dir, relative));
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -1387,13 +1452,41 @@ impl Grant {
         let Some((root, relative)) = self.within.first().filter(|_| self.write) else {
             return Err(std::io::ErrorKind::NotFound.into());
         };
+        self.refuse_kept(&root.join(relative), false)?;
         std::fs::create_dir_all(root)?;
         Ok((confined::open_root(root)?, relative.clone()))
+    }
+
+    /// Refuses a write to `path` that [`is_kept`] from the app.
+    fn refuse_kept(&self, path: &Path, moved: bool) -> std::io::Result<()> {
+        match &self.data {
+            Some(data) if self.write && is_kept(data, path, moved) => {
+                Err(std::io::Error::other(Kept))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// [`Grant::open`] for an entry to move, or to put one in place of: not a
+    /// directory that holds what the app is kept from either.
+    fn open_moved(&self) -> std::io::Result<(cap_std::fs::Dir, PathBuf)> {
+        let opened = self.open(false)?;
+        for (root, relative) in &self.within {
+            self.refuse_kept(&root.join(relative), true)?;
+        }
+        Ok(opened)
     }
 
     /// I/O error `error` of `syscall` as Node's: the message names the
     /// entry, `code`, `syscall` and `path` tell it apart.
     fn error(&self, verb: &str, syscall: &'static str, error: std::io::Error) -> JsError {
+        if error.get_ref().is_some_and(|inner| inner.is::<Kept>()) {
+            return JsError::access_denied(
+                format!("cannot {verb} `{}`: {error}", self.path),
+                "fs",
+                self.path.as_str(),
+            );
+        }
         let code = crate::element::io_code(&error);
         let thrown = JsError::Error(format!("cannot {verb} `{}`: {error}", self.name));
         match code {
@@ -1594,9 +1687,9 @@ impl Grant {
 
     async fn rename(self, to: Self) -> Result<(), JsError> {
         blocking(move || {
-            self.open(false)
+            self.open_moved()
                 .and_then(|(dir, relative)| {
-                    let (target, to_relative) = to.open(false)?;
+                    let (target, to_relative) = to.open_moved()?;
                     dir.rename(relative, &target, to_relative)
                 })
                 .map_err(|e| self.error("rename", "rename", e))
@@ -2096,6 +2189,7 @@ mod tests {
         };
         let mut declared = Capabilities::default();
         declared.fs.write = vec![root.to_str().unwrap().into()];
+        declared.fs.read = declared.fs.write.clone();
         System::new(
             Arc::new(Access {
                 declared,
@@ -2127,6 +2221,83 @@ mod tests {
         super::grant(sys, path.to_str().unwrap(), true)?
             .mkdir(recursive, None)
             .await
+    }
+
+    /// Whatever name leads there, and by moving a directory above it neither;
+    /// everything beside it stays the app's.
+    #[cfg(unix)]
+    #[test]
+    fn an_app_cannot_write_its_updates() {
+        let temp = std::env::temp_dir().join(format!("nsh-kept-updates-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp);
+        std::fs::create_dir_all(&temp).unwrap();
+        let root = std::fs::canonicalize(&temp).unwrap();
+        let data = root.join("data");
+        let updates = data.join("updates");
+        std::fs::create_dir_all(updates.join("assets")).unwrap();
+        std::fs::create_dir_all(data.join("mine")).unwrap();
+        std::fs::write(updates.join("assets/a.txt"), "a").unwrap();
+        std::fs::write(data.join("mine/file"), "").unwrap();
+        std::os::unix::fs::symlink(&updates, data.join("link")).unwrap();
+        std::os::unix::fs::symlink(updates.join("new"), data.join("dangling")).unwrap();
+        let mut sys = writable_system(&root);
+        sys.data_dir = Some(data.clone());
+
+        let path = |name: &str| data.join(name).to_str().unwrap().to_owned();
+        let of = |name: &str, write| super::grant(&sys, &path(name), write).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let run = |work: std::pin::Pin<Box<dyn Future<Output = Result<(), super::JsError>>>>| {
+            runtime.block_on(work)
+        };
+        let refused = |result: Result<(), super::JsError>| {
+            let error = result.unwrap_err();
+            assert_eq!(error.code(), Some("ERR_ACCESS_DENIED"), "{error:?}");
+        };
+        let mut names = vec!["updates/assets/a.txt", "link/assets/a.txt", "dangling"];
+        // A disk that ignores case has the same file there.
+        if data.join("UPDATES").exists() {
+            names.push("UPDATES/assets/a.txt");
+        }
+        for name in names {
+            refused(run(Box::pin(of(name, true).write(b"b".to_vec()))));
+            if name != "dangling" {
+                refused(run(Box::pin(of(name, true).unlink())));
+            }
+        }
+        refused(run(Box::pin(of("updates/more", true).mkdir(true, None))));
+        refused(run(Box::pin(of("updates", true).rmdir())));
+        refused(run(Box::pin(
+            of("mine/file", true).rename(of("updates/file", true)),
+        )));
+        refused(run(Box::pin(
+            of("updates/assets", true).rename(of("mine/assets", true)),
+        )));
+        for (from, to) in [("", "../other"), ("mine", "")] {
+            refused(run(Box::pin(of(from, true).rename(of(to, true)))));
+        }
+        assert_eq!(std::fs::read(updates.join("assets/a.txt")).unwrap(), b"a");
+        assert!(!updates.join("new").exists());
+
+        run(Box::pin(of("mine/file", true).write(b"b".to_vec()))).unwrap();
+        run(Box::pin(of("mine", true).rename(of("updates-2", true)))).unwrap();
+        run(Box::pin(of("link", true).unlink())).unwrap();
+        run(Box::pin(async {
+            of("updates/assets/a.txt", false)
+                .stat(false)
+                .await
+                .map(drop)
+        }))
+        .unwrap();
+
+        // Nor make the directory where there is none yet.
+        std::fs::remove_dir_all(&updates).unwrap();
+        for name in ["updates", "Updates"] {
+            refused(run(Box::pin(of(name, true).mkdir(false, None))));
+            refused(run(Box::pin(of("updates-2", true).rename(of(name, true)))));
+        }
+        let _ = std::fs::remove_dir_all(&temp);
     }
 
     /// A dangling link's target is resolved as the filesystem resolves it:
