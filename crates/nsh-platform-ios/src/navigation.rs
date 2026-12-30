@@ -25,7 +25,7 @@ use nsh_core::{
     ModalAnimation, ModalConfig, ModalPresentation, NavShader, NodeId, PayloadValue, Points,
     ScreenAnimation, ScreenConfig, SheetDetent, Size,
     desktop::{MenuAction, MenuItem},
-    element::header::{KeptContent, MenuLifetime, same_buttons},
+    element::header::{KeptContent, MenuLifetime, kept_buttons, same_buttons},
 };
 use nsh_engine::EngineControl;
 use objc2::{
@@ -2753,6 +2753,35 @@ fn make_header_item(
     button
 }
 
+/// The buttons of `items`: those of `old` whose items stay, updated, and new
+/// ones for the others.
+fn made_buttons(
+    mtm: MainThreadMarker,
+    old: Option<ItemsBar>,
+    items: &[HeaderItem],
+    mounter: &SharedMounter,
+    words: &StateWords,
+) -> ItemsBar {
+    let (cached, old_buttons, old_targets) = old.unwrap_or_default();
+    let mut targets = Vec::with_capacity(items.len());
+    let buttons = items
+        .iter()
+        .zip(kept_buttons(&cached, items))
+        .map(|(item, from)| {
+            let Some(from) = from else {
+                return make_header_item(mtm, item, mounter.clone(), &mut targets, words);
+            };
+            let (button, target) = (old_buttons[from].clone(), old_targets[from].clone());
+            if cached[from] != *item {
+                update_header_item(mtm, item, &button, target.as_deref(), mounter, words);
+            }
+            targets.push(target);
+            button
+        })
+        .collect();
+    (items.to_vec(), buttons, targets)
+}
+
 /// The accessibility label of the first labelled view in `view` (itself
 /// first): what VoiceOver reads for the bar button standing in for it.
 fn first_label(view: &UIView) -> Option<Retained<NSString>> {
@@ -3535,8 +3564,9 @@ pub(crate) struct ScreenHost {
     /// (UIKit keeps a bar button's target weakly).
     left_system: RefCell<Option<SystemBarItem>>,
     right_system: RefCell<Option<SystemBarItem>>,
-    /// `ios.headerLeftItems` / `ios.headerRightItems`: rebuilt when the
-    /// buttons change ([`same_buttons`]), updated in place otherwise.
+    /// `ios.headerLeftItems` / `ios.headerRightItems`: the buttons of items
+    /// that stay are updated in place ([`same_buttons`], [`kept_buttons`]),
+    /// the others made.
     left_items: RefCell<Option<ItemsBar>>,
     right_items: RefCell<Option<ItemsBar>>,
     /// The screen's root view, placed by the core.
@@ -3641,21 +3671,15 @@ impl ScreenHost {
         // the bar.
         let items = |kept: &RefCell<Option<ItemsBar>>, items: &[HeaderItem]| {
             let mut kept = kept.borrow_mut();
-            // Rebuild only when the buttons themselves change; a menu's
-            // `checked` state would otherwise flash the bar on every choice.
+            // A button is made only for an item that is new or changes kind: a
+            // menu's `checked` state would otherwise flash the bar on every
+            // choice, and another item's coming close the menu open here.
             let rebuild = kept
                 .as_ref()
                 .is_none_or(|(cached, ..)| !same_buttons(cached, items));
             if rebuild {
                 if let Some(mounter) = press.clone() {
-                    let mut targets = Vec::new();
-                    let buttons: Vec<_> = items
-                        .iter()
-                        .map(|item| {
-                            make_header_item(mtm, item, mounter.clone(), &mut targets, words)
-                        })
-                        .collect();
-                    *kept = Some((items.to_vec(), buttons, targets));
+                    *kept = Some(made_buttons(mtm, kept.take(), items, &mounter, words));
                 } else {
                     *kept = None;
                 }
@@ -4569,6 +4593,47 @@ mod tests {
         DefinedClass, SharedMounter, StackDelegate, UINavigationController,
         activation_competes_with_content_pop, badge_symbol,
     };
+
+    /// A button that comes beside another leaves it the same object, so the
+    /// menu open in it stays.
+    #[test]
+    fn a_new_header_button_leaves_the_others_as_they_are() {
+        use std::{cell::RefCell, sync::Arc};
+
+        use dispatch2::MainThreadBound;
+        use nsh_core::{HeaderItem, HeaderItemContent};
+        use objc2::{MainThreadMarker, rc::Retained};
+
+        // SAFETY: the buttons are made, read and dropped on this test thread.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let mounter = SharedMounter::new(MainThreadBound::new(RefCell::new(None), mtm));
+        // Kept: see `a_stack_shown_with_no_page_is_left_alone`.
+        std::mem::forget(mounter.clone());
+        let item = |key: &str, symbol: &str, menu: bool| HeaderItem {
+            key: Some(Arc::from(key)),
+            content: HeaderItemContent::Symbol(Arc::from(symbol)),
+            label: None,
+            disabled: false,
+            press_id: 1,
+            menu: menu.then(Vec::new),
+            menu_lifetime: None,
+            shares_background: true,
+            badge: None,
+        };
+        let words = crate::state_words::for_language("en");
+        let made =
+            |old, items: &[HeaderItem]| super::made_buttons(mtm, old, items, &mounter, words);
+        let more = || item("more", "ellipsis.circle", true);
+        let first = made(None, &[more()]);
+        let kept = first.1[0].clone();
+        let both = made(Some(first), &[item("mail", "envelope", false), more()]);
+        assert_eq!(Retained::as_ptr(&both.1[1]), Retained::as_ptr(&kept));
+        assert!(both.2[0].is_some() && both.2[1].is_none(), "targets follow");
+        let mail = both.1[0].clone();
+        let one = made(Some(both), &[item("mail", "envelope.open", false)]);
+        assert_eq!(Retained::as_ptr(&one.1[0]), Retained::as_ptr(&mail));
+        assert!(one.2[0].is_some());
+    }
 
     /// UIKit tells a stack laid out with no page that it shows nil (a column
     /// of a split that expands, before its pages come back).
