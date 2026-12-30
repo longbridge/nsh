@@ -1683,7 +1683,8 @@ The release builds them with thin LTO over 16 codegen units (`CARGO_PROFILE_RELE
 the profile's fat LTO over one, which linked each executable single-threaded for up to 25 minutes; `web` and Android's release library, whose link kit needs the one object it leaves
 (`cargo_lib_with_kit`), keep fat LTO.
 `xtask dist` strips the executables it copies (`copy_executable`: about a sixth of each), after the build rather
-than with the profile's `strip`, so the release builds a checkout keeps for profiling stay as they are. 
+than with the profile's `strip`, so the release builds a checkout keeps for profiling stay as they are.
+
 Each platform is built in parts, on machines of their own, as its executables are linked one after the other:
 `cargo xtask dist --part <part>` (repeatable) builds only the CLI (`cli`), this system's host and runner (`desktop`),
 `gpui`, `tui`, `ios`, `ios-embed`, `web` or `android` into `dist/nsh`. No file is in two parts, so the workflow's
