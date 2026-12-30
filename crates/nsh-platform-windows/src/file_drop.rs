@@ -262,7 +262,7 @@ pub(crate) fn deleted(surface: &Surface, id: NodeId) {
     }
 }
 
-/// Ends the active drag target when it lives inside a removed subtree,
+/// Ends the active drag target when it lives inside a removed or covered subtree,
 /// without discarding OLE's drag offer or sibling drop destinations.
 pub(crate) fn invalidate_subtree(surface: &Surface, view: &NshView) {
     let matches = surface
@@ -342,15 +342,7 @@ fn update(
     let at = (copy_allowed && surface.file_drop.offered.get())
         .then(|| client_points(surface, place, point))
         .flatten();
-    let target = if let Some((x, y)) = at {
-        // A window of the app's own picks views in its own tree.
-        let _root = (place.window != ROOT_ID)
-            .then(|| crate::app_window::enter(surface, place.window))
-            .flatten();
-        input::file_drop_target(surface, x, y)
-    } else {
-        None
-    };
+    let target = at.and_then(|(x, y)| input::file_drop_target(surface, place.window, x, y));
     // SAFETY: checked above; the effect is returned synchronously to OLE.
     unsafe {
         *effect = if target.is_some() {
@@ -1630,14 +1622,15 @@ fn split_dropped(uris: Vec<String>) -> std::result::Result<Offered, String> {
     })
 }
 
-#[cfg(feature = "dev")]
+#[cfg(any(feature = "dev", test))]
 pub(crate) fn drop_uris(
     surface: &Surface,
     x: f32,
     y: f32,
     uris: Vec<String>,
 ) -> std::result::Result<(), String> {
-    let Some(destination) = input::file_drop_target(surface, x, y) else {
+    let Some(destination) = input::file_drop_target(surface, surface.input_root().id(), x, y)
+    else {
         return Err("no view there listens to `onFileDrop`".into());
     };
     let offered = split_dropped(uris)?;
@@ -1751,7 +1744,10 @@ impl IDropTarget_Impl for Destination_Impl {
                 modifiers,
             });
             let mut accepted = false;
+            // Calling the source's GetData can reenter the UI thread.
+            // A dialog or removal may have ended the hover in the meantime.
             if let Some(target) = target
+                && surface.file_drop.target.borrow().as_ref() == Some(&target)
                 && let Some(at) = at
             {
                 match dropped {
@@ -2106,7 +2102,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "dev")]
     #[test]
     fn drop_uris_delivers_links_and_rejects_non_web_urls() {
         let surface = Surface::new(Default::default());
@@ -2125,6 +2120,18 @@ mod tests {
             state.events.set(EventKind::FileDragLeave, true);
             state.events.set(EventKind::FileDrop, true);
         }
+
+        show_drop_dialog(&surface, ROOT_ID, 1, false);
+        let blocked = drop_uris(
+            &surface,
+            50.0,
+            25.0,
+            vec!["file:///C:/tmp/notes.pdf".to_owned()],
+        );
+        assert!(blocked.is_err());
+        assert!(drag_events(&surface).is_empty());
+        crate::system::command(&surface, ROOT_ID, &nsh_core::Command::CloseDialog(1));
+        surface.take_events();
 
         drop_uris(
             &surface,
@@ -2558,6 +2565,7 @@ mod tests {
 
     #[implement(IDataObject)]
     struct MockDataObject {
+        on_read: Cell<Option<Box<dyn FnOnce()>>>,
         formats: Vec<MockFormat>,
         get_data_calls: Rc<RefCell<Vec<u16>>>,
         get_data_requests: RequestLog,
@@ -2584,6 +2592,7 @@ mod tests {
             let calls = Rc::new(RefCell::new(Vec::new()));
             let requests = Rc::new(RefCell::new(Vec::new()));
             let obj = Self {
+                on_read: Cell::default(),
                 formats,
                 get_data_calls: calls.clone(),
                 get_data_requests: requests,
@@ -2595,6 +2604,7 @@ mod tests {
             let calls = Rc::new(RefCell::new(Vec::new()));
             let requests = Rc::new(RefCell::new(Vec::new()));
             let obj = Self {
+                on_read: Cell::default(),
                 formats,
                 get_data_calls: calls,
                 get_data_requests: requests.clone(),
@@ -2634,6 +2644,9 @@ mod tests {
                 return Err(windows::core::Error::from_hresult(hr));
             };
             self.get_data_calls.borrow_mut().push(entry.cf);
+            if let Some(on_read) = self.on_read.take() {
+                on_read();
+            }
             self.get_data_requests
                 .borrow_mut()
                 .push((entry.cf, entry.lindex));
@@ -2797,6 +2810,191 @@ mod tests {
             EventPayload::FileDrop(vec!["file:///C:/tmp/a%20b.obj".to_owned()])
         );
         assert!(classify(Vec::new(), Some("file://attacker.com/share/a.txt")).is_empty());
+    }
+
+    fn show_drop_dialog(surface: &Rc<Surface>, window: NodeId, id: u32, sheet: bool) {
+        crate::system::show_dialog(
+            surface,
+            window,
+            &nsh_core::AlertDialogRequest {
+                id,
+                title: Some("Confirm import".into()),
+                message: Some("Choose an action to continue.".into()),
+                buttons: vec![nsh_core::DialogButton {
+                    text: "Cancel".into(),
+                    style: nsh_core::DialogButtonStyle::Cancel,
+                }],
+                cancelable: true,
+                sheet,
+                input: None,
+            },
+        );
+        assert!(crate::system::dialog_shown_in(surface, window));
+    }
+
+    fn destination(surface: &Rc<Surface>, window: NodeId, hwnd: HWND) -> (IDropTarget, POINTL) {
+        let mut pt = POINT { x: 32, y: 32 };
+        // SAFETY: a live test window and a writable client point.
+        assert!(unsafe { windows::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut pt) }.as_bool());
+        let target = Destination {
+            surface: Rc::downgrade(surface),
+            window,
+            hwnd,
+        };
+        (target.into(), POINTL { x: pt.x, y: pt.y })
+    }
+
+    fn listen(root: &NshView, id: NodeId) {
+        let area = crate::geom::rect(0., 0., 400., 300.);
+        root.state_mut().frame = area;
+        let view = NshView::new(id, ViewKind::View);
+        view.insert_before(root, None);
+        let mut state = view.state_mut();
+        state.frame = area;
+        for kind in [
+            EventKind::FileDragEnter,
+            EventKind::FileDragOver,
+            EventKind::FileDragLeave,
+            EventKind::FileDrop,
+        ] {
+            state.events.set(kind, true);
+        }
+    }
+
+    fn drag_events(surface: &Surface) -> Vec<(NodeId, EventKind)> {
+        surface
+            .take_events()
+            .into_iter()
+            .filter_map(|(id, kind, _)| {
+                matches!(
+                    kind,
+                    EventKind::FileDragEnter
+                        | EventKind::FileDragOver
+                        | EventKind::FileDragLeave
+                        | EventKind::FileDrop
+                )
+                .then_some((id, kind))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_dialog_blocks_drops_only_in_its_window_and_ends_the_hover() {
+        use nsh_core::EventKind::{FileDragEnter, FileDragLeave, FileDragOver, FileDrop};
+        let app = crate::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        let hwnd = crate::app_window::tests::open_test_window(surface, 7, None);
+        listen(&surface.root, 2);
+        listen(&crate::app_window::root_view(surface, 7).unwrap(), 8);
+        let (main, a) = destination(surface, ROOT_ID, app.hwnd());
+        let (other, b) = destination(surface, 7, hwnd);
+        let (data, calls) = MockDataObject::object(vec![MockEntry {
+            cf: reg_cf(windows::core::w!("PNG")),
+            tymed: TYMED_HGLOBAL,
+            bytes: RED_1X1_PNG.to_vec(),
+        }]);
+        surface.record_events();
+        let mut effect = DROPEFFECT_COPY;
+        // SAFETY: both destinations and the data object live on this thread.
+        unsafe {
+            main.DragEnter(&data, MK_LBUTTON, a, &mut effect).unwrap();
+            assert_eq!(effect, DROPEFFECT_COPY);
+            assert_eq!(
+                drag_events(surface),
+                [(2, FileDragEnter), (2, FileDragOver)]
+            );
+            show_drop_dialog(surface, 7, 1, true);
+            assert!(drag_events(surface).is_empty());
+            show_drop_dialog(surface, ROOT_ID, 2, false);
+            assert_eq!(drag_events(surface), [(2, FileDragLeave)]);
+            main.DragOver(MK_LBUTTON, a, &mut effect).unwrap();
+            assert_eq!(effect, DROPEFFECT_NONE);
+            assert!(drag_events(surface).is_empty());
+
+            // The same drag may enter again when the alert closes.
+            crate::system::command(surface, ROOT_ID, &nsh_core::Command::CloseDialog(2));
+            effect = DROPEFFECT_COPY;
+            {
+                let _outer = crate::app_window::enter(surface, 7).unwrap();
+                main.DragOver(MK_LBUTTON, a, &mut effect).unwrap();
+                assert_eq!(effect, DROPEFFECT_COPY);
+                assert_eq!(surface.input_root().id(), 7);
+            }
+            assert_eq!(
+                drag_events(surface),
+                [(2, FileDragEnter), (2, FileDragOver)]
+            );
+            main.DragLeave().unwrap();
+            assert_eq!(drag_events(surface), [(2, FileDragLeave)]);
+
+            other.DragEnter(&data, MK_LBUTTON, b, &mut effect).unwrap();
+            assert_eq!(effect, DROPEFFECT_NONE);
+            effect = DROPEFFECT_COPY;
+            other
+                .Drop(&data, MODIFIERKEYS_FLAGS(0), b, &mut effect)
+                .unwrap();
+            assert_eq!(effect, DROPEFFECT_NONE);
+            assert!(drag_events(surface).is_empty());
+            assert!(
+                calls.borrow().is_empty(),
+                "blocked Drop must not render the image"
+            );
+
+            crate::system::command(surface, 7, &nsh_core::Command::CloseDialog(1));
+            effect = DROPEFFECT_COPY;
+            other.DragEnter(&data, MK_LBUTTON, b, &mut effect).unwrap();
+            show_drop_dialog(surface, ROOT_ID, 3, false);
+            other
+                .Drop(&data, MODIFIERKEYS_FLAGS(0), b, &mut effect)
+                .unwrap();
+            assert_eq!(effect, DROPEFFECT_COPY);
+            assert_eq!(
+                drag_events(surface),
+                [
+                    (8, FileDragEnter),
+                    (8, FileDragOver),
+                    (8, FileDrop),
+                    (8, FileDragLeave)
+                ]
+            );
+        }
+        crate::system::command(surface, ROOT_ID, &nsh_core::Command::CloseDialog(3));
+        crate::app_window::close_all(surface);
+    }
+
+    #[test]
+    fn a_dialog_opened_during_get_data_cancels_the_drop() {
+        use windows::core::Interface;
+
+        let app = crate::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        listen(&surface.root, 2);
+        let (main, at) = destination(surface, ROOT_ID, app.hwnd());
+        let (data, _) = MockDataObject::object(vec![MockEntry {
+            cf: reg_cf(windows::core::w!("PNG")),
+            tymed: TYMED_HGLOBAL,
+            bytes: RED_1X1_PNG.to_vec(),
+        }]);
+        let mut effect = DROPEFFECT_COPY;
+        // SAFETY: the test owns the destination and data object on this thread.
+        unsafe {
+            main.DragEnter(&data, MK_LBUTTON, at, &mut effect).unwrap();
+            assert_eq!(effect, DROPEFFECT_COPY);
+            surface.record_events();
+            let host = surface.clone();
+            data.cast_object_ref::<MockDataObject>()
+                .unwrap()
+                .on_read
+                .set(Some(Box::new(move || {
+                    show_drop_dialog(&host, ROOT_ID, 1, false);
+                })));
+            main.Drop(&data, MODIFIERKEYS_FLAGS(0), at, &mut effect)
+                .unwrap();
+        }
+        assert!(crate::system::dialog_shown_in(surface, ROOT_ID));
+        assert_eq!(effect, DROPEFFECT_NONE);
+        assert_eq!(drag_events(surface), [(2, EventKind::FileDragLeave)]);
+        crate::system::command(surface, ROOT_ID, &nsh_core::Command::CloseDialog(1));
     }
 
     #[test]

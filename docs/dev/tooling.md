@@ -985,12 +985,15 @@ hides it and can still move it, a gesture at a time: one already at the end a ge
 a view with snap points (`Scene::scroll_snaps`), a point already in sight can be pressed right up to the edge,
 since scrolling to center it can turn the page; a view under
 what draws over a scroll view's edges, `Native::scroll_insets` (on iOS a system bar over it, a transparent header or a
-tab bar, and what its content inset keeps clear, the keyboard's room), is hidden as one outside it is, the gestures land clear of those edges, and
+tab bar, and what its content inset keeps clear, the keyboard's room, except at the sides of one that pages or snaps, where the inset is room for its
+stops), is hidden as one outside it is, the gestures land clear of those edges, and
 one left under them fails the step as covered rather than being pressed there; on a touch screen the finger lands clear of the views inside that take a drag themselves,
 `Scene::drag_takers`: responders and pans, whose app would answer, a moment later, whether the scroll view keeps
 the gesture; it lands at the scroll view's middle, and after a gesture that moved nothing (what is there scrolls by
 itself, a text area, or the gesture was undone) a quarter of the way from the edge the finger moves away from, where
-it has the most room, then a quarter of the way from the other; between gestures it waits only for the view to stop
+it has the most room, then a quarter of the way from the other; on a page or a view with snap points that next drag
+by a finger also goes past half a page, short of which the page goes back, and a view it does not show fails the step;
+between gestures it waits only for the view to stop
 moving, `Agent::stopped`, and once it is in view for the app to settle, so a page that is never quiet, a ticking
 timer, costs one settling per step rather than one per gesture), asks the platform where it is (`Native::bounds`, where
 the view is drawn: its transforms included, a thumb centered with `translate(-50%)` pressed on its middle, as the

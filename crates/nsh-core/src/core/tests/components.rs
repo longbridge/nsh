@@ -9142,6 +9142,162 @@ fn a_removed_transition_starts_nothing() {
     );
 }
 
+#[derive(Clone, Copy)]
+struct ReactiveTransitionSignals {
+    value: crate::element::Signal<u64>,
+    duration: crate::element::Signal<std::time::Duration>,
+    fallback: crate::element::Signal<crate::TransitionFallback>,
+}
+
+thread_local! {
+    static REACTIVE_TRANSITION: Cell<Option<ReactiveTransitionSignals>> = const { Cell::new(None) };
+}
+
+#[component]
+fn ReactiveTransitionHost() -> impl IntoElement {
+    let value = signal(0u64);
+    let duration = signal(std::time::Duration::from_millis(120));
+    let fallback = signal(crate::TransitionFallback::Fade);
+    REACTIVE_TRANSITION.set(Some(ReactiveTransitionSignals {
+        value,
+        duration,
+        fallback,
+    }));
+    shader_transition()
+        .value(move || crate::shader::TransitionKey::Number(value.get()))
+        .duration(move || duration.get())
+        .fallback(move || fallback.get())
+}
+
+#[test]
+fn shader_transition_duration_and_fallback_update_reactively() {
+    use std::time::Duration;
+
+    // Static values remain source-compatible alongside reactive bindings.
+    let _static_check = shader_transition()
+        .duration(Duration::from_millis(200))
+        .fallback(crate::TransitionFallback::Fade);
+
+    let mut c = core();
+    let root = crate::element::Root::new::<ReactiveTransitionHost>(|| ());
+    c.mount_root(&root);
+    let batch = c.commit().unwrap();
+    let [(id, _)] = layers(&batch)[..] else {
+        panic!("expected one fallback transition layer");
+    };
+    let ReactiveTransitionSignals {
+        value,
+        duration,
+        fallback,
+    } = REACTIVE_TRANSITION.get().unwrap();
+
+    let transition_duration = |batch: Option<MountBatch>| -> Option<Duration> {
+        batch?.items.into_iter().find_map(|item| match item {
+            MountItem::ShaderTransition {
+                id: at, duration, ..
+            } if at == id => Some(duration),
+            _ => None,
+        })
+    };
+
+    {
+        let _entered = c.components.runtime.enter();
+        value.set(1);
+    }
+    assert_eq!(
+        transition_duration(c.commit()),
+        Some(Duration::from_millis(120))
+    );
+
+    {
+        let _entered = c.components.runtime.enter();
+        duration.set(Duration::from_millis(450));
+        value.set(2);
+    }
+    assert_eq!(
+        transition_duration(c.commit()),
+        Some(Duration::from_millis(450))
+    );
+
+    {
+        let _entered = c.components.runtime.enter();
+        fallback.set(crate::TransitionFallback::Cut);
+        value.set(3);
+    }
+    assert_eq!(transition_duration(c.commit()), None);
+
+    {
+        let _entered = c.components.runtime.enter();
+        fallback.set(crate::TransitionFallback::Fade);
+        duration.set(Duration::ZERO);
+        value.set(4);
+    }
+    assert_eq!(transition_duration(c.commit()), None);
+
+    {
+        let _entered = c.components.runtime.enter();
+        duration.set(Duration::from_millis(300));
+        value.set(5);
+    }
+    assert_eq!(
+        transition_duration(c.commit()),
+        Some(Duration::from_millis(300))
+    );
+}
+
+thread_local! {
+    static ONE_SIGNAL: Cell<Option<crate::element::Signal<u64>>> = const { Cell::new(None) };
+}
+
+#[derive(Clone, PartialEq, Props)]
+struct OneSignalTransitionProps {
+    value_first: bool,
+}
+
+/// A transition whose value and duration both read one signal, set in either
+/// order.
+#[component]
+fn OneSignalTransition(props: OneSignalTransitionProps) -> impl IntoElement {
+    let page = signal(0u64);
+    ONE_SIGNAL.set(Some(page));
+    let value = move || crate::shader::TransitionKey::Number(page.get());
+    let duration =
+        move || std::time::Duration::from_millis(if page.get() % 2 == 1 { 500 } else { 100 });
+    if props.value_first {
+        shader_transition().value(value).duration(duration)
+    } else {
+        shader_transition().duration(duration).value(value)
+    }
+}
+
+/// The builders bind in the order they are called: a run takes the duration
+/// its signal gives now, not the one of the value before.
+#[test]
+fn a_transition_takes_the_duration_bound_to_the_signal_of_its_value() {
+    for value_first in [true, false] {
+        let mut c = core();
+        let root = crate::element::Root::new::<OneSignalTransition>(move || {
+            OneSignalTransitionProps { value_first }
+        });
+        c.mount_root(&root);
+        c.commit().unwrap();
+        let page = ONE_SIGNAL.get().unwrap();
+        let mut runs = Vec::new();
+        for n in 1..=4 {
+            {
+                let _entered = c.components.runtime.enter();
+                page.set(n);
+            }
+            let batch = c.commit().unwrap();
+            runs.extend(batch.items.iter().filter_map(|item| match item {
+                MountItem::ShaderTransition { duration, .. } => Some(duration.as_millis()),
+                _ => None,
+            }));
+        }
+        assert_eq!(runs, [500, 100, 500, 100], "value first: {value_first}");
+    }
+}
+
 /// JS makes the host, and gives it a style: in the batch the component is
 /// made in, or in one sent before, where the host stays a view with the
 /// shader inside it.

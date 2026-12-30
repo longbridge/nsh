@@ -1869,7 +1869,11 @@ fn handle(
             Some(result) => return result,
             None => crate::app_window::enter(surface, id),
         },
-        None if matches!(msg, WM_CHAR | WM_UNICHAR | WM_SETFOCUS | WM_KILLFOCUS) => {
+        None if matches!(
+            msg,
+            WM_CHAR | WM_UNICHAR | WM_SETFOCUS | WM_KILLFOCUS | WM_MOUSEWHEEL | WM_MOUSEHWHEEL
+        ) =>
+        {
             Some(crate::app_window::enter_main(surface))
         }
         None => None,
@@ -2168,6 +2172,11 @@ fn handle(
             }
         }
         WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
+            // A closing app window no longer has a tree. Never scroll
+            // the window whose message this wheel interrupted.
+            if root.is_none() {
+                return Some(LRESULT(0));
+            }
             let mut p = POINT {
                 x: lo(lparam.0),
                 y: hi(lparam.0),
