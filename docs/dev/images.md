@@ -77,7 +77,10 @@
   up to a size bucket (`image::bucket`), so views of similar sizes share an entry. The natural size comes from the
   bytes' header (`Natural::of`, `imagesize`; an SVG's `svg::size`) before the decode, and is retained while at least
   one decoded entry for the source remains. Eviction of its last bucket releases the metadata too; active images
-  keep it through their leases. A cached request is answered from memory, here and now. Entries are keyed by (source key, bucket,
+  keep it through their leases. A cached request is answered from memory, here and now. On Linux
+  a batch's icons (`Core::mounted_icons`: vector drawings of up to 4 KB in memory, shown at up to 128 pixels) are decoded
+  before it reaches the main thread (`MountSink::decode_icons`, on the engine's thread, which waits for the decode threads
+  up to 8 ms), so an icon shows in the frame of the text beside it; one that takes longer shows when it is done. Entries are keyed by (source key, bucket,
   `Frames`), one decode per key at a time. Every entry, the SVG drawings of `element::svg` included, counts in one
   `Budget` per process (`image::budget()`, `default_budget()`: on desktops a sixteenth of the memory, at most
   256 MiB; on phones an eighth, at most 128 MiB) with what it costs: its pixels, its GPU copies (`MemoryCache::add_cost`) and each variant (a smaller

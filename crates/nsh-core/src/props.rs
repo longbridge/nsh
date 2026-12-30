@@ -151,6 +151,9 @@ pub enum AccessibilityRole {
     /// `accessibilityControls`.
     #[prop(rename = "tabpanel")]
     TabPanel,
+    /// A movable divider between two resizable panes (ARIA's focusable
+    /// `separator`, AppKit's `AXSplitter`, AccessKit's `Splitter`).
+    Splitter,
 }
 
 impl AccessibilityRole {
@@ -178,6 +181,7 @@ impl AccessibilityRole {
                 | Self::Adjustable
                 | Self::Spinbutton
                 | Self::Scrollbar
+                | Self::Splitter
         )
     }
 }

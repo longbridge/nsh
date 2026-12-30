@@ -1120,6 +1120,11 @@ pub(crate) fn press(
             .filter(|root| crate::keyboard::listens(surface, root))
             .map(|root| (root, true)),
     };
+    // Before any path runs the app's bindings.
+    let offered = event.and_then(|event| crate::keymap::input_method_takes(surface, event));
+    if offered == Some(true) {
+        return true;
+    }
     let Some((view, at_root)) = target else {
         // A native field (or no focus) has no view to notify: the app's
         // bindings first, then the menu's shortcuts, then Tab's traversal.
@@ -1131,7 +1136,11 @@ pub(crate) fn press(
             // preedit off) sends the field no preedit, so nothing knows it
             // is composing, and its Backspace would edit the text (#7330).
             // The field then never sees the key, so the input method is
-            // asked once per press.
+            // asked once per press: not again for a key it left just now,
+            // and not for a letter's shortcut, which is the app's.
+            if offered.is_some() || crate::input::modifiers(modifiers).holds_shortcut() {
+                return false;
+            }
             return focus
                 .as_ref()
                 .is_some_and(|focus| crate::text_input::input_method_takes(focus, event));
@@ -4378,7 +4387,8 @@ mod tests {
                     assert_eq!(runs(&surface, x, &[], 'k'), None);
                     assert_eq!(runs(&surface, x, &[shift], 'k'), None);
                     frames();
-                    assert_eq!(text(&editor), "akK");
+                    let typed = crate::text_input::current_text(&view(&surface, 2));
+                    assert_eq!(typed.as_deref(), Some("akK"));
                     // A key that types nothing keeps its binding.
                     let f5 = crate::xtest::key_keysym(nsh_core::keymap::Key::F(5));
                     assert!(x.key(f5, true));
