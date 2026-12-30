@@ -1694,6 +1694,67 @@ fn typed_part_styles_reach_line_numbers_the_later_winning() {
     assert_eq!(color("id:diff >> text:2 >> nth=1"), Color(0x0000_ffff));
 }
 
+/// A row keeps its box as the kind of its line changes: the typed styles of
+/// the kind it has then reach it, and those of the kind it had leave it.
+#[test]
+fn typed_line_styles_follow_the_kind_of_a_rows_line() {
+    use nsh_base::{DiffViewStyles, text_view::PartStyle};
+    use nsh_core::element::StyleRefinement;
+
+    #[component]
+    fn Typed() -> impl IntoElement {
+        let step = signal(0usize);
+        let mut styles = DiffViewStyles::default();
+        styles.line_deleted = Some(PartStyle(
+            StyleRefinement::default().bg(rgb(0x0000ff)).into(),
+        ));
+        view()
+            .w(px(700.0))
+            .h(px(300.0))
+            .child(
+                text("Change")
+                    .test_id("change")
+                    .on_press(move || step.update(|n| *n += 1)),
+            )
+            .child(
+                diff_view()
+                    .layout(DiffLayout::Unified)
+                    .old_value(move || SharedString::from(["one\n", "zero\n", "two\n"][step.get()]))
+                    .new_value(move || SharedString::from(["one\n", "one\n", "two\n"][step.get()]))
+                    .styles(styles)
+                    .h(px(200.0)),
+            )
+    }
+
+    let mut config = EngineConfig {
+        viewport: Size::new(px(800.0), px(900.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<Typed>())
+    };
+    config.environment.os = Os::Linux;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).expect("the engine starts");
+    see(&mut app, "one");
+    let blue = |app: &Headless| {
+        let screen = app.screen();
+        screen
+            .layout_nodes()
+            .iter()
+            .filter(|n| {
+                screen
+                    .view_style(&format!("view:{}", n.id))
+                    .is_ok_and(|s| s.is_some_and(|s| s.background_color == Some(0x0000_ffff)))
+            })
+            .count()
+    };
+    assert_eq!(blue(&app), 0);
+    app.press("id:change").unwrap();
+    see(&mut app, "zero");
+    assert_eq!(blue(&app), 1);
+    app.press("id:change").unwrap();
+    see(&mut app, "two");
+    assert_eq!(blue(&app), 0);
+}
+
 #[test]
 fn a_floating_bar_can_name_the_diff_scroll_edge() {
     use nsh_core::ScrollEdge;

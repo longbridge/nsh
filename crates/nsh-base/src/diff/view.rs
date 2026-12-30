@@ -12,20 +12,23 @@
 use std::hash::{Hash, Hasher};
 
 use nsh_core::{
-    element::{EventKind, EventPayload},
+    element::{EventKind, EventPayload, Style},
     prelude::*,
 };
 
 use super::{
     DiffAnnotation, DiffExpand, DiffIndicators, DiffLayout, DiffSeparator, DiffSide, DiffViewPart,
-    DiffViewProps,
+    DiffViewProps, DiffViewStyles,
     controller::{Dv, Look, RowCell, Span, Tint},
     files::FileId,
     geometry,
     layout::Row,
     review::HoverPart,
 };
-use crate::{text_view::merge_styles, theme};
+use crate::{
+    text_view::{merge_styles, state_part_style},
+    theme,
+};
 
 /// Added lines' green.
 pub(crate) const ADDED: AdaptiveColor = AdaptiveColor::rgb(0x16a34a, 0x4ade80);
@@ -37,26 +40,30 @@ const BAR: f32 = 3.0;
 pub(crate) const PAD: f32 = 8.0;
 
 /// `el` with the classes and styles of `list`, in order (later parts win).
-fn parts<E: Element>(el: E, props: DiffViewProps, list: Vec<DiffViewPart>) -> E {
-    let styles = list.clone();
-    el.app_class(move || {
-        props.classes.with(|c| {
-            let joined: Vec<&str> = list
-                .iter()
-                .filter_map(|p| c.get(*p).map(|s| s.as_str()))
-                .collect();
-            (!joined.is_empty()).then(|| SharedString::from(joined.join(" ")))
-        })
-    })
-    .inline_style(move || {
-        props
-            .styles
-            .with(|s| merge_styles(styles.iter().filter_map(|p| s.get(*p))))
+fn parts<E: Element>(el: E, props: DiffViewProps, list: &'static [DiffViewPart]) -> E {
+    el.app_class(move || part_classes(props, list))
+        .inline_style(move || part_styles(props, list))
+}
+
+fn part_classes(props: DiffViewProps, list: &[DiffViewPart]) -> Option<SharedString> {
+    props.classes.with(|c| {
+        let joined: Vec<&str> = list
+            .iter()
+            .filter_map(|p| c.get(*p).map(|s| s.as_str()))
+            .collect();
+        (!joined.is_empty()).then(|| SharedString::from(joined.join(" ")))
     })
 }
 
+fn part_styles(props: DiffViewProps, list: &[DiffViewPart]) -> Style {
+    props
+        .styles
+        .with(|s| merge_styles(list.iter().filter_map(|p| s.get(*p))))
+}
+
 pub(crate) fn part<E: Element>(el: E, props: DiffViewProps, part: DiffViewPart) -> E {
-    parts(el, props, vec![part])
+    el.app_class(move || props.classes.with(|c| c.get(part).cloned()))
+        .inline_style(move || props.styles.with(|s| merge_styles(s.get(part))))
 }
 
 /// Which column a side shows.
@@ -166,13 +173,14 @@ pub(crate) fn render(dv: Dv) -> impl IntoElement {
         )
 }
 
-/// The height of a line. Each row takes a clone: it holds only what it reads.
+/// The height of a line, found once for all the rows that take a clone.
 pub(super) fn line_height(dv: &Dv) -> impl Fn() -> Points + Clone + 'static {
     let (rev, st) = (dv.rev, dv.st.clone());
-    move || {
+    let height = computed(move || {
         rev.get();
         st.borrow().font.line_height
-    }
+    });
+    move || height.get()
 }
 
 /// The rows in view.
@@ -343,17 +351,11 @@ fn row_place(dv: &Dv, row: usize, column: Column, part: HoverPart) -> View {
         .on_mouse_leave(move |_: &MouseEvent| hover_out.hover_out(row, part))
 }
 
-/// The tint of selected lines over the tint of row `row` of `column` and
-/// under its text, while they are selected.
+/// The tint of a selected line on row `row` of `column`, while it is one:
+/// over the row's background and under its text.
 fn selected_tint(dv: &Dv, row: usize, column: Column) -> impl IntoElement + use<> {
     let props = dv.props;
-    let selected = {
-        let dv = dv.clone();
-        computed(move || {
-            dv.rev.get();
-            dv.row_selected(row, column.side())
-        })
-    };
+    let selected = computed(dv.row_selected(row, column.side()));
     dynamic(move || {
         selected.get().then(|| {
             part(
@@ -361,7 +363,7 @@ fn selected_tint(dv: &Dv, row: usize, column: Column) -> impl IntoElement + use<
                     .absolute()
                     .inset_0()
                     .pointer_events(PointerEvents::None)
-                    .bg(move || theme().selection()),
+                    .bg(theme().selection()),
                 props,
                 DiffViewPart::LineSelected,
             )
@@ -393,14 +395,17 @@ fn gutter_row(
     };
     // A stable view per row: `each` keeps it while the row stays in view,
     // whatever the row shows.
-    let place = row_place(&dv, row, column, HoverPart::Gutter);
+    let place = row_place(&dv, row, column, HoverPart::Gutter).bg(move || {
+        gutter_cell
+            .with(|cell| cell.as_ref().map(|((tint, _), _)| *tint))
+            .and_then(|tint| line_tint(props, tint))
+            .unwrap_or(AdaptiveColor::TRANSPARENT)
+    });
+    let tint_el = selected_tint(&dv, row, column);
     let press_dv = dv.clone();
-    place.child(dynamic(move || {
+    place.child(tint_el).child(dynamic(move || {
         let ((tint, number), old_number) = gutter_cell.get()?;
-        let mut el = view()
-            .absolute()
-            .inset_0()
-            .bg(move || line_tint(props, tint).unwrap_or(AdaptiveColor::TRANSPARENT));
+        let mut el = view().absolute().inset_0();
         // A name per line for tests (`diff-line:new:2`): a line number's
         // text is ambiguous when an old and a new line share it.
         let named = match (column, tint) {
@@ -411,7 +416,6 @@ fn gutter_row(
         if let Some((side, Some(number))) = named {
             el = el.test_id(&format!("diff-line:{side}:{number}"));
         }
-        el = el.child(selected_tint(&dv, row, column));
         // The numbers and signs beside the first wrapped line.
         let lh = lh.clone();
         let mut first = view()
@@ -443,12 +447,11 @@ fn gutter_row(
                 let label = number.map(|n| n.to_string()).unwrap_or_default();
                 let pressed = number.and(side).map(|side| (press_dv.clone(), side));
                 let number_width = number_width.clone();
-                let mut list = vec![DiffViewPart::LineNumber];
-                match tint {
-                    Tint::Added => list.push(DiffViewPart::LineNumberAdded),
-                    Tint::Deleted => list.push(DiffViewPart::LineNumberDeleted),
-                    _ => {}
-                }
+                let list: &'static [DiffViewPart] = match tint {
+                    Tint::Added => &[DiffViewPart::LineNumber, DiffViewPart::LineNumberAdded],
+                    Tint::Deleted => &[DiffViewPart::LineNumber, DiffViewPart::LineNumberDeleted],
+                    _ => &[DiffViewPart::LineNumber],
+                };
                 first = first.child(parts(
                     text(label)
                         .w(move || Length::from(number_width()))
@@ -615,36 +618,53 @@ fn line_row(
 ) -> impl IntoElement {
     let props = dv.props;
     let cell = cell_memo(&dv, row, column);
-    let place = row_place(&dv, row, column, HoverPart::Text);
-    place.child(dynamic(move || {
+    // What is under the text: a change of the text alone leaves it, and the
+    // selected line's tint between the two.
+    let under = computed(move || {
+        cell.with(|cell| cell.as_ref().map(|cell| (cell.kind, cell.line.clone())))
+    });
+    let kind = move || under.with(|under| under.as_ref().map(|(kind, _)| *kind));
+    let place = row_place(&dv, row, column, HoverPart::Text).bg(move || {
+        kind()
+            .and_then(|kind| line_tint(props, kind))
+            .unwrap_or(AdaptiveColor::TRANSPARENT)
+    });
+    let tint_el = selected_tint(&dv, row, column);
+    // The parts of the row now: its box stays as the kind of its line changes.
+    let list = move || -> &'static [DiffViewPart] {
+        match kind() {
+            Some(Tint::Added) => &[DiffViewPart::Line, DiffViewPart::LineAdded],
+            Some(Tint::Deleted) => &[DiffViewPart::Line, DiffViewPart::LineDeleted],
+            Some(Tint::Filler) => &[DiffViewPart::Line, DiffViewPart::Filler],
+            Some(Tint::Context) => &[DiffViewPart::Line],
+            None => &[],
+        }
+    };
+    let typed = props.styles.with_untracked(DiffViewStyles::lines_typed);
+    state_part_style(
+        place.app_class(move || part_classes(props, list())),
+        typed,
+        move || part_styles(props, list()),
+    )
+    // The app's decorations' look of the row, over its tint and under its
+    // text.
+    .child(dynamic(move || {
+        let line_look = under.with(|under| under.as_ref().map(|(_, look)| look.clone()))?;
+        (!line_look.is_empty()).then(|| {
+            look(
+                view()
+                    .absolute()
+                    .inset_0()
+                    .pointer_events(PointerEvents::None),
+                line_look,
+            )
+        })
+    }))
+    .child(tint_el)
+    .child(dynamic(move || {
         let cell = cell.get()?;
         let tint = cell.kind;
-        let line_look = cell.line;
-        let mut list = vec![DiffViewPart::Line];
-        match tint {
-            Tint::Added => list.push(DiffViewPart::LineAdded),
-            Tint::Deleted => list.push(DiffViewPart::LineDeleted),
-            Tint::Filler => list.push(DiffViewPart::Filler),
-            Tint::Context => {}
-        }
-        let columns = columns.get();
-        let wrapped = columns.is_some();
-        let lines = match columns {
-            Some(columns) => {
-                let joined: String = cell.spans.iter().map(|s| s.text.as_str()).collect();
-                let starts = geometry::wrap_starts(&joined, columns);
-                geometry::wrap_spans(cell.spans, &starts)
-            }
-            None => vec![cell.spans],
-        };
-        let mut el = parts(
-            view()
-                .absolute()
-                .inset_0()
-                .bg(move || line_tint(props, tint).unwrap_or(AdaptiveColor::TRANSPARENT)),
-            props,
-            list,
-        );
+        let mut el = view().absolute().inset_0();
         if tint != Tint::Filler && props.select_line_on_press.get() {
             let dv = dv.clone();
             let side = column.side().unwrap_or(if tint == Tint::Deleted {
@@ -654,58 +674,72 @@ fn line_row(
             });
             el = el.on_press(move || dv.number_press(row, side));
         }
-        // The app's decorations' look of the row, over its tint and
-        // under its text.
-        if !line_look.is_empty() {
-            el = el.child(look(
-                view()
-                    .absolute()
-                    .inset_0()
-                    .pointer_events(PointerEvents::None),
-                line_look,
-            ));
-        }
-        el = el.child(selected_tint(&dv, row, column));
-        for (index, spans) in lines.into_iter().enumerate() {
-            let spans = spans
-                .into_iter()
-                .map(|span| span_view(props, span, tint))
-                .collect::<Vec<_>>();
-            let lh = lh.clone();
-            // The code's lines select across rows in the side's area
-            // ([`content`]); a filler (no line on this side) stays out,
-            // so a copy has no blank line for it.
-            // The platform's own highlight: the line selection's tint is
-            // the theme's selection color, and the two stay apart.
-            let line = text("")
-                .when(tint != Tint::Filler, |t| {
-                    t.select_text().__document_line(row as u32)
-                })
-                // A wrapped line's later parts continue its first:
-                // a copy gives the line whole.
-                .when(index > 0, |t| t.continues_text(true))
-                .absolute()
-                .top(move || Length::from(lh() * index as f32))
-                .left(px(PAD))
-                .children(spans);
-            // In a terminal every line, changed or not, ends in `…`
-            // where the side cuts it, as a terminal's diff shows a
-            // line too long for its pane (its side is as wide as its
-            // box: [`content`]).
-            // Elsewhere an unwrapped line stays one line: the side is as
-            // wide as its longest line measured, and a text the platform
-            // draws a little wider is cut there, never wrapped over the
-            // next row.
-            el = el.child(match (wrapped, crate::terminal::is_terminal()) {
-                (false, true) => line.right(px(PAD)).truncate(),
-                (false, false) => line
-                    .number_of_lines(1u32)
-                    .text_overflow(nsh_core::EllipsizeMode::Clip),
-                (true, _) => line,
-            });
-        }
-        Some(el)
+        Some(el.children(line_texts(props, cell, row, columns.get(), &lh)))
     }))
+}
+
+/// The text of row `row`, a line each `columns` wide (`None`: one line).
+fn line_texts(
+    props: DiffViewProps,
+    cell: RowCell,
+    row: usize,
+    columns: Option<usize>,
+    lh: &(impl Fn() -> Points + Clone + 'static),
+) -> Vec<Text> {
+    let tint = cell.kind;
+    let wrapped = columns.is_some();
+    let lines = match columns {
+        Some(columns) => {
+            let joined: String = cell.spans.iter().map(|s| s.text.as_str()).collect();
+            let starts = geometry::wrap_starts(&joined, columns);
+            geometry::wrap_spans(cell.spans, &starts)
+        }
+        None => vec![cell.spans],
+    };
+    let line = |(index, spans): (usize, Vec<Span>)| {
+        let spans = spans
+            .into_iter()
+            .map(|span| span_view(props, span, tint))
+            .collect::<Vec<_>>();
+        // The code's lines select across rows in the side's area
+        // ([`content`]); a filler (no line on this side) stays out,
+        // so a copy has no blank line for it.
+        // The platform's own highlight: the line selection's tint is
+        // the theme's selection color, and the two stay apart.
+        let line = text("")
+            .when(tint != Tint::Filler, |t| {
+                t.select_text().__document_line(row as u32)
+            })
+            // A wrapped line's later parts continue its first:
+            // a copy gives the line whole.
+            .when(index > 0, |t| t.continues_text(true))
+            .absolute()
+            .left(px(PAD))
+            .children(spans);
+        let line = match index {
+            0 => line.top_0(),
+            _ => {
+                let lh = lh.clone();
+                line.top(move || Length::from(lh() * index as f32))
+            }
+        };
+        // In a terminal every line, changed or not, ends in `…`
+        // where the side cuts it, as a terminal's diff shows a
+        // line too long for its pane (its side is as wide as its
+        // box: [`content`]).
+        // Elsewhere an unwrapped line stays one line: the side is as
+        // wide as its longest line measured, and a text the platform
+        // draws a little wider is cut there, never wrapped over the
+        // next row.
+        match (wrapped, crate::terminal::is_terminal()) {
+            (false, true) => line.right(px(PAD)).truncate(),
+            (false, false) => line
+                .number_of_lines(1u32)
+                .text_overflow(nsh_core::EllipsizeMode::Clip),
+            (true, _) => line,
+        }
+    };
+    lines.into_iter().enumerate().map(line).collect()
 }
 
 fn span_view(props: DiffViewProps, span: Span, tint: Tint) -> AnyElement {

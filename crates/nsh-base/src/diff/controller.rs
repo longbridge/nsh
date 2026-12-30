@@ -258,7 +258,8 @@ fn tints(kind: layout::Kind) -> (Tint, Tint) {
 /// line, and the look the app's decorations give it.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct Span {
-    pub(crate) text: String,
+    /// Shared with the text element that shows it.
+    pub(crate) text: SharedString,
     pub(crate) token: Option<Token>,
     pub(crate) changed: bool,
     pub(crate) look: Look,
@@ -1495,6 +1496,8 @@ fn cut(
     // the decorations over it, not all of the line's.
     let (mut ahead, mut open): (&[Piece], Vec<&Piece>) = (decorations, Vec::new());
     let mut out: Vec<Span> = Vec::new();
+    // The text of the last of `out`, given to it once the run ends.
+    let mut run = String::new();
     let (mut start, mut column) = (0, 0);
     for end in cuts.chain([text.len()]) {
         if end <= start || !text.is_char_boundary(end) {
@@ -1531,31 +1534,35 @@ fn cut(
             true => Look::default(),
             false => Look::of(over.map(|d| (d.class.as_ref(), d.style.as_ref()))),
         };
-        let mut piece = String::with_capacity(end - start);
-        for c in text[start..end].chars() {
-            if c == '\t' {
-                let n = TAB - column % TAB;
-                piece.extend(std::iter::repeat_n(' ', n));
-                column += n;
-            } else {
-                piece.push(c);
-                column += char_columns(c);
+        if !matches!(
+            out.last(),
+            Some(last) if last.token == token && last.changed == is_changed && last.look == look
+        ) {
+            if let Some(last) = out.last_mut() {
+                last.text = std::mem::take(&mut run).into();
             }
-        }
-        match out.last_mut() {
-            Some(last)
-                if last.token == token && last.changed == is_changed && last.look == look =>
-            {
-                last.text.push_str(&piece)
-            }
-            _ => out.push(Span {
-                text: piece,
+            out.push(Span {
+                text: SharedString::default(),
                 token,
                 changed: is_changed,
                 look,
-            }),
+            });
+        }
+        run.reserve(end - start);
+        for c in text[start..end].chars() {
+            if c == '\t' {
+                let n = TAB - column % TAB;
+                run.extend(std::iter::repeat_n(' ', n));
+                column += n;
+            } else {
+                run.push(c);
+                column += char_columns(c);
+            }
         }
         start = end;
+    }
+    if let Some(last) = out.last_mut() {
+        last.text = run.into();
     }
     out
 }
@@ -1666,6 +1673,9 @@ pub(crate) struct Dv {
     pub(crate) geo: Signal<u64>,
     /// The lines selected on the line numbers.
     pub(crate) selection: Signal<Option<DiffLineRange>>,
+    /// `selection` with the `rev` of the rows it is in: the one thing a row
+    /// reads to know whether it is selected, still while nothing is.
+    pub(crate) selected: Memo<Option<(DiffLineRange, u64)>>,
     /// The press selecting lines, while it lasts.
     pub(crate) line_drag: Rc<Cell<Option<super::review::LineDrag>>>,
     /// Where a Shift-press extends the selection from: its side and line.
@@ -1711,12 +1721,13 @@ impl Dv {
             )
         });
         let column = crate::editor::controller::text_width(&font.css(), "0");
+        let (rev, selection) = (signal(0), signal(None));
         let dv = Dv {
             st: Rc::new(RefCell::new(State::new(font, column))),
             props,
             cx,
             owner: Owner::current(),
-            rev: signal(0),
+            rev,
             hl_rev: signal(0),
             content_scroll_y: signal(px(0.0)),
             viewport: signal(Size::default()),
@@ -1724,7 +1735,8 @@ impl Dv {
             reported: Rc::default(),
             vscroll: element_ref(),
             geo: signal(0),
-            selection: signal(None),
+            selection,
+            selected: computed(move || selection.get().map(|range| (range, rev.get()))),
             line_drag: Rc::default(),
             anchor: Rc::default(),
             hover: signal(None),

@@ -40,6 +40,14 @@ macro_rules! parts {
         }
 
         impl DiffViewStyles {
+            /// Whether any of the rows' parts has typed styles.
+            pub(crate) fn lines_typed(&self) -> bool {
+                use DiffViewPart::*;
+                [Line, LineAdded, LineDeleted, Filler]
+                    .iter()
+                    .any(|p| self.get(*p).is_some_and(Style::is_typed))
+            }
+
             pub(crate) fn get(&self, part: DiffViewPart) -> Option<&Style> {
                 match part {
                     $( DiffViewPart::$variant => self.$field.as_ref().map(|s| &s.0), )*
