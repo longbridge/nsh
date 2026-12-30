@@ -112,7 +112,7 @@ fn text_without_a_size_follows_and_a_size_in_points_stays() {
 }
 
 #[component]
-fn Sized() -> impl IntoElement {
+fn Presets() -> impl IntoElement {
     view()
         .w(rems(2.0))
         .h(px(24.0))
@@ -123,7 +123,7 @@ fn Sized() -> impl IntoElement {
 #[test]
 fn rust_styles_in_rem_follow_and_those_in_points_stay() {
     let mut c = core();
-    c.mount_root(&Root::of::<Sized>());
+    c.mount_root(&Root::of::<Presets>());
     c.commit().unwrap();
     let ids: Vec<NodeId> = c.nodes.iter().map(|(_, n)| n.id).collect();
     let has = |c: &Core<FakeEngine>, size| ids.iter().any(|&id| size_of(c, id) == size);

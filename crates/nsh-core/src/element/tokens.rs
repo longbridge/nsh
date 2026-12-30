@@ -23,7 +23,11 @@ pub use self::number::{
     MAX_EXPR_DEPTH, NumberKind, TokenNumber, find_var_open, parse_var_call, resolve_number_vars,
 };
 use super::style::AdaptiveColor;
-use crate::{color::Hsla, geometry::{Points, REM_SIZE}, style::Color};
+use crate::{
+    color::Hsla,
+    geometry::{Points, REM_SIZE},
+    style::Color,
+};
 
 /// The app's default font family's token: Tailwind's `--font-sans`.
 pub const FONT_SANS: &str = "font-sans";

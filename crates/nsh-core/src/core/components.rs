@@ -5355,7 +5355,10 @@ impl<M: TextEngine> Core<M> {
             && !style.is_bound()
             && user.is_none()
             && old.1.is_none()
-            && old.0.as_ref().is_some_and(|c| c.deps() & !crate::tailwind::deps::REM == 0)
+            && old
+                .0
+                .as_ref()
+                .is_some_and(|c| c.deps() & !crate::tailwind::deps::REM == 0)
             && self.layout.grid().is_none()
             && let Ok(key) = self.key(id)
             && let Some(patch) = self.can_paint_patch(key, style, old_style)

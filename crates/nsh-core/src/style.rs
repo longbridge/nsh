@@ -3050,8 +3050,10 @@ impl std::hash::Hash for PropertyValue {
             V::FontWeight(w) => w.hash(state),
             V::LineHeight(l) => {
                 discriminant(l).hash(state);
-                if let LineHeight::Points(Points(v)) | LineHeight::Multiple(v) | LineHeight::Em(v) | LineHeight::Rems(v) =
-                    l
+                if let LineHeight::Points(Points(v))
+                | LineHeight::Multiple(v)
+                | LineHeight::Em(v)
+                | LineHeight::Rems(v) = l
                 {
                     OrderedFloat(*v).hash(state);
                 }
@@ -3146,8 +3148,7 @@ impl StyleDecl {
     pub(crate) fn apply_at(&self, style: &mut Style, rem_scale: f32) -> Result<(), StyleError> {
         match self {
             StyleDecl::Set(key, PropertyValue::Rem(text, _)) if rem_scale != 1.0 => {
-                let text = crate::tailwind::rem_lengths(text, REM_SIZE.0 * rem_scale);
-                style.apply_value(*key, &key.parse_inner(StyleValue::Str(&text))?)
+                style.apply_value(*key, &key.parse_at(text, REM_SIZE * rem_scale)?)
             }
             decl => decl.apply(style),
         }
@@ -3222,7 +3223,7 @@ impl StylePatch {
         if matches!(value, StyleValue::Null) && self.has_shorthand_of(key) {
             return Ok(());
         }
-        let parsed = key.parse_value(value)?;
+        let parsed = key.parse_kept(value)?;
         style.apply_value(key, &parsed)?;
         if key == StyleKey::Display && matches!(value, StyleValue::Str("flex")) {
             // A CSS flex container is a row unless a direction is set
@@ -4015,12 +4016,27 @@ impl StyleKey {
         }
         match value {
             StyleValue::Null => Ok(PropertyValue::Default),
-            StyleValue::Str(s) if css::mentions_rem(s) => {
-                let value = self.parse_inner(value)?;
-                Ok(PropertyValue::Rem(s.into(), Box::new(value)))
-            }
             value => self.parse_inner(value),
         }
+    }
+
+    /// [`StyleKey::parse_value`] for a value a style keeps: one with
+    /// lengths in `rem` keeps its text, to follow the base font size.
+    pub(crate) fn parse_kept(self, value: StyleValue<'_>) -> Result<PropertyValue, StyleError> {
+        let parsed = self.parse_value(value)?;
+        Ok(match value {
+            StyleValue::Str(s)
+                if css::mentions_rem(s) && !matches!(parsed, PropertyValue::Deferred(..)) =>
+            {
+                PropertyValue::Rem(s.into(), Box::new(parsed))
+            }
+            _ => parsed,
+        })
+    }
+
+    /// [`PropertyValue::Rem`]'s `text` at the base font size `rem`.
+    pub(crate) fn parse_at(self, text: &str, rem: Points) -> Result<PropertyValue, StyleError> {
+        self.parse_inner(StyleValue::Str(&crate::tailwind::rem_lengths(text, rem.0)))
     }
 
     /// `n` as this property's value, as a number in a TSX style is

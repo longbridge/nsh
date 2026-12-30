@@ -551,6 +551,9 @@ impl Declaration {
                 StyleKey::LineHeight,
                 PropertyValue::LineHeight(LineHeight::Rems(n)),
             ) => Declaration::Rem(StyleKey::LineHeight, Bits(*n)).lower(out),
+            Declaration::Value(key, value @ PropertyValue::Rem(..)) => {
+                out.push(Decl::Style(crate::StyleDecl::Set(*key, value.clone())));
+            }
             Declaration::Value(key, value) => {
                 out.push(Decl::Set(*key, value.clone()));
                 // As the classes': a width's color is `currentColor` unless
@@ -1165,7 +1168,7 @@ impl StyleRefinement {
     /// A value written in CSS's syntax (a grid's tracks, a clip path), parsed when the
     /// style is made: an invalid one is logged and sets nothing.
     fn css(&mut self, key: StyleKey, value: &str) {
-        match key.parse_value(crate::StyleValue::Str(value)) {
+        match key.parse_kept(crate::StyleValue::Str(value)) {
             Ok(value) => self.value(key, value),
             Err(_) => log::warn!("invalid value for style `{}`: {value}", key.name()),
         }
