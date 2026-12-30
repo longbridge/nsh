@@ -128,6 +128,9 @@ struct Mention {
 #[derive(Debug, Default)]
 pub struct Flattener {
     nodes: FxHashMap<NodeId, Node>,
+    /// The pages in it: few, so a batch that deletes something looks for them
+    /// here, not at the kind of everything it deletes.
+    pages: Vec<NodeId>,
     /// Whether the batch being rewritten animates the frames that follow.
     animates: bool,
     /// The views it moves on their own ([`moved_apart`]), once asked for.
@@ -170,14 +173,12 @@ impl Flattener {
         let (flat, around_buttons) = self.choose(&batch.items);
         // What the batch both creates and deletes is not known yet.
         let mut passing: FxHashSet<NodeId> = FxHashSet::default();
-        let mut pages = Vec::new();
+        let mut deletes = false;
         for item in &batch.items {
             if let MountItem::Delete { id } = item {
+                deletes = true;
                 if let Some(node) = self.nodes.get_mut(id) {
                     node.deleting = true;
-                    if node.kind == ViewKind::Screen {
-                        pages.push(*id);
-                    }
                 } else {
                     passing.insert(*id);
                 }
@@ -186,25 +187,42 @@ impl Flattener {
         self.animates = false;
         self.apart = None;
         let items = std::mem::take(&mut batch.items);
-        let mut out = Vec::with_capacity(items.len());
+        // A page taken out is an item more.
+        let mut out = Vec::with_capacity(items.len() + usize::from(deletes));
         // Before the batch's own items (module docs).
         for id in items.iter().filter_map(promoted_by).chain(around_buttons) {
             if self.is_flat(id) {
                 self.promote(id, &mut out);
             }
         }
-        for id in pages {
-            let stack = self.nodes.get(&id).and_then(|page| page.parent);
-            if stack.is_some_and(|id| self.nodes.get(&id).is_none_or(|stack| !stack.deleting)) {
-                self.detach(id);
-                out.push(MountItem::Remove { id });
-            }
+        if deletes {
+            self.take_out_pages(&mut out);
         }
         let mut items = items.into_iter();
         while let Some(item) = items.next() {
             self.apply(item, items.as_slice(), &flat, &passing, &mut out);
         }
         batch.items = out;
+    }
+
+    /// Takes the pages the batch deletes out of the stacks it keeps (module
+    /// docs). Not inlined: that costs the loops of [`Self::rewrite`], which
+    /// see every item, about 1 %.
+    #[inline(never)]
+    fn take_out_pages(&mut self, out: &mut Vec<MountItem>) {
+        let mut pages = std::mem::take(&mut self.pages);
+        pages.retain(|&id| {
+            let Some(page) = self.nodes.get(&id).filter(|page| page.deleting) else {
+                return true;
+            };
+            let kept = |id| self.nodes.get(&id).is_none_or(|stack| !stack.deleting);
+            if page.parent.is_some_and(kept) {
+                self.detach(id);
+                out.push(MountItem::Remove { id });
+            }
+            false
+        });
+        self.pages = pages;
     }
 
     /// The nodes this batch creates that can be flat, and those it inserts
@@ -284,6 +302,10 @@ impl Flattener {
         match item {
             MountItem::Create { id, kind } => {
                 let is_flat = flat.contains(&id);
+                let deleting = passing.contains(&id);
+                if kind == ViewKind::Screen && !deleting {
+                    self.pages.push(id);
+                }
                 self.nodes.insert(
                     id,
                     Node {
@@ -294,7 +316,7 @@ impl Flattener {
                         frame: None,
                         last: None,
                         carried: NOT_CARRIED,
-                        deleting: passing.contains(&id),
+                        deleting,
                     },
                 );
                 if !is_flat {

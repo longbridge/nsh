@@ -794,6 +794,7 @@ fn a_page_leaves_its_stack_before_what_is_in_it_is_deleted() {
             show(&run(&mut f, items)),
             ["remove 4", "delete 6", "delete 5", "delete 4"]
         );
+        assert_eq!(f.pages, [3]);
     }
 }
 
@@ -806,6 +807,7 @@ fn a_stack_deleted_with_its_pages_takes_none_out_first() {
         show(&run(&mut f, released.into())),
         ["delete 3", "delete 6", "delete 5", "delete 4", "delete 2"]
     );
+    assert!(f.pages.is_empty());
 }
 
 #[test]
