@@ -2260,8 +2260,8 @@ struct Share {
 impl Shares {
     /// The size of the container's content along its main axis under
     /// `constraint` (max- or min-content), and what its items' hypothetical
-    /// sizes, margins and gaps come to on one line (none when it wraps): no
-    /// less than that is laid out in a smaller space.
+    /// sizes, margins and gaps come to on one line (the widest of them when
+    /// it wraps): no less than that is laid out in a smaller space.
     fn size<C, M>(
         &self,
         view: &mut View<'_, C, M>,
@@ -2281,15 +2281,14 @@ impl Shares {
             items.push(share);
         }
         let gaps = self.gap * items.len().saturating_sub(1) as f32;
+        // On one line the items' bases add up; wrapping, each takes a line
+        // of its own at the most.
+        let based = items
+            .iter()
+            .map(|item| item.basis.maybe_min(item.max).max(item.min) + item.margins);
         let bases = match self.wrap {
-            true => 0.0,
-            false => {
-                items
-                    .iter()
-                    .map(|item| item.basis.maybe_min(item.max).max(item.min) + item.margins)
-                    .sum::<f32>()
-                    + gaps
-            }
+            true => based.fold(0.0, f32::max),
+            false => based.sum::<f32>() + gaps,
         };
         // Items in lines of their own wrap to the widest of them.
         if self.wrap && constraint == AvailableSpace::MinContent {

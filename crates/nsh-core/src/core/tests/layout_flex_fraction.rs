@@ -475,3 +475,24 @@ fn a_column_measures_its_items_within_their_minimum_and_maximum() {
         assert_eq!(marked.0.size.height.0, height);
     }
 }
+
+/// A wrapping row in a room narrower than any of its items is as wide as
+/// the widest, as unmarked.
+#[test]
+fn a_wrapping_row_is_no_narrower_than_its_widest_item() {
+    let parent: Styles<'_> = &[("alignItems", Str("flex-start")), ("width", Number(15.0))];
+    let row: Styles<'_> = &[("flexDirection", Str("row")), ("flexWrap", Str("wrap"))];
+    let fixed: Styles<'_> = &[
+        ("flexGrow", Number(0.0)),
+        ("flexShrink", Number(0.0)),
+        ("width", Number(32.0)),
+    ];
+    let items = [
+        (fixed, 10.0, 10.0),
+        (fixed, 10.0, 10.0),
+        (fixed, 10.0, 10.0),
+    ];
+    let marked = lay(true, parent, row, &items);
+    assert_eq!(marked, lay(false, parent, row, &items));
+    assert_eq!(marked.0.size.width.0, 32.0);
+}
