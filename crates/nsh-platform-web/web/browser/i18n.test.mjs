@@ -216,6 +216,13 @@ test("addTranslations merges locales, updates keys, and notifies the engine", ()
   assert.equal(calls.length, 2);
 });
 
+test("a text added after `t` read its language shows at once", () => {
+  const { t, addTranslations } = i18n();
+  assert.equal(t("a"), "en-US.a");
+  addTranslations({ en: { a: "new" } });
+  assert.equal(t("a"), "new");
+});
+
 test("an argument whose name has a hyphen is filled", () => {
   const { t, addTranslations } = i18n();
   addTranslations({ en: { greet: "Hello, %{first-name}!" } });
