@@ -62,7 +62,9 @@ row and column (`CustomCells`), gets `ElementRef::press_at` with the press, and 
 the app's there that hears presses, with the commit's layout (`Core::press_target`). It counts the `pointerEvents` set
 inside the cell, never the body's own `none`, which a view with a value of its own in the cell would otherwise pass down
 to the views beside it (#8598). Only when none takes it does the
-press select and report `onRowPress`. That view gets `onPress`, not press states: the pointer stays on the hit layer.
+press select and report `onRowPress`. While the pointer is down, `Dt::press_state` passes it on from the hit layer's
+touches with `ElementRef::press_down_at`, and the core presses every view under it that reads `active:`, as a platform
+does, while it is over them (`Core::pass_presses_down`). The pointer going up, a scroll or a range selection ends it.
 An input there takes the focus and the caret instead (`Command::FocusInPlace`, then `Command::SetSelectionAt`): the
 platform puts the caret where a press on the uncovered input would (the GPUI backend leaves it where the focus put it).
 The pointer moving over the body is passed on the same way (`Dt::hover_at`): the cell under it gets

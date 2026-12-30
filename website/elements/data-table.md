@@ -439,8 +439,8 @@ own. In Rust, set `column.render_cell = Some(Renderer::new(|cell: &DataTableCell
 `dump()` use the cell text, not what a renderer draws.
 
 A view with `onPress` in a cell (a copy button) gets the presses on it, and the table then neither selects the row nor
-reports `onRowPress`; a press elsewhere in the cell selects as usual. Such a view gets `onPress`, without hover or
-pressed styles.
+reports `onRowPress`; a press elsewhere in the cell selects as usual. While the pointer is down on it, its `active:`
+classes apply, and the `group-active:` classes in it; they end when a scroll or a range selection takes the pointer.
 
 `fontFamily` and `fontSize` (default `14`) set the font of the cells, which the table also measures texts in to fit
 columns.
