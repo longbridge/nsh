@@ -278,6 +278,58 @@ fn a_change_in_any_of_many_assets_is_found() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// So many files in a directory that a disk may be asked of them at once: what
+/// is changed, added or taken away is found.
+#[test]
+fn changes_among_very_many_assets_are_found() {
+    let dir = std::env::temp_dir().join(format!("nsh-package-very-many-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let root = SecretKey::generate().unwrap();
+    let release = SecretKey::generate().unwrap();
+    let cert = certify(&root, &release.public(), &["*".into()], 0, u64::MAX);
+    let mut trust = TrustStore::new();
+    trust.add_root(root.public());
+    let app = App {
+        id: "com.example.counter".into(),
+        name: "Counter".into(),
+        version: "1.0.0".into(),
+        build: 1,
+    };
+    let contents = (0..1500).fold(Contents::new(app, "0;"), |contents, i| {
+        contents.asset(format!("{}/{i}.txt", i % 2), format!("{i:04}").into_bytes())
+    });
+    let bytes = build(&contents, &release, &cert).unwrap();
+    let open = || nsh_engine::verify_package(&trust, &bytes, &dir, &host()).unwrap();
+    let assets = open().assets;
+    let mark = assets.with_file_name(".complete");
+    let marked = || std::fs::metadata(&mark).unwrap().modified().unwrap();
+    let written = marked();
+    open();
+    assert_eq!(marked(), written, "read again");
+    assert_eq!(std::fs::read(&mark).unwrap().len(), 64);
+
+    let last = assets.join("1/1499.txt");
+    std::fs::write(&last, "9999").unwrap();
+    open();
+    assert_eq!(std::fs::read(&last).unwrap(), b"1499");
+    std::fs::remove_file(&last).unwrap();
+    open();
+    assert_eq!(std::fs::read(&last).unwrap(), b"1499");
+    let more = assets.join("0/more.txt");
+    std::fs::write(&more, "more").unwrap();
+    open();
+    assert!(!more.exists());
+    #[cfg(unix)]
+    {
+        std::fs::write(dir.join("aside"), "1499").unwrap();
+        std::fs::remove_file(&last).unwrap();
+        std::os::unix::fs::symlink(dir.join("aside"), &last).unwrap();
+        open();
+        assert!(!std::fs::symlink_metadata(&last).unwrap().is_symlink());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Paths that differ only in case are one directory, or one file, on a disk
 /// that ignores case. All are readable however often the package is opened,
 /// and nothing is written again.
@@ -398,6 +450,37 @@ fn extracted_assets_are_checked_against_their_package() {
 
     std::fs::write(assets.join("img/dot.png"), [3, 2, 1]).unwrap();
     intact("other bytes of the same length");
+    // Nor read again, which the mark is written after.
+    let mark = assets.with_file_name(".complete");
+    let marked = || std::fs::metadata(&mark).unwrap().modified().unwrap();
+    let before = marked();
+    intact("read before");
+    assert_eq!(marked(), before);
+    // A mark of an older NSH says nothing of the files.
+    std::fs::write(&mark, b"").unwrap();
+    std::fs::write(assets.join("img/dot.png"), [3, 2, 1]).unwrap();
+    intact("changed under a mark that says nothing");
+    std::fs::write(&mark, b"").unwrap();
+    intact("the same under a mark that says nothing");
+    assert_ne!(std::fs::read(&mark).unwrap(), b"");
+
+    // Nothing would be said of what is added to one later.
+    std::fs::create_dir(assets.join("empty")).unwrap();
+    intact("an empty directory");
+
+    #[cfg(unix)]
+    {
+        let file = assets.join("img/dot.png");
+        let time = modified("img/dot.png");
+        std::fs::write(&file, [3, 2, 1]).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+        intact("other bytes, the time of the write set back");
+    }
     std::fs::write(assets.join("a.txt"), b"longer").unwrap();
     intact("another length");
     std::fs::remove_file(assets.join("a.txt")).unwrap();

@@ -2,7 +2,7 @@
 
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     io::Read as _,
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
@@ -372,7 +372,7 @@ fn check_path(path: &str) -> Result<(), Error> {
 /// path twice, or a path that is a directory of another: the later write
 /// would replace the earlier file, or fail).
 fn check_assets(files: &[FileEntry]) -> Result<(), Error> {
-    let mut seen = BTreeSet::new();
+    let mut seen = HashSet::with_capacity(files.len());
     for file in files {
         if file.known_kind() != Some(FileKind::Asset) {
             continue;
@@ -385,7 +385,9 @@ fn check_assets(files: &[FileEntry]) -> Result<(), Error> {
             )));
         }
     }
-    for path in &seen {
+    // In their order, so that the same package is refused for the same path.
+    let assets = files.iter().map(|file| file.path.as_str());
+    for path in assets.filter(|path| seen.contains(path)) {
         for (at, _) in path.match_indices('/') {
             if seen.contains(&path[..at]) {
                 return Err(Error::Format(format!(
@@ -1170,13 +1172,12 @@ fn file_range<'a>(payload: &'a [u8], file: &FileEntry) -> Result<&'a [u8], Error
         .ok_or_else(|| Error::Format(format!("file `{}` out of range", file.path)))
 }
 
-/// Whether [`file_data`] accepts every one of `files`. An app starts only
-/// once this is known, so several are hashed at once.
-fn all_match(payload: &[u8], files: &[FileEntry]) -> bool {
-    /// Less than this is hashed faster than threads start.
-    const ALONE: usize = 256 * 1024;
-    const THREADS: usize = 4;
+/// Less than this is hashed faster than threads start.
+const ALONE: usize = 256 * 1024;
 
+/// Whether [`file_data`] accepts every one of `files`. An app starts only
+/// once this is known, so `threads` hash them.
+fn all_match(payload: &[u8], files: &[FileEntry], threads: usize) -> bool {
     let next = AtomicUsize::new(0);
     let same = AtomicBool::new(true);
     let work = || {
@@ -1190,7 +1191,7 @@ fn all_match(payload: &[u8], files: &[FileEntry]) -> bool {
     };
     std::thread::scope(|scope| {
         if payload.len() > ALONE {
-            for _ in 1..THREADS.min(files.len()) {
+            for _ in 1..threads.min(files.len()) {
                 // Without a thread (WebAssembly has none) the others hash
                 // its files.
                 let _ = std::thread::Builder::new().spawn_scoped(scope, work);
@@ -1242,7 +1243,27 @@ pub(crate) fn open(
     if revoked_keys.contains(&key_id) {
         return Err(Error::Revoked(format!("release key {key_id}")));
     }
-    let signed = package.verify(&certified.key)?;
+    // The signature is over every byte and takes as long as hashing the files,
+    // so they are hashed meanwhile. Nothing is made of it until the signature
+    // is checked, and files that tile the payload are hashed once.
+    let ahead = (!package.compressed())
+        .then_some(package.stored)
+        .filter(|payload| check_tiling(header, payload.len()).is_ok());
+    let (signed, ahead) = std::thread::scope(|scope| {
+        let hashed = ahead
+            .filter(|payload| payload.len() > ALONE)
+            .and_then(|payload| {
+                std::thread::Builder::new()
+                    .spawn_scoped(scope, || {
+                        let assets = check_assets(&header.files);
+                        (assets, all_match(payload, &header.files, 2))
+                    })
+                    .ok()
+            });
+        let signed = package.verify(&certified.key);
+        (signed, hashed.and_then(|hashed| hashed.join().ok()))
+    });
+    let signed = signed?;
     // Signed: the header can be believed from here on.
     if let Some(field) = header
         .critical
@@ -1263,7 +1284,11 @@ pub(crate) fn open(
     }
     let payload = package.payload()?;
     check_tiling(header, payload.len())?;
-    check_assets(&header.files)?;
+    let (assets, checked) = ahead.unwrap_or_else(|| {
+        let assets = check_assets(&header.files);
+        (assets, all_match(&payload, &header.files, 4))
+    });
+    assets?;
     let mut verified = VerifiedPackage {
         app: header.app.clone(),
         capabilities: header.capabilities.clone(),
@@ -1286,7 +1311,6 @@ pub(crate) fn open(
         raw: None,
     };
     let mut seen_source = false;
-    let checked = all_match(&payload, &header.files);
     for file in &header.files {
         // One that does not match is refused by name, as it is reached.
         let data = if checked {
@@ -1394,18 +1418,18 @@ mod tests {
             })
             .collect();
         let payload: Vec<u8> = (0..12u8).flat_map(|i| vec![i; 100_000]).collect();
-        assert!(all_match(&payload, &files));
+        assert!(all_match(&payload, &files, 4));
         for (i, file) in files.iter().enumerate() {
             let mut changed = payload.clone();
             changed[(i + 1) * 100_000 - 1] ^= 1;
-            assert!(!all_match(&changed, &files), "{}", file.path);
+            assert!(!all_match(&changed, &files, 4), "{}", file.path);
             assert!(matches!(
                 file_data(&changed, file),
                 Err(Error::Integrity(path)) if path == file.path
             ));
         }
         // One that reaches past the payload.
-        assert!(!all_match(&payload[1..], &files));
+        assert!(!all_match(&payload[1..], &files, 4));
     }
 
     /// The app id names directories on the device (its assets, its data):

@@ -1,7 +1,9 @@
 //! The files a verified package's assets are extracted to. They stay on disk
 //! between launches, where other code may change them, so a directory is
 //! used again only while it holds exactly what its package does: the same
-//! files with the same bytes, no others and no links out of it.
+//! files with the same bytes, no others and no links out of it. What the disk
+//! says of files found so is kept in the mark ([`COMPLETE`]): while it says
+//! the same they are not read again.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -12,6 +14,7 @@ use std::{
 };
 
 use nsh_package::VerifiedPackage;
+use sha2::{Digest as _, Sha256};
 
 use crate::COMPLETE;
 
@@ -31,7 +34,256 @@ pub(crate) fn intact(dir: &Path, at: &[&str], package: &VerifiedPackage) -> bool
             return false;
         }
     }
-    placed(&root, package).is_some_and(|files| all_hold(&files))
+    // Before the files are read: a change meanwhile is one the mark has not.
+    let Some(stamp) = stamp(&root, package) else {
+        return false;
+    };
+    let done = dir.join(COMPLETE);
+    if marked(&done).is_some_and(|mark| mark == stamp) {
+        return true;
+    }
+    let intact = placed(&root, package).is_some_and(|files| all_hold(&files));
+    if intact && let Err(err) = replace(dir, &done, stamp.as_bytes()) {
+        // They are read again next time.
+        log::warn!("package assets: {err}");
+    }
+    intact
+}
+
+/// What the mark at `done` says, if it is no longer than a [`stamp`].
+fn marked(done: &Path) -> Option<String> {
+    let mut mark = String::new();
+    let file = fs::File::open(done).ok()?;
+    file.take(256).read_to_string(&mut mark).ok()?;
+    Some(mark)
+}
+
+/// What the disk says of `package`'s files under `root` and of the directories
+/// they are in: another once a file is written or replaced, or anything is
+/// added to a directory or removed. Only for a `root` with no directory more,
+/// which nothing would be said of. `None` when one is missing or a link.
+pub(crate) fn stamp(root: &Path, package: &VerifiedPackage) -> Option<String> {
+    /// Fewer are asked about faster than threads start.
+    const PER_THREAD: usize = 128;
+    const THREADS: usize = 4;
+
+    let mut dirs = HashSet::from([""]);
+    for (path, _) in &package.assets {
+        let mut path = path.as_str();
+        while let Some((dir, _)) = path.rsplit_once('/')
+            && dirs.insert(dir)
+        {
+            path = dir;
+        }
+    }
+    let mut dirs: Vec<_> = dirs.into_iter().collect();
+    dirs.sort_unstable();
+    // Apple's say it of a whole directory at once, which is worth opening one
+    // with many files.
+    #[cfg(target_vendor = "apple")]
+    if package.assets.len() / dirs.len() >= 64
+        && let Some(said) = listing::of(root)
+    {
+        return Some(sealed(package, &said));
+    }
+    let files = package.assets.iter().map(|(path, _)| path.as_str());
+    let count = dirs.len();
+    let paths: Vec<_> = dirs.into_iter().chain(files).collect();
+    // In the order of the package, which its hash is of: names add nothing.
+    let facts = |from: usize, paths: &[&str]| -> Option<Vec<u8>> {
+        let mut said = Vec::with_capacity(paths.len() * 48);
+        for (at, path) in paths.iter().enumerate() {
+            let meta = fs::symlink_metadata(root.join(path)).ok()?;
+            if from + at < count {
+                meta.is_dir().then_some(())?;
+            } else {
+                meta.is_file().then_some(())?;
+            }
+            for fact in facts(&meta) {
+                said.extend(fact.to_le_bytes());
+            }
+        }
+        Some(said)
+    };
+    let part = paths.len().div_ceil(THREADS).max(PER_THREAD);
+    let said = std::thread::scope(|scope| {
+        let facts = &facts;
+        let mut parts = paths.chunks(part).enumerate();
+        let first = parts.next();
+        let others: Vec<_> = parts
+            .map(|(at, paths)| {
+                let work = move || facts(at * part, paths);
+                (work, std::thread::Builder::new().spawn_scoped(scope, work))
+            })
+            .collect();
+        let mut said = first.map_or(Some(Vec::new()), |(_, paths)| facts(0, paths))?;
+        for (work, thread) in others {
+            said.extend(match thread {
+                Ok(thread) => thread.join().ok()??,
+                Err(_) => work()?,
+            });
+        }
+        Some(said)
+    })?;
+    Some(sealed(package, &said))
+}
+
+/// The hash of what is `said` of `package`'s files.
+fn sealed(package: &VerifiedPackage, said: &[u8]) -> String {
+    let mut hash = Sha256::new();
+    hash.update(package.sha256.as_bytes());
+    hash.update(said);
+    let hash = hash.finalize();
+    hash.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// What the disk says of a whole directory, in one call for many entries.
+#[cfg(target_vendor = "apple")]
+mod listing {
+    use std::{
+        ffi::OsStr,
+        fs::File,
+        os::{
+            fd::AsRawFd as _,
+            unix::{ffi::OsStrExt as _, fs::OpenOptionsExt as _},
+        },
+        path::Path,
+    };
+
+    /// An entry is its length, the attributes it has, then each as asked for:
+    /// where its name is, its type, the times it was written and changed, its
+    /// number, and for a file its length.
+    const NAME: usize = 24;
+    const TYPE: usize = NAME + 8;
+    const FACTS: usize = TYPE + 4;
+    const END: usize = FACTS + 16 + 16 + 8;
+    const COMMON: u32 = libc::ATTR_CMN_NAME
+        | libc::ATTR_CMN_OBJTYPE
+        | libc::ATTR_CMN_MODTIME
+        | libc::ATTR_CMN_CHGTIME
+        | libc::ATTR_CMN_FILEID;
+    /// `VREG` and `VDIR` of `sys/vnode.h`.
+    const FILE: u32 = 1;
+    const DIRECTORY: u32 = 2;
+
+    /// The name and facts of everything under `root`, in an order of its own.
+    /// `None` when there is a link or the disk cannot say.
+    pub(super) fn of(root: &Path) -> Option<Vec<u8>> {
+        let mut said = Vec::new();
+        let mut buffer = vec![0u64; 16 * 1024];
+        let mut pending = vec![root.to_owned()];
+        while let Some(dir) = pending.pop() {
+            let mut entries = read(&dir, &mut buffer)?;
+            entries.sort_unstable();
+            said.extend((entries.len() as u64).to_le_bytes());
+            for (name, kind, facts) in entries {
+                said.extend((name.len() as u64).to_le_bytes());
+                said.extend(&name);
+                said.push(kind as u8);
+                match kind {
+                    FILE => said.extend(facts),
+                    DIRECTORY => pending.push(dir.join(OsStr::from_bytes(&name))),
+                    _ => return None,
+                }
+            }
+        }
+        Some(said)
+    }
+
+    /// The name, type and facts of an entry.
+    type Entry = (Vec<u8>, u32, Vec<u8>);
+
+    /// Each entry of `dir`.
+    fn read(dir: &Path, buffer: &mut [u64]) -> Option<Vec<Entry>> {
+        let dir = File::options()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(dir)
+            .ok()?;
+        let mut asked = libc::attrlist {
+            bitmapcount: libc::ATTR_BIT_MAP_COUNT,
+            reserved: 0,
+            commonattr: libc::ATTR_CMN_RETURNED_ATTRS | COMMON,
+            volattr: 0,
+            dirattr: 0,
+            fileattr: libc::ATTR_FILE_DATALENGTH,
+            forkattr: 0,
+        };
+        let mut entries = Vec::new();
+        loop {
+            // SAFETY: `buffer` is as long as said and aligned for its fields,
+            // and `asked` outlives the call.
+            let count = unsafe {
+                libc::getattrlistbulk(
+                    dir.as_raw_fd(),
+                    (&raw mut asked).cast(),
+                    buffer.as_mut_ptr().cast(),
+                    size_of_val(buffer),
+                    0,
+                )
+            };
+            if count == 0 {
+                return Some(entries);
+            }
+            // SAFETY: any bytes of a `u64` slice are bytes.
+            let mut rest: &[u8] =
+                unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast(), size_of_val(buffer)) };
+            for _ in 0..usize::try_from(count).ok()? {
+                let (entry, next) = rest.split_at_checked(number(rest, 0)? as usize)?;
+                entries.push(parse(entry)?);
+                rest = next;
+            }
+        }
+    }
+
+    fn parse(entry: &[u8]) -> Option<Entry> {
+        // An error is said in the place of what is missing.
+        if number(entry, 4)? & COMMON != COMMON {
+            return None;
+        }
+        let kind = number(entry, TYPE)?;
+        let file = kind == FILE;
+        if file && number(entry, 16)? & libc::ATTR_FILE_DATALENGTH == 0 {
+            return None;
+        }
+        let at = NAME.checked_add(number(entry, NAME)? as usize)?;
+        let name = entry.get(at..)?.get(..number(entry, NAME + 4)? as usize)?;
+        let name = name.strip_suffix(&[0]).unwrap_or(name);
+        let facts = entry.get(FACTS..if file { END + 8 } else { END })?;
+        Some((name.to_vec(), kind, facts.to_vec()))
+    }
+
+    fn number(bytes: &[u8], at: usize) -> Option<u32> {
+        let bytes = bytes.get(at..)?.first_chunk()?;
+        Some(u32::from_ne_bytes(*bytes))
+    }
+}
+
+/// What a write to a file changes, and what tells it from another in its
+/// place. The time of its last change of any kind cannot be set back.
+#[cfg(unix)]
+fn facts(meta: &fs::Metadata) -> [u64; 6] {
+    use std::os::unix::fs::MetadataExt as _;
+    [
+        meta.len(),
+        meta.ino(),
+        meta.mtime() as u64,
+        meta.mtime_nsec() as u64,
+        meta.ctime() as u64,
+        meta.ctime_nsec() as u64,
+    ]
+}
+
+/// What a write to a file changes, and what tells it from another in its
+/// place.
+#[cfg(not(unix))]
+fn facts(meta: &fs::Metadata) -> [u64; 3] {
+    let time = |time: io::Result<std::time::SystemTime>| {
+        time.ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |time| time.as_nanos() as u64)
+    };
+    [meta.len(), time(meta.modified()), time(meta.created())]
 }
 
 /// The files under `root` with the data `package` has for each, or `None`
@@ -141,7 +393,11 @@ pub(crate) fn write(dir: &Path, package: &VerifiedPackage) -> Result<(), String>
     prune(&assets, |path, at| {
         names.contains(path) || id(at).is_ok_and(|id| written.contains(&id))
     })?;
-    replace(dir, &done, b"")
+    // Without one the files are read at the next use.
+    let stamp = files(&assets)
+        .and_then(|_| stamp(&assets, package))
+        .unwrap_or_default();
+    replace(dir, &done, stamp.as_bytes())
 }
 
 /// Removes a link in the place of directory `dir`, which NSH makes itself.
@@ -178,13 +434,15 @@ fn id(path: &Path) -> io::Result<PathBuf> {
 
 /// The files under `dir`, by their path relative to it (with `/`). `None`
 /// when there is a link or whatever else is neither a file nor a directory,
-/// or something that cannot be read.
+/// something that cannot be read, or an empty directory: no package has one.
 fn files(dir: &Path) -> Option<Vec<String>> {
     let mut files = Vec::new();
     let mut pending = vec![(dir.to_owned(), String::new())];
     while let Some((dir, prefix)) = pending.pop() {
+        let mut empty = !prefix.is_empty();
         for entry in fs::read_dir(dir).ok()? {
             let entry = entry.ok()?;
+            empty = false;
             let kind = entry.file_type().ok()?;
             let path = prefix.clone() + entry.file_name().to_str()?;
             if kind.is_dir() {
@@ -194,6 +452,9 @@ fn files(dir: &Path) -> Option<Vec<String>> {
             } else {
                 return None;
             }
+        }
+        if empty {
+            return None;
         }
     }
     Some(files)
