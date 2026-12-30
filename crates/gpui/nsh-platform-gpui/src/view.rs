@@ -450,6 +450,9 @@ impl ViewState {
 /// Called when a view of the tree changed: the root's surface draws again.
 pub(crate) type Invalidate = Rc<dyn Fn()>;
 
+/// One built-in bar off its edge in [`Node::scrolls`].
+const BAR_OFF: u64 = 1 << 32;
+
 struct Node {
     state: RefCell<ViewState>,
     parent: RefCell<Weak<Node>>,
@@ -458,7 +461,9 @@ struct Node {
     invalidate: RefCell<Option<Invalidate>>,
     /// Scroll views in this subtree, including this view. Nested bars
     /// follow a parent that scrolled without walking the other children.
-    scrolls: Cell<u32>,
+    /// In the upper half ([`BAR_OFF`]) those whose built-in bar is off its
+    /// edge.
+    scrolls: Cell<u64>,
 }
 
 impl Node {
@@ -503,9 +508,9 @@ pub(crate) struct Placed {
 impl Placed {
     /// Whether every bar in `view`, just placed `from` one frame `to` another,
     /// stays at the edge of its scroll view: it is there, and that side of
-    /// `view` is in sight, or nothing of `view` is. Also true for a row that
-    /// only goes on along the scroll view it is in: its bars are placed as
-    /// that scrolls.
+    /// `view` is in sight, or nothing of `view` is. A row that only goes on
+    /// along the scroll view it is in needs only the first: its bars are
+    /// placed as that scrolls.
     #[inline]
     pub(crate) fn keeps_bars(
         &mut self,
@@ -524,7 +529,8 @@ impl Placed {
                 from.origin.x == to.origin.x
             }
         }) {
-            return true;
+            // One that is off would be left hanging over the content.
+            return view.0.scrolls.get() < BAR_OFF;
         }
         self.has_bars_at_edge(view, to)
     }
@@ -588,7 +594,7 @@ impl NshView {
             parent: RefCell::new(Weak::new()),
             children: RefCell::new(Vec::new()),
             invalidate: RefCell::new(None),
-            scrolls: Cell::new(u32::from(kind == ViewKind::Scroll)),
+            scrolls: Cell::new(u64::from(kind == ViewKind::Scroll)),
         }))
     }
 
@@ -853,7 +859,7 @@ impl NshView {
             .unwrap_or(children.len());
         children.insert(at, self.clone());
         drop(children);
-        parent.scrolls_changed(self.scroll_count(), true);
+        parent.scrolls_changed(self.0.scrolls.get(), true);
     }
 
     /// Takes this view out of its parent.
@@ -863,7 +869,7 @@ impl NshView {
         if let Some(parent) = parent {
             parent.children.borrow_mut().retain(|c| c != self);
             let parent = NshView(parent);
-            parent.scrolls_changed(self.scroll_count(), false);
+            parent.scrolls_changed(self.0.scrolls.get(), false);
         }
     }
 
@@ -880,10 +886,10 @@ impl NshView {
             return;
         }
         let mut removed = FxHashSet::with_capacity_and_hasher(children.len(), Default::default());
-        let mut removed_scrolls = 0u32;
+        let mut removed_scrolls = 0u64;
         for child in children {
             if child.parent_view().as_ref() == Some(self) && removed.insert(child.ptr_id()) {
-                removed_scrolls += child.scroll_count();
+                removed_scrolls += child.0.scrolls.get();
                 child.0.parent.replace(Weak::new());
             }
         }
@@ -903,15 +909,23 @@ impl NshView {
         bump_a11y_epoch();
         self.0.parent.replace(Weak::new());
         self.0.children.borrow_mut().clear();
+        if let Some(s) = &mut self.0.state.borrow_mut().scroll {
+            s.bar_shift = Default::default();
+        }
         self.0
             .scrolls
-            .set(u32::from(self.kind() == ViewKind::Scroll));
+            .set(u64::from(self.kind() == ViewKind::Scroll));
     }
 
-    /// [`NshView::changed`] as views with `count` scroll views in them come
-    /// into this view (`attached`) or leave it: every view up to the root
-    /// counts them.
-    fn scrolls_changed(&self, count: u32, attached: bool) {
+    /// The built-in bar of this scroll view goes off its edge, or back.
+    pub(crate) fn bar_goes_off(&self, off: bool) {
+        self.scrolls_changed(BAR_OFF, off);
+    }
+
+    /// [`NshView::changed`] as views with `count` scroll views in them
+    /// ([`Node::scrolls`]) come into this view (`attached`) or leave it: every
+    /// view up to the root counts them.
+    fn scrolls_changed(&self, count: u64, attached: bool) {
         if count == 0 {
             return self.changed();
         }
@@ -935,8 +949,9 @@ impl NshView {
     }
 
     /// Scroll views in this subtree, including this view.
+    #[inline]
     pub(crate) fn scroll_count(&self) -> u32 {
-        self.0.scrolls.get()
+        self.0.scrolls.get() as u32
     }
 
     /// Hosts `item` at `rect` (or moves it there).
@@ -1227,6 +1242,28 @@ mod tests {
         assert_eq!(branch.scroll_count(), 0);
         inner.clear_detached_links();
         assert_eq!(inner.scroll_count(), 1);
+    }
+
+    #[test]
+    fn bars_off_their_edge_are_counted_up_to_the_root() {
+        let new = NshView::new;
+        let [root, other] = [0, 1].map(|id| new(id, ViewKind::View));
+        let [a, b] = [2, 3].map(|id| new(id, ViewKind::Scroll));
+        let off = |v: &NshView| v.0.scrolls.get() / BAR_OFF;
+        other.insert_before(&root, None);
+        a.insert_before(&root, None);
+        b.bar_goes_off(true);
+        b.insert_before(&other, None);
+        a.bar_goes_off(true);
+        assert_eq!([&root, &other, &a, &b].map(off), [2, 1, 1, 1]);
+        assert_eq!(root.scroll_count(), 2, "counted apart");
+        b.insert_before(&a, None);
+        assert_eq!([&root, &other, &a].map(off), [2, 0, 2]);
+        b.bar_goes_off(false);
+        assert_eq!([&root, &a, &b].map(off), [1, 1, 0]);
+        b.insert_before(&root, None);
+        root.unparent_children(&[a, b]);
+        assert_eq!((off(&root), root.scroll_count()), (0, 0));
     }
 
     #[test]

@@ -221,9 +221,13 @@ fn pin_sticky(surface: &Surface, view: &NshView) {
         }
         if s.sticky.iter().any(|c| c.pinned) {
             drop(state);
-            let shift = bar_shift(view).map_or(Point::default(), |(shift, _)| shift);
+            let (shift, placed) = bar_shift(view).unwrap_or_default();
             if let Some(s) = view.state_mut().scroll.as_mut() {
                 s.bar_shift = shift;
+            }
+            let off = shift != Point::default();
+            if off != (placed != Point::default()) {
+                view.bar_goes_off(off);
             }
             shift
         } else {
@@ -1786,9 +1790,15 @@ mod tests {
     }
 
     /// However the rows of a column, the column and what clips it move in one
-    /// batch, no bar is left where a look at each would not put it.
+    /// batch, no bar is left where a look at each would not put it. Where the
+    /// column is a list, one may be at the edge of its scroll view still.
     #[test]
     fn built_in_bars_are_never_off_after_a_batch() {
+        built_in_bars_after_batches(ViewKind::View);
+        built_in_bars_after_batches(ViewKind::Scroll);
+    }
+
+    fn built_in_bars_after_batches(column: ViewKind) {
         use nsh_core::{MountItem, ROOT_ID, StickyCell, Transform, TransformKind, ViewStyle};
 
         let surface = Surface::new(Default::default());
@@ -1808,7 +1818,7 @@ mod tests {
         let mut items = Vec::new();
         // View 2 around column 4 around rows 10, 20, ..., each with a scroll
         // view and its bar.
-        let mut views = vec![(2, ViewKind::View, ROOT_ID), (4, ViewKind::View, 2)];
+        let mut views = vec![(2, ViewKind::View, ROOT_ID), (4, column, 2)];
         for row in (10..70).step_by(10) {
             views.push((row, ViewKind::View, 4));
             views.push((row + 2, ViewKind::Scroll, row));
@@ -1860,7 +1870,8 @@ mod tests {
                     _ => (row, 200.0, 50.0),
                 };
                 if pick(12) > 0 {
-                    items.push(frame(id, at(pick(16)), at(pick(12)), w, h));
+                    let x = if pick(2) == 0 { 0.0 } else { at(pick(16)) };
+                    items.push(frame(id, x, at(pick(12)), w, h));
                     continue;
                 }
                 let mut transform = Transform::IDENTITY;
@@ -1884,13 +1895,14 @@ mod tests {
             for row in (10..70).step_by(10) {
                 let view = surface.view(row + 2).unwrap();
                 let (to, at) = bar_shift(&view).unwrap();
-                assert_eq!(to, at, "row {row} after batch {round}");
+                let waits = column == ViewKind::Scroll && at == Point::default();
+                assert!(to == at || waits, "row {row} after batch {round}");
             }
         }
     }
 
-    /// Rows that go on along their list are left to its next scroll, but not
-    /// what moves within one that clips.
+    /// Rows that go on along their list are left to its next scroll while
+    /// their bars are at the edge, but not what moves within one that clips.
     #[test]
     fn a_built_in_bar_follows_its_view_in_a_row_that_clips() {
         use nsh_core::{MountItem, ROOT_ID, StickyCell, ViewStyle};
@@ -1953,10 +1965,17 @@ mod tests {
         assert_eq!(shift(), (0.0, -100.0), "cut by its row");
         batch(&[frame(6, -50.0, 200.0)]);
         assert_eq!(shift(), (0.0, -50.0), "moved in its row");
-        // The row goes on along the list, which then moves in full sight.
+        // The row goes on along the list: a bar that is off its edge follows,
+        // one at it waits until the list scrolls or moves.
         batch(&[frame(4, 250.0, 100.0)]);
-        assert_eq!(shift(), (0.0, -50.0), "until the list scrolls or moves");
+        assert_eq!(shift(), (0.0, -100.0), "cut by the list");
+        batch(&[frame(6, -100.0, 200.0), frame(4, 200.0, 100.0)]);
+        assert_eq!(shift(), (0.0, 0.0), "back at its edge");
+        batch(&[frame(4, 250.0, 100.0)]);
+        assert_eq!(shift(), (0.0, 0.0), "until the list scrolls or moves");
         batch(&[frame(2, 5.0, 300.0)]);
-        assert_eq!(shift(), (0.0, -100.0), "the list moved");
+        assert_eq!(shift(), (0.0, -50.0), "the list moved");
+        batch(&[frame(4, 100.0, 100.0)]);
+        assert_eq!(shift(), (0.0, 0.0), "what was above the row is gone");
     }
 }
