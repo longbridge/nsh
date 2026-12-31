@@ -1401,9 +1401,11 @@ pub(crate) fn config(surface: &Rc<Surface>, view: &NshView, config: &InputConfig
         gtk::TextDirection::Ltr
     };
     let xalign = xalign(config.align, config.rtl);
-    let pango_lang = config
+    let language = config
         .locale
         .map(|locale| gtk::pango::Language::from_string(locale.as_str()));
+    // GTK does not draw a text again for a new language of its Pango context.
+    let translated = input.config.borrow().locale != config.locale;
     let (purpose, hints) = purpose(config);
     match &editor {
         Editor::Line(t, _) => {
@@ -1414,7 +1416,10 @@ pub(crate) fn config(surface: &Rc<Surface>, view: &NshView, config: &InputConfig
             t.set_input_purpose(purpose);
             t.set_input_hints(hints);
             t.set_direction(direction);
-            t.pango_context().set_language(pango_lang.as_ref());
+            t.pango_context().set_language(language.as_ref());
+            if translated {
+                t.queue_resize();
+            }
         }
         Editor::Area { scroller, view } => {
             // A built-in bar of the app's takes the indicator's place.
@@ -1435,10 +1440,16 @@ pub(crate) fn config(surface: &Rc<Surface>, view: &NshView, config: &InputConfig
             view.set_input_purpose(purpose);
             view.set_input_hints(hints);
             view.set_direction(direction);
-            // GTK 4's GtkTextView builds private LTR/RTL Pango contexts and
-            // GtkTextLayout's add_text_attrs() does not forward GtkTextTag's
-            // language property to Pango for committed body runs, so only
-            // single-line GtkText and the placeholder GtkLabel shape by locale.
+            // A text view lays its lines out in contexts of its own, and
+            // does not pass on the language of a tag.
+            for context in [view.pango_context(), view.ltr_context(), view.rtl_context()] {
+                context.set_language(language.as_ref());
+            }
+            if translated {
+                // Setting the tabs, also the same ones, drops the lines laid
+                // out.
+                view.set_property("tabs", view.tabs());
+            }
         }
     }
     if let Editor::Area { view, .. } = &editor {
@@ -1448,7 +1459,10 @@ pub(crate) fn config(surface: &Rc<Surface>, view: &NshView, config: &InputConfig
     label.set_label(&crate::text::sanitize_nul(&config.placeholder));
     label.set_xalign(xalign);
     label.set_direction(direction);
-    label.pango_context().set_language(pango_lang.as_ref());
+    label.pango_context().set_language(language.as_ref());
+    if translated {
+        label.queue_resize();
+    }
     if config.multiline {
         label.set_yalign(0.0);
         label.set_wrap(true);
@@ -1705,7 +1719,12 @@ pub(crate) fn allocate(input: &InputState, widget: &gtk::Widget, allocate: impl 
 /// either kind of line.
 struct LineBoxes {
     /// The text view and what the boxes were measured for.
-    measured: Option<(gtk::TextView, gtk::pango::FontDescription, f32)>,
+    measured: Option<(
+        gtk::TextView,
+        gtk::pango::FontDescription,
+        f32,
+        Option<gtk::pango::Language>,
+    )>,
     /// The font as [`LineBoxes::natural_boxes`] looks for fonts with it.
     attrs: Option<gtk::pango::AttrList>,
     /// The height of a line that pixels do not make: one without a
@@ -1747,7 +1766,9 @@ impl LineBoxes {
     fn configure(&mut self, view: &gtk::TextView, style: &ResolvedTextStyle) {
         let font = crate::text::main_font_description(style);
         let height = style.line_height.0;
-        let measured = (view.clone(), font, height);
+        // The fallback fonts go by the language.
+        let language = view.pango_context().language();
+        let measured = (view.clone(), font, height, language);
         if self.measured.as_ref() == Some(&measured) {
             return;
         }
@@ -4851,94 +4872,98 @@ mod tests {
         });
     }
 
+    /// The app's language decides which glyphs Chinese, Japanese and Korean
+    /// characters have. Changed while an input is shown, its text and its
+    /// placeholder are drawn again.
     #[test]
-    fn single_line_input_and_placeholder_follow_pango_language() {
-        use nsh_core::{MountItem, ROOT_ID, ViewKind};
+    fn an_input_follows_the_language_of_the_app() {
+        use std::time::{Duration, Instant};
 
-        use crate::gtk_test::{apply, frame, run, surface, view};
+        use nsh_core::{MountItem, ROOT_ID, ViewKind, platform::Locale};
+
+        use crate::gtk_test::{apply, frame, run, show, surface, view, wait_until};
 
         run(|| {
-            let surface = surface();
-            let zh = nsh_core::platform::Locale::parse("zh-CN").unwrap();
-            let ja = nsh_core::platform::Locale::parse("ja").unwrap();
-            let mut cfg = InputConfig {
-                multiline: false,
-                placeholder: "直骨海".into(),
-                locale: Some(zh),
-                ..Default::default()
-            };
-            apply(
-                &surface,
-                &[
-                    MountItem::Create {
-                        id: 2,
-                        kind: ViewKind::Input,
-                    },
-                    MountItem::Insert {
-                        parent: ROOT_ID,
-                        child: 2,
-                        before: None,
-                    },
-                    MountItem::Frame {
-                        id: 2,
-                        frame: frame(0.0, 0.0, 160.0, 32.0),
-                    },
-                    MountItem::Input {
-                        id: 2,
-                        config: Box::new(cfg.clone()),
-                    },
-                ],
-            );
-            let field = view(&surface, 2);
-            let input = field.state().input.clone().expect("input state");
-            let Editor::Line(text, _) = input.editor.borrow().clone() else {
-                panic!("expected single-line GtkText");
-            };
-            assert_eq!(
-                text.pango_context()
-                    .language()
-                    .map(|l| l.to_string())
-                    .as_deref(),
-                Some("zh-cn")
-            );
-            assert_eq!(
-                input
-                    .placeholder
-                    .pango_context()
-                    .language()
-                    .map(|l| l.to_string())
-                    .as_deref(),
-                Some("zh-cn")
-            );
-
-            cfg.locale = Some(ja);
-            config(&surface, &field, &cfg);
-            assert_eq!(
-                text.pango_context()
-                    .language()
-                    .map(|l| l.to_string())
-                    .as_deref(),
-                Some("ja")
-            );
-            assert_eq!(
-                input
-                    .placeholder
-                    .pango_context()
-                    .language()
-                    .map(|l| l.to_string())
-                    .as_deref(),
-                Some("ja")
-            );
-
-            cfg.locale = None;
-            config(&surface, &field, &cfg);
-            assert_ne!(
-                text.pango_context()
-                    .language()
-                    .map(|l| l.to_string())
-                    .as_deref(),
-                Some("ja")
-            );
+            for multiline in [false, true] {
+                let surface = surface();
+                let input = |language| MountItem::Input {
+                    id: 2,
+                    config: Box::new(InputConfig {
+                        multiline,
+                        placeholder: "直骨海".into(),
+                        locale: Some(Locale::parse(language).unwrap()),
+                        ..Default::default()
+                    }),
+                };
+                apply(
+                    &surface,
+                    &[
+                        MountItem::Create {
+                            id: 2,
+                            kind: ViewKind::Input,
+                        },
+                        MountItem::Insert {
+                            parent: ROOT_ID,
+                            child: 2,
+                            before: None,
+                        },
+                        MountItem::Frame {
+                            id: 2,
+                            frame: frame(0.0, 0.0, 160.0, 32.0),
+                        },
+                        input("en"),
+                    ],
+                );
+                let window = show(&surface);
+                let state = view(&surface, 2).state().input.clone().unwrap();
+                let editor = state.editor.borrow().clone();
+                let (text, contexts) = match &editor {
+                    Editor::Line(text, _) => (
+                        text.clone().upcast::<gtk::Widget>(),
+                        vec![text.pango_context()],
+                    ),
+                    Editor::Area { view, .. } => (
+                        view.clone().upcast(),
+                        vec![view.ltr_context(), view.rtl_context()],
+                    ),
+                };
+                let label = state.placeholder.clone();
+                for (typed, shown, contexts, language) in [
+                    (
+                        "",
+                        label.clone().upcast(),
+                        vec![label.pango_context()],
+                        "zh-cn",
+                    ),
+                    ("直骨海", text, contexts, "ja"),
+                ] {
+                    editor.set_text(typed);
+                    assert!(wait_until(|| shown.is_mapped() && shown.width() > 0));
+                    let drawn = Rc::new(Cell::new(false));
+                    let paintable = gtk::WidgetPaintable::new(Some(&shown));
+                    paintable.connect_invalidate_contents({
+                        let drawn = drawn.clone();
+                        move |_| drawn.set(true)
+                    });
+                    // Until nothing else is left to draw.
+                    let mut last = Instant::now();
+                    assert!(wait_until(|| {
+                        if drawn.replace(false) {
+                            last = Instant::now();
+                        }
+                        last.elapsed() > Duration::from_millis(100)
+                    }));
+                    apply(&surface, &[input(language)]);
+                    for context in contexts {
+                        assert_eq!(context.language().unwrap().to_string(), language);
+                    }
+                    assert!(
+                        wait_until(|| drawn.get()),
+                        "not drawn again (multiline={multiline}, typed={typed:?})"
+                    );
+                }
+                window.destroy();
+            }
         });
     }
 
