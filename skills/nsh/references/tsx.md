@@ -385,7 +385,7 @@ const dark = () => colorScheme() === "dark";
 `backdropFilter` supplies the fallback, and where nothing blurs the fill is opaque.
 
 - **The color is the tint.** A `backgroundColor` is drawn over the glass and turns it flat grey: keep it transparent.
-  A tint above about 0.8 is a flat fill again.
+  A tint above about 0.8 is a flat fill again; only a small main action takes 0.88, to stay black on white.
 - **The edge is yours.** On a white page the material shows none: one hairline and one soft shadow, no border. In dark
   mode the light line is an `inset`.
 - **`"regular"` under text.** `"clear"` turns opaque dark grey on macOS with Reduce Transparency, in light mode too.

@@ -1724,12 +1724,12 @@ export function floatingGlass(radius: number, dark: boolean, on = material): Vie
 
 /** A round main action on glass (a composer's send): black glass, white in dark. Its icon is in the page's color. */
 export function glassMainAction(dark: boolean, disabled = false, on = material): ViewStyle {
-  const color = dark ? "230, 237, 243" : "24, 26, 31";
+  const color = dark ? "255, 255, 255" : "0, 0, 0";
   if (on !== "liquid") return { backgroundColor: `rgb(${color})` };
   return {
     backgroundColor: "transparent",
     glassEffect: disabled ? "regular" : "regular interactive",
-    glassTintColor: `rgba(${color}, 0.80)`,
+    glassTintColor: `rgba(${color}, 0.88)`,
   };
 }
 ```
@@ -1805,10 +1805,12 @@ Small calibration mistakes are what make Liquid Glass look either muddy or unrea
   | A quiet button | 0.56 of white | 0.08 of white |
   | A colored button with a label in that color (Merge in green) | 0.20 | 0.26 |
   | A colored pill with a white label (unread messages) | 0.78 | 0.72 |
-  | A black (in dark, white) main action | 0.80 | 0.80 |
+  | A main action, pure black (in dark, white) | 0.88 | 0.88 |
 
-  Below these, dark glass lets the text behind compete with a placeholder. Above about 0.8, any glass is a flat fill
-  again, and over a white page light glass already is from about 0.55, which suits a quiet button and not a menu.
+  Below these, dark glass lets the text behind compete with a placeholder. Above about 0.8, a surface's
+  glass is a flat fill again, and over a white page light glass already is from about 0.55, which suits a quiet button
+  and not a menu. Only a small main action goes higher: at 0.80 the white surface behind turns its black into dark grey,
+  while at 0.88 it is black and the material's rim still shows.
 - **Use `"regular"` under text, not `"clear"`.** With Reduce Transparency on, macOS draws `"clear"` as an opaque dark grey,
   in light mode too, which leaves dark text on grey; `"regular"` turns into a plain light or dark fill. Keep `"clear"` for
   iOS pills over photos and video.
@@ -1859,8 +1861,8 @@ Glass that looked right is easily lost again: a later change adds a fill for con
 - **Over the content it will float on**: text lines and an image passing behind, light and dark, at rest and while typing,
   pressed and disabled, with Reduce Transparency on.
 - **Hold the rule in a test.** Export the styles of the glass surfaces for each material, and check that `liquid` has a
-  transparent `backgroundColor` and a tint of at most 0.8, that `blur` has a `backdropFilter` and a fill of at most 0.8,
-  and that a menu keeps its hairline and its shadow, in both appearances.
+  transparent `backgroundColor` and a tint of at most 0.8 (a main action 0.9), that `blur` has a
+  `backdropFilter` and a fill of at most 0.8, and that a menu keeps its hairline and its shadow, in both appearances.
 
 ### macOS window geometry, settings, and controls
 
@@ -2077,9 +2079,8 @@ report each group as passed or as what was fixed. A group not checked is not pas
 **Liquid Glass and translucent surfaces** (when the app uses glass or window materials)
 - [ ] Window `transparent` (macOS) / `backdrop` (Windows) is configured at creation; no opaque fill or default
   `NavPage` `contentBackground` sits between the material and content.
-- [ ] Every glass surface has a transparent `backgroundColor`: its color is `glassTintColor`, at most 0.8 (an iOS sheet's
-  own glass takes a wash instead). No glass or
-  material is as large as the window or a pane, unless the desktop must show and its scrolling was measured.
+- [ ] Every glass surface has a transparent `backgroundColor`: its color is `glassTintColor`, at most 0.8, a main
+  action's 0.9 (an iOS sheet's own glass takes a wash instead). No glass or material is as large as the window or a pane, unless the desktop must show and its scrolling was measured.
 - [ ] Glass is single-layer per region, but for a surface's one main action; interactive glass (`"regular interactive"`)
   is on the pressable view, with no fill, solid border or heavy shadow, and plain `"regular"` while disabled.
 - [ ] A floating surface shows its edge over a white page: a hairline and one soft shadow, the light line an `inset` in

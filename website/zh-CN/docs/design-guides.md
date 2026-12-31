@@ -1216,12 +1216,12 @@ export function floatingGlass(radius: number, dark: boolean, on = material): Vie
 
 /** 玻璃上的圆形主操作（输入框的发送）：黑色玻璃，深色模式下为白色，图标用页面底色。 */
 export function glassMainAction(dark: boolean, disabled = false, on = material): ViewStyle {
-  const color = dark ? "230, 237, 243" : "24, 26, 31";
+  const color = dark ? "255, 255, 255" : "0, 0, 0";
   if (on !== "liquid") return { backgroundColor: `rgb(${color})` };
   return {
     backgroundColor: "transparent",
     glassEffect: disabled ? "regular" : "regular interactive",
-    glassTintColor: `rgba(${color}, 0.80)`,
+    glassTintColor: `rgba(${color}, 0.88)`,
   };
 }
 ```
@@ -1282,9 +1282,9 @@ fn interactive_glass_pill<E: Styled>(el: E, liquid: bool, tint: AdaptiveColor, f
   | 次要按钮 | 白色 0.56 | 白色 0.08 |
   | 文字与着色同色的彩色按钮（绿色的 Merge） | 0.20 | 0.26 |
   | 白字彩色胶囊（未读消息） | 0.78 | 0.72 |
-  | 黑色主操作（深色模式下为白色） | 0.80 | 0.80 |
+  | 纯黑主操作（深色模式下为纯白） | 0.88 | 0.88 |
 
-  低于这些值，深色玻璃背后的文字会干扰占位文字。超过约 0.8，任何玻璃都会变回一块平色；浅色玻璃在白色页面上，约 0.55 起就已经是这样：次要按钮可以，菜单不行。
+  低于这些值，深色玻璃背后的文字会干扰占位文字。超过约 0.8，表面的玻璃会变回一块平色；浅色玻璃在白色页面上，约 0.55 起就已经是这样：次要按钮可以，菜单不行。只有小块的主操作可以更高：0.80 时背后的白色表面会把黑色冲成深灰，0.88 时是黑色，材质的高光边也还在。
 - **文字下面用 `"regular"`，不用 `"clear"`。** 开启「降低透明度」后，macOS 会把 `"clear"` 画成不透明的深灰，浅色模式下也是，深色文字就落在灰底上；`"regular"` 则变成普通的浅色或深色填充。`"clear"` 只留给 iOS 上浮在照片和视频上的胶囊。
 - **给玻璃表面画自己的边。** 在白色页面上材质没有可见的边，macOS 弹出层的窗口也没有阴影，菜单会平得像一块灰片。画一条 0.5 px 细边和一层柔和阴影（`0 6px 20px`，浅色约 0.10，深色约 0.42）。深色模式的浅色边线用 `inset`：画在外侧会被玻璃折射成菜单内部的亮斑。
 - **让 iOS sheet 露出自带的玻璃。** 从 iOS 26 起，未到全高的 sheet 本身就是 Liquid Glass，不透明的弹层底色会把它盖住。在上面铺一层弹层底色的 wash（浅色约 0.5，深色约 0.6），到全高时恢复不透明；小号标签换用更强的弱化色，它们在玻璃上会损失约四分之一的对比度。
@@ -1301,7 +1301,7 @@ fn interactive_glass_pill<E: Styled>(el: E, liquid: bool, tint: AdaptiveColor, f
 
 - **在真正绘制玻璃的地方看。** 无界面测试不画材质，iOS 模拟器里的 `app.screenshot` 不含模糊，锁屏的 Mac 会把它画成平灰。在模拟器里让画面停住，用 `xcrun simctl io booted screenshot glass.png` 截图；在 macOS 上看正在使用的窗口。
 - **放在它实际会浮在的内容上看**：背后有文字行和图片经过，浅色与深色、静止与打字、按下与禁用，以及开启「降低透明度」。
-- **把规则写进测试。** 导出每种材质下玻璃表面的样式，在两种外观下检查：`liquid` 的 `backgroundColor` 是透明的，着色不超过 0.8；`blur` 有 `backdropFilter`，填充不超过 0.8；菜单保留细边和阴影。
+- **把规则写进测试。** 导出每种材质下玻璃表面的样式，在两种外观下检查：`liquid` 的 `backgroundColor` 是透明的，着色不超过 0.8（主操作 0.9）；`blur` 有 `backdropFilter`，填充不超过 0.8；菜单保留细边和阴影。
 
 ### macOS 风格的窗口几何、设置页与控件细节
 
@@ -1437,7 +1437,7 @@ AI 输出只有在人能够解释 hierarchy、density、component choice 与所�
 
 **Liquid Glass 与半透明表面**（应用使用玻璃或窗口材质时）
 - [ ] 窗口的 `transparent`（macOS）/ `backdrop`（Windows）在创建时即配置好；材质与内容之间没有多余的不透明填充或默认的 `NavPage` `contentBackground`。
-- [ ] 每个玻璃表面的 `backgroundColor` 都是透明的，颜色放在 `glassTintColor` 里且不超过 0.8（iOS sheet 自带的玻璃改用 wash）。没有和窗口或面板一样大的玻璃或材质，除非必须透出桌面并且测过滚动。
+- [ ] 每个玻璃表面的 `backgroundColor` 都是透明的，颜色放在 `glassTintColor` 里且不超过 0.8，主操作不超过 0.9（iOS sheet 自带的玻璃改用 wash）。没有和窗口或面板一样大的玻璃或材质，除非必须透出桌面并且测过滚动。
 - [ ] 每个区域仅单层玻璃，表面上唯一的主操作除外；交互玻璃（`"regular interactive"`）放在可点击的视图自身上，没有填充、实线边框或重投影，禁用时用普通的 `"regular"`。
 - [ ] 浮动表面在白色页面上看得出边缘：一条细边加一层柔和阴影，深色模式的浅色边线用 `inset`。文字落在 `"regular"` 上，开启「降低透明度」后仍可读。
 - [ ] 各平台回退均已核对：macOS 14–15 使用 `behindWindow` 的 `macos.backdrop`（macOS 26+ 留空），iOS 26+ 使用带着色的玻璃并在旧版 iOS 回退模糊，Windows 弹层保持接近不透明，Linux 与 Android 12 以下保持不透明。
