@@ -412,23 +412,37 @@ pub(crate) fn first_responder(view: &UIView) -> Option<Retained<UIView>> {
         .find_map(|child| first_responder(&child))
 }
 
+/// What is presented last over `window`'s app, if that is a modal.
+fn front_modal(window: &objc2_ui_kit::UIWindow) -> Option<Retained<ModalController>> {
+    let mut top = window.rootViewController()?;
+    while let Some(next) = top.presentedViewController() {
+        top = next;
+    }
+    top.downcast::<ModalController>().ok()
+}
+
 // During a focus handoff the scrub can reach the presenter. Consume it
 // only when the top modal actually blocks what is behind it (leaving
 // undimmed sheets at or below largestUndimmedDetent to let the page
 // behind handle escape).
 pub(crate) fn escape_modal(view: &UIView) -> bool {
-    let Some(mut top) = view.window().and_then(|window| window.rootViewController()) else {
-        return false;
-    };
-    while let Some(next) = top.presentedViewController() {
-        top = next;
-    }
-    let Some(modal) = top.downcast_ref::<ModalController>() else {
+    let Some(modal) = view.window().and_then(|window| front_modal(&window)) else {
         return false;
     };
     if !modal.blocks_behind() {
         return false;
     }
+    modal.cancel();
+    true
+}
+
+/// Closes the overlay open in the modal in front (a menu in a sheet) that
+/// hears the escape gesture before the modal; false without one.
+#[cfg(feature = "dev")]
+pub(crate) fn escape_overlay(window: &objc2_ui_kit::UIWindow) -> bool {
+    let Some(modal) = front_modal(window).filter(|modal| modal.ivars().hears_back.get()) else {
+        return false;
+    };
     modal.cancel();
     true
 }
