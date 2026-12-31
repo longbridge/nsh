@@ -26,6 +26,8 @@ struct HarnessProps {
     h12: bool,
     min: Option<TimeOfDay>,
     max: Option<TimeOfDay>,
+    /// The app takes no time before this one (it hears each).
+    from: Option<TimeOfDay>,
 }
 
 fn props() -> HarnessProps {
@@ -35,6 +37,7 @@ fn props() -> HarnessProps {
         h12: false,
         min: None,
         max: None,
+        from: None,
     }
 }
 
@@ -50,7 +53,10 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
     let start = TimeOfDay(NaiveTime::from_hms_opt(9, 30, 0).unwrap());
     let value = signal(start);
     let log = signal(Vec::<String>::new());
-    let controlled = props.controlled;
+    let (controlled, from) = (props.controlled, props.from);
+    let heard = signal(start);
+    let disabled = signal(false);
+    on_key("f7", move |_| disabled.set(true));
     let mut el = time_field()
         .accessibility_label("Start time")
         .min(props.min)
@@ -66,10 +72,12 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
             HourCycle::H23
         })
         .segment_class("focus:opacity-50")
+        .disabled(disabled)
         .render_segment(|s: &TimeFieldSegmentEntry| text(s.label.clone()))
         .on_change(move |t: &TimeOfDay| {
             log.update(|l| l.push(t.0.format("%H:%M:%S").to_string()));
-            if controlled {
+            heard.set(*t);
+            if controlled && from.is_none_or(|from| t.0 >= from.0) {
                 value.set(*t);
             }
         })
@@ -87,6 +95,20 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
                 .w(px(40.0))
                 .h(px(40.0))
                 .on_press(|| {}),
+        )
+        .child(
+            view()
+                .test_id("take")
+                .w(px(40.0))
+                .h(px(40.0))
+                .on_press(move || value.set(heard.get())),
+        )
+        .child(
+            view()
+                .test_id("midnight")
+                .w(px(40.0))
+                .h(px(40.0))
+                .on_press(move || value.set(at(0, 30).unwrap())),
         )
         .child(el)
         .child(text(move || {
@@ -420,6 +442,171 @@ fn twelve_hour_hour_steps_cross_noon_within_min_and_max() {
     see(&mut app, "11^");
     see(&mut app, "AM");
     assert_eq!(log(&app), "10:30:00 11:30:00 12:30:00 11:30:00");
+}
+
+#[test]
+fn a_step_the_app_refuses_leaves_its_time() {
+    let mut app = start(HarnessProps {
+        controlled: true,
+        from: at(9, 0),
+        ..props()
+    });
+    app.press("text:09").unwrap();
+    app.press_key("down").unwrap();
+    see(&mut app, "09^");
+    // The next step is one from the app's time, not from the refused one.
+    app.press("text:30").unwrap();
+    app.press_key("up").unwrap();
+    see(&mut app, "31^");
+    see(&mut app, "09");
+    see(&mut app, "Value: 09:31:00");
+    assert_eq!(log(&app), "08:30:00 09:31:00");
+}
+
+#[test]
+fn what_is_typed_before_a_step_is_refused_stays() {
+    let mut app = start(HarnessProps {
+        controlled: true,
+        from: at(9, 0),
+        ..props()
+    });
+    // 08:30 is refused, but what was typed since stays until it is left.
+    app.press("text:09").unwrap();
+    app.press_keys(&["down", "7"]).unwrap();
+    see(&mut app, "07");
+    see(&mut app, "30^");
+    app.press_key("tab").unwrap();
+    see(&mut app, "09");
+    assert_eq!(log(&app), "08:30:00 07:30:00");
+}
+
+#[test]
+fn a_digit_that_changes_nothing_counts_as_typed() {
+    let mut app = start(HarnessProps {
+        controlled: true,
+        from: at(8, 45),
+        ..props()
+    });
+    // 08:30 is refused, 08:45 is what the user goes on to.
+    app.press("text:09").unwrap();
+    app.press_keys(&["down", "8"]).unwrap();
+    see(&mut app, "30^");
+    app.press_key("4").unwrap();
+    app.press_key("5").unwrap();
+    see(&mut app, "Value: 08:45:00");
+}
+
+#[test]
+fn a_character_no_segment_takes_is_not_typed() {
+    let mut app = start(HarnessProps {
+        controlled: true,
+        from: at(9, 0),
+        ..props()
+    });
+    // 08:30 is refused and goes at once: `x` is nothing to keep it for.
+    app.press("text:09").unwrap();
+    app.press_keys(&["down", "x"]).unwrap();
+    see(&mut app, "09^");
+    assert_eq!(log(&app), "08:30:00");
+}
+
+#[test]
+fn am_pm_the_app_refuses_goes_back() {
+    let mut app = start(HarnessProps {
+        controlled: true,
+        h12: true,
+        from: at(9, 0),
+        ..props()
+    });
+    app.press("text:AM").unwrap();
+    app.press("text:AM").unwrap();
+    see(&mut app, "PM^");
+    app.press("text:09").unwrap();
+    app.press_key("down").unwrap();
+    see(&mut app, "Value: 20:30:00");
+    app.press("text:PM").unwrap();
+    app.press("text:PM").unwrap();
+    see(&mut app, "Log: 21:30:00 20:30:00 08:30:00");
+    see(&mut app, "PM^");
+    see(&mut app, "Value: 20:30:00");
+}
+
+#[test]
+fn a_refused_time_the_app_sets_later_shows() {
+    let mut app = start(HarnessProps {
+        controlled: true,
+        from: at(9, 0),
+        ..props()
+    });
+    app.press("text:09").unwrap();
+    app.press_key("down").unwrap();
+    see(&mut app, "Log: 08:30:00");
+    see(&mut app, "09^");
+    app.press("id:take").unwrap();
+    see(&mut app, "Value: 08:30:00");
+    see(&mut app, "08");
+}
+
+#[test]
+fn a_refused_time_shows_later_also_after_typing_back_to_the_app_s() {
+    let mut app = start(HarnessProps {
+        controlled: true,
+        from: at(9, 31),
+        ..props()
+    });
+    // 00:30, then 09:30: each refused, the last the app's own time.
+    app.press("text:09").unwrap();
+    app.press_key("0").unwrap();
+    app.press_key("9").unwrap();
+    see(&mut app, "Log: 00:30:00 09:30:00");
+    app.press_key("tab").unwrap();
+    app.press("id:midnight").unwrap();
+    see(&mut app, "Value: 00:30:00");
+    see(&mut app, "00");
+}
+
+#[test]
+fn a_typed_time_the_app_refuses_goes_as_the_field_is_disabled() {
+    let mut app = start(HarnessProps {
+        controlled: true,
+        from: at(9, 0),
+        ..props()
+    });
+    app.press("text:09").unwrap();
+    app.press_key("8").unwrap();
+    see(&mut app, "08");
+    app.press_key("f7").unwrap();
+    see(&mut app, "09");
+    assert_eq!(log(&app), "08:30:00");
+}
+
+#[test]
+fn a_typed_time_the_app_refuses_stays_until_the_field_is_left() {
+    let mut app = start(HarnessProps {
+        controlled: true,
+        from: at(9, 0),
+        ..props()
+    });
+    // 01:30 is refused on the way to 14:30, and 08:30 to 08:45.
+    app.press("text:09").unwrap();
+    app.press_key("1").unwrap();
+    see(&mut app, "01^");
+    app.press_key("4").unwrap();
+    see(&mut app, "14");
+    see(&mut app, "Value: 14:30:00");
+    app.press("text:14").unwrap();
+    app.press_key("8").unwrap();
+    see(&mut app, "08");
+    see(&mut app, "30^");
+    app.press_key("4").unwrap();
+    app.press_key("5").unwrap();
+    see(&mut app, "45^");
+    see(&mut app, "08");
+    app.press_key("tab").unwrap();
+    see(&mut app, "14");
+    see(&mut app, "30");
+    see(&mut app, "Value: 14:30:00");
+    assert_eq!(log(&app), "01:30:00 14:30:00 08:30:00 08:04:00 08:45:00");
 }
 
 /// A field at 09:30 with its own labels (no `renderSegment`).

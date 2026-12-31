@@ -79,6 +79,7 @@ function App() {
         {["alert", "confirm", "prompt", "both", "frame", "on"].map((name) => button(name, () => web?.postMessage(name)))}
         {button("reload", during(() => web?.reload()))}
         {button("remove", during(() => shown.set(false)))}
+        {button("show again", () => shown.set(true))}
         {button("reload, ask", during(() => {
           web?.reload();
           void ask();

@@ -1182,11 +1182,11 @@ impl Native for IosNative {
     }
 
     fn back(&self) -> Result<(), String> {
-        // What a user does: a sheet is swiped down; while the app listens
-        // to going back (a menu's or popover's `onCancel`, over the whole
-        // screen), VoiceOver's escape gesture reaches the surface, as the
-        // headless driver's back reaches the core; a pushed screen goes
-        // with the header's back button.
+        // What a user does: a sheet is swiped down; while an overlay open
+        // in it or the app listens to going back (a menu's or popover's
+        // `onCancel`), VoiceOver's escape gesture reaches the sheet or the
+        // surface, as the headless driver's back reaches the core; a
+        // pushed screen goes with the header's back button.
         enum Gesture {
             Tap(f64, f64),
             Swipe((f64, f64), (f64, f64)),
@@ -1205,6 +1205,9 @@ impl Native for IosNative {
         let gesture = self
             .on_main(|view, window| {
                 let size = window.bounds().size;
+                if crate::navigation::escape_overlay(window) {
+                    return Ok(Gesture::Escaped);
+                }
                 if let Some(sheet) = crate::navigation::presented_sheet(window) {
                     // A screen pushed in the sheet goes with its header's
                     // back button; the sheet's first one with a swipe down.

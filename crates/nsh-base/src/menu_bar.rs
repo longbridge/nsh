@@ -5,7 +5,7 @@
 //! platform's own bar is (an Edit menu, Quit:
 //! [`nsh_core::element::desktop::application_menu`]), so the app keeps one
 //! menu for every desktop. A chosen item runs as the platform's menu runs
-//! it: its role ([`nsh_core::element::desktop::perform_menu_role`]) or the
+//! it: its role ([`nsh_core::element::desktop::perform_menu_role`]) and the
 //! app's handler. On macOS, whose menu bar is the system's, and off the
 //! desktops it draws nothing. Its parts are base `Menu`s, `MenuItem`s,
 //! `Submenu`s and `MenuSeparator`s with no look of their own: the app
@@ -55,8 +55,8 @@ pub struct MenuBarProps {
 /// sets, with the standard menus the platform's bar adds (an Edit menu
 /// with Undo, Cut, Copy, Paste and Select All; Exit or Quit), titled in
 /// the app's language. It follows the menu as the app sets it again. A
-/// chosen item runs as in the platform's bar: the app's `onSelect`, or its
-/// role (`Menu.perform`: Copy copies from the focused field). It is a
+/// chosen item runs as in the platform's bar: its role (`Menu.perform`:
+/// Copy copies from the focused field) and the app's `onSelect`. It is a
 /// `Toolbar` of `Menu`s: one stop of the keyboard focus, Left and Right
 /// move between the titles, and each menu has `Menu`'s keyboard. On macOS,
 /// whose menu bar is the system's, and off the desktops it draws nothing,

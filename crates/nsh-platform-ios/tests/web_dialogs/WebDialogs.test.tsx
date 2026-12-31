@@ -61,6 +61,21 @@ test("the alert goes with its web view", async () => {
   await app.waitFor("text:heard: ready still false missed");
 });
 
+test("a page in a web view made ahead shows its alert", async () => {
+  const app = await start();
+  await app.press("remove");
+  await app.waitFor("text:heard: ready still false");
+  // Long enough for the next web view to be ready (`SpareWeb`).
+  await app.wait(1500);
+  await app.press("show again");
+  await app.waitFor("text:heard: ready still false ready", { timeout: 20_000 });
+  await app.press("confirm");
+  await app.wait(1000);
+  expect(app.texts()).toContain("heard: ready still false ready");
+  await app.press("id:under-ok");
+  await app.waitFor("text:heard: ready still false ready true");
+});
+
 test("a page that keeps asking gives the app back", async () => {
   const app = await start();
   await app.press("on");

@@ -19,6 +19,7 @@
 //! mount items, the signing commands' lines).
 
 use std::{
+    borrow::Cow,
     fmt::Display,
     io::{BufRead as _, BufReader, IsTerminal as _, Write as _},
     path::Path,
@@ -328,6 +329,21 @@ pub(crate) fn path(path: &Path) -> String {
         Ok(Ok(rest)) if rest.as_os_str().is_empty() => ".".to_owned(),
         Ok(Ok(rest)) => rest.display().to_string(),
         _ => path.display().to_string(),
+    }
+}
+
+/// `path` as one word of a command line a message suggests: quoted when a
+/// shell would split or expand it, in double quotes on Windows, which its
+/// command prompt and PowerShell both read.
+pub(crate) fn word(path: &str) -> Cow<'_, str> {
+    let plain =
+        |c: char| c.is_alphanumeric() || "._-/".contains(c) || cfg!(windows) && "\\:".contains(c);
+    if path.chars().all(plain) {
+        path.into()
+    } else if cfg!(windows) {
+        format!("\"{path}\"").into()
+    } else {
+        crate::run::shell_quote(path).into()
     }
 }
 
@@ -921,24 +937,48 @@ pub(crate) fn cargo(cmd: &mut Command, what: &str) -> anyhow::Result<()> {
     cargo_as(cmd, ["building", "built"], what)
 }
 
+/// [`cargo`] for a build whose output the caller reads, from `output`:
+/// verbose runs get it too ([`capture_all`]).
+pub(crate) fn cargo_read(cmd: &mut Command, what: &str, output: &mut String) -> anyhow::Result<()> {
+    cargo_with(cmd, ["building", "built"], what, Some(output))
+}
+
 /// [`cargo`] for another cargo command (`cargo check`): `doing` names the
 /// step while it runs and once it ends (`["checking", "checked"]`).
 pub(crate) fn cargo_as(cmd: &mut Command, doing: [&str; 2], what: &str) -> anyhow::Result<()> {
+    cargo_with(cmd, doing, what, None)
+}
+
+fn cargo_with(
+    cmd: &mut Command,
+    doing: [&str; 2],
+    what: &str,
+    read: Option<&mut String>,
+) -> anyhow::Result<()> {
     let [doing, done] = doing;
     let step = Step::start(format!("{doing} {what}"));
-    if !verbose() {
+    if !verbose() || read.is_some() {
         cmd.env("CARGO_TERM_COLOR", if color() { "always" } else { "never" });
     }
     let mut warnings = 0;
-    let (status, output) = capture(cmd, |line| {
+    let on_line = |line: &str| {
         let line = strip_ansi(line);
         let line = line.trim_start();
         if let Some(rest) = line.strip_prefix("Compiling ") {
             step.status(compiling(rest));
         }
         warnings += generated_warnings(line);
-    })
-    .context("run cargo")?;
+    };
+    let (status, output) = match read {
+        None => capture(cmd, on_line).context("run cargo")?,
+        Some(read) => {
+            let (status, output) = capture_all(cmd, on_line).context("run cargo")?;
+            read.clone_from(&output);
+            // Shown as it came: not again with the failure.
+            let shown = verbose() && !LOGGING.load(Ordering::Acquire);
+            (status, if shown { String::new() } else { output })
+        }
+    };
     if !status.success() {
         return Err(failure(format!("{doing} {what} failed"), output));
     }

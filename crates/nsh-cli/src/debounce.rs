@@ -16,11 +16,12 @@ use std::{
 const SOURCE_QUIET: Duration = Duration::from_millis(200);
 
 /// The same for the app's Rust code. Its build takes seconds and may restart
-/// the app, so it also spans the edits an agent makes one right after another.
-const RUST_QUIET: Duration = Duration::from_secs(1);
+/// the app, so it also spans a formatter that runs after the save. It need not
+/// span edits further apart: those made during a build join in the next one.
+const RUST_QUIET: Duration = Duration::from_millis(500);
 
-/// Changes that never pause are built after this many quiet times.
-const MAX_QUIETS: u32 = 10;
+/// Changes that never pause are built this long after the first of them.
+const MAX_WAIT: Duration = Duration::from_secs(2);
 
 /// How long the watch loops wait before they look at their app and Ctrl-C.
 pub(crate) const POLL: Duration = Duration::from_millis(200);
@@ -68,7 +69,7 @@ impl Changes {
     fn due(&self) -> Option<Instant> {
         let (first, last) = self.seen?;
         let quiet = if self.rust { RUST_QUIET } else { SOURCE_QUIET };
-        Some((last + quiet).min(first + quiet * MAX_QUIETS))
+        Some((last + quiet).min(first + MAX_WAIT))
     }
 
     /// How long to wait for the next file event: [`POLL`], or less when the
@@ -118,10 +119,10 @@ mod tests {
         let mut changes = Changes::default();
         assert_eq!(changes.take_due(start), None);
         assert_eq!(changes.wait(start), POLL);
-        // Fifteen files, 300 ms apart.
+        // Fifteen files, 100 ms apart.
         let mut now = start;
         for i in 0..15 {
-            now = start + ms(300) * i;
+            now = start + ms(100) * i;
             assert_eq!(changes.take_due(now), None);
             changes.rust(now);
         }
@@ -190,8 +191,8 @@ mod tests {
         let start = Instant::now();
         let mut changes = Changes::default();
         changes.rust(start);
-        changes.source(vec!["/app/App.tsx".into()], start + ms(500));
-        let built = start + ms(500) + RUST_QUIET;
+        changes.source(vec!["/app/App.tsx".into()], start + ms(300));
+        let built = start + ms(300) + RUST_QUIET;
         assert_eq!(changes.take_due(built), Some(Action::Rust));
         changes.rust_failed(built);
         assert_eq!(
@@ -209,14 +210,18 @@ mod tests {
     #[test]
     fn changes_that_never_pause_still_build() {
         let start = Instant::now();
-        let mut changes = Changes::default();
-        let built = (0..)
-            .map(|i| start + ms(100) * i)
-            .find(|&now| {
-                changes.rust(now);
-                changes.take_due(now).is_some()
-            })
-            .unwrap();
-        assert_eq!(built - start, RUST_QUIET * MAX_QUIETS);
+        let built = |change: fn(&mut Changes, Instant)| {
+            let mut changes = Changes::default();
+            (0..)
+                .map(|i| start + ms(100) * i)
+                .find(|&now| {
+                    change(&mut changes, now);
+                    changes.take_due(now).is_some()
+                })
+                .unwrap()
+        };
+        assert_eq!(built(Changes::rust) - start, MAX_WAIT);
+        let source = |changes: &mut Changes, now| changes.source(vec!["/app/App.tsx".into()], now);
+        assert_eq!(built(source) - start, MAX_WAIT);
     }
 }

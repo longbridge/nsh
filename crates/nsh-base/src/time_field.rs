@@ -21,6 +21,8 @@
 //!   `"HH:MM:SS"` (24-hour, whatever the field shows), or the field's own
 //!   from `defaultValue`. A value the app sets is shown unless it is the
 //!   user's change coming back (a key or more behind, as `OtpInput`'s).
+//!   Where the app refuses an edit the field goes back to `value`: at once
+//!   after a step or AM / PM, when it is left (or disabled) after typing.
 //! - **`min` and `max`** bound the time (both optional). A step that would
 //!   go past a bound lands on it, and a typed time is held to the range
 //!   when its segment completes (or the field is left). A `min` after
@@ -597,8 +599,34 @@ pub(crate) fn field(
     // text is the correction's to set.
     let typing = stored(false);
     let echoes = stored(Vec::<String>::new());
+    // The edits so far, for `settle` to tell a later one.
+    let edits = stored(0_u32);
     let focused = signal(false);
     let field_ref = element_ref();
+    let time = computed(time);
+
+    // Shows the app's time again once it answered the last edit, where it
+    // refused it: as in a `NumberInput`, a step it refuses goes at once, and
+    // what was typed stays until the field is left (a time is typed a
+    // segment at a time, through times the app may not take).
+    let owner = Owner::current();
+    let settle = move || {
+        let last = edits.get();
+        owner.run(|| {
+            after_answer(move || {
+                // Edited since: that edit's to settle.
+                if edits.get() != last {
+                    return;
+                }
+                // The app may still set a refused time: no echo then.
+                echoes.with(Vec::clear);
+                let mut e = editor.get_untracked();
+                if e.set_time(time.get_untracked()) {
+                    editor.set(e);
+                }
+            });
+        });
+    };
 
     effect(move || {
         let (precision, cycle) = (config.precision.get(), config.hour_cycle.get());
@@ -606,7 +634,7 @@ pub(crate) fn field(
     });
     // A time the app sets shows unless it is the user's own coming back.
     effect(move || {
-        let t = time();
+        let t = time.get();
         untracked(|| {
             let key = t.to_string();
             if echoes.with(|e| echoed(e, &key)) {
@@ -654,6 +682,7 @@ pub(crate) fn field(
                 if focused.get() {
                     focused.set(false);
                     field_ref.blur();
+                    settle();
                 }
             });
         }
@@ -665,6 +694,9 @@ pub(crate) fn field(
         e.set_bounds(min, max);
         let did = f(&mut e);
         editor.set(e);
+        if did || e.pending_digit.is_some() {
+            edits.replace(edits.get().wrapping_add(1));
+        }
         if did {
             let key = e.time.to_string();
             echoes.with(|echoes| {
@@ -676,6 +708,18 @@ pub(crate) fn field(
             changed(e.time);
         }
     });
+    // For what is no typing (a step, AM / PM pressed): what the app refuses
+    // goes at once.
+    let step: Edit = {
+        let edit = edit.clone();
+        Rc::new(move |f| {
+            let before = edits.get();
+            edit(f);
+            if edits.get() != before {
+                settle();
+            }
+        })
+    };
 
     // What the user typed into the native field goes to the segment.
     let typed = {
@@ -703,14 +747,20 @@ pub(crate) fn field(
             typing.replace(true);
             let (deleted, inserted) = held.with(|held| edit_of(held, text));
             held.replace(vec![text.to_owned()]);
+            // Also what changes no time: a step before it settles no more.
+            let count = || edits.replace(edits.get().wrapping_add(1));
             if inserted.is_empty() && deleted > 0 {
+                count();
                 edit(&SegmentEditor::clear_segment);
             }
             for c in inserted.chars() {
-                if let Some(d) = digit(c) {
+                let period = editor.get_untracked().segment == TimeSegment::Period;
+                if let Some(d) = digit(c).filter(|_| !period) {
+                    count();
                     let d = d as u32 - '0' as u32;
                     edit(&move |e: &mut SegmentEditor| e.input_digit(d));
-                } else if matches!(c, 'a' | 'A' | 'p' | 'P') {
+                } else if period && matches!(c, 'a' | 'A' | 'p' | 'P') {
+                    count();
                     let pm = matches!(c, 'p' | 'P');
                     edit(&move |e: &mut SegmentEditor| e.input_period(pm));
                 }
@@ -734,14 +784,14 @@ pub(crate) fn field(
 
     // The keys while the field has the focus: bound again only when the
     // focus or `disabled` change, not on every edit.
-    let keys_edit = edit.clone();
+    let (keys_edit, keys_step) = (edit.clone(), step.clone());
     effect(move || {
         if !focused.get() || config.disabled.get() {
             return;
         }
-        let up = keys_edit.clone();
+        let up = keys_step.clone();
         bind_key("up", true, move || up(&|e| e.step(1)));
-        let down = keys_edit.clone();
+        let down = keys_step.clone();
         bind_key("down", true, move || down(&|e| e.step(-1)));
         let left = keys_edit.clone();
         bind_key("left", true, move || {
@@ -800,7 +850,8 @@ pub(crate) fn field(
         }
     });
 
-    // Leaving the field holds a half-typed time to the bounds.
+    // Leaving the field holds a half-typed time to the bounds, and drops
+    // what the app refused.
     let commit = edit.clone();
     let native = input()
         .element_ref(&field_ref)
@@ -851,6 +902,7 @@ pub(crate) fn field(
                 return;
             }
             commit(&SegmentEditor::hold);
+            settle();
         })
         .into_element();
 
@@ -858,7 +910,7 @@ pub(crate) fn field(
     // edit updates their texts, it makes no views.
     let list = computed(move || editor.with(|e| e.segments()));
     let segments = dynamic(move || {
-        let edit = edit.clone();
+        let (edit, step) = (edit.clone(), step.clone());
         let list = list.get();
         let mut out = Vec::with_capacity(list.len() * 2);
         for (ix, &segment) in list.iter().enumerate() {
@@ -879,6 +931,7 @@ pub(crate) fn field(
                 field_ref,
                 segment,
                 edit.clone(),
+                step.clone(),
             ));
         }
         out
@@ -907,6 +960,7 @@ fn segment_view(
     field_ref: ElementRef,
     segment: TimeSegment,
     edit: Edit,
+    step: Edit,
 ) -> AnyElement {
     // What the segment shows, apart from its state: a move between the
     // segments or the focus changes only `selected`, which draws nothing.
@@ -932,7 +986,7 @@ fn segment_view(
                 return;
             }
             if selected.get_untracked() && segment == TimeSegment::Period {
-                edit(&|e| {
+                step(&|e| {
                     let pm = e.value(TimeSegment::Period) == 0;
                     e.input_period(pm)
                 });

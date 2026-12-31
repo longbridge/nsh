@@ -3581,7 +3581,9 @@ mod tests {
                     apply(&surface, &[MountItem::Directions(directions)]);
                 }
                 if overlay {
-                    props(&surface, 7, |props| props.tab_after = Some(2));
+                    props(&surface, 7, |props| {
+                        props.tab_after = Some(nsh_core::TabAfter::View(2));
+                    });
                 }
                 let window = show(&surface);
                 let first = view(&surface, 4);
@@ -3953,10 +3955,16 @@ mod tests {
                 let first = view(&surface, 2);
                 assert!(wait_until(|| first.is_mapped()));
                 set_menu(&surface, MenuRole::Close);
-                // One of the app's windows (`window::open`): the keys come
-                // from it, not from the window the menu was installed on.
-                let app_window = gtk::Window::new();
-                watch(&surface, &app_window);
+                // One of the app's windows: the keys come from it, and the
+                // role acts on it, not on the window the menu was installed on.
+                let root = NshView::new(40, ViewKind::View);
+                crate::window::command(
+                    &surface,
+                    40,
+                    Some(&root),
+                    &DesktopCommand::OpenWindow(Box::default()),
+                );
+                let app_window = root.root().and_downcast::<gtk::Window>().expect("a window");
                 app_window.present();
                 assert!(wait_until(|| app_window.is_mapped()));
                 crate::xtest::Xtest::with(|x| {
@@ -3965,9 +3973,12 @@ mod tests {
                     assert!(x.stroke(&[crate::xtest::CONTROL_L], crate::xtest::char_keysym('n')));
                 })
                 .expect("real XTest is required");
-                let ran = wait_until(|| !host.is_visible());
-                app_window.destroy();
+                let ran = wait_until(|| !app_window.is_visible());
+                assert!(crate::window::removed(&surface, &root));
+                let host_shows = host.is_visible();
+                host.destroy();
                 assert!(ran, "a menu shortcut works in the app's own windows");
+                assert!(host_shows);
             });
         }
 

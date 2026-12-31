@@ -186,7 +186,7 @@ fn message_bar() -> impl IntoElement {
 }
 ```
 
-高度是键盘与 NSH 界面重叠的部分。当窗口本身为键盘缩小时（会调整大小的 Android activity），或 NSH 嵌入在结束于键盘上方的视图中时，高度为 0。
+高度是键盘与 NSH 界面重叠的部分。当窗口本身为键盘缩小时（会调整大小的 Android activity），或 NSH 嵌入在结束于键盘上方的视图中时，高度为 0。在 Windows 上它是停靠式触摸键盘的高度，从手指或触控笔第一次触碰起开始跟踪，窗口在键盘上方移动或改变大小时也随之更新；浮动的触摸键盘像在 iPadOS 上一样悬浮在内容之上，高度保持为 0。
 
 > [!NOTE]
 > 要让内容保持在键盘之上，`env(keyboard-inset-height)` 是更简单的方式：它在原生侧随键盘动画，不需要运行代码。
@@ -269,11 +269,16 @@ function Pad() {
 可聚焦视图监听 `onTextInput`（`{ text }`，Rust `.on_text_input(..)`）后，在持有键盘焦点期间即可接收输入法文本。
 后端会激活该视图的输入上下文，在支持候选窗定位的平台上将候选窗置于视图左上角，把提交的文本（输入法结果字符串或按键直接输入的字符）作为 `onTextInput` 送出，并将组合的开始、变化与结束（包括失焦、视图移除或移除监听器时的取消）以 `onCompositionChange` 报告，与聚焦的 `Input` 一致。组合期间的原始按键归输入法，不进入 `onKeyDown`，应用快捷键也不抢键。未监听 `onTextInput` 的可聚焦视图不会开启组合，误按保持惰性。
 
+在 iOS 和 Android 上，即使软键盘正供某个 `Input` 使用，点击这样的视图也会让它获得焦点，键盘保持弹出，转而供它输入。
+视图在滚动视图里时，先按 [`keyboardShouldPersistTaps`](../docs/scrolling.md#滚动视图与键盘) 处理。
+
 ```tsx
 <View focusable onTextInput={(e) => jumpTo(e.text)} onKeyDown={(e) => move(e.key)}>
   <Text>输入姓名</Text>
 </View>
 ```
+
+在 Android 上，软键盘的退格键和回车键以 `onKeyDown` 和 `onKeyUp` 到达，`code` 为 `""`。有的键盘会改动自己已经输入的文字：把两个空格换成句号，或者给越南语元音补上声调。这时视图先收到退格键，要删几个码点就收到几次，新文字随后以 `onTextInput` 送达。NSH 会让键盘不要在这样的视图里自动纠正单词。
 
 Linux 桌面模式的无界面驱动也会执行这一 Rust API；Rust UI 集可以向 TSX 暴露应用专用组件及事件。
 不同输入源的能力不同：只报告击键的旧式终端不会产生释放、重复或物理键码；支持 kitty 键盘协议的终端会为以转义序列

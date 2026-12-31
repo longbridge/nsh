@@ -357,6 +357,8 @@ pub(crate) struct Surface {
     /// Keyboard focus of custom views, and their raw key events
     /// ([`crate::keyboard`]).
     pub(crate) keyboard: crate::keyboard::Keyboard,
+    /// The touch keyboard over its window ([`crate::touch_keyboard`]).
+    pub(crate) touch_keyboard: crate::touch_keyboard::TouchKeyboard,
     /// Native file-drop destinations.
     pub(crate) file_drop: crate::file_drop::State,
     engine: RefCell<Option<Engine>>,
@@ -641,6 +643,7 @@ impl Surface {
             nav: RefCell::default(),
             input: Default::default(),
             keyboard: Default::default(),
+            touch_keyboard: Default::default(),
             file_drop: Default::default(),
             engine: RefCell::new(None),
             control: RefCell::new(None),
@@ -4214,6 +4217,23 @@ mod tests {
         let info = cursor_info();
         assert_ne!(info.flags.0 & CURSOR_SHOWING.0, 0);
         assert_ne!(info.hCursor, upright, "vertical text kept the I-beam");
+
+        // So do the zoom cursors, not a system one in their place.
+        let system = [IDC_ARROW, IDC_HAND, IDC_CROSS].map(|id| {
+            // SAFETY: loads a shared system cursor.
+            unsafe { LoadCursorW(None, id) }.unwrap()
+        });
+        let [zoom_in, zoom_out] = [Cursor::ZoomIn, Cursor::ZoomOut].map(|cursor| {
+            apply_cursor(&surface, cursor);
+            let info = cursor_info();
+            assert_ne!(info.flags.0 & CURSOR_SHOWING.0, 0);
+            assert!(
+                !system.contains(&info.hCursor),
+                "{cursor:?} shows a system cursor"
+            );
+            info.hCursor
+        });
+        assert_ne!(zoom_in, zoom_out);
     }
 
     /// The opacity the animator has written into view `id`.

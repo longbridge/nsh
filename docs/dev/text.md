@@ -212,8 +212,9 @@
   `SelectionColors.handle`): `selectionColor` made opaque, a transparent one kept (it hides the selection: OTP and time
   fields). UIKit draws an input's or a single text's handles, caret and highlight in one tint, so that tint is the
   opaque color and the highlight there is UIKit's own of it; a selectable view's handles, drawn by the area, take the
-  start text's color, as Android's. A touch elsewhere in the surface (`Mounter.touchDown`), new text or
-  detaching ends it; one selection at a time per surface. Copy gives attachments as their copy texts and leaves the
+  start text's color, as Android's. A tap elsewhere in the surface ends it (`Mounter.touchDown`), unless it is on a link
+  or a control outside the selection (`Mounter.keepsSelection`); so do new text, detaching, and a field or an `Editor` taking the
+  focus; one selection at a time per surface. Copy gives attachments as their copy texts and leaves the
   others' placeholders out on both. Text that is
   not selectable has no interaction, listener or extra drawing. `selectable` is `Option<bool>` (unset, or `false` from
   `userSelect: "none"` / `select-none`; a view's `userSelect` reaches the texts in it that set none) because the
@@ -430,8 +431,12 @@
   (a cyclic percentage) fits them once per commit (`attachments_fitted`) and keeps the width it then takes as theirs,
   so later layouts at that width do not fit them again and widen it again. Then it becomes an object replacement
   character (U+FFFC, `AttributedText::attachments`) that the engine sizes to it (CTRunDelegate; Android a `ReplacementSpan`), so
-  it wraps with the text. Its style key `verticalAlign` (`VerticalAlign`, CSS `vertical-align` of a replaced inline
-  box, `align-*` classes; kept in the node's `Rare`, a change rebuilds the block) places it in its line:
+  it wraps with the text. The placeholder is the view's margin box: `layout_attachment` keeps the margins
+  (`LayoutTree::inline_margin`: percentages of the text's width, `auto` none, on whole device pixels) as the
+  `margin` of the attachment's layout, and what the view may take of the text's width, the placeholder's size, its
+  baseline and where `place_attachments` puts the view all read them there. Its style key `verticalAlign`
+  (`VerticalAlign`, CSS `vertical-align` of a replaced inline box, `align-*` classes; kept in the node's
+  `Rare`, a change rebuilds the block) places it in its line:
   `AttachmentAlignments` keeps alignment separately from the legacy `TextAttachment` and
   `AttributedText` structs; `TextEngine::prepare_aligned` accepts it, with a default that calls `prepare` for existing
   engines. On the baseline, a view that holds text stands on the line by the baseline of the first line of

@@ -169,6 +169,14 @@ fn player() -> impl IntoElement {
 
 见 [nsh/mobile](../modules/nsh-mobile.md#haptics)。
 
+#### setSupportedOrientations（iOS、Android）
+
+| Rust | TSX | 说明 |
+|---|---|---|
+| `set_supported_orientations([Orientation::Landscape])` | `setSupportedOrientations(["landscape"])` | 没有页面自己决定方向时屏幕可以采用的方向；传空列表会恢复应用声明的方向。 |
+
+见 [nsh/mobile](../modules/nsh-mobile.md#setsupportedorientations)。
+
 #### InputAccessoryView（iOS）
 
 | Rust | TSX | 说明 |

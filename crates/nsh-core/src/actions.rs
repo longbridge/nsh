@@ -30,6 +30,7 @@
 
 use std::fmt;
 
+use rustc_hash::FxHashSet;
 use serde_json::Value;
 
 use crate::{
@@ -512,8 +513,11 @@ impl ActionKeymap {
                 return found.action.as_ref();
             }
         }
-        of_key()
-            .find(|b| b.context.is_none())
+        // Few bindings are at the root, so that is asked before the key is.
+        self.bindings
+            .iter()
+            .rev()
+            .find(|b| b.context.is_none() && &b.keystroke == keystroke)
             .and_then(|b| b.action.as_ref())
     }
 
@@ -537,13 +541,12 @@ impl ActionKeymap {
 
     /// Every keystroke the keymap mentions, once each.
     pub fn keystrokes(&self) -> Vec<Keystroke> {
-        let mut out: Vec<Keystroke> = Vec::new();
-        for b in &self.bindings {
-            if !out.contains(&b.keystroke) {
-                out.push(b.keystroke);
-            }
-        }
-        out
+        let mut seen = FxHashSet::default();
+        self.bindings
+            .iter()
+            .map(|b| b.keystroke)
+            .filter(|key| seen.insert(*key))
+            .collect()
     }
 }
 

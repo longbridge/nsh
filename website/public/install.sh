@@ -225,13 +225,14 @@ step "Extracting $asset" tar -xzf "$work/$asset" -C "$work" || fail "could not e
 
 # Replace the whole directory: runtimes of an older release must not stay.
 # What NSH keeps in its home (~/.nsh, by default this directory) and no
-# release ships stays: installed nshm, their shared builds, a --source checkout.
+# release ships stays: installed nshm, their shared builds, a --source
+# checkout, the other channel `nsh upgrade` keeps.
 place() {
   mkdir -p "$(dirname "$dir")" "$bin"
   rm -rf "$dir.old"
   [ ! -e "$dir" ] || mv "$dir" "$dir.old"
   mv "$work/nsh" "$dir"
-  for kept in nshms builds source; do
+  for kept in nshms builds source channels; do
     if [ -e "$dir.old/$kept" ] || [ -L "$dir.old/$kept" ]; then
       [ ! -e "$dir/$kept" ] || return 1
       mv "$dir.old/$kept" "$dir/$kept" || return 1
