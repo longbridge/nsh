@@ -662,18 +662,16 @@ fn marks_in_nested_parts_go_with_the_last_culled_view_in_them() {
 
 #[test]
 fn a_view_that_waits_twice_is_inserted_once() {
-    // A part put back in a cell with both marks: its views kept apart wait
-    // again, and are held back once more as culled ones.
+    // A waiting view that is moved is held back once more, wherever it is put.
     let (mut c, _, _) = paced_cells();
     let waiting = c.pace.waiting.clone();
-    assert!(!waiting.is_empty());
-    c.pace.waiting.extend(waiting.iter().copied());
-    // One that is gone had the key of another before it.
-    let stale = (waiting[0].0, 999_999);
-    c.pace.waiting.insert(0, stale);
-    c.pace.wait_once();
-    assert_eq!(c.pace.waiting[0], stale);
-    assert_eq!(c.pace.waiting[1..], waiting);
+    let moves = waiting.iter().map(|&(key, id)| {
+        let parent = c.nodes[key as usize].parent;
+        insert(c.nodes[parent as usize].id, id)
+    });
+    let moves = moves.collect();
+    apply(&mut c, moves);
+    assert!(c.pace.waiting.len() > waiting.len());
     let mut inserts = std::collections::HashMap::new();
     for _ in 0..200 {
         for item in c.commit().into_iter().flat_map(|b| b.items) {
@@ -685,6 +683,7 @@ fn a_view_that_waits_twice_is_inserted_once() {
             break;
         }
     }
+    assert!(!c.has_paced_mounts());
     for (key, id) in waiting {
         assert!(c.nodes[key as usize].created, "{id}");
         assert_eq!(inserts.get(&id), Some(&1), "{id}");

@@ -138,16 +138,6 @@ impl Default for Pace {
 }
 
 impl Pace {
-    /// Each view waits once. A part put back with views kept apart that also
-    /// holds culled ones ([`Core::culled_moved`]) has some of them wait for
-    /// both, and a view made twice in a turn is inserted twice.
-    #[cold]
-    pub(super) fn wait_once(&mut self) {
-        let mut seen = std::collections::HashSet::with_capacity(self.waiting.len());
-        // By id too: of a key that is another view's by now, both stay.
-        self.waiting.retain(|&entry| seen.insert(entry));
-    }
-
     /// The views kept apart wait again: a view around some of them was put
     /// in the tree, and nothing else would make those, as their own parents
     /// are not made anew. [`Core::sync_paced`] keeps the ones still out of
@@ -539,6 +529,13 @@ impl<M: TextEngine> Core<M> {
                         self.pace.waiting.push((key, id));
                         continue;
                     }
+                }
+                // It waited twice (held back again as it was moved): one
+                // insert is all it gets, and one view of the budget.
+                if self.nodes[key as usize].created {
+                    continue;
+                }
+                if far > 0.0 {
                     self.pace.paced += 1;
                 }
                 // One view: its children wait, ranked in the next pass.
