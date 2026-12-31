@@ -5053,88 +5053,43 @@ fn set_clipboard_image(owner: HWND, uri: &str) -> bool {
 /// becomes the clipboard's owner: `EmptyClipboard` takes it from the window
 /// that opened the clipboard, and with none `SetClipboardData` fails.
 fn set_clipboard_formats(owner: HWND, formats: &[(u32, &[u8])]) -> bool {
-    let mut total = 0u64;
-    for &(format, bytes) in formats {
-        if format == 0 {
-            return false;
-        }
-        total = total.saturating_add(bytes.len().max(1) as u64);
-    }
-    // Asking Windows takes time a short text would notice, and a copy this
-    // small does not run out of memory.
-    let reserve = total >= 1024 * 1024 && !has_room_for_two_copies(total);
-    write_clipboard_formats(owner, formats, reserve)
-}
-
-/// Whether this process can still commit twice `bytes`; not when Windows
-/// does not say.
-fn has_room_for_two_copies(bytes: u64) -> bool {
-    use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-
-    let mut status = MEMORYSTATUSEX {
-        dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: the output buffer has the size specified in dwLength.
-    unsafe { GlobalMemoryStatusEx(&mut status) }.is_ok()
-        && status.ullAvailPageFile.min(status.ullAvailVirtual) / 2 >= bytes
-}
-
-/// Writes formats that are all registered. With `reserve`, every block is
-/// allocated before the previous copy is released.
-fn write_clipboard_formats(owner: HWND, formats: &[(u32, &[u8])], reserve: bool) -> bool {
-    use windows::{
-        Win32::{
-            Foundation::HANDLE,
-            System::{
-                DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData},
-                Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock},
-            },
+    use windows::Win32::{
+        Foundation::{GlobalFree, HANDLE, HGLOBAL},
+        System::{
+            DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData},
+            Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock},
         },
-        core::Owned,
     };
-    // SAFETY: each locked block fits its bytes. Owned frees every block
-    // not transferred to the clipboard by a successful SetClipboardData.
+    // Before the clipboard is emptied: a format that failed to register is
+    // zero, and the previous copy stays.
+    if formats.iter().any(|&(format, _)| format == 0) {
+        return false;
+    }
+    // SAFETY: the clipboard is opened and closed here; each format's memory
+    // is the clipboard's once `SetClipboardData` succeeds, freed here
+    // otherwise.
     unsafe {
-        let allocate = |bytes: &[u8]| {
-            GlobalAlloc(GMEM_MOVEABLE, bytes.len().max(1))
-                .ok()
-                .map(|memory| Owned::new(memory))
-        };
-        // Best effort: when memory is short, a failed allocation leaves the
-        // previous copy intact. Otherwise the clipboard is emptied first, so
-        // that both copies are not held at once, and running out of memory
-        // after that can still lose it.
-        let mut prepared = Vec::new();
-        if reserve {
-            for &(_, bytes) in formats {
-                let Some(memory) = allocate(bytes) else {
-                    return false;
-                };
-                prepared.push(memory);
-            }
-        }
-        let mut prepared = prepared.into_iter();
         if OpenClipboard(Some(owner)).is_err() {
             return false;
         }
-        let ok = EmptyClipboard().is_ok()
-            && formats.iter().all(|&(format, bytes)| {
-                let Some(memory) = prepared.next().or_else(|| allocate(bytes)) else {
-                    return false;
-                };
-                let ptr = GlobalLock(*memory).cast::<u8>();
-                if ptr.is_null() {
-                    return false;
+        let mut ok = EmptyClipboard().is_ok();
+        for &(format, bytes) in formats {
+            if !ok {
+                break;
+            }
+            ok = false;
+            if let Ok(memory) = GlobalAlloc(GMEM_MOVEABLE, bytes.len().max(1)) {
+                let ptr = GlobalLock(memory) as *mut u8;
+                if !ptr.is_null() {
+                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+                    let _ = GlobalUnlock(memory);
+                    ok = SetClipboardData(format, Some(HANDLE(memory.0))).is_ok();
                 }
-                std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
-                let _ = GlobalUnlock(*memory);
-                if SetClipboardData(format, Some(HANDLE(memory.0))).is_err() {
-                    return false;
+                if !ok {
+                    let _ = GlobalFree(Some(HGLOBAL(memory.0)));
                 }
-                std::mem::forget(memory);
-                true
-            });
+            }
+        }
         let _ = CloseClipboard();
         ok
     }
@@ -5759,15 +5714,6 @@ mod tests {
             !set_clipboard_formats(hwnd, formats)
         });
         assert_eq!(text.as_deref(), Some("previous text"));
-
-        for reserve in [true, false] {
-            let (hwnd, owner, text) = owner_after(|hwnd| {
-                let unicode = u32::from(windows::Win32::System::Ole::CF_UNICODETEXT.0);
-                write_clipboard_formats(hwnd, &[(unicode, b"x\0\0\0")], reserve)
-            });
-            assert_eq!(owner, hwnd);
-            assert_eq!(text.as_deref(), Some("x"));
-        }
 
         let (hwnd, owner, text) = owner_after(|hwnd| set_clipboard_text(hwnd, "owned text"));
         assert_eq!(owner, hwnd, "text");
