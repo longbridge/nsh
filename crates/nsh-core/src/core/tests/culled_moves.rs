@@ -624,6 +624,15 @@ fn marks_in_nested_parts_go_with_the_last_culled_view_in_them() {
                         key = c.nodes[key as usize].parent;
                     }
                 }
+                // No mark outlives what it is for, not even by one scroll.
+                let holds = node
+                    .children
+                    .iter()
+                    .any(|&child| c.nodes[child as usize].culled || marked(c, child));
+                assert!(
+                    holds || !marked(c, c.key(id).unwrap()),
+                    "{sections} of {rows}, at {y}: {id} holds nothing"
+                );
             }
             culled
         };

@@ -2,7 +2,7 @@
 // `MediaSession` on the headless runtime: `metadata` starts `null` and round-
 // trips `{ title, artist?, album? }` and `null`, `playbackState` starts
 // `"none"` and round-trips `"playing"`, `"paused"` and `"none"`, and
-// `setActionHandler` registers and clears `"play"`, `"pause"` and `"stop"`.
+// `setActionHandler` registers and clears all five transport actions.
 // Invalid states, actions, handlers and metadata throw a `TypeError`.
 import { MediaSession, Text, View, signal } from "nsh";
 
@@ -32,7 +32,7 @@ function App() {
           MediaSession.playbackState = "paused";
           const second = `${describeMeta()} ${MediaSession.playbackState}`;
 
-          for (const action of ["play", "pause", "stop"] as const) {
+          for (const action of ["play", "pause", "stop", "nexttrack", "previoustrack"] as const) {
             MediaSession.setActionHandler(action, () => {});
             MediaSession.setActionHandler(action, null);
           }

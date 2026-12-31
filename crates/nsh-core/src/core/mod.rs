@@ -257,10 +257,13 @@ mod prop_bit {
     /// a command, or the first two that reported an event: it may show
     /// more than its props ([`super::Core::item_held`]).
     pub(super) const BEYOND_PROPS: u8 = 32;
+    /// Views in it wait to be made while it is out of the tree
+    /// ([`super::Core::wait_apart`]): they wait again once it is put back.
+    pub(super) const WAITS_APART: u8 = 64;
     /// Its made view holds views a scroll view around it culled, or did
     /// ([`super::Core::holds_culled`]): moved, they go with it to what is
     /// around its new place ([`super::Core::culled_moved`]).
-    pub(super) const HOLDS_CULLED: u8 = 64;
+    pub(super) const HOLDS_CULLED: u8 = 128;
 }
 
 /// What a node's `pointer-events-*` classes and style say in a bit each
@@ -2355,6 +2358,11 @@ pub struct Core<M: TextEngine> {
     /// waited through a burst of resizes: scroll views keep their place
     /// through it (`resize_anchor`).
     resize_settling: bool,
+    /// Windows and modals whose reported size changed, until the commit that
+    /// lays them out ends.
+    resized_roots: Vec<Key>,
+    /// What their scroll views showed before that (`resize_anchor`).
+    resized_anchors: Vec<resize_anchor::ResizeAnchor>,
     /// Ops applied, commits and their mount items ([`Core::work_counts`]).
     work: WorkCounts,
     /// The time of the commit under way by phase ([`Core::set_phase_timing`]).

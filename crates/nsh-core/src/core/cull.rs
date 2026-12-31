@@ -480,18 +480,16 @@ impl<M: TextEngine> Core<M> {
     /// looks at: the one around `key` now takes them over. With none, they
     /// are made, or wait for their turn in a list's cell (`pace.rs`). Put in
     /// a part that is out of the tree, they wait for it to be put back.
-    /// Whether `key` is made ([`Core::ensure_created`]'s answer).
     #[cold]
     #[inline(never)]
-    pub(super) fn culled_moved(&mut self, key: Key) -> bool {
-        let node = &self.nodes[key as usize];
-        let (parent, created) = (node.parent, node.created);
+    pub(super) fn culled_moved(&mut self, key: Key) {
+        let parent = self.nodes[key as usize].parent;
         // Among siblings that are looked at already, or wait as it does: a
         // row moved in its column.
         if (self.nodes.get(parent as usize))
             .is_some_and(|p| p.prop_bits & prop_bit::HOLDS_CULLED != 0)
         {
-            return created;
+            return;
         }
         match self.cull_scope_or(key, Err, Ok) {
             Ok(_) => {
@@ -501,7 +499,6 @@ impl<M: TextEngine> Core<M> {
             Err(NO_KEY) if !self.in_tree(key) => self.holds_culled(parent),
             Err(_) => self.uncull_subtree(key, true),
         }
-        created
     }
 
     /// The frame of culled `key` and its subtree's, as

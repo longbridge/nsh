@@ -48,7 +48,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use dispatch2::{DispatchQueue, DispatchQueueGlobalPriority, GlobalQueueIdentifier};
+use dispatch2::{
+    DispatchQoS, DispatchQueue, DispatchQueueGlobalPriority, DispatchTime, GlobalQueueIdentifier,
+};
 pub use nsh_core::image::loader::AssetBase;
 use nsh_core::{
     Command, EventKind, EventPayload, ImageData, ImageOptions, ImageSource, NodeId, PayloadValue,
@@ -91,8 +93,9 @@ use objc2_image_io::{
     kCGImageSourceThumbnailMaxPixelSize,
 };
 use objc2_io_surface::{
-    IOSurfaceLockOptions, IOSurfaceRef, kIOSurfaceBytesPerElement, kIOSurfaceBytesPerRow,
-    kIOSurfaceColorSpace, kIOSurfaceHeight, kIOSurfacePixelFormat, kIOSurfaceWidth,
+    IOSurfaceLockOptions, IOSurfacePurgeabilityState, IOSurfaceRef, kIOSurfaceBytesPerElement,
+    kIOSurfaceBytesPerRow, kIOSurfaceColorSpace, kIOSurfaceHeight, kIOSurfacePixelFormat,
+    kIOSurfaceWidth,
 };
 use rustc_hash::FxHashMap;
 
@@ -523,6 +526,20 @@ impl SurfacePicture {
         )
     }
 
+    /// Whether nothing but its picture holds it, in this process (a layer's
+    /// `contents`) or out of it (the window server showing it).
+    fn free(&self) -> bool {
+        self.surface.retain_count() == 1 && !self.surface.is_in_use()
+    }
+
+    /// Sets its purgeability; the state it had, or `None` when that failed.
+    fn purgeable(&self, state: IOSurfacePurgeabilityState) -> Option<IOSurfacePurgeabilityState> {
+        let mut old = 0;
+        // SAFETY: `old` is a place for the state it had.
+        let set = unsafe { self.surface.set_purgeable(state.0, &mut old) };
+        (set == libc::KERN_SUCCESS).then_some(IOSurfacePurgeabilityState(old))
+    }
+
     /// Materializes an independent `CGImage` copy of this surface for
     /// secondary consumers (filters, canvas, menu icons).
     fn to_cg_image(&self) -> Option<CFRetained<CGImage>> {
@@ -712,6 +729,48 @@ impl Picture {
     /// A `CGImage` for the first frame ([`Frame::cg_image`]).
     pub(crate) fn cg_image(&self) -> Option<CFRetained<CGImage>> {
         self.frames[0].cg_image()
+    }
+
+    /// Lets the system take its pixels back when memory runs short
+    /// (volatile surfaces, which do not count as the app's memory), unless
+    /// something still shows it or a frame is no surface. Whether it did.
+    fn rest(&self) -> bool {
+        if Arc::strong_count(&self.frames) != 1 {
+            return false;
+        }
+        let free = |f: &Frame| matches!(f, Frame::Surface(s) if s.free());
+        if !self.frames.iter().all(free) {
+            return false;
+        }
+        // One that cannot be volatile stays as it is, which `wake` takes too.
+        for surface in self.surfaces() {
+            surface.purgeable(IOSurfacePurgeabilityState::PurgeableVolatile);
+        }
+        true
+    }
+
+    /// Keeps the pixels of a picture that rested again; whether the system
+    /// left them all. When it did not, those left may go as well.
+    fn wake(&self) -> bool {
+        let kept = IOSurfacePurgeabilityState::PurgeableNonVolatile;
+        // Every frame, also past one that was taken.
+        let all = self.surfaces().fold(true, |all, s| {
+            let old = s.purgeable(kept);
+            all & old.is_some_and(|old| old != IOSurfacePurgeabilityState::PurgeableEmpty)
+        });
+        if !all {
+            self.surfaces().for_each(|s| {
+                s.purgeable(IOSurfacePurgeabilityState::PurgeableVolatile);
+            });
+        }
+        all
+    }
+
+    fn surfaces(&self) -> impl Iterator<Item = &SurfacePicture> {
+        self.frames.iter().filter_map(|f| match f {
+            Frame::Surface(s) => Some(s),
+            Frame::Image(_) => None,
+        })
     }
 
     #[cfg(test)]
@@ -1058,6 +1117,33 @@ impl DisplayLease {
         Self::None
     }
 
+    /// Notes that `view` shows it, in its window ([`window_closed`]): now,
+    /// or once the batch being applied is, when a window it opens has its
+    /// views.
+    fn shown_by(&self, view: &NshView) {
+        if !matches!(self, Self::Static { .. }) {
+            return;
+        }
+        let waits = IN_BATCH.with_borrow_mut(|batch| {
+            let batch = batch.as_mut();
+            batch.map(|views| views.push(view.clone())).is_some()
+        });
+        if !waits {
+            self.shown_in_window_of(view);
+        }
+    }
+
+    fn shown_in_window_of(&self, view: &NshView) {
+        if let Self::Static { _lease } = self {
+            // The number is not positive for a window never on screen (the
+            // host's before an app shows its main window). Such a view, or
+            // one in no window yet, counts as in one that never closes: its
+            // image does not rest.
+            let number = view.key_window().map_or(0, |w| w.windowNumber());
+            _lease.shown_in(number.max(0));
+        }
+    }
+
     fn from_lease(lease: Lease) -> Self {
         Self::Static { _lease: lease }
     }
@@ -1100,7 +1186,7 @@ impl Look {
 /// The process's decoded images, in the core's budget.
 fn images() -> &'static Images<Picture> {
     static IMAGES: LazyLock<Images<Picture>> = LazyLock::new(|| {
-        Images::new(
+        let images = Images::new(
             nsh_core::image::budget(),
             |bytes: &ImageData, target: &Target| {
                 let picture = match bytes.rgba() {
@@ -1110,7 +1196,11 @@ fn images() -> &'static Images<Picture> {
                 let cost = picture.cost();
                 Ok((picture.clone(), picture.natural, cost))
             },
-        )
+        );
+        images
+            .memory()
+            .rest_with(|d| d.value.rest(), |d| d.value.wake());
+        images
     });
     &IMAGES
 }
@@ -1137,6 +1227,86 @@ fn variants() -> &'static MemoryCache<VariantKey, Picture> {
     static VARIANTS: LazyLock<MemoryCache<VariantKey, Picture>> =
         LazyLock::new(|| MemoryCache::new(nsh_core::image::budget()));
     &VARIANTS
+}
+
+thread_local! {
+    /// The views that took an image in the batch being applied
+    /// ([`DisplayLease::shown_by`]); `None` between batches.
+    static IN_BATCH: RefCell<Option<Vec<NshView>>> = const { RefCell::new(None) };
+}
+
+/// A batch starts: the images its views take wait for [`batch_applied`],
+/// which is handed the result (what an outer batch, of another surface, has).
+#[must_use]
+pub(crate) fn begin_batch() -> Option<Vec<NshView>> {
+    IN_BATCH.replace(Some(Vec::new()))
+}
+
+/// The batch is applied, its windows are open: their views' images are
+/// theirs.
+pub(crate) fn batch_applied(outer: Option<Vec<NshView>>) {
+    for view in IN_BATCH.replace(outer).unwrap_or_default() {
+        let state = view.state();
+        if let Some(image) = &state.image {
+            image.lease.shown_in_window_of(&view);
+            image.placeholder_lease.shown_in_window_of(&view);
+        }
+    }
+}
+
+/// How long after a window closed the images only it showed rest: a window
+/// opened again at once finds them as they were, and the window server has
+/// let go of the closed one's.
+const REST_AFTER: Duration = Duration::from_secs(5);
+
+/// The windows closed since no images were due to rest: one timer runs at a
+/// time, again when another window closed meanwhile.
+static CLOSED: AtomicUsize = AtomicUsize::new(0);
+
+/// `window` closed while the app goes on: the decoded images only it showed
+/// rest ([`Picture::rest`]) in [`REST_AFTER`], off the main thread. They stay
+/// in the budget and show again without a decode unless the system took them
+/// back, but no longer count as the app's memory, which would otherwise keep
+/// a photo viewer's pictures (up to the whole budget) for as long as another
+/// window shows.
+pub(crate) fn window_closed(window: isize) {
+    // A window never on screen has no number of its own.
+    if window <= 0 {
+        return;
+    }
+    nsh_core::image::budget().window_closed(window);
+    closed(&CLOSED, rest_after);
+}
+
+/// Counts a window closed in `count`; `after` starts the timer for the first
+/// one, handed how many it is for.
+fn closed(count: &AtomicUsize, after: impl FnOnce(usize)) {
+    if count.fetch_add(1, Ordering::Relaxed) == 0 {
+        after(1);
+    }
+}
+
+/// The timer for the first `seen` windows ran: `after` starts another when
+/// more closed since, whose images may not have been let go of yet.
+fn rested(count: &AtomicUsize, seen: usize, after: impl FnOnce(usize)) {
+    if let Err(more) = count.compare_exchange(seen, 0, Ordering::Relaxed, Ordering::Relaxed) {
+        after(more);
+    }
+}
+
+fn rest_after(seen: usize) {
+    let when = DispatchTime::NOW.time(REST_AFTER.as_nanos() as i64);
+    let queue = DispatchQueue::global_queue(GlobalQueueIdentifier::QualityOfService(
+        DispatchQoS::Utility,
+    ));
+    let rest = move || {
+        nsh_core::image::budget().rest();
+        rested(&CLOSED, seen, rest_after);
+    };
+    if let Err(err) = queue.after(when, rest) {
+        log::warn!("image: cannot schedule the images of a closed window to rest: {err:?}");
+        CLOSED.store(0, Ordering::Relaxed);
+    }
 }
 
 /// Runs `f` on a global queue.
@@ -2213,6 +2383,7 @@ fn start(surface: &Rc<Surface>, view: &NshView) {
                         return;
                     };
                     image.placeholder_lease = lease;
+                    image.placeholder_lease.shown_by(&view);
                     image.placeholder_load = None;
                     let natural = natural(picture.natural, image.options.placeholder.as_ref());
                     s.decor_mut().set_image(Some((&picture, natural)), 0.0);
@@ -2373,6 +2544,7 @@ fn resized(surface: &Surface, view: &NshView) {
             let natural = natural(picture.natural, image.source.as_ref());
             image.image = Some(picture.clone());
             image.lease = lease;
+            image.lease.shown_by(&view);
             quiet(|| s.decor_mut().set_image(Some((&picture, natural)), 0.0));
         }
         view.changed();
@@ -2477,6 +2649,7 @@ fn refreshed(view: &NshView, generation: u64, (picture, lease): (Picture, Displa
         image.refresh = None;
         image.image = Some(picture.clone());
         image.lease = lease;
+        image.lease.shown_by(view);
         let natural = natural(picture.natural, image.source.as_ref());
         quiet(|| s.decor_mut().set_image(Some((&picture, natural)), 0.0));
     }
@@ -2489,7 +2662,7 @@ fn loaded(
     surface: &Surface,
     view: &NshView,
     generation: u64,
-    result: Result<(Picture, DisplayLease), String>,
+    mut result: Result<(Picture, DisplayLease), String>,
     waited: bool,
 ) {
     let (events, id) = {
@@ -2500,10 +2673,11 @@ fn loaded(
             return;
         };
         image.load = None;
-        match &result {
+        match &mut result {
             Ok((picture, lease)) => {
                 image.image = Some(picture.clone());
-                image.lease = lease.clone();
+                image.lease = std::mem::take(lease);
+                image.lease.shown_by(view);
                 // The image shows: the placeholder is no longer needed.
                 image.placeholder_lease = DisplayLease::none();
                 image.placeholder_load = None;
@@ -2512,7 +2686,7 @@ fn loaded(
                     Some(ms) if waited && ms > 0.0 => ms as f64 / 1000.0,
                     _ => 0.0,
                 };
-                quiet(|| s.decor_mut().set_image(Some((picture, natural)), fade));
+                quiet(|| s.decor_mut().set_image(Some((&*picture, natural)), fade));
             }
             // The placeholder (if any) stays.
             Err(message) => {
@@ -4050,6 +4224,109 @@ mod tests {
         let right = (8 * 16 + 12) * 4;
         assert_eq!(&rendered[left..left + 4], &[0, 255, 0, 255]);
         assert_eq!(&rendered[right..right + 4], &[0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn a_window_closed_while_images_are_due_to_rest_has_them_rest_again() {
+        let count = AtomicUsize::new(0);
+        let timers = RefCell::new(Vec::new());
+        let after = |seen| timers.borrow_mut().push(seen);
+        closed(&count, after);
+        closed(&count, after);
+        assert_eq!(*timers.borrow(), [1], "one timer at a time");
+        rested(&count, 1, after);
+        assert_eq!(*timers.borrow(), [1, 2], "again for the second");
+        rested(&count, 2, after);
+        assert_eq!(timers.borrow().len(), 2);
+        closed(&count, after);
+        assert_eq!(*timers.borrow(), [1, 2, 1]);
+    }
+
+    #[test]
+    fn a_picture_nothing_shows_rests_and_shows_again() {
+        let decodes = Arc::new(AtomicUsize::new(0));
+        let count = decodes.clone();
+        let budget = nsh_core::image::Budget::new(64 << 20);
+        let cache = MemoryCache::<&str, Picture>::new(&budget);
+        cache.rest_with(Picture::rest, Picture::wake);
+        let decode = move || {
+            count.fetch_add(1, Ordering::Relaxed);
+            decoded(&png_of_size(64, 48), 0).unwrap()
+        };
+        let get = |cache: &MemoryCache<&'static str, Picture>| {
+            cache.get(&"photo").unwrap_or_else(|| {
+                let picture = decode();
+                let lease = cache.insert("photo", picture.clone(), picture.cost());
+                (picture, lease)
+            })
+        };
+        let state = |picture: &Picture| {
+            let surface = picture.surfaces().next().unwrap();
+            surface
+                .purgeable(IOSurfacePurgeabilityState::PurgeableKeepCurrent)
+                .unwrap()
+        };
+        let pixels = |picture: &Picture| {
+            let image = picture.cg_image().unwrap();
+            CGDataProvider::data(CGImage::data_provider(Some(&image)).as_deref())
+                .unwrap()
+                .to_vec()
+        };
+
+        let (picture, lease) = get(&cache);
+        lease.shown_in(1);
+        budget.window_closed(1);
+        assert!(picture.is_surface());
+        // The same surface, watched past the cache.
+        let watched = Picture::still(picture.frames[0].clone(), picture.natural);
+        let before = pixels(&picture);
+        budget.rest();
+        assert_eq!(
+            state(&watched),
+            IOSurfacePurgeabilityState::PurgeableNonVolatile
+        );
+
+        // Let go of, but still held elsewhere: it stays as it is.
+        drop((picture, lease));
+        budget.rest();
+        assert_eq!(
+            state(&watched),
+            IOSurfacePurgeabilityState::PurgeableNonVolatile
+        );
+        let raw = CFRetained::as_ptr(&watched.surfaces().next().unwrap().surface);
+        drop(watched);
+        budget.rest();
+        let set = |state: IOSurfacePurgeabilityState| {
+            let mut old = 0;
+            // SAFETY: the cache still holds the surface, and `old` is a place
+            // for the state it had.
+            unsafe { raw.as_ref().set_purgeable(state.0, &mut old) };
+            IOSurfacePurgeabilityState(old)
+        };
+        assert_eq!(
+            set(IOSurfacePurgeabilityState::PurgeableKeepCurrent),
+            IOSurfacePurgeabilityState::PurgeableVolatile
+        );
+
+        // Shown again: kept, the same pixels, and no decode.
+        let (picture, lease) = get(&cache);
+        assert_eq!(
+            state(&picture),
+            IOSurfacePurgeabilityState::PurgeableNonVolatile
+        );
+        assert_eq!(pixels(&picture), before);
+        assert_eq!(decodes.load(Ordering::Relaxed), 1);
+
+        // Taken back by the system: decoded again, never shown empty.
+        drop((picture, lease));
+        budget.rest();
+        assert_eq!(
+            set(IOSurfacePurgeabilityState::PurgeableEmpty),
+            IOSurfacePurgeabilityState::PurgeableVolatile
+        );
+        let (picture, _lease) = get(&cache);
+        assert_eq!(decodes.load(Ordering::Relaxed), 2);
+        assert_eq!(pixels(&picture), before);
     }
 
     #[test]
