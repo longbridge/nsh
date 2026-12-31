@@ -226,7 +226,11 @@ impl<M: TextEngine> Core<M> {
 
     /// Measures rendered cells, keeps the visible content anchored, picks
     /// the items to render and positions the cells of every list.
-    pub(super) fn update_lists(&mut self, relayout: bool) {
+    pub(super) fn update_lists(
+        &mut self,
+        relayout: bool,
+        item_type: &mut impl FnMut(NodeId, u32) -> u32,
+    ) {
         // A cell measured before JS's render of its content arrives would
         // record the size of its empty placeholders.
         let mut awaiting = std::mem::take(&mut self.awaiting_renders);
@@ -242,7 +246,7 @@ impl<M: TextEngine> Core<M> {
             {
                 continue;
             }
-            self.update_list(key, relayout, None);
+            self.update_list(key, relayout, None, item_type);
         }
         if !self.parent_lists.is_empty() {
             if self.outer_moved {
@@ -257,7 +261,7 @@ impl<M: TextEngine> Core<M> {
                 let Some(outer) = self.outer_input(key) else {
                     continue;
                 };
-                self.update_list(key, relayout, Some(outer));
+                self.update_list(key, relayout, Some(outer), item_type);
             }
         }
         if !self.sticky_nodes.is_empty()
@@ -377,6 +381,7 @@ impl<M: TextEngine> Core<M> {
         key: Key,
         relayout: bool,
         outer: Option<parent_viewport::OuterInput>,
+        item_type: &mut impl FnMut(NodeId, u32) -> u32,
     ) {
         let moved = match &outer {
             Some(o) => self.nodes[key as usize]
@@ -713,14 +718,22 @@ impl<M: TextEngine> Core<M> {
         // The components' own lists bind in the core, at once (their first
         // window's overscan a round of this commit later, within the cap
         // their viewport's rows set); the runtime's pace their overscan.
-        let paced = !self.components.is_virtual_list(id);
+        let is_virtual = self.components.is_virtual_list(id);
+        let paced = !is_virtual;
+        let components = &mut self.components;
         let list = self.nodes[key as usize].list.as_mut().expect("list");
         list.paced = paced;
         list.cost_first = !paced;
         let mut binds = Vec::new();
         let turn = self.pace.turn;
         let scrolled = list.has_turn_scroll();
-        let edges = list.update_window_for_turn(&mut binds, turn);
+        let edges = list.update_window_for_turn(&mut binds, turn, &mut |index| {
+            if is_virtual {
+                components.virtual_list_item_type(id, index)
+            } else {
+                item_type(id, index)
+            }
+        });
         if !self.pace.in_turn && scrolled && !binds.is_empty() && list.sight_until == turn {
             // Standalone commits without `begin_mount_turn` cover both this
             // scroll commit (`turn`) and the immediate follow-up commit

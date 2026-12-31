@@ -100,6 +100,13 @@ pub trait Host {
         let _ = (list, index);
         nsh_core::selection::ListItemKey::NotMine
     }
+    /// What recycling pool type id row `index` of virtual list `list` belongs
+    /// to (`itemType`), or `0` when untyped.
+    #[doc(hidden)]
+    fn list_item_type(&self, list: NodeId, index: u32) -> u32 {
+        let _ = (list, index);
+        0
+    }
     /// Run callbacks posted by Rust, preserving their order.
     fn run_posted(&self);
     /// Whether callbacks remain queued.
@@ -310,6 +317,9 @@ impl Script {
         index: u32,
     ) -> nsh_core::selection::ListItemKey {
         self.0.list_item_key(list, index)
+    }
+    pub(crate) fn list_item_type(&self, list: NodeId, index: u32) -> u32 {
+        self.0.list_item_type(list, index)
     }
     // The web culls no content (`EngineConfig::content_culling` is off
     // there): its `<Each>` renders every row.

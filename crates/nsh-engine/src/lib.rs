@@ -7002,7 +7002,9 @@ impl<M: TextEngine> State<M> {
             if let Some(apply_start) = apply_start {
                 apply += apply_start.elapsed();
             }
-            if let Some(batch) = self.core.commit() {
+            if let Some(batch) = self.core.commit_with_item_types(|list, index| {
+                script.map_or(0, |s| s.list_item_type(list, index))
+            }) {
                 if !self.screen.insets.is_empty() {
                     for item in &batch.items {
                         if let nsh_core::MountItem::Delete { id } = item {
@@ -10226,6 +10228,124 @@ mount(App);
                 "row {i} should be bound on Frame 1"
             );
         }
+    }
+
+    /// Heterogeneous JS `<List>` with `itemType` reuses same-type cells on
+    /// scroll instead of tearing down and rebuilding subtrees across types.
+    #[test]
+    fn typed_js_list_reuses_same_type_cells_without_cross_type_teardown() {
+        let run = |typed: bool| -> usize {
+            let item_type = if typed {
+                "itemType={(row) => row.kind}"
+            } else {
+                ""
+            };
+            let app = format!(
+                r#"
+import {{ List, mount, Text, View }} from "nsh";
+const kinds = ["user", "activities", "assistant"];
+const rows = Array.from({{ length: 200 }}, (_, i) => ({{ id: `r${{i}}`, kind: kinds[i % 3], i }}));
+function App() {{
+  return (
+    <View style={{{{ flex: 1 }}}}>
+      <List each={{rows}} {item_type} estimatedItemSize={{40}} style={{{{ flex: 1 }}}}>
+        {{(row) => (
+          <View style={{{{ height: 40 }}}}>
+            <If when={{row().kind === "user"}}>
+              <View><Text>{{`user ${{row().i}}`}}</Text></View>
+            </If>
+            <If when={{row().kind === "activities"}}>
+              <View><Text>{{`act ${{row().i}}`}}</Text><Text>detail</Text></View>
+            </If>
+            <If when={{row().kind === "assistant"}}>
+              <View><Text>{{`asst ${{row().i}}`}}</Text><Text>body</Text><Text>footer</Text></View>
+            </If>
+          </View>
+        )}}
+      </List>
+    </View>
+  );
+}}
+mount(App);
+"#
+            );
+            let dir = std::env::temp_dir().join(format!(
+                "nsh-engine-typed-list-{}-{}",
+                std::process::id(),
+                typed
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let entry = dir.join("App.tsx");
+            std::fs::write(&entry, app).unwrap();
+            let bundled = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+                entry,
+                minify: false,
+                split: false,
+                ui_sets: vec![nsh_base::registry().into()],
+                ..Default::default()
+            });
+            let _ = std::fs::remove_dir_all(&dir);
+            let bytecode = nsh_js::compile_bytecode(&bundled.unwrap().code, false).unwrap();
+            // SAFETY: compiled just now by this runtime.
+            let bundle = unsafe { Bundle::bytecode(bytecode) };
+            let (mut engine, seen) = start_within_time(|| {
+                let mut config = EngineConfig::new(App::Js(bundle.clone()));
+                config.viewport = Size::new(Points(400.0), Points(400.0));
+                config.content_culling = true;
+                config
+            });
+            let list_id = seen
+                .batches
+                .lock()
+                .unwrap()
+                .iter()
+                .flat_map(|b| b.items.iter())
+                .find_map(|item| match item {
+                    MountItem::ScrollContent { id, .. } => Some(*id),
+                    _ => None,
+                })
+                .expect("list node created");
+            seen.batches.lock().unwrap().clear();
+
+            // Scroll 60 rows down in 40pt steps; count Delete mount items after
+            // the first 10 steps (once per-type warm pool is populated).
+            let mut steady_deletes = 0usize;
+            for step in 1..=60u32 {
+                engine.control().scroll(
+                    list_id,
+                    nsh_core::geometry::Point::new(Points::ZERO, Points((step * 40) as f32)),
+                    0,
+                );
+                engine.control().frame();
+                engine.pump();
+                while frame(&mut engine, &seen) {}
+                let batches = std::mem::take(&mut *seen.batches.lock().unwrap());
+                if step > 10 {
+                    for b in &batches {
+                        steady_deletes += b
+                            .items
+                            .iter()
+                            .filter(|item| matches!(item, MountItem::Delete { .. }))
+                            .count();
+                    }
+                }
+            }
+            steady_deletes
+        };
+
+        let untyped_deletes = run(false);
+        let typed_deletes = run(true);
+        eprintln!(
+            "typed_js_list_reuses_same_type_cells: untyped steady deletes = {untyped_deletes}, typed steady deletes = {typed_deletes}"
+        );
+        assert!(
+            untyped_deletes > 100,
+            "expected untyped heterogeneous list to tear down views on scroll, got {untyped_deletes} deletes"
+        );
+        assert_eq!(
+            typed_deletes, 0,
+            "expected typed heterogeneous list to reuse same-type cells with 0 steady-state deletes (untyped had {untyped_deletes})"
+        );
     }
 
     /// Initial mount of a Rust virtual `list(...).key_at(...)` with nested

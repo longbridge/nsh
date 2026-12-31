@@ -1000,6 +1000,22 @@ impl Host {
         .unwrap_or(ListItemKey::Failed)
     }
 
+    /// What recycling pool type id row `index` of virtual list `list` belongs
+    /// to (`itemType`), or `0` when untyped, out of range, or the callback
+    /// threw (reported as an uncaught exception).
+    #[doc(hidden)]
+    pub fn list_item_type(&self, list: NodeId, index: u32) -> u32 {
+        self.guarded(Phase::Call, || {
+            self.cx.with(|cx| {
+                crate::list::row_type(cx.as_raw().as_ptr(), list, index).unwrap_or_else(|()| {
+                    self.report::<()>(&cx, Err(rquickjs::Error::Exception));
+                    0
+                })
+            })
+        })
+        .unwrap_or(0)
+    }
+
     /// Resolves the promises of finished (or interrupted) native animations.
     pub fn animations_finished(&self, finished: &[nsh_core::animation::Finished]) {
         self.guarded(Phase::Call, || {
