@@ -341,14 +341,16 @@ fn near(text: &str) -> &str {
     &text[..text.floor_char_boundary(SHORT + 1)]
 }
 
-/// The attributes of the tag that `text` starts in, and what is after the last one.
+/// The attributes of the tag that `text` starts in, and what is after the last one. A
+/// tag that has no end is over where the next one starts, or each would be looked for
+/// to the end of the document.
 fn attributes(text: &str) -> (usize, &str) {
     let mut count = 0;
     let mut rest = text;
-    while let Some(at) = rest.find(['"', '\'', '>']) {
+    while let Some(at) = rest.find(['"', '\'', '>', '<']) {
         let quote = rest.as_bytes()[at];
         let after = &rest[at + 1..];
-        let Some(close) = find_byte(after, quote).filter(|_| quote != b'>') else {
+        let Some(close) = find_byte(after, quote).filter(|_| !matches!(quote, b'>' | b'<')) else {
             break;
         };
         count += 1;

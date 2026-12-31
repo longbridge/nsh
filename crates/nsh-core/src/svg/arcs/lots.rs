@@ -409,17 +409,27 @@ impl<const HAS_EXPONENT: bool> Look for Wide<'_, HAS_EXPONENT> {
 /// that follow each other without a letter.
 ///
 /// All numbers are less than 1e10, and take a byte each and one for each digit, so all
-/// moves in the largest document lead to less than 3e16.
+/// moves in the largest document lead to less than 3e16. Entities may add up to four times
+/// as much, which takes a quarter more curves.
 #[inline(always)]
-pub(super) fn has_even_arcs(data: Data<'_>, has_exponent: bool) -> bool {
-    match has_exponent {
-        true => !any_lot(data, Uneven::<true>::new(data)),
-        false => !any_lot(data, Uneven::<false>::new(data)),
+pub(super) fn has_even_arcs(data: Data<'_>, exponents: Powers) -> bool {
+    match exponents {
+        Powers::None => !any_lot(data, Uneven::<false, false>::new(data)),
+        Powers::Negative => !any_lot(data, Uneven::<true, false>::new(data)),
+        Powers::Any => !any_lot(data, Uneven::<true, true>::new(data)),
     }
 }
 
+/// The exponents that path data has.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Powers {
+    None,
+    Negative,
+    Any,
+}
+
 /// Looks for what makes [`has_even_arcs`] false.
-struct Uneven<'a, const HAS_EXPONENT: bool> {
+struct Uneven<'a, const HAS_EXPONENT: bool, const HAS_POWER: bool> {
     data: Data<'a>,
     /// What the lot before has, as in [`Wide`].
     digits: u64,
@@ -439,7 +449,7 @@ struct Uneven<'a, const HAS_EXPONENT: bool> {
     may_differ: Option<bool>,
 }
 
-impl<'a, const HAS_EXPONENT: bool> Uneven<'a, HAS_EXPONENT> {
+impl<'a, const HAS_EXPONENT: bool, const HAS_POWER: bool> Uneven<'a, HAS_EXPONENT, HAS_POWER> {
     /// The numbers of two arcs, if the flags are not apart from what follows them. One
     /// has seven at most.
     const TWO: u32 = 10;
@@ -493,8 +503,8 @@ impl<'a, const HAS_EXPONENT: bool> Uneven<'a, HAS_EXPONENT> {
             || (!HAS_EXPONENT
                 && self.data.bytes.len() <= Self::NEAR
                 && first >> (8 * length) & 0xFF == u64::from(b' ')
-                && Self::is_common(first)
-                && Self::is_common(second))
+                && ((Self::is_common(first) && Self::is_common(second))
+                    || (Self::is_part(first) && Self::is_part(second))))
     }
 
     /// Whether the number that `word` starts with is 1 or more and less than 1,000, if it
@@ -507,6 +517,14 @@ impl<'a, const HAS_EXPONENT: bool> Uneven<'a, HAS_EXPONENT> {
         // As for the end, but for a point too.
         let others = !((word | HIGH) - ZEROS) & !word & HIGH;
         (word as u8).wrapping_sub(b'1') < 9 && others & 0xFFFF_FFFF != 0
+    }
+
+    /// Whether the number that `word` starts with is 0.1 or more and less than 1, if it
+    /// has no exponent.
+    #[inline(always)]
+    fn is_part(word: u64) -> bool {
+        let word = if word as u8 == b'0' { word >> 8 } else { word };
+        word as u8 == b'.' && ((word >> 8) as u8).wrapping_sub(b'1') < 9
     }
 
     /// The same for more than 7 bytes, of which `first` are the first ones.
@@ -577,7 +595,7 @@ impl<'a, const HAS_EXPONENT: bool> Uneven<'a, HAS_EXPONENT> {
     }
 }
 
-impl<const HAS_EXPONENT: bool> Look for Uneven<'_, HAS_EXPONENT> {
+impl<const HAS_EXPONENT: bool, const HAS_POWER: bool> Look for Uneven<'_, HAS_EXPONENT, HAS_POWER> {
     #[inline(always)]
     fn look(&mut self, lot: Lot, at: usize) -> bool {
         let (digits, points) = (lot.digits(), lot.equal(b'.'));
@@ -595,7 +613,16 @@ impl<const HAS_EXPONENT: bool> Look for Uneven<'_, HAS_EXPONENT> {
         let mut letters = lot.letters();
         // The first digit or point of each number.
         let mut firsts = number & !before;
-        if HAS_EXPONENT {
+        if HAS_EXPONENT && !HAS_POWER {
+            // A minus is after each, and they make small numbers.
+            let powers = lot.equal_but(0x20, b'E');
+            letters &= !powers;
+            let small = after(powers, self.exponents.powers, 2) & digits;
+            parts |= small;
+            firsts &= !small;
+            self.exponents.powers = powers;
+        }
+        if HAS_POWER {
             let powers = lot.equal_but(0x20, b'E');
             letters &= !powers;
             let fourth = fours & after(starts, self.starts, 3);

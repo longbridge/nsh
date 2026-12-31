@@ -2048,6 +2048,27 @@ fn svg_safety_nesting_is_found_in_linear_time() {
 }
 
 #[test]
+fn svg_safety_long_tags_are_looked_at_in_linear_time() {
+    let spaces = " ".repeat(5_121);
+    // Tags that nothing ends, and what may end one of them only at the end.
+    for tag in [
+        format!("<{spaces}"),
+        format!("<a {spaces}="),
+        format!("<a b='{spaces}"),
+        format!("<a b=\"'\"{spaces}"),
+        format!("<a b=''{spaces}"),
+    ] {
+        for end in ["", "\"", "'", ">", "\"'>"] {
+            let doc = format!("{OPEN}{}{end}", tag.repeat((8 << 20) / tag.len()));
+            let start = Instant::now();
+            assert!(size(doc.as_bytes()).is_err());
+            let took = start.elapsed();
+            assert!(took.as_secs() < 2, "{:?} {end}: {took:?}", &tag[..8]);
+        }
+    }
+}
+
+#[test]
 fn svg_safety_whitespace_is_not_a_visited_node() {
     // usvg builds no node for a whitespace text node. Counting them makes a
     // document of 500 001 paths fail a bound usvg itself accepts.

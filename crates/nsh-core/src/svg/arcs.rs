@@ -14,6 +14,8 @@ use super::{Error, MAX_DEPTH, nesting::Copies};
 
 mod lots;
 
+use lots::Powers;
+
 /// The largest radius of an arc, in points: an ellipse of it takes 300 curves,
 /// one of a common size four. In 28 000 SVGs of icons, flags, logos and diagrams
 /// the largest is 570 000.
@@ -322,8 +324,9 @@ fn look_closer(data: Data<'_>, has_exponent: bool, longest: Option<f64>) -> bool
 /// 0.1 or an exponent. `longest` is as for [`has_small_arcs`].
 ///
 /// Without a number of 2e8 or more and a radius between 0 and 1, none grows to more than
-/// 6e16, of which half an ellipse takes 440 curves. Moves that add up lead farther, so
-/// data with many of them is looked at again.
+/// 6e16, of which half an ellipse takes 440 curves. Moves that add up lead farther: those
+/// of [`MANY_LONG`] bytes to less than 1e19, of which it takes 1,100. Data with more is
+/// looked at again.
 #[inline(always)]
 fn may_have_large_arc(data: Data<'_>, has_exponent: bool, longest: Option<f64>) -> bool {
     let is_wide = match has_exponent {
@@ -331,9 +334,10 @@ fn may_have_large_arc(data: Data<'_>, has_exponent: bool, longest: Option<f64>) 
         false => lots::has_wide_numbers(data, false),
     };
     if is_wide {
-        let are_even = match has_exponent {
-            true => lots::has_even_arcs(data, true),
-            false => lots::has_even_arcs(data, false),
+        let are_even = match (has_exponent, longest) {
+            (false, _) => lots::has_even_arcs(data, Powers::None),
+            (true, None) => lots::has_even_arcs(data, Powers::Negative),
+            (true, Some(_)) => lots::has_even_arcs(data, Powers::Any),
         };
         return !are_even && !has_small_arcs(data, longest);
     }
@@ -1679,6 +1683,12 @@ mod tests {
             ("A50 30 0 0 1 9999999999 5", true),
             ("A1 999.5 0 0 1 5 5", true),
             ("A.25 .5 0 0 1 5 5", true),
+            ("A0.1 .95 0 0 1 5 5", true),
+            ("A.05 60 0 0 1 5 5", false),
+            ("A.05 .5 0 0 1 5e-5 5", true),
+            ("A5e-3 6e-3 0 0 1 5 5", true),
+            ("A5e-3 6 0 0 1 5 5", false),
+            ("A5e-13 5e-13 0 0 1 1.5e-13 12345678901", false),
             ("A-5 -5 0 0 1 5 5", true),
             ("A5e3 6e3 0 0 1 5 5", true),
             ("A5 6000 0 0 1 5 5", false),
@@ -1703,11 +1713,16 @@ mod tests {
                 for after in [0, 1, 7, 8, 57, 64, 65] {
                     let data = format!("{}M{arc}z{}", "l".repeat(length), " ".repeat(after));
                     let has_exponent = arc.contains('e');
-                    let told = look(&data, |data| lots::has_even_arcs(data, true));
+                    let told = look(&data, |data| lots::has_even_arcs(data, Powers::Any));
                     assert_eq!(told, is_even, "{data}");
-                    if !has_exponent {
-                        let told = look(&data, |data| lots::has_even_arcs(data, false));
-                        assert_eq!(told, is_even, "{data}");
+                    let is_negative = arc.matches('e').eq(arc.matches("e-").map(|_| "e"));
+                    let others = [
+                        (!has_exponent, Powers::None),
+                        (is_negative, Powers::Negative),
+                    ];
+                    for (_, powers) in others.into_iter().filter(|(is_so, _)| *is_so) {
+                        let told = look(&data, |data| lots::has_even_arcs(data, powers));
+                        assert_eq!(told, is_even, "{powers:?} {data}");
                     }
                 }
             }
@@ -1716,9 +1731,9 @@ mod tests {
         for (letter, is_even) in [("L", true), ("l", false)] {
             let far = format!("{letter}5 5").repeat(20_000);
             let data = format!("M5 5{far}A50 50 0 0 1 5 5");
-            assert!(look(&data, |data| lots::has_even_arcs(data, false)));
+            assert!(look(&data, |data| lots::has_even_arcs(data, Powers::None)));
             let data = format!("M5 5{far}A50 30 0 0 1 5 5");
-            let told = look(&data, |data| lots::has_even_arcs(data, false));
+            let told = look(&data, |data| lots::has_even_arcs(data, Powers::None));
             assert_eq!(told, is_even, "{letter}");
         }
     }
@@ -1800,7 +1815,7 @@ mod tests {
                     }
                 }
             }
-            let is_even = look(&data, |data| lots::has_even_arcs(data, true));
+            let is_even = look(&data, |data| lots::has_even_arcs(data, Powers::Any));
             even += usize::from(is_even && data.contains(['A', 'a']));
             if is_even || look(&data, |data| has_small_arcs(data, Some(f64::INFINITY))) {
                 small += 1;
