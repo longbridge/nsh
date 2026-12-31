@@ -835,54 +835,193 @@ fn a_tree_line_tells_a_package_s_features() {
     assert!(!super::tree_has_feature(tree, "app", "shader"));
 }
 
-#[test]
-fn rust_code_names_keep_the_features_they_need() {
-    let case = |w: &str| super::code_name_features(w).to_vec();
-    assert!(case("text").is_empty());
-    assert!(case("View").is_empty());
-    assert_eq!(case("TextView"), ["highlight", "math"]);
-    assert_eq!(case("text_view"), ["highlight", "math"]);
-    assert_eq!(case("Editor"), ["editor", "highlight"]);
-    assert_eq!(case("diff_view"), ["editor", "highlight"]);
-    assert_eq!(
-        case("RichEditor"),
-        ["rich-editor", "editor", "highlight", "math"]
-    );
-    assert_eq!(case("gpu_view"), ["shader"]);
-    assert_eq!(case("ShaderEffect"), ["shader"]);
-    assert_eq!(case("screen_transition"), ["shader"]);
-    assert_eq!(case("emoji_picker"), ["emoji-picker"]);
-    assert_eq!(case("plot"), ["plot"]);
-    assert_eq!(case("Terminal"), ["term"]);
-    assert_eq!(case("WebSocket"), ["websocket"]);
-    assert_eq!(case("updater"), ["updater"]);
-    assert_eq!(case("prompt_for_update"), ["updater"]);
-    assert_eq!(case("UpdatePromptOptions"), ["updater"]);
-    assert_eq!(case("set_update_presenter"), ["updater"]);
-    assert_eq!(case("PackageVersion"), ["updater"]);
+/// The features the files `sources` of a Rust app's code need.
+fn code_features(sources: &[&str]) -> Vec<&'static str> {
+    let sources: Vec<String> = sources.iter().map(|s| (*s).to_owned()).collect();
+    super::code_names::code_features(
+        &sources,
+        std::collections::HashSet::from(["nsh_base".to_owned()]),
+    )
+}
 
+#[test]
+fn a_rust_app_s_own_names_keep_no_features() {
+    // What #9476 reports: words in comments and strings, and names that
+    // only contain a feature's.
+    for code in [
+        "//! Compact terminal status strip\n/* an /* updater */ editor */",
+        "fn helper() { let update_ready = true; let _ = update_ready; }",
+        "fn editor() {} fn view() { editor() }",
+        "fn update_rejects_a_bad_signature() {}",
+        "fn reports_a_terminal_failure() { panic!(\"no \\\" Terminal, TextView\") }",
+        "const HELP: &str = r#\"the \"Editor\" and nsh_base::plot\"#;",
+        "struct Editor; enum Pane { Terminal } fn f(p: Pane) { Pane::Terminal; Editor::new() }",
+        "mod updater { pub fn run() {} } fn f() { updater::run() }",
+        "mod math; use crate::math::lerp; fn f(chart: Chart) { chart.plot() }",
+        "use tokio_tungstenite::WebSocketStream; fn f(s: &mut WebSocketStream<T>) {}",
+        "fn load(markdown: &str) -> Doc { Doc { markdown, editor: None } }",
+        "struct Markdown; fn markdown() -> Markdown { Markdown } fn f() { markdown() }",
+        "#[cfg(test)]\nmod tests { use nsh_base::{Terminal, text_view}; fn f() { text_view() } }",
+        "use nsh_base::{button, ButtonProps}; fn f<'a>(editor: &'a str) { button() }",
+    ] {
+        assert!(code_features(&[code]).is_empty(), "{code}");
+    }
+}
+
+#[test]
+fn rust_code_keeps_the_features_it_uses() {
+    let rich = ["rich-editor", "editor", "highlight", "math"].as_slice();
+    let text = ["highlight", "math"].as_slice();
+    let editor = ["editor", "highlight"].as_slice();
+    for (code, features) in [
+        ("use nsh_base::text_view;", text),
+        ("fn f() { nsh_base::text_view().markdown(None) }", text),
+        ("use nsh_base::{TextView, TextViewProps};", text),
+        // Another crate's, over a text view of its own, also where the app
+        // declares the same name.
+        (
+            "pub fn text_view(s: &str) -> View { acme_ui::text_view(s) }",
+            text,
+        ),
+        (
+            "impl Doc { fn markdown(&self) {} } fn f(d: Doc) { acme_ui::markdown(d.markdown()) }",
+            text,
+        ),
+        ("fn f() { acme_ui::markdown(\"# Hi\") }", text),
+        ("use acme_ui::MarkdownView;", text),
+        (
+            "use nsh_base::{button, editor}; fn f() { editor() }",
+            editor,
+        ),
+        ("fn f(e: nsh_base::EditorApi) {}", editor),
+        ("use nsh_base::editor::EditorLanguage;", editor),
+        ("use nsh_base::{button::{Button}, diff_view};", editor),
+        ("use nsh_base::rich_editor::model::Node;", rich),
+        ("fn f() -> nsh_base::RichEditor {}", rich),
+        ("use nsh_base::emoji_picker;", &["emoji-picker"]),
+        ("use nsh_base::EmojiEntry;", &["emoji-picker"]),
+        ("use nsh_base::plot::{line, pie};", &["plot"]),
+        ("use nsh_base::plot::*;", &["plot"]),
+        ("fn f(x: &'static nsh_base::Terminal) {}", &["term"]),
+        ("fn f() { nsh_base::r#terminal() }", &["term"]),
+        (
+            "fn f(q: char) { q == '\"'; nsh_base::terminal(); '\"' }",
+            &["term"],
+        ),
+        (
+            "fn f(q: u8) { q == b'\\''; nsh_base::terminal(); b'\"' }",
+            &["term"],
+        ),
+        // The crate under another name.
+        ("use nsh_base as ui; fn f() { ui::terminal() }", &["term"]),
+        (
+            "use nsh_base::{self as ui}; fn f() { ui::terminal() }",
+            &["term"],
+        ),
+        ("fn f() { crate::prelude::nsh_base::terminal() }", &["term"]),
+        (
+            "extern crate nsh_base as ui; fn f() { ui::terminal() }",
+            &["term"],
+        ),
+        (
+            "mod ui { pub use nsh_base as base; } use ui::base as b; fn f() { b::terminal() }",
+            &["term"],
+        ),
+        (
+            "use nsh_base::parts; fn f() { registry_of([parts::core, parts::term]) }",
+            &["term"],
+        ),
+        (
+            "use nsh_base::parts::{self as p, Part}; fn f() -> Part { p::plot }",
+            &["plot"],
+        ),
+        // Every name of the crate.
+        (
+            "use nsh_base::*; fn f() { tab(\"x\", terminal) }",
+            &["term"],
+        ),
+        ("use nsh_base::*; fn f() { terminal().rows(3) }", &["term"]),
+        ("use nsh_base::*; fn f(t: Option<Terminal>) {}", &["term"]),
+        (
+            "use nsh_base::*; impl App { fn terminal(&self) { terminal() } }",
+            &["term"],
+        ),
+        ("fn f() { gpu_view() }", &["shader"]),
+        ("fn f(s: ShaderEffect) {}", &["shader"]),
+        ("fn f() { view().screen_transition(t) }", &["shader"]),
+        (
+            "fn f() { prompt_for_update(UpdatePromptOptions::default()) }",
+            &["updater"],
+        ),
+        (
+            "fn f() { nsh_core::runtime::set_update_presenter(p) }",
+            &["updater"],
+        ),
+        ("use nsh_core::runtime::PackageVersion;", &["updater"]),
+        ("use nsh_updater::Client;", &["updater"]),
+        ("use nsh_core::{color, websocket};", &["websocket"]),
+        ("fn f() { install_native_websocket() }", &["websocket"]),
+        // An item after a test's.
+        (
+            "#[cfg(test)] mod tests; #[cfg(test)] fn t<A, B>() { nsh_base::plot::line(); } \
+             fn f() { nsh_base::terminal() }",
+            &["term"],
+        ),
+    ] {
+        assert_eq!(code_features(&[code]), features, "{code}");
+    }
+    // A module of the app that gives out all of `nsh-base`.
+    assert_eq!(
+        code_features(&[
+            "pub use nsh_base::*;",
+            "use crate::ui; fn f() { ui::terminal() }"
+        ]),
+        ["term"]
+    );
+    // A macro makes the name: any the app calls may be it.
+    assert_eq!(
+        code_features(&[
+            "macro_rules! make { ($n:ident) => { nsh_base::$n() } }",
+            "fn f() { make!(terminal) }"
+        ]),
+        ["term"]
+    );
+}
+
+#[test]
+fn rust_code_features_read_the_app_s_crates() {
     let dir = std::env::temp_dir().join(format!("nsh-rust-code-features-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let native = dir.join("native");
     std::fs::create_dir_all(native.join("src")).unwrap();
     std::fs::create_dir_all(native.join("target")).unwrap();
-    std::fs::write(native.join("target/x.rs"), "Terminal::new()").unwrap();
-    std::fs::write(
-        native.join("src/lib.rs"),
-        "fn view() -> View { text(\"hi\") }",
-    )
-    .unwrap();
+    std::fs::write(native.join("target/x.rs"), "nsh_base::Terminal::new()").unwrap();
+    let code = |code: &str| std::fs::write(native.join("src/lib.rs"), code).unwrap();
     let app = app(&dir, &[("app_native", native.clone())], None);
+    code("fn view() -> View { text(\"hi\") }");
     assert!(super::rust_code_features(&app).is_empty());
-    std::fs::write(
-        native.join("src/lib.rs"),
-        "use nsh_base::text_view; plot(data)",
-    )
-    .unwrap();
+    code("use nsh_base::{plot::line, text_view};");
     assert_eq!(
         super::rust_code_features(&app),
-        ["highlight", "math", "plot"]
+        ["plot", "highlight", "math"]
     );
+    // Its manifest, or its workspace's, names `nsh-base` otherwise.
+    code("use acme_base::terminal;");
+    assert!(super::rust_code_features(&app).is_empty());
+    for (manifest, text) in [
+        (
+            native.join("Cargo.toml"),
+            "[dependencies]\nacme-base = { package = \"nsh-base\", version = \"0.12\" }\n",
+        ),
+        (
+            dir.join("Cargo.toml"),
+            "[workspace.dependencies.acme-base]\nversion = \"0.12\"\npackage = \"nsh-base\"\n",
+        ),
+    ] {
+        std::fs::write(&manifest, text).unwrap();
+        assert_eq!(super::rust_code_features(&app), ["term"], "{text}");
+        std::fs::remove_file(manifest).unwrap();
+    }
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -2868,6 +3007,29 @@ fn specifiers_and_path_dependencies_come_from_the_crates() {
             canonical("shared/ui"),
             canonical("shared/base"),
         ]
+    );
+    // A workspace's crate, inherited in each way TOML can write it.
+    let ws = dir.join("ws");
+    std::fs::create_dir_all(ws.join("app")).unwrap();
+    std::fs::write(
+        ws.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"app\"]\n\n[workspace.dependencies]\n\
+         ui = { path = \"ui\" }\nstore = { path = \"store\", version = \"1\" }\n\
+         unused = { path = \"unused\" }\nserde = \"1\"\n\n\
+         [workspace.dependencies.net]\npath = \"net\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("app/Cargo.toml"),
+        "[dependencies]\nui.workspace = true\nserde = { workspace = true }\n\
+         store = { features = [\"x\"], workspace = true }\n\n\
+         [dependencies.net]\nworkspace = true\n\n\
+         [dev-dependencies]\nunused.workspace = true\n",
+    )
+    .unwrap();
+    assert_eq!(
+        super::path_dependencies(&ws.join("app")),
+        [ws.join("ui"), ws.join("store"), ws.join("net")]
     );
     for (line, value) in [
         ("path = \"../a\"", Some("../a")),
