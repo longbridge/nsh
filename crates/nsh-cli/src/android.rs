@@ -2194,28 +2194,38 @@ pub(crate) fn device_abis(sdk: &Sdk, serial: &str) -> anyhow::Result<Vec<String>
 }
 
 /// The ABI to build an app for device `serial`, whose ABIs are `device`
-/// (preferred first): the first one NSH builds for.
-pub(crate) fn preferred_abi(serial: &str, device: &[String]) -> anyhow::Result<String> {
-    device
+/// (preferred first): the first one NSH builds for. An error for an app on
+/// nshs (`nshs`) where that ABI has no nshs: its host would run the app on
+/// QuickJS instead.
+pub(crate) fn preferred_abi(serial: &str, device: &[String], nshs: bool) -> anyhow::Result<String> {
+    let abi = device
         .iter()
         .find(|abi| ABIS.contains(&abi.as_str()))
         .cloned()
-        .with_context(|| format!("{serial} runs none of {}", ABIS.join(", ")))
+        .with_context(|| format!("{serial} runs none of {}", ABIS.join(", ")))?;
+    if nshs && !has_nshs(&abi) {
+        bail!("{serial} runs {abi}, which nshs does not support: run without --nshs");
+    }
+    Ok(abi)
 }
 
 /// The ABIs a development build for device `serial` takes
 /// ([`dev_abis_of`] its ABIs).
 pub(crate) fn dev_abis(sdk: &Sdk, serial: &str) -> anyhow::Result<Vec<String>> {
-    dev_abis_of(serial, device_abis(sdk, serial).ok().as_deref())
+    dev_abis_of(
+        serial,
+        device_abis(sdk, serial).ok().as_deref(),
+        crate::nshs::packages_apps(),
+    )
 }
 
 /// The ABIs a development build for device `serial`, whose ABIs are
 /// `device`, takes: its preferred one ([`preferred_abi`]), as a debug
 /// library per ABI makes the APK too large to build. When the device's ABIs
 /// can't be read (`None`): every ABI of the runtime (empty).
-fn dev_abis_of(serial: &str, device: Option<&[String]>) -> anyhow::Result<Vec<String>> {
+fn dev_abis_of(serial: &str, device: Option<&[String]>, nshs: bool) -> anyhow::Result<Vec<String>> {
     match device {
-        Some(device) => Ok(vec![preferred_abi(serial, device)?]),
+        Some(device) => Ok(vec![preferred_abi(serial, device, nshs)?]),
         None => Ok(Vec::new()),
     }
 }
@@ -2881,7 +2891,7 @@ mod tests {
     fn an_app_is_built_for_the_devices_preferred_abi() {
         let abi = |list: &[&str]| {
             let device: Vec<String> = list.iter().map(|abi| abi.to_string()).collect();
-            super::preferred_abi("emulator-5554", &device).ok()
+            super::preferred_abi("emulator-5554", &device, false).ok()
         };
         assert_eq!(
             abi(&["arm64-v8a", "armeabi-v7a", "armeabi"]).as_deref(),
@@ -2893,6 +2903,17 @@ mod tests {
         assert_eq!(abi(&[]), None);
     }
 
+    /// An app on nshs is refused by a 32-bit device, whose host would run it
+    /// on QuickJS, and runs on every other.
+    #[test]
+    fn a_32_bit_device_runs_no_app_on_nshs() {
+        let abi = |device: &str| super::preferred_abi("emulator-5554", &[device.to_owned()], true);
+        assert_eq!(abi("arm64-v8a").unwrap(), "arm64-v8a");
+        assert_eq!(abi("x86_64").unwrap(), "x86_64");
+        let error = abi("armeabi-v7a").unwrap_err().to_string();
+        assert!(error.contains("--nshs"), "{error}");
+    }
+
     /// A development build takes the device's preferred ABI alone, every
     /// ABI of the runtime when the device's ABIs can't be read, and none
     /// for a device that runs none NSH builds for.
@@ -2901,7 +2922,7 @@ mod tests {
         let abis = |list: Option<&[&str]>| {
             let device: Option<Vec<String>> =
                 list.map(|list| list.iter().map(|abi| abi.to_string()).collect());
-            super::dev_abis_of("emulator-5554", device.as_deref()).ok()
+            super::dev_abis_of("emulator-5554", device.as_deref(), false).ok()
         };
         assert_eq!(
             abis(Some(&["x86_64", "arm64-v8a"])),
