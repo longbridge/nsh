@@ -2976,8 +2976,8 @@ final class Mounter {
                 policy[3 + i * 2] = b.getInt();
             }
             keyCaptures.put(id, policy);
-        } else if (captureMode == KeyCaptures.ALL) {
-            keyCaptures.put(id, new int[] {KeyCaptures.ALL});
+        } else if (captureMode == KeyCaptures.ALL || captureMode == KeyCaptures.ALL_BUT_TAB) {
+            keyCaptures.put(id, new int[] {captureMode});
         } else {
             keyCaptures.remove(id);
         }
