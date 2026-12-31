@@ -76,6 +76,7 @@
 use std::{
     borrow::Cow,
     path::{Component, Path, PathBuf},
+    sync::LazyLock,
 };
 
 use serde_json::{Map, Value};
@@ -2664,8 +2665,9 @@ impl Access {
 
     /// True when nothing is restricted (no check needed).
     pub fn is_unrestricted(&self) -> bool {
-        let all = Capabilities::all();
-        self.declared == all && self.granted.as_ref().is_none_or(|g| *g == all)
+        // Asked for each prop that is set: not made anew each time.
+        static ALL: LazyLock<Capabilities> = LazyLock::new(Capabilities::all);
+        self.declared == *ALL && self.granted.as_ref().is_none_or(|g| *g == *ALL)
     }
 
     /// Whether an exact command is declared and granted. These capabilities
@@ -4054,6 +4056,7 @@ mod tests {
         assert!(!access.allows_application());
         assert!(!access.allows_home_dir());
         assert!(!access.allows_host("getUserInfo"));
+        assert!(!access.is_unrestricted());
         assert!(Access::all().is_unrestricted());
     }
 
