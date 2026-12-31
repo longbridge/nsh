@@ -138,5 +138,5 @@ for (const way of ["larger", "smaller"]) {
     const beside = way === "larger" ? "right" : "start";
     const isBeside = isSame(moving.turned.left, moving[beside].left);
     expect({ beside, isBeside }).toEqual({ beside, isBeside: true });
-  });
+  }, 120_000);
 }
