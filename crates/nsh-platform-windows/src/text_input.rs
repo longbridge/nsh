@@ -1218,7 +1218,16 @@ impl InputState {
         }
         let (start, end) = e.try_selection(e.text_len()?)?;
         let client = e.props().client;
-        (start == end && (client.top..client.bottom).contains(&e.position(end).y)).then_some(end)
+        if start != end || client.left >= client.right || client.top >= client.bottom {
+            return None;
+        }
+        if end < e.character_at(client.left, client.top)?
+            || end > e.character_at(client.right - 1, client.bottom - 1)?
+        {
+            return None;
+        }
+        let y = e.position(end).y;
+        (client.top..client.bottom).contains(&y).then_some(end)
     }
 
     fn keep_typing_line_in_view(&self, e: &Editor, at: u32) {
@@ -1289,7 +1298,7 @@ impl InputState {
             } else {
                 0
             };
-            let typing = self.visible_typing_position(e, after.0 != before.0 || after.1 < before.1);
+            let typing = self.visible_typing_position(e, after.1 < before.1);
             if old != RECT::default() {
                 e.shift_caret(client.left - old.left, client.top - old.top);
             }
@@ -6941,6 +6950,8 @@ mod tests {
         assert!(!visible());
         resize(&view, (300.0, 60.0));
         assert!(!visible());
+        resize(&view, (300.0, 40.0));
+        assert_eq!(scrolled(&input), 0);
         destroyed(&surface);
     }
 
