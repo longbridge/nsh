@@ -3848,6 +3848,62 @@ fn a_scroll_sent_after_the_list_went_is_replayed_too() {
     assert_eq!(commit_told(&mut c, 10).during, -40.0);
 }
 
+/// So is an offset the app sends then: the view shows what that puts there, not
+/// that and the scroll before it.
+#[test]
+fn an_offset_sent_after_the_list_went_is_replayed_too() {
+    let mut c = page_below_text();
+    add_parent_list(&mut c);
+    c.commit();
+    let by = Command::ScrollBy {
+        x: Points::ZERO,
+        y: Points(40.0),
+    };
+    apply(&mut c, vec![Op::Command { id: 2, command: by }]);
+    let gone = Op::Remove {
+        parent: 2,
+        child: 7,
+    };
+    c.commit();
+    apply(&mut c, vec![gone]);
+    c.commit();
+    let top = c.measure(10).unwrap().page.y.0 + 40.0;
+    let at = c.nodes[c.key(2).unwrap() as usize]
+        .scroll
+        .as_ref()
+        .unwrap()
+        .offset
+        .1;
+    let to = Command::ScrollTo {
+        x: Points::ZERO,
+        y: Points(at + 100.0),
+        animated: false,
+    };
+    apply(&mut c, vec![Op::Command { id: 2, command: to }]);
+    c.commit();
+    assert_eq!(c.measure(10).unwrap().page.y.0, top - 100.0);
+}
+
+/// An embedding app zooms as the content of a view kept at its end grows: the
+/// view gets one offset, which has the distance, so none is noted as counted.
+#[test]
+fn a_zoom_of_a_view_kept_at_its_end_counts_no_scroll() {
+    let mut c = page_to_its_end(80.0);
+    c.set_scroll_offset(2, point(px(0.0), px(480.0)), 0);
+    c.commit();
+    c.set_ui_scale(1.25);
+    set_height(&mut c, 6, 110.0);
+    let told = commit_told(&mut c, 10);
+    assert!(
+        matches!(told.scrolls[..], [(true, _)]),
+        "{:?}",
+        told.scrolls
+    );
+    assert_eq!((told.during, told.after), (-10.0, -10.0));
+    let scroll = c.nodes[c.key(2).unwrap() as usize].scroll.as_ref().unwrap();
+    assert_eq!((scroll.offset.1, scroll.ahead), (510.0, 0.0));
+}
+
 /// A view on its way to the end a key asked for takes no scroll from a resize,
 /// so none is noted as counted, while the key's own is still replayed.
 #[test]
