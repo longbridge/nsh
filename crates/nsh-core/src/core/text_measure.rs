@@ -1301,14 +1301,13 @@ pub(super) fn text_baseline<M: TextEngine>(
         cx.mark_estimated(cache.commit_seq);
         return estimated_baseline(engine, cache, &cx.text);
     }
-    if let Some((w, baseline)) = cx.baseline
-        && w == width
-    {
-        return baseline;
+    let (asked, known) = cx.baseline;
+    if asked == width {
+        return (!known.0.is_nan()).then_some(known);
     }
     let prepared = prepared_of(engine, cache, cx);
     let baseline = engine.first_baseline(&prepared, Points(width));
-    cx.baseline = Some((width, baseline));
+    cx.baseline = (width, baseline.unwrap_or(NO_BASELINE.1));
     baseline
 }
 

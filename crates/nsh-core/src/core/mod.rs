@@ -1774,8 +1774,9 @@ struct TextContext<P> {
     /// Last measurement: `(max_width, size)`.
     cache: Option<(Option<f32>, Size<Points>)>,
     /// Last first baseline asked for: `(width, baseline)`
-    /// ([`TextEngine::first_baseline`]). Cleared with [`Self::cache`].
-    baseline: Option<(f32, Option<Points>)>,
+    /// ([`TextEngine::first_baseline`]), [`NO_BASELINE`] until then. Cleared
+    /// with [`Self::cache`].
+    baseline: (f32, Points),
     /// The widths known to break its lines as the last measurement did
     /// ([`TextEngine::breaks_lines_greedily`]).
     same_lines: Option<SameLines>,
@@ -1829,6 +1830,9 @@ struct TextContext<P> {
     /// left its content box at most in its last layout, and for
     /// [`Cut::Widened`] that of the widest of them.
     attachments_need: f32,
+    /// What its only attachment was cut from ([`LaidOut::cut_from`]), `NAN` if
+    /// that is not known.
+    attachment_cut_from: f32,
     /// What cuts its attachments, where they do not fit in it.
     cut: Cut,
     /// New test metadata must be mounted even when the glyphs are unchanged.
@@ -1877,6 +1881,10 @@ struct SameLines {
 /// How far past a growing width a text is measured, so that the next widths
 /// of a window's resize need no typesetting ([`measure_text`]).
 const SAME_LINES_AHEAD: f32 = 8.0;
+
+/// None was asked for, and what an engine that has none gives: four bytes less
+/// in each text than two `Option`s.
+const NO_BASELINE: (f32, Points) = (f32::NAN, Points(f32::NAN));
 
 /// What the views above a node pass on to it, as CSS inherits: the text
 /// color and style, the wrapping and selection classes, the alignment and
@@ -1995,13 +2003,14 @@ impl<P> TextContext<P> {
             min_content_walk: None,
             field: None,
             cache: None,
-            baseline: None,
+            baseline: NO_BASELINE,
             laid_out: None,
             content_box: Bounds::default(),
             attachment_width: f32::NAN,
             attached_width: f32::NAN,
             attachments_fit: false,
             attachments_need: f32::INFINITY,
+            attachment_cut_from: f32::NAN,
             cut: Cut::Around,
             metadata_changed: false,
             pretty: None,
@@ -2041,6 +2050,7 @@ impl<P> TextContext<P> {
             } else {
                 f32::INFINITY
             },
+            attachment_cut_from: f32::NAN,
             cut: Cut::Around,
             metadata_changed: false,
             pretty: self.pretty.as_ref().map(|_| Box::new(Pretty::new())),
