@@ -1523,7 +1523,7 @@ fn image_text(node: &Node) -> String {
     };
     format!(
         "![{}]({})",
-        escape(attr("alt"), false, true, 0, false),
+        escape(attr("alt"), false, true, 0, false, 0),
         destination(attr("src"), attr("title"))
     )
 }
@@ -1799,6 +1799,16 @@ impl Writer<'_> {
         }
         let n = self.names;
         let mut out = String::new();
+        // A single run can reuse its escaped string. For several runs,
+        // allow for the two references a final CRLF can need.
+        if block.child_count() > 1
+            && block
+                .last_child()
+                .and_then(Node::text)
+                .is_some_and(|s| matches!(s.as_bytes().last(), Some(b'\r' | b'\n')))
+        {
+            out.reserve(block.size() + 2 * (LINE_FEED_REFERENCE.len() - 1));
+        }
         let mut open: Vec<Mark> = Vec::new();
         let mut marks = Vec::new();
         let mut line_start = true;
@@ -1890,6 +1900,21 @@ impl Writer<'_> {
                 if code {
                     code_span(text)
                 } else {
+                    let next = block.children().get(i + 1);
+                    let final_break = next.is_none()
+                        && !referenced
+                        && matches!(text.as_bytes().last(), Some(b'\r' | b'\n'));
+                    // A break on its own follows spaces moved outside
+                    // the previous run when we closed its marks.
+                    if final_break
+                        && i > 0
+                        && (marks.is_empty() || leading_break)
+                        && matches!(text, "\r" | "\n" | "\r\n")
+                    {
+                        escape_trailing_space(&mut out);
+                        write_soft_break(&mut out, text, true);
+                        break;
+                    }
                     if leading_break {
                         let rest = text.trim_start_matches(['\r', '\n']);
                         let br = &text[..text.len() - rest.len()];
@@ -1898,7 +1923,6 @@ impl Writer<'_> {
                     }
                     let trailing_break =
                         !marks.is_empty() && matches!(text.as_bytes().last(), Some(b'\r' | b'\n'));
-                    let next = block.children().get(i + 1);
                     // A whitespace-only link can move outside a mark
                     // even when its text node has that mark. A break on
                     // its own has no text to close before the link.
@@ -1972,7 +1996,23 @@ impl Writer<'_> {
                         0
                     };
                     label_mark = label_next.is_some_and(touches_mark);
-                    escape(text, line_start, single_line, start, label_break)
+                    if final_break && marks.is_empty() {
+                        // A literal final break would end the paragraph.
+                        // Reserve its references before escaping the text.
+                        let (body, br) = text.split_at(trim_end_line_break(text, 0, text.len()));
+                        let extra = br.len() * LINE_FEED_REFERENCE.len();
+                        let mut content = escape(body, line_start, false, 0, false, extra);
+                        escape_trailing_space(&mut content);
+                        write_soft_break(&mut content, br, true);
+                        // Earlier marks and escapes can exceed the estimate.
+                        // The last run needs no room for further growth.
+                        if i > 0 {
+                            out.reserve_exact(content.len());
+                        }
+                        content
+                    } else {
+                        escape(text, line_start, single_line, start, label_break, 0)
+                    }
                 }
             } else if child.ty().name() == n.hard_break {
                 // A hard break needs a following line in the same block.
@@ -2060,17 +2100,6 @@ impl Writer<'_> {
                 }
             }
             line_start = matches!(out.as_bytes().last(), Some(b'\r' | b'\n'));
-        }
-        // Markdown consumes the last line ending as a block boundary.
-        // Only protect text. A hard break writes its own newline.
-        if line_start && block.last_child().is_some_and(Node::is_text) {
-            let br = match out.as_bytes() {
-                [.., b'\r', b'\n'] => "\r\n",
-                [.., b'\r'] => "\r",
-                _ => "\n",
-            };
-            out.truncate(out.len() - br.len());
-            write_soft_break(&mut out, br, true);
         }
         let trailing_space = self.close_marks(&mut out, &open, None);
         // Keep the reference outside the marks. Leave blank paragraphs alone.
@@ -2578,9 +2607,10 @@ fn escape(
     in_label: bool,
     start: usize,
     label_break: bool,
+    extra: usize,
 ) -> String {
     let inline_special = |c| matches!(c, '\\' | '*' | '_' | '`' | '[' | ']' | '<' | '~' | '|');
-    let mut out = String::with_capacity(text.len());
+    let mut out = String::with_capacity(text.len() + extra);
     // GFM reads escapes inside a bare URL literally. Break the autolink
     // even in a label when it could swallow a backslash or a character reference.
     let escape_autolinks = !in_label
@@ -3944,6 +3974,9 @@ mod tests {
     fn paragraphs_keep_a_final_soft_break() {
         for md in [
             "Plan&#10;",
+            "&#32;&#10;",
+            "&#32;&#32;&#13;",
+            "&#9;&#13;&#10;",
             "first\nsecond&#13;",
             "first\r\nsecond&#13;&#10;",
             "**Plan**&#10;",
@@ -3988,6 +4021,7 @@ mod tests {
             (vec![strong("A"), both("\nB")], "**A\n*B***"),
             (vec![strong("A\n"), plain("\nB")], "**A**\n&#10;B"),
             (vec![strong("A"), plain("B\r\n")], "**A**B&#13;&#10;"),
+            (vec![strong("A "), plain("\n")], "**A**&#32;&#10;"),
             (vec![plain("A"), strong("\n\t\n"), plain("B")], "A\n&#9;\nB"),
             (
                 vec![plain("A"), strong("\nB\u{a0}\n"), plain("C")],
