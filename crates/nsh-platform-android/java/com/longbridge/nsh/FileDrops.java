@@ -128,7 +128,7 @@ final class FileDrops implements View.OnDragListener {
 
     /** The destination at ({@code x}, {@code y}) of {@code root}, 0 when none. */
     static int targetAt(Mounter mounter, View root, float x, float y) {
-        for (View v = TouchTracker.deepest(root, x, y); v != null; ) {
+        for (View v = TouchTracker.target(root, x, y); v != null; ) {
             if (v instanceof Node) {
                 int id = ((Node) v).nodeId();
                 if (mounter.takesFileDrops(id)) return id;
@@ -142,7 +142,7 @@ final class FileDrops implements View.OnDragListener {
 
     /** The view at ({@code x}, {@code y}) of {@code root} that takes a drop of text, 0 when none. */
     static int textTargetAt(Mounter mounter, View root, float x, float y) {
-        for (View v = TouchTracker.deepest(root, x, y); v != null; ) {
+        for (View v = TouchTracker.target(root, x, y); v != null; ) {
             if (v instanceof Node) {
                 int id = ((Node) v).nodeId();
                 if (mounter.takesTextDrops(id)) return id;

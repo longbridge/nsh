@@ -173,7 +173,7 @@ const page = signal({ start: 0, rows: load(0) });
 
 行从数据中的 0 开始计数，列是它在 `columns` 中的索引，不受用户移动后顺序的影响。`onSelectionChange` 报告用户的选择（没有选择时为 `null`）。`selection` 属性由应用设置选择，从某个选择变为 `null` 会清除选择；始终不设置时由表格自己保存。`onDoublePress` 报告一行、一个单元格或一个标题被连按两次，`onContextMenu` 报告次要按下或长按，并给出应用打开 [`Menu`](./menu.md) 的位置。两者都指出指针下的单元格（`row` 和 `column`）、行号（只有 `row`）或标题（只有 `column`）。在下一次按下之前，请求菜单的单元格带有 `cellActive` 部件；单元格不可选时，则是它所在的行带有 `rowActive` 部件。
 
-屏幕阅读器得到一个网格（名称来自 `accessibilityLabel`），其表头和表体中的每一行都包含自己的分组标签、列标题和单元格；被选中的会读出为已选中。
+屏幕阅读器得到一个网格（名称来自 `accessibilityLabel`），其表头和表体中的每一行都包含自己的分组标签、列标题和单元格；被选中的会读出为已选中。表格的 Tab 停靠点也会读出表格的名称。排序按钮的名称是 `Sort by` 加所在列的标题，已排序时值为 `ascending` 或 `descending`。调整列宽的手柄只能用指针拖动，屏幕阅读器会跳过它们。
 
 ### 拖选单元格区域
 
@@ -357,9 +357,9 @@ const status: DataTableColumn = {
 
 列自己的 `renderCell` 只绘制这一列；其他列保留原生文本、对齐、字体和正负号样式，也不调用 JavaScript。表格的 `renderCell` 绘制所有没有自己 `renderCell` 的列。Rust 中设置 `column.render_cell = Some(Renderer::new(|cell: &DataTableCell| ...))`。`autoFit`、复制和 `dump()` 使用单元格原文，不使用渲染出的内容。
 
-单元格里带 `onPress` 的视图（例如复制按钮）会收到按在它上面的按下，这时表格不会选中该行，也不会触发 `onRowPress`；按在单元格其他位置照常选中行。这类视图只收到 `onPress`，不显示悬停和按下状态的样式。
+单元格里带 `onPress` 的视图（例如复制按钮）会收到按在它上面的按下，这时表格不会选中该行，也不会触发 `onRowPress`；按在单元格其他位置照常选中行。指针按在它上面时，它的 `active:` 类和其中的 `group-active:` 类生效；滚动或拖选接管指针时，按下样式随即取消。
 
-`fontFamily` 和 `fontSize`（默认 `14`）设置单元格的字体，表格也用它来测量文字以适配列宽。
+`fontFamily` 和 `fontSize`（默认 `14`）设置单元格的字体，表格也用它来测量文字以适配列宽。列的 `cellClass`、`positiveClass`、`negativeClass` 和 `cellClasses` 改变文字样式时（例如 `tabular-nums`、`font-bold`），按改变后的样式测量；这些类的内边距用 `fitPadding` 补上。
 
 <a id="the-ref"></a>
 

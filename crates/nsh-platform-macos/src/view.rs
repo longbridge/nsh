@@ -2290,6 +2290,15 @@ define_class!(
             })
         }
 
+        #[unsafe(method(isAccessibilityRequired))]
+        fn is_accessibility_required(&self) -> bool {
+            crate::access::on_main(|| {
+                crate::access::settle(&NshView(self.retain()));
+                // SAFETY: NSView's own answer, as its setter set it.
+                unsafe { msg_send![super(self), isAccessibilityRequired] }
+            })
+        }
+
         #[unsafe(method(accessibilityDisclosureLevel))]
         fn accessibility_disclosure_level(&self) -> isize {
             crate::access::on_main(|| {

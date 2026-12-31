@@ -225,7 +225,7 @@ define_class!(
         #[unsafe(method(caretRectForPosition:))]
         fn caret_rect(&self, position: Option<&objc2::runtime::AnyObject>) -> CGRect {
             if self.ivars().caret_hidden.get() {
-                return composing_sink_rect(self.as_ref(), self.ivars()).unwrap_or(CGRect::ZERO);
+                return hidden_caret_rect(self.as_ref(), self.ivars());
             }
             // SAFETY: calling the superclass implementation.
             unsafe { msg_send![super(self), caretRectForPosition: position] }
@@ -915,7 +915,7 @@ define_class!(
         #[unsafe(method(caretRectForPosition:))]
         fn caret_rect(&self, position: Option<&objc2::runtime::AnyObject>) -> CGRect {
             if self.ivars().caret_hidden.get() {
-                return composing_sink_rect(self.as_ref(), self.ivars()).unwrap_or(CGRect::ZERO);
+                return hidden_caret_rect(self.as_ref(), self.ivars());
             }
             // SAFETY: calling the superclass implementation.
             unsafe { msg_send![super(self), caretRectForPosition: position] }
@@ -1553,9 +1553,10 @@ fn clipped_paste(view: &UIView, range: NSRange, text: Retained<NSString>) -> Ret
     }
 }
 
-/// What VoiceOver reads after an input's name and value: that it is invalid,
-/// its description and its hint. The value stays what the user typed, so the
-/// state is said here, in the language the app's text shows in by then.
+/// What VoiceOver reads after an input's name and value: that it is invalid
+/// or required, its description and its hint. The value stays what the user
+/// typed, so the states are said here, in the language the app's text shows
+/// in by then.
 fn hint(ivars: &InputIvars) -> Option<Retained<NSString>> {
     let help = ivars.help.borrow();
     let words = ivars
@@ -1563,7 +1564,13 @@ fn hint(ivars: &InputIvars) -> Option<Retained<NSString>> {
         .borrow()
         .load()
         .map_or(crate::state_words::DEFAULT, |target| target.state_words());
-    help.help_text(help.state.invalid.then_some(words.invalid))
+    let state = match (help.state.invalid, help.state.required) {
+        (true, true) => Some(format!("{}, {}", words.invalid, words.required)),
+        (true, false) => Some(words.invalid.to_owned()),
+        (false, true) => Some(words.required.to_owned()),
+        (false, false) => None,
+    };
+    help.help_text(state.as_deref())
         .as_deref()
         .map(NSString::from_str)
 }
@@ -1610,13 +1617,13 @@ pub(crate) fn take_asked_focus(view: &UIView) {
     ivars.focus_asked.set(false);
 }
 
-/// Takes the focus `autoFocus` asks for. UIKit answers `false` to
-/// `becomeFirstResponder` for a view that has no window yet, and that answer
-/// used to be dropped: an input mounted together with the container it arrives
-/// in (a field made with the panel it sits in) got no keyboard at all, and
-/// nothing tried again, since configuration runs once. What UIKit refuses is
-/// kept on the input and taken in `didMoveToWindow`.
-fn auto_focus_now(view: &UIView) {
+/// Takes the focus `autoFocus` asks for, once the batch that made the input
+/// is applied: UIKit scrolls to a field as it takes the focus, so it has to
+/// lie where it will stay. UIKit answers `false` to `becomeFirstResponder`
+/// for a view that has no window yet, and that answer used to be dropped (an
+/// input in a page or dialog still to be presented got no keyboard at all):
+/// what UIKit refuses is kept on the input and taken in `didMoveToWindow`.
+pub(crate) fn auto_focus_now(view: &UIView) {
     let Some(ivars) = ivars_of(view) else { return };
     if view.window().is_some() {
         ivars.focus_when_shown.set(false);
@@ -2734,12 +2741,14 @@ impl Input {
     }
 
     /// Applies a configuration; switching `multiline` swaps the editor.
+    /// Returns whether the input is new and asks for the focus (`autoFocus`),
+    /// which it takes once its batch is applied ([`auto_focus_now`]).
     pub(crate) fn configure(
         &mut self,
         config: InputConfig,
         target: &EventTarget,
         mtm: MainThreadMarker,
-    ) {
+    ) -> bool {
         let reload = self
             .config
             .as_ref()
@@ -2926,9 +2935,7 @@ impl Input {
         if reports {
             target.input_scrolled(self.editor_view());
         }
-        if first && auto_focus {
-            auto_focus_now(self.editor_view());
-        }
+        first && auto_focus
     }
 
     /// Scrolls a text area's text to `y` (`Command::ScrollTo`, a built-in
@@ -3854,6 +3861,7 @@ impl Input {
                 ..Default::default()
             };
             help.state.invalid = from.state.invalid;
+            help.state.required = from.state.required;
             ivars.help.replace(help);
         }
     }
@@ -3956,6 +3964,18 @@ fn composing_sink_rect(view: &UIView, ivars: &InputIvars) -> Option<CGRect> {
     (ivars.sink.get() && marked_text(view).is_some()).then(|| view.bounds())
 }
 
+/// The caret of an input that hides it: without a size, so nothing draws, at
+/// the corner of what the input shows. UIKit puts things by it (the badge of
+/// the input language on an iPad), and the rect is in the scrolled content:
+/// at zero it would lie above the input by as much as the text has scrolled.
+/// Not where the caret would be: UIKit asks at every key, and finding that
+/// place lays the text out. A composing sink's is the sink itself
+/// ([`composing_sink_rect`]).
+fn hidden_caret_rect(view: &UIView, ivars: &InputIvars) -> CGRect {
+    composing_sink_rect(view, ivars)
+        .unwrap_or_else(|| CGRect::new(view.bounds().origin, CGSize::ZERO))
+}
+
 /// Whether an input gives no rect for its text: a sink, unless an input
 /// method composes in it ([`sink_text_rect`]).
 fn hides_text_rect(sink: bool, composing: bool) -> bool {
@@ -4026,6 +4046,34 @@ mod tests {
         assert!(hides_text_rect(true, false));
         assert!(!hides_text_rect(true, true));
         assert!(!hides_text_rect(false, false));
+    }
+
+    /// UIKit puts the badge of the input language by the caret: a hidden one
+    /// has no size, and lies in the part of the text that shows, not at the
+    /// start of what scrolled (#9188).
+    #[test]
+    fn a_hidden_caret_lies_within_a_scrolled_input() {
+        // SAFETY: the view is made, used and dropped on this thread alone,
+        // outside any window, as in the tests above.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let area = Area::new(mtm);
+        area.setFrame(CGRect::new(CGPoint::ZERO, CGSize::new(120.0, 44.0)));
+        area.setText(Some(&NSString::from_str(&"line\n".repeat(20))));
+        area.setContentOffset(CGPoint::new(0.0, 100.0));
+        // SAFETY: UITextView adopts UITextInput: its last position, and the
+        // rect of the caret there as UIKit asks for it and as it is drawn.
+        let end: Retained<AnyObject> = unsafe { msg_send![&area, endOfDocument] };
+        let asked = || -> CGRect { unsafe { msg_send![&area, caretRectForPosition: &*end] } };
+        let drawn: CGRect = unsafe { msg_send![&area, nshCaretRectForPosition: &*end] };
+        assert_eq!(asked(), drawn);
+        assert!(drawn.origin.y > 100.0);
+
+        area.ivars().caret_hidden.set(true);
+        let corner = CGRect::new(area.bounds().origin, CGSize::ZERO);
+        assert_eq!(corner.origin.y, 100.0);
+        assert_eq!(asked(), corner);
+        area.ivars().sink.set(true);
+        assert_eq!(asked(), corner);
     }
 
     /// Only an input without a caret and with transparent text is a sink:
