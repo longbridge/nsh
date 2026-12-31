@@ -113,10 +113,6 @@ pub struct TerminalCursor {
     pub col: u16,
     /// Its row, 0 the screen's first.
     pub row: u16,
-    /// Whether the program asked the cursor to blink (`DECSCUSR`, mode 12):
-    /// `Some(true)` to blink, `Some(false)` for a steady cursor, `None` when
-    /// left to the terminal's default.
-    pub blink: Option<bool>,
 }
 
 /// The modes a program set that change what input becomes.

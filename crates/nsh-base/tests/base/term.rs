@@ -141,12 +141,6 @@ fn OptionsHarness() -> impl IntoElement {
             api().focus();
         }))
         .child(button("blink").on_press(move || blink.update(|v| *v = !*v)))
-        .child(button("steady-q").on_press(move || api().write_bytes(b"\x1b[2 q")))
-        .child(button("blink-q").on_press(move || api().write_bytes(b"\x1b[1 q")))
-        .child(button("default-q").on_press(move || api().write_bytes(b"\x1b[0 q")))
-        .child(button("mode12-off").on_press(move || api().write_bytes(b"\x1b[?12l")))
-        .child(button("mode12-on").on_press(move || api().write_bytes(b"\x1b[?12h")))
-        .child(button("reset-term").on_press(move || api().reset()))
         .child(button("move").on_press(move || api().write_bytes(b"\x1b[C")))
         .child(button("query").on_press(move || api().write_bytes(b"\x1b[6n")))
         .child(button("launch").on_press(move || {
@@ -285,75 +279,6 @@ fn cursor_follows_focus_input_movement_blink_preferences_and_read_only() {
     app.press("id:toggle").unwrap();
     app.wait_for("text:unfocused").unwrap();
     assert!(!app.screen().layout_nodes().iter().any(|n| n.id == cursor));
-}
-
-#[test]
-fn cursor_blink_follows_decscusr_mode_12_and_reset() {
-    let mut app = start_options();
-    app.press("id:open").unwrap();
-    let cursor = app.screen().id("id:terminal-cursor").unwrap();
-    let hidden = |app: &Headless| {
-        app.screen()
-            .layout_nodes()
-            .into_iter()
-            .find(|n| n.id == cursor)
-            .unwrap()
-            .hidden
-    };
-    let tick = |app: &mut Headless| app.run_for(Duration::from_millis(550)).unwrap();
-
-    app.press("id:focus").unwrap();
-    app.wait_for("text:focused").unwrap();
-
-    // Default prop is blinking on.
-    tick(&mut app);
-    assert!(hidden(&app));
-
-    // DECSCUSR steady block stops blinking and brings cursor back visible.
-    app.press("id:steady-q").unwrap();
-    assert!(!hidden(&app));
-    tick(&mut app);
-    assert!(!hidden(&app));
-    tick(&mut app);
-    assert!(!hidden(&app));
-
-    // DECSCUSR blinking block resumes blinking.
-    app.press("id:blink-q").unwrap();
-    tick(&mut app);
-    assert!(hidden(&app));
-
-    // Mode 12 off stops blinking; mode 12 on resumes it.
-    app.press("id:mode12-off").unwrap();
-    assert!(!hidden(&app));
-    tick(&mut app);
-    assert!(!hidden(&app));
-    app.press("id:mode12-on").unwrap();
-    tick(&mut app);
-    assert!(hidden(&app));
-
-    // Turn the app's cursor_blink prop off; program-requested blink still wins
-    // (cursor continues toggling visible -> hidden).
-    app.press("id:blink").unwrap();
-    tick(&mut app);
-    assert!(!hidden(&app));
-    tick(&mut app);
-    assert!(hidden(&app));
-
-    // DECSCUSR 0 returns to the app's default (off -> steady).
-    app.press("id:default-q").unwrap();
-    assert!(!hidden(&app));
-    tick(&mut app);
-    assert!(!hidden(&app));
-
-    // A program can turn blinking on even when cursor_blink prop is off,
-    // and ESC c reset returns to the prop default (off -> steady).
-    app.press("id:blink-q").unwrap();
-    tick(&mut app);
-    assert!(hidden(&app));
-    app.press("id:reset-term").unwrap();
-    assert!(!hidden(&app));
-    tick(&mut app);
-    assert!(!hidden(&app));
 }
 
 #[test]
@@ -1254,4 +1179,80 @@ fn typing_or_pasting_while_scrolled_up_returns_to_bottom_and_resumes_following()
     app.idle(Duration::from_millis(100)).unwrap();
     assert!(visible("text:line20")(app.screen()));
     assert!(!visible("text:next1")(app.screen()));
+}
+
+/// A terminal whose cursor blinks as `blink` says, with a button for each
+/// of `OUTPUTS`.
+#[component]
+fn BlinkingShell() -> impl IntoElement {
+    let field = component_ref::<Terminal>();
+    let api = move || field.api::<TerminalApi>().unwrap();
+    let blink = signal(true);
+    let output = |id: &'static str, bytes: &'static [u8]| {
+        view()
+            .test_id(id)
+            .size(px(20.0))
+            .on_press(move || api().write_bytes(bytes))
+    };
+    view()
+        .child(
+            view().w(px(400.0)).h(px(90.0)).child(
+                terminal()
+                    .component_ref(&field)
+                    .cursor_blink(move || blink.get())
+                    .flex_1(),
+            ),
+        )
+        .child(
+            view()
+                .test_id("focus")
+                .size(px(20.0))
+                .on_press(move || api().focus()),
+        )
+        .child(
+            view()
+                .test_id("blink")
+                .size(px(20.0))
+                .on_press(move || blink.update(|b| *b = !*b)),
+        )
+        .child(output("steady", b"\x1b[2 q"))
+        .child(output("blinking", b"\x1b[5 q"))
+        .child(output("default", b"\x1b[0 q"))
+        .child(output("cnorm", b"\x1b[?12l\x1b[?25h"))
+        .child(output("reset", b"\x1bc"))
+}
+
+#[test]
+fn a_program_says_whether_the_cursor_blinks() {
+    let mut config = EngineConfig::new(nsh_testing::windowed_root::<BlinkingShell>());
+    config.clock = nsh_engine::Clock::manual(std::time::SystemTime::now());
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("id:terminal-cursor").unwrap();
+    let cursor = app.screen().id("id:terminal-cursor").unwrap();
+    app.press("id:focus").unwrap();
+    // Whether the cursor is hidden at some of the next ticks.
+    let blinks = |app: &mut Headless| {
+        (0..4).fold(false, |seen, _| {
+            app.run_for(Duration::from_millis(550)).unwrap();
+            let nodes = app.screen().layout_nodes();
+            let node = nodes.iter().find(|n| n.id == cursor).unwrap();
+            seen | node.hidden
+        })
+    };
+    assert!(blinks(&mut app), "by default");
+    app.press("id:steady").unwrap();
+    assert!(!blinks(&mut app), "a steady block");
+    app.press("id:default").unwrap();
+    assert!(blinks(&mut app), "the app's default again");
+    // The app turned it off: only a program that asks for it has it.
+    app.press("id:blink").unwrap();
+    assert!(!blinks(&mut app), "off by the app");
+    app.press("id:blinking").unwrap();
+    assert!(blinks(&mut app), "a blinking bar");
+    app.press("id:reset").unwrap();
+    assert!(!blinks(&mut app), "a reset is the app's default");
+    // Showing the cursor as terminfo's `cnorm` does is no such request.
+    app.press("id:blink").unwrap();
+    app.press("id:cnorm").unwrap();
+    assert!(blinks(&mut app), "after cnorm");
 }

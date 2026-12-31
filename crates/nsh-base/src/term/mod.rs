@@ -35,6 +35,7 @@ use nsh_core::{
     time::{Instant, now},
 };
 
+use self::vt::CursorStyle;
 pub use self::{
     emulator::{
         TerminalColor, TerminalCursor, TerminalEmulator, TerminalEmulatorEvent,
@@ -63,7 +64,9 @@ pub struct TerminalProps {
     pub line_height: Prop<Points>,
     /// What screen readers say the terminal is.
     pub accessibility_label: Prop<Option<SharedString>>,
-    /// Blink the focused cursor unless the user prefers reduced motion.
+    /// Blink the focused cursor unless the user prefers reduced motion. A
+    /// program that asks NSH's own emulator for a blinking or a steady cursor
+    /// (`CSI Ps SP q`) goes before it, until it asks for the terminal's own.
     #[prop(default = true)]
     pub cursor_blink: Prop<bool>,
     /// Tailwind classes over the one-cell cursor (a foreground block
@@ -190,6 +193,12 @@ struct Term {
     sink_text: Rc<RefCell<SinkText>>,
     /// Which mouse events the program asked for, as of the last output.
     mouse_tracking: Signal<Option<TerminalMouseTracking>>,
+    /// The cursor style the program asked NSH's own emulator for; an app's
+    /// has no way to tell, and leaves it as it starts.
+    cursor_style: CursorStyle,
+    /// Whether it asked for a cursor that blinks, as of the last output:
+    /// that goes before the `cursorBlink` prop.
+    program_blink: Signal<Option<bool>>,
     /// The user scrolled back while the program tracks the mouse: the
     /// screen it means is not (all) shown.
     scrolled_back: Signal<bool>,
@@ -385,6 +394,10 @@ impl Term {
             emu.feed(bytes);
             emu.take_events()
         };
+        let blink = self.cursor_style.blinks();
+        if self.program_blink.get_untracked() != blink {
+            self.program_blink.set(blink);
+        }
         self.rev.update(|r| *r += 1);
         for event in events {
             match event {
@@ -631,9 +644,14 @@ fn fit_cells(term: &Term, frame: Bounds<Points>, cell_width: Points, line_height
 pub fn Terminal(props: TerminalProps, cx: Scope<TerminalEvent>) -> impl IntoElement {
     let size = TerminalSize::default();
     let scrollback = props.scrollback.get_untracked() as usize;
+    let mut cursor_style = CursorStyle::default();
     let emu = match use_context::<TerminalEmulatorFactory>() {
         Some(factory) => factory.make(size, scrollback),
-        None => Box::new(VtEmulator::new(size, scrollback)),
+        None => {
+            let emu = VtEmulator::new(size, scrollback);
+            cursor_style = emu.cursor_style();
+            Box::new(emu)
+        }
     };
     let tracking = emu.modes().mouse_tracking;
     let term = Term {
@@ -654,6 +672,8 @@ pub fn Terminal(props: TerminalProps, cx: Scope<TerminalEvent>) -> impl IntoElem
         rows_frame: signal(Bounds::default()),
         sink_text: Rc::default(),
         mouse_tracking: signal(tracking),
+        cursor_style,
+        program_blink: signal(None),
         scrolled_back: signal(false),
     };
     cx.methods(TerminalApi { term: term.clone() });
@@ -795,8 +815,7 @@ fn row(
         caret.get()?;
         composition.get().filter(|text| !text.is_empty())
     });
-    let focused = term.focused;
-    let input_rev = term.input_rev;
+    let (focused, input_rev, program_blink) = (term.focused, term.input_rev, term.program_blink);
     let cursor = computed(move || {
         // Hidden while an input method composes: a composition carries no
         // caret of its own, so no column would be where its caret is.
@@ -878,7 +897,7 @@ fn row(
         ))
         .child(when(
             move || cursor.get().is_some(),
-            move || cursor_view(props, cursor, cell_width, focused, input_rev),
+            move || cursor_view(props, cursor, cell_width, focused, input_rev, program_blink),
         ))
 }
 
@@ -891,15 +910,19 @@ fn cursor_view(
     cell_width: Memo<Points>,
     focused: Signal<bool>,
     input_rev: Signal<u64>,
+    program_blink: Signal<Option<bool>>,
 ) -> impl IntoElement {
     let blink_on = signal(true);
     effect(move || {
         untracked(|| blink_on.set(true));
-        let Some(cur) = cursor.get() else {
-            return;
+        // The program's word goes before the app's default, not before the
+        // user's reduced motion.
+        let blinks = || {
+            program_blink
+                .get()
+                .unwrap_or_else(|| props.cursor_blink.get())
         };
-        let blink = cur.blink.unwrap_or_else(|| props.cursor_blink.get());
-        if !focused.get() || !blink || reduce_motion() {
+        if !focused.get() || !blinks() || reduce_motion() || cursor.get().is_none() {
             return;
         }
         input_rev.get();

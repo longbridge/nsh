@@ -5,7 +5,13 @@
 //! the alternate screen, cursor visibility, bracketed paste, application
 //! cursor keys, titles, the bell and the device queries programs wait on.
 
-use std::collections::{HashMap, VecDeque};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering},
+    },
+};
 
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthChar;
@@ -245,6 +251,27 @@ struct Saved {
     charsets: Charsets,
 }
 
+/// The cursor style the program asked for (DECSCUSR), 0 when it left that to
+/// the terminal. Shared with the terminal, which has the emulator as a
+/// [`TerminalEmulator`] only.
+#[derive(Clone, Default)]
+pub(super) struct CursorStyle(Arc<AtomicU8>);
+
+impl CursorStyle {
+    fn set(&self, style: u8) {
+        self.0.store(style, Ordering::Relaxed);
+    }
+
+    /// Whether the program asked for a cursor that blinks, `None` when it
+    /// did not say.
+    pub(super) fn blinks(&self) -> Option<bool> {
+        match self.0.load(Ordering::Relaxed) {
+            0 => None,
+            style => Some(style % 2 == 1),
+        }
+    }
+}
+
 struct State {
     cols: usize,
     rows: usize,
@@ -264,7 +291,7 @@ struct State {
     top: usize,
     bottom: usize,
     cursor_visible: bool,
-    cursor_blink: Option<bool>,
+    cursor_style: CursorStyle,
     /// The character printed last, which REP repeats.
     last: Option<char>,
     auto_wrap: bool,
@@ -303,7 +330,7 @@ impl VtEmulator {
                 top: 0,
                 bottom: rows - 1,
                 cursor_visible: true,
-                cursor_blink: None,
+                cursor_style: CursorStyle::default(),
                 last: None,
                 auto_wrap: true,
                 modes: TerminalModes::default(),
@@ -311,6 +338,11 @@ impl VtEmulator {
                 events: Vec::new(),
             },
         }
+    }
+
+    /// The cursor style the program asks for, as it changes.
+    pub(super) fn cursor_style(&self) -> CursorStyle {
+        self.state.cursor_style.clone()
     }
 }
 
@@ -342,7 +374,6 @@ impl TerminalEmulator for VtEmulator {
         s.cursor_visible.then(|| TerminalCursor {
             col: s.x.min(s.cols - 1) as u16,
             row: s.y as u16,
-            blink: s.cursor_blink,
         })
     }
 
@@ -351,7 +382,6 @@ impl TerminalEmulator for VtEmulator {
         TerminalCursor {
             col: s.x.min(s.cols - 1) as u16,
             row: s.y as u16,
-            blink: s.cursor_blink,
         }
     }
 
@@ -633,7 +663,6 @@ impl State {
             match p[0] {
                 1 => self.modes.application_cursor = on,
                 7 => self.auto_wrap = on,
-                12 => self.cursor_blink = Some(on),
                 25 => self.cursor_visible = on,
                 2004 => self.modes.bracketed_paste = on,
                 47 | 1047 | 1049 => self.alternate(on, p[0] == 1049),
@@ -953,12 +982,6 @@ impl Perform for State {
             }
             ([], 'm') => self.sgr(params),
             ([b'?'], 'h' | 'l') => self.set_mode(params, action == 'h'),
-            ([b' '], 'q') => match arg(params, 0, 0) {
-                0 => self.cursor_blink = None,
-                1 | 3 | 5 => self.cursor_blink = Some(true),
-                2 | 4 | 6 => self.cursor_blink = Some(false),
-                _ => {}
-            },
             ([], 'n') if arg(params, 0, 0) == 6 => {
                 let reply = format!("\x1b[{};{}R", self.y + 1, self.x.min(self.cols - 1) + 1);
                 self.events
@@ -975,6 +998,16 @@ impl Perform for State {
             }
             ([], 's') => self.save(),
             ([], 'u') => self.restore(),
+            // DECSCUSR: a block, an underline and a bar, each blinking (odd)
+            // or steady (even), or the terminal's own. Mode 12 says it too,
+            // but terminfo's `cnorm` turns that off to show the cursor
+            // (`CSI ? 12 l CSI ? 25 h`): the cursor would stop blinking
+            // after most programs, so it is ignored, as in xterm.js.
+            ([b' '], 'q') => {
+                if let style @ 0..=6 = arg(params, 0, 0) {
+                    self.cursor_style.set(style as u8);
+                }
+            }
             _ => {}
         }
     }
@@ -1004,8 +1037,11 @@ impl Perform for State {
             ([], b'c') => {
                 let (cols, rows, max) = (self.cols, self.rows, self.max_scrollback);
                 let events = std::mem::take(&mut self.events);
+                let cursor_style = std::mem::take(&mut self.cursor_style);
+                cursor_style.set(0);
                 *self = VtEmulator::new(TerminalSize::new(cols as u16, rows as u16), max).state;
                 self.events = events;
+                self.cursor_style = cursor_style;
             }
             _ => {}
         }
@@ -1101,14 +1137,7 @@ mod tests {
         t.feed(b"abcdef\r\nxy");
         assert_eq!(screen(&t), ["ef", "xy"]);
         assert_eq!(t.line(0).text(), "abcd");
-        assert_eq!(
-            t.cursor(),
-            Some(TerminalCursor {
-                col: 2,
-                row: 1,
-                blink: None
-            })
-        );
+        assert_eq!(t.cursor(), Some(TerminalCursor { col: 2, row: 1 }));
     }
 
     #[test]
@@ -1272,14 +1301,7 @@ mod tests {
         // wrap_pending must be cleared so printing stays on row 1 column 3.
         t.feed(b"!");
         assert_eq!(screen(&t), ["a0", "a1 !", "a2", "a3"]);
-        assert_eq!(
-            t.cursor(),
-            Some(TerminalCursor {
-                col: 3,
-                row: 1,
-                blink: None
-            })
-        );
+        assert_eq!(t.cursor(), Some(TerminalCursor { col: 3, row: 1 }));
         // Scroll margins must be back to full screen so row 0 scrolls into
         // scrollback once output reaches the bottom.
         t.feed(b"\r\n\n\na4");
@@ -1295,14 +1317,7 @@ mod tests {
         let mut t = term(4, 2);
         t.feed(b"abcd\x1b[?1049hX");
         assert_eq!(screen(&t), ["   X", ""]);
-        assert_eq!(
-            t.cursor(),
-            Some(TerminalCursor {
-                col: 3,
-                row: 0,
-                blink: None
-            })
-        );
+        assert_eq!(t.cursor(), Some(TerminalCursor { col: 3, row: 0 }));
         t.feed(b"\x1b[?1049l");
         assert_eq!(screen(&t), ["abcd", ""]);
 
@@ -1319,14 +1334,7 @@ mod tests {
     fn shrinking_on_alternate_screen_preserves_primary_rows_and_scrollback() {
         let mut t = term(6, 10);
         t.feed(b"row0\r\nrow1\r\nrow2\r\nrow3\r\nrow4\r\nrow5\r\nrow6\r\nrow7\r\nrow8\r\nrow9");
-        assert_eq!(
-            t.cursor(),
-            Some(TerminalCursor {
-                col: 4,
-                row: 9,
-                blink: None
-            })
-        );
+        assert_eq!(t.cursor(), Some(TerminalCursor { col: 4, row: 9 }));
 
         t.feed(b"\x1b[?1049h");
         t.feed(b"alt0\r\nalt1\r\nalt2\r\nalt3\r\nalt4\r\nalt5\r\nalt6\r\nalt7\r\nalt8\r\nalt9");
@@ -1342,14 +1350,7 @@ mod tests {
         t.feed(b"\x1b[?1049l");
         assert_eq!(screen(&t), ["row6", "row7", "row8", "row9"]);
         assert_eq!(t.line_count(), 10);
-        assert_eq!(
-            t.cursor(),
-            Some(TerminalCursor {
-                col: 4,
-                row: 3,
-                blink: None
-            })
-        );
+        assert_eq!(t.cursor(), Some(TerminalCursor { col: 4, row: 3 }));
         t.feed(b"!");
         assert_eq!(screen(&t), ["row6", "row7", "row8", "row9!"]);
     }
@@ -1358,14 +1359,7 @@ mod tests {
     fn shrinking_on_alternate_screen_pops_trailing_blanks_before_scrolling_primary() {
         let mut t = term(6, 8);
         t.feed(b"row0\r\nrow1\r\nrow2");
-        assert_eq!(
-            t.cursor(),
-            Some(TerminalCursor {
-                col: 4,
-                row: 2,
-                blink: None
-            })
-        );
+        assert_eq!(t.cursor(), Some(TerminalCursor { col: 4, row: 2 }));
 
         t.feed(b"\x1b[?1049h");
         // Shrinking to 5 rows only drops trailing blank rows below saved.y.
@@ -1379,14 +1373,7 @@ mod tests {
         assert_eq!(screen(&t), ["row1", "row2"]);
         assert_eq!(t.line_count(), 3);
         assert_eq!(t.line(0).text(), "row0");
-        assert_eq!(
-            t.cursor(),
-            Some(TerminalCursor {
-                col: 4,
-                row: 1,
-                blink: None
-            })
-        );
+        assert_eq!(t.cursor(), Some(TerminalCursor { col: 4, row: 1 }));
     }
 
     #[test]
@@ -1395,14 +1382,7 @@ mod tests {
         // the intermediate minimum and keeps wide cells intact.
         let mut t = term(8, 6);
         t.feed("abcdef\r\n中文字\r\n123456".as_bytes());
-        assert_eq!(
-            t.cursor(),
-            Some(TerminalCursor {
-                col: 6,
-                row: 2,
-                blink: None
-            })
-        );
+        assert_eq!(t.cursor(), Some(TerminalCursor { col: 6, row: 2 }));
         t.feed(b"\x1b[?1049h");
         t.resize(TerminalSize::new(3, 2));
         t.resize(TerminalSize::new(8, 4));
@@ -1410,14 +1390,7 @@ mod tests {
         assert_eq!(after(&mut t, ""), ["中", "123", "", ""]);
         assert_eq!(t.line_count(), 5);
         assert_eq!(t.line(0).text(), "abc");
-        assert_eq!(
-            t.cursor(),
-            Some(TerminalCursor {
-                col: 2,
-                row: 1,
-                blink: None
-            })
-        );
+        assert_eq!(t.cursor(), Some(TerminalCursor { col: 2, row: 1 }));
 
         // Minimal / zero row resize clamps cleanly to a 1-row screen.
         let mut t = term(6, 5);
@@ -1429,14 +1402,7 @@ mod tests {
         assert_eq!(t.line_count(), 5);
         let history: Vec<String> = (0..4).map(|i| t.line(i).text()).collect();
         assert_eq!(history, ["r0", "r1", "r2", "r3"]);
-        assert_eq!(
-            t.cursor(),
-            Some(TerminalCursor {
-                col: 2,
-                row: 0,
-                blink: None
-            })
-        );
+        assert_eq!(t.cursor(), Some(TerminalCursor { col: 2, row: 0 }));
 
         // Respects max_scrollback cap and zero scrollback.
         let mut t = VtEmulator::new(TerminalSize::new(6, 4), 1);
@@ -1453,14 +1419,7 @@ mod tests {
         t.feed(b"\x1b[?1049l");
         assert_eq!(screen(&t), ["c", "d"]);
         assert_eq!(t.line_count(), 2);
-        assert_eq!(
-            t.cursor(),
-            Some(TerminalCursor {
-                col: 1,
-                row: 1,
-                blink: None
-            })
-        );
+        assert_eq!(t.cursor(), Some(TerminalCursor { col: 1, row: 1 }));
     }
 
     #[test]
@@ -1474,14 +1433,7 @@ mod tests {
         assert_eq!(t.line_count(), 5);
         let history: Vec<String> = (0..3).map(|i| t.line(i).text()).collect();
         assert_eq!(history, ["r0", "r1", "r2"]);
-        assert_eq!(
-            t.cursor(),
-            Some(TerminalCursor {
-                col: 1,
-                row: 0,
-                blink: None
-            })
-        );
+        assert_eq!(t.cursor(), Some(TerminalCursor { col: 1, row: 0 }));
     }
 
     #[test]
@@ -1489,14 +1441,7 @@ mod tests {
         let mut t = term(4, 3);
         t.feed(b"abcd\x1b[LX");
         assert_eq!(screen(&t), ["X", "abcd", ""]);
-        assert_eq!(
-            t.cursor(),
-            Some(TerminalCursor {
-                col: 1,
-                row: 0,
-                blink: None
-            })
-        );
+        assert_eq!(t.cursor(), Some(TerminalCursor { col: 1, row: 0 }));
     }
 
     #[test]
@@ -1504,14 +1449,7 @@ mod tests {
         let mut t = term(4, 3);
         t.feed(b"abcd\x1b[MX");
         assert_eq!(screen(&t), ["X", "", ""]);
-        assert_eq!(
-            t.cursor(),
-            Some(TerminalCursor {
-                col: 1,
-                row: 0,
-                blink: None
-            })
-        );
+        assert_eq!(t.cursor(), Some(TerminalCursor { col: 1, row: 0 }));
     }
 
     #[test]
@@ -1520,27 +1458,13 @@ mod tests {
         let mut t = term(4, 3);
         t.feed(b"\r\nabcd\x1bMX");
         assert_eq!(screen(&t), ["   X", "abcd", ""]);
-        assert_eq!(
-            t.cursor(),
-            Some(TerminalCursor {
-                col: 3,
-                row: 0,
-                blink: None
-            })
-        );
+        assert_eq!(t.cursor(), Some(TerminalCursor { col: 3, row: 0 }));
 
         // At the top margin, scrolling down also clears wrap_pending.
         let mut t = term(4, 3);
         t.feed(b"abcd\x1bMX");
         assert_eq!(screen(&t), ["   X", "abcd", ""]);
-        assert_eq!(
-            t.cursor(),
-            Some(TerminalCursor {
-                col: 3,
-                row: 0,
-                blink: None
-            })
-        );
+        assert_eq!(t.cursor(), Some(TerminalCursor { col: 3, row: 0 }));
     }
 
     #[test]
@@ -1548,14 +1472,7 @@ mod tests {
         let mut t = term(4, 2);
         t.feed(b"abcd\tX");
         assert_eq!(screen(&t), ["abcX", ""]);
-        assert_eq!(
-            t.cursor(),
-            Some(TerminalCursor {
-                col: 3,
-                row: 0,
-                blink: None
-            })
-        );
+        assert_eq!(t.cursor(), Some(TerminalCursor { col: 3, row: 0 }));
     }
 
     #[test]
@@ -1563,14 +1480,7 @@ mod tests {
         let mut t = term(4, 2);
         t.feed(b"abcd\x1b[31mX");
         assert_eq!(screen(&t), ["abcd", "X"]);
-        assert_eq!(
-            t.cursor(),
-            Some(TerminalCursor {
-                col: 1,
-                row: 1,
-                blink: None
-            })
-        );
+        assert_eq!(t.cursor(), Some(TerminalCursor { col: 1, row: 1 }));
     }
 
     #[test]
@@ -1578,14 +1488,7 @@ mod tests {
         let mut t = term(4, 1);
         t.feed("中文".as_bytes());
         assert_eq!(t.line(0).text(), "中文");
-        assert_eq!(
-            t.cursor(),
-            Some(TerminalCursor {
-                col: 3,
-                row: 0,
-                blink: None
-            })
-        );
+        assert_eq!(t.cursor(), Some(TerminalCursor { col: 3, row: 0 }));
     }
 
     #[test]
@@ -1732,6 +1635,30 @@ mod tests {
     }
 
     #[test]
+    fn a_program_asks_for_a_blinking_or_a_steady_cursor() {
+        let mut t = term(5, 2);
+        assert_eq!(t.cursor_style().blinks(), None);
+        for (bytes, blink) in [
+            ("\x1b[2 q", Some(false)),
+            ("\x1b[5 q", Some(true)),
+            // No such style.
+            ("\x1b[7 q", Some(true)),
+            ("\x1b[4 q", Some(false)),
+            // Showing the cursor, as terminfo's `cvvis` and `cnorm` do.
+            ("\x1b[?12;25h", Some(false)),
+            ("\x1b[0 q", None),
+            ("\x1b[?12l\x1b[?25h", None),
+            ("\x1b[1 q", Some(true)),
+            ("\x1b[ q", None),
+            ("\x1b[6 q", Some(false)),
+            ("\x1bc", None),
+        ] {
+            t.feed(bytes.as_bytes());
+            assert_eq!(t.cursor_style().blinks(), blink, "{bytes:?}");
+        }
+    }
+
+    #[test]
     fn modes() {
         let mut t = term(5, 2);
         t.feed(b"\x1b[?1h\x1b[?2004h\x1b[?25l");
@@ -1844,41 +1771,5 @@ mod tests {
         t.resize(TerminalSize::new(5, 2));
         assert_eq!(after(&mut t, ""), ["ab", "中"]);
         assert_eq!(widths(&t, 0), [Width::Narrow; 5]);
-    }
-
-    #[test]
-    fn decscusr_and_mode_12_control_cursor_blink_and_reset_restores_default() {
-        let mut t = term(20, 4);
-        assert_eq!(t.cursor().unwrap().blink, None);
-
-        // DECSCUSR: odd styles (1, 3, 5) blink; even styles (2, 4, 6) are steady; 0 / omitted restores default.
-        for (seq, want) in [
-            (b"\x1b[1 q".as_slice(), Some(true)),
-            (b"\x1b[2 q".as_slice(), Some(false)),
-            (b"\x1b[3 q".as_slice(), Some(true)),
-            (b"\x1b[4 q".as_slice(), Some(false)),
-            (b"\x1b[5 q".as_slice(), Some(true)),
-            (b"\x1b[6 q".as_slice(), Some(false)),
-            (b"\x1b[0 q".as_slice(), None),
-            (b"\x1b[2 q".as_slice(), Some(false)),
-            (b"\x1b[ q".as_slice(), None),
-        ] {
-            t.feed(seq);
-            assert_eq!(t.cursor().unwrap().blink, want, "seq={seq:?}");
-        }
-
-        // Unknown DECSCUSR style leaves current state untouched.
-        t.feed(b"\x1b[2 q\x1b[9 q");
-        assert_eq!(t.cursor().unwrap().blink, Some(false));
-
-        // DEC private mode 12 turns blinking on and off.
-        t.feed(b"\x1b[?12h");
-        assert_eq!(t.cursor().unwrap().blink, Some(true));
-        t.feed(b"\x1b[?12l");
-        assert_eq!(t.cursor().unwrap().blink, Some(false));
-
-        // Full reset (RIS) restores default (None).
-        t.feed(b"\x1bc");
-        assert_eq!(t.cursor().unwrap().blink, None);
     }
 }
