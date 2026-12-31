@@ -5074,20 +5074,19 @@ fn set_clipboard_formats(owner: HWND, formats: &[(u32, &[u8])]) -> bool {
             let Ok(memory) = GlobalAlloc(GMEM_MOVEABLE, bytes.len().max(1)) else {
                 return false;
             };
-            let memory = Owned::new(memory);
-            let ptr = GlobalLock(*memory).cast::<u8>();
-            if ptr.is_null() {
-                return false;
-            }
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
-            let _ = GlobalUnlock(*memory);
-            prepared.push((format, memory));
+            prepared.push((format, bytes, Owned::new(memory)));
         }
         if OpenClipboard(Some(owner)).is_err() {
             return false;
         }
         let ok = EmptyClipboard().is_ok()
-            && prepared.into_iter().all(|(format, memory)| {
+            && prepared.into_iter().all(|(format, bytes, memory)| {
+                let ptr = GlobalLock(*memory).cast::<u8>();
+                if ptr.is_null() {
+                    return false;
+                }
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+                let _ = GlobalUnlock(*memory);
                 if SetClipboardData(format, Some(HANDLE(memory.0))).is_err() {
                     return false;
                 }
