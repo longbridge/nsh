@@ -10,6 +10,7 @@ use std::{
 use nsh_core::{
     ApproxTextEngine, MountBatch, MountItem, Size,
     element::{Registry, SetCrate},
+    extracted::changed,
     geometry::px,
 };
 use nsh_engine::{
@@ -102,6 +103,25 @@ fn first_texts_on(bundle: nsh_engine::Bundle, ui_sets: Vec<Registry>) -> Vec<Str
             _ => None,
         })
         .collect()
+}
+
+/// Until files just written are marked by the next opening: a disk may give a
+/// change right after them the same time.
+fn settle() {
+    std::thread::sleep(Duration::from_millis(100));
+}
+
+/// Opens a package, and whether the assets it had there were changed, once that
+/// is known.
+fn finds_a_change(open: impl Fn() -> nsh_engine::LoadedPackage) -> bool {
+    changed(&open().assets).is_some()
+}
+
+/// Opens a package whose assets were changed twice: the first finds it, the
+/// second writes them again.
+fn reopen(open: impl Fn() -> nsh_engine::LoadedPackage, what: &str) {
+    assert!(finds_a_change(&open), "not found: {what}");
+    assert!(!finds_a_change(&open), "not written again: {what}");
 }
 
 #[test]
@@ -240,6 +260,352 @@ fn a_package_accepted_once_healthy_lets_the_app_go_back_before() {
     drop(trust);
     let trust = open();
     assert!(nsh_engine::verify_package(&trust, &v1, &packages, &host()).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Enough assets to be read on several threads: a changed byte in any one of
+/// them is found.
+#[test]
+fn a_change_in_any_of_many_assets_is_found() {
+    let dir = std::env::temp_dir().join(format!("nsh-package-many-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let root = SecretKey::generate().unwrap();
+    let release = SecretKey::generate().unwrap();
+    let cert = certify(&root, &release.public(), &["*".into()], 0, u64::MAX);
+    let mut trust = TrustStore::new();
+    trust.add_root(root.public());
+    let app = App {
+        id: "com.example.counter".into(),
+        name: "Counter".into(),
+        version: "1.0.0".into(),
+        build: 1,
+    };
+    let data = |i: u8| vec![i; 100_000];
+    let contents = (0..12).fold(Contents::new(app, "0;"), |contents, i| {
+        contents.asset(format!("{i}.bin"), data(i))
+    });
+    let bytes = build(&contents, &release, &cert).unwrap();
+    let open = || nsh_engine::verify_package(&trust, &bytes, &dir, &host()).unwrap();
+    let assets = open().assets;
+    for i in 0..12 {
+        let file = assets.join(format!("{i}.bin"));
+        let mut changed = data(i);
+        changed[99_999] ^= 1;
+        std::fs::write(&file, changed).unwrap();
+        reopen(open, &format!("{i}.bin"));
+        assert_eq!(std::fs::read(&file).unwrap(), data(i), "{i}.bin");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What is changed, added or taken away among many files is found, and they are
+/// not read again while the disk says the same of them.
+#[test]
+fn changes_among_very_many_assets_are_found() {
+    let dir = std::env::temp_dir().join(format!("nsh-package-very-many-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let root = SecretKey::generate().unwrap();
+    let release = SecretKey::generate().unwrap();
+    let cert = certify(&root, &release.public(), &["*".into()], 0, u64::MAX);
+    let mut trust = TrustStore::new();
+    trust.add_root(root.public());
+    let app = App {
+        id: "com.example.counter".into(),
+        name: "Counter".into(),
+        version: "1.0.0".into(),
+        build: 1,
+    };
+    let contents = (0..1500).fold(Contents::new(app, "0;"), |contents, i| {
+        contents.asset(format!("{}/{i}.txt", i % 2), format!("{i:04}").into_bytes())
+    });
+    let bytes = build(&contents, &release, &cert).unwrap();
+    let open = || nsh_engine::verify_package(&trust, &bytes, &dir, &host()).unwrap();
+    let assets = open().assets;
+    let mark = assets.with_file_name(".complete");
+    let marked = || std::fs::metadata(&mark).unwrap().modified().unwrap();
+    settle();
+    assert!(!finds_a_change(open));
+    let written = marked();
+    assert!(!finds_a_change(open));
+    assert_eq!(marked(), written, "read again");
+    assert_eq!(std::fs::read(&mark).unwrap().len(), 64);
+
+    let last = assets.join("1/1499.txt");
+    std::fs::write(&last, "9999").unwrap();
+    reopen(open, "other bytes");
+    assert_eq!(std::fs::read(&last).unwrap(), b"1499");
+    std::fs::remove_file(&last).unwrap();
+    reopen(open, "a missing file");
+    assert_eq!(std::fs::read(&last).unwrap(), b"1499");
+    let more = assets.join("0/more.txt");
+    std::fs::write(&more, "more").unwrap();
+    reopen(open, "a file the package has not");
+    assert!(!more.exists());
+    #[cfg(unix)]
+    {
+        std::fs::write(dir.join("aside"), "1499").unwrap();
+        std::fs::remove_file(&last).unwrap();
+        std::os::unix::fs::symlink(dir.join("aside"), &last).unwrap();
+        reopen(open, "a link");
+        assert!(!std::fs::symlink_metadata(&last).unwrap().is_symlink());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Paths that differ only in case are one directory, or one file, on a disk
+/// that ignores case. All are readable however often the package is opened,
+/// and nothing is written again.
+#[test]
+fn assets_whose_paths_differ_only_in_case_stay() {
+    let dir = std::env::temp_dir().join(format!("nsh-package-case-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let root = SecretKey::generate().unwrap();
+    let release = SecretKey::generate().unwrap();
+    let cert = certify(&root, &release.public(), &["*".into()], 0, u64::MAX);
+    let mut trust = TrustStore::new();
+    trust.add_root(root.public());
+    let app = App {
+        id: "com.example.counter".into(),
+        name: "Counter".into(),
+        version: "1.0.0".into(),
+        build: 1,
+    };
+    let contents = Contents::new(app, "0;")
+        .asset("Img/a.png", b"a".to_vec())
+        .asset("img/b.png", b"b".to_vec())
+        .asset("one.txt", b"first".to_vec())
+        .asset("One.txt", b"other".to_vec());
+    let bytes = build(&contents, &release, &cert).unwrap();
+    let open = || nsh_engine::verify_package(&trust, &bytes, &dir, &host()).unwrap();
+    let assets = open().assets;
+    let read = |path: &str| std::fs::read(assets.join(path)).unwrap();
+    let last = read("One.txt");
+    let modified = || {
+        ["Img/a.png", "img/b.png", "One.txt"].map(|path| {
+            std::fs::metadata(assets.join(path))
+                .unwrap()
+                .modified()
+                .unwrap()
+        })
+    };
+    let written = modified();
+    for _ in 0..2 {
+        assert!(!finds_a_change(open));
+        assert_eq!(
+            (read("Img/a.png"), read("img/b.png")),
+            (b"a".to_vec(), b"b".to_vec())
+        );
+        assert_eq!(read("One.txt"), last);
+        assert_eq!(modified(), written);
+    }
+
+    // They are still checked, and what the package has not is removed.
+    std::fs::write(assets.join("img/b.png"), b"x").unwrap();
+    std::fs::write(assets.join("img/more.png"), b"more").unwrap();
+    reopen(open, "other bytes and a file more");
+    assert_eq!(read("img/b.png"), b"b");
+    assert!(!assets.join("img/more.png").exists());
+    // Without the mark the files are kept, and those not its own removed.
+    std::fs::write(assets.join("img/more.png"), b"more").unwrap();
+    std::fs::remove_file(assets.with_file_name(".complete")).unwrap();
+    assert!(!finds_a_change(open));
+    assert_eq!(
+        (read("Img/a.png"), read("img/b.png")),
+        (b"a".to_vec(), b"b".to_vec())
+    );
+    assert!(!assets.join("img/more.png").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A change of the same length right after the files were extracted, or written
+/// again, for which a disk may tell the same time as for them.
+#[test]
+fn a_change_at_once_is_found() {
+    let dir = std::env::temp_dir().join(format!("nsh-package-at-once-{}", std::process::id()));
+    let root = SecretKey::generate().unwrap();
+    let release = SecretKey::generate().unwrap();
+    let cert = certify(&root, &release.public(), &["*".into()], 0, u64::MAX);
+    let mut trust = TrustStore::new();
+    trust.add_root(root.public());
+    let app = App {
+        id: "com.example.counter".into(),
+        name: "Counter".into(),
+        version: "1.0.0".into(),
+        build: 1,
+    };
+    let contents = Contents::new(app, "0;").asset("a.txt", b"abc".to_vec());
+    let bytes = build(&contents, &release, &cert).unwrap();
+    for _ in 0..20 {
+        let _ = std::fs::remove_dir_all(&dir);
+        let open = || nsh_engine::verify_package(&trust, &bytes, &dir, &host()).unwrap();
+        let file = open().assets.join("a.txt");
+        for _ in 0..3 {
+            std::fs::write(&file, b"cba").unwrap();
+            reopen(open, "a change at once");
+            assert_eq!(std::fs::read(&file).unwrap(), b"abc");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Whatever was written to a package's assets directory since it was extracted
+/// is found when the package is opened, and gone the next time.
+#[test]
+fn extracted_assets_are_checked_against_their_package() {
+    let dir = std::env::temp_dir().join(format!("nsh-package-assets-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (packages, elsewhere) = (dir.join("packages"), dir.join("elsewhere"));
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    std::fs::write(elsewhere.join("dot.png"), b"theirs").unwrap();
+    let root = SecretKey::generate().unwrap();
+    let release = SecretKey::generate().unwrap();
+    let cert = certify(&root, &release.public(), &["*".into()], 0, u64::MAX);
+    let mut trust = TrustStore::new();
+    trust.add_root(root.public());
+    let app = App {
+        id: "com.example.counter".into(),
+        name: "Counter".into(),
+        version: "1.0.0".into(),
+        build: 1,
+    };
+    let contents = Contents::new(app, "0;")
+        .asset("img/dot.png", vec![1, 2, 3])
+        .asset("a.txt", b"a".to_vec());
+    let bytes = build(&contents, &release, &cert).unwrap();
+    let open = || nsh_engine::verify_package(&trust, &bytes, &packages, &host()).unwrap();
+    let assets = open().assets;
+    let modified = |path: &str| {
+        std::fs::metadata(assets.join(path))
+            .and_then(|meta| meta.modified())
+            .unwrap()
+    };
+    let intact = |what: &str| {
+        assert!(!finds_a_change(open), "{what}");
+        assert_eq!(
+            std::fs::read(assets.join("img/dot.png")).unwrap(),
+            [1, 2, 3],
+            "{what}"
+        );
+        assert_eq!(std::fs::read(assets.join("a.txt")).unwrap(), b"a", "{what}");
+        let mut names: Vec<_> = std::fs::read_dir(&assets)
+            .unwrap()
+            .chain(std::fs::read_dir(assets.join("img")).unwrap())
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["a.txt", "dot.png", "img"], "{what}");
+    };
+
+    let repaired = |what: &str| {
+        assert!(finds_a_change(open), "{what}");
+        intact(what);
+    };
+
+    // Untouched, they are not written again.
+    let written = modified("a.txt");
+    intact("untouched");
+    assert_eq!(modified("a.txt"), written);
+
+    std::fs::write(assets.join("img/dot.png"), [3, 2, 1]).unwrap();
+    repaired("other bytes of the same length");
+    // Nor read again, which the mark is written after.
+    let mark = assets.with_file_name(".complete");
+    let marked = || std::fs::metadata(&mark).unwrap().modified().unwrap();
+    settle();
+    intact("read again before it is marked");
+    let before = marked();
+    intact("read before");
+    assert_eq!(marked(), before);
+    // A mark of an older NSH says nothing of the files.
+    std::fs::write(&mark, b"").unwrap();
+    std::fs::write(assets.join("img/dot.png"), [3, 2, 1]).unwrap();
+    repaired("changed under a mark that says nothing");
+    std::fs::write(&mark, b"").unwrap();
+    settle();
+    intact("the same under a mark that says nothing");
+    assert_ne!(std::fs::read(&mark).unwrap(), b"");
+
+    // Nothing would be said of what is added to one later.
+    std::fs::create_dir(assets.join("empty")).unwrap();
+    repaired("an empty directory");
+
+    #[cfg(unix)]
+    {
+        let file = assets.join("img/dot.png");
+        let time = modified("img/dot.png");
+        std::fs::write(&file, [3, 2, 1]).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+        repaired("other bytes, the time of the write set back");
+    }
+    std::fs::write(assets.join("a.txt"), b"longer").unwrap();
+    repaired("another length");
+    std::fs::remove_file(assets.join("a.txt")).unwrap();
+    repaired("a missing file");
+    std::fs::write(assets.join("img/more.png"), b"more").unwrap();
+    repaired("a file the package has not");
+    std::fs::write(assets.join("img/more.png"), b"more").unwrap();
+    std::fs::remove_file(assets.with_file_name(".complete")).unwrap();
+    intact("one in a directory without its mark");
+    std::fs::remove_file(assets.join("a.txt")).unwrap();
+    std::fs::create_dir_all(assets.join("a.txt/x")).unwrap();
+    repaired("a directory in a file's place");
+    std::fs::remove_dir_all(assets.join("img")).unwrap();
+    std::fs::write(assets.join("img"), b"file").unwrap();
+    repaired("a file in a directory's place");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let own = |path: &std::path::Path| {
+            !std::fs::symlink_metadata(path)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        };
+        std::fs::remove_file(assets.join("img/dot.png")).unwrap();
+        symlink(elsewhere.join("dot.png"), assets.join("img/dot.png")).unwrap();
+        repaired("a link in a file's place");
+        assert!(own(&assets.join("img/dot.png")));
+
+        // Links to what holds the same bytes too: it may change later.
+        let marked = assets.with_file_name(".complete");
+        for unmarked in [false, true] {
+            std::fs::rename(assets.join("img"), dir.join("aside")).unwrap();
+            symlink(dir.join("aside"), assets.join("img")).unwrap();
+            if unmarked {
+                std::fs::remove_file(&marked).unwrap();
+                intact("a link in a directory's place, without the mark");
+            } else {
+                repaired("a link in a directory's place");
+            }
+            assert!(own(&assets.join("img")));
+            std::fs::remove_dir_all(dir.join("aside")).unwrap();
+        }
+
+        std::fs::rename(&assets, dir.join("aside")).unwrap();
+        symlink(dir.join("aside"), &assets).unwrap();
+        repaired("a link in the assets' place");
+        assert!(own(&assets));
+        std::fs::remove_dir_all(dir.join("aside")).unwrap();
+
+        let package = assets.parent().unwrap();
+        std::fs::rename(package, dir.join("aside")).unwrap();
+        symlink(dir.join("aside"), package).unwrap();
+        intact("a link in the package's place");
+        assert!(own(package));
+
+        // The mark is not written through a link.
+        std::fs::remove_file(&marked).unwrap();
+        symlink(elsewhere.join("dot.png"), &marked).unwrap();
+        intact("a link in the mark's place");
+        assert!(own(&marked));
+    }
+    assert_eq!(std::fs::read(elsewhere.join("dot.png")).unwrap(), b"theirs");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -223,6 +223,7 @@ windows = { version = "0.62", features = [
   "Media",
   "Networking_Connectivity",
   "System",
+  "System_UserProfile",
   "UI_Composition",
   "UI_Composition_Desktop",
   "UI_Notifications",
@@ -850,10 +851,6 @@ opt-level = "s"
 [profile.release.package.wuff]
 opt-level = "s"
 [profile.release.package.brotli-decompressor]
-opt-level = "s"
-[profile.release.package.ed25519-dalek]
-opt-level = "s"
-[profile.release.package.curve25519-dalek]
 opt-level = "s"
 [profile.release.package.sha2]
 opt-level = "s"
