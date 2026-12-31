@@ -382,6 +382,13 @@ expect Haptics: not called
 tap id:play
 expect Haptics: done, loud refused: TypeError
 covers [nsh/mobile] Haptics
+# mod-orientations
+tap id:case-mod-orientations
+# every name goes through and [] gives them back; one it does not know throws.
+expect Orientations: not called
+tap id:set
+expect Orientations: done, sideways refused: TypeError
+covers [nsh/mobile] setSupportedOrientations
 # mod-storage
 tap id:case-mod-storage
 # a key set twice keeps its last value, and a missing key reads null.

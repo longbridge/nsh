@@ -401,6 +401,13 @@ impl Native for LinuxNative {
         true
     }
 
+    // A wheel ends once it paused, and a snapping view then moves on to the
+    // next snap point.
+    fn scroll_ending(&self, id: NodeId) -> bool {
+        self.on_main(move |s| scroll_in_motion(s, id))
+            .unwrap_or(false)
+    }
+
     fn right_click(&self, at: Point<Points>) -> Result<(), String> {
         let (x, y) = (at.x.0, at.y.0);
         self.sim(false, move |s| {
@@ -723,6 +730,12 @@ impl Native for LinuxNative {
     }
 }
 
+/// Whether scroll view `id` has not come to rest.
+fn scroll_in_motion(surface: &Surface, id: NodeId) -> bool {
+    let view = surface.mounter.borrow().views.get(&id).cloned();
+    view.is_some_and(|v| v.state().scroll.as_ref().is_some_and(|s| s.in_motion()))
+}
+
 /// The character Shift and `c` type on a US layout, as a keyboard's keys
 /// name them: a letter's capital, a digit's or a symbol's upper sign.
 fn shifted(c: char) -> char {
@@ -759,9 +772,59 @@ fn shifted(c: char) -> char {
 mod tests {
     use std::io::{Read, Write};
 
-    use nsh_core::{ImageOptions, ImageSource, MountItem, ResizeMode, ViewKind};
+    use nsh_core::{ImageOptions, ImageSource, MountItem, ResizeMode, ScrollBehavior, ViewKind};
 
     use super::*;
+
+    #[test]
+    fn a_wheel_is_ending_until_its_page_has_turned() {
+        let _ = crate::gtk_test::run(|| {
+            let surface = crate::gtk_test::surface();
+            crate::gtk_test::apply(
+                &surface,
+                &[
+                    MountItem::Create {
+                        id: 2,
+                        kind: ViewKind::Scroll,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: 2,
+                        before: None,
+                    },
+                    MountItem::Frame {
+                        id: 2,
+                        frame: crate::gtk_test::frame(0.0, 0.0, 200.0, 200.0),
+                    },
+                    MountItem::ScrollContent {
+                        id: 2,
+                        size: Size::new(Points(200.0), Points(1000.0)),
+                    },
+                    MountItem::ScrollBehavior {
+                        id: 2,
+                        behavior: Box::new(ScrollBehavior {
+                            paging: true,
+                            ..Default::default()
+                        }),
+                    },
+                ],
+            );
+            surface.root.state_mut().frame = crate::gtk_test::frame(0.0, 0.0, 200.0, 200.0);
+            let _window = crate::gtk_test::show(&surface);
+            let view = crate::gtk_test::view(&surface, 2);
+            assert!(crate::gtk_test::wait_until(|| view.is_mapped()));
+            assert!(!scroll_in_motion(&surface, 2));
+            // Less than half a page: it stands still, then moves on.
+            crate::input::simulate(&surface, Simulated::Wheel(100.0, 100.0, 0.0, 40.0));
+            let offset = || view.state().scroll.as_ref().unwrap().y.0;
+            assert_eq!(offset(), 40.0);
+            assert!(scroll_in_motion(&surface, 2));
+            assert!(crate::gtk_test::wait_until(|| !scroll_in_motion(
+                &surface, 2
+            )));
+            assert_eq!(offset(), 200.0);
+        });
+    }
 
     #[test]
     fn a_screenshot_waits_for_the_images_still_loading() {

@@ -79,7 +79,8 @@ use objc2_app_kit::{
 use objc2_core_foundation::CGSize;
 use objc2_foundation::{
     NSArray, NSNotification, NSNotificationCenter, NSObject, NSObjectProtocol, NSOperationQueue,
-    NSPoint, NSRect, NSString, NSURL, NSURLErrorCancelled, NSURLErrorDomain, ns_string,
+    NSPoint, NSProcessInfo, NSRect, NSString, NSURL, NSURLErrorCancelled, NSURLErrorDomain,
+    ns_string,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -738,8 +739,8 @@ thread_local! {
     static WEB_SPARE_SCHEDULED: Cell<bool> = const { Cell::new(false) };
 }
 
-/// A `WKWebView` made ahead ([`make_spare_web`]): its configuration has the
-/// shared process pool and the default website data store, and no URL
+/// A `WKWebView` made ahead ([`make_spare_web`]): its configuration is
+/// [`web_configuration`]'s, with the default website data store and no URL
 /// scheme handlers or message handler; nothing is loaded in it.
 struct SpareWeb {
     config: Retained<AnyObject>,
@@ -965,6 +966,59 @@ pub(crate) fn page_host(object: &AnyObject) -> Option<(Rc<Surface>, NshView)> {
     Some((emitter.surface.upgrade()?, view))
 }
 
+/// Safari's version where it is not the system's: before macOS 26 the two were
+/// numbered apart. New enough for the sites that ask for a minimum.
+const DEFAULT_SAFARI_VERSION: &str = "18.4";
+const SAFARI_ENGINE_TOKEN: &str = "Safari/605.1.15";
+
+/// The version Safari has on macOS `major.minor`: the system's own since
+/// macOS 26. Safari's bundle is not read for it, which takes the main thread
+/// about 2 ms in the frame of the first web view.
+fn safari_version(major: isize, minor: isize) -> String {
+    if major >= 26 {
+        format!("{major}.{minor}")
+    } else {
+        DEFAULT_SAFARI_VERSION.to_owned()
+    }
+}
+
+/// Standard macOS Safari application token appended to `WKWebView`'s default
+/// user agent (`Version/<safari> Safari/605.1.15`). Without it, a bare
+/// `WKWebView` ends at `AppleWebKit/605.1.15 (KHTML, like Gecko)`, which sites
+/// checking for a browser version token reject as an unsupported browser.
+/// Explicit `userAgent` props still override it via `setCustomUserAgent:`.
+fn default_safari_user_agent_suffix() -> &'static str {
+    static SUFFIX: OnceLock<String> = OnceLock::new();
+    SUFFIX.get_or_init(|| {
+        let system = NSProcessInfo::processInfo().operatingSystemVersion();
+        let version = safari_version(system.majorVersion, system.minorVersion);
+        format!("Version/{version} {SAFARI_ENGINE_TOKEN}")
+    })
+}
+
+/// The configuration every web view starts from, the spare one too: the warmed
+/// process pool, if there is one, and what no prop decides.
+fn web_configuration() -> Option<Retained<AnyObject>> {
+    // SAFETY: WebKit's documented API, sent dynamically.
+    unsafe {
+        let config: Retained<AnyObject> = msg_send![class(c"WKWebViewConfiguration")?, new];
+        let _: () = msg_send![
+            &config,
+            setApplicationNameForUserAgent: &*NSString::from_str(default_safari_user_agent_suffix())
+        ];
+        if let Some(pool) = WEB_POOL.with(|p| p.borrow().clone()) {
+            let _: () = msg_send![&config, setProcessPool: &*pool];
+        }
+        // A page's own full-screen control (`element.requestFullscreen`)
+        // is off unless the configuration turns it on, and Safari has
+        // it on: without it every page that asks for the screen does
+        // nothing when its button is clicked.
+        let preferences: Retained<AnyObject> = msg_send![&config, preferences];
+        let _: () = msg_send![&preferences, setElementFullscreenEnabled: true];
+        Some(config)
+    }
+}
+
 /// Makes a spare `WKWebView` ([`SpareWeb`]) unless there is one.
 fn make_spare_web() {
     if WEB_SPARE.with(|s| s.borrow().is_some()) || !webkit() {
@@ -973,10 +1027,7 @@ fn make_spare_web() {
     // SAFETY: WebKit's documented API, sent dynamically.
     let spare = unsafe {
         (|| {
-            let config: Retained<AnyObject> = msg_send![class(c"WKWebViewConfiguration")?, new];
-            if let Some(pool) = WEB_POOL.with(|p| p.borrow().clone()) {
-                let _: () = msg_send![&config, setProcessPool: &*pool];
-            }
+            let config = web_configuration()?;
             let alloc: Allocated<AnyObject> = msg_send![web_view_class()?, alloc];
             let web: Retained<AnyObject> =
                 msg_send![alloc, initWithFrame: NSRect::ZERO, configuration: &*config];
@@ -1452,7 +1503,7 @@ fn place_in(shown: &NSView, top: &NSView) -> Option<Place> {
 }
 
 /// The intersection of two rectangles; `None` when it is empty.
-fn intersect(a: NSRect, b: NSRect) -> Option<NSRect> {
+pub(crate) fn intersect(a: NSRect, b: NSRect) -> Option<NSRect> {
     let x0 = a.origin.x.max(b.origin.x);
     let y0 = a.origin.y.max(b.origin.y);
     let x1 = (a.origin.x + a.size.width).min(b.origin.x + b.size.width);
@@ -3134,16 +3185,7 @@ impl WebHost {
         // unregistered when the host is dropped.
         let config = unsafe {
             (|| {
-                let config: Retained<AnyObject> = msg_send![class(c"WKWebViewConfiguration")?, new];
-                if let Some(pool) = WEB_POOL.with(|p| p.borrow().clone()) {
-                    let _: () = msg_send![&config, setProcessPool: &*pool];
-                }
-                // A page's own full-screen control (`element.requestFullscreen`)
-                // is off unless the configuration turns it on, and Safari has
-                // it on: without it every page that asks for the screen does
-                // nothing when its button is clicked.
-                let preferences: Retained<AnyObject> = msg_send![&config, preferences];
-                let _: () = msg_send![&preferences, setElementFullscreenEnabled: true];
+                let config = web_configuration()?;
                 if p.incognito {
                     let store: Retained<AnyObject> =
                         msg_send![class(c"WKWebsiteDataStore")?, nonPersistentDataStore];
@@ -3976,5 +4018,15 @@ mod tests {
         assert!(ignore_navigation_error(webkit_domain, 102, true));
         assert!(!ignore_navigation_error(webkit_domain, 102, false));
         assert!(!ignore_navigation_error(webkit_domain, 101, true));
+    }
+
+    #[test]
+    fn default_safari_user_agent_suffix_carries_version_and_safari_token() {
+        assert_eq!(safari_version(15, 7), "18.4");
+        assert_eq!(safari_version(26, 0), "26.0");
+        assert_eq!(safari_version(27, 3), "27.3");
+        let suffix = default_safari_user_agent_suffix();
+        assert!(suffix.starts_with("Version/"), "{suffix}");
+        assert!(suffix.ends_with(" Safari/605.1.15"), "{suffix}");
     }
 }

@@ -24,6 +24,14 @@ final class Focusable {
         return takesPresses;
     }
 
+    /**
+     * Whether `ref.focus()` gives the page of a web view with `prop` the keyboard: it needs no `focusable` for that,
+     * and `false` keeps the keyboard out, as `disabled` does.
+     */
+    static boolean page(int prop, boolean enabled) {
+        return stop(prop, true, enabled);
+    }
+
     /** Whether a view with `prop` is focusable in touch mode: only an explicit `true` opts in. */
     static boolean touch(int prop) {
         return prop == 1;

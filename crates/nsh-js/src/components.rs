@@ -93,6 +93,8 @@ struct PropKey {
 struct FnRender {
     holder: JsValue,
     root: u32,
+    /// The signal of its value; undefined when the function threw and the
+    /// holder is empty.
     value: JsValue,
     inline: bool,
 }
@@ -434,6 +436,15 @@ pub(crate) fn deliver(cx: *mut JsContext, event: JsEvent) -> Result<(), JsValue>
             call,
         } => {
             let host_js = crate::classes::host_outside_calls(cx);
+            // A function given in data, called as a prop's: the render
+            // event names it in place of the prop's.
+            let data_func = match func {
+                Some(ref func) if call => match func.value(&host_js) {
+                    Some(f) => Some(Owned(cx, crate::classes::from_raw(f))),
+                    None => return Ok(()),
+                },
+                _ => None,
+            };
             let value_spread = value.spread();
             let converted = catch_unwind(AssertUnwindSafe(|| {
                 value.render_js(&host_js).map(|v| v.into_raw())
@@ -454,15 +465,6 @@ pub(crate) fn deliver(cx: *mut JsContext, event: JsEvent) -> Result<(), JsValue>
                     );
                     return Ok(());
                 }
-            };
-            // A function given in data, called as a prop's: the render
-            // event names it in place of the prop's.
-            let data_func = match func {
-                Some(ref func) if call => match func.value(&host_js) {
-                    Some(f) => Some(crate::classes::from_raw(f)),
-                    None => return Ok(()),
-                },
-                _ => None,
             };
             let func = func.filter(|_| !call);
             if let Some(func) = func {
@@ -488,7 +490,7 @@ pub(crate) fn deliver(cx: *mut JsContext, event: JsEvent) -> Result<(), JsValue>
                 qjs::JS_SetPropertyStr(cx, data, c"spread".as_ptr(), spread);
                 qjs::JS_SetPropertyStr(cx, data, c"inline".as_ptr(), inline_js);
                 if let Some(f) = data_func {
-                    qjs::JS_SetPropertyStr(cx, data, c"func".as_ptr(), f);
+                    qjs::JS_SetPropertyStr(cx, data, c"func".as_ptr(), f.take());
                 }
             }
             component_event(cx, host, RENDER, data)
@@ -632,7 +634,7 @@ fn render_data(ctx: *mut JsContext, prop: &str, key: &str) -> JsValue {
 /// the value's signal, its content goes into a new holder inserted into
 /// the host (rendered under the owner the host was made under, so it
 /// sees the context around the host, as on the web); after that the signal takes the value (nothing is made
-/// again).
+/// again). A function that threw is called anew for the next value.
 fn fn_render(
     cx: *mut JsContext,
     host: nsh_core::NodeId,
@@ -647,7 +649,8 @@ fn fn_render(
         .fn_renders
         .borrow()
         .get(&key)
-        .filter(|r| r.inline == inline)
+        // SAFETY: an inline tag check.
+        .filter(|r| r.inline == inline && !unsafe { qjs::JS_IsUndefined(r.value) })
         .map(|r| r.value);
     if let Some(signal) = reuse {
         reactive::set_signal(cx, signal, value.take());
@@ -667,11 +670,6 @@ fn fn_render(
     // Under the owner the host was made under: the content sees the
     // context around the component, as its children would.
     let owner = dom::owner_of_node(cx, host);
-    let holder_tag = if inline {
-        nsh_core::Tag::Text
-    } else {
-        nsh_core::Tag::View
-    };
     let (root, made) = reactive::untracked_with(cx, || {
         reactive::with_root_under(cx, owner, || -> Result<Owned, JsValue> {
             let props = Owned(
@@ -680,9 +678,7 @@ fn fn_render(
                     .map(|v| v.take())
                     .map_err(|_| qjs::JS_EXCEPTION)?,
             );
-            let holder = Owned(cx, dom::create_element(cx, holder_tag)?);
-            let name = Owned(cx, new_string(cx, slot));
-            dom::set_prop_value(cx, holder.1, "componentRender", name.1)?;
+            let holder = new_holder(cx, slot, inline)?;
             let content = Owned(
                 cx,
                 crate::web::js::call(cx, f.1, UNDEFINED, &[props.1])
@@ -696,7 +692,19 @@ fn fn_render(
     let holder = match made {
         Ok(holder) => holder,
         Err(e) => {
-            reactive::dispose_owner(cx, root);
+            let (error, empty) = render_failed(cx, host, owner, root, slot, inline);
+            if let Some((holder, root)) = empty {
+                components(cx).fn_renders.borrow_mut().insert(
+                    key,
+                    FnRender {
+                        holder: holder.take(),
+                        root,
+                        value: UNDEFINED,
+                        inline,
+                    },
+                );
+            }
+            let _ = crate::web::js::throw(cx, error);
             return Err(e);
         }
     };
@@ -712,6 +720,49 @@ fn fn_render(
         },
     );
     Ok(())
+}
+
+/// A new holder of what is rendered for `slot`, not inserted yet.
+fn new_holder(cx: *mut JsContext, slot: &str, inline: bool) -> Result<Owned, JsValue> {
+    let tag = if inline {
+        nsh_core::Tag::Text
+    } else {
+        nsh_core::Tag::View
+    };
+    let holder = Owned(cx, dom::create_element(cx, tag)?);
+    let name = Owned(cx, new_string(cx, slot));
+    dom::set_prop_value(cx, holder.1, "componentRender", name.1)?;
+    Ok(holder)
+}
+
+/// The function rendering `slot` threw, the exception pending: what it made
+/// under `root` goes, and an empty holder goes into the host, since the core
+/// does not measure the list cell the content is for until a holder comes
+/// (`Core::cells_awaiting_renders`). Returns the exception, cleared, for the
+/// caller to throw again, and the holder with a root to dispose with it
+/// (`None` when it could not be inserted: the host is gone).
+fn render_failed(
+    cx: *mut JsContext,
+    host: nsh_core::NodeId,
+    owner: u32,
+    root: u32,
+    slot: &str,
+    inline: bool,
+) -> (V, Option<(Owned, u32)>) {
+    let error = crate::web::js::take_exception(cx);
+    reactive::dispose_owner(cx, root);
+    let inserted = new_holder(cx, slot, inline).and_then(|holder| {
+        let node = Owned(cx, dom::node_value(cx, host));
+        dom::insert_node(cx, node.1, holder.1, None)?;
+        Ok(holder)
+    });
+    let Ok(holder) = inserted else {
+        // The function's error is the one to report.
+        let _ = crate::web::js::take_exception(cx);
+        return (error, None);
+    };
+    let (root, ()) = reactive::with_root_under(cx, owner, || ());
+    (error, Some((holder, root)))
 }
 
 /// What a component's own function rendered goes: its root is disposed,
@@ -2010,8 +2061,10 @@ unsafe extern "C" fn on_native_event(
 // --- Render functions ----------------------------------------------------------------
 
 /// A component's render functions: its props, what they rendered by
-/// (prop, key) (`[holder, root, inline, state, func]`), its host and the owner
-/// it was rendered under (what is rendered sees its context).
+/// (prop, key) (`[holder, root, inline, state, func]`, `root` being
+/// `NONE_OWNER` and `state` `SLOT_STATE_UNTESTED` when the last call threw
+/// and the holder sits empty in the host), its host and the owner it was
+/// rendered under (what is rendered sees its context).
 struct Renders {
     props: JsValue,
     renders: JsValue,
@@ -2022,12 +2075,14 @@ struct Renders {
 impl Renders {
     /// `{ prop, key, value }`: the app's function renders `value` for
     /// (prop, key). Render #1 runs untracked for zero first-mount overhead;
-    /// slots whose previous render was `1..=64` plain views arm prop tracking
-    /// on Render #2 and recycle unreferenced stateless plain views in place
-    /// from Render #3 onward, while every other slot disarms onto the
-    /// untracked `main` path. Detached responders terminate only after the new
-    /// content is mounted, and throws from either the render function or
-    /// `onResponderTerminate` route to the enclosing `ErrorBoundary`.
+    /// lone raw text children update in place; slots whose previous render
+    /// was `1..=64` plain views arm prop tracking on Render #2 and recycle
+    /// unreferenced stateless plain views in place from Render #3 onward,
+    /// while every other slot disarms onto the untracked path. A function
+    /// that throws leaves an empty holder in the host (so list cells holding
+    /// the render are still measured) and resets the slot so the next value
+    /// starts a fresh pass; detached responders terminate after the new
+    /// content is mounted, and throws route to any enclosing `ErrorBoundary`.
     fn render(&self, ctx: *mut JsContext, data: JsValue) -> Result<(), JsValue> {
         let (Some(prop), Some(key)) = (
             string_arg(ctx, Owned(ctx, get(ctx, data, "prop")).1),
@@ -2173,7 +2228,9 @@ impl Renders {
                             // `onResponderTerminate` (or deferred reconciliation)
                             // threw after mounting `new_root`: capture the error
                             // boundary while `new_root` is still live, dispose the
-                            // slot's new root and children, and route to the boundary.
+                            // slot's new root and children (leaving the holder in
+                            // the host, empty, so the next value starts a fresh
+                            // pass), and route to the boundary.
                             // SAFETY: take the pending exception so cleanups run cleanly.
                             let exc = unsafe {
                                 qjs::JS_SetPropertyUint32(
@@ -2186,7 +2243,7 @@ impl Renders {
                                     ctx,
                                     entry.1,
                                     3,
-                                    qjs::JS_NewFloat64(f64::from(dom::SLOT_STATE_DISABLED)),
+                                    qjs::JS_NewFloat64(f64::from(dom::SLOT_STATE_UNTESTED)),
                                 );
                                 qjs::JS_GetException(ctx)
                             };
@@ -2211,7 +2268,9 @@ impl Renders {
                     }
                     Err(_) => {
                         // Capture the error boundary BEFORE disposing `new_root`,
-                        // otherwise `boundary_of` sees a dead owner.
+                        // otherwise `boundary_of` sees a dead owner. Keep the
+                        // holder in the host, empty, with `SLOT_STATE_UNTESTED`
+                        // so the next value starts a new pass (#9135).
                         // SAFETY: take the pending exception so cleanups run
                         // cleanly, and mark the slot's root disposed.
                         let exc = unsafe {
@@ -2225,7 +2284,7 @@ impl Renders {
                                 ctx,
                                 entry.1,
                                 3,
-                                qjs::JS_NewFloat64(f64::from(next_state)),
+                                qjs::JS_NewFloat64(f64::from(dom::SLOT_STATE_UNTESTED)),
                             );
                             qjs::JS_GetException(ctx)
                         };
@@ -2269,18 +2328,11 @@ impl Renders {
                 dom::remove_node(ctx, node.1, old_holder.1)?;
             }
         }
-        let holder_tag = if inline {
-            nsh_core::Tag::Text
-        } else {
-            nsh_core::Tag::View
-        };
         let (root, (root_handle, made)) = reactive::untracked_with(ctx, || {
             reactive::with_root_under(ctx, self.owner, || {
                 let handle = reactive::owner_handle(ctx);
                 let r = (|| -> Result<Owned, JsValue> {
-                    let holder = Owned(ctx, dom::create_element(ctx, holder_tag)?);
-                    let name = Owned(ctx, new_string(ctx, &slot));
-                    dom::set_prop_value(ctx, holder.1, "componentRender", name.1)?;
+                    let holder = new_holder(ctx, &slot, inline)?;
                     let content = call_render_fn(ctx, f.1, value.1, spread)?;
                     dom::insert_value_at(ctx, holder.1, content.1, None)?;
                     Ok(holder)
@@ -2291,13 +2343,29 @@ impl Renders {
         let holder = match made {
             Ok(holder) => holder,
             Err(_) => {
-                // Capture the error boundary BEFORE disposing `root`.
-                // SAFETY: keep the thrown value across cleanups.
-                let exc = unsafe { qjs::JS_GetException(ctx) };
+                // Take the exception before querying `boundary_of` (which reads
+                // context objects in QuickJS) and before `render_failed` disposes
+                // `root` and inserts an empty holder into `self.host` (#9135).
+                let error = crate::web::js::take_exception(ctx);
                 let boundary = reactive::boundary_of(ctx, root_handle);
-                reactive::dispose_owner(ctx, root);
-                // SAFETY: restore the owned exception.
-                unsafe { qjs::JS_Throw(ctx, exc) };
+                let _ = crate::web::js::throw(ctx, error);
+                let (error, empty) = render_failed(ctx, self.host, self.owner, root, &slot, inline);
+                if let Some((holder, empty_root)) = empty
+                    && self
+                        .keep(
+                            ctx,
+                            &slot,
+                            holder.1,
+                            empty_root,
+                            inline,
+                            dom::SLOT_STATE_UNTESTED,
+                            f.1,
+                        )
+                        .is_err()
+                {
+                    let _ = crate::web::js::take_exception(ctx);
+                }
+                let _ = crate::web::js::throw(ctx, error);
                 return if boundary.is_some_and(|b| reactive::catch_pending_in(ctx, b)) {
                     Ok(())
                 } else {
@@ -2307,14 +2375,45 @@ impl Renders {
         };
         let node = Owned(ctx, dom::node_value(ctx, self.host));
         dom::insert_node(ctx, node.1, holder.1, None)?;
+        self.keep(
+            ctx,
+            &slot,
+            holder.1,
+            root,
+            inline,
+            dom::SLOT_STATE_UNTESTED,
+            f.1,
+        )?;
+        let r = reactive::finish_value(ctx, UNDEFINED);
+        // SAFETY: an inline tag check.
+        if unsafe { qjs::JS_IsException(r) } {
+            Err(r)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Keeps what was rendered for `slot` in the table: `[holder, root,
+    /// inline, state, func]` (borrowed values).
+    #[allow(clippy::too_many_arguments)]
+    fn keep(
+        &self,
+        ctx: *mut JsContext,
+        slot: &str,
+        holder: JsValue,
+        root: u32,
+        inline: bool,
+        state: i32,
+        func: JsValue,
+    ) -> Result<(), JsValue> {
         let entry = crate::web::js::new_array(
             ctx,
             vec![
-                V::dup(ctx, holder.1),
+                V::dup(ctx, holder),
                 V::num(f64::from(root)),
                 V::bool(inline),
-                V::num(f64::from(dom::SLOT_STATE_UNTESTED)),
-                V::dup(ctx, f.1),
+                V::num(f64::from(state)),
+                V::dup(ctx, func),
             ],
         )
         .map_err(|_| qjs::JS_EXCEPTION)?;
@@ -2324,13 +2423,7 @@ impl Renders {
             qjs::JS_SetProperty(ctx, self.renders, atom, entry.take());
             qjs::JS_FreeAtom(ctx, atom);
         }
-        let r = reactive::finish_value(ctx, UNDEFINED);
-        // SAFETY: an inline tag check.
-        if unsafe { qjs::JS_IsException(r) } {
-            Err(r)
-        } else {
-            Ok(())
-        }
+        Ok(())
     }
 
     /// `{ prop, key }`: what was rendered for (prop, key) goes.

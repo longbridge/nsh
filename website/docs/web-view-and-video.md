@@ -24,6 +24,11 @@ On [macOS](./macos.md) the web view has no scroll view of its own: with `scrolla
 trackpad scroll the app's scroll views around it instead of the page, which still scrolls with its keyboard and its
 own scripts.
 
+On [iOS](./ios.md) WebKit moves the page up to show its focused field as the keyboard comes. With `scrollable={false}`
+it does so only where the keyboard covers the web view. A web view the app ends above the keyboard
+(`paddingBottom: "env(keyboard-inset-height)"` on the view around it) keeps its page in place, for pages that lay
+themselves out in the view: the page fits what is left.
+
 On [Linux](./linux.md) a web view is a WebKitGTK page drawn inside its view: NSH content over it (a dialog, a sheet)
 covers it, and its parents clip it. The `webview` capability also applies to the navigations of frames there (an
 `iframe` of a host that is not granted stays empty), and `scrollable: false` stops the page itself from scrolling
@@ -90,7 +95,7 @@ In Rust each prop is a builder method in snake case (`injected_java_script`, `ja
 | `allowNavigation` | `string[]` | | Narrows the hosts this web view may show and navigate to, with the same host patterns as `webview.hosts` (`*`, `*.example.com`, a host name). A page outside them is refused before its request is made ([on Windows](./sandbox-and-capabilities.md#webview) its `GET` may still be sent) and reported to `onError` with `code` `ERR_ACCESS_DENIED` and its `url`. On Android, where a granted site sends a form's `POST` on (307, 308), it is refused after the request and the view is left empty. It never widens the app's grant, an empty list refuses every web page, and a pattern that does not read is refused with a message. Other schemes (`about:blank`, the app's files and URL schemes) keep the app's own rules. It has no effect on the web. |
 | `injectedJavaScript` | `string` | | Runs after each page loads. |
 | `injectedJavaScriptBeforeContentLoaded` | `string` | | Runs before each page's own scripts. Share names with the page through `window` (`window.bridge = {…}`): on Android and Windows a top-level `const`, `let` or `class` stays local to the script. Before Android 9, or with an old Android System WebView, a page loaded from a URL can run it after its first scripts. |
-| `javaScriptEnabled` | `boolean` | `true` | Pages run scripts. |
+| `javaScriptEnabled` | `boolean` | `true` | Pages run scripts. Off, a page's own scripts do not run; the app's (`injectedJavaScript`, `injectJavaScript`) still do on iOS, macOS and Linux, and do not on Android and the web; Windows has not been checked ([below](#running-only-the-apps-scripts)). |
 | `scrollable` | `boolean` | `true` | The user can scroll the page. Off, the page still receives its touches, so its own drag handlers (sliders, sortable lists) work, and its scripts still scroll it. Inside a `Scroll`, a drag the page does not use (for its own scroll areas, or claimed with `preventDefault` or `touch-action: none`) scrolls the `Scroll`, as on iOS. |
 | `userAgent` | `string` | | The browser's user agent string. |
 | `incognito` | `boolean` | `false` | The pages' website data lives only as long as the web view, as each platform keeps it ([below](#website-data)). Read when the web view is made. |
@@ -311,6 +316,37 @@ web_view("https://example.com")
     .on_message(|title: &str| log::info!("title {title}"))
 ```
 
+### Running only the app's scripts
+
+`javaScriptEnabled={false}` (`.java_script_enabled(false)`) stops a page's own scripts. Whether the app's still run is up to the platform's web engine: on iOS, macOS and Linux `injectedJavaScript` and `injectJavaScript` do, on Android and the web no script does. Windows has not been checked.
+
+To stop a page's own scripts and keep the app's on Android and the web too, leave `javaScriptEnabled` on and forbid the page's in its HTML, with a Content-Security-Policy ahead of everything it is to hold for. Run the app's from `injectedJavaScriptBeforeContentLoaded`:
+
+```tsx tabs
+<WebView
+  html={`<!doctype html><meta http-equiv="Content-Security-Policy" content="script-src 'none'">${body}`}
+  injectedJavaScriptBeforeContentLoaded={`addEventListener("load", () => {
+    window.nsh.postMessage(String(document.documentElement.scrollHeight));
+  });`}
+  onMessage={(e) => height.set(Number(e.data))}
+/>
+```
+
+```rust tabs
+let html = format!(
+    r#"<!doctype html><meta http-equiv="Content-Security-Policy" content="script-src 'none'">{body}"#
+);
+web_view_html(html, None)
+    .injected_java_script_before_content(
+        r#"addEventListener("load", () => {
+            window.nsh.postMessage(String(document.documentElement.scrollHeight));
+        });"#,
+    )
+    .on_message(move |data: &str| height.set(data.parse().unwrap_or(0.0)))
+```
+
+Frames of other sites keep their own scripts; `frame-src 'none'` in the policy leaves such frames out. On the web the policy stops `injectedJavaScript` and `injectJavaScript` too, as they come after it.
+
 ### Resources the app serves
 
 A page can load bytes the app holds (images it has in memory or on disk, a message's attachments) from a URL scheme
@@ -480,7 +516,7 @@ spawn(async move { input.set(web_input_available().await) });
 
 ### Giving a page the keyboard
 
-On the web, `focus()` on the web view's ref gives its page the keyboard, as a click into the page does, and `blur()` takes it back: call it when a layer of the app over the page closes, or for a document the app has just opened. The page hears its window's `focus` event, and puts its caret there: a browser lets a page focus a field of its own only once it has the keyboard, and forgets the field it had when the keyboard leaves.
+On iOS, Android, macOS, Windows and the web, `focus()` on the web view's ref gives its page the keyboard, as a click into the page does, and `blur()` takes it back: call it when a layer of the app over the page closes, or for a document the app has just opened. The page hears its window's `focus` event, and puts its caret there: on the web, a browser lets a page focus a field of its own only once it has the keyboard, and forgets the field it had when the keyboard leaves.
 
 ```html
 <textarea></textarea>
@@ -489,7 +525,7 @@ On the web, `focus()` on the web view's ref gives its page the keyboard, as a cl
 </script>
 ```
 
-A web view with `focusable={false}`, or in a disabled view, does not take the keyboard. One with `focusable` is a stop of Tab of its own on the web: `focus()` focuses the view, not its page.
+A web view with `focusable={false}`, or in a disabled view, does not take the keyboard. One with `focusable` is a stop of Tab of its own on the web: `focus()` focuses the view, not its page. On iOS and Android this is the hardware keyboard; without one, a field focused in the page may bring up the software keyboard.
 
 ### Website data
 

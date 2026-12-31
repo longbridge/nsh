@@ -3656,6 +3656,7 @@ mod audio;
 struct WordsEngine {
     greedy: bool,
     measures: Cell<u32>,
+    layouts: Rc<Cell<u32>>,
 }
 
 impl TextEngine for WordsEngine {
@@ -3692,6 +3693,7 @@ impl TextEngine for WordsEngine {
     }
 
     fn layout(&self, _: &String, _: Size<Points>) -> TextLayout {
+        self.layouts.set(self.layouts.get() + 1);
         TextLayout(Arc::new(()))
     }
 }
@@ -4113,6 +4115,8 @@ mod renewed_views;
 mod component_host;
 
 mod host_children;
+
+mod children_order;
 
 mod each_placeholder;
 
@@ -5621,8 +5625,10 @@ mod events;
 mod focus;
 mod hero_links;
 mod images;
+mod inline_margins;
 mod inputs;
 mod layout;
+mod layout_flex_fraction;
 mod lists;
 mod misc;
 mod overlays;

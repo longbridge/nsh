@@ -12,7 +12,7 @@ use std::{
     cell::Cell,
     future::Future,
     path::PathBuf,
-    rc::Rc,
+    rc::{Rc, Weak},
     sync::Arc,
     time::Duration,
 };
@@ -33,11 +33,16 @@ use crate::{
     canvas::CanvasFont,
     color::Hsla,
     platform::{Appearance, Idiom, Lifecycle, Locale, LocaleSettings, Network, Os},
+    style::Style,
+    tailwind::{self, ClassEnvironment, ClassProps, Theme},
+    text::ResolvedTextStyle,
     time::Instant,
 };
 
 /// How text is measured on one line, in a canvas font.
 pub(crate) type MeasureFn = Rc<dyn Fn(&CanvasFont, &str) -> crate::canvas::TextMetrics>;
+/// How wide text is on one line, in a text style.
+pub(crate) type MeasureStyledFn = Rc<dyn Fn(ResolvedTextStyle, &str) -> Points>;
 
 /// What the core gives components that run once.
 #[derive(Default)]
@@ -49,6 +54,9 @@ pub(crate) struct Ambient {
     /// The insets of the screens or modals components are on, by host.
     insets: FxHashMap<NodeId, Signal<EdgeInsets>>,
     measure: Option<MeasureFn>,
+    measure_styled: Option<MeasureStyledFn>,
+    /// What classes resolve against ([`class_text_measurer`]).
+    class_styles: Option<(Weak<Theme>, ClassEnvironment)>,
     /// The app's key-value storage (`nsh/storage`).
     storage: Option<crate::storage::Store>,
     /// The app's own data directory ([`data_dir`]).
@@ -233,6 +241,18 @@ impl super::Runtime {
     pub(crate) fn set_measure(&self, measure: MeasureFn) {
         let _entered = self.enter();
         with_data(|d| d.ambient.measure = Some(measure));
+    }
+
+    /// How wide text is in a text style (the core's text engine).
+    pub(crate) fn set_measure_styled(&self, measure: MeasureStyledFn) {
+        let _entered = self.enter();
+        with_data(|d| d.ambient.measure_styled = Some(measure));
+    }
+
+    /// The theme and the environment classes resolve against.
+    pub(crate) fn set_class_styles(&self, theme: Weak<Theme>, env: ClassEnvironment) {
+        let _entered = self.enter();
+        with_data(|d| d.ambient.class_styles = Some((theme, env)));
     }
 
     /// The environment now: what read a part that changed runs again.
@@ -684,6 +704,48 @@ pub fn text_measurer() -> impl Fn(&str, &str) -> Points + Clone {
         let font = CanvasFont::parse(font).unwrap_or_default();
         measure(&font, text).width
     }
+}
+
+/// Measures texts on one line as a view with the classes `classes` draws
+/// them where `font` (the CSS `font` shorthand) is inherited: their weight,
+/// numeric forms, letter spacing and case count. The classes resolve once,
+/// for a view in no state and in no container.
+///
+/// The core's part of how a `DataTable` fits a column.
+#[doc(hidden)]
+pub fn class_text_measurer(font: &str, classes: &str) -> impl Fn(&str) -> Points + use<> {
+    let mut resolved = CanvasFont::parse(font).unwrap_or_default().text_style();
+    let (measure, class_styles) = with_data(|d| {
+        (
+            d.ambient.measure_styled.clone(),
+            d.ambient.class_styles.clone(),
+        )
+    });
+    let measure = measure.expect("the core sets the text engine");
+    let (theme, env) = class_styles.expect("the core shares its classes");
+    if let Some(theme) = theme.upgrade() {
+        let (window, rtl) = with_data(|d| d.ambient.env.as_ref().map(|e| (e.env, e.rtl)))
+            .map_or_else(Default::default, |(env, rtl)| {
+                (env.with_untracked(|e| e.window), rtl.get_untracked())
+            });
+        let mut style = Style::default();
+        tailwind::parse(&theme, classes).apply(
+            &tailwind::Context {
+                env,
+                window,
+                rtl,
+                states: 0,
+                position: 0,
+                group: &|_| 0,
+            },
+            &theme,
+            &mut style,
+            &mut ClassProps::default(),
+            |_| {},
+        );
+        resolved = resolved.inherit(&style.text);
+    }
+    move |text| measure(resolved, text)
 }
 
 /// How `text` sits on one line in `font` (the CSS `font` shorthand; an
@@ -2135,6 +2197,67 @@ pub fn on_key(keystroke: &str, handler: impl Fn(&str) + 'static) {
 #[track_caller]
 pub fn on_key_with(keystroke: &str, options: KeyOptions, handler: impl Fn(&str) + 'static) {
     let _ = on_key_with_handle(keystroke, options, handler);
+}
+
+/// [`on_key_with`] for a component's whole table of keys, as a terminal
+/// binds each time it takes the focus: one `handler`, told the keystroke as
+/// written, and one cleanup, so that a key costs little more than its place
+/// in the table.
+///
+/// # Panics
+///
+/// As [`on_key`].
+#[doc(hidden)]
+#[track_caller]
+pub fn on_keys<'a>(
+    keystrokes: impl IntoIterator<Item = &'a str>,
+    options: KeyOptions,
+    handler: impl Fn(&str) + 'static,
+) {
+    let (os, apple) = (os(), apple_keys());
+    let owner = Owner::current();
+    let handler: super::keys::KeyHandler = Rc::new(move |k: &str| owner.run(|| handler(k)));
+    let (window, app) = match options.scope {
+        KeyScope::App => (None, true),
+        KeyScope::Window => (
+            super::use_context::<super::desktop::WindowRef>().and_then(|w| w.dialog_root()),
+            false,
+        ),
+    };
+    let keys = executor().keys.clone();
+    let mut ids = None;
+    for keystroke in keystrokes {
+        let parsed = crate::keymap::Keystroke::parse_with(keystroke, apple)
+            .unwrap_or_else(|e| panic!("on_key: {e}"));
+        if let Some(why) = parsed.reserved(os) {
+            panic!("on_key: {keystroke:?} cannot be bound: {why}");
+        }
+        let id = keys.borrow_mut().add(
+            |id| {
+                crate::keymap::KeyBinding::new(id, parsed, options.when, options.repeat)
+                    .passing_through(options.pass_through)
+                    .focus_keys(options.for_focus)
+                    .over_focused(options.over_focused)
+            },
+            keystroke.into(),
+            handler.clone(),
+            window,
+            app,
+            owner,
+            false,
+        );
+        ids.get_or_insert((id, id)).1 = id;
+    }
+    let Some((first, last)) = ids else {
+        return;
+    };
+    let weak = Rc::downgrade(&keys);
+    cleanup(move || {
+        if let Some(keys) = weak.upgrade() {
+            let removed = keys.borrow_mut().remove_range(first, last + 1);
+            drop(removed);
+        }
+    });
 }
 
 /// Handle to an active [`on_key_with_handle`] binding for updating

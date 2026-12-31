@@ -26,6 +26,7 @@ A Rust app runs from its directory, a TSX app names its entry:
 nsh run --target ios                                  # a Rust app
 nsh run --target ios --device "iPhone 16 Pro"
 nsh run App.tsx --target ios                          # a TSX app
+nsh run --target ios --background                     # the simulator's window stays behind the app you use
 ```
 
 `nsh` uses a booted simulator, or boots the newest iPhone. For a Rust app it builds the app's own runner with your
@@ -291,6 +292,8 @@ final class EmbedController: UIViewController {
     override var preferredStatusBarUpdateAnimation: UIStatusBarAnimation {
         NshAppView.preferredStatusBarUpdateAnimation
     }
+    // A page or dialog with `systemBarsHidden` hides the home indicator too.
+    override var prefersHomeIndicatorAutoHidden: Bool { NshAppView.prefersHomeIndicatorAutoHidden }
 
     // Let the page shown decide the orientations (`supportedOrientations`).
     override var supportedInterfaceOrientations: UIInterfaceOrientationMask {
@@ -336,7 +339,8 @@ The complete sample, a UIKit app that shows an NSH app below its own native head
 | `handle(_ name: String, _ handler:)` | Handles the app's calls (`host.call`) and posts (`host.post`) of `name` on the main thread: `{ data, reply in … }`, or an `async throws` function `{ data in … }` whose result answers the call. |
 | `removeHandler(_ name: String)` | Removes the handler of `name`: the app's calls of it fail at once. |
 | `static preferredStatusBarStyle`, `prefersStatusBarHidden`, `preferredStatusBarUpdateAnimation` | What the running apps asked for (their pages' and dialogs' `statusBar`, `nsh.json`'s default): return them from the hosting view controller's overrides. |
-| `static supportedInterfaceOrientations` | The orientations the page shown asked for (`NavPage`'s `supportedOrientations`): return it from the hosting view controller's override, its own when `nil`. |
+| `static prefersHomeIndicatorAutoHidden` | Whether a running app's page or dialog hides the system's bars ([`systemBarsHidden`](../modules/nsh-base.md#system-bars)): return it from the hosting view controller's override, or the home indicator stays. |
+| `static supportedInterfaceOrientations` | The orientations the page shown (`NavPage`'s `supportedOrientations`) or the app (`setSupportedOrientations`) asked for: return it from the hosting view controller's override, its own when `nil`. |
 
 > [!IMPORTANT]
 > `bundle.nshc` (bytecode) loads only from inside the app bundle. QuickJS does not validate bytecode, so bytecode from
@@ -584,10 +588,11 @@ updates the app in place, logs appear in the `nsh dev` terminal, and errors show
 - **Threads.** `NshAppView` is main-actor isolated. `NshTrust`, `NshPackage` and `NshComponentContext` are thread-safe.
   The JS engine runs on its own thread; the main thread never waits for it.
 - **Status bar.** The embedded app's pages and dialogs (`statusBar`) change what `NshAppView.preferredStatusBarStyle` and friends return;
-  the hosting view controller must forward them, as in the example above.
-- **Orientations.** A page's `supportedOrientations` changes what `NshAppView.supportedInterfaceOrientations` returns;
+  the hosting view controller must forward them, as in the example above. So it must `prefersHomeIndicatorAutoHidden`,
+  for `systemBarsHidden` to hide the home indicator. They go with the app when it stops.
+- **Orientations.** A page's `supportedOrientations` and the app's `setSupportedOrientations` change what `NshAppView.supportedInterfaceOrientations` returns;
   the hosting view controller forwards it, as in the example above, and the screen turns as its controllers allow.
-  When the app stops, what its page asked for goes with it, and the controller's own orientations apply again.
+  When the app stops, what it and its pages asked for goes with it, and the controller's own orientations apply again.
 - **Safe area.** Apps use `safe_area()` in Rust, and `env(safe-area-inset-*)` in padding or
   `safeAreaInsets()` from [`nsh`](../modules/nsh.md#safe-area-and-keyboard) in TSX, as usual. An `NshAppView` placed below your own header gets the insets that apply to it, not the window's.
 - **Mac Catalyst.** The same framework works in Catalyst apps.
