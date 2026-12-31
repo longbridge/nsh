@@ -4027,7 +4027,7 @@ impl Rv {
         let start = p.start(p.depth);
         let text = inline_text(p.parent());
         let off = head - start;
-        match word_edge(&text, off, dir) {
+        match word_edge(&text, off, dir, nsh_core::words::spaceless_word_at) {
             Some(o) => Some(self.past_concealed(start + o, -dir)),
             None => self
                 .char_step(doc, &TextSelection::new(p.clone(), p).into(), dir)
@@ -7104,26 +7104,61 @@ fn backspace_code_point(text: &str, off: usize) -> Option<usize> {
 /// The first word end after `off` or the last word start before it (UTF-16).
 /// Segment in document order in both directions so a word containing the
 /// caret keeps its full context. Only the last start is needed going back.
-fn word_edge(text: &str, off: usize, dir: i32) -> Option<usize> {
+/// `spaceless` finds the word of a Chinese or Japanese character
+/// ([`nsh_core::words::spaceless_word_at`]), which the Unicode rules split
+/// into its characters.
+fn word_edge(
+    text: &str,
+    off: usize,
+    dir: i32,
+    spaceless: impl Fn(&str, usize) -> Option<Range<usize>>,
+) -> Option<usize> {
+    let of_spaceless = |c: char| nsh_core::words::is_spaceless(c) && c.is_alphanumeric();
     let mut at = 0;
+    let mut next = None;
     let mut previous = None;
-    for word in text.split_word_bounds() {
+    for (byte, word) in text.split_word_bound_indices() {
         let start = at;
         at += utf16_len(word);
         if dir > 0 {
-            if at > off && word.chars().any(char::is_alphanumeric) {
-                return Some(at);
+            let word_end = byte + word.len();
+            if next.is_none() && at > off && word.chars().any(char::is_alphanumeric) {
+                let rest = utf16_slice(word, off.saturating_sub(start), usize::MAX);
+                let found = rest
+                    .find(of_spaceless)
+                    .and_then(|i| spaceless(text, word_end - rest.len() + i));
+                next = Some(found.map_or(word_end, |found| found.end));
+            }
+            if let Some(end) = next.filter(|&end| end <= word_end) {
+                // What follows it without a character of its own (a mark,
+                // `_`) goes with it.
+                return Some(if text[end..word_end].contains(of_spaceless) {
+                    start + utf16_len(&text[byte..end])
+                } else {
+                    at
+                });
             }
         } else {
             if start < off && word.chars().any(char::is_alphanumeric) {
-                previous = Some(start);
+                previous = Some((start, byte, word));
             }
             if at >= off {
                 break;
             }
         }
     }
-    previous
+    let (start, byte, word) = previous?;
+    let found = utf16_slice(word, 0, off - start)
+        .rfind(of_spaceless)
+        .and_then(|i| spaceless(text, byte + i))
+        .map(|found| found.start);
+    Some(match found {
+        Some(from) if from < byte => start - utf16_len(&text[from..byte]),
+        Some(from) if text[byte..from].contains(of_spaceless) => {
+            start + utf16_len(&text[byte..from])
+        }
+        _ => start,
+    })
 }
 
 /// The platform's dictionary word (UTF-16 range) at UTF-16 offset `off` of
@@ -7906,11 +7941,11 @@ mod tests {
     #[test]
     fn word_steps_skip_punctuation_and_use_strict_edges() {
         let text = "hi, you!";
-        assert_eq!(word_edge(text, 2, 1), Some(7));
-        assert_eq!(word_edge(text, 4, -1), Some(0));
-        assert_eq!(word_edge(text, 5, -1), Some(4));
-        assert_eq!(word_edge(text, 7, 1), None);
-        assert_eq!(word_edge(text, 0, -1), None);
+        assert_eq!(word_edge(text, 2, 1, |_, _| None), Some(7));
+        assert_eq!(word_edge(text, 4, -1, |_, _| None), Some(0));
+        assert_eq!(word_edge(text, 5, -1, |_, _| None), Some(4));
+        assert_eq!(word_edge(text, 7, 1, |_, _| None), None);
+        assert_eq!(word_edge(text, 0, -1, |_, _| None), None);
     }
 
     #[test]
@@ -7939,10 +7974,52 @@ mod tests {
                     .rev()
                     .map(|w| w.start)
                     .find(|&start| start < off);
-                assert_eq!(word_edge(text, off, 1), next, "{text:?} at {off}");
-                assert_eq!(word_edge(text, off, -1), prev, "{text:?} at {off}");
+                assert_eq!(
+                    word_edge(text, off, 1, |_, _| None),
+                    next,
+                    "{text:?} at {off}"
+                );
+                assert_eq!(
+                    word_edge(text, off, -1, |_, _| None),
+                    prev,
+                    "{text:?} at {off}"
+                );
             }
         }
+    }
+
+    #[test]
+    fn word_steps_take_the_platforms_chinese_and_japanese_words() {
+        // Knows two words, as a platform's dictionary would.
+        let words = |text: &str, at: usize| {
+            ["选择", "カタカナ"].iter().find_map(|word| {
+                text.match_indices(word)
+                    .map(|(i, _)| i..i + word.len())
+                    .find(|found| found.contains(&at))
+            })
+        };
+        // 0 a, 1 𐐀, 3 space, 4 选, 5 择, 6 这, 7 ，, 8 选, 9 择, 10 x, 11 カタカナ, 15.
+        let text = "a𐐀 选择这，选择xカタカナ";
+        for (off, next, prev) in [
+            (3, Some(6), Some(0)),
+            (4, Some(6), Some(0)),
+            (5, Some(6), Some(4)),
+            (6, Some(7), Some(4)),
+            (7, Some(10), Some(6)),
+            (8, Some(10), Some(6)),
+            (9, Some(10), Some(8)),
+            (10, Some(11), Some(8)),
+            (11, Some(15), Some(10)),
+            (13, Some(15), Some(11)),
+            (15, None, Some(11)),
+        ] {
+            assert_eq!(word_edge(text, off, 1, words), next, "next at {off}");
+            assert_eq!(word_edge(text, off, -1, words), prev, "previous at {off}");
+        }
+        // A mark after the word and an underscore beside it go with it.
+        assert_eq!(word_edge("选择\u{301}这", 0, 1, words), Some(3));
+        assert_eq!(word_edge("カタカナ_ a", 0, 1, words), Some(5));
+        assert_eq!(word_edge("_カタカナ", 5, -1, words), Some(0));
     }
 
     #[test]

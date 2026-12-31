@@ -331,7 +331,8 @@ both halves of a character such as 😀 must reach the same input in the same wi
 | Ctrl+R, F5 | Reload the latest build (`nsh run`) |
 
 In selectable text and `RichEditor`, double-click a Chinese or Japanese word to select it. Windows uses its
-system dictionary: double-clicking 择 in 选择这一句话 selects 选择.
+system dictionary: double-clicking 择 in 选择这一句话 selects 选择. In `RichEditor`, Ctrl+Left, Ctrl+Right,
+Ctrl+Backspace and Ctrl+Delete go by the same words.
 
 Shortcuts work with any keyboard layout (on a Cyrillic or Greek one, Ctrl+C is the key that types C on a US layout).
 A return that commits an input method's composition (Chinese, Japanese, ...) never submits. `onKeyPress` reports

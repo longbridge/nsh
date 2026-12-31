@@ -1,7 +1,7 @@
 //! Words in Chinese and Japanese text as the system's text views find them
 //! (`CFStringTokenizer`, with its dictionaries), for `nsh_core::words`.
 
-use std::{ffi::c_void, ops::Range};
+use std::{cell::RefCell, ffi::c_void, ops::Range, ptr::NonNull};
 
 use objc2_core_foundation::{CFRange, CFString};
 
@@ -19,6 +19,7 @@ unsafe extern "C" {
         options: usize,
         locale: *const c_void,
     ) -> *mut c_void;
+    fn CFStringTokenizerSetString(tokenizer: *mut c_void, string: *const CFString, range: CFRange);
     fn CFStringTokenizerGoToTokenAtIndex(tokenizer: *mut c_void, index: isize) -> usize;
     fn CFStringTokenizerGetCurrentTokenRange(tokenizer: *mut c_void) -> CFRange;
     fn CFRelease(object: *const c_void);
@@ -29,30 +30,53 @@ pub fn install() {
     nsh_core::words::install(word_at);
 }
 
+/// A tokenizer kept for the next word: making one takes about 2 ms, giving
+/// one its next text a few microseconds, and a held word key asks at every
+/// repeat.
+struct Tokenizer(NonNull<c_void>);
+
+impl Drop for Tokenizer {
+    fn drop(&mut self) {
+        // SAFETY: made by `CFStringTokenizerCreate`, which this owns.
+        unsafe { CFRelease(self.0.as_ptr()) };
+    }
+}
+
+thread_local! {
+    static TOKENIZER: RefCell<Option<Tokenizer>> = const { RefCell::new(None) };
+}
+
 /// The byte range of the word that holds the character at byte `at` of
 /// `text`.
 fn word_at(text: &str, at: usize) -> Option<Range<usize>> {
     let string = CFString::from_str(text);
     let units: Vec<u16> = text.encode_utf16().collect();
     let index = text[..at].encode_utf16().count();
-    let range = unsafe {
-        let tokenizer = CFStringTokenizerCreate(
-            std::ptr::null(),
-            &*string,
-            CFRange::new(0, units.len() as isize),
-            UNIT_WORD,
-            // The current locale's rules; Chinese and Japanese words are
-            // found in any.
-            std::ptr::null(),
-        );
-        if tokenizer.is_null() {
-            return None;
+    let all = CFRange::new(0, units.len() as isize);
+    let range = TOKENIZER.with_borrow_mut(|kept| {
+        // SAFETY: the tokenizer retains the string, and `all` is its range.
+        unsafe {
+            let tokenizer = match kept {
+                Some(tokenizer) => {
+                    CFStringTokenizerSetString(tokenizer.0.as_ptr(), &*string, all);
+                    tokenizer
+                }
+                None => kept.insert(Tokenizer(NonNull::new(CFStringTokenizerCreate(
+                    std::ptr::null(),
+                    &*string,
+                    all,
+                    UNIT_WORD,
+                    // The current locale's rules; Chinese and Japanese words are
+                    // found in any.
+                    std::ptr::null(),
+                ))?)),
+            };
+            let tokenizer = tokenizer.0.as_ptr();
+            let token = CFStringTokenizerGoToTokenAtIndex(tokenizer, index as isize);
+            let range = CFStringTokenizerGetCurrentTokenRange(tokenizer);
+            (token != TOKEN_NONE).then_some(range)
         }
-        let token = CFStringTokenizerGoToTokenAtIndex(tokenizer, index as isize);
-        let range = CFStringTokenizerGetCurrentTokenRange(tokenizer);
-        CFRelease(tokenizer);
-        (token != TOKEN_NONE).then_some(range)?
-    };
+    })?;
     let start = usize::try_from(range.location).ok()?;
     let end = start + usize::try_from(range.length).ok()?;
     Some(byte_of(&units, start)?..byte_of(&units, end)?)
@@ -85,6 +109,8 @@ mod tests {
         assert_eq!(word("选择这一句话", "择"), Some("选择"));
         assert_eq!(word("我喜欢北京天安门", "安"), Some("天安门"));
         assert_eq!(word("今日は良い天気ですね", "良"), Some("良い"));
+        // The kept tokenizer answers for the text it is given, not an earlier one.
+        assert_eq!(word("选择这一句话", "择"), Some("选择"));
     }
 
     #[test]
