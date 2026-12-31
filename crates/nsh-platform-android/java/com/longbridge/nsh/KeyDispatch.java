@@ -367,6 +367,7 @@ final class KeyDispatch {
         if (textBox != null && textBox.isCustomComposing()) {
             return false;
         }
+        if (textBox != null && e.getAction() == KeyEvent.ACTION_DOWN) textBox.customKeyDown(e);
         int node = mounter.keyNode(focus, fallback);
         // An input, hosted native view, or listening custom view is in text:
         // non-in_text shortcuts stay out of its way.

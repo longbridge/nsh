@@ -1158,6 +1158,15 @@ Things that were found the hard way. Read the section of the area you change bef
   layouts of Gboard delete with `deleteSurroundingText`, and the input runs empty: with `setText`, the held Delete
   stopped at each 128 bytes and at the start of each textblock. Others send `KEYCODE_DEL`, which the engine takes, and
   the input still holds the text deleted: with `setText`, it stopped after one character.
+- **Android, keyboards change text they have committed**: Gboard makes ". " of two spaces and puts the accent on a
+  Vietnamese vowel with `replaceText` (Android 14 and later); other keyboards delete with `deleteSurroundingText` and
+  commit again. A `BaseInputConnection` that keeps no text takes these calls and changes nothing, and a key sent with
+  `sendKeyEvent` arrives after the text committed next. So the connection of a view that listens with `onTextInput`
+  (`Box.CustomTextInputConnection`) keeps what the keyboard has typed, compares it after each batch (`TypedChange`) and
+  dispatches the Backspaces itself, before the new text. A keyboard counts where its own keys leave the caret, and
+  `updateSelection` passes on no position it has told before: when the text starts anew, the keyboard is told of the
+  empty text first, or Gboard ends the next Korean syllable at its first letter. The system asks for connections it
+  does not use (two for one focus), so the one edited through counts (`tests/input-composition/run.py`).
 - **Android, handwriting gestures**: `Layout.getRangeForRect` (Android 14 and later) throws
   `ArrayIndexOutOfBoundsException` for an area by the space that ends a right-to-left line after a left-to-right word.
   `TextView` calls it for a stylus gesture (select, delete), inside the input method's call, so it would end the app:
