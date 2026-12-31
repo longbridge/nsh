@@ -121,10 +121,7 @@ impl<M: TextEngine> Core<M> {
         }
         let mut kept = Vec::new();
         for (_, n) in self.nodes.iter_mut() {
-            if !n.created {
-                continue;
-            }
-            let Some(scroll) = n.scroll.as_mut() else {
+            let Some(scroll) = n.scroll.as_mut().filter(|_| n.created) else {
                 continue;
             };
             // Kept here too: the platform reports nothing where it does not
