@@ -119,7 +119,7 @@ impl<'js> Reader<'_, 'js> {
     fn string(&mut self) -> compat::Result<String> {
         let v = self.value()?;
         match v.as_string() {
-            Some(s) => s.to_string(),
+            Some(s) => Ok(s),
             None => Err(Exception::throw_type(
                 self.cx,
                 "nsh/animated: expected a string",
@@ -300,7 +300,7 @@ fn web_input(arg: &Value<'_>) -> Option<nsh_core::WebInput> {
 /// A string prop; anything else (null, undefined) is the empty string.
 fn string(value: &Value<'_>) -> compat::Result<String> {
     match value.as_string() {
-        Some(s) => s.to_string(),
+        Some(s) => Ok(s),
         None => Ok(String::new()),
     }
 }
@@ -352,11 +352,11 @@ impl<'js> HostInput for Js<'js> {
 
     #[inline]
     fn as_string(&self) -> Option<String> {
-        self.0.as_string().and_then(|s| s.to_string().ok())
+        self.0.as_string()
     }
 
     fn field(&self, key: &str) -> Option<Self> {
-        let value: Value = self.0.as_object()?.get(key).ok()?;
+        let value = self.0.as_object()?.field(key).ok()?;
         (!value.is_undefined()).then_some(Js(value))
     }
 
@@ -441,11 +441,7 @@ pub(crate) fn decode_prop<'js>(
         return Ok(Some(Op::SetProp { id, prop }));
     }
     if let Some(prop) = nsh_core::js::host::part_class_prop(name, tag) {
-        let names: Box<str> = value
-            .as_string()
-            .and_then(|s| s.to_string().ok())
-            .unwrap_or_default()
-            .into();
+        let names: Box<str> = value.as_string().unwrap_or_default().into();
         return Ok(Some(Op::SetProp {
             id,
             prop: prop(names),
@@ -457,10 +453,10 @@ pub(crate) fn decode_prop<'js>(
     // platform follows Apple's conventions, which this bridge knows from
     // the environment the page sent, not from an engine's ambient one.
     let decoded = if name == "captureKeys" {
-        Some(
-            nsh_core::js::host::decode_capture_keys(&input, &mut cx, super::apple_keyboard())
-                .map(Prop::KeyCapture),
-        )
+        // A value that names no keys restores the default, as for other props.
+        let keys =
+            nsh_core::js::host::decode_capture_keys(&input, &mut cx, super::apple_keyboard());
+        Some(Some(Prop::KeyCapture(keys.unwrap_or_default())))
     } else {
         <Prop as HostProps>::decode(name, &input, &mut cx)
     };
@@ -583,7 +579,7 @@ fn decode_style<'js>(
                 if let Some(n) = item.as_number() {
                     words.push(format!("{n}px"));
                 } else if let Some(s) = item.as_string() {
-                    words.push(s.to_string()?);
+                    words.push(s);
                 }
             }
             let joined = words.join(" ");
@@ -605,7 +601,7 @@ fn decode_style<'js>(
         let v = match value.type_of() {
             Type::Float => StyleValue::Number(value.as_number().unwrap_or_default() as f32),
             Type::String => {
-                string = value.as_string().expect("string").to_string()?;
+                string = value.as_string().expect("string");
                 StyleValue::Str(&string)
             }
             Type::Null | Type::Undefined => StyleValue::Null,
@@ -661,7 +657,6 @@ fn shadow_list(key: &str, layers: &compat::Array<'_>) -> Result<String, String> 
                 "color" => {
                     let c = value
                         .as_string()
-                        .and_then(|s| s.to_string().ok())
                         .ok_or_else(|| "`color` is a color string".to_owned())?;
                     color = Some(c);
                 }
@@ -741,10 +736,9 @@ fn transform_axes(
         let step = match (item.as_number(), item.as_string()) {
             (Some(n), _) => Some((kind, n as f32)),
             (None, Some(s)) if translate => {
-                nsh_core::translation(i == 1, &s.to_string()?).map(|op| (op.kind, op.value))
+                nsh_core::translation(i == 1, &s).map(|op| (op.kind, op.value))
             }
             (None, Some(s)) => {
-                let s = s.to_string()?;
                 let s = s.trim();
                 match s.strip_suffix('%') {
                     Some(p) => p.trim().parse::<f32>().ok().map(|p| p / 100.0),
@@ -792,8 +786,8 @@ fn decode_transform_list(
                 Some(node) => (Some(kind.identity()), Some(node)),
                 None => (
                     match value.as_string() {
-                        Some(s) if kind.is_angle() => parse_angle(&s.to_string()?),
-                        Some(s) => s.to_string()?.trim().parse().ok(),
+                        Some(s) if kind.is_angle() => parse_angle(&s),
+                        Some(s) => s.trim().parse().ok(),
                         None => number(&value),
                     },
                     None,
@@ -824,7 +818,7 @@ fn truthy(v: &Value<'_>) -> bool {
         return n != 0.0 && !n.is_nan();
     }
     if let Some(s) = v.as_string() {
-        return s.to_string().is_ok_and(|s| !s.is_empty());
+        return !s.is_empty();
     }
     !(v.is_null() || v.is_undefined())
 }
@@ -1144,13 +1138,7 @@ pub(crate) fn to_json<'js>(value: &Value<'js>) -> compat::Result<nsh_core::JsonV
                 serde_json::Number::from_f64(f).map_or(J::Null, J::Number)
             }
         }
-        Type::String => J::String(
-            value
-                .as_string()
-                .map(|s| s.to_string())
-                .transpose()?
-                .unwrap_or_default(),
-        ),
+        Type::String => J::String(value.as_string().unwrap_or_default()),
         Type::Array | Type::Object => {
             let bytes = value.0.to_json_bytes(JSON_ENTRIES)?;
             serde_json::from_slice(&bytes)

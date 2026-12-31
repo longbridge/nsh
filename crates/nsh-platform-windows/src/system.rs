@@ -276,7 +276,7 @@ pub(crate) fn dark(surface: &Surface) -> bool {
 pub(crate) fn window_background(surface: &Surface) -> Color {
     if surface.transparent() {
         Color::TRANSPARENT
-    } else if dark(surface) {
+    } else if crate::shell::dark(surface, surface.hwnd()) {
         Color(0x0a0a_0aff)
     } else {
         Color(0xffff_ffff)

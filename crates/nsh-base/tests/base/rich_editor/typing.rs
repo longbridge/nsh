@@ -456,16 +456,17 @@ fn backspace_at_a_paragraph_start_joins_into_the_previous() {
 // Composition.
 
 #[test]
-fn composition_shows_its_text_without_changing_the_document() {
+fn a_composition_is_drawn_as_it_changes() {
     let mut app = start(paragraphs(&["ab"]));
     focus(&mut app);
     keys(&mut app, &["end"]);
     compose(&mut app, true, "に");
     compose(&mut app, true, "にほ");
-    // In the line, after the caret, in the paragraph's typography.
     see(&mut app, "abにほ");
-    see(&mut app, &tree(r#"doc(paragraph("ab"))"#));
-    see(&mut app, "Sel 3-3");
+    sink_text(&mut app, "にほ");
+    compose(&mut app, false, "");
+    see(&mut app, &tree(r#"doc(paragraph("abにほ"))"#));
+    see(&mut app, "Sel 5-5");
 }
 
 /// The drawn caret's left edge, once `done` holds for it.
@@ -493,7 +494,6 @@ fn the_caret_shows_after_the_composition() {
     compose(&mut app, true, "にほ");
     see(&mut app, "abにほ");
     let composing = caret_x(&mut app, "the caret after にほ", |x| x > before);
-    see(&mut app, "Sel 3-3");
     app.type_text("id:editor", "にほ").unwrap();
     compose(&mut app, false, "");
     see(&mut app, &tree(r#"doc(paragraph("abにほ"))"#));
@@ -609,15 +609,15 @@ fn a_composition_over_a_selection_replaces_it() {
 }
 
 #[test]
-fn a_composition_in_the_sink_reaches_the_document_only_when_it_commits() {
-    let mut app = start(paragraphs(&["ab"]));
+fn a_composition_the_input_holds_goes_into_the_document_once() {
+    let mut app = start_on(paragraphs(&["ab"]), Os::Web, false);
     focus(&mut app);
     keys(&mut app, &["end"]);
     compose(&mut app, true, "n");
     sink_text(&mut app, "n");
     compose(&mut app, true, "ni");
     sink_text(&mut app, "ni");
-    see(&mut app, &tree(r#"doc(paragraph("ab"))"#));
+    see(&mut app, "abni");
     sink_text(&mut app, "你");
     compose(&mut app, false, "");
     see(&mut app, &tree(r#"doc(paragraph("ab你"))"#));
@@ -627,8 +627,8 @@ fn a_composition_in_the_sink_reaches_the_document_only_when_it_commits() {
 }
 
 #[test]
-fn a_cancelled_composition_in_the_sink_leaves_the_document() {
-    let mut app = start(paragraphs(&["ab"]));
+fn a_cancelled_composition_the_input_holds_leaves_the_document() {
+    let mut app = start_on(paragraphs(&["ab"]), Os::Web, false);
     focus(&mut app);
     keys(&mut app, &["end"]);
     compose(&mut app, true, "n");
@@ -710,6 +710,34 @@ fn a_held_delete_keeps_the_sink_of_a_long_line() {
     }
 }
 
+/// A view made on a session whose caret is in a text: the sink holds the text
+/// before it from the start, as the keyboard `auto_focus` opens with the view
+/// reads there whether a sentence begins (capitals), and the first edit goes
+/// in at the caret.
+#[test]
+fn the_sink_starts_with_the_text_before_the_caret() {
+    for (os, apple_keyboard, held) in [
+        (Os::Android, false, "hello"),
+        (Os::Ios, true, "hello"),
+        (Os::MacOs, true, "hello"),
+        (Os::Linux, false, ""),
+    ] {
+        let made = || {
+            let made = session(paragraphs(&["hello there"]));
+            let state = made.state();
+            let at = state.doc().resolve(6).unwrap();
+            let mut tr = state.tr();
+            tr.set_selection(TextSelection::new(at.clone(), at).into());
+            made.dispatch(tr).unwrap();
+            made
+        };
+        let mut app = start_session(made, os, apple_keyboard, Idiom::Desktop);
+        assert_eq!(sink(&app).as_deref(), Some(held), "{os:?}");
+        sink_text(&mut app, &format!("{held},"));
+        see(&mut app, &doc("hello, there"));
+    }
+}
+
 /// On iOS a transaction the app dispatches through the session (a toolbar
 /// button inserting text at the caret) refills the sink with the text
 /// before the caret: UIKit's next Delete acts on what the sink holds, so a
@@ -760,8 +788,8 @@ fn on_ios_an_app_transaction_refills_the_sink() {
     see(&mut app, "Sel 1-1");
 }
 
-/// The app's transaction leaves a composition alone: the sink holds the
-/// input method's text until it commits, which goes in at the caret.
+/// The app's transaction before a composition leaves it alone: the sink
+/// is not set under the input method, and the commit goes in at the caret.
 #[test]
 fn on_ios_an_app_transaction_leaves_a_composition() {
     let made = session(paragraphs(&["x"]));
@@ -778,7 +806,7 @@ fn on_ios_an_app_transaction_leaves_a_composition() {
     let mut tr = state.tr();
     tr.insert_text("/", Some(1), Some(1));
     app_session.dispatch(tr).unwrap();
-    see(&mut app, &doc("/x"));
+    see(&mut app, &doc("/xni"));
     app.wait(Duration::from_millis(50)).unwrap();
     // Not set to the text before the caret ("/x") while composing.
     assert_eq!(sink(&app).as_deref(), Some("x"));
@@ -1665,19 +1693,15 @@ fn the_placeholder_leaves_an_empty_line_blank_beside_content() {
 
 #[test]
 fn the_placeholder_hides_while_an_input_method_composes() {
-    // As a native input's, though the document holds the composition only
-    // once it commits.
     let mut app = start_configured(paragraphs(&[""]), Some("Write here"), true);
     focus(&mut app);
     see(&mut app, "\u{200b}Write here");
     compose(&mut app, true, "ni");
-    sink_text(&mut app, "ni");
     see(&mut app, "ni");
     app.wait_for_gone("text:\u{200b}Write here", Duration::from_secs(5))
         .unwrap();
-    see(&mut app, &doc(""));
+    see(&mut app, &doc("ni"));
     // Cancelled: the block is empty again, and shows it.
-    sink_text(&mut app, "");
     compose(&mut app, false, "");
     see(&mut app, "\u{200b}Write here");
 }
@@ -1827,11 +1851,12 @@ fn reactive_editable_updates_sink_input_config() {
     see(&mut app, &doc("xab"));
 
     // Mid-composition set_editable(false): ending the composition cleans up
-    // composing state without inserting into the document, and the sink turns
-    // read-only.
+    // composing state without inserting the commit into the document, which
+    // keeps what was composed before, and the sink turns read-only.
     compose(&mut app, true, "ni");
-    sink_text(&mut app, "ni");
     see(&mut app, "Comp true");
+    see(&mut app, "xniab");
+    assert_eq!(doc_text(sess_for_test.state().doc()), "xniab");
     sess_for_test.set_editable(false);
     app.wait_until(
         "sink becomes readonly via session",
@@ -1839,10 +1864,10 @@ fn reactive_editable_updates_sink_input_config() {
         |s| s.enabled("label:ReactiveSink") == Ok(false),
     )
     .unwrap();
-    sink_text(&mut app, "你");
+    sink_text(&mut app, "x你");
     compose(&mut app, false, "");
     see(&mut app, "Comp false");
-    see(&mut app, &doc("xab"));
+    see(&mut app, &doc("xniab"));
     assert!(app.type_text("id:editor", "y").is_err());
 
     // session.set_editable(true) restores writing.
@@ -1851,8 +1876,9 @@ fn reactive_editable_updates_sink_input_config() {
         s.enabled("label:ReactiveSink") == Ok(true)
     })
     .unwrap();
-    app.type_text("id:editor", "y").unwrap();
-    see(&mut app, &doc("xyab"));
+    // Typed after what the platform holds of the refused commit.
+    sink_text(&mut app, "x你y");
+    see(&mut app, &doc("xniyab"));
 }
 
 #[test]

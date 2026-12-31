@@ -96,15 +96,16 @@ and spaces dropped, a device name such as `NUL` prefixed with `_`; display metad
   WebView2Loader.dll     starts WebView2, when nsh's x86_64 release runner may show a web view; its licence is next to it
 .nsh\out\<Name>.zip
 .nsh\out\<Name>.iss        the Inno Setup script for the installer
-.nsh\out\<Name>-setup.exe  the installer, when Inno Setup 6 is installed
+.nsh\out\<Name>-setup.exe  the installer, when Inno Setup is installed
 ```
 
 The executable finds `nsh\` next to itself; copy the whole directory (or unpack the `.zip`) wherever the app should
 live, or ship the installer. `nsh package` also writes `.nsh\out\<Name>.iss`, an [Inno Setup](https://jrsoftware.org/isinfo.php)
-script, and compiles it to `.nsh\out\<Name>-setup.exe` when Inno Setup 6 is installed (`winget install
-JRSoftware.InnoSetup`). The installer needs no administrator rights: it installs for the current user in
-`%LOCALAPPDATA%\Programs\<Name>`, adds a Start menu shortcut (with the app id, which the taskbar and notifications use)
-and an entry in Installed apps that uninstalls it and shows the installed version, also after an
+script, and compiles it to `.nsh\out\<Name>-setup.exe` when Inno Setup is installed (`winget install
+JRSoftware.InnoSetup.7`). The installer is in the language Windows is in, or in English when Inno Setup has no
+translation for it: Inno Setup 7 has one for Chinese, 6 does not. It needs no administrator rights: it installs for
+the current user in `%LOCALAPPDATA%\Programs\<Name>`, adds a Start menu shortcut (with the app id, which the taskbar
+and notifications use) and an entry in Installed apps that uninstalls it and shows the installed version, also after an
 [app update](./app-updates.md). Its AppId is the app id, so the installer of a newer version
 upgrades the installed one in place, closing the app first; the app's data is kept, by upgrades and by the
 uninstaller, except what `nsh.json` `windows.removeOnUninstall` names: paths in the app's data directory (`%APPDATA%\<id>`,
@@ -301,6 +302,7 @@ The `cursor` style follows updates while the mouse rests over a view. When a bat
 Windows applies the new shape or `"none"` after the whole batch, using the view under the pointer in
 the client area of the app window, including an app-owned window. Removing a view with `cursor: "grab"`
 or `"grabbing"`, such as a drag preview, also refreshes the cursor under the pointer.
+`"grab"` shows an open hand and `"grabbing"` a closed hand. Both follow the system pointer size.
 The title bar and resize borders keep their system cursors.
 
 An app declares its windows with [`<Window>` and `Window.open`](../modules/nsh-desktop.md#windows): each is a

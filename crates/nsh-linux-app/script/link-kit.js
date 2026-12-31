@@ -12,8 +12,12 @@
 // `cc` must be the compiler rustc linked with: it prints the linker command
 // it would run (`-###`). Shared libraries are named by their runtime file
 // (`-l:libgtk-4.so.1`, the library's SONAME), which every machine that runs
-// the app has, never by the `libgtk-4.so` link of a `-dev` package.
+// the app has, never by the `libgtk-4.so` link of a `-dev` package. glibc's
+// are stubs in the kit (glibc-stub.js), so that the app needs the glibc of
+// this machine, not of the one that packages it.
 const fs = require('fs'), path = require('path'), { spawnSync } = require('child_process');
+const tieTables = require('./link-order.js');
+const { isGlibc, stub } = require('./glibc-stub.js');
 const [cmdFile, kit] = process.argv.slice(2);
 
 // Shell words: rustc prints `NAME="value" ... "cc" "arg" ...`.
@@ -47,7 +51,7 @@ if (!ldLine) { console.error(hash.stderr); process.exit(1); }
 const args = words(ldLine).slice(1);
 
 const names = new Set();
-let size = 0;
+let size = 0, tied = 0;
 const take = src => {
   let name = path.basename(src).replace(/\.rlib$/, '.a');
   for (let n = 1; names.has(name); n++) name = name.replace(/^(.*?)(-\d+)?(\.[^.]+)$/, `$1-${n}$3`);
@@ -62,6 +66,7 @@ const take = src => {
       if (r.status) { console.error(src, r.stderr); process.exit(1); }
     }
   }
+  if (name.endsWith('.rcgu.o')) tied += tieTables(out);
   size += fs.statSync(out).size;
   return '${KIT}/lib/' + name;
 };
@@ -77,13 +82,25 @@ const soname = file => {
   const m = /\(SONAME\)\s+Library soname: \[(.+)\]/.exec(r.stdout);
   return m ? m[1] : path.basename(fs.realpathSync(file));
 };
+const stubs = new Map();
+const runtimeFile = (name, file) => {
+  if (!isGlibc(name)) return `-l:${name}`;
+  if (!stubs.has(name)) {
+    const bytes = stub(fs.readFileSync(file));
+    fs.writeFileSync(path.join(lib, name), bytes);
+    names.add(name);
+    size += bytes.length;
+    stubs.set(name, '${KIT}/lib/' + name);
+  }
+  return stubs.get(name);
+};
 // A shared library by its runtime file; a linker script (`libc.so`) by the
 // files it names, the static ones in the kit.
 const shared = file => {
-  if (isElf(file)) return [`-l:${soname(file)}`];
+  if (isElf(file)) return [runtimeFile(soname(file), file)];
   const script = fs.readFileSync(file, 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
   return [...script.matchAll(/[^\s()]+\.(so(\.\d+)*|a)\b/g)].map(m => m[0])
-    .flatMap(f => f.endsWith('.a') ? [take(f)] : [`-l:${path.basename(f)}`]);
+    .flatMap(f => f.endsWith('.a') ? [take(f)] : [runtimeFile(path.basename(f), f)]);
 };
 
 const dirs = [];
@@ -107,7 +124,9 @@ for (let i = 0; i < args.length; i++) {
   if (!a.startsWith('-') && /\.(o|a|rlib)$/.test(a) && fs.existsSync(a)) { out.push(take(a)); continue; }
   out.push(a);
 }
+// The machine's libraries may need a newer glibc than the stubs are of.
+out.push('--allow-shlib-undefined');
 // The runner shipped is stripped; so is the one linked again.
 out.push('--strip-all');
 fs.writeFileSync(path.join(kit, 'link.rsp'), out.map(a => `"${a.replace(/"/g, '\\"')}"`).join('\n') + '\n');
-console.log(`${names.size} files, ${(size / 1048576).toFixed(1)} MB in ${kit}`);
+console.log(`${names.size} files, ${(size / 1048576).toFixed(1)} MB in ${kit}, ${tied} exception tables tied to their functions`);
