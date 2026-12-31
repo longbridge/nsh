@@ -1092,6 +1092,12 @@ impl Plugin for NshPlugin {
                 log::warn!(target: "nsh::build", "{rel}:{}:{}: {}", w.line, w.column, w.message());
             }
         }
+        if !compiled.list_snapshots.is_empty() {
+            let rel = self.rel(path);
+            for s in &compiled.list_snapshots {
+                log::warn!(target: "nsh::build", "{rel}:{}:{}: {}", s.line, s.column, s.message());
+            }
+        }
         if !is_covered && let Some(cache) = &self.transform_cache {
             cache.lock().expect("transform cache lock").entries.insert(
                 args.id.to_owned(),

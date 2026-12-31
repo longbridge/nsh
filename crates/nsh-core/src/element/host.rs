@@ -1350,6 +1350,19 @@ impl NavPage {
         self.bind_prop(setting, |s| Prop::Screen(ScreenProp::StatusBar(Some(s))))
     }
 
+    /// The page fills the screen while it is up (iOS and Android; TS:
+    /// `systemBarsHidden`): `true` hides the status bar, whatever
+    /// [`Self::status_bar`] says, Android's navigation bar (a swipe from the
+    /// edge shows them for a moment) and iOS's home indicator (it shows again
+    /// on a touch). Without it, the page below decides, as for the fields
+    /// of `status_bar`; the bars come back as the page goes. A video player
+    /// passes the signal it plays by.
+    pub fn system_bars_hidden(self, hidden: impl IntoReactive<bool>) -> Self {
+        self.bind_prop(hidden, |h| {
+            Prop::Screen(ScreenProp::SystemBarsHidden(Some(h)))
+        })
+    }
+
     /// An element at the header's start (instead of the back button).
     pub fn header_left(self, item: impl IntoElement) -> Self {
         self.header_item(HeaderSlot::Left, "header-left", item)
@@ -1683,6 +1696,16 @@ impl Dialog {
         self.bind_prop(setting, |s| Prop::Screen(ScreenProp::StatusBar(Some(s))))
     }
 
+    /// It fills the screen while it is presented (iOS and Android; TS:
+    /// `systemBarsHidden`), as a page's
+    /// [`system_bars_hidden`](NavPage::system_bars_hidden): `false` shows the
+    /// bars a page below it hid; without it, what is below decides.
+    pub fn system_bars_hidden(self, hidden: impl IntoReactive<bool>) -> Self {
+        self.bind_prop(hidden, |h| {
+            Prop::Screen(ScreenProp::SystemBarsHidden(Some(h)))
+        })
+    }
+
     /// Under the status bar (Android).
     pub fn status_bar_translucent(self, translucent: impl IntoReactive<bool>) -> Self {
         self.bind_prop(translucent, |translucent: bool| {
@@ -1832,7 +1855,7 @@ pub enum Orientation {
 }
 
 impl Orientation {
-    fn bits(self) -> u8 {
+    pub(crate) fn bits(self) -> u8 {
         use crate::ModalConfig as M;
         match self {
             Orientation::Portrait => M::PORTRAIT,

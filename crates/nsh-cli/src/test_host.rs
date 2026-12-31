@@ -10,7 +10,10 @@
 use std::{
     path::Path,
     process::{Child, Command, Stdio},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -24,6 +27,44 @@ use crate::{build, run::Target, ui};
 
 /// How long a host may take to start and connect.
 const CONNECT: Duration = Duration::from_secs(60);
+
+/// How many hosts a run may have open at once. Each is a process with an
+/// engine and a dev server of its own, and they stay until the test that
+/// opened them ends: a test opening apps in a loop filled the machine's
+/// memory, its time limit not counting the time hosts take to start.
+const MAX_HOSTS: usize = 32;
+
+/// The hosts a run has open.
+#[derive(Clone, Default)]
+struct Hosts(Arc<AtomicUsize>);
+
+impl Hosts {
+    /// A place for one more, or why there is none.
+    fn take(&self) -> Result<HostPlace, String> {
+        self.0
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |open| {
+                (open < MAX_HOSTS).then_some(open + 1)
+            })
+            .map_err(|open| {
+                format!(
+                    "{open} apps are open, the most a run has at once on this target, \
+                     as each is a process with its own memory: an app stays open until \
+                     the test that opened it ends (a `beforeAll`'s, until its block \
+                     does), so split the pages into separate tests"
+                )
+            })?;
+        Ok(HostPlace(self.0.clone()))
+    }
+}
+
+/// A host's place among [`Hosts`], given back as it drops.
+struct HostPlace(Arc<AtomicUsize>);
+
+impl Drop for HostPlace {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 
 /// Starts the apps tests open on `target`'s host; `browser` is the one
 /// `--target web` runs them in (else the one found on this machine); `fps`
@@ -92,8 +133,11 @@ pub(crate) fn starter(
     } else {
         OffScreen::No
     };
+    let hosts = Hosts::default();
     Ok(Arc::new(move |entry: &Path, options: &HostOptions| {
+        let place = hosts.take()?;
         start(
+            place,
             target,
             &host,
             entry,
@@ -218,6 +262,9 @@ struct TestHost {
     /// drops, once `drop` has seen the host go.
     #[expect(dead_code, reason = "kept for its Drop guard")]
     data: DataDir,
+    /// Given back last, once the host is gone.
+    #[expect(dead_code, reason = "held while the host runs")]
+    place: HostPlace,
 }
 
 impl Host for TestHost {
@@ -293,6 +340,7 @@ fn apply_window_args(
     reason = "the flags of `nsh test --target`, one each"
 )]
 fn start(
+    place: HostPlace,
     target: Target,
     host: &Path,
     entry: &Path,
@@ -395,6 +443,7 @@ fn start(
         #[cfg(windows)]
         job,
         data,
+        place,
     })
 }
 
@@ -579,6 +628,21 @@ pub(crate) fn indented(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_run_has_so_many_hosts_open_and_a_closed_one_makes_room() {
+        let hosts = Hosts::default();
+        let mut open: Vec<HostPlace> = (0..MAX_HOSTS).map(|_| hosts.take().unwrap()).collect();
+        let error = hosts.take().err().unwrap();
+        assert!(error.starts_with("32 apps are open"), "{error}");
+        assert!(error.ends_with("into separate tests"), "{error}");
+        // A refused one took no place.
+        open.pop();
+        open.push(hosts.take().unwrap());
+        assert!(hosts.take().is_err());
+        drop(open);
+        assert!(hosts.take().is_ok());
+    }
 
     #[test]
     fn native_test_publish_keeps_url_claims_and_uses_the_android_id() {
@@ -853,6 +917,7 @@ mod tests {
             |_| {},
         )
         .unwrap();
+        let hosts = Hosts::default();
         drop(TestHost {
             server,
             child: Arc::new(Mutex::new(child)),
@@ -860,7 +925,9 @@ mod tests {
             #[cfg(windows)]
             job: None,
             data,
+            place: hosts.take().unwrap(),
         });
         assert!(!path.exists());
+        assert_eq!(hosts.0.load(Ordering::Relaxed), 0);
     }
 }

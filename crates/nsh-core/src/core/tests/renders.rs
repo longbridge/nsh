@@ -683,7 +683,7 @@ fn core_with_view_in_text(chip: &[(&str, StyleValue<'_>)]) -> Core<FakeEngine> {
 
 /// A view in a paragraph is as wide as it is rounded to where its margin
 /// puts it, which another width of the paragraph changes: so is its room in
-/// the text.
+/// the text, which its margin is part of.
 #[test]
 fn a_view_in_a_paragraph_is_rounded_where_its_margin_puts_it() {
     let mut c = core_with_view_in_text(&[
@@ -702,7 +702,32 @@ fn a_view_in_a_paragraph_is_rounded_where_its_margin_puts_it() {
         });
         widths.push((frame.size.width.0, room.map(|r| r.width.0)));
     }
-    assert_eq!(widths, [(100.0, Some(100.0)), (101.0, Some(101.0))]);
+    assert_eq!(widths, [(100.0, Some(132.0)), (101.0, Some(133.0))]);
+}
+
+/// The margins of what a render shows in a paragraph count for it in its
+/// line, through the holders around it, until they are taken off.
+#[test]
+fn a_render_in_a_paragraph_keeps_room_for_its_contents_margins() {
+    let chip = |left, right| {
+        [
+            ("width", StyleValue::Number(30.0)),
+            ("height", StyleValue::Number(20.0)),
+            ("marginLeft", StyleValue::Number(left)),
+            ("marginRight", StyleValue::Number(right)),
+        ]
+    };
+    let (mut c, batch) = core_with_mention::<Mention>(&chip(8.0, 4.0));
+    let room = |batch: &MountBatch| {
+        let sent = batch.items.iter().rev().find_map(|i| match i {
+            MountItem::Text { text, .. } => text.attachments.first().map(|a| a.width.0),
+            _ => None,
+        });
+        sent.expect("the text is sent")
+    };
+    assert_eq!(room(&batch), 42.0);
+    apply(&mut c, vec![style_op(12, &chip(0.0, 0.0))]);
+    assert_eq!(room(&c.commit().unwrap()), 30.0);
 }
 
 /// A view in a paragraph whose padding is a share of the paragraph's width

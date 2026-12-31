@@ -426,26 +426,16 @@ pub(crate) fn lines_range(buffer: &Buffer, first: usize, last: usize) -> Range<u
     }
 }
 
-/// Where the parts of `word` meet, as byte offsets inside it: camelCase
-/// humps (`foo|Bar`), the end of a run of capitals before a capitalized
-/// part (`HTML|Parser`), and both sides of a run of underscores
-/// (`foo|_|bar`).
-fn subword_boundaries(word: &str) -> Vec<usize> {
-    let chars: Vec<(usize, char)> = word.char_indices().collect();
-    let mut bounds = Vec::new();
-    for k in 1..chars.len() {
-        let (at, c) = chars[k];
-        let prev = chars[k - 1].1;
-        let next = chars.get(k + 1).map(|&(_, c)| c);
-        let hump = (prev.is_lowercase() || prev.is_ascii_digit()) && c.is_uppercase();
-        let acronym_end =
-            prev.is_uppercase() && c.is_uppercase() && next.is_some_and(char::is_lowercase);
-        let underscore = (prev == '_') != (c == '_');
-        if hump || acronym_end || underscore {
-            bounds.push(at);
-        }
-    }
-    bounds
+/// The case change in `foo|Bar` or `HTML|Parser`. The latter needs the
+/// letter after the capital, even when moving left from `HTMLP|arser`.
+fn subword_break(buffer: &Buffer, at: usize, left: char, right: char) -> bool {
+    right.is_uppercase()
+        && (left.is_lowercase()
+            || left.is_ascii_digit()
+            || left.is_uppercase()
+                && buffer
+                    .char_at(at + right.len_utf8())
+                    .is_some_and(char::is_lowercase))
 }
 
 /// Past the end of the next part of a word (camelCase humps, snake_case
@@ -453,64 +443,59 @@ fn subword_boundaries(word: &str) -> Vec<usize> {
 /// a line's end) the move is [`next_word_end`]'s.
 pub(crate) fn next_subword_end(buffer: &Buffer, offset: usize, word_chars: &str) -> usize {
     let offset = buffer.clip(offset);
-    let mut at = offset;
-    if class_at(buffer, at, word_chars) == Some(Class::Space) {
-        at = run_end(buffer, at, Class::Space, word_chars);
-    }
+    let mut at = run_end(buffer, offset, Class::Space, word_chars);
     if class_at(buffer, at, word_chars) != Some(Class::Word) {
         return next_word_end(buffer, offset, word_chars);
     }
-    let start = run_start(buffer, at, Class::Word, word_chars);
-    let end = run_end(buffer, at, Class::Word, word_chars);
-    let word = buffer.slice(start..end);
-    let mut from = at;
-    for bound in subword_boundaries(&word)
-        .into_iter()
-        .map(|b| start + b)
-        .chain([end])
-    {
-        if bound <= from {
-            continue;
+    let mut left = None;
+    // The first char of a grapheme decides whether it belongs to the
+    // word. Case changes compare adjacent chars, including any marks.
+    let mut end = at;
+    for c in buffer.chars_at(at) {
+        if at == end {
+            if class_of(c, word_chars) != Class::Word {
+                break;
+            }
+            end = next_grapheme(buffer, at);
         }
-        // A part of underscores alone goes with the part after it.
-        if word[from - start..bound - start].chars().all(|c| c == '_') {
-            from = bound;
-            continue;
+        if left.is_some_and(|prev| c == '_' || subword_break(buffer, at, prev, c)) {
+            break;
         }
-        return bound;
+        // A leading run of underscores goes with the part after it.
+        if c != '_' {
+            left = Some(c);
+        }
+        at += c.len_utf8();
     }
-    end
+    at
 }
 
 /// To the start of the previous part of a word: the mirror of
 /// [`next_subword_end`].
 pub(crate) fn prev_subword_start(buffer: &Buffer, offset: usize, word_chars: &str) -> usize {
     let offset = buffer.clip(offset);
-    let mut at = offset;
-    if let Some((Class::Space, _)) = class_before(buffer, at, word_chars) {
-        at = run_start(buffer, at, Class::Space, word_chars);
-    }
+    let mut at = run_start(buffer, offset, Class::Space, word_chars);
     if !matches!(class_before(buffer, at, word_chars), Some((Class::Word, _))) {
         return prev_word_start(buffer, offset, word_chars);
     }
-    let start = run_start(buffer, at, Class::Word, word_chars);
-    let end = run_end(buffer, at, Class::Word, word_chars);
-    let word = buffer.slice(start..end);
-    let mut to = at;
-    for bound in std::iter::once(start)
-        .chain(subword_boundaries(&word).into_iter().map(|b| start + b))
-        .rev()
-    {
-        if bound >= to {
-            continue;
+    let mut right = None;
+    let mut start = at;
+    for c in buffer.chars_before(at) {
+        if at == start {
+            start = prev_grapheme(buffer, at);
+            if class_at(buffer, start, word_chars) != Some(Class::Word) {
+                break;
+            }
         }
-        if word[bound - start..to - start].chars().all(|c| c == '_') {
-            to = bound;
-            continue;
+        if right.is_some_and(|next| c == '_' || subword_break(buffer, at, c, next)) {
+            break;
         }
-        return bound;
+        if c != '_' {
+            right = Some(c);
+        }
+        at -= c.len_utf8();
     }
-    start
+    at
 }
 
 /// Whether `line` holds only whitespace.
@@ -931,9 +916,24 @@ mod tests {
         assert_eq!(rights("f(x)"), vec![1, 3, 4]);
         // Multibyte letters keep their case rules.
         assert_eq!(rights("éÉé"), vec![2, 6]);
+        // A combining mark belongs to the word with its base letter.
+        assert_eq!(rights("e\u{301}clair_é"), vec![8, 11]);
+        assert_eq!(lefts("e\u{301}clair_é"), vec![9, 0]);
         let empty = Buffer::new("");
         assert_eq!(next_subword_end(&empty, 0, W), 0);
         assert_eq!(prev_subword_start(&empty, 0, W), 0);
+    }
+
+    #[test]
+    fn subword_moves_from_inside_a_long_identifier() {
+        let prefix = "fooBar".repeat(512);
+        let at = prefix.len();
+        let buffer = Buffer::new(&format!("{prefix}HTTPParser__id_{prefix}"));
+        // The lowercase letter past the caret makes P start a new part.
+        assert_eq!(prev_subword_start(&buffer, at + 5, W), at + 4);
+        assert_eq!(next_subword_end(&buffer, at + 2, W), at + 4);
+        assert_eq!(next_subword_end(&buffer, at + 10, W), at + 14);
+        assert_eq!(prev_subword_start(&buffer, at + 12, W), at + 4);
     }
 
     #[test]

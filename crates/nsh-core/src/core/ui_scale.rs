@@ -42,6 +42,11 @@ pub(super) struct UiScaleState {
     node: Option<animation::NodeId>,
     /// An app's node -> the node bound in its place.
     proxies: FxHashMap<animation::NodeId, animation::NodeId>,
+    /// The commit the last change came after (`MeasureCache::commit_seq`)
+    /// and how many scroll commands it queued before all others
+    /// ([`Core::keep_scrolled`]): another change before the next commit
+    /// replaces them.
+    kept: (u64, usize),
 }
 
 impl<M: TextEngine> Core<M> {
@@ -72,7 +77,7 @@ impl<M: TextEngine> Core<M> {
         if scale == self.ui_scale {
             return;
         }
-        self.ui_scale = scale;
+        let before = std::mem::replace(&mut self.ui_scale, scale);
         self.text_engine.set_scale(scale);
         self.mount
             .push(MountItem::Animation(AnimationOp::SetInputScale { scale }));
@@ -83,7 +88,7 @@ impl<M: TextEngine> Core<M> {
             }));
         }
         self.remount();
-        self.keep_scrolled();
+        self.keep_scrolled(before / scale);
         self.resend_window_lengths();
     }
 
@@ -94,26 +99,49 @@ impl<M: TextEngine> Core<M> {
 
     /// Scroll views keep their offsets in the app's points across a change
     /// of the scale: the content at their start stays there. Lists that
-    /// follow a target of a scroll command find it again themselves.
-    fn keep_scrolled(&mut self) {
-        let scrolled: Vec<(NodeId, (f32, f32))> = self
-            .nodes
-            .iter()
-            .filter(|(_, n)| n.created && n.kind == Kind::Scroll)
-            .filter(|(_, n)| !n.list.as_ref().is_some_and(|l| l.pinned()))
-            .filter_map(|(_, n)| Some((n.id, n.scroll.as_ref()?.offset)))
-            .filter(|&(_, (x, y))| x != 0.0 || y != 0.0)
-            .collect();
-        for (id, (x, y)) in scrolled {
-            self.commands.push((
-                id,
-                Command::ScrollTo {
-                    x: Points(x),
-                    y: Points(y),
-                    animated: false,
-                },
-            ));
+    /// follow a target of a scroll command find it again themselves. The
+    /// app's own scroll commands of the turn come after, and win.
+    ///
+    /// An offset further before the content's start than the app's own
+    /// `contentInset` is one into the platform's inset (on iOS a view under
+    /// a large title rests at minus the bar's height), which the scale does
+    /// not change: that part keeps its place on the screen, `rescale` (the
+    /// scale before over the new one) times as many of the app's points.
+    fn keep_scrolled(&mut self, rescale: f32) {
+        let at = |offset: f32, lead: Points| match offset + lead.0 {
+            beyond if beyond < 0.0 => beyond * rescale - lead.0,
+            _ => offset,
+        };
+        let turn = self.measure_cache.commit_seq;
+        // Those of an earlier change of this turn are the first still.
+        let (before, count) = self.ui_scaled.kept;
+        if before == turn {
+            self.commands.drain(..count);
         }
+        let mut kept = Vec::new();
+        for (_, n) in self.nodes.iter_mut() {
+            if !n.created || n.kind != Kind::Scroll || n.list.as_ref().is_some_and(|l| l.pinned()) {
+                continue;
+            }
+            let Some(scroll) = n.scroll.as_mut() else {
+                continue;
+            };
+            let (x, y) = scroll.offset;
+            if x == 0.0 && y == 0.0 {
+                continue;
+            }
+            // Kept here too: the platform reports nothing where it does not
+            // move.
+            let inset = scroll.behavior.content_inset;
+            let (x, y) = (at(x, inset.left), at(y, inset.top));
+            scroll.offset = (x, y);
+            let (x, y) = (Points(x), Points(y));
+            let animated = false;
+            kept.push((n.id, Command::ScrollTo { x, y, animated }));
+        }
+        self.ui_scaled.kept = (turn, kept.len());
+        kept.append(&mut self.commands);
+        self.commands = kept;
     }
 
     /// Converts the batch about to leave the core to the platform's points
