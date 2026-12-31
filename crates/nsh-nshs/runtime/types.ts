@@ -1235,7 +1235,7 @@ export interface ImageHostProps {
   onProgress?: (e: { loaded: number; total: number }) => void;
   /** The source image's size in pixels (not the decoded, downsampled one). */
   onLoad?: (e: { size: PixelSize }) => void;
-  /** The source failed to load. `code` is `"ERR_ACCESS_DENIED"` when the app's capabilities do not grant it (an image's or video's URL: `network`; a web view's page or `html`: `webview`), `"ERR_FEATURE_UNAVAILABLE_ON_PLATFORM"` for a web view where the platform shows none (`WebView.available()`), and `"ERR_NSH_WEBVIEW_TERMINATED"` when a web view's web content process ended (it shows no page until `reload()`, `load()` or a new source). */
+  /** The source failed to load. `code` is `"ERR_ACCESS_DENIED"` when the app's capabilities do not grant its URL (`network`). */
   onError?: (e: { message: string; code?: string }) => void;
   /** After `onLoad` or `onError`. */
   onLoadEnd?: () => void;
@@ -1577,8 +1577,8 @@ export interface WebViewHostProps {
   zoomable?: boolean;
   onLoadStart?: (e: WebViewNavigation) => void;
   onLoad?: (e: WebViewNavigation) => void;
-  /** The source failed to load. `code` is `"ERR_ACCESS_DENIED"` when the app's capabilities do not grant it (an image's or video's URL: `network`; a web view's page or `html`: `webview`), `"ERR_FEATURE_UNAVAILABLE_ON_PLATFORM"` for a web view where the platform shows none (`WebView.available()`), and `"ERR_NSH_WEBVIEW_TERMINATED"` when a web view's web content process ended (it shows no page until `reload()`, `load()` or a new source). */
-  onError?: (e: { message: string; code?: string }) => void;
+  /** The page failed to load. `code` is `"ERR_ACCESS_DENIED"` when the app's capabilities (`webview`) or `allowNavigation` do not grant it (`url` is the address of a navigation that was refused), `"ERR_FEATURE_UNAVAILABLE_ON_PLATFORM"` where the platform shows no web view (`WebView.available()`), and `"ERR_NSH_WEBVIEW_TERMINATED"` when the page's process ended (it shows no page until `reload()`, `load()` or a new source). */
+  onError?: (e: { message: string; code?: string; url?: string }) => void;
   /** The page called `window.nsh.postMessage(data)`. */
   onMessage?: (e: { data: string }) => void;
   onNavigationStateChange?: (e: WebViewNavigation) => void;
@@ -1623,7 +1623,7 @@ export interface VideoHostProps {
   onLoadStart?: () => void;
   onProgress?: (e: { currentTime: number; duration: number }) => void;
   onLoad?: (e: { duration: number; size: PixelSize }) => void;
-  /** The source failed to load. `code` is `"ERR_ACCESS_DENIED"` when the app's capabilities do not grant it (an image's or video's URL: `network`; a web view's page or `html`: `webview`), `"ERR_FEATURE_UNAVAILABLE_ON_PLATFORM"` for a web view where the platform shows none (`WebView.available()`), and `"ERR_NSH_WEBVIEW_TERMINATED"` when a web view's web content process ended (it shows no page until `reload()`, `load()` or a new source). */
+  /** The source failed to load. `code` is `"ERR_ACCESS_DENIED"` when the app's capabilities do not grant its URL (`network`). */
   onError?: (e: { message: string; code?: string }) => void;
   onEnd?: () => void;
   onBuffer?: (e: { isBuffering: boolean }) => void;

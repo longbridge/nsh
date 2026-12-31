@@ -1008,9 +1008,15 @@ pub const EVENTS: &[(EventKind, u32, &str, &str)] = &[
     ),
     (
         EventKind::Error,
-        on::IMAGE | on::WEBVIEW | on::VIDEO,
+        on::IMAGE | on::VIDEO,
         "(e: { message: string; code?: string }) => void",
-        "The source failed to load. `code` is `\"ERR_ACCESS_DENIED\"` when the app's capabilities do not grant it (an image's or video's URL: `network`; a web view's page or `html`: `webview`), `\"ERR_FEATURE_UNAVAILABLE_ON_PLATFORM\"` for a web view where the platform shows none (`WebView.available()`), and `\"ERR_NSH_WEBVIEW_TERMINATED\"` when a web view's web content process ended (it shows no page until `reload()`, `load()` or a new source).",
+        "The source failed to load. `code` is `\"ERR_ACCESS_DENIED\"` when the app's capabilities do not grant its URL (`network`).",
+    ),
+    (
+        EventKind::Error,
+        on::WEBVIEW,
+        "(e: { message: string; code?: string; url?: string }) => void",
+        "The page failed to load. `code` is `\"ERR_ACCESS_DENIED\"` when the app's capabilities (`webview`) or `allowNavigation` do not grant it (`url` is the address of a navigation that was refused), `\"ERR_FEATURE_UNAVAILABLE_ON_PLATFORM\"` where the platform shows no web view (`WebView.available()`), and `\"ERR_NSH_WEBVIEW_TERMINATED\"` when the page's process ended (it shows no page until `reload()`, `load()` or a new source).",
     ),
     (
         EventKind::Error,
