@@ -10,7 +10,7 @@ use nsh_platform_macos::{
     self as platform,
     objc2::{MainThreadMarker, MainThreadOnly, rc::Retained},
     objc2_app_kit::{NSAccessibility, NSBackingStoreType, NSView, NSWindow, NSWindowStyleMask},
-    objc2_foundation::{NSDate, NSPoint, NSRect, NSRunLoop, NSSize},
+    objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSPoint, NSRect, NSRunLoop, NSSize},
 };
 use objc2_quartz_core::CALayer;
 
@@ -82,7 +82,12 @@ pub(crate) fn run() {
     let (mut warmed, mut moved, mut longest) = (false, None, Duration::ZERO);
     while start.elapsed() < Duration::from_secs(5) {
         let turn = Instant::now();
-        NSRunLoop::currentRunLoop().runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(0.001));
+        // One source at a time: the layer can come and go within a
+        // millisecond, where Core Animation needs no renderer (a locked Mac).
+        // SAFETY: the system's own mode name.
+        let mode = unsafe { NSDefaultRunLoopMode };
+        NSRunLoop::currentRunLoop()
+            .runMode_beforeDate(mode, &NSDate::dateWithTimeIntervalSinceNow(0.001));
         // The window's first frames are not what this times.
         if start.elapsed() > Duration::from_millis(150) {
             longest = longest.max(turn.elapsed());
