@@ -101,6 +101,22 @@ final class Mounter {
     private int barStyle = -1;
     private boolean barHidden;
     /**
+     * The navigation bar, hidden too while the page or dialog shown fills the screen ({@code systemBarsHidden}): over the activity's
+     * window as all its apps and the host want it ({@link HostStatusBar#navigationBar}), and over the app's dialogs.
+     */
+    private final NavigationBar navigationBar = new NavigationBar(new NavigationBar.Windows() {
+        @Override
+        public void hide(boolean hidden) {
+            HostStatusBar.navigationBar(Mounter.this, hidden);
+            Boolean dialogs = HostStatusBar.navigationBarOfDialogs(Mounter.this);
+            for (ModalHost m : shownModals) {
+                // The host's again: as the activity's window has it, with what a swipe does there.
+                if (dialogs == null) m.matchNavigationBar();
+                else m.navigationBar(dialogs);
+            }
+        }
+    });
+    /**
      * The status bar ({@link #barStyle}) or the {@link #appearance} is still that of the app this one replaced: it
      * stays until this one's first batch ({@link #settleLeft}), so the same app loaded again shows no other in between.
      */
@@ -130,6 +146,7 @@ final class Mounter {
         }
         if (barStyle >= 0 || ownsSystemBars) showStatusBar(false);
         for (ModalHost m : shownModals) m.systemBars(dialogBarStyle(), dialogBarHidden(), night);
+        navigationBar.apply();
     }
 
     /**
@@ -160,9 +177,10 @@ final class Mounter {
         return barHidden;
     }
 
-    /** The app has no status bar any more: the host's comes back. */
+    /** The app has no status bar any more: the host's comes back, and the navigation bar the app hid. */
     private void giveBackStatusBar() {
         barLeft = false;
+        navigationBar.hide(false);
         if (barStyle < 0 || ownsSystemBars) return;
         HostStatusBar.giveBack(this);
         barStyle = -1;
@@ -466,7 +484,7 @@ final class Mounter {
      * tap. So a field, and a view that hears touches itself (an `Editor`, a slider), end the selection.
      */
     private boolean keepsSelection(View root, android.view.MotionEvent e) {
-        View under = TouchTracker.deepest(root, e.getX(), e.getY());
+        View under = TouchTracker.target(root, e.getX(), e.getY());
         if (under == null || within(under, selectedArea.view)) return false;
         float[] at = new float[2];
         for (View v = under; v != null; v = outer(v, root)) {
@@ -1453,6 +1471,8 @@ final class Mounter {
             }
         }
         navShaders.clear();
+        // The next app counts its ids from the start again.
+        navShadersGone.clear();
     }
 
     /** Makes registered component {@code name} in box {@code id}. */
@@ -1656,11 +1676,7 @@ final class Mounter {
 
     /** {@code v} is deleted and only its removal animation still shows it: nothing reaches it any more. */
     private static void retire(View v) {
-        // A touch in it ends, as when a view leaves the window.
-        long now = android.os.SystemClock.uptimeMillis();
-        android.view.MotionEvent cancel = android.view.MotionEvent.obtain(now, now, android.view.MotionEvent.ACTION_CANCEL, 0, 0, 0);
-        v.dispatchTouchEvent(cancel);
-        cancel.recycle();
+        endTouch(v);
         if (v instanceof Box) ((Box) v).pointerEvents = 1;
         else if (v instanceof TextBox) ((TextBox) v).pointerEvents = 1;
         else if (v instanceof ImageBox) ((ImageBox) v).pointerEvents = 1;
@@ -1668,6 +1684,15 @@ final class Mounter {
         else if (v instanceof ScrollBox) ((ScrollBox) v).retired = true;
         else if (v instanceof StackBox) ((StackBox) v).retired = true;
         v.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+    }
+
+    /** A touch in {@code v} ends, as when a view leaves the window. */
+    private static void endTouch(View v) {
+        long now = android.os.SystemClock.uptimeMillis();
+        android.view.MotionEvent cancel = android.view.MotionEvent.obtain(now, now,
+                android.view.MotionEvent.ACTION_CANCEL, 0, 0, 0);
+        v.dispatchTouchEvent(cancel);
+        cancel.recycle();
     }
 
     /** Fades or grows in the views a layout animation created. */
@@ -1782,11 +1807,33 @@ final class Mounter {
             ((Box) v).dropShader();
             ((Box) v).dropGpuView();
         }
+        // A page may still go through its shader while its view is kept.
+        if (v instanceof StackBox.ScreenBox) dropNavShader(((StackBox.ScreenBox) v).id);
         detach(v);
         releaseImages(v);
         if (v instanceof WebBox) ((WebBox) v).destroy();
         if (v instanceof VideoBox) ((VideoBox) v).destroy();
         if (v instanceof ComponentBox) ((ComponentBox) v).destroy();
+    }
+
+    /** Page or dialog {@code id} is gone, and its `transitionShader` with it. */
+    private void dropNavShader(int id) {
+        if (!navShaders.get(id)) return;
+        navShaders.delete(id);
+        // Not before libnsh has taken in the batch that runs ({@link Native#afterBatch}): it may bring the shader too.
+        if (navShadersGone.isEmpty()) host.post(this::releaseNavShaders);
+        navShadersGone.add(id);
+    }
+
+    /** The pages and dialogs gone since {@link #releaseNavShaders} last ran, of those with a `transitionShader`. */
+    private final java.util.ArrayList<Integer> navShadersGone = new java.util.ArrayList<>();
+
+    private void releaseNavShaders() {
+        long handle = handle();
+        if (handle != 0 && !navShadersGone.isEmpty()) {
+            Native.navShadersGone(handle, navShadersGone.stream().mapToInt(id -> id).toArray());
+        }
+        navShadersGone.clear();
     }
 
     /** Whether {@code v} is in a page a stack still shows leaving ({@link StackBox#keeps}). */
@@ -1862,7 +1909,7 @@ final class Mounter {
             selectableViews.remove(id);
         }
         if (v instanceof StackBox.ScreenBox) ((StackBox.ScreenBox) v).detachScroll();
-        navShaders.delete(id);
+        else dropNavShader(id);
         boolean fades = leaving.containsKey(v);
         Animator running = layoutAnimators.get(id);
         // Its removal goes on without the app.
@@ -3494,7 +3541,8 @@ final class Mounter {
         } else if (modals.get(id) != null) {
             dirtyModals.add(id);
         } else if (child != null) {
-            detach(child);
+            // In a page that still shows leaving, the toolbar keeps it (`keep`).
+            if (!inKeptPage(child)) detach(child);
             dirtyScreens.add(parentId);
         }
         return true;
@@ -3528,6 +3576,14 @@ final class Mounter {
             for (int i = 0; i < o.heroLinks.length; i++) o.heroLinks[i] = b.getInt();
         }
         screenOptions.put(id, o);
+        // The stack moves its pages before the batch's end configures them, and a page popped in this batch is never
+        // configured again: it goes with the animation the app just gave it.
+        if (views.get(id) instanceof StackBox.ScreenBox) {
+            StackBox.ScreenBox page = (StackBox.ScreenBox) views.get(id);
+            page.animation = o.animation;
+            page.hidesBottomBar = o.hidesBottomBar;
+            page.heroLinks = o.heroLinks;
+        }
         dirtyScreens.add(id);
         int stack = hosts.get(id, -1);
         if (stack >= 0) dirtyStacks.add(stack);
@@ -3545,24 +3601,16 @@ final class Mounter {
             View v = views.get(id);
             if (v instanceof StackBox) {
                 StackBox stack = (StackBox) v;
-                for (int s : stack.screens) {
-                    dirtyScreens.add(s);
-                    // The transition reads each screen's animation and hidesBottomBar:
-                    // a screen mounted in this batch is configured only below, so give
-                    // it its options before the stack reconciles and animates it in.
-                    View sv = views.get(s);
-                    ScreenOptions so = screenOptions.get(s);
-                    if (sv instanceof StackBox.ScreenBox && so != null) {
-                        ((StackBox.ScreenBox) sv).animation = so.animation;
-                        ((StackBox.ScreenBox) sv).hidesBottomBar = so.hidesBottomBar;
-                        ((StackBox.ScreenBox) sv).heroLinks = so.heroLinks;
-                    }
-                }
+                dirtyScreens.addAll(stack.screens);
                 stack.reconcile();
                 bottomBarDirty = true;
             }
         }
-        dirtyStacks.clear();
+        if (!dirtyStacks.isEmpty()) {
+            dirtyStacks.clear();
+            // A page this batch took out may go without a motion, or have come back: it keeps nothing.
+            dropKept();
+        }
         for (int id : dirtyScreens) {
             View v = views.get(id);
             ScreenOptions o = screenOptions.get(id);
@@ -3572,7 +3620,6 @@ final class Mounter {
             boolean canGoBack = index > 0;
             // The up arrow is named after the screen it leads back to.
             ScreenOptions below = canGoBack ? screenOptions.get(((StackBox) stack).screens.get(index - 1)) : null;
-            ((StackBox.ScreenBox) v).heroLinks = o.heroLinks;
             ((StackBox.ScreenBox) v).configure(this, o.title, o.shown, o.transparent, o.backgroundOnScroll,
                     o.tint, o.background, o.titleColor, o.backVisible, o.gesture, o.preventBack, o.animation,
                     o.left, o.right, o.titleView, o.headerHeight, o.centerTitle, o.hidesBottomBar, canGoBack,
@@ -3594,6 +3641,11 @@ final class Mounter {
                 shownModals.remove(modal);
                 shownModals.add(modal);
                 modal.statusBar(dialogBarStyle(), dialogBarHidden(), night());
+                // As the apps want it, not as the window tells it: shown or hidden in this batch, it tells so a
+                // moment later. The host's own bar the dialog took from the window as it opened, with what a swipe
+                // does there.
+                Boolean bar = HostStatusBar.navigationBarOfDialogs(this);
+                if (bar != null) modal.navigationBar(bar);
             } else {
                 modal.dismiss();
                 shownModals.remove(modal);
@@ -3670,11 +3722,18 @@ final class Mounter {
         } else if (fullScreenWeb == web) {
             fullScreenWeb = null;
             applySystemBars();
+            navigationBar.hold(false);
             HostStatusBar.forgetUnused(this);
         } else {
             return;
         }
         updateBack();
+    }
+
+    /** A web view's page is about to hide the bars, for its full screen: what they are now is what comes back. */
+    void beforeWebFullScreen() {
+        HostStatusBar.read(this);
+        navigationBar.hold(true);
     }
 
     /** Ends a page's full screen, if one has the screen (Back in a modal's window). Whether one did. */
@@ -3885,6 +3944,7 @@ final class Mounter {
         if (leaveWebFullScreen()) return true;
         // A selection goes first, as TextView's: back ends it and goes no further.
         if (endSelection()) return true;
+        landPops();
         if (!shownModals.isEmpty()) {
             shownModals.get(shownModals.size() - 1).backPressed();
             return true;
@@ -4555,10 +4615,12 @@ final class Mounter {
                 int style = b.getInt();
                 boolean hidden = b.getInt() != 0;
                 b.getInt(); // animated: the system animates bar changes
+                boolean fullScreen = b.getInt() != 0;
                 barStyle = style;
                 barHidden = hidden;
                 barLeft = false;
-                // Applied as a page's full screen ends (webFullScreen).
+                // Both applied as a page's full screen ends (webFullScreen).
+                navigationBar.hide(fullScreen);
                 if (fullScreenWeb != null) break;
                 showStatusBar(true);
                 for (ModalHost m : shownModals) m.statusBar(style, hidden, night());
@@ -5192,7 +5254,7 @@ final class Mounter {
                     || (buttons & android.view.MotionEvent.BUTTON_PRIMARY) != 0) {
                 return false;
             }
-            for (View v = TouchTracker.deepest(root, e.getX(), e.getY()); v != null; ) {
+            for (View v = TouchTracker.target(root, e.getX(), e.getY()); v != null; ) {
                 if (v instanceof InputBox || v instanceof android.widget.EditText || v instanceof WebBox) return false;
                 if (v instanceof Node) {
                     int id = ((Node) v).nodeId();
@@ -5252,7 +5314,7 @@ final class Mounter {
         float dx = e.getAxisValue(android.view.MotionEvent.AXIS_HSCROLL);
         float dy = -e.getAxisValue(android.view.MotionEvent.AXIS_VSCROLL);
         if (dx == 0 && dy == 0) return false;
-        View under = TouchTracker.deepest(root, e.getX(), e.getY());
+        View under = TouchTracker.target(root, e.getX(), e.getY());
         int count = 0;
         for (View v = under; v != null; v = outer(v, root)) if (v instanceof Node) count++;
         int[] ids = new int[count], kinds = new int[count];
@@ -5299,6 +5361,7 @@ final class Mounter {
         float x = e.getX() + rootAt[0], y = e.getY() + rootAt[1], d = density;
         float[] at = {e.getX(), e.getY()};
         TouchTracker.toLocal(root, v, at);
+        landPops();
         Native.wheel(handle, id, at[0] / d, at[1] / d, (x - pageAt[0]) / d, (y - pageAt[1]) / d, dx, dy,
                 modifiers(e.getMetaState()));
         return takes;
@@ -5395,8 +5458,25 @@ final class Mounter {
     void accessibilityLongPress(int id, View v) {
         long handle = handle();
         if (handle == 0) return;
+        landPops();
         float[] at = menuAnchor(v);
         Native.press(handle, id, Native.LONG_PRESS, at[0], at[1], at[2], at[3], 0, 0);
+    }
+
+    /**
+     * At a root (the surface, a modal), before anything hears of {@code e}: a finger that goes down may land the pages
+     * on their way out ({@link StackBox#touched}).
+     */
+    void landPops(View root, android.view.MotionEvent e) {
+        int action = e.getActionMasked(), finger = e.getActionIndex();
+        if (action == android.view.MotionEvent.ACTION_DOWN || action == android.view.MotionEvent.ACTION_POINTER_DOWN) {
+            for (int i = stacks.size() - 1; i >= 0; i--) stacks.get(i).touched(root, e.getX(finger), e.getY(finger));
+        }
+    }
+
+    /** So do a key that goes down, Back, a wheel and what a screen reader's user does, before the app hears of them. */
+    void landPops() {
+        for (int i = stacks.size() - 1; i >= 0; i--) stacks.get(i).land();
     }
 
     /**
@@ -6149,6 +6229,8 @@ final class Mounter {
         }
         if (view instanceof ViewGroup) {
             ViewGroup group = (ViewGroup) view;
+            // A page on its way out ({@link StackBox}).
+            if (group.getDescendantFocusability() == ViewGroup.FOCUS_BLOCK_DESCENDANTS) return;
             for (int i = 0; i < group.getChildCount(); i++) {
                 collectFocusStops(group.getChildAt(i), stops, mark);
             }
@@ -6212,9 +6294,17 @@ final class Mounter {
         for (TouchTracker t : touchTrackers) t.cancelAll();
     }
 
+    /** {@code page} is on its way out: a touch in it ends, for the app and for its views, and a mouse wheel's turn. */
+    void endTouchesIn(View page) {
+        for (TouchTracker t : touchTrackers) t.cancelIn(page);
+        endTouch(page);
+        if (within(wheelListener, page)) wheelListener = null;
+    }
+
     /** See {@link Native#touch}. */
     void touches(int phase, int[] ids, int[] targets, int[] pathLengths, int[] paths, float[] coords, double[] samples,
             boolean placed, boolean[] changed, long time, int activated) {
+        if (sends != null) sends.accept("touches " + phase + " " + java.util.Arrays.toString(paths));
         long handle = handle();
         if (handle == 0) return;
         Native.touch(handle, phase, ids, targets, pathLengths, paths, coords, samples, placed, changed, time, activated);
@@ -6420,6 +6510,8 @@ final class Mounter {
      * no app to tell, and the native side takes a live handle only.
      */
     void event(int id, int kind, String text, int count, float x, float y) {
+        // No finger and no key has landed them before a screen reader's press.
+        if (kind == Native.PRESS || kind == Native.ACCESSIBILITY_ACTION) landPops();
         if (sends != null) sends.accept("event " + id + " " + kind);
         long handle = handle();
         if (handle == 0) return;
@@ -6439,8 +6531,8 @@ final class Mounter {
     }
 
     /**
-     * Tests: hears what goes to the engine through {@link #event}, {@link #eventMap} and {@link #heroesReturned},
-     * in order, whether an engine runs or not. Null otherwise.
+     * Tests: hears what goes to the engine through {@link #event}, {@link #eventMap}, {@link #heroesReturned} and
+     * {@link #touches}, in order, whether an engine runs or not. Null otherwise.
      */
     java.util.function.Consumer<String> sends;
 
