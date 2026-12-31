@@ -7667,3 +7667,204 @@ fn standalone_commit_does_not_rearm_sight_until_on_idle_binds() {
         "idle standalone commit must not re-arm sight_until"
     );
 }
+
+#[test]
+fn active_sticky_binary_search_and_sticky_views_grouping_match_reference() {
+    let ref_active = |l: &ListState, sticky_offset: f32| -> Option<u32> {
+        if !l.sticky_enabled() {
+            return None;
+        }
+        let at = l.offset + sticky_offset;
+        let mut active = None;
+        for &s in &l.sticky {
+            if s >= l.count || l.item_at(s) > at {
+                break;
+            }
+            active = Some(s);
+        }
+        active
+    };
+
+    let mut l = ListState::new();
+    l.set_estimated(50.0);
+    l.viewport = 400.0;
+    l.set_count(20);
+    l.sticky = vec![0, 3, 7, 15, 20, 25];
+    for sticky_offset in [0.0f32, 20.0, 50.0] {
+        l.set_sticky_offset(sticky_offset);
+        for off in [
+            -10.0f32, 0.0, 1.0, 149.9, 150.0, 150.1, 350.0, 749.9, 750.0, 999.0, 2000.0,
+        ] {
+            l.offset = off;
+            assert_eq!(
+                l.active_sticky(),
+                ref_active(&l, sticky_offset),
+                "sticky_offset={sticky_offset}, off={off}"
+            );
+        }
+    }
+    l.sticky.clear();
+    assert_eq!(l.active_sticky(), None);
+
+    let mut c = core();
+    let mut ops = Vec::new();
+    let mut id = 2u32;
+    let mut scrollers = Vec::new();
+    let mut stickies = Vec::new();
+    for _ in 0..4 {
+        let s = id;
+        id += 1;
+        scrollers.push(s);
+        ops.push(Op::Create {
+            id: s,
+            tag: Tag::Scroll,
+        });
+        ops.push(style_op(
+            s,
+            &[
+                ("width", StyleValue::Number(200.0)),
+                ("height", StyleValue::Number(120.0)),
+            ],
+        ));
+        ops.push(Op::Insert {
+            parent: ROOT_ID,
+            child: s,
+            before: None,
+        });
+        let mut children = Vec::new();
+        for _ in 0..3 {
+            let h = id;
+            id += 1;
+            children.push(h);
+            ops.push(Op::Create {
+                id: h,
+                tag: Tag::View,
+            });
+            ops.push(style_op(
+                h,
+                &[
+                    ("position", StyleValue::Str("sticky")),
+                    ("top", StyleValue::Number(0.0)),
+                    ("height", StyleValue::Number(20.0)),
+                ],
+            ));
+            ops.push(Op::Insert {
+                parent: s,
+                child: h,
+                before: None,
+            });
+        }
+        stickies.push(children);
+    }
+    apply(&mut c, ops);
+    c.commit().unwrap();
+    for (s, children) in scrollers.iter().zip(&stickies) {
+        let k = c.key(*s).unwrap();
+        let vs = &c.nodes[k as usize].scroll.as_ref().unwrap().view_sticky;
+        assert_eq!(vs.len(), children.len());
+        let cells: Vec<u32> = vs.iter().map(|r| r.cell).collect();
+        let mut sorted = cells.clone();
+        sorted.sort_unstable();
+        assert_eq!(cells, sorted);
+    }
+
+    // Removing all sticky children from one scroller drops it from sticky_scrollers.
+    apply(
+        &mut c,
+        stickies[1]
+            .iter()
+            .map(|&h| Op::Remove {
+                parent: scrollers[1],
+                child: h,
+            })
+            .collect(),
+    );
+    c.commit().unwrap();
+    let dropped_key = c.key(scrollers[1]).unwrap();
+    assert!(
+        c.nodes[dropped_key as usize]
+            .scroll
+            .as_ref()
+            .unwrap()
+            .view_sticky
+            .is_empty()
+    );
+    assert!(!c.sticky_scrollers.contains(&dropped_key));
+}
+
+#[test]
+#[ignore = "micro-benchmark"]
+fn bench_sticky_active_and_views() {
+    use std::{hint::black_box, time::Instant};
+
+    let mut l = ListState::new();
+    l.set_estimated(20.0);
+    l.viewport = 600.0;
+    l.set_count(20_000);
+    l.sticky = (0..20_000u32).collect();
+    let t0 = Instant::now();
+    let mut sum = 0u64;
+    for i in 0..20_000u32 {
+        l.offset = (i as f32) * 20.0;
+        sum = sum.wrapping_add(l.active_sticky().unwrap_or(0) as u64);
+    }
+    let active_us = t0.elapsed().as_secs_f64() * 1e6;
+    black_box(sum);
+
+    let mut c = core();
+    let mut ops = Vec::new();
+    let mut id = 2u32;
+    for _ in 0..300 {
+        let s = id;
+        id += 1;
+        ops.push(Op::Create {
+            id: s,
+            tag: Tag::Scroll,
+        });
+        ops.push(style_op(
+            s,
+            &[
+                ("width", StyleValue::Number(200.0)),
+                ("height", StyleValue::Number(120.0)),
+            ],
+        ));
+        ops.push(Op::Insert {
+            parent: ROOT_ID,
+            child: s,
+            before: None,
+        });
+        for _ in 0..4 {
+            let h = id;
+            id += 1;
+            ops.push(Op::Create {
+                id: h,
+                tag: Tag::View,
+            });
+            ops.push(style_op(
+                h,
+                &[
+                    ("position", StyleValue::Str("sticky")),
+                    ("top", StyleValue::Number(0.0)),
+                    ("height", StyleValue::Number(20.0)),
+                ],
+            ));
+            ops.push(Op::Insert {
+                parent: s,
+                child: h,
+                before: None,
+            });
+        }
+    }
+    apply(&mut c, ops);
+    c.commit().unwrap();
+    let t1 = Instant::now();
+    for _ in 0..20 {
+        c.update_sticky_views(true);
+    }
+    let views_us = t1.elapsed().as_secs_f64() * 1e6;
+    black_box(c.sticky_scrollers.len());
+
+    eprintln!(
+        "bench_sticky_active_and_views: active_sticky_20k={active_us:.1}us update_sticky_views_300x4_x20={views_us:.1}us"
+    );
+}

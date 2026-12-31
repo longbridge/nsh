@@ -1046,12 +1046,34 @@ impl<M: TextEngine> Core<M> {
         let has = !ids.is_empty();
         self.nodes[key as usize]
             .set_rare(if created { ids } else { Vec::new() }, |r| &mut r.attached);
-        match (has, self.attachment_blocks.contains(&key)) {
-            (true, false) => self.attachment_blocks.push(key),
-            (false, true) => self.attachment_blocks.retain(|&k| k != key),
-            _ => {}
+        if has {
+            self.add_attachment_block(key);
+        } else {
+            self.remove_attachment_block(key);
         }
         unplaced
+    }
+
+    #[inline]
+    pub(super) fn has_attachment_block(&self, key: Key) -> bool {
+        self.attachment_block_index.contains_key(&key)
+    }
+
+    pub(super) fn add_attachment_block(&mut self, key: Key) {
+        if !self.attachment_block_index.contains_key(&key) {
+            self.attachment_block_index
+                .insert(key, self.attachment_blocks.len());
+            self.attachment_blocks.push(key);
+        }
+    }
+
+    pub(super) fn remove_attachment_block(&mut self, key: Key) {
+        if let Some(i) = self.attachment_block_index.remove(&key) {
+            self.attachment_blocks.swap_remove(i);
+            if let Some(&moved) = self.attachment_blocks.get(i) {
+                self.attachment_block_index.insert(moved, i);
+            }
+        }
     }
 
     /// Lays out the attachments of text block `key` again in `width`, its

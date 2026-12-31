@@ -31,7 +31,7 @@ impl<M: TextEngine> Core<M> {
                 if let Some(rare) = node.rare.as_deref_mut() {
                     rare.attached.clear();
                 }
-                self.attachment_blocks.retain(|&k| k != key);
+                self.remove_attachment_block(key);
             } else {
                 // A fixed text keeps its style: the layout node takes it with
                 // the position it is fixed at ([`Self::sync_layout_style`]).
@@ -77,7 +77,7 @@ impl<M: TextEngine> Core<M> {
             self.smooth_stale |= self.smooth_windows;
             return node.created;
         }
-        let has_attachments = self.attachment_blocks.contains(&key);
+        let is_text = node.kind == Kind::Text;
         let was_opaque_overlay = node.is_overlay();
         let (parent, u, n) = (
             node.parent,
@@ -86,6 +86,7 @@ impl<M: TextEngine> Core<M> {
         );
         node.created = true;
         self.pace.made += 1;
+        let has_attachments = is_text && self.has_attachment_block(key);
         if !self.cull_walking {
             self.cull_epoch += 1;
             self.invalidate_parent_column(key);

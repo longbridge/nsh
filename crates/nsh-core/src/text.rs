@@ -1116,51 +1116,132 @@ impl AttributedText {
         let mut current = plain;
         let mut copies = self.copy_texts.iter().peekable();
         let mut piece = String::new();
+
+        // Pre-index link hrefs once (keeping the first entry per link to match
+        // `link_href`) and collect overlapping links sorted by `(start, index)`.
+        let mut range_links: Vec<(u32, u32, usize, &str)> = Vec::new();
+        if !self.links.is_empty() && !self.link_hrefs.is_empty() {
+            let mut hrefs: Vec<Option<&str>> = vec![None; self.links.len()];
+            for entry in &self.link_hrefs {
+                if let Some(slot) = hrefs.get_mut(entry.link as usize)
+                    && slot.is_none()
+                {
+                    *slot = Some(&*entry.href);
+                }
+            }
+            for (idx, l) in self.links.iter().enumerate() {
+                if l.end > range.start
+                    && l.start < range.end
+                    && let Some(href) = hrefs[idx]
+                {
+                    range_links.push((l.start, l.end, idx, href));
+                }
+            }
+            range_links.sort_unstable_by_key(|&(start, _, idx, _)| (start, idx));
+        }
+        let mut link_cursor = 0usize;
+        // Active links: `(end, len, orig_idx, href)`.
+        let mut active: Vec<(u32, u32, usize, &str)> = Vec::new();
+        let span_limit = self.spans.len().saturating_sub(1);
+        let mut span_idx = self
+            .spans
+            .partition_point(|s| s.end <= range.start)
+            .min(span_limit);
+
+        let write_lines = |out: &mut String, text: &str| {
+            for line in text.split_inclusive('\n') {
+                match line.strip_suffix('\n') {
+                    Some(line) => {
+                        escape_html(out, line);
+                        out.push_str("<br>");
+                    }
+                    None => escape_html(out, line),
+                }
+            }
+        };
+
         self.each_shown(range, |s, mut at| {
-            for c in s.chars() {
-                let format = match self.span_at(at) {
+            let mut rest = s;
+            while !rest.is_empty() {
+                while span_idx < span_limit && self.spans[span_idx].end <= at {
+                    span_idx += 1;
+                }
+                while link_cursor < range_links.len() && range_links[link_cursor].0 <= at {
+                    let (start, end, idx, href) = range_links[link_cursor];
+                    link_cursor += 1;
+                    if end > at {
+                        active.push((end, end - start, idx, href));
+                    }
+                }
+                if !active.is_empty() {
+                    active.retain(|l| l.0 > at);
+                }
+                let span = self.spans.get(span_idx);
+                let format = match span {
                     Some(span) => Format {
-                        href: self
-                            .links
+                        href: active
                             .iter()
-                            .enumerate()
-                            .filter(|(_, l)| at >= l.start && at < l.end)
-                            .filter_map(|(n, l)| Some((l.end - l.start, self.link_href(n)?)))
-                            .min_by_key(|&(len, _)| len)
-                            .map(|(_, href)| href),
+                            .min_by_key(|&&(_, len, idx, _)| (len, idx))
+                            .map(|&(_, _, _, href)| href),
                         bold: span.style.font_weight >= 600,
                         italic: span.style.italic,
                     },
                     None => plain,
                 };
-                piece.clear();
-                if c == ATTACHMENT_CHAR {
+                // Next UTF-16 offset where span or active/upcoming link state may change.
+                let mut next_change = u32::MAX;
+                if let Some(span) = span
+                    && span.end > at
+                {
+                    next_change = next_change.min(span.end);
+                }
+                if let Some(&(start, ..)) = range_links.get(link_cursor) {
+                    next_change = next_change.min(start);
+                }
+                for &(end, ..) in &active {
+                    next_change = next_change.min(end);
+                }
+                let first = rest.chars().next().expect("non-empty");
+                if first == ATTACHMENT_CHAR {
+                    piece.clear();
                     while copies.next_if(|t| t.index < at).is_some() {}
                     if let Some(copy) = copies.next_if(|t| t.index == at) {
                         piece.push_str(&copy.text);
                     }
-                } else {
-                    piece.push(c);
-                }
-                at += c.len_utf16() as u32;
-                if piece.is_empty() {
+                    rest = &rest[first.len_utf8()..];
+                    at += first.len_utf16() as u32;
+                    if piece.is_empty() {
+                        continue;
+                    }
+                    if format != current {
+                        close(&mut out, current);
+                        open(&mut out, format);
+                        current = format;
+                        formatted |= format != plain;
+                    }
+                    write_lines(&mut out, &piece);
                     continue;
                 }
+                // Consume a contiguous non-attachment run up to `next_change`.
+                let mut byte_end = 0usize;
+                let mut utf16 = 0u32;
+                for c in rest.chars() {
+                    if c == ATTACHMENT_CHAR || (byte_end > 0 && at + utf16 >= next_change) {
+                        break;
+                    }
+                    byte_end += c.len_utf8();
+                    utf16 += c.len_utf16() as u32;
+                }
+                let chunk = &rest[..byte_end];
+                rest = &rest[byte_end..];
+                at += utf16;
                 if format != current {
                     close(&mut out, current);
                     open(&mut out, format);
                     current = format;
                     formatted |= format != plain;
                 }
-                for line in piece.split_inclusive('\n') {
-                    match line.strip_suffix('\n') {
-                        Some(line) => {
-                            escape_html(&mut out, line);
-                            out.push_str("<br>");
-                        }
-                        None => escape_html(&mut out, line),
-                    }
-                }
+                write_lines(&mut out, chunk);
             }
         });
         close(&mut out, current);

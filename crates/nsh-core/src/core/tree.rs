@@ -1302,7 +1302,7 @@ impl<M: TextEngine> Core<M> {
             self.layout.remove(spacer);
         }
         if node.kind == Kind::Text {
-            self.attachment_blocks.retain(|&k| k != key);
+            self.remove_attachment_block(key);
         }
         if let Some(slot) = node.root.as_ref().and_then(|r| r.root_slot) {
             self.remove_root_slot(slot, node.kind == Kind::Modal);

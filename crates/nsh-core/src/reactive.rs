@@ -187,6 +187,127 @@ pub struct Frame<H: Host> {
     pub data: H::Context,
 }
 
+const CLEANUP_INDEX_THRESHOLD: usize = 16;
+const SOURCE_INDEX_THRESHOLD: usize = 16;
+
+/// Token-indexed cleanup list with tombstones so removing registered cleanups
+/// avoids shifting the vector and promotes to a hash index above
+/// [`CLEANUP_INDEX_THRESHOLD`] entries.
+struct Cleanups<C> {
+    entries: Vec<(u32, Option<C>)>,
+    live: u32,
+    next_token: u32,
+    index: Option<Box<rustc_hash::FxHashMap<u32, usize>>>,
+}
+
+impl<C> Cleanups<C> {
+    fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            live: 0,
+            next_token: 1,
+            index: None,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.live == 0
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.live as usize
+    }
+
+    fn push(&mut self, f: C) -> u32 {
+        let token = self.next_token;
+        self.next_token = self.next_token.wrapping_add(1).max(1);
+        let pos = self.entries.len();
+        self.entries.push((token, Some(f)));
+        self.live += 1;
+        if let Some(index) = self.index.as_mut() {
+            index.insert(token, pos);
+        } else if self.entries.len() > CLEANUP_INDEX_THRESHOLD {
+            let mut map = rustc_hash::FxHashMap::with_capacity_and_hasher(
+                self.entries.len(),
+                Default::default(),
+            );
+            for (i, &(t, ref entry)) in self.entries.iter().enumerate() {
+                if entry.is_some() {
+                    map.insert(t, i);
+                }
+            }
+            self.index = Some(Box::new(map));
+        }
+        token
+    }
+
+    fn pop(&mut self) -> Option<C> {
+        while let Some((token, entry)) = self.entries.pop() {
+            if let Some(f) = entry {
+                self.live -= 1;
+                if let Some(index) = self.index.as_mut() {
+                    index.remove(&token);
+                }
+                return Some(f);
+            }
+        }
+        self.index = None;
+        None
+    }
+
+    fn finish_remove(&mut self, pos: usize) -> Option<C> {
+        let removed = self.entries[pos].1.take()?;
+        self.live -= 1;
+        while self.entries.last().is_some_and(|e| e.1.is_none()) {
+            self.entries.pop();
+        }
+        if self.entries.len() > 32 && (self.live as usize) * 2 < self.entries.len() {
+            self.entries.retain(|e| e.1.is_some());
+            if let Some(index) = self.index.as_mut() {
+                if self.entries.len() <= CLEANUP_INDEX_THRESHOLD / 2 {
+                    self.index = None;
+                } else {
+                    index.clear();
+                    for (i, &(t, _)) in self.entries.iter().enumerate() {
+                        index.insert(t, i);
+                    }
+                }
+            }
+        } else if self.entries.len() <= CLEANUP_INDEX_THRESHOLD / 2 {
+            self.index = None;
+        }
+        Some(removed)
+    }
+
+    fn remove_by_token(&mut self, token: u32) -> Option<C> {
+        let pos = if let Some(index) = self.index.as_mut() {
+            index.remove(&token)?
+        } else {
+            self.entries
+                .iter()
+                .position(|&(t, ref e)| t == token && e.is_some())?
+        };
+        self.finish_remove(pos)
+    }
+
+    fn remove_matching(&mut self, matches: impl Fn(&C) -> bool) -> Option<C> {
+        let pos = self
+            .entries
+            .iter()
+            .position(|(_, e)| e.as_ref().is_some_and(&matches))?;
+        let token = self.entries[pos].0;
+        if let Some(index) = self.index.as_mut() {
+            index.remove(&token);
+        }
+        self.finish_remove(pos)
+    }
+
+    fn drain_all(self) -> impl Iterator<Item = C> {
+        self.entries.into_iter().filter_map(|(_, e)| e)
+    }
+}
+
 struct Node<H: Host> {
     kind: Kind,
     /// Bumped when the slot is reused: handles of the old node go stale.
@@ -219,7 +340,7 @@ struct Node<H: Host> {
     /// [`NO_SLOT`] when there is none.
     prerequisite: SlotRef,
     owned: Vec<SlotRef>,
-    cleanups: Vec<H::Cleanup>,
+    cleanups: Option<Box<Cleanups<H::Cleanup>>>,
     context: Option<Rc<Frame<H>>>,
     /// Something outside the graph names the node (a JS object, a Rust
     /// handle): its slot is freed when that goes ([`Graph::drop_handle`]).
@@ -265,7 +386,7 @@ impl<H: Host> Node<H> {
             linked: NONE,
             prerequisite: NO_SLOT,
             owned: Vec::new(),
-            cleanups: Vec::new(),
+            cleanups: None,
             context: None,
             handle: false,
             lifecycle: Lifecycle::Live,
@@ -314,7 +435,10 @@ impl<H: Host> Node<H> {
             accompanied,
         } = self;
         debug_assert!(!*accompanied, "a freed slot kept companions");
-        debug_assert!(cleanups.is_empty(), "a freed slot kept cleanups");
+        debug_assert!(
+            cleanups.as_deref().is_none_or(Cleanups::is_empty),
+            "a freed slot kept cleanups"
+        );
         debug_assert!(
             func.is_none() && context.is_none() && matches!(equals, Equals::Default),
             "a freed slot kept what it held"
@@ -330,7 +454,7 @@ impl<H: Host> Node<H> {
         *linked = NONE;
         *prerequisite = NO_SLOT;
         reuse_list(owned);
-        reuse_list(cleanups);
+        *cleanups = None;
         *handle = false;
         *lifecycle = Lifecycle::Live;
         *failed = false;
@@ -379,7 +503,7 @@ pub struct Held<H: Host> {
     value: H::Value,
     func: Option<H::Func>,
     equals: Option<H::Equals>,
-    cleanups: Vec<H::Cleanup>,
+    cleanups: Option<Box<Cleanups<H::Cleanup>>>,
     context: Option<Rc<Frame<H>>>,
 }
 
@@ -394,8 +518,8 @@ impl<H: Host> Held<H> {
             h.free_equals(e);
         }
         // A node that was cleaned has none left.
-        if !self.cleanups.is_empty() {
-            for f in self.cleanups {
+        if let Some(cleanups) = self.cleanups {
+            for f in cleanups.drain_all() {
                 h.free_cleanup(f);
             }
         }
@@ -457,6 +581,12 @@ pub struct Graph<H: Host> {
     /// Emptied `updates`/`effects` queues kept for the next round, so a
     /// round allocates no queue of its own ([`Graph::queue`]).
     spare: Vec<Vec<u32>>,
+    /// Lazy source dedup sets for currently executing listeners whose
+    /// `sources.len()` exceeds [`SOURCE_INDEX_THRESHOLD`], keeping zero bytes
+    /// on [`Node`].
+    active_source_sets: Vec<(u32, rustc_hash::FxHashSet<u32>)>,
+    /// Recycled sets for [`Self::active_source_sets`].
+    spare_source_sets: Vec<rustc_hash::FxHashSet<u32>>,
     /// An owner that is being cleaned has a cleanup somewhere in it
     /// ([`Node::cleans`]): what goes until it is clean leaves its values in
     /// [`Self::kept`].
@@ -523,6 +653,8 @@ impl<H: Host> Graph<H> {
             effect_sites: Default::default(),
             flushable: false,
             spare: Vec::new(),
+            active_source_sets: Vec::new(),
+            spare_source_sets: Vec::new(),
             holds: false,
             kept: Vec::new(),
             exec: 1,
@@ -973,7 +1105,60 @@ impl<H: Host> Graph<H> {
     /// it was disposed meanwhile. Its slot may hold another computation by
     /// then, which the rest of the disposed one's run would track into.
     fn leave_listener(&mut self, saved: SavedOwner) {
-        self.listener = self.kept(saved, NONE);
+        let next = self.kept(saved, NONE);
+        if !self.active_source_sets.is_empty() && is_node(self.listener) {
+            self.recycle_source_set(self.listener);
+        }
+        self.listener = next;
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn recycle_source_set(&mut self, id: u32) {
+        if let Some(pos) = self
+            .active_source_sets
+            .iter()
+            .rposition(|(owner, _)| *owner == id)
+        {
+            let (_, mut set) = self.active_source_sets.swap_remove(pos);
+            if set.capacity() <= 4096 && self.spare_source_sets.len() < 4 {
+                set.clear();
+                self.spare_source_sets.push(set);
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn track_in_source_set(&mut self, l: u32, id: u32) -> bool {
+        let pos = if let Some(pos) = self
+            .active_source_sets
+            .iter()
+            .rposition(|(owner, _)| *owner == l)
+        {
+            pos
+        } else {
+            let mut set = self.spare_source_sets.pop().unwrap_or_default();
+            set.clear();
+            set.extend(self.nodes[l as usize].sources.iter().map(|&(s, _)| s));
+            let pos = self.active_source_sets.len();
+            self.active_source_sets.push((l, set));
+            pos
+        };
+        self.active_source_sets[pos].1.insert(id)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn remove_from_source_set(&mut self, owner: u32, src: u32) {
+        if let Some((_, set)) = self
+            .active_source_sets
+            .iter_mut()
+            .rev()
+            .find(|(o, _)| *o == owner)
+        {
+            set.remove(&src);
+        }
     }
 
     /// Makes `id` the running computation; returns the previous one with its
@@ -1015,14 +1200,23 @@ impl<H: Host> Graph<H> {
     /// Adds cleanup `f` to the current owner; gives it back without one
     /// (and under [`DISPOSED`], where the host runs it at once).
     pub fn on_cleanup(&mut self, f: H::Cleanup) -> Result<(), H::Cleanup> {
+        self.on_cleanup_token(f).map(|_| ())
+    }
+
+    /// Adds cleanup `f` to the current owner and returns its removal token.
+    #[doc(hidden)]
+    pub fn on_cleanup_token(&mut self, f: H::Cleanup) -> Result<u32, H::Cleanup> {
         let Some(n) = self.slot_mut(self.owner).filter(|n| n.is_live()) else {
             return Err(f);
         };
-        n.cleanups.push(f);
+        let token = n
+            .cleanups
+            .get_or_insert_with(|| Box::new(Cleanups::new()))
+            .push(f);
         if !n.cleans {
             self.mark_cleans(self.owner);
         }
-        Ok(())
+        Ok(token)
     }
 
     /// Notes on node `id` and on the owners around it, which go with it,
@@ -1052,15 +1246,24 @@ impl<H: Host> Graph<H> {
         id: u32,
         matches: impl Fn(&H::Cleanup) -> bool,
     ) -> Option<H::Cleanup> {
-        let cleanups = &mut self.slot_mut(id)?.cleanups;
-        let at = cleanups.iter().position(matches)?;
-        Some(cleanups.remove(at))
+        let cleanups = self.slot_mut(id)?.cleanups.as_deref_mut()?;
+        cleanups.remove_matching(matches)
+    }
+
+    /// Removes from owner `id` the cleanup registered with `token`
+    /// ([`Self::on_cleanup_token`]).
+    #[doc(hidden)]
+    pub fn remove_cleanup_token(&mut self, id: u32, token: u32) -> Option<H::Cleanup> {
+        let cleanups = self.slot_mut(id)?.cleanups.as_deref_mut()?;
+        cleanups.remove_by_token(token)
     }
 
     /// The number of cleanups node `id` holds.
     #[cfg(test)]
     pub(crate) fn cleanup_count(&self, id: u32) -> usize {
-        self.slot(id).map_or(0, |n| n.cleanups.len())
+        self.slot(id)
+            .and_then(|n| n.cleanups.as_deref())
+            .map_or(0, Cleanups::len)
     }
 
     /// Whether a round is running (its end reports errors).
@@ -1180,12 +1383,27 @@ impl<H: Host> Graph<H> {
             return;
         }
         let back = n.sources.len() as u32;
+        if back > 1 {
+            if back as usize <= SOURCE_INDEX_THRESHOLD {
+                if n.sources[..(back as usize - 1)]
+                    .iter()
+                    .any(|&(s, _)| s == id)
+                {
+                    return;
+                }
+            } else if !self.track_in_source_set(l, id) {
+                return;
+            }
+        }
         let slot = self.nodes[id as usize].observers.len() as u32;
         self.nodes[l as usize].sources.push((id, slot));
         self.nodes[id as usize].observers.push((l, back));
     }
 
     fn unlink_sources(&mut self, id: u32) {
+        if !self.active_source_sets.is_empty() {
+            self.recycle_source_set(id);
+        }
         while let Some((src, slot)) = self.nodes[id as usize].sources.pop() {
             let obs = &mut self.nodes[src as usize].observers;
             let Some(last) = obs.pop() else { continue };
@@ -1199,6 +1417,9 @@ impl<H: Host> Graph<H> {
     #[inline]
     fn unlink_observers(&mut self, id: u32) {
         while let Some((o, slot)) = self.nodes[id as usize].observers.pop() {
+            if !self.active_source_sets.is_empty() {
+                self.remove_from_source_set(o, id);
+            }
             let srcs = &mut self.nodes[o as usize].sources;
             let Some(last) = srcs.pop() else { continue };
             if (slot as usize) < srcs.len() {
@@ -1233,11 +1454,7 @@ impl<H: Host> Graph<H> {
     #[inline(always)]
     fn release(&mut self, id: u32) -> Held<H> {
         let n = &mut self.nodes[id as usize];
-        let cleanups = if n.cleanups.is_empty() {
-            Vec::new()
-        } else {
-            std::mem::take(&mut n.cleanups)
-        };
+        let cleanups = n.cleanups.take();
         let held = Held {
             value: std::mem::replace(&mut n.value, H::empty()),
             func: n.func.take(),
@@ -1257,7 +1474,11 @@ impl<H: Host> Graph<H> {
     fn release_value(&mut self, id: u32) -> (H::Value, Equals<H::Equals>) {
         self.unlink_observers(id);
         let n = &mut self.nodes[id as usize];
-        debug_assert!(n.func.is_none() && n.context.is_none() && n.cleanups.is_empty());
+        debug_assert!(
+            n.func.is_none()
+                && n.context.is_none()
+                && n.cleanups.as_deref().is_none_or(Cleanups::is_empty)
+        );
         debug_assert!(matches!(n.kind, Kind::Signal | Kind::Memo) && !n.accompanied);
         let value = std::mem::replace(&mut n.value, H::empty());
         let equals = std::mem::replace(&mut n.equals, Equals::Default);
@@ -1269,6 +1490,9 @@ impl<H: Host> Graph<H> {
     /// Gives slot `id`, which holds nothing any more, back to the arena.
     #[inline]
     fn free_slot(&mut self, id: u32) {
+        if !self.active_source_sets.is_empty() {
+            self.recycle_source_set(id);
+        }
         let n = &mut self.nodes[id as usize];
         self.free[n.kind as usize].push(id);
         n.set_free();
@@ -1336,13 +1560,17 @@ impl<H: Host> Graph<H> {
             if let Equals::Custom(e) = std::mem::replace(&mut n.equals, Equals::Default) {
                 h.free_equals(e);
             }
-            for f in n.cleanups.drain(..) {
-                h.free_cleanup(f);
+            if let Some(cleanups) = n.cleanups.take() {
+                for f in cleanups.drain_all() {
+                    h.free_cleanup(f);
+                }
             }
             n.context = None;
             n.accompanied = false;
             n.set_free();
         }
+        self.active_source_sets.clear();
+        self.spare_source_sets.clear();
         self.companions.clear();
         self.edits.clear();
     }
@@ -2176,7 +2404,8 @@ fn clean_node<H: Host>(h: H, id: u32) {
     }
     graph.unlink_sources(id);
     let n = &mut graph.nodes[id as usize];
-    if n.owned.is_empty() && n.cleanups.is_empty() && !n.accompanied {
+    if n.owned.is_empty() && n.cleanups.as_deref().is_none_or(Cleanups::is_empty) && !n.accompanied
+    {
         n.state = DirtyState::Clean;
         return;
     }
@@ -2223,7 +2452,7 @@ fn clean_owner<H: Host>(h: H, id: u32) {
             if dispose_owned(h, child, graph.holds) {
                 g(h).keep_signals(id);
             }
-        } else if let Some(f) = n.cleanups.pop() {
+        } else if let Some(f) = n.cleanups.as_deref_mut().and_then(Cleanups::pop) {
             h.run_cleanup(f);
         } else {
             n.state = DirtyState::Clean;
@@ -2434,7 +2663,7 @@ pub fn park<H: Host>(h: H, id: u32) -> bool {
         && !n.parked
         && n.observers.is_empty()
         && n.owned.is_empty()
-        && n.cleanups.is_empty();
+        && n.cleanups.as_deref().is_none_or(Cleanups::is_empty);
     if !idle {
         return false;
     }

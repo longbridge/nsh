@@ -3884,3 +3884,167 @@ fn home_on_estimated_text_stays_at_the_start() {
     assert_eq!(scrolled_from(&batch, 0.0), 0.0);
     assert!(created_in(&batch).contains(&10));
 }
+
+#[test]
+fn attachment_block_index_stays_in_sync_on_add_remove_and_release() {
+    let mut c = core();
+    let mut ops = Vec::new();
+    let mut id = 2u32;
+    let mut texts = Vec::new();
+    for _ in 0..16 {
+        let t = id;
+        let v = id + 1;
+        id += 2;
+        texts.push(t);
+        ops.push(Op::Create {
+            id: t,
+            tag: Tag::Text,
+        });
+        ops.push(Op::Create {
+            id: v,
+            tag: Tag::View,
+        });
+        ops.push(style_op(
+            v,
+            &[
+                ("width", StyleValue::Number(10.0)),
+                ("height", StyleValue::Number(10.0)),
+            ],
+        ));
+        ops.push(Op::Insert {
+            parent: t,
+            child: v,
+            before: None,
+        });
+        ops.push(Op::Insert {
+            parent: ROOT_ID,
+            child: t,
+            before: None,
+        });
+    }
+    apply(&mut c, ops);
+    c.commit().unwrap();
+    assert_eq!(c.attachment_blocks.len(), 16);
+    assert_eq!(c.attachment_block_index.len(), 16);
+    for (i, &k) in c.attachment_blocks.iter().enumerate() {
+        assert_eq!(c.attachment_block_index.get(&k), Some(&i));
+        assert!(c.has_attachment_block(k));
+    }
+
+    // Remove alternating blocks and confirm the dense index stays exact.
+    apply(
+        &mut c,
+        texts
+            .iter()
+            .step_by(2)
+            .flat_map(|&t| {
+                [
+                    Op::Remove {
+                        parent: ROOT_ID,
+                        child: t,
+                    },
+                    Op::Release { id: t },
+                ]
+            })
+            .collect(),
+    );
+    c.commit().unwrap();
+    assert_eq!(c.attachment_blocks.len(), 8);
+    assert_eq!(c.attachment_block_index.len(), 8);
+    for (i, &k) in c.attachment_blocks.iter().enumerate() {
+        assert_eq!(c.attachment_block_index.get(&k), Some(&i));
+        assert!(c.has_attachment_block(k));
+    }
+
+    apply(
+        &mut c,
+        texts
+            .iter()
+            .skip(1)
+            .step_by(2)
+            .flat_map(|&t| {
+                [
+                    Op::Remove {
+                        parent: ROOT_ID,
+                        child: t,
+                    },
+                    Op::Release { id: t },
+                ]
+            })
+            .collect(),
+    );
+    c.commit().unwrap();
+    assert!(c.attachment_blocks.is_empty());
+    assert!(c.attachment_block_index.is_empty());
+}
+
+#[test]
+#[ignore = "micro-benchmark"]
+fn bench_attachment_block_release() {
+    use std::time::Instant;
+
+    let mut c = core();
+    c.set_viewport(size_pt(320.0, 200_000.0));
+    let n = 1_500u32;
+    let mut ops = Vec::with_capacity(n as usize * 5);
+    let mut id = 2u32;
+    let mut texts = Vec::with_capacity(n as usize);
+    for _ in 0..n {
+        let t = id;
+        let v = id + 1;
+        id += 2;
+        texts.push(t);
+        ops.push(Op::Create {
+            id: t,
+            tag: Tag::Text,
+        });
+        ops.push(Op::Create {
+            id: v,
+            tag: Tag::View,
+        });
+        ops.push(style_op(
+            v,
+            &[
+                ("width", StyleValue::Number(10.0)),
+                ("height", StyleValue::Number(10.0)),
+            ],
+        ));
+        ops.push(Op::Insert {
+            parent: t,
+            child: v,
+            before: None,
+        });
+        ops.push(Op::Insert {
+            parent: ROOT_ID,
+            child: t,
+            before: None,
+        });
+    }
+    apply(&mut c, ops);
+    let t0 = Instant::now();
+    c.commit().unwrap();
+    let mount_us = t0.elapsed().as_secs_f64() * 1e6;
+    assert_eq!(c.attachment_blocks.len(), n as usize);
+
+    let remove_ops: Vec<Op> = texts
+        .iter()
+        .flat_map(|&t| {
+            [
+                Op::Remove {
+                    parent: ROOT_ID,
+                    child: t,
+                },
+                Op::Release { id: t },
+            ]
+        })
+        .collect();
+    let t1 = Instant::now();
+    apply(&mut c, remove_ops);
+    c.commit().unwrap();
+    let remove_us = t1.elapsed().as_secs_f64() * 1e6;
+    assert!(c.attachment_blocks.is_empty());
+
+    eprintln!(
+        "bench_attachment_block_release ({n}): mount={mount_us:.1}us remove={remove_us:.1}us"
+    );
+}

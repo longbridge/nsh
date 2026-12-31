@@ -3391,14 +3391,10 @@ impl ListState {
             return None;
         }
         let at = self.natural_offset() + self.sticky_offset;
-        let mut active = None;
-        for &s in &self.sticky {
-            if s >= self.count || self.item_at(s) > at {
-                break;
-            }
-            active = Some(s);
-        }
-        active
+        let idx = self
+            .sticky
+            .partition_point(|&s| s < self.count && !(self.item_at(s) > at));
+        idx.checked_sub(1).map(|i| self.sticky[i])
     }
 
     /// Sticky items need one column and a list that is not inverted (as in

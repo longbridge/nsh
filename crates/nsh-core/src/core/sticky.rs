@@ -65,15 +65,22 @@ impl<M: TextEngine> Core<M> {
             }
         }
         ranges.extend(self.scrollbar_ranges());
+        ranges.sort_by_key(|&(view, ref r)| (view, r.cell));
         let mut views: Vec<Key> = ranges.iter().map(|r| r.0).collect();
         views.extend_from_slice(&self.sticky_scrollers);
         views.sort_unstable();
         views.dedup();
         let mut scrollers = Vec::new();
+        let mut cursor = 0usize;
         for view in views {
-            let mut set: Vec<StickyRange> =
-                ranges.iter().filter(|r| r.0 == view).map(|r| r.1).collect();
-            set.sort_by_key(|r| r.cell);
+            while cursor < ranges.len() && ranges[cursor].0 < view {
+                cursor += 1;
+            }
+            let start = cursor;
+            while cursor < ranges.len() && ranges[cursor].0 == view {
+                cursor += 1;
+            }
+            let set: Vec<StickyRange> = ranges[start..cursor].iter().map(|r| r.1).collect();
             let Some(scroll) = self
                 .nodes
                 .get_mut(view as usize)

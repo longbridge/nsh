@@ -4,6 +4,26 @@ Performance is the project's first priority; the rules are in `AGENTS.md`. Chang
 after `nsh test --trace` timings and item counts (`nsh trace` before it, in the records below). Current baselines
 (Apple Silicon except where noted):
 
+HTML copy sweep, attachment-block index, reactive cleanup tokens & source dedup, and sticky lookups
+(`nsh-core` `text.rs`, `core/{text,mount,tree,list,sticky}.rs`, `reactive.rs`, `element/reactive.rs`,
+`nsh-js`, `nsh-platform-web`, 2026-12-31, Linux x86-64, release without LTO, against `f01b33e8d`):
+`copied_html` pre-indexes link hrefs and sweeps `each_shown` monotonically; `attachment_block_index` removes
+linear scans from `ensure_created` and release; `Cleanups<C>` assigns removal tokens with tombstones and a
+lazy hash index above 16 entries (with `on_cleanup_token`/`remove_cleanup_token`); `Graph::track` deduplicates
+alternating reads via a cold-split `active_source_sets` set above 16 sources (keeping `Node` unchanged and
+guarding `recycle_source_set` on empty); `ListState::active_sticky` binary-searches; and `update_sticky_views`
+sorts ranges once and groups in lockstep. Medians of five alternating pairs:
+
+| Case | Before | After | Speedup |
+|---|---:|---:|---:|
+| `copied_html(400 links)` | 7975.8 µs | 55.2 µs | 144× |
+| `active_sticky_20k` | 680498.3 µs | 2218.1 µs | 307× |
+| `update_sticky_views_300x4_x20` | 7476.5 µs | 734.2 µs | 10.2× |
+| `attachment_blocks(1500)` `mount` / `remove` | 4760.9 / 831.3 µs | 4623.5 / 532.9 µs | 1.03× / 1.56× |
+| `cleanup_token(2000 add+remove front)` | 242.6 µs | 65.5 µs | 3.70× |
+| `track(100x50 alternating)` | 55.4 µs (5,000 edges) | 48.9 µs (100 edges) | 1.13× |
+| `bench_reactive_updates` (control, 1 / 32 / 1024 obs) | 81 / 1364 / 42989 ns | 76 / 1278 / 40231 ns | 1.07× |
+
 DataTable row hashes for custom cells (`nsh-base` `data_table/data.rs`, 2026-12-29, Apple M5, against
 `eb705aec5`). Loading 20,000 objects with a shared `name` and a different field per row into a 580-point
 table with one `renderCell` column took 29.864 ms before and 5.734 ms after indexing the columns once.

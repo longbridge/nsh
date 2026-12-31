@@ -3602,6 +3602,130 @@ mod tests {
     }
 
     #[test]
+    fn copied_html_sweep_matches_reference_with_overlapping_links_and_attachments() {
+        let plain = crate::ResolvedTextStyle::default();
+        let bold = crate::ResolvedTextStyle {
+            font_weight: 700,
+            ..plain
+        };
+        let italic = crate::ResolvedTextStyle {
+            italic: true,
+            ..plain
+        };
+        let mut t = AttributedText::default();
+        t.push("hello ", plain);
+        t.push("world\n", bold);
+        t.push("secret", bold.hide());
+        t.copy_texts
+            .push(crate::AttachmentCopyText::new(t.len_utf16(), "<img>"));
+        t.push_attachment(crate::geometry::size_pt(8.0, 8.0), italic);
+        t.push("😀 tail & more", italic);
+        let len = t.len_utf16();
+        // Overlapping links with equal-length tie and shorter inner link, plus duplicate href entry.
+        t.links.push(crate::TextLink {
+            start: 0,
+            end: len,
+            node: 0,
+            events: crate::EventMask::default(),
+            focus_stop: false,
+        });
+        t.links.push(crate::TextLink {
+            start: 2,
+            end: 10,
+            node: 0,
+            events: crate::EventMask::default(),
+            focus_stop: false,
+        });
+        t.links.push(crate::TextLink {
+            start: 2,
+            end: 10,
+            node: 0,
+            events: crate::EventMask::default(),
+            focus_stop: false,
+        });
+        t.links.push(crate::TextLink {
+            start: 6,
+            end: 9,
+            node: 0,
+            events: crate::EventMask::default(),
+            focus_stop: false,
+        });
+        t.link_hrefs.push(crate::text::LinkHref {
+            link: 0,
+            href: "https://outer.example".into(),
+        });
+        t.link_hrefs.push(crate::text::LinkHref {
+            link: 1,
+            href: "https://first-tie.example".into(),
+        });
+        t.link_hrefs.push(crate::text::LinkHref {
+            link: 1,
+            href: "https://ignored-second.example".into(),
+        });
+        t.link_hrefs.push(crate::text::LinkHref {
+            link: 2,
+            href: "https://second-tie.example".into(),
+        });
+        t.link_hrefs.push(crate::text::LinkHref {
+            link: 3,
+            href: "https://inner.example".into(),
+        });
+
+        let (html, formatted) = t.copied_html(0..len);
+        assert!(formatted);
+        assert!(html.contains("https://outer.example"));
+        assert!(html.contains("https://first-tie.example"));
+        assert!(!html.contains("https://second-tie.example"));
+        assert!(!html.contains("https://ignored-second.example"));
+        assert!(html.contains("https://inner.example"));
+        assert!(html.contains("&lt;img&gt;"));
+        assert!(html.contains("<br>"));
+        assert!(!html.contains("secret"));
+    }
+
+    /// `cargo test --release -p nsh-core --lib bench_copied_html_links -- --ignored --nocapture --test-threads=1`
+    #[test]
+    #[ignore]
+    fn bench_copied_html_links() {
+        use std::time::Instant;
+
+        let plain = crate::ResolvedTextStyle::default();
+        let bold = crate::ResolvedTextStyle {
+            font_weight: 700,
+            ..plain
+        };
+        let mut t = AttributedText::default();
+        for i in 0..400u32 {
+            let start = t.len_utf16();
+            t.push(
+                "link text and body copy ",
+                if i % 2 == 0 { bold } else { plain },
+            );
+            let end = t.len_utf16();
+            let idx = t.links.len() as u32;
+            t.links.push(crate::TextLink {
+                start,
+                end,
+                node: 0,
+                events: crate::EventMask::default(),
+                focus_stop: false,
+            });
+            t.link_hrefs.push(crate::text::LinkHref {
+                link: idx,
+                href: "https://example.com".into(),
+            });
+        }
+        let len = t.len_utf16();
+        let t0 = Instant::now();
+        for _ in 0..10 {
+            let (s, _) = std::hint::black_box(t.copied_html(0..len));
+            assert!(!s.is_empty());
+        }
+        let us = t0.elapsed().as_secs_f64() * 1e6 / 10.0;
+        println!("text: copied_html(400 links) {us:.1} us");
+    }
+
+    #[test]
     fn select_all_and_clear() {
         let texts = column();
         let mut model = SelectionModel::new();
