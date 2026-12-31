@@ -21,39 +21,51 @@ pub(super) struct ResizeAnchor {
     applied_by: f32,
 }
 
+fn anchor_offset(node: &Node) -> Option<f32> {
+    let scroll = node.scroll.as_deref()?;
+    let offset = scroll.offset.1;
+    if offset <= 0.0 || scroll.horizontal || !scroll.dependents.is_empty() {
+        return None;
+    }
+    (node.kind == Kind::Scroll && node.list.is_none()).then_some(offset)
+}
+
 impl<M: TextEngine> Core<M> {
     /// What the scroll views show now, from where the last commit put it.
     pub(super) fn resize_anchors(&self) -> Vec<ResizeAnchor> {
         self.nodes
             .iter()
-            .filter_map(|(view, node)| self.resize_anchor(view as Key, node))
+            .filter_map(|(view, node)| self.resize_anchor(view as Key, anchor_offset(node)?))
             .collect()
     }
 
-    /// A dialog or window inside this one reports its own size.
-    pub(super) fn resize_anchors_in(&self, root: Key, anchors: &mut Vec<ResizeAnchor>) {
-        for &child in &self.nodes[root as usize].children {
-            let node = &self.nodes[child as usize];
-            if node.shows_apart() {
-                continue;
-            }
-            if let Some(anchor) = self.resize_anchor(child, node) {
+    /// Look up from the scroll views, not through a dialog's untouched rows.
+    pub(super) fn resized_root_anchors(&self, anchors: &mut Vec<ResizeAnchor>) {
+        for &view in &self.scrolled_views {
+            if let Some(offset) = anchor_offset(&self.nodes[view as usize])
+                && self.in_resized_root(view)
+                && let Some(anchor) = self.resize_anchor(view, offset)
+            {
                 anchors.push(anchor);
             }
-            self.resize_anchors_in(child, anchors);
         }
     }
 
-    fn resize_anchor(&self, view: Key, node: &Node) -> Option<ResizeAnchor> {
-        let scroll = node.scroll.as_deref()?;
-        let offset = scroll.offset.1;
-        let plain = node.kind == Kind::Scroll
-            && !scroll.horizontal
-            && node.list.is_none()
-            && scroll.dependents.is_empty();
-        if !plain || offset <= 0.0 {
-            return None;
+    fn in_resized_root(&self, mut key: Key) -> bool {
+        while key != NO_KEY {
+            if self.resized_roots.contains(&key) {
+                return true;
+            }
+            let node = &self.nodes[key as usize];
+            if node.shows_apart() {
+                break;
+            }
+            key = node.parent;
         }
+        false
+    }
+
+    fn resize_anchor(&self, view: Key, offset: f32) -> Option<ResizeAnchor> {
         let (anchor, at) = self.first_shown(view, offset)?;
         Some(ResizeAnchor {
             view,

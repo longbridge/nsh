@@ -2896,6 +2896,39 @@ fn a_resized_modal_can_be_released_before_the_commit() {
 }
 
 #[test]
+fn a_modal_can_resize_after_a_scrolled_view_is_released() {
+    let mut c = core();
+    add(&mut c, 3, Tag::Modal, ROOT_ID, &[]);
+    add(
+        &mut c,
+        2,
+        Tag::Scroll,
+        3,
+        &[("height", StyleValue::Number(100.0))],
+    );
+    apply(&mut c, child_view(4, 2, 300.0, &[]));
+    c.set_root_size(3, size_pt(100.0, 100.0), Default::default());
+    c.commit().unwrap();
+    c.set_scroll_offset(2, point(px(0.0), px(100.0)), 0);
+
+    c.apply(Op::Remove {
+        parent: 3,
+        child: 2,
+    })
+    .unwrap();
+    c.apply(Op::Release { id: 2 }).unwrap();
+    c.apply(Op::Release { id: 4 }).unwrap();
+    c.set_root_size(3, size_pt(140.0, 100.0), Default::default());
+    let batch = c.commit().unwrap();
+    assert!(
+        batch
+            .items
+            .iter()
+            .any(|item| matches!(item, MountItem::Delete { id: 2 }))
+    );
+}
+
+#[test]
 fn a_scroll_view_keeps_its_place_when_the_modal_resizes() {
     use StyleValue::{Number, Str};
     let mut c = core();

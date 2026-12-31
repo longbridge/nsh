@@ -359,10 +359,8 @@ impl<M: TextEngine> Core<M> {
             if commit_anchors.is_empty() {
                 if settling || self.measure_cache.resizing.is_some() {
                     *commit_anchors = self.resize_anchors();
-                } else {
-                    for &root in &self.resized_roots {
-                        self.resize_anchors_in(root, commit_anchors);
-                    }
+                } else if !self.resized_roots.is_empty() {
+                    self.resized_root_anchors(commit_anchors);
                 }
             }
             self.resized_roots.clear();

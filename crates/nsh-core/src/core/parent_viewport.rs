@@ -784,6 +784,9 @@ impl<M: TextEngine> Core<M> {
             return;
         };
         let by = to - scroll.offset.1;
+        if scroll.offset.1 <= 0.0 && to > 0.0 {
+            self.scrolled_views.insert(view);
+        }
         scroll.offset.1 = to;
         // An edge asked by a key takes no scroll beside its own.
         if scroll.key_target().is_none() {

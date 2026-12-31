@@ -11,7 +11,9 @@
   shows moved, with a `ScrollBy` in the same batch, clamped to its content. Text above the viewport wrapping onto more
   lines moves nothing on screen, through a window's drag and when text that waited catches up (`docs/dev/text.md`).
   After its first size report, a window or modal that changes size or insets (`set_root_size`) anchors only its
-  own scroll views. A viewport resize or resize burst still anchors all of them. Lists keep their rows themselves.
+  own scroll views. The core walks up from scroll views that have moved, stopping at a separate window or overlay,
+  so a change of height need not visit every row in the dialog. A viewport resize or resize burst still anchors
+  all of them. Lists keep their rows themselves.
 - **A component keeps what its scroll view shows** (`ElementRef::scroll_by`, `Command::ScrollBy`, doc-hidden): a
   component that moves what is above the rows the user sees (a row above the top one changes its size) asks the same
   relative scroll. The core resolves it in `commit.rs` through `ask_outer` (the asks of a commit sum, one

@@ -37,6 +37,7 @@ impl<M: TextEngine> Core<M> {
             resizing_commit: 0,
             resize_settling: false,
             resized_roots: Vec::new(),
+            scrolled_views: Default::default(),
             work: WorkCounts::default(),
             phase_clock: PhaseClock::default(),
             pending_text: Vec::new(),
