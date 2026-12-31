@@ -1170,7 +1170,9 @@ and hides its size from the page's scripts. So it gets `visible`. In every other
 makes it a box in a browser too, and stays, with `hidden` for what the user could scroll. The
 script looks at the page's own styles when its body appears, before that is drawn, again once the
 document is parsed, and when its style sheets have loaded. In a page without scripts on Windows
-the host runs it again on `DOMContentLoaded` and once the page has loaded.
+the host runs it again on `DOMContentLoaded` and once the page has loaded. WebKitGTK shows a page
+from the history as the user left it, without running its document scripts again. So once
+`scrollable` has changed, the Linux host runs the script in each page it commits.
 
 The script holds the page in two ways, since the page can undo either. The rules are in a constructed
 style sheet, which works while the page loads and which no content security policy refuses, as it can
