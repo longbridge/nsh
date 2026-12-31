@@ -314,11 +314,12 @@ fn copy<'js>(
     }
     let mut given = [None; 3];
     for (i, number) in numbers.0.into_iter().enumerate() {
-        // As if omitted.
-        if number.is_undefined() {
-            continue;
-        }
-        let number = usize::from_js(&cx, number)?;
+        let number = match number.as_int() {
+            Some(n) if n >= 0 => n as usize,
+            // As if omitted.
+            _ if number.is_undefined() => continue,
+            _ => usize::from_js(&cx, number)?,
+        };
         if let Some(slot) = given.get_mut(i) {
             *slot = Some(number);
         }
