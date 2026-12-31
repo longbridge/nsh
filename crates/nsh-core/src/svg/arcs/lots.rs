@@ -15,10 +15,18 @@ fn after(bits: u64, before: u64, count: u32) -> u64 {
     bits << count | before >> (u64::BITS - count)
 }
 
+/// The fewest bytes that [`Lot::short`] takes.
+#[cfg(target_arch = "x86_64")]
+pub(super) const LEAST: usize = 16;
+
 /// Whether `look` is true for one of the lots of `data`. It has the bits for the bytes
 /// of a lot that are something, the first one in the lowest bit.
 #[inline(always)]
-fn any_lot(data: Data<'_>, mut look: impl Look) -> bool {
+fn any_lot<const WIDE: bool>(data: Data<'_>, mut look: impl Look<WIDE>) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if WIDE && (LEAST..=LOT).contains(&data.bytes.len()) {
+        return look.look(Lot::short(data.bytes), 0);
+    }
     let (lots, rest) = data.bytes.as_chunks::<LOT>();
     for (at, bytes) in lots.iter().enumerate() {
         if look.look(Lot::new(bytes, 0), LOT * at) {
@@ -32,44 +40,48 @@ fn any_lot(data: Data<'_>, mut look: impl Look) -> bool {
     match (data.bytes.last_chunk(), data.padded) {
         // Those that were looked at already are shifted out.
         (Some(bytes), _) => look.look(Lot::new(bytes, LOT - rest.len()), at),
-        (None, Some(padded)) => {
-            let bytes = padded.first_chunk();
-            bytes.is_some_and(|bytes| look.look(Lot::new(bytes, 0), at))
-        }
+        // A closure would be left as a function of its own, without AVX2.
+        (None, Some(padded)) => match padded.first_chunk() {
+            Some(bytes) => look.look(Lot::new(bytes, 0), at),
+            None => true,
+        },
         (None, None) => true,
     }
 }
 
-/// What [`any_lot`] asks about each lot.
-trait Look {
+/// What [`any_lot`] asks about each lot. No closure, which would be left as a function of
+/// its own, without AVX2 and with all this in memory.
+trait Look<const WIDE: bool> {
     /// `lot` is the one from the byte `at` on.
-    fn look(&mut self, lot: Lot, at: usize) -> bool;
-}
-
-impl<T: FnMut(Lot) -> bool> Look for T {
-    #[inline(always)]
-    fn look(&mut self, lot: Lot, _: usize) -> bool {
-        self(lot)
-    }
+    fn look(&mut self, lot: Lot<WIDE>, at: usize) -> bool;
 }
 
 /// The bytes of a lot, as the processor has them.
 #[cfg(target_arch = "aarch64")]
 type Parts = uint8x16x4_t;
 #[cfg(target_arch = "x86_64")]
-type Parts = [__m128i; 4];
+#[derive(Clone, Copy)]
+struct Parts {
+    /// Those for all processors, and what has them for AVX2. The others are zeros.
+    plain: [__m128i; 4],
+    wide: [__m256i; 2],
+}
 #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 type Parts = [u8; LOT];
 
+/// `WIDE` tells that the processor has AVX2: only code for it may make one.
 #[derive(Clone, Copy)]
-struct Lot {
+struct Lot<const WIDE: bool> {
     parts: Parts,
     last: u8,
     /// The bytes to leave out.
     skip: usize,
+    /// Where the second half starts.
+    #[cfg(target_arch = "x86_64")]
+    half: usize,
 }
 
-impl Lot {
+impl<const WIDE: bool> Lot<WIDE> {
     #[inline(always)]
     fn digits(self) -> u64 {
         self.below(b'0', 10)
@@ -95,7 +107,7 @@ fn either<const OF: u8>(mut first: uint8x16_t, second: uint8x16_t) -> uint8x16_t
 
 /// On arm64.
 #[cfg(target_arch = "aarch64")]
-impl Lot {
+impl<const WIDE: bool> Lot<WIDE> {
     #[inline(always)]
     fn new(bytes: &[u8; LOT], skip: usize) -> Self {
         Self {
@@ -177,7 +189,7 @@ impl Lot {
 }
 
 #[cfg(not(target_arch = "aarch64"))]
-impl Lot {
+impl<const WIDE: bool> Lot<WIDE> {
     /// A plus, and the digits up to 7: what an exponent may start with.
     #[inline(always)]
     fn of_exponents(self) -> u64 {
@@ -191,23 +203,87 @@ impl Lot {
     }
 }
 
-/// On x86-64, 16 bytes at a time, which all of them have.
+/// On x86-64, 32 bytes at a time with AVX2, else 16, which all of them have.
 #[cfg(target_arch = "x86_64")]
-impl Lot {
+impl<const WIDE: bool> Lot<WIDE> {
     #[inline(always)]
     fn new(bytes: &[u8; LOT], skip: usize) -> Self {
-        let (parts, _) = bytes.as_chunks::<16>();
+        // SAFETY: zeros are a vector. A lot has as many bytes as four of 16 or two of 32. All
+        // processors for x86-64 have SSE2, and one has AVX2 where `WIDE` is true.
+        let parts = unsafe {
+            let mut parts: Parts = std::mem::zeroed();
+            // No `map`, the closure of which would be left as a function.
+            if WIDE {
+                let from: *const __m256i = bytes.as_ptr().cast();
+                parts.wide = [_mm256_loadu_si256(from), _mm256_loadu_si256(from.add(1))];
+            } else {
+                let from: *const __m128i = bytes.as_ptr().cast();
+                parts.plain = [
+                    _mm_loadu_si128(from),
+                    _mm_loadu_si128(from.add(1)),
+                    _mm_loadu_si128(from.add(2)),
+                    _mm_loadu_si128(from.add(3)),
+                ];
+            }
+            parts
+        };
         Self {
-            // SAFETY: a part has as many bytes as a vector, and all processors for x86-64
-            // have SSE2.
-            parts: [0, 1, 2, 3].map(|at| unsafe { _mm_loadu_si128(parts[at].as_ptr().cast()) }),
+            parts,
             last: bytes[LOT - 1],
             skip,
+            half: LOT / 2,
+        }
+    }
+
+    /// All of `bytes`, which are [`LEAST`] to [`LOT`], and zeros after them. The second
+    /// half has the last ones, some of which the first one may have too.
+    #[inline(always)]
+    fn short(bytes: &[u8]) -> Self {
+        assert!(WIDE && (LEAST..=LOT).contains(&bytes.len()));
+        let from = bytes.as_ptr();
+        // SAFETY: zeros are a vector, there are as many bytes as are read, and the processor
+        // has AVX2.
+        let (parts, half) = unsafe {
+            let mut parts: Parts = std::mem::zeroed();
+            let half = if bytes.len() < LOT / 2 {
+                let half = bytes.len() - 16;
+                parts.wide = [
+                    _mm256_zextsi128_si256(_mm_loadu_si128(from.cast())),
+                    _mm256_zextsi128_si256(_mm_loadu_si128(from.add(half).cast())),
+                ];
+                half
+            } else {
+                let half = bytes.len() - LOT / 2;
+                parts.wide = [
+                    _mm256_loadu_si256(from.cast()),
+                    _mm256_loadu_si256(from.add(half).cast()),
+                ];
+                half
+            };
+            (parts, half)
+        };
+        Self {
+            parts,
+            // No other one is after it.
+            last: 0,
+            skip: 0,
+            half,
         }
     }
 
     #[inline(always)]
     fn equal(self, byte: u8) -> u64 {
+        if WIDE {
+            // SAFETY: as above.
+            return unsafe {
+                let byte = _mm256_set1_epi8(byte as i8);
+                let [first, second] = self.parts.wide;
+                self.join(
+                    _mm256_cmpeq_epi8(first, byte),
+                    _mm256_cmpeq_epi8(second, byte),
+                )
+            };
+        }
         // SAFETY: as above.
         self.bits(|part| unsafe { _mm_cmpeq_epi8(part, _mm_set1_epi8(byte as i8)) })
     }
@@ -216,6 +292,24 @@ impl Lot {
     #[inline(always)]
     fn below(self, first: u8, count: u8) -> u64 {
         // There is no comparison of numbers without a sign.
+        if WIDE {
+            // SAFETY: as above.
+            return unsafe {
+                let (least, most) = (
+                    _mm256_set1_epi8(first as i8),
+                    _mm256_set1_epi8(count as i8 - 1),
+                );
+                let [first, second] = self.parts.wide;
+                let (first, second) = (
+                    _mm256_sub_epi8(first, least),
+                    _mm256_sub_epi8(second, least),
+                );
+                self.join(
+                    _mm256_cmpeq_epi8(_mm256_min_epu8(first, most), first),
+                    _mm256_cmpeq_epi8(_mm256_min_epu8(second, most), second),
+                )
+            };
+        }
         // SAFETY: as above.
         self.bits(|part| unsafe {
             let part = _mm_sub_epi8(part, _mm_set1_epi8(first as i8));
@@ -226,6 +320,17 @@ impl Lot {
     /// Those that are `byte` but for the bits `but`.
     #[inline(always)]
     fn equal_but(self, but: u8, byte: u8) -> u64 {
+        if WIDE {
+            // SAFETY: as above.
+            return unsafe {
+                let (but, byte) = (_mm256_set1_epi8(but as i8), _mm256_set1_epi8(byte as i8));
+                let [first, second] = self.parts.wide;
+                self.join(
+                    _mm256_cmpeq_epi8(_mm256_andnot_si256(but, first), byte),
+                    _mm256_cmpeq_epi8(_mm256_andnot_si256(but, second), byte),
+                )
+            };
+        }
         // SAFETY: as above.
         self.bits(|part| unsafe {
             let part = _mm_andnot_si128(_mm_set1_epi8(but as i8), part);
@@ -233,10 +338,21 @@ impl Lot {
         })
     }
 
+    /// The highest bit of each byte of both halves. With AVX2 there are no closures, some of
+    /// which would be left as functions.
+    #[inline(always)]
+    fn join(self, first: __m256i, second: __m256i) -> u64 {
+        // SAFETY: as above.
+        let (first, second) =
+            unsafe { (_mm256_movemask_epi8(first), _mm256_movemask_epi8(second)) };
+        (u64::from(second as u32) << self.half | u64::from(first as u32)) >> self.skip
+    }
+
     /// The highest bit of each byte that `look` returns.
     #[inline(always)]
     fn bits(self, look: impl Fn(__m128i) -> __m128i) -> u64 {
-        let bits = self.parts.iter().rev().fold(0, |bits, part| {
+        debug_assert!(!WIDE, "it has no such parts");
+        let bits = self.parts.plain.iter().rev().fold(0, |bits, part| {
             // SAFETY: as above.
             bits << 16 | u64::from(unsafe { _mm_movemask_epi8(look(*part)) } as u16)
         });
@@ -246,7 +362,7 @@ impl Lot {
 
 /// On all others.
 #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-impl Lot {
+impl<const WIDE: bool> Lot<WIDE> {
     #[inline(always)]
     fn new(bytes: &[u8; LOT], skip: usize) -> Self {
         Self {
@@ -286,13 +402,24 @@ struct Ends(bool);
 
 impl Ends {
     /// The first place after each run of `bits` that has one of `marks`, which are all
-    /// in runs, and up to one in each. A run may go on in the next lot.
+    /// in runs, and up to one in each. A run may go on in the next lot. Some of `bits` are
+    /// in it too: to be used for what has none of those.
     #[inline(always)]
     fn after(&mut self, bits: u64, marks: u64) -> u64 {
-        let (sum, is_over) = bits.overflowing_add(marks);
-        let (sum, goes_on) = sum.overflowing_add(self.0.into());
-        self.0 = is_over | goes_on;
-        sum & !bits
+        #[cfg(target_arch = "x86_64")]
+        {
+            // One instruction, which the compiler does not make of two additions.
+            let mut sum = 0;
+            self.0 = _addcarry_u64(self.0.into(), bits, marks, &mut sum) != 0;
+            sum
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let (sum, is_over) = bits.overflowing_add(marks);
+            let (sum, goes_on) = sum.overflowing_add(self.0.into());
+            self.0 = is_over | goes_on;
+            sum
+        }
     }
 }
 
@@ -301,15 +428,14 @@ impl Ends {
 /// but for one that touches the flags before it. `has_exponent` tells whether there may
 /// be an exponent.
 #[inline(always)]
-pub(super) fn has_wide_numbers(data: Data<'_>, has_exponent: bool) -> bool {
+pub(super) fn has_wide_numbers<const WIDE: bool>(data: Data<'_>, has_exponent: bool) -> bool {
     match has_exponent {
-        true => any_lot(data, Wide::<true>::new(data.bytes)),
-        false => any_lot(data, Wide::<false>::new(data.bytes)),
+        true => any_lot::<WIDE>(data, Wide::<true>::new(data.bytes)),
+        false => any_lot::<WIDE>(data, Wide::<false>::new(data.bytes)),
     }
 }
 
-/// Looks for the numbers of [`has_wide_numbers`]. No closure, which would be left as a
-/// function of its own, with all this in memory.
+/// Looks for the numbers of [`has_wide_numbers`].
 #[derive(Default)]
 struct Wide<'a, const HAS_EXPONENT: bool> {
     data: &'a [u8],
@@ -355,9 +481,9 @@ impl<'a, const HAS_EXPONENT: bool> Wide<'a, HAS_EXPONENT> {
     }
 }
 
-impl<const HAS_EXPONENT: bool> Look for Wide<'_, HAS_EXPONENT> {
+impl<const WIDE: bool, const HAS_EXPONENT: bool> Look<WIDE> for Wide<'_, HAS_EXPONENT> {
     #[inline(always)]
-    fn look(&mut self, lot: Lot, at: usize) -> bool {
+    fn look(&mut self, lot: Lot<WIDE>, at: usize) -> bool {
         let (digits, points) = (lot.digits(), lot.equal(b'.'));
         let number = digits | points;
         // If the ninth is a digit too, it is 1e8 or more.
@@ -412,11 +538,11 @@ impl<const HAS_EXPONENT: bool> Look for Wide<'_, HAS_EXPONENT> {
 /// moves in the largest document lead to less than 3e16. Entities may add up to four times
 /// as much, which takes nearly a third more curves.
 #[inline(always)]
-pub(super) fn has_even_arcs(data: Data<'_>, exponents: Powers) -> bool {
+pub(super) fn has_even_arcs<const WIDE: bool>(data: Data<'_>, exponents: Powers) -> bool {
     match exponents {
-        Powers::None => !any_lot(data, Uneven::<false, false>::new(data)),
-        Powers::Negative => !any_lot(data, Uneven::<true, false>::new(data)),
-        Powers::Any => !any_lot(data, Uneven::<true, true>::new(data)),
+        Powers::None => !any_lot::<WIDE>(data, Uneven::<false, false>::new(data)),
+        Powers::Negative => !any_lot::<WIDE>(data, Uneven::<true, false>::new(data)),
+        Powers::Any => !any_lot::<WIDE>(data, Uneven::<true, true>::new(data)),
     }
 }
 
@@ -429,6 +555,11 @@ pub(super) enum Powers {
 }
 
 /// Looks for what makes [`has_even_arcs`] false.
+///
+/// On x86-64 the compiler keeps vectors of 32 bytes next to it, in each lot. Where the
+/// stack is not aligned for them, one may be in two lines of the cache, which takes twice
+/// as long as all else.
+#[cfg_attr(target_arch = "x86_64", repr(align(32)))]
 struct Uneven<'a, const HAS_EXPONENT: bool, const HAS_POWER: bool> {
     data: Data<'a>,
     /// What the lot before has, as in [`Wide`].
@@ -595,9 +726,11 @@ impl<'a, const HAS_EXPONENT: bool, const HAS_POWER: bool> Uneven<'a, HAS_EXPONEN
     }
 }
 
-impl<const HAS_EXPONENT: bool, const HAS_POWER: bool> Look for Uneven<'_, HAS_EXPONENT, HAS_POWER> {
+impl<const WIDE: bool, const HAS_EXPONENT: bool, const HAS_POWER: bool> Look<WIDE>
+    for Uneven<'_, HAS_EXPONENT, HAS_POWER>
+{
     #[inline(always)]
-    fn look(&mut self, lot: Lot, at: usize) -> bool {
+    fn look(&mut self, lot: Lot<WIDE>, at: usize) -> bool {
         let (digits, points) = (lot.digits(), lot.equal(b'.'));
         let number = digits | points;
         let before = after(number, self.digits | self.points, 1);
@@ -677,101 +810,200 @@ struct Exponents {
     powers: u64,
     signs: u64,
     zeros: u64,
-    /// The digit after the zero.
-    seconds: u64,
-    /// The first digit, if it is no zero.
-    others: u64,
+    /// The digit after the zero, and the first one if it is no zero.
+    lasts: u64,
 }
 
 impl Exponents {
     /// The first digits of the exponents, and what is in one that is not up to 7.
     #[inline(always)]
-    fn look(&mut self, lot: Lot, digits: u64, all_zeros: u64, powers: u64) -> (u64, u64) {
+    fn look<const WIDE: bool>(
+        &mut self,
+        lot: Lot<WIDE>,
+        digits: u64,
+        all_zeros: u64,
+        powers: u64,
+    ) -> (u64, u64) {
         let known = lot.of_exponents();
         let next = after(powers, self.powers, 1);
         let signs = next & known & !digits;
         let firsts = (next & !signs) | after(signs, self.signs, 1);
         let zeros = firsts & all_zeros;
         let seconds = after(zeros, self.zeros, 1) & digits;
-        let others = firsts & !zeros;
+        let lasts = seconds | (firsts & !zeros);
         let mut found = (firsts | seconds) & !(known & digits);
-        found |= (after(seconds, self.seconds, 1) | after(others, self.others, 1)) & digits;
+        found |= after(lasts, self.lasts, 1) & digits;
         *self = Self {
             powers,
             signs,
             zeros,
-            seconds,
-            others,
+            lasts,
         };
         (firsts & digits, found)
     }
 }
 
+/// What letters path data has.
+#[cfg(target_arch = "x86_64")]
+pub(super) struct Letters {
+    pub(super) has_arc: bool,
+    /// Data that ends in one ends in no number, and so in no arc: it may be told as either.
+    pub(super) powers: Powers,
+    /// Whether the first exponent of a lot has a plus.
+    pub(super) has_plus: bool,
+    /// What the lot before has.
+    before: u64,
+}
+
+#[cfg(target_arch = "x86_64")]
+impl Letters {
+    #[inline(always)]
+    pub(super) fn of<const WIDE: bool>(data: Data<'_>) -> Self {
+        let mut this = Self {
+            has_arc: false,
+            powers: Powers::None,
+            has_plus: false,
+            before: 0,
+        };
+        any_lot::<WIDE>(data, &mut this);
+        this
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+impl<const WIDE: bool> Look<WIDE> for &mut Letters {
+    #[inline(always)]
+    fn look(&mut self, lot: Lot<WIDE>, _: usize) -> bool {
+        self.has_arc |= lot.equal_but(0x20, b'A') != 0;
+        let powers = lot.equal_but(0x20, b'E');
+        if powers | self.before != 0 {
+            let next = after(powers, self.before, 1);
+            if next & !lot.equal(b'-') != 0 {
+                self.powers = Powers::Any;
+            } else if self.powers == Powers::None {
+                self.powers = Powers::Negative;
+            }
+            self.has_plus |= next.isolate_lowest_one() & lot.equal(b'+') != 0;
+            self.before = powers;
+        }
+        false
+    }
+}
+
 /// Whether a number has five digits before the point.
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 #[inline(always)]
-pub(super) fn has_five_digits(data: Data<'_>) -> bool {
-    let (mut one, mut two, mut five, mut points) = (0, 0, 0, 0);
-    any_lot(data, |lot: Lot| {
-        let digits = lot.digits();
-        let pairs = digits & after(digits, one, 1);
+pub(super) fn has_five_digits<const WIDE: bool>(data: Data<'_>) -> bool {
+    any_lot::<WIDE>(data, FiveDigits::default())
+}
+
+/// What the lot before has: digits, two and five in a row, and points.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[derive(Default)]
+struct FiveDigits {
+    digits: u64,
+    pairs: u64,
+    fives: u64,
+    points: u64,
+}
+
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+impl FiveDigits {
+    /// Where the fifth digit of a number is, and the points.
+    #[inline(always)]
+    fn next<const WIDE: bool>(&mut self, lot: Lot<WIDE>, digits: u64) -> (u64, u64) {
+        let pairs = digits & after(digits, self.digits, 1);
         // Two pairs, and one more.
-        let fives = pairs & after(pairs, two, 2) & after(digits, one, 4);
+        let fives = pairs & after(pairs, self.pairs, 2) & after(digits, self.digits, 4);
         // The first five of a number, which are not after a point.
-        let first = fives & !after(fives, five, 1);
-        let here = lot.equal(b'.');
-        let has_five = first & !after(here, points, 5) != 0;
-        (one, two, five, points) = (digits, pairs, fives, here);
-        has_five
-    })
+        let first = fives & !after(fives, self.fives, 1);
+        let points = lot.equal(b'.');
+        let found = first & !after(points, self.points, 5);
+        (self.digits, self.pairs, self.fives) = (digits, pairs, fives);
+        (found, points)
+    }
+}
+
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+impl<const WIDE: bool> Look<WIDE> for FiveDigits {
+    #[inline(always)]
+    fn look(&mut self, lot: Lot<WIDE>, _: usize) -> bool {
+        let (found, points) = self.next(lot, lot.digits());
+        self.points = points;
+        found != 0
+    }
 }
 
 /// Whether a number has eight digits before the point, or a zero after it.
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 #[inline(always)]
-pub(super) fn has_eight_digits_or_zero(data: Data<'_>) -> bool {
-    let (mut one, mut two, mut four, mut eight, mut points) = (0, 0, 0, 0, 0);
-    any_lot(data, |lot: Lot| {
+pub(super) fn has_eight_digits_or_zero<const WIDE: bool>(data: Data<'_>) -> bool {
+    any_lot::<WIDE>(data, EightDigitsOrZero::default())
+}
+
+/// What the lot before has: digits, two, four and eight in a row, and points.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[derive(Default)]
+struct EightDigitsOrZero {
+    digits: u64,
+    pairs: u64,
+    fours: u64,
+    eights: u64,
+    points: u64,
+}
+
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+impl<const WIDE: bool> Look<WIDE> for EightDigitsOrZero {
+    #[inline(always)]
+    fn look(&mut self, lot: Lot<WIDE>, _: usize) -> bool {
         let digits = lot.digits();
-        let pairs = digits & after(digits, one, 1);
-        let fours = pairs & after(pairs, two, 2);
-        let eights = fours & after(fours, four, 4);
-        let first = eights & !after(eights, eight, 1);
-        let here = lot.equal(b'.');
-        let has_eight = first & !after(here, points, 8) != 0;
-        let after_point = after(here, points, 1);
+        let pairs = digits & after(digits, self.digits, 1);
+        let fours = pairs & after(pairs, self.pairs, 2);
+        let eights = fours & after(fours, self.fours, 4);
+        let first = eights & !after(eights, self.eights, 1);
+        let points = lot.equal(b'.');
+        let has_eight = first & !after(points, self.points, 8) != 0;
+        let after_point = after(points, self.points, 1);
         let has_zero = after_point != 0 && after_point & lot.equal(b'0') != 0;
-        (one, two, four, eight, points) = (digits, pairs, fours, eights, here);
+        (self.digits, self.pairs, self.fours) = (digits, pairs, fours);
+        (self.eights, self.points) = (eights, points);
         has_eight | has_zero
-    })
+    }
 }
 
 /// Whether a number has five digits before the point, a zero after it, or an exponent
 /// that is not a single digit up to 3.
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 #[inline(always)]
-pub(super) fn has_five_digits_or_other_power(data: Data<'_>) -> bool {
-    let (mut one, mut two, mut five, mut points) = (0, 0, 0, 0);
-    let (mut power, mut small) = (0, 0);
+pub(super) fn has_five_digits_or_other_power<const WIDE: bool>(data: Data<'_>) -> bool {
     // An exponent at the very end counts, as nothing tells that it ends there.
     let mut end = data.bytes.iter().rev().take(2);
-    end.any(|byte| byte | 0x20 == b'e')
-        || any_lot(data, |lot: Lot| {
-            let digits = lot.digits();
-            let pairs = digits & after(digits, one, 1);
-            let fives = pairs & after(pairs, two, 2) & after(digits, one, 4);
-            let first = fives & !after(fives, five, 1);
-            let here = lot.equal(b'.');
-            let has_five = first & !after(here, points, 5) != 0;
-            let after_point = after(here, points, 1);
-            let has_zero = after_point != 0 && after_point & lot.equal(b'0') != 0;
-            // An `e` in any case, and a digit up to 3.
-            let powers = lot.equal_but(0x20, b'E');
-            let smalls = lot.equal_but(0x03, b'0');
-            let is_short = after(smalls, small, 1) & !digits;
-            let has_other = after(powers, power, 2) & !is_short != 0;
-            (one, two, five, points) = (digits, pairs, fives, here);
-            (power, small) = (powers, smalls);
-            has_five | has_zero | has_other
-        })
+    end.any(|byte| byte | 0x20 == b'e') || any_lot::<WIDE>(data, FiveDigitsOrOtherPower::default())
+}
+
+/// What the lot before has: besides digits, each `e` in any case and the digits up to 3.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[derive(Default)]
+struct FiveDigitsOrOtherPower {
+    five: FiveDigits,
+    powers: u64,
+    smalls: u64,
+}
+
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+impl<const WIDE: bool> Look<WIDE> for FiveDigitsOrOtherPower {
+    #[inline(always)]
+    fn look(&mut self, lot: Lot<WIDE>, _: usize) -> bool {
+        let digits = lot.digits();
+        let (found, points) = self.five.next(lot, digits);
+        let after_point = after(points, self.five.points, 1);
+        let has_zero = after_point != 0 && after_point & lot.equal(b'0') != 0;
+        let powers = lot.equal_but(0x20, b'E');
+        let smalls = lot.equal_but(0x03, b'0');
+        let is_short = after(smalls, self.smalls, 1) & !digits;
+        let has_other = after(powers, self.powers, 2) & !is_short != 0;
+        self.five.points = points;
+        (self.powers, self.smalls) = (powers, smalls);
+        (found != 0) | has_zero | has_other
+    }
 }

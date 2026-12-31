@@ -45,24 +45,34 @@ use crate::geometry::{DevicePixels, Points, Size};
 
 /// Makes a function `$name` that calls `$inner` with what the processor has: of
 /// x86-64 only 16 bytes at a time are certain, and nearly all have 32, which takes
-/// half as many instructions or fewer. `$inner` has to be inlined, with all in it
-/// that goes through many bytes.
+/// half as many instructions or fewer. Those have the two for single bits too. `$inner`
+/// has to be inlined, with all in it that goes through many bytes. With `::<WIDE>` it is
+/// told whether the processor has them.
 macro_rules! with_avx2 {
     ($name:ident, $inner:ident($($arg:ident: $type:ty),*) -> $result:ty) => {
+        with_avx2!($name, $inner, $inner, ($($arg: $type),*) -> $result);
+    };
+    ($name:ident, $inner:ident::<WIDE>($($arg:ident: $type:ty),*) -> $result:ty) => {
+        with_avx2!($name, $inner::<true>, $inner::<false>, ($($arg: $type),*) -> $result);
+    };
+    ($name:ident, $wide:expr, $plain:expr, ($($arg:ident: $type:ty),*) -> $result:ty) => {
         #[inline(always)]
         fn $name($($arg: $type),*) -> $result {
             #[cfg(target_arch = "x86_64")]
-            #[target_feature(enable = "avx2")]
+            #[target_feature(enable = "avx2,bmi1,popcnt")]
             fn wide($($arg: $type),*) -> $result {
-                $inner($($arg),*)
+                $wide($($arg),*)
             }
 
             #[cfg(target_arch = "x86_64")]
-            if is_x86_feature_detected!("avx2") {
-                // SAFETY: the processor has it.
+            if is_x86_feature_detected!("avx2")
+                && is_x86_feature_detected!("bmi1")
+                && is_x86_feature_detected!("popcnt")
+            {
+                // SAFETY: the processor has them.
                 return unsafe { wide($($arg),*) };
             }
-            $inner($($arg),*)
+            $plain($($arg),*)
         }
     };
 }

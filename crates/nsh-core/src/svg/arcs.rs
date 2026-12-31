@@ -123,7 +123,7 @@ macro_rules! scan {
     }};
 }
 
-with_avx2!(look_at_most, look_at(bytes: &[u8]) -> bool);
+with_avx2!(look_at_most, look_at::<WIDE>(bytes: &[u8]) -> bool);
 
 /// What the arcs of a document tell of their radii: those in the data of a path,
 /// and of a circle, an ellipse or a rectangle with round corners.
@@ -271,7 +271,11 @@ fn is_brief_without_arc(data: &[u8]) -> bool {
 /// See [`may_be_large`]. All that goes through the data is inlined here, for the
 /// compiler to use what the processor has.
 #[inline(always)]
-fn look_at(bytes: &[u8]) -> bool {
+fn look_at<const WIDE: bool>(bytes: &[u8]) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if WIDE && (lots::LEAST..=SEARCHED).contains(&bytes.len()) {
+        return look_at_brief(bytes);
+    }
     let mut padded = [0; PADDED];
     let data = Data::new(bytes, &mut padded);
     let has_exponent = if bytes.len() > SEARCHED {
@@ -294,8 +298,8 @@ fn look_at(bytes: &[u8]) -> bool {
     };
     if data.padded.is_some() && !has_exponent {
         // The same as below for short data, of which most is told by one look.
-        return has_eight_digits_or_zero(data)
-            && has_five_digits(data)
+        return has_eight_digits_or_zero::<WIDE>(data)
+            && has_five_digits::<WIDE>(data)
             && look_closer(data, false, None);
     }
     // Some programs write a plus in all of them, which the looks below take for one that
@@ -304,7 +308,7 @@ fn look_at(bytes: &[u8]) -> bool {
         return look_closer(data, true, Some(f64::INFINITY));
     }
     let has_power = has_exponent && has_power(data);
-    if !has_power && !has_five_digits(data) {
+    if !has_power && !has_five_digits::<WIDE>(data) {
         // A negative one makes a small number.
         return bytes.len() > MANY_SHORT
             && adds_up(data)
@@ -313,8 +317,8 @@ fn look_at(bytes: &[u8]) -> bool {
     }
     // An exponent of up to 3 is no more than three more digits.
     let is_plain = match has_power {
-        true => !has_five_digits_or_other_power(data),
-        false => !(has_exponent || has_eight_digits_or_zero(data)),
+        true => !has_five_digits_or_other_power::<WIDE>(data),
+        false => !(has_exponent || has_eight_digits_or_zero::<WIDE>(data)),
     };
     if is_plain {
         return bytes.len() > MANY_LONG && adds_up(data) && !has_small_arcs(data, Some(1e7));
@@ -322,9 +326,53 @@ fn look_at(bytes: &[u8]) -> bool {
     look_closer(data, has_exponent, has_power.then_some(f64::INFINITY))
 }
 
+/// The same for data of few bytes with AVX2, by lots and without a copy: to read one that
+/// was just written takes longer than all else here.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn look_at_brief(bytes: &[u8]) -> bool {
+    /// See [`look_closer`]. Some of it needs the copy.
+    #[inline(never)]
+    #[target_feature(enable = "avx2,bmi1,popcnt")]
+    fn look_wide(bytes: &[u8], has_exponent: bool, longest: Option<f64>) -> bool {
+        may_have_large_arc::<true>(Data::new(bytes, &mut [0; PADDED]), has_exponent, longest)
+    }
+
+    let look = |has_exponent, longest| {
+        // SAFETY: the processor has them, or `look_at` were not here.
+        unsafe { look_wide(bytes, has_exponent, longest) }
+    };
+
+    let data = Data {
+        bytes,
+        padded: None,
+    };
+    let letters = lots::Letters::of::<true>(data);
+    if !letters.has_arc {
+        return false;
+    }
+    match letters.powers {
+        Powers::None => {
+            has_eight_digits_or_zero::<true>(data)
+                && has_five_digits::<true>(data)
+                && look(false, None)
+        }
+        Powers::Negative => has_five_digits::<true>(data) && look(true, None),
+        Powers::Any => {
+            // Some programs write a plus in all of them.
+            (letters.has_plus || has_five_digits_or_other_power::<true>(data))
+                && look(true, Some(f64::INFINITY))
+        }
+    }
+}
+
 with_avx2!(
     may_have_large_arc_most,
-    may_have_large_arc(data: Data<'_>, has_exponent: bool, longest: Option<f64>) -> bool
+    may_have_large_arc::<WIDE>(
+        data: Data<'_>,
+        has_exponent: bool,
+        longest: Option<f64>
+    ) -> bool
 );
 
 /// A function of its own, for the rest to be small: little data gets here.
@@ -341,16 +389,20 @@ fn look_closer(data: Data<'_>, has_exponent: bool, longest: Option<f64>) -> bool
 /// of [`MANY_LONG`] bytes to less than 1e19, of which it takes 1,100. Data with more is
 /// looked at again.
 #[inline(always)]
-fn may_have_large_arc(data: Data<'_>, has_exponent: bool, longest: Option<f64>) -> bool {
+fn may_have_large_arc<const WIDE: bool>(
+    data: Data<'_>,
+    has_exponent: bool,
+    longest: Option<f64>,
+) -> bool {
     let is_wide = match has_exponent {
-        true => lots::has_wide_numbers(data, true),
-        false => lots::has_wide_numbers(data, false),
+        true => lots::has_wide_numbers::<WIDE>(data, true),
+        false => lots::has_wide_numbers::<WIDE>(data, false),
     };
     if is_wide {
         let are_even = match (has_exponent, longest) {
-            (false, _) => lots::has_even_arcs(data, Powers::None),
-            (true, None) => lots::has_even_arcs(data, Powers::Negative),
-            (true, Some(_)) => lots::has_even_arcs(data, Powers::Any),
+            (false, _) => lots::has_even_arcs::<WIDE>(data, Powers::None),
+            (true, None) => lots::has_even_arcs::<WIDE>(data, Powers::Negative),
+            (true, Some(_)) => lots::has_even_arcs::<WIDE>(data, Powers::Any),
         };
         return !are_even && !has_small_arcs(data, longest);
     }
@@ -441,15 +493,15 @@ fn has_distance(data: Data<'_>) -> bool {
 
 /// Whether a number has five digits before the point.
 #[inline(always)]
-fn has_five_digits(data: Data<'_>) -> bool {
-    #[cfg(target_arch = "aarch64")]
-    return lots::has_five_digits(data);
-    #[cfg(not(target_arch = "aarch64"))]
+fn has_five_digits<const WIDE: bool>(data: Data<'_>) -> bool {
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    if WIDE || cfg!(target_arch = "aarch64") {
+        return lots::has_five_digits::<WIDE>(data);
+    }
     has_five_digits_anywhere(data)
 }
 
 /// The same for all processors.
-#[cfg(any(test, not(target_arch = "aarch64")))]
 #[inline(always)]
 fn has_five_digits_anywhere(data: Data<'_>) -> bool {
     has_digits::<6, { 4 * LOT + 5 }, { LOT + 5 }>(data)
@@ -470,15 +522,15 @@ fn has_digits<const PLACES: usize, const LONG: usize, const SHORT: usize>(data: 
 
 /// Whether a number has eight digits before the point, or [`has_zero`] is true.
 #[inline(always)]
-fn has_eight_digits_or_zero(data: Data<'_>) -> bool {
-    #[cfg(target_arch = "aarch64")]
-    return lots::has_eight_digits_or_zero(data);
-    #[cfg(not(target_arch = "aarch64"))]
+fn has_eight_digits_or_zero<const WIDE: bool>(data: Data<'_>) -> bool {
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    if WIDE || cfg!(target_arch = "aarch64") {
+        return lots::has_eight_digits_or_zero::<WIDE>(data);
+    }
     has_eight_digits_or_zero_anywhere(data)
 }
 
 /// The same for all processors.
-#[cfg(any(test, not(target_arch = "aarch64")))]
 #[inline(always)]
 fn has_eight_digits_or_zero_anywhere(data: Data<'_>) -> bool {
     #[inline(always)]
@@ -496,15 +548,15 @@ fn has_eight_digits_or_zero_anywhere(data: Data<'_>) -> bool {
 /// Whether a number has five digits before the point, or an exponent that is not a
 /// single digit up to 3, or [`has_zero`] is true.
 #[inline(always)]
-fn has_five_digits_or_other_power(data: Data<'_>) -> bool {
-    #[cfg(target_arch = "aarch64")]
-    return lots::has_five_digits_or_other_power(data);
-    #[cfg(not(target_arch = "aarch64"))]
+fn has_five_digits_or_other_power<const WIDE: bool>(data: Data<'_>) -> bool {
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    if WIDE || cfg!(target_arch = "aarch64") {
+        return lots::has_five_digits_or_other_power::<WIDE>(data);
+    }
     has_five_digits_or_other_power_anywhere(data)
 }
 
 /// The same for all processors.
-#[cfg(any(test, not(target_arch = "aarch64")))]
 #[inline(always)]
 fn has_five_digits_or_other_power_anywhere(data: Data<'_>) -> bool {
     #[inline(always)]
@@ -1261,6 +1313,34 @@ mod tests {
         look(Data::new(bytes.as_ref(), &mut [0; PADDED]))
     }
 
+    /// [`look`] with `$name::<false>`, and with `$name::<true>` where the processor has what
+    /// that takes. Both have to tell the same, with the copy of short data and without it.
+    macro_rules! look_both {
+        ($bytes:expr, $($name:ident)::+ $(, $arg:expr)*) => {{
+            let bytes: &[u8] = $bytes.as_ref();
+            let told = look(bytes, |data| $($name)::+::<false>(data $(, $arg)*));
+            #[cfg(target_arch = "x86_64")]
+            if has_wide() {
+                let wide = look(bytes, |data| $($name)::+::<true>(data $(, $arg)*));
+                assert_eq!(wide, told, "{:?}", str::from_utf8(bytes));
+                if bytes.len() >= lots::LEAST {
+                    let data = Data { bytes, padded: None };
+                    let wide = $($name)::+::<true>(data $(, $arg)*);
+                    assert_eq!(wide, told, "{:?}", str::from_utf8(bytes));
+                }
+            }
+            told
+        }};
+    }
+
+    /// As [`with_avx2`] asks.
+    #[cfg(target_arch = "x86_64")]
+    fn has_wide() -> bool {
+        is_x86_feature_detected!("avx2")
+            && is_x86_feature_detected!("bmi1")
+            && is_x86_feature_detected!("popcnt")
+    }
+
     /// No byte can be left out of these: one number needs four of them to be large, and
     /// all others have one, after a space where the one before would go on.
     #[test]
@@ -1291,9 +1371,51 @@ mod tests {
                             "h1".repeat(length),
                             " ".repeat(after)
                         );
-                        let is_large = look_at(data.as_bytes());
+                        let is_large = look_at::<false>(data.as_bytes());
                         assert_eq!(is_large, look_at_most(data.as_bytes()), "{data}");
                         assert_eq!(is_large, may_be_large(&data), "{data}");
+                        found[usize::from(is_large)] += 1;
+                    }
+                }
+            }
+        }
+        assert!(found.iter().all(|found| *found > 100), "{found:?}");
+    }
+
+    /// The same for data of each length that is looked at without a copy, with an exponent
+    /// at each place.
+    #[test]
+    fn svg_short_arcs_are_told_alike_by_all_processors() {
+        let mut found = [0; 2];
+        for end in [
+            "1",
+            "1e9",
+            "1e-9",
+            "1e+1",
+            "1e+20",
+            "1E3",
+            "123456789",
+            "1.05",
+            "1e",
+        ] {
+            for arc in [
+                "a9 9",
+                "A1 .5",
+                "a12345678 1",
+                "a1e-1 1",
+                "a1e+2 1",
+                "a1e8 1",
+                "l",
+            ] {
+                for before in 0..150 {
+                    for after in [0, 1, 40] {
+                        let data = format!(
+                            "M0 0{}{arc} 0 0 1 9 {end}{}",
+                            "h".repeat(before),
+                            " ".repeat(after)
+                        );
+                        let is_large = look_at::<false>(data.as_bytes());
+                        assert_eq!(is_large, look_at_most(data.as_bytes()), "{data}");
                         found[usize::from(is_large)] += 1;
                     }
                 }
@@ -1533,16 +1655,16 @@ mod tests {
                         assert_eq!(look(&data, has_zero), is_zero, "{}", case());
                         let is_long = is_whole && count >= 8;
                         assert_eq!(look(&data, has_eight_digits), is_long, "{}", case());
-                        let found = look(&data, has_eight_digits_or_zero);
+                        let found = look_both!(&data, has_eight_digits_or_zero);
                         assert_eq!(found, is_long || is_zero, "{}", case());
                         let found = look(&data, has_eight_digits_or_zero_anywhere);
                         assert_eq!(found, is_long || is_zero, "{}", case());
-                        let found = look(&data, has_five_digits);
+                        let found = look_both!(&data, has_five_digits);
                         let is_five = is_whole && count >= 5;
                         assert_eq!(found, is_five, "{}", case());
                         let found = look(&data, has_five_digits_anywhere);
                         assert_eq!(found, is_five, "{}", case());
-                        let found = look(&data, has_five_digits_or_other_power);
+                        let found = look_both!(&data, has_five_digits_or_other_power);
                         assert_eq!(found, is_five || is_zero, "{}", case());
                         let found = look(&data, has_five_digits_or_other_power_anywhere);
                         assert_eq!(found, is_five || is_zero, "{}", case());
@@ -1673,7 +1795,7 @@ mod tests {
             for length in (0..150).chain([190, 191, 192, 255, 256, 257, 320, 1000]) {
                 for after in [0, 1, 6, 7, 8, 9, 55, 56, 57, 63, 64, 65, 300] {
                     let data = format!("{}M{number}{}", "a".repeat(length), " ".repeat(after));
-                    let found = look(&data, has_eight_digits_or_zero);
+                    let found = look_both!(&data, has_eight_digits_or_zero);
                     assert_eq!(found, is_found, "{data}");
                     let found = look(&data, has_eight_digits_or_zero_anywhere);
                     assert_eq!(found, is_found, "{data}");
@@ -1725,10 +1847,10 @@ mod tests {
                 for after in [0, 1, 7, 8, 56, 57, 63, 64, 65] {
                     let data = format!("{}M{number}{}", "l".repeat(length), " ".repeat(after));
                     let has_exponent = number.contains(['e', 'E']);
-                    let found = look(&data, |data| lots::has_wide_numbers(data, true));
+                    let found = look_both!(&data, lots::has_wide_numbers, true);
                     assert_eq!(found, is_found, "{data}");
                     if !has_exponent {
-                        let found = look(&data, |data| lots::has_wide_numbers(data, false));
+                        let found = look_both!(&data, lots::has_wide_numbers, false);
                         assert_eq!(found, is_found, "{data}");
                     }
                 }
@@ -1785,7 +1907,7 @@ mod tests {
                 for after in [0, 1, 7, 8, 57, 64, 65] {
                     let data = format!("{}M{arc}z{}", "l".repeat(length), " ".repeat(after));
                     let has_exponent = arc.contains('e');
-                    let told = look(&data, |data| lots::has_even_arcs(data, Powers::Any));
+                    let told = look_both!(&data, lots::has_even_arcs, Powers::Any);
                     assert_eq!(told, is_even, "{data}");
                     let is_negative = arc.matches('e').eq(arc.matches("e-").map(|_| "e"));
                     let others = [
@@ -1793,7 +1915,7 @@ mod tests {
                         (is_negative, Powers::Negative),
                     ];
                     for (_, powers) in others.into_iter().filter(|(is_so, _)| *is_so) {
-                        let told = look(&data, |data| lots::has_even_arcs(data, powers));
+                        let told = look_both!(&data, lots::has_even_arcs, powers);
                         assert_eq!(told, is_even, "{powers:?} {data}");
                     }
                 }
@@ -1803,9 +1925,9 @@ mod tests {
         for (letter, is_even) in [("L", true), ("l", false)] {
             let far = format!("{letter}5 5").repeat(20_000);
             let data = format!("M5 5{far}A50 50 0 0 1 5 5");
-            assert!(look(&data, |data| lots::has_even_arcs(data, Powers::None)));
+            assert!(look_both!(&data, lots::has_even_arcs, Powers::None));
             let data = format!("M5 5{far}A50 30 0 0 1 5 5");
-            let told = look(&data, |data| lots::has_even_arcs(data, Powers::None));
+            let told = look_both!(&data, lots::has_even_arcs, Powers::None);
             assert_eq!(told, is_even, "{letter}");
         }
     }
@@ -1877,7 +1999,7 @@ mod tests {
                 }
             }
             let segments = || PathParser::from(data.as_str()).map_while(Result::ok);
-            if !look(&data, |data| lots::has_wide_numbers(data, true)) {
+            if !look_both!(&data, lots::has_wide_numbers, true) {
                 narrow += 1;
                 for segment in segments() {
                     if let PathSegment::EllipticalArc { rx, ry, x, y, .. } = segment {
@@ -1887,7 +2009,7 @@ mod tests {
                     }
                 }
             }
-            let is_even = look(&data, |data| lots::has_even_arcs(data, Powers::Any));
+            let is_even = look_both!(&data, lots::has_even_arcs, Powers::Any);
             even += usize::from(is_even && data.contains(['A', 'a']));
             if is_even || look(&data, |data| has_small_arcs(data, Some(f64::INFINITY))) {
                 small += 1;
@@ -1928,7 +2050,7 @@ mod tests {
                 let data = data.as_bytes();
                 assert_eq!(look(data, letters), (true, has_exponent), "{data:?}");
                 assert_eq!(look(data, has_power), has_one, "{data:?}");
-                let found = look(data, has_five_digits_or_other_power);
+                let found = look_both!(data, has_five_digits_or_other_power);
                 assert_eq!(found, has_other, "{data:?}");
                 let found = look(data, has_five_digits_or_other_power_anywhere);
                 assert_eq!(found, has_other, "{data:?}");
