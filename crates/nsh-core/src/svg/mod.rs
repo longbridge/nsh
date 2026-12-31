@@ -822,6 +822,9 @@ struct TextScan<'a, 'input> {
     visiting: Vec<u32>,
     /// The first of `visiting` a cycle ended at since the innermost one began.
     cut: usize,
+    /// Whether a cycle ended at a resource. What is known of an element can be
+    /// more than what is drawn of it in the cycle.
+    has_cycle: bool,
     /// How many resources are [`counted`](Resource::counted).
     counted: u32,
     visits: u32,
@@ -836,6 +839,7 @@ impl<'a, 'input> TextScan<'a, 'input> {
             has_middle: false,
             visiting: Vec::new(),
             cut: usize::MAX,
+            has_cycle: false,
             counted: 0,
             visits: 0,
             steps: 0,
@@ -862,10 +866,16 @@ impl<'a, 'input> TextScan<'a, 'input> {
             Ok(total) => total,
             // It may add up more than is drawn, which matters only here.
             Err(error) => {
-                let is_final = !self.references.unsure && !self.references.has_odd_references();
+                let is_final = !self.references.unsure
+                    && !self.has_cycle
+                    && !self.references.has_odd_references();
                 return is_final.then_some(Err(error));
             }
         };
+        // This may be told only after the cycle.
+        if self.has_cycle && !self.can_have_cycle() {
+            return None;
+        }
         let (count, inherits) = match styled {
             Styled::Drawn { count, inherits } => (count, inherits),
             _ => (0, false),
@@ -942,6 +952,13 @@ impl<'a, 'input> TextScan<'a, 'input> {
             return None;
         }
         is_little(added, made.saturating_add(added.made)).then_some(Ok(has_text))
+    }
+
+    /// Whether what is in a cycle of one resource may be counted by this walk. It is
+    /// converted for each reference, but a pattern or a marker counts here for the
+    /// element that names it, not for each that inherits it.
+    fn can_have_cycle(&self) -> bool {
+        !self.counts_resources && !self.references.may_inherit_resources()
     }
 
     /// What the rules of the stylesheets add at most if each is for all elements and
@@ -1209,9 +1226,16 @@ impl<'a, 'input> TextScan<'a, 'input> {
         // can be hundreds long.
         let (expansion, cut) = if self.visiting.contains(&target) {
             let first = self.visiting.iter().position(|&of| of == target);
-            // usvg ends a cycle elsewhere: it draws the copy in a mask of an
-            // element that has the mask.
-            self.references.unsure = true;
+            // The exact count ends a cycle at the same resource if there is no other
+            // in it: else it depends on which is first. It ends one at a copy
+            // elsewhere: usvg draws the copy in a mask of an element that has the
+            // mask.
+            let mut others = self.visiting.iter().skip(first.unwrap_or_default() + 1);
+            let is_same = matches!(how, Expanded::Content)
+                && !others.any(|&of| self.references.is_resource(of))
+                && self.can_have_cycle();
+            self.has_cycle |= is_same;
+            self.references.unsure |= !is_same;
             (Expansion::default(), first.unwrap_or_default())
         } else {
             let cuts = self.references.cuts();
@@ -1364,7 +1388,8 @@ impl<'a, 'input> TextScan<'a, 'input> {
         if depth > MAX_DEPTH || self.visits > layers::MAX_VISITS {
             return Err(Error::TooManyNodes);
         }
-        let element = self.element(node, tag);
+        let repeats = !self.visiting.is_empty();
+        let element = self.references.leaf(node, tag, repeats);
         if !element.values.range().is_empty() {
             let mut own = Expansion::of(element.vertices);
             let target = own.marker_target();
@@ -1372,14 +1397,12 @@ impl<'a, 'input> TextScan<'a, 'input> {
             out.add(own)?;
             return Ok(true);
         }
+        // What it is added to checks the limit of the nodes: each visit adds one.
         out.nodes += 1;
         out.again = out.again.saturating_add(1);
         out.made = out.made.saturating_add(1);
         out.shapes += u32::from(element.vertices > 0);
         out.vertices += u64::from(element.vertices);
-        if out.nodes > layers::MAX_VISITS {
-            return Err(Error::TooManyNodes);
-        }
         Ok(true)
     }
 

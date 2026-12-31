@@ -1020,6 +1020,37 @@ fn svg_a_clip_path_in_a_cycle_is_counted_once() {
 }
 
 #[test]
+fn svg_a_cycle_that_ends_at_a_resource_needs_no_exact_count() {
+    let paths = r#"<path d="M0 0h9v9z"/>"#.repeat(30);
+    let count = |body: &str| {
+        let runs = exact::RUNS.get();
+        let result = check(&format!("{OPEN}{body}</svg>"));
+        (result, exact::RUNS.get() - runs)
+    };
+    let uses = r##"<use href="#g"/>"##.repeat(12);
+    let clip =
+        format!(r##"<clipPath id="c">{uses}</clipPath><g id="g" clip-path="url(#c)">{paths}</g>"##);
+    assert_eq!(count(&clip), (Ok(false), 0));
+    // usvg draws the copy in the other mask again.
+    let masks = format!(
+        r##"<mask id="m"><use href="#g"/></mask><mask id="n"><use href="#g"/></mask><g id="g"><g mask="url(#m)">{paths}</g><g mask="url(#n)">{paths}</g></g>"##
+    );
+    assert_eq!(count(&masks), (Ok(false), 1));
+    // With two resources in the cycle, the first one is counted once and the other
+    // for each reference.
+    let text = "a".repeat(super::MAX_TEXT_CHARS / 2 + 1);
+    let two = format!(
+        r##"<mask id="m" maskUnits="userSpaceOnUse"><text>{text}</text><g clip-path="url(#c)"/></mask><clipPath id="c"><g mask="url(#m)"/></clipPath><g mask="url(#m)" clip-path="url(#c)"/>"##
+    );
+    assert_eq!(count(&two), (Err(Error::TooMuchText), 1));
+    // Too much text in the cycle is still refused.
+    let much = format!(
+        r##"<clipPath id="c"><use href="#g"/></clipPath><g id="g" clip-path="url(#c)"><text>{text}</text></g>"##
+    );
+    assert_eq!(count(&much).0, Err(Error::TooMuchText));
+}
+
+#[test]
 fn svg_safety_text_in_clip_paths_is_bounded() {
     // An objectBoundingBox clip path is converted for every element that
     // references it, so 100 references lay out the text 100 times.

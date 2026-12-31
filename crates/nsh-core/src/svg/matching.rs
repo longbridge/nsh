@@ -678,19 +678,23 @@ fn is_small<'a>(
     let is_long = sets.len() as u64 > sheets.elements / 8;
     let classes = is_long.then(|| sheets.class_bits(doc));
     let mut has_names = false;
-    // Many in a row may be for the same.
-    for same in sets.chunk_by(|(name, _), (next, _)| is_same(name, next)) {
-        let mut set = Set::default();
-        for (_, one) in same {
-            set.add(*one);
-        }
-        let name = same[0].0;
+    let mut rest = &sets[..];
+    while let Some(&(name, _)) = rest.first() {
         if let Some(("class", class)) = name
             && classes.is_some_and(|classes| classes & class_bit(class.as_bytes()) == 0)
         {
             has_names = true;
+            rest = &rest[1..];
             continue;
         }
+        // Many in a row may be for the same.
+        let is_other = |(next, _): &(_, _)| !is_same(&name, next);
+        let same = rest.iter().position(is_other).unwrap_or(rest.len());
+        let mut set = Set::default();
+        for (_, one) in &rest[..same] {
+            set.add(*one);
+        }
+        rest = &rest[same..];
         match name.filter(|(attribute, _)| rules.asks(attribute)) {
             Some(name) => rules.names.entry(name).or_default().add(set),
             None => rules.all.add(set),
@@ -743,9 +747,14 @@ pub(super) fn class_bit(name: &[u8]) -> u64 {
 /// The [`class_bit`] of each class that an element has.
 fn class_bits(doc: &Document<'_>) -> u64 {
     let mut bits = 0;
-    for node in doc.descendants().filter(Node::is_element) {
+    let mut last = "";
+    for node in doc.descendants() {
         for attribute in node.attributes().filter(|it| it.name() == "class") {
             let value = attribute.value();
+            // Many in a row often have the same.
+            if std::mem::replace(&mut last, value) == value {
+                continue;
+            }
             // Only a space is between two, but not all that reads them knows that.
             for class in value.split(' ').chain(value.split_ascii_whitespace()) {
                 bits |= class_bit(class.as_bytes());
