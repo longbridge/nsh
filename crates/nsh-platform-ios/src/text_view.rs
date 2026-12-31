@@ -5,8 +5,8 @@ use nsh_core::{
     transition::{Recolor, TextColor},
 };
 use nsh_platform_apple::core_text::{
-    RunUnderline, decoration_key, is_attachment_run, line_underlines, run_visual_span,
-    strikethrough_key, stroke_decoration, stroke_underline, underline_key, whole_run_span,
+    RunUnderline, decoration_key, is_attachment_run, line_underlines, strikethrough_key,
+    stroke_decoration, stroke_underline, underline_key, whole_run_span,
 };
 use objc2::{
     DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send,
@@ -15,8 +15,8 @@ use objc2::{
     sel,
 };
 use objc2_core_foundation::{
-    CFArray, CFDictionary, CFIndex, CFNumber, CFRange, CFRetained, CFString, CFType,
-    CGAffineTransform, CGFloat, CGPoint, CGRect, CGSize,
+    CFArray, CFDictionary, CFIndex, CFNumber, CFRetained, CFString, CFType, CGAffineTransform,
+    CGFloat, CGPoint, CGRect, CGSize,
 };
 use objc2_core_graphics::{CGColor, CGContext};
 use objc2_core_text::{CTFont, CTRun, kCTBaselineOffsetAttributeName, kCTFontAttributeName};
@@ -62,10 +62,6 @@ struct DecorationPiece {
 fn draw_decorations(cx: &CGContext, line: &LaidLine) {
     let mut pieces = Vec::new();
     let mut positions = Vec::new();
-    let whole = CFRange {
-        location: 0,
-        length: 0,
-    };
     // SAFETY: the line's own run array (of CTRuns) and their attribute
     // dictionaries, whose values have the types set by the text engine.
     unsafe {
@@ -120,8 +116,7 @@ fn draw_decorations(cx: &CGContext, line: &LaidLine) {
                 .unwrap_or(0.0);
             let underline = underlines.get(i as usize).copied().flatten();
             let span = match underline {
-                Some(u) => run_visual_span(run, whole, &mut positions)
-                    .map(|(left, width)| (left - u.space, width)),
+                Some(u) => (u.width > 0.0).then_some((u.left, u.width)),
                 None => {
                     whole_run_span(&runs, i, &mut positions).map(|(left, width, _)| (left, width))
                 }

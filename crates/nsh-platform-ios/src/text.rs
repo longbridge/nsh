@@ -14,8 +14,8 @@ use nsh_platform_apple::{
         fallback_system_font, fallback_ui_font, fixed_line_tops, is_near_natural_line_height,
         left_to_right_extent, line_ends_at_break, line_ends_paragraph, line_metrics,
         measure_last_line_deficit, paragraph_is_rtl, placed_line_ascent, reaches_past,
-        segment_content_end, slant_fallbacks, space_before_run, starts_rtl, strikethrough_key,
-        strut_baseline, styled_face, trailing_whitespace, trimmed_line_width,
+        segment_content_end, slant_fallbacks, space_after, space_before_run, starts_rtl,
+        strikethrough_key, strut_baseline, styled_face, trailing_whitespace, trimmed_line_width,
         truncated_line_growth, truncated_line_x, truncated_rest, underline_key,
     },
     generations::Generations,
@@ -2363,6 +2363,8 @@ pub(crate) fn draw_backgrounds(
         // and a one-glyph range inside each non-empty run.
         let (width, trailing) = unsafe {
             let runs = line.line.glyph_runs();
+            // The last run with a glyph, and where it ends.
+            let mut before: Option<(&CTRun, CGFloat)> = None;
             for i in 0..runs.count() {
                 let run = &*runs.value_at_index(i).cast::<CTRun>();
                 if run.glyph_count() == 0 {
@@ -2379,8 +2381,15 @@ pub(crate) fn draw_backgrounds(
                 let (mut ascent, mut descent) = (0.0, 0.0);
                 let width =
                     run.typographic_bounds(WHOLE, &mut ascent, &mut descent, std::ptr::null_mut());
-                let space = space_before_run(&runs, i, first.x, width);
                 let index = run.string_range().location.max(0) as u32;
+                let background = text.background_at(index);
+                // Nothing is drawn at the place of the others.
+                let space = if background.is_some() {
+                    space_after(before, run, first.x, width)
+                } else {
+                    0.0
+                };
+                before = Some((run, first.x + width));
                 // An attachment's placeholder is as tall as it: the text
                 // around it sets the box.
                 if text.attachments.iter().any(|a| a.index == index) {
@@ -2394,7 +2403,7 @@ pub(crate) fn draw_backgrounds(
                 pieces.push(nsh_core::LinePiece {
                     x: Points((line.origin.x + first.x - space) as f32),
                     width: Points(width as f32),
-                    background: text.background_at(index),
+                    background,
                     ascent: Points(ascent as f32),
                     descent: Points(descent as f32),
                 });

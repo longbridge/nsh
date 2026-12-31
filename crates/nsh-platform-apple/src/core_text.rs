@@ -345,17 +345,9 @@ pub fn slant_fallbacks(string: &CFMutableAttributedString, range: CFRange, font:
     }
 }
 
-/// The space before the glyphs of the run at `index` of a line's `runs`.
-///
-/// The space CoreText adds after a CJK character, before a Latin one, comes
-/// before the glyphs of the Latin run: the run's width has the space, and its
-/// first glyph stands after it. So the run starts that much before its first
-/// glyph, where the caret stands, and ends its width after that. The same
-/// goes for what CoreText takes from a fullwidth bracket. The space before a
-/// CJK character is part of the last Latin glyph's advance.
-///
-/// The caller has the x of the run's first glyph, `first`, and the run's
-/// `width`.
+/// The space before the glyphs of the run at `index` of a line's `runs`,
+/// given the x of its first glyph, `first`, and its `width`: [`space_after`]
+/// the run before it.
 ///
 /// # Safety
 ///
@@ -372,26 +364,72 @@ pub unsafe fn space_before_run(
         .rev()
         .map(run)
         // SAFETY: a valid run.
-        .find(|run| unsafe { run.glyph_count() } > 0);
-    // Most runs start where the one before ends, with no space.
-    let touches = match before {
-        None => same_place(first, 0.0),
-        Some(before) => {
-            let (from, width) = run_place(before);
-            same_place(first, from + width)
-        }
-    };
-    if touches {
+        .find(|run| unsafe { run.glyph_count() } > 0)
+        .map(|run| {
+            let (first, width) = run_place(run);
+            (run, first + width)
+        });
+    // SAFETY: runs of one line, which have glyphs.
+    unsafe { space_after(before, run(index), first, width) }
+}
+
+/// The space before the glyphs of `run`, in a line where the last run
+/// `before` it that has a glyph (`None`: no such run) ends at the x it comes
+/// with.
+///
+/// The space CoreText adds after a CJK character, before a Latin one, comes
+/// before the glyphs of the Latin run: the run's width has the space, and its
+/// first glyph stands after it. So the run starts that much before its first
+/// glyph, where the caret stands, and ends its width after that. The same
+/// goes for what CoreText takes from a fullwidth bracket. The space before a
+/// CJK character is part of the last Latin glyph's advance.
+///
+/// The caller has the x of the run's first glyph, `first`, and the run's
+/// `width`.
+///
+/// # Safety
+///
+/// The runs must be of one line and have a glyph.
+pub unsafe fn space_after(
+    before: Option<(&CTRun, CGFloat)>,
+    run: &CTRun,
+    first: CGFloat,
+    width: CGFloat,
+) -> CGFloat {
+    // Most runs start where the one before ends, with no space. Only the
+    // others are asked for it, which costs far more than places.
+    if same_place(first, before.map_or(0.0, |(_, end)| end)) {
         return 0.0;
     }
-    // Only the others are asked for their advances, which cost far more than
-    // places.
-    let this = run(index);
+    let mut origin = CGPoint::ZERO;
+    let one = CFRange {
+        location: 0,
+        length: 1,
+    };
+    // SAFETY: a valid run, whose first glyph's origin goes to a buffer of
+    // one; no advances wanted, for which null is allowed.
+    unsafe { run.base_advances_and_origins(one, std::ptr::null_mut(), &mut origin) };
+    if same_place(origin.x, 0.0) {
+        // Some right-to-left runs have a space all the same.
+        return space_beside_glyphs(before.map(|(run, _)| run), run, first, width);
+    }
+    origin.x
+}
+
+/// [`space_after`] for a run that has a glyph and whose first one has no
+/// origin of its own: what the run is wider than its glyphs, where that is
+/// before them.
+fn space_beside_glyphs(
+    before: Option<&CTRun>,
+    run: &CTRun,
+    first: CGFloat,
+    width: CGFloat,
+) -> CGFloat {
     // SAFETY: a valid run.
-    let mut advances = vec![CGSize::ZERO; unsafe { this.glyph_count() } as usize];
+    let mut advances = vec![CGSize::ZERO; unsafe { run.glyph_count() } as usize];
     let buffer = NonNull::new(advances.as_mut_ptr()).expect("a buffer");
     // SAFETY: a buffer of one advance per glyph.
-    unsafe { this.advances(WHOLE_RUN, buffer) };
+    unsafe { run.advances(WHOLE_RUN, buffer) };
     let space = width - advances.iter().map(|a| a.width).sum::<CGFloat>();
     if same_place(space, 0.0) {
         return 0.0;
@@ -399,7 +437,7 @@ pub unsafe fn space_before_run(
     // It is before the glyphs where the last one ends that much short.
     // Elsewhere, as in a justified Thai or Devanagari run, it is between
     // them.
-    let end = last_glyph(this) + advances.last().map_or(0.0, |a| a.width);
+    let end = last_glyph(run) + advances.last().map_or(0.0, |a| a.width);
     if (first + width - space - end).abs() >= 0.001 {
         return 0.0;
     }
@@ -732,6 +770,8 @@ pub fn run_underline(
         thickness,
         style,
         shift: 0.0,
+        left: 0.0,
+        width: 0.0,
         space: 0.0,
         extend: 0.0,
     }
@@ -747,6 +787,10 @@ pub struct RunUnderline {
     pub style: i32,
     /// The run's baseline shift (up), which its line goes with.
     pub shift: CGFloat,
+    /// The run's left edge and width ([`whole_run_span`]; 0 wide when it has
+    /// none), so that drawing it does not measure it again.
+    pub left: CGFloat,
+    pub width: CGFloat,
     /// The space before the run's glyphs ([`space_before_run`]).
     pub space: CGFloat,
     /// How much longer the line of the stretch that ends the run on the
@@ -783,8 +827,8 @@ pub fn line_underlines(line: &CTLine) -> Vec<Option<RunUnderline>> {
     underlines(line, true)
 }
 
-/// [`line_underlines`], without looking for the runs' `space` and `extend`
-/// (both 0) unless `edges`.
+/// [`line_underlines`], without looking for the runs' `left`, `width`,
+/// `space` and `extend` (all 0) unless `edges`.
 fn underlines(line: &CTLine, edges: bool) -> Vec<Option<RunUnderline>> {
     // Each run's own, whether it takes the default position, and its left
     // and right edges.
@@ -795,6 +839,8 @@ fn underlines(line: &CTLine, edges: bool) -> Vec<Option<RunUnderline>> {
     // dictionaries, whose values have the types the text engines set.
     unsafe {
         let runs = line.glyph_runs();
+        // The last run measured, and where it ends.
+        let mut last: Option<(CFIndex, &CTRun, CGFloat)> = None;
         for i in 0..runs.count() {
             let run = &*runs.value_at_index(i).cast::<CTRun>();
             let attributes = run.attributes();
@@ -836,7 +882,18 @@ fn underlines(line: &CTLine, edges: bool) -> Vec<Option<RunUnderline>> {
                 offset + thickness / 2.0
             };
             let (left, width, space) = edges
-                .then(|| whole_run_span(&runs, i, &mut positions))
+                .then(|| {
+                    let (left, width) = run_visual_span(run, WHOLE_RUN, &mut positions)?;
+                    let first = positions[0].x;
+                    let space = match last {
+                        Some((at, before, end)) if at + 1 == i => {
+                            space_after(Some((before, end)), run, first, width)
+                        }
+                        _ => space_before_run(&runs, i, first, width),
+                    };
+                    last = Some((i, run, first + width));
+                    Some((left - space, width, space))
+                })
                 .flatten()
                 .unwrap_or((0.0, 0.0, 0.0));
             own.push(Some((
@@ -845,6 +902,8 @@ fn underlines(line: &CTLine, edges: bool) -> Vec<Option<RunUnderline>> {
                     thickness,
                     style,
                     shift,
+                    left,
+                    width,
                     space,
                     extend: 0.0,
                 },
@@ -5411,7 +5470,6 @@ mod cjk_latin_kern_tests {
             ("👩‍👩‍👧设定", 50.0, 0),
             (" e\u{301}a\u{308}👩‍👩‍👧「かな」", 113.0, 5),
             ("😀\u{202e}ab中\u{202c}\u{202e}ab中\u{202c}", 104.0, 2),
-            ("中e\u{301}a\u{308}设定效果 ", 93.0, 1),
         ] {
             let whole = 0..text.encode_utf16().count();
             let string = in_system_font(text, "yue", std::slice::from_ref(&whole), None);
@@ -5424,6 +5482,72 @@ mod cjk_latin_kern_tests {
             let (first, _, space, _) = run.expect("a run at the offset");
             assert_eq!(*space, 0.0, "{text:?}: the run at {first}");
         }
+    }
+
+    /// Nor does justifying take a space away, though the run can then be
+    /// wider than its glyphs and that space.
+    #[test]
+    fn a_justified_run_keeps_its_space() {
+        let text = "中e\u{301}a\u{308}设定效果 ";
+        let whole = 0..text.encode_utf16().count();
+        let string = in_system_font(text, "yue", std::slice::from_ref(&whole), None);
+        // SAFETY: a valid attributed string.
+        let line = unsafe { CTLine::with_attributed_string(&string) };
+        // SAFETY: a valid line.
+        let line = unsafe { line.justified_line(1.0, 93.0) }.expect("justified");
+        let places = runs(&line).1;
+        let run = places.iter().find(|(.., range)| range.location == 1);
+        let (first, _, space, _) = run.expect("a run after the first character");
+        let (before, width, ..) = places[0];
+        assert!(*space > 1.0, "{space}");
+        assert!(
+            (first - space - (before + width)).abs() < 0.001,
+            "{first} - {space}"
+        );
+    }
+
+    /// The space an underline has is the one its run has when asked for
+    /// alone, whether or not the run before it is underlined.
+    #[test]
+    fn an_underlined_run_has_its_space_after_any_run() {
+        let text = "中hz中hz，中hz「かな」hz";
+        let length = text.encode_utf16().count();
+        let whole = 0..length;
+        let yes = objc2_core_foundation::CFBoolean::new(true);
+        let mut spaced = [0; 2];
+        // Which of every six characters are underlined.
+        for six in 0..64_u32 {
+            let string = in_system_font(text, "yue", std::slice::from_ref(&whole), None);
+            for i in (0..length).filter(|i| six >> (i % 6) & 1 == 1) {
+                let one = CFRange {
+                    location: i as CFIndex,
+                    length: 1,
+                };
+                // SAFETY: a range within the string, and a value of the type
+                // the text engines set.
+                unsafe {
+                    CFMutableAttributedString::set_attribute(
+                        Some(&string),
+                        one,
+                        Some(underline_key()),
+                        Some(yes.as_ref()),
+                    );
+                }
+            }
+            // SAFETY: a valid attributed string.
+            let line = unsafe { CTLine::with_attributed_string(&string) };
+            let underlines = line_underlines(&line);
+            let (_, places) = runs(&line);
+            assert_eq!(underlines.len(), places.len());
+            for (i, (u, (first, _, space, _))) in underlines.iter().zip(&places).enumerate() {
+                let Some(u) = u else { continue };
+                assert_eq!(u.space, *space, "{six:06b}: the run at {first}");
+                if *space > 1.0 {
+                    spaced[usize::from(i > 0 && underlines[i - 1].is_some())] += 1;
+                }
+            }
+        }
+        assert!(spaced.iter().all(|n| *n > 0), "{spaced:?}");
     }
 
     /// Places are one up to a millionth of a point, on either side.

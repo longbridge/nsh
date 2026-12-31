@@ -24,10 +24,10 @@ use nsh_platform_apple::{
         ends_paragraph, fallback_system_font, fallback_ui_font, fixed_line_tops, flush_factor,
         is_near_natural_line_height, left_to_right_extent, line_ends_at_break, line_ends_paragraph,
         line_metrics, line_underlines, measure_last_line_deficit, placed_line_ascent, reaches_past,
-        run_visual_span, segment_content_end, slant_fallbacks, space_before_run, starts_rtl,
-        strikethrough_key, stroke_decoration, stroke_underline, strut_baseline, styled_face,
-        trailing_whitespace, trimmed_line_width, truncated_line_growth, truncated_rest,
-        underline_key, whole_run_span,
+        run_visual_span, segment_content_end, slant_fallbacks, space_after, space_before_run,
+        starts_rtl, strikethrough_key, stroke_decoration, stroke_underline, strut_baseline,
+        styled_face, trailing_whitespace, trimmed_line_width, truncated_line_growth,
+        truncated_rest, underline_key, whole_run_span,
     },
     generations::Generations,
 };
@@ -3672,6 +3672,8 @@ fn draw_backgrounds(
         // and a one-glyph range inside each non-empty run.
         let (width, trailing) = unsafe {
             let runs = line.line.glyph_runs();
+            // The last run with a glyph, and where it ends.
+            let mut before: Option<(&CTRun, CGFloat)> = None;
             for i in 0..runs.count() {
                 let run = &*runs.value_at_index(i).cast::<CTRun>();
                 if run.glyph_count() == 0 {
@@ -3688,8 +3690,15 @@ fn draw_backgrounds(
                 let (mut ascent, mut descent) = (0.0, 0.0);
                 let width =
                     run.typographic_bounds(WHOLE, &mut ascent, &mut descent, std::ptr::null_mut());
-                let space = space_before_run(&runs, i, first.x, width);
                 let index = run.string_range().location.max(0) as u32;
+                let background = text.background_at(index);
+                // Nothing is drawn at the place of the others.
+                let space = if background.is_some() {
+                    space_after(before, run, first.x, width)
+                } else {
+                    0.0
+                };
+                before = Some((run, first.x + width));
                 // An attachment's placeholder is as tall as it: the text
                 // around it sets the box.
                 if text.attachments.iter().any(|a| a.index == index) {
@@ -3703,7 +3712,7 @@ fn draw_backgrounds(
                 pieces.push(nsh_core::LinePiece {
                     x: Points((line.origin.x + first.x - space) as f32),
                     width: Points(width as f32),
-                    background: text.background_at(index),
+                    background,
                     ascent: Points(ascent as f32),
                     descent: Points(descent as f32),
                 });
@@ -5433,32 +5442,34 @@ fn draw_decorations(cx: &CGContext, line: &LaidLine, stretches: &mut Stretches<'
                 .and_then(|n| n.as_cgfloat())
                 .unwrap_or(0.0);
             let mut positions = Vec::new();
-            let space = match under {
-                Some(under) => under.space,
-                None => whole_run_span(&runs, i, &mut positions).map_or(0.0, |(.., space)| space),
+            let whole = match under {
+                Some(u) => (u.width > 0.0).then_some((u.left, u.width, u.space)),
+                None => whole_run_span(&runs, i, &mut positions),
             };
+            let space = whole.map_or(0.0, |(.., space)| space);
             // The run's right edge: the stretch that ends there draws its
             // underline on to the next run's (`RunUnderline::extend`).
-            let whole = CFRange {
-                location: 0,
-                length: 0,
-            };
             let right = under
                 .filter(|u| u.extend > 0.0)
-                .and_then(|_| run_visual_span(run, whole, &mut positions))
-                .map_or(CGFloat::MAX, |(left, width)| left - space + width);
+                .and(whole)
+                .map_or(CGFloat::MAX, |(left, width, _)| left + width);
+            let glyphs = run.glyph_count();
             stretches.each(run, |range, span| {
                 if span.hidden {
                     return;
                 }
-                let Some((left, width)) = run_visual_span(run, range, &mut positions) else {
-                    return;
-                };
-                // The space is before the run, not before a glyph inside it.
-                let left = if range.location == 0 {
-                    left - space
+                // Most stretches are a whole run, measured already.
+                let span_of = if range.length == glyphs {
+                    whole.map(|(left, width, _)| (left, width))
                 } else {
-                    left
+                    // The space is before the run, not before a glyph inside
+                    // it.
+                    let space = if range.location == 0 { space } else { 0.0 };
+                    run_visual_span(run, range, &mut positions)
+                        .map(|(left, width)| (left - space, width))
+                };
+                let Some((left, width)) = span_of else {
+                    return;
                 };
                 let mut piece = DecorationPiece {
                     span: std::ptr::from_ref(span),
@@ -6741,7 +6752,8 @@ mod tests {
     }
 
     /// The space before a word is before its first character only: the line
-    /// of a later part of the word, in a color of its own, stays under it.
+    /// of the first part of the word, in a color of its own, starts at the
+    /// caret, and that of a later part stays under it.
     #[test]
     fn a_part_of_a_word_after_cjk_is_underlined_at_its_place() {
         let text = |parts: &[(&str, u32)]| {
@@ -6771,14 +6783,16 @@ mod tests {
             let position = nsh_core::TextPosition::new(offset, Default::default());
             f64::from(engine.caret_rect(&layout, position).unwrap().origin.x.0)
         };
-        let (start, end) = (caret(2), caret(3));
-        let (rows, _) = painted_with(&typeset, &text(&[("中", 0), ("h", 0), ("z", 0xff)]));
-        let count = |row: &&Vec<u8>| row.iter().filter(|&&a| a > 128).count();
-        let (from, to) = inked(rows.iter().max_by_key(count).expect("rows"));
-        assert!(
-            (from - start).abs() <= 0.75 && (to - end).abs() <= 0.75,
-            "{from}..{to}, not {start}..{end}"
-        );
+        for (at, h, z) in [(1, 0xff, 0), (2, 0, 0xff)] {
+            let (start, end) = (caret(at), caret(at + 1));
+            let (rows, _) = painted_with(&typeset, &text(&[("中", 0), ("h", h), ("z", z)]));
+            let count = |row: &&Vec<u8>| row.iter().filter(|&&a| a > 128).count();
+            let (from, to) = inked(rows.iter().max_by_key(count).expect("rows"));
+            assert!(
+                (from - start).abs() <= 0.75 && (to - end).abs() <= 0.75,
+                "{from}..{to}, not {start}..{end}"
+            );
+        }
     }
 
     /// A justified run can be wider than its advances, start apart from the
@@ -10303,6 +10317,39 @@ mod cjk_locale_shaping {
                 "{a}..{b}: {left} and {width} wide, not {from}..{to}"
             );
         }
+    }
+
+    /// A right-to-left run can have the space with no origin that says so.
+    #[test]
+    fn a_right_to_left_run_is_selected_from_its_caret() {
+        let engine = CoreTextEngine::default();
+        let mut text = AttributedText {
+            locale: nsh_core::platform::Locale::parse("ja"),
+            writing_direction: Some(true),
+            ..Default::default()
+        };
+        for (word, letter_spacing) in [("）", 0.0), ("👩‍👩‍👧", 2.0), ("مرحبا", 0.0)]
+        {
+            text.push(
+                word,
+                ResolvedTextStyle {
+                    font_size: Points(14.0),
+                    letter_spacing: Points(letter_spacing),
+                    ..Default::default()
+                },
+            );
+        }
+        let prepared = engine.prepare(&text);
+        let layout = engine.layout(&prepared, engine.measure(&prepared, None));
+        let (start, end) = (1, 9);
+        let mut rects = Vec::new();
+        engine.range_rects(&layout, start..end, &mut rects);
+        assert_eq!(rects.len(), 1);
+        let left = rects[0].origin.x.0;
+        // The text goes on to the left of it.
+        let position = TextPosition::new(end, Default::default());
+        let caret = engine.caret_rect(&layout, position).unwrap().origin.x.0;
+        assert!((left - caret).abs() < 0.05, "{left}, not {caret}");
     }
 
     /// Any part of a line is selected from the caret before it to the one
