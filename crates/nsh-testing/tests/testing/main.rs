@@ -1550,6 +1550,7 @@ fn input_targets_report_document_values_and_do_not_edit_covering_fields() {
 
 mod component_order;
 mod controlled_input;
+mod data_table_reuse;
 mod drag;
 mod drag_escape;
 mod list_reclaim;
