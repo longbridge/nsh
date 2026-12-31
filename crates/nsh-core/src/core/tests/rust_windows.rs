@@ -376,6 +376,59 @@ fn closing_an_old_ref_does_not_close_the_next_window_with_its_id() {
     }
 }
 
+#[test]
+fn replacing_the_last_window_in_one_batch_opens_the_next_without_quitting() {
+    use crate::element::desktop::open_window;
+    for id in ["doc", "other"] {
+        let mut c = core();
+        c.set_environment(crate::element::Environment {
+            os: crate::platform::Os::Linux,
+            ..Default::default()
+        });
+        let mut access = crate::access::Access::all();
+        access.declared.windows = Some(crate::access::WindowsGrant {
+            max: Some(1),
+            ..Default::default()
+        });
+        c.set_access(std::sync::Arc::new(access));
+        c.apply(Op::Command {
+            id: crate::ROOT_ID,
+            command: Command::Desktop(Box::new(DesktopCommand::SetQuitMode(
+                crate::desktop::QuitMode::LastWindowClosed,
+            ))),
+        })
+        .unwrap();
+        c.mount_root(&Root::of::<Empty>());
+        c.commit().unwrap();
+        let first = {
+            let _entered = c.components.runtime.enter();
+            open_window(window().id("doc").title("First").content(view)).unwrap()
+        };
+        assert_eq!(opened_title(&mut c).as_deref(), Some("First"));
+        {
+            let _entered = c.components.runtime.enter();
+            crate::element::batch(|| {
+                first.close();
+                open_window(window().id(id).title("Second").content(view)).unwrap();
+            });
+        }
+        let mut opened = Vec::new();
+        let mut quit = false;
+        while let Some(batch) = c.commit() {
+            quit |= app_commands(&batch).contains(&DesktopCommand::Quit);
+            for (_, command) in window_commands(&batch) {
+                if let DesktopCommand::OpenWindow(open) = command {
+                    opened.push((open.options.id, open.options.attributes.title));
+                }
+            }
+        }
+        assert_eq!(
+            (opened, quit),
+            (vec![(id.into(), Some("Second".into()))], false)
+        );
+    }
+}
+
 // #2759: what the ref `open_window` returns is asked for in the same
 // turn follows the opening, in order; attributes join its options.
 #[test]
