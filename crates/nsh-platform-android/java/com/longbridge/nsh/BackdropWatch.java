@@ -97,12 +97,18 @@ final class BackdropWatch {
         View next = view;
         for (android.view.ViewParent p = view.getParent(); p instanceof ViewGroup; p = p.getParent()) {
             ViewGroup group = (ViewGroup) p;
-            for (int i = 0; i < group.getChildCount(); i++) {
-                View child = group.getChildAt(i);
-                if (child == next) break;
-                if (child.getVisibility() == View.VISIBLE && plays(child)) return true;
-            }
+            if (playsBefore(group, next)) return true;
             next = group;
+        }
+        return false;
+    }
+
+    /** Whether an animated image plays in a child of {@code group} drawn before {@code next}. */
+    static boolean playsBefore(ViewGroup group, View next) {
+        for (int i = 0; i < group.getChildCount(); i++) {
+            View child = group.getChildAt(i);
+            if (child == next) break;
+            if (child.getVisibility() == View.VISIBLE && plays(child)) return true;
         }
         return false;
     }

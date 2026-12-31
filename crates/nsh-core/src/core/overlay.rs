@@ -1428,6 +1428,9 @@ impl<M: TextEngine> Core<M> {
                     state.order = next;
                 }
                 self.move_overlay_to_top(key);
+                if current.is_none() {
+                    self.hide_hints_beside(key);
+                }
             }
         }
         let in_view_changed = self
@@ -2125,10 +2128,11 @@ impl<M: TextEngine> Core<M> {
         let id = self.nodes[key as usize].id;
         let skips = self.hint_skips_delay(key);
         let in_view = self.overlay_is_in_view(key);
+        let beside_popup = self.hint_anchor_has_popup(key);
         let Some(state) = self.overlay_mut(key) else {
             return;
         };
-        if !in_view || state.hinted || state.waiting.is_some() {
+        if !in_view || state.hinted || state.waiting.is_some() || beside_popup {
             return;
         }
         if skips {
@@ -2138,6 +2142,49 @@ impl<M: TextEngine> Core<M> {
         let delay = state.config.hint.unwrap_or(HINT_DELAY);
         state.waiting = Some(HintTimer(act_after(&executor, id, delay, Action::Hint(id))));
         self.sync_active_hint(key);
+    }
+
+    /// Whether a popup is open against the view hint `key` follows (a menu
+    /// and its button): the hint would cover the popup.
+    fn hint_anchor_has_popup(&self, key: Key) -> bool {
+        let Some(anchor) = self.hint_anchor(key) else {
+            return false;
+        };
+        let is_anchor = |id: Option<NodeId>| id.and_then(|id| self.key(id).ok()) == Some(anchor);
+        self.overlay_state.shown_overlays.iter().any(|&k| {
+            self.overlay(k).is_some_and(|s| {
+                s.config.hint.is_none()
+                    && s.host.is_some()
+                    && (is_anchor(s.explicit_anchor) || is_anchor(s.explicit_trigger))
+            })
+        })
+    }
+
+    /// Overlay `popup` opened: the hints of the view it is against hide,
+    /// whether the pointer or the focus shows them, and stop waiting, as they
+    /// would cover it. A press on that view hid the pointer's already; a
+    /// shortcut, hover or the app opens a popup without one. They show again
+    /// once the pointer or the focus comes to the view anew.
+    fn hide_hints_beside(&mut self, popup: Key) {
+        if self.overlay_state.active_hints.is_empty()
+            || self.overlay(popup).is_none_or(|s| s.config.hint.is_some())
+        {
+            return;
+        }
+        let hints: Vec<Key> = self
+            .overlay_state
+            .active_hints
+            .iter()
+            .copied()
+            .filter(|&k| {
+                self.overlay(k)
+                    .is_some_and(|s| s.hint_shown() || s.waiting.is_some())
+                    && self.hint_anchor_has_popup(k)
+            })
+            .collect();
+        for key in hints {
+            self.hide_hint(key, true, HintReason::Pointer);
+        }
     }
 
     /// Whether hint `key` shows at once as the pointer comes to its anchor,
@@ -2181,6 +2228,11 @@ impl<M: TextEngine> Core<M> {
             return;
         }
         self.sync_active_hint(key);
+        // A popup that opens ends the wait (`hide_hints_beside`); one open
+        // already may have been given this hint's anchor since.
+        if self.hint_anchor_has_popup(key) {
+            return;
+        }
         self.hint_for_pointer(key, HintReason::Pointer);
     }
 

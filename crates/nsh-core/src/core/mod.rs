@@ -36,7 +36,6 @@ mod overlay;
 mod pace;
 mod parent_viewport;
 mod phases;
-mod placement;
 mod props;
 mod relations;
 mod renders;
@@ -583,8 +582,13 @@ struct ScrollState {
     event_throttle_ms: f32,
     /// The zoom scale the platform reported.
     zoom: f32,
-    /// The content offset the platform reported.
+    /// The content offset the platform reported, or where the core already
+    /// moved it ([`Self::ahead`]).
     offset: (f32, f32),
+    /// How much of the scrolls the core asked of it (`asked`, then
+    /// `pending`) `offset` already has, down: what is replayed over a report
+    /// starts that much before `offset` ([`Core::scroll_ahead`]).
+    ahead: f32,
     /// How far the platform's last report moved it, when the user (not the
     /// core's own scrolls) did: what it makes reaches ahead by it
     /// ([`ScrollState::lead`]).
@@ -640,6 +644,7 @@ impl Default for ScrollState {
             event_throttle_ms: 0.0,
             zoom: 1.0,
             offset: (0.0, 0.0),
+            ahead: 0.0,
             step: (0.0, 0.0),
             issued: 0,
             target: None,
@@ -936,8 +941,8 @@ impl Positional {
     /// It only wraps its content: a view that passes its position on, or a
     /// render's placeholder.
     const WRAPS: Self = Self(Self::PASS.0 | Self::RENDER_PLACE.0);
-    /// A placement watch has recorded a container here or below
-    /// (`Components::placement_marks`).
+    /// A placement watch has recorded it as the container of its elements,
+    /// or it leads to one that is out of the tree.
     const PLACEMENT: Self = Self(128);
 
     fn has(self, flag: Self) -> bool {
@@ -2973,11 +2978,20 @@ impl<M: TextEngine + 'static> Core<M> {
             .set_measure(Rc::new(move |font, text| {
                 crate::canvas::line_metrics(&*engine, font, text)
             }));
+        let locale_engine = core.text_engine.clone();
+        core.components
+            .runtime
+            .set_measure_in_locale(Rc::new(move |font, text, locale| {
+                crate::canvas::measure_line_in_locale(&*locale_engine, font, text, locale)
+            }));
+        core.components
+            .runtime
+            .set_shaping_locale(core.components.shaping_locale);
         let engine = core.text_engine.clone();
         core.components
             .runtime
             .set_measure_styled(Rc::new(move |style, text| {
-                crate::canvas::styled_advance(&*engine, style, text)
+                crate::canvas::styled_advance(&*engine, style, text, None)
             }));
         core.share_classes();
         core

@@ -314,11 +314,20 @@ handler removal) as `onCompositionChange`, matching a focused `Input`. While com
 method and do not reach `onKeyDown` or app keymap bindings. Without an `onTextInput` listener, a focusable view opens
 no composition, so stray typing stays inert.
 
+On iOS and Android, a tap gives such a view the focus even while an `Input` has the software keyboard, which then stays
+up for the view. In a scroll view, [`keyboardShouldPersistTaps`](../docs/scrolling.md#scroll-views-and-the-keyboard)
+comes first.
+
 ```tsx
 <View focusable onTextInput={(e) => jumpTo(e.text)} onKeyDown={(e) => move(e.key)}>
   <Text>Type a name</Text>
 </View>
 ```
+
+On Android, the on-screen keyboard's Backspace and Return arrive as `onKeyDown` and `onKeyUp` with an empty `code`.
+Some keyboards change what they have typed: they turn two spaces into a full stop, or put the accent on a Vietnamese
+vowel. Your view then hears Backspace once for each code point to remove, and the new text as `onTextInput`. NSH asks
+the keyboard not to correct words in such a view.
 
 The Rust API is also exercised by the Linux-desktop headless driver; Rust UI sets can expose app-specific
 components and events to TSX. Input sources differ: a terminal that reports only strokes (legacy terminals) sends

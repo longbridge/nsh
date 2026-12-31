@@ -4911,10 +4911,26 @@ fn set_prop(
     }
     match decoded {
         Ok(Some(op)) => dom(cx).push(cx, op).map(|()| true),
-        Ok(None) => Ok(retained_prop),
+        // A rule taken back leaves the view as it starts: nothing to reset.
+        Ok(None) => unset_prop(cx, id, name, prev).map(|()| retained_prop),
         Err(rquickjs::Error::Exception) => Err(qjs::JS_EXCEPTION),
         Err(e) => Err(throw_type(cx, &format!("nsh: prop `{name}`: {e}"))),
     }
+}
+
+/// What [`set_prop`] sends for a value that sets nothing. A `captureKeys`
+/// that no longer names keys takes back the ones set before: a view starts
+/// with no rule, so with nothing set before there is none to take back.
+/// Out of line, so that the other props do not pay for it.
+#[cold]
+#[inline(never)]
+fn unset_prop(cx: *mut JsContext, id: NodeId, name: &str, prev: JsValue) -> Result<(), JsValue> {
+    // SAFETY: an inline check of a borrowed value.
+    if unsafe { qjs::JS_IsUndefined(prev) } || name != "captureKeys" {
+        return Ok(());
+    }
+    let prop = nsh_core::Prop::KeyCapture(nsh_core::KeyCapture::None);
+    dom(cx).push(cx, Op::SetProp { id, prop })
 }
 
 /// The props whose value is an element, shown aside from the children.
@@ -12450,6 +12466,75 @@ mod tests {
         assert!(values(&host).is_empty());
         write();
         assert_eq!(values(&host), ["12"]);
+    }
+
+    /// The `captureKeys` rules sent since the last call, each as whether it
+    /// names no keys.
+    fn key_captures(host: &Host) -> Vec<bool> {
+        let mut ops = Vec::new();
+        for op in host.take_ops().ops {
+            match op {
+                Op::CreateTemplate { id, template } => {
+                    assert!(template.for_each_op(id, |op| ops.push(op)));
+                }
+                op => ops.push(op),
+            }
+        }
+        ops.into_iter()
+            .filter_map(|op| match op {
+                Op::SetProp {
+                    prop: nsh_core::Prop::KeyCapture(rule),
+                    ..
+                } => Some(rule.is_none()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A view starts with no key capture rule, so a `captureKeys` that names
+    /// none sends nothing until there is one to take back.
+    #[test]
+    fn a_view_without_a_key_capture_rule_is_not_sent_one_that_names_no_keys() {
+        let host = Host::new().unwrap();
+        let rules = || key_captures(&host);
+        host.eval_source(
+            r#"
+            import { signal } from "nsh";
+            import { bindProp, clone, element, prop, spread, template } from "nsh:rt";
+            for (const none of [undefined, null, false]) {
+                prop(element("view"), "captureKeys", none);
+                bindProp(element("view"), "captureKeys", () => none);
+                spread(element("view"), { captureKeys: none });
+                clone(template(["view", { captureKeys: none }]));
+            }
+            globalThis.keys = signal(false);
+            bindProp(element("view"), "captureKeys", () => keys());
+            "#,
+        )
+        .unwrap();
+        assert_eq!(rules(), [] as [bool; 0]);
+        for (script, sent) in [("keys.set(['down'])", false), ("keys.set(undefined)", true)] {
+            host.eval_script("write.js", script).unwrap();
+            assert_eq!(rules(), [sent], "{script}");
+        }
+    }
+
+    /// `"none"` is a rule of its own: it replaces a list set before it, also in
+    /// the first run of a spread, which has no previous value.
+    #[test]
+    fn a_spread_capture_keys_none_replaces_a_static_list() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            import { clone, element, prop, spread, template } from "nsh:rt";
+            const set = element("view");
+            prop(set, "captureKeys", ["down"]);
+            spread(set, { captureKeys: "none" });
+            spread(clone(template(["view", { captureKeys: ["down"] }])), { captureKeys: "none" });
+            "#,
+        )
+        .unwrap();
+        assert_eq!(key_captures(&host), [false, true, false, true]);
     }
 
     /// An input (node 2) that `props`, an expression, are spread on, which
