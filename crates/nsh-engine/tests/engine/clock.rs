@@ -880,7 +880,8 @@ fn a_view_that_places_another_by_a_layout_that_circles_hears_its_last() {
     assert!(warnings[0].contains("placing-toggle"), "{warnings:?}");
 }
 
-/// The steps [`Fitting`] takes, more than the turns at once have rounds.
+/// The steps [`Fitting`] takes: some follow the first look for a circle, after
+/// about 250 rounds.
 const FITS: u32 = 301;
 
 /// A view its listener makes taller a step a report until it fits, beside

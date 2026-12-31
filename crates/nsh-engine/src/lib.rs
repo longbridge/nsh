@@ -2899,7 +2899,7 @@ const MAX_LAYOUTS_HEARD: usize = 16 * 1024;
 
 /// One commit in so many is looked at until a frame comes back, from the
 /// middle of the first so many on: a chain that does end pays next to nothing.
-/// Odd, to meet every round of a long circle.
+/// Odd, for the looks to move along a circle of 16, 32 ... rounds.
 const COMMITS_A_LOOK: u32 = 31;
 
 /// A view's report of its frame to its layout listener.
