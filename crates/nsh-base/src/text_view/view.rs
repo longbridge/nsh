@@ -2105,7 +2105,8 @@ impl Cx {
         // The app's actions float over the top right corner, so the code
         // keeps its first line (no row is kept for them). Where a pointer
         // hovers (desktops, desktop browsers) they show while it is over the
-        // block; touch screens have no hover, so there they always show.
+        // block, or the keyboard is on one of them (Tab stops at them all
+        // the same); touch screens have no hover, so there they always show.
         let hover = is_desktop();
         let actions = self.code_block_actions.get();
         let header = (!actions.is_empty()).then(|| {
@@ -2120,6 +2121,7 @@ impl Cx {
                 .when(hover, |h| {
                     h.opacity(0.0)
                         .group_hover(|s| s.opacity(1.0))
+                        .focus_within(|s| s.opacity(1.0))
                         .transition_opacity()
                         .duration(150.0)
                 });
@@ -2360,6 +2362,7 @@ impl Cx {
         let id = action.id.clone();
         let hovered = theme().foreground.opacity(0.08);
         let pressed = theme().foreground.opacity(0.14);
+        let ring = theme().ring;
         // The button looks 24 x 24; its press area reaches the
         // accessibility floor around it: 44 points on touch, 28 for a
         // pointer. Slop never takes a press from a neighbor's frame.
@@ -2374,6 +2377,7 @@ impl Cx {
             .justify_center()
             .hover(|s| s.bg(hovered))
             .active(|s| s.bg(pressed))
+            .focus_visible(|s| s.outline(px(2.0)).outline_color(ring))
             .role(AccessibilityRole::Button)
             .label(label)
             .on_press(move || {

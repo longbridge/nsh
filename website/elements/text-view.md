@@ -565,9 +565,10 @@ rendered again.
 | `renderCustom` | `.render_custom(\|node\| ..)` | `TextViewCustomNode` (`CustomNode`) | Shows a custom node, by its `name` ([Markdown extensions](#markdown-extensions)). |
 
 Code blocks carry actions over their top right corner, all drawn alike: ghost buttons whose background shows while
-hovered or pressed, shown while a pointer is over the block on desktops and always on touch screens. `copy` is built
-in: it copies the code and shows a check for a moment. Other actions are the app's: `renderCodeBlockAction` draws
-their icon and `onCodeBlockAction` reports their presses (the built-in `copy` too, after it copied). `copy` writes the
+hovered or pressed, shown on desktops while a pointer is over the block or the keyboard focus is on one of them, and
+always on touch screens. The one with the keyboard focus has a ring in the theme's `ring` color. `copy` is built in:
+it copies the code and shows a check for a moment. Other actions are the app's: `renderCodeBlockAction` draws their
+icon and `onCodeBlockAction` reports their presses (the built-in `copy` too, after it copied). `copy` writes the
 clipboard as `Clipboard` does, so it needs the app's `clipboard` capability (`nsh.json`).
 
 ```tsx tabs

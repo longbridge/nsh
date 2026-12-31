@@ -4,14 +4,17 @@
 //! blocks' `first:` and `last:` read their place among the blocks; a
 //! right click on a link opens its menu, with the app's items beside it.
 
-use std::sync::{Arc, Mutex};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
 
 use nsh_base::{
     TextViewClasses, TextViewContextMenuSelectEvent, TextViewLinkPressEvent, TextViewMenuItem,
     TextViewPart, TextViewParts, TextViewStyles, TextViewTaskPressEvent, text_view,
 };
 use nsh_core::{
-    Color, Command, MountItem, PayloadValue, StyleKey,
+    Color, Command, MountItem, NodeId, PayloadValue, StyleKey, ViewStyle,
     element::Style,
     platform::{Idiom, Os},
     prelude::*,
@@ -143,6 +146,51 @@ fn a_code_block_action_presses_past_its_24_point_frame() {
     // 24 x 24 drawn: 28 x 28 for a pointer, 44 x 44 on touch.
     assert_eq!(code_action_slop(Os::MacOs), EdgeInsets::all(px(2.0)));
     assert_eq!(code_action_slop(Os::Ios), EdgeInsets::all(px(10.0)));
+}
+
+/// The keyboard reaches the actions of a code block no pointer is over:
+/// their row shows while one of them has the focus, and that one its ring.
+#[test]
+fn code_block_actions_show_while_the_keyboard_is_on_them() {
+    let styles: Arc<Mutex<HashMap<NodeId, ViewStyle>>> = Arc::default();
+    let mut config = EngineConfig::new(nsh_testing::windowed_root::<AnnotatedCode>());
+    config.environment.os = Os::MacOs;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).unwrap();
+    let log = styles.clone();
+    app.observe(move |_: &str, batch: &nsh_core::MountBatch| {
+        let mut log = log.lock().unwrap();
+        for item in &batch.items {
+            if let MountItem::ViewStyle { id, style } = item {
+                log.insert(*id, (**style).clone());
+            }
+        }
+    });
+    app.wait_for("prefix 日本語 suffix").unwrap();
+    let action = |app: &Headless, n: usize| {
+        app.screen()
+            .press_target(&format!("label:Export >> nth={n}"))
+            .unwrap()
+            .expect("the action is pressable")
+    };
+    let (first, second) = (action(&app, 0), action(&app, 1));
+    // How many of the two rows are hidden, and which actions have a ring.
+    let shown = || {
+        let styles = styles.lock().unwrap();
+        let ring = |id| styles.get(&id).is_some_and(|s| s.outline.width > px(0.0));
+        (
+            styles.values().filter(|s| s.opacity == 0.0).count(),
+            ring(first),
+            ring(second),
+        )
+    };
+    assert_eq!(shown(), (2, false, false));
+    app.press_key("tab").unwrap();
+    assert_eq!(shown(), (1, true, false));
+    app.press_key("tab").unwrap();
+    assert_eq!(shown(), (1, false, true));
+    app.press_key("shift+tab").unwrap();
+    assert_eq!(shown(), (1, true, false));
 }
 
 #[test]
