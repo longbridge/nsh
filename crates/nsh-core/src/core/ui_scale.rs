@@ -124,17 +124,17 @@ impl<M: TextEngine> Core<M> {
             let Some(scroll) = n.scroll.as_mut().filter(|_| n.created) else {
                 continue;
             };
+            let (x, y) = scroll.offset;
+            if x == 0.0 && y == 0.0 && n.list.is_none() {
+                continue;
+            }
             // Kept here too: the platform reports nothing where it does not
             // move.
-            let (x, y) = scroll.offset;
             let inset = scroll.behavior.content_inset;
             let (x, y) = (at(x, inset.left), at(y, inset.top));
             scroll.offset = (x, y);
             if let Some(list) = n.list.as_mut() {
                 list.rescale(|offset, lead| at(offset, Points(lead)));
-                continue;
-            }
-            if x == 0.0 && y == 0.0 {
                 continue;
             }
             let (x, y) = (Points(x), Points(y));
