@@ -135,6 +135,7 @@ impl<M: TextEngine> Core<M> {
         // same kind of activity, though the vector moves are batched.
         self.cull_epoch += 1;
         if let Ok(parent) = self.key(parent_id) {
+            self.last_column_invalidated.set(NO_KEY);
             self.invalidate_column(parent);
         }
         self.insert_with_mode::<true>(parent_id, child_id, before)?;
@@ -322,6 +323,7 @@ impl<M: TextEngine> Core<M> {
 
         // Swap the slot in place in both logical and layout child vectors.
         self.cull_epoch += 1;
+        self.last_column_invalidated.set(NO_KEY);
         self.invalidate_column(parent);
         self.selected_texts_changed(parent);
         self.nodes[parent as usize].children[pos] = new_key;
@@ -615,6 +617,7 @@ impl<M: TextEngine> Core<M> {
             if let Some(retags) = self.retags.as_deref_mut() {
                 retags.invalidate_parent(parent);
             }
+            self.last_column_invalidated.set(NO_KEY);
             self.invalidate_column(parent);
         }
         if !is_tail_append
@@ -896,6 +899,7 @@ impl<M: TextEngine> Core<M> {
                     retags.invalidate_parent(parent);
                 }
             }
+            self.last_column_invalidated.set(NO_KEY);
             self.invalidate_column(parent);
         }
         self.key_content_changed(parent);
@@ -1073,7 +1077,7 @@ impl<M: TextEngine> Core<M> {
             }
             rare.ranked_children = ranked;
         }
-        self.hit_epoch += 1;
+        self.invalidate_hit_column(parent);
         if let Some(parent_layout) = layout {
             self.layout.flush_detached(parent_layout);
         }
@@ -1251,6 +1255,7 @@ impl<M: TextEngine> Core<M> {
         if self.shared_passes.as_ref().is_some_and(|(k, ..)| *k == key) {
             self.shared_passes = None;
         }
+        self.last_column_invalidated.set(NO_KEY);
         self.invalidate_column(key);
         self.invalidate_parent_column(key);
         self.forget_child_order(key);

@@ -4,6 +4,26 @@ Performance is the project's first priority; the rules are in `AGENTS.md`. Chang
 after `nsh test --trace` timings and item counts (`nsh trace` before it, in the records below). Current baselines
 (Apple Silicon except where noted):
 
+Localized cull-settled and hit-column caches with stacked sticky/zero-size rows (`nsh-core`
+`core/{cull,measure,order,overlay,props,selection_ends,style,tree}.rs`, 2026-12-31, Linux x86-64, release without
+LTO, `codegen-units = 1`, against `f01b33e8d`). Removed the global `cull_settled_epoch` clear and the `cull_epoch`
+component of `HitColumns::epoch` so unrelated `cull_epoch` bumps preserve settled culling entries,
+`Column::Stacked::active_made`, and cached hit columns; tracked up to `64.min(children.len() / 8)` sticky or
+zero-size children in `Column::Stacked::special` instead of degrading the column to `Walked`; and deduplicated
+repeated sibling `invalidate_column` calls via `last_column_invalidated`. Medians of five alternating pairs of
+`cargo test --release -p nsh-core --lib <bench> -- --ignored --nocapture --test-threads=1` runs:
+
+| Benchmark | Before | After | Speedup |
+|---|---:|---:|---:|
+| `sticky_zero_unrelated_relayout_scroll_hit_50k` | 2,073.7 µs | 11.3 µs | 184× |
+| `unrelated_text_and_scroll_20k` | 2,949 ns | 2,651 ns | 1.11× |
+| `unrelated_relayout_and_scroll_20k` | 4,404 ns | 4,171 ns | 1.06× |
+| `scroll_only_control_20k` | 2,945 ns | 2,704 ns | 1.09× |
+| `column_row_resize_control_20k` | 4,791.2 µs | 4,816.3 µs | 0.99× (+0.52%) |
+
+Under `codegen-units = 16` without LTO, `column_row_resize_control_20k` showed ~5% codegen/layout sensitivity
+(5.48 ms before vs 5.77 ms after), which collapsed to +0.52% under `codegen-units = 1`.
+
 DataTable row hashes for custom cells (`nsh-base` `data_table/data.rs`, 2026-12-29, Apple M5, against
 `eb705aec5`). Loading 20,000 objects with a shared `name` and a different field per row into a 580-point
 table with one `renderCell` column took 29.864 ms before and 5.734 ms after indexing the columns once.

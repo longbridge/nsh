@@ -121,17 +121,34 @@ const HIT_COLUMN_MIN: usize = 64;
 /// without heap allocation.
 const RANKED_STACK_CAP: usize = 32;
 
-/// Cached hit-testing indices for large parents, valid for one
-/// `(cull_epoch, hit_epoch)` pair.
+/// Cached hit-testing indices for large parents, valid for `hit_epoch` and
+/// invalidated locally along ancestors on structural/frame/clip changes.
 pub(super) struct HitColumns {
-    epoch: (u64, u64),
+    epoch: u64,
     by_parent: rustc_hash::FxHashMap<Key, Arc<HitColumn>>,
+}
+
+impl HitColumns {
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        self.by_parent.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(super) fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    #[cfg(test)]
+    pub(super) fn contains(&self, key: Key) -> bool {
+        self.by_parent.contains_key(&key)
+    }
 }
 
 impl Default for HitColumns {
     fn default() -> Self {
         Self {
-            epoch: (u64::MAX, u64::MAX),
+            epoch: u64::MAX,
             by_parent: rustc_hash::FxHashMap::default(),
         }
     }
@@ -863,21 +880,103 @@ impl<M: TextEngine> Core<M> {
         ordered.into_iter().rev().find_map(f)
     }
 
+    #[inline]
+    pub(super) fn invalidate_hit_column(&self, parent: Key) {
+        let mut cache = self.hit_columns.borrow_mut();
+        if !cache.by_parent.is_empty() {
+            cache.by_parent.remove(&parent);
+        }
+    }
+
+    #[inline]
+    pub(super) fn invalidate_hit_columns_up(&self, key: Key) {
+        let mut cache = self.hit_columns.borrow_mut();
+        if cache.by_parent.is_empty() {
+            return;
+        }
+        let mut parent = self.nodes[key as usize].parent;
+        while parent != NO_KEY {
+            cache.by_parent.remove(&parent);
+            if self.nodes[parent as usize].clips_hits() {
+                break;
+            }
+            parent = self.nodes[parent as usize].parent;
+        }
+    }
+
+    #[cfg(all(test, debug_assertions))]
+    fn debug_verify_hit_column(&self, key: Key, cached: &HitColumn) {
+        let fresh = self.build_hit_column(key);
+        match (cached, &fresh) {
+            (
+                HitColumn::Walked {
+                    ranked_pos: cp,
+                    ranked_neg: cn,
+                },
+                HitColumn::Walked {
+                    ranked_pos: fp,
+                    ranked_neg: fn_,
+                },
+            ) => {
+                debug_assert_eq!(cp, fp, "stale hit ranked_pos for parent {key}");
+                debug_assert_eq!(cn, fn_, "stale hit ranked_neg for parent {key}");
+            }
+            (
+                HitColumn::Stacked {
+                    horizontal: ch,
+                    plain: cpl,
+                    starts: cs,
+                    max_ends: cme,
+                    ranked_pos: cp,
+                    ranked_neg: cn,
+                },
+                HitColumn::Stacked {
+                    horizontal: fh,
+                    plain: fpl,
+                    starts: fs,
+                    max_ends: fme,
+                    ranked_pos: fp,
+                    ranked_neg: fn_,
+                },
+            ) => {
+                debug_assert_eq!(ch, fh, "stale hit axis for parent {key}");
+                debug_assert_eq!(cpl, fpl, "stale hit plain for parent {key}");
+                debug_assert_eq!(cs, fs, "stale hit starts for parent {key}");
+                debug_assert_eq!(cme, fme, "stale hit max_ends for parent {key}");
+                debug_assert_eq!(cp, fp, "stale hit ranked_pos for parent {key}");
+                debug_assert_eq!(cn, fn_, "stale hit ranked_neg for parent {key}");
+            }
+            _ => panic!("stale hit column variant for parent {key}"),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn touch_hit_column(&self, key: Key) {
+        let _ = self.hit_column_for(key);
+    }
+
     fn hit_column_for(&self, key: Key) -> Arc<HitColumn> {
-        let epoch = (self.cull_epoch, self.hit_epoch);
-        {
+        let epoch = self.hit_epoch;
+        let hit = {
             let mut cache = self.hit_columns.borrow_mut();
             if cache.epoch != epoch {
                 cache.by_parent.clear();
                 cache.epoch = epoch;
-            } else if let Some(existing) = cache.by_parent.get(&key) {
-                return Arc::clone(existing);
+                None
+            } else {
+                cache.by_parent.get(&key).cloned()
             }
+        };
+        if let Some(existing) = hit {
+            #[cfg(all(test, debug_assertions))]
+            self.debug_verify_hit_column(key, &existing);
+            return existing;
         }
         let built = Arc::new(self.build_hit_column(key));
         let mut cache = self.hit_columns.borrow_mut();
         if cache.epoch == epoch {
             cache.by_parent.insert(key, Arc::clone(&built));
+            self.last_column_invalidated.set(NO_KEY);
         }
         built
     }

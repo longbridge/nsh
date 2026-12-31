@@ -90,12 +90,16 @@ pub(super) enum Column {
         horizontal: bool,
         starts: Vec<f32>,
         ends: Vec<f32>,
+        /// Indices of sticky or zero-size children kept out of the plain
+        /// monotonic test so they stay visited without forcing `Walked`.
+        special: Box<[usize]>,
         made: (usize, usize),
         active_made: (usize, usize),
     },
 }
 
 /// Which child index ranges of a parent [`Core::sync_culled_in`] should visit.
+#[derive(Clone, Copy)]
 enum ColumnWalk {
     /// Non-monotonic or small parent: walk `0..children.len()`.
     Full,
@@ -106,11 +110,13 @@ enum ColumnWalk {
         last: usize,
         ranges: [(usize, usize); 3],
         count: usize,
+        has_special: bool,
     },
 }
 
 /// Recorded ranges walked for a [`Column::Stacked`] parent so its `made` and
 /// `active_made` spans can be updated after `cull_settled` is finalized.
+#[derive(Clone, Copy)]
 struct WalkedColumn {
     parent: Key,
     first: usize,
@@ -136,23 +142,80 @@ enum Rendered {
     Placed,
 }
 
+type CullRect = (f32, f32, f32, f32);
+type CullWindows = (CullRect, CullRect, CullRect);
+type CullFrame = (Key, f32, f32, f32, f32, Option<Key>);
+
 impl<M: TextEngine> Core<M> {
-    /// Invalidates the cached [`Column`] for `parent`, if any.
-    #[inline]
+    /// Invalidates the cached [`Column`] for `parent`, plus settled culling
+    /// and hit indices affected by changes directly under `parent`.
+    #[inline(always)]
     pub(super) fn invalidate_column(&mut self, parent: Key) {
+        if self.last_column_invalidated.get() == parent {
+            return;
+        }
+        self.invalidate_column_slow(parent);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn invalidate_column_slow(&mut self, parent: Key) {
         if !self.columns.is_empty() {
             self.columns.remove(&parent);
         }
+        if !self.cull_settled.is_empty() || !self.columns.is_empty() {
+            self.invalidate_cull_settled_up(parent);
+        }
+        self.invalidate_hit_column(parent);
+        let p = self.nodes[parent as usize].parent;
+        if p != NO_KEY && !self.hit_columns.borrow().is_empty() {
+            self.invalidate_hit_columns_up(parent);
+        }
+        self.last_column_invalidated.set(parent);
     }
 
-    /// Invalidates the cached [`Column`] for `key`'s parent, if any.
+    /// Invalidates cached [`Column`], settled culling, and hit indices for
+    /// `key`'s ancestors.
     #[inline]
     pub(super) fn invalidate_parent_column(&mut self, key: Key) {
-        if !self.columns.is_empty() {
-            let parent = self.nodes[key as usize].parent;
-            if parent != NO_KEY {
-                self.columns.remove(&parent);
+        let parent = self.nodes[key as usize].parent;
+        if parent != NO_KEY
+            && self.last_column_invalidated.get() == parent
+            && self.cull_settled.is_empty()
+            && self.columns.is_empty()
+        {
+            return;
+        }
+        self.invalidate_parent_column_slow(key, parent);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn invalidate_parent_column_slow(&mut self, key: Key, parent: Key) {
+        if parent != NO_KEY && !self.columns.is_empty() {
+            self.columns.remove(&parent);
+        }
+        if !self.cull_settled.is_empty() || !self.columns.is_empty() {
+            self.invalidate_cull_settled_up(key);
+        }
+        self.invalidate_hit_columns_up(key);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn invalidate_cull_settled_up(&mut self, key: Key) {
+        let mut cur = key;
+        while cur != NO_KEY {
+            if !self.cull_settled.is_empty() {
+                self.cull_settled.remove(&cur);
             }
+            if let Some(Column::Stacked {
+                made, active_made, ..
+            }) = self.columns.get_mut(&cur)
+            {
+                *active_made = *made;
+            }
+            cur = self.nodes[cur as usize].parent;
         }
     }
 
@@ -419,6 +482,8 @@ impl<M: TextEngine> Core<M> {
         }
         self.culls_content = enabled;
         self.columns.clear();
+        self.cull_settled.clear();
+        self.last_column_invalidated.set(NO_KEY);
         // Off: what is culled is made. On again: what went far away while
         // it was off is given up (the scroll views stay in `culling`).
         if !self.culling.is_empty() {
@@ -500,12 +565,11 @@ impl<M: TextEngine> Core<M> {
         ));
         let sight = scroll.lead(w, h, SIGHT_STEPS).widen((x, y, x + w, y + h));
         let holders = self.view_holders();
-        if self.cull_settled_epoch != self.cull_epoch
-            || self.cull_settled_reclaim_epoch != self.reclaim_epoch
+        if self.cull_settled_reclaim_epoch != self.reclaim_epoch
             || self.cull_settled_holders != holders
         {
             self.cull_settled.clear();
-            self.cull_settled_epoch = self.cull_epoch;
+            self.last_column_invalidated.set(NO_KEY);
             self.cull_settled_reclaim_epoch = self.reclaim_epoch;
             self.cull_settled_holders.clear();
             self.cull_settled_holders.extend_from_slice(&holders);
@@ -539,7 +603,7 @@ impl<M: TextEngine> Core<M> {
                 let p = &mut self.nodes[parent as usize];
                 p.created_end = p.created_end.min(made.1 as u32);
             }
-            let (full_walk, ranges, range_count) = match walk {
+            let (full_walk, ranges, range_count, has_special) = match walk {
                 ColumnWalk::Full => (
                     true,
                     [
@@ -548,12 +612,14 @@ impl<M: TextEngine> Core<M> {
                         (0, 0),
                     ],
                     1,
+                    false,
                 ),
                 ColumnWalk::Ranges {
                     first,
                     last,
                     ranges,
                     count,
+                    has_special,
                 } => {
                     walked_columns.push(WalkedColumn {
                         parent,
@@ -562,147 +628,37 @@ impl<M: TextEngine> Core<M> {
                         ranges,
                         count,
                     });
-                    (false, ranges, count)
+                    (false, ranges, count, has_special)
                 }
             };
             let mut last_created_rank0 = 0u32;
             for &(start, end) in &ranges[..range_count] {
-                let mut next_anchor: Option<Option<usize>> = None;
-                let mut i = start;
-                while let Some(&child) = self.nodes[parent as usize].children.get(i) {
-                    if i >= end {
-                        break;
-                    }
-                    let pos = i;
-                    i += 1;
-                    self.scrolling();
-                    let c = &self.nodes[child as usize];
-                    if c.layout.is_none() || c.is_layout_root() {
-                        if full_walk && c.created && c.stack_rank() == (0, false) {
-                            last_created_rank0 = pos as u32 + 1;
-                        }
-                        continue;
-                    }
-                    let f = c.frame;
-                    let (cx, cy) = (px + f.origin.x.0, py + f.origin.y.0);
-                    let (cw, ch) = (f.size.width.0, f.size.height.0);
-                    // Where its transforms may take it: without a bound, it
-                    // shows wherever it is.
-                    let (ox, oy) = self
-                        .reach_of(child)
-                        .unwrap_or((f32::INFINITY, f32::INFINITY));
-                    let (rx, ry) = (ex + ox, ey + oy);
-                    // Its rectangle widened by them (left, top, right, bottom).
-                    let r = (cx - rx, cy - ry, cx + cw + rx, cy + ch + ry);
-                    let meets =
-                        |w: (f32, f32, f32, f32)| r.0 < w.2 && r.1 < w.3 && r.2 > w.0 && r.3 > w.1;
-                    let c = &self.nodes[child as usize];
-                    if let Some(owner) = settle_owner
-                        && (ox != 0.0 || oy != 0.0 || c.escapes)
-                    {
-                        settle_candidates.insert(owner, false);
-                    }
-                    if c.created {
-                        // Far away, holding nothing a view keeps: given up.
-                        let away = cw > 0.0 && ch > 0.0 && !meets(far);
-                        if !away && !self.cull_settled.is_empty() {
-                            self.cull_settled.remove(&child);
-                        }
-                        if away && self.culls_content {
-                            if self.reclaimable_fast(child, &holder_ancestors, &holders) {
-                                self.reclaim(child);
-                                continue;
-                            }
-                            if self.cull_settled.contains(&child) {
-                                let c = &self.nodes[child as usize];
-                                if full_walk && c.stack_rank() == (0, false) {
-                                    last_created_rank0 = pos as u32 + 1;
-                                }
-                                continue;
-                            }
-                        }
-                        let c = &self.nodes[child as usize];
-                        if full_walk && c.stack_rank() == (0, false) {
-                            last_created_rank0 = pos as u32 + 1;
-                        }
-                        if c.kind.is_container() && c.kind != Kind::Scroll && c.list.is_none() {
-                            let child_owner = if settle_owner.is_some() {
-                                settle_owner
-                            } else if away
-                                && self.culls_content
-                                && !c.escapes
-                                && ox == 0.0
-                                && oy == 0.0
-                            {
-                                settle_candidates.insert(child, true);
-                                Some(child)
-                            } else {
-                                None
-                            };
-                            stack.push((child, cx, cy, rx, ry, child_owner));
-                        }
-                        continue;
-                    }
-                    if !c.culled {
-                        continue;
-                    }
-                    if let Some(owner) = settle_owner
-                        && (c.placeholder
-                            || f.origin.x.0.is_nan()
-                            || cw <= 0.0
-                            || ch <= 0.0
-                            || self.never_culled(child))
-                    {
-                        settle_candidates.insert(owner, false);
-                    }
-                    // Not placed yet (NaN), empty (what it holds may overflow
-                    // it), or within the window.
-                    let near = meets(window);
-                    let shows = !self.culls_content
-                        || f.origin.x.0.is_nan()
-                        || cw <= 0.0
-                        || ch <= 0.0
-                        || near
-                        || self.never_culled(child);
-                    if !shows {
-                        continue;
-                    }
-                    if self.nodes[child as usize].placeholder {
-                        if let Some(owner) = settle_owner {
-                            settle_candidates.insert(owner, false);
-                        }
-                        self.ask_row(child);
-                        continue;
-                    }
-                    // In the overscan, not in sight (nor where the scroll goes
-                    // next): within the turn's budget (`pace.rs`).
-                    let seen = meets(sight);
-                    if self.culls_content
-                        && !seen
-                        && !f.origin.x.0.is_nan()
-                        && cw > 0.0
-                        && ch > 0.0
-                        && !self.never_culled(child)
-                        && !self.pace_overscan()
-                    {
-                        if let Some(owner) = settle_owner {
-                            settle_candidates.insert(owner, false);
-                        }
-                        continue;
-                    }
-                    if let Some(owner) = settle_owner {
-                        settle_candidates.insert(owner, false);
-                    }
-                    self.make_culled_at(parent, child, pos, Some(&mut next_anchor));
-                    made = true;
-                    let c = &self.nodes[child as usize];
-                    if full_walk && c.created && c.stack_rank() == (0, false) {
-                        last_created_rank0 = pos as u32 + 1;
-                    }
-                    if c.kind.is_container() {
-                        stack.push((child, cx, cy, rx, ry, None));
-                    }
-                }
+                self.visit_cull_range(
+                    parent,
+                    start,
+                    end,
+                    full_walk,
+                    (px, py, ex, ey, settle_owner),
+                    (window, far, sight),
+                    (&holder_ancestors, &holders),
+                    &mut stack,
+                    &mut settle_candidates,
+                    &mut made,
+                    &mut last_created_rank0,
+                );
+            }
+            if has_special {
+                self.visit_cull_special(
+                    parent,
+                    &ranges[..range_count],
+                    (px, py, ex, ey, settle_owner),
+                    (window, far, sight),
+                    (&holder_ancestors, &holders),
+                    &mut stack,
+                    &mut settle_candidates,
+                    &mut made,
+                    &mut last_created_rank0,
+                );
             }
             if full_walk {
                 self.nodes[parent as usize].created_end = last_created_rank0;
@@ -716,6 +672,7 @@ impl<M: TextEngine> Core<M> {
                     .is_some_and(|n| n.created)
             {
                 self.cull_settled.insert(candidate);
+                self.last_column_invalidated.set(NO_KEY);
             }
         }
         for walked in walked_columns {
@@ -732,6 +689,188 @@ impl<M: TextEngine> Core<M> {
         // made: what is far away is given up (with culling off too, so that
         // turned on again it gives up what went far away meanwhile).
         (made, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    fn visit_cull_range(
+        &mut self,
+        parent: Key,
+        start: usize,
+        end: usize,
+        full_walk: bool,
+        (px, py, ex, ey, settle_owner): (f32, f32, f32, f32, Option<Key>),
+        (window, far, sight): CullWindows,
+        (holder_ancestors, holders): (&rustc_hash::FxHashSet<Key>, &[Key]),
+        stack: &mut Vec<CullFrame>,
+        settle_candidates: &mut rustc_hash::FxHashMap<Key, bool>,
+        made: &mut bool,
+        last_created_rank0: &mut u32,
+    ) {
+        let mut next_anchor: Option<Option<usize>> = None;
+        let mut i = start;
+        while let Some(&child) = self.nodes[parent as usize].children.get(i) {
+            if i >= end {
+                break;
+            }
+            let pos = i;
+            i += 1;
+            self.scrolling();
+            let c = &self.nodes[child as usize];
+            if c.layout.is_none() || c.is_layout_root() {
+                if full_walk && c.created && c.stack_rank() == (0, false) {
+                    *last_created_rank0 = pos as u32 + 1;
+                }
+                continue;
+            }
+            let f = c.frame;
+            let (cx, cy) = (px + f.origin.x.0, py + f.origin.y.0);
+            let (cw, ch) = (f.size.width.0, f.size.height.0);
+            let (ox, oy) = self
+                .reach_of(child)
+                .unwrap_or((f32::INFINITY, f32::INFINITY));
+            let (rx, ry) = (ex + ox, ey + oy);
+            let r = (cx - rx, cy - ry, cx + cw + rx, cy + ch + ry);
+            let meets = |w: (f32, f32, f32, f32)| r.0 < w.2 && r.1 < w.3 && r.2 > w.0 && r.3 > w.1;
+            let c = &self.nodes[child as usize];
+            if let Some(owner) = settle_owner
+                && (ox != 0.0 || oy != 0.0 || c.escapes)
+            {
+                settle_candidates.insert(owner, false);
+            }
+            if c.created {
+                let away = cw > 0.0 && ch > 0.0 && !meets(far);
+                if !away && !self.cull_settled.is_empty() {
+                    self.cull_settled.remove(&child);
+                }
+                if away && self.culls_content {
+                    if self.reclaimable_fast(child, holder_ancestors, holders) {
+                        self.reclaim(child);
+                        continue;
+                    }
+                    if self.cull_settled.contains(&child) {
+                        let c = &self.nodes[child as usize];
+                        if full_walk && c.stack_rank() == (0, false) {
+                            *last_created_rank0 = pos as u32 + 1;
+                        }
+                        continue;
+                    }
+                }
+                let c = &self.nodes[child as usize];
+                if full_walk && c.stack_rank() == (0, false) {
+                    *last_created_rank0 = pos as u32 + 1;
+                }
+                if c.kind.is_container() && c.kind != Kind::Scroll && c.list.is_none() {
+                    let child_owner = if settle_owner.is_some() {
+                        settle_owner
+                    } else if away && self.culls_content && !c.escapes && ox == 0.0 && oy == 0.0 {
+                        settle_candidates.insert(child, true);
+                        Some(child)
+                    } else {
+                        None
+                    };
+                    stack.push((child, cx, cy, rx, ry, child_owner));
+                }
+                continue;
+            }
+            if !c.culled {
+                continue;
+            }
+            if let Some(owner) = settle_owner
+                && (c.placeholder
+                    || f.origin.x.0.is_nan()
+                    || cw <= 0.0
+                    || ch <= 0.0
+                    || self.never_culled(child))
+            {
+                settle_candidates.insert(owner, false);
+            }
+            let near = meets(window);
+            let shows = !self.culls_content
+                || f.origin.x.0.is_nan()
+                || cw <= 0.0
+                || ch <= 0.0
+                || near
+                || self.never_culled(child);
+            if !shows {
+                continue;
+            }
+            if self.nodes[child as usize].placeholder {
+                if let Some(owner) = settle_owner {
+                    settle_candidates.insert(owner, false);
+                }
+                self.ask_row(child);
+                continue;
+            }
+            let seen = meets(sight);
+            if self.culls_content
+                && !seen
+                && !f.origin.x.0.is_nan()
+                && cw > 0.0
+                && ch > 0.0
+                && !self.never_culled(child)
+                && !self.pace_overscan()
+            {
+                if let Some(owner) = settle_owner {
+                    settle_candidates.insert(owner, false);
+                }
+                continue;
+            }
+            if let Some(owner) = settle_owner {
+                settle_candidates.insert(owner, false);
+            }
+            self.make_culled_at(parent, child, pos, Some(&mut next_anchor));
+            *made = true;
+            let c = &self.nodes[child as usize];
+            if full_walk && c.created && c.stack_rank() == (0, false) {
+                *last_created_rank0 = pos as u32 + 1;
+            }
+            if c.kind.is_container() {
+                stack.push((child, cx, cy, rx, ry, None));
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[cold]
+    #[inline(never)]
+    fn visit_cull_special(
+        &mut self,
+        parent: Key,
+        ranges: &[(usize, usize)],
+        ctx: (f32, f32, f32, f32, Option<Key>),
+        windows: CullWindows,
+        holders: (&rustc_hash::FxHashSet<Key>, &[Key]),
+        stack: &mut Vec<CullFrame>,
+        settle_candidates: &mut rustc_hash::FxHashMap<Key, bool>,
+        made: &mut bool,
+        last_created_rank0: &mut u32,
+    ) {
+        let mut buf = [0usize; 64];
+        let mut len = 0usize;
+        if let Some(Column::Stacked { special, .. }) = self.columns.get(&parent) {
+            for &si in special.iter() {
+                if !ranges.iter().any(|&(s, e)| si >= s && si < e) && len < buf.len() {
+                    buf[len] = si;
+                    len += 1;
+                }
+            }
+        }
+        for &si in &buf[..len] {
+            self.visit_cull_range(
+                parent,
+                si,
+                si + 1,
+                false,
+                ctx,
+                windows,
+                holders,
+                stack,
+                settle_candidates,
+                made,
+                last_created_rank0,
+            );
+        }
     }
 
     /// Which children of `parent` culling looks at: in a long [`Column`], up to
@@ -751,6 +890,7 @@ impl<M: TextEngine> Core<M> {
         if !self.columns.contains_key(&parent) {
             let column = self.find_column(parent, scroll_horizontal);
             self.columns.insert(parent, column);
+            self.last_column_invalidated.set(NO_KEY);
         } else {
             #[cfg(all(test, debug_assertions))]
             self.debug_verify_column(parent, scroll_horizontal);
@@ -759,6 +899,7 @@ impl<M: TextEngine> Core<M> {
             horizontal,
             starts,
             ends,
+            special,
             active_made,
             ..
         }) = self.columns.get(&parent)
@@ -789,11 +930,13 @@ impl<M: TextEngine> Core<M> {
             ranges[count] = (active_made.0.max(last), active_made.1);
             count += 1;
         }
+        let has_special = !special.is_empty();
         ColumnWalk::Ranges {
             first,
             last,
             ranges,
             count,
+            has_special,
         }
     }
 
@@ -812,9 +955,12 @@ impl<M: TextEngine> Core<M> {
     /// Checks whether `parent`'s children are monotonically ordered along
     /// `horizontal` (`false`: top-to-bottom y, `true`: left-to-right x).
     fn find_column_axis(&self, parent: Key, horizontal: bool) -> Option<Column> {
+        const SPECIAL_MAX: usize = 64;
         let children = &self.nodes[parent as usize].children;
+        let special_cap = SPECIAL_MAX.min(children.len() / 8);
         let mut starts = Vec::with_capacity(children.len());
         let mut ends = Vec::with_capacity(children.len());
+        let mut special = Vec::new();
         let mut made = (usize::MAX, 0);
         let (mut prev_start, mut prev_end) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
         for (i, &child) in children.iter().enumerate() {
@@ -825,18 +971,34 @@ impl<M: TextEngine> Core<M> {
             } else {
                 (f.origin.y.0, f.size.height.0)
             };
-            let plain = c.layout.is_some()
+            let rare = c.rare.as_deref();
+            let structural_ok = c.layout.is_some()
                 && !c.is_layout_root()
                 && !c.is_overlay()
-                && c.rare().follow.is_none()
+                && rare.is_none_or(|r| r.follow.is_none())
                 && !c.decoration
-                && c.rare().sticky.is_none()
                 && c.view_style.transform.ops().is_empty()
                 && f.origin.x.0.is_finite()
-                && f.origin.y.0.is_finite()
-                && f.size.height.0 > 0.0
-                && f.size.width.0 > 0.0;
-            if !plain || s < prev_start || s + len < prev_end {
+                && f.origin.y.0.is_finite();
+            if !structural_ok {
+                return None;
+            }
+            let is_special = rare.is_some_and(|r| r.sticky.is_some())
+                || f.size.height.0 <= 0.0
+                || f.size.width.0 <= 0.0;
+            if is_special {
+                if special.len() >= special_cap {
+                    return None;
+                }
+                special.push(i);
+                starts.push(prev_start);
+                ends.push(prev_end);
+                if c.created {
+                    made = (made.0.min(i), i + 1);
+                }
+                continue;
+            }
+            if s < prev_start || s + len < prev_end {
                 return None;
             }
             (prev_start, prev_end) = (s, s + len);
@@ -846,10 +1008,26 @@ impl<M: TextEngine> Core<M> {
                 made = (made.0.min(i), i + 1);
             }
         }
+        if !special.is_empty() {
+            let first_plain_idx = starts.iter().position(|&s| s != f32::NEG_INFINITY)?;
+            if first_plain_idx > 0 {
+                let (fs, fe) = (starts[first_plain_idx], ends[first_plain_idx]);
+                starts[..first_plain_idx].fill(fs);
+                ends[..first_plain_idx].fill(fe);
+            }
+        } else if starts.is_empty() {
+            return None;
+        }
+        let special = if special.is_empty() {
+            Box::default()
+        } else {
+            special.into_boxed_slice()
+        };
         Some(Column::Stacked {
             horizontal,
             starts,
             ends,
+            special,
             made,
             active_made: made,
         })
@@ -868,6 +1046,7 @@ impl<M: TextEngine> Core<M> {
                     horizontal: ch,
                     starts: cs,
                     ends: ce,
+                    special: csp,
                     made: cm,
                     active_made: cam,
                 },
@@ -875,6 +1054,7 @@ impl<M: TextEngine> Core<M> {
                     horizontal: fh,
                     starts: fs,
                     ends: fe,
+                    special: fsp,
                     made: fm,
                     ..
                 },
@@ -882,6 +1062,10 @@ impl<M: TextEngine> Core<M> {
                 debug_assert_eq!(ch, fh, "cached column axis diverged for parent {parent}");
                 debug_assert_eq!(cs, fs, "cached column starts diverged for parent {parent}");
                 debug_assert_eq!(ce, fe, "cached column ends diverged for parent {parent}");
+                debug_assert_eq!(
+                    csp, fsp,
+                    "cached column special diverged for parent {parent}"
+                );
                 if fm.0 < fm.1 {
                     debug_assert!(
                         cm.0 <= fm.0 && cm.1 >= fm.1,
@@ -911,8 +1095,16 @@ impl<M: TextEngine> Core<M> {
         last: usize,
         ranges: &[(usize, usize)],
     ) {
-        if !matches!(self.columns.get(&parent), Some(Column::Stacked { .. })) {
+        let Some(Column::Stacked { special, .. }) = self.columns.get(&parent) else {
             return;
+        };
+        let mut special_buf = [0usize; 64];
+        let mut special_len = 0usize;
+        for &si in special.iter() {
+            if !ranges.iter().any(|&(s, e)| si >= s && si < e) && special_len < special_buf.len() {
+                special_buf[special_len] = si;
+                special_len += 1;
+            }
         }
         let children = &self.nodes[parent as usize].children;
         let mut range_made = (usize::MAX, 0);
@@ -924,6 +1116,16 @@ impl<M: TextEngine> Core<M> {
                     if (i >= first && i < last) || !self.cull_settled.contains(&child) {
                         range_active = (range_active.0.min(i), range_active.1.max(i + 1));
                     }
+                }
+            }
+        }
+        for &i in &special_buf[..special_len] {
+            if let Some(&child) = children.get(i)
+                && self.nodes[child as usize].created
+            {
+                range_made = (range_made.0.min(i), range_made.1.max(i + 1));
+                if (i >= first && i < last) || !self.cull_settled.contains(&child) {
+                    range_active = (range_active.0.min(i), range_active.1.max(i + 1));
                 }
             }
         }
@@ -1279,6 +1481,9 @@ impl<M: TextEngine> Core<M> {
         for &k in order.iter().rev() {
             if !self.columns.is_empty() {
                 self.columns.remove(&k);
+            }
+            if !self.cull_settled.is_empty() {
+                self.cull_settled.remove(&k);
             }
             let node = &mut self.nodes[k as usize];
             node.created = false;
@@ -1903,5 +2108,112 @@ mod perf {
                 black_box(c.commit());
             });
         }
+    }
+
+    #[test]
+    fn column_stacked_keeps_sticky_and_zero_size_rows_and_localizes_settled_and_hit_caches() {
+        let rows = 128u32;
+        let (mut c, header, _header_text, scroll, _first_row) = build_culled_column(rows);
+        let wrapper_key = c.key(5).unwrap();
+        let sticky_row = c.nodes[wrapper_key as usize].children[0];
+        let zero_row = c.nodes[wrapper_key as usize].children[10];
+        let sticky_id = c.nodes[sticky_row as usize].id;
+        let zero_id = c.nodes[zero_row as usize].id;
+        apply(
+            &mut c,
+            vec![
+                style_op(
+                    sticky_id,
+                    &[
+                        ("position", StyleValue::Str("sticky")),
+                        ("top", StyleValue::Number(0.0)),
+                        ("width", StyleValue::Number(400.0)),
+                        ("height", StyleValue::Number(40.0)),
+                    ],
+                ),
+                style_op(
+                    zero_id,
+                    &[
+                        ("width", StyleValue::Number(400.0)),
+                        ("height", StyleValue::Number(0.0)),
+                    ],
+                ),
+            ],
+        );
+        c.set_scroll_offset(scroll, point(Points::ZERO, Points(1600.0)), 0);
+        let _ = c.commit();
+        match c.columns.get(&wrapper_key) {
+            Some(Column::Stacked { special, .. }) => {
+                assert_eq!(&**special, &[0, 10]);
+            }
+            _ => panic!("expected Column::Stacked with sticky and zero-size special rows"),
+        }
+        // Populate `hit_columns` on wrapper_key, then mutate unrelated header and verify
+        // both `cull_settled` and `hit_columns[wrapper_key]` survive the `cull_epoch` bump.
+        c.touch_hit_column(wrapper_key);
+        let hit_epoch_before = c.hit_columns.borrow().epoch();
+        c.apply(style_op(
+            header,
+            &[
+                ("width", StyleValue::Number(360.0)),
+                ("height", StyleValue::Number(40.0)),
+            ],
+        ))
+        .unwrap();
+        let _ = c.commit();
+        assert_eq!(c.hit_columns.borrow().epoch(), hit_epoch_before);
+        assert!(c.hit_columns.borrow().contains(wrapper_key));
+    }
+
+    /// `cargo test --release -p nsh-core --lib bench_cull_settled_hit_and_sticky_50k -- --ignored --nocapture --test-threads=1`
+    #[test]
+    #[ignore]
+    fn bench_cull_settled_hit_and_sticky_50k() {
+        let rows = 50_000u32;
+        let (mut c, header, _header_text, scroll, _first_row) = build_culled_column(rows);
+        let wrapper_key = c.key(5).unwrap();
+        let sticky_id = c.nodes[c.nodes[wrapper_key as usize].children[0] as usize].id;
+        let zero_id = c.nodes[c.nodes[wrapper_key as usize].children[10] as usize].id;
+        apply(
+            &mut c,
+            vec![
+                style_op(
+                    sticky_id,
+                    &[
+                        ("position", StyleValue::Str("sticky")),
+                        ("top", StyleValue::Number(0.0)),
+                        ("width", StyleValue::Number(400.0)),
+                        ("height", StyleValue::Number(40.0)),
+                    ],
+                ),
+                style_op(
+                    zero_id,
+                    &[
+                        ("width", StyleValue::Number(400.0)),
+                        ("height", StyleValue::Number(0.0)),
+                    ],
+                ),
+            ],
+        );
+        let mut y = 20_000.0f32;
+        c.set_scroll_offset(scroll, point(Points::ZERO, Points(y)), 0);
+        let _ = c.commit();
+        c.touch_hit_column(wrapper_key);
+        bench_case("sticky_zero_unrelated_relayout_scroll_hit_50k", 100, |i| {
+            y = if y > 40_000.0 { 20_000.0 } else { y + 10.0 };
+            let w = if i % 2 == 0 { 380.0 } else { 400.0 };
+            c.apply(style_op(
+                header,
+                &[
+                    ("width", StyleValue::Number(w)),
+                    ("height", StyleValue::Number(40.0)),
+                ],
+            ))
+            .unwrap();
+            c.set_scroll_offset(scroll, point(Points::ZERO, Points(y)), 0);
+            black_box(c.commit());
+            c.touch_hit_column(wrapper_key);
+            black_box(c.hit_columns.borrow().contains(wrapper_key));
+        });
     }
 }
