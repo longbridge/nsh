@@ -111,6 +111,8 @@ impl<M: TextEngine> Core<M> {
         if self.hot_focus.is_some() && self.keep_hot_focus() {
             self.commit_round(&mut commit_anchors);
         }
+        // Before the batch is converted to another UI scale, beside itself.
+        drop(commit_anchors);
         // What mounted in the rounds listens already.
         let quit = self.sync_quit_requests();
         self.lap(Phase::Lists);
@@ -850,7 +852,7 @@ impl<M: TextEngine> Core<M> {
                 _ => {}
             }
             let node = &self.nodes[key as usize];
-            let id = node.id;
+            let (id, kind) = (node.id, node.kind);
             match command {
                 Command::ScrollToEnd { animated } => {
                     let Some((x, y)) = scroll_end_offset(node) else {
@@ -883,8 +885,8 @@ impl<M: TextEngine> Core<M> {
             }
             // Platforms count the scrolls they applied; lists count theirs.
             if let Command::ScrollTo { x, y, animated } = command
-                && self.nodes[key as usize].kind == Kind::Scroll
-                && let Some(scroll) = self.nodes[key as usize].scroll.as_deref_mut()
+                && kind == Kind::Scroll
+                && let Some(scroll) = self.nodes[key as usize].scroll.as_deref()
             {
                 // What a `ScrollBy` asked of the view before this command goes
                 // out before it, and what the layout asked of a plain one: both

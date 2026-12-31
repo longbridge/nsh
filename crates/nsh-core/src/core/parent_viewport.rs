@@ -871,6 +871,7 @@ impl<M: TextEngine> Core<M> {
     /// Notes a `ScrollTo` of scroll view `key` as it is mounted. The view
     /// goes where that puts it, not back to an edge, unless a key asked for
     /// one since.
+    #[inline]
     pub(super) fn scroll_sent(&mut self, key: Key, at: (f32, f32), animated: bool) {
         let node = &mut self.nodes[key as usize];
         let ends = node.events.contains(EventKind::ScrollEnd);
@@ -881,10 +882,13 @@ impl<M: TextEngine> Core<M> {
             scroll.edge = None;
         }
         let offset = if scroll.horizontal { at.0 } else { at.1 };
-        issue(scroll, PendingScroll::To { offset, animated });
-        scroll.target = Some((scroll.issued, at));
-        scroll.landing = ends.then(|| Box::new(Landing::new(scroll.issued, offset)));
+        let issued = scroll.issued.wrapping_add(1);
+        scroll.issued = issued;
+        scroll.target = Some((issued, at));
+        scroll.landing = ends.then(|| Box::new(Landing::new(issued, offset)));
         if !scroll.dependents.is_empty() {
+            let to = PendingScroll::To { offset, animated };
+            push_pending(&mut scroll.pending, issued, to);
             self.dependents_dirty(key);
         }
     }
