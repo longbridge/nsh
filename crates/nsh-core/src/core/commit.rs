@@ -352,6 +352,7 @@ impl<M: TextEngine> Core<M> {
         }
         self.lap(Phase::Flush);
         let relayout = self.needs_layout;
+        let mut rescaled = false;
         if relayout {
             self.needs_layout = false;
             self.cull_epoch += 1;
@@ -359,7 +360,7 @@ impl<M: TextEngine> Core<M> {
             // After a change of the UI scale the views are nowhere until they
             // are laid out: what they showed was noted before.
             let kept = self.ui_scaled.kept.take();
-            let rescaled = kept.is_some();
+            rescaled = kept.is_some();
             if let Some(kept) = kept {
                 *commit_anchors = self.take_kept_scrolls(kept);
             } else if (settling || self.measure_cache.resizing.is_some())
@@ -405,8 +406,8 @@ impl<M: TextEngine> Core<M> {
             if !self.edge_pinned.is_empty() {
                 self.keep_edge_pins();
             }
-            if rescaled && !commit_anchors.is_empty() {
-                self.send_kept_scrolls(commit_anchors);
+            if rescaled && !self.edge_pinned.is_empty() {
+                self.take_pinned_scrolls(commit_anchors);
             }
         }
         self.lap(Phase::Layout);
@@ -530,7 +531,9 @@ impl<M: TextEngine> Core<M> {
         // a scroll view again for its axis, which loses a scroll applied
         // before, zooms only within the limits it knows and focuses only
         // what takes the focus. One of them may take it itself (`autoFocus`).
-        if !self.queue.is_empty() && (!self.commands.is_empty() || self.focus_back.is_some()) {
+        if !self.queue.is_empty()
+            && (rescaled || !self.commands.is_empty() || self.focus_back.is_some())
+        {
             self.flush_dirty();
         }
         // A focus given back yields to one moved out of the popup anywhere
@@ -596,6 +599,10 @@ impl<M: TextEngine> Core<M> {
                     }
                 }
             }
+        }
+        // Before the app's own, which win.
+        if rescaled {
+            self.send_kept_scrolls(commit_anchors);
         }
         // On laid out views; dropped for views that were never shown.
         let mut kept = Vec::new();
@@ -879,39 +886,19 @@ impl<M: TextEngine> Core<M> {
                 && self.nodes[key as usize].kind == Kind::Scroll
                 && let Some(scroll) = self.nodes[key as usize].scroll.as_deref_mut()
             {
-                let to = if scroll.horizontal { x.0 } else { y.0 };
-                // The one of an edge key asked after this command goes out at
-                // the end of this commit. A command after the key cancelled it.
-                let asked = scroll.asked;
-                let keyed = asked.is_some() && scroll.key_target().is_some();
-                if !keyed {
-                    // It goes where that puts it, not back to an edge.
-                    scroll.edge = None;
-                }
                 // What a `ScrollBy` asked of the view before this command goes
-                // out before it, and what the layout asked of a plain one:
-                // both are of where the view was before the command. A batch
-                // without one sends in the order it had.
-                if !keyed
-                    && asked.is_some_and(|a| !a.key)
+                // out before it, and what the layout asked of a plain one: both
+                // are of where the view was before the command. A batch without
+                // one sends in the order it had. An edge key's goes out at the
+                // end of this commit: a command after the key cancelled it.
+                if let Some(asked) = &scroll.asked
+                    && !asked.key
+                    && scroll.key_target().is_none()
                     && (scroll.dependents.is_empty() || by_asked.contains(&key))
                 {
                     self.send_outer_scroll(key);
                 }
-                self.scroll_issued(
-                    key,
-                    PendingScroll::To {
-                        offset: to,
-                        animated,
-                    },
-                );
-                let node = &mut self.nodes[key as usize];
-                let ends = node.events.contains(EventKind::ScrollEnd);
-                if let Some(scroll) = node.scroll.as_mut() {
-                    scroll.target = Some((scroll.issued, (x.0, y.0)));
-                    scroll.landing =
-                        ends.then(|| Box::new(parent_viewport::Landing::new(scroll.issued, to)));
-                }
+                self.scroll_sent(key, (x.0, y.0), animated);
             }
             self.mount.push(MountItem::Command { id, command });
         }

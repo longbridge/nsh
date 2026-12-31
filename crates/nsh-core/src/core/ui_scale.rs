@@ -17,9 +17,9 @@
 
 use std::sync::Arc;
 
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 
-use super::{Core, Key, Kind, resize_anchor::ResizeAnchor};
+use super::{Core, Key, Kind, NO_KEY, resize_anchor::ResizeAnchor};
 use crate::{
     animation::{self, AnimationOp, AnimationProp, MathOp, Operand},
     canvas::{CanvasOp, Drawing, Num},
@@ -123,7 +123,8 @@ impl<M: TextEngine> Core<M> {
                 k.offset = (at(k.offset.0, inset.left), at(k.offset.1, inset.top));
             }
         }
-        let noted: FxHashSet<Key> = kept.iter().map(|k| k.view).collect();
+        // Both go in the order of the nodes.
+        let mut next = 0;
         for (key, n) in self.nodes.iter() {
             let Some(scroll) = n.scroll.as_deref().filter(|_| n.created) else {
                 continue;
@@ -133,8 +134,15 @@ impl<M: TextEngine> Core<M> {
                 continue;
             }
             let (x, y) = scroll.offset;
-            if (x == 0.0 && y == 0.0) || noted.contains(&(key as Key)) {
+            if x == 0.0 && y == 0.0 {
                 continue;
+            }
+            let key = key as Key;
+            if !first {
+                next += kept[next..].iter().take_while(|k| k.view < key).count();
+                if kept.get(next).is_some_and(|k| k.view == key) {
+                    continue;
+                }
             }
             let inset = scroll.behavior.content_inset;
             let offset = (at(x, inset.left), at(y, inset.top));
@@ -142,12 +150,18 @@ impl<M: TextEngine> Core<M> {
             // where a view zoomed by a pinch is in its content is not where
             // that shows.
             let anchor = match first && n.kind == Kind::Scroll && scroll.zoom == 1.0 {
-                true => self.resize_anchor(key as Key, n, scroll),
+                true => self.resize_anchor(key, n, scroll),
                 false => None,
             };
-            kept.push(ResizeAnchor::rescaled(
-                key as Key, n, scroll, offset, anchor,
-            ));
+            let anchor = match anchor {
+                Some((anchor, at)) => (anchor, self.nodes[anchor as usize].id, at),
+                None => (NO_KEY, 0, 0.0),
+            };
+            let noted = ResizeAnchor::rescaled(key, n, scroll, offset, anchor);
+            match first {
+                true => kept.push(noted),
+                false => kept.insert(next, noted),
+            }
         }
         for key in lists {
             let n = &mut self.nodes[key as usize];

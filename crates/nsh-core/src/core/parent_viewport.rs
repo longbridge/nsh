@@ -868,6 +868,27 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
+    /// Notes a `ScrollTo` of scroll view `key` as it is mounted. The view
+    /// goes where that puts it, not back to an edge, unless a key asked for
+    /// one since.
+    pub(super) fn scroll_sent(&mut self, key: Key, at: (f32, f32), animated: bool) {
+        let node = &mut self.nodes[key as usize];
+        let ends = node.events.contains(EventKind::ScrollEnd);
+        let Some(scroll) = node.scroll.as_deref_mut() else {
+            return;
+        };
+        if scroll.asked.is_none() || scroll.key_target().is_none() {
+            scroll.edge = None;
+        }
+        let offset = if scroll.horizontal { at.0 } else { at.1 };
+        issue(scroll, PendingScroll::To { offset, animated });
+        scroll.target = Some((scroll.issued, at));
+        scroll.landing = ends.then(|| Box::new(Landing::new(scroll.issued, offset)));
+        if !scroll.dependents.is_empty() {
+            self.dependents_dirty(key);
+        }
+    }
+
     /// Warns once of each prop list `key` ignores in its parent's
     /// viewport: they are the scroll view's around it, or need a scroll
     /// view of the list's own.
