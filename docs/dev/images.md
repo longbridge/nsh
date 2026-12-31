@@ -247,6 +247,10 @@
   shows it (`tests/native/rgba_pages_bench.rs`). Only when no surface can be made does an opaque buffer become an
   sRGB `NoneSkipLast` CGImage over a data provider holding the original `ImageData`, and one with transparency a
   premultiplied bitmap.
+  A buffer is never in memory when it is set, so a view given a new one shows the one before it until the new one is
+  ready, then swaps with no fade; every other change of source clears the view first. When buffers come faster than
+  they load, the first load under way still ends and shows, so a live picture keeps moving. Windows and Linux do
+  this; Android keeps the shown buffer too.
   A filter reads a `CGImage`, so pictures with a blur or a color matrix skip the surface: they decode to those two
   images in a cache of their own (`filter_sources`, the same budget), and only the filtered copy is made.
   iOS makes those two images always (`nsh_platform_apple::rgba`), at the buffer's own size. Android copies the
@@ -373,8 +377,10 @@
   icons are, cannot take the parsers far and skips this. For every document, `svg/matching.rs` then bounds what usvg
   takes to match the rules of the stylesheets with the elements and to apply them, about two seconds and 256 MiB: it
   matches them with an element that counts, but only if a quick bound does not already tell that there is little to
-  do. It recurses along a selector as simplecss does, so it runs after `svg/nesting.rs`, on the same stack. What usvg
-  takes to convert shared resources is not bounded.
+  do. It recurses along a selector as simplecss does, so it runs after `svg/nesting.rs`, on the same stack. usvg
+  makes more curves of an arc the larger its radius is, so `svg/arcs.rs` refuses one of more than 1e14 points, of a
+  path, `<circle>`, `<ellipse>` or `<rect rx>`; few documents have a number that makes it look closer. What usvg takes
+  to convert shared resources is not bounded.
   A document is at most `svg::MAX_BYTES` (16 MiB; a `.svgz` inflates that far and no further), its `<text>` is at
   most `svg::MAX_TEXT_CHARS` (64 Ki) characters as usvg expands `<use>`, `<tref>` and resource references (each
   reference counts what it copies; a clip path, mask, pattern, marker or filter lays out its text where it is used,

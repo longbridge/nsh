@@ -10,7 +10,7 @@ use nsh_dev::{
     DevClient, DevEvent, HostInfo,
     protocol::{BundleFormat, HostPlatform, shown_url},
 };
-use nsh_engine::{BYTECODE_VERSION, Bundle, Limits, Policy};
+use nsh_engine::{BYTECODE_VERSION, Bundle, COMPILED_VERSIONS, Limits, Policy};
 
 use crate::host::Host;
 
@@ -56,6 +56,7 @@ impl DevSession {
         let mut host_info = HostInfo::new(HostPlatform::Android);
         host_info.device = device_name();
         host_info.bytecode_version = BYTECODE_VERSION.to_owned();
+        host_info.compiled_versions = COMPILED_VERSIONS.iter().map(ToString::to_string).collect();
         host_info.ui_sets = crate::ui_sets()
             .iter()
             .flat_map(nsh_core::element::Registry::sets)
@@ -187,9 +188,12 @@ fn handle(host: &Arc<Host>, state: &Mutex<DevState>, event: DevEvent) {
             let mut bundle = match format {
                 // SAFETY: compiled for this runtime's bytecode version (the
                 // handshake) by the dev server the developer connected to.
-                BundleFormat::Bytecode => {
-                    unsafe { Bundle::bytecode(bytes) }.with_policy(Policy::development())
-                }
+                BundleFormat::Bytecode => match unsafe { Bundle::compiled(bytes) } {
+                    Ok(bundle) => bundle.with_policy(Policy::development()),
+                    Err(err) => {
+                        return host.dev_error(Some(("Invalid bundle", &err.to_string())), true);
+                    }
+                },
                 BundleFormat::Source => match String::from_utf8(bytes) {
                     Ok(code) => Bundle::source(code).with_policy(Policy::development()),
                     Err(_) => {

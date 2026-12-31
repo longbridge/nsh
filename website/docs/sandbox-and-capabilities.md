@@ -343,7 +343,7 @@ allowed holds for the whole app, so this capability is what decides which code r
 ### `mediaSession`
 
 `"mediaSession": true` lets the app publish track metadata and playback state to the system's media controls and handle
-transport commands (`play`, `pause`, `stop`) with [`MediaSession`](../modules/nsh.md#mediasession). Embedded views never
+transport commands (`play`, `pause`, `stop`, `nexttrack`, `previoustrack`) with [`MediaSession`](../modules/nsh.md#mediasession). Embedded views never
 claim their host app's media session even when the bundle declares `"mediaSession": true`.
 
 ### `application`

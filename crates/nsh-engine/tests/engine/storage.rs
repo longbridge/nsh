@@ -42,7 +42,7 @@ fn launch(
     let dir = scratch(name);
     let entry = dir.join("App.tsx");
     std::fs::write(&entry, app).unwrap();
-    let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+    let bundle = crate::vm::bundle(&nsh_bundler::BundleOptions {
         entry,
         minify: false,
         split: false,
@@ -55,7 +55,7 @@ fn launch(
     let config = EngineConfig {
         // SAFETY: compiled just now by this runtime.
         app: nsh_engine::App::Js(
-            unsafe { Bundle::bytecode(bytecode) }
+            unsafe { crate::vm::bytecode(bytecode) }
                 .with_capabilities_json(capabilities)
                 .unwrap()
                 .with_app_id(app_id),

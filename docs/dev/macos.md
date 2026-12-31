@@ -31,6 +31,8 @@ cargo test -p nsh-platform-macos --features dev   # includes AppKit tests that n
 cargo test -p nsh-platform-macos --test accessibility
 cargo build -p nsh-macos-host                     # ./target/debug/nsh-macos-host
 cargo test -p nsh-platform-macos --test native -- --ignored # desktop session required
+# A tap on a web button when an input method answers mouseUp first:
+NSH_WEB_MOUSE_ORDER_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored
 # A hosted native component keeps its size when glass activates Auto Layout:
 NSH_NATIVE_LAYOUT_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored
 # Host bounds scaling, composed with NSH scroll zoom:
@@ -200,6 +202,15 @@ row containing column headers, and each column and cell links to its column head
 
 ## Architecture
 
+On WebKit builds before [325795@main](https://commits.webkit.org/325795@main), an input method can
+answer `mouseUp` before `mouseDown` during a trackpad tap. The page then misses the click. While
+`NshWKWebView` handles a mouse event, `native/web_mouse.rs` forwards the input context’s asynchronous
+answers to WebKit in event order per view. A drag joins them only while an earlier event waits for its
+answer, and moves without a button never do, so neither costs more once the press is answered. Keyboard
+input keeps the original context. Leaving a window
+flushes outstanding events. A move within the same window keeps them pending so the input method can
+still consume them. Closing the view or losing the web process discards them.
+
 Web view downloads (`native.rs`) are opt-in through `onDownload`. Response policy uses WebKit's MIME support
 flag when it does not select a download, preserving the default cancellation of unshowable types. A response
 converted into a download suppresses only its own `WebKitErrorDomain` 102 navigation failure. Downloads are
@@ -285,7 +296,9 @@ before each redirect and cancels one the grant does not allow, reporting it to t
   subview, below its fill layer and effects; see "Not implemented, or different".
 - **Why not `drawRect:`**: `drawRect:` views are redrawn by AppKit's display pass whenever a scroll moves their
   container; plain content layers are not, and are drawn again only when their content or size changes. A canvas
-  that paints often draws asynchronously (`canvas.rs` `Cadence`), one with a long static part keeps it as a
+  that paints often draws asynchronously (`canvas.rs` `Cadence`), the first of the process once a hidden layer drawn
+  on another thread has made Core Animation set up its Metal renderer (`canvas/warm.rs`: that takes the main thread
+  10 ms or more otherwise), one with a long static part keeps it as a
   `CGLayer`. Shorter drawings with a small source-over animated suffix can instead keep that suffix in a small
   sibling content layer (`canvas.rs` `layer_split`, `NshView::update_canvas_overlay`). Animated values redraw only
   that surface; a new drawing redraws both. The geometry scan includes every suffix paint, including constant
@@ -320,9 +333,10 @@ before each redirect and cancels one the grant does not allow, reporting it to t
   layer moves, so shadows and inset shadows avoid masks where their background allows.
 - **Out-of-sight content is not drawn** (`Mounter::draw_when_shown`): text and canvases whose content changes (a
   canvas's animated values on every frame while they run) are drawn only if some of the view can be seen, else when it
-  shows (after scrolls, batches, a resize of the root, even one whose layout changes nothing, and the frames in which a
-  view moved, was hidden or shown, or a scroll offset changed: `sight.rs`; a view out of the tree waits until it is
-  inserted and shows). Seen is `NshView::shown`'s walk up the
+  shows (after scrolls, a resize of the root, even one whose layout changes nothing, and the batches and frames in which a
+  view with such content in it moved, was hidden, shown or clipped no longer, or a scroll offset changed: `sight.rs`; a
+  view out of the tree waits until it is inserted and shows). A batch counts as moving something unless each of its items
+  is known to tell (`mount::item_tells_sight`): leave a new item out of that list unless it does. Seen is `NshView::shown`'s walk up the
   tree (`sight.rs`; a pass over many views shares what it found of their ancestors), not AppKit's `visibleRect`: only ancestors that clip their children (`overflow:
   hidden`, scroll views, stacks, images, inputs) and the root cut a view off, and what overflows any other ancestor
   shows, as in CSS (a label centered on a zero-width anchor: cut at every ancestor, as `visibleRect` cuts, its text was
@@ -346,7 +360,9 @@ before each redirect and cancels one the grant does not allow, reporting it to t
   WebKit's rubber band adds up the same deltas, which `scrollingDeltaY` and the public
   `kCGScrollWheelEventPointDeltaAxis1` carry). A move back towards the content takes the stretch back one to one, and
   fingers that touch stretched content go on from where it shows (`unstretched`). A view that does not bounce stays at
-  the edge, whatever the fingers travel past it, so a move back scrolls it at once. A view that pulls to refresh is less
+  the edge, whatever the fingers travel past it, so a move back scrolls it at once. A zoomable view whose content fits
+  across does not stretch that way (`bounces_along`), as `.automatic` elasticity has it: fingers that scroll down also
+  drift across a little, which swayed the content and, past its edge at the lift, kept it from gliding on down. A view that pulls to refresh is less
   stiff past its top short of its threshold, as AppKit's refresh controller: the fingers' moves divided by
   `0.1 + 0.9 p^4` of the share `p` of the threshold shown, which takes 5.6 times the threshold to reach it
   (`stretch_for`).
@@ -379,6 +395,8 @@ before each redirect and cancels one the grant does not allow, reporting it to t
   springs back from where it shows at the fingers' speed as they lift (`GestureSpeed`: none after a stop; at rest it
   falls as `e^(-t / 80 ms)`), with `onScrollEnd` at the end; moving back in fast enough that a glide from there would
   take it past the edge, it glides in instead, as AppKit's glide calculator takes it on from past an edge (`let_go`).
+  The spring starts at 20 points per ms at most (`BOUNCE_SPEED_MAX`), as the calculator's does (tabulated on macOS 27),
+  so content never goes more than 182.5 points past an edge it runs into, however hard the flick.
   A glide that runs into an edge of a view that bounces leaves it at its speed there and springs back, as the
   calculator does (tabulated: from the edge, at the curve's speed there), and `onMomentumEnd` and `onScrollEnd` come
   when the content is back. Measured against `NSScrollView` with a trackpad on a 120 Hz display, run into the top at
@@ -536,7 +554,7 @@ before each redirect and cancels one the grant does not allow, reporting it to t
 | Alerts (`AlertDialog`) | `system.rs` | `NSAlert`, placed as open and save panels are (next row: `window::panel_window`): a sheet of the window the user is in while the user sees it, else (the hidden host, the app hidden, the window minimized or off every screen, a surface in no window) on its own, in front, an inactive app activated first. The sheet begins on a later turn of the run loop, after the batch that raised it (`surface::after_batch`; open and save panels too): a batch is applied in a `CATransaction` (`surface::quiet`), in which no frame of the opening animation AppKit runs inside `beginSheetModalForWindow:` reaches the screen. On its own an alert is app-modal (`runModal`, `system::run_alone`), one at a time, and the app's batches go on while it shows (`pitfalls.md`); the app stopping or its surface dropped takes its alerts away unanswered. NSAlert puts two buttons in a row, its first rightmost, and stacks more, its first on top but the Return button moved above all: up to two alert buttons are added in reverse with the cancel button last (they read in order, cancel leftmost) and the last regular one is the default; more, and action sheets' options, are added in order with the cancel button last and no default (iOS's order). Cancel is Escape; destructive buttons have `hasDestructiveAction`. An alert's `input` is an `NSTextField` accessory view. |
 | Open and save panels (`FileDialog`, `Picker.pickFiles`, `Picker.pickImages`) | `file_requests.rs`, `picker.rs` | `NSOpenPanel` / `NSSavePanel` as a sheet of the window the user is in (`window::sheet_window`: the app's own titled window that has the keyboard, else the main window) while the user sees that window. A sheet of a window out of sight would stay out of sight with it: while the window is hidden (a tray app's main window, `defaultVisible: false`, or the app hidden), minimized or wholly off every screen (`NSWindow.screen` nil), the panel shows in a window of its own, and an inactive app is activated first as `focus()` activates it (`activateIgnoringOtherApps:`; never in the background, as `nsh test` runs it), since such a panel opens behind the front app's windows (`window::panel_window`, `panel_placement`). Alerts follow the same rule (previous row). The app stopping (another app loaded in the view, `stop()`) or its surface dropped closes its open panels (`panels.rs`: tracked by surface key, closed with `cancel:`; the completion handler that follows finds the panel untracked and does nothing), as it takes its alerts away. |
 | Video | `native.rs` | AVFoundation (loaded at run time, as on iOS): an `AVPlayerLayer` in a view that lets the mouse through, or AVKit's `AVPlayerView` with `controls`; the player is made on a frame after the one that mounts the video, once the framework is in (`start_later`, see "First native views"). A change of `controls` makes a new view for the same player: `paused` applies before it (a view made just before a pause gets no frame), and a video that stands still is sought to where it is first (`VideoHost::hold`; the new view would show the position last sought) |
-| Web views | `native.rs` | `WKWebView` (WebKit loaded at run time, the configuration and the `WKWebView` each made on a frame after the mount: `start_later`, see "First native views"; iOS's bridge: `window.nsh.postMessage`, injected JS, the `webview` capability's navigation policy, every prop, event and command iOS has; the URL schemes the app serves, `url_scheme`, through `nsh-platform-apple`'s `web_scheme`, one `WKURLSchemeHandler` per web view set on its configuration before it is made, shared with iOS); a `file://` `src` loads with `loadFileURL`, reading the file's own folder and nothing above it (`file_read_scope`: `file://localhost/` is the same local path as `file:///`; none for another host, a file at the root or a path with a `.` or `..` segment, which load as plain requests), and the navigation policy lets that web view open any file in that folder or below it, so a local multi-page HTML document can link between its pages; any file URL outside it is refused (`navigation_allowed`); a web view is transparent by default (`drawsBackground = false`), a page without a background showing the view behind it; macOS's web view has no scroll view to turn off, so with `scrollable={false}` the root's `hitTest:` keeps wheel and trackpad scrolls from it (`passes_wheel`) and they scroll the app's scroll views around it (the page's own keys and scripts still scroll it; swipes between pages, `allowsBackForwardNavigationGestures`, are scrolls too) |
+| Web views | `native.rs` | `WKWebView` (WebKit loaded at run time, the configuration and the `WKWebView` each made on a frame after the mount: `start_later`, see "First native views"; iOS's bridge: `window.nsh.postMessage`, injected JS, the `webview` capability's navigation policy, every prop, event and command iOS has; the URL schemes the app serves, `url_scheme`, through `nsh-platform-apple`'s `web_scheme`, one `WKURLSchemeHandler` per web view set on its configuration before it is made, shared with iOS); a page's `alert()`, `confirm()` and `prompt()` are sheets of the web view's own window (cancelled while that is hidden or minimized: a sheet would bring it back) through `nsh-platform-apple`'s `web_dialog` (shared with iOS), titled with the asking frame's origin so a page cannot pass for the app (one without an origin shows none), at most ten in a row (`WebDialogs`) and with a message cut to what a sheet shows on a small screen, labelled by the system's own strings, and answered as cancelled when the page or its web view goes, as WebKit throws on one never answered; a `file://` `src` loads with `loadFileURL`, reading the file's own folder and nothing above it (`file_read_scope`: `file://localhost/` is the same local path as `file:///`; none for another host, a file at the root or a path with a `.` or `..` segment, which load as plain requests), and the navigation policy lets that web view open any file in that folder or below it, so a local multi-page HTML document can link between its pages; any file URL outside it is refused (`navigation_allowed`); a web view is transparent by default (`drawsBackground = false`), a page without a background showing the view behind it; macOS's web view has no scroll view to turn off, so with `scrollable={false}` the root's `hitTest:` keeps wheel and trackpad scrolls from it (`passes_wheel`) and they scroll the app's scroll views around it (the page's own keys and scripts still scroll it; swipes between pages, `allowsBackForwardNavigationGestures`, are scrolls too) |
 | Native components | `native.rs` | `AppView::register_component(name, factory)`; a `NativeComponent`'s `NSView` fills the node's view; `ComponentContext::emit` / `set_size` from any thread |
 | Accessibility | `access.rs` | `NSAccessibility` setters on the views, called when a client first asks a view anything and as each change comes from then on (`access::settle`; writing them is most of what accessibility costs a mount): roles and subroles, labels, values, states, `testID` as the identifier; a scroll view is an `AXScrollArea` whose scroll bar on its axis (`access/scroll_bar.rs`, an `NSAccessibilityElement` made when a client first asks) has where it is scrolled to as its value, 0 to 1, and posts its value's changes as it scrolls; `accessible={true}` hides the children, `accessibilityElementsHidden` and `visibility: hidden` the view and its subtree (as in a browser), the view answering `accessibilityChildren` itself: a scroll view's and a page list's (`ViewProps::screen_order`) as they are on screen (`nsh_core::scroll::reading_order`, by the frame of the child each element is in, from the right where it is laid out so), every other view's in tree order; while a modal is open in a window, its content is the modal alone, and nothing behind it takes the keyboard focus from a client that still has it (`navigation::modal_over`, `is_behind_modal`), as the keyboard's stays in it; live regions announced, and an alert (`role="alert"`) read whole as it appears and as its content changes, once the batch is in, but not one that takes the place of an alert the batch deletes with the same text (the app moved it); `AXShowMenu` (VoiceOver's VO-Shift-M) on a view that listens to `onContextMenu` raises it with no pointer (`input::accessibility_show_menu`), which is how the keyboard reaches context menus on a Mac (AppKit has no Shift+F10) |
 | Environment | `system.rs` | Color scheme: the system's, whatever the app forces (the core resolves that, `system::dark` for what the backend draws): `NSApplication.effectiveAppearance`, observed, in the standalone runner (never its host window's: AppKit tells a deferred window that never showed only about 250 ms later), the `AppleInterfaceStyle` setting while the app forces an appearance and so the application's; for an embedded surface the embedding app's, else that of the view around the root (`NshContainerView`), which keeps the host window's (the root's appearance is set to the app's from launch, so hosted controls follow; the app's own windows and detached `PopupPanel` overlays follow it too, with popup panels falling back to their owner window's appearance under `"system"`; the standalone runner also sets the application's, which the UI AppKit draws itself follows, as the dimming behind a sheet, while an embedded surface leaves its host app's alone); locale and RTL from `NSLocale`, reduce motion and VoiceOver from `NSWorkspace` (live), the backing scale factor (again when the window moves to another screen: `pixelRatio()`), the OS version; whether the app is in use (`lifecycle()`: `background` while none of it shows, hidden or `NSApplication.occlusionState` without `visible` (its windows minimized or covered), `active` while it is the active app, else `inactive`; live, from `NSApplication`'s activation, hiding and occlusion notifications, the embedding app's for an embedded surface); the preferred languages (`localeSettings()`'s `languages`: `NSLocale.preferredLanguages`, read again with the other settings); the regional preferences (`localeSettings()`'s `hourCycle` and the like: the hours of `NSDateFormatter`'s `j` format, the short date format (`nsh_platform_apple::locale`: `NSDateFormatter`'s short style), `NSCalendar.firstWeekday`, `NSLocale`'s measurement system and the `AppleTemperatureUnit` default, over `LocaleSettings::parse` of the locale's identifier; read again with the other settings); the time zone (`localeSettings()`'s `timeZone`: `NSTimeZone.systemTimeZone`'s name, live from `NSSystemTimeZoneDidChangeNotification`, Foundation's cached zone reset first); `platform.os` `"macos"`, idiom `desktop`, font scale 1, safe area and keyboard height 0; the wake count (`wakeCount()`: one more on every `NSWorkspaceDidWakeNotification`); the network (`network()`: the path monitor `nsh_platform_apple::network` shares with iOS, live) |
@@ -615,6 +633,10 @@ spell checking and autocorrection are off.
 Inputs draw their text, the text being edited and their placeholders in the inherited `fontSmoothing`, as `Text`
 does: under `antialiased`, without the font smoothing AppKit's text drawing otherwise applies. A masked input's dots
 keep AppKit's smoothing while it is edited: AppKit edits it with a secure field editor of its own.
+
+A single-line password shown as plain text uses the shared field editor. While it edits that password,
+automatic spelling correction, smart quotes, smart dashes and text replacement are off. The next ordinary
+field gets the editor's previous settings back, even if that field has `autoCorrect` off.
 
 The shared single-line field editor starts left-aligned text at the idle cell's origin. On focus,
 `text_input.rs` restores its clip origin after applying a pending selection, preserving a visible caret.
@@ -739,7 +761,8 @@ The paths below keep their existing behavior:
   typed past the room left became the text). What it commits is clipped: `insertText:replacementRange:`,
   `commit_marked` on blur, and `unmarkText` (a return during a composition), which AppKit performs as removing the
   marked text and inserting it again unmarked.
-- **At the root** (`view.rs` `keyDown:` → `input::key`): the selected text's Cmd+A / Cmd+C / Escape (`text.rs`;
+- **At the root** (`view.rs` `keyDown:` → `input::key`): a hidden text or selectable view, including one under a
+  hidden parent, keeps its selection but does not answer selection commands. The selected text's Cmd+A / Cmd+C / Escape (`text.rs`;
   also the root's `selectAll:` / `copy:` for the menu), Shift with the arrows, Home and End extending a selectable
   view's selection (`text::extend_key` → `selectable_view::extend_by_key`, `NSTextView`'s `…AndModifySelection:`
   bindings; `scroll::reveal_rect` brings the focus's caret into view), going back (`navigation::key_pressed`: Escape, Option+Left,
@@ -1028,7 +1051,8 @@ thread and only affects the standalone runner; an embedded host retains its own
 application lifecycle. `WindowRef::close()` (TS `WindowRef.close()`) remains a window-close
 request; an Exit or restart uses `quit_app()` from the host, or the app's
 `quit()` (TS: `Application.quit()`), which takes the same path. `restart()` (TS: `Application.restart()`) takes it
-too (`app.rs` `restart_app`) and marks the run; once `app.run()` returns, `run_app` calls
+too (`app.rs` `restart_app`). If a system quit is pending, both run cleanup and approve termination
+without relaunching into logout. Otherwise restart marks the run; once `app.run()` returns, `run_app` calls
 `nsh_core::restart::spawn_after_exit`, whose shell waits for the process to exit and for Launch Services to drop it
 (an instance started before that gets a second Dock icon) before `open -n` starts the bundle again (the executable
 itself outside a bundle). A development host (feature `dev`) only quits: `nsh run` ends with

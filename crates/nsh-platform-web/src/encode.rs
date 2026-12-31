@@ -2309,7 +2309,7 @@ fn encode_command(out: &mut Out, id: u32, command: &Command) {
                     .num(*request)
                     .str(&notification.id)
                     .str(&notification.title)
-                    .str(&notification.body)
+                    .str(&notification.text())
                     .bool(notification.silent)
                     .opt_str(image_uri(&notification.icon))
                     .end(),
@@ -2563,6 +2563,8 @@ pub(crate) fn encode_media_session(
                 .bool(actions.play)
                 .bool(actions.pause)
                 .bool(actions.stop)
+                .bool(actions.next_track)
+                .bool(actions.previous_track)
                 .end();
         }
         _ => {}

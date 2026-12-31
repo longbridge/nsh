@@ -20,14 +20,14 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{
     Core, NO_KEY,
-    components::{Classes, Expanded, Instance, LeftEach, NewChild, Part, Placement},
+    components::{Classes, Expanded, InItem, Instance, LeftEach, NewChild, Part, Placement},
 };
 use crate::{
     NodeId, Op, Prop, Tag, TextEngine,
     element::{
         Attrs, BoundListConfig, ElNode, JsEvent, ListConfig, Owner, SharedString, StyleRefinement,
         builder::BoundAttrs,
-        flow::{PlaceholderReplacement, Region, RegionElement, ReplacePlaceholders},
+        flow::{PlaceholderReplacement, Region, RegionElement, ReplacePlaceholders, Run},
         reactive::{Node, computed, render_effect},
     },
 };
@@ -52,12 +52,11 @@ pub(super) enum Patch {
         id: NodeId,
         style: StyleRefinement,
     },
-    /// A region's new elements; for a `when` or a `catch_error`, the
-    /// branch they are of.
+    /// A region's new elements, and what they are of.
     Region {
         region: u32,
         elements: Vec<RegionElement>,
-        branch: Option<bool>,
+        run: Run,
     },
     /// Materialized rows of an `each` replacing their placeholders in place.
     Placeholders {
@@ -530,11 +529,11 @@ impl<M: TextEngine> Core<M> {
         });
         let patches = self.components.patches.clone();
         region.bind(
-            Rc::new(move |elements, branch| {
+            Rc::new(move |elements, run| {
                 patches.borrow_mut().push(Patch::Region {
                     region: id,
                     elements,
-                    branch,
+                    run,
                 });
             }),
             replace,
@@ -757,8 +756,8 @@ impl<M: TextEngine> Core<M> {
             Patch::Region {
                 region,
                 elements,
-                branch,
-            } => self.reconcile_region(region, elements, branch),
+                run,
+            } => self.reconcile_region(region, elements, run),
             Patch::Placeholders {
                 region,
                 replacements,
@@ -930,16 +929,13 @@ impl<M: TextEngine> Core<M> {
     /// Region `region`'s new elements, matched with the old ones as an
     /// element's children are (kept rows stay as they are; each element is
     /// applied under its owner), then put in place among the parent's other
-    /// children, before the region's anchor. `branch`: the branch of a
-    /// `when` or a `catch_error` they are of; another than the one shown is
+    /// children, before the region's anchor. `run`: what they are of. Of
+    /// another branch of a `when` or a `catch_error` than the one shown is
     /// a flip, across which a view showing with a shared element key is not
-    /// taken over ([`Self::match_child`]).
-    fn reconcile_region(
-        &mut self,
-        region: u32,
-        elements: Vec<RegionElement>,
-        branch: Option<bool>,
-    ) {
+    /// taken over ([`Self::match_child`]). Of another item, none is while
+    /// the views shown hold something of theirs ([`Self::item_held`]); else
+    /// they take the item's look at once ([`Self::show_new_items`]).
+    fn reconcile_region(&mut self, region: u32, elements: Vec<RegionElement>, run: Run) {
         let Some(state) = self.components.regions.remove(&region) else {
             return;
         };
@@ -966,6 +962,21 @@ impl<M: TextEngine> Core<M> {
             })
             .count();
         let mut children = state.children;
+        let (branch, in_item) = match run {
+            Run::Same => (None, InItem::No),
+            Run::Branch(branch) => (Some(branch), InItem::No),
+            Run::Item(run) if run.shows_another() => {
+                if self.item_held(parent) {
+                    let left = std::mem::take(&mut children);
+                    self.match_children(parent, left, Vec::new(), host, &mut inst);
+                } else {
+                    self.components.new_items.push(parent);
+                }
+                (None, InItem::New)
+            }
+            Run::Item(_) => (None, InItem::Same),
+        };
+        let in_item = std::mem::replace(&mut self.components.in_item, in_item);
         let (mut out, placeholder) = if stay == children.len() && stay == elements.len() {
             (children, None)
         } else {
@@ -1005,6 +1016,7 @@ impl<M: TextEngine> Core<M> {
             self.components.flipping = flipping;
             matched
         };
+        self.components.in_item = in_item;
         #[cfg(test)]
         {
             self.components.cleanup_work.regions += 1;

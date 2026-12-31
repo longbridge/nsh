@@ -247,6 +247,19 @@ mod prop_bit {
     /// The platform was told which way it is laid out
     /// ([`crate::MountItem::Directions`]).
     pub(super) const TOLD_DIRECTION: u8 = 4;
+    /// The core asks whether it is pressed, whatever its classes do
+    /// ([`super::Core::item_held`]).
+    pub(super) const TRACKS_PRESS: u8 = 8;
+    /// The platform has its `transition` with no time
+    /// ([`super::Core::show_new_items`]).
+    pub(super) const STILL: u8 = 16;
+    /// A native component, a GPU view, a web view or a video that was sent
+    /// a command, or the first two that reported an event: it may show
+    /// more than its props ([`super::Core::item_held`]).
+    pub(super) const BEYOND_PROPS: u8 = 32;
+    /// Views in it wait to be made while it is out of the tree
+    /// ([`super::Core::wait_apart`]): they wait again once it is put back.
+    pub(super) const WAITS_APART: u8 = 64;
 }
 
 /// What a node's `pointer-events-*` classes and style say in a bit each
@@ -582,8 +595,13 @@ struct ScrollState {
     event_throttle_ms: f32,
     /// The zoom scale the platform reported.
     zoom: f32,
-    /// The content offset the platform reported.
+    /// The content offset the platform reported, or where the core already
+    /// moved it ([`Self::ahead`]).
     offset: (f32, f32),
+    /// How much of the scrolls the core asked of it (`asked`, then
+    /// `pending`) `offset` already has, down: what is replayed over a report
+    /// starts that much before `offset` ([`Core::scroll_ahead`]).
+    ahead: f32,
     /// How far the platform's last report moved it, when the user (not the
     /// core's own scrolls) did: what it makes reaches ahead by it
     /// ([`ScrollState::lead`]).
@@ -639,6 +657,7 @@ impl Default for ScrollState {
             event_throttle_ms: 0.0,
             zoom: 1.0,
             offset: (0.0, 0.0),
+            ahead: 0.0,
             step: (0.0, 0.0),
             issued: 0,
             target: None,
@@ -668,6 +687,19 @@ fn scroll_axis_range(
     let min = -lead.0;
     let most = content.map_or(f32::INFINITY, |c| (c * zoom + trail - viewport).0);
     (min, most.max(min))
+}
+
+/// Where `ScrollTo` puts a scroll view asked to go to `(x, y)`: content that
+/// zooms goes to both, any other along its axis, keeping its cross-axis
+/// offset.
+fn scroll_to_offset(scroll: &ScrollState, (x, y): (f32, f32)) -> (f32, f32) {
+    if scroll.behavior.zooms() {
+        (x, y)
+    } else if scroll.horizontal {
+        (x, scroll.offset.1)
+    } else {
+        (scroll.offset.0, y)
+    }
 }
 
 /// Where `ScrollToEnd` scrolls `node`, keeping its cross-axis offset: the
@@ -2322,6 +2354,11 @@ pub struct Core<M: TextEngine> {
     /// waited through a burst of resizes: scroll views keep their place
     /// through it (`resize_anchor`).
     resize_settling: bool,
+    /// Windows and modals whose reported size changed, until the commit that
+    /// lays them out ends.
+    resized_roots: Vec<Key>,
+    /// What their scroll views showed before that (`resize_anchor`).
+    resized_anchors: Vec<resize_anchor::ResizeAnchor>,
     /// Ops applied, commits and their mount items ([`Core::work_counts`]).
     work: WorkCounts,
     /// The time of the commit under way by phase ([`Core::set_phase_timing`]).
@@ -2867,6 +2904,15 @@ pub struct Core<M: TextEngine> {
     class_env: ClassEnvironment,
     /// The appearance the app asked for.
     appearance: crate::platform::Appearance,
+    /// The color scheme of each desktop window that has its own
+    /// (`WindowAttributes::color_scheme`), by its root node: empty while
+    /// none has one, and then styling a view reads nothing more
+    /// ([`Core::class_env_for`]).
+    window_schemes: rustc_hash::FxHashMap<NodeId, crate::platform::ColorScheme>,
+    /// Views taken out of a window with a color scheme of its own, out of
+    /// the tree now, by key: that scheme, which they keep until they go into
+    /// the tree again ([`Core::taking_out`]). Empty while no window has one.
+    taken_out_schemes: rustc_hash::FxHashMap<Key, crate::platform::ColorScheme>,
     /// The platform reports dark appearance.
     system_dark: bool,
     /// [`Core::set_max_nodes`].

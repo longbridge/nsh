@@ -73,6 +73,7 @@ element takes, which go to the list's scroll view.
 | `empty` | `ListSlot` | | Shown instead of the items while `each` is empty. |
 | `separator` | `ListSlot` | | Rendered between items (one column). |
 | `keyExtractor` | `(item: T, index: number) => string` | `item.key`, `item.id`, or the index | The key of an item in viewability tokens. |
+| `itemType` | `(item: T, index: number) => string \| number \| undefined` | | Classifies an item into a recycling pool so rows with different layouts reuse matching cells instead of rebuilding subtrees on scroll (called only for incoming rows). Use it for a few kinds of rows that look different, not one kind per item (with 20 kinds, peak memory was 34 to 46 MB higher). `undefined` means the common kind; a wrong kind costs time and never shows wrong content. |
 | `initialScrollIndex` | `number` | | Scrolls to this item before the first frame. |
 | `initialScrollAtEnd` | `boolean` | `false` | Opens at the end before the first frame and follows it while rows measure. Short content stays at the top. Takes precedence over `initialScrollIndex`. |
 | `contentStyle` | `ListContentStyle` | | Padding and gaps of the content: `padding`, `paddingHorizontal`, `paddingVertical`, `paddingTop`, `paddingRight`, `paddingBottom`, `paddingLeft`, `gap`, `rowGap`, `columnGap` (numbers). `alignItems` aligns cells on the cross axis: `stretch` (default), `flex-start`, `center` or `flex-end`. |
@@ -235,7 +236,7 @@ const refresh = async () => {
 
 ```ts
 type ListItemsProps<T> = Pick<ListProps<T>,
-  "each" | "children" | "keyExtractor" | "stickyHeaderIndices" | "initialScrollIndex" | "initialScrollAtEnd"
+  "each" | "children" | "keyExtractor" | "itemType" | "stickyHeaderIndices" | "initialScrollIndex" | "initialScrollAtEnd"
   | "onViewableItemsChange" | "viewabilityConfig" | "refreshing" | "onRefresh"
   | "onLoadMore" | "loadMoreThreshold"
   | "header" | "footer" | "empty">;

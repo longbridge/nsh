@@ -12,7 +12,7 @@ use nsh_core::{
     ApproxTextEngine, EventKind, EventPayload, MountBatch, MountItem, ViewKind,
     geometry::{point, px},
 };
-use nsh_engine::{Bundle, Engine, EngineConfig, perf::PerfMonitor};
+use nsh_engine::{Engine, EngineConfig, perf::PerfMonitor};
 
 use crate::ChannelSink;
 
@@ -21,7 +21,7 @@ fn start(name: &str, app: &str) -> (Engine, Receiver<MountBatch>, Arc<PerfMonito
     std::fs::create_dir_all(&dir).unwrap();
     let entry = dir.join("App.tsx");
     std::fs::write(&entry, app).unwrap();
-    let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+    let bundle = crate::vm::bundle(&nsh_bundler::BundleOptions {
         entry,
         minify: false,
         split: false,
@@ -31,7 +31,7 @@ fn start(name: &str, app: &str) -> (Engine, Receiver<MountBatch>, Arc<PerfMonito
     .unwrap();
     let _ = std::fs::remove_dir_all(&dir);
     let (tx, rx) = crossbeam_channel::unbounded();
-    let mut config = EngineConfig::new(nsh_engine::App::Js(Bundle::source(bundle.code)));
+    let mut config = EngineConfig::new(nsh_engine::App::Js(crate::vm::source(bundle.code)));
     config.ui_sets = vec![nsh_base::registry()];
     let engine = Engine::start(config, || ApproxTextEngine, ChannelSink(tx)).unwrap();
     let monitor = Arc::new(PerfMonitor::new());
@@ -105,15 +105,17 @@ mount(() => <View><Text>{`tick ${tick()}`}</Text></View>);
         .memory
         .expect("read after the collection");
 
+    // (nshs frees no garbage without collecting: it does once more, and
+    // then waits longer, as there was little.)
+    let most = if crate::vm::nshs() { 2 } else { 1 };
     let batches = drain(&rx, Duration::from_secs(4));
     let ticks = texts(&batches)
         .iter()
         .filter(|t| t.starts_with("tick "))
         .count();
     assert!(ticks >= 5, "the timer updates the text: {ticks} updates");
-    assert_eq!(
-        monitor.snapshot().gc.count,
-        1,
+    assert!(
+        monitor.snapshot().gc.count <= most,
         "no collection for text updates"
     );
 
@@ -124,9 +126,8 @@ mount(() => <View><Text>{`tick ${tick()}`}</Text></View>);
             .memory
             .is_some_and(|m| m.js_heap > first.js_heap + 16 * 1024)
     });
-    assert_eq!(
-        monitor.snapshot().gc.count,
-        1,
+    assert!(
+        monitor.snapshot().gc.count <= most,
         "no collection for text updates"
     );
 }

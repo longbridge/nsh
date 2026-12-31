@@ -980,10 +980,10 @@ dialog around it (`Modal`). It is the one mechanism popups are built on (`nsh/ba
   while no dialog is shown above its root view, whose own close takes the key first (`Core::under_dialog`): the
   core binds Escape in the root's table, one binding in each window showing such an overlay, scoped to that window
   like a view's `on_key` (`KeyBinding::window`), its id derived from the window (`overlay::escape_binding`), so
-  Escape goes to the top overlay of the window it is pressed in; the back button, which only the main window sends,
-  goes to the top overlay of the root view in front, the newest dialog's or without one the surface's, before the
-  dialog and the views' and JS's listeners: that root view listens to `BackPress` meanwhile (`watch::BACK`), and the
-  platform asks it before it closes the dialog). Whether to close is the app's or `nsh/base`'s.
+  Escape goes to the top overlay of the window it is pressed in; so does the back button (on the desktops the mouse's
+  and the keys that go back), to that of the root view in front there, the newest dialog's or without one the window's,
+  before the dialog and the views' and JS's listeners: that root view listens to `BackPress` meanwhile
+  (`watch::BACK`), and the platform asks it first). Whether to close is the app's or `nsh/base`'s.
 - **Shown beyond the root view**: a platform that shows a root view's anchored overlays outside it gives the core
   the area they may take, in that root view's coordinates (`Core::set_overlay_area` for the surface's root view,
   `Core::set_root_overlay_area` for any; `None` takes it back, and a window root forgets its area as it goes). The
@@ -1143,6 +1143,12 @@ is reloaded or comes back from the history (the URL Android reports for it: `abo
 that URL is a page of its own). Every other document then gets it from `evaluateJavascript` in `onPageStarted`, which
 runs after the document's first scripts; run there for the `html` document, it landed in the blank document before it
 and never ran.
+
+In a page with `javaScriptEnabled={false}` WebKit treats only the page's own scripts as off. Chromium turns off everything
+the page would call: WebView2 still runs a script the host hands it, but no listener, timer or observer that script sets
+up. So what the document scripts leave to a listener (`injectedJavaScript` and the style of `scrollable={false}` wait for
+the document) runs again from the host on `DOMContentLoaded` (`WebItem::scripts_left`). Android's WebView runs no script
+of the host's either.
 
 A ref's `sendInput` (`Command::SendInput`, where `Environment::web_input` is set) gives the page trusted input. macOS
 sends the `WKWebView` AppKit events, Windows goes through the composition controller's mouse input and DevTools' key

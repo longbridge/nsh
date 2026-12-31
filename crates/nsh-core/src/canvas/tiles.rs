@@ -590,6 +590,8 @@ pub struct TilePlan<'a, T> {
     /// asked for. Tiles being rasterized are among them until they are
     /// inserted: the platform skips the ones it already rasterizes.
     pub missing: Vec<TileKey>,
+    /// The missing tiles nothing in `draw` stands in for.
+    pub bare: Vec<TileKey>,
 }
 
 /// A rasterized tile.
@@ -696,6 +698,7 @@ impl<T> TileCache<T> {
         let mut under: Vec<(TileKey, bool)> = Vec::new();
         let mut exact: Vec<(TileKey, bool)> = Vec::with_capacity(visible.len());
         let mut missing = Vec::new();
+        let mut bare = Vec::new();
         for &key in visible {
             if self.current.contains_key(&key) {
                 exact.push((key, true));
@@ -704,8 +707,8 @@ impl<T> TileCache<T> {
             missing.push(key);
             if self.fallback.contains_key(&key) {
                 exact.push((key, false));
-            } else {
-                self.cover(key, &mut under);
+            } else if !self.cover(key, &mut under) {
+                bare.push(key);
             }
         }
         if missing.is_empty() {
@@ -737,15 +740,19 @@ impl<T> TileCache<T> {
                 Some((key, &e.tex, tile_rect(key, self.pixel_ratio)))
             })
             .collect();
-        TilePlan { draw, missing }
+        TilePlan {
+            draw,
+            missing,
+            bare,
+        }
     }
 
     /// Adds to `under` the tiles of the nearest coarser level that cover
     /// `key` and are all there, if a level has them, or else those of the
-    /// nearest finer level.
-    fn cover(&self, key: TileKey, under: &mut Vec<(TileKey, bool)>) {
+    /// nearest finer level. Whether a level has them.
+    fn cover(&self, key: TileKey, under: &mut Vec<(TileKey, bool)>) -> bool {
         if !LEVELS.contains(&key.level) {
-            return;
+            return false;
         }
         // In tiles of `key`'s level, shrunk a little so a shared edge does
         // not count as overlap.
@@ -773,8 +780,9 @@ impl<T> TileCache<T> {
                     }
                 }
             }
-            return;
+            return true;
         }
+        false
     }
 
     /// Keeps at most `budget_bytes` of tiles from now on ([`budget_for`]),
@@ -1070,6 +1078,7 @@ mod tests {
         let plan = cache.plan(&KEYS);
         assert_eq!(drawn(&plan), [12, 13, 20, 21]);
         assert_eq!(plan.missing, [KEYS[2], KEYS[3]]);
+        assert!(plan.bare.is_empty());
         put(&mut cache, KEYS[2], 22);
         put(&mut cache, KEYS[3], 23);
         let plan = cache.plan(&KEYS);
@@ -1088,6 +1097,7 @@ mod tests {
         assert_eq!(drawn(&plan), [1]);
         assert_eq!(plan.draw[0].2, tile_rect(key(0, 0, 0), 1.0));
         assert_eq!(plan.missing.len(), 4);
+        assert!(plan.bare.is_empty());
     }
 
     #[test]
@@ -1116,11 +1126,14 @@ mod tests {
             put(&mut cache, k, i as u32);
         }
         // Not all four finer tiles: nothing stands in.
-        assert!(cache.plan(&[key(0, 0, 0)]).draw.is_empty());
+        let plan = cache.plan(&[key(0, 0, 0)]);
+        assert!(plan.draw.is_empty());
+        assert_eq!(plan.bare, [key(0, 0, 0)]);
         put(&mut cache, key(2, 1, 1), 3);
         let plan = cache.plan(&[key(0, 0, 0)]);
         assert_eq!(drawn(&plan), [0, 1, 2, 3]);
         assert_eq!(plan.missing, [key(0, 0, 0)]);
+        assert!(plan.bare.is_empty());
         for (k, _, r) in &plan.draw {
             assert_eq!(*r, tile_rect(*k, 1.0));
         }

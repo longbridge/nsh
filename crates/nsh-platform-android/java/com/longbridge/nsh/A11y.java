@@ -44,6 +44,7 @@ final class A11y extends View.AccessibilityDelegate {
         "navigation", "tree", "tree item", "menu item", "menu item", "dialog", "alert dialog", null,
         "tab panel", "status", null,
     };
+    static final int ROLE_LINK = 2;
     private static final int ROLE_IMAGE = 4;
     private static final int ROLE_ADJUSTABLE = 8;
     private static final int ROLE_HEADER = 9;
