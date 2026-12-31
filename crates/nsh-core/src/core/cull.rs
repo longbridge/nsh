@@ -272,7 +272,11 @@ impl<M: TextEngine> Core<M> {
             && !scroll.culls
         {
             scroll.culls = true;
-            self.culling.push(scope);
+            // The entry of a scroll view that went, whose slot this one has,
+            // stays until the next look: a second would be looked at too.
+            if !self.culling.contains(&scope) {
+                self.culling.push(scope);
+            }
         }
         self.cull_dirty = true;
         true

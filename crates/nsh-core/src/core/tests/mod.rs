@@ -3094,6 +3094,12 @@ fn drain_paced_without(c: &mut Core<FakeEngine>, view: NodeId) {
 /// made) at the top.
 fn culled_rows(rows: u32, height: f32) -> Core<FakeEngine> {
     let mut c = core();
+    add_culled_rows(&mut c, rows, height);
+    c
+}
+
+/// Puts the scroll view of [`culled_rows`] in `c`.
+fn add_culled_rows(c: &mut Core<FakeEngine>, rows: u32, height: f32) {
     let mut ops = vec![
         Op::Create {
             id: 2,
@@ -3110,14 +3116,13 @@ fn culled_rows(rows: u32, height: f32) -> Core<FakeEngine> {
     for i in 0..rows {
         ops.extend(child_view(10 + 2 * i, 4, height, &[]));
     }
-    apply(&mut c, ops);
+    apply(c, ops);
     for _ in 0..200 {
         c.commit();
         if !c.has_paced_mounts() {
             break;
         }
     }
-    c
 }
 
 /// The style of the group of [`rows_with_escaping_views`]: hidden or not.

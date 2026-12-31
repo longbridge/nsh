@@ -78,6 +78,8 @@ struct HarnessProps {
     /// Wrap the view in a selectable view that reports a selection's
     /// copy as `Copied <text>`.
     report_copy: bool,
+    /// The class of the view's `line` part.
+    line_class: Option<String>,
 }
 
 fn texts(old: &str, new: &str) -> HarnessProps {
@@ -93,6 +95,7 @@ fn texts(old: &str, new: &str) -> HarnessProps {
         custom_header: false,
         hunk_actions: false,
         report_copy: false,
+        line_class: None,
     }
 }
 
@@ -227,7 +230,10 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
             .h(px(20.0))
             .on_press(move || api(&*f))
     };
+    let mut classes = DiffViewClasses::default();
+    classes.line = props.line_class.clone().map(Into::into);
     let mut el = diff_view()
+        .classes(classes)
         .layout(props.layout)
         .soft_wrap(props.soft_wrap)
         .content_inset(move || EdgeInsets {
@@ -943,10 +949,27 @@ fn the_ref_sets_the_selected_lines_and_reads_their_text() {
 }
 
 /// A theme's selection color may be opaque: the tint of the selected lines is
-/// under the code and the line numbers, as a text selection is.
+/// under the code and the line numbers, as a text selection is, also in a split
+/// diff and where the app styles the line.
 #[test]
 fn the_selected_lines_tint_is_under_their_text() {
-    let mut app = start(one_change());
+    for (layout, line_class) in [
+        (DiffLayout::Unified, None),
+        (DiffLayout::Unified, Some("inset-x-1".to_owned())),
+        (DiffLayout::Split, None),
+    ] {
+        selected_lines_tint(HarnessProps {
+            layout,
+            line_class,
+            ..one_change()
+        });
+    }
+}
+
+/// Selects the old lines 9 and 10: the tints that come are under the texts of
+/// their rows.
+fn selected_lines_tint(props: HarnessProps) {
+    let mut app = start(props);
     see(&mut app, "line ten");
     let before: Vec<_> = app.screen().layout_nodes().iter().map(|n| n.id).collect();
     app.press("id:select-old").unwrap();
@@ -1825,6 +1848,56 @@ fn rows_with_line_classes_share_their_styles_as_their_lines_change_kind() {
     see(&mut app, "one 1");
     let resolved = app.work_counts().unwrap().style_cache_misses - before;
     assert_eq!(resolved, 0, "styles made afresh for the rows");
+}
+
+/// A row's places in the gutters and in the code have one style, which the core
+/// keeps for each row it has shown: a second would double what a diff that was
+/// scrolled through holds. The sides of a split row have different backgrounds.
+#[test]
+fn the_places_of_a_row_share_a_style() {
+    #[derive(Clone, PartialEq, Props)]
+    struct RowsProps {
+        count: usize,
+        layout: DiffLayout,
+        inset: bool,
+    }
+
+    #[component]
+    fn Rows(props: RowsProps) -> impl IntoElement {
+        let mut classes = DiffViewClasses::default();
+        classes.line = props.inset.then(|| "inset-x-1".into());
+        let count = props.count;
+        diff_view()
+            .layout(props.layout)
+            .old_value("")
+            .new_value((0..count).map(|i| format!("new {i}\n")).collect::<String>())
+            .classes(classes)
+            .w(px(700.0))
+            .h(px(800.0))
+    }
+
+    let resolved = |count: usize, layout: DiffLayout, inset: bool| {
+        let props = move || RowsProps {
+            count,
+            layout,
+            inset,
+        };
+        let config = EngineConfig {
+            viewport: Size::new(px(800.0), px(900.0)),
+            ..EngineConfig::new(nsh_testing::windowed_root_with::<Rows>(props))
+        };
+        let mut app = Headless::start(config).expect("the engine starts");
+        see(&mut app, &format!("new {}", count - 1));
+        app.work_counts().unwrap().style_cache_misses
+    };
+    for (layout, inset) in [
+        (DiffLayout::Unified, false),
+        (DiffLayout::Unified, true),
+        (DiffLayout::Split, false),
+    ] {
+        let more = resolved(30, layout, inset) - resolved(10, layout, inset);
+        assert_eq!(more, 20, "{layout:?}, inset: {inset}");
+    }
 }
 
 /// A row whose line changes kind keeps its views: they change where they are.
