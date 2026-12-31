@@ -30,7 +30,7 @@ use nsh_platform_macos::{
     objc2::{MainThreadMarker, MainThreadOnly, Message, rc::Retained},
     objc2_app_kit::{
         NSAccessibility, NSApplication, NSApplicationActivationPolicy, NSBackingStoreType,
-        NSEventMask, NSView, NSWindow, NSWindowDidBecomeKeyNotification,
+        NSEventMask, NSTextField, NSTextView, NSView, NSWindow, NSWindowDidBecomeKeyNotification,
         NSWindowDidChangeOcclusionStateNotification, NSWindowDidResignKeyNotification,
         NSWindowStyleMask,
     },
@@ -369,6 +369,32 @@ pub(super) fn run() {
     win_owner.makeKeyWindow();
     sync(&app, &surface);
     assert_eq!(take_events(), [("other", false), ("owner", true)]);
+
+    // The search field gets focus while another window has the keyboard.
+    win_other.makeKeyAndOrderFront(None);
+    sync(&app, &surface);
+    assert_eq!(take_events(), [("owner", false), ("other", true)]);
+    host.send("select", true.into()).unwrap();
+    until(&app, "search input focused in the background", || {
+        panel_of(mtm, &win_owner)
+            .and_then(|panel| panel.firstResponder())
+            .is_some_and(|r| {
+                r.downcast_ref::<NSTextField>().is_some()
+                    || r.downcast_ref::<NSTextView>().is_some()
+            })
+    });
+    let panel = panel_of(mtm, &win_owner).unwrap();
+    assert!(win_other.isKeyWindow());
+    assert_eq!(take_events(), []);
+    win_owner.makeKeyAndOrderFront(None);
+    sync(&app, &surface);
+    assert!(panel.isKeyWindow(), "the search field can't receive typing");
+    assert_eq!(take_events(), [("other", false), ("owner", true)]);
+    win_owner.makeKeyWindow();
+    sync(&app, &surface);
+    assert!(win_owner.isKeyWindow(), "the panel took the keyboard twice");
+    close(&win_owner, "select");
+    assert_eq!(take_events(), []);
 
     // The host's observer may cause a report before NSH gets DidBecomeKey.
     open(&win_owner, "select");
