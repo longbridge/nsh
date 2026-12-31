@@ -290,18 +290,22 @@ impl<'js> JsClass<'js> for Encoded<'js> {
         {
             return text.into_js(cx);
         }
-        // The first argument stays: only the ones after it are optional.
-        let mut len = params.len();
-        while len > 1 && params.arg(len - 1).is_some_and(|arg| arg.is_undefined()) {
-            len -= 1;
-        }
-        let mut args = Args::new(cx.clone(), len);
+        let mut args = Args::new(cx.clone(), params.len());
         args.this(params.this())?;
         // write(string[, offset[, length]][, encoding]) takes the first
         // string after the payload. Never rewrite the payload itself.
         let mut encoding = Some(method.index);
-        for i in 0..len {
+        for i in 0..params.len() {
             let value = params.arg(i).expect("argument in range");
+            // Arguments left out end the call's. The first one stays: only
+            // those after it are optional.
+            if i > 0
+                && value.is_undefined()
+                && (i + 1..params.len())
+                    .all(|j| params.arg(j).is_some_and(|arg| arg.is_undefined()))
+            {
+                break;
+            }
             if encoding == Some(i) {
                 if let Some(label) = value.as_string() {
                     let label = label.to_string()?;
