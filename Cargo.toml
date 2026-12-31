@@ -59,6 +59,7 @@ nsh-base = { version = "=0.12.0", path = "crates/nsh-base", default-features = f
 nsh-macros = { version = "=0.12.0", path = "crates/nsh-macros" }
 # Without `zlib` and `crypto`: what enables the VM picks them (`nsh-engine`'s `js`, the web runtime).
 nsh-js = { version = "=0.12.0", path = "crates/nsh-js", default-features = false }
+nsh-nshs = { version = "=0.12.0", path = "crates/nsh-nshs" }
 nsh-engine = { version = "=0.12.0", path = "crates/nsh-engine", default-features = false }
 nsh-extra = { version = "=0.12.0", path = "crates/nsh-extra", default-features = false }
 nsh-gpu = { version = "=0.12.0", path = "crates/nsh-gpu" }

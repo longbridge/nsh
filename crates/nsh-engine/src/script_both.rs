@@ -86,6 +86,7 @@ impl Script {
         fn deliver(&self, event: nsh_core::element::JsEvent);
         fn bind_list(&self, list: NodeId, binds: &[(u32, u32)]);
         fn list_item_key(&self, list: NodeId, index: u32) -> nsh_core::selection::ListItemKey;
+        fn list_item_type(&self, list: NodeId, index: u32) -> u32;
         fn set_lazy_rows(&self, lazy: bool);
         fn host_event(&self, name: &str, data: JsonValue);
         fn host_reply(&self, id: u64, result: Result<JsonValue, String>);

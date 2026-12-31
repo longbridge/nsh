@@ -58,7 +58,7 @@ nsh-core.workspace = true
 nsh-package = { workspace = true, optional = true }
 serde_json.workspace = true
 nsh-js = { workspace = true, optional = true }
-nsh-nshs = { path = "../nsh-nshs", optional = true }
+nsh-nshs = { workspace = true, optional = true }
 crossbeam-channel.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "time"] }
 ureq = { workspace = true, optional = true }

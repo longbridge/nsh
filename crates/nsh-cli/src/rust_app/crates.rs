@@ -2005,6 +2005,7 @@ pub(crate) const NSH_CRATES: &[&str] = &[
     "nsh-package",
     "nsh-js",
     "nsh-engine",
+    "nsh-nshs",
     "nsh-gpu",
     "nsh-testing",
     "nsh-bundler",
