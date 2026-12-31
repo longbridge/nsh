@@ -630,9 +630,7 @@ pub(crate) fn decode_prop<'js>(
         // SAFETY: the app's state, for this call into JS.
         let os = unsafe { &(*crate::state::state(raw)).dom }.os();
         let apple = nsh_core::keymap::apple_keys(os, crate::env::current(raw).apple_keyboard);
-        // A value that names no keys restores the default, as for other props.
-        let keys = nsh_core::js::host::decode_capture_keys(&input, &mut cx, apple);
-        Some(Some(Prop::KeyCapture(keys.unwrap_or_default())))
+        Some(nsh_core::js::host::decode_capture_keys(&input, &mut cx, apple).map(Prop::KeyCapture))
     } else {
         <Prop as HostProps>::decode(name, &input, &mut cx)
     };
