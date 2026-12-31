@@ -1063,6 +1063,25 @@ fn cursors_keep_their_shapes() {
     use crate::style::StyleValue;
 
     for (name, expected) in [
+        ("auto", Cursor::Auto),
+        ("default", Cursor::Default),
+        ("none", Cursor::None),
+        ("context-menu", Cursor::ContextMenu),
+        ("pointer", Cursor::Pointer),
+        ("wait", Cursor::Wait),
+        ("progress", Cursor::Progress),
+        ("help", Cursor::Help),
+        ("cell", Cursor::Cell),
+        ("crosshair", Cursor::Crosshair),
+        ("alias", Cursor::Alias),
+        ("copy", Cursor::Copy),
+        ("no-drop", Cursor::NoDrop),
+        ("not-allowed", Cursor::NotAllowed),
+        ("grab", Cursor::Grab),
+        ("grabbing", Cursor::Grabbing),
+        ("all-scroll", Cursor::AllScroll),
+        ("zoom-in", Cursor::ZoomIn),
+        ("zoom-out", Cursor::ZoomOut),
         ("nwse-resize", Cursor::NwseResize),
         ("nw-resize", Cursor::NwResize),
         ("se-resize", Cursor::SeResize),
@@ -1094,6 +1113,7 @@ fn cursors_keep_their_shapes() {
             expected,
             "arbitrary {name}"
         );
+        assert_eq!(expected.name(), name);
         assert_eq!(Cursor::parse(expected.name()), Some(expected));
     }
 }

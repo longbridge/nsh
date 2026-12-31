@@ -735,6 +735,7 @@ pub(crate) fn encode(
                         });
                         e.bool(c.hidden);
                         e.bool(c.animated);
+                        e.bool(c.full_screen);
                     }
                     Command::Dialog(d) => {
                         // Unbox first: moving `buttons` and then `input` out of
@@ -1128,6 +1129,7 @@ pub(crate) fn encode(
                                 e.int(id as i32);
                                 e.string(notification.id);
                                 e.string(notification.title);
+                                e.string(notification.subtitle);
                                 e.string(notification.body);
                                 e.bool(notification.silent);
                                 // The app's sound as a raw resource name, "" for none.
@@ -1600,10 +1602,10 @@ fn effects(e: &mut Encoded, s: &ViewStyle) {
         Cursor::Progress => 5,
         Cursor::Help => 6,
         Cursor::Crosshair => 7,
-        Cursor::Move => 8,
+        Cursor::Move | Cursor::AllScroll => 8,
         Cursor::Grab => 9,
         Cursor::Grabbing => 10,
-        Cursor::NotAllowed => 11,
+        Cursor::NotAllowed | Cursor::NoDrop => 11,
         Cursor::ZoomIn => 12,
         Cursor::ZoomOut => 13,
         // Android's pointer icons have no single-arrow or barred resize
@@ -1614,6 +1616,10 @@ fn effects(e: &mut Encoded, s: &ViewStyle) {
         Cursor::NwseResize | Cursor::NwResize | Cursor::SeResize => 17,
         Cursor::NeswResize | Cursor::NeResize | Cursor::SwResize => 18,
         Cursor::VerticalText => 19,
+        Cursor::ContextMenu => 20,
+        Cursor::Alias => 21,
+        Cursor::Copy => 22,
+        Cursor::Cell => 23,
     });
     // The duration a spring takes to settle; then the curve: 0 a cubic
     // Bézier's control points, 1 a spring's stiffness, damping and mass.
@@ -1863,6 +1869,9 @@ fn view_props(e: &mut Encoded, p: &ViewProps) {
     if s.invalid {
         flags |= 1 << 14;
     }
+    if s.required {
+        flags |= 1 << 15;
+    }
     e.int(flags);
     match &a.value {
         Some(v) => {
@@ -1978,6 +1987,7 @@ fn key_capture(e: &mut Encoded, capture: &KeyCapture) {
                 e.int(crate::keymap::capture_modifiers(key.modifiers));
             }
         }
+        KeyCapture::AllButTab => e.int(3),
         // A future rule this Android runtime does not know captures none.
         _ => e.int(0),
     }
@@ -3007,6 +3017,18 @@ mod tests {
                 0,
             ]
         );
+
+        // The rules without keys: their mode alone, as `KeyCaptures.java`
+        // names it.
+        for (rule, mode) in [
+            (KeyCapture::None, 0),
+            (KeyCapture::All, 1),
+            (KeyCapture::AllButTab, 3),
+        ] {
+            let mut e = Encoded::default();
+            key_capture(&mut e, &rule);
+            assert_eq!(e.bytes, i32::to_le_bytes(mode), "{rule:?}");
+        }
 
         for (focusable, expected) in [(None, -1), (Some(false), 0), (Some(true), 1)] {
             let props = ViewProps {

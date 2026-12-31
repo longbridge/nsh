@@ -188,6 +188,8 @@ struct ScreenNav {
     reported: Reported,
     /// The size the background was placed at.
     backdrop_size: (f32, f32),
+    /// Its background is dark: its window's color scheme.
+    dark: bool,
 }
 
 /// One stack.
@@ -405,8 +407,11 @@ pub(crate) struct Nav {
     presenting: Vec<NodeId>,
     transitions: Transitions<Motion>,
     ticking: bool,
-    /// The appearance the backgrounds have.
+    /// The app's appearance as the backgrounds last followed it.
     dark: Option<bool>,
+    /// A window had a color scheme of its own then: each screen's
+    /// background followed its window's.
+    own_schemes: bool,
     /// The `transitionShader`s of pages and dialogs.
     shaders: FxHashMap<NodeId, nsh_core::NavShader>,
 }
@@ -746,6 +751,7 @@ impl ScreenNav {
             items: Vec::new(),
             reported: Reported::default(),
             backdrop_size: (-1.0, -1.0),
+            dark,
         }
     }
 
@@ -838,7 +844,7 @@ impl Nav {
     fn screen(&mut self, surface: &Surface, view: &NshView) -> &mut ScreenNav {
         self.screens
             .entry(view.id())
-            .or_insert_with(|| ScreenNav::new(view, crate::system::dark(surface)))
+            .or_insert_with(|| ScreenNav::new(view, crate::window::view_dark(surface, view)))
     }
 
     /// Ends the transitions `which` selects at once.
@@ -1465,19 +1471,19 @@ impl Nav {
         }
     }
 
-    /// Going back: a stack inside the newest modal pops, else the modal
-    /// asks to close; without a modal the app's `onBackPress` hears it
-    /// first when it listens (it sends `Command::Back` when no listener
-    /// takes it), else the innermost stack pops. Whether something took it.
-    ///
-    /// In the window of `root`: a window of the app's own has its modals
-    /// and stacks, and no `onBackPress`.
+    /// Going back in the window of `root` (the main one or one of the
+    /// app's own): the root view in front hears it first when it listens
+    /// (the newest modal's or the window's for the overlays in it, the main
+    /// window's for `onBackPress` too; `Command::Back` comes when none
+    /// takes it). Else a stack inside the newest modal pops, else the modal
+    /// asks to close; without a modal the innermost stack pops. Whether
+    /// something took it.
     fn go_back(&mut self, surface: &Rc<Surface>, root: &NshView) -> bool {
-        if *root == surface.root
-            && self.newest_in(root).is_none()
-            && surface.root.state().events.contains(EventKind::BackPress)
-        {
-            surface.event(ROOT_ID, EventKind::BackPress, EventPayload::None);
+        let modal = self.newest_in(root);
+        let front = modal.and_then(|id| self.modals.get(&id)?.view.as_ref());
+        let front = front.unwrap_or(root);
+        if front.state().events.contains(EventKind::BackPress) {
+            surface.event(front.id(), EventKind::BackPress, EventPayload::None);
             return true;
         }
         self.default_back(surface, root)
@@ -1564,15 +1570,27 @@ impl Nav {
         report(surface, id, &mut m.reported, size, insets);
     }
 
-    /// Colors the screens' backgrounds for the appearance, when it changed
-    /// since they were colored.
+    /// Colors the screens' backgrounds for their windows' appearance, when
+    /// it changed since they were colored: the app's, or once a window has
+    /// a color scheme of its own, each screen's window's.
     fn follow_appearance(&mut self, surface: &Surface) {
         let dark = crate::system::dark(surface);
-        if self.dark.replace(dark).is_none_or(|d| d == dark) {
+        let app_changed = self.dark.replace(dark).is_some_and(|d| d != dark);
+        let own = !surface.window_schemes.borrow().is_empty();
+        let had_own = std::mem::replace(&mut self.own_schemes, own);
+        if !app_changed && !own && !had_own {
             return;
         }
-        for s in self.screens.values() {
-            set_layer_color(&s.backdrop, Some(window_color(dark)));
+        for s in self.screens.values_mut() {
+            let dark = if own {
+                crate::window::view_dark(surface, &s.view)
+            } else {
+                dark
+            };
+            if s.dark != dark {
+                s.dark = dark;
+                set_layer_color(&s.backdrop, Some(window_color(dark)));
+            }
         }
     }
 }

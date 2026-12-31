@@ -1357,19 +1357,22 @@ impl Editing<'_> {
                 continue;
             }
             let mut join = 0;
+            let mut has_text = false;
             for line in block.first..last {
                 // The line's trailing blanks and the next one's indentation
-                // become one space (none next to an empty side).
+                // become one space (none before the first text, after the
+                // last one or for a blank line between them).
                 let text = self.buffer.line_text(line);
                 let next = self.buffer.line_text(line + 1);
                 let kept = text.trim_end_matches(is_blank);
                 let rest = next.trim_start_matches(is_blank);
                 let start = self.buffer.line_start(line) + kept.len();
                 let end = self.buffer.line_start(line + 1) + (next.len() - rest.len());
-                let space = if kept.is_empty() || rest.is_empty() {
-                    ""
-                } else {
+                has_text |= !kept.is_empty();
+                let space = if has_text && !rest.is_empty() {
                     " "
+                } else {
+                    ""
                 };
                 join = plan.edit(start..end, space);
             }
@@ -1412,6 +1415,12 @@ impl Editing<'_> {
                 plan.follow(s);
                 continue;
             };
+            // Carets are in text order. Two swaps sharing a grapheme
+            // would both write it when the plan joins their replacements.
+            if plan.edits.last().is_some_and(|(range, _)| a < range.end) {
+                plan.follow(s);
+                continue;
+            }
             let swapped = self.buffer.slice(b..c) + &self.buffer.slice(a..b);
             let len = swapped.len();
             let i = plan.edit(a..c, swapped);
@@ -1925,6 +1934,16 @@ mod tests {
         t.run(Command::JoinLines);
         t.assert("aˇ b");
 
+        let mut t = Test::plain("«a\n\n  \nb\nc\n»\nd");
+        t.run(Command::JoinLines);
+        t.assert("«a b c\n»\nd");
+        t.run(Command::Undo);
+        t.assert("«a\n\n  \nb\nc\n»\nd");
+
+        let mut t = Test::plain("«\n  \n  a»");
+        t.run(Command::JoinLines);
+        t.assert("«a»");
+
         let mut t = Test::plain("abˇc");
         t.run(Command::TransposeChars);
         t.assert("acbˇ");
@@ -1932,6 +1951,25 @@ mod tests {
         let mut t = Test::plain("x\n日本ˇ");
         t.run(Command::TransposeChars);
         t.assert("x\n本日ˇ");
+    }
+
+    #[test]
+    fn transposing_at_adjacent_carets_uses_each_grapheme_once() {
+        let mut t = Test::plain("aˇbˇc");
+        t.run(Command::TransposeChars);
+        t.assert("baˇc");
+        t.run(Command::Undo);
+        t.assert("aˇbˇc");
+
+        // The third pair touches the first but shares no grapheme with it.
+        let mut t = Test::plain("aˇ界ˇcˇd");
+        t.run(Command::TransposeChars);
+        t.assert("界aˇdcˇ");
+
+        // Both carets ask to swap the same pair at the end of the line.
+        let mut t = Test::plain("aˇbˇ");
+        t.run(Command::TransposeChars);
+        t.assert("baˇ");
     }
 
     #[test]

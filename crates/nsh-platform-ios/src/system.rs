@@ -5,7 +5,6 @@
 
 use std::{
     cell::{Cell, RefCell},
-    collections::HashMap,
     ptr::NonNull,
     rc::{Rc, Weak},
     sync::Once,
@@ -15,14 +14,16 @@ use std::{
 
 use block2::RcBlock;
 use dispatch2::{
-    DispatchQueue, DispatchQueueGlobalPriority, GlobalQueueIdentifier, MainThreadBound,
+    DispatchQueue, DispatchQueueGlobalPriority, DispatchTime, GlobalQueueIdentifier,
+    MainThreadBound,
 };
 use nsh_core::{
-    AlertDialogRequest, DialogButtonStyle, EventKind, EventPayload, PayloadValue, StatusBarConfig,
-    StatusBarStyle,
+    AlertDialogRequest, DialogButtonStyle, EventKind, EventPayload, NodeId, PayloadValue,
+    StatusBarConfig, StatusBarStyle,
     platform::{Appearance, clipboard},
 };
 use nsh_engine::EngineControl;
+use nsh_platform_apple::web_dialog::WebDialog;
 use objc2::{
     AllocAnyThread, ClassType, MainThreadMarker, MainThreadOnly, msg_send,
     rc::Retained,
@@ -47,7 +48,10 @@ use objc2_ui_kit::{
     UIWindowSceneGeometryPreferencesIOS,
 };
 
-use crate::image::{ImageCaches, Trim};
+use crate::{
+    image::{ImageCaches, Trim},
+    mount::Mounter,
+};
 
 /// A surface's image caches while its app runs, which the process's memory
 /// observer trims ([`observe_memory`]).
@@ -58,7 +62,8 @@ thread_local! {
     /// thread's), as [`observe_memory`] registered them.
     static SURFACE_IMAGES: RefCell<Vec<Weak<RefCell<Option<ImageCaches>>>>> = const { RefCell::new(Vec::new()) };
     /// The mounters of the apps running on this thread, whose shaders the
-    /// background trims ([`observe_shaders`]).
+    /// background trims and whose spare web views it and memory pressure
+    /// end ([`observe_mounter`]).
     static SURFACE_MOUNTERS: RefCell<Vec<std::sync::Weak<crate::mount::MounterCell>>> = const { RefCell::new(Vec::new()) };
     /// The status bar the app in each view asked for. Per process, like the
     /// bar: UIKit asks controllers, which may be the host's.
@@ -95,6 +100,8 @@ const TURN_TIME: Duration = Duration::from_secs(2);
 /// when the app goes to the background (`UIApplicationDidEnterBackgroundNotification`:
 /// it is in the background once all its scenes are, so every surface is)
 /// and under memory pressure (`UIApplicationDidReceiveMemoryWarningNotification`).
+/// On the first an `NSCache` also empties itself (not on Mac Catalyst), on
+/// the second it does not.
 /// Registers `images`, a new surface's; observes once per process, with
 /// its first surface.
 pub(crate) fn observe_memory(images: &SurfaceImages) {
@@ -129,16 +136,17 @@ pub(crate) fn observe_memory(images: &SurfaceImages) {
     });
 }
 
-/// Lets go of what is kept only to draw faster once the app is in the
-/// background: each surface's decoded images and shader picture canvases,
-/// cached canvas shadows, then the decoded images and drawings no view
-/// holds (L4). Clearing the budget
+/// Lets go of what is kept only to be faster once the app is in the
+/// background: each surface's decoded images, shader picture canvases and
+/// spare web view, cached canvas shadows, then the decoded images and
+/// drawings no view holds (L4). Clearing the budget
 /// last hands the freed memory back to the system (`Budget::clear`) with
 /// the surfaces' included.
 fn trim_background_caches() {
     trim_surface_images(Trim::Background);
     if let Some(mtm) = MainThreadMarker::new() {
         trim_shaders(mtm);
+        each_mounter(mtm, Mounter::clear_spare_web);
     }
     nsh_platform_apple::canvas_shadow::trim();
     nsh_core::image::budget().clear();
@@ -149,8 +157,12 @@ fn trim_background_caches() {
 /// remembered failures (L3), cached canvas shadows, then the decoded
 /// images and drawings no view holds (L4). The budget clears last, as in
 /// the background, so the memory it hands back includes everything freed
-/// before it.
+/// before it. The spare web views go too, as the processes WebKit itself
+/// keeps ready do.
 fn trim_on_memory_pressure() {
+    if let Some(mtm) = MainThreadMarker::new() {
+        each_mounter(mtm, Mounter::clear_spare_web);
+    }
     trim_surface_images(Trim::Pressure);
     nsh_core::image::loader::loader().clear();
     nsh_platform_apple::canvas_shadow::trim();
@@ -159,8 +171,9 @@ fn trim_on_memory_pressure() {
 
 /// Registers the mounter of an app that starts, whose shaders let go of
 /// their picture canvases when the app goes to the background
-/// ([`trim_background_caches`]).
-pub(crate) fn observe_shaders(mounter: &crate::mount::SharedMounter) {
+/// ([`trim_background_caches`]), and whose spare web view goes then and
+/// under memory pressure ([`trim_on_memory_pressure`]).
+pub(crate) fn observe_mounter(mounter: &crate::mount::SharedMounter) {
     SURFACE_MOUNTERS.with(|mounters| {
         let mut mounters = mounters.borrow_mut();
         mounters.retain(|m| m.strong_count() > 0);
@@ -168,10 +181,14 @@ pub(crate) fn observe_shaders(mounter: &crate::mount::SharedMounter) {
     });
 }
 
-/// Lets the shaders of this thread's apps go of their picture canvases. A
-/// mounter that is borrowed (mounting while UIKit posts) keeps them this
-/// time.
+/// Lets the shaders of this thread's apps go of their picture canvases.
 pub(crate) fn trim_shaders(mtm: MainThreadMarker) {
+    each_mounter(mtm, Mounter::trim_shaders);
+}
+
+/// Runs `trim` on the mounter of each of this thread's apps. One that is
+/// borrowed (mounting while UIKit posts) keeps what it has this time.
+fn each_mounter(mtm: MainThreadMarker, trim: impl Fn(&mut Mounter)) {
     let mounters: Vec<_> = SURFACE_MOUNTERS.with(|mounters| {
         let mut mounters = mounters.borrow_mut();
         mounters.retain(|m| m.strong_count() > 0);
@@ -184,7 +201,7 @@ pub(crate) fn trim_shaders(mtm: MainThreadMarker) {
         if let Ok(mut mounter) = mounter.get(mtm).try_borrow_mut()
             && let Some(mounter) = mounter.as_mut()
         {
-            mounter.trim_shaders();
+            trim(mounter);
         }
     }
 }
@@ -342,6 +359,12 @@ pub fn prefers_status_bar_hidden() -> bool {
     asked_status_bar().hidden
 }
 
+/// Whether the page or dialog shown hides the system's bars (`systemBarsHidden`),
+/// for `prefersHomeIndicatorAutoHidden`.
+pub fn prefers_home_indicator_auto_hidden() -> bool {
+    asked_status_bar().full_screen
+}
+
 /// How status bar changes animate, for `preferredStatusBarUpdateAnimation`.
 pub fn status_bar_animation() -> UIStatusBarAnimation {
     if asked_status_bar().animated {
@@ -351,11 +374,12 @@ pub fn status_bar_animation() -> UIStatusBarAnimation {
     }
 }
 
-/// Has UIKit ask `window`'s controllers for the status bar again.
+/// Has UIKit ask `window`'s controllers for the status bar and the home indicator again.
 fn update_status_bar(window: &UIWindow) {
     let mut controller = window.rootViewController();
     while let Some(c) = controller {
         c.setNeedsStatusBarAppearanceUpdate();
+        c.setNeedsUpdateOfHomeIndicatorAutoHidden();
         controller = c.presentedViewController();
     }
 }
@@ -731,17 +755,24 @@ pub(crate) fn top_presented(root: Retained<UIViewController>) -> Retained<UIView
     top
 }
 
+/// Who hears a dialog's answer.
+enum AnswerTo {
+    /// The app: the core's dialog of this id.
+    App(u32, EngineControl),
+    /// The page in this web view.
+    Page(NodeId, WebDialog),
+}
+
 /// Reports one dialog's answer, once.
 struct DialogAnswer {
-    id: u32,
-    control: EngineControl,
+    to: AnswerTo,
     answered: Cell<bool>,
     /// Its presentation finished: it can be dismissed.
     presented: Cell<bool>,
     /// The app closed it ([`close_dialog`]); dismissed as soon as it can be.
     closed: Cell<bool>,
     /// Its surface's alerts, which it leaves once answered.
-    dialogs: std::rc::Weak<RefCell<HashMap<u32, ShownDialog>>>,
+    dialogs: Weak<RefCell<Vec<ShownDialog>>>,
     /// The alert's text field (`Dialog::input`), whose text goes with the
     /// answer.
     field: RefCell<Option<objc2::rc::Weak<UITextField>>>,
@@ -749,14 +780,15 @@ struct DialogAnswer {
     observer: RefCell<Option<Retained<ProtocolObject<dyn NSObjectProtocol>>>>,
 }
 
-/// A surface's alerts shown and not answered yet, by dialog id: what
-/// [`close_dialog`] takes back.
-pub(crate) type Dialogs = Rc<RefCell<HashMap<u32, ShownDialog>>>;
+/// A surface's alerts shown and not answered yet: what [`close`] takes back.
+pub(crate) type Dialogs = Rc<RefCell<Vec<ShownDialog>>>;
 
 /// An alert on the screen, for [`close_dialog`].
 pub(crate) struct ShownDialog {
     alert: objc2::rc::Weak<UIAlertController>,
-    answer: Rc<DialogAnswer>,
+    /// The alert's actions own it: a page's dialog is cancelled when its
+    /// alert goes without one of them (UIKit dismissed what it was over).
+    answer: Weak<DialogAnswer>,
 }
 
 impl DialogAnswer {
@@ -768,18 +800,24 @@ impl DialogAnswer {
         if let Some(dialogs) = self.dialogs.upgrade()
             && let Ok(mut dialogs) = dialogs.try_borrow_mut()
         {
-            dialogs.remove(&self.id);
+            dialogs.retain(|d| !std::ptr::eq(d.answer.as_ptr(), self));
         }
+        let text = self.field.borrow().as_ref().map(|field| {
+            let text = field.load().and_then(|f| f.text());
+            text.map(|t| t.to_string()).unwrap_or_default()
+        });
+        let (id, control) = match &self.to {
+            AnswerTo::App(id, control) => (*id, control),
+            AnswerTo::Page(_, dialog) => return dialog.answer(index, text.as_deref()),
+        };
         let mut payload = vec![
-            ("id", PayloadValue::Number(self.id as f64)),
+            ("id", PayloadValue::Number(id as f64)),
             ("index", PayloadValue::Number(index as f64)),
         ];
-        if let Some(field) = self.field.borrow().as_ref() {
-            let text = field.load().and_then(|f| f.text());
-            let text = text.map(|t| t.to_string()).unwrap_or_default();
+        if let Some(text) = text {
             payload.push(("value", PayloadValue::Str(text)));
         }
-        self.control.dispatch_event(
+        control.dispatch_event(
             nsh_core::ROOT_ID,
             EventKind::Dialog,
             EventPayload::Map(payload),
@@ -792,6 +830,12 @@ impl DialogAnswer {
             // SAFETY: the observer `addObserverForName…` returned.
             unsafe { NSNotificationCenter::defaultCenter().removeObserver(observer.as_ref()) };
         }
+    }
+}
+
+impl Drop for DialogAnswer {
+    fn drop(&mut self) {
+        self.stop_following();
     }
 }
 
@@ -859,8 +903,7 @@ fn add_text_field(
     *answer.observer.borrow_mut() = Some(observer);
 }
 
-/// Shows `dialog` over `view`'s window (a `UIAlertController`), tinted
-/// with `tint` ([`alert_tint`]).
+/// Shows the app's `dialog` over `view`'s window ([`show`]).
 pub(crate) fn show_dialog(
     dialog: &AlertDialogRequest,
     tint: Option<nsh_core::element::AdaptiveColor>,
@@ -868,10 +911,36 @@ pub(crate) fn show_dialog(
     control: &EngineControl,
     dialogs: &Dialogs,
 ) {
+    let to = AnswerTo::App(dialog.id, control.clone());
+    show(dialog, to, tint, view, dialogs);
+}
+
+/// Shows what the page in web view `id` (in `view`) asks as `dialog`, in
+/// the system's tint ([`show`]).
+pub(crate) fn show_web_dialog(
+    request: &AlertDialogRequest,
+    dialog: WebDialog,
+    id: NodeId,
+    view: &UIView,
+    dialogs: &Dialogs,
+) {
+    if dialog.may_show() {
+        show(request, AnswerTo::Page(id, dialog), None, view, dialogs);
+    }
+}
+
+/// Shows `dialog` over `view`'s window (a `UIAlertController`), tinted
+/// with `tint` ([`alert_tint`]).
+fn show(
+    dialog: &AlertDialogRequest,
+    to: AnswerTo,
+    tint: Option<nsh_core::element::AdaptiveColor>,
+    view: &UIView,
+    dialogs: &Dialogs,
+) {
     let mtm = view.mtm();
     let answer = Rc::new(DialogAnswer {
-        id: dialog.id,
-        control: control.clone(),
+        to,
         answered: Cell::new(false),
         presented: Cell::new(false),
         closed: Cell::new(false),
@@ -972,16 +1041,21 @@ pub(crate) fn show_dialog(
         popover.setPermittedArrowDirections(UIPopoverArrowDirection::empty());
     }
     let weak = objc2::rc::Weak::from_retained(&alert);
-    dialogs.borrow_mut().insert(
-        dialog.id,
-        ShownDialog {
-            alert: weak.clone(),
-            answer: answer.clone(),
-        },
-    );
+    let coming =
+        (dialogs.borrow().iter()).any(|d| d.answer.upgrade().is_some_and(|a| !a.presented.get()));
+    dialogs.borrow_mut().push(ShownDialog {
+        alert: weak.clone(),
+        answer: Rc::downgrade(&answer),
+    });
     // Closed while it was still coming up: UIKit cannot dismiss it before
     // its presentation ends, so it goes then.
-    let presented = RcBlock::new(move || {
+    //
+    // A page asks at any time, also while a modal comes or goes, and waits:
+    // an alert UIKit drops would stop it for good. The app's would be
+    // dropped too while another alert, as a page's, is still coming up.
+    let settles = matches!(answer.to, AnswerTo::Page(..)) || coming;
+    let (refused, answer_closed) = (answer.clone(), answer.clone());
+    let presented = move || {
         answer.presented.set(true);
         // The field has the keyboard now: select its text without the
         // edit menu `selectAll:` brings up.
@@ -995,41 +1069,112 @@ pub(crate) fn show_dialog(
         if answer.closed.get()
             && let Some(alert) = weak.load()
         {
-            alert.dismissViewControllerAnimated_completion(true, None);
+            dismiss_alone(alert, true);
         }
-    });
-    top.presentViewController_animated_completion(&alert, true, Some(&presented));
+    };
+    if settles {
+        let going = answer_closed;
+        let wanted = move || !going.closed.get();
+        crate::presenting::present_settled_while(view, alert.into_super(), wanted, move |shown| {
+            if shown {
+                presented();
+            } else {
+                refused.answer(-1);
+            }
+        });
+    } else {
+        let presented = RcBlock::new(presented);
+        top.presentViewController_animated_completion(&alert, true, Some(&presented));
+    }
 }
 
 /// Takes back the alert [`show_dialog`] showed as `id` (`Command::CloseDialog`):
 /// the core answered it already, so it reports nothing.
 pub(crate) fn close_dialog(dialogs: &Dialogs, id: u32) {
-    let shown = dialogs.borrow_mut().remove(&id);
-    if let Some(shown) = shown {
-        shown.close(true);
-    }
+    close(
+        dialogs,
+        true,
+        |to| matches!(to, AnswerTo::App(own, _) if *own == id),
+    );
+}
+
+/// The page of web view `id` is going: its alerts go too, cancelled.
+pub(crate) fn close_web_dialogs(dialogs: &Dialogs, id: NodeId) {
+    close(
+        dialogs,
+        true,
+        |to| matches!(to, AnswerTo::Page(own, _) if *own == id),
+    );
+}
+
+/// The alerts of the pages in web views that are `gone` from the tree go
+/// too: JS may hold on to such a view, which is deleted much later.
+pub(crate) fn close_removed(dialogs: &Dialogs, gone: impl Fn(NodeId) -> bool) {
+    close(
+        dialogs,
+        true,
+        |to| matches!(to, AnswerTo::Page(id, _) if gone(*id)),
+    );
 }
 
 /// Takes every alert of a surface off the screen at once: its app stopped.
 pub(crate) fn close_dialogs(dialogs: &Dialogs) {
-    let shown = std::mem::take(&mut *dialogs.borrow_mut());
-    for shown in shown.into_values() {
-        shown.close(false);
+    close(dialogs, false, |_| true);
+}
+
+/// Dismisses the alerts `which` picks, now or once they can be, and reports
+/// nothing to the app; a page hears it was cancelled.
+fn close(dialogs: &Dialogs, animated: bool, which: impl Fn(&AnswerTo) -> bool) {
+    let mut closing = Vec::new();
+    dialogs.borrow_mut().retain(|shown| {
+        let Some(answer) = shown.answer.upgrade() else {
+            return false;
+        };
+        let ours = which(&answer.to);
+        if ours {
+            closing.push((shown.alert.clone(), answer));
+        }
+        !ours
+    });
+    // The last one shown is over the others.
+    for (alert, answer) in closing.into_iter().rev() {
+        answer.answered.set(true);
+        answer.stop_following();
+        answer.closed.set(true);
+        if let AnswerTo::Page(_, dialog) = &answer.to {
+            dialog.answer(-1, None);
+        }
+        if answer.presented.get()
+            && let Some(alert) = alert.load()
+            && !alert.isBeingDismissed()
+        {
+            dismiss_alone(alert, animated);
+        }
     }
 }
 
-impl ShownDialog {
-    /// Dismisses it, now or once it can be, and reports nothing.
-    fn close(self, animated: bool) {
-        self.answer.answered.set(true);
-        self.answer.stop_following();
-        self.answer.closed.set(true);
-        if self.answer.presented.get()
-            && let Some(alert) = self.alert.load()
-            && !alert.isBeingDismissed()
+/// How long [`dismiss_alone`] waits before it looks again, in milliseconds.
+const COVERED_MS: u64 = 100;
+
+/// Dismisses `alert` once nothing is over it: UIKit dismisses what a
+/// controller presents instead of the controller, here the app's dialog
+/// over a page's or the other way around, which then never answers.
+fn dismiss_alone(alert: Retained<UIAlertController>, animated: bool) {
+    if alert.presentedViewController().is_none() {
+        alert.dismissViewControllerAnimated_completion(animated, None);
+        return;
+    }
+    let alert = MainThreadBound::new(objc2::rc::Weak::from_retained(&alert), alert.mtm());
+    let when = DispatchTime::NOW.time((COVERED_MS * 1_000_000) as i64);
+    let waits = DispatchQueue::main().after(when, move || {
+        if let Some(mtm) = MainThreadMarker::new()
+            && let Some(alert) = alert.get(mtm).load()
         {
-            alert.dismissViewControllerAnimated_completion(animated, None);
+            dismiss_alone(alert, animated);
         }
+    });
+    if let Err(err) = waits {
+        log::error!("cannot wait to close a dialog: {err:?}");
     }
 }
 
@@ -1760,7 +1905,7 @@ mod tests {
 
     use super::{
         Asked, alert_tint, alert_tint_color, observe_memory, page_orientations,
-        preferred_status_bar_style, prefers_status_bar_hidden,
+        preferred_status_bar_style, prefers_home_indicator_auto_hidden, prefers_status_bar_hidden,
     };
 
     /// The files a pasteboard held as data are copied in their order, each
@@ -1849,11 +1994,19 @@ mod tests {
         // SAFETY: a test's view, in no window, which no other thread sees.
         let mtm = unsafe { MainThreadMarker::new_unchecked() };
         let view = UIView::new(mtm);
-        let shown = || (preferred_status_bar_style(), prefers_status_bar_hidden());
+        let shown = || {
+            // The home indicator goes with the bars the app hid.
+            assert_eq!(
+                prefers_home_indicator_auto_hidden(),
+                prefers_status_bar_hidden()
+            );
+            (preferred_status_bar_style(), prefers_status_bar_hidden())
+        };
         let bar = |style, hidden| StatusBarConfig {
             style,
             hidden,
             animated: false,
+            full_screen: hidden,
         };
         let (first, second) = (Asked::default(), Asked::default());
         assert_eq!(first.app_started(), Default::default());
@@ -1915,8 +2068,9 @@ mod tests {
 
     /// Posted as UIKit posts them, the background lets go of each surface's
     /// decoded images and of the shared decoded images no view holds, and
-    /// keeps fetched and encoded bytes; a memory warning lets go of those
-    /// too. What a view holds (leased) stays through both.
+    /// keeps the shared encoded bytes; a memory warning lets go of those and
+    /// of each surface's fetched bytes too. What a view holds (leased) stays
+    /// through both.
     #[test]
     fn background_and_memory_warnings_reclaim_unleased_images_and_keep_leased_ones() {
         use std::{cell::RefCell, rc::Rc, sync::mpsc};
@@ -1980,10 +2134,12 @@ mod tests {
         // posted, before it returns.
         // SAFETY: an immutable UIKit constant.
         post(unsafe { UIApplicationDidEnterBackgroundNotification });
+        // NSH leaves the fetched bytes, but on iOS the `NSCache` they are in
+        // empties itself then.
         assert_eq!(
             surface.holds("ios-system-surface"),
-            (false, true),
-            "the background lets go of a surface's decoded images and keeps its fetched bytes"
+            (false, cfg!(target_abi = "macabi")),
+            "the background lets go of a surface's decoded images, and NSH keeps its fetched bytes"
         );
         assert!(cache.contains(&"ios-system-shown"));
         assert!(!cache.contains(&"ios-system-unshown-bg"));

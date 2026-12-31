@@ -92,6 +92,22 @@ prop id:edge desktop.windowResize right
 prop id:corner desktop.windowResize bottomRight
 covers [props] desktop.windowControl
 covers [props] desktop.windowResize
+# window-color-scheme
+tap id:case-window-color-scheme
+expect Inside dark
+expect Main light
+style id:inside backgroundColor #000000ff
+style id:main backgroundColor #ffffffff
+tap id:follow
+expect Inside light
+style id:inside backgroundColor #ffffffff
+tap id:dark
+expect Inside dark
+tap id:light
+expect Inside light
+expect Main light
+covers [nsh/desktop] Window
+covers [nsh] colorScheme
 # tray-click
 tap id:case-tray-click
 expect Tray clicks: none

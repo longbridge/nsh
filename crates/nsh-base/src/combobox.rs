@@ -76,9 +76,10 @@ pub struct ComboboxProps {
     /// What the input shows while it is empty.
     pub placeholder: Prop<Option<SharedString>>,
     /// The query (controlled): what the user typed in the input, which
-    /// filters the items by title and keywords (ignoring case; `empty`
-    /// shows while none matches). The app owns it and sets the one
-    /// `onQueryChange` reports. Without it the input keeps its own.
+    /// filters the items by title and keywords (ignoring case and the
+    /// spaces around it; `empty` shows while none matches). The app owns
+    /// it and sets the one `onQueryChange` reports. Without it the input
+    /// keeps its own.
     pub query: Prop<Option<SharedString>>,
     /// The query each opening starts with, while `query` is not set.
     pub default_query: Prop<Option<SharedString>>,

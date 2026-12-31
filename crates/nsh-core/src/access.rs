@@ -76,6 +76,7 @@
 use std::{
     borrow::Cow,
     path::{Component, Path, PathBuf},
+    sync::LazyLock,
 };
 
 use serde_json::{Map, Value};
@@ -359,6 +360,8 @@ impl TrustedPaths {
 /// `roots` as the platform reads them: on Windows, whose paths start at a
 /// drive, `"/"` is every local drive (`C:\`, `D:\`, ...; not network
 /// ones), so one manifest grants the whole file system everywhere (#4851).
+/// It also grants the installed WSL distributions, which are looked up only
+/// for a path that names one ([`wsl_path`]).
 /// Each other root is itself.
 pub(crate) fn fs_roots(roots: &[String]) -> impl Iterator<Item = std::borrow::Cow<'_, str>> {
     roots.iter().flat_map(|root| {
@@ -400,6 +403,142 @@ fn local_drives() -> Vec<String> {
 #[cfg(not(windows))]
 fn local_drives() -> Vec<String> {
     Vec::new()
+}
+
+/// The server name WSL paths are opened under. The other one,
+/// `wsl.localhost`, is a valid host name: with no running distribution to
+/// answer for it, Windows asks the DNS server for it and logs in over SMB
+/// to the address in the answer. `wsl$` is none: the DNS client refuses it.
+#[cfg(windows)]
+const WSL_SERVER: &str = "wsl$";
+
+/// `path` in an installed WSL distribution (`\\wsl.localhost\<name>\…` or
+/// `\\wsl$\<name>\…`), as the root `"/"` grants it besides the local
+/// drives ([`fs_roots`]): the distribution's root and the path in it, both
+/// under [`WSL_SERVER`]. `None` for any other path. It reads the registry
+/// for a path of that form only, and never the disk, which could start the
+/// distribution on the engine thread.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) fn wsl_path(path: &Path) -> Option<(PathBuf, PathBuf)> {
+    #[cfg(windows)]
+    {
+        wsl_path_in(path, wsl_distributions)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// [`wsl_path`] with the installed distributions' names.
+#[cfg(windows)]
+fn wsl_path_in(
+    path: &Path,
+    distributions: impl FnOnce() -> Vec<String>,
+) -> Option<(PathBuf, PathBuf)> {
+    use std::path::Prefix;
+    let path = lexical(path);
+    let mut parts = path.components();
+    let Component::Prefix(prefix) = parts.next()? else {
+        return None;
+    };
+    let (Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share)) = prefix.kind() else {
+        return None;
+    };
+    if ![WSL_SERVER, "wsl.localhost"]
+        .iter()
+        .any(|name| server.eq_ignore_ascii_case(name))
+    {
+        return None;
+    }
+    let name = distributions()
+        .into_iter()
+        .find(|name| share.eq_ignore_ascii_case(name))?;
+    let root = PathBuf::from(format!("\\\\{WSL_SERVER}\\{name}\\"));
+    let mut path = root.clone();
+    for part in parts {
+        if let Component::Normal(part) = part {
+            // `C:` would replace the path it is pushed to.
+            if part.to_string_lossy().contains([':', '/']) {
+                return None;
+            }
+            path.push(part);
+        }
+    }
+    Some((root, path))
+}
+
+/// The names of the user's installed WSL distributions.
+#[cfg(windows)]
+fn wsl_distributions() -> Vec<String> {
+    use windows_sys::Win32::{
+        Foundation::ERROR_SUCCESS,
+        System::Registry::{
+            HKEY, HKEY_CURRENT_USER, KEY_READ, RRF_RT_REG_SZ, RegCloseKey, RegEnumKeyExW,
+            RegGetValueW, RegOpenKeyExW,
+        },
+    };
+    let wide = |text: &str| -> Vec<u16> { text.encode_utf16().chain([0]).collect() };
+    let mut key: HKEY = std::ptr::null_mut();
+    let path = wide("Software\\Microsoft\\Windows\\CurrentVersion\\Lxss");
+    // SAFETY: a NUL-terminated path, and `key` receives the handle.
+    let status = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, path.as_ptr(), 0, KEY_READ, &mut key) };
+    if status != ERROR_SUCCESS {
+        return Vec::new();
+    }
+    let value = wide("DistributionName");
+    let mut names = Vec::new();
+    for index in 0.. {
+        // A key's name has at most 255 characters.
+        let mut id = [0u16; 256];
+        let mut len = id.len() as u32;
+        // SAFETY: `id` holds `len` characters; the unused outputs are null.
+        let status = unsafe {
+            RegEnumKeyExW(
+                key,
+                index,
+                id.as_mut_ptr(),
+                &mut len,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        if status != ERROR_SUCCESS {
+            break;
+        }
+        let mut name = [0u16; 256];
+        let mut size = size_of_val(&name) as u32;
+        // SAFETY: `id` and `value` end in a zero, `name` holds `size` bytes.
+        let status = unsafe {
+            RegGetValueW(
+                key,
+                id.as_ptr(),
+                value.as_ptr(),
+                RRF_RT_REG_SZ,
+                std::ptr::null_mut(),
+                name.as_mut_ptr().cast(),
+                &mut size,
+            )
+        };
+        if status == ERROR_SUCCESS {
+            let len = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+            names.push(String::from_utf16_lossy(&name[..len]));
+        }
+    }
+    // SAFETY: opened above, and not used again.
+    unsafe { RegCloseKey(key) };
+    names
+}
+
+/// Whether media source `uri` is written as a path in a WSL distribution.
+fn is_wsl_share(uri: &str) -> bool {
+    cfg!(windows)
+        && ["\\\\wsl$\\", "\\\\wsl.localhost\\"]
+            .iter()
+            .any(|server| starts_with_ignoring_case(uri, server))
 }
 
 /// `path` without `.` and `..`, resolved by its text.
@@ -518,6 +657,8 @@ pub struct MediaFiles {
     declared: Vec<(PathBuf, PathBuf)>,
     /// The host grant's, when it has one.
     granted: Option<Vec<(PathBuf, PathBuf)>>,
+    /// Whether both grant `"/"`, and with it the paths [`wsl_path`] reads.
+    wsl: bool,
 }
 
 impl MediaFiles {
@@ -553,6 +694,7 @@ impl MediaFiles {
             Self {
                 declared: roots(&access.declared),
                 granted: access.granted.as_ref().map(roots),
+                wsl: access.each(|grants| grants.fs.read.iter().any(|root| root == "/")),
             }
         }
     }
@@ -564,6 +706,8 @@ impl MediaFiles {
     /// platform allows): the caller opens the path itself.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn open(&self, path: &Path) -> Option<std::io::Result<std::fs::File>> {
+        use crate::runtime::fs::confined;
+
         if self.declared.is_empty() {
             return None;
         }
@@ -590,12 +734,22 @@ impl MediaFiles {
             .filter_map(|root| Some((root, in_root(&path, root)?)))
             .max_by_key(|((_, canonical), _)| canonical.components().count())
         else {
-            return Some(Err(refused()));
+            let Some((root, path)) = self.wsl.then(|| wsl_path(&path)).flatten() else {
+                return Some(Err(refused()));
+            };
+            return Some((|| {
+                // Not resolved by the check ([`Self::readable`]).
+                let relative = inside(&path, &root).ok_or_else(refused)?;
+                let dir = crate::runtime::fs::confined::open_root(&root)?;
+                let (relative, _) = crate::runtime::fs::through_links(&root, &relative, true)?;
+                let file = crate::runtime::fs::confined::open_file(&dir, &relative, false)?;
+                Ok(file.into_std())
+            })());
         };
         Some((|| {
-            let dir = crate::runtime::fs::confined::open_root(canonical)?;
-            let file = crate::runtime::fs::confined::open_file(&dir, &relative, false)?;
-            Ok(file.into_std())
+            let dir = confined::open_root(canonical)?;
+            let (dir, relative) = confined::enter(dir, relative);
+            Ok(confined::open_file(&dir, &relative, false)?.into_std())
         })())
     }
 
@@ -621,7 +775,10 @@ impl MediaFiles {
                 roots.iter().any(|root| in_root(&path, root).is_some())
             };
             if !within(&self.declared) || !self.granted.as_deref().is_none_or(within) {
-                return None;
+                // Its links are resolved when it is opened ([`Self::open`]):
+                // resolving them here could start the distribution on the
+                // engine thread.
+                return self.wsl.then(|| wsl_path(&path)).flatten().map(|wsl| wsl.1);
             }
             // Then resolved, on every check (a path granted once may be a
             // link out of the root by the next), as `authorize_file`
@@ -1065,14 +1222,15 @@ fn starts_with_ignoring_case(text: &str, prefix: &str) -> bool {
 /// The local file media source `uri` names, if it names one: a `file:` URL's
 /// path (`Some(None)` when it names none), an absolute path, or a Windows
 /// drive path (`C:\…`, `C:/…`, which WHATWG's parser would take for a
-/// one-letter scheme). A path starting with `//` or `/\` names a host.
+/// one-letter scheme), or a path in a WSL distribution. Any other path
+/// starting with `//`, `/\` or `\\` names a host.
 fn local_file(uri: &str) -> Option<Option<PathBuf>> {
     if starts_with_ignoring_case(uri, "file:") {
         return Some(file_url_path(uri));
     }
     let drive = matches!(uri.as_bytes(), [d, b':', b'\\' | b'/', ..] if d.is_ascii_alphabetic());
     let rooted = uri.starts_with('/') && !uri.starts_with("//") && !uri.starts_with("/\\");
-    (drive || rooted).then(|| Some(PathBuf::from(uri)))
+    (drive || rooted || is_wsl_share(uri)).then(|| Some(PathBuf::from(uri)))
 }
 
 /// The path `file:` URL `uri` names, decoded as a URL is (percent
@@ -2507,8 +2665,9 @@ impl Access {
 
     /// True when nothing is restricted (no check needed).
     pub fn is_unrestricted(&self) -> bool {
-        let all = Capabilities::all();
-        self.declared == all && self.granted.as_ref().is_none_or(|g| *g == all)
+        // Asked for each prop that is set: not made anew each time.
+        static ALL: LazyLock<Capabilities> = LazyLock::new(Capabilities::all);
+        self.declared == *ALL && self.granted.as_ref().is_none_or(|g| *g == *ALL)
     }
 
     /// Whether an exact command is declared and granted. These capabilities
@@ -2577,6 +2736,12 @@ impl Access {
                     .is_ok_and(|root| resolved.starts_with(root))
             })
         });
+        #[cfg(not(target_arch = "wasm32"))]
+        if write && crate::runtime::fs::is_kept(data_dir, &resolved, false) {
+            return Err(FileRefusal::NotGranted(
+                "installed updates are not the app's to change".into(),
+            ));
+        }
         if allowed {
             Ok(resolved)
         } else {
@@ -2920,6 +3085,25 @@ impl Access {
         Ok(())
     }
 
+    /// Leaves out of `attributes` what the implicit first window and NSH's own
+    /// windows, which open without a `windows` grant, may not have, and
+    /// returns their names, for a warning. They keep the levels a main window
+    /// always had, unless a `windows` grant of the app or its host lists
+    /// others; what is never granted by default (the `screenSaver` level,
+    /// click-through) needs its grant as in any window.
+    pub(crate) fn deny_exempt_window_attributes(
+        &self,
+        attributes: &mut crate::desktop::WindowAttributes,
+    ) -> Vec<&'static str> {
+        let level = attributes.level.take_if(|level| {
+            *level != crate::desktop::WindowLevel::ScreenSaver
+                && self.each(|c| c.windows.as_ref().is_none_or(|w| w.allows_level(*level)))
+        });
+        let denied = self.deny_window_attributes(attributes);
+        attributes.level = attributes.level.or(level);
+        denied
+    }
+
     /// Leaves out of `attributes` what the app's capabilities do not grant
     /// a window (an ungranted level, click-through without `overlay`) and
     /// returns their
@@ -3089,6 +3273,56 @@ mod tests {
         }
         // Everything an undeclared app gets.
         assert!(app.within(&Capabilities::all()).is_ok());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn slash_grants_installed_wsl_distributions_under_a_name_that_is_no_host() {
+        use std::path::{Path, PathBuf};
+
+        let find = |path: &str| {
+            super::wsl_path_in(Path::new(path), || {
+                vec!["Ubuntu-26.04".into(), "Alpine".into()]
+            })
+        };
+        let root = PathBuf::from(r"\\wsl$\Alpine\");
+        for path in [
+            r"\\wsl.localhost\Alpine\etc\hostname",
+            r"\\WSL$\alpine\etc\hostname",
+            "//wsl.localhost/Alpine/etc/hostname",
+            r"\\?\UNC\wsl.localhost\Alpine\etc\hostname",
+            r"\\wsl.localhost\Alpine\..\..\Other\..\etc\hostname",
+        ] {
+            let (got, file) = find(path).unwrap_or_else(|| panic!("{path}"));
+            assert_eq!(got, root, "{path}");
+            assert_eq!(file, root.join(r"etc\hostname"), "{path}");
+        }
+        assert_eq!(find(r"\\wsl$\Alpine"), Some((root.clone(), root)));
+        for path in [
+            r"\\wsl.localhost\Debian\etc",
+            r"\\wsl.localhost.evil.com\Alpine\etc",
+            r"\\wsl.localhost.\Alpine\etc",
+            r"\\wsl\Alpine\etc",
+            r"\\srv\Alpine\etc",
+            r"\\wsl$\Alpine\C:\Windows",
+            r"C:\wsl$\Alpine\etc",
+            r"\\.\UNC\wsl$\Alpine",
+        ] {
+            assert_eq!(find(path), None, "{path}");
+        }
+        // Any other path is refused before the registry is read.
+        for path in [r"\\srv\share\f", r"C:\f", "/f", "f"] {
+            assert_eq!(
+                super::wsl_path_in(Path::new(path), || panic!("read for {path}")),
+                None
+            );
+        }
+        let url = super::file_url_of(Path::new(r"\\wsl$\Alpine\a b.png")).unwrap();
+        assert_eq!(
+            super::file_url_path(&url).unwrap(),
+            Path::new(r"\\wsl$\Alpine\a b.png"),
+            "{url}"
+        );
     }
 
     #[test]
@@ -3828,6 +4062,7 @@ mod tests {
         assert!(!access.allows_application());
         assert!(!access.allows_home_dir());
         assert!(!access.allows_host("getUserInfo"));
+        assert!(!access.is_unrestricted());
         assert!(Access::all().is_unrestricted());
     }
 

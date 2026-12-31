@@ -1,0 +1,7 @@
+{
+  "name": "iOS web dialogs regression",
+  "id": "com.longbridge.nsh.tests.webdialogs",
+  "capabilities": {
+    "webview": { "hosts": ["page.invalid"] }
+  }
+}
