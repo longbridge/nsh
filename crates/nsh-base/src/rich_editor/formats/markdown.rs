@@ -25,7 +25,8 @@
 //! adjacent letter lets the delimiter open or close.
 //! Headings use character references for leading and trailing spaces and tabs.
 //! Multiline headings use setext underlines where possible. A hard break
-//! at the end or in levels three to six reads back as a text newline.
+//! at the end or in levels three to six reads back as a text newline, as
+//! one at the end of a paragraph does.
 //! Adjacent lists of the same type use alternating markers so they
 //! read back as separate lists with their own starting numbers.
 //! A list item's first block can start just below its marker.
@@ -2009,7 +2010,7 @@ impl Writer<'_> {
                 }
             } else if child.ty().name() == n.hard_break {
                 // A hard break needs a following line in the same block.
-                if heading_level.is_some_and(|level| level > 2 || i + 1 == block.child_count()) {
+                if i + 1 == block.child_count() || heading_level.is_some_and(|level| level > 2) {
                     LINE_FEED_REFERENCE.to_string()
                 } else {
                     "\\\n".to_string()
@@ -3818,6 +3819,39 @@ mod tests {
     }
 
     #[test]
+    fn hard_breaks_at_the_end_of_a_paragraph_leave_no_backslash() {
+        let schema = starter::schema();
+        let bold = schema.mark("bold", None).unwrap();
+        let one = |marks| schema.text("one", marks);
+        let br = |marks| {
+            schema
+                .node("hardBreak", None, Fragment::empty(), marks)
+                .unwrap()
+        };
+        let f = MarkdownFormat::default();
+        for (children, md) in [
+            (vec![one(vec![]), br(vec![])], "one&#10;\n"),
+            // Only the last one has no line after it.
+            (vec![one(vec![]), br(vec![]), br(vec![])], "one\\\n&#10;\n"),
+            (
+                vec![one(vec![bold.clone()]), br(vec![bold])],
+                "**one&#10;**\n",
+            ),
+        ] {
+            let para = schema
+                .node("paragraph", None, Fragment::from(children), vec![])
+                .unwrap();
+            let doc = schema
+                .node("doc", None, Fragment::from(vec![para]), vec![])
+                .unwrap();
+            assert_eq!(f.serialize(&doc).unwrap(), md);
+            let back = f.parse(&schema, md).unwrap();
+            assert_eq!(back.child_count(), 1);
+            assert_eq!(back.text_content(), doc.text_content(), "{md:?}");
+        }
+    }
+
+    #[test]
     fn paragraph_indentation_does_not_start_a_block() {
         for md in [
             "&#32;# Title",
@@ -4330,7 +4364,7 @@ mod tests {
         let br = schema
             .node("hardBreak", None, Fragment::empty(), vec![bold])
             .unwrap();
-        assert_eq!(serialize_para(&schema, vec![br]), "**\\\n**\n");
+        assert_eq!(serialize_para(&schema, vec![br]), "**&#10;**\n");
 
         // 6. Unrendered custom inline nodes do not emit empty mark delimiters.
         let mut spec = starter::schema_spec();

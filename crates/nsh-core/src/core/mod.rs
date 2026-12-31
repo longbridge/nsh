@@ -2958,6 +2958,10 @@ pub struct Core<M: TextEngine> {
     /// [`crate::desktop::QuitMode::Explicit`] in a bare core,
     /// [`crate::desktop::QuitMode::Platform`] in an engine host.
     default_quit_mode: crate::desktop::QuitMode,
+    /// The updater asked for the next restart command
+    /// (`Action::UpdaterRestart`), which then leaves without the
+    /// `application` capability; the app's own restarts need it.
+    updater_restart: bool,
     /// nsh.json's `"window"` launch defaults ([`Core::set_main_window`]):
     /// the first app window inherits them, since the host has no visible
     /// window of its own.

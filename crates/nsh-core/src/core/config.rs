@@ -58,6 +58,7 @@ impl<M: TextEngine> Core<M> {
             // `application.quitMode` before the app runs).
             quit_mode: None,
             default_quit_mode: crate::desktop::QuitMode::Explicit,
+            updater_restart: false,
             main_window_options: None,
             launch_defaults_applied: false,
             launch_window: None,

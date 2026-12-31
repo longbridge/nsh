@@ -8529,8 +8529,11 @@ impl<M: TextEngine> Core<M> {
             // the host before (detached then): JS may have put it in a
             // view of its own since (#5306).
             Part::JsChild => {
+                // The entry stays until the commit ends: when the row is a
+                // component that places its children one by one too, both
+                // views have an element for the child.
                 if self.components.left_each.is_empty()
-                    || self.components.left_each.remove(&e.id).is_none()
+                    || !self.components.left_each.contains_key(&e.id)
                 {
                     self.leave_released(e.id, deleted);
                 }
@@ -10095,6 +10098,22 @@ impl<M: TextEngine> Core<M> {
                     self.note_reached(id);
                 }
                 let _ = self.apply_op(Op::Command { id, command });
+            }
+            #[cfg(all(
+                feature = "updater",
+                any(
+                    all(target_os = "linux", not(target_env = "ohos")),
+                    target_os = "macos",
+                    windows
+                )
+            ))]
+            Action::UpdaterRestart => {
+                // Only where the check would take it.
+                self.updater_restart = !self.access.allows_application();
+                let _ = self.apply_op(Op::Command {
+                    id: crate::ROOT_ID,
+                    command: Command::Desktop(Box::new(crate::desktop::DesktopCommand::Restart)),
+                });
             }
             Action::Listen {
                 id,
