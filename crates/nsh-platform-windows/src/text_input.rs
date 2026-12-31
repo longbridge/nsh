@@ -4639,10 +4639,11 @@ pub(crate) fn create(surface: &Rc<Surface>, view: &NshView) {
     }
 }
 
-/// `Input`.
-pub(crate) fn config(surface: &Rc<Surface>, view: &NshView, config: &InputConfig) {
+/// `Input`. True when a new input asks for the focus (`autoFocus`), which
+/// it takes once its batch is applied ([`auto_focus`]).
+pub(crate) fn config(surface: &Rc<Surface>, view: &NshView, config: &InputConfig) -> bool {
     let Some(input) = input_of(view) else {
-        return;
+        return false;
     };
     let (font_changed, editable_changed, secure_changed) = {
         let old = input.config.borrow();
@@ -4686,20 +4687,17 @@ pub(crate) fn config(surface: &Rc<Surface>, view: &NshView, config: &InputConfig
         update_ime(surface);
     }
     let first = !input.configured.replace(true);
-    if first && config.auto_focus {
-        auto_focus(surface, view);
-    }
     place(view, &input);
     // A built-in bar (newly) taking the indicator's place hears where the
     // text is now.
     input.reported_scroll.set(None);
     input.report_scroll();
     view.changed();
+    first && config.auto_focus
 }
 
-/// Focuses the field once it is on screen (the batch that made it may
-/// insert it after configuring it).
-fn auto_focus(surface: &Rc<Surface>, view: &NshView) {
+/// Focuses the field once it is on screen (a later batch may insert it).
+pub(crate) fn auto_focus(surface: &Rc<Surface>, view: &NshView) {
     if view.attached() {
         return focus_selecting(surface, view);
     }
@@ -8826,6 +8824,103 @@ mod tests {
         blur_all(&surface);
     }
 
+    /// `autoFocus` waits for the batch: the value comes after the
+    /// configuration, and is what `selectTextOnFocus` selects.
+    #[test]
+    fn auto_focus_selects_the_value_its_batch_brings() {
+        use nsh_core::{Command, MountItem};
+        let surface = Surface::new(Default::default());
+        surface.record_events();
+        let field = |id, select_text_on_focus| {
+            [
+                MountItem::Create {
+                    id,
+                    kind: nsh_core::ViewKind::Input,
+                },
+                MountItem::Insert {
+                    parent: nsh_core::ROOT_ID,
+                    child: id,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id,
+                    frame: crate::geom::rect(0.0, 0.0, 160.0, 40.0),
+                },
+                MountItem::Input {
+                    id,
+                    config: Box::new(InputConfig {
+                        auto_focus: true,
+                        select_text_on_focus,
+                        ..Default::default()
+                    }),
+                },
+                MountItem::InputValue {
+                    id,
+                    text: "PRESET".into(),
+                    count: 0,
+                },
+            ]
+        };
+        let apply = |items: &[MountItem]| {
+            let mut m = surface.mounter.borrow_mut();
+            m.begin_batch();
+            for item in items {
+                m.apply(&surface, item);
+            }
+            m.end_batch(&surface);
+        };
+        let input = |id| input_of(&surface.mounter.borrow().views.get(id).unwrap()).unwrap();
+        let focus = || focused(&surface).map(|view| view.id());
+
+        apply(&field(30, true));
+        assert_eq!(focus(), Some(30));
+        assert_eq!(input(30).selection(), (0, 6));
+        char_input(&surface, "f");
+        assert_eq!(input(30).text(), "f", "typing replaces the value");
+
+        apply(&field(31, false));
+        assert_eq!(focus(), Some(31));
+        assert_eq!(input(31).selection(), (6, 6));
+
+        // What the app asks for in the same batch wins.
+        let mut items = field(32, true).to_vec();
+        items.push(MountItem::Command {
+            id: 32,
+            command: Command::SetSelection { start: 1, end: 2 },
+        });
+        apply(&items);
+        assert_eq!(focus(), Some(32));
+        assert_eq!(input(32).selection(), (1, 2));
+        let mut items = field(33, true).to_vec();
+        items.push(MountItem::Command {
+            id: 30,
+            command: Command::Focus,
+        });
+        apply(&items);
+        assert_eq!(focus(), Some(30));
+
+        // A modal the batch presents after it takes the focus, and gives it
+        // back.
+        let mut items = field(34, true).to_vec();
+        items.extend([
+            MountItem::Create {
+                id: 40,
+                kind: nsh_core::ViewKind::Modal,
+            },
+            MountItem::Insert {
+                parent: nsh_core::ROOT_ID,
+                child: 40,
+                before: None,
+            },
+        ]);
+        apply(&items);
+        assert_eq!(focus(), None);
+        apply(&[MountItem::Remove { id: 40 }, MountItem::Delete { id: 40 }]);
+        assert_eq!(focus(), Some(34));
+        // The focus map outlives the test: it must not hold the view.
+        blur_all(&surface);
+    }
+
     /// Dropping a stale `InputValue` (either immediately or when flushed after
     /// an IME composition ends) must leave `reported_text` intact so later
     /// edits back to that stale text still emit `ChangeText` and `KeyPress`.
@@ -10085,7 +10180,8 @@ mod tests {
         cfg.style.font_family = Some(nsh_core::FontFamily::new("Consolas"));
         cfg.style.font_size = Points(14.0);
         cfg.style.color = Color::BLACK;
-        config(&surface, &view, &cfg);
+        assert!(config(&surface, &view, &cfg));
+        auto_focus(&surface, &view);
         const HEIGHT: f32 = 20.0;
         content(&view, crate::geom::rect(10.0, 4.0, 269.0, HEIGHT));
         char_input(&surface, "dummy-api-key");
