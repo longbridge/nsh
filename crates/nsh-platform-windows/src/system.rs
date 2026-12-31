@@ -660,12 +660,11 @@ fn user_locale_name() -> Option<String> {
 pub(crate) fn han_language() -> Locale {
     static HAN: OnceLock<Locale> = OnceLock::new();
     *HAN.get_or_init(|| {
+        let has = |locale: &Locale| crate::text::has_han_fonts(*locale);
         stored_languages()
             .or_else(listed_languages)
-            .iter()
-            .flat_map(Languages::iter)
-            .chain([user_locale(user_locale_name().as_deref())])
-            .find(|&locale| crate::text::has_han_fonts(locale))
+            .and_then(|languages| languages.iter().find(has))
+            .or_else(|| Some(user_locale(user_locale_name().as_deref())).filter(has))
             .or_else(|| Locale::parse("zh-CN"))
             .unwrap_or_default()
     })
@@ -693,7 +692,8 @@ fn stored_languages() -> Option<Languages> {
         return None;
     }
     // Null-terminated names.
-    Languages::parse(String::from_utf16_lossy(&names).split('\0'))
+    let names = String::from_utf16_lossy(&names[..size as usize / 2]);
+    Languages::parse(names.split('\0'))
 }
 
 /// The languages in Settings as Windows gives them, by a WinRT component whose

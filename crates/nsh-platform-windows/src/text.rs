@@ -2596,6 +2596,11 @@ fn paragraph_strong_rtl(units: &[u16]) -> Option<bool> {
     for c in char::decode_utf16(units.iter().copied()) {
         // An unpaired surrogate is no strong character.
         let Ok(c) = c else { continue };
+        // Nor is ASCII's space, sign or digit, with which lines of a log often
+        // begin: those need no lookup.
+        if matches!(c, ' '..='@') {
+            continue;
+        }
         match unicode_bidi::bidi_class(c) {
             LRI | RLI | FSI => isolates += 1,
             PDI => isolates = isolates.saturating_sub(1),
