@@ -64,22 +64,6 @@ for (const platform of ["macos", "windows", "linux"] as const) {
     await expect(() => app.back()).rejects.toMatchObject({ code: "ERR_NSH_TEST_NO_BACK" });
   });
 
-  test(`back closes a popover inside a dialog before closing the dialog on ${platform}`, async () => {
-    const app = await open("./App.tsx", { platform });
-    await app.press("id:open-dialog");
-    await app.waitFor("Dialog body");
-    await app.press("id:open-dialog-popover");
-    await app.waitFor("Dialog popover body");
-
-    await app.back();
-    await app.waitFor("Dialog popover body", { state: "gone" });
-    expect(app.shows("Dialog body")).toBe(true);
-
-    await app.back();
-    await app.waitFor("Dialog body", { state: "gone" });
-    await expect(() => app.back()).rejects.toMatchObject({ code: "ERR_NSH_TEST_NO_BACK" });
-  });
-
   test(`back closes a popover with a focused input without popping the page on ${platform}`, async () => {
     const app = await open("./App.tsx", { platform });
     await app.press("id:push-detail");
@@ -173,18 +157,22 @@ for (const platform of ["ios", "android"] as const) {
   });
 }
 
-// On the web, the real host's back() runs history.back(), not Escape, so
-// app.back() must not run desktop_escape_back(): with a Popover inside a
-// Dialog, app.back() closes the modal via navigation back rather than
-// dismissing the Popover via Escape (whereas keyboard.press("escape") does).
-test("web back does not send Escape to overlays inside a dialog", async () => {
-  const app = await open("./App.tsx", { platform: "web" });
-  await app.press("id:open-dialog");
-  await app.waitFor("Dialog body");
-  await app.press("id:open-dialog-popover");
-  await app.waitFor("Dialog popover body");
+// The desktops send Escape first, the others the back button (the browser's
+// on the web): both go to the popover before the dialog it is in.
+for (const platform of ["macos", "windows", "linux", "ios", "android", "web"] as const) {
+  test(`back closes a popover inside a dialog before closing the dialog on ${platform}`, async () => {
+    const app = await open("./App.tsx", { platform });
+    await app.press("id:open-dialog");
+    await app.waitFor("Dialog body");
+    await app.press("id:open-dialog-popover");
+    await app.waitFor("Dialog popover body");
 
-  await app.back();
-  await app.waitFor("Dialog body", { state: "gone" });
-  await expect(() => app.back()).rejects.toMatchObject({ code: "ERR_NSH_TEST_NO_BACK" });
-});
+    await app.back();
+    await app.waitFor("Dialog popover body", { state: "gone" });
+    expect(app.shows("Dialog body")).toBe(true);
+
+    await app.back();
+    await app.waitFor("Dialog body", { state: "gone" });
+    await expect(() => app.back()).rejects.toMatchObject({ code: "ERR_NSH_TEST_NO_BACK" });
+  });
+}

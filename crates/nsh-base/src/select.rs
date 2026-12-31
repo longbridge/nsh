@@ -254,7 +254,8 @@ pub struct SelectProps {
     /// readers hear it as the trigger's value then.
     pub placeholder: Prop<Option<SharedString>>,
     /// A search field above the items filters them by title and keywords
-    /// (ignoring case); `empty` shows while none matches.
+    /// (ignoring case and the spaces around what was typed); `empty`
+    /// shows while none matches.
     #[prop(default)]
     pub searchable: Prop<bool>,
     /// The search field's placeholder.

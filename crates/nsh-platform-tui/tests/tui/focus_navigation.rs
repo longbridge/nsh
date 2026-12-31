@@ -1,8 +1,8 @@
 use nsh_core::prelude::*;
-use nsh_platform_tui::{App, AppView, Handled, Input, Modifiers, Root};
+use nsh_platform_tui::{App, AppView, Handled, Input, Modifiers, MouseButton, MouseKind, Root};
 use ratatui_core::{backend::TestBackend, terminal::Terminal};
 
-use super::app::{draw_until, surface};
+use super::app::{draw_until, mouse, surface};
 
 fn key(view: &mut AppView, name: &str, ctrl: bool) -> Handled {
     view.handle(Input::Key {
@@ -678,4 +678,560 @@ fn paging_a_text_only_page_scrolls_without_creating_a_focus_request() {
         draw_until(&mut view, &mut terminal, &rx, offset);
         assert_eq!(key(&mut view, "Enter", false), Handled::Ignored);
     }
+}
+
+#[component]
+fn DisabledAncestorTree() -> impl IntoElement {
+    let focused = signal("none");
+    let presses = signal(0);
+    let aux = signal(0);
+    let ctx = signal(0);
+    let changes = signal(0);
+    let pastes = signal(0);
+    let focus_calls = signal(0);
+    let probes = signal(0);
+    let value = signal(String::from("init"));
+    let btn_ref = element_ref();
+    let input_ref = element_ref();
+    let focusable_ref = element_ref();
+    on_key("ctrl+f", move |_| {
+        btn_ref.focus();
+        input_ref.focus();
+        focusable_ref.focus();
+        focus_calls.update(|n| *n += 1);
+    });
+    on_key("ctrl+k", move |_| probes.update(|n| *n += 1));
+    view()
+        .flex_1()
+        .child(
+            view()
+                .h(px(16.0))
+                .on_focus(move |_: &()| focused.set("before"))
+                .on_press(|_: &()| {})
+                .child(text("before")),
+        )
+        .child(
+            view()
+                .disabled(true)
+                .child(
+                    view()
+                        .h(px(16.0))
+                        .element_ref(&btn_ref)
+                        .on_focus(move |_: &()| focused.set("inner-btn"))
+                        .on_press(move |_: &()| presses.update(|n| *n += 1))
+                        .on_aux_click(move |_: &AuxClickEvent| aux.update(|n| *n += 1))
+                        .on_context_menu(move |_: &ContextMenuEvent| ctx.update(|n| *n += 1))
+                        .child(text("inner-btn")),
+                )
+                .child(
+                    nsh_base::input()
+                        .w(px(120.0))
+                        .h(px(16.0))
+                        .element_ref(&input_ref)
+                        .auto_focus(true)
+                        .default_value("init")
+                        .on_focus(move |_: &()| focused.set("inner-input"))
+                        .on_change(move |s: &str| {
+                            value.set(s.to_owned());
+                            changes.update(|n| *n += 1);
+                        })
+                        .on_paste(move |_: &PasteEvent| pastes.update(|n| *n += 1)),
+                )
+                .child(
+                    view()
+                        .h(px(16.0))
+                        .focusable(true)
+                        .element_ref(&focusable_ref)
+                        .on_focus(move |_: &()| focused.set("inner-focusable"))
+                        .on_aux_click(move |_: &AuxClickEvent| aux.update(|n| *n += 1))
+                        .on_context_menu(move |_: &ContextMenuEvent| ctx.update(|n| *n += 1))
+                        .child(text("inner-focusable")),
+                )
+                .child(
+                    text("read ").child(
+                        text("inner-link")
+                            .on_press(move |_: &()| presses.update(|n| *n += 1))
+                            .on_context_menu(move |_: &ContextMenuEvent| ctx.update(|n| *n += 1)),
+                    ),
+                ),
+        )
+        .child(
+            view()
+                .h(px(16.0))
+                .on_focus(move |_: &()| focused.set("after"))
+                .on_press(|_: &()| {})
+                .child(text("after")),
+        )
+        .child(text(move || {
+            format!(
+                "foc:{} val:{} p:{} a:{} c:{} ch:{} pa:{} fc:{} pr:{}",
+                focused.get(),
+                value.get(),
+                presses.get(),
+                aux.get(),
+                ctx.get(),
+                changes.get(),
+                pastes.get(),
+                focus_calls.get(),
+                probes.get(),
+            )
+        }))
+}
+
+#[test]
+fn disabled_ancestor_blocks_focus_input_and_paste_while_keeping_pointer_clicks() {
+    let (mut view, rx) = surface();
+    let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
+    view.load(App::Rust(Root::new::<DisabledAncestorTree>(|| ())))
+        .unwrap();
+    draw_until(
+        &mut view,
+        &mut terminal,
+        &rx,
+        "foc:none val:init p:0 a:0 c:0 ch:0 pa:0 fc:0 pr:0",
+    );
+    assert!(!terminal.backend().cursor_visible());
+
+    // Tab and Shift+Tab skip the disabled subtree completely (controls, input, and text link).
+    key(&mut view, "Tab", false);
+    draw_until(&mut view, &mut terminal, &rx, "foc:before");
+    key(&mut view, "Tab", false);
+    draw_until(&mut view, &mut terminal, &rx, "foc:after");
+    view.handle(Input::Key {
+        key: "Tab".into(),
+        modifiers: Modifiers {
+            shift: true,
+            ..Default::default()
+        },
+        release: false,
+    });
+    draw_until(&mut view, &mut terminal, &rx, "foc:before");
+
+    // Programmatic focus() on descendants inside disabled ancestor refuses focus.
+    key(&mut view, "f", true);
+    draw_until(&mut view, &mut terminal, &rx, "fc:1");
+    assert!(super::dock::dump(&terminal).contains("foc:before"));
+    assert!(!terminal.backend().cursor_visible());
+
+    // Clicking a pressable child inside a disabled ancestor still fires its own
+    // pointer listener (matching desktop and web backends) without taking focus.
+    let (bx, by) = super::dock::find(&terminal, "inner-btn").unwrap();
+    view.handle(mouse(MouseKind::Down(MouseButton::Left), bx, by));
+    view.handle(mouse(MouseKind::Up(MouseButton::Left), bx, by));
+
+    // Clicking nested input, typing, and pasting do not focus or mutate it.
+    let (ix, iy) = super::dock::find(&terminal, "init").unwrap();
+    view.handle(mouse(MouseKind::Down(MouseButton::Left), ix, iy));
+    view.handle(mouse(MouseKind::Up(MouseButton::Left), ix, iy));
+    key(&mut view, "x", false);
+    view.handle(Input::Paste("pasted".into()));
+
+    key(&mut view, "k", true);
+    draw_until(&mut view, &mut terminal, &rx, "pr:1");
+    let dump = super::dock::dump(&terminal);
+    assert!(
+        dump.contains("foc:before val:init p:1 a:0 c:0 ch:0 pa:0 fc:1 pr:1"),
+        "unexpected state:\n{dump}"
+    );
+    assert!(!terminal.backend().cursor_visible());
+}
+
+#[component]
+fn DynamicDisabledAncestor() -> impl IntoElement {
+    let disabled = signal(false);
+    let focused = signal("none");
+    let blurs = signal(0);
+    let presses = signal(0);
+    let changes = signal(0);
+    let pastes = signal(0);
+    let probes = signal(0);
+    let value = signal(String::from("init"));
+    on_key("ctrl+t", move |_| disabled.update(|d| *d = !*d));
+    on_key("ctrl+k", move |_| probes.update(|n| *n += 1));
+    view()
+        .flex_1()
+        .child(
+            view()
+                .disabled(disabled)
+                .child(
+                    view()
+                        .h(px(16.0))
+                        .on_focus(move |_: &()| focused.set("btn"))
+                        .on_blur(move |_: &()| {
+                            focused.set("none");
+                            blurs.update(|n| *n += 1);
+                        })
+                        .on_press(move |_: &()| presses.update(|n| *n += 1))
+                        .child(text("dyn-btn")),
+                )
+                .child(
+                    nsh_base::input()
+                        .w(px(120.0))
+                        .h(px(16.0))
+                        .default_value("init")
+                        .on_focus(move |_: &()| focused.set("input"))
+                        .on_blur(move |_: &()| {
+                            focused.set("none");
+                            blurs.update(|n| *n += 1);
+                        })
+                        .on_change(move |s: &str| {
+                            value.set(s.to_owned());
+                            changes.update(|n| *n += 1);
+                        })
+                        .on_paste(move |_: &PasteEvent| pastes.update(|n| *n += 1)),
+                ),
+        )
+        .child(text(move || {
+            format!(
+                "dis:{} foc:{} bl:{} p:{} ch:{} pa:{} val:{} pr:{}",
+                disabled.get(),
+                focused.get(),
+                blurs.get(),
+                presses.get(),
+                changes.get(),
+                pastes.get(),
+                value.get(),
+                probes.get(),
+            )
+        }))
+}
+
+#[test]
+fn dynamic_disabled_ancestor_blurs_focused_descendant_and_reenables() {
+    let (mut view, rx) = surface();
+    let mut terminal = Terminal::new(TestBackend::new(80, 10)).unwrap();
+    view.load(App::Rust(Root::new::<DynamicDisabledAncestor>(|| ())))
+        .unwrap();
+    draw_until(
+        &mut view,
+        &mut terminal,
+        &rx,
+        "dis:false foc:none bl:0 p:0 ch:0 pa:0 val:init pr:0",
+    );
+
+    // Focus nested button, then disable ancestor -> button blurs and ignores Enter/Tab.
+    key(&mut view, "Tab", false);
+    draw_until(&mut view, &mut terminal, &rx, "foc:btn");
+    key(&mut view, "t", true);
+    draw_until(&mut view, &mut terminal, &rx, "dis:true foc:none bl:1");
+    key(&mut view, "Tab", false);
+    key(&mut view, "Enter", false);
+
+    // Re-enable ancestor -> button is focusable and pressable again.
+    key(&mut view, "t", true);
+    draw_until(&mut view, &mut terminal, &rx, "dis:false");
+    key(&mut view, "Tab", false);
+    draw_until(&mut view, &mut terminal, &rx, "foc:input");
+    key(&mut view, "Tab", false);
+    draw_until(&mut view, &mut terminal, &rx, "foc:btn");
+    key(&mut view, "Enter", false);
+    draw_until(&mut view, &mut terminal, &rx, "p:1");
+
+    // Focus nested input, then disable ancestor -> input blurs, cursor hides, keys/paste ignored.
+    key(&mut view, "Tab", false);
+    draw_until(&mut view, &mut terminal, &rx, "foc:input");
+    assert!(terminal.backend().cursor_visible());
+    key(&mut view, "t", true);
+    draw_until(&mut view, &mut terminal, &rx, "dis:true foc:none bl:4");
+    assert!(!terminal.backend().cursor_visible());
+    key(&mut view, "a", false);
+    view.handle(Input::Paste("blocked".into()));
+    key(&mut view, "k", true);
+    draw_until(&mut view, &mut terminal, &rx, "pr:1");
+    let dump = super::dock::dump(&terminal);
+    assert!(
+        dump.contains("ch:0 pa:0 val:init"),
+        "disabled input mutated:\n{dump}"
+    );
+
+    // Re-enable ancestor -> input becomes focusable and accepts typing & paste again.
+    key(&mut view, "t", true);
+    draw_until(&mut view, &mut terminal, &rx, "dis:false");
+    key(&mut view, "Tab", false);
+    draw_until(&mut view, &mut terminal, &rx, "foc:btn");
+    key(&mut view, "Tab", false);
+    draw_until(&mut view, &mut terminal, &rx, "foc:input");
+    assert!(terminal.backend().cursor_visible());
+    key(&mut view, "!", false);
+    view.handle(Input::Paste("ok".into()));
+    draw_until(&mut view, &mut terminal, &rx, "ch:2 pa:1 val:init!ok");
+}
+
+#[component]
+fn ModalDisabledIsolation() -> impl IntoElement {
+    let modal_disabled = signal(false);
+    let focused = signal("none");
+    let presses = signal(0);
+    let probes = signal(0);
+    let value = signal(String::from("m"));
+    on_key("ctrl+m", move |_| modal_disabled.update(|d| *d = !*d));
+    on_key("ctrl+k", move |_| probes.update(|n| *n += 1));
+    view()
+        .flex_1()
+        .disabled(true)
+        .child(
+            view()
+                .h(px(16.0))
+                .on_focus(move |_: &()| focused.set("outer"))
+                .on_press(|_: &()| {})
+                .child(text("outer-btn")),
+        )
+        .child(
+            nsh_base::dialog().disabled(modal_disabled).child(
+                view()
+                    .absolute()
+                    .top(px(32.0))
+                    .w(px(320.0))
+                    .h(px(96.0))
+                    .child(
+                        view()
+                            .h(px(16.0))
+                            .on_focus(move |_: &()| focused.set("modal-btn"))
+                            .on_blur(move |_: &()| focused.set("none"))
+                            .on_press(move |_: &()| presses.update(|n| *n += 1))
+                            .child(text("modal-btn")),
+                    )
+                    .child(
+                        nsh_base::input()
+                            .w(px(120.0))
+                            .h(px(16.0))
+                            .default_value("m")
+                            .on_focus(move |_: &()| focused.set("modal-input"))
+                            .on_blur(move |_: &()| focused.set("none"))
+                            .on_change(move |s: &str| value.set(s.to_owned())),
+                    )
+                    .child(text(move || {
+                        format!(
+                            "mdis:{} foc:{} p:{} val:{} pr:{}",
+                            modal_disabled.get(),
+                            focused.get(),
+                            presses.get(),
+                            value.get(),
+                            probes.get(),
+                        )
+                    })),
+            ),
+        )
+}
+
+#[test]
+fn modal_isolates_disabled_ancestor_and_respects_own_disabled_state() {
+    let (mut view, rx) = surface();
+    let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
+    view.load(App::Rust(Root::new::<ModalDisabledIsolation>(|| ())))
+        .unwrap();
+    // Outer <View disabled> does not disable controls inside the Modal.
+    draw_until(
+        &mut view,
+        &mut terminal,
+        &rx,
+        "mdis:false foc:modal-btn p:0 val:m pr:0",
+    );
+    key(&mut view, "Enter", false);
+    draw_until(&mut view, &mut terminal, &rx, "p:1");
+
+    key(&mut view, "Tab", false);
+    draw_until(&mut view, &mut terminal, &rx, "foc:modal-input");
+    assert!(terminal.backend().cursor_visible());
+    key(&mut view, "!", false);
+    view.handle(Input::Paste("ok".into()));
+    draw_until(&mut view, &mut terminal, &rx, "val:m!ok");
+
+    // disabled: true on the Modal itself disables keyboard focus, input click focus, typing, and paste.
+    key(&mut view, "m", true);
+    draw_until(&mut view, &mut terminal, &rx, "mdis:true foc:none");
+    assert!(!terminal.backend().cursor_visible());
+    key(&mut view, "Tab", false);
+    key(&mut view, "Enter", false);
+    let (ix, iy) = super::dock::find(&terminal, "m!ok").unwrap();
+    view.handle(mouse(MouseKind::Down(MouseButton::Left), ix, iy));
+    view.handle(mouse(MouseKind::Up(MouseButton::Left), ix, iy));
+    key(&mut view, "z", false);
+    view.handle(Input::Paste("no".into()));
+    key(&mut view, "k", true);
+    draw_until(&mut view, &mut terminal, &rx, "pr:1");
+    let dump = super::dock::dump(&terminal);
+    assert!(
+        dump.contains("mdis:true foc:none p:1 val:m!ok pr:1"),
+        "disabled modal allowed keyboard interaction:\n{dump}"
+    );
+    assert!(!terminal.backend().cursor_visible());
+
+    // Re-enabling the Modal restores focusability and interaction.
+    key(&mut view, "m", true);
+    draw_until(&mut view, &mut terminal, &rx, "mdis:false");
+    key(&mut view, "Tab", false);
+    draw_until(&mut view, &mut terminal, &rx, "foc:modal-btn");
+    key(&mut view, "Enter", false);
+    draw_until(&mut view, &mut terminal, &rx, "p:2");
+}
+
+#[component]
+fn DisabledHoverAndState() -> impl IntoElement {
+    let focused = signal("none");
+    let presses = signal(0);
+    let hover_calls = signal(0);
+    let probes = signal(0);
+    on_key("ctrl+k", move |_| probes.update(|n| *n += 1));
+    view()
+        .flex_1()
+        .child(
+            view()
+                .app_class("disabled:opacity-50")
+                .disabled(true)
+                .child(
+                    view()
+                        .w(px(96.0))
+                        .h(px(16.0))
+                        .bg(nsh_core::color::rgb(0x3b82f6))
+                        .on_focus(move |_: &()| focused.set("state-btn"))
+                        .on_press(move |_: &()| presses.update(|n| *n += 1))
+                        .on_mouse_enter(move |_: &MouseEvent| hover_calls.update(|n| *n += 1))
+                        .child(text("hover-btn")),
+                ),
+        )
+        .child(
+            view().disabled(true).child(
+                view()
+                    .w(px(96.0))
+                    .h(px(16.0))
+                    .on_focus(move |_: &()| focused.set("plain-btn"))
+                    .on_press(move |_: &()| presses.update(|n| *n += 1))
+                    .child(text("plain-btn")),
+            ),
+        )
+        .child(text(move || {
+            format!(
+                "foc:{} p:{} h:{} pr:{}",
+                focused.get(),
+                presses.get(),
+                hover_calls.get(),
+                probes.get(),
+            )
+        }))
+}
+
+#[test]
+fn disabled_ancestor_paints_no_hover_band_and_blocks_controls() {
+    use ratatui_core::style::{Color, Modifier};
+
+    // Bandless (mark_state) and truecolor surface ramp (mark_surface).
+    for with_surface in [false, true] {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let mut options = nsh_platform_tui::AppOptions::default();
+        if with_surface {
+            options.capabilities.background_color = Some([0x12, 0x13, 0x18]);
+            options.capabilities.foreground_color = Some([0xe6, 0xe8, 0xee]);
+        }
+        options.wake = Some(std::sync::Arc::new(move || {
+            let _ = tx.send(());
+        }));
+        options.cache = nsh_engine::CacheOptions::off();
+        let mut view = AppView::new(options);
+        let mut terminal = Terminal::new(TestBackend::new(60, 8)).unwrap();
+        view.load(App::Rust(Root::new::<DisabledHoverAndState>(|| ())))
+            .unwrap();
+        draw_until(&mut view, &mut terminal, &rx, "foc:none p:0 h:0 pr:0");
+
+        let (hx, hy) = super::dock::find(&terminal, "hover-btn").unwrap();
+        let rest_bg = terminal.backend().buffer()[(hx, hy)].bg;
+        let (px, py) = super::dock::find(&terminal, "plain-btn").unwrap();
+        let plain_rest_bg = terminal.backend().buffer()[(px, py)].bg;
+
+        // Hovering buttons inside a disabled ancestor must not paint a hover band or bold emphasis.
+        view.handle(mouse(MouseKind::Move, hx, hy));
+        key(&mut view, "k", true);
+        draw_until(&mut view, &mut terminal, &rx, "pr:1");
+
+        let cell = &terminal.backend().buffer()[(hx, hy)];
+        assert_eq!(
+            cell.bg, rest_bg,
+            "surface={with_surface}: unexpected hover band"
+        );
+        assert!(
+            !cell.modifier.contains(Modifier::BOLD),
+            "surface={with_surface}: disabled ancestor button must not be bold"
+        );
+        if !with_surface {
+            assert!(cell.modifier.contains(Modifier::DIM));
+        }
+
+        view.handle(mouse(MouseKind::Move, px, py));
+        key(&mut view, "k", true);
+        draw_until(&mut view, &mut terminal, &rx, "pr:2");
+        let plain_cell = &terminal.backend().buffer()[(px, py)];
+        assert_eq!(
+            plain_cell.bg, plain_rest_bg,
+            "surface={with_surface}: unexpected hover band on plain-btn"
+        );
+        if !with_surface {
+            assert_eq!(plain_rest_bg, Color::Reset);
+            assert!(plain_cell.modifier.contains(Modifier::DIM));
+        }
+
+        // Neither disabled ancestor form allows Tab focus.
+        key(&mut view, "Tab", false);
+        key(&mut view, "k", true);
+        draw_until(&mut view, &mut terminal, &rx, "pr:3");
+        let dump = super::dock::dump(&terminal);
+        assert!(
+            dump.contains("foc:none p:0"),
+            "surface={with_surface}: disabled ancestor child took focus:\n{dump}"
+        );
+    }
+}
+
+#[cfg(feature = "js")]
+#[test]
+fn accessibility_state_disabled_ancestor_blocks_focus_and_hover_band() {
+    use nsh_platform_tui::Bundle;
+    use ratatui_core::style::{Color, Modifier};
+
+    let code = nsh_bundler::compile_module(
+        "App.tsx",
+        r#"
+        import { keymap, mount, signal, View, Text } from "nsh";
+        const focused = signal("none");
+        const presses = signal(0);
+        const probes = signal(0);
+        keymap.bind("ctrl+k", () => probes.set(probes() + 1), { when: "always" });
+        mount(() => (
+            <View>
+                <View accessibilityState={{ disabled: true }}>
+                    <View
+                        style={{ width: 96, height: 16 }}
+                        onFocus={() => focused.set("aria-btn")}
+                        onPress={() => presses.set(presses() + 1)}
+                    >
+                        <Text>aria-btn</Text>
+                    </View>
+                </View>
+                <Text>{`foc:${focused()} p:${presses()} pr:${probes()}`}</Text>
+            </View>
+        ));
+        "#,
+        &[],
+    )
+    .unwrap();
+    let (mut view, rx) = surface();
+    let mut terminal = Terminal::new(TestBackend::new(60, 8)).unwrap();
+    view.load(Bundle::source(code)).unwrap();
+    draw_until(&mut view, &mut terminal, &rx, "foc:none p:0 pr:0");
+
+    let (ax, ay) = super::dock::find(&terminal, "aria-btn").unwrap();
+    view.handle(mouse(MouseKind::Move, ax, ay));
+    key(&mut view, "Tab", false);
+    view.handle(mouse(MouseKind::Down(MouseButton::Left), ax, ay));
+    view.handle(mouse(MouseKind::Up(MouseButton::Left), ax, ay));
+    key(&mut view, "k", true);
+    draw_until(&mut view, &mut terminal, &rx, "pr:1");
+
+    let cell = &terminal.backend().buffer()[(ax, ay)];
+    assert_eq!(cell.bg, Color::Reset);
+    assert!(cell.modifier.contains(Modifier::DIM));
+    let dump = super::dock::dump(&terminal);
+    assert!(
+        dump.contains("foc:none p:1 pr:1"),
+        "expected pointer press without keyboard focus:\n{dump}"
+    );
 }

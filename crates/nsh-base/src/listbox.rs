@@ -195,10 +195,10 @@ struct Narrow {
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct Shown {
     /// The rows: the items whose title or a keyword holds the query,
-    /// ignoring case (every item for an empty one), in their order; a
-    /// header before the first shown item of each section (adjacent items
-    /// of the same `group`), none for a section with no item shown or no
-    /// group.
+    /// ignoring case and the spaces around the query (every item for an
+    /// empty one), in their order; a header before the first shown item of
+    /// each section (adjacent items of the same `group`), none for a section
+    /// with no item shown or no group.
     pub(crate) rows: Vec<Row>,
     /// The items shown, `(row, item)`, in order (both increase).
     items: Vec<(u32, u32)>,
@@ -567,7 +567,9 @@ impl Listbox {
             // Without a search field or with filtering off, nothing filters:
             // neither what the field held nor the app's query (as `Command`'s).
             let query = match searchable.get() && filterable.get() {
-                true => crate::fold::fold(&query_of(query, own_query)),
+                // As `Command`'s, without the spaces around it: a phone's
+                // keyboard leaves one after a completed word.
+                true => crate::fold::fold(query_of(query, own_query).trim()),
                 false => String::new(),
             };
             items.with(|items| {

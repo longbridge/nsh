@@ -1151,6 +1151,9 @@ fn props_json(p: &ViewProps) -> String {
     if a.state.invalid {
         s.push_str(",\"invalid\":true");
     }
+    if a.state.required {
+        s.push_str(",\"required\":true");
+    }
     if let Some(p) = a.state.pressed {
         let _ = write!(s, ",\"pressed\":{}", json_str(&kebab(&format!("{p:?}"))));
     }

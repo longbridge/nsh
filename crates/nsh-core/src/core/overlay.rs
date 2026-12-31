@@ -95,6 +95,9 @@ pub(super) mod watch {
     /// The pointer coming and going, for all of a text that can be cut
     /// (`cut_text.rs`).
     pub(in crate::core) const CUT: u8 = 8;
+    /// The back button, for a dialog's root view an overlay hearing it is
+    /// shown in: the platform sends it there instead of closing the dialog.
+    pub(in crate::core) const BACK: u8 = 16;
 }
 
 /// How far from its anchor an overlay whose platform places it may go, for
@@ -425,12 +428,13 @@ pub(super) struct Overlays {
     /// ([`Core::under_dialog`]), in id order: Escape is bound in each
     /// ([`escape_binding`]).
     pub(super) cancel: Vec<NodeId>,
-    /// One of those in the main window ([`crate::ROOT_ID`]) hears the back
-    /// button too (it is not `OverlayProp::EscapeOnly`): the root listens
-    /// to it. Back goes to the main window only: the mobile surfaces have
-    /// no other, and the desktops go back in a window of the app's own
-    /// without the root's `onBackPress`.
-    pub(super) back: bool,
+    /// The root views (the surface's, a dialog's) of the main window
+    /// ([`crate::ROOT_ID`]) one of those is shown in that hears the back
+    /// button too (it is not `OverlayProp::EscapeOnly`): each listens to
+    /// it, and gets it while it is the one in front. Back goes to the main
+    /// window only: the mobile surfaces have no other, and the desktops go
+    /// back in a window of the app's own without the root's `onBackPress`.
+    pub(super) back: Vec<(Key, NodeId)>,
     /// The window whose top overlay listening to `onCancel` the keyboard
     /// focus is inside, on a view whose `captureKeys` (or an enabled
     /// ancestor's within that overlay) takes Escape: the key is the
@@ -1154,7 +1158,7 @@ impl<M: TextEngine> Core<M> {
                 || !self.overlay_state.watched.is_empty()
                 || !self.overlay_state.hosts.is_empty()
                 || !self.overlay_state.cancel.is_empty()
-                || self.overlay_state.back;
+                || !self.overlay_state.back.is_empty();
             let need_hints =
                 self.overlay_state.hints_dirty || !self.overlay_state.hinting.is_empty();
             if need_watch || need_hints || self.overlay_state.listeners_dirty {
@@ -1440,6 +1444,9 @@ impl<M: TextEngine> Core<M> {
                     state.order = next;
                 }
                 self.move_overlay_to_top(key);
+                if current.is_none() {
+                    self.hide_hints_beside(key);
+                }
             }
         }
         let in_view_changed = self
@@ -1559,7 +1566,7 @@ impl<M: TextEngine> Core<M> {
             let mut watched: Vec<(Key, NodeId)> = Vec::new();
             let mut hosts: Vec<(Key, NodeId)> = Vec::new();
             let mut cancel: Vec<NodeId> = Vec::new();
-            let mut back = false;
+            let mut back: Vec<(Key, NodeId)> = Vec::new();
             let dialogs = if self.overlay_state.shown_overlays.is_empty() {
                 Vec::new()
             } else {
@@ -1586,7 +1593,12 @@ impl<M: TextEngine> Core<M> {
                     if !cancel.contains(&window) {
                         cancel.push(window);
                     }
-                    back |= window == crate::ROOT_ID && !state.escape_only;
+                    if window == crate::ROOT_ID
+                        && !state.escape_only
+                        && let Ok(k) = self.key(host)
+                    {
+                        back.push((k, host));
+                    }
                 }
                 if !watching {
                     continue;
@@ -1623,11 +1635,11 @@ impl<M: TextEngine> Core<M> {
                 // The root's table is made again.
                 self.components.executor.keys.borrow_mut().changed = true;
             }
-            if back != self.overlay_state.back {
-                self.overlay_state.back = back;
-                // The root's back listener is made again.
-                self.components.executor.back.borrow_mut().changed = true;
-            }
+            back.sort_unstable();
+            back.dedup();
+            let old = std::mem::take(&mut self.overlay_state.back);
+            self.rewatch(&old, &back, watch::BACK);
+            self.overlay_state.back = back;
         }
         if do_hints {
             // Hints only follow a pointer (the desktops).
@@ -2132,10 +2144,11 @@ impl<M: TextEngine> Core<M> {
         let id = self.nodes[key as usize].id;
         let skips = self.hint_skips_delay(key);
         let in_view = self.overlay_is_in_view(key);
+        let beside_popup = self.hint_anchor_has_popup(key);
         let Some(state) = self.overlay_mut(key) else {
             return;
         };
-        if !in_view || state.hinted || state.waiting.is_some() {
+        if !in_view || state.hinted || state.waiting.is_some() || beside_popup {
             return;
         }
         if skips {
@@ -2145,6 +2158,49 @@ impl<M: TextEngine> Core<M> {
         let delay = state.config.hint.unwrap_or(HINT_DELAY);
         state.waiting = Some(HintTimer(act_after(&executor, id, delay, Action::Hint(id))));
         self.sync_active_hint(key);
+    }
+
+    /// Whether a popup is open against the view hint `key` follows (a menu
+    /// and its button): the hint would cover the popup.
+    fn hint_anchor_has_popup(&self, key: Key) -> bool {
+        let Some(anchor) = self.hint_anchor(key) else {
+            return false;
+        };
+        let is_anchor = |id: Option<NodeId>| id.and_then(|id| self.key(id).ok()) == Some(anchor);
+        self.overlay_state.shown_overlays.iter().any(|&k| {
+            self.overlay(k).is_some_and(|s| {
+                s.config.hint.is_none()
+                    && s.host.is_some()
+                    && (is_anchor(s.explicit_anchor) || is_anchor(s.explicit_trigger))
+            })
+        })
+    }
+
+    /// Overlay `popup` opened: the hints of the view it is against hide,
+    /// whether the pointer or the focus shows them, and stop waiting, as they
+    /// would cover it. A press on that view hid the pointer's already; a
+    /// shortcut, hover or the app opens a popup without one. They show again
+    /// once the pointer or the focus comes to the view anew.
+    fn hide_hints_beside(&mut self, popup: Key) {
+        if self.overlay_state.active_hints.is_empty()
+            || self.overlay(popup).is_none_or(|s| s.config.hint.is_some())
+        {
+            return;
+        }
+        let hints: Vec<Key> = self
+            .overlay_state
+            .active_hints
+            .iter()
+            .copied()
+            .filter(|&k| {
+                self.overlay(k)
+                    .is_some_and(|s| s.hint_shown() || s.waiting.is_some())
+                    && self.hint_anchor_has_popup(k)
+            })
+            .collect();
+        for key in hints {
+            self.hide_hint(key, true, HintReason::Pointer);
+        }
     }
 
     /// Whether hint `key` shows at once as the pointer comes to its anchor,
@@ -2188,6 +2244,11 @@ impl<M: TextEngine> Core<M> {
             return;
         }
         self.sync_active_hint(key);
+        // A popup that opens ends the wait (`hide_hints_beside`); one open
+        // already may have been given this hint's anchor since.
+        if self.hint_anchor_has_popup(key) {
+            return;
+        }
         self.hint_for_pointer(key, HintReason::Pointer);
     }
 
@@ -2739,12 +2800,13 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
-    /// The top shown overlay of window `window` (its root node) listening
+    /// The top shown overlay of window `root` (its root node) listening
     /// to `onCancel`, not on its way out (`OverlayProp::Closing`), that no
-    /// dialog is shown above ([`Self::under_dialog`]); for `back`, not one
-    /// that hears only Escape (`OverlayProp::EscapeOnly`). The windows
-    /// share one stack of shown overlays: those of the others are skipped.
-    fn top_cancel_overlay(&self, window: NodeId, back: bool) -> Option<Key> {
+    /// dialog is shown above ([`Self::under_dialog`]); for `back`, of the
+    /// root view `root` (the surface's or a dialog's), and not one that
+    /// hears only Escape (`OverlayProp::EscapeOnly`). The windows share one
+    /// stack of shown overlays: those of the others are skipped.
+    pub(super) fn top_cancel_overlay(&self, root: NodeId, back: bool) -> Option<Key> {
         if self.overlay_state.shown_overlays.is_empty() {
             return None;
         }
@@ -2756,10 +2818,10 @@ impl<M: TextEngine> Core<M> {
             .copied()
             .find(|&k| {
                 self.nodes[k as usize].events.contains(EventKind::Cancel)
-                    && self.window_of(k) == window
+                    && (back || self.window_of(k) == root)
                     && self.overlay(k).is_some_and(|s| {
                         !s.closing
-                            && !(back && s.escape_only)
+                            && !(back && (s.escape_only || s.host != Some(root)))
                             && s.host
                                 .is_some_and(|host| !self.under_dialog(&dialogs, host))
                     })
@@ -2796,12 +2858,12 @@ impl<M: TextEngine> Core<M> {
             .any(|&dialog| dialog != host && self.is_ancestor(host, dialog))
     }
 
-    /// Escape pressed in window `window` (its root node), or the back
-    /// button when `back` (the main window's, [`crate::ROOT_ID`]):
-    /// `onCancel` of that window's top overlay listening to it; whether
-    /// one took it.
-    pub(super) fn overlay_cancel(&mut self, window: NodeId, back: bool) -> bool {
-        let Some(key) = self.top_cancel_overlay(window, back) else {
+    /// Escape pressed in window `root` (its root node), or the back button
+    /// when `back`, which the root view in front `root` heard (the
+    /// surface's, [`crate::ROOT_ID`], or a dialog's): `onCancel` of its top
+    /// overlay listening to it; whether one took it.
+    pub(super) fn overlay_cancel(&mut self, root: NodeId, back: bool) -> bool {
+        let Some(key) = self.top_cancel_overlay(root, back) else {
             return false;
         };
         let id = self.nodes[key as usize].id;
@@ -4116,7 +4178,8 @@ impl<M: TextEngine> Core<M> {
     /// laid out and kept while the overlay keeps its size `size` and the
     /// view its frame in its parent, so its content scrolling moves
     /// nothing (a new width once the trigger's is known, a row inserted
-    /// before it, the view growing or shrinking, take it again).
+    /// before it, the view growing or shrinking, take it again). It is kept
+    /// so while the view is gone as well.
     fn covering(
         &mut self,
         key: Key,
@@ -4124,8 +4187,16 @@ impl<M: TextEngine> Core<M> {
         size: Size<Points>,
     ) -> Option<Bounds<Points>> {
         let cover = config.cover?;
-        let inner = self.key(cover).ok()?;
-        let (shown, _) = self.shown(inner)?;
+        let view = self
+            .key(cover)
+            .ok()
+            .and_then(|inner| Some((inner, self.shown(inner)?.0)));
+        let Some((inner, shown)) = view else {
+            // Gone from the tree, as when its row scrolled so far that the
+            // list took its cell.
+            let covered = self.overlay(key)?.covered.as_deref()?;
+            return (covered.size == size).then_some(covered.at);
+        };
         // Its frame in its parent: a scroll moves the parent's content,
         // not this; a row inserted before it does. Its size too: placed
         // while the overlay's own frame is out, the view still has its
