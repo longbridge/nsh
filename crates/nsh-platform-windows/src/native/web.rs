@@ -599,9 +599,7 @@ impl DownloadWatch {
             // SAFETY: a WebView2 call on the live operation.
             let _ = unsafe { self.operation.remove_StateChanged(registration) };
         }
-        WATCHES.with(|watches| {
-            watches.borrow_mut().remove(&self.key);
-        });
+        forget_watch(self.key);
         if let Some(page) = self.page.upgrade() {
             page.download_ended(&self.id);
         }
@@ -622,9 +620,7 @@ impl DownloadWatch {
             let _ = unsafe { self.operation.remove_StateChanged(registration) };
         }
         // The caller holds this watch; the registry no longer needs to.
-        WATCHES.with(|watches| {
-            watches.borrow_mut().remove(&self.key);
-        });
+        forget_watch(self.key);
         if let Some(request) = self.cancel_request.take() {
             self.report(
                 EventKind::WebViewReply,
@@ -2397,9 +2393,7 @@ impl WebItem {
         if let Err(error) = unsafe { operation.add_StateChanged(&handler, &mut token) } {
             log::warn!("web view: cannot follow a download: {}", error.message());
             self.active_downloads.borrow_mut().remove(id);
-            WATCHES.with(|watches| {
-                watches.borrow_mut().remove(&watch.key);
-            });
+            forget_watch(watch.key);
             return None;
         }
         watch.registration.set(token);
@@ -5768,6 +5762,13 @@ thread_local! {
     static WATCH_KEYS: Cell<u64> = const { Cell::new(1) };
 }
 
+/// Lets the registry's reference to watch `key` go. A page dropped as its
+/// thread ends may find the registry gone already.
+fn forget_watch(key: u64) {
+    let watch = WATCHES.try_with(|watches| watches.borrow_mut().remove(&key));
+    drop(watch);
+}
+
 /// A key no other watch on this thread uses.
 fn next_watch_key() -> u64 {
     WATCH_KEYS.with(|keys| {
@@ -5916,6 +5917,13 @@ fn preferred_color_scheme(dark: bool) -> COREWEBVIEW2_PREFERRED_COLOR_SCHEME {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_download_stopped_as_its_thread_ends_does_not_panic() {
+        assert!(crate::native::runs_after_thread_value(&WATCHES, || {
+            forget_watch(1)
+        }));
+    }
 
     #[test]
     fn escapes_js_strings() {
