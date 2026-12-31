@@ -8,9 +8,10 @@
 //! without ICU, there is no word here and each caller keeps its own rule.
 
 use std::{
+    cell::RefCell,
     ffi::{CString, c_char, c_int, c_void},
     ops::Range,
-    sync::{Arc, Once, OnceLock},
+    sync::{Arc, Once, OnceLock, Weak},
 };
 
 use gtk4::glib;
@@ -98,6 +99,15 @@ impl Icu {
 static START: Once = Once::new();
 static ICU: OnceLock<Option<Icu>> = OnceLock::new();
 
+/// The most bytes [`prepare`] checks during the press.
+const SHORT: usize = 256;
+
+thread_local! {
+    /// The last long text [`prepare`] queued. A `Weak` keeps the address
+    /// from being given to another text.
+    static CHECKED: RefCell<Weak<nsh_core::AttributedText>> = const { RefCell::new(Weak::new()) };
+}
+
 /// A press in `text`, which a double click may follow: loads the dictionary
 /// in the background when the text has Chinese or Japanese. The whole text
 /// counts, not the character pressed, which would take a second hit test.
@@ -106,8 +116,18 @@ pub(crate) fn prepare(text: &Arc<nsh_core::AttributedText>) {
     if START.is_completed() || text.text.len() == text.len_utf16() as usize {
         return;
     }
-    // Once the press is handled: in an app without Chinese or Japanese the
-    // check never ends in a start, so every press would pay for it.
+    // In an app without Chinese or Japanese the check never ends in a start,
+    // so every press would pay for it. A short text takes less time to check
+    // than to queue; a long one is checked once, after its first press.
+    if text.text.len() <= SHORT {
+        if !contains_spaceless(&text.text) {
+            return;
+        }
+    } else if CHECKED.with_borrow(|checked| std::ptr::eq(checked.as_ptr(), Arc::as_ptr(text))) {
+        return;
+    } else {
+        CHECKED.set(Arc::downgrade(text));
+    }
     let text = text.clone();
     glib::idle_add_local_once(move || {
         if !START.is_completed() && contains_spaceless(&text.text) {
