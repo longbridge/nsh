@@ -157,9 +157,8 @@ impl Notification {
 
     /// Puts `subtitle` between the title and the text, such as a message's
     /// subject. macOS and iOS have a place for it, and on Windows it is a line
-    /// of its own. Elsewhere it is the first line of the text
-    /// ([`Self::text`]), in bold up to Android 14 and on a Linux desktop that
-    /// reads markup.
+    /// of its own. Elsewhere it is the first line of the text, in bold up to
+    /// Android 14 and on a Linux desktop that reads markup.
     pub fn subtitle(mut self, subtitle: impl Into<String>) -> Self {
         self.subtitle = subtitle.into();
         self
@@ -167,6 +166,7 @@ impl Notification {
 
     /// What it says under its title: [`Self::subtitle`] on a line of its own,
     /// then [`Self::body`]. For a platform without a place for the subtitle.
+    #[doc(hidden)]
     pub fn text(&self) -> String {
         match (&*self.subtitle, &*self.body) {
             (text, "") | ("", text) => text.to_owned(),
