@@ -851,10 +851,6 @@ opt-level = "s"
 opt-level = "s"
 [profile.release.package.brotli-decompressor]
 opt-level = "s"
-[profile.release.package.ed25519-dalek]
-opt-level = "s"
-[profile.release.package.curve25519-dalek]
-opt-level = "s"
 [profile.release.package.sha2]
 opt-level = "s"
 [profile.release.package.rustls]
