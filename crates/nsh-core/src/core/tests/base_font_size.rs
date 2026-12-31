@@ -222,8 +222,8 @@ fn inline_rem_inside_a_value_follows() {
     }
 }
 
-/// Each kind of property with one length in `rem`, which is kept without its
-/// text: the same as the points it stands for, at every base font size.
+/// Each kind of property with one length in `rem`, which most are kept without
+/// their text: the same as the points it stands for, at every base font size.
 #[test]
 fn one_inline_length_in_rem_is_the_points_it_stands_for() {
     use StyleValue::Str;
@@ -235,6 +235,17 @@ fn one_inline_length_in_rem_is_the_points_it_stands_for() {
         ("lineHeight", "1.5rem", "24px", "30px"),
         ("letterSpacing", "0.125rem", "2px", "2.5px"),
         ("verticalAlign", "0.5rem", "8px", "10px"),
+        ("flex", "0 0 1.5rem", "0 0 24px", "0 0 30px"),
+        ("flex", "2 1.5REM ", "2 24px", "2 30px"),
+        ("flex", "1.5rem", "24px", "30px"),
+        // Not one length: these keep their text.
+        ("flex", "1 1 calc(1rem + 4px)", "1 1 20px", "1 1 24px"),
+        (
+            "boxShadow",
+            "0 0.25rem 1rem #000",
+            "0 4px 16px #000",
+            "0 5px 20px #000",
+        ),
     ] {
         let style = |value, scale| {
             let mut patch = crate::StylePatch::default();

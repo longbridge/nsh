@@ -2283,7 +2283,7 @@ impl Cx {
             })
             .unzip();
         let min_width = rems(floors.iter().sum());
-        let tracks = move || grid_tracks(&floors, &widths, theme().font_size);
+        let tracks = grid_tracks(&floors, &widths);
         let mut grid = Vec::with_capacity((columns + 1) * (last_row + 1));
         // Row 0 is the header's, when there is one.
         let headless = usize::from(table.head.is_empty());
@@ -2401,8 +2401,7 @@ impl Cx {
                 view()
                     .grid()
                     .grid_template_columns(move || {
-                        let rem = theme().font_size;
-                        floors.with(|f| widths.with(|w| grid_tracks(f, w, rem)))
+                        floors.with(|f| widths.with(|w| grid_tracks(f, w)))
                     })
                     .child(rows)
             },
@@ -3449,7 +3448,7 @@ fn scaled(points: f32) -> f32 {
     if is_terminal() {
         return points;
     }
-    points * (theme().font_size / REM_SIZE)
+    points * (nsh_core::element::base_font_size() / REM_SIZE)
 }
 
 /// The text's line height, a multiple of its size.
@@ -3642,8 +3641,9 @@ fn regular_table_shape(block: &Block) -> Option<(usize, Vec<ColumnAlign>)> {
 /// measured max-content, so the cell being written (or a text measured
 /// again in a later layout round of the same commit) would move every
 /// column and re-place every cell of every row. These tracks change only
-/// when the estimates do.
-fn grid_tracks(floors: &[f32], widths: &[f32], rem: Points) -> SharedString {
+/// when the estimates do: the floors are in `rem`, which the base font size
+/// resizes without them.
+fn grid_tracks(floors: &[f32], widths: &[f32]) -> SharedString {
     if floors.is_empty() {
         return SharedString::from("");
     }
@@ -3657,8 +3657,9 @@ fn grid_tracks(floors: &[f32], widths: &[f32], rem: Points) -> SharedString {
         .iter()
         .zip(widths)
         .map(|(f, w)| {
-            let floor = (((*f * rem.0 - share).max(0.0)) * 100.0).floor() / 100.0;
-            format!("minmax({floor:.2}px, {:.2}fr)", w.max(*f).max(1.0))
+            let floor = (((*f * REM_SIZE.0 - share).max(0.0)) * 100.0).floor() / 100.0;
+            let floor = floor / REM_SIZE.0;
+            format!("minmax({floor}rem, {:.2}fr)", w.max(*f).max(1.0))
         })
         .collect::<Vec<_>>()
         .join(" ")
@@ -4263,8 +4264,8 @@ mod tests {
         // Flexible shares, so measuring a cell again cannot move a column;
         // 1 pt is reserved across the floors for `TableGrid`'s left border.
         assert_eq!(
-            grid_tracks(&[10.0, 4.0], &[24.0, 0.5], REM_SIZE),
-            "minmax(159.50px, 24.00fr) minmax(63.50px, 4.00fr)"
+            grid_tracks(&[10.0, 4.0], &[24.0, 0.5]),
+            "minmax(9.96875rem, 24.00fr) minmax(3.96875rem, 4.00fr)"
         );
     }
 

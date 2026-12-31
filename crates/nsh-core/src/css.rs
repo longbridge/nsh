@@ -5,7 +5,7 @@
 //! and the lists of `box-shadow`, `filter` and gradients. Lengths are
 //! points: `px` and bare numbers are points, `rem` is 16 points.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::{
     canvas::FillRule,
@@ -91,23 +91,28 @@ pub(crate) fn length(s: &str) -> Option<f32> {
         return number(n).map(|n| n * 4.0 / 3.0).filter(|n| n.is_finite());
     }
     if let Some(n) = strip_unit(s, "rem") {
-        REM_READ.store(true, Ordering::Relaxed);
+        REMS_READ.fetch_add(1, Ordering::Relaxed);
         return number(n).map(|n| n * REM).filter(|n| n.is_finite());
     }
     number(s)
 }
 
-/// Whether [`length`] ever read a length in `rem`: until then
-/// [`mentions_rem`] has nothing to look for.
-static REM_READ: AtomicBool = AtomicBool::new(false);
+/// How many lengths in `rem` [`length`] has read.
+static REMS_READ: AtomicU32 = AtomicU32::new(0);
 
-/// Whether `s`, which was just parsed, may have a length in `rem` (in any
-/// ASCII case).
+/// A number that is another one once [`length`] has read a length in `rem`:
+/// the same before and after a value was parsed, the value has none. (Another
+/// thread may have read one: then the value's text tells, [`mentions_rem`].)
+#[inline]
+pub(crate) fn rems_read() -> u32 {
+    REMS_READ.load(Ordering::Relaxed)
+}
+
+/// Whether `s` has a unit `rem` (in any ASCII case).
 pub(crate) fn mentions_rem(s: &str) -> bool {
-    REM_READ.load(Ordering::Relaxed)
-        && s.as_bytes()
-            .windows(3)
-            .any(|w| w[1] | 0x20 == b'e' && w.eq_ignore_ascii_case(b"rem"))
+    s.as_bytes()
+        .windows(3)
+        .any(|w| w[1] | 0x20 == b'e' && w.eq_ignore_ascii_case(b"rem"))
 }
 
 /// A length (in points) or a percentage (a fraction).

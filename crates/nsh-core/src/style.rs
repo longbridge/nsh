@@ -2966,6 +2966,9 @@ pub enum PropertyValue {
     /// One length written in `rem` (`fontSize: "2rem"`), as most are: as
     /// [`PropertyValue::Rem`], without anything to allocate.
     Rems(crate::geometry::Rems),
+    /// `flex` with a basis in `rem` (`"0 0 2rem"`), as
+    /// [`PropertyValue::Rems`]: grow, shrink and basis.
+    FlexRems(OrderedFloat<f32>, OrderedFloat<f32>, crate::geometry::Rems),
     /// `borderStyle`, `outlineStyle`: the style and whether it hides the
     /// line (`none`).
     BorderStyle(BorderStyle, bool),
@@ -3110,6 +3113,7 @@ impl std::hash::Hash for PropertyValue {
             V::Flex(grow, shrink, basis) => (grow, shrink, raw(basis.into_raw())).hash(state),
             V::Number(n) | V::Ms(n) => n.hash(state),
             V::Rems(n) => OrderedFloat(n.0).hash(state),
+            V::FlexRems(grow, shrink, n) => (grow, shrink, OrderedFloat(n.0)).hash(state),
             V::OptNumber(n) => n.hash(state),
             V::Dimension(d) => raw(d.into_raw()).hash(state),
             V::Lpa(l) => raw(l.into_raw()).hash(state),
@@ -3231,24 +3235,36 @@ pub enum StyleDecl {
 
 impl PropertyValue {
     /// Keeps the lengths in `rem` of `from`, which `self` was just parsed
-    /// from: they follow the base font size. In place, as every value of a
-    /// TSX style comes here and few have one.
+    /// from: they follow the base font size. `before` is
+    /// [`css::rems_read`] of before it was parsed: few values have one, and
+    /// the others take this one comparison.
     #[inline]
-    pub(crate) fn keep_rem(&mut self, from: StyleValue<'_>) {
-        if let StyleValue::Str(s) = from
-            && css::mentions_rem(s)
+    pub(crate) fn keep_rem(&mut self, from: StyleValue<'_>, before: u32) {
+        if css::rems_read() != before
+            && let StyleValue::Str(s) = from
         {
             self.keep_rem_of(s);
         }
     }
 
+    #[cold]
     fn keep_rem_of(&mut self, s: &str) {
         let ends = s.trim_end().as_bytes().last_chunk::<3>();
-        if ends.is_some_and(|unit| unit.eq_ignore_ascii_case(b"rem"))
-            && let Some(points) = self.one_length()
-        {
-            debug_assert_eq!(css::length(s), Some(points));
-            *self = PropertyValue::Rems(crate::geometry::rems(points / REM_SIZE.0));
+        if ends.is_some_and(|unit| unit.eq_ignore_ascii_case(b"rem")) {
+            let rems = |points: f32| crate::geometry::rems(points / REM_SIZE.0);
+            if let Some(points) = self.one_length() {
+                debug_assert_eq!(css::length(s), Some(points));
+                *self = PropertyValue::Rems(rems(points));
+                return;
+            }
+            // The unit ends the basis: the two factors have none.
+            if let PropertyValue::Flex(grow, shrink, basis) = *self
+                && basis.into_raw().tag() == taffy::CompactLength::LENGTH_TAG
+            {
+                *self = PropertyValue::FlexRems(grow, shrink, rems(basis.into_raw().value()));
+                return;
+            }
+        } else if !css::mentions_rem(s) {
             return;
         }
         let value = std::mem::replace(self, PropertyValue::Default);
@@ -3282,6 +3298,11 @@ impl PropertyValue {
             | PropertyValue::LineHeight(LineHeight::Rems(n)) => {
                 Some(key.length_value(px(n * rem.0).into()))
             }
+            PropertyValue::FlexRems(grow, shrink, n) => Some(Ok(PropertyValue::Flex(
+                *grow,
+                *shrink,
+                Dimension::length(n.0 * rem.0),
+            ))),
             _ => None,
         }
     }
@@ -3292,15 +3313,20 @@ impl PropertyValue {
             self,
             PropertyValue::Rem(..)
                 | PropertyValue::Rems(_)
+                | PropertyValue::FlexRems(..)
                 | PropertyValue::LineHeight(LineHeight::Rems(_))
         )
     }
 
     /// Whether the value is `currentColor` or writes it inside.
+    #[inline]
     pub(crate) fn reads_current_color(&self) -> bool {
         match self {
             PropertyValue::CurrentColor | PropertyValue::Deferred(..) => true,
-            PropertyValue::Rem(_, value) => value.reads_current_color(),
+            PropertyValue::Rem(_, value) => matches!(
+                **value,
+                PropertyValue::CurrentColor | PropertyValue::Deferred(..)
+            ),
             _ => false,
         }
     }
@@ -3390,9 +3416,10 @@ impl StylePatch {
         if matches!(value, StyleValue::Null) && self.has_shorthand_of(key) {
             return Ok(());
         }
+        let rems = css::rems_read();
         let mut parsed = key.parse_value(value)?;
-        parsed.keep_rem(value);
         style.apply_value(key, &parsed)?;
+        parsed.keep_rem(value, rems);
         if key == StyleKey::Display && matches!(value, StyleValue::Str("flex")) {
             // A CSS flex container is a row unless a direction is set
             // (by a class or this style, before or after).
@@ -5174,8 +5201,9 @@ impl Style {
                 return self.apply_value(key, &key.default_value());
             }
             V::Rem(_, value) => return self.apply_value(key, value),
-            V::Rems(n) => {
-                return self.apply_value(key, &key.length_value((REM_SIZE * n.0).into())?);
+            V::Rems(_) | V::FlexRems(..) => {
+                let value = value.at_rem(key, REM_SIZE);
+                return self.apply_value(key, &value.expect("a value in rem")?);
             }
             V::Deferred(text, probe) => {
                 self.apply_value(key, probe)?;

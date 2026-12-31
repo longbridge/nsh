@@ -551,7 +551,7 @@ impl Declaration {
                 StyleKey::LineHeight,
                 PropertyValue::LineHeight(LineHeight::Rems(n)),
             ) => Declaration::Rem(StyleKey::LineHeight, Bits(*n)).lower(out),
-            Declaration::Value(key, value @ (PropertyValue::Rem(..) | PropertyValue::Rems(_))) => {
+            Declaration::Value(key, value) if value.reads_rem() => {
                 out.push(Decl::Style(crate::StyleDecl::Set(*key, value.clone())));
             }
             Declaration::Value(key, value) => {
@@ -1171,9 +1171,10 @@ impl StyleRefinement {
     /// style is made: an invalid one is logged and sets nothing.
     fn css(&mut self, key: StyleKey, value: &str) {
         let text = crate::StyleValue::Str(value);
+        let rems = crate::css::rems_read();
         match key.parse_value(text) {
             Ok(mut value) => {
-                value.keep_rem(text);
+                value.keep_rem(text, rems);
                 self.value(key, value);
             }
             Err(_) => log::warn!("invalid value for style `{}`: {value}", key.name()),
