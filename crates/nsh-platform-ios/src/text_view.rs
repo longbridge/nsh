@@ -959,6 +959,35 @@ impl TextView {
         text.link_at(u32::try_from(index).ok()?).copied()
     }
 
+    /// The link with a menu (`EventKind::Menu`) under `point` (view
+    /// coordinates), where it goes (`AttributedText::link_hrefs`), and the
+    /// text it is of.
+    pub(crate) fn menu_link_at(
+        &self,
+        point: CGPoint,
+    ) -> Option<(TextLink, Arc<str>, Arc<AttributedText>)> {
+        let text = self.ivars().text.borrow().clone()?;
+        if text.link_hrefs.is_empty() {
+            return None;
+        }
+        let layout = self.ivars().layout.borrow();
+        let (layout, content) = layout.as_ref()?;
+        let layout = layout.downcast::<CoreTextLayout>()?;
+        let index = layout.char_at(CGPoint::new(
+            point.x - content.origin.x.0 as CGFloat,
+            point.y - content.origin.y.0 as CGFloat,
+        ))?;
+        let index = u32::try_from(index).ok()?;
+        let (link, href) = text
+            .link_hrefs
+            .iter()
+            .filter_map(|h| Some((*text.links.get(h.link as usize)?, h.href.clone())))
+            .filter(|(l, _)| index >= l.start && index < l.end)
+            .min_by_key(|(l, _)| l.end - l.start)
+            .filter(|(l, _)| l.events.contains(nsh_core::EventKind::Menu))?;
+        Some((link, href, text))
+    }
+
     fn has_text(&self) -> bool {
         self.ivars()
             .text
