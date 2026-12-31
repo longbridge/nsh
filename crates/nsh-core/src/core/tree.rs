@@ -328,7 +328,7 @@ impl<M: TextEngine> Core<M> {
         let new = &mut self.nodes[new_key as usize];
         new.parent = parent;
         let marked = new.positional.has(Positional::PLACEMENT);
-        self.note_arrival(parent, new_key, marked);
+        self.note_arrival(parent, marked);
         // The placeholder's key is freed below: what the parent settled of
         // its children's positions names the row now.
         self.child_replaced_in_place(parent, old_key, new_key);
@@ -528,7 +528,6 @@ impl<M: TextEngine> Core<M> {
         if old_parent != NO_KEY {
             if old_parent != parent {
                 self.anchor_path_changed(child);
-                self.unlink_placement(child);
             }
             self.unlink_inner(
                 child,
@@ -572,9 +571,9 @@ impl<M: TextEngine> Core<M> {
         }
         let node = &mut self.nodes[child as usize];
         node.parent = parent;
-        if from != parent {
+        if from == NO_KEY {
             let marked = node.positional.has(Positional::PLACEMENT);
-            self.note_arrival(parent, child, marked);
+            self.note_arrival(parent, marked);
         }
         self.group_readers_linked(child, true);
         if child_kind == Kind::Overlay {
@@ -1320,14 +1319,15 @@ impl<M: TextEngine> Core<M> {
             self.status_bar_nodes.retain(|&k| k != key);
         }
         self.orientation_pages.retain(|&(k, _)| k != key);
-        let marked = node.positional.has(Positional::PLACEMENT);
-        if marked {
-            self.components.placement_marks.remove(key);
-            if self.components.placement_counts.watches.get() > 0 {
-                // The elements inside live on by themselves, if they do.
-                let watches = self.components.executor.watches.borrow();
-                watches.dirty_contained(id, None);
-            }
+        if node.positional.has(Positional::PLACEMENT)
+            && self.components.placement_counts.watches.get() > 0
+        {
+            // The elements inside live on by themselves, if they do.
+            self.components
+                .executor
+                .watches
+                .borrow()
+                .dirty_contained(id);
         }
         // Children are released by their own ops (the whole subtree became
         // unreachable in JS); orphan them so they never point at a dead key.
@@ -1338,9 +1338,6 @@ impl<M: TextEngine> Core<M> {
             {
                 child.parent = NO_KEY;
                 around_anchor |= self.anchor_paths.get_mut().contains(c);
-                if marked && child.positional.has(Positional::PLACEMENT) {
-                    self.components.placement_roots.push(child.id);
-                }
             }
         }
         if around_anchor {
