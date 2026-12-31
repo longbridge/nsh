@@ -205,7 +205,9 @@ row containing column headers, and each column and cell links to its column head
 On WebKit builds before [325795@main](https://commits.webkit.org/325795@main), an input method can
 answer `mouseUp` before `mouseDown` during a trackpad tap. The page then misses the click. While
 `NshWKWebView` handles a mouse event, `native/web_mouse.rs` forwards the input context’s asynchronous
-answers to WebKit in event order per view. Keyboard input keeps the original context. Leaving a window
+answers to WebKit in event order per view. A drag joins them only while an earlier event waits for its
+answer, and moves without a button never do, so neither costs more once the press is answered. Keyboard
+input keeps the original context. Leaving a window
 flushes outstanding events. A move within the same window keeps them pending so the input method can
 still consume them. Closing the view or losing the web process discards them.
 

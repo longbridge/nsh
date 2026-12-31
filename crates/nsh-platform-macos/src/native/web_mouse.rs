@@ -11,13 +11,14 @@ use std::{
     cell::{Cell, OnceCell, RefCell},
     collections::VecDeque,
     rc::Rc,
+    sync::OnceLock,
 };
 
 use block2::{DynBlock, RcBlock};
 use objc2::{
     DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
     rc::Retained,
-    runtime::{AnyObject, Bool, ClassBuilder, MessageReceiver, Sel},
+    runtime::{AnyClass, AnyObject, Bool, ClassBuilder, MessageReceiver, Sel},
     sel,
 };
 use objc2_app_kit::{NSEvent, NSTextInputContext, NSWindow};
@@ -44,6 +45,7 @@ impl Replies {
     fn push(&self, reply: &DynBlock<Reply>) -> u64 {
         let id = self.next.get();
         self.next.set(id.wrapping_add(1));
+        WAITING.set(WAITING.get() + 1);
         self.pending.borrow_mut().push_back(Pending {
             id,
             reply: reply.copy(),
@@ -74,6 +76,7 @@ impl Replies {
                 .borrow_mut()
                 .pop_front_if(|event| event.handled.is_some());
             let Some(event) = ready else { break };
+            WAITING.set(WAITING.get() - 1);
             event.reply.call((event.handled.unwrap(),));
         }
         self.draining.set(false);
@@ -87,7 +90,14 @@ impl Replies {
     }
 
     fn clear(&self) {
-        drop(self.pending.take());
+        let pending = self.pending.take();
+        WAITING.set(WAITING.get() - pending.len());
+    }
+}
+
+impl Drop for Replies {
+    fn drop(&mut self) {
+        self.clear();
     }
 }
 
@@ -190,6 +200,21 @@ impl MouseOrder {
     }
 }
 
+thread_local! {
+    /// How many web views are handling a mouse event now. With none, the
+    /// input context is asked for by something else (the keyboard, mostly)
+    /// and is the real one without looking the view up.
+    static SENDING: Cell<usize> = const { Cell::new(0) };
+    /// How many events wait for an input method's answer, in every web view.
+    static WAITING: Cell<usize> = const { Cell::new(0) };
+}
+
+/// `WKWebView`: WebKit is loaded before the first web view is made.
+fn web_view() -> &'static AnyClass {
+    static CLASS: OnceLock<&'static AnyClass> = OnceLock::new();
+    CLASS.get_or_init(|| class(c"WKWebView").unwrap())
+}
+
 fn handler(web: &AnyObject) -> Option<Retained<WebHandler>> {
     // SAFETY: Called only on NshWKWebView. A spare has no delegate yet.
     let delegate: Option<Retained<AnyObject>> = unsafe { msg_send![web, navigationDelegate] };
@@ -197,15 +222,19 @@ fn handler(web: &AnyObject) -> Option<Retained<WebHandler>> {
 }
 
 unsafe extern "C-unwind" fn input_context(web: &AnyObject, _: Sel) -> *mut NSObject {
-    let superclass = class(c"WKWebView").unwrap();
-    // SAFETY: NSView's nullable inputContext getter on the main thread.
-    let real: Option<Retained<NSTextInputContext>> =
-        unsafe { msg_send![super(web, superclass), inputContext] };
-    let result = match handler(web) {
-        Some(h) => h.ivars().mouse.context(MainThreadMarker::from(&*h), real),
-        None => real.map(Retained::into_super),
+    // SAFETY: NSView's nullable inputContext getter on the main thread. Not
+    // retained: most callers are the keyboard's, and get it as it is.
+    let real: *mut NSTextInputContext = unsafe { msg_send![super(web, web_view()), inputContext] };
+    if SENDING.get() == 0 {
+        return real.cast();
+    }
+    let Some(h) = handler(web) else {
+        return real.cast();
     };
-    result.map_or(std::ptr::null_mut(), Retained::autorelease_return)
+    // SAFETY: a live object or null, as the getter just answered it.
+    let real = unsafe { Retained::retain(real) };
+    let context = h.ivars().mouse.context(MainThreadMarker::from(&*h), real);
+    context.map_or(std::ptr::null_mut(), Retained::autorelease_return)
 }
 
 unsafe extern "C-unwind" fn will_move(web: &AnyObject, _: Sel, window: Option<&NSWindow>) {
@@ -218,26 +247,41 @@ unsafe extern "C-unwind" fn will_move(web: &AnyObject, _: Sel, window: Option<&N
     {
         h.ivars().mouse.state.replies.flush();
     }
-    let superclass = class(c"WKWebView").unwrap();
     // SAFETY: Forward NSView's window change before the view detaches.
     unsafe {
-        let _: () = msg_send![super(web, superclass), viewWillMoveToWindow: window];
+        let _: () = msg_send![super(web, web_view()), viewWillMoveToWindow: window];
+    }
+}
+
+/// Has WebKit handle `event`.
+fn send(web: &AnyObject, selector: Sel, event: &NSEvent) {
+    // SAFETY: Only registered for NSResponder's single-event mouse methods.
+    unsafe {
+        let _: () = web.send_super_message(web_view(), selector, (event,));
+    }
+}
+
+/// A drag is put behind the events before it while one waits for its answer,
+/// the press most of all. With none waiting it goes straight to WebKit: there
+/// are many in a drag, and a click does not depend on them.
+unsafe extern "C-unwind" fn drag_event(web: &AnyObject, selector: Sel, event: &NSEvent) {
+    if WAITING.get() == 0 {
+        send(web, selector, event);
+    } else {
+        // SAFETY: the same signature, for the same methods.
+        unsafe { mouse_event(web, selector, event) };
     }
 }
 
 unsafe extern "C-unwind" fn mouse_event(web: &AnyObject, selector: Sel, event: &NSEvent) {
-    let superclass = class(c"WKWebView").unwrap();
-    let send = || {
-        // SAFETY: Only registered for NSResponder's single-event mouse methods.
-        unsafe {
-            let _: () = web.send_super_message(superclass, selector, (event,));
-        }
-    };
+    let send = || send(web, selector, event);
+    let outer = SENDING.replace(SENDING.get() + 1);
     if let Some(h) = handler(web) {
         h.ivars().mouse.dispatch(send);
     } else {
         send();
     }
+    SENDING.set(outer);
 }
 
 pub(super) fn register(builder: &mut ClassBuilder) {
@@ -252,27 +296,22 @@ pub(super) fn register(builder: &mut ClassBuilder) {
             will_move as unsafe extern "C-unwind" fn(_, _, _),
         );
     }
-    for selector in [
-        sel!(mouseDown:),
-        sel!(mouseDragged:),
-        sel!(mouseUp:),
-        sel!(rightMouseDown:),
-        sel!(rightMouseDragged:),
-        sel!(rightMouseUp:),
-        sel!(otherMouseDown:),
-        sel!(otherMouseDragged:),
-        sel!(otherMouseUp:),
-        sel!(mouseMoved:),
-        sel!(mouseEntered:),
-        sel!(mouseExited:),
+    // Not the moves without a button: no click depends on their order, and
+    // they come all the time.
+    type Method = unsafe extern "C-unwind" fn(&AnyObject, Sel, &NSEvent);
+    for (selector, method) in [
+        (sel!(mouseDown:), mouse_event as Method),
+        (sel!(mouseDragged:), drag_event),
+        (sel!(mouseUp:), mouse_event),
+        (sel!(rightMouseDown:), mouse_event),
+        (sel!(rightMouseDragged:), drag_event),
+        (sel!(rightMouseUp:), mouse_event),
+        (sel!(otherMouseDown:), mouse_event),
+        (sel!(otherMouseDragged:), drag_event),
+        (sel!(otherMouseUp:), mouse_event),
     ] {
         // SAFETY: Each NSResponder method takes one NSEvent and returns void.
-        unsafe {
-            builder.add_method(
-                selector,
-                mouse_event as unsafe extern "C-unwind" fn(_, _, _),
-            )
-        };
+        unsafe { builder.add_method(selector, method as unsafe extern "C-unwind" fn(_, _, _)) };
     }
 }
 
