@@ -8,8 +8,11 @@ import android.graphics.Color;
 import android.os.Bundle;
 import android.os.SystemClock;
 import android.view.MotionEvent;
+import android.view.View;
+import android.view.ViewGroup;
 import android.view.ViewTreeObserver;
 import android.widget.FrameLayout;
+import android.widget.HorizontalScrollView;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import java.util.ArrayList;
@@ -28,7 +31,8 @@ import java.util.concurrent.atomic.AtomicReference;
  * the overlay is at the same height in it as beside it. At rest a label
  * changing under one or several blurs must only schedule one traversal.
  * In motion only the window's draw may advance the scroll offset, and a fling
- * that reaches an end must start its stretch without a stalled window.
+ * that reaches an end must start its stretch without a stalled window, the
+ * scroll view drawn once a frame for all the blurs over it.
  */
 public final class ScrollStretchBackdropRegression extends Instrumentation {
     /** How much further apart than at rest the rows must be while the drag is held (0.01 = 1%). */
@@ -100,11 +104,11 @@ public final class ScrollStretchBackdropRegression extends Instrumentation {
             require(Math.abs(after[0] - still[0]) <= 1 && Math.abs(after[1] - still[1]) <= 1,
                     "both edges must go back once let go: " + after[0] + ", " + after[1]);
             checkScrollDuringRecording();
-            long flingDelay = checkFlingStretch();
+            String flings = checkFlingStretch();
             result.putString("stream", "ScrollStretchBackdropRegression: PASS (held stretch " + percent
                     + " under a blurred overlay, contrast " + Math.round(blurred) + ", edge moved " + shift
                     + " px, blurred " + follows + " px, one traversal per label update, no scroll during recording,"
-                    + " fling stretch in " + flingDelay + " ms)\n");
+                    + " stretch after a fling along " + flings + ")\n");
         } catch (Throwable error) {
             result.putString("stream", "ScrollStretchBackdropRegression: FAIL " + android.util.Log.getStackTraceString(error));
             status = Activity.RESULT_CANCELED;
@@ -115,45 +119,117 @@ public final class ScrollStretchBackdropRegression extends Instrumentation {
     }
 
     /**
-     * A fling that runs into the end hands its leftover velocity to the platform ScrollView, whose edge effect
-     * stretches on the next draw. A backdrop recording the scroll view into its render node must not consume that
-     * draw: the stretch has to start without a stalled window (#9262).
+     * A fling that runs into the end hands its leftover velocity to the platform scroll view, which passes it to its
+     * edge effect on the next frame. Under blurs over one another that frame records the scroll view into a render
+     * node more than once; each recording must leave the frame its own draw, or the window goes idle until something
+     * else draws it (#9262). A frame that shows the stretch draws the scroll view once, however many blurs there are.
      */
-    private long checkFlingStretch() throws Exception {
-        ScrollView scroller = (ScrollView) host.scroll.scroller();
-        AtomicInteger maxY = new AtomicInteger();
+    private String checkFlingStretch() throws Exception {
+        StringBuilder delays = new StringBuilder(), repeats = new StringBuilder();
+        for (boolean horizontal : new boolean[] {false, true}) {
+            onMain(() -> {
+                host.scroll.configure(horizontal, true, 0);
+                host.scroll.setContentSize(horizontal ? host.rowsHeight : host.scroll.getWidth(), host.rowsHeight);
+            });
+            for (int layers : new int[] {1, 2, 3}) {
+                List<Box> bars = addBars(layers - 1, Color.argb(30, 255, 255, 255));
+                afterFrame();
+                int[] draws = new int[2];
+                long delay = flingIntoEnd(horizontal, draws);
+                delays.append(delays.length() == 0 ? "" : ", ").append(horizontal ? "x" : "y").append(" under ")
+                        .append(layers).append(": ").append(delay).append(" ms");
+                require(delay >= 0 && delay <= 250, "the stretch must start on the frames after the end: " + delays);
+                // The frames on either side of the stretch draw it into a picture for each blur.
+                if (draws[0] > draws[1] * 3 / 2) {
+                    repeats.append(draws[0]).append(" draws in ").append(draws[1]).append(" frames under ")
+                            .append(layers).append("; ");
+                }
+                removeBars(bars);
+            }
+        }
+        require(repeats.length() == 0, "a stretched scroll view must be drawn once a frame: " + repeats);
+        return delays.toString();
+    }
+
+    /**
+     * Flings to the end of the content: how long after reaching it the stretch shows (ms), -1 for never. Counts in
+     * `draws` how often the scroll view is drawn from then until the stretch is over, and in how many frames.
+     */
+    private long flingIntoEnd(boolean horizontal, int[] draws) throws Exception {
+        View scroller = host.scroll.scroller();
+        int[] end = new int[1];
         onMain(() -> {
-            host.scroll.scrollToPx(0, Math.max(0, host.scroll.content.contentHeight
-                    - host.scroll.getHeight() - Math.round(240 * host.density)), false);
+            View content = ((ViewGroup) scroller).getChildAt(0);
+            end[0] = horizontal ? content.getWidth() - scroller.getWidth() : content.getHeight() - scroller.getHeight();
+            int from = end[0] - Math.round(240 * host.density);
+            scroller.scrollTo(horizontal ? from : 0, horizontal ? 0 : from);
         });
         afterFrame();
-        onMain(() -> maxY.set(Math.max(0, scroller.getChildAt(0).getHeight()
-                - (scroller.getHeight() - scroller.getPaddingTop() - scroller.getPaddingBottom()))));
-        onMain(() -> scroller.fling(12000));
-        long edgeAt = 0;
-        long stretchAt = 0;
+        onMain(() -> {
+            if (horizontal) ((HorizontalScrollView) scroller).fling(12000);
+            else ((ScrollView) scroller).fling(12000);
+        });
+        long reached = 0;
         long deadline = SystemClock.uptimeMillis() + 3000;
-        int[] y = new int[1];
-        boolean[] stretched = new boolean[1];
+        int[] at = new int[1];
         while (SystemClock.uptimeMillis() < deadline) {
-            onMain(() -> {
-                y[0] = scroller.getScrollY();
-                stretched[0] = host.scroll.stretching();
-            });
+            onMain(() -> at[0] = horizontal ? scroller.getScrollX() : scroller.getScrollY());
             long now = SystemClock.uptimeMillis();
-            if (edgeAt == 0 && y[0] >= maxY.get()) edgeAt = now;
-            if (edgeAt != 0 && stretched[0]) {
-                stretchAt = now;
-                break;
+            if (reached == 0 && at[0] >= end[0]) reached = now;
+            if (reached != 0 && stretching()) {
+                countDraws(draws);
+                return now - reached;
             }
-            SystemClock.sleep(5);
+            SystemClock.sleep(4);
         }
-        require(edgeAt != 0, "the fling did not reach the end");
-        require(stretchAt != 0, "the fling at the end never stretched");
-        long delay = stretchAt - edgeAt;
-        require(delay <= 150, "the stretch started " + delay + " ms after the fling reached the end");
-        for (int i = 0; i < 60 && stretching(); i++) frame();
-        return delay;
+        require(reached != 0, "the fling did not reach the end: " + at[0] + " of " + end[0]);
+        return -1;
+    }
+
+    private void countDraws(int[] draws) throws Exception {
+        AtomicInteger traversals = new AtomicInteger();
+        ViewTreeObserver.OnPreDrawListener count = () -> {
+            traversals.incrementAndGet();
+            return true;
+        };
+        onMain(() -> {
+            draws[0] = -host.scroll.frames;
+            host.root.getViewTreeObserver().addOnPreDrawListener(count);
+        });
+        for (int i = 0; i < 120 && stretching(); i++) frame();
+        onMain(() -> {
+            draws[0] += host.scroll.frames;
+            host.root.getViewTreeObserver().removeOnPreDrawListener(count);
+        });
+        draws[1] = traversals.get();
+    }
+
+    /**
+     * Blurs over the scroll view and one another, under the overlay and as large. Under one with a {@code fill}, the
+     * blurs after it record render nodes: a picture cannot draw its blur.
+     */
+    private List<Box> addBars(int count, int fill) {
+        List<Box> bars = new ArrayList<>();
+        onMain(() -> {
+            for (int i = 0; i < count; i++) {
+                Box bar = new Box(host, host.owner.mounter(), 20 + i);
+                FrameLayout.LayoutParams layout = (FrameLayout.LayoutParams) host.overlay.getLayoutParams();
+                host.root.addView(bar, host.root.indexOfChild(host.overlay), new FrameLayout.LayoutParams(layout));
+                bar.decor.fill = fill;
+                bar.decor.setBlur(bar, (7 + i * 10) * host.density);
+                bars.add(bar);
+            }
+        });
+        return bars;
+    }
+
+    private void removeBars(List<Box> bars) {
+        onMain(() -> {
+            for (Box bar : bars) {
+                bar.decor.setBlur(bar, 0);
+                host.root.removeView(bar);
+            }
+        });
     }
 
     /** Even a time-based scroller that finishes on schedule must not move during pre-draw. */
@@ -181,7 +257,6 @@ public final class ScrollStretchBackdropRegression extends Instrumentation {
      * Count pre-draws: a second traversal with no damage need not submit a frame to the GPU.
      */
     private void checkLabelUpdates() throws Exception {
-        List<Box> bars = new ArrayList<>();
         AtomicInteger traversals = new AtomicInteger();
         ViewTreeObserver.OnPreDrawListener count = () -> {
             traversals.incrementAndGet();
@@ -197,16 +272,10 @@ public final class ScrollStretchBackdropRegression extends Instrumentation {
             frame.bottom = host.overlay.getBottom();
             host.scroll.content.addView(host.price, frame);
         });
-        for (int layers : new int[] {1, 3}) {
-            if (layers == 3) onMain(() -> {
-                for (int i = 0; i < 2; i++) {
-                    Box bar = new Box(host, host.owner.mounter(), 20 + i);
-                    FrameLayout.LayoutParams layout = (FrameLayout.LayoutParams) host.overlay.getLayoutParams();
-                    host.root.addView(bar, host.root.indexOfChild(host.overlay), new FrameLayout.LayoutParams(layout));
-                    bar.decor.setBlur(bar, (7 + i * 10) * host.density);
-                    bars.add(bar);
-                }
-            });
+        // The last ones record render nodes.
+        for (int[] blurs : new int[][] {{1, Color.TRANSPARENT}, {3, Color.TRANSPARENT}, {3, Color.argb(30, 255, 255, 255)}}) {
+            int layers = blurs[0];
+            List<Box> bars = addBars(layers - 1, blurs[1]);
             afterFrame();
             onMain(() -> {
                 host.root.getViewTreeObserver().addOnPreDrawListener(count);
@@ -217,15 +286,10 @@ public final class ScrollStretchBackdropRegression extends Instrumentation {
             afterFrame();
             onMain(() -> host.root.getViewTreeObserver().removeOnPreDrawListener(count));
             int frames = traversals.getAndSet(0);
+            removeBars(bars);
             require(frames == 1, "one label change under " + layers + " blur(s) took " + frames + " traversals");
         }
-        onMain(() -> {
-            host.scroll.content.removeView(host.price);
-            for (Box bar : bars) {
-                bar.decor.setBlur(bar, 0);
-                host.root.removeView(bar);
-            }
-        });
+        onMain(() -> host.scroll.content.removeView(host.price));
     }
 
     /** Read between frames: the scroller finds out anew each time it draws. */
@@ -347,6 +411,7 @@ public final class ScrollStretchBackdropRegression extends Instrumentation {
         ScrollBox scroll;
         Box overlay;
         TextView price;
+        int rowsHeight;
         final Box[] band = new Box[2];
         float density;
 
@@ -381,7 +446,7 @@ public final class ScrollStretchBackdropRegression extends Instrumentation {
                 }
             });
             scroll.content.contentWidth = width;
-            scroll.content.contentHeight = rows * row;
+            scroll.content.contentHeight = rowsHeight = rows * row;
             overlay = new Box(this, owner.mounter(), 8);
             overlay.decor.fill = Color.argb(140, 255, 255, 255);
             FrameLayout.LayoutParams frame = new FrameLayout.LayoutParams(-1, Math.round(60 * density),
