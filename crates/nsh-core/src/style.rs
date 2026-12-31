@@ -2908,8 +2908,6 @@ pub struct GridTemplateValue(Rc<grid::Template>);
 /// it once; classes and Rust's typed styles make it directly.
 #[derive(Debug, Clone, PartialEq)]
 pub enum PropertyValue {
-    /// The property's default (`null`).
-    Default,
     /// `display`.
     Display(Display),
     /// `boxSizing`.
@@ -2969,6 +2967,8 @@ pub enum PropertyValue {
     /// `flex` with a basis in `rem` (`"0 0 2rem"`), as
     /// [`PropertyValue::Rems`]: grow, shrink and basis.
     FlexRems(OrderedFloat<f32>, OrderedFloat<f32>, crate::geometry::Rems),
+    /// The property's default (`null`).
+    Default,
     /// `borderStyle`, `outlineStyle`: the style and whether it hides the
     /// line (`none`).
     BorderStyle(BorderStyle, bool),
@@ -3239,11 +3239,9 @@ impl PropertyValue {
     /// [`css::rems_read`] of before it was parsed: few values have one, and
     /// the others take this one comparison.
     #[inline]
-    pub(crate) fn keep_rem(&mut self, from: StyleValue<'_>, before: u32) {
-        if css::rems_read() != before
-            && let StyleValue::Str(s) = from
-        {
-            self.keep_rem_of(s);
+    pub(crate) fn keep_rem(&mut self, from: &str, before: u32) {
+        if css::rems_read() != before {
+            self.keep_rem_of(from);
         }
     }
 
@@ -3417,16 +3415,19 @@ impl StylePatch {
         let rems = css::rems_read();
         let mut parsed = key.parse_value(value)?;
         style.apply_value(key, &parsed)?;
-        parsed.keep_rem(value, rems);
-        if key == StyleKey::Display && matches!(value, StyleValue::Str("flex")) {
-            // A CSS flex container is a row unless a direction is set
-            // (by a class or this style, before or after).
-            let row = PropertyValue::FlexDirection(FlexDirection::Row);
-            if !self.sets(StyleKey::FlexDirection) {
-                let _ = style.apply_value(StyleKey::FlexDirection, &row);
+        // One test for both: a number, as most values are, takes no other.
+        if let StyleValue::Str(text) = value {
+            parsed.keep_rem(text, rems);
+            if key == StyleKey::Display && text == "flex" {
+                // A CSS flex container is a row unless a direction is set
+                // (by a class or this style, before or after).
+                let row = PropertyValue::FlexDirection(FlexDirection::Row);
+                if !self.sets(StyleKey::FlexDirection) {
+                    let _ = style.apply_value(StyleKey::FlexDirection, &row);
+                }
+                self.decls
+                    .push(StyleDecl::Default(StyleKey::FlexDirection, row));
             }
-            self.decls
-                .push(StyleDecl::Default(StyleKey::FlexDirection, row));
         }
         if matches!(
             key,
@@ -5211,11 +5212,11 @@ impl Style {
         // Variants in a row: one comparison for all other values.
         if matches!(
             value,
-            V::Deferred(..) | V::Rem(..) | V::Rems(_) | V::FlexRems(..)
+            V::Deferred(..) | V::Rem(..) | V::Rems(_) | V::FlexRems(..) | V::Default
         ) {
-            return self.apply_written(key, value);
-        }
-        if matches!(value, V::Default) {
+            if !matches!(value, V::Default) {
+                return self.apply_written(key, value);
+            }
             if key == K::Overflow {
                 self.view.overflow_hidden = false;
                 self.view.overflow_visible = false;

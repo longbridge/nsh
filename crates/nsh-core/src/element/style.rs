@@ -1170,12 +1170,11 @@ impl StyleRefinement {
     /// A value written in CSS's syntax (a grid's tracks, a clip path), parsed when the
     /// style is made: an invalid one is logged and sets nothing.
     fn css(&mut self, key: StyleKey, value: &str) {
-        let text = crate::StyleValue::Str(value);
         let rems = crate::css::rems_read();
-        match key.parse_value(text) {
-            Ok(mut value) => {
-                value.keep_rem(text, rems);
-                self.value(key, value);
+        match key.parse_value(crate::StyleValue::Str(value)) {
+            Ok(mut parsed) => {
+                parsed.keep_rem(value, rems);
+                self.value(key, parsed);
             }
             Err(_) => log::warn!("invalid value for style `{}`: {value}", key.name()),
         }

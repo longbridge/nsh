@@ -1453,7 +1453,7 @@ fn clip_polygon(args: &str) -> Option<ClipPath> {
         return None;
     }
     let points = parts
-        .into_iter()
+        .iter()
         .map(|part| match *words(part) {
             [x, y] => {
                 let (x, y) = (linear_length(x)?, linear_length(y)?);
