@@ -3,10 +3,11 @@
 //! ([`super::on_back_progress`]; TS: `BackHandler.on("progress", ...)`).
 //!
 //! The root view in front hears the button first, as `BackPress`, while it
-//! listens: the newest modal's, or without one the root's. The top overlay
-//! in that view that hears `onCancel` takes it (`Core::overlay_cancel`),
-//! for which alone a modal listens; with none, the modal takes the button
-//! natively. On the root the views' listeners come next, newest first until
+//! listens: the newest modal's of the window it is pressed in, or without
+//! one the window's. The top overlay in that view that hears `onCancel`
+//! takes it (`Core::overlay_cancel`), for which alone a modal and a window
+//! of the app's own listen; with none, those take the button natively. On
+//! the root the views' listeners come next, newest first until
 //! one returns true; then JS's, if it listens. When no one handles it, the
 //! core sends [`crate::Command::Back`]: the innermost stack pops (or asks,
 //! with `popOnBack` false), else the app exits. The root listens while an
