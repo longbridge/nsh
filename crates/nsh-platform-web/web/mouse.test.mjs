@@ -242,6 +242,13 @@ test('a view that heard a button go down hears it released anywhere, once', () =
   take();
   player.buttonsLost(event(-1, 0, null));
   assert.deepEqual(take(), [[3, 'onMouseUp', 'middle', null]]);
+  // The browser kept a release, and the next press comes before any move.
+  player.buttonDown(event(2, 2, child));
+  take();
+  over(other);
+  player.buttonDown(event(2, 2, other));
+  assert.deepEqual(take(), [[3, 'onMouseUp', 'right', 'right']]);
+  over(null);
   player.buttonDown(event(1, 4, child));
   take();
   child._removing = true;

@@ -16258,6 +16258,8 @@ class Player {
    */
   buttonDown(e) {
     const button = MOUSE_BUTTON_NAMES[e.button];
+    // Pressed again: the browser kept its last release, and no move told.
+    this.buttonsLost(e, button);
     const target = button && e.target && this.root.contains(e.target) ? this.viewOf(e.target) : null;
     if (!target) return;
     const heard = this.ancestors(target).filter((el) => el._events?.has("onMouseDown"));
@@ -16286,12 +16288,13 @@ class Player {
     for (const el of over) this.tellButton(el, "onMouseUp", button, e);
   }
 
-  /** The buttons that `e` says are no longer held go up for the views that
-   * heard them go down: all of them on a `pointercancel`. */
-  buttonsLost(e) {
+  /** The buttons that `e` says are no longer held, and the one it says is
+   * `pressed` anew, go up for the views that heard them go down: all of
+   * them on a `pointercancel`. */
+  buttonsLost(e, pressed) {
     if (!this.buttonsDown?.size) return;
     for (const [button, views] of [...this.buttonsDown]) {
-      if (MOUSE_BUTTONS.some(([bit, name]) => name === button && e.buttons & bit)) continue;
+      if (button !== pressed && MOUSE_BUTTONS.some(([bit, name]) => name === button && e.buttons & bit)) continue;
       this.buttonsDown.delete(button);
       for (const el of views) if (this.isLiveAuxView(el)) this.tellButton(el, "onMouseUp", button, e);
     }
