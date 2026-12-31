@@ -3982,8 +3982,9 @@ fn hidden_caret_rect(view: &UIView, ivars: &InputIvars) -> CGRect {
 }
 
 /// Whether the press of `pressed` makes the correction the keyboard has for
-/// the last word of a sink: UIKit asked where to show it ([`sink_text_rect`])
-/// and the text is still the same. In a field that shows its text UIKit does
+/// the last word of a sink: UIKit asked where to show it ([`sink_text_rect`]),
+/// the text is still the same, and no input method composes in it (one may
+/// convert a word that stands there). In a field that shows its text UIKit does
 /// so itself, by the prompt over the word; neither does for a press on the bar
 /// over the keyboard.
 ///
@@ -3994,7 +3995,7 @@ fn corrects_on_press(view: &UIView, pressed: Option<&UIView>) -> bool {
     let Some(ivars) = ivars_of(view) else {
         return false;
     };
-    if ivars.correction_for.borrow().is_none() {
+    if ivars.correction_for.borrow().is_none() || marked_text(view).is_some() {
         return false;
     }
     // SAFETY: UITextField and UITextView redeclare `inputAccessoryView`.
