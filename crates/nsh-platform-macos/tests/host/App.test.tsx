@@ -72,6 +72,32 @@ test("menu shortcuts without Command (Control, a function key) choose their item
   expect(app.value("id:note")).toBe("a");
 });
 
+test("a menu shortcut with Shift is chosen with Shift held, and only then", async () => {
+  const app = await openFixture();
+  for (const key of ["mod+f", "mod+1", "ctrl+tab"]) {
+    await app.keyboard.press(key);
+    await app.wait(200);
+    expect(app.shows("Menu: none")).toBe(true);
+  }
+  for (const [key, item] of [
+    ["mod+shift+f", "shift-f"],
+    ["mod+shift+1", "shift-1"],
+    ["ctrl+shift+tab", "shift-tab"],
+    ["mod+2", "2"],
+    ["mod+shift+2", "shift-2"],
+  ]) {
+    await app.keyboard.press(key);
+    await app.waitFor(`Menu: ${item}`);
+  }
+});
+
+test("typing a shifted character is not the menu shortcut of its key", async () => {
+  const app = await openFixture();
+  await app.type("id:note", "a?");
+  expect(app.value("id:note")).toBe("a?");
+  expect(app.shows("Menu: none")).toBe(true);
+});
+
 test("menu items of Backspace and Forward Delete are each chosen by their own key", async () => {
   const app = await openFixture();
   await app.type("id:note", "a");
