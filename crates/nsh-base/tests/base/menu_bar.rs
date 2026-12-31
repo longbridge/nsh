@@ -7,6 +7,7 @@ use std::time::Duration;
 use nsh_base::menu_bar;
 use nsh_core::{
     Size,
+    desktop::MenuRole,
     element::{
         Root,
         desktop::{MenuItem, set_application_menu},
@@ -33,19 +34,23 @@ fn start(os: Os) -> Headless {
     start_with(nsh_testing::windowed_root::<Bar>(), os)
 }
 
-/// A File menu with Open, which counts its choices, and a View menu with
-/// a checkable Sidebar item, drawn by a `MenuBar`.
+/// A File menu with Open and About, which count their choices, and a View
+/// menu with a checkable Sidebar item, drawn by a `MenuBar`.
 #[component]
 fn Bar() -> impl IntoElement {
     let opened = signal(0);
+    let told = signal(0);
     let sidebar = signal(true);
     effect(move || {
         set_application_menu(vec![
             MenuItem::submenu(
                 "File",
-                [MenuItem::new("Open")
-                    .shortcut("mod+o")
-                    .on_select(move || opened.update(|n| *n += 1))],
+                [
+                    MenuItem::new("Open")
+                        .shortcut("mod+o")
+                        .on_select(move || opened.update(|n| *n += 1)),
+                    MenuItem::role(MenuRole::About).on_select(move || told.update(|n| *n += 1)),
+                ],
             ),
             MenuItem::submenu(
                 "View",
@@ -58,6 +63,7 @@ fn Bar() -> impl IntoElement {
     view()
         .child(menu_bar().title_class("px-2"))
         .child(text(move || format!("Opened {}", opened.get())))
+        .child(text(move || format!("Told {}", told.get())))
         .child(text(move || format!("Sidebar {}", sidebar.get())))
 }
 
@@ -88,6 +94,15 @@ fn a_checked_item_chosen_from_the_bar_runs_the_apps_handler() {
     app.press("View").unwrap();
     app.press("Sidebar").unwrap();
     app.wait_for("Sidebar true").unwrap();
+}
+
+#[test]
+fn an_item_with_a_role_runs_the_apps_handler_too() {
+    let mut app = start(Os::Windows);
+    app.wait_for("File").unwrap();
+    app.press("File").unwrap();
+    app.press("About").unwrap();
+    app.wait_for("Told 1").unwrap();
 }
 
 #[test]

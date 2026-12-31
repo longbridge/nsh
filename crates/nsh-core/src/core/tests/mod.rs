@@ -4116,6 +4116,8 @@ mod component_host;
 
 mod host_children;
 
+mod children_order;
+
 mod each_placeholder;
 
 mod canvas_draw;
@@ -5627,6 +5629,7 @@ mod images;
 mod inline_margins;
 mod inputs;
 mod layout;
+mod layout_flex_fraction;
 mod lists;
 mod misc;
 mod overlays;
