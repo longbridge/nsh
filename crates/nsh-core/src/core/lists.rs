@@ -720,6 +720,7 @@ impl<M: TextEngine> Core<M> {
         let mut binds = Vec::new();
         let turn = self.pace.turn;
         let scrolled = list.has_turn_scroll();
+        let rows_may_move = list.dirty;
         let edges = list.update_window_for_turn(&mut binds, turn);
         if !self.pace.in_turn && scrolled && !binds.is_empty() && list.sight_until == turn {
             // Standalone commits without `begin_mount_turn` cover both this
@@ -888,8 +889,9 @@ impl<M: TextEngine> Core<M> {
                 (&mut frame.origin.y, frame.size.height.0)
             };
             let stale = changed || node.relaid || inverted_shifted;
+            let overlaps = |start: f32| start + size > bound_start && start < bound_end;
             if relayout
-                && node.left_behind
+                && (node.left_behind || (rows_may_move && !overlaps(origin.0 - cells_inset.0)))
                 && !stale
                 && !node.spare
                 && slot.index.is_none()
@@ -902,7 +904,7 @@ impl<M: TextEngine> Core<M> {
             // Past the end of the content, a browser still scrolls to it.
             let past_end = start + size > content_len + 1.0;
             if !past_end && (start + size <= window_start || start >= window_end) {
-                if stale || (start + size > bound_start && start < bound_end) {
+                if stale || overlaps(start) {
                     self.set_spare(cell, true);
                 } else {
                     self.set_frame(cell, frame);

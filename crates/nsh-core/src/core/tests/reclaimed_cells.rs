@@ -92,6 +92,22 @@ fn eight_rows(parent: bool, first: f32, at: f32) -> (Core<FakeEngine>, NodeId, V
 }
 
 #[test]
+fn a_row_moves_as_the_window_leaves_it_behind() {
+    let mut c = core();
+    estimated_list(&mut c);
+    let cells = rows(&mut c, 2, 8);
+    c.commit();
+    let last = cells[7];
+    assert_eq!(c.measure(last).unwrap().page.y, px(700.0));
+
+    apply(&mut c, vec![height(2, 200.0), height(cells[0], 140.0)]);
+    let batch = c.commit().unwrap();
+    assert!(!bound_items(&c, 2).contains(&7));
+    assert_eq!(c.measure(last).unwrap().page.y, px(740.0));
+    assert_eq!(frame_of(&batch, last).unwrap().origin.y, px(740.0));
+}
+
+#[test]
 fn a_row_left_below_the_window_moves_with_the_rows_above_it() {
     let (mut c, id, cells) = eight_rows(false, 100.0, 0.0);
     assert!(!bound_items(&c, id).contains(&7));

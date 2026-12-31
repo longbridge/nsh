@@ -244,7 +244,8 @@ origin, while an ordinary one translates by `clamp(offset + value - start, 0, en
   belong to an inverted list whose content length changed (shifting inverted coordinates relative to mounted frames),
   or the items changed, and shows them as it places them; the few untouched cells the window leaves behind while
   scrolling stay shown (skipped by screen readers via `Core::set_left_behind`). While a cell still shows its
-  last row, its frame follows changes in the sizes of earlier rows, so Tab reaches it at its new position.
+  last row, its frame follows changes in the sizes of earlier rows, even in the layout that leaves it behind,
+  so Tab reaches it at its new position.
   Those in the render window, and those past the end of content that got shorter, also move out of the way: even a
   hidden view keeps a browser's scroll range as long as it reaches, and the list would stay scrolled past its rows.
   If a spare cell still shows a previously measured row, the list measures it with the bound rows before
