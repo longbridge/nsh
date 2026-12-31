@@ -8269,11 +8269,13 @@ mod tests {
         }
     }
 
-    /// The fonts of `s` in an app of `app`, by its UTF-16 offsets.
+    /// The fonts of `s` in an app of `app`, by its UTF-16 offsets. The first
+    /// is Segoe UI, as a Windows in Japanese has its own characters in the
+    /// message font.
     fn fonts_in(s: &str, app: &str) -> Vec<Option<String>> {
         let mut t = text(&[(s, plain(20.0))]);
         t.locale = Locale::parse(app);
-        let (_, layout) = layout_of(&engine(), &t, None);
+        let (_, layout) = layout_of(&DWriteTextEngine::new("Segoe UI".into()), &t, None);
         let layout = layout.downcast::<WinLayout>().unwrap();
         (0..s.encode_utf16().count() as u32)
             .map(|at| family_at_utf16(layout, at))
@@ -8298,7 +8300,7 @@ mod tests {
     /// An input falls back to the fonts `Text` does.
     #[test]
     fn an_input_takes_han_characters_in_the_users_language() {
-        let family = resolve_family(None, 400, false);
+        let family = resolve_family(Some("Segoe UI"), 400, false);
         let units: Vec<u16> = "选。还是？直骨".encode_utf16().collect();
         let face_in = |app| {
             let runs = fallback_faces(&units, &family, 400, false, app);
