@@ -166,8 +166,8 @@ fn loaded() -> Registry {
     unsafe { registry(entry) }.expect("the library loads")
 }
 
-fn function(name: &str) -> &'static LibraryFunction {
-    let modules = loaded().module_specs();
+fn function(set: &Registry, name: &str) -> &'static LibraryFunction {
+    let modules = set.module_specs();
     let f = modules[0].functions.iter().find(|f| f.name == name);
     match f.expect("the function").call {
         FunctionCall::Library(f) => f,
@@ -177,12 +177,16 @@ fn function(name: &str) -> &'static LibraryFunction {
 
 /// Calls `name` with `args`, a task polled to its end.
 fn called(name: &str, args: Vec<Node>) -> Result<Node, Thrown> {
+    called_in(&loaded(), name, args)
+}
+
+fn called_in(set: &Registry, name: &str, args: Vec<Node>) -> Result<Node, Thrown> {
     // The app's side reads values the same way through any host.
     let host = LibraryHost {
         args: args.into_iter().map(Rc::new).collect(),
         ..LibraryHost::default()
     };
-    let raw = match function(name).call(&host)? {
+    let raw = match function(set, name).call(&host)? {
         LibraryAnswer::Value(raw) => raw,
         LibraryAnswer::Task(start) => {
             let runtime = tokio::runtime::Builder::new_current_thread().build();
@@ -356,7 +360,7 @@ fn a_task_waits_and_wakes_the_app() {
 #[test]
 fn a_task_the_app_ends_drops_what_it_holds() {
     let host = LibraryHost::default();
-    let Ok(LibraryAnswer::Task(start)) = function("never").call(&host) else {
+    let Ok(LibraryAnswer::Task(start)) = function(&loaded(), "never").call(&host) else {
         panic!("no task")
     };
     let mut future = start();
@@ -404,6 +408,73 @@ fn an_unknown_table_is_refused() {
     let error = |entry: Entry| unsafe { registry(entry) }.unwrap_err();
     assert!(error(later).contains("another version of nsh"));
     assert!(error(none).contains("did not start"));
+}
+
+/// The library kept in `tests/prebuilt/abi-<abi>`, loaded.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn kept(abi: u32) -> Registry {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt as _, process::Command};
+    let archive = format!(
+        "{}/tests/prebuilt/abi-{abi}/library.o.gz",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let dir = std::env::temp_dir().join(format!("nsh-kept-{}-{abi}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (object, library) = (dir.join("library.o"), dir.join("library.dylib"));
+    let unpacked = Command::new("gunzip").args(["-c", &archive]).output();
+    std::fs::write(&object, unpacked.unwrap().stdout).unwrap();
+    let linked = Command::new("xcrun")
+        .args(["clang", "-dynamiclib", "-undefined", "dynamic_lookup"])
+        .args(["--target=arm64-apple-macos13.0", "-o"])
+        .args([&library, &object])
+        .status();
+    assert!(linked.unwrap().success());
+    let path = CString::new(library.as_os_str().as_bytes()).unwrap();
+    // SAFETY: a library of this repository, never unloaded, whose entry is
+    // of this type.
+    let entry: Entry = unsafe {
+        let loaded = libc::dlopen(path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
+        assert!(!loaded.is_null());
+        let entry = libc::dlsym(loaded, c"nsh_nshm_acme-abi".as_ptr());
+        assert!(!entry.is_null());
+        std::mem::transmute::<*mut c_void, Entry>(entry)
+    };
+    std::fs::remove_dir_all(dir).unwrap();
+    // SAFETY: as above.
+    unsafe { registry(entry) }.expect("this nsh reads it")
+}
+
+/// An app uses the libraries its nshm were published with, whatever nsh it
+/// updates to.
+#[test]
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn libraries_of_earlier_releases_still_run() {
+    for abi in OLDEST..=ABI {
+        let set = kept(abi);
+        assert_eq!(set.specifier(), Some("acme-abi"));
+        assert_eq!(
+            set.module_specs()[0].constants[0].value,
+            ConstantValue::Number(3.0)
+        );
+        let entry = |size| fields(vec![("name", string("a")), ("size", size)]);
+        let list = |entry| Node::Array(vec![Rc::new(entry)]);
+        let called = |name, arg| called_in(&set, name, vec![arg]);
+        assert_eq!(
+            called("double", list(entry(Node::Number(2.0)))),
+            Ok(list(entry(Node::Number(4.0))))
+        );
+        assert_eq!(
+            called("next", Node::Bytes(vec![1, 255])),
+            Ok(Node::Bytes(vec![2, 0]))
+        );
+        assert_eq!(called("later", string("a")), Ok(string("later")));
+        let refused = |name, arg| called(name, arg).unwrap_err().message().to_owned();
+        assert_eq!(refused("later", string("")), "nothing to say");
+        assert_eq!(refused("refuse", string("/a")), "too far");
+        assert_eq!(refused("boom", Node::Undefined), "boom");
+        assert!(refused("next", string("a")).contains("expected"));
+        assert!(refused("allowed", Node::Undefined).contains("build the nshm from source"));
+    }
 }
 
 /// What a library cannot carry.
