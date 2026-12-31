@@ -991,8 +991,9 @@ impl<M: TextEngine> Core<M> {
 }
 
 /// Counts a scroll sent to a plain scroll view, kept for its lists' replay
-/// while it has any. One sent before them may still be there after the last
-/// went, and is replayed until the platform reports it: so are those after it.
+/// while it has any. One sent while it had a list may still be there after the
+/// last one went, and is replayed until the platform reports it: so are those
+/// sent after it.
 fn issue(scroll: &mut ScrollState, pending: PendingScroll) {
     scroll.issued = scroll.issued.wrapping_add(1);
     if let Some((n, (x, y))) = scroll.target.as_mut() {
