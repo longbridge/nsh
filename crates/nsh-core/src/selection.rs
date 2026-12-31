@@ -288,6 +288,8 @@ pub struct SelectionModel {
     /// The anchor's and the focus's text up to them, as of the last change:
     /// what tells other text put in their place from text that grew.
     before: [String; 2],
+    /// Whether each end includes a trailing inline view with no copy text.
+    trailing: [bool; 2],
     /// The x (area coordinates) a run of [`Movement::Line`] keeps to.
     goal_x: Option<f32>,
     /// The focus is at the end of a line rather than at the start of the
@@ -675,6 +677,21 @@ impl SelectionModel {
             find(self.keys[0], anchor.text),
             find(self.keys[1], focus.text),
         );
+        let mut shifted = None;
+        for (side, (end, at)) in [(anchor, a), (focus, f)].into_iter().enumerate() {
+            let Some(at) = at.filter(|_| self.trailing[side]) else {
+                continue;
+            };
+            let before = &mut self.before[side];
+            let now = texts.content(at);
+            if now.len() > before.len()
+                && now.ends_with(OBJECT_REPLACEMENT)
+                && !now.starts_with(before.as_str())
+            {
+                before.pop();
+                shifted = Some(end);
+            }
+        }
         if self.all {
             // Its ends move to the texts that come: one of those may go
             // again. With both gone it is another page.
@@ -693,17 +710,16 @@ impl SelectionModel {
         if replaced(a, &self.before[0]) || replaced(f, &self.before[1]) {
             return self.clear();
         }
-        let moved = a != anchor.text || f != focus.text;
-        anchor.text = a;
-        focus.text = f;
+        let moved = a != anchor.text || f != focus.text || shifted.is_some();
+        let remap =
+            |p: TextPosition, i| TextPosition::new(i, p.offset - u32::from(Some(p) == shifted));
+        anchor = remap(anchor, a);
+        focus = remap(focus, f);
         self.anchor = Some(anchor);
         self.focus = Some(focus);
         if let Some((u0, u1)) = self.anchor_unit {
             self.anchor_unit = match (find(self.keys[2], u0.text), find(self.keys[3], u1.text)) {
-                (Some(i), Some(j)) => Some((
-                    TextPosition::new(i, u0.offset),
-                    TextPosition::new(j, u1.offset),
-                )),
+                (Some(i), Some(j)) => Some((remap(u0, i), remap(u1, j))),
                 _ => None,
             };
         }
@@ -734,11 +750,26 @@ impl SelectionModel {
             key(self.anchor_unit.map(|u| u.0)),
             key(self.anchor_unit.map(|u| u.1)),
         ];
-        for (before, end) in self.before.iter_mut().zip([self.anchor, self.focus]) {
+        self.trailing = [false; 2];
+        for (side, end) in [self.anchor, self.focus].into_iter().enumerate() {
+            let before = &mut self.before[side];
             before.clear();
             if let Some(end) = end.filter(|p| p.text < texts.len()) {
                 let content = texts.content(end.text);
                 before.push_str(&content[..byte_offset(content, end.offset)]);
+                if end.text + 1 == texts.len()
+                    && before.len() == content.len()
+                    && content.ends_with(OBJECT_REPLACEMENT)
+                    && let Some(text) = texts.attributed(end.text)
+                    && let Some(last) = text.attachments.last()
+                    && last.index + 1 == end.offset
+                    && text
+                        .copy_texts
+                        .last()
+                        .is_none_or(|copy| copy.index != last.index)
+                {
+                    self.trailing[side] = true;
+                }
             }
         }
     }
@@ -3362,6 +3393,57 @@ mod tests {
         fn offset_at(&self, _: usize, _: Point<Points>) -> u32 {
             0
         }
+    }
+
+    #[test]
+    fn a_selection_survives_an_append_before_a_trailing_inline_view() {
+        for attached in [false, true] {
+            let writing = |s: &str| {
+                let mut text = rich(&[(s, 400, false, None)]);
+                if attached {
+                    text.push_attachment(crate::geometry::size_pt(2.0, 14.0), Default::default());
+                }
+                Rich(vec![(text, None)], 0.0)
+            };
+            let before = writing("The cup is warm.");
+            let after = writing("The cup is warm. Ready.");
+            let start = at(1.0, 5.0);
+            let end = at(1.0, 60.0);
+            for (from, to) in [(end, start), (start, end)] {
+                let mut model = SelectionModel::new();
+                model.press(&before, from, 1, false);
+                model.drag(&before, to);
+                assert_eq!(model.text(&before), "The cup is warm.");
+                let bounds = model.bounds();
+                assert!(!model.texts_changed(&before));
+                assert_eq!(model.bounds(), bounds);
+                model.texts_changed(&after);
+                assert_eq!(
+                    model.text(&after),
+                    "The cup is warm.",
+                    "attached={attached}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_inline_view_with_copy_text_is_part_of_the_selected_words() {
+        let mut text = rich(&[("one ", 400, false, None)]);
+        text.copy_texts
+            .push(crate::AttachmentCopyText::new(4, "two"));
+        text.push_attachment(crate::geometry::size_pt(2.0, 14.0), Default::default());
+        let before = Rich(vec![(text, None)], 0.0);
+        let mut model = SelectionModel::new();
+        model.select_range(&before, pos(0, 0), pos(0, 5));
+        assert_eq!(model.text(&before), "one two");
+        let mut text = rich(&[("one more ", 400, false, None)]);
+        text.copy_texts
+            .push(crate::AttachmentCopyText::new(9, "two"));
+        text.push_attachment(crate::geometry::size_pt(2.0, 14.0), Default::default());
+        let after = Rich(vec![(text, None)], 0.0);
+        model.texts_changed(&after);
+        assert!(model.is_empty());
     }
 
     fn rich(parts: &[(&str, u16, bool, Option<&str>)]) -> AttributedText {
