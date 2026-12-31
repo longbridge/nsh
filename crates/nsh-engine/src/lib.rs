@@ -91,6 +91,7 @@ fn public_api_is_typed() {
 }
 
 use std::{
+    hash::BuildHasher as _,
     io,
     mem::ManuallyDrop,
     rc::Rc,
@@ -148,7 +149,7 @@ pub const COMPILED_VERSIONS: &[&str] = &[
 /// Signed packages, release-key certificates, revocations and trust stores.
 #[cfg(feature = "packages")]
 pub use nsh_package as package;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxBuildHasher, FxHashMap};
 #[cfg(not(target_arch = "wasm32"))]
 pub use storage::{FileStorage, resolve_data_dir, support_dir};
 
@@ -2883,8 +2884,8 @@ const MAX_LIST_ROUNDS: usize = 8;
 /// ([`CirclingLayouts`]).
 const MAX_LEFTOVER_TURNS: u32 = 16;
 
-/// How often a view reports the same frame, past [`MAX_LEFTOVER_TURNS`]
-/// turns that never settled, before it counts as going round in circles.
+/// How often a view reports the same frame, once [`CirclingLayouts`] counts,
+/// before it counts as going round in circles.
 const MAX_SAME_LAYOUTS: u32 = 3;
 
 /// How often letting a view's report go may bring other views back, before
@@ -2892,13 +2893,21 @@ const MAX_SAME_LAYOUTS: u32 = 3;
 /// moves it).
 const MAX_RELEASES: u32 = 8;
 
-/// The frames [`CirclingLayouts`] remembers before it starts over (a view
-/// that grows for good reports a new one each time).
+/// The frames [`CirclingLayouts`] counts before it starts over (a view that
+/// grows for good reports a new one each time), and the views it awaits.
 const MAX_LAYOUTS_HEARD: usize = 16 * 1024;
+
+/// One commit in so many is looked at until a frame comes back: a chain that
+/// does end pays next to nothing. Odd, to meet every round of a long circle.
+const COMMITS_A_LOOK: u32 = 7;
 
 /// A view's report of its frame to its layout listener.
 fn layout_event((id, frame): (NodeId, Bounds<Points>)) -> JsEvent {
     JsEvent::Event(id, EventKind::Layout, EventPayload::Layout(frame))
+}
+
+fn frame_bits(Bounds { origin, size }: Bounds<Points>) -> [u32; 4] {
+    [origin.x, origin.y, size.width, size.height].map(|n| n.0.to_bits())
 }
 
 /// Ends layouts that go round in circles: a layout listener whose change
@@ -2913,8 +2922,19 @@ fn layout_event((id, frame): (NodeId, Bounds<Points>)) -> JsEvent {
 /// listener: its next report is not let go, with a warning. Frames that do
 /// not come back (a size fitted a step a report) are never held: they may
 /// settle.
+///
+/// Until the first frame comes back it keeps a hash of one frame of each view,
+/// in one commit of [`COMMITS_A_LOOK`]: a chain that does end may report
+/// thousands of frames on its way.
 #[derive(Default)]
 struct CirclingLayouts {
+    /// Commits begun.
+    commits: u32,
+    /// The hash of the frame of each view that may come back, and how many
+    /// reports of the view were looked at.
+    awaited: FxHashMap<NodeId, (u32, u32)>,
+    /// One did: from then on every report counts, in `heard`.
+    counting: bool,
     /// How often each view reported a frame (the bits of its numbers).
     heard: FxHashMap<(NodeId, [u32; 4]), u32>,
     /// The reports held, the last one of each view.
@@ -2932,6 +2952,11 @@ impl CirclingLayouts {
     /// Another commit follows. If the last one never settled, something else
     /// goes on: the reports it held go out, once a commit.
     fn begin_commit(&mut self, events: &mut Vec<JsEvent>) {
+        self.commits = self.commits.wrapping_add(1);
+        // An app may make new views for good.
+        if self.awaited.len() > MAX_LAYOUTS_HEARD {
+            self.awaited.clear();
+        }
         if !std::mem::take(&mut self.settled) {
             self.released = None;
             events.extend(self.held.drain(..).map(layout_event));
@@ -2940,12 +2965,19 @@ impl CirclingLayouts {
 
     /// Takes the reports that come back out of those a round made.
     fn sift(&mut self, events: &mut Vec<JsEvent>) {
+        if !self.counting && self.commits % COMMITS_A_LOOK != 1 {
+            return;
+        }
         let (mut any, mut own) = (false, false);
         events.retain(|event| {
             let JsEvent::Event(id, EventKind::Layout, EventPayload::Layout(frame)) = event else {
                 return true;
             };
             let (id, frame) = (*id, *frame);
+            if !self.counting {
+                self.counting = self.came_back(id, frame);
+                return true;
+            }
             self.held.retain(|(held, _)| *held != id);
             if !self.comes_back(id, frame) {
                 return true;
@@ -2978,15 +3010,28 @@ impl CirclingLayouts {
         true
     }
 
+    /// Whether the view is back at the frame awaited of it: its 1st, 2nd, 4th,
+    /// 8th ... report, to get past the length of the circle.
+    fn came_back(&mut self, id: NodeId, frame: Bounds<Points>) -> bool {
+        let hash = FxBuildHasher.hash_one(frame_bits(frame)) as u32;
+        let (awaited, reports) = self.awaited.entry(id).or_default();
+        if *reports > 0 && *awaited == hash {
+            return true;
+        }
+        *reports = reports.wrapping_add(1);
+        if reports.is_power_of_two() {
+            *awaited = hash;
+        }
+        false
+    }
+
     /// Counts a report; whether the view made it more than
     /// [`MAX_SAME_LAYOUTS`] times.
     fn comes_back(&mut self, id: NodeId, frame: Bounds<Points>) -> bool {
         if self.heard.len() == MAX_LAYOUTS_HEARD {
             self.heard.clear();
         }
-        let (origin, size) = (frame.origin, frame.size);
-        let numbers = [origin.x, origin.y, size.width, size.height].map(|n| n.0.to_bits());
-        let times = self.heard.entry((id, numbers)).or_default();
+        let times = self.heard.entry((id, frame_bits(frame))).or_default();
         *times += 1;
         *times > MAX_SAME_LAYOUTS
     }

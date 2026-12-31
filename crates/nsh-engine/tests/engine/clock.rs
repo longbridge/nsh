@@ -791,6 +791,47 @@ fn several_layouts_that_go_round_in_circles_all_stop() {
     assert!(warnings[0].contains("toggling-one") && warnings[1].contains("toggling-two"));
 }
 
+/// A view that shrinks for 360 reports, longer than the turns at once, and
+/// then goes through the same 30 heights over and over, above one that shows
+/// where it is.
+#[component]
+fn Cycling() -> impl IntoElement {
+    let height = signal(400.0f32);
+    let follower = signal(0.0f32);
+    view()
+        .child(
+            view()
+                .test_id("cycling")
+                .h(move || px(height.get()))
+                .on_layout(move |bounds: &Bounds<Points>| {
+                    height.set(if bounds.size.height.0 > 10.5 {
+                        bounds.size.height.0 - 1.0
+                    } else {
+                        39.0
+                    });
+                }),
+        )
+        .child(
+            view()
+                .h(px(60.0))
+                .on_layout(move |bounds: &Bounds<Points>| follower.set(bounds.origin.y.0)),
+        )
+        .child(text(move || follower.get().to_string()))
+}
+
+#[test]
+fn a_layout_that_comes_back_after_many_others_stops_too() {
+    crate::logs::capture();
+    let (engine, rx) = start_root::<Cycling>();
+    advance(&engine, 10_000);
+    let (heard, frame) = text_and_frame(&rx, 60.0);
+    assert_eq!(heard, frame.origin.y.0.to_string());
+    advance(&engine, 1000);
+    assert_eq!(rx.try_iter().count(), 0, "it stopped");
+    let warnings = crate::logs::lines_containing("`cycling`");
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+}
+
 /// A view that toggles its own height in one whose listener places a third
 /// by the height it hears: only the first keeps the layout going.
 #[component]
