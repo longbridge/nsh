@@ -526,7 +526,7 @@ fn a_child_runs_under_the_name_it_was_given() {
 #[test]
 fn vm_shutdown_allows_opted_in_child_to_finish_cleanup() {
     let mut app = App::start(
-        r#"process.spawn("/bin/sh", ["-c", "trap 'echo clean > cleanup; exit 0' TERM; echo $$ > ready.pid; while :; do sleep 0.1; done"], {shutdownGraceMs: 1200});"#,
+        r#"process.spawn("/bin/sh", ["-c", "trap 'for i in 1 2 3; do echo stopping; echo logging >&2; sleep 0.03; done; echo clean > cleanup; exit 0' TERM; echo $$ > ready.pid; while :; do sleep 0.1; done"], {shutdownGraceMs: 1200});"#,
         shell(),
     );
     let pid = pid_in(&app.data.join("ready.pid"));

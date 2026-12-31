@@ -1157,11 +1157,13 @@ mod native {
 
     impl Mailbox {
         /// Queues output, waiting while the VM already holds [`QUEUE_BYTES`].
-        fn output(&self, stderr: bool, chunk: String) -> bool {
+        fn output(&self, stderr: bool, chunk: String) {
             let len = chunk.len();
             loop {
                 if self.stopped.load(Ordering::Acquire) {
-                    return false;
+                    // Keep both pipes open until the supervisor stops the readers.
+                    // A TERM handler may log before it finishes cleanup.
+                    return;
                 }
                 if self.queued.fetch_add(len, Ordering::AcqRel) + len <= QUEUE_BYTES {
                     break;
@@ -1171,9 +1173,7 @@ mod native {
             }
             if self.tx.send(Event::Output(stderr, chunk)).is_err() {
                 self.queued.fetch_sub(len, Ordering::AcqRel);
-                return false;
             }
-            true
         }
 
         fn exit(&self, code: Option<i32>, signal: Option<i32>, error: Option<JsError>) {
@@ -1251,12 +1251,15 @@ mod native {
             match pipe.read(&mut buffer) {
                 Ok(0) => break,
                 Ok(n) => {
+                    if mailbox.stopped.load(Ordering::Acquire) {
+                        continue;
+                    }
                     pending.extend_from_slice(&buffer[..n]);
                     loop {
                         match std::str::from_utf8(&pending) {
                             Ok(s) => {
-                                if !s.is_empty() && !mailbox.output(stderr, s.to_owned()) {
-                                    return;
+                                if !s.is_empty() {
+                                    mailbox.output(stderr, s.to_owned());
                                 }
                                 pending.clear();
                                 break;
@@ -1265,16 +1268,12 @@ mod native {
                                 let valid = e.valid_up_to();
                                 if valid != 0 {
                                     let s = String::from_utf8_lossy(&pending[..valid]).into_owned();
-                                    if !mailbox.output(stderr, s) {
-                                        return;
-                                    }
+                                    mailbox.output(stderr, s);
                                     pending.drain(..valid);
                                 }
                                 if let Some(n) = e.error_len() {
                                     pending.drain(..n);
-                                    if !mailbox.output(stderr, "\u{fffd}".into()) {
-                                        return;
-                                    }
+                                    mailbox.output(stderr, "\u{fffd}".into());
                                 } else {
                                     break;
                                 }
