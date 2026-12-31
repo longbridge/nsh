@@ -1690,13 +1690,30 @@ The release builds them with thin LTO over 16 codegen units (`CARGO_PROFILE_RELE
 the profile's fat LTO over one, which linked each executable single-threaded for up to 25 minutes; `web` and Android's release library, whose link kit needs the one object it leaves
 (`cargo_lib_with_kit`), keep fat LTO.
 `xtask dist` strips the executables it copies (`copy_executable`: about a sixth of each), after the build rather
-than with the profile's `strip`, so the release builds a checkout keeps for profiling stay as they are. Asset
+than with the profile's `strip`, so the release builds a checkout keeps for profiling stay as they are.
+
+Each platform is built in parts, on machines of their own, as its executables are linked one after the other:
+`cargo xtask dist --part <part>` (repeatable) builds only the CLI (`cli`), this system's host and runner (`desktop`),
+`gpui`, `tui`, `ios`, `ios-embed`, `web` or `android` into `dist/nsh`. No file is in two parts, so the workflow's
+`package` job joins the parts' trees and packs them as it does a whole distribution. A part named on a machine that
+cannot build it fails, where a plain `cargo xtask dist` leaves it out.
+
+Asset
 names carry no version, so `releases/latest/download/<asset>` always resolves; the installers and package managers
 rely on that. To release, set `version` in the root `Cargo.toml` and commit both lock files refreshed (`Cargo.lock`,
 `crates/gpui/Cargo.lock`: the release builds `--locked`), push the tag `v<version>` (a tag that does not match fails
 the run) and publish the draft release the run creates once every platform has built. Running the workflow by hand
 without a tag builds the archives only (the run's artifacts): a dry run before tagging, and how to check a change to
-the workflow or to how xtask builds the distribution (`dist.rs`, `android.rs`, `ios.rs`, `cargo.rs`).
+the workflow or to how xtask builds the distribution (`dist.rs`, `android.rs`, `ios.rs`, `cargo.rs`), from any branch
+or commit of this repository:
+
+```sh
+gh workflow run nsh.yml -R native-shell/publisher -f ref=<branch>
+```
+
+The nightly rehearses the steps only a stable release has too: the release notes, the web player and the crates'
+packages. Look at the last nightly before tagging; pull requests check the release runners' `link-gates` build
+(`rust-app.yml` for the desktops, `ios.yml` for iOS).
 
 At 18:30 UTC (except Wednesday release day in Singapore) the same workflow builds the latest `main` and publishes it as the release `nightly`, a
 prerelease never marked latest, so `releases/latest` and the package managers keep the stable release. A night
