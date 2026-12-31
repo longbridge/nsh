@@ -230,22 +230,20 @@ pub(crate) fn in_sight(view: &NshView) -> bool {
 
 /// If `view` may show, returns the tightest `(width, height)` in points
 /// among its clipping ancestors and the window (or `(f32::INFINITY,
-/// f32::INFINITY)` when unclipped).
-fn sight_bounds(view: &NshView) -> Option<(f32, f32)> {
+/// f32::INFINITY)` when unclipped), and whether one of them cuts it.
+fn sight_bounds(view: &NshView) -> Option<((f32, f32), bool)> {
     walk_sight::<true>(view)
 }
 
 /// [`sight_bounds`] with `BOUNDS`; without, only whether `view` may show.
-/// Where a clipping ancestor cuts `view`, the bounds are at most
-/// [`MAX_CUT_SIDE`]: a larger texture would cost more than its tiles in
-/// sight, on each frame that shows it.
-fn walk_sight<const BOUNDS: bool>(view: &NshView) -> Option<(f32, f32)> {
+fn walk_sight<const BOUNDS: bool>(view: &NshView) -> Option<((f32, f32), bool)> {
     let mut b = graphene::Rect::new(0.0, 0.0, view.width() as f32, view.height() as f32);
     let mut at: gtk::Widget = view.clone().upcast();
     let mut clip = (f32::INFINITY, f32::INFINITY);
+    let mut cut = false;
     while let Some(ancestor) = at.parent() {
         let Some(m) = at.compute_transform(&ancestor) else {
-            return Some(clip);
+            return Some((clip, cut));
         };
         b = m.transform_bounds(&b);
         let below = std::mem::replace(&mut at, ancestor);
@@ -273,7 +271,7 @@ fn walk_sight<const BOUNDS: bool>(view: &NshView) -> Option<(f32, f32)> {
         if b.x() >= w || b.y() >= h || b.x() + b.width() <= 0.0 || b.y() + b.height() <= 0.0 {
             // Asked only here: this runs for each canvas on every draw.
             if root && crate::popup::any_open() && crate::popup::shows(&below) {
-                return Some(clip);
+                return Some((clip, cut));
             }
             return None;
         }
@@ -283,16 +281,13 @@ fn walk_sight<const BOUNDS: bool>(view: &NshView) -> Option<(f32, f32)> {
         {
             clip.0 = clip.0.min(w);
             clip.1 = clip.1.min(h);
-            if b.x() < -0.5
+            cut |= b.x() < -0.5
                 || b.y() < -0.5
                 || b.x() + b.width() > w + 0.5
-                || b.y() + b.height() > h + 0.5
-            {
-                clip = (clip.0.min(MAX_CUT_SIDE), clip.1.min(MAX_CUT_SIDE));
-            }
+                || b.y() + b.height() > h + 0.5;
         }
     }
-    Some(clip)
+    Some((clip, cut))
 }
 
 /// The side of a canvas' tiles, in pixels.
@@ -303,8 +298,9 @@ const TILE: i32 = 256;
 /// only what is on screen.
 const MAX_SINGLE_SIDE: i32 = 4096;
 
-/// The same for a canvas partly out of sight, in points.
-const MAX_CUT_SIDE: f32 = 400.0;
+/// The same for a canvas partly out of sight: a larger texture would cost
+/// more than its tiles in sight, on each frame that shows it.
+const MAX_CUT_SIDE: i32 = 400;
 
 /// The side of the cells, in view points, a partial redraw is tracked in:
 /// separate changes redraw their own cells, not the box around them all.
@@ -694,20 +690,22 @@ impl RasterTarget {
 }
 
 /// The largest single-texture size `(max_w, max_h)` in pixels allowed for a
-/// static canvas under `clip` (the tightest clipping ancestor or window size
-/// in points): capped to what can fit on screen and to [`MAX_SINGLE_SIDE`].
-fn single_limit(clip: Option<(f32, f32)>, scale: f64) -> (i32, i32) {
+/// static canvas, given its [`sight_bounds`] in points: capped to what can
+/// fit on screen and to [`MAX_SINGLE_SIDE`], or [`MAX_CUT_SIDE`] while it is
+/// partly out of sight.
+fn single_limit(sight: Option<((f32, f32), bool)>, scale: f64) -> (i32, i32) {
+    let Some(((w, h), cut)) = sight else {
+        return (MAX_SINGLE_SIDE, MAX_SINGLE_SIDE);
+    };
+    let most = if cut { MAX_CUT_SIDE } else { MAX_SINGLE_SIDE };
     let cap = |pt: f32| {
         if pt.is_finite() {
-            ((pt as f64 * scale).ceil() as i32).clamp(0, MAX_SINGLE_SIDE)
+            ((pt as f64 * scale).ceil() as i32).clamp(0, most)
         } else {
-            MAX_SINGLE_SIDE
+            most
         }
     };
-    match clip {
-        Some((w, h)) => (cap(w), cap(h)),
-        None => (MAX_SINGLE_SIDE, MAX_SINGLE_SIDE),
-    }
+    (cap(w), cap(h))
 }
 
 /// Appends `raster`'s tiles at the size it was drawn at.
