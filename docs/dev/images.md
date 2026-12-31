@@ -88,7 +88,7 @@
   decode, a baked effect) as an entry of its own. A view holds a `Lease` on what it shows: leased entries are never
   evicted; the others go oldest first, across all the budget's caches, whenever it is over its limit (so images that
   scrolled away go before anything on screen), and an entry larger than the whole budget goes with its last lease.
-  On macOS the entries nothing shows also rest 5 seconds after a window closes (`image::window_closed`, `Budget::rest`):
+  On macOS the entries only a closed window showed (`Lease::shown_in`) also rest 5 seconds after it closes (`Budget::rest`):
   their surfaces become volatile (a picture kept as a `CGImage` stays as it is), which takes them out of the app's footprint, and showing one again keeps it without a
   decode unless the system took it back under memory pressure (`MemoryCache::rest_with`). They still count in the budget.
   L5: a backend's GPU copy lives as long as its entry (`MemoryCache::with_on_evict` for one that must release it

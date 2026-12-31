@@ -11,16 +11,17 @@
 //! An entry larger than the whole budget is still shown while leased, and
 //! goes the moment its last lease does.
 //!
-//! Entries not in use can also rest ([`Budget::rest`]): they stay, and a
-//! cache that knows how ([`MemoryCache::rest_with`]) lets the system take
-//! their memory back when it runs short.
+//! Entries not in use that only closed windows showed can also rest
+//! ([`Budget::rest`]): they stay, and a cache that knows how
+//! ([`MemoryCache::rest_with`]) lets the system take their memory back when
+//! it runs short.
 //!
 //! Entries are evicted on the thread that pushed the budget over its limit;
 //! a cache that must release its values somewhere else (a GPU texture on
 //! the render thread) does it from its `on_evict` hook.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     hash::Hash,
     sync::{
         Arc, LazyLock, Mutex, OnceLock, Weak,
@@ -42,6 +43,8 @@ pub struct Budget {
     caches: Mutex<Vec<Weak<dyn Evict>>>,
     /// Bytes evicted since the allocator last gave memory back.
     evicted: AtomicUsize,
+    /// The windows closed so far ([`Budget::window_closed`]).
+    closed: Mutex<HashSet<isize>>,
 }
 
 /// Evicted bytes after which the allocator gives freed memory back
@@ -158,6 +161,7 @@ impl Budget {
             clock: AtomicU64::new(0),
             caches: Mutex::default(),
             evicted: AtomicUsize::new(0),
+            closed: Mutex::default(),
         })
     }
 
@@ -186,14 +190,26 @@ impl Budget {
         give_back();
     }
 
-    /// Rests every entry not in use, in the caches that can
-    /// ([`MemoryCache::rest_with`]). A cache is locked for one entry at a
-    /// time, so a thread that shows an image meanwhile hardly waits.
+    /// Notes that `window` ([`Lease::shown_in`]) closed: what only it showed
+    /// goes with the next [`Budget::rest`]. The id is not used again.
+    #[doc(hidden)]
+    pub fn window_closed(&self, window: isize) {
+        self.closed().insert(window);
+    }
+
+    /// Rests the entries not in use that only windows closed since showed,
+    /// in the caches that can ([`MemoryCache::rest_with`]). A cache is locked
+    /// for one entry at a time, so a thread that shows an image meanwhile
+    /// hardly waits.
     #[doc(hidden)]
     pub fn rest(&self) {
         for cache in self.caches() {
             cache.rest();
         }
+    }
+
+    fn closed(&self) -> std::sync::MutexGuard<'_, HashSet<isize>> {
+        self.closed.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn tick(&self) -> u64 {
@@ -244,7 +260,7 @@ trait Evict: Send + Sync {
     fn evict_oldest(&self) -> bool;
     /// Evicts every entry not in use.
     fn clear(&self);
-    /// Rests every entry not in use.
+    /// Rests the entries not in use that only closed windows showed.
     fn rest(&self);
 }
 
@@ -282,6 +298,17 @@ enum Contents {
     Lost,
 }
 
+/// The windows that showed an entry.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Shown {
+    /// None that said so (one prefetched).
+    Nowhere,
+    /// Only this one, and closed ones.
+    In(isize),
+    /// Several that were open at once.
+    Several,
+}
+
 struct Inner<K, V> {
     budget: Arc<Budget>,
     state: Mutex<State<K, V>>,
@@ -304,6 +331,7 @@ struct Entry<V> {
     /// When it was last used (its place in `unused` while not in use).
     stamp: u64,
     contents: Contents,
+    shown: Shown,
 }
 
 impl<K, V> MemoryCache<K, V>
@@ -407,6 +435,7 @@ where
                 Some(old) => old.leases,
                 None => 0,
             };
+            let shown = old.as_ref().map_or(Shown::Nowhere, |old| old.shown);
             state.entries.insert(
                 key.clone(),
                 Entry {
@@ -416,6 +445,7 @@ where
                     transient,
                     stamp,
                     contents: Contents::Kept,
+                    shown,
                 },
             );
             old
@@ -627,6 +657,8 @@ impl<K: Hash + Eq + Clone + Send, V: Send> Evict for Inner<K, V> {
             last = *stamp;
             if let Some(entry) = entries.get_mut(key)
                 && entry.contents == Contents::Kept
+                && let Shown::In(window) = entry.shown
+                && self.budget.closed().contains(&window)
                 && rest(&entry.value)
             {
                 entry.contents = Contents::Resting;
@@ -661,6 +693,16 @@ impl Lease {
     pub fn none() -> Self {
         Lease(None)
     }
+
+    /// Notes that the window `window` shows the entry: an entry only closed
+    /// windows showed may rest ([`Budget::rest`]), one another window showed
+    /// stays as it is.
+    #[doc(hidden)]
+    pub fn shown_in(&self, window: isize) {
+        if let Some(held) = &self.0 {
+            held.shown_in(window);
+        }
+    }
 }
 
 impl Clone for Lease {
@@ -690,6 +732,7 @@ impl std::fmt::Debug for Lease {
 trait Release: Send + Sync {
     fn release(self: Box<Self>);
     fn again(&self) -> Box<dyn Release>;
+    fn shown_in(&self, window: isize);
 }
 
 struct Held<K, V> {
@@ -704,6 +747,20 @@ where
 {
     fn release(self: Box<Self>) {
         self.inner.release(&self.key);
+    }
+
+    fn shown_in(&self, window: isize) {
+        let mut state = self.inner.state();
+        let Some(entry) = state.entries.get_mut(&self.key) else {
+            return;
+        };
+        entry.shown = match entry.shown {
+            Shown::In(old) if old != window && !self.inner.budget.closed().contains(&old) => {
+                Shown::Several
+            }
+            Shown::Several => Shown::Several,
+            _ => Shown::In(window),
+        };
     }
 
     fn again(&self) -> Box<dyn Release> {
@@ -782,7 +839,7 @@ mod tests {
     }
 
     #[test]
-    fn unused_entries_rest_until_they_are_used() {
+    fn entries_only_closed_windows_showed_rest_until_they_are_used() {
         use std::sync::atomic::AtomicU8;
 
         const KEPT: u8 = 0;
@@ -803,17 +860,38 @@ mod tests {
         let plain = MemoryCache::new(&budget);
         drop(plain.insert("plain", 1, MB));
         let (shown, away, taken) = (Value::default(), Value::default(), Value::default());
-        let lease = cache.insert("shown", shown.clone(), MB);
-        drop(cache.insert("away", away.clone(), MB));
-        drop(cache.insert("taken", taken.clone(), MB));
+        let (main, viewer, again) = (1, 2, 3);
+        let show = |key: &'static str, value: &Value, windows: &[isize]| {
+            let lease = cache.insert(key, value.clone(), MB);
+            windows.iter().for_each(|w| lease.shown_in(*w));
+            lease
+        };
+        let lease = show("shown", &shown, &[viewer]);
+        drop(show("away", &away, &[viewer]));
+        drop(show("taken", &taken, &[viewer]));
+        // Another window showed these too, or alone, or nothing did.
+        let others = [Value::default(), Value::default(), Value::default()];
+        drop(show("both", &others[0], &[viewer, main]));
+        drop(show("main", &others[1], &[main]));
+        drop(show("prefetched", &others[2], &[]));
         budget.rest();
+        assert_eq!(state(&away), KEPT, "no window closed");
+        budget.window_closed(viewer);
+        budget.rest();
+        assert_eq!(others.each_ref().map(state), [KEPT; 3]);
         assert_eq!([&shown, &away, &taken].map(state), [KEPT, RESTING, RESTING]);
-        assert_eq!(budget.used(), 4 * MB, "a resting entry still counts");
+        assert_eq!(budget.used(), 7 * MB, "a resting entry still counts");
         assert!(plain.get(&"plain").is_some());
 
-        // Used again, it is kept, and rests again only when asked.
-        drop(cache.get(&"away").unwrap());
+        // Used again, it is kept, until the window that shows it now closes.
+        let (_, used) = cache.get(&"away").unwrap();
+        used.shown_in(again);
+        drop(used);
+        budget.rest();
         assert_eq!(state(&away), KEPT);
+        budget.window_closed(again);
+        budget.rest();
+        assert_eq!(state(&away), RESTING);
 
         // The system took this one back: it is not handed out, however often
         // it is asked for, and the next decode replaces it.
@@ -822,7 +900,7 @@ mod tests {
         assert!(cache.get(&"taken").is_none());
         drop(cache.insert("taken", Value::default(), MB));
         assert!(cache.get(&"taken").is_some());
-        assert_eq!(budget.used(), 4 * MB);
+        assert_eq!(budget.used(), 7 * MB);
         drop(lease);
         budget.clear();
         assert_eq!(budget.used(), 0);

@@ -1117,6 +1117,15 @@ impl DisplayLease {
         Self::None
     }
 
+    /// Notes the window that shows it ([`window_closed`]).
+    fn shown_by(&self, view: &NshView) {
+        if let Self::Static { _lease } = self
+            && let Some(window) = view.ns().window()
+        {
+            _lease.shown_in(window.windowNumber());
+        }
+    }
+
     fn from_lease(lease: Lease) -> Self {
         Self::Static { _lease: lease }
     }
@@ -1202,7 +1211,7 @@ fn variants() -> &'static MemoryCache<VariantKey, Picture> {
     &VARIANTS
 }
 
-/// How long after a window closed the images nothing shows rest: a window
+/// How long after a window closed the images only it showed rest: a window
 /// opened again at once finds them as they were, and the window server has
 /// let go of the closed one's.
 const REST_AFTER: Duration = Duration::from_secs(5);
@@ -1211,12 +1220,14 @@ const REST_AFTER: Duration = Duration::from_secs(5);
 /// time, again when another window closed meanwhile.
 static CLOSED: AtomicUsize = AtomicUsize::new(0);
 
-/// A window closed while the app goes on: the decoded images nothing shows
+/// `window` closed while the app goes on: the decoded images only it showed
 /// rest ([`Picture::rest`]) in [`REST_AFTER`], off the main thread. They stay
-/// in the budget and show again without a decode, but no longer count as the
-/// app's memory, which would otherwise keep a photo viewer's pictures (up to
-/// the whole budget) for as long as another window shows.
-pub(crate) fn window_closed() {
+/// in the budget and show again without a decode unless the system took them
+/// back, but no longer count as the app's memory, which would otherwise keep
+/// a photo viewer's pictures (up to the whole budget) for as long as another
+/// window shows.
+pub(crate) fn window_closed(window: isize) {
+    nsh_core::image::budget().window_closed(window);
     closed(&CLOSED, rest_after);
 }
 
@@ -2325,6 +2336,7 @@ fn start(surface: &Rc<Surface>, view: &NshView) {
                         return;
                     };
                     image.placeholder_lease = lease;
+                    image.placeholder_lease.shown_by(&view);
                     image.placeholder_load = None;
                     let natural = natural(picture.natural, image.options.placeholder.as_ref());
                     s.decor_mut().set_image(Some((&picture, natural)), 0.0);
@@ -2485,6 +2497,7 @@ fn resized(surface: &Surface, view: &NshView) {
             let natural = natural(picture.natural, image.source.as_ref());
             image.image = Some(picture.clone());
             image.lease = lease;
+            image.lease.shown_by(&view);
             quiet(|| s.decor_mut().set_image(Some((&picture, natural)), 0.0));
         }
         view.changed();
@@ -2589,6 +2602,7 @@ fn refreshed(view: &NshView, generation: u64, (picture, lease): (Picture, Displa
         image.refresh = None;
         image.image = Some(picture.clone());
         image.lease = lease;
+        image.lease.shown_by(view);
         let natural = natural(picture.natural, image.source.as_ref());
         quiet(|| s.decor_mut().set_image(Some((&picture, natural)), 0.0));
     }
@@ -2616,6 +2630,7 @@ fn loaded(
             Ok((picture, lease)) => {
                 image.image = Some(picture.clone());
                 image.lease = lease.clone();
+                image.lease.shown_by(view);
                 // The image shows: the placeholder is no longer needed.
                 image.placeholder_lease = DisplayLease::none();
                 image.placeholder_load = None;
@@ -4212,6 +4227,8 @@ mod tests {
         };
 
         let (picture, lease) = get(&cache);
+        lease.shown_in(1);
+        budget.window_closed(1);
         assert!(picture.is_surface());
         // The same surface, watched past the cache.
         let watched = Picture::still(picture.frames[0].clone(), picture.natural);
