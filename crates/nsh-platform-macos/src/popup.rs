@@ -1015,6 +1015,10 @@ fn move_focus(owner: &NSWindow, into: &NSWindow) {
 pub(crate) fn focus_enters(window: &NSWindow) {
     if any_open() && !refocusing() {
         move_focus(&key_window(window.retain()), window);
+        // The key notification can reach the panel before this press.
+        if panel_is_key(window) {
+            window.makeKeyWindow();
+        }
     }
 }
 
