@@ -27,11 +27,11 @@
 //! drag, when the drag starts or when it comes into the tree during it (a
 //! list's new rows): a Rust function at once, the app's JS function in the
 //! next JS turn ([`Action::DropAnswer`]); until it answers it takes
-//! nothing. That answer is a snapshot for the drag. On each move and
-//! each tick when the tree may have changed, the core checks
-//! whether the destination still listens to `onDrop`, is enabled, is in the drag's root
-//! view, where it is and whether the views around it clip it under the
-//! pointer ([`Core::shows_at`]). So a destination that moved, scrolled or
+//! nothing. The drag remembers the hit boxes of enabled destinations
+//! that take it until the geometry or the answers change. Each move
+//! tests the boxes again. For a box under the pointer the core checks
+//! its root view and what clips it there ([`Core::shows_at`]).
+//! So a destination that moved, scrolled or
 //! went away is never hit at a stale place, one partly clipped takes a drag
 //! only where it shows, and the release drops on what is under the pointer
 //! then. The innermost destination under the pointer that
@@ -166,13 +166,10 @@ struct Destination {
     /// The hit box in the root view and its scale back to local points.
     shown: Bounds<Points>,
     scale: f32,
-    /// The size it is laid out at.
-    size: Size<Points>,
 }
 
 impl Destination {
-    /// Where `at`, in its root view, is in it: in its own points, as
-    /// `size`.
+    /// Where `at`, in its root view, is in it, in its own points.
     fn position(&self, at: Point<Points>) -> Point<Points> {
         in_own_points(at, &self.shown, self.scale)
     }
@@ -211,6 +208,9 @@ struct Drag {
     over: Option<(NodeId, Point<Points>)>,
     /// Geometry last hit-tested at `pointer`, before changing drag flags.
     resolved_at: (u64, u64),
+    /// Boxes accepting the drag at `resolved_at`. Moving the pointer alone
+    /// only tests them again, even if it crosses into another destination.
+    destinations: std::cell::Cell<Vec<Destination>>,
     /// Each destination asked: the number of the asking, and whether it
     /// takes the value (`None`: its JS function has not answered yet).
     answers: FxHashMap<NodeId, (u32, Option<bool>)>,
@@ -349,6 +349,7 @@ impl<M: TextEngine> Core<M> {
             pointer: at,
             over: None,
             resolved_at: (0, 0),
+            destinations: Default::default(),
             answers: FxHashMap::default(),
             asked: 0,
             scrollers: Vec::new(),
@@ -460,15 +461,25 @@ impl<M: TextEngine> Core<M> {
         let drag = self.drag.active.as_deref()?;
         let (at, root) = (drag.pointer, drag.root);
         let area = |b: &Bounds<Points>| b.size.width.0 * b.size.height.0;
-        let mut best: Option<(NodeId, Destination)> = None;
-        let mut origins = DragOrigins::default();
-        for (&id, &(_, takes)) in &drag.answers {
-            if takes != Some(true) {
+        let resolved_at = self.drag_geometry_epoch();
+        let mut destinations = drag.destinations.take();
+        if drag.resolved_at != resolved_at {
+            destinations.clear();
+            let mut origins = DragOrigins::default();
+            for (&id, &(_, takes)) in &drag.answers {
+                if takes == Some(true)
+                    && let Some(on) = self.destination(id, &mut origins)
+                {
+                    destinations.push(on);
+                }
+            }
+        }
+        let mut best: Option<(NodeId, &Destination)> = None;
+        for on in &destinations {
+            if !on.shown.contains(&at) || self.root_view_of(on.key) != root {
                 continue;
             }
-            let Some(on) = self.drop_hit(id, root, at, &mut origins) else {
-                continue;
-            };
+            let id = self.nodes[on.key as usize].id;
             let wins = match &best {
                 // The innermost wins: one inside the best so far, else the
                 // best so far when this one is around it.
@@ -483,8 +494,9 @@ impl<M: TextEngine> Core<M> {
                 best = Some((id, on));
             }
         }
-        let now = best.map(|(id, on)| (id, on.position(at), on.size));
-        let resolved_at = self.drag_geometry_epoch();
+        let now =
+            best.map(|(id, on)| (id, on.position(at), self.nodes[on.key as usize].frame.size));
+        drag.destinations.set(destinations);
         let value = drag.value.clone();
         let before = drag.over;
         if now.map(|n| n.0) != before.map(|b| b.0) {
@@ -519,26 +531,15 @@ impl<M: TextEngine> Core<M> {
         now
     }
 
-    /// Test the box before walking to the root or checking clips.
-    fn drop_hit(
-        &self,
-        id: NodeId,
-        root: Key,
-        at: Point<Points>,
-        origins: &mut DragOrigins,
-    ) -> Option<Destination> {
+    /// Root and clip checks can wait until the pointer is inside this box.
+    fn destination(&self, id: NodeId, origins: &mut DragOrigins) -> Option<Destination> {
         let key = self.enabled_view(id)?;
         let node = &self.nodes[key as usize];
         if !node.events.contains(EventKind::Drop) {
             return None;
         }
         let (shown, scale) = self.drag_bounds(key, origins)?;
-        (shown.contains(&at) && self.root_view_of(key) == root).then_some(Destination {
-            key,
-            shown,
-            scale,
-            size: node.frame.size,
-        })
+        Some(Destination { key, shown, scale })
     }
 
     /// Asks destination `id` whether it takes the drag's value, once per
@@ -585,6 +586,7 @@ impl<M: TextEngine> Core<M> {
         };
         if let Some(drag) = self.drag.active.as_mut() {
             drag.answers.insert(id, (ask, answer));
+            drag.resolved_at = (0, 0);
         }
     }
 
@@ -602,6 +604,8 @@ impl<M: TextEngine> Core<M> {
             Some(answer) if answer.0 == ask => answer.1 = Some(takes),
             _ => return,
         }
+        // An asynchronous answer can change eligibility without a layout.
+        drag.resolved_at = (0, 0);
         self.resolve_drag();
     }
 
@@ -919,6 +923,7 @@ impl<M: TextEngine> Core<M> {
             self.drag.targets.remove(&id);
             if let Some(drag) = self.drag.active.as_mut() {
                 drag.answers.remove(&id);
+                drag.resolved_at = (0, 0);
             }
         }
         if self.drag.active.is_some() {
@@ -945,6 +950,7 @@ impl<M: TextEngine> Core<M> {
             self.end_drag();
         } else if target {
             drag.answers.remove(&id);
+            drag.resolved_at = (0, 0);
             if drag.over.is_some_and(|(o, _)| o == id) {
                 drag.over = None;
             }

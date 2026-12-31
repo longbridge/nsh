@@ -74,7 +74,9 @@ holding a JS function (`HostInput::callback`) asked once per drag with `Callback
 source is its JSON (`HostInput::json`), carried in `EventPayload::Drag`. `dragPreview` is an overlay the core makes
 inside the source, as for `tooltip`, hidden until the drag (`OverlayProp::DragPreview`, which Rust's `drag_preview`
 sets on its own overlay). Each move tests destinations against the last layout. Each ~16 ms tick steps the scroll
-view or list near whose edge the pointer is and repeats the hit test if the tree may have changed. Both skip what
+view or list near whose edge the pointer is and repeats the hit test if the tree may have changed. The drag keeps
+the accepting destinations' boxes until the geometry or the answers change. Moving `data-drag-over` between rows
+keeps the boxes unless a style reacts to it. Hit testing and auto-scroll both skip what
 the views around the pointer clip (`Core::shows_at`). The hit box and scroll edges (`Core::drag_bounds`) follow
 scroll zoom, translations and sticky pinning. Siblings share their parent's origin during a scan. `onDragOver`
 and `onDrop` measure from the hit box's top left corner in the destination's unzoomed points. When the core cannot

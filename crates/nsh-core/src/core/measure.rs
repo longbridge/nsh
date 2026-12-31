@@ -306,6 +306,12 @@ impl Nodes {
         self.epoch += 1;
     }
 
+    /// Projecting data alone (e.g. moving `data-drag-over` between rows)
+    /// moves no view. Any restyle that follows still goes through DerefMut.
+    pub(super) fn set_data(&mut self, key: Key, data: Box<[&'static str]>) {
+        self.slab[key as usize].set_rare(data, |r| &mut r.data);
+    }
+
     /// What overlay `key` goes by, to change it: no page origin depends on
     /// it, so those remembered stay.
     pub(super) fn overlay_mut(&mut self, key: Key) -> Option<&mut super::overlay::OverlayState> {

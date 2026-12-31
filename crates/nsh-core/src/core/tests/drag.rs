@@ -313,6 +313,57 @@ fn a_destination_released_mid_drag_is_not_dropped_on() {
 }
 
 #[test]
+fn a_rebound_row_ignores_its_old_can_drop_answer() {
+    use std::cell::RefCell;
+
+    use EventKind::*;
+
+    use crate::element::{Callback, CallbackHandle, JsCall};
+
+    // Keep both JS calls pending while their answers reach the core.
+    struct Pending(RefCell<Vec<JsCall>>);
+    impl CallbackHandle for Pending {
+        fn call_now(&self, _: JsCall) {
+            unreachable!()
+        }
+
+        fn post(&self, call: JsCall) {
+            self.0.borrow_mut().push(call);
+        }
+    }
+
+    let calls = Rc::new(Pending(RefCell::default()));
+    let mut c = core();
+    add(&mut c, 2, Tag::View, ROOT_ID, &at(0.0, 0.0, 40.0, 40.0));
+    add(&mut c, 4, Tag::View, ROOT_ID, &at(0.0, 40.0, 40.0, 40.0));
+    let mut ops = listen(4, &DESTINATION);
+    ops.push(Op::SetProp {
+        id: 4,
+        prop: Prop::CanDrop(Some(CanDrop::js(Callback::from_handle(calls.clone())))),
+    });
+    apply(&mut c, ops);
+    hold(&mut c, 2, (20.0, 10.0));
+    let session = c.drag.session().unwrap();
+    send(&mut c, TouchPhase::Move, PointerType::Mouse, 60.0);
+    assert!(drag_events(&mut c).is_empty());
+
+    // The same view shows a different row without moving.
+    c.drag_cell_rebound(c.key(4).unwrap());
+    c.drag_tick(session);
+    let pending = calls.0.take();
+    assert_eq!(pending.len(), 2);
+    c.drop_answered(session, 4, 1, true);
+    assert!(drag_events(&mut c).is_empty());
+    c.drop_answered(session, 4, 2, true);
+    assert_eq!(
+        drag_events(&mut c),
+        [(4, DragEnter, 0.0), (4, DragOver, 20.0)]
+    );
+    send(&mut c, TouchPhase::End, PointerType::Mouse, 60.0);
+    assert_eq!(drag_events(&mut c), [(4, Drop, 20.0)]);
+}
+
+#[test]
 fn the_source_released_mid_drag_ends_it() {
     let mut c = board();
     use PointerType::Mouse;
@@ -1355,6 +1406,28 @@ fn a_held_drag_notices_a_frame_change_without_a_page_measurement() {
 }
 
 #[test]
+fn a_held_drag_follows_a_translation_from_its_own_drag_over_style() {
+    let mut c = zoomed(2.0);
+    let session = c.drag.session().unwrap();
+    apply(
+        &mut c,
+        vec![class_op(6, "data-drag-over:translate-y-[5px]")],
+    );
+    c.commit();
+    assert_eq!(over(&mut c, 2, 80.0, 80.0), Some((6, 20.0, 10.0)));
+
+    // Moving the flag restyles 6 without a scroll, a new frame or a move.
+    c.drag_tick(session);
+    assert_eq!(drag_events(&mut c), [(6, EventKind::DragOver, 5.0)]);
+    c.drag_tick(session);
+    assert!(drag_events(&mut c).is_empty());
+    let drop = hears(&mut c, TouchPhase::End, 80.0, 80.0);
+    assert_eq!(drop.len(), 1);
+    assert_eq!((drop[0].0, drop[0].1), (6, EventKind::Drop));
+    assert_eq!(drop[0].2.position, point(px(20.0), px(5.0)));
+}
+
+#[test]
 fn a_translated_row_hears_which_half_the_drag_is_over_and_drops_on() {
     let mut row = at(20.0, 10.0, 40.0, 40.0).to_vec();
     row.push(("transform", StyleValue::Str("translateY(40px)")));
@@ -1436,6 +1509,77 @@ fn a_scroll_view_in_a_zoomed_one_steps_near_its_edge_as_it_shows() {
         assert_eq!(step, own.0, "{zoom}");
         assert_eq!(steps(&mut c, 130.0, 92.0), None, "{zoom}: below it");
         assert_eq!(steps(&mut c, 162.0, 86.0), None, "{zoom}: beside it");
+    }
+}
+
+/// Moving within a row can reuse its geometry. Crossing rows changes
+/// `data-drag-over`. Neither case scrolls or commits between moves.
+#[test]
+#[ignore]
+fn per_move_cost_of_a_drag_without_scrolling() {
+    for (rows, columns, wrappers, translated, crossing) in [
+        (2000, 1, 0, false, true),
+        (2000, 1, 0, false, false),
+        (50, 1, 0, false, false),
+        (2000, 1, 0, true, false),
+        (3, 1, 4, false, false),
+        (200, 5, 0, false, false),
+        (200, 5, 1, false, true),
+        (1000, 1, 2, false, true),
+        (1000, 1, 2, false, false),
+    ] {
+        let mut c = core();
+        add(&mut c, 2, Tag::View, ROOT_ID, &at(280.0, 0.0, 40.0, 40.0));
+        let mut ids = (4..).step_by(2);
+        for column in 0..columns {
+            let mut parent = ROOT_ID;
+            if columns > 1 {
+                parent = ids.next().unwrap();
+                let x = column as f32 * 50.0;
+                add(&mut c, parent, Tag::View, ROOT_ID, &at(x, 0.0, 50.0, 480.0));
+            }
+            for row in 0..rows / columns {
+                let mut view = parent;
+                for depth in 0..=wrappers {
+                    let id = ids.next().unwrap();
+                    let y = if depth == 0 { row as f32 * 40.0 } else { 0.0 };
+                    add(&mut c, id, Tag::View, view, &at(0.0, y, 50.0, 40.0));
+                    view = id;
+                }
+                if translated {
+                    apply(&mut c, vec![class_op(view, "translate-x-2")]);
+                }
+                apply(&mut c, listen(view, &DESTINATION));
+            }
+        }
+        hold(&mut c, 2, (300.0, 20.0));
+        let ys = [20.0, if crossing { 60.0 } else { 21.0 }];
+        let hit = ys.map(|y| {
+            hears(&mut c, TouchPhase::Move, 20.0, y)
+                .into_iter()
+                .find(|e| e.1 == EventKind::DragOver)
+                .expect("over a destination")
+                .0
+        });
+        assert_eq!(hit[0] != hit[1], crossing);
+
+        let moves = ys.map(|y| touch(TouchPhase::Move, PointerType::Mouse, 20.0, y, &[2, ROOT_ID]));
+        let mut events = Vec::new();
+        let mut times = [0.0; 21];
+        for time in &mut times {
+            let start = std::time::Instant::now();
+            for i in 0..32 {
+                c.component_event(ROOT_ID, EventKind::Touch, &moves[i % 2]);
+                c.take_events(&mut events);
+                events.clear();
+            }
+            *time = start.elapsed().as_secs_f64() * 1e9 / 32.0;
+        }
+        times.sort_by(f64::total_cmp);
+        println!(
+            "{rows} rows, {columns} columns, {wrappers} wrappers, translated={translated}, crossing={crossing}: {:.1} ns/move",
+            times[times.len() / 2]
+        );
     }
 }
 
