@@ -2488,8 +2488,8 @@ fn byte_tee_error_both(cx: Ctx, t: Raw, e: Raw) -> R<()> {
 
 /// A copy of `chunk` (an ArrayBufferView) as a Uint8Array.
 fn clone_as_uint8(cx: Ctx, chunk: Raw) -> R<V> {
-    let bytes =
-        js::buffer_source(cx, chunk).ok_or_else(|| js::type_error(cx, "not an ArrayBufferView"))?;
+    let bytes = js::buffer_source(cx, chunk)?
+        .ok_or_else(|| js::type_error(cx, "not an ArrayBufferView"))?;
     js::uint8_array(cx, &bytes)
 }
 

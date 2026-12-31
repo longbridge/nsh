@@ -120,12 +120,12 @@ Failures carry Node's error properties: `code` (`ENOENT`, `EEXIST`, `ENOTDIR`, `
 
 ### Large files
 
-A file past 64 MiB is not read into memory. Its `Uint8Array` stands for a private copy on the disk, whose bytes are loaded as they are used, so an upload can cut its parts with `subarray`:
+A file past 64 MiB is not read into memory. `readFile` keeps it open, and its bytes are read as they are used, so an upload can cut its parts with `subarray`:
 
 ```tsx
 import { readFile } from "fs/promises";
 
-const PART = 8 * 1024 * 1024;
+const PART = 64 * 1024 * 1024;
 
 async function upload(path: string, put: (part: Uint8Array, index: number) => Promise<void>) {
   const bytes = await readFile(path);
@@ -133,7 +133,16 @@ async function upload(path: string, put: (part: Uint8Array, index: number) => Pr
 }
 ```
 
-A `fetch` whose body is such a part returns at once: the part is read from the disk while it is sent, not on the app's thread and not into memory. Everything else that uses the bytes (a loop, `writeFile`, `new Blob([part])`) waits for the disk on the app's thread, so take a few MiB at a time there. Cut with `subarray` and not `slice`, which copies. On Android, `fetch` copies the part on the app's thread first, so keep it to about 8 MiB; on Linux and Windows it does so for a part your code wrote to. The array does not change when the file does, and writing to it does not change the file. The copy goes when the array and its parts are no longer used. It takes no space for a file on the same APFS volume (macOS, iOS) and as much as the file elsewhere, unless the file system shares blocks (Btrfs, XFS); a full disk rejects with `ENOSPC`. Large files are not of the 64 MiB in flight: the arrays of one VM may stand for 4 GiB of them together, and a read past that rejects with `ERR_NSH_QUOTA_EXCEEDED`. On Windows an array also reserves as much of the system's memory (RAM and page file) as it is long. A larger file, and one past 64 MiB read as text or in a browser, rejects with `ERR_FS_FILE_TOO_LARGE`.
+Given to `fetch`, `Request`, `Response`, `Blob`, `FormData` or `writeFile`, a part goes from the file to where it is needed a little at a time, whatever its length: not on the app's thread, and with a `Content-Length` in a request. `writeFile` has no limit for one.
+
+The bytes are used like those of any `Uint8Array`, with these differences:
+
+- `bytes[i]`, a loop, `indexOf`, `TextDecoder` and `slice` read the file on the app's thread, 256 KiB at a time. Use them for a header or an index, not for the whole file.
+- `slice(start, end)` gives a `Uint8Array` in memory. Only that has a `buffer`, is an `ArrayBuffer.isView`, and has the methods that need all bytes at once (`sort`, `reverse`, `map`, `filter`, ...); on the file's bytes these throw a `TypeError`. For a `DataView`: `new DataView(bytes.slice(0, 64).buffer)`.
+- Writing to the bytes does not change the file. What you write is kept in memory, up to 64 MiB for all files of a VM.
+- **The file must not change while its bytes are in use.** After that, reading them throws and a request, a `Blob` or a `writeFile` of a part fails, with `code` `ERR_NSH_FILE_CHANGED` (a `fetch` with a `TypeError`, as for any failed request). Read the file again. Renaming or deleting it does no harm.
+
+A VM can use 64 such files at once; a read past that rejects with `ERR_NSH_QUOTA_EXCEEDED`. A larger file, and one past 64 MiB read as text or in a browser, rejects with `ERR_FS_FILE_TOO_LARGE`.
 
 Browser storage is scoped to the page's origin and the app's own namespace, with the same file grants and size limits checked in Rust. OPFS requires a secure context, such as HTTPS or localhost. File modification times come from browser metadata; unknown access/birth times and modes are zero. `rename` uses an atomic browser handle move and reports `ENOTSUP` when the browser does not provide it. Browser entries are regular files or directories, and `readlink` reports `EINVAL`.
 

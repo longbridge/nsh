@@ -120,12 +120,12 @@ async function loadSettings(): Promise<string> {
 
 ### 大文件
 
-超过 64 MiB 的文件不会读进内存。返回的 `Uint8Array` 对应磁盘上的一份私有副本，用到哪些字节才载入哪些，因此上传时可以用 `subarray` 切分：
+超过 64 MiB 的文件不会读进内存。`readFile` 让文件保持打开，用到哪些字节才读哪些，因此上传时可以用 `subarray` 切分：
 
 ```tsx
 import { readFile } from "fs/promises";
 
-const PART = 8 * 1024 * 1024;
+const PART = 64 * 1024 * 1024;
 
 async function upload(path: string, put: (part: Uint8Array, index: number) => Promise<void>) {
   const bytes = await readFile(path);
@@ -133,7 +133,16 @@ async function upload(path: string, put: (part: Uint8Array, index: number) => Pr
 }
 ```
 
-以这样的一段作为请求体时，`fetch` 会立即返回：数据在发送过程中从磁盘读取，不占用应用线程，也不会读进内存。其他用到这些字节的操作（循环、`writeFile`、`new Blob([part])`）会在应用线程上等待磁盘，因此每次只处理几 MiB。切分请用 `subarray`，不要用会复制数据的 `slice`。在 Android 上，`fetch` 会先在应用线程上复制这一段，因此每段请控制在 8 MiB 左右；在 Linux 和 Windows 上，只有代码改写过的一段才会这样。文件之后的改动不影响数组，改写数组也不影响文件。数组和它的切片都不再使用时，副本随之释放。文件在同一个 APFS 卷上时（macOS、iOS）副本不占空间，在其他地方占用与文件同样大的空间，除非文件系统能共享数据块（Btrfs、XFS）；磁盘已满时以 `ENOSPC` 拒绝。大文件不计入进行中的 64 MiB：一个 VM 的这类数组合计最多对应 4 GiB，超出的读取以 `ERR_NSH_QUOTA_EXCEEDED` 拒绝。在 Windows 上，数组还会按自身长度预留系统内存（物理内存加页面文件）。更大的文件，以及超过 64 MiB 而按文本读取或在浏览器中读取的文件，以 `ERR_FS_FILE_TOO_LARGE` 拒绝。
+把一段交给 `fetch`、`Request`、`Response`、`Blob`、`FormData` 或 `writeFile` 时，无论多长，都会从文件一点一点送到目的地：不占用应用线程，请求带有 `Content-Length`。`writeFile` 写入这样的一段没有大小限制。
+
+这些字节的用法与普通 `Uint8Array` 相同，区别如下：
+
+- `bytes[i]`、循环、`indexOf`、`TextDecoder` 和 `slice` 会在应用线程上读文件，每次读 256 KiB。适合读文件头或索引，不要用来处理整个文件。
+- `slice(start, end)` 返回内存中的 `Uint8Array`。只有它才有 `buffer`，`ArrayBuffer.isView` 才为真，也才有需要全部字节的方法（`sort`、`reverse`、`map`、`filter` 等）；直接在文件的字节上使用这些会抛出 `TypeError`。需要 `DataView` 时：`new DataView(bytes.slice(0, 64).buffer)`。
+- 改写这些字节不会改动文件。改写的内容保存在内存中，一个 VM 的所有文件合计最多 64 MiB。
+- **使用期间文件不能改动。** 文件改动之后，读取这些字节会抛出错误，使用其中一段的请求、`Blob` 或 `writeFile` 会失败，`code` 为 `ERR_NSH_FILE_CHANGED`（`fetch` 与其他失败的请求一样，以 `TypeError` 拒绝）。请重新读取文件。重命名或删除文件没有影响。
+
+一个 VM 最多同时使用 64 个这样的文件，超出的读取以 `ERR_NSH_QUOTA_EXCEEDED` 拒绝。更大的文件，以及超过 64 MiB 而按文本读取或在浏览器中读取的文件，以 `ERR_FS_FILE_TOO_LARGE` 拒绝。
 
 浏览器存储按页面来源和应用命名空间隔离，文件授权与大小限制同样由 Rust 检查。OPFS 需要 HTTPS 或 localhost 等安全上下文。文件修改时间来自浏览器元数据；未知的访问时间、创建时间和权限模式为零。`rename` 使用浏览器句柄的原子移动操作，浏览器未提供该操作时返回 `ENOTSUP`。浏览器条目为普通文件或目录，`readlink` 返回 `EINVAL`。
 

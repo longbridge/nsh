@@ -19,6 +19,8 @@ pub(crate) mod blob;
 mod encoding;
 mod event;
 mod fetch;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod file_bytes;
 mod format;
 mod iterator;
 mod streams;
@@ -267,9 +269,12 @@ pub(crate) struct Web {
     /// The requests in flight.
     pub(crate) fetches: rustc_hash::FxHashMap<crate::net::RequestId, fetch::Inflight>,
     pub(crate) next_fetch: crate::net::RequestId,
-    /// The large files JS has arrays of ([`js::file_part`]).
+    /// The class of large files' bytes ([`file_bytes`]) and its prototype,
+    /// once there was one.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) files: Vec<std::rc::Weak<(nsh_core::runtime::FileCopy, nsh_core::element::Held)>>,
+    file_class: qjs::JSClassID,
+    #[cfg(not(target_arch = "wasm32"))]
+    file_proto: V,
     /// What relative request URLs resolve against ([`crate::HostOptions`]
     /// `base_url`).
     pub(crate) base_url: Option<::url::Url>,
@@ -298,6 +303,10 @@ impl Web {
         self.blob_urls = Default::default();
         self.cached.clear();
         self.fetches.clear();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.file_proto = V::undefined();
+        }
         self.date = V::undefined();
     }
 }

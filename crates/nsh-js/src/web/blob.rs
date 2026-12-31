@@ -5,10 +5,13 @@
 
 use std::{
     hash::{BuildHasher, Hasher},
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
-use nsh_core::web_body::{self, Multipart};
+use nsh_core::{
+    pieces::Pieces,
+    web_body::{self, Multipart},
+};
 
 use super::{
     Class, Key, Object, Spec, data, instance,
@@ -21,12 +24,24 @@ use super::{
 /// `<Image>` showing a `blob:` URL hands them to the platform without a
 /// copy ([`Blob::image_data`]), and a `File` Rust made (a picked photo)
 /// holds the bytes Rust has.
+///
+/// One with parts of a large file (`crate::web::file_bytes`) reads them from
+/// the file when they are used.
 #[derive(Clone)]
 pub(crate) struct Blob {
-    bytes: nsh_core::ImageData,
-    start: usize,
-    end: usize,
+    content: Content,
     pub(crate) mime: String,
+}
+
+#[derive(Clone)]
+enum Content {
+    /// The bytes `start..end` of what it shares.
+    Memory {
+        bytes: nsh_core::ImageData,
+        start: usize,
+        end: usize,
+    },
+    Pieces(Pieces),
 }
 
 trace!(Blob {});
@@ -45,30 +60,58 @@ impl Blob {
     /// A blob of the bytes `bytes` holds, shared (not copied).
     pub(crate) fn shared(bytes: nsh_core::ImageData, mime: String) -> Blob {
         let end = bytes.len();
-        Blob {
+        let content = Content::Memory {
             bytes,
             start: 0,
             end,
-            mime,
+        };
+        Blob { content, mime }
+    }
+
+    pub(crate) fn of_pieces(pieces: Pieces, mime: String) -> Blob {
+        let content = Content::Pieces(pieces);
+        Blob { content, mime }
+    }
+
+    /// Its bytes, or where they are when they are not all in memory.
+    pub(crate) fn bytes(&self) -> Result<&[u8], &Pieces> {
+        match &self.content {
+            Content::Memory { bytes, start, end } => Ok(&bytes[*start..*end]),
+            Content::Pieces(pieces) => Err(pieces),
         }
     }
 
-    pub(crate) fn bytes(&self) -> &[u8] {
-        &self.bytes[self.start..self.end]
+    /// A copy of its bytes, read on this thread when they are not in memory.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn read(&self, cx: Ctx) -> R<Vec<u8>> {
+        match self.bytes() {
+            Ok(bytes) => Ok(bytes.to_vec()),
+            Err(pieces) => super::file_bytes::read_pieces(cx, pieces),
+        }
     }
 
-    fn len(&self) -> usize {
-        self.end - self.start
+    pub(crate) fn len(&self) -> usize {
+        match &self.content {
+            Content::Memory { start, end, .. } => end - start,
+            Content::Pieces(pieces) => pieces.len() as usize,
+        }
     }
 
     /// The blob's bytes for an image source or a request body: shared with
     /// the blob, not copied, so revoking its URL or collecting it leaves them
     /// whole.
     pub(crate) fn image_data(&self) -> nsh_core::ImageData {
-        if self.start == 0 && self.end == self.bytes.len() {
-            return self.bytes.clone();
+        match &self.content {
+            Content::Memory { bytes, start, end } => {
+                if *start == 0 && *end == bytes.len() {
+                    return bytes.clone();
+                }
+                nsh_core::ImageData::new(BlobBytes(bytes.clone(), *start..*end))
+            }
+            Content::Pieces(pieces) => {
+                nsh_core::ImageData::new(ReadWhenUsed(pieces.clone(), OnceLock::new()))
+            }
         }
-        nsh_core::ImageData::new(BlobBytes(self.clone()))
     }
 
     /// `slice(start, end)` with relative (negative) positions.
@@ -85,21 +128,43 @@ impl Blob {
         };
         let (s, e) = (clamp(start, 0.0), clamp(end, len));
         let (s, e) = (s as usize, (e as usize).max(s as usize));
-        Blob {
-            bytes: self.bytes.clone(),
-            start: self.start + s,
-            end: self.start + e,
-            mime,
-        }
+        let content = match &self.content {
+            Content::Memory { bytes, start, .. } => Content::Memory {
+                bytes: bytes.clone(),
+                start: start + s,
+                end: start + e,
+            },
+            Content::Pieces(pieces) => Content::Pieces(pieces.slice(s as u64..e as u64)),
+        };
+        Blob { content, mime }
     }
 }
 
-/// A blob's bytes, held by an image source.
-struct BlobBytes(Blob);
+/// A part of a blob's bytes, held by an image source.
+struct BlobBytes(nsh_core::ImageData, std::ops::Range<usize>);
 
 impl AsRef<[u8]> for BlobBytes {
     fn as_ref(&self) -> &[u8] {
-        self.0.bytes()
+        &self.0[self.1.clone()]
+    }
+}
+
+/// Pieces an image source or a video holds, read into memory by the thread
+/// that first uses them. None when they cannot be read: it fails to load.
+struct ReadWhenUsed(Pieces, OnceLock<Vec<u8>>);
+
+impl AsRef<[u8]> for ReadWhenUsed {
+    fn as_ref(&self) -> &[u8] {
+        self.1.get_or_init(|| {
+            let mut bytes = Vec::new();
+            match std::io::Read::read_to_end(&mut self.0.reader(), &mut bytes) {
+                Ok(_) => bytes,
+                Err(e) => {
+                    log::error!(target: "js", "cannot read a blob: {e}");
+                    Vec::new()
+                }
+            }
+        })
     }
 }
 
@@ -140,20 +205,68 @@ fn normalize_type(t: &str) -> String {
     }
 }
 
+/// Bytes put together from several places: one run of memory, unless parts
+/// of large files are among them.
+#[derive(Default)]
+struct Joined {
+    /// What came before `rest`.
+    parts: Vec<Pieces>,
+    rest: Vec<u8>,
+}
+
+impl Joined {
+    fn push(&mut self, pieces: Pieces) {
+        self.flush();
+        self.parts.push(pieces);
+    }
+
+    fn flush(&mut self) {
+        if !self.rest.is_empty() {
+            let rest = nsh_core::ImageData::new(std::mem::take(&mut self.rest));
+            self.parts.push(Pieces::memory(rest));
+        }
+    }
+
+    /// All of them, in memory when no part of a file is among them.
+    fn finish(mut self) -> Result<Vec<u8>, Pieces> {
+        if self.parts.is_empty() {
+            return Ok(self.rest);
+        }
+        self.flush();
+        Err(Pieces::joined(self.parts))
+    }
+
+    fn blob(self, mime: String) -> Blob {
+        match self.finish() {
+            Ok(bytes) => Blob::new(bytes, mime),
+            Err(pieces) => Blob::of_pieces(pieces, mime),
+        }
+    }
+}
+
 /// The bytes of a `BlobPart` sequence (`endings: "native"` turns line
-/// breaks into `\n`, the native one here).
-fn blob_parts(cx: Ctx, parts: Raw, native_endings: bool) -> R<Vec<u8>> {
-    let mut out = Vec::new();
+/// breaks into `\n`, the native one here), as a blob of type `mime`.
+fn blob_parts(cx: Ctx, parts: Raw, native_endings: bool, mime: String) -> R<Blob> {
+    let mut joined = Joined::default();
     if js::is_undefined(parts) {
-        return Ok(out);
+        return Ok(joined.blob(mime));
     }
     if !js::is_object(parts) {
         return Err(js::type_error(cx, "blobParts must be a sequence"));
     }
     js::for_each(cx, parts, |part| {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(pieces) = super::file_bytes::pieces(cx, part.raw()) {
+            joined.push(pieces);
+            return Ok(());
+        }
+        let out = &mut joined.rest;
         if let Some(b) = blob_of(cx, part.raw())? {
-            out.extend_from_slice(b.bytes());
-        } else if let Some(bytes) = js::buffer_source(cx, part.raw()) {
+            match b.bytes() {
+                Ok(bytes) => out.extend_from_slice(bytes),
+                Err(pieces) => joined.push(pieces.clone()),
+            }
+        } else if let Some(bytes) = js::buffer_source(cx, part.raw())? {
             out.extend_from_slice(&bytes);
         } else {
             let s = js::to_string(cx, part.raw())?;
@@ -165,11 +278,11 @@ fn blob_parts(cx: Ctx, parts: Raw, native_endings: bool) -> R<Vec<u8>> {
         }
         Ok(())
     })?;
-    Ok(out)
+    Ok(joined.blob(mime))
 }
 
 /// Converts a JS number using WebIDL `ConvertToInt(V, 64, "signed")` (`long long`).
-fn to_long_long(n: f64) -> i64 {
+pub(crate) fn to_long_long(n: f64) -> i64 {
     const TWO_POW_64: f64 = 18_446_744_073_709_551_616.0; // 2^64
     if !n.is_finite() || n == 0.0 {
         return 0;
@@ -243,8 +356,8 @@ pub(crate) fn new_file(cx: Ctx, blob: Blob, name: String, last_modified: f64) ->
 native!(
     fn blob_constructor(cx, this, args) {
         let (mime, native, _) = bag(cx, args.get(1), false)?;
-        let bytes = blob_parts(cx, args.get(0), native)?;
-        instance(cx, this, Class::Blob, Blob::new(bytes, mime))
+        let blob = blob_parts(cx, args.get(0), native, mime)?;
+        instance(cx, this, Class::Blob, blob)
     }
 );
 
@@ -254,10 +367,10 @@ native!(
             return Err(js::type_error(cx, "File needs bits and a name"));
         }
         let (mime, native, last) = bag(cx, args.get(2), true)?;
-        let bytes = blob_parts(cx, args.get(0), native)?;
+        let blob = blob_parts(cx, args.get(0), native, mime)?;
         let name = js::to_string(cx, args.get(1))?;
         let file = File {
-            blob: Blob::new(bytes, mime),
+            blob,
             name,
             last_modified: last.unwrap_or_else(now_ms),
         };
@@ -294,11 +407,29 @@ native!(
     }
 );
 
+/// What `f` makes of the blob's bytes, or a promise of it when they have to
+/// be read first.
+fn when_read(cx: Ctx, blob: &Blob, f: fn(Ctx, &[u8]) -> R<V>) -> R<V> {
+    let pieces = match blob.bytes() {
+        Ok(bytes) => return f(cx, bytes),
+        Err(pieces) => pieces.clone(),
+    };
+    let bytes = super::fetch::read_pieces(cx, pieces)?;
+    let convert = js::closure(cx, Vec::new(), move |cx, _, args| {
+        // SAFETY: `f` copies them before it runs any JS.
+        f(
+            cx,
+            unsafe { js::bytes_of(cx, args.get(0)) }.unwrap_or_default(),
+        )
+    })?;
+    js::then(cx, bytes.raw(), convert.raw(), js::UNDEFINED)
+}
+
 native!(
     fn blob_array_buffer(cx, this, args) {
         js::promise_of(cx, || {
             let b = blob(cx, this)?.clone();
-            js::array_buffer(cx, b.bytes())
+            when_read(cx, &b, js::array_buffer)
         })
     }
 );
@@ -307,7 +438,7 @@ native!(
     fn blob_bytes(cx, this, args) {
         js::promise_of(cx, || {
             let b = blob(cx, this)?.clone();
-            js::uint8_array(cx, b.bytes())
+            when_read(cx, &b, js::uint8_array)
         })
     }
 );
@@ -318,9 +449,10 @@ native!(
             let b = blob(cx, this)?.clone();
             // File API §4.3.2 runs WHATWG UTF-8 decode, which strips at most one
             // leading UTF-8 BOM (0xEF 0xBB 0xBF).
-            let bytes = b.bytes();
-            let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
-            js::string(cx, &String::from_utf8_lossy(bytes))
+            when_read(cx, &b, |cx, bytes| {
+                let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+                js::string(cx, &String::from_utf8_lossy(bytes))
+            })
         })
     }
 );
@@ -328,7 +460,10 @@ native!(
 native!(
     fn blob_stream(cx, this, args) {
         let b = blob(cx, this)?.clone();
-        super::streams::bytes_stream(cx, b.bytes().to_vec())
+        match b.bytes() {
+            Ok(bytes) => super::streams::bytes_stream(cx, bytes.to_vec()),
+            Err(pieces) => super::fetch::pieces_stream(cx, pieces.clone()),
+        }
     }
 );
 
@@ -733,24 +868,35 @@ native!(
 
 // --- multipart/form-data --------------------------------------------------
 
-/// Encodes `form` as `multipart/form-data`: the body and its content type.
-pub(crate) fn encode_multipart(cx: Ctx, form_obj: Raw) -> R<(Vec<u8>, String)> {
+/// Encodes `form` as `multipart/form-data`: the body, in pieces when it has
+/// parts of large files, and its content type.
+pub(crate) fn encode_multipart(cx: Ctx, form_obj: Raw) -> R<(Result<Vec<u8>, Pieces>, String)> {
     let entries: Vec<(String, FormValue)> = form(cx, form_obj)?
         .entries
         .iter()
         .map(|(n, v)| (n.clone(), v.clone_ref()))
         .collect();
+    let mut joined = Joined::default();
     let mut out = Multipart::new(&random_hex()[..24]);
     for (name, value) in entries {
         match value {
             FormValue::Str(s) => out.text(&name, &s),
             FormValue::File(f) => {
                 let file = file(cx, f.raw())?;
-                out.file(&name, &file.name, &file.blob.mime, file.blob.bytes());
+                match file.blob.bytes() {
+                    Ok(bytes) => out.file(&name, &file.name, &file.blob.mime, bytes),
+                    Err(pieces) => {
+                        joined.rest = out.file_start(&name, &file.name, &file.blob.mime);
+                        joined.push(pieces.clone());
+                        out.file_end();
+                    }
+                }
             }
         }
     }
-    Ok(out.finish())
+    let (rest, mime) = out.finish();
+    joined.rest = rest;
+    Ok((joined.finish(), mime))
 }
 
 /// Parses a `multipart/form-data` body with `boundary`: its entries

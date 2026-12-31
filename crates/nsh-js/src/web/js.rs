@@ -567,7 +567,7 @@ fn cstr(key: &str) -> CString {
 
 /// The atom of `key` (owned): from the key's bytes, not a C string, so
 /// no allocation, and a key with a NUL in it keeps all of its name.
-fn new_atom(cx: Ctx, key: &str) -> R<qjs::JSAtom> {
+pub(crate) fn new_atom(cx: Ctx, key: &str) -> R<qjs::JSAtom> {
     // SAFETY: QuickJS copies the bytes.
     let atom = unsafe { qjs::JS_NewAtomLen(cx, key.as_ptr().cast(), key.len() as _) };
     if atom == qjs::JS_ATOM_NULL {
@@ -1118,10 +1118,26 @@ pub(crate) unsafe fn bytes_mut<'a>(cx: Ctx, v: Raw) -> Option<&'a mut [u8]> {
     Some(unsafe { std::slice::from_raw_parts_mut(p.as_ptr(), len) })
 }
 
-/// Copies the bytes of a BufferSource (`None`: not one).
-pub(crate) fn buffer_source(cx: Ctx, v: Raw) -> Option<Vec<u8>> {
+/// How many bytes [`buffer_source`] would copy.
+pub(crate) fn byte_length(cx: Ctx, v: Raw) -> Option<usize> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(pieces) = super::file_bytes::pieces(cx, v) {
+        return Some(pieces.len() as usize);
+    }
+    raw_bytes(cx, v).map(|(_, len)| len)
+}
+
+/// Copies the bytes of a BufferSource (`None`: not one). Those of a large
+/// file are read from it, which may throw.
+pub(crate) fn buffer_source(cx: Ctx, v: Raw) -> R<Option<Vec<u8>>> {
     // SAFETY: copied before any JS runs.
-    unsafe { bytes_of(cx, v) }.map(<[u8]>::to_vec)
+    if let Some(bytes) = unsafe { bytes_of(cx, v) } {
+        return Ok(Some(bytes.to_vec()));
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    return super::file_bytes::read(cx, v);
+    #[cfg(target_arch = "wasm32")]
+    Ok(None)
 }
 
 /// An ArrayBufferView's buffer, byte offset and length; its element size
@@ -1257,105 +1273,6 @@ pub(crate) fn uint8_array(cx: Ctx, bytes: &[u8]) -> R<V> {
     })
 }
 
-/// A new Uint8Array of a large file's `copy`, whose memory it uses.
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn file_array(cx: Ctx, copy: FileBytes) -> R<V> {
-    /// What the buffer's bytes are in.
-    enum Bytes {
-        Copy(FileBytes),
-        /// The engine's own memory, once `transfer` made the buffer longer
-        /// than the file: of the app's memory limit, as any buffer.
-        Memory(*mut c_void),
-    }
-
-    /// Frees the buffer (`size` 0), or gives it `size` bytes, the first of
-    /// them those there were.
-    unsafe extern "C" fn resize(
-        rt: *mut qjs::JSRuntime,
-        bytes: *mut c_void,
-        _: *mut c_void,
-        size: qjs::size_t,
-    ) -> *mut c_void {
-        let bytes = bytes.cast::<Bytes>();
-        if size == 0 {
-            // SAFETY: the box `file_array` gave the buffer, once.
-            if let Bytes::Memory(at) = *unsafe { Box::from_raw(bytes) } {
-                // SAFETY: memory from below, which the buffer is done with.
-                unsafe { qjs::js_free_rt(rt, at) };
-            }
-            return ptr::null_mut();
-        }
-        // SAFETY: the buffer still has its box, and only the buffer.
-        let bytes = unsafe { &mut *bytes };
-        let at = match bytes {
-            Bytes::Copy(copy) if size as usize <= copy.0.len() => {
-                return copy.0.as_ptr().cast();
-            }
-            Bytes::Copy(copy) => {
-                // SAFETY: a live runtime; the new memory is longer than the
-                // copy, whose bytes nothing else uses meanwhile.
-                unsafe {
-                    let at = qjs::js_malloc_rt(rt, size);
-                    if !at.is_null() {
-                        ptr::copy_nonoverlapping(copy.0.as_ptr(), at.cast(), copy.0.len());
-                    }
-                    at
-                }
-            }
-            // SAFETY: memory from here; it stays when there is no more.
-            Bytes::Memory(at) => unsafe { qjs::js_realloc_rt(rt, *at, size) },
-        };
-        if !at.is_null() {
-            *bytes = Bytes::Memory(at);
-        }
-        at
-    }
-
-    let (at, len) = (copy.0.as_ptr(), copy.0.len());
-    let bytes = Box::into_raw(Box::new(Bytes::Copy(copy)));
-    // SAFETY: `len` bytes that are there until `resize` frees them.
-    let buffer = V::checked(cx, unsafe {
-        qjs::JS_NewArrayBuffer(cx, at, len as _, 0, Some(resize), bytes.cast(), false)
-    })
-    .inspect_err(|_| {
-        // SAFETY: a buffer that was not made took nothing.
-        drop(unsafe { Box::from_raw(bytes) });
-    })?;
-    let kind = qjs::JSTypedArrayEnum_JS_TYPED_ARRAY_UINT8 as c_int;
-    new_view(cx, Some(kind), buffer.raw(), 0, len)
-}
-
-/// The bytes of an ArrayBuffer or a view as they are now, when it is one of
-/// the large files `files` ([`file_array`]'s): not read here, but by whoever
-/// uses them, so this thread does not wait for the disk (where the system can:
-/// `FileCopy::part`). With the file, for what it takes of the quota. `None`:
-/// copy them.
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn file_part(
-    cx: Ctx,
-    files: &[std::rc::Weak<(nsh_core::runtime::FileCopy, nsh_core::element::Held)>],
-    v: Raw,
-) -> Option<(nsh_core::ImageData, FileBytes)> {
-    /// Copying less than this costs less than mapping it.
-    const LEAST: usize = 64 * 1024;
-    let (at, len) = raw_bytes(cx, v)?;
-    if len < LEAST {
-        return None;
-    }
-    files
-        .iter()
-        .filter_map(std::rc::Weak::upgrade)
-        .find_map(|file| {
-            let start = (at.as_ptr() as usize).checked_sub(file.0.as_ptr() as usize)?;
-            let part = file.0.part(start..start.checked_add(len)?)?;
-            Some((part, file))
-        })
-}
-
-/// A large file's bytes and what they take of the app's quota.
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) type FileBytes = std::rc::Rc<(nsh_core::runtime::FileCopy, nsh_core::element::Held)>;
-
 /// A new typed array of `kind` over `buffer[offset..]` with `length`
 /// elements (`kind` `None`: a DataView of `length` bytes).
 pub(crate) fn new_view(
@@ -1418,116 +1335,6 @@ mod tests {
     use rquickjs::{Context, Runtime};
 
     use super::*;
-
-    /// A large file's array is a plain one, and the file's copy goes with
-    /// the last buffer over it, whichever way that ends.
-    #[test]
-    fn a_file_array_lets_go_of_the_copy() {
-        use std::rc::{Rc, Weak};
-
-        let path = std::env::temp_dir().join(format!("nsh-file-array-{}", std::process::id()));
-        std::fs::write(&path, b"0123456789").unwrap();
-        let rt = Runtime::new().unwrap();
-        let context = Context::full(&rt).unwrap();
-        context.with(|ctx| {
-            let cx = ctx.as_raw().as_ptr();
-            // `run` gets the array as `a`; what it leaves in `kept` stays.
-            let with = |run: &str| -> (String, Weak<_>) {
-                let file = std::fs::File::open(&path).unwrap();
-                let copy = nsh_core::runtime::FileCopy::of(&file, &std::env::temp_dir(), 100);
-                let quota = nsh_core::element::Quotas::default().take("test", 1);
-                let copy = Rc::new((copy.unwrap().unwrap(), quota.unwrap()));
-                let held = Rc::downgrade(&copy);
-                let array = file_array(cx, copy).ok().unwrap();
-                define(cx, global(cx).raw(), "a", array, true).ok().unwrap();
-                let shown = ctx
-                    .eval(format!("var kept; var shown = String((() => {{ {run} }})()); a = null; shown"))
-                    .unwrap();
-                (shown, held)
-            };
-            let (shown, held) = with(
-                "a[0] = 65; const b = a.subarray(0, 3); return [a.constructor === Uint8Array, a.length, b, a.slice(8)]",
-            );
-            assert_eq!(shown, "true,10,65,49,50,56,57");
-            assert!(held.upgrade().is_none());
-            // A part keeps all of it.
-            let (_, held) = with("kept = a.subarray(1, 2)");
-            assert!(held.upgrade().is_some());
-            ctx.eval::<(), _>("kept = null").unwrap();
-            assert!(held.upgrade().is_none());
-            // Moved to another buffer, whole, shorter and as nothing.
-            for (transfer, length) in [("transfer()", 10), ("transfer(4)", 4), ("transfer(0)", 0)] {
-                let (shown, held) = with(&format!(
-                    "kept = a.buffer.{transfer}; return [a.length, kept.byteLength, new Uint8Array(kept)[3]]"
-                ));
-                let third = if length == 0 { "" } else { "51" };
-                assert_eq!(shown, format!("0,{length},{third}"));
-                assert_eq!(held.upgrade().is_some(), length != 0);
-                ctx.eval::<(), _>("kept = null").unwrap();
-                assert!(held.upgrade().is_none());
-            }
-            // Longer than the file: in memory, and longer still.
-            let (shown, held) = with(
-                "kept = a.buffer.transfer(12); const b = new Uint8Array(kept); const first = [b[9], b[11]]; kept = kept.transfer(14); const c = new Uint8Array(kept); return [first, c.length, c[0], c[9], c[13]]",
-            );
-            assert_eq!(shown, "57,0,14,48,57,0");
-            assert!(held.upgrade().is_none());
-            ctx.eval::<(), _>("kept = null").unwrap();
-        });
-        std::fs::remove_file(&path).unwrap();
-    }
-
-    /// A body of a large file's array has its bytes, and keeps the file's
-    /// place in the quota.
-    #[test]
-    fn a_part_of_a_file_array_keeps_the_file() {
-        use std::rc::Rc;
-
-        let path = std::env::temp_dir().join(format!("nsh-file-part-{}", std::process::id()));
-        let content: Vec<u8> = (0..200_000u32).map(|n| (n / 3) as u8).collect();
-        std::fs::write(&path, &content).unwrap();
-        let host = crate::Host::new().unwrap();
-        host.with_raw(|cx| {
-            // SAFETY: the host's live context.
-            let ctx = unsafe { rquickjs::Ctx::from_raw(NonNull::new(cx).unwrap()) };
-            let file = std::fs::File::open(&path).unwrap();
-            let copy = nsh_core::runtime::FileCopy::of(&file, &std::env::temp_dir(), 1 << 20);
-            let quota = nsh_core::element::Quotas::default().take("test", 1);
-            let copy = Rc::new((copy.unwrap().unwrap(), quota.unwrap()));
-            let files = [Rc::downgrade(&copy)];
-            let array = file_array(cx, copy).ok().unwrap();
-            define(cx, global(cx).raw(), "a", array, true).ok().unwrap();
-            let part = |of: &str| {
-                let v: rquickjs::Value<'_> = ctx.eval(of).unwrap();
-                file_part(cx, &files, v.as_raw())
-            };
-            for (of, range) in [
-                ("a", 0..200_000),
-                ("a.buffer", 0..200_000),
-                ("a.subarray(70001)", 70_001..200_000),
-                ("new DataView(a.buffer, 9, 100000)", 9..100_009),
-            ] {
-                let (bytes, _) = part(of).unwrap();
-                assert!(bytes.bytes() == &content[range], "{of}");
-            }
-            for of in [
-                "a.subarray(0, 100)",
-                "a.slice()",
-                "new Uint8Array(100000)",
-                "'text'",
-                "({})",
-            ] {
-                assert!(part(of).is_none(), "{of}");
-            }
-            let kept = part("a").unwrap();
-            ctx.eval::<(), _>("a[5] = 200; a = null").unwrap();
-            assert_eq!(files[0].strong_count(), 1);
-            assert!(kept.0.bytes() == content);
-            drop(kept);
-            assert_eq!(files[0].strong_count(), 0);
-        });
-        std::fs::remove_file(&path).unwrap();
-    }
 
     /// `define` names a property by all of its key: a NUL in a key (data
     /// from outside, such as a native component's event fields) is part

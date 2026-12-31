@@ -152,6 +152,13 @@ pub trait JsHost {
     fn string(&self, v: JsRaw) -> Option<String>;
     /// The bytes of `Uint8Array` `v`, copied (`None`: not one).
     fn bytes(&self, v: JsRaw) -> Option<Vec<u8>>;
+    /// The bytes `v` stands for, unread, when it is of a large file
+    /// ([`JsHost::new_file_bytes`]).
+    #[doc(hidden)]
+    fn pieces(&self, v: JsRaw) -> Option<crate::pieces::Pieces> {
+        let _ = v;
+        None
+    }
     /// The length of array `v` (`None`: not an array; an error when it is
     /// more than the host reads in one call).
     fn len(&self, v: JsRaw) -> Result<Option<usize>, PropError>;
@@ -352,17 +359,18 @@ pub trait JsHost {
     fn new_string(&self, s: &str) -> Result<JsRaw, PropError>;
     /// A `Uint8Array` of `bytes` (copied).
     fn new_bytes(&self, bytes: &[u8]) -> Result<JsRaw, PropError>;
-    /// A `Uint8Array` of a large file's `copy`, which the array keeps, with
-    /// what that takes of the app's quota, and may write to; copied by a
-    /// host whose arrays have only memory of their own.
+    /// The bytes of a large file as something to use like a `Uint8Array`,
+    /// which reads them from `file` as they are used; what is written to them
+    /// is of `quotas`. A host without it refuses.
     #[cfg(not(target_arch = "wasm32"))]
     #[doc(hidden)]
     fn new_file_bytes(
         &self,
-        copy: std::rc::Rc<(crate::runtime::FileCopy, super::Held)>,
+        file: std::sync::Arc<crate::pieces::SourceFile>,
+        quotas: &super::Quotas,
     ) -> Result<JsRaw, PropError> {
-        // SAFETY: the copy's bytes, which nothing else uses meanwhile.
-        self.new_bytes(unsafe { std::slice::from_raw_parts(copy.0.as_ptr(), copy.0.len()) })
+        let _ = (file, quotas);
+        Err(PropError("a file past 64 MiB cannot be read here".into()))
     }
     /// A `Date` of `millis` since the Unix epoch.
     fn new_date(&self, millis: f64) -> Result<JsRaw, PropError>;
@@ -494,6 +502,11 @@ impl<'a> JsIn<'a> {
     /// The bytes of a `Uint8Array`, copied.
     pub fn as_bytes(&self) -> Option<Vec<u8>> {
         self.host.bytes(self.raw)
+    }
+
+    /// The bytes it stands for when it is of a large file, unread.
+    pub(crate) fn as_pieces(&self) -> Option<crate::pieces::Pieces> {
+        self.host.pieces(self.raw)
     }
 
     /// `undefined` or `null`.

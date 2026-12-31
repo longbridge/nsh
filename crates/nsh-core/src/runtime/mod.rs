@@ -23,8 +23,6 @@ mod desktop;
 mod desktop_files;
 mod device;
 mod extensions;
-#[cfg(not(target_arch = "wasm32"))]
-mod file_copy;
 mod fonts;
 mod fps;
 pub(crate) mod fs;
@@ -47,9 +45,6 @@ mod webview;
 #[doc(hidden)]
 pub use extensions::requests as extension_requests;
 pub use extensions::{ExtensionInfo, ExtensionState};
-#[cfg(not(target_arch = "wasm32"))]
-#[doc(hidden)]
-pub use file_copy::FileCopy;
 pub use fs::grant_user_files;
 pub use runtime_info::{JsEngine, RuntimeInfo, runtime_info};
 pub use updater::{
