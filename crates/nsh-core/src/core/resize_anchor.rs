@@ -172,7 +172,10 @@ impl<M: TextEngine> Core<M> {
     /// Takes what the scroll views keep through a change of the UI scale
     /// ([`Core::keep_scrolled`]) as the anchors of this commit, once its
     /// renders made and released their views.
-    pub(super) fn take_kept_scrolls(&mut self, mut kept: Vec<ResizeAnchor>) -> Vec<ResizeAnchor> {
+    #[cold]
+    #[inline(never)]
+    pub(super) fn take_kept_scrolls(&mut self) -> Vec<ResizeAnchor> {
+        let mut kept = self.ui_scaled.kept.take().unwrap_or_default();
         kept.retain_mut(|k| {
             let anchor = self.nodes.get(k.anchor as usize);
             if anchor.is_none_or(|n| n.id != k.ids.1) {
@@ -239,6 +242,8 @@ impl<M: TextEngine> Core<M> {
 
     /// A view pinned to an edge is at it by its offset (`edge_pin.rs`), which
     /// a change of the UI scale sends whole.
+    #[cold]
+    #[inline(never)]
     pub(super) fn take_pinned_scrolls(&mut self, anchors: &[ResizeAnchor]) {
         for entry in anchors {
             if let Some(scroll) = self.kept_scroll(entry) {
@@ -248,6 +253,8 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// Where [`Core::send_kept_scrolls`] is going to scroll the views.
+    #[cold]
+    #[inline(never)]
     pub(super) fn kept_offsets(&mut self, anchors: &[ResizeAnchor]) -> Vec<(NodeId, (f32, f32))> {
         let offset = |k| self.kept_scroll(k).map(|s| (k.ids.0, s.offset));
         anchors.iter().filter_map(offset).collect()
@@ -255,6 +262,8 @@ impl<M: TextEngine> Core<M> {
 
     /// Scrolls the views a change of the UI scale left elsewhere on the
     /// platform to their offsets, with what the layout moved them by.
+    #[cold]
+    #[inline(never)]
     pub(super) fn send_kept_scrolls(&mut self, anchors: &mut [ResizeAnchor]) {
         self.mount.reserve(anchors.len());
         for entry in anchors {

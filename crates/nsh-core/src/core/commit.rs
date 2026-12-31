@@ -361,10 +361,9 @@ impl<M: TextEngine> Core<M> {
             let settling = std::mem::take(&mut self.resize_settling);
             // After a change of the UI scale the views are nowhere until they
             // are laid out: what they showed was noted before.
-            let kept = self.ui_scaled.kept.take();
-            rescaled = kept.is_some();
-            if let Some(kept) = kept {
-                *commit_anchors = self.take_kept_scrolls(kept);
+            rescaled = self.ui_scaled.kept.is_some();
+            if rescaled {
+                *commit_anchors = self.take_kept_scrolls();
             } else if (settling || self.measure_cache.resizing.is_some())
                 && commit_anchors.is_empty()
             {
@@ -407,9 +406,9 @@ impl<M: TextEngine> Core<M> {
             }
             if !self.edge_pinned.is_empty() {
                 self.keep_edge_pins();
-            }
-            if rescaled && !self.edge_pinned.is_empty() {
-                self.take_pinned_scrolls(commit_anchors);
+                if rescaled {
+                    self.take_pinned_scrolls(commit_anchors);
+                }
             }
         }
         self.lap(Phase::Layout);
@@ -468,16 +467,22 @@ impl<M: TextEngine> Core<M> {
         for (id, answer) in std::mem::take(&mut self.components.measures) {
             answer.borrow_mut().deliver(self.measure(id));
         }
-        for (id, answer) in std::mem::take(&mut self.components.scroll_positions) {
-            answer.borrow_mut().deliver(self.list_scroll_position(id));
+        if !self.components.scroll_positions.is_empty() {
+            for (id, answer) in std::mem::take(&mut self.components.scroll_positions) {
+                answer.borrow_mut().deliver(self.list_scroll_position(id));
+            }
         }
         // And their transitions' time, with this commit's styles.
-        for (id, answer) in std::mem::take(&mut self.components.transition_times) {
-            answer.borrow_mut().deliver(self.transition_time(id));
+        if !self.components.transition_times.is_empty() {
+            for (id, answer) in std::mem::take(&mut self.components.transition_times) {
+                answer.borrow_mut().deliver(self.transition_time(id));
+            }
         }
         // And their texts, with this commit's.
-        for (id, answer) in std::mem::take(&mut self.components.text_contents) {
-            answer.borrow_mut().deliver(self.text_content(id));
+        if !self.components.text_contents.is_empty() {
+            for (id, answer) in std::mem::take(&mut self.components.text_contents) {
+                answer.borrow_mut().deliver(self.text_content(id));
+            }
         }
         // Into the scroll commands of the scroll views around, in place,
         // with this commit's layout and the scrolls of the commands before.
