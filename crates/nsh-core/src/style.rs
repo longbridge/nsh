@@ -3226,6 +3226,19 @@ pub enum StyleDecl {
 }
 
 impl PropertyValue {
+    /// Keeps the text of `from`, which `self` was just parsed from, when it
+    /// has lengths in `rem`: they follow the base font size. In place, as
+    /// every value of a TSX style comes here and few have one.
+    #[inline]
+    pub(crate) fn keep_rem(&mut self, from: StyleValue<'_>) {
+        if let StyleValue::Str(s) = from
+            && css::mentions_rem(s)
+        {
+            let value = std::mem::replace(self, PropertyValue::Default);
+            *self = PropertyValue::Rem(s.into(), Box::new(value));
+        }
+    }
+
     /// Whether the value is `currentColor` or writes it inside.
     pub(crate) fn reads_current_color(&self) -> bool {
         match self {
@@ -3317,7 +3330,8 @@ impl StylePatch {
         if matches!(value, StyleValue::Null) && self.has_shorthand_of(key) {
             return Ok(());
         }
-        let parsed = key.parse_kept(value)?;
+        let mut parsed = key.parse_value(value)?;
+        parsed.keep_rem(value);
         style.apply_value(key, &parsed)?;
         if key == StyleKey::Display && matches!(value, StyleValue::Str("flex")) {
             // A CSS flex container is a row unless a direction is set
@@ -4112,18 +4126,6 @@ impl StyleKey {
             StyleValue::Null => Ok(PropertyValue::Default),
             value => self.parse_inner(value),
         }
-    }
-
-    /// [`StyleKey::parse_value`] for a value a style keeps: one with
-    /// lengths in `rem` keeps its text, to follow the base font size.
-    pub(crate) fn parse_kept(self, value: StyleValue<'_>) -> Result<PropertyValue, StyleError> {
-        let parsed = self.parse_value(value)?;
-        Ok(match value {
-            StyleValue::Str(s) if css::mentions_rem(s) => {
-                PropertyValue::Rem(s.into(), Box::new(parsed))
-            }
-            _ => parsed,
-        })
     }
 
     /// [`PropertyValue::Rem`]'s `text` at the base font size `rem`.
