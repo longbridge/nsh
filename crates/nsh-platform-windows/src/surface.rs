@@ -1783,6 +1783,7 @@ impl Surface {
     }
 
     /// True when the main window has pending damage waiting for a paint.
+    #[cfg(test)]
     pub(crate) fn has_damage(&self) -> bool {
         self.damage.has_pending()
     }
@@ -3029,8 +3030,7 @@ pub(crate) fn composed_placed(
         composed.iter().map(|c| c.item.clone()).collect(),
     );
     // With nothing composed before or now, the tree is arranged still while
-    // it holds something: the layer a change from one to none kept goes in
-    // the frame of its second step, which composes nothing.
+    // it holds something, so that none of it stays.
     if old.is_empty() && composed.is_empty() && !composition.is_some_and(|c| c.holds_arranged()) {
         return;
     }
@@ -3141,6 +3141,7 @@ impl Damage {
     }
 
     /// True when any whole-window, view, view-rect, or area damage is queued.
+    #[cfg(test)]
     pub(crate) fn has_pending(&self) -> bool {
         self.full.get()
             || !self.dirty.borrow().is_empty()

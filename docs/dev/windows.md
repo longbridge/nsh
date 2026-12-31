@@ -84,18 +84,17 @@ server client, log forwarding, the error overlay: `dev.rs`). The host turns on `
   and drawing change nothing beyond it; when the layer lies elsewhere in a shared texture, into one scratch bitmap copied
   there at the offset, so the renderer keeps drawing in window pixels. Backdrop reads clamp to the window's pixels, not
   the texture's. What a frame draws into the layers shows with the `Commit` that arranges
-  the tree, so a frame that changes the number of layers or moves content between them shows at once, whole. The
-  window's own swap chain presents on its own, though: when the first layers come or the last go
-  (`Composition::layers_drawn`), its part moves into them or out of them, and that frame goes on screen in two steps,
-  neither waiting on the window's thread nor drawing again. With the first layers, the swap chain holds the frame in
-  its back buffer until a thread's `DwmFlush` returns and the window paints again, which presents it
-  (`Composition::finish_change`, unless something new was drawn by then); with the last, it presents at once and their
-  visuals stay at the bottom of the tree with their last pictures until then. Each frame compares its count with the
-  layers the tree shows as such (`Composition::active`, set by `arrange`, not counting what is kept): a change that
-  comes while another waits starts from the tree as it is, keeps what the one before keeps but for the layers that
-  show again, and the window still waits for its first layers. What changes shows twice for that frame at most, never
-  not at all (`compose_bench.rs` measures these frames and counts the second steps; `layer_changes_on_screen` reads
-  them off the screen). Windows without web views or composed components pay nothing for it;
+  the tree, right after the window's own swap chain presents the frame, so a frame that changes the number of layers
+  (also the first coming or the last going, when part of the swap chain's picture moves into them or out of them) or
+  moves content between them reaches DWM whole for one composition (`compose_bench.rs` measures these frames;
+  `layer_changes_on_screen` and `first_and_last_layer_on_screen` read them off the screen). A layer a frame does not
+  draw into keeps its texture: after the `Commit`, `Composition::suspend_idle` begins an update of its whole surface
+  and suspends it (`SuspendDraw`), and the next frame that draws into the layer resumes it (`ResumeDraw`) rather than
+  wait for a new texture (a surface no update holds gives its texture back after a couple of `Commit`s, and its pages
+  are touched again as it is cleared). One update is drawn into at a time on a device, so a suspended one is ended
+  (`ResumeDraw`, `EndDraw`) only while none is open: by a frame's first layer for the surfaces of another size or
+  device generation, which go then, by `release_surfaces` and `device_lost` after the draw left open, and when the
+  composition drops. Windows without web views or composed components pay nothing for it;
   the composition lives as long as a web view or a composed component holds it (`Surface::compose`). A registered
   native component may bring a visual of its own the same way (`NativeComponent::composed` / `visual`, `native.rs`):
   content another device draws, such as a swap chain of the app's own. The first frame that draws its view in a

@@ -2629,8 +2629,6 @@ pub(crate) fn frame(surface: &Rc<Surface>) -> FrameResult {
     if swap.as_ref().is_some_and(|s| s.stale()) {
         *swap = None;
     }
-    // A swap chain made now holds no frame to present.
-    let made = swap.is_none();
     if swap.is_none() {
         let base = surface.base.borrow().clone();
         match gfx::SwapChain::new(&gfx, hwnd, size, base.as_deref()) {
@@ -2687,37 +2685,6 @@ pub(crate) fn frame(surface: &Rc<Surface>) -> FrameResult {
         chain.drop_target();
         surface.target_scale.set(scale);
     }
-    // Only a window with web views or composed components has a composition:
-    // without one the frame is the one swap chain, drawn and presented as
-    // always.
-    let composition = surface.composition();
-    // The second step of a change of the layers, with nothing new to draw:
-    // the frame its first step drew is in the back buffer still.
-    if let Some(c) = &composition
-        && !made
-        && !resized
-        && !scale_changed
-        && !surface.has_damage()
-        && let Some(present) = c.finish_change()
-    {
-        if present && let Err(err) = chain.present(None) {
-            log::warn!("present failed: {err}");
-            if is_device_lost(&err) {
-                *swap = None;
-                drop(swap);
-                device_lost(surface, Some(hwnd));
-                return FrameResult::Retry;
-            }
-            drop(swap);
-            surface.invalidate_damage();
-            return if is_transient_recoverable(&err) {
-                FrameResult::Retry
-            } else {
-                FrameResult::Failed
-            };
-        }
-        return FrameResult::Done;
-    }
     let target = match chain.target(&gfx, scale) {
         Ok(t) => t,
         Err(err) => {
@@ -2735,6 +2702,10 @@ pub(crate) fn frame(surface: &Rc<Surface>) -> FrameResult {
             };
         }
     };
+    // Only a window with web views or composed components has a composition:
+    // without one the frame is the one swap chain, drawn and presented as
+    // always.
+    let composition = surface.composition();
     // What changed, in pixels (`None`: everything). A window with a
     // composition, or one whose swap chain / DPI scale just changed, draws
     // whole so stale pre-resize damage rects never clip the frame.
@@ -2792,16 +2763,11 @@ pub(crate) fn frame(surface: &Rc<Surface>) -> FrameResult {
     let painted = started.map(|s| s.elapsed());
     match drawn {
         Ok(drawn) => {
-            // Whether the window's swap chain presents now: not while the
-            // first layers that took part of its picture are not shown yet
-            // ([`crate::compose::Composition::layers_drawn`]). The frame
-            // waits in its back buffer then.
-            let window_now = composition
-                .as_ref()
-                .is_none_or(|c| c.layers_drawn(drawn.layers.len(), hwnd));
+            // The layers show with the `Commit` that arranges the tree
+            // (`composed_placed`), right after this.
             let shown = std::time::Instant::now();
             let was_partial = changed.is_some();
-            if window_now && let Err(err) = chain.present(changed) {
+            if let Err(err) = chain.present(changed) {
                 log::warn!("present failed: {err}");
                 if is_device_lost(&err) {
                     *swap = None;
@@ -2818,7 +2784,7 @@ pub(crate) fn frame(surface: &Rc<Surface>) -> FrameResult {
                 }
                 return FrameResult::Failed;
             }
-            if window_now && let (Some(fps), Some(painted)) = (&fps, painted) {
+            if let (Some(fps), Some(painted)) = (&fps, painted) {
                 fps.painted(
                     painted,
                     shown.elapsed(),
@@ -2832,11 +2798,7 @@ pub(crate) fn frame(surface: &Rc<Surface>) -> FrameResult {
                 base.backdrops_placed(&drawn.backdrops);
             }
             surface.keep_backdrops(drawn.backdrops);
-            if window_now {
-                FrameResult::Done
-            } else {
-                FrameResult::Deferred
-            }
+            FrameResult::Done
         }
         Err(err) if is_device_lost(&err) => {
             *swap = None;
@@ -3185,8 +3147,6 @@ pub(crate) fn window_frame(surface: &Rc<Surface>, frame: WindowFrame<'_>) -> Fra
     if swap.as_ref().is_some_and(|s| s.stale()) {
         *swap = None;
     }
-    // A swap chain made now holds no frame to present.
-    let made = swap.is_none();
     if swap.is_none() {
         match gfx::SwapChain::new(&gfx, hwnd, size, base) {
             Ok(s) => *swap = Some(s),
@@ -3262,34 +3222,8 @@ pub(crate) fn window_frame(surface: &Rc<Surface>, frame: WindowFrame<'_>) -> Fra
             FrameResult::Failed
         };
     }
-    let scale_changed = (target_scale.replace(scale) - scale).abs() > f32::EPSILON;
-    if scale_changed {
+    if (target_scale.replace(scale) - scale).abs() > f32::EPSILON {
         chain.drop_target();
-    }
-    // As the main window's ([`frame`]).
-    if let Some(c) = composition
-        && !made
-        && !resized
-        && !scale_changed
-        && !damage.has_pending()
-        && let Some(present) = c.finish_change()
-    {
-        if present && let Err(err) = chain.present(None) {
-            log::warn!("present failed: {err}");
-            if is_device_lost(&err) {
-                *swap = None;
-                drop(swap);
-                device_lost(surface, Some(hwnd));
-                return FrameResult::Retry;
-            }
-            damage.whole();
-            return if is_transient_recoverable(&err) {
-                FrameResult::Retry
-            } else {
-                FrameResult::Failed
-            };
-        }
-        return FrameResult::Done;
     }
     let target = match chain.target(&gfx, scale) {
         Ok(t) => t,
@@ -3361,10 +3295,9 @@ pub(crate) fn window_frame(surface: &Rc<Surface>, frame: WindowFrame<'_>) -> Fra
     match drawn {
         Ok(drawn) => {
             // As the main window's ([`frame`]).
-            let window_now = composition.is_none_or(|c| c.layers_drawn(drawn.layers.len(), hwnd));
             let shown = std::time::Instant::now();
             let was_partial = changed.is_some();
-            if window_now && let Err(err) = chain.present(changed) {
+            if let Err(err) = chain.present(changed) {
                 log::warn!("present failed: {err}");
                 if is_device_lost(&err) {
                     *swap = None;
@@ -3380,7 +3313,7 @@ pub(crate) fn window_frame(surface: &Rc<Surface>, frame: WindowFrame<'_>) -> Fra
                 }
                 return FrameResult::Failed;
             }
-            if window_now && let (Some(fps), Some(painted)) = (&fps, painted) {
+            if let (Some(fps), Some(painted)) = (&fps, painted) {
                 fps.painted(
                     painted,
                     shown.elapsed(),
@@ -3400,11 +3333,7 @@ pub(crate) fn window_frame(surface: &Rc<Surface>, frame: WindowFrame<'_>) -> Fra
                 base.backdrops_placed(&drawn.backdrops);
             }
             surface.keep_backdrops(drawn.backdrops);
-            if window_now {
-                FrameResult::Done
-            } else {
-                FrameResult::Deferred
-            }
+            FrameResult::Done
         }
         Err(err) if is_device_lost(&err) => {
             *swap = None;

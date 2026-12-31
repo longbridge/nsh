@@ -35,31 +35,24 @@
 //! its visuals changed, and the whole change is one `Commit`.
 //!
 //! The layers are DirectComposition surfaces: what is drawn into them shows
-//! with the `Commit` that arranges the tree, at once with it. A frame that
-//! changes how many layers there are, or what lies in which, shows whole as
-//! long as only the layers and the tree change. The window's own swap chain
-//! presents on its own, though: when the first layers come or the last go,
-//! part of its picture moves into them or out of them, and it would show
-//! twice or not at all for a frame. That frame goes on screen in two steps,
-//! neither of which waits on the window's thread nor draws again
-//! ([`Composition::layers_drawn`]):
+//! with the `Commit` that arranges the tree, at once with it. The window's
+//! own swap chain presents its part of the frame right before that
+//! `Commit`, so when the first layers come or the last go, and part of its
+//! picture moves into them or out of them, both reach DWM for the same
+//! composition.
 //!
-//! - When the first layers come, the window's swap chain does not present
-//!   the picture without what they took until DirectComposition composed the
-//!   `Commit` that shows them (a thread waits for it in `DwmFlush`, then the
-//!   window paints again). The frame waits in its back buffer: the second
-//!   step presents it, unless something new is drawn by then
-//!   ([`Composition::finish_change`]).
-//! - When the last go, the window's swap chain presents at once, and their
-//!   visuals stay at the bottom of the tree with their last pictures until
-//!   that `Commit` was composed: the second step takes them out.
-//!
-//! So for a frame some of it shows twice, and none of it goes missing. The
-//! count of layers is compared with the layers the tree shows as such (not
-//! those kept), each frame: a change that comes while another waits starts
-//! from the tree as it is, keeps what the change before kept (but for the
-//! layers that show again), and the window's swap chain still waits for its
-//! first layers.
+//! A layer a frame does not draw into keeps its texture: after the frame's
+//! `Commit`, an update of its whole surface is begun and suspended
+//! (`BeginDraw`, `SuspendDraw`), and the frame that needs the layer again
+//! resumes it (`ResumeDraw`) instead of beginning one. A surface no update
+//! holds gives its texture back a couple of `Commit`s later, and the next
+//! frame that drew into it would wait for a new one, its pages touched for
+//! the first time as it is cleared. Only one update is drawn into at a time
+//! on a device, so a suspended one is ended (`ResumeDraw`, `EndDraw`) only
+//! while none is open: at the start of a frame for the surfaces it makes
+//! again at another size or on another device, when the surfaces are
+//! released, after a device loss, and when the composition goes. Ended so,
+//! a surface is never shown again (it is dropped).
 //!
 //! A layer is drawn into the texture DirectComposition gives for its
 //! surface when the layer starts at its origin (a texture of the layer's
@@ -90,15 +83,11 @@
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
 };
 
 use windows::{
     Win32::{
-        Foundation::{HWND, LPARAM, WPARAM},
+        Foundation::{HWND, POINT},
         Graphics::{
             Direct2D::{
                 Common::{D2D_RECT_F, D2D_SIZE_U},
@@ -110,7 +99,6 @@ use windows::{
                 IDCompositionSurface, IDCompositionSurfaceFactory, IDCompositionTarget,
                 IDCompositionVisual, IDCompositionVisual2, IDCompositionVisual3,
             },
-            Dwm::DwmFlush,
             Dxgi::{
                 Common::{
                     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
@@ -120,7 +108,6 @@ use windows::{
                 DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIFactory2, IDXGISurface, IDXGISwapChain1,
             },
         },
-        UI::WindowsAndMessaging::PostMessageW,
     },
     core::{Interface, Result},
 };
@@ -200,14 +187,8 @@ pub(crate) struct Composition {
     /// The layers made so far: layer `i` holds what is drawn after the
     /// `i`-th web view that something is drawn after.
     layers: RefCell<Vec<Layer>>,
-    /// The root's visuals as last arranged, bottom to top (with what a
-    /// change keeps for now: [`Change::kept`]).
+    /// The root's visuals as last arranged, bottom to top.
     order: RefCell<Vec<IDCompositionVisual2>>,
-    /// A change of the layers not over yet ([`Composition::layers_drawn`]).
-    change: RefCell<Option<Change>>,
-    /// How many layers the tree shows as such: those the last
-    /// [`Composition::arrange`] stacked, not what a change keeps.
-    active: Cell<usize>,
     /// What makes the layers' surfaces, on the Direct2D device of the
     /// generation it was made in ([`crate::gfx::generation`]).
     factory: RefCell<Option<(IDCompositionSurfaceFactory, u64)>>,
@@ -238,6 +219,10 @@ pub(crate) struct Composition {
     /// [`Composition::last_texture_for_test`].
     #[cfg(test)]
     last_texture: Cell<Option<TextureForTest>>,
+    /// How many draws into a layer resumed an update suspended in its
+    /// surface ([`Composition::resumed_for_test`]).
+    #[cfg(test)]
+    resumed: Cell<u32>,
 }
 
 /// What nsh draws above a web view: a DirectComposition surface the size
@@ -249,6 +234,9 @@ struct Layer {
     size: (u32, u32),
     /// The device generation `surface` was made in.
     generation: u64,
+    /// An update of the whole of `surface` begun and suspended while the
+    /// layer is not drawn into ([`Composition::suspend_idle`]).
+    suspended: Option<Suspended>,
     /// Monotonic count of surfaces made for this layer, for tests verifying
     /// they are made again without depending on COM heap address reuse.
     #[cfg(test)]
@@ -281,59 +269,55 @@ struct Scratch {
     generation: u64,
 }
 
-/// A change of the layers shown in two steps ([`Composition::layers_drawn`]):
-/// the first one in the frame it is drawn, the second once DirectComposition
-/// composed it.
-struct Change {
-    /// Set by the thread that waits for the composition.
-    composed: Arc<AtomicBool>,
-    /// The window that paints again then.
-    hwnd: HWND,
-    /// The wait started (after the first step's `Commit`).
-    waiting: bool,
-    /// The window's own swap chain presents in the second step: the first
-    /// layers took part of its picture.
-    window_later: bool,
-    /// The visuals of the layers that went, kept at the bottom of the tree
-    /// with their last pictures until the second step: what they showed went
-    /// into the window's swap chain.
-    kept: Vec<IDCompositionVisual2>,
+/// An update of a layer's whole surface begun and suspended
+/// ([`Composition::suspend_idle`]): the texture DirectComposition gave for
+/// it, and where the surface lies in it.
+struct Suspended {
+    texture: IDXGISurface,
+    at: POINT,
 }
 
-/// Paints `hwnd` again once DirectComposition composed what was committed
-/// before (`DwmFlush`, on a thread of its own: the window's never waits),
-/// setting `composed` first.
-fn after_composition(hwnd: HWND, composed: Arc<AtomicBool>) {
-    let hwnd = hwnd.0 as isize;
-    let wake = move |composed: &AtomicBool| {
-        composed.store(true, Ordering::Release);
-        // SAFETY: posting to a window of another thread is allowed; a
-        // destroyed one just fails.
-        let _ = unsafe {
-            PostMessageW(
-                Some(HWND(hwnd as *mut _)),
-                crate::window::WM_NSH_PAINT,
-                WPARAM(0),
-                LPARAM(0),
-            )
+impl Layer {
+    /// Ends the update suspended in its surface, if one is: no other update
+    /// may be open on the device. What it holds was never drawn: the surface
+    /// is dropped or made again next, never shown so.
+    fn close_suspended(&mut self) {
+        let Some(Suspended { texture, .. }) = self.suspended.take() else {
+            return;
         };
-    };
-    let waited = composed.clone();
-    let spawned = std::thread::Builder::new()
-        .name("nsh-composed".into())
-        .spawn(move || {
-            // SAFETY: a plain call; it returns once DWM composed the
-            // updates outstanding when it was made, the `Commit` before it
-            // among them.
-            if let Err(err) = unsafe { DwmFlush() } {
-                log::debug!("compose: waiting for a composition failed: {err}");
+        drop(texture);
+        if let Some(surface) = &self.surface {
+            // SAFETY: plain calls on a live surface whose update was
+            // suspended, no other being drawn into; failures leave nothing
+            // to undo, as the surface goes.
+            unsafe {
+                let _ = surface.ResumeDraw();
+                let _ = surface.EndDraw();
             }
-            wake(&waited);
-        });
-    if let Err(err) = spawned {
-        // The second step comes with the next paint instead.
-        log::warn!("compose: no thread to wait for a composition: {err}");
-        wake(&composed);
+        }
+    }
+
+    /// Drops its surface, the update suspended in it ended first (no other
+    /// may be open on the device): whether it had one.
+    fn release(&mut self) -> bool {
+        self.close_suspended();
+        let had = self.surface.take().is_some();
+        if had {
+            // SAFETY: a plain call on a live visual.
+            let _ = unsafe { self.visual.SetContent(None) };
+        }
+        had
+    }
+}
+
+impl Open {
+    /// Ends the draw into the layer without copying what the bitmap holds
+    /// (the pass is cut short: a device loss, the surfaces released).
+    fn close(self) {
+        drop(self.target);
+        drop(self.copy);
+        // SAFETY: closes the draw `begin_layer` began.
+        let _ = unsafe { self.surface.EndDraw() };
     }
 }
 
@@ -399,8 +383,6 @@ impl Composition {
             root,
             layers: RefCell::default(),
             order: RefCell::default(),
-            change: RefCell::default(),
-            active: Cell::new(0),
             factory: RefCell::default(),
             open: RefCell::default(),
             scratch: RefCell::default(),
@@ -416,6 +398,8 @@ impl Composition {
             drawn: RefCell::default(),
             #[cfg(test)]
             last_texture: Cell::new(None),
+            #[cfg(test)]
+            resumed: Cell::new(0),
         })
     }
 
@@ -444,7 +428,20 @@ impl Composition {
     /// another size or after a device loss), for the frame to draw into
     /// ([`Composition::begin_layer`]).
     pub(crate) fn prepare_layer(&self, gfx: &Gfx, index: usize, size: (u32, u32)) -> Result<()> {
+        let size = (size.0.max(1), size.1.max(1));
+        let generation = gfx::generation();
         let mut layers = self.layers.borrow_mut();
+        // The frame's first layer, no update open: the surfaces of another
+        // size or device go now, the updates suspended in them ended while
+        // that is allowed. Those the frame draws into are made again below.
+        if self.open.borrow().is_none() {
+            for layer in layers
+                .iter_mut()
+                .filter(|l| (l.size, l.generation) != (size, generation))
+            {
+                layer.release();
+            }
+        }
         while layers.len() <= index {
             // SAFETY: a plain call on the live device.
             let visual = unsafe { self.device.CreateVisual()? };
@@ -453,13 +450,12 @@ impl Composition {
                 surface: None,
                 size: (0, 0),
                 generation: 0,
+                suspended: None,
                 #[cfg(test)]
                 surface_allocs: 0,
             });
         }
         let layer = &mut layers[index];
-        let size = (size.0.max(1), size.1.max(1));
-        let generation = gfx::generation();
         if layer.surface.is_some() && layer.size == size && layer.generation == generation {
             return Ok(());
         }
@@ -476,6 +472,9 @@ impl Composition {
             layer.visual.SetContent(&surface)?;
             surface
         };
+        // An update still suspended in the surface replaced (a layer is drawn
+        // into, so it cannot be ended): its texture dropped, then the surface.
+        layer.suspended = None;
         layer.surface = Some(surface);
         layer.size = size;
         layer.generation = generation;
@@ -508,17 +507,19 @@ impl Composition {
     /// the last frame's are kept), and no more than them: when the bitmap is
     /// larger, under the clip [`Composition::layer_clip`] gives.
     /// [`Composition::end_layer`] ends it, once the drawing into that bitmap
-    /// ended.
+    /// ended. An update suspended in the layer's surface while it was not
+    /// drawn into is resumed ([`Composition::suspend_idle`]).
     pub(crate) fn begin_layer(&self, gfx: &Gfx, index: usize, scale: f32) -> Result<ID2D1Bitmap1> {
         self.end_layer(gfx)?;
-        let (surface, size) = {
-            let layers = self.layers.borrow();
-            match layers.get(index) {
+        let (surface, size, suspended) = {
+            let mut layers = self.layers.borrow_mut();
+            match layers.get_mut(index) {
                 Some(Layer {
                     surface: Some(surface),
                     size,
+                    suspended,
                     ..
-                }) => (surface.clone(), *size),
+                }) => (surface.clone(), *size, suspended.take()),
                 _ => {
                     return Err(windows::core::Error::from_hresult(
                         windows::Win32::Foundation::E_UNEXPECTED,
@@ -526,11 +527,30 @@ impl Composition {
                 }
             }
         };
-        let mut at = windows::Win32::Foundation::POINT::default();
-        // SAFETY: a plain call on a live surface of this device, no other
-        // being drawn into (ended above); `EndDraw` follows below or in
-        // `end_layer`.
-        let texture: IDXGISurface = unsafe { surface.BeginDraw(None, &mut at)? };
+        let (texture, at) = match suspended {
+            Some(Suspended { texture, at }) => {
+                // SAFETY: a plain call on a live surface of this device whose
+                // update of all of it was suspended, no other being drawn into
+                // (ended above); `EndDraw` follows below or in `end_layer`.
+                if let Err(err) = unsafe { surface.ResumeDraw() } {
+                    drop(texture);
+                    // SAFETY: ends the update suspended (an implied resume).
+                    let _ = unsafe { surface.EndDraw() };
+                    return Err(err);
+                }
+                #[cfg(test)]
+                self.resumed.set(self.resumed.get() + 1);
+                (texture, at)
+            }
+            None => {
+                let mut at = POINT::default();
+                // SAFETY: a plain call on a live surface of this device, no
+                // other being drawn into (ended above); `EndDraw` follows below
+                // or in `end_layer`.
+                let texture: IDXGISurface = unsafe { surface.BeginDraw(None, &mut at)? };
+                (texture, at)
+            }
+        };
         let drawn = (|| {
             // SAFETY: plain calls on the texture just given, and the live
             // context.
@@ -573,7 +593,8 @@ impl Composition {
                 Ok(target)
             }
             Err(err) => {
-                // SAFETY: closes the draw begun above.
+                drop(texture);
+                // SAFETY: closes the draw begun or resumed above.
                 let _ = unsafe { surface.EndDraw() };
                 Err(err)
             }
@@ -599,7 +620,9 @@ impl Composition {
             return Ok(());
         };
         #[cfg(test)]
-        self.read_back(gfx, &open);
+        if open.copy.is_none() {
+            self.read_back(gfx, &open);
+        }
         let copied = match &open.copy {
             // SAFETY: COM calls on live objects of this thread: both hold
             // pixels of the same format, the drawing into the bitmap ended,
@@ -632,6 +655,10 @@ impl Composition {
             },
             None => Ok(()),
         };
+        #[cfg(test)]
+        if let Some((texture, at)) = &open.copy {
+            self.read_texture(gfx, &open, texture, *at);
+        }
         drop(open.target);
         drop(open.copy);
         // SAFETY: closes the draw `begin_layer` began.
@@ -678,95 +705,6 @@ impl Composition {
         &self.device
     }
 
-    /// The frame of `hwnd` drew the first `used` layers: whether the
-    /// window's own swap chain presents its part of the frame now (false:
-    /// once the layers show, as `hwnd` paints again:
-    /// [`Composition::finish_change`]).
-    ///
-    /// When the first layers come or the last go, the frame goes on screen
-    /// in two steps (the module's documentation): the window's swap chain
-    /// waits, or the visuals of the layers that went stay at the bottom.
-    pub(crate) fn layers_drawn(&self, used: usize, hwnd: HWND) -> bool {
-        // A change composed: this frame is its second step, arranged
-        // without what it kept.
-        if self.composed() {
-            self.change.take();
-        }
-        let shown = self.active.get();
-        if shown == used {
-            return self
-                .change
-                .borrow()
-                .as_ref()
-                .is_none_or(|c| !c.window_later);
-        }
-        // The layers change, from what the tree shows now. What a change
-        // before keeps is kept until this one is composed, but for the
-        // layers that show again: their pictures change in this `Commit`.
-        let layers = self.layers.borrow();
-        let before = self.change.take();
-        let window_later =
-            used > 0 && (shown == 0 || before.as_ref().is_some_and(|c| c.window_later));
-        let mut kept = before.map_or_else(Vec::new, |c| c.kept);
-        kept.retain(|k| {
-            !layers
-                .iter()
-                .take(used)
-                .any(|l| l.visual.as_raw() == k.as_raw())
-        });
-        if used == 0 {
-            // What they showed went into the window's swap chain, which
-            // presents now.
-            kept.extend(layers.iter().take(shown).map(|l| l.visual.clone()));
-        }
-        if window_later || !kept.is_empty() {
-            *self.change.borrow_mut() = Some(Change {
-                composed: Arc::default(),
-                hwnd,
-                waiting: false,
-                window_later,
-                kept,
-            });
-        }
-        !window_later
-    }
-
-    /// The second step of a change of the layers DirectComposition
-    /// composed, in a frame with nothing new to draw: what it kept leaves
-    /// the tree, and whether the window's own swap chain presents now the
-    /// frame its first step drew (in the back buffer still). `None`: no
-    /// change was composed.
-    pub(crate) fn finish_change(&self) -> Option<bool> {
-        if !self.composed() {
-            return None;
-        }
-        let change = self.change.take()?;
-        if !change.kept.is_empty() {
-            self.order
-                .borrow_mut()
-                .retain(|v| !change.kept.iter().any(|k| k.as_raw() == v.as_raw()));
-            // SAFETY: plain calls on the live tree, on its thread.
-            unsafe {
-                for visual in &change.kept {
-                    let _ = self.root.RemoveVisual(visual);
-                }
-                if let Err(err) = self.device.Commit() {
-                    log::warn!("compose: commit failed: {err}");
-                }
-            }
-        }
-        Some(change.window_later)
-    }
-
-    /// A change of the layers is under way and DirectComposition composed
-    /// its first step.
-    fn composed(&self) -> bool {
-        self.change
-            .borrow()
-            .as_ref()
-            .is_some_and(|c| c.composed.load(Ordering::Acquire))
-    }
-
     /// Monotonic identifier unique to this DirectComposition instance.
     pub(crate) fn id(&self) -> u64 {
         self.id
@@ -776,20 +714,13 @@ impl Composition {
     /// this frame: `layers[i]` is how many web views are below layer `i`.
     /// Entries that are `None` (an item not yet bound to this window) keep
     /// their index for layer ordering without inserting a foreign visual.
-    /// Commits the frame's changes (the visuals' placements too).
+    /// Commits the frame's changes (the visuals' placements too), then keeps
+    /// the textures of the layers it did not draw into
+    /// ([`Composition::suspend_idle`]).
     pub(crate) fn arrange(&self, portals: &[Option<IDCompositionVisual2>], layers: &[usize]) {
-        let mut change = self.change.borrow_mut();
         let order: Vec<IDCompositionVisual2> = {
             let made = self.layers.borrow();
             let mut out = Vec::with_capacity(portals.len() + layers.len());
-            // What a change keeps, at the bottom, over the window's own swap
-            // chain: until it is composed.
-            if let Some(c) = change
-                .as_ref()
-                .filter(|c| !c.composed.load(Ordering::Acquire))
-            {
-                out.extend(c.kept.iter().cloned());
-            }
             let mut next = 0;
             for (i, portal) in portals.iter().enumerate() {
                 if let Some(portal) = portal {
@@ -810,7 +741,6 @@ impl Composition {
                     .skip(next)
                     .map(|l| l.visual.clone()),
             );
-            self.active.set(layers.len().min(made.len()));
             out
         };
         let same = {
@@ -843,18 +773,56 @@ impl Composition {
                 log::warn!("compose: commit failed: {err}");
             }
         }
-        // A change's first step is committed: its second waits for it.
-        if let Some(c) = change.as_mut().filter(|c| !c.waiting) {
-            c.waiting = true;
-            after_composition(c.hwnd, c.composed.clone());
+        self.suspend_idle(layers.len());
+    }
+
+    /// Begins an update of the whole surface of each layer past the first
+    /// `used` (out of the tree now) that holds none, and suspends it: the
+    /// surface keeps its texture while the layer is not drawn into, and
+    /// [`Composition::begin_layer`] resumes the update when it is again.
+    /// Only while no draw into a layer is open, as one update at a time is
+    /// drawn into on a device.
+    fn suspend_idle(&self, used: usize) {
+        if self.open.borrow().is_some() {
+            return;
+        }
+        for layer in self.layers.borrow_mut().iter_mut().skip(used) {
+            let Some(surface) = &layer.surface else {
+                continue;
+            };
+            if layer.suspended.is_some() {
+                continue;
+            }
+            let mut at = POINT::default();
+            // SAFETY: plain calls on a live surface of this device with no
+            // update open on it: none of this composition's (checked above;
+            // each one begun here is suspended or ended before the next), and
+            // none of another tree on the device, which draws in a pass of
+            // its own.
+            unsafe {
+                let texture: IDXGISurface = match surface.BeginDraw(None, &mut at) {
+                    Ok(texture) => texture,
+                    Err(err) => {
+                        log::debug!("compose: an idle layer's texture not kept: {err}");
+                        continue;
+                    }
+                };
+                if let Err(err) = surface.SuspendDraw() {
+                    log::debug!("compose: an idle layer's texture not kept: {err}");
+                    drop(texture);
+                    let _ = surface.EndDraw();
+                    continue;
+                }
+                layer.suspended = Some(Suspended { texture, at });
+            }
         }
     }
 
-    /// Whether its tree holds what [`Composition::arrange`] put there, or a
-    /// change of its layers is not over: a frame that composes nothing still
-    /// arranges it, to take out what a change kept.
+    /// Whether its tree holds what [`Composition::arrange`] put there: a
+    /// frame that composes nothing, after one that composed nothing either,
+    /// still arranges it then, so that none of it stays.
     pub(crate) fn holds_arranged(&self) -> bool {
-        !self.order.borrow().is_empty() || self.change.borrow().is_some()
+        !self.order.borrow().is_empty()
     }
 
     /// How many visuals the last `arrange` put in the tree.
@@ -999,16 +967,14 @@ impl Composition {
     /// Drops what lives on the lost device (the layers' surfaces and what
     /// makes them).
     pub(crate) fn device_lost(&self) {
+        // The draw left open ends first: then those suspended can.
         if let Some(open) = self.open.borrow_mut().take() {
-            // SAFETY: closes a draw left open.
-            let _ = unsafe { open.surface.EndDraw() };
+            open.close();
         }
         self.factory.borrow_mut().take();
         self.scratch.borrow_mut().take();
         for layer in self.layers.borrow_mut().iter_mut() {
-            layer.surface = None;
-            // SAFETY: a plain call on a live visual.
-            let _ = unsafe { layer.visual.SetContent(None) };
+            layer.release();
         }
     }
 
@@ -1024,13 +990,13 @@ impl Composition {
             let _ = unsafe { base.SetContent(None) };
             changed = true;
         }
+        // A draw left open ends first: then those suspended can.
+        if let Some(open) = self.open.borrow_mut().take() {
+            open.close();
+        }
         self.scratch.borrow_mut().take();
         for layer in self.layers.borrow_mut().iter_mut() {
-            if layer.surface.take().is_some() {
-                // SAFETY: a plain call on a live visual.
-                let _ = unsafe { layer.visual.SetContent(None) };
-                changed = true;
-            }
+            changed |= layer.release();
         }
         if changed {
             // SAFETY: a plain call on the live device.
@@ -1059,19 +1025,43 @@ impl Composition {
         ))
     }
 
-    /// Keeps the pixels of each layer's bitmap from now on, as the pass
-    /// leaves them, for [`Composition::layer_pixels_for_test`]; with
-    /// `copied`, drawn into the scratch bitmap whatever texture the surface
-    /// is in.
+    /// Whether layer `index`'s surface holds an update suspended while the
+    /// layer is not drawn into ([`Composition::suspend_idle`]).
+    #[cfg(test)]
+    pub(crate) fn suspended_for_test(&self, index: usize) -> bool {
+        self.layers
+            .borrow()
+            .get(index)
+            .is_some_and(|l| l.suspended.is_some())
+    }
+
+    /// Layer `index`'s surface.
+    #[cfg(test)]
+    pub(crate) fn layer_surface_for_test(&self, index: usize) -> Option<IDCompositionSurface> {
+        self.layers.borrow().get(index)?.surface.clone()
+    }
+
+    /// How many draws into a layer resumed the update suspended in its
+    /// surface ([`Composition::begin_layer`]).
+    #[cfg(test)]
+    pub(crate) fn resumed_for_test(&self) -> u32 {
+        self.resumed.get()
+    }
+
+    /// Keeps the pixels of each layer from now on, as the pass leaves them,
+    /// for [`Composition::layer_pixels_for_test`]; with `copied`, drawn into
+    /// the scratch bitmap whatever texture the surface is in.
     #[cfg(test)]
     pub(crate) fn read_layers_for_test(&self, copied: bool) {
         self.always_copied.set(copied);
         *self.drawn.borrow_mut() = Some(Vec::new());
     }
 
-    /// The pixels of layer `index`'s bitmap when it was drawn last (BGRA,
-    /// premultiplied, all of the bitmap: a texture may be larger than the
-    /// layer), and its width ([`Composition::read_layers_for_test`]).
+    /// The pixels of layer `index` when it was drawn last (BGRA,
+    /// premultiplied), and their width ([`Composition::read_layers_for_test`]):
+    /// all of the bitmap it was drawn into when that was the surface's
+    /// texture (which may be larger than the layer), else the layer's place
+    /// in the texture, once copied there.
     #[cfg(test)]
     pub(crate) fn layer_pixels_for_test(&self, index: usize) -> Option<LayerPixels> {
         self.drawn.borrow().as_ref()?.get(index)?.clone()
@@ -1143,6 +1133,73 @@ impl Composition {
         drawn[open.index] = pixels;
     }
 
+    /// Records what the copy of `open`'s bitmap put into `texture`, at `at`,
+    /// when asked to.
+    #[cfg(test)]
+    fn read_texture(&self, gfx: &Gfx, open: &Open, texture: &ID3D11Resource, at: POINT) {
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_TEXTURE2D_DESC,
+            D3D11_USAGE_STAGING,
+        };
+
+        let mut drawn = self.drawn.borrow_mut();
+        let Some(drawn) = drawn.as_mut() else {
+            return;
+        };
+        let (w, h) = open.size;
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: w,
+            Height: h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_STAGING,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            ..Default::default()
+        };
+        // SAFETY: COM calls on live objects of this thread: the box lies in
+        // the texture (the surface's place in it), the copy has the same
+        // format, and the mapped rows are read within its pitch and height,
+        // unmapped before returning.
+        let pixels = unsafe {
+            (|| -> Result<LayerPixels> {
+                let mut read = None;
+                gfx.d3d.CreateTexture2D(&desc, None, Some(&mut read))?;
+                let read = read.ok_or_else(|| {
+                    windows::core::Error::from_hresult(windows::Win32::Foundation::E_UNEXPECTED)
+                })?;
+                let context = gfx.d3d.GetImmediateContext()?;
+                let area = D3D11_BOX {
+                    left: at.x as u32,
+                    top: at.y as u32,
+                    front: 0,
+                    right: at.x as u32 + w,
+                    bottom: at.y as u32 + h,
+                    back: 1,
+                };
+                context.CopySubresourceRegion(&read, 0, 0, 0, 0, texture, 0, Some(&area));
+                let mut map = D3D11_MAPPED_SUBRESOURCE::default();
+                context.Map(&read, 0, D3D11_MAP_READ, 0, Some(&mut map))?;
+                let mut out = Vec::with_capacity((w * h * 4) as usize);
+                for row in 0..h as usize {
+                    let start = (map.pData as *const u8).add(row * map.RowPitch as usize);
+                    out.extend_from_slice(std::slice::from_raw_parts(start, w as usize * 4));
+                }
+                context.Unmap(&read, 0);
+                Ok((out, w))
+            })()
+            .ok()
+        };
+        if drawn.len() <= open.index {
+            drawn.resize(open.index + 1, None);
+        }
+        drawn[open.index] = pixels;
+    }
+
     /// Waits for DWM to process committed DirectComposition updates.
     #[cfg(test)]
     pub(crate) fn wait_for_commit_for_test(&self) {
@@ -1162,6 +1219,19 @@ impl Composition {
                 let _ = layer.visual.SetContent(None);
                 let _ = self.device.Commit();
             }
+        }
+    }
+}
+
+impl Drop for Composition {
+    /// The updates its layers' surfaces hold end with it: a draw left open
+    /// first, then those suspended.
+    fn drop(&mut self) {
+        if let Some(open) = self.open.get_mut().take() {
+            open.close();
+        }
+        for layer in self.layers.get_mut() {
+            layer.close_suspended();
         }
     }
 }
@@ -1709,144 +1779,238 @@ mod tests {
         let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
     }
 
-    /// A frame of `c`'s window (`hwnd`) that draws `used` layers (nothing in
-    /// them) above as many web views, as the renderer does: whether the
-    /// window presents.
-    fn frame(gfx: &Gfx, c: &Composition, hwnd: HWND, used: usize) -> bool {
-        for index in 0..used {
-            c.prepare_layer(gfx, index, (64, 64)).unwrap();
-            drop(c.begin_layer(gfx, index, 1.0).unwrap());
+    /// A frame of `c`'s window that draws `used` layers (nothing in them)
+    /// above as many web views, as the renderer does.
+    fn frame(gfx: &Gfx, c: &Composition, used: usize) {
+        draw(gfx, c, (64, 64), &vec![None; used]);
+    }
+
+    /// A frame that draws a layer of `size` pixels above a web view for
+    /// each of `colors`, all of it that color (`None`: nothing drawn), and
+    /// arranges the tree, as the renderer does.
+    fn draw(gfx: &Gfx, c: &Composition, size: (u32, u32), colors: &[Option<[u8; 3]>]) {
+        for (index, color) in colors.iter().enumerate() {
+            c.prepare_layer(gfx, index, size).unwrap();
+            let target = c.begin_layer(gfx, index, 1.0).unwrap();
+            if let Some(color) = color {
+                fill(gfx, c, &target, *color);
+            }
         }
         c.end_layer(gfx).unwrap();
-        let window_now = c.layers_drawn(used, hwnd);
-        let above: Vec<usize> = (1..=used).collect();
-        c.arrange(&vec![None; used], &above);
-        window_now
+        let above: Vec<usize> = (1..=colors.len()).collect();
+        c.arrange(&vec![None; colors.len()], &above);
     }
 
-    /// Waits on the thread's flag alone, for the change under way to be
-    /// composed: a frame of the window's own would arrange its tree too.
-    fn composed(c: &Composition) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while c
-            .change
-            .borrow()
-            .as_ref()
-            .is_some_and(|change| !change.composed.load(Ordering::Acquire))
-        {
-            assert!(std::time::Instant::now() < deadline, "never composed");
-            std::thread::sleep(std::time::Duration::from_millis(5));
+    /// Fills the layer begun last, its bitmap `target`, with `color`: its
+    /// pixels alone, as the renderer does ([`Composition::layer_clip`]).
+    fn fill(gfx: &Gfx, c: &Composition, target: &ID2D1Bitmap1, [r, g, b]: [u8; 3]) {
+        use windows::Win32::Graphics::Direct2D::{
+            Common::D2D1_COLOR_F, D2D1_ANTIALIAS_MODE_ALIASED,
+        };
+
+        let clip = c.layer_clip();
+        // SAFETY: COM calls on the live context and a bitmap of its device,
+        // between its `BeginDraw` and `EndDraw`, the clip popped before; the
+        // target unset after.
+        unsafe {
+            gfx.dc.SetTarget(target);
+            gfx.dc.BeginDraw();
+            gfx.dc.SetTransform(&Matrix3x2::identity());
+            if let Some((w, h)) = clip {
+                let rect = D2D_RECT_F {
+                    left: 0.0,
+                    top: 0.0,
+                    right: w as f32,
+                    bottom: h as f32,
+                };
+                gfx.dc
+                    .PushAxisAlignedClip(&rect, D2D1_ANTIALIAS_MODE_ALIASED);
+            }
+            gfx.dc.Clear(Some(&D2D1_COLOR_F {
+                r: f32::from(r) / 255.0,
+                g: f32::from(g) / 255.0,
+                b: f32::from(b) / 255.0,
+                a: 1.0,
+            }));
+            if clip.is_some() {
+                gfx.dc.PopAxisAlignedClip();
+            }
+            gfx.dc.EndDraw(None, None).unwrap();
+            gfx.dc.SetTarget(None);
         }
     }
 
-    /// A frame that changes the number of layers shows in one `Commit` when
-    /// only layers change. When the first come, the window's swap chain
-    /// presents once they show, in a second step that draws nothing; when
-    /// the last go, their visuals stay at the bottom until then.
+    /// The color of layer `index` of `size` pixels as drawn last, when its
+    /// corners and centre have the same.
+    fn color_of(c: &Composition, index: usize, size: (u32, u32)) -> Option<[u8; 3]> {
+        let (pixels, width) = c.layer_pixels_for_test(index)?;
+        let at = |x: u32, y: u32| {
+            let i = ((y * width + x) * 4) as usize;
+            [pixels[i + 2], pixels[i + 1], pixels[i]]
+        };
+        let (w, h) = size;
+        let seen = [
+            at(0, 0),
+            at(w - 1, 0),
+            at(w / 2, h / 2),
+            at(0, h - 1),
+            at(w - 1, h - 1),
+        ];
+        seen.iter().all(|p| *p == seen[0]).then_some(seen[0])
+    }
+
+    /// Whether `surface` holds no update (`EndDraw` finds none to end).
+    fn ended(surface: &IDCompositionSurface) -> bool {
+        // SAFETY: a plain call on a live surface.
+        let ended = unsafe { surface.EndDraw() };
+        ended.is_err_and(|err| {
+            err.code() == windows::Win32::Foundation::DCOMPOSITION_ERROR_SURFACE_NOT_BEING_RENDERED
+        })
+    }
+
+    const RED: [u8; 3] = [220, 38, 38];
+    const GREEN: [u8; 3] = [22, 163, 74];
+    const BLUE: [u8; 3] = [37, 99, 235];
+
+    /// A frame that changes how many layers there are shows with its one
+    /// `Commit`, whatever it changes: the tree holds the layers it drew.
     #[test]
-    fn a_change_of_the_layers_shows_in_two_steps_only_with_the_window() {
+    fn a_change_of_the_layers_shows_with_its_frame() {
         let Ok(gfx) = crate::gfx::get() else {
             return;
         };
         let (app, c) = see_through();
-        let hwnd = app.hwnd();
         let raw = |v: &IDCompositionVisual2| v.as_raw();
         let visual = |index: usize| c.layers.borrow()[index].visual.clone();
         let order = || c.order.borrow().iter().map(raw).collect::<Vec<_>>();
-        let frame = |used| frame(&gfx, &c, hwnd, used);
 
-        assert!(!frame(1), "the window waits for the first layer");
-        assert_eq!(order(), [raw(&visual(0))]);
-        composed(&c);
-        assert_eq!(c.finish_change(), Some(true), "then it presents");
-        assert!(c.change.borrow().is_none());
-        assert_eq!(c.finish_change(), None, "once");
-
-        let first = visual(0);
-        assert!(frame(2));
-        assert!(c.change.borrow().is_none(), "layers alone: one step");
-        assert_eq!(order(), [raw(&first), raw(&visual(1))]);
+        for used in [1, 2, 1, 0, 2, 0, 1] {
+            frame(&gfx, &c, used);
+            let layers: Vec<_> = (0..used).map(|i| raw(&visual(i))).collect();
+            assert_eq!(order(), layers, "{used} layers");
+            assert_eq!(c.holds_arranged(), used > 0);
+        }
         assert_eq!(
             c.layer_state_for_test(0),
             Some((true, Some(1))),
             "the layer keeps its surface"
         );
-        assert!(frame(1));
-        assert!(c.change.borrow().is_none());
-        assert_eq!(order(), [raw(&first)]);
-
-        assert!(frame(0), "the window takes the layer's part at once");
-        assert_eq!(order(), [raw(&first)], "the layer stays until then");
-        composed(&c);
-        assert_eq!(c.finish_change(), Some(false), "nothing to present");
-        assert!(order().is_empty());
-        assert!(c.change.borrow().is_none());
         app.stop();
         // SAFETY: the test's own window.
         let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
     }
 
-    /// A change that comes while another waits for its composition starts
-    /// from the tree as it is: the window still waits for its first layers,
-    /// and what the change before keeps stays until this one is composed,
-    /// but for the layers that show again. A frame drawn meanwhile takes the
-    /// second step's place.
+    /// A layer that is not drawn into keeps its texture: its surface holds
+    /// an update, suspended, until a frame draws into the layer again and
+    /// resumes it. At the size of a window (a texture of the surface's own)
+    /// and a small one (a part of a texture other surfaces may share, drawn
+    /// into while the update of another part is suspended), the layers show
+    /// what each frame draws through 1 → 2 → 1 → 0 → 1 → 2.
     #[test]
-    fn changes_back_to_back_show_in_two_steps_too() {
+    fn a_layer_not_drawn_into_keeps_its_texture_and_draws_again() {
+        let Ok(gfx) = crate::gfx::get() else {
+            return;
+        };
+        for size in [(1904, 1041), (240, 160)] {
+            let (app, c) = see_through();
+            c.read_layers_for_test(false);
+            let raw = |v: &IDCompositionVisual2| v.as_raw();
+            let order = || c.order.borrow().iter().map(raw).collect::<Vec<_>>();
+            let mut resumed = 0;
+            for (frame, used) in [1, 2, 1, 0, 1, 2].into_iter().enumerate() {
+                let colors: Vec<[u8; 3]> = (0..used)
+                    .map(|i| [10 + 40 * frame as u8, 100 + 60 * i as u8, 30])
+                    .collect();
+                resumed += (0..used).filter(|&i| c.suspended_for_test(i)).count() as u32;
+                draw(
+                    &gfx,
+                    &c,
+                    size,
+                    &colors.iter().copied().map(Some).collect::<Vec<_>>(),
+                );
+                let given = c.last_texture_for_test();
+                for (i, color) in colors.iter().enumerate() {
+                    assert_eq!(
+                        color_of(&c, i, size),
+                        Some(*color),
+                        "{size:?}, frame {frame}, layer {i}: {given:?}"
+                    );
+                }
+                assert_eq!(c.resumed_for_test(), resumed, "{size:?}, frame {frame}");
+                let layers = c.layers.borrow();
+                for (i, layer) in layers.iter().enumerate() {
+                    assert_eq!(
+                        layer.suspended.is_some(),
+                        i >= used,
+                        "{size:?}, frame {frame}, layer {i}: suspended while not drawn into"
+                    );
+                    assert_eq!(layer.surface_allocs, 1, "{size:?}: made once");
+                }
+                let shown: Vec<_> = layers.iter().take(used).map(|l| raw(&l.visual)).collect();
+                drop(layers);
+                assert_eq!(order(), shown, "{size:?}, frame {frame}");
+            }
+            assert_eq!(resumed, 2, "{size:?}: 0 → 1 and 1 → 2 resume");
+            println!("a layer of {size:?}: {:?}", c.last_texture_for_test());
+            app.stop();
+            // SAFETY: the test's own window.
+            let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
+        }
+    }
+
+    /// A layer's update suspended while the window takes another size: the
+    /// frame's first layer, drawn into with none open, ends it and drops the
+    /// surface, and the frame makes one of the new size for the layer. A
+    /// surface of another size met while another layer is drawn into (as no
+    /// frame does) is made again without ending its update, which cannot
+    /// end then: the layer is drawn into all the same.
+    #[test]
+    fn a_layer_suspended_through_a_resize_is_made_again() {
         let Ok(gfx) = crate::gfx::get() else {
             return;
         };
         let (app, c) = see_through();
-        let hwnd = app.hwnd();
-        let raw = |v: &IDCompositionVisual2| v.as_raw();
-        let visual = |index: usize| c.layers.borrow()[index].visual.clone();
-        let order = || c.order.borrow().iter().map(raw).collect::<Vec<_>>();
-        let frame = |used| frame(&gfx, &c, hwnd, used);
-        let once_each = || {
-            let mut seen = order();
-            let all = seen.len();
-            seen.sort();
-            seen.dedup();
-            seen.len() == all
-        };
+        c.read_layers_for_test(false);
+        let (small, large) = ((240, 160), (320, 200));
+        draw(&gfx, &c, small, &[Some(RED), Some(GREEN)]);
+        draw(&gfx, &c, small, &[Some(RED)]);
+        assert!(c.suspended_for_test(1));
+        let old = c.layer_surface_for_test(1).unwrap();
 
-        // 0 → 1, and 1 → 2 while it waits: the window waits on.
-        assert!(!frame(1));
-        assert!(!frame(2), "the window still waits for its first layers");
-        assert!(!frame(2), "a frame drawn meanwhile waits too");
-        composed(&c);
-        assert!(frame(2), "the frame after it is the second step");
-        assert!(c.change.borrow().is_none());
-        assert_eq!(order(), [raw(&visual(0)), raw(&visual(1))]);
+        draw(&gfx, &c, large, &[Some(BLUE), Some(RED)]);
+        assert!(ended(&old), "the update suspended in it ended");
+        drop(old);
+        assert_eq!(c.layer_state_for_test(1), Some((true, Some(2))));
+        assert_eq!(c.resumed_for_test(), 0);
+        assert_eq!(color_of(&c, 0, large), Some(BLUE));
+        assert_eq!(color_of(&c, 1, large), Some(RED));
 
-        // 2 → 0, and 0 → 1 before that was composed: layer 0 shows again,
-        // layer 1 stays kept, and the window waits for layer 0.
-        let (zero, one) = (visual(0), visual(1));
-        assert!(frame(0));
-        assert_eq!(order(), [raw(&zero), raw(&one)]);
-        assert!(!frame(1));
-        assert!(once_each(), "no visual twice: {:?}", order());
-        assert_eq!(order(), [raw(&one), raw(&zero)], "kept below, layer above");
-        composed(&c);
-        assert_eq!(c.finish_change(), Some(true));
-        assert_eq!(order(), [raw(&zero)]);
-
-        // 1 → 0 settles: its second step changes nothing more.
-        assert!(frame(0));
-        composed(&c);
-        assert!(frame(0));
-        assert!(c.change.borrow().is_none(), "no change after it");
-        assert!(order().is_empty());
+        draw(&gfx, &c, large, &[Some(GREEN)]);
+        assert!(c.suspended_for_test(1));
+        c.prepare_layer(&gfx, 0, large).unwrap();
+        let target = c.begin_layer(&gfx, 0, 1.0).unwrap();
+        fill(&gfx, &c, &target, BLUE);
+        c.prepare_layer(&gfx, 1, small).unwrap();
+        assert!(!c.suspended_for_test(1));
+        let target = c
+            .begin_layer(&gfx, 1, 1.0)
+            .expect("a layer made again is drawn into");
+        fill(&gfx, &c, &target, GREEN);
+        c.end_layer(&gfx).unwrap();
+        c.arrange(&[None, None], &[1, 2]);
+        assert_eq!(c.layer_state_for_test(1), Some((true, Some(3))));
+        assert_eq!(color_of(&c, 0, large), Some(BLUE));
+        assert_eq!(color_of(&c, 1, small), Some(GREEN));
         app.stop();
         // SAFETY: the test's own window.
         let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
     }
 
-    /// The window's frames take a layer from one to none: the first step
-    /// keeps it at the bottom of the tree, and the frame of the second,
-    /// which composes nothing any more, takes it out.
+    /// The window's frames take a layer from one to none: the frame that
+    /// draws none takes it out of the tree, and its surface keeps its
+    /// texture.
     #[test]
-    fn the_last_layer_leaves_the_tree_through_the_frames() {
+    fn the_last_layer_leaves_the_tree_with_its_frame() {
         use nsh_core::{Color, ViewKind};
         use windows::Win32::{
             Graphics::Dwm::DwmFlush,
@@ -1931,20 +2095,18 @@ mod tests {
                 assert!(std::time::Instant::now() < deadline, "{what}");
             }
         };
-        let over = || c.change.borrow().is_none();
-
         // The item goes below the content, which goes into a layer.
         item.insert_before(&surface.root, Some(&content));
         surface.paint();
-        settle(&|| over() && c.active.get() == 1, "one layer shown");
+        settle(&|| c.arranged_count() == 2, "the item and a layer shown");
         assert!(c.holds_arranged());
-        // The item goes: the layer is kept until that was composed, and
-        // the frame after composes nothing.
+        assert!(!c.suspended_for_test(0));
+        // The item goes, and the layer with the frame.
         item.unparent();
         surface.paint();
-        settle(&over, "the change composed");
         settle(&|| c.arranged_count() == 0, "the layer taken out");
         assert!(!c.holds_arranged());
+        assert!(c.suspended_for_test(0), "its texture kept");
         app.stop();
         drop(c);
         // SAFETY: the test's own window.
@@ -1957,19 +2119,82 @@ mod tests {
             return;
         };
         let (app, c) = see_through();
-        let hwnd = app.hwnd();
-        frame(&gfx, &c, hwnd, 1);
+        frame(&gfx, &c, 1);
         assert_eq!(c.layer_state_for_test(0), Some((true, Some(1))));
         // The next frame makes a fresh surface and shows it (`SetContent`).
         c.release_surfaces();
         assert_eq!(c.layer_state_for_test(0), Some((false, None)));
-        frame(&gfx, &c, hwnd, 1);
+        frame(&gfx, &c, 1);
         assert_eq!(c.layer_state_for_test(0), Some((true, Some(2))));
         // So does a device loss, with a new surface factory.
         c.device_lost();
         assert!(c.factory.borrow().is_none());
-        frame(&gfx, &c, hwnd, 1);
+        frame(&gfx, &c, 1);
         assert_eq!(c.layer_state_for_test(0), Some((true, Some(3))));
+        app.stop();
+        // SAFETY: the test's own window.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
+    }
+
+    /// The surfaces released (a window hidden) or lost with their device
+    /// while one holds an update suspended and a layer is drawn into, or
+    /// the composition dropped: every update ends (the one open first), the
+    /// surfaces go, and the next frame makes them again and draws into
+    /// them.
+    #[test]
+    fn suspended_updates_end_with_their_surfaces() {
+        let Ok(gfx) = crate::gfx::get() else {
+            return;
+        };
+        let (app, c) = see_through();
+        c.read_layers_for_test(false);
+        let size = (240, 160);
+        let surfaces = || [0, 1].map(|i| c.layer_surface_for_test(i).unwrap());
+        let gone = || [0, 1].map(|i| c.layer_state_for_test(i)) == [Some((false, None)); 2];
+        let shows = |colors: [[u8; 3]; 2], made: u64| {
+            draw(&gfx, &c, size, &colors.map(Some));
+            for (i, color) in colors.into_iter().enumerate() {
+                assert_eq!(color_of(&c, i, size), Some(color), "layer {i}");
+                assert_eq!(c.layer_state_for_test(i), Some((true, Some(made))));
+            }
+        };
+        // Layer 1's update suspended, layer 0 drawn into (open).
+        let suspend_and_open = || {
+            draw(&gfx, &c, size, &[Some(RED)]);
+            assert!(c.suspended_for_test(1));
+            c.prepare_layer(&gfx, 0, size).unwrap();
+            drop(c.begin_layer(&gfx, 0, 1.0).unwrap());
+        };
+
+        shows([RED, GREEN], 1);
+        suspend_and_open();
+        let held = surfaces();
+        c.release_surfaces();
+        assert!(gone() && !c.suspended_for_test(1));
+        assert!(held.iter().all(ended), "both updates ended");
+        shows([BLUE, GREEN], 2);
+
+        suspend_and_open();
+        let held = surfaces();
+        c.device_lost();
+        assert!(gone() && !c.suspended_for_test(1));
+        assert!(held.iter().all(ended), "both updates ended");
+        shows([GREEN, BLUE], 3);
+
+        // A nested tree on the same device, dropped with its layer 1's
+        // update suspended and its layer 0 drawn into.
+        let nested = Composition::new_nested(&c, &c.root).unwrap();
+        draw(&gfx, &nested, size, &[Some(RED), Some(GREEN)]);
+        draw(&gfx, &nested, size, &[Some(RED)]);
+        assert!(nested.suspended_for_test(1));
+        nested.prepare_layer(&gfx, 0, size).unwrap();
+        drop(nested.begin_layer(&gfx, 0, 1.0).unwrap());
+        let held = [0, 1].map(|i| nested.layer_surface_for_test(i).unwrap());
+        nested.detach();
+        drop(nested);
+        assert!(held.iter().all(ended), "both updates ended");
+        // The device draws on.
+        shows([BLUE, RED], 3);
         app.stop();
         // SAFETY: the test's own window.
         let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };

@@ -8,9 +8,9 @@
 //! [`layer_changes`] prints, for each change, how long its frame took on the
 //! window's thread, how long the frames it caused took in all (the frame and
 //! the ones it asked for while DWM composed it), and how many frames it asked
-//! for that way (`WM_NSH_PAINT`: the second step of a change); then the
-//! frames of a window whose layers stay as they are, and the peak memory of
-//! the process and of the graphics adapter.
+//! for that way (`WM_NSH_PAINT`); then the frames of a window whose layers
+//! stay as they are, and the peak memory of the process and of the graphics
+//! adapter.
 //!
 //! [`layer_changes_on_screen`] records what the screen shows, frame by frame,
 //! at points of the translucent content while the layers change (Desktop
@@ -21,6 +21,9 @@
 //! where it is) or shown twice (darker than it is). The window moves to the
 //! top left of its monitor, above the others, no larger than the monitor:
 //! keep the pointer and other windows off it.
+//!
+//! [`first_and_last_layer_on_screen`] records the same for the first layer
+//! coming and the last going alone, many more times.
 //!
 //! The window shows, without taking the focus: a hidden one does not paint
 //! what it asks for. Each frame is painted as the window paints one it asked
@@ -33,6 +36,7 @@
 //! ```text
 //! cargo test -p nsh-platform-windows --release --lib compose_bench::layer_changes -- --ignored --nocapture --exact
 //! cargo test -p nsh-platform-windows --release --lib compose_bench::layer_changes_on_screen -- --ignored --nocapture
+//! cargo test -p nsh-platform-windows --release --lib compose_bench::first_and_last_layer_on_screen -- --ignored --nocapture
 //! ```
 
 use std::{
@@ -95,6 +99,9 @@ const ROUNDS: usize = 40;
 const GAP: usize = 3;
 /// The changes of a round, in order ([`Scene::change`]).
 const STEPS: [&str; 4] = ["0 → 1", "1 → 2", "2 → 1", "1 → 0"];
+/// The rounds of the first layer coming and the last going alone
+/// ([`first_and_last_layer_on_screen`]).
+const FIRST_AND_LAST_ROUNDS: usize = 200;
 
 /// A composed item: a visual of its own, nothing drawn.
 struct Composed(IDCompositionVisual2);
@@ -346,6 +353,23 @@ const LOOK_AT: [(f32, f32); 4] = [(0.15, 0.6), (0.5, 0.5), (0.6, 0.9), (0.9, 0.1
 #[test]
 #[ignore = "a benchmark: run it in release on a Windows desktop, off the pointer and other windows"]
 fn layer_changes_on_screen() {
+    on_screen(&[0, 1, 2, 3], &[0, GAP], ROUNDS + 1);
+}
+
+/// 0 → 1 and 1 → 0 layers alone, [`FIRST_AND_LAST_ROUNDS`] times each, one
+/// frame let compose between them: where the window's own swap chain gives
+/// part of its picture to the first layer, or takes it back from the last.
+#[test]
+#[ignore = "a benchmark: run it in release on a Windows desktop, off the pointer and other windows"]
+fn first_and_last_layer_on_screen() {
+    on_screen(&[0, 3], &[0], FIRST_AND_LAST_ROUNDS);
+}
+
+/// Records the screen while the window makes `steps` of [`STEPS`], in
+/// order, `rounds` times with each count of frames of `gaps` between them,
+/// and prints for each change and gap how many frames showed content
+/// missing or shown twice.
+fn on_screen(steps: &[usize], gaps: &[usize], rounds: usize) {
     if crate::gfx::get().is_err() {
         println!("compose_bench: no graphics device");
         return;
@@ -387,9 +411,9 @@ fn layer_changes_on_screen() {
     // Let the recorder start before the first change.
     settle();
     let mut marks: Vec<(usize, usize, i64)> = Vec::new();
-    for gap in [0, GAP] {
-        for _ in 0..=ROUNDS {
-            for step in 0..STEPS.len() {
+    for &gap in gaps {
+        for _ in 0..rounds {
+            for &step in steps {
                 marks.push((gap, step, ticks()));
                 scene.change(step);
                 scene.paint();
@@ -405,7 +429,7 @@ fn layer_changes_on_screen() {
     stop.store(true, Ordering::Release);
     let recording = recorder.join().unwrap();
     println!(
-        "compose_bench: on screen, a window of {} × {} pixels, {ROUNDS} rounds; read by {}; at {:?} it showed {:?}",
+        "compose_bench: on screen, a window of {} × {} pixels, {rounds} rounds; read by {}; at {:?} it showed {:?}",
         client.right - client.left,
         client.bottom - client.top,
         recording.how,
@@ -418,9 +442,9 @@ fn layer_changes_on_screen() {
     let near = |a: [u8; 3], b: [u8; 3]| a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 12);
     let background = shown[3];
     let mut shown_wrong = 0;
-    for gap in [0, GAP] {
+    for &gap in gaps {
         println!("  {gap} frames between changes:");
-        for (step, name) in STEPS.iter().enumerate() {
+        for &step in steps {
             let (mut frames, mut missing, mut twice, mut lost) = (0, 0, 0, 0);
             for (at, mark) in marks.iter().enumerate() {
                 if (mark.0, mark.1) != (gap, step) {
@@ -444,7 +468,8 @@ fn layer_changes_on_screen() {
             }
             shown_wrong += missing;
             println!(
-                "    {name} layers: {frames} frames read, {missing} with content missing, {twice} with content shown twice, {lost} composed frames not read"
+                "    {} layers: {frames} frames read, {missing} with content missing, {twice} with content shown twice, {lost} composed frames not read",
+                STEPS[step]
             );
         }
     }
