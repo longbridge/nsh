@@ -8830,6 +8830,9 @@ mount(() => (
             true => "[null, null]",
             false => r#""2026-12-31""#,
         };
+        // Without a value the calendar would open on the month of the day the
+        // test runs on.
+        let props = &format!(r#"defaultMonth="2026-12-01" {props}"#);
         let source = source
             .replace("DISABLED", disabled)
             .replace("PROPS", props)

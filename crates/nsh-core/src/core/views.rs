@@ -1643,8 +1643,9 @@ impl<M: TextEngine> Core<M> {
         }
         let of_host = |left: &LeftEach| left.is_away() && self.is_in_view_of(host, left.host());
         self.components.left_each.get(&id).is_some_and(of_host)
-            || !self.components.left_too.is_empty()
-                && (self.components.left_too.get(&id)).is_some_and(|too| too.iter().any(of_host))
+            || (self.components.left_too.as_ref())
+                .and_then(|too| too.get(&id))
+                .is_some_and(|too| too.iter().any(of_host))
     }
 
     /// Whether the view of `host` is that of `outer`, or the one of a

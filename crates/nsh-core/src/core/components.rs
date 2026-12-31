@@ -1602,7 +1602,9 @@ pub(super) struct Components {
     /// too: a view out of the tree keeps the one of a child that left it,
     /// which can leave the next host in a later commit, the one the first
     /// goes in.
-    pub(super) left_too: FxHashMap<NodeId, Vec<LeftEach>>,
+    /// (Boxed: hardly ever there, and the fields every commit reads stay
+    /// near.)
+    pub(super) left_too: Option<Box<FxHashMap<NodeId, Vec<LeftEach>>>>,
     /// One of [`Self::left_each`] or [`Self::left_too`] may be away
     /// ([`LeftEach::is_away`]).
     pub(super) child_away: bool,
@@ -1978,7 +1980,7 @@ impl Default for Components {
             releasing_hosts: FxHashSet::default(),
             js_child_hosts: FxHashMap::default(),
             left_each: FxHashMap::default(),
-            left_too: FxHashMap::default(),
+            left_too: None,
             child_away: false,
             back_each: Vec::new(),
             #[cfg(test)]
@@ -2136,14 +2138,16 @@ impl Components {
     #[inline(never)]
     pub(super) fn forget_left(&mut self, id: NodeId) {
         self.left_each.remove(&id);
-        self.left_too.remove(&id);
+        if let Some(too) = &mut self.left_too {
+            too.remove(&id);
+        }
     }
 
     /// Whether a child that left a host is still away.
     #[cold]
     #[inline(never)]
     pub(super) fn is_one_away(&self) -> bool {
-        self.left_each.values().any(LeftEach::is_away) || !self.left_too.is_empty()
+        self.left_each.values().any(LeftEach::is_away) || self.left_too.is_some()
     }
 
     /// The commit ends: the hosts the children left have rendered.
@@ -2151,7 +2155,7 @@ impl Components {
     #[inline(never)]
     pub(super) fn forget_all_left(&mut self) {
         self.left_each.clear();
-        self.left_too.clear();
+        self.left_too = None;
         self.child_away = false;
     }
 
@@ -4345,7 +4349,8 @@ impl<M: TextEngine> Core<M> {
             }
             Entry::Occupied(mut first) if first.get().host == host => first.get_mut().away = true,
             Entry::Occupied(_) => {
-                let too = self.components.left_too.entry(child).or_default();
+                let too = self.components.left_too.get_or_insert_default();
+                let too = too.entry(child).or_default();
                 match too.iter_mut().find(|left| left.host == host) {
                     Some(left) => left.away = true,
                     None => too.push(left),
@@ -4358,7 +4363,8 @@ impl<M: TextEngine> Core<M> {
     /// becomes the first ([`Components::left_each`]).
     #[inline(never)]
     fn left_first(&mut self, child: NodeId, host: NodeId) {
-        if let Some(too) = self.components.left_too.get_mut(&child)
+        if let Some(too) = &mut self.components.left_too
+            && let Some(too) = too.get_mut(&child)
             && let Some(left) = too.iter_mut().find(|left| left.host == host)
             && let Some(first) = self.components.left_each.get_mut(&child)
         {
