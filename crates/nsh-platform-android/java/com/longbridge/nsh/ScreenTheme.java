@@ -22,6 +22,14 @@ final class ScreenTheme {
     }
 
     /**
+     * Whether a page filled with {@code fill} shows dark: by its own color when that is opaque (an app of light
+     * pages only stays light on a dark system), else as {@code night}, whose theme shows through.
+     */
+    static boolean isDarkPage(int fill, boolean night) {
+        return fill >>> 24 == 0xff ? isDarkColor(fill) : night;
+    }
+
+    /**
      * The window background color for content that is {@code night} in place
      * of {@code current}: {@code current} while its darkness matches or it is
      * translucent (a see-through window stays so), else black or white. Where

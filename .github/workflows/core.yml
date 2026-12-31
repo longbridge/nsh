@@ -26,13 +26,17 @@ on:
       - "crates/nsh-intl/**"
       - "crates/nsh-js/**"
       - "crates/nsh-macros/**"
+      - "crates/nsh-nshs/**"
       - "crates/nsh-package/**"
+      - "crates/nsh-platform-linux/**"
       - "crates/nsh-updater/**"
       - "crates/nsh-testing/**"
       - "crates/nsh-base/**"
       - "examples/counter/**"
       - "examples/gallery/**"
       - "examples/bench/**"
+      - "examples/post-editor/native/**"
+      - "examples/rust-exports/native/**"
       - "tests/compat/cases/layout/fonts/**"
       - "tests/compat/rust/app-dirs/native/**"
       - "tests/compat/rust/generic-maps/native/**"
@@ -96,10 +100,11 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
-      # QuickJS is C (bindgen needs libclang); none of these crates needs a
-      # platform backend.
-      - name: Install clang
-        run: (grep -rls packages.microsoft.com /etc/apt/sources.list.d || true) | xargs -r sudo rm -f && sudo apt-get update && sudo apt-get install -y clang libclang-dev
+      # QuickJS is C (bindgen needs libclang). A dev-dependency of
+      # nsh-engine, the crate of examples/rust-exports, builds the Linux
+      # backend (GTK 4).
+      - name: Install clang and GTK
+        run: (grep -rls packages.microsoft.com /etc/apt/sources.list.d || true) | xargs -r sudo rm -f && sudo apt-get update && sudo apt-get install -y clang libclang-dev libgtk-4-dev
 
       - name: Setup Rust
         if: runner.environment == 'github-hosted'

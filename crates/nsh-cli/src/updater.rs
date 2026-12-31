@@ -267,6 +267,7 @@ pub(crate) fn map_shipped_extensions<T>(
         let verified = trust
             .verify(&bytes, "")
             .with_context(|| format!("{file}: the app's extensions.roots refuse it"))?;
+        crate::sign::check_files(&bytes).with_context(|| file.to_string())?;
         let Some(extension) = &verified.extension else {
             bail!("{file} is a package of an app, not an extension");
         };
@@ -935,6 +936,7 @@ fn package_asset(
             format!("{file}: the app's roots (updater.packages.roots) refuse it")
         })?;
     }
+    crate::sign::check_files(&bytes).with_context(|| file.to_owned())?;
     let mut asset = PackageAsset::default();
     asset.version = app.version.clone();
     asset.build = app.build;

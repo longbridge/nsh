@@ -90,7 +90,9 @@ pub(crate) fn check(
             continue;
         }
         match source(tag) {
-            Some(JSXAttributeValue::StringLiteral(s)) => validate(s.span.start, &s.value),
+            Some(JSXAttributeValue::StringLiteral(s)) => {
+                validate(s.span.start, &crate::jsx::decode_entities(&s.value));
+            }
             Some(JSXAttributeValue::ExpressionContainer(c)) => {
                 if let Some(expr) = c.expression.as_expression() {
                     let expr = initializer(&semantic, expr)

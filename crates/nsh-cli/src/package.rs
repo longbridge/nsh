@@ -3289,11 +3289,21 @@ struct App<'a> {
 /// The ABIs of an APK: `requested`, else [`android::DEFAULT_ABIS`] and the
 /// preferred ABI of the device it is installed on (`device`: its ABIs,
 /// preferred first), when the runtime is built for it: an emulator's
-/// `x86_64`.
+/// `x86_64`. For an app on nshs (`nshs`) those it runs on
+/// ([`android::has_nshs`]).
 ///
 /// [`android::DEFAULT_ABIS`]: crate::android::DEFAULT_ABIS
-fn apk_abis(requested: &[String], device: Option<&[String]>) -> anyhow::Result<Vec<String>> {
-    use crate::android::{ABIS, DEFAULT_ABIS};
+/// [`android::has_nshs`]: crate::android::has_nshs
+fn apk_abis(
+    requested: &[String],
+    device: Option<&[String]>,
+    nshs: bool,
+) -> anyhow::Result<Vec<String>> {
+    use crate::android::{ABIS, DEFAULT_ABIS, has_nshs};
+    let runs = |abi: &str| !nshs || has_nshs(abi);
+    if let Some(abi) = requested.iter().find(|abi| !runs(abi)) {
+        bail!("--nshs does not support {abi}: leave it out of --abi, or package without --nshs");
+    }
     if !requested.is_empty() {
         let mut abis = Vec::new();
         for abi in requested {
@@ -3311,14 +3321,25 @@ fn apk_abis(requested: &[String], device: Option<&[String]>) -> anyhow::Result<V
         }
         return Ok(abis);
     }
-    let mut abis: Vec<String> = DEFAULT_ABIS.iter().map(|abi| abi.to_string()).collect();
+    let mut abis: Vec<String> = (DEFAULT_ABIS.iter().filter(|abi| runs(abi)))
+        .map(|abi| abi.to_string())
+        .collect();
     if let Some(abi) = device
         .unwrap_or_default()
         .iter()
-        .find(|abi| ABIS.contains(&abi.as_str()))
+        .find(|abi| ABIS.contains(&abi.as_str()) && runs(abi))
         && !abis.contains(abi)
     {
         abis.push(abi.clone());
+    }
+    if let Some(device) = device
+        && nshs
+        && !device.iter().any(|abi| abis.contains(abi))
+    {
+        bail!(
+            "the device runs {}, which --nshs does not support",
+            device.join(", ")
+        );
     }
     Ok(abis)
 }
@@ -3343,7 +3364,11 @@ fn package_android(
         Some(serial) => Some(android::device_abis(&sdk, serial)?),
         None => None,
     };
-    let abis = apk_abis(options.abis, device.as_deref())?;
+    let abis = apk_abis(
+        options.abis,
+        device.as_deref(),
+        crate::nshs::packages_apps(),
+    )?;
     // A TSX app's own library is a saving, never a requirement
     // (`trimmed_runner`): a failure (no NDK, a Rust target, crates.io)
     // leaves it the prebuilt library, with every native feature.
@@ -6297,24 +6322,45 @@ pub(crate) mod tests {
     fn an_apk_takes_the_phones_abis_and_the_devices() {
         let abis = |list: &[&str]| list.iter().map(|a| a.to_string()).collect::<Vec<_>>();
         let phones = abis(&["arm64-v8a", "armeabi-v7a"]);
-        assert_eq!(apk_abis(&[], None).unwrap(), phones);
+        assert_eq!(apk_abis(&[], None, false).unwrap(), phones);
         // A phone: nothing more.
         assert_eq!(
-            apk_abis(&[], Some(&abis(&["arm64-v8a", "armeabi-v7a", "armeabi"]))).unwrap(),
+            apk_abis(
+                &[],
+                Some(&abis(&["arm64-v8a", "armeabi-v7a", "armeabi"])),
+                false
+            )
+            .unwrap(),
             phones
         );
         // An emulator: its own, first of those the runtime has.
         assert_eq!(
-            apk_abis(&[], Some(&abis(&["x86_64", "arm64-v8a"]))).unwrap(),
+            apk_abis(&[], Some(&abis(&["x86_64", "arm64-v8a"])), false).unwrap(),
             abis(&["arm64-v8a", "armeabi-v7a", "x86_64"])
         );
         // --abi, once each.
         let only = abis(&["arm64-v8a", "arm64-v8a"]);
-        assert_eq!(apk_abis(&only, None).unwrap(), abis(&["arm64-v8a"]));
-        let error = apk_abis(&only, Some(&abis(&["x86_64"])))
+        assert_eq!(apk_abis(&only, None, false).unwrap(), abis(&["arm64-v8a"]));
+        let error = apk_abis(&only, Some(&abis(&["x86_64"])), false)
             .unwrap_err()
             .to_string();
         assert!(error.contains("x86_64"), "{error}");
+    }
+
+    /// nshs has no 32-bit ARM support, which a package asks for by default.
+    #[test]
+    fn an_apk_on_nshs_has_no_32_bit_abi() {
+        let abis = |list: &[&str]| list.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+        assert_eq!(apk_abis(&[], None, true).unwrap(), abis(&["arm64-v8a"]));
+        // A device with nothing else, and --abi.
+        let error = apk_abis(&[], Some(&abis(&["armeabi-v7a", "armeabi"])), true)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("armeabi-v7a"), "{error}");
+        let error = apk_abis(&abis(&["arm64-v8a", "armeabi-v7a"]), None, true)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("armeabi-v7a"), "{error}");
     }
 
     #[test]

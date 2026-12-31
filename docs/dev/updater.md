@@ -228,7 +228,9 @@ outside its own resources sets an empty `Bundle::updater_config` itself. `runnin
 - **Restarting** is `Application.restart()`'s path, the one way an NSH app starts again: the app quits as the user's
   quit does (storage written, windows closed), and the new version starts only after this process has exited, so the
   two never run side by side. Everything that can refuse the new app (its id, its executable, its signature) is
-  checked before the swap; after it the app is the new one, whether or not it starts.
+  checked before the swap; after it the app is the new one, whether or not it starts. The updater's own restart
+  (`restart_for_updater`, `Action::UpdaterRestart`) needs no `application` capability, as the module needs none: the core
+  lets that one command past the check, and the app's `Application.restart()` still needs the capability.
 - **Restarting in place** is `restartToPackage` on iOS and Android, where no app can start itself again. The view runs
   its launcher once more in the same process, and what the desktops get from one process ending before the next starts
   comes from the order:
