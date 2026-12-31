@@ -276,7 +276,7 @@ pub(crate) fn dark(surface: &Surface) -> bool {
 pub(crate) fn window_background(surface: &Surface) -> Color {
     if surface.transparent() {
         Color::TRANSPARENT
-    } else if dark(surface) {
+    } else if crate::shell::dark(surface, surface.hwnd()) {
         Color(0x0a0a_0aff)
     } else {
         Color(0xffff_ffff)
@@ -967,10 +967,11 @@ pub(crate) fn command(surface: &Rc<Surface>, id: NodeId, command: &Command) {
             })
         }
         Command::Desktop(command) => crate::chrome::command(surface, command),
-        // The status bar is a phone's; layout animations arrive as mount
-        // items.
+        // The status bar and the screen's orientations are a phone's; layout
+        // animations arrive as mount items.
         Command::StatusBar(_)
         | Command::SetStatusBar(_)
+        | Command::Orientations(_)
         | Command::LayoutAnimation(_)
         | Command::CancelPress
         // `SetJsResponder` ends them.
@@ -5059,6 +5060,11 @@ fn set_clipboard_formats(owner: HWND, formats: &[(u32, &[u8])]) -> bool {
             Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock},
         },
     };
+    // Before the clipboard is emptied: a format that failed to register is
+    // zero, and the previous copy stays.
+    if formats.iter().any(|&(format, _)| format == 0) {
+        return false;
+    }
     // SAFETY: the clipboard is opened and closed here; each format's memory
     // is the clipboard's once `SetClipboardData` succeeds, freed here
     // otherwise.
@@ -5701,6 +5707,14 @@ mod tests {
     /// them in turn.
     #[test]
     fn what_a_window_puts_on_the_clipboard_is_owned_by_it() {
+        let (_, _, text) = owner_after(|hwnd| {
+            assert!(set_clipboard_text(hwnd, "previous text"));
+            let unicode = u32::from(windows::Win32::System::Ole::CF_UNICODETEXT.0);
+            let formats: &[(u32, &[u8])] = &[(unicode, b"x\0\0\0"), (0, b"unregistered")];
+            !set_clipboard_formats(hwnd, formats)
+        });
+        assert_eq!(text.as_deref(), Some("previous text"));
+
         let (hwnd, owner, text) = owner_after(|hwnd| set_clipboard_text(hwnd, "owned text"));
         assert_eq!(owner, hwnd, "text");
         assert_eq!(text.as_deref(), Some("owned text"));

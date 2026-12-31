@@ -46,6 +46,10 @@ struct Window {
     last: usize,
     /// How much further it reached ahead for the scroll's speed.
     lead: usize,
+    /// The most rows a [`RowWindow::rows_fitting`] window has held.
+    longest: usize,
+    /// It moved several rows at once, and no row alone came or went since.
+    several: bool,
 }
 
 impl Default for RowWindow {
@@ -80,6 +84,63 @@ impl RowWindow {
             ahead: 0,
             follow: true,
         }
+    }
+
+    /// The rows of a [`following`](Self::following) window over a viewport
+    /// `fit` rows tall (rounded up): away from the ends of the rows as many
+    /// at every offset, moved no further than it takes (several rows at once:
+    /// as far ahead as it reaches).
+    ///
+    /// The viewport's edges cross rows at different offsets, so between two
+    /// rows one more is in view. A window made longer there would let a row
+    /// go some frames before the next one comes, and what its views hold
+    /// would be dropped and made again. It reaches one row less instead.
+    ///
+    /// In a viewport that was taller the slots of the longer window stay, so
+    /// one is empty at any length. A scroll of several rows at once changes
+    /// the fewest of them with the window of [`rows`](Self::rows), so it has
+    /// that one there.
+    pub(crate) fn rows_fitting(
+        &self,
+        visible: Range<usize>,
+        fit: usize,
+        count: usize,
+    ) -> Range<usize> {
+        let last = visible.start;
+        let all = self.rows(visible, count);
+        let w = self.window.get();
+        let step = last.abs_diff(w.last);
+        // Until the last row in view changes alone, as it does in a slow
+        // scroll: one near a row and a half a commit moves one and two by
+        // turns, and does not go to and fro between the two windows.
+        let several = step > 1 || w.several && (step == 1 || (w.start..w.end) == all);
+        let even = fit + self.margin * 2;
+        let len = match several && w.longest > even {
+            true => all.len(),
+            false => all.len().min(even),
+        };
+        // Several rows at once give up the row behind: with the one ahead,
+        // the rows would come in nearer the viewport, where more of them are
+        // painted in their commit (`nsh-platform-macos`'s `raster.rs`), each
+        // batch's pictures a row larger. A single row moves no further than
+        // it takes, so that to and fro over its edge makes none.
+        let start = if last > w.last + 1 {
+            all.end - len
+        } else if last + 1 < w.last {
+            all.start
+        } else {
+            w.start.clamp(all.start, all.end - len)
+        };
+        let end = start + len;
+        self.window.set(Window {
+            start,
+            end,
+            last,
+            longest: w.longest.max(len),
+            several,
+            ..w
+        });
+        start..end
     }
 
     /// The rows to make with `visible` of `count` rows in view: the
@@ -147,6 +208,8 @@ impl RowWindow {
             first: visible.start,
             last: visible.start,
             lead,
+            longest: w.longest,
+            several: false,
         });
         start..end
     }
@@ -192,6 +255,56 @@ mod tests {
         assert_eq!(w.rows(101..141, 1000), 97..145);
         assert_eq!(w.rows(0..40, 1000), 0..44);
         assert_eq!(w.rows(980..1000, 1000), 976..1000);
+    }
+
+    #[test]
+    fn a_following_window_keeps_its_length() {
+        let w = RowWindow::following(4);
+        let rows = |visible| w.rows_fitting(visible, 40, 1000);
+        // At the first rows it is as long as it reaches.
+        assert_eq!(rows(0..40), 0..44);
+        assert_eq!(rows(0..41), 0..45);
+        assert_eq!(rows(3..43), 0..47);
+        assert_eq!(rows(4..44), 0..48);
+        // One more row in view, then one less: the first row goes as the
+        // next one comes.
+        assert_eq!(rows(4..45), 0..48);
+        assert_eq!(rows(5..45), 1..49);
+        assert_eq!(rows(5..46), 1..49);
+        assert_eq!(rows(6..46), 2..50);
+        // Up: the same the other way, and nothing for a row it still has.
+        assert_eq!(rows(5..46), 2..50);
+        assert_eq!(rows(5..45), 1..49);
+        // Several rows at once: as far ahead as it reaches, and no row more
+        // either (that would take a slot more, and every row in view another
+        // slot).
+        assert_eq!(rows(500..541), 497..545);
+        assert_eq!(rows(500..541), 497..545);
+        assert_eq!(rows(501..542), 497..545);
+        assert_eq!(rows(504..545), 501..549);
+        assert_eq!(rows(300..341), 296..344);
+        assert_eq!(rows(300..340), 296..344);
+        assert_eq!(rows(296..337), 292..340);
+        // The last rows.
+        assert_eq!(rows(960..1000), 956..1000);
+        // A smaller viewport: row by row the same.
+        let rows = |visible| w.rows_fitting(visible, 10, 1000);
+        assert_eq!(rows(960..971), 956..974);
+        assert_eq!(rows(961..971), 957..975);
+        assert_eq!(rows(961..972), 957..975);
+        // Several rows at once: a row more with one more in view, until a
+        // scroll row by row.
+        assert_eq!(rows(500..510), 496..514);
+        assert_eq!(rows(503..514), 499..518);
+        assert_eq!(rows(503..514), 499..518);
+        assert_eq!(rows(504..515), 500..519);
+        assert_eq!(rows(504..514), 500..518);
+        assert_eq!(rows(505..515), 501..519);
+        assert_eq!(rows(505..516), 501..519);
+        // Never past the rows there are.
+        assert_eq!(w.rows_fitting(2..12, 10, 12), 0..12);
+        assert_eq!(w.rows_fitting(0..5, 10, 5), 0..5);
+        assert_eq!(w.rows_fitting(0..0, 10, 0), 0..0);
     }
 
     #[test]

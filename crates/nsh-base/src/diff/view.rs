@@ -39,6 +39,9 @@ pub(crate) const ADDED: AdaptiveColor = AdaptiveColor::rgb(0x16a34a, 0x4ade80);
 pub(crate) const DELETED: AdaptiveColor = AdaptiveColor::rgb(0xdc2626, 0xf87171);
 /// The width of a bar indicator.
 const BAR: f32 = 3.0;
+/// On medium lines replacing wraps while scrolling can cost more
+/// than mounting the line once.
+const FULL_WRAPS: usize = 1024;
 /// The room around a gutter's numbers and before a line's text.
 pub(crate) const PAD: f32 = 8.0;
 
@@ -296,6 +299,9 @@ fn gutter(dv: Dv, column: Column, rows: Memo<Vec<usize>>) -> impl IntoElement {
         props,
         DiffViewPart::Gutter,
     )
+    // The mouse alone presses it on the desktops: no stop of Tab, and no
+    // button to assistive technologies, which read its numbers.
+    .when(desktop, |v| v.focusable(false).accessible(false))
     .on(EventKind::PressDown, move |p: &EventPayload| {
         if let (true, EventPayload::Press(e)) = (desktop, p) {
             let (side, either) = pick(e.position.x);
@@ -602,15 +608,36 @@ fn content(dv: Dv, column: Column, rows: Memo<Vec<usize>>) -> impl IntoElement {
     let typed = computed(move || props.styles.with(DiffViewStyles::lines_typed));
     let lh = line_height(&dv);
     let (scrolled, laid_out) = (dv.clone(), dv.clone());
+    let side = column.side();
     let mut el = scroll().horizontal().flex_1();
-    if let Some(side) = column.side() {
-        let index = match side {
-            DiffSide::Old => 0,
-            DiffSide::New => 1,
-        };
+    if let Some(side) = side {
         el = el
-            .element_ref(&dv.hscroll[index])
-            .on_scroll(move |e: &ScrollEvent| scrolled.side_scrolled(side, e.offset.x));
+            .element_ref(&dv.hscroll[side as usize])
+            .on_scroll(move |e: &ScrollEvent| scrolled.side_scrolled(Some(side), e.offset.x));
+        dv.hscroll_told.borrow_mut()[side as usize].clear();
+    } else {
+        el = el.on_scroll_end(move |at: &Point<Points>| scrolled.side_scrolled(None, at.x));
+    }
+    // Another layout goes on where the text is scrolled. The unified text
+    // and the old side are one scroll view, which keeps its place
+    // ([`when`]); the new side is made anew. If the wider unified text was
+    // held at its earlier end without emitting `on_scroll_end`, the reused
+    // old side needs `scroll_to` once split is mounted.
+    let x = dv.hscroll_x.get();
+    if x != px(0.0) {
+        if side == Some(DiffSide::Old) {
+            let dv = dv.clone();
+            nsh_core::element::after_render(move || {
+                if dv.viewport.try_get().is_some() && dv.st.borrow().split {
+                    let x = dv.hscroll_x.get();
+                    if x != px(0.0) {
+                        dv.scroll_hscroll(DiffSide::Old, x);
+                    }
+                }
+            });
+        } else {
+            el = el.content_offset(point(x, px(0.0)));
+        }
     }
     // One side's box tells the width lines wrap at (the split sides are
     // as wide).
@@ -665,6 +692,7 @@ fn line_row(
     let selected = computed(dv.row_selected(row, column.side()));
     let changes = props.background;
     let press = pressable.then(|| {
+        let dv = dv.clone();
         Rc::new(move || {
             let side = dv.st.borrow().line_side(row, column.side());
             if let Some(side) = side {
@@ -704,7 +732,7 @@ fn line_row(
             .child(dynamic(move || {
                 selected.get().then(|| selected_tint(props))
             }));
-            Some(line.children(line_texts(props, cell, row, columns.get(), &lh)))
+            Some(line.children(line_texts(&dv, cell, row, column, columns.get(), &lh)))
         }));
     }
     // What is under the text: a change of the text alone leaves it, and the
@@ -727,7 +755,7 @@ fn line_row(
                 els
             }))
             .child(dynamic(move || match cell.get() {
-                Some(cell) => line_texts(props, cell, row, columns.get(), &lh),
+                Some(cell) => line_texts(&dv, cell, row, column, columns.get(), &lh),
                 None => Vec::new(),
             })),
     )
@@ -756,54 +784,47 @@ fn line_parts(kind: Tint) -> &'static [DiffViewPart] {
 
 /// The text of row `row`, a line each `columns` wide (`None`: one line).
 fn line_texts(
-    props: DiffViewProps,
+    dv: &Dv,
     cell: RowCell,
     row: usize,
+    column: Column,
     columns: Option<usize>,
     lh: &(impl Fn() -> Points + Clone + 'static),
-) -> Vec<Text> {
+) -> Vec<AnyElement> {
+    let props = dv.props;
     let tint = cell.kind;
     let wrapped = columns.is_some();
     let lines = match columns {
         Some(columns) => {
             let joined: String = cell.spans.iter().map(|s| s.text.as_str()).collect();
             let starts = geometry::wrap_starts(&joined, columns);
+            // Only a long line needs a window. The browser selects
+            // from the DOM itself, without the selection document.
+            if starts.len() > FULL_WRAPS && nsh_core::element::os() != nsh_core::platform::Os::Web {
+                dv.rev.get();
+                let document = dv.st.borrow_mut().document(column.side());
+                if let Some(ids) = document.part_ids(row as u32) {
+                    let count = starts.len();
+                    let wraps = geometry::Wraps::new(&joined, starts, cell.spans, ids.start);
+                    let visible = visible_wraps(dv.clone(), row, count);
+                    let lh = lh.clone();
+                    return vec![each(
+                        visible,
+                        |index: &usize| *index,
+                        move |index, _| {
+                            let index = index.get_untracked();
+                            let (id, spans) = wraps.part(index);
+                            code_text(props, tint, id, index, lh.clone(), spans)
+                        },
+                    )];
+                }
+            }
             geometry::wrap_spans(cell.spans, &starts)
         }
         None => vec![cell.spans],
     };
     let line = |(index, spans): (usize, Vec<Span>)| {
-        let spans = spans
-            .into_iter()
-            .map(|span| span_view(props, span, tint))
-            .collect::<Vec<_>>();
-        // The code's lines select across rows in the side's area
-        // ([`content`]); a filler (no line on this side) stays out,
-        // so a copy has no blank line for it.
-        // The platform's own highlight: the line selection's tint is
-        // the theme's selection color, and the two stay apart.
-        let line = text("")
-            .when(tint != Tint::Filler, |t| {
-                t.select_text().__document_line(row as u32)
-            })
-            // A wrapped line's later parts continue its first:
-            // a copy gives the line whole.
-            .when(index > 0, |t| t.continues_text(true))
-            .absolute()
-            .left(px(PAD))
-            .children(spans);
-        // To the end of the row: in a browser a drag that ends beside the
-        // text would else be on the look or the tint under it, which come
-        // before the text, and leave the line out of the selection.
-        #[cfg(target_arch = "wasm32")]
-        let line = line.right_0().text_left();
-        let line = match index {
-            0 => line.top_0(),
-            _ => {
-                let lh = lh.clone();
-                line.top(move || Length::from(lh() * index as f32))
-            }
-        };
+        let line = code_text(props, tint, row as u32, index, lh.clone(), spans);
         // In a terminal every line, changed or not, ends in `…`
         // where the side cuts it, as a terminal's diff shows a
         // line too long for its pane (its side is as wide as its
@@ -819,8 +840,64 @@ fn line_texts(
                 .text_overflow(nsh_core::EllipsizeMode::Clip),
             (true, _) => line,
         }
+        .into_element()
     };
     lines.into_iter().enumerate().map(line).collect()
+}
+
+/// Follow a small scroll a wrap at a time instead of mounting a screen
+/// of text at once. The other side and the annotations can be taller,
+/// so intersect the window with this side's text.
+fn visible_wraps(dv: Dv, row: usize, count: usize) -> Memo<Vec<usize>> {
+    let window = crate::window::RowWindow::following(10);
+    computed(move || {
+        let y = dv.content_scroll_y.get() - dv.content_inset().top - dv.row_top(row);
+        let lh = dv.st.borrow().font.line_height.max(px(1.0));
+        let height = dv.viewport.get().height.max(lh);
+        let first = (y.0 / lh.0).floor() as usize;
+        let end = ((y + height).0 / lh.0).ceil() as usize;
+        window
+            .rows(first.min(count)..end.min(count), count)
+            .collect()
+    })
+}
+
+fn code_text(
+    props: DiffViewProps,
+    tint: Tint,
+    id: u32,
+    index: usize,
+    lh: impl Fn() -> Points + 'static,
+    spans: Vec<Span>,
+) -> Text {
+    let spans = spans
+        .into_iter()
+        .map(|span| span_view(props, span, tint))
+        .collect::<Vec<_>>();
+    // The code's lines select across rows in the side's area
+    // ([`content`]); a filler (no line on this side) stays out,
+    // so a copy has no blank line for it.
+    // The platform's own highlight: the line selection's tint is
+    // the theme's selection color, and the two stay apart.
+    let line = text("")
+        .when(tint != Tint::Filler, |t| {
+            t.select_text().__document_line(id)
+        })
+        // A wrapped line's later parts continue its first:
+        // a copy gives the line whole.
+        .when(index > 0, |t| t.continues_text(true))
+        .absolute()
+        .left(px(PAD))
+        .children(spans);
+    // To the end of the row: in a browser a drag that ends beside the
+    // text would else be on the look or the tint under it, which come
+    // before the text, and leave the line out of the selection.
+    #[cfg(target_arch = "wasm32")]
+    let line = line.right_0().text_left();
+    match index {
+        0 => line.top_0(),
+        _ => line.top(move || Length::from(lh() * index as f32)),
+    }
 }
 
 fn span_view(props: DiffViewProps, span: Span, tint: Tint) -> AnyElement {
@@ -1006,11 +1083,17 @@ fn separator(
         props,
         DiffViewPart::Separator,
     )
-    .on_press(move || {
-        if expandable {
-            let gap = item.with_untracked(|item| item.gap);
-            dv.expand(gap, DiffExpand::All, 0);
-        }
+    // A patch's hunk header has no lines to show: no button.
+    .when(expandable, |v| {
+        v.role(AccessibilityRole::Button)
+            .label(match lines {
+                1 => "Show 1 hidden line".to_owned(),
+                lines => format!("Show {lines} hidden lines"),
+            })
+            .on_press(move || {
+                let gap = item.with_untracked(|item| item.gap);
+                dv.expand(gap, DiffExpand::All, 0);
+            })
     })
     .into_element()
 }

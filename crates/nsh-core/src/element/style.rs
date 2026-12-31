@@ -2422,6 +2422,13 @@ pub trait Styled: Sized {
         self
     }
 
+    /// Lets children draw outside; on Android, a native component's view draws past its box.
+    fn overflow_visible(mut self) -> Self {
+        self.style()
+            .value(StyleKey::Overflow, PropertyValue::Bool(false));
+        self
+    }
+
     /// Stacking order among siblings.
     fn z_index(mut self, z: impl IntoReactive<i32>) -> Self {
         self.style()
@@ -5142,6 +5149,12 @@ mod tests {
             new().font_variation_settings(format!("'wdth' {}", 60)),
             "[font-variation-settings:'wdth'_60]",
         );
+    }
+
+    #[test]
+    fn overflow_hidden_and_visible_match_tailwind() {
+        same(s().overflow_hidden(), "overflow-hidden");
+        same(s().overflow_visible(), "overflow-visible");
     }
 
     #[test]

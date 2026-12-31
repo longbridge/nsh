@@ -2450,6 +2450,17 @@ fn width_bits(w: f32) -> u32 {
     if w == 0.0 { 0 } else { w.to_bits() }
 }
 
+/// A width as a text is broken at: on a grid of 1/1024 point, as Pango's
+/// units put it on Linux. The sums of a layout in `f32` hand a text the
+/// width it measured less its last bits (47.999996 for 48) where a border
+/// or a padding is no whole point, as a pixel is at 150 % or 175 %, and
+/// DirectWrite breaks a line that is as wide as that to the bit: four
+/// ideographs of 12 points, 48 wide, put their last on a second line.
+fn on_grid(width: f32) -> f32 {
+    const GRID: f32 = 1024.0;
+    (width * GRID).round() / GRID
+}
+
 /// What [`DWriteTextEngine::prepare`] makes.
 pub struct Prepared {
     text: Vec<u16>,
@@ -4077,6 +4088,7 @@ impl DWriteTextEngine {
     }
 
     fn layout_inner(&self, p: &Prepared, size: Size<Points>, policy: ReleasePolicy) -> TextLayout {
+        let size = Size::new(Points(on_grid(size.width.0)), size.height);
         let Some(grown) = &p.grown else {
             return TextLayout(Arc::new(self.lay_out(p, size, policy, (0, 0.0))));
         };
@@ -5016,7 +5028,7 @@ impl DWriteTextEngine {
     }
 
     fn measure_exact(&self, p: &Prepared, max_width: Option<Points>) -> Size<Points> {
-        let max_width = max_width.map(|m| m.0);
+        let max_width = max_width.map(|m| on_grid(m.0));
         p.pending_measure_width.set(max_width.map(width_bits));
         // A grown text's lines stack on from its pieces', as when typeset whole.
         let mut height = 0.0;
@@ -5837,8 +5849,9 @@ struct Painter<'a> {
     /// their colors and decorations to the text's own pass.
     fill: Option<&'a ID2D1Brush>,
     res: &'a Resources,
-    /// Context world transform, to snap glyph baselines and decorations to
-    /// device pixels under axis-aligned transforms.
+    /// The transform to snap line origins, baselines and decorations to
+    /// device pixels in ([`DrawCx::text_transform`]): the context's world
+    /// transform, less the scales that move.
     transform: Matrix3x2,
     /// Pixels per point.
     scale: f32,
@@ -6775,7 +6788,7 @@ pub(crate) fn draw(cx: &mut DrawCx<'_>, state: &ViewState) {
             dc: cx.dc,
             brush: &brush,
             res: &res,
-            transform: cx.transform.to_3x2(),
+            transform: cx.text_transform(),
             scale,
             px: 1.0 / scale,
         };
@@ -6950,7 +6963,7 @@ fn draw_clipped_background(
         dc: cx.dc,
         brush: &brush,
         res: &res,
-        transform: cx.transform.to_3x2(),
+        transform: cx.text_transform(),
         scale,
         px: 1.0 / scale,
     };
@@ -7556,7 +7569,7 @@ fn selected_text(view: &NshView) -> Option<String> {
 pub(crate) fn has_selection(surface: &crate::surface::Surface) -> bool {
     SELECTED.with_borrow(|s| {
         s.as_ref().is_some_and(|(key, v)| {
-            *key == surface.key() && crate::navigation::in_input_scope(surface, v)
+            *key == surface.key() && crate::navigation::receives_selection_keys(surface, v)
         })
     })
 }
@@ -7577,7 +7590,7 @@ pub(crate) fn key(
     let Some(view) = SELECTED.with_borrow(|s| {
         s.as_ref()
             .filter(|(key, v)| {
-                *key == surface.key() && crate::navigation::in_input_scope(surface, v)
+                *key == surface.key() && crate::navigation::receives_selection_keys(surface, v)
             })
             .map(|(_, v)| v.clone())
     }) else {
@@ -8917,6 +8930,48 @@ mod tests {
         t.no_wrap = true;
         let prepared = engine.prepare(&t);
         assert_eq!(engine.measure(&prepared, Some(px(50.0))), one);
+    }
+
+    #[test]
+    fn a_width_less_its_last_bits_keeps_the_line() {
+        let engine = engine();
+        for (words, size) in [
+            ("\u{5f39}\u{5e55}\u{8bbe}\u{7f6e}", 12.0),
+            ("\u{64ad}\u{653e}\u{5217}\u{8868}", 14.0),
+            ("Settings", 12.0),
+        ] {
+            let mut t = text(&[(words, plain(size))]);
+            let prepared = engine.prepare(&t);
+            let one = engine.measure(&prepared, None);
+            let whole = one.width.0;
+            // What a box with a border of a pixel at 175 % each side
+            // leaves of the width it was made for, and a bit and two less.
+            let border = 1.0 / 1.75_f32;
+            let outer = whole + 16.0 + border + border;
+            for left in [
+                outer - border - 8.0 - 8.0 - border,
+                f32::from_bits(whole.to_bits() - 1),
+                f32::from_bits(whole.to_bits() - 2),
+            ] {
+                assert_eq!(engine.measure(&prepared, Some(px(left))), one, "{words}");
+                let layout = engine.layout(&prepared, Size::new(px(left), one.height));
+                assert_eq!(engine.lines(&layout).len(), 1, "{words} in {left}");
+                assert_eq!(drawn(&t, &layout), words, "in {left}");
+            }
+            // One line of it is not cut to an ellipsis either.
+            t.max_lines = 1;
+            t.ellipsize = EllipsizeMode::Tail;
+            let prepared = engine.prepare(&t);
+            let left = f32::from_bits(whole.to_bits() - 1);
+            let layout = engine.layout(&prepared, Size::new(px(left), one.height));
+            let signs = layout.downcast::<WinLayout>().unwrap().runs.iter();
+            assert_eq!(signs.filter(|r| r.sign).count(), 0, "{words} in {left}");
+            assert_eq!(drawn(&t, &layout), words, "one line in {left}");
+        }
+        assert_eq!(on_grid(47.999_996), 48.0);
+        assert_eq!(on_grid(48.000_004), 48.0);
+        assert_eq!(on_grid(47.5), 47.5);
+        assert!(on_grid(f32::INFINITY).is_infinite());
     }
 
     #[test]

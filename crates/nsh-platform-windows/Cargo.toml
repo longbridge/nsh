@@ -17,8 +17,14 @@ default = ["js", "shader", "editor", "emoji-picker", "highlight", "math", "plot"
 # JS apps (bundles, signed packages); without it, the library only runs a
 # Rust app and links no QuickJS.
 js = ["nsh-engine/js-core"]
-# Development support: dev server client, log forwarding, error overlay.
-dev = ["js", "shader", "editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "term", "zlib", "crypto", "websocket", "updater", "dep:nsh-dev", "dep:nsh-testing", "svg", "net", "webview", "media", "webp"]
+# Apps compiled from TypeScript by nshs (`nsh-nshs`, an experiment) in place
+# of QuickJS; turn `js` off with it (`examples/nshs_run.rs`).
+nshs = ["nsh-engine/nshs"]
+# Development support: dev server client, log forwarding, error overlay,
+# the test agent. The VM and the parts of `nsh/base` are the host's
+# (`nsh-windows-host`'s `js` or `nshs`): with `nshs` the client makes each
+# build from the app's sources (`dev::set_nshs_entry`).
+dev = ["dep:nsh-dev", "dep:nsh-testing"]
 # Web views with WebView2 (webview2-com). Without it a web view fails at
 # once, as on a platform that shows none.
 webview = ["dep:webview2-com"]
@@ -100,5 +106,14 @@ nsh-testing = { workspace = true, features = ["agent"], optional = true }
 [target.'cfg(windows)'.dev-dependencies]
 # A GPU view's renderer (`src/gpu_view.rs`'s tests).
 nsh-gpu.workspace = true
+env_logger.workspace = true
+# The UI set `nshs_run` registers beside `nsh-base` (`examples/extra`).
+nsh-extra = { path = "../nsh-extra", features = ["share", "speech", "location"] }
 # Text inserted as an input method does (`src/text_input.rs`'s tests).
 windows = { workspace = true, features = ["Win32_UI_TextServices"] }
+
+# A TypeScript app on nshs: `--no-default-features --features nshs,...`.
+[[example]]
+name = "nshs_run"
+required-features = ["nshs"]
+test = false

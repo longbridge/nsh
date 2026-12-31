@@ -36,7 +36,6 @@ mod overlay;
 mod pace;
 mod parent_viewport;
 mod phases;
-mod placement;
 mod props;
 mod relations;
 mod renders;
@@ -95,7 +94,7 @@ pub use self::apply::{PropRuns, TakenOps};
 #[doc(hidden)]
 pub use self::components::set_part_requester;
 use self::{
-    layout_tree::LayoutTree,
+    layout_tree::{InlineMargin, LayoutTree},
     list::{ExtraKind, Follow, ListState, PendingScroll, PinTarget},
     phases::{Phase, PhaseClock},
 };
@@ -248,6 +247,16 @@ mod prop_bit {
     /// The platform was told which way it is laid out
     /// ([`crate::MountItem::Directions`]).
     pub(super) const TOLD_DIRECTION: u8 = 4;
+    /// The core asks whether it is pressed, whatever its classes do
+    /// ([`super::Core::item_held`]).
+    pub(super) const TRACKS_PRESS: u8 = 8;
+    /// The platform has its `transition` with no time
+    /// ([`super::Core::show_new_items`]).
+    pub(super) const STILL: u8 = 16;
+    /// A native component, a GPU view, a web view or a video that was sent
+    /// a command, or the first two that reported an event: it may show
+    /// more than its props ([`super::Core::item_held`]).
+    pub(super) const BEYOND_PROPS: u8 = 32;
 }
 
 /// What a node's `pointer-events-*` classes and style say in a bit each
@@ -310,7 +319,7 @@ struct RootState {
     insets: EdgeInsets,
     /// Height of the header the platform measured above the content
     /// (screens; until then, estimated from the bar's height and the safe
-    /// area).
+    /// area), in the platform's points ([`Core::set_screen_header`]).
     header: Option<f32>,
     /// The size and header height the root was last laid out with.
     laid_out: Option<(Size<Points>, f32)>,
@@ -345,8 +354,10 @@ struct RootState {
     native_id: Option<Box<str>>,
     /// `statusBar` (screens and modals).
     status_bar: Option<crate::StatusBarSetting>,
-    /// Its entry in the surface's status bars, while the node is in the
-    /// tree ([`Core::sync_status_bars`]).
+    /// `systemBarsHidden` (screens and modals).
+    system_bars_hidden: Option<bool>,
+    /// The entry of both in the surface's status bars, while the node is in
+    /// the tree ([`Core::sync_status_bars`]).
     status_bar_entry: Option<crate::element::status_bar::StatusBarEntry>,
     /// Placement and root view (overlays).
     overlay: Option<Box<overlay::OverlayState>>,
@@ -581,8 +592,13 @@ struct ScrollState {
     event_throttle_ms: f32,
     /// The zoom scale the platform reported.
     zoom: f32,
-    /// The content offset the platform reported.
+    /// The content offset the platform reported, or where the core already
+    /// moved it ([`Self::ahead`]).
     offset: (f32, f32),
+    /// How much of the scrolls the core asked of it (`asked`, then
+    /// `pending`) `offset` already has, down: what is replayed over a report
+    /// starts that much before `offset` ([`Core::scroll_ahead`]).
+    ahead: f32,
     /// How far the platform's last report moved it, when the user (not the
     /// core's own scrolls) did: what it makes reaches ahead by it
     /// ([`ScrollState::lead`]).
@@ -638,6 +654,7 @@ impl Default for ScrollState {
             event_throttle_ms: 0.0,
             zoom: 1.0,
             offset: (0.0, 0.0),
+            ahead: 0.0,
             step: (0.0, 0.0),
             issued: 0,
             target: None,
@@ -667,6 +684,19 @@ fn scroll_axis_range(
     let min = -lead.0;
     let most = content.map_or(f32::INFINITY, |c| (c * zoom + trail - viewport).0);
     (min, most.max(min))
+}
+
+/// Where `ScrollTo` puts a scroll view asked to go to `(x, y)`: content that
+/// zooms goes to both, any other along its axis, keeping its cross-axis
+/// offset.
+fn scroll_to_offset(scroll: &ScrollState, (x, y): (f32, f32)) -> (f32, f32) {
+    if scroll.behavior.zooms() {
+        (x, y)
+    } else if scroll.horizontal {
+        (x, scroll.offset.1)
+    } else {
+        (scroll.offset.0, y)
+    }
 }
 
 /// Where `ScrollToEnd` scrolls `node`, keeping its cross-axis offset: the
@@ -934,8 +964,8 @@ impl Positional {
     /// It only wraps its content: a view that passes its position on, or a
     /// render's placeholder.
     const WRAPS: Self = Self(Self::PASS.0 | Self::RENDER_PLACE.0);
-    /// A placement watch has recorded a container here or below
-    /// (`Components::placement_marks`).
+    /// A placement watch has recorded it as the container of its elements,
+    /// or it leads to one that is out of the tree.
     const PLACEMENT: Self = Self(128);
 
     fn has(self, flag: Self) -> bool {
@@ -991,10 +1021,11 @@ struct Node {
     /// States it shows as a part of a control (`Prop::ProjectedStates`):
     /// its classes read them with its own, nothing else does.
     projected: u16,
-    /// `HOVERED` while a component's hit layer passes a pointer on to it
-    /// (`ElementRef::hover_at`): its classes and the `group-hover:`
-    /// classes inside it read it with its own states.
-    passed_hover: bool,
+    /// `HOVERED` and `PRESSED` while a component's hit layer passes a
+    /// pointer on to it (`ElementRef::hover_at`, `press_down_at`): its
+    /// classes and the `group-*:` classes inside it read them with its own
+    /// states. A byte holds both: every node has one.
+    passed: u8,
     /// How many nodes inside it (not itself) read a group's states: their
     /// classes have `group-*:` variants or they show a group's press
     /// (`classes.rs` `count_group_readers`). A group whose subtree has none
@@ -1205,9 +1236,9 @@ struct Rare {
     sticky: Option<Box<taffy::Rect<taffy::LengthPercentageAuto>>>,
     /// The element its frame follows (`View::follow`, `follow.rs`).
     follow: Option<Box<follow::Following>>,
-    /// `objectFit` (and the `object-*` classes): how its image or video
-    /// fits its box.
-    object_fit: Option<ResizeMode>,
+    /// `objectFit` (and the `object-*` classes) and `imageRendering`: how
+    /// its image or video is drawn in its box.
+    image_fit: crate::style::ImageFit,
     /// Keyboard ancestry for a portaled view: its logical parent, when the
     /// native parent it is inserted into differs (`sync_key_parents`).
     key_parent: Option<NodeId>,
@@ -1300,7 +1331,7 @@ impl Default for Rare {
             beside: NO_KEY,
             sticky: None,
             follow: None,
-            object_fit: None,
+            image_fit: crate::style::ImageFit::default(),
             key_parent: None,
             copy_text: None,
             clears_keyboard: false,
@@ -1453,8 +1484,11 @@ impl Node {
         {
             events.set(EventKind::PressOutside, false);
         }
-        // A text that can be cut only hears the pointer.
-        if self.overlay_watched & !overlay::watch::CUT != 0 || self.drag_source {
+        // A text that can be cut only hears the pointer, a root view may
+        // only hear the back button.
+        if self.overlay_watched & !(overlay::watch::CUT | overlay::watch::BACK) != 0
+            || self.drag_source
+        {
             events.set(EventKind::Touch, true);
         }
         if self.input.as_ref().is_some_and(|i| i.reports_selection) {
@@ -1466,6 +1500,9 @@ impl Node {
         }
         if self.overlay_watched & overlay::watch::HOST != 0 {
             events.set(EventKind::PressOutside, true);
+        }
+        if self.overlay_watched & overlay::watch::BACK != 0 {
+            events.set(EventKind::BackPress, true);
         }
         if self.states & crate::tailwind::state::DISABLED != 0 {
             for e in DISABLED_OFF {
@@ -1667,7 +1704,7 @@ impl Node {
                 0
             },
             projected: 0,
-            passed_hover: false,
+            passed: 0,
             group_inside: 0,
             group_seen: 0,
             parts: None,
@@ -2076,7 +2113,8 @@ impl<P> LeafContext<P> {
 pub struct ListBind {
     /// The list.
     pub list: NodeId,
-    /// `(slot, item index)` pairs.
+    /// `(slot, item index)` pairs; none for a list the core binds itself
+    /// ([`Core::take_list_binds`]).
     pub binds: Vec<(u32, u32)>,
 }
 
@@ -2437,6 +2475,21 @@ pub struct Core<M: TextEngine> {
     sticky_nodes: Vec<Key>,
     /// The scroll views their ranges were last sent to.
     sticky_scrollers: Vec<Key>,
+    /// How many scroll views hold views or rows in place
+    /// ([`parent_viewport::holds_any`]): while none does and no view is styled
+    /// sticky, overlays do not look for what holds their anchors.
+    pinning_scrolls: usize,
+    /// Moves on when the views around an overlay's anchor, or which of them
+    /// may stick, may be others than before
+    /// ([`Core::anchor_path_changed`]), or one of them got or lost its sticky
+    /// range ([`Core::holds_others`]). A
+    /// view put in the tree does not move it, as what is around an anchor
+    /// already there stays the same, nor does a range that only moves: it is
+    /// read as an overlay is placed.
+    anchor_paths_epoch: u64,
+    /// The anchors looked up in this epoch and the views around them
+    /// ([`Core::anchor_path`]).
+    anchor_paths: std::cell::RefCell<measure::AnchorPaths>,
     /// What makes the views' bars when the app draws them with the
     /// built-in one ([`Core::set_builtin_scrollbars`]).
     builtin_scrollbars: Option<(crate::element::ScrollbarSource, crate::element::AnyValue)>,
@@ -2662,6 +2715,9 @@ pub struct Core<M: TextEngine> {
     /// The pages with a `supportedOrientations` (their
     /// [`crate::ModalConfig::PORTRAIT`] bits), in the order they got it.
     orientation_pages: Vec<(Key, u8)>,
+    /// The app's own setting ([`crate::mobile::set_supported_orientations`]),
+    /// under every page's (0: none).
+    app_orientations: u8,
     /// What [`Command::Orientations`] last said (0: the app's own).
     orientations_shown: u8,
     /// Nodes whose classes say `pointer-events-none`: without any, moving
@@ -2759,6 +2815,9 @@ pub struct Core<M: TextEngine> {
     /// The views a pointer passed on into an element is over
     /// (`ElementRef::hover_at`), by element, innermost first.
     passed_hovers: rustc_hash::FxHashMap<NodeId, Vec<NodeId>>,
+    /// The views a pointer passed on into an element went down over
+    /// (`ElementRef::press_down_at`), by element: those that read `active:`.
+    passed_presses: rustc_hash::FxHashMap<NodeId, Vec<NodeId>>,
     /// Nodes whose `position: fixed` changed: made overlays (or views again)
     /// as the commit starts ([`Core::sync_fixed`]).
     fixed_changed: Vec<(Key, NodeId)>,
@@ -2837,6 +2896,15 @@ pub struct Core<M: TextEngine> {
     class_env: ClassEnvironment,
     /// The appearance the app asked for.
     appearance: crate::platform::Appearance,
+    /// The color scheme of each desktop window that has its own
+    /// (`WindowAttributes::color_scheme`), by its root node: empty while
+    /// none has one, and then styling a view reads nothing more
+    /// ([`Core::class_env_for`]).
+    window_schemes: rustc_hash::FxHashMap<NodeId, crate::platform::ColorScheme>,
+    /// Views taken out of a window with a color scheme of its own, out of
+    /// the tree now, by key: that scheme, which they keep until they go into
+    /// the tree again ([`Core::taking_out`]). Empty while no window has one.
+    taken_out_schemes: rustc_hash::FxHashMap<Key, crate::platform::ColorScheme>,
     /// The platform reports dark appearance.
     system_dark: bool,
     /// [`Core::set_max_nodes`].
@@ -2942,6 +3010,22 @@ impl<M: TextEngine + 'static> Core<M> {
             .set_measure(Rc::new(move |font, text| {
                 crate::canvas::line_metrics(&*engine, font, text)
             }));
+        let locale_engine = core.text_engine.clone();
+        core.components
+            .runtime
+            .set_measure_in_locale(Rc::new(move |font, text, locale| {
+                crate::canvas::measure_line_in_locale(&*locale_engine, font, text, locale)
+            }));
+        core.components
+            .runtime
+            .set_shaping_locale(core.components.shaping_locale);
+        let engine = core.text_engine.clone();
+        core.components
+            .runtime
+            .set_measure_styled(Rc::new(move |style, text| {
+                crate::canvas::styled_advance(&*engine, style, text, None)
+            }));
+        core.share_classes();
         core
     }
 }

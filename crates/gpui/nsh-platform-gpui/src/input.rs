@@ -227,6 +227,12 @@ pub(crate) enum Cursor {
     Arrow,
     /// A hand (`cursor: pointer`: links).
     Hand,
+    /// A context menu is available.
+    ContextMenu,
+    /// Create a shortcut to the dragged item.
+    Alias,
+    /// Copy the dragged item.
+    Copy,
     /// The I-beam (text).
     Text,
     /// The I-beam on its side (vertical text).
@@ -734,7 +740,10 @@ fn css_cursor(cursor: nsh_core::Cursor) -> Option<Cursor> {
     use nsh_core::Cursor as C;
     Some(match cursor {
         C::Auto => return None,
-        C::Default => Cursor::Arrow,
+        C::Default | C::Cell => Cursor::Arrow,
+        C::ContextMenu => Cursor::ContextMenu,
+        C::Alias => Cursor::Alias,
+        C::Copy => Cursor::Copy,
         C::Pointer => Cursor::Hand,
         C::Text => Cursor::Text,
         C::VerticalText => Cursor::VerticalText,
@@ -742,14 +751,15 @@ fn css_cursor(cursor: nsh_core::Cursor) -> Option<Cursor> {
         C::Progress => Cursor::Progress,
         C::Help => Cursor::Help,
         C::Crosshair => Cursor::Crosshair,
-        C::Move => Cursor::Move,
+        C::Move | C::AllScroll => Cursor::Move,
         // Windows has no grab cursors: the hand offers to take, the four
         // arrows show it is being moved.
         C::Grab => Cursor::Hand,
         C::Grabbing => Cursor::Move,
-        C::NotAllowed => Cursor::NotAllowed,
-        // Nor zoom cursors.
-        C::ZoomIn | C::ZoomOut => Cursor::Crosshair,
+        C::NotAllowed | C::NoDrop => Cursor::NotAllowed,
+        // Nor zoom cursors, on any platform: the arrow, as for the others
+        // GPUI has nothing like (`cursor_style`).
+        C::ZoomIn | C::ZoomOut => Cursor::Arrow,
         C::ColResize => Cursor::ResizeColumn,
         C::RowResize => Cursor::ResizeRow,
         C::EwResize => Cursor::ResizeEw,
@@ -4530,12 +4540,20 @@ mod tests {
         use nsh_core::Cursor as C;
         assert_eq!(css_cursor(C::Auto), None);
         assert_eq!(css_cursor(C::Default), Some(Cursor::Arrow));
+        assert_eq!(css_cursor(C::ContextMenu), Some(Cursor::ContextMenu));
+        assert_eq!(css_cursor(C::Alias), Some(Cursor::Alias));
+        assert_eq!(css_cursor(C::Copy), Some(Cursor::Copy));
+        assert_eq!(css_cursor(C::Cell), Some(Cursor::Arrow));
+        assert_eq!(css_cursor(C::AllScroll), Some(Cursor::Move));
+        assert_eq!(css_cursor(C::NoDrop), Some(Cursor::NotAllowed));
         assert_eq!(css_cursor(C::Pointer), Some(Cursor::Hand));
         assert_eq!(css_cursor(C::NotAllowed), Some(Cursor::NotAllowed));
         assert_eq!(css_cursor(C::None), Some(Cursor::Hidden));
         assert_eq!(css_cursor(C::NwseResize), Some(Cursor::ResizeNwse));
         assert_eq!(css_cursor(C::NeswResize), Some(Cursor::ResizeNesw));
         assert_eq!(css_cursor(C::VerticalText), Some(Cursor::VerticalText));
+        assert_eq!(css_cursor(C::ZoomIn), Some(Cursor::Arrow));
+        assert_eq!(css_cursor(C::ZoomOut), Some(Cursor::Arrow));
         // Dividers keep their barred cursors; edges get plain arrows (#4535).
         assert_eq!(css_cursor(C::ColResize), Some(Cursor::ResizeColumn));
         assert_eq!(css_cursor(C::RowResize), Some(Cursor::ResizeRow));

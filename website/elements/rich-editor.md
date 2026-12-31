@@ -58,14 +58,27 @@ Without `schema` an editor uses the starter schema (`starterSchema()`); without 
 `onCompositionChange({ composing })` reports `true` when this view starts input-method composition and `false`
 when it ends, including cancellation. Updates to the text being composed keep the current state. The callback
 observes the session's updated `composing` value and any committed text, so an app can retain the editor view
-while composition is active and release it when it ends. Starting or canceling composition can keep the document
-and its revision unchanged; `onChange` reports document edits.
+while composition is active and release it when it ends.
 
-When the app changes the text an input method composes into while it composes in a view (`clearContent()` or
-`setContent()` from a chat composer's Send button, a `dispatch` that replaces the text around the caret), the composition ends
-there, as the platform's text views end it when their text is set: `onCompositionChange` reports `false`, and the text
-being composed is dropped rather than typed into the new content later. Text the input method already committed is in
-the document as usual, and a change elsewhere in the document leaves the composition going.
+The text being composed is part of the document when you read it, underlined until it is committed: `getText()`,
+`getJSON()` and `isEmpty` give what the user sees. `onChange` does not fire for every key of a composition. It fires
+when the text is committed, and when the first composed text fills an empty editor or its removal empties it again,
+so a Send button can follow `isEmpty`. Undo takes back a composition and its commit in one step. A composition over
+selected text replaces it when it is committed; canceled, it leaves the selection as it was. Input rules read the
+text once the composition ends. An app that must not act on unfinished text, such as saving a draft, can check
+`editor.composing`.
+
+When the app changes the text an input method composes into while it composes in a view
+(`setContent("")` from a chat composer's Send button, a `dispatch` that replaces the text around the caret), the composition ends
+there, as the platform's text views end it when their text is set: `onCompositionChange` reports `false`, and nothing
+of it is typed into the new content later. So a Send button that reads `getText()` and then calls `setContent("")`
+sends the word still being composed and starts the next message empty. Moving the caret elsewhere from the app ends the
+composition too and leaves its text; a change elsewhere in the document leaves the composition going.
+
+A transaction the app starts from the state it read during a composition was made for a document with the composed text,
+so dispatching it puts that text in the document and fires `onChange`, also when it only sets a meta (a collaborator's
+cursor). If the user then cancels the composition, the text goes out again, `onChange` fires once more, and a selected
+text it had replaced is back and selected.
 
 `onReadonlyInput()` fires when someone types into an editor that cannot be edited (`editable={false}`,
 the editor's `editable: false` / `setEditable(false)`, or a plugin's `editable`), which stays out of the document: a hardware keyboard's characters, a software keyboard's
@@ -624,6 +637,12 @@ first. Input rules come from `markdownRules()` (headings, quotes, lists, code fe
 `wrappingRule(match, node)` and `textblockRule(match, node)`. A rule's `match` is a regular expression ending in `$`,
 matched against the text before the cursor.
 
+A shortcut that neither a plugin nor the editor uses goes on to the app's [`keymap`](../modules/nsh.md#keymap) bindings,
+then to its [menu shortcuts](../modules/nsh-desktop.md#menu-items). Enter, Backspace, Delete, the arrows, Page Up and
+Page Down stay in the editor whatever modifiers are held: for Command+Enter, give a `keymap` plugin `"Mod-Enter"`.
+The starter kit's `Subscript` uses `Mod-,`: `StarterKit.configure({ subscript: false })` leaves the key to a Settings
+item.
+
 ### The app's plugins
 
 `new RichEditorPlugin(key)` makes a plugin whose behavior is the app's, set with chained calls:
@@ -892,6 +911,8 @@ editor.run(replaceAll()); // every match, one undo step
   `findPrevNoWrap()` stop at the end. `replaceNext()` replaces the selected match and selects the next
   (`replaceNextNoWrap()` without wrapping); `replaceCurrent()` replaces it and keeps the new text selected;
   `replaceAll()` replaces every match as one change. Each returns `false` when it does nothing.
+- A regular expression such as `$` can match an empty range at the caret. Find moves past that match.
+  Replace inserts the replacement there. Empty matches have no highlight.
 - `editor.getSearchState()` gives `{ query, range }` (`null` without the plugin); `editor.getMatchHighlights()` the
   matches' ranges, in order, so "3 of 12" is the index of the selection among them. Read them on `transaction`.
 - Matches are drawn in `matchClass` (`bg-amber-400/30`) and the selected one in `activeMatchClass`
@@ -1062,7 +1083,8 @@ The commands, each a helper of `nsh/base`:
 
 Tables read from and write to HTML (`<table>` with `<th>` / `<td>`, `colspan`, `rowspan` and `data-colwidth`) and
 Markdown: a table with a header row whose cells are each one paragraph is a GFM pipe table, and any other table is
-written as its HTML, which reads back the same. In plain text a row is a line of its cells separated by tabs.
+written as its HTML. Code blocks in cells keep their line breaks when you save and reopen the Markdown.
+In plain text a row is a line of its cells separated by tabs.
 
 ## Accessibility
 

@@ -1230,20 +1230,43 @@ fn history_key(key: gdk::Key, modifiers: gdk::ModifierType) -> Option<History> {
     }
 }
 
-/// Goes `way` in the page's history, or back in the app when the page
-/// has none: whether something took it.
+/// Goes `way` in the page's history, or back in the page's window when the
+/// page has none: whether something took it.
 fn go(web: &WebView, surface: &std::rc::Weak<Surface>, way: History) -> bool {
     match way {
         History::Back if web.can_go_back() => web.go_back(),
         History::Forward if web.can_go_forward() => web.go_forward(),
         History::Back => {
-            return surface
-                .upgrade()
-                .is_some_and(|s| crate::navigation::go_back(&s));
+            let view = web
+                .ancestor(NshView::static_type())
+                .and_downcast::<NshView>();
+            return surface.upgrade().zip(view).is_some_and(|(surface, view)| {
+                let window = crate::window::root_of(&surface, &view).id();
+                crate::navigation::go_back_in(&surface, window)
+            });
         }
         History::Forward => return false,
     }
     true
+}
+
+/// Navigates `widget` (`WebKitWebView`) back or forward in its own history when
+/// it can move that way.
+#[cfg(feature = "dev")]
+pub(crate) fn navigate_history(widget: &gtk::Widget, forward: bool) -> bool {
+    let Some(web) = widget.downcast_ref::<WebView>() else {
+        return false;
+    };
+    if forward {
+        if web.can_go_forward() {
+            web.go_forward();
+            return true;
+        }
+    } else if web.can_go_back() {
+        web.go_back();
+        return true;
+    }
+    false
 }
 
 /// History keys and mouse buttons over the page, before WebKit sees them

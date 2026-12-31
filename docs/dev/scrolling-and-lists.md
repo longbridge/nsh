@@ -24,6 +24,11 @@
   title), so a floor there would leave it a range to scroll over content that fits. The cross axis keeps the
   viewport's length, which the content spans, except in a zoomable view with `centerContent`: there the content's own
   extent on both axes is what every platform centers (an image narrower than the viewport).
+- **Offsets** count from the start of the content (UIKit's `contentOffset`), in what a platform reports and in what it
+  is told (`ScrollTo`): a view at its start is at minus the `contentInset` before the content. The desktops and Android
+  keep positions that count from the start of that room, and convert as they report and as they take a command
+  (`ScrollState::reported`, `ScrollBox.offsetX` / `offsetY`). An Android host's `NshScrollHandle` keeps the position of
+  the view it wraps, 0 at the start.
 - **Programmatic end scrolls**: `scrollToEnd` resolves in the core to the end of the content's zoomed extent plus
   its trailing inset, clamped at the negative leading inset, and keeps the cross-axis offset.
 - **Scrolling**: `pagingEnabled`, `snapToInterval` / `snapToOffsets` / `snapToAlignment`, `disableIntervalMomentum`,
@@ -119,8 +124,8 @@
   zooms when it changes, `bouncesZoom`, `zoomable`, `centerContent` (content smaller than the viewport is centered);
   ref `zoomTo({ scale, x, y, animated })` (content point `x`, `y` in the middle); `onScroll` reports `zoomScale` and the zoomed
   content size. A first `zoomScale` is a zoom command, and the platforms zoom only a view their behavior item made
-  zoomable: a scroll view made after layout (culled until then, such as a pager's page) sends its behavior with its
-  creation, before the commands of that round. iOS: the children live in a `NshZoomView` (`zoom.rs`) that UIKit scales
+  zoomable: what a view made after layout (culled until then, such as a pager's page) was made with goes out before a
+  command for it (`commit_round`). iOS: the children live in a `NshZoomView` (`zoom.rs`) that UIKit scales
   (`viewForZoomingInScrollView:`), its bounds the unzoomed content size, so the core's frames stay valid; when a zoom
   ends, texts and canvases are drawn again at the zoomed resolution and images that need no download decoded again at
   their zoomed size (`Mounter::sharpen_zoomed_images`; one from a file or the app only once it is in sight, after the
@@ -197,8 +202,11 @@ origin, while an ordinary one translates by `clamp(offset + value - start, 0, en
   `scrollTo` / `scrollToIndex` only end a settling release (`ListState::command_scrolled`). A `ScrollEnd` that
   arrives under a new drag (a late `didEndDecelerating`, a programmatic scroll ending with a finger down) is not
   the new drag's end, and discrete wheel notches and key scrolls are not drags: their short animations simply
-  settle, and the next growth within the threshold follows. Above-viewport anchoring (`kept`) and `inverted`
-  lists are untouched, and `viewport="parent"` lists never watch — the view around them owns the drag.
+  settle, and the next growth within the threshold follows. When a log drops its oldest row and appends
+  another, the end can stay put while the offset falls short of it. `anchor_end` accounts for the move
+  that kept the visible rows in place (`kept`), allowing `PIN_SLACK` for rounding so a shrink above alone
+  does not pull the reader to the end. `inverted` lists are untouched, and `viewport="parent"` lists never
+  watch — the view around them owns the drag.
 - **Loading at either end** (`ListState::update_window`, which returns the `Edges` to raise; both raised by the core):
   `onLoadMore` fires once per item count when the viewport comes within `loadMoreThreshold` viewports of the end (also
   where the list opens: a first page shorter than that asks for the next). `onLoadMoreAtStart` is its counterpart at
@@ -210,7 +218,8 @@ origin, while an ordinary one translates by `clamp(offset + value - start, 0, en
   `ListDiff::first_row_is_new`, asked only for a list with the listener that is long enough to leave the zone; keys
   are searched only for a page's shape, the old first rows moved down together and as many gone at the end). Never where the list
   opens: only once the user scrolled it (an offset report that is not a pending scroll's, beyond a point of
-  rounding) or a scroll command moved it (`initialScrollIndex`, `scrollToIndex`, ...; `ListState::pin`), so a list
+  rounding, and away from the start of the range: a platform tells that a list with a `contentInset` opens at minus the
+  inset) or a scroll command moved it (`initialScrollIndex`, `scrollToIndex`, ...; `ListState::pin`), so a list
   opening at its newest item asks for nothing, and one opening at item 2 with `initialScrollIndex` does. The page
   the app prepends keeps the visible rows in place (`splice`, at the start too), so the list leaves the zone and the
   next approach fires again. The `onLoadMoreAtStart` listener also opts an inverted list
@@ -274,15 +283,18 @@ origin, while an ordinary one translates by `clamp(offset + value - start, 0, en
   `contentInset`: `-inset.leading ..= content * zoom + inset.trailing - viewport`); a scroll view already where it would go
   gets none, even at an offset outside that range (insets UIKit adds that the core does not know). `nearest` places the
   view in what `contentInset` leaves of the viewport, as the scroll to a view that gets the focus does
-  (`scroll::reveal_focus_delta`); not on the web, whose host keeps no room for it, nor on Android, whose offsets count
-  from after the leading inset. `start` / `end` are
+  (`scroll::reveal`: a focused view longer than that part moves by the least that fills it, and stays while it does; one
+  longer than the whole viewport stays when any of it shows; a mirrored list counts the view from its right, as its
+  offset does); not on the web, whose host keeps no room for it. `start` / `end` are
   physical along `horizontal` (left / right, RTL too). It walks the frames as `measure()` does: transforms and a `zoomTo`
   not reported yet are not taken into account. Lists are passed through (their offsets are their rows', `scrollToIndex`'s); platforms
   never see the command.
 - **List scroll commands**: the core resolves a list's `scrollToEnd` / `scrollToIndex` to a `ScrollTo` with the sizes it
   knows, which are estimates for rows never rendered; the target stays pinned (`ListState::follow_pin`), and as the rows
   around it are measured the list follows it (a `ScrollBy`, or a retargeted `ScrollTo` while an animated scroll is in
-  flight) until the rows in the viewport are all measured, the user scrolls away or the items change; an animated scroll
+  flight) until the rows in the viewport and the row `scrollToIndex` went to are all measured, the user scrolls away or
+  the items change. That row is bound until then even out of the window (`ListState::unmeasured_target`): a `viewOffset`
+  far into a tall row puts its estimated box above everything the list renders. An animated scroll
   that moves away from its target (farther than anchoring moved the target) once every scroll the core issued is applied
   was taken over by the user (a wheel, a drag, the scroll bar). On native desktops a vertical Home or End key reaches
   the core through `EngineControl::key_scrolled` before the native offset changes. A distant jump (more than three viewports) mounts

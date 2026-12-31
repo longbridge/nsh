@@ -4,7 +4,7 @@
 use std::{
     borrow::Cow,
     cell::{Cell, RefCell},
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     ops::Range,
     rc::Rc,
     sync::Arc,
@@ -1700,8 +1700,11 @@ pub(crate) struct Dv {
     pub(crate) hover_keys: Rc<RefCell<Vec<(usize, super::review::HoverPart)>>>,
     /// The sides' horizontal scroll views (split): old, new.
     pub(crate) hscroll: [ElementRef; 2],
-    /// Where the sides scrolled to last, horizontally.
+    /// Where the text scrolled to last, horizontally, in either layout.
     pub(crate) hscroll_x: Rc<Cell<Points>>,
+    /// Where each side was scrolled to follow the other, and has not
+    /// reported yet, oldest first.
+    pub(crate) hscroll_told: Rc<RefCell<[VecDeque<Points>; 2]>>,
     /// The last navigation, while the view stays where it went.
     pub(crate) nav: Rc<Cell<Option<super::review::Nav>>>,
     /// Counts the times the aim waited for the rows to be quiet: the wait
@@ -1756,6 +1759,7 @@ impl Dv {
             hover_keys: Rc::default(),
             hscroll: [element_ref(), element_ref()],
             hscroll_x: Rc::default(),
+            hscroll_told: Rc::default(),
             nav: Rc::default(),
             aim_quiet: Rc::default(),
             rows_window: Default::default(),

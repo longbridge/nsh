@@ -9,17 +9,64 @@
 //! by as much as that view moved, in the same batch. Lists anchor their own
 //! rows (`ListState::measured`), and so do the lists virtualized against a
 //! scroll view.
+//!
+//! A change of the UI scale is a resize too, for which the views are noted as
+//! it comes (`Core::keep_scrolled`). The platform is not at the view's offset
+//! then, so it gets the offset itself, moved by as much.
 
 use super::*;
 
 /// The view a scroll view keeps in place, where it was in its content before
 /// this commit's layout rounds began.
 pub(super) struct ResizeAnchor {
-    view: Key,
+    pub(super) view: Key,
     anchor: Key,
     at: f32,
     applied_by: f32,
+    /// The scrolls sent to the view when this was noted (`ScrollState::issued`),
+    /// and the one of its offset: once there are more, the app scrolled it.
+    issued: u32,
+    /// Noted by a change of the UI scale.
+    rescaled: bool,
+    /// The platform gets the view's offset with this layout, after such a
+    /// change ([`Core::send_kept_scrolls`]).
+    unsent: bool,
+    /// For such a change: the ids of the view and its anchor, which can go
+    /// before the layout, and the offset at the new scale.
+    ids: (NodeId, NodeId),
+    pub(super) offset: (f32, f32),
 }
+
+impl ResizeAnchor {
+    /// What scroll view `view` keeps through a change of the UI scale: its
+    /// `offset`, and the view it shows with its id and place (`NO_KEY` for none).
+    pub(super) fn rescaled(
+        view: Key,
+        node: &Node,
+        scroll: &ScrollState,
+        offset: (f32, f32),
+        (anchor, id, at): (Key, NodeId, f32),
+    ) -> Self {
+        Self {
+            view,
+            anchor,
+            at,
+            applied_by: 0.0,
+            issued: scroll.issued.wrapping_add(1),
+            rescaled: true,
+            unsent: true,
+            ids: (node.id, id),
+            offset,
+        }
+    }
+}
+
+/// Frees the anchors of a commit before its batch is converted to another UI
+/// scale, beside itself. Out of line: with the drop in `Core::commit_items`,
+/// its loop over each mounted item is compiled to more instructions.
+#[cold]
+#[inline(never)]
+pub(super) fn free(_: Vec<ResizeAnchor>) {}
 
 impl<M: TextEngine> Core<M> {
     /// What the scroll views show now, from where the last commit put it.
@@ -28,33 +75,49 @@ impl<M: TextEngine> Core<M> {
             .iter()
             .filter_map(|(view, node)| {
                 let scroll = node.scroll.as_deref()?;
-                let offset = scroll.offset.1;
-                let plain = node.kind == Kind::Scroll
-                    && !scroll.horizontal
-                    && node.list.is_none()
-                    && scroll.dependents.is_empty();
-                if !plain || offset <= 0.0 {
+                let plain = node.kind == Kind::Scroll && node.list.is_none();
+                if !plain {
                     return None;
                 }
                 let view = view as Key;
-                let (anchor, at) = self.first_shown(view, offset)?;
+                let (anchor, at) = self.resize_anchor(view, node, scroll)?;
                 Some(ResizeAnchor {
                     view,
                     anchor,
                     at,
                     applied_by: 0.0,
+                    issued: scroll.issued,
+                    rescaled: false,
+                    unsent: false,
+                    ids: (0, 0),
+                    offset: (0.0, 0.0),
                 })
             })
             .collect()
     }
 
+    /// The view scroll view `view` keeps in place and where it is in the
+    /// content.
+    pub(super) fn resize_anchor(
+        &self,
+        view: Key,
+        node: &Node,
+        scroll: &ScrollState,
+    ) -> Option<(Key, f32)> {
+        let offset = scroll.offset.1;
+        if scroll.horizontal || !scroll.dependents.is_empty() || offset <= 0.0 {
+            return None;
+        }
+        self.first_shown(view, node, offset)
+    }
+
     /// The first view shown at `offset` in scroll view `view` and where it
     /// is in the content: down through what the viewport's start cuts, to
     /// the first view wholly shown or the innermost one cut.
-    fn first_shown(&self, view: Key, offset: f32) -> Option<(Key, f32)> {
+    fn first_shown(&self, view: Key, node: &Node, offset: f32) -> Option<(Key, f32)> {
         let mut found = None;
         let (mut parent, mut base) = (view, 0.0);
-        let viewport_end = offset + self.nodes[view as usize].frame.size.height.0;
+        let viewport_end = offset + node.frame.size.height.0;
         loop {
             let top = offset - base;
             let bottom = viewport_end - base;
@@ -71,13 +134,13 @@ impl<M: TextEngine> Core<M> {
                         && !node.view_style.hidden
                         && !node.is_layout_root()
                         && !self.is_out_of_flow(node))
-                    .then_some((key, y, node.scroll.is_some()))
+                    .then_some((key, y, node.scroll.is_some() || node.children.is_empty()))
                 });
-            let Some((key, y, scrolls)) = next else {
+            let Some((key, y, innermost)) = next else {
                 return found;
             };
             found = Some((key, base + y));
-            if y >= top || scrolls {
+            if y >= top || innermost {
                 return found;
             }
             parent = key;
@@ -107,10 +170,36 @@ impl<M: TextEngine> Core<M> {
         Some(y)
     }
 
+    /// The scroll view of a [`ResizeAnchor::rescaled`], if it is there still.
+    pub(super) fn kept_scroll(&mut self, kept: &ResizeAnchor) -> Option<&mut ScrollState> {
+        let node = self.nodes.get_mut(kept.view as usize)?;
+        (node.id == kept.ids.0).then_some(node.scroll.as_deref_mut()?)
+    }
+
+    /// Takes what the scroll views keep through a change of the UI scale
+    /// ([`Core::keep_scrolled`]) as the anchors of this commit, once its
+    /// renders made and released their views.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn take_kept_scrolls(&mut self) -> Vec<ResizeAnchor> {
+        let mut kept = self.ui_scaled.kept.take().unwrap_or_default();
+        kept.retain_mut(|k| {
+            let anchor = self.nodes.get(k.anchor as usize);
+            if anchor.is_none_or(|n| n.id != k.ids.1) {
+                k.anchor = NO_KEY;
+            }
+            // Reports since are of where the old scale left the platform.
+            let scroll = self.kept_scroll(k);
+            scroll.map(|s| s.offset = k.offset).is_some()
+        });
+        kept
+    }
+
     /// Scrolls by as much as the anchors moved from their pre-commit positions,
     /// applying incremental deltas against the live offset so other writes in
     /// the same commit (such as [`Core::keep_edge_pins`]) stay in sync with
-    /// emitted `ScrollBy` items.
+    /// emitted `ScrollBy` items. After a change of the UI scale
+    /// [`Core::send_kept_scrolls`] sends the first of them.
     pub(super) fn keep_resize_anchors(&mut self, anchors: &mut [ResizeAnchor]) {
         for entry in anchors {
             let Some(y) = self
@@ -119,11 +208,15 @@ impl<M: TextEngine> Core<M> {
             else {
                 continue;
             };
-            let node = &mut self.nodes[entry.view as usize];
+            let node = &self.nodes[entry.view as usize];
             let viewport = node.frame.size.height.0;
-            let Some(scroll) = node.scroll.as_deref_mut() else {
+            let Some(scroll) = node.scroll.as_deref() else {
                 continue;
             };
+            if !entry.unsent && scroll.issued != entry.issued {
+                // The app scrolled the view in an earlier round.
+                continue;
+            }
             let content = scroll.content.map_or(0.0, |c| c.height.0);
             let current = scroll.offset.1;
             let want_total = y - entry.at;
@@ -133,16 +226,71 @@ impl<M: TextEngine> Core<M> {
                 want_total
             };
             let desired_delta = want_total - entry.applied_by;
-            let to = (current + desired_delta).min(content - viewport).max(0.0);
+            // The platform holds an offset it gets whole to the content, with
+            // insets the core does not know.
+            let end = match entry.rescaled {
+                true => f32::INFINITY,
+                false => content - viewport,
+            };
+            let to = (current + desired_delta).min(end).max(0.0);
             let delta = to - current;
             if delta == 0.0 || (entry.applied_by == 0.0 && delta.abs() < 0.01) {
                 continue;
             }
             entry.applied_by += delta;
-            // Reports of the platform follow; what the next commit picks
-            // should not wait for them.
-            scroll.offset.1 = to;
-            self.ask_outer(entry.view, None, delta);
+            if !entry.unsent {
+                self.scroll_ahead(entry.view, to);
+            } else if let Some(scroll) = self.kept_scroll(entry) {
+                scroll.offset.1 = to;
+            }
+        }
+    }
+
+    /// A view pinned to an edge is at it by its offset (`edge_pin.rs`), which
+    /// a change of the UI scale sends whole.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn take_pinned_scrolls(&mut self, anchors: &[ResizeAnchor]) {
+        for entry in anchors {
+            if let Some(scroll) = self.kept_scroll(entry) {
+                scroll.asked = scroll.asked.take().filter(|a| a.is_absolute());
+                scroll.ahead = 0.0;
+            }
+        }
+    }
+
+    /// Where [`Core::send_kept_scrolls`] is going to scroll the views.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn kept_offsets(&mut self, anchors: &[ResizeAnchor]) -> Vec<(NodeId, (f32, f32))> {
+        let offset = |k| self.kept_scroll(k).map(|s| (k.ids.0, s.offset));
+        anchors.iter().filter_map(offset).collect()
+    }
+
+    /// Scrolls the views a change of the UI scale left elsewhere on the
+    /// platform to their offsets, with what the layout moved them by.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn send_kept_scrolls(&mut self, anchors: &mut [ResizeAnchor]) {
+        self.mount.reserve(anchors.len());
+        for entry in anchors {
+            entry.unsent = false;
+            let (key, id) = (entry.view, entry.ids.0);
+            let Some(scroll) = self.kept_scroll(entry) else {
+                continue;
+            };
+            let at = scroll.offset;
+            // As for the app's commands, a culled view is made for it.
+            if !self.nodes[key as usize].created {
+                if !self.uncull(key) {
+                    continue;
+                }
+                self.flush_dirty();
+            }
+            self.scroll_sent(key, at, false);
+            let (x, y, animated) = (Points(at.0), Points(at.1), false);
+            let command = Command::ScrollTo { x, y, animated };
+            self.mount.push(MountItem::Command { id, command });
         }
     }
 }

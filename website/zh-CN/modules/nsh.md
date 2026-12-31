@@ -407,6 +407,31 @@ const { version, build, development } = appInfo();
 export const About = () => <Text>{`${version} (${build})${development ? " · dev" : ""}`}</Text>;
 ```
 
+## runtimeInfo
+
+```ts
+function runtimeInfo(): RuntimeInfo;
+
+interface RuntimeInfo {
+  version: string;
+  engine: "quickjs" | "nshs" | "browser" | null;
+  engineVersion: string | null;
+}
+```
+
+运行应用的运行时：`version` 是 NSH 的版本，`engine` 是运行应用代码的 JS 引擎，`engineVersion` 是该引擎自己的版本，在浏览器
+中为 `null`。它报告的是应用此刻实际所在的运行时，与用哪条命令构建或启动无关，适合写进问题报告和日志。以后的版本可能增加
+新的引擎：`switch` 请写上 `default`。用 [`--nshs`](../docs/nshs.md) 运行的应用，`engine` 为 `"nshs"`。Rust：
+`runtime_info()`，只用 Rust 编写的应用中 `engine` 为 `None`。
+
+```tsx
+import { runtimeInfo } from "nsh";
+
+const { version, engine, engineVersion } = runtimeInfo();
+
+console.log(`NSH ${version}, ${engine} ${engineVersion ?? ""}`);
+```
+
 ## View、Text、Scroll、Overlay
 
 ```ts
@@ -2255,13 +2280,31 @@ Rust 代码使用 `nsh_core::prelude` 的 `request_notification_permission`、`s
 
 `show` 的结果表示系统是否接收了这条通知；没有权限时为 `false`。应用在前台时通知照常显示。用相同的 `id` 再次显示会替换旧通知，`Notifications.close(id)` 用于移除。
 
+`subtitle` 是标题和正文之间的一行，例如消息的主题：标题写谁发的，副标题写什么事，正文写开头几句。
+
+```tsx
+await Notifications.show({ id: "chat:42", title: "Ada", subtitle: "Dinner tonight", body: "Are you coming?" });
+```
+
+```rust
+show_notification(Notification::new("chat:42", "Ada", "Are you coming?").subtitle("Dinner tonight")).await;
+```
+
+| 平台 | 副标题的位置 |
+| --- | --- |
+| macOS、iOS | 标题下面，系统专门的一行 |
+| Android | 正文的第一行。Android 14 及更早的版本会加粗，之后的版本里正文只有一种样式 |
+| Windows | 单独一行，样式与正文相同 |
+| Linux | 正文的第一行；桌面的通知守护进程支持标记时加粗（它的 `body-markup` 能力） |
+| Web | 正文的第一行 |
+
 `silent: true` 让通知显示时不发声、不振动，与 Web 的 `Notification` 一致；默认播放系统提示音。Apple 平台显示不带声音的通知，Android 把它放进不提醒的分组（无声音、振动和弹出横幅），Windows 显示静音的 toast，Linux 附带通知服务的 `suppress-sound` 提示，Web 把 `silent` 交给浏览器。
 
 ```tsx
 await Notifications.show({ id: "sync", title: "Synced", body: "12 new photos", silent: true });
 ```
 
-`sound` 播放应用自带的声音来代替系统默认提示音，让用户分辨出这个应用的通知（例如新的客户消息）；`silent: true` 优先于它。传入打包的资源路径或导入的声音。`nsh package` 会把应用的声音复制到系统读取的位置：Apple 平台从 `Library/Sounds` 按文件名播放不超过 30 秒的 `.caf`、`.aiff`、`.wav`，所以每个声音的文件名要不同；Android 播放 `.ogg`、`.mp3`、`.wav` 原始资源，每个声音一个通知渠道，用户可在系统设置里修改；Linux 把文件交给通知服务（`sound-file`）。Windows（未打包的应用）、Web，以及找不到声音的平台播放默认提示音。
+`sound` 播放应用自带的声音来代替系统默认提示音，让用户分辨出这个应用的通知（例如新的客户消息）；`silent: true` 优先于它。传入打包的资源路径或导入的声音；指向应用资源之外的路径会以 `RangeError` 被 reject。`nsh package` 会把应用的声音复制到系统读取的位置：Apple 平台从 `Library/Sounds` 按文件名播放不超过 30 秒的 `.caf`、`.aiff`、`.wav`，所以每个声音的文件名要不同；Android 播放 `.ogg`、`.mp3`、`.wav` 原始资源，每个声音一个通知渠道，用户可在系统设置里修改；Linux 把文件交给通知服务（`sound-file`）。Windows（未打包的应用）、Web，以及找不到声音的平台播放默认提示音。
 
 ```tsx
 import ding from "./sounds/message.caf";
@@ -3265,7 +3308,7 @@ keymap.label(keymap.keystrokesFor("workspace::Search")[0]); // 显示动作的�
 - **内置上下文。** 默认表覆盖所有内置组件：`Editor`（及 `Editor && completing`）、`TextField`、`RichEditor`、`Slider`、`NumberInput`、`TimeField`、`Tabs`、`Select`、`Combobox`、`Listbox`、`Tree`、`DataTable`、`Calendar`、`EmojiPicker`、`Menu`、`MenuBar`、`CommandPalette`，以及 `Dialog`、`Popover`、`Sheet`、`Tooltip`（Escape 对应 `overlay::Dismiss`，可按上下文解绑）。各平台遵循自己的习惯：macOS 用 Command 与方向键组合（`cmd+left` 到行首，`ctrl+cmd+e` 重命名），不用功能键；Windows 和 Linux 用 `home`、`ctrl+home`、`f2`、`f12`。
 - **覆盖。** 表按顺序加载。后加载的、同一上下文里的同一按键会改绑它；值为 `null` 表示解绑。
 - **上下文。** 每节的 `context` 是一个谓词，从焦点元素开始向外逐个匹配它和祖先的 key context：名字（`Editor`）、`!`、`&&`、`||`、`key == value`、`key != value` 和括号。最内层有该按键绑定的上下文说了算，解绑也一样；没有 `context` 的绑定属于根，最后匹配。
-- **读取按键。** `keymap.keystrokesFor(name)` 按绑定顺序返回在根上运行该 action 的按键组合（默认表、已加载的表和 `bind` 的结果），格式与 `ActionEvent.keystroke` 相同（`"cmd+shift+k"`），没有按键时返回空数组；传给 `keymap.label` 即可在菜单或提示中显示。
+- **读取按键。** `keymap.keystrokesFor(name)` 按绑定顺序返回在根上运行该 action 的按键组合（默认表、已加载的表和 `bind` 的结果），格式与 `ActionEvent.keystroke` 相同（`"shift+cmd+k"`），没有按键时返回空数组；传给 `keymap.label` 即可在菜单或提示中显示。
 - **参数。** Action 可以写名字，也可以写 `[name, args]`；处理器收到 `{ action, args, keystroke }`。
 
 > [!NOTE]
@@ -3375,6 +3418,8 @@ iOS 与 macOS 一致（`mod` 是 Command），Android 与 Windows、Linux 一致
 键可以是字母、数字或标点键，写作它在美式键盘上不按 Shift 时输入的字符（`k`、`1`、`,`、`/`、`[`；`?` 写作 `"shift+/"`，Shift+K 写作 `"shift+k"`），也可以是名称：`plus`（`=` / `+` 键，也可写 `=`）、`minus`（也可写 `-`）、`space`、`enter`（`return`）、`escape`（`esc`）、`tab`、`backspace`、`delete`（`del`）、`insert`、方向键 `up`、`down`、`left`、`right`（`arrowup` 等）、`home`、`end`、`pageup`、`pagedown`、`f1` 到 `f24`。大小写不影响：`"Mod+Shift+K"` 就是 `"mod+shift+k"`，大写字母表示同一个键，并不意味着 Shift（`"mod+K"` 就是 `"mod+k"`）。推荐的写法是全小写，本页示例都这样写。`"mod-k"` 和 `"mod++"` 会报错，错误信息给出正确的写法。`nsh/desktop` 的菜单快捷键使用同样的写法。
 
 快捷键适用于任何键盘布局：在西里尔或希腊字母布局下，`mod+k` 是美式布局中输入 K 的那个键，与菜单快捷键一致。
+
+在 iPhone 和 iPad 上，Command 加句点就是 Escape，供没有这个键的键盘使用。它触发 `escape` 的绑定，不会触发 `mod+.` 的绑定。
 
 对于无效的按键组合，`bind` 会抛出一个说明问题所在的 `TypeError`（`keymap.bind: invalid keystroke "cmd+kk": unknown key "kk"`），并拒绝系统保留的按键组合，应用因此永远无法让它们失效：
 

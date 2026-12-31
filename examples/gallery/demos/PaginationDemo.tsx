@@ -260,7 +260,7 @@ export function PaginationDemo() {
           previousAccessibilityLabel="Previous archive page"
           nextAccessibilityLabel="Next archive page"
           compact={!pointer}
-          class={pointer ? "gap-0.5 flex-nowrap" : "items-center justify-between self-stretch"}
+          class={pointer ? "gap-0.5 flex-wrap" : "items-center justify-between self-stretch"}
           itemClass={pointer ? tightItem : outlined}
           renderItem={draw}
           onChange={({ page: next }) => go(next)}

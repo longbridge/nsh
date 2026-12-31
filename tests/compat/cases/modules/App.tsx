@@ -8,6 +8,7 @@ import ModStandardAccess from "./mod-standard-access";
 import ModAccessibility from "./mod-accessibility";
 import ModAndroid from "./mod-android";
 import ModAppInfo from "./mod-app-info";
+import ModRuntimeInfo from "./mod-runtime-info";
 import ModAppSettings from "./mod-app-settings";
 import ModAudio from "./mod-audio";
 import ModClipboard from "./mod-clipboard";
@@ -26,6 +27,7 @@ import ModI18n from "./mod-i18n";
 import ModIos from "./mod-ios";
 import ModKeymap from "./mod-keymap";
 import ModMobile from "./mod-mobile";
+import ModOrientations from "./mod-orientations";
 import ModPicker from "./mod-picker";
 import ModNotifications from "./mod-notifications";
 import ModMediaSession from "./mod-media-session";
@@ -38,6 +40,7 @@ const cases: Record<string, () => JSX.Element> = {
   "mod-accessibility": ModAccessibility,
   "mod-android": ModAndroid,
   "mod-app-info": ModAppInfo,
+  "mod-runtime-info": ModRuntimeInfo,
   "mod-app-settings": ModAppSettings,
   "mod-audio": ModAudio,
   "mod-clipboard": ModClipboard,
@@ -56,6 +59,7 @@ const cases: Record<string, () => JSX.Element> = {
   "mod-ios": ModIos,
   "mod-keymap": ModKeymap,
   "mod-mobile": ModMobile,
+  "mod-orientations": ModOrientations,
   "mod-picker": ModPicker,
   "mod-notifications": ModNotifications,
   "mod-media-session": ModMediaSession,

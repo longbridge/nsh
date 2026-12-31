@@ -1558,8 +1558,8 @@ impl Default for Outline {
     }
 }
 
-/// The pointer's look over a view (`cursor`; iPad, Mac Catalyst and
-/// Android with a mouse).
+/// The pointer's look over a view (`cursor`). Each CSS keyword keeps
+/// its name even when the platform shows the same shape for two of them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[allow(missing_docs)]
 pub enum Cursor {
@@ -1610,6 +1610,18 @@ pub enum Cursor {
     /// Select vertical text (`vertical-text`): [`Cursor::Text`]'s I-beam
     /// lying on its side.
     VerticalText,
+    /// A context menu is available (`context-menu`).
+    ContextMenu,
+    /// Create a shortcut to the dragged item (`alias`).
+    Alias,
+    /// Copy the dragged item (`copy`).
+    Copy,
+    /// Select a cell or range of cells (`cell`).
+    Cell,
+    /// Scroll in any direction (`all-scroll`).
+    AllScroll,
+    /// The dragged item cannot be dropped here (`no-drop`).
+    NoDrop,
 }
 
 impl Cursor {
@@ -1646,14 +1658,24 @@ impl Cursor {
             Cursor::SeResize => "se-resize",
             Cursor::SwResize => "sw-resize",
             Cursor::VerticalText => "vertical-text",
+            Cursor::ContextMenu => "context-menu",
+            Cursor::Alias => "alias",
+            Cursor::Copy => "copy",
+            Cursor::Cell => "cell",
+            Cursor::AllScroll => "all-scroll",
+            Cursor::NoDrop => "no-drop",
         }
     }
 
-    /// Parses a CSS cursor name (each resize keyword keeps its own shape).
+    /// Parses a CSS cursor name.
     pub fn parse(s: &str) -> Option<Cursor> {
         Some(match s {
             "auto" => Cursor::Auto,
-            "default" | "context-menu" | "alias" | "copy" | "cell" => Cursor::Default,
+            "default" => Cursor::Default,
+            "context-menu" => Cursor::ContextMenu,
+            "alias" => Cursor::Alias,
+            "copy" => Cursor::Copy,
+            "cell" => Cursor::Cell,
             "pointer" => Cursor::Pointer,
             "text" => Cursor::Text,
             "vertical-text" => Cursor::VerticalText,
@@ -1661,10 +1683,12 @@ impl Cursor {
             "progress" => Cursor::Progress,
             "help" => Cursor::Help,
             "crosshair" => Cursor::Crosshair,
-            "move" | "all-scroll" => Cursor::Move,
+            "move" => Cursor::Move,
+            "all-scroll" => Cursor::AllScroll,
             "grab" => Cursor::Grab,
             "grabbing" => Cursor::Grabbing,
-            "not-allowed" | "no-drop" => Cursor::NotAllowed,
+            "not-allowed" => Cursor::NotAllowed,
+            "no-drop" => Cursor::NoDrop,
             "zoom-in" => Cursor::ZoomIn,
             "zoom-out" => Cursor::ZoomOut,
             "col-resize" => Cursor::ColResize,

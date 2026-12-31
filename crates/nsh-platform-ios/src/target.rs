@@ -2,6 +2,8 @@
 //! gesture actions, pull-to-refresh, scroll view and text input delegate
 //! calls and display link ticks. Views are identified by their `tag` (the node id).
 
+use std::time::Duration;
+
 use dispatch2::{DispatchQueue, MainThreadBound};
 use nsh_core::{
     EventKind, EventMask, EventPayload, KeyboardTaps, NodeId, SubmitBehavior,
@@ -30,9 +32,21 @@ use crate::{
     press::{PressAt, PressRecognizer},
 };
 
+/// What waits for the mounter, in the order UIKit reported it.
+enum Deferred {
+    Call(Box<dyn FnOnce(&mut crate::mount::Mounter) + Send>),
+    Event(NodeId, EventKind, EventPayload),
+}
+
 pub(crate) struct TargetIvars {
     control: EngineControl,
     mounter: SharedMounter,
+    /// What UIKit reported while the mounter applied a batch, and all it
+    /// reported since ([`EventTarget::with_mounter`]). While it holds
+    /// anything, a turn of the main queue is on its way to run it.
+    deferred: std::cell::RefCell<std::collections::VecDeque<Deferred>>,
+    /// Whether `deferred` holds anything: every report of UIKit asks.
+    waiting: std::cell::Cell<bool>,
     /// Scrolls the core asked for that each scroll view applied, reported
     /// with its offsets (`EngineControl::scroll`).
     scrolls_applied: std::cell::RefCell<rustc_hash::FxHashMap<NodeId, u32>>,
@@ -326,7 +340,7 @@ define_class!(
             let text = field.text().map(|t| t.to_string()).unwrap_or_default();
             let marked = input::marked_text(field);
             let id = field.tag() as NodeId;
-            self.with_mounter(move |m| m.input_edited(id, text, marked));
+            self.edited(id, text, marked);
         }
     }
 
@@ -388,6 +402,9 @@ define_class!(
             if fits && let Some(key) = input::key_of(range, replacement) {
                 self.key_press_in(field.tag() as NodeId, key, range);
             }
+            if !fits {
+                crate::keymap::text_arrived(self);
+            }
             fits
         }
     }
@@ -398,7 +415,7 @@ define_class!(
             let text = view.text().to_string();
             let marked = input::marked_text(view);
             let id = view.tag() as NodeId;
-            self.with_mounter(move |m| m.input_edited(id, text, marked));
+            self.edited(id, text, marked);
         }
 
         #[unsafe(method(textViewDidChangeSelection:))]
@@ -431,6 +448,9 @@ define_class!(
                 let fits = input::fits(&view.text(), range, replacement, input::max_length(view));
                 if fits && let Some(key) = input::key_of(range, replacement) {
                     self.key_press_in(view.tag() as NodeId, key, range);
+                }
+                if !fits {
+                    crate::keymap::text_arrived(self);
                 }
                 fits
             }
@@ -541,15 +561,18 @@ define_class!(
             let never = touch
                 .view()
                 .is_some_and(|v| self.keyboard_tap(&v) == Some(KeyboardTaps::Never));
+            // Kept for every touch that dismisses if it is a tap: a long
+            // press it becomes keeps the keyboard (`should_begin`), also on
+            // a "handled" view that takes only long presses.
             *self.ivars().tap_start.borrow_mut() = self
                 .focused()
-                .filter(|_| dismisses && (never || !typing))
+                .filter(|_| dismisses)
                 .map(|input| KeyboardTap {
                     touch: touch.retain(),
                     start: crate::touch::in_window(touch),
                     since: touch.timestamp(),
                     input,
-                    only_dismisses: typing,
+                    only_dismisses: typing && never,
                 });
             dismisses
         }
@@ -736,8 +759,9 @@ struct KeyboardTap {
     since: f64,
     /// The input that was being edited.
     input: NodeId,
-    /// The software keyboard is up: the tap only dismisses it, and reaches
-    /// nothing under it.
+    /// The software keyboard is up and the scroll view's taps are "never":
+    /// the tap only dismisses it, and reaches nothing under it, JS
+    /// responders included.
     only_dismisses: bool,
 }
 
@@ -756,21 +780,16 @@ fn on_input(view: &UIView) -> bool {
     false
 }
 
-/// Whether something under the touch handles it: a pressable, a control
-/// or an input.
-fn handles_touches(view: &UIView) -> bool {
+/// Whether something under a touch at `location` on `view` (in its
+/// coordinates) handles it if it is a tap: a view or text span that takes
+/// taps ([`crate::press::takes_tap`]), a control or an input.
+fn handles_tap(view: &UIView, location: CGPoint) -> bool {
     let mut current = Some(view.retain());
     while let Some(v) = current {
         if v.isKindOfClass(UIControl::class())
             || v.isKindOfClass(UITextField::class())
             || v.isKindOfClass(UITextView::class())
-        {
-            return true;
-        }
-        if let Some(recognizers) = v.gestureRecognizers()
-            && recognizers
-                .iter()
-                .any(|r| r.isEnabled() && r.isKindOfClass(PressRecognizer::class()))
+            || crate::press::takes_tap(&v, view.convertPoint_toView(location, Some(&v)))
         {
             return true;
         }
@@ -792,6 +811,8 @@ impl EventTarget {
         let this = Self::alloc(mtm).set_ivars(TargetIvars {
             control,
             mounter,
+            deferred: Default::default(),
+            waiting: Default::default(),
             scrolls_applied: Default::default(),
             scrolling_to: Default::default(),
             discrete_scroll: Default::default(),
@@ -857,6 +878,9 @@ impl EventTarget {
     /// down, a hardware key): told before it acts, so the focus it moves
     /// shows or not (`focus-visible:`).
     pub(crate) fn input_with(&self, modality: nsh_core::platform::InputModality) {
+        if modality == nsh_core::platform::InputModality::Pointer {
+            self.ivars().keyboard.end_word();
+        }
         self.ivars().control.set_input_modality(modality);
     }
 
@@ -989,8 +1013,27 @@ impl EventTarget {
         }
     }
 
+    /// Input `id` was edited to `text`, `marked` what an input method
+    /// composes in it: reports it, then the key bindings pressed after the
+    /// key that typed it.
+    fn edited(&self, id: NodeId, text: String, marked: Option<String>) {
+        // An edit of the app's own comes while a batch is applied.
+        let typed = self.ivars().mounter.get(self.mtm()).try_borrow().is_ok();
+        self.with_mounter(move |m| m.input_edited(id, text, marked));
+        if typed {
+            crate::keymap::text_arrived(self);
+        }
+    }
+
+    /// Reports `event` of node `id`, after what waits for the mounter.
     pub(crate) fn dispatch(&self, id: NodeId, event: EventKind, payload: EventPayload) {
-        self.ivars().control.dispatch_event(id, event, payload);
+        let ivars = self.ivars();
+        if ivars.waiting.get() {
+            let event = Deferred::Event(id, event, payload);
+            ivars.deferred.borrow_mut().push_back(event);
+        } else {
+            ivars.control.dispatch_event(id, event, payload);
+        }
     }
 
     fn pan_should_begin(&self, recognizer: &UIGestureRecognizer) -> bool {
@@ -1006,9 +1049,16 @@ impl EventTarget {
         }
     }
 
-    /// A finger went down on (or left) pressable view `id`.
-    pub(crate) fn press_changed(&self, id: NodeId, pressed: bool, at: PressAt) {
-        self.with_mounter(move |m| m.press_changed(id, pressed, at));
+    /// A finger went down on (or left) pressable view `id`, whose pressed look
+    /// stays for `hold` more.
+    pub(crate) fn press_changed(
+        &self,
+        id: NodeId,
+        pressed: bool,
+        hold: Option<Duration>,
+        at: PressAt,
+    ) {
+        self.with_mounter(move |m| m.press_changed(id, pressed, hold, at));
     }
 
     /// A press of the current touch became a long press.
@@ -1073,6 +1123,7 @@ impl EventTarget {
         self.key_press(id, "Enter".to_owned());
         let text = view.text().to_string();
         self.with_mounter(move |m| m.input_submitted(id, text));
+        crate::keymap::text_arrived(self);
         true
     }
 
@@ -1230,7 +1281,7 @@ impl EventTarget {
         };
         match self.keyboard_tap(&view) {
             Some(KeyboardTaps::Never) => !on_input(&view),
-            Some(KeyboardTaps::Handled) => !handles_touches(&view),
+            Some(KeyboardTaps::Handled) => !handles_tap(&view, touch.locationInView(Some(&view))),
             Some(KeyboardTaps::Always) | None => false,
         }
     }
@@ -1283,30 +1334,88 @@ impl EventTarget {
         }
     }
 
+    /// [`crate::mount::Mounter::has_web`]; true while a batch is applied,
+    /// whose end closes the dialogs of what it took out.
+    pub(crate) fn has_web(&self, id: NodeId, web: &UIView) -> bool {
+        let mounter = self.ivars().mounter.get(self.mtm()).try_borrow();
+        mounter.map_or(true, |m| m.as_ref().is_some_and(|m| m.has_web(id, web)))
+    }
+
     /// Runs `f` on the mounter. UIKit can call back synchronously while the
     /// mounter applies a batch (e.g. setting `contentOffset`); then the call
-    /// is deferred to the next main-queue turn instead of re-entering.
+    /// waits for the mounter instead of re-entering, and what UIKit reports
+    /// after it stays after it: a key typed before the next main-queue turn
+    /// does not overtake a change the batch made.
     pub(crate) fn with_mounter(&self, f: impl FnOnce(&mut crate::mount::Mounter) + Send + 'static) {
-        let mtm = self.mtm();
-        let shared = &self.ivars().mounter;
-        let busy = match shared.get(mtm).try_borrow_mut() {
-            Ok(mut guard) => {
-                if let Some(m) = guard.as_mut() {
-                    f(m);
-                }
-                return;
+        self.with_mounter_on(self.mtm(), f);
+    }
+
+    /// [`EventTarget::with_mounter`], given the main thread's marker: a unit
+    /// test has none that [`MainThreadOnly::mtm`] accepts.
+    fn with_mounter_on(
+        &self,
+        mtm: MainThreadMarker,
+        f: impl FnOnce(&mut crate::mount::Mounter) + Send + 'static,
+    ) {
+        let ivars = self.ivars();
+        if (!ivars.waiting.get() || self.run_deferred(mtm))
+            && let Ok(mut guard) = ivars.mounter.get(mtm).try_borrow_mut()
+        {
+            if let Some(m) = guard.as_mut() {
+                f(m);
             }
-            Err(_) => true,
-        };
-        if busy {
-            let shared = shared.clone();
-            DispatchQueue::main().exec_async(move || {
-                let mtm = MainThreadMarker::new().expect("main queue");
-                if let Some(m) = shared.get(mtm).borrow_mut().as_mut() {
-                    f(m);
-                }
-            });
+            return;
         }
+        self.defer(mtm, Deferred::Call(Box::new(f)));
+    }
+
+    /// Adds `item` to what waits for the mounter, run at the latest on the
+    /// next turn of the main queue.
+    #[cold]
+    fn defer(&self, mtm: MainThreadMarker, item: Deferred) {
+        self.ivars().deferred.borrow_mut().push_back(item);
+        if !self.ivars().waiting.replace(true) {
+            self.schedule_deferred(mtm);
+        }
+    }
+
+    fn schedule_deferred(&self, mtm: MainThreadMarker) {
+        let target = MainThreadBound::new(self.retain(), mtm);
+        DispatchQueue::main().exec_async(move || {
+            let mtm = MainThreadMarker::new().expect("main queue");
+            let target = target.into_inner(mtm);
+            if !target.run_deferred(mtm) {
+                target.schedule_deferred(mtm);
+            }
+        });
+    }
+
+    /// Runs what waits for the mounter, in order; false while the mounter
+    /// is busy. What these calls make UIKit report joins the end.
+    #[cold]
+    fn run_deferred(&self, mtm: MainThreadMarker) -> bool {
+        let ivars = self.ivars();
+        while ivars.waiting.get() {
+            let Ok(mut guard) = ivars.mounter.get(mtm).try_borrow_mut() else {
+                return false;
+            };
+            let mut deferred = ivars.deferred.borrow_mut();
+            let item = deferred.pop_front();
+            ivars.waiting.set(!deferred.is_empty());
+            drop(deferred);
+            let Some(item) = item else { break };
+            match item {
+                Deferred::Call(f) => {
+                    if let Some(m) = guard.as_mut() {
+                        f(m);
+                    }
+                }
+                Deferred::Event(id, event, payload) => {
+                    ivars.control.dispatch_event(id, event, payload);
+                }
+            }
+        }
+        true
     }
 }
 
@@ -1314,4 +1423,246 @@ fn drop_listener(interaction: &AnyObject) -> Option<Retained<crate::native_view:
     // SAFETY: UIInteraction's `view` (weak: nil once the view is gone).
     let view: Option<Retained<UIView>> = unsafe { msg_send![interaction, view] };
     view?.downcast().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{cell::RefCell, sync::Arc};
+
+    use dispatch2::MainThreadBound;
+    use nsh_core::{
+        AttributedText, EventKind, EventMask, MountBatch, ResolvedTextStyle, TextEngine, TextLink,
+        TextSpan,
+        geometry::{Bounds, Size, point, px},
+        prelude::*,
+    };
+    use objc2::MainThreadOnly;
+    use objc2_core_foundation::{CGRect, CGSize};
+    use objc2_ui_kit::{UIButton, UIScrollView, UIView};
+
+    use super::*;
+    use crate::text_view::TextView;
+
+    struct NoopSink;
+    impl nsh_engine::MountSink for NoopSink {
+        fn submit(&self, _batch: MountBatch) {}
+    }
+
+    #[component]
+    fn EmptyApp() -> impl IntoElement {
+        view()
+    }
+
+    fn frame(x: f64, y: f64, w: f64, h: f64) -> CGRect {
+        CGRect::new(CGPoint::new(x, y), CGSize::new(w, h))
+    }
+
+    /// A text view at `frame` whose first line is a span with `first` and
+    /// second line one with `second`.
+    fn text_with_links(
+        mtm: MainThreadMarker,
+        at: CGRect,
+        first: EventMask,
+        second: EventMask,
+    ) -> Retained<TextView> {
+        let link = |start, end, node, events| TextLink {
+            start,
+            end,
+            node,
+            events,
+            focus_stop: false,
+        };
+        let text = AttributedText {
+            text: "first\nsecond".into(),
+            spans: vec![TextSpan {
+                start: 0,
+                end: 12,
+                style: ResolvedTextStyle::default(),
+            }],
+            links: vec![link(0, 5, 10, first), link(6, 12, 11, second)],
+            ..Default::default()
+        };
+        let ct = crate::text::CoreTextEngine::default();
+        let size = Size::new(px(at.size.width as f32), px(at.size.height as f32));
+        let layout = ct.layout(&ct.prepare(&text), size);
+        let view = TextView::new(mtm);
+        view.setFrame(at);
+        view.set_layout(
+            Arc::new(text),
+            layout,
+            Bounds::new(point(px(0.0), px(0.0)), size),
+        );
+        view
+    }
+
+    /// `keyboardShouldPersistTaps` "handled" keeps the keyboard only for a
+    /// tap that something takes: a view with tap handlers, a text span with
+    /// one, a control or an input. A view that only takes long presses or
+    /// only shows a pressed style leaves the tap to dismiss it.
+    #[test]
+    #[ignore = "requires a UIKit main-thread harness"]
+    fn a_handled_tap_needs_something_that_takes_taps() {
+        let mtm = MainThreadMarker::new().expect("UIKit needs the main thread");
+        let engine = nsh_engine::Engine::start(
+            nsh_engine::EngineConfig::new(
+                nsh_engine::App::Rust(nsh_engine::Root::of::<EmptyApp>()),
+            ),
+            crate::text::CoreTextEngine::default,
+            NoopSink,
+        )
+        .expect("engine starts");
+        let shared = SharedMounter::new(MainThreadBound::new(RefCell::new(None), mtm));
+        let target = EventTarget::new(
+            mtm,
+            engine.control(),
+            shared,
+            crate::scroll_watch::SurfaceScrolls::default(),
+        );
+
+        // window > outer > scroll > row > leaf
+        let outer = UIView::initWithFrame(UIView::alloc(mtm), frame(0.0, 0.0, 300.0, 400.0));
+        let scroll =
+            UIScrollView::initWithFrame(UIScrollView::alloc(mtm), frame(0.0, 0.0, 300.0, 400.0));
+        let row = UIView::initWithFrame(UIView::alloc(mtm), frame(0.0, 0.0, 300.0, 60.0));
+        let leaf = UIView::initWithFrame(UIView::alloc(mtm), frame(10.0, 10.0, 100.0, 40.0));
+        row.addSubview(&leaf);
+        scroll.addSubview(&row);
+        outer.addSubview(&scroll);
+        let on_leaf = CGPoint::new(5.0, 5.0);
+
+        // Nothing takes it.
+        assert!(!handles_tap(&leaf, on_leaf));
+
+        let press = PressRecognizer::new(mtm, &target);
+        row.addGestureRecognizer(&press);
+        // A recognizer that tracks only a pressed style.
+        press.set_own(true, false, false);
+        assert!(!handles_tap(&leaf, on_leaf), "a pressed style takes no tap");
+        // Only a long press (`on_long_press`), on the row or the leaf itself.
+        press.set_own(true, true, false);
+        assert!(!handles_tap(&leaf, on_leaf), "a long press takes no tap");
+        assert!(
+            !handles_tap(&row, CGPoint::new(200.0, 30.0)),
+            "a long press takes no tap"
+        );
+        // A press (`on_press`, with or without a long press).
+        press.set_own(true, true, true);
+        assert!(handles_tap(&leaf, on_leaf));
+        assert!(handles_tap(&row, CGPoint::new(200.0, 30.0)));
+        // Disabled.
+        press.setEnabled(false);
+        assert!(!handles_tap(&leaf, on_leaf));
+        press.setEnabled(true);
+
+        // A long press on the leaf inside a row that takes the tap.
+        let inner = PressRecognizer::new(mtm, &target);
+        inner.set_own(true, true, false);
+        leaf.addGestureRecognizer(&inner);
+        assert!(handles_tap(&leaf, on_leaf), "the row around takes the tap");
+        press.set_own(true, true, false);
+        assert!(!handles_tap(&leaf, on_leaf), "neither takes the tap");
+        leaf.removeGestureRecognizer(&inner);
+
+        // Only the views inside the scroll view count: a press around it is
+        // not under the tap's scroll view.
+        let around = PressRecognizer::new(mtm, &target);
+        around.set_own(true, true, true);
+        outer.addGestureRecognizer(&around);
+        assert!(!handles_tap(&leaf, on_leaf));
+
+        // Text spans: one that takes taps, one with only a long press.
+        let mut tap = EventMask::default();
+        tap.set(EventKind::Press, true);
+        let mut long = EventMask::default();
+        long.set(EventKind::LongPress, true);
+        let text = text_with_links(mtm, frame(0.0, 100.0, 200.0, 60.0), tap, long);
+        scroll.addSubview(&text);
+        let on_first = CGPoint::new(10.0, 8.0);
+        let on_second = CGPoint::new(10.0, 28.0);
+        assert_eq!(text.link_at(on_first).map(|l| l.node), Some(10));
+        assert_eq!(text.link_at(on_second).map(|l| l.node), Some(11));
+        assert!(handles_tap(&text, on_first), "a span with a tap takes it");
+        assert!(
+            !handles_tap(&text, on_second),
+            "a span with only a long press takes no tap"
+        );
+        // The text's own long press, around its spans.
+        let text_press = PressRecognizer::new(mtm, &target);
+        text_press.set_own(true, true, false);
+        text.addGestureRecognizer(&text_press);
+        assert!(!handles_tap(&text, on_second));
+        assert!(handles_tap(&text, on_first));
+
+        // Controls take their taps.
+        let button = UIButton::initWithFrame(UIButton::alloc(mtm), frame(0.0, 200.0, 100.0, 40.0));
+        scroll.addSubview(&button);
+        assert!(handles_tap(&button, CGPoint::new(5.0, 5.0)));
+
+        drop(engine);
+    }
+
+    /// A call UIKit makes while the mounter applies a batch runs before the
+    /// ones it makes after it, not a main-queue turn later (nsh#9165): the
+    /// app hears "A", then "Ab".
+    #[test]
+    fn what_a_batch_reports_comes_before_what_is_reported_after_it() {
+        // SAFETY: the root, mounter and target are made and used on this
+        // test thread alone, never in a UIWindow.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let engine = nsh_engine::Engine::start(
+            nsh_engine::EngineConfig::new(
+                nsh_engine::App::Rust(nsh_engine::Root::of::<EmptyApp>()),
+            ),
+            crate::text::CoreTextEngine::default,
+            NoopSink,
+        )
+        .expect("engine starts");
+        let shared = SharedMounter::new(MainThreadBound::new(RefCell::new(None), mtm));
+        let mounter = crate::mount::Mounter::new(
+            mtm,
+            UIView::new(mtm),
+            &engine,
+            shared.clone(),
+            None,
+            Arc::new(nsh_engine::Access::default()),
+            crate::component::Components::default(),
+        );
+        *shared.get(mtm).borrow_mut() = Some(mounter);
+        // Never dropped: the turn of the main queue it asks for, which no
+        // test runs, keeps it.
+        let target = std::mem::ManuallyDrop::new(EventTarget::new(
+            mtm,
+            engine.control(),
+            shared.clone(),
+            crate::scroll_watch::SurfaceScrolls::default(),
+        ));
+        let order = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let report = |name: &'static str| {
+            let order = order.clone();
+            target.with_mounter_on(mtm, move |_| order.lock().unwrap().push(name));
+        };
+        let waiting = || target.ivars().deferred.borrow().len();
+        let event = || target.dispatch(1, EventKind::Focus, EventPayload::None);
+
+        // While nothing waits, an event goes at once, also during a batch.
+        let batch = shared.get(mtm).borrow_mut();
+        event();
+        let at_once = waiting();
+        report("A");
+        report("selection of A");
+        event();
+        let during = waiting();
+        drop(batch);
+        event();
+        let after = waiting();
+        report("Ab");
+        let left = waiting();
+        report("Abc");
+
+        drop(shared.get(mtm).borrow_mut().take());
+        drop(engine);
+
+        assert_eq!((at_once, during, after, left), (0, 3, 4, 0));
+        assert_eq!(*order.lock().unwrap(), ["A", "selection of A", "Ab", "Abc"]);
+    }
 }

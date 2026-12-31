@@ -432,12 +432,17 @@ pub(crate) struct InputState {
     /// The composition as last reported (`onCompositionChange`): its text
     /// while one is in progress.
     composed: RefCell<Option<String>>,
+    /// NSH is telling the IME to finish or drop the composition
+    /// ([`notify_composition`]): only what comes of it is reported.
+    ending: Cell<bool>,
     /// A value from JS (text, count) that arrived while the IME composed,
     /// applied when the composition ends: replacing the text under a
     /// composition would drop it without the IME knowing.
     pending: RefCell<Option<(String, u32)>>,
     /// Changes RichEdit reports are the field's own (a JS value).
     programmatic: Cell<bool>,
+    /// A user edit since the last value set by the app may have left a typing format.
+    edited: Cell<bool>,
     /// The text left after a typed edit undid RichEdit's automatic spelling
     /// correction. While automatic corrections are disabled for this config
     /// (`checks_spelling(Os::Windows) && auto_correct` false, including
@@ -626,8 +631,10 @@ impl InputState {
                 reported_caret: Cell::new(Bounds::default()),
                 composing: Cell::new(None),
                 composed: RefCell::new(None),
+                ending: Cell::new(false),
                 pending: RefCell::new(None),
                 programmatic: Cell::new(false),
+                edited: Cell::new(false),
                 undone_spelling: RefCell::new(None),
                 anim_color: Cell::new(None),
                 window_background: Cell::new(None),
@@ -1641,6 +1648,7 @@ impl InputState {
         let bits = self.bits();
         let target_lcid = locale_to_lcid(config.locale);
         let composing = self.is_composing();
+        let old = (self.edited.get() && !composing).then(|| e.props().char_format);
         // Keep the previously published LCID while an IME composition is
         // active so neither TXTBIT_CHARFORMATCHANGE nor EM_SETCHARFORMAT
         // publishes a new locale until the composition settles.
@@ -1774,6 +1782,21 @@ impl InputState {
             apply_lcid_to(e, target_lcid.unwrap_or(0));
             self.applied_lcid.set(target_lcid);
             self.pending_inserted.set(None);
+        }
+        if let Some(old) = old {
+            let new = e.props().char_format;
+            let sized = new.wWeight != old.wWeight || new.sSpacing != old.sSpacing;
+            if sized || new.Base != old.Base {
+                e.typing_format_stale();
+                // The caret of an empty text has the size of its typing format.
+                // The color shows in the next text only: it waits for that, or
+                // an animated one would be set on every frame.
+                let mut base = old.Base;
+                base.crTextColor = new.Base.crTextColor;
+                if self.focused.get() && (sized || new.Base != base) {
+                    e.settle_typing_format();
+                }
+            }
         }
         let mut options = latin_font_option(resolved);
         self.dual_font.set(options != 0);
@@ -2339,7 +2362,6 @@ fn metrics(layout: &IDWriteTextLayout) -> DWRITE_TEXT_METRICS {
 /// typed ASCII runs under `IMF_DUALFONT`, while leaving existing runs' bound
 /// charsets intact on `SCF_ALL`.
 fn apply_lcid_to(e: &Editor, lcid: u32) {
-    const SCF_NOKBUPDATE: usize = 0x0020;
     let mut def = CHARFORMAT2W::default();
     def.Base.cbSize = size_of::<CHARFORMAT2W>() as u32;
     def.Base.dwMask = CFM_LCID | CFM_CHARSET;
@@ -2352,10 +2374,14 @@ fn apply_lcid_to(e: &Editor, lcid: u32) {
     let def_ptr = &def as *const CHARFORMAT2W as isize;
     let all_ptr = &all as *const CHARFORMAT2W as isize;
     e.without_undo(|| {
-        e.send(EM_SETCHARFORMAT, SCF_ALL as usize | SCF_NOKBUPDATE, all_ptr);
         e.send(
             EM_SETCHARFORMAT,
-            SCF_DEFAULT as usize | SCF_NOKBUPDATE,
+            SCF_ALL as usize | richedit::SCF_NOKBUPDATE,
+            all_ptr,
+        );
+        e.send(
+            EM_SETCHARFORMAT,
+            SCF_DEFAULT as usize | richedit::SCF_NOKBUPDATE,
             def_ptr,
         );
     });
@@ -3202,6 +3228,7 @@ fn set_focus(surface: &Rc<Surface>, view: Option<&NshView>) {
             input.with_editor(|e| e.set_focus(true));
             input.wake_caret();
         }
+        input.with_editor(Editor::settle_typing_format);
         crate::input::set_state(surface, view, state::FOCUSED, true);
         send(surface, view, EventKind::Focus, || EventPayload::None);
         // The scroll views around bring the field into view.
@@ -3473,6 +3500,13 @@ fn notify_composition(surface: &Surface, view: &NshView, action: NOTIFY_IME_INDE
     if hwnd.is_invalid() {
         return;
     }
+    // The IME can change the text once more as it finishes (Microsoft Pinyin
+    // makes "nihao" of "ni'hao", then commits it). Reported, that reads as a
+    // composition the user goes on with, or starts after the app's change.
+    let input = input_of(view);
+    if let Some(input) = &input {
+        input.ending.set(true);
+    }
     let dispatch_end = notify_ime_hwnd(hwnd, action);
     #[cfg(test)]
     if dispatch_end && let Some(surface_rc) = Surface::by_key(surface.key()) {
@@ -3487,6 +3521,13 @@ fn notify_composition(surface: &Surface, view: &NshView, action: NOTIFY_IME_INDE
         );
     }
     let _ = dispatch_end;
+    if let Some(input) = &input {
+        input.ending.set(false);
+        if input.is_composing() {
+            // It goes on.
+            report_composition(surface, view, input);
+        }
+    }
 }
 
 /// Ends the composition the test agent opened in the focused field, as the
@@ -3964,6 +4005,9 @@ fn caret_bounds(view: &NshView, input: &InputState) -> Bounds<Points> {
 /// reported (and JS listens).
 fn report_composition(surface: &Surface, view: &NshView, input: &InputState) {
     let now = input.composed_text();
+    if now.is_some() && input.ending.get() {
+        return;
+    }
     if *input.composed.borrow() != now {
         input.composed.replace(now.clone());
         // The core measures what the input shows meanwhile (RichEdit's text
@@ -3973,10 +4017,16 @@ fn report_composition(surface: &Surface, view: &NshView, input: &InputState) {
         let id = view.id();
         surface.control(|c| c.input_composing(id, shown));
         send(surface, view, EventKind::CompositionChange, || {
-            EventPayload::Map(vec![
+            let mut fields = vec![
                 ("composing", PayloadValue::Bool(now.is_some())),
                 ("text", PayloadValue::Str(now.unwrap_or_default())),
-            ])
+            ];
+            // Where in the text reported without it (`report_text`): the
+            // rich editor's sink can still hold an older one than it set.
+            if let Some((before, _)) = input.composing.get() {
+                fields.push(("at", PayloadValue::Number(f64::from(before))));
+            }
+            EventPayload::Map(fields)
         });
     }
 }
@@ -4092,6 +4142,9 @@ fn process(surface: &Surface, view: &NshView, input: &InputState) -> bool {
         } else {
             changed |= report_text(surface, view, input, &mut read);
         }
+    }
+    if changed && !input.programmatic.get() {
+        input.edited.set(true);
     }
     if !input.is_composing() {
         // What the app did with the text it got may have changed it.
@@ -4749,6 +4802,7 @@ fn set_value(view: &NshView, input: &InputState, text: &str, count: u32) {
     input.record_retries.set(0);
     input.invalidate_native_line();
     input.programmatic.set(true);
+    input.edited.set(false);
     // The app's value is never cut to `maxLength`, as on every platform.
     input.with_editor(|e| e.set_text(text));
     // `TxSetText` resets every run's face to the default format.
@@ -6451,6 +6505,15 @@ mod tests {
         ])
     }
 
+    /// `text` composed `at` this place of the text reported without it.
+    fn composed_payload(text: &str, at: u32) -> EventPayload {
+        let EventPayload::Map(mut fields) = composition_payload(true, text) else {
+            unreachable!()
+        };
+        fields.push(("at", PayloadValue::Number(f64::from(at))));
+        EventPayload::Map(fields)
+    }
+
     #[test]
     fn an_input_asks_richedit_for_notes_while_composing() {
         let surface = Surface::new(Default::default());
@@ -6502,11 +6565,7 @@ mod tests {
         process(&surface, &view, &input);
         assert_eq!(
             surface.take_events(),
-            vec![(
-                id,
-                EventKind::CompositionChange,
-                composition_payload(true, "n")
-            )]
+            vec![(id, EventKind::CompositionChange, composed_payload("n", 0))]
         );
         assert_eq!(input.count.get(), 0);
 
@@ -6514,11 +6573,7 @@ mod tests {
         process(&surface, &view, &input);
         assert_eq!(
             surface.take_events(),
-            vec![(
-                id,
-                EventKind::CompositionChange,
-                composition_payload(true, "ni")
-            )]
+            vec![(id, EventKind::CompositionChange, composed_payload("ni", 0))]
         );
         assert_eq!(input.count.get(), 0);
 
@@ -6556,11 +6611,7 @@ mod tests {
         process(&surface, &view, &input);
         assert_eq!(
             surface.take_events(),
-            vec![(
-                id,
-                EventKind::CompositionChange,
-                composition_payload(true, "n")
-            )]
+            vec![(id, EventKind::CompositionChange, composed_payload("n", 1))]
         );
         assert_eq!(input.count.get(), 1);
 
@@ -6593,11 +6644,7 @@ mod tests {
         process(&surface, &view, &input);
         assert_eq!(
             surface.take_events(),
-            vec![(
-                id,
-                EventKind::CompositionChange,
-                composition_payload(true, "x")
-            )]
+            vec![(id, EventKind::CompositionChange, composed_payload("x", 2))]
         );
 
         input.send(EM_SETSEL, 2, 3);
@@ -6613,6 +6660,39 @@ mod tests {
             )]
         );
         assert_eq!(input.count.get(), 2);
+
+        // Told to finish, the IME changes the text once more (Microsoft
+        // Pinyin, "ni'hao" to "nihao"): only the commit is reported.
+        input.with_editor(Editor::start_composition);
+        replace_selection(&input, "i'a");
+        process(&surface, &view, &input);
+        surface.take_events();
+        input.ending.set(true);
+        input.send(EM_SETSEL, 2, 5);
+        replace_selection(&input, "ia");
+        process(&surface, &view, &input);
+        assert_eq!(surface.take_events(), vec![]);
+        input.with_editor(Editor::end_composition);
+        process(&surface, &view, &input);
+        input.ending.set(false);
+        assert_eq!(
+            surface.take_events(),
+            vec![
+                (
+                    id,
+                    EventKind::ChangeText,
+                    EventPayload::Text {
+                        text: "a你ia".into(),
+                        count: 3,
+                    },
+                ),
+                (
+                    id,
+                    EventKind::CompositionChange,
+                    composition_payload(false, "")
+                ),
+            ]
+        );
     }
 
     #[test]
@@ -6661,11 +6741,7 @@ mod tests {
         process(&surface, &view, &input);
         assert_eq!(
             surface.take_events(),
-            vec![(
-                id,
-                EventKind::CompositionChange,
-                composition_payload(true, "n")
-            )]
+            vec![(id, EventKind::CompositionChange, composed_payload("n", 1))]
         );
 
         // One coalesced batch: commit "你", end the first composition, start
@@ -6694,11 +6770,7 @@ mod tests {
                     EventKind::CompositionChange,
                     composition_payload(false, "")
                 ),
-                (
-                    id,
-                    EventKind::CompositionChange,
-                    composition_payload(true, "h")
-                ),
+                (id, EventKind::CompositionChange, composed_payload("h", 2)),
             ]
         );
 
@@ -11029,7 +11101,73 @@ mod tests {
         destroyed(&surface);
     }
 
-    fn selection_face_at(input: &InputState, pos: usize) -> String {
+    #[test]
+    fn an_emptied_input_types_in_its_new_style() {
+        let surface = Surface::new(Default::default());
+        let (view, input) = multiline(&surface, 32.0, (360.0, 120.0));
+        let mut cfg = input.config.borrow().clone();
+        cfg.locale = Some(nsh_core::platform::Locale::EN_US);
+        cfg.style.color = Color(0xf5f3_ffff);
+        config(&surface, &view, &cfg);
+        focus(&view);
+        char_input(&surface, "a");
+        send_key(&input, VK_BACK.0, Modifiers::default());
+        process(&surface, &view, &input);
+        assert_eq!(input.text(), "");
+
+        cfg.style.color = Color(0x1b1a_2bff);
+        cfg.style.font_size = Points(24.0);
+        cfg.style.font_weight = 700;
+        let count = input.count.get();
+        config(&surface, &view, &cfg);
+        assert!(!editor(&input).has_notes());
+        process(&surface, &view, &input);
+        assert_eq!(input.count.get(), count);
+        char_input(&surface, "b");
+        assert_eq!(input.text(), "b");
+        let typed = selection_format_at(&input, 0);
+        let expected = editor(&input).props().char_format;
+        assert_eq!(typed.Base.crTextColor, colorref(cfg.style.color));
+        assert_eq!(typed.Base.yHeight, expected.Base.yHeight);
+        assert_eq!(typed.wWeight, cfg.style.font_weight);
+        destroyed(&surface);
+    }
+
+    #[test]
+    fn an_emptied_input_takes_an_animated_or_unfocused_style_before_the_next_text() {
+        for unfocused in [false, true] {
+            let surface = Surface::new(Default::default());
+            let (view, input) = multiline(&surface, 32.0, (360.0, 120.0));
+            let mut cfg = input.config.borrow().clone();
+            cfg.style.color = Color(0xf5f3_ffff);
+            config(&surface, &view, &cfg);
+            focus(&view);
+            char_input(&surface, "a");
+            send_key(&input, VK_BACK.0, Modifiers::default());
+            process(&surface, &view, &input);
+
+            let last = Color(0x4400_04ff);
+            if unfocused {
+                blur(&view);
+                cfg.style.color = last;
+                config(&surface, &view, &cfg);
+                focus(&view);
+            } else {
+                for i in 0..5 {
+                    input.anim_color.set(Some(Color(0x4400_00ff + (i << 8))));
+                    input.apply_formats();
+                }
+            }
+            char_input(&surface, "b");
+            assert_eq!(
+                selection_format_at(&input, 0).Base.crTextColor,
+                colorref(last)
+            );
+            destroyed(&surface);
+        }
+    }
+
+    fn selection_format_at(input: &InputState, pos: usize) -> CHARFORMAT2W {
         use windows::Win32::UI::Controls::RichEdit::{
             CHARFORMAT2W, EM_GETCHARFORMAT, SCF_SELECTION,
         };
@@ -11041,7 +11179,11 @@ mod tests {
             SCF_SELECTION as usize,
             &mut cf as *mut _ as isize,
         );
-        let face = &cf.Base.szFaceName;
+        cf
+    }
+
+    fn selection_face_at(input: &InputState, pos: usize) -> String {
+        let face = &selection_format_at(input, pos).Base.szFaceName;
         let len = face.iter().position(|&u| u == 0).unwrap_or(face.len());
         String::from_utf16_lossy(&face[..len])
     }
@@ -12708,7 +12850,7 @@ mod tests {
                 Some(&(
                     id,
                     EventKind::CompositionChange,
-                    composition_payload(true, "nihao"),
+                    composed_payload("nihao", 0),
                 )),
                 "multiline={multiline}"
             );
@@ -13008,11 +13150,7 @@ mod tests {
                     EventKind::CompositionChange,
                     composition_payload(false, ""),
                 ),
-                (
-                    id,
-                    EventKind::CompositionChange,
-                    composition_payload(true, "h"),
-                ),
+                (id, EventKind::CompositionChange, composed_payload("h", 2)),
             ]
         );
 

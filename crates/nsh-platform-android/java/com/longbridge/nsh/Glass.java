@@ -317,7 +317,7 @@ final class Glass implements View.OnAttachStateChangeListener {
     }
 
     /**
-     * The blur radius {@link Backdrop#setBlur} takes for the material
+     * The blur radius {@link Backdrop#setFilters} takes for the material
      * `style` (1 regular, 2 clear): hwui converts a radius to the deviation
      * as 0.57735 r + 0.5 (`Blur::convertRadiusToSigma`).
      */
@@ -383,6 +383,22 @@ final class Glass implements View.OnAttachStateChangeListener {
         canvas.translate(b.left, b.top);
         canvas.drawRenderNode(node);
         canvas.restore();
+    }
+
+    /**
+     * Draws about what the body adds to what is behind it, without that, over `b` (the caller clips to the
+     * shape): for a backdrop over it that leaves out its blur ({@link Backdrop#leftOut}).
+     */
+    void drawBody(Canvas canvas, Rect b) {
+        android.graphics.Paint paint = new android.graphics.Paint();
+        // REGULAR_WHITE by REGULAR_TINT; what CLEAR_GAIN and CLEAR_LIFT add to a middle grey.
+        paint.setColor(style == 2 ? 0x59ffffff : 0x86f9f9f9);
+        canvas.drawRect(b, paint);
+        if (Color.alpha(tint) == 0) return;
+        // The tint as the shader shades it, over a body of three quarters' lightness.
+        paint.setColor(Color.argb(Color.alpha(tint), Color.red(tint) * 85 / 100, Color.green(tint) * 85 / 100,
+                Color.blue(tint) * 85 / 100));
+        canvas.drawRect(b, paint);
     }
 
     /** Whether the glass reacts to presses. */

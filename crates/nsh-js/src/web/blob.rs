@@ -8,6 +8,8 @@ use std::{
     sync::Arc,
 };
 
+use nsh_core::web_body::{self, Multipart};
+
 use super::{
     Class, Key, Object, Spec, data, instance,
     iterator::{self, Part},
@@ -731,13 +733,6 @@ native!(
 
 // --- multipart/form-data --------------------------------------------------
 
-/// Escapes a name or filename in a part header (HTML's rule).
-fn escape_header(s: &str) -> String {
-    s.replace('\n', "%0A")
-        .replace('\r', "%0D")
-        .replace('"', "%22")
-}
-
 /// Encodes `form` as `multipart/form-data`: the body and its content type.
 pub(crate) fn encode_multipart(cx: Ctx, form_obj: Raw) -> R<(Vec<u8>, String)> {
     let entries: Vec<(String, FormValue)> = form(cx, form_obj)?
@@ -745,187 +740,17 @@ pub(crate) fn encode_multipart(cx: Ctx, form_obj: Raw) -> R<(Vec<u8>, String)> {
         .iter()
         .map(|(n, v)| (n.clone(), v.clone_ref()))
         .collect();
-    let boundary = format!("----nshFormBoundary{}", &random_hex()[..24]);
-    let mut out = Vec::new();
+    let mut out = Multipart::new(&random_hex()[..24]);
     for (name, value) in entries {
-        out.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
-        // Line breaks in names become CRLF before escaping, as browsers do.
-        let name = escape_header(&normalize_newlines(&name));
         match value {
-            FormValue::Str(s) => {
-                out.extend_from_slice(
-                    format!("Content-Disposition: form-data; name=\"{name}\"\r\n\r\n").as_bytes(),
-                );
-                out.extend_from_slice(normalize_newlines(&s).as_bytes());
-            }
+            FormValue::Str(s) => out.text(&name, &s),
             FormValue::File(f) => {
-                let (bytes, mime, filename) = {
-                    let file = file(cx, f.raw())?;
-                    (
-                        file.blob.bytes().to_vec(),
-                        file.blob.mime.clone(),
-                        file.name.clone(),
-                    )
-                };
-                let mime = if mime.is_empty() {
-                    "application/octet-stream".to_owned()
-                } else {
-                    mime
-                };
-                out.extend_from_slice(
-                    format!(
-                        "Content-Disposition: form-data; name=\"{name}\"; filename=\"{}\"\r\nContent-Type: {mime}\r\n\r\n",
-                        escape_header(&filename)
-                    )
-                    .as_bytes(),
-                );
-                out.extend_from_slice(&bytes);
+                let file = file(cx, f.raw())?;
+                out.file(&name, &file.name, &file.blob.mime, file.blob.bytes());
             }
         }
-        out.extend_from_slice(b"\r\n");
     }
-    out.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
-    Ok((out, format!("multipart/form-data; boundary={boundary}")))
-}
-
-/// `\n` and lone `\r` as `\r\n` (form values are sent with CRLF).
-fn normalize_newlines(s: &str) -> String {
-    s.replace("\r\n", "\n")
-        .replace('\r', "\n")
-        .replace('\n', "\r\n")
-}
-
-/// A parameter of a header value (`boundary=…`, `name="…"`).
-///
-/// Parses `;`-separated `key=value` parameters after the leading header value,
-/// preserving `;` inside double-quoted values and skipping empty or malformed
-/// segments. Double-quoted values are read verbatim up to the closing `"` (no
-/// backslash unescaping), matching `escape_header`'s HTML multipart encoding.
-pub(crate) fn header_param(value: &str, key: &str) -> Option<String> {
-    let (_, mut rest) = value.split_once(';')?;
-    while let Some(idx) = rest.find(['=', ';']) {
-        if rest.as_bytes()[idx] == b';' {
-            rest = &rest[idx + 1..];
-            continue;
-        }
-        let name = rest[..idx].trim();
-        let after_eq = rest[idx + 1..].trim_start();
-        let (val, next) = if let Some(quoted) = after_eq.strip_prefix('"') {
-            match quoted.split_once('"') {
-                Some((val, trailing)) => {
-                    (val, trailing.split_once(';').map_or("", |(_, next)| next))
-                }
-                None => (quoted, ""),
-            }
-        } else {
-            match after_eq.split_once(';') {
-                Some((val, next)) => (val.trim_end(), next),
-                None => (after_eq.trim_end(), ""),
-            }
-        };
-        if !name.is_empty() && name.eq_ignore_ascii_case(key) {
-            return Some(val.to_owned());
-        }
-        rest = next;
-    }
-    None
-}
-
-/// Result of validating the bytes immediately following `--{boundary}`.
-enum DelimiterTail {
-    /// Part delimiter (`[SP|HTAB]*\r\n`); holds the number of trailing bytes
-    /// after `--{boundary}` through `\r\n`.
-    Part(usize),
-    /// Closing delimiter (`--[SP|HTAB]*(EOF | \r\n...)`).
-    Close,
-}
-
-/// Match returned by [`find_delimiter`].
-enum DelimiterMatch {
-    /// Part delimiter; `start` is the start of the delimiter (including leading
-    /// `\r\n` when present) and `next` is the first byte of the part's headers.
-    Part { start: usize, next: usize },
-    /// Closing delimiter; `start` is the start of the delimiter (including
-    /// leading `\r\n` when present).
-    Close { start: usize },
-}
-
-impl DelimiterMatch {
-    fn start(&self) -> usize {
-        match *self {
-            DelimiterMatch::Part { start, .. } | DelimiterMatch::Close { start } => start,
-        }
-    }
-}
-
-fn find_bytes(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
-    hay.get(from..)?
-        .windows(needle.len())
-        .position(|w| w == needle)
-        .map(|p| p + from)
-}
-
-/// Validates the bytes immediately following `--{boundary}` per RFC 2046 §5.1.1:
-/// either `--` followed by optional `SP`/`HTAB` and EOF or `\r\n` (closing
-/// delimiter), or optional `SP`/`HTAB` followed by `\r\n` (part delimiter).
-fn classify_delimiter_tail(after: &[u8]) -> Option<DelimiterTail> {
-    if let Some(rest) = after.strip_prefix(b"--") {
-        let pad = rest
-            .iter()
-            .take_while(|&&b| b == b' ' || b == b'\t')
-            .count();
-        let tail = &rest[pad..];
-        return (tail.is_empty() || tail.starts_with(b"\r\n")).then_some(DelimiterTail::Close);
-    }
-    let pad = after
-        .iter()
-        .take_while(|&&b| b == b' ' || b == b'\t')
-        .count();
-    after[pad..]
-        .starts_with(b"\r\n")
-        .then_some(DelimiterTail::Part(pad + 2))
-}
-
-/// Finds the next valid RFC 2046 §5.1.1 delimiter in `body` at or after `from`.
-///
-/// `crlf_delim` must be `b"\r\n--{boundary}"`. When `allow_at_start` is true
-/// and `from == 0`, a leading `--{boundary}` without a preamble `CRLF` is
-/// checked first before scanning for `\r\n--{boundary}`.
-fn find_delimiter(
-    body: &[u8],
-    crlf_delim: &[u8],
-    from: usize,
-    allow_at_start: bool,
-) -> Option<DelimiterMatch> {
-    let dash_delim = &crlf_delim[2..];
-    if allow_at_start
-        && from == 0
-        && let Some(after) = body.strip_prefix(dash_delim)
-        && let Some(tail) = classify_delimiter_tail(after)
-    {
-        return Some(match tail {
-            DelimiterTail::Part(len) => DelimiterMatch::Part {
-                start: 0,
-                next: dash_delim.len() + len,
-            },
-            DelimiterTail::Close => DelimiterMatch::Close { start: 0 },
-        });
-    }
-    let mut cursor = from;
-    while let Some(pos) = find_bytes(body, crlf_delim, cursor) {
-        let after_delim = pos + crlf_delim.len();
-        if let Some(tail) = classify_delimiter_tail(&body[after_delim..]) {
-            return Some(match tail {
-                DelimiterTail::Part(len) => DelimiterMatch::Part {
-                    start: pos,
-                    next: after_delim + len,
-                },
-                DelimiterTail::Close => DelimiterMatch::Close { start: pos },
-            });
-        }
-        cursor = pos + 1;
-    }
-    None
+    Ok(out.finish())
 }
 
 /// Parses a `multipart/form-data` body with `boundary`: its entries
@@ -935,49 +760,20 @@ pub(crate) fn parse_multipart(
     body: &[u8],
     boundary: &str,
 ) -> R<Option<Vec<(String, FormValue)>>> {
-    if boundary.is_empty() {
-        return Ok(None);
-    }
-    let crlf_delim = format!("\r\n--{boundary}");
-    let crlf_delim = crlf_delim.as_bytes();
-    let Some(mut delim) = find_delimiter(body, crlf_delim, 0, true) else {
+    let Some(parts) = web_body::parse_multipart(body, boundary) else {
         return Ok(None);
     };
     let mut entries = Vec::new();
-    while let DelimiterMatch::Part { next: at, .. } = delim {
-        let Some(head_end) = find_bytes(body, b"\r\n\r\n", at) else {
-            return Ok(None);
-        };
-        let head = String::from_utf8_lossy(&body[at..head_end]).into_owned();
-        let content = head_end + 4;
-        let Some(next_delim) = find_delimiter(body, crlf_delim, content, false) else {
-            return Ok(None);
-        };
-        let value = &body[content..next_delim.start()];
-        let (mut name, mut filename, mut mime) = (None, None, None);
-        for line in head.split("\r\n") {
-            let Some((k, v)) = line.split_once(':') else {
-                continue;
-            };
-            if k.trim().eq_ignore_ascii_case("content-disposition") {
-                name = header_param(v, "name");
-                filename = header_param(v, "filename");
-            } else if k.trim().eq_ignore_ascii_case("content-type") {
-                mime = Some(v.trim().to_owned());
-            }
-        }
-        let Some(name) = name else {
-            return Ok(None);
-        };
-        let value = match filename {
+    for part in parts {
+        let value = &body[part.value];
+        let value = match part.filename {
             Some(filename) => {
-                let blob = Blob::new(value.to_vec(), normalize_type(&mime.unwrap_or_default()));
+                let blob = Blob::new(value.to_vec(), normalize_type(&part.mime));
                 FormValue::File(new_file(cx, blob, filename, now_ms())?)
             }
             None => FormValue::Str(String::from_utf8_lossy(value).into_owned()),
         };
-        entries.push((name, value));
-        delim = next_delim;
+        entries.push((part.name, value));
     }
     Ok(Some(entries))
 }
@@ -1094,7 +890,6 @@ type FormDataEntryValue = File | string;
 mod tests {
     use nsh_core::Op;
 
-    use super::header_param;
     use crate::Host;
 
     fn run_async(host: &Host, body: &str) -> String {
@@ -1118,159 +913,6 @@ mod tests {
                 _ => None,
             })
             .expect("no output")
-    }
-
-    #[test]
-    fn header_param_handles_quoted_semicolons() {
-        let cd = r#"form-data; name="a;b"; filename="x;y.txt""#;
-        assert_eq!(header_param(cd, "name").as_deref(), Some("a;b"));
-        assert_eq!(header_param(cd, "filename").as_deref(), Some("x;y.txt"));
-
-        let multi = r#"form-data; name="a;b;c"; filename="x;y;z.txt""#;
-        assert_eq!(header_param(multi, "name").as_deref(), Some("a;b;c"));
-        assert_eq!(
-            header_param(multi, "filename").as_deref(),
-            Some("x;y;z.txt")
-        );
-
-        let embedded_key = r#"form-data; name="filename=fake"; filename="real.txt""#;
-        assert_eq!(
-            header_param(embedded_key, "name").as_deref(),
-            Some("filename=fake")
-        );
-        assert_eq!(
-            header_param(embedded_key, "filename").as_deref(),
-            Some("real.txt")
-        );
-
-        let embedded_semi_key = r#"form-data; name="a; filename=fake"; filename="real.txt""#;
-        assert_eq!(
-            header_param(embedded_semi_key, "name").as_deref(),
-            Some("a; filename=fake")
-        );
-        assert_eq!(
-            header_param(embedded_semi_key, "filename").as_deref(),
-            Some("real.txt")
-        );
-
-        let embedded_pct_quote = r#"form-data; name="a; filename=%22fake%22"; filename="real.txt""#;
-        assert_eq!(
-            header_param(embedded_pct_quote, "name").as_deref(),
-            Some("a; filename=%22fake%22")
-        );
-        assert_eq!(
-            header_param(embedded_pct_quote, "filename").as_deref(),
-            Some("real.txt")
-        );
-
-        assert_eq!(
-            header_param(r#"multipart/form-data; boundary="a;b;c""#, "boundary").as_deref(),
-            Some("a;b;c")
-        );
-    }
-
-    #[test]
-    fn header_param_skips_empty_and_malformed_segments() {
-        assert_eq!(
-            header_param("multipart/form-data; ; boundary=abc", "boundary").as_deref(),
-            Some("abc")
-        );
-        assert_eq!(
-            header_param("multipart/form-data;;;boundary=abc;;;", "boundary").as_deref(),
-            Some("abc")
-        );
-        assert_eq!(
-            header_param("multipart/form-data; bare; boundary=abc", "boundary").as_deref(),
-            Some("abc")
-        );
-        let cd = r#"form-data; name="a"; ; bare; filename="b.txt";"#;
-        assert_eq!(header_param(cd, "name").as_deref(), Some("a"));
-        assert_eq!(header_param(cd, "filename").as_deref(), Some("b.txt"));
-        assert_eq!(header_param(cd, "missing"), None);
-
-        assert_eq!(header_param("multipart/form-data; ; ;", "boundary"), None);
-        assert_eq!(
-            header_param("multipart/form-data; trailing;", "boundary"),
-            None
-        );
-        assert_eq!(header_param("multipart/form-data", "boundary"), None);
-        assert_eq!(header_param("", "boundary"), None);
-    }
-
-    #[test]
-    fn header_param_edge_cases() {
-        // Case-insensitive keys and unquoted values.
-        assert_eq!(
-            header_param("MULTIPART/FORM-DATA; BOUNDARY=abc", "boundary").as_deref(),
-            Some("abc")
-        );
-        let mixed = r#"form-data; NAME="a;b"; FileName="x;y.txt""#;
-        assert_eq!(header_param(mixed, "name").as_deref(), Some("a;b"));
-        assert_eq!(header_param(mixed, "filename").as_deref(), Some("x;y.txt"));
-
-        // Spaces around `=` and preservation of spaces inside quotes.
-        let spaced = r#"form-data; name = " a;b " ; filename = "x;y.txt" "#;
-        assert_eq!(header_param(spaced, "name").as_deref(), Some(" a;b "));
-        assert_eq!(header_param(spaced, "filename").as_deref(), Some("x;y.txt"));
-        assert_eq!(
-            header_param("multipart/form-data; boundary = abc ", "boundary").as_deref(),
-            Some("abc")
-        );
-
-        // Quoted and unquoted empty values.
-        let empty = r#"form-data; name=""; filename="""#;
-        assert_eq!(header_param(empty, "name").as_deref(), Some(""));
-        assert_eq!(header_param(empty, "filename").as_deref(), Some(""));
-        assert_eq!(
-            header_param("multipart/form-data; boundary=", "boundary").as_deref(),
-            Some("")
-        );
-
-        // Unclosed quotes are handled deterministically without panicking.
-        assert_eq!(
-            header_param(r#"form-data; name="unclosed"#, "name").as_deref(),
-            Some("unclosed")
-        );
-        assert_eq!(
-            header_param(r#"form-data; name="a;b"#, "name").as_deref(),
-            Some("a;b")
-        );
-        assert_eq!(header_param(r#"form-data; name="a;b"#, "filename"), None);
-        assert_eq!(
-            header_param(r#"form-data; name=""#, "name").as_deref(),
-            Some("")
-        );
-
-        // Backslashes and `%22` are kept verbatim (matching `escape_header`).
-        let slashes = r#"form-data; name="dir\"; filename="c:\a;b\file%22.txt""#;
-        assert_eq!(header_param(slashes, "name").as_deref(), Some(r"dir\"));
-        assert_eq!(
-            header_param(slashes, "filename").as_deref(),
-            Some(r"c:\a;b\file%22.txt")
-        );
-
-        // Stray quote in an unquoted value does not swallow later parameters.
-        assert_eq!(
-            header_param(
-                r#"multipart/form-data; x=foo"bar; boundary=abc"#,
-                "boundary"
-            )
-            .as_deref(),
-            Some("abc")
-        );
-
-        // Empty parameter names are ignored; UTF-8 values and duplicate keys work.
-        let utf8 = r#"form-data; =ignored; name="字段;一"; filename="文件;📄.txt""#;
-        assert_eq!(header_param(utf8, ""), None);
-        assert_eq!(header_param(utf8, "name").as_deref(), Some("字段;一"));
-        assert_eq!(
-            header_param(utf8, "filename").as_deref(),
-            Some("文件;📄.txt")
-        );
-        assert_eq!(
-            header_param(r#"form-data; name="first;1"; name="second;2""#, "name").as_deref(),
-            Some("first;1")
-        );
     }
 
     #[test]
