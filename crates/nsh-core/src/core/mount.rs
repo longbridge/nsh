@@ -80,7 +80,19 @@ impl<M: TextEngine> Core<M> {
             self.smooth_stale |= self.smooth_windows;
             return node.created;
         }
-        let has_attachments = self.attachment_blocks.contains(&key);
+        // Only a text built with views in it can be among them.
+        let has_attachments = node.kind == Kind::Text
+            && !self.attachment_blocks.is_empty()
+            && (!node.rare().attached.is_empty()
+                || matches!(
+                    node.layout.and_then(|l| self.layout.get_node_context(l)),
+                    Some(LeafContext::Text(cx)) if !cx.text.attachments.is_empty()
+                ))
+            && self.attachment_blocks.contains(&key);
+        debug_assert!(
+            has_attachments || node.kind != Kind::Text || !self.attachment_blocks.contains(&key),
+            "listed, but built without a view"
+        );
         let was_opaque_overlay = node.is_overlay();
         let (parent, u, n) = (
             node.parent,

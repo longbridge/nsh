@@ -432,7 +432,8 @@ impl<M: TextEngine> Core<M> {
         self.attachments_of(key, &mut in_line);
         let node = &self.nodes[key as usize];
         let mut unplaced = false;
-        if !in_line.is_empty() || !node.rare().attached.is_empty() {
+        let updates = !in_line.is_empty() || !node.rare().attached.is_empty();
+        if updates {
             // Most have a run for each child.
             text.spans.reserve_exact(node.children.len());
             unplaced = self.update_attachments(key, &in_line);
@@ -489,8 +490,13 @@ impl<M: TextEngine> Core<M> {
             return unplaced || pretty_changed;
         }
         let recolored = restyles && cx.text.uniform_color() != text.uniform_color();
+        // Built with views, which left before any of them was made.
+        let unlisted = !updates && !cx.text.attachments.is_empty();
         if !cx.text.same_copy(&text) {
             self.selected_texts_changed(key);
+        }
+        if unlisted {
+            self.attachment_blocks.retain(|&k| k != key);
         }
         if recolored {
             (self.components.recolored).push(self.nodes[key as usize].id);
@@ -1012,8 +1018,13 @@ impl<M: TextEngine> Core<M> {
         let hidden = created && !keys.is_empty() && self.displays_none(key);
         // The width it was last laid out in with them.
         let mut had_width = f32::NAN;
+        // It may be one of `attachment_blocks`.
+        let mut listed = true;
         let (mut width, had_need) = block_layout.map_or((None, f32::INFINITY), |l| {
             let mut cx = self.text_cx(l);
+            // One without a view of its own is among them too if it was built
+            // with some.
+            listed = !empty || !cx.text.attachments.is_empty();
             if empty && cx.cut == Cut::Own {
                 let own = self.has_own_limit(l);
                 cx = self.text_cx(l);
@@ -1214,7 +1225,7 @@ impl<M: TextEngine> Core<M> {
                 self.mount.push(MountItem::Remove { id });
             }
         }
-        let (has, had) = (!keys.is_empty(), !old.is_empty());
+        let has = !keys.is_empty();
         let mut ids = old;
         ids.clear();
         if created {
@@ -1226,8 +1237,8 @@ impl<M: TextEngine> Core<M> {
             if let Some(at) = blocks.iter().position(|&k| k == key) {
                 blocks.remove(at);
             }
-        } else if !had && !blocks.contains(&key) {
-            // One that had views is among them.
+        } else if empty && !(listed && blocks.contains(&key)) {
+            debug_assert!(!blocks.contains(&key), "listed twice");
             blocks.push(key);
         }
         unplaced
@@ -1368,8 +1379,11 @@ impl<M: TextEngine> Core<M> {
         let (mut fit, mut shares, mut need) = (true, false, 0.0f32);
         let ratio = self.frame_ratio();
         let (mut resized, mut moved) = (false, false);
-        let mut i = 0;
-        while let Some(&id) = self.nodes[key as usize].rare().attached.get(i) {
+        let (mut i, mut count) = (0, 1);
+        while i < count {
+            let attached = &self.nodes[key as usize].rare().attached;
+            count = attached.len();
+            let Some(&id) = attached.get(i) else { break };
             i += 1;
             let Ok(a) = self.key(id) else { continue };
             let Some(layout) = self.nodes[a as usize].layout else {

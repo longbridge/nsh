@@ -1302,3 +1302,59 @@ fn a_view_with_a_width_put_back_cuts_no_other() {
     assert_eq!(frame(&sent, VIEW), frame(&fresh, VIEW));
     assert_eq!(frame(&sent, 30), frame(&fresh, 30));
 }
+
+/// A text that loses its view before it is ever shown counts as one without,
+/// and as one with again when the view is back.
+#[test]
+fn a_view_put_back_out_of_sight_is_listed_once() {
+    let label = "a label on several lines";
+    let (mut c, _) = paragraph(crate::ApproxTextEngine, "", "", "", "", "");
+    let mut ops = Vec::new();
+    ops.extend(create(2000, Tag::Scroll, "h-[100px]"));
+    ops.push(insert(ROOT_ID, 2000));
+    for id in 2001..2061 {
+        ops.extend(create(id, Tag::View, "h-[100px]"));
+        ops.push(insert(2000, id));
+    }
+    ops.extend(create(3000, Tag::View, "items-start w-[90px]"));
+    ops.extend(create(3001, Tag::Text, "text-[10px] max-w-full"));
+    ops.extend(create(3002, Tag::View, ""));
+    ops.extend(create(3003, Tag::Text, "text-[10px]"));
+    ops.extend([
+        raw(3004, label),
+        insert(3003, 3004),
+        insert(3002, 3003),
+        insert(3001, 3002),
+        insert(3000, 3001),
+        insert(2000, 3000),
+    ]);
+    let run = |c: &mut Core<_>, ops: Vec<Op>| {
+        apply(c, ops);
+        while c.commit().is_some() {}
+    };
+    run(&mut c, ops);
+    let text = c.key(3001).unwrap();
+    let listed = |c: &Core<_>| c.attachment_blocks.iter().filter(|&&k| k == text).count();
+    assert!(!c.nodes[text as usize].created);
+    assert_eq!(listed(&c), 1);
+    let out = || {
+        vec![Op::Remove {
+            parent: 3001,
+            child: 3002,
+        }]
+    };
+    for _ in 0..2 {
+        run(&mut c, out());
+        assert_eq!(listed(&c), 0);
+        run(&mut c, vec![insert(3001, 3002)]);
+        assert_eq!(listed(&c), 1);
+    }
+    run(&mut c, out());
+    c.set_scroll_offset(2000, point(Points::ZERO, Points(6000.0)), u32::MAX);
+    while c.commit().is_some() {}
+    assert!(c.nodes[text as usize].created);
+    let wide = class_op(3000, "items-start w-[200px]");
+    run(&mut c, vec![wide, insert(3001, 3002)]);
+    assert_eq!(listed(&c), 1);
+    assert_eq!(c.measure(3001).unwrap().frame.size.width, Points(132.0));
+}
