@@ -1627,10 +1627,6 @@ pub(super) struct Components {
     /// The parents nodes left, or came to from outside the tree, since: for
     /// the watches that follow their elements' placement.
     pub(super) relinked: Vec<NodeId>,
-    /// Subtrees that may carry a placement container across the tree boundary.
-    pub(super) placement_roots: Vec<NodeId>,
-    /// The way down from those to the containers in them.
-    pub(super) placement_marks: super::placement::PlacementMarks,
     /// [`Watches::counts`](crate::element::watch::Watches::counts), read for
     /// each node that comes or goes.
     pub(super) placement_counts: Rc<crate::element::watch::PlacementCounts>,
@@ -1918,8 +1914,6 @@ impl Default for Components {
             flipping: false,
             moved: Vec::new(),
             relinked: Vec::new(),
-            placement_roots: Vec::new(),
-            placement_marks: Default::default(),
             placement_counts,
             lists: FxHashMap::default(),
             environment: Environment::default(),
@@ -2380,6 +2374,7 @@ impl<M: TextEngine> Core<M> {
             crate::i18n::text_locale(&translations, env.locale, env.locale_settings.languages);
         if self.components.shaping_locale != locale {
             self.components.shaping_locale = locale;
+            self.components.runtime.set_shaping_locale(locale);
             self.relayout_text();
         }
     }
@@ -2668,6 +2663,9 @@ impl<M: TextEngine> Core<M> {
         // On a grid surface, lengths and frames are put on its Cells.
         self.cell_changed(environment.cell, environment.dark);
         self.resnap_borders(old_border_ratio);
+        if language_changed {
+            self.update_shaping_locale();
+        }
         if changed {
             // What reads a part that changed runs again.
             self.components.runtime.set_environment(environment);
@@ -2675,7 +2673,6 @@ impl<M: TextEngine> Core<M> {
         if language_changed {
             self.dirty_overlay_listeners();
             self.localize_platform();
-            self.update_shaping_locale();
         }
         // A main window that keeps its placement saves it as it changes.
         if let Some(state) = environment.window_state {
@@ -3222,8 +3219,8 @@ impl<M: TextEngine> Core<M> {
                 self.update_user_class(id);
                 Ok(None)
             }
-            // The root listens to the back button while JS, a component or
-            // an overlay does.
+            // The root listens to the back button while JS or a component
+            // does (and while an overlay in it does: `watch::BACK`).
             Op::Listen {
                 id: crate::ROOT_ID,
                 event: EventKind::BackPress,
@@ -3234,7 +3231,7 @@ impl<M: TextEngine> Core<M> {
                 Ok(Some(Op::Listen {
                     id: crate::ROOT_ID,
                     event: EventKind::BackPress,
-                    enabled: enabled || rust || self.overlay_state.back,
+                    enabled: enabled || rust,
                 }))
             }
             // The root listens to the back gesture's steps while JS or a
@@ -9902,6 +9899,9 @@ impl<M: TextEngine> Core<M> {
     fn apply_action(&mut self, action: Action) {
         match action {
             Action::Command(id, command) => {
+                if matches!(command, Command::Focus | Command::ScrollToIndex { .. }) {
+                    self.note_reached(id);
+                }
                 let _ = self.apply_op(Op::Command { id, command });
             }
             Action::Listen {
@@ -11126,22 +11126,25 @@ impl<M: TextEngine> Core<M> {
                 }
                 true
             }
-            EventKind::BackPress if id == crate::ROOT_ID => {
-                // The main window's top overlay listening to it takes it
-                // first.
-                if self.overlay_cancel(crate::ROOT_ID, true) {
+            EventKind::BackPress => {
+                // The top overlay listening to it in the root view that
+                // heard it takes it first: the surface's, or a dialog's,
+                // which listens for its overlays alone.
+                if self.overlay_cancel(id, true) {
                     return true;
                 }
-                let listeners = self.components.executor.back.borrow().newest_first();
-                for listener in listeners {
-                    if self.back_pressed(&listener) {
-                        return true;
+                if id == crate::ROOT_ID {
+                    let listeners = self.components.executor.back.borrow().newest_first();
+                    for listener in listeners {
+                        if self.back_pressed(&listener) {
+                            return true;
+                        }
                     }
-                }
-                // JS's listeners run next (and go back when none handles
-                // it).
-                if self.components.js_back {
-                    return false;
+                    // JS's listeners run next (and go back when none
+                    // handles it).
+                    if self.components.js_back {
+                        return false;
+                    }
                 }
                 let _ = self.apply_op(Op::Command {
                     id: crate::ROOT_ID,
@@ -11157,7 +11160,8 @@ impl<M: TextEngine> Core<M> {
                 // `onCancel` takes is the overlay's: the app follows only
                 // the gestures that start without one.
                 if event.phase == crate::BackPhase::Start {
-                    self.components.back_gesture = !self.overlay_state.back;
+                    self.components.back_gesture =
+                        self.top_cancel_overlay(crate::ROOT_ID, true).is_none();
                 }
                 if !self.components.back_gesture {
                     return true;
@@ -11522,9 +11526,8 @@ impl<M: TextEngine> Core<M> {
         })
     }
 
-    /// The root listens to the back button while JS, a component or an
-    /// overlay does: follows the components' listeners and the overlays
-    /// coming and going.
+    /// The root listens to the back button while JS or a component does:
+    /// follows the components' listeners coming and going.
     pub(super) fn sync_back(&mut self) {
         let rust = {
             let mut back = self.components.executor.back.borrow_mut();
@@ -11536,7 +11539,7 @@ impl<M: TextEngine> Core<M> {
         let _ = self.apply_op(Op::Listen {
             id: crate::ROOT_ID,
             event: EventKind::BackPress,
-            enabled: rust || self.components.js_back || self.overlay_state.back,
+            enabled: rust || self.components.js_back,
         });
     }
 

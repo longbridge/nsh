@@ -1478,6 +1478,30 @@ impl Prepared {
         (wider / 64.0).min(width)
     }
 
+    /// Unrounded typographic advance of the first line (up to the first hard
+    /// line break, or the whole string), without [`Self::breaking_width`]
+    /// padding for container wrapping.
+    fn advance_width(&self) -> CGFloat {
+        if self.length == 0 {
+            return 0.0;
+        }
+        let typesetter = self.typesetter();
+        // SAFETY: `0` is the start of `self.string`; `MEASURE_WIDTH` fits a
+        // single line unless a mandatory break ends it earlier.
+        let count = unsafe { typesetter.suggest_line_break(0, MEASURE_WIDTH) };
+        if count <= 0 {
+            return 0.0;
+        }
+        // SAFETY: `0..count` lies within `self.string`.
+        let line = unsafe {
+            typesetter.line(CFRange {
+                location: 0,
+                length: count,
+            })
+        };
+        (trimmed_line_width(&line) + self.indent).max(0.0)
+    }
+
     fn typesetter(&self) -> CFRetained<CTTypesetter> {
         // SAFETY: a valid framesetter.
         unsafe { self.framesetter.typesetter() }
@@ -1869,6 +1893,10 @@ impl TextEngine for CoreTextEngine {
             prepared.truncation_growth(last, rest, size.width.0 as CGFloat, cache)
         });
         Size::new(size.width, Points(size.height.0 + (up + down) as f32))
+    }
+
+    fn measure_advance(&self, prepared: &Prepared) -> Points {
+        Points(prepared.advance_width() as f32)
     }
 
     fn first_baseline(&self, prepared: &Prepared, width: Points) -> Option<Points> {
@@ -4080,6 +4108,41 @@ mod frame_measure {
                     "{size} pt at {max:?}, measured {measured:?}"
                 );
             }
+        }
+    }
+
+    /// `measure_advance` measures the first line up to a hard line break
+    /// without truncating it with an ellipsis (unlike `measure` on a
+    /// `max_lines: 1` text containing a line break).
+    #[test]
+    fn measure_advance_stops_at_line_break_without_ellipsis() {
+        let engine = CoreTextEngine::default();
+        let advance = |sample: &str| {
+            let mut t = AttributedText {
+                no_wrap: true,
+                max_lines: 1,
+                ..Default::default()
+            };
+            t.push(
+                sample,
+                ResolvedTextStyle {
+                    font_size: Points(9.0),
+                    ..Default::default()
+                },
+            );
+            let p = engine.prepare(&t);
+            engine.measure_advance(&p)
+        };
+        let expected = advance("ab");
+        for sep in ["\n", "\r\n", "\u{2028}", "\u{2029}", "\u{0085}", "\u{000C}"] {
+            let sample = format!("ab{sep}cd");
+            let got = advance(&sample);
+            assert!(
+                (got.0 - expected.0).abs() < 1e-3,
+                "measure_advance({sample:?}) = {} != measure_advance(\"ab\") = {}",
+                got.0,
+                expected.0,
+            );
         }
     }
 
