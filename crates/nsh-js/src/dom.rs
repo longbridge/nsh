@@ -2361,6 +2361,11 @@ fn pack_props(
             } else {
                 crate::protocol::decode_prop(DETACHED, Some(tag), name, v, &mut warnings).map(
                     |op| match op {
+                        // A new view has no key capture rule to take back.
+                        Some(Op::SetProp {
+                            prop: nsh_core::Prop::KeyCapture(nsh_core::KeyCapture::None),
+                            ..
+                        }) => Ok(None),
                         Some(Op::SetProp { prop, .. }) => Ok(Some(TemplateProp::Prop(prop))),
                         Some(_) => Err(()),
                         None => Ok(None),
@@ -2678,6 +2683,13 @@ fn set_prop(
     let mut decoded = crate::protocol::decode_prop(id, tag, name, v, &mut warnings);
     dom(cx).shared.warnings.borrow_mut().merge(warnings);
     if let Ok(Some(Op::SetProp { prop, .. })) = &mut decoded {
+        // A view starts with no key capture rule, so with nothing set before
+        // there is none to take back.
+        if matches!(prop, nsh_core::Prop::KeyCapture(nsh_core::KeyCapture::None))
+            && unsafe { qjs::JS_IsUndefined(prev) }
+        {
+            return Ok(());
+        }
         // A `blob:` URL's bytes are in this VM: they go with the source.
         crate::web::blob::resolve_image_source(cx, prop);
         if tag == Some(nsh_core::Tag::Video) {
@@ -10166,6 +10178,53 @@ mod tests {
         assert!(values(&host).is_empty());
         write();
         assert_eq!(values(&host), ["12"]);
+    }
+
+    /// A view starts with no key capture rule, so a `captureKeys` that names
+    /// none sends nothing until there is one to take back.
+    #[test]
+    fn a_view_without_a_key_capture_rule_is_not_sent_one_that_names_no_keys() {
+        let host = Host::new().unwrap();
+        let rules = || {
+            let mut ops = Vec::new();
+            for op in host.take_ops().ops {
+                match op {
+                    Op::CreateTemplate { id, template } => {
+                        assert!(template.for_each_op(id, |op| ops.push(op)));
+                    }
+                    op => ops.push(op),
+                }
+            }
+            ops.into_iter()
+                .filter_map(|op| match op {
+                    Op::SetProp {
+                        prop: nsh_core::Prop::KeyCapture(rule),
+                        ..
+                    } => Some(rule.is_none()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        host.eval_source(
+            r#"
+            import { signal } from "nsh";
+            import { bindProp, clone, element, prop, spread, template } from "nsh:rt";
+            for (const none of [undefined, null, false]) {
+                prop(element("view"), "captureKeys", none);
+                bindProp(element("view"), "captureKeys", () => none);
+                spread(element("view"), { captureKeys: none });
+                clone(template(["view", { captureKeys: none }]));
+            }
+            globalThis.keys = signal(false);
+            bindProp(element("view"), "captureKeys", () => keys());
+            "#,
+        )
+        .unwrap();
+        assert_eq!(rules(), [] as [bool; 0]);
+        for (script, sent) in [("keys.set(['down'])", false), ("keys.set(undefined)", true)] {
+            host.eval_script("write.js", script).unwrap();
+            assert_eq!(rules(), [sent], "{script}");
+        }
     }
 
     /// An input (node 2) that `props`, an expression, are spread on, which
