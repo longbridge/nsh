@@ -7550,6 +7550,7 @@ fn PassesOnToMenu(props: PassesOnAroundProps) -> impl IntoElement {
         item("New", "mod+n"),
         item("Find", "mod+e").shortcut_when(crate::keymap::When::NotEditing),
         item("Save", "mod+s").disabled(true),
+        item("Send", "mod+s"),
         item("Kill", "ctrl+k"),
     ];
     let role = |role, shortcut: &str| {
@@ -7632,7 +7633,11 @@ fn a_passed_on_key_no_binding_takes_chooses_from_the_application_menu() {
         (Os::Ios, "mod+n", true, "New", None),
         (Os::Android, "mod+n", true, "", None),
         (Os::MacOs, "mod+shift+n", true, "", None),
+        // The first item keeps a shortcut on Apple's platforms, also while
+        // it is disabled.
         (Os::MacOs, "mod+s", true, "", None),
+        (Os::Ios, "mod+s", true, "", None),
+        (Os::Windows, "mod+s", true, "Send", None),
         // The item leaves its key to a text field.
         (Os::MacOs, "mod+e", true, "", None),
         (Os::MacOs, "mod+e", false, "Find", None),
@@ -7664,7 +7669,7 @@ fn a_passed_on_key_no_binding_takes_chooses_from_the_application_menu() {
     for (key, chosen, performed) in [
         ("ctrl+n", "New", None),
         ("ctrl+k", "bound", None),
-        ("ctrl+s", "", None),
+        ("ctrl+s", "Send", None),
         ("ctrl+w", "", None),
         ("ctrl+j", "Role", Some(MenuRole::Close)),
         ("ctrl+o", "Open", None),
