@@ -1064,34 +1064,7 @@ impl AppView {
         repeat: bool,
         bar: bool,
     ) -> bool {
-        use nsh_core::{desktop::Key, keymap::Key as K};
-        let key = match stroke.key {
-            K::Char(' ') => Key::Space,
-            K::Char(c) => Key::Char(c),
-            K::Enter => Key::Enter,
-            K::Escape => Key::Escape,
-            K::Tab => Key::Tab,
-            K::Backspace => Key::Backspace,
-            K::Delete => Key::Delete,
-            K::Insert => Key::Insert,
-            K::Up => Key::Up,
-            K::Down => Key::Down,
-            K::Left => Key::Left,
-            K::Right => Key::Right,
-            K::Home => Key::Home,
-            K::End => Key::End,
-            K::PageUp => Key::PageUp,
-            K::PageDown => Key::PageDown,
-            K::F(n) => Key::F(n),
-        };
-        let m = stroke.modifiers;
-        let pressed = nsh_core::desktop::Shortcut {
-            key,
-            ctrl: m.ctrl,
-            alt: m.alt,
-            shift: m.shift,
-            meta: m.cmd,
-        };
+        let pressed = nsh_core::desktop::Shortcut::from(stroke);
         // A terminal that cannot report Cmd sends Ctrl for it on macOS, as
         // the keymap's `mod+` bindings take it (`Keyboard::shortcut`).
         let command = (!self.options.capabilities.command_key

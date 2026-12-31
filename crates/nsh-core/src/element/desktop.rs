@@ -1197,33 +1197,28 @@ pub fn application_menu() -> Vec<desktop::MenuItem> {
     if !desktop_os() || super::os() == Os::MacOs {
         return Vec::new();
     }
-    let menu = super::menus::app_menu(&super::view_menus()).get();
-    let Some(items) = menu.items else {
-        return Vec::new();
-    };
-    let mut bar = desktop::menu_bar(&items, false);
-    menu.labels.title_menus(&mut bar);
-    // A role's item shows the label and shortcut the platform gives it.
-    fn roles(items: &mut [desktop::MenuItem], labels: &desktop::MenuLabels) {
-        for item in items {
-            match item {
-                desktop::MenuItem::Action(action) => {
-                    if let Some(role) = action.role {
-                        if action.label.is_empty() {
-                            action.label = labels.label(role).to_owned();
-                        }
-                        if action.shortcut.is_none() {
-                            action.shortcut = role.shortcut(false);
-                        }
-                    }
-                }
-                desktop::MenuItem::Submenu { items, .. } => roles(items, labels),
-                desktop::MenuItem::Separator => {}
-            }
-        }
+    super::menus::app_menu(&super::view_menus())
+        .get()
+        .bar(false)
+}
+
+/// The item of the application menu whose shortcut is `keystroke`, for a
+/// key the bindings pass on, as the platform finds it for one no binding
+/// takes: not one that leaves the key to a text field being edited
+/// (`editing`). None on Android and the web, which show no such menu.
+pub(crate) fn application_menu_shortcut(
+    keystroke: crate::keymap::Keystroke,
+    editing: bool,
+) -> Option<desktop::MenuAction> {
+    let os = super::os();
+    if !os.is_desktop() && os != Os::Ios {
+        return None;
     }
-    roles(&mut bar, &menu.labels);
-    bar
+    let bar = super::menus::app_menu(&super::view_menus())
+        .with_untracked(|menu| menu.bar(crate::keymap::apple_keys(os, false)));
+    desktop::MenuItem::find_shortcut(&bar, &keystroke.into())
+        .filter(|item| !editing || item.fires_while_editing())
+        .cloned()
 }
 
 /// Chooses `item` of [`application_menu`], as the platform's menu bar does:

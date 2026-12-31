@@ -424,6 +424,8 @@ const editor = createRichEditor({ extensions: [StarterKit, richExtension("mentio
 
 插件在列表中的位置就是它的优先级：列表中靠前的键位和输入规则先处理按键或文字。输入规则来自 `markdownRules()`（标题、引用、列表、代码围栏、分隔线、常用标记）、`typographyRules()`（智能引号、省略号、破折号）、`textRule(match, replacement)`、`markRule(match, mark)`、`wrappingRule(match, node)` 和 `textblockRule(match, node)`。规则的 `match` 是以 `$` 结尾的正则表达式，与光标前的文字匹配。
 
+插件和编辑器都没有用到的快捷键会继续传给应用：先是 [`keymap`](../modules/nsh.md#keymap) 的绑定，再是[应用菜单的快捷键](../modules/nsh-desktop.md#菜单项)。回车、退格、删除、方向键、Page Up 和 Page Down 例外，带修饰键时也留在编辑器里：需要 Command+回车时，用 `keymap` 插件绑定 `"Mod-Enter"`。`StarterKit` 中的 `Subscript`（下标）占用 `Mod-,`，要把它留给“设置”菜单项，用 `StarterKit.configure({ subscript: false })` 去掉下标。
+
 ### 应用的插件
 
 `new RichEditorPlugin(key)` 创建一个行为由应用决定的插件，用链式调用设置：
