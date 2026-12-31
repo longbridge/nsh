@@ -58,8 +58,8 @@ fn load_one(library: &Prebuilt) -> Result<Registry, String> {
     let loaded = unsafe { libloading::Library::new(&library.path) }.map_err(|e| e.to_string())?;
     // SAFETY: `nsh` checked that the entry is there and makes every library's
     // of this type.
-    let entry: prebuilt::Entry = *unsafe { loaded.get(library.entry.as_bytes()) }
-        .map_err(|e| e.to_string())?;
+    let entry: prebuilt::Entry =
+        *unsafe { loaded.get(library.entry.as_bytes()) }.map_err(|e| e.to_string())?;
     // Its functions and what they made are used until the process ends.
     std::mem::forget(loaded);
     // SAFETY: the entry of a library that stays loaded.

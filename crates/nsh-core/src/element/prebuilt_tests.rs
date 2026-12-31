@@ -118,6 +118,11 @@ impl Format {
         crate::element::engine_id().is_some()
     }
 
+    /// The system it runs on, or none.
+    pub(crate) fn system() -> bool {
+        crate::element::try_os().is_some()
+    }
+
     /// After another thread answers.
     pub(crate) async fn later(text: String) -> Result<String, String> {
         let (sender, receiver) = tokio::sync::oneshot::channel();
@@ -320,7 +325,9 @@ fn a_map_keeps_its_keys() {
 
 #[test]
 fn a_function_that_needs_the_app_says_so() {
-    for name in ["asks", "allowed", "granted", "starts", "cleans", "engine"] {
+    for name in [
+        "asks", "allowed", "granted", "starts", "cleans", "engine", "system",
+    ] {
         let Err(Thrown::Error(message)) = called(name, vec![]) else {
             panic!("{name} ran")
         };

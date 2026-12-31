@@ -540,14 +540,17 @@ pub(super) const PREBUILT: &str = "prebuilt";
 /// The directories of `prebuilt/`, among its files `paths`, that hold a
 /// library ([`crate::prebuilt`]): an nshm may have one of that name for
 /// something else.
-fn library_dirs<'a>(paths: impl Iterator<Item = &'a String> + Clone) -> BTreeSet<String> {
-    let dirs = paths.clone().filter_map(|path| path.split_once('/'));
-    dirs.map(|(dir, _)| dir)
-        .filter(|dir| {
-            let has = |file: &&str| paths.clone().any(|p| *p == format!("{dir}/{file}"));
-            crate::prebuilt::FILES.iter().all(has)
-        })
-        .map(str::to_owned)
+fn library_dirs<'a>(paths: impl Iterator<Item = &'a String>) -> BTreeSet<String> {
+    let mut found: BTreeMap<&str, usize> = BTreeMap::new();
+    for (dir, file) in paths.filter_map(|path| path.split_once('/')) {
+        if crate::prebuilt::FILES.contains(&file) {
+            *found.entry(dir).or_default() += 1;
+        }
+    }
+    found
+        .into_iter()
+        .filter(|(_, files)| *files == crate::prebuilt::FILES.len())
+        .map(|(dir, _)| dir.to_owned())
         .collect()
 }
 
@@ -656,11 +659,13 @@ fn write_prebuilt(repo: &Path, commit: &str, dir: &Path) -> anyhow::Result<()> {
     for (path, bytes) in prebuilt_blobs(repo, commit)? {
         let to = dir.join(PREBUILT).join(&path);
         let parent = to.parent().context("a file's directory")?;
-        fs::create_dir_all(parent)?;
-        // Where names differ by case only, a link may stand for it.
-        if !fs::canonicalize(parent)?.starts_with(&within) {
+        // Where names differ by case only, a link may stand for one of its
+        // directories: looked at before any is made.
+        let there = parent.ancestors().find(|dir| dir.exists());
+        if !fs::canonicalize(there.context("a file's directory")?)?.starts_with(&within) {
             bail!("{PREBUILT}/{path} is not in the nshm");
         }
+        fs::create_dir_all(parent)?;
         if fs::symlink_metadata(&to).is_ok() {
             fs::remove_file(&to)?;
         }

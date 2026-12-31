@@ -613,6 +613,15 @@ pub(crate) fn refuse_without_app() {
     }
 }
 
+/// `found`, what the running app has, as it is; where that is nothing for
+/// lack of an app, as [`refuse_without_app`].
+pub(crate) fn of_app<T>(found: Option<T>) -> Option<T> {
+    if found.is_none() {
+        refuse_without_app();
+    }
+    found
+}
+
 struct Served {
     functions: Vec<FunctionCall>,
     description: Vec<u8>,
