@@ -255,20 +255,21 @@ fn blob_parts(cx: Ctx, parts: Raw, native_endings: bool, mime: String) -> R<Blob
         return Err(js::type_error(cx, "blobParts must be a sequence"));
     }
     js::for_each(cx, parts, |part| {
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some(pieces) = super::file_bytes::pieces(cx, part.raw()) {
-            joined.push(pieces);
-            return Ok(());
-        }
         let out = &mut joined.rest;
         if let Some(b) = blob_of(cx, part.raw())? {
             match b.bytes() {
                 Ok(bytes) => out.extend_from_slice(bytes),
                 Err(pieces) => joined.push(pieces.clone()),
             }
-        } else if let Some(bytes) = js::buffer_source(cx, part.raw())? {
-            out.extend_from_slice(&bytes);
+        // SAFETY: copied before any JS runs.
+        } else if let Some(bytes) = unsafe { js::bytes_of(cx, part.raw()) } {
+            out.extend_from_slice(bytes);
         } else {
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(pieces) = super::file_bytes::pieces(cx, part.raw()) {
+                joined.push(pieces);
+                return Ok(());
+            }
             let s = js::to_string(cx, part.raw())?;
             if native_endings {
                 out.extend_from_slice(s.replace("\r\n", "\n").replace('\r', "\n").as_bytes());
