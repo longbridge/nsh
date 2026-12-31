@@ -386,7 +386,7 @@ pub(crate) fn push_clip_path(snapshot: &gtk4::Snapshot, clip: &ClipPath, size: S
 
 /// Masks what follows with the view's `maskImage`, until the matching pop;
 /// false if it has none (nothing to pop).
-pub(crate) fn push_mask(snapshot: &gtk::Snapshot, state: &ViewState) -> bool {
+pub(crate) fn push_mask(snapshot: &gtk::Snapshot, state: &ViewState, children: bool) -> bool {
     let Some(mask) = state
         .style
         .effects
@@ -398,11 +398,12 @@ pub(crate) fn push_mask(snapshot: &gtk::Snapshot, state: &ViewState) -> bool {
     let (w, h) = (state.frame.size.width.0, state.frame.size.height.0);
     // It hides what is past the box, but for the row hinting adds to glyphs,
     // where nothing else of the view would show.
-    let alone = state
-        .style
-        .effects
-        .as_deref()
-        .is_none_or(|e| e.box_shadows.is_empty())
+    let alone = !children
+        && state
+            .style
+            .effects
+            .as_deref()
+            .is_none_or(|e| e.box_shadows.is_empty())
         && !state.style.outline.is_visible();
     let room = alone.then(|| crate::text::clip_room(state)).flatten();
     let (above, below) = room.unwrap_or_default();

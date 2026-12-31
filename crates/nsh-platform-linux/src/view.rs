@@ -1112,7 +1112,7 @@ mod imp {
                 snapshot.push_opacity(opacity as f64);
             }
             // Masked after the filters, as CSS does.
-            let masked = crate::decor::push_mask(snapshot, &state);
+            let masked = crate::decor::push_mask(snapshot, &state, obj.first_child().is_some());
             // `clipPath`: everything below is drawn inside it, the view's
             // shadows, border and children included.
             let clipped = state.style.clip_path().is_some();
@@ -1190,9 +1190,6 @@ mod imp {
             };
             glyphs(&|| crate::decor::draw_text_background(snapshot, &state));
             crate::text::draw_behind(snapshot, &state);
-            if clip {
-                crate::text::draw_cast(snapshot, &state);
-            }
             glyphs(&|| crate::text::draw(snapshot, &state, shadow.map(|_| content)));
             // The surface's own scale, fractional ones included.
             let scale = inherited_scale(&obj, self.resized.borrow().is_some()) as f64;

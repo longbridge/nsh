@@ -2863,7 +2863,7 @@ struct Nodes {
     clips: bool,
     /// The text on its shadow, or without it in a view that clips.
     text: Drawing,
-    /// The shadow of all lines, for a view that clips ([`draw_cast`]).
+    /// The shadow of all lines, for a view that clips ([`build_cast`]).
     cast: Option<Option<gsk::RenderNode>>,
     /// The glyphs in opaque colors, the mask of `backgroundClip: "text"`.
     mask: Drawing,
@@ -3254,6 +3254,12 @@ pub(crate) fn draw_behind(snapshot: &gtk::Snapshot, state: &ViewState) {
     }
     let split = &nodes(state, drawn, layout).split.clone();
     let lines_cut = cut_lines(state, drawn, layout);
+    // A mask gives its room to the glyphs alone.
+    let masked = (state.style.effects.as_deref()).is_some_and(|e| !e.mask_images.is_empty());
+    if masked {
+        let (width, height) = (state.frame.size.width.0, state.frame.size.height.0);
+        snapshot.push_clip(&rect([0.0, 0.0, width, height]));
+    }
     let (cx, cy) = (drawn.content.origin.x.0, drawn.content.origin.y.0);
     if drawn.text.has_backgrounds() {
         each_part(snapshot, split, lines_cut, |_, lines| {
@@ -3283,6 +3289,9 @@ pub(crate) fn draw_behind(snapshot: &gtk::Snapshot, state: &ViewState) {
             }
         });
     }
+    if masked {
+        snapshot.pop();
+    }
 }
 
 /// Draws the text. `cut` is the clip of the view's own content, the
@@ -3295,13 +3304,40 @@ pub(crate) fn draw(snapshot: &gtk::Snapshot, state: &ViewState, cut: Option<Edge
     };
     let mut nodes = nodes(state, drawn, layout);
     let Nodes {
-        split, clips, text, ..
+        split,
+        clips,
+        text,
+        cast,
+        ..
     } = &mut *nodes;
     let lines_cut = cut_lines(state, drawn, layout);
     let shadow = drawn.text.shadow.filter(|_| !*clips);
     let whole = text.whole(split, lines_cut, shadow, drawn.content, layout, || {
         Cow::Borrowed(&drawn.text)
     });
+    if let (true, Some(shadow)) = (*clips, drawn.text.shadow) {
+        let cast = cast.get_or_insert_with(|| build_cast(drawn, layout, shadow));
+        // One node, for an animated color to go over both at once.
+        let both = gtk::Snapshot::new();
+        if let Some(cast) = cast {
+            // Only the glyphs have the room of a wider clip.
+            let wider = clip_room(state).is_some();
+            if wider {
+                crate::decor::push_clip(&both, state);
+            }
+            both.append_node(&*cast);
+            if wider {
+                both.pop();
+            }
+        }
+        if let Some(node) = &whole.node {
+            append_whole(&both, node);
+        }
+        if let Some(both) = both.to_node() {
+            append(snapshot, state, &both);
+        }
+        return;
+    }
     let Some(node) = &whole.node else { return };
     match cut {
         Some(cut) => draw_shadowed(snapshot, state, &whole.shadowed, node, cut),
@@ -3309,33 +3345,30 @@ pub(crate) fn draw(snapshot: &gtk::Snapshot, state: &ViewState, cut: Option<Edge
     }
 }
 
-/// Draws the shadow of the text of a view that clips, without the text: that of
-/// the lines the view hides too, where it reaches into the frame.
-pub(crate) fn draw_cast(snapshot: &gtk::Snapshot, state: &ViewState) {
-    // How far left of the view what casts it is, whole pixels at any scale
-    // (a multiple of 1/120).
-    const AWAY: f32 = 12000.0;
-    let Some(drawn) = &state.text else { return };
-    let Some(mut shadow) = drawn.text.shadow else {
-        return;
-    };
-    let Some(layout) = drawn.layout.downcast::<LinuxLayout>() else {
-        return;
-    };
-    let mut nodes = nodes(state, drawn, layout);
-    let cast = nodes.cast.get_or_insert_with(|| {
-        let node = build_lines(&drawn.text, layout, 0..layout.lines.len(), drawn.content);
-        let all = gtk::Snapshot::new();
-        all.translate(&graphene::Point::new(-AWAY, 0.0));
-        for node in node.iter().flatten() {
-            append_whole(&all, node);
-        }
-        shadow.offset_x.0 += AWAY;
-        cast_shadow(&all.to_node()?, shadow)
-    });
-    if let Some(node) = cast {
-        append(snapshot, state, node);
+/// The shadow of the text of a view that clips, without the text: that of the
+/// lines the view hides too, where it reaches into the frame.
+fn build_cast(
+    drawn: &DrawnText,
+    layout: &LinuxLayout,
+    mut shadow: nsh_core::TextShadow,
+) -> Option<gsk::RenderNode> {
+    // Whole pixels at any scale (a multiple of 1/120).
+    const STEP: f32 = 12000.0;
+    let text = gtk::Snapshot::new();
+    let nodes = build_lines(&drawn.text, layout, 0..layout.lines.len(), drawn.content);
+    for node in nodes.iter().flatten() {
+        append_whole(&text, node);
     }
+    let text = text.to_node()?;
+    // What casts it is all left of the view, however long its lines.
+    let right = edges(&text.bounds())[2];
+    let away = (right / STEP).ceil().max(1.0) * STEP;
+    shadow.offset_x.0 += away;
+    let moved = gsk::Transform::new().translate(&graphene::Point::new(-away, 0.0));
+    cast_shadow(
+        &gsk::TransformNode::new(&text, Some(&moved)).upcast(),
+        shadow,
+    )
 }
 
 /// The left, top, right and bottom edges of a rectangle (points).
@@ -6041,6 +6074,14 @@ mod tests {
         });
     }
 
+    /// The style of a view with an opaque mask.
+    fn masked() -> nsh_core::ViewStyle {
+        let mut style = nsh_core::Style::default();
+        let image = nsh_core::StyleValue::Str("linear-gradient(#000, #000)");
+        style.set("maskImage", image).unwrap();
+        style.view
+    }
+
     /// The corners a view may clip to: their radius, and whether they are
     /// continuous.
     const CORNERS: [(f32, bool); 3] = [(0.0, false), (4.0, false), (4.0, true)];
@@ -6055,21 +6096,31 @@ mod tests {
     fn a_clipped_shadow_stays_in_place() {
         crate::gtk_test::run(|| {
             let (frame, shadow) = ((120.0, 24.0), blue_shadow(3.0, 2.0, 2.0));
-            let inside = |clips: bool| {
+            let inside = |clips: bool, animated: Option<Color>| {
                 let view = shadowed("MgM", shadow, Some(frame), |s| {
                     s.style.overflow_hidden = clips;
+                    s.anim.color = animated;
                 });
                 let pixels = painted(|s| view.draw(s));
                 let rows = AROUND..AROUND + frame.1 as usize;
                 rows.flat_map(|y| pixels[y * PICTURE + AROUND..][..frame.0 as usize].to_vec())
                     .collect::<Vec<_>>()
             };
-            let (clipped, open) = (inside(true), inside(false));
-            assert!(open.iter().any(|p| p[2] > p[0]), "the shadow shows");
-            let far = clipped.iter().zip(&open);
-            let far = far.flat_map(|(a, b)| (0..4).map(move |i| a[i].abs_diff(b[i])));
-            // Blurred at another place: a level or two apart.
-            assert!(far.max() <= Some(2));
+            assert!(inside(false, None).iter().any(|p| p[2] > p[0]), "it shows");
+            // An animated color goes over the glyphs and the shadow at once.
+            for animated in [None, Some(Color(0x00ff0080))] {
+                let (clipped, open) = (inside(true, animated), inside(false, animated));
+                let far = clipped.iter().zip(&open);
+                let far = far.flat_map(|(a, b)| (0..4).map(move |i| a[i].abs_diff(b[i])));
+                // Blurred at another place: a level or two apart.
+                assert!(far.max() <= Some(2), "{animated:?}");
+            }
+            // The end of a long line, out of the view, does not show in it.
+            let long = format!("{}MgM", "\u{2003}".repeat(301));
+            let view = shadowed(&long, shadow, Some(frame), |s| {
+                s.style.overflow_hidden = true;
+            });
+            assert!(painted(|s| view.draw(s)).iter().all(|p| p[3] == 0));
         });
     }
 
@@ -6107,11 +6158,7 @@ mod tests {
                     {
                         let mut state = view.state_mut();
                         if more == "mask" {
-                            let mut style = nsh_core::Style::default();
-                            let image = "linear-gradient(#000, #000)";
-                            let image = nsh_core::StyleValue::Str(image);
-                            style.set("maskImage", image).unwrap();
-                            *state.style = style.view;
+                            *state.style = masked();
                         }
                         state.frame = crate::gtk_test::frame(0.0, 0.0, 60.0, height);
                         state.style.overflow_hidden = clips.is_some();
@@ -6152,8 +6199,8 @@ mod tests {
         });
     }
 
-    /// Only the glyphs have that pixel: a view that clips cuts backgrounds and
-    /// the selection at its frame, and nothing shows beyond a border.
+    /// Only the glyphs have that pixel: a view that clips or masks cuts backgrounds
+    /// and the selection at its frame, and nothing shows beyond a border.
     #[test]
     fn a_clip_gives_room_to_glyphs_alone() {
         crate::gtk_test::run(|| {
@@ -6184,8 +6231,13 @@ mod tests {
                 {
                     let mut state = view.state_mut();
                     state.frame = crate::gtk_test::frame(0.0, 0.0, 60.0, height);
-                    state.style.overflow_hidden = true;
-                    round_corners(&mut state, corners);
+                    match corners {
+                        Some(corners) => {
+                            state.style.overflow_hidden = true;
+                            round_corners(&mut state, corners);
+                        }
+                        None => *state.style = masked(),
+                    }
                     state.style.borders.widths.top = Points(border);
                     state.style.borders.widths.bottom = Points(border);
                     state.style.borders.colors = [Color(0x0000ffff); 4];
@@ -6197,7 +6249,7 @@ mod tests {
                 pixels.iter().any(|p| p[3] > 0)
             };
             let (clear, black) = (Color::TRANSPARENT, Color(0x000000ff));
-            for at in CORNERS {
+            for at in CORNERS.map(Some).into_iter().chain([None]) {
                 assert!(!past(clear, false, 0.0, 15.0, at), "a background, {at:?}");
                 assert!(!past(clear, true, 0.0, 16.0, at), "the selection, {at:?}");
                 assert!(
