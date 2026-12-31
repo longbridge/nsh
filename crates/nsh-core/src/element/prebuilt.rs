@@ -1165,7 +1165,7 @@ impl Bytes {
             VALUE => Ok(bytes),
             ERROR => Err(match decode(bytes.as_slice()) {
                 Ok(node) => thrown_of(&node),
-                Err(malformed) => PropError::from(malformed).into(),
+                Err(malformed) => malformed.into(),
             }),
             _ => Err(malformed().into()),
         }
@@ -1264,7 +1264,7 @@ pub unsafe fn registry(entry: Entry) -> Result<Registry, String> {
         library,
         buffer: (library.describe)(),
     };
-    let described = decode(bytes.as_slice()).map_err(|malformed| PropError::from(malformed).0)?;
+    let described = decode(bytes.as_slice()).map_err(|malformed| malformed.0)?;
     let mut set = Registry::ui_set(name(described.str("specifier").unwrap_or_default()));
     if let (Some(krate), Some(version)) = (described.str("crate"), described.str("version")) {
         set.defined_by(SetCrate::new(name(krate), name(version)));
@@ -1277,10 +1277,12 @@ pub unsafe fn registry(entry: Entry) -> Result<Registry, String> {
 }
 
 fn module_of(library: &'static Library, module: &Node, index: &mut u32) -> ModuleSpec {
-    let mut spec = ModuleSpec::default();
-    spec.name = name(module.str("name").unwrap_or_default());
-    spec.flat = module.flag("flat");
-    spec.default = module.flag("default");
+    let mut spec = ModuleSpec {
+        name: name(module.str("name").unwrap_or_default()),
+        flat: module.flag("flat"),
+        default: module.flag("default"),
+        ..ModuleSpec::default()
+    };
     for f in module.items("functions") {
         let params = match f.field("params").map(|n| &**n) {
             Some(Node::Number(n)) => *n as usize,
