@@ -216,6 +216,11 @@ the composed text's width in that font, and the
 placeholder hides while a composition shows in an empty editor. The sink is emptied when the caret moves (unless a composition is under way) and once it holds 256 bytes.
 A press while an input method composes first ends the composition where it was typed, as in a native text field, and is
 made once the commit is in the text (`Ed::after_composition`).
+`onCompositionChange` (`EditorEvent::CompositionChange(bool)`) reports a composition's start and end, last in
+`Ed::composition`: after the committed text's `onChange`, with the text, selections and sink settled, since an observer
+can replace the text or remove the editor. A text the app sets (`value`, `setValue`) whose change reaches the line
+composed in ends the composition (`Ed::replace_text`, `end_composition_for_app`), as `RichEditor` does: the sink gets
+`commit_composition`, and what the platform reports before that end is not typed into the new text (`Sink::ending`).
 A paste reaches the sink as a paste event (`PasteBehavior::Report`). When the editor is not read-only, `Ed::paste_event`
 forwards the `PasteEvent` to `onPaste` through `Input::__on_paste_forward` (granting exact-path `fs/promises` read
 access for `uris` only on delivery to a listening JS handler), and then inserts `p.text` through `Editing::paste` when

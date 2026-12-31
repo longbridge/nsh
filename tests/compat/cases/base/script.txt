@@ -5280,6 +5280,32 @@ tap id:suffix
 expect Edits: 0:5-0:5=!
 covers [nsh/base] Editor
 
+# base-editor-composition
+tap id:case-base-editor-composition
+listens label:EditorCompositionSink onCompositionChange
+event label:EditorCompositionSink onCompositionChange composing=true text=n
+expect Heard: true
+event label:EditorCompositionSink onCompositionChange composing=true text=ni
+expect Heard: true
+event label:EditorCompositionSink onCompositionChange composing=false text=""
+expect Heard: true,false
+expect Text: Seed
+# A commit is heard before the end.
+event label:EditorCompositionSink onCompositionChange composing=true text=ri
+event label:EditorCompositionSink onChange text=日
+event label:EditorCompositionSink onCompositionChange composing=false text=""
+expect Heard: true,false,true,日Seed,false
+# The app's text ends a composition, which types nothing into it.
+event label:EditorCompositionSink onCompositionChange composing=true text=ni
+tap id:replace
+expect Heard: true,false,true,日Seed,false,true,false
+event label:EditorCompositionSink onChange text=ni
+event label:EditorCompositionSink onCompositionChange composing=false text=""
+expect Heard: true,false,true,日Seed,false,true,false
+expect Text: Replaced
+covers [nsh/base] Editor
+covers [events] onCompositionChange
+
 # base-editor-value-selection
 tap id:case-base-editor-value-selection
 tap id:select

@@ -196,6 +196,39 @@ The editor works as code editors do:
 
 `readOnly` keeps the text as it is while it is still selected, searched and copied.
 
+### Input methods
+
+`onCompositionChange({ composing })` reports `true` when an input method starts a composition (pinyin before a
+character is chosen, kana before conversion) and `false` when it ends, after the `onChange` of what it committed. A
+cancelled composition reports its end too, with no `onChange`. The composed text is not in `value` until it is
+committed. An app can hold back work that rewrites the text until the end:
+
+```tsx
+let composing = false;
+let pending: string | undefined;
+
+<Editor
+  value={text()}
+  onChange={(e) => text.set(e.value)}
+  onCompositionChange={(e) => {
+    composing = e.composing;
+    if (!composing && pending !== undefined) {
+      text.set(pending);
+      pending = undefined;
+    }
+  }}
+/>;
+
+function fileChanged(contents: string) {
+  if (composing) pending = contents;
+  else text.set(contents);
+}
+```
+
+Setting another text (`value` or `setValue`) during a composition ends it when the change reaches the line composed
+in: the composed text is discarded and `onCompositionChange` reports `false`. A change confined to lines further up or
+further down leaves the composition going.
+
 ## Keys
 
 The editor's keys work while it has the focus; other inputs keep theirs. `mod` is Command on macOS and iOS and Control
@@ -1104,6 +1137,7 @@ with the user's text size (`fontScale()`), and the rows grow with it.
 | `onChange` | `.on_change(\|change: &EditorChange\| ..)` | The text changed: `{ value, edits }`, the whole new text and the [separate edits](#the-text) that made it. |
 | `onSelectionChange` | `.on_selection_change(\|selections: &Vec<EditorSelection>\| ..)` | The selections changed: `{ selections }`, every one, the primary last. |
 | `onFocus`, `onBlur` | `.on_focus(\|\| ..)`, `.on_blur(\|\| ..)` | The editor took or lost the focus. |
+| `onCompositionChange` | `.on_composition_change(\|composing: &bool\| ..)` | An input method started or ended a composition: `{ composing }` ([Input methods](#input-methods)). |
 | `onSearchChange` | `.on_search_change(\|result: &EditorSearchResult\| ..)` | The search's matches changed: `{ result }`, a `{ count, current, error }`. |
 | `onLineNumberPress` | `.on_line_number_press(\|line: &u32\| ..)` | A line number was pressed: `{ line }`, the line, from 0. |
 | `onContextMenu` | `.on_context_menu(\|event: &EditorContextMenuEvent\| ..)` | The secondary button was pressed over the text, or a touch selected text: `{ position, x, y, selection? }`. |
