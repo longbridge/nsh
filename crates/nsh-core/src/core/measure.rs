@@ -8,7 +8,7 @@ use std::{cell::RefCell, cmp::Reverse, sync::Arc};
 use super::{
     Core, Key, Kind, NO_KEY, Node, ScrollState,
     list::{ListState, StickyRange},
-    pointer_bit, scroll_axis_range, scroll_end_offset,
+    pointer_bit, scroll_axis_range, scroll_end_offset, scroll_to_offset,
 };
 use crate::{
     EventPayload, HeaderSlot, JsonValue, PayloadValue,
@@ -1715,9 +1715,9 @@ impl<M: TextEngine> Core<M> {
         if node.kind != Kind::Scroll {
             return None;
         }
-        node.scroll.as_ref()?;
+        let scroll = node.scroll.as_ref()?;
         match *command {
-            Command::ScrollTo { x, y, .. } => Some((x.0, y.0)),
+            Command::ScrollTo { x, y, .. } => Some(scroll_to_offset(scroll, (x.0, y.0))),
             Command::ScrollToEnd { .. } => scroll_end_offset(node),
             _ => None,
         }

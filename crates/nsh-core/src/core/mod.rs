@@ -676,6 +676,19 @@ fn scroll_axis_range(
     (min, most.max(min))
 }
 
+/// Where `ScrollTo` puts a scroll view asked to go to `(x, y)`: content that
+/// zooms goes to both, any other along its axis, keeping its cross-axis
+/// offset.
+fn scroll_to_offset(scroll: &ScrollState, (x, y): (f32, f32)) -> (f32, f32) {
+    if scroll.behavior.zooms() {
+        (x, y)
+    } else if scroll.horizontal {
+        (x, scroll.offset.1)
+    } else {
+        (scroll.offset.0, y)
+    }
+}
+
 /// Where `ScrollToEnd` scrolls `node`, keeping its cross-axis offset: the
 /// end of its zoomed content and trailing inset along its axis.
 fn scroll_end_offset(node: &Node) -> Option<(f32, f32)> {

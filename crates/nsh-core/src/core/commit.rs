@@ -937,7 +937,7 @@ impl<M: TextEngine> Core<M> {
                 let node = &mut self.nodes[key as usize];
                 let ends = node.events.contains(EventKind::ScrollEnd);
                 if let Some(scroll) = node.scroll.as_mut() {
-                    scroll.target = Some((scroll.issued, (x.0, y.0)));
+                    scroll.target = Some((scroll.issued, scroll_to_offset(scroll, (x.0, y.0))));
                     scroll.landing =
                         ends.then(|| Box::new(parent_viewport::Landing::new(scroll.issued, to)));
                 }

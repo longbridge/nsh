@@ -2635,23 +2635,24 @@ impl Mounter {
                     // UIKit keeps the offset when the inset changes: content
                     // resting at its start would end up under the new inset
                     // (a page's first rows under a header it scrolls under),
-                    // or short of it. It rests at the new start instead.
-                    let horizontal = s.horizontal;
+                    // or short of it. It rests at the new start instead, on
+                    // either axis: a strip keeps the room above its cards.
                     let start = |scroll: &UIScrollView| {
                         let inset = scroll.adjustedContentInset();
-                        if horizontal { -inset.left } else { -inset.top }
+                        CGPoint::new(-inset.left, -inset.top)
                     };
-                    let along = |offset: CGPoint| if horizontal { offset.x } else { offset.y };
-                    let at_start =
-                        !scroll.isDragging() && along(scroll.contentOffset()) <= start(scroll);
+                    let (at, rest) = (scroll.contentOffset(), start(scroll));
+                    // UIKit rounds an offset to whole pixels.
+                    let still = !scroll.isDragging();
+                    let left = still && at.x <= rest.x + 0.5;
+                    let top = still && at.y <= rest.y + 0.5;
                     target.with_discrete_scroll(|| scroll.setContentInset(inset));
-                    if at_start && along(scroll.contentOffset()) != start(scroll) {
-                        let mut offset = scroll.contentOffset();
-                        if horizontal {
-                            offset.x = start(scroll);
-                        } else {
-                            offset.y = start(scroll);
-                        }
+                    let (at, rest) = (scroll.contentOffset(), start(scroll));
+                    let offset = CGPoint::new(
+                        if left { rest.x } else { at.x },
+                        if top { rest.y } else { at.y },
+                    );
+                    if offset != at {
                         target.with_discrete_scroll(|| scroll.setContentOffset(offset));
                     }
                     // The indicators' insets by the same change, keeping the
@@ -3139,10 +3140,20 @@ impl Mounter {
                 let bounds = scroll.bounds().size;
                 let max_x = (size.width + inset.right - bounds.width).max(-inset.left);
                 let max_y = (size.height + inset.bottom - bounds.height).max(-inset.top);
-                let offset = CGPoint::new(
+                let mut offset = CGPoint::new(
                     (x.0 as CGFloat).clamp(-inset.left, max_x),
                     (y.0 as CGFloat).clamp(-inset.top, max_y),
                 );
+                // Zoomable content goes to both; any other view along its
+                // axis, keeping the inset beside its content.
+                if s.zoom_view().is_none() {
+                    let at = scroll.contentOffset();
+                    if s.horizontal {
+                        offset.y = at.y;
+                    } else {
+                        offset.x = at.x;
+                    }
+                }
                 self.target.scroll_applied(id);
                 self.target.set_offset(scroll, offset, animated);
             }

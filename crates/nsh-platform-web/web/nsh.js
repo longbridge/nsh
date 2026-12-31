@@ -18029,6 +18029,11 @@ class Player {
     el._applied++;
     this.settleMirrors();
     if (el._mirrored) x = el._mirrorMax - x;
+    // Zoomable content goes to both; any other view along its axis.
+    if (!this.zooms(el)) {
+      if (el._horizontal) y = el.scrollTop;
+      else x = el.scrollLeft;
+    }
     // A command takes over the view's pan momentum, as the native
     // backends interrupt theirs.
     this.stopPanGlide(el);
