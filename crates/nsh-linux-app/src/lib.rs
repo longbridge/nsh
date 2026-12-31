@@ -167,7 +167,9 @@ fn install_logger(
     logging.development = development;
     logging.directory = nsh_engine::logging::log_directory(app_id, data_dir, log_dir);
     logging.output = Some(Box::new(|r: &log::Record<'_>| {
-        eprintln!("{} {}: {}", r.level(), r.target(), r.args());
+        use std::io::{Write as _, stderr};
+        // A log reader can go away while the app is running. eprintln! would panic.
+        let _ = writeln!(stderr(), "{} {}: {}", r.level(), r.target(), r.args());
     }));
     nsh_engine::logging::install(logging);
 }
@@ -184,4 +186,30 @@ pub fn main() -> std::process::ExitCode {
 pub fn main() -> std::process::ExitCode {
     eprintln!("nsh-linux-app is the executable of packaged Linux apps; build it on Linux");
     std::process::ExitCode::FAILURE
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn logging_survives_a_closed_pipe() {
+    use std::process::Command;
+
+    // Give only the child a process-wide logger and a redirected stderr.
+    const CHILD: &str = "NSH_LOG_PIPE_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        install_logger(false, "test", None, Some("/dev/null".as_ref()));
+        log::warn!(target: "app", "still running");
+        return;
+    }
+    let mut child = Command::new(std::env::current_exe().unwrap());
+    child
+        .args(["--exact", "logging_survives_a_closed_pipe", "--nocapture"])
+        .env(CHILD, "1")
+        .env("RUST_LOG", "warn");
+    let output = child.output().unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stderr, b"WARN app: still running\n");
+
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    assert!(child.stderr(writer).output().unwrap().status.success());
 }

@@ -10040,6 +10040,32 @@ test("a push drops the browser's forward entries, and the address shown makes no
   assert.deepEqual(calls.splice(0), [["replace", 0, 1, "https://a.test/inbox?tab=mine"]]);
 });
 
+test("the browser's back goes to a menu open in a sheet before the sheet, each with its entry", (t) => {
+  const { player, calls, user } = sheetPlayer(t);
+  Object.assign(player, {
+    mouseTracked: new Set(),
+    wheelTracked: new Set(),
+    updateFocusable() {},
+    updateTouchAction() {},
+  });
+  // The core listens on the sheet while a menu in it shows, and closes the
+  // menu for a back press.
+  const menu = (open) => player.op_e([, 2, open ? ["onBackPress"] : []]);
+  const heard = [];
+  player.event = (id, name) => {
+    if (name !== "onUrlScheme") heard.push([id, name]);
+    if (name === "onBackPress") menu(false);
+  };
+  menu(true);
+  assert.deepEqual(calls.splice(0), [["push", 2, 2]], "the menu's entry, over the sheet's");
+  user(-1);
+  assert.deepEqual(heard.splice(0), [[2, "onBackPress"]]);
+  assert.deepEqual(calls.splice(0), [], "the sheet has its entry still");
+  assert.equal(player.historyDepth, 1);
+  user(-1);
+  assert.deepEqual(heard.splice(0), [[2, "onRequestClose"]]);
+});
+
 /** `historyPlayer` whose back depth is the real one (`backDepth`): no
  * pages or dialogs, and a root that hears the back button while `listen`
  * says so (the root's `onBackPress`, through `op_e` as the core sends it).
