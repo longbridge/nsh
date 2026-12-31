@@ -343,8 +343,8 @@ Glass belongs to no particular container: any view can have it, the window's sid
 `Dialog`, a `Sheet`, a `Popover`, a `HoverCard` or a menu, which take it through their `class` / `style` or
 `popupClass` / `popupStyle`. A popover that reaches past the window, in a panel of its own on macOS, still takes in
 the window's content behind it. The classes `glass`, `glass-clear` and `glass-none` set `glassEffect` (`"regular"`,
-`"clear"`, `"none"`). Leave the panel's background transparent or lightly translucent: an opaque fill is drawn over
-the glass and hides it.
+`"clear"`, `"none"`). Leave the panel's background transparent and give the glass its color with
+`glassTintColor`: a fill is drawn over the glass, so even a translucent one flattens it.
 
 Add `interactive` after the material (`"regular interactive"`, `"clear interactive"`) to let the glass react to
 presses on iOS 26, macOS 27 and Android 13 and later: it swells and its highlight follows the finger or pointer. Interactive

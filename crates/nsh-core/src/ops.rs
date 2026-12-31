@@ -2075,8 +2075,8 @@ pub enum HeaderItemContent {
 pub struct HeaderItem {
     /// Optional key for keeping a `UIBarButtonItem` across updates: a kept
     /// button takes the new title, symbol, label, menu and state in place.
-    /// Without a key, a button is kept only while its position and its
-    /// content are unchanged; any other change makes a new one. It is also
+    /// Without a key, a button is kept only while its content is
+    /// unchanged; any other change makes a new one. It is also
     /// the button's accessibility identifier, as a view's `testID` is:
     /// tests name it by `id:<key>`.
     pub key: Option<Arc<str>>,
@@ -5069,6 +5069,10 @@ impl Template {
         true
     }
 }
+
+// A mount queues one op per change, thousands at once, and each takes the
+// size of the largest variant: box what would make it grow.
+const _: () = assert!(size_of::<Op>() <= 128);
 
 /// A mutation produced by the JS renderer.
 #[derive(Debug)]
