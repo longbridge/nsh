@@ -5,7 +5,7 @@
 
 use super::{
     Part,
-    locale::{Joint, Lists, Locale},
+    locale::{Joint, Lists},
 };
 
 /// What a list is joined with.
@@ -56,9 +56,9 @@ fn separator(pattern: &str) -> &str {
 /// The separator of `pattern` before the item `next`. Spanish writes `e` for
 /// `y` before an `i` sound and `u` for `o` before an `o` sound; CLDR's
 /// patterns have only `y` and `o`, and ICU makes the change in code.
-fn separator_before<'a>(pattern: &'a str, next: &str, locale: &Locale) -> &'a str {
+fn separator_before<'a>(pattern: &'a str, next: &str, lists: &Lists) -> &'a str {
     let separator = separator(pattern);
-    if locale.tag.language() != "es" {
+    if !lists.spanish {
         return separator;
     }
     match separator {
@@ -91,8 +91,8 @@ fn starts_with_o_sound(text: &str) -> bool {
 }
 
 /// `items`, joined as `format` asks.
-pub fn format(items: &[String], format: &Format, locale: &Locale) -> Vec<Part> {
-    let patterns = format.patterns(&locale.lists);
+pub fn format(items: &[String], format: &Format, lists: &Lists) -> Vec<Part> {
+    let patterns = format.patterns(lists);
     let element = |s: &str| Part {
         kind: "element",
         value: s.to_owned(),
@@ -106,7 +106,7 @@ pub fn format(items: &[String], format: &Format, locale: &Locale) -> Vec<Part> {
         [one] => vec![element(one)],
         [first, second] => vec![
             element(first),
-            literal(separator_before(&patterns.pair, second, locale)),
+            literal(separator_before(&patterns.pair, second, lists)),
             element(second),
         ],
         [first, second, rest @ ..] => {
@@ -116,12 +116,13 @@ pub fn format(items: &[String], format: &Format, locale: &Locale) -> Vec<Part> {
                 element(second),
             ];
             let last = rest.len() - 1;
+            let middle = separator(&patterns.middle);
             for item in &rest[..last] {
-                parts.push(literal(separator(&patterns.middle)));
+                parts.push(literal(middle));
                 parts.push(element(item));
             }
             let last = &rest[last];
-            parts.push(literal(separator_before(&patterns.end, last, locale)));
+            parts.push(literal(separator_before(&patterns.end, last, lists)));
             parts.push(element(last));
             parts
         }
@@ -137,7 +138,7 @@ mod tests {
         let locale = locale::resolve(&[lang.to_owned()], "en-US");
         let items: Vec<String> = list.iter().map(|s| (*s).to_owned()).collect();
         let format = Format { kind, style };
-        super::format(&items, &format, &locale)
+        super::format(&items, &format, &locale.lists)
             .iter()
             .map(|p| p.value.as_str())
             .collect()
@@ -338,7 +339,7 @@ mod tests {
                 kind: Type::Conjunction,
                 style: Style::Long,
             },
-            &locale,
+            &locale.lists,
         );
         let parts: Vec<(&str, &str)> = parts.iter().map(|p| (p.kind, p.value.as_str())).collect();
         assert_eq!(

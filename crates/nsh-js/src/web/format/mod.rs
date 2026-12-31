@@ -372,7 +372,7 @@ fn format_list(cx: Ctx, this: Raw, value: Raw) -> R<Vec<Part>> {
         (lf.locale.clone(), lf.format)
     };
     let items = list_items(cx, value)?;
-    Ok(list::format(&items, &format, &locale))
+    Ok(list::format(&items, &format, &locale.lists))
 }
 
 native!(
