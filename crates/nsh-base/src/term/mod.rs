@@ -199,6 +199,7 @@ struct Term {
     /// Whether it asked for a cursor that blinks, as of the last output:
     /// that goes before the `cursorBlink` prop.
     program_blink: Signal<Option<bool>>,
+    last_program_blink: Rc<Cell<Option<bool>>>,
     /// The user scrolled back while the program tracks the mouse: the
     /// screen it means is not (all) shown.
     scrolled_back: Signal<bool>,
@@ -395,7 +396,8 @@ impl Term {
             emu.take_events()
         };
         let blink = self.cursor_style.blinks();
-        if self.program_blink.get_untracked() != blink {
+        if self.last_program_blink.get() != blink {
+            self.last_program_blink.set(blink);
             self.program_blink.set(blink);
         }
         self.rev.update(|r| *r += 1);
@@ -674,6 +676,7 @@ pub fn Terminal(props: TerminalProps, cx: Scope<TerminalEvent>) -> impl IntoElem
         mouse_tracking: signal(tracking),
         cursor_style,
         program_blink: signal(None),
+        last_program_blink: Rc::default(),
         scrolled_back: signal(false),
     };
     cx.methods(TerminalApi { term: term.clone() });
@@ -913,16 +916,18 @@ fn cursor_view(
     program_blink: Signal<Option<bool>>,
 ) -> impl IntoElement {
     let blink_on = signal(true);
-    effect(move || {
-        untracked(|| blink_on.set(true));
-        // The program's word goes before the app's default, not before the
-        // user's reduced motion.
-        let blinks = || {
-            program_blink
+    // The program's word goes before the app's default, not before the
+    // user's reduced motion.
+    let wants_blink = computed(move || {
+        focused.get()
+            && program_blink
                 .get()
                 .unwrap_or_else(|| props.cursor_blink.get())
-        };
-        if !focused.get() || !blinks() || reduce_motion() || cursor.get().is_none() {
+            && !reduce_motion()
+    });
+    effect(move || {
+        untracked(|| blink_on.set(true));
+        if !wants_blink.get() || cursor.get().is_none() {
             return;
         }
         input_rev.get();
