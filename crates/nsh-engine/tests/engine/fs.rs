@@ -1173,7 +1173,8 @@ const code = (p) => p.then(() => "read", (e) => `${e.code} ${e.message.match(/ov
         format!(
             "done true|{size}|true|true|{}|First|middle|last|\
              ERR_FS_FILE_TOO_LARGE 2147483647|ERR_FS_FILE_TOO_LARGE 67108864|too-large",
-            u32::from(b'F') + u32::from(b'm')
+            // The last whole MiB ends in the file's last word.
+            u32::from(b'F') + u32::from(b'm') + u32::from(b'a')
         )
     );
     assert_eq!(std::fs::read_dir(&app).unwrap().count(), 1);
