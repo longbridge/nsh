@@ -624,6 +624,61 @@ fn moving_a_view_leaves_the_views_of_a_page_kept_out_alone() {
 }
 
 #[test]
+fn a_part_moved_in_a_page_kept_out_waits_for_the_page() {
+    // The list is moved while the page around it is out: its waiting views
+    // are not looked at until the page is put back, and then all are made.
+    let (mut c, view, _) = paced_cells();
+    let waiting = c.pace.waiting.clone();
+    let mut ops = child_view(5000, ROOT_ID, 400.0, &[]);
+    ops.extend(child_view(5001, 5000, 10.0, &[]));
+    ops.push(Op::Insert {
+        parent: 5000,
+        child: 2,
+        before: None,
+    });
+    ops.push(Op::Remove {
+        parent: ROOT_ID,
+        child: 5000,
+    });
+    apply(&mut c, ops);
+    drain_paced_without(&mut c, view);
+    // Waits no more: looked at, it would leave.
+    let row = c.key(5001).unwrap();
+    c.pace.apart.push((row, 5001));
+    let apart = c.pace.apart.clone();
+    assert!(apart.len() > 1);
+    apply(
+        &mut c,
+        vec![Op::Insert {
+            parent: 5000,
+            child: 2,
+            before: Some(5001),
+        }],
+    );
+    assert!(!c.has_paced_mounts());
+    c.commit();
+    assert_eq!(c.pace.apart, apart);
+    apply(
+        &mut c,
+        vec![Op::Insert {
+            parent: ROOT_ID,
+            child: 5000,
+            before: None,
+        }],
+    );
+    for _ in 0..200 {
+        c.commit();
+        if !c.has_paced_mounts() {
+            break;
+        }
+    }
+    let unmade = (waiting.iter())
+        .filter(|&&(key, _)| !c.nodes[key as usize].created)
+        .count();
+    assert_eq!(unmade, 0, "of {}", waiting.len());
+}
+
+#[test]
 fn a_waiting_view_whose_parent_is_released_is_not_made() {
     // Its parent goes, released before it: the view is an orphan until its
     // own release comes.

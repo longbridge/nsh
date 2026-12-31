@@ -77,8 +77,7 @@ impl<M: TextEngine> Core<M> {
             self.smooth_stale |= self.smooth_windows;
             let created = node.created;
             if node.prop_bits & prop_bit::WAITS_APART != 0 {
-                node.prop_bits &= !prop_bit::WAITS_APART;
-                self.pace.rejoin();
+                self.rejoin_paced(key);
             }
             return created;
         }

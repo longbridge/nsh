@@ -394,6 +394,17 @@ impl<M: TextEngine> Core<M> {
         found
     }
 
+    /// The views kept apart wait again if marked `key` is in the tree now.
+    /// Put in a view that is out itself, it leaves the mark to the views
+    /// around it: they bring them back.
+    #[cold]
+    pub(super) fn rejoin_paced(&mut self, key: Key) {
+        if self.in_tree_or_marked(key) {
+            self.nodes[key as usize].prop_bits &= !prop_bit::WAITS_APART;
+            self.pace.rejoin();
+        }
+    }
+
     /// Keeps `key`, which waits in a part of the tree that was taken out,
     /// for [`Pace::rejoin`]. Those gone since leave as the list would
     /// grow.
