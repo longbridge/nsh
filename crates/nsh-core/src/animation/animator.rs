@@ -6,6 +6,7 @@
 
 use std::{
     cell::{Cell, RefCell},
+    collections::hash_map::Entry,
     sync::Arc,
 };
 
@@ -124,14 +125,25 @@ impl Default for Animator {
 }
 
 impl Animator {
-    fn unlink_view_nodes(&mut self, id: u32, old: &[(AnimationProp, NodeId)]) {
-        for &(_, node) in old {
-            if let Some(views) = self.node_views.get_mut(&node) {
-                if let Some(pos) = views.iter().position(|&v| v == id) {
-                    views.swap_remove(pos);
-                }
+    fn unlink_view_nodes(
+        &mut self,
+        id: u32,
+        old: &[(AnimationProp, NodeId)],
+        next: &[(AnimationProp, NodeId)],
+    ) {
+        for &(prop, node) in old {
+            // Only bound slots can have a cached value. Keep it across a
+            // rebind, but write the value again after an actual unbind.
+            if let AnimationProp::ComponentSlot(slot) = prop
+                && !next.iter().any(|(p, _)| *p == prop)
+            {
+                self.component_values.remove(&(id, slot));
+            }
+            if let Entry::Occupied(mut entry) = self.node_views.entry(node) {
+                let views = entry.get_mut();
+                super::graph::unlink_reader(views, id);
                 if views.is_empty() {
-                    self.node_views.remove(&node);
+                    entry.remove();
                 }
             }
         }
@@ -193,25 +205,20 @@ impl Animator {
             }
             MountItem::AnimationBindings { id, bindings } => {
                 self.invalidate_wants_frames();
-                // An unbound slot is written again once bound again.
-                self.component_values.retain(|&(view, slot), _| {
-                    view != *id
-                        || bindings
-                            .iter()
-                            .any(|(p, _)| *p == AnimationProp::ComponentSlot(slot))
-                });
                 let old = self.bindings.remove(id);
                 if let Some(ref prev) = old {
-                    self.unlink_view_nodes(*id, prev);
+                    self.unlink_view_nodes(*id, prev, bindings);
                 }
                 if bindings.is_empty() {
                     self.dirty_views.remove(id);
                     self.dirty_component_views.remove(id);
-                    if old.is_some() && !self.cleared.contains(id) {
+                    // Rebinding removes the id from cleared, so a bound
+                    // view cannot already be waiting for a clear.
+                    if old.is_some() {
                         self.cleared.push(*id);
                     }
                 } else {
-                    self.cleared.retain(|v| v != id);
+                    remove_view(&mut self.cleared, *id);
                     self.link_view_nodes(*id, bindings);
                     let has_component = bindings
                         .iter()
@@ -280,31 +287,30 @@ impl Animator {
             MountItem::StickyCells { id, cells } => {
                 self.invalidate_wants_frames();
                 let animated = cells.iter().any(|c| c.offset.is_some());
-                let at = self.sticky.iter().position(|v| v == id);
-                match (animated, at) {
-                    (true, None) => self.sticky.push(*id),
-                    (false, Some(i)) => {
-                        self.sticky.swap_remove(i);
+                if animated {
+                    if !self.sticky.contains(id) {
+                        self.sticky.push(*id);
                     }
-                    _ => {}
+                } else {
+                    super::graph::unlink_reader(&mut self.sticky, *id);
                 }
             }
             MountItem::Delete { id } => {
                 self.component_slots.remove(id);
-                self.component_values.retain(|&(view, _), _| view != *id);
                 let old = self.bindings.remove(id);
                 if let Some(ref prev) = old {
-                    self.unlink_view_nodes(*id, prev);
+                    self.unlink_view_nodes(*id, prev, &[]);
                 }
                 self.dirty_views.remove(id);
                 self.dirty_component_views.remove(id);
-                self.cleared.retain(|v| v != id);
+                if old.is_none() {
+                    remove_view(&mut self.cleared, *id);
+                }
                 self.gestures.remove(id);
                 self.scrolls.remove(id);
                 self.pulls.remove(id);
-                let sticky_len = self.sticky.len();
-                self.sticky.retain(|v| v != id);
-                if old.is_some() || self.sticky.len() != sticky_len {
+                let was_sticky = remove_view(&mut self.sticky, *id);
+                if old.is_some() || was_sticky {
                     self.invalidate_wants_frames();
                 }
             }
@@ -641,6 +647,16 @@ impl Animator {
     }
 }
 
+/// Each view occurs at most once. Keep the order seen by the backend.
+fn remove_view(views: &mut Vec<u32>, id: u32) -> bool {
+    if let Some(i) = views.iter().position(|&v| v == id) {
+        views.remove(i);
+        true
+    } else {
+        false
+    }
+}
+
 fn eval_bindings(
     graph: &Graph,
     bindings: &[(AnimationProp, NodeId)],
@@ -754,6 +770,45 @@ mod tests {
         assert_eq!(
             AnimatedPropValue::from(AnimationValue::Number(0.5)),
             AnimatedPropValue::Number(0.5)
+        );
+    }
+
+    #[test]
+    fn only_unbound_component_slots_lose_their_last_value() {
+        let mut a = Animator::default();
+        bound_component(&mut a, 0.25);
+        let names = || MountItem::ComponentPropSlots {
+            id: 4,
+            names: vec!["progress".into(), "other".into()],
+        };
+        let both = || MountItem::AnimationBindings {
+            id: 4,
+            bindings: vec![
+                (AnimationProp::ComponentSlot(0), 2),
+                (AnimationProp::ComponentSlot(1), 2),
+            ],
+        };
+        a.apply(&names());
+        a.apply(&both());
+        assert_eq!(component_writes(&mut a).len(), 2);
+
+        // A shorter name list leaves the binding in place.
+        a.apply(&MountItem::ComponentPropSlots {
+            id: 4,
+            names: vec!["progress".into()],
+        });
+        assert!(component_writes(&mut a).is_empty());
+        a.apply(&names());
+        assert!(component_writes(&mut a).is_empty());
+
+        a.apply(&MountItem::AnimationBindings {
+            id: 4,
+            bindings: vec![(AnimationProp::ComponentSlot(0), 2)],
+        });
+        a.apply(&both());
+        assert_eq!(
+            component_writes(&mut a),
+            [(4, "other".into(), AnimatedPropValue::Number(0.25))]
         );
     }
 

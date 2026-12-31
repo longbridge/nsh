@@ -271,6 +271,16 @@ struct Slot {
     dependents: Vec<u32>,
 }
 
+/// Remove one reverse edge. Readers released in reverse creation order
+/// are already last, as are many moved by previous swap removals.
+pub(crate) fn unlink_reader(readers: &mut Vec<u32>, reader: u32) {
+    if readers.last() == Some(&reader) {
+        readers.pop();
+    } else if let Some(i) = readers.iter().position(|&id| id == reader) {
+        readers.swap_remove(i);
+    }
+}
+
 impl Node {
     /// Calls `f` once for each distinct input node id read by this node.
     fn for_each_input(&self, mut f: impl FnMut(NodeId)) {
@@ -632,6 +642,7 @@ impl Step {
         now: f64,
         at: f64,
         finished: &mut Vec<Finished>,
+        from: usize,
     ) -> Option<End> {
         match self {
             Step::Run { node, driver, leaf } => match *leaf {
@@ -662,7 +673,7 @@ impl Step {
                     let Some(step) = steps.get_mut(*index) else {
                         return Some((true, at));
                     };
-                    match step.advance(g, now, at, finished)? {
+                    match step.advance(g, now, at, finished, from)? {
                         (true, end) => {
                             *index += 1;
                             g.steps_epoch += 1;
@@ -683,7 +694,7 @@ impl Step {
                 let mut interrupted = false;
                 for (step, end) in steps.iter_mut().zip(ends.iter_mut()) {
                     if end.is_none() {
-                        *end = step.advance(g, now, at, finished);
+                        *end = step.advance(g, now, at, finished, from);
                         g.steps_epoch += u64::from(end.is_some());
                         interrupted |= matches!(*end, Some((false, _)));
                     }
@@ -729,14 +740,19 @@ impl Step {
                 let mut at = *start.get_or_insert(at);
                 // Runs that take no time (zero durations) must not spin.
                 for _ in 0..64 {
-                    match current.advance(g, now, at, finished)? {
+                    match current.advance(g, now, at, finished, from)? {
                         (false, end) => return Some((false, end)),
                         (true, end) => {
                             *runs += 1;
                             if iterations.is_some_and(|n| *runs >= n) {
                                 return Some((true, end));
                             }
-                            if let Some(values) = initial {
+                            if let Some(values) = initial
+                                && !values.is_empty()
+                            {
+                                // A reset also publishes interruptions from earlier
+                                // siblings before the next step is polled.
+                                g.route_leaf_ends(finished, from);
                                 for &(node, value) in values.iter() {
                                     g.set(node, value, finished);
                                 }
@@ -1263,12 +1279,6 @@ impl Graph {
         out.append(&mut self.dirty_nodes);
     }
 
-    /// Applies an op. Interrupted animations are pushed to `finished`.
-    pub fn apply(&mut self, op: AnimationOp, finished: &mut Vec<Finished>) {
-        self.apply_op(op, finished);
-        self.route_leaf_ends(finished);
-    }
-
     /// Marks `id` and every node that transitively depends on it dirty.
     fn mark_dirty(&mut self, id: NodeId) {
         if let Some(&slot) = self.index.get(&id) {
@@ -1307,22 +1317,22 @@ impl Graph {
         }
     }
 
-    /// Adds reverse edge `input_id -> (dep_slot, dep_id)`.
+    /// Adds reverse edge `input_id -> (dep_slot, dep_id)`. `Node::inputs`
+    /// yields distinct ids and replacement unlinks the old inputs first,
+    /// so the reader cannot already be in either list.
     fn add_edge(&mut self, input_id: NodeId, dep_slot: u32, dep_id: NodeId) {
         if input_id == dep_id {
             return;
         }
         if let Some(&in_slot) = self.index.get(&input_id) {
-            if let Some(slot) = self.slots[in_slot as usize].as_mut()
-                && !slot.dependents.contains(&dep_slot)
-            {
+            if let Some(slot) = self.slots[in_slot as usize].as_mut() {
                 slot.dependents.push(dep_slot);
             }
         } else {
-            let deps = self.pending_dependents.entry(input_id).or_default();
-            if !deps.contains(&dep_id) {
-                deps.push(dep_id);
-            }
+            self.pending_dependents
+                .entry(input_id)
+                .or_default()
+                .push(dep_id);
         }
     }
 
@@ -1332,31 +1342,36 @@ impl Graph {
             return;
         }
         if let Some(&in_slot) = self.index.get(&input_id) {
-            if let Some(slot) = self.slots[in_slot as usize].as_mut()
-                && let Some(pos) = slot.dependents.iter().position(|&d| d == dep_slot)
-            {
-                slot.dependents.swap_remove(pos);
+            if let Some(slot) = self.slots[in_slot as usize].as_mut() {
+                unlink_reader(&mut slot.dependents, dep_slot);
             }
         } else if let Some(deps) = self.pending_dependents.get_mut(&input_id) {
-            if let Some(pos) = deps.iter().position(|&d| d == dep_id) {
-                deps.swap_remove(pos);
-            }
+            unlink_reader(deps, dep_id);
             if deps.is_empty() {
                 self.pending_dependents.remove(&input_id);
             }
         }
     }
 
-    /// Ends of composite steps go to their programs, not to JS.
-    fn route_leaf_ends(&mut self, finished: &mut Vec<Finished>) {
-        if finished.iter().any(|f| f.animation >= LEAF_IDS) {
+    /// Only the new entries can contain internal leaf ids. Keep the
+    /// caller's earlier completions and the remaining JS events in order.
+    #[inline]
+    fn route_leaf_ends(&mut self, finished: &mut Vec<Finished>, from: usize) {
+        if let Some(i) = finished[from..]
+            .iter()
+            .position(|f| f.animation >= LEAF_IDS)
+        {
+            self.extract_leaf_ends(finished, from + i);
+        }
+    }
+
+    #[inline(never)]
+    fn extract_leaf_ends(&mut self, finished: &mut Vec<Finished>, first: usize) {
+        for end in finished.extract_if(first.., |f| f.animation >= LEAF_IDS) {
             if !self.programs.is_empty() || self.advancing {
                 // Interrupted: when does not matter (the program stops).
-                for f in finished.iter().filter(|f| f.animation >= LEAF_IDS) {
-                    self.leaf_ends.insert(f.animation, (f.finished, 0.0));
-                }
+                self.leaf_ends.insert(end.animation, (end.finished, 0.0));
             }
-            finished.retain(|f| f.animation < LEAF_IDS);
         }
     }
 
@@ -1366,15 +1381,24 @@ impl Graph {
     /// are left to finish through `leaf_ends` so replacement drivers keep its
     /// velocity; sibling leaves cancelled alongside a pending branch also keep
     /// their velocity for nodes matched by `preserve`.
+    #[inline]
     fn interrupt_pending(
         &mut self,
         node: NodeId,
         preserve: PreserveVelocity<'_>,
         finished: &mut Vec<Finished>,
     ) {
-        if self.advancing || self.programs.is_empty() {
-            return;
+        if !self.advancing && !self.programs.is_empty() {
+            self.interrupt_programs(node, preserve, finished);
         }
+    }
+
+    fn interrupt_programs(
+        &mut self,
+        node: NodeId,
+        preserve: PreserveVelocity<'_>,
+        finished: &mut Vec<Finished>,
+    ) {
         let Some(list) = self.programs.by_node.get(&node) else {
             return;
         };
@@ -1410,7 +1434,9 @@ impl Graph {
         self.scratch_programs = candidates;
     }
 
-    fn apply_op(&mut self, op: AnimationOp, finished: &mut Vec<Finished>) {
+    /// Applies an op. Interrupted animations are pushed to `finished`.
+    pub fn apply(&mut self, op: AnimationOp, finished: &mut Vec<Finished>) {
+        let from = finished.len();
         match op {
             AnimationOp::CreateValue { node, value } => self.insert(
                 node,
@@ -1465,7 +1491,7 @@ impl Graph {
                     b: b.into(),
                 },
             ),
-            AnimationOp::Set { node, value } => self.set(node, value, finished),
+            AnimationOp::Set { node, value } => return self.set(node, value, finished),
             AnimationOp::SetOutput { node, output } => {
                 if let Some(&i) = self.index.get(&node)
                     && let Some(slot) = self.slots[i as usize].as_mut()
@@ -1562,8 +1588,7 @@ impl Graph {
             }
             AnimationOp::Release { node } => {
                 self.interrupt_pending(node, PreserveVelocity::None, finished);
-                self.stop(node, finished);
-                self.remove(node);
+                self.remove(node, finished);
             }
             AnimationOp::SetOffset { node, offset: new } => {
                 if let Some(&i) = self.index.get(&node)
@@ -1603,6 +1628,7 @@ impl Graph {
                     (scale.is_finite() && scale > 0.0 && scale != 1.0).then_some(scale);
             }
         }
+        self.route_leaf_ends(finished, from);
     }
 
     fn unlink_program(&mut self, idx: u32, program: &Program) {
@@ -1699,8 +1725,9 @@ impl Graph {
                 finished: false,
                 value: None,
             });
+        } else {
+            self.push_animating(slot_idx, node);
         }
-        self.push_animating(slot_idx, node);
         true
     }
 
@@ -1763,15 +1790,11 @@ impl Graph {
             self.mark_dirty_slot(i);
             return;
         }
-        let mut dependents = Vec::new();
-        if let Some(pending) = self.pending_dependents.remove(&id) {
-            for dep_id in pending {
-                if let Some(&dep_slot) = self.index.get(&dep_id)
-                    && !dependents.contains(&dep_slot)
-                {
-                    dependents.push(dep_slot);
-                }
-            }
+        // Removing a reader unlinks it even while its input is missing.
+        // The remaining reader ids are live and distinct. Reuse their buffer.
+        let mut dependents = self.pending_dependents.remove(&id).unwrap_or_default();
+        for reader in &mut dependents {
+            *reader = self.index[reader];
         }
         let slot = Slot {
             id,
@@ -1804,18 +1827,26 @@ impl Graph {
 
     /// Releases node `id`; once most slots are free, the nodes move
     /// together and give back what a crowd of nodes, since released, took.
-    fn remove(&mut self, id: NodeId) {
-        let Some(&i) = self.index.get(&id) else {
+    fn remove(&mut self, id: NodeId, finished: &mut Vec<Finished>) {
+        let Some(i) = self.index.remove(&id) else {
             return;
         };
         // Readers of `id` will now evaluate it to 0, and any binding directly
         // referencing `id` sees the change too.
         self.mark_dirty_slot(i);
-        self.index.remove(&id);
         let Some(slot) = self.slots[i as usize].take() else {
             return;
         };
         if slot.animating_pos != NONE_SLOT {
+            // The slot is going away. Report its interruption here instead
+            // of looking it up twice more to stop and reset its velocity.
+            if let Node::Value {
+                running: Some(ref driver),
+                ..
+            } = slot.node
+            {
+                finished.push(Finished::new(driver.id, false));
+            }
             self.remove_animating_at(slot.animating_pos as usize);
         }
         if matches!(slot.node, Node::DiffClamp { snap: true, .. }) {
@@ -1923,9 +1954,14 @@ impl Graph {
     /// Sets a value directly (gestures, scroll offsets, JS `set`), stopping
     /// its animation.
     pub fn set(&mut self, node: NodeId, new: f32, finished: &mut Vec<Finished>) {
+        let from = finished.len();
         self.interrupt_pending(node, PreserveVelocity::None, finished);
-        self.stop(node, finished);
-        self.route_leaf_ends(finished);
+        // A direct write already resets velocity below. Without a running
+        // driver there is nothing else for stop to do.
+        if !self.animating.is_empty() {
+            self.stop(node, finished);
+        }
+        self.route_leaf_ends(finished, from);
         if let Some(&i) = self.index.get(&node)
             && let Some(slot) = self.slots[i as usize].as_mut()
             && let Node::Value {
@@ -2486,7 +2522,7 @@ impl Graph {
         let mut changed = false;
         self.advancing = true;
         for _ in 0..16 {
-            self.route_leaf_ends(finished);
+            let from = finished.len();
             let mut cur = self.programs.head;
             while cur != NONE_SLOT {
                 let next = self.programs.next_of(cur);
@@ -2501,7 +2537,7 @@ impl Graph {
                     p.first_frame = None;
                 }
                 let at = *p.at.get_or_insert(now);
-                match p.root.advance(self, now, at, finished) {
+                match p.root.advance(self, now, at, finished, from) {
                     Some((done, _)) => {
                         finished.push(Finished {
                             animation: p.id,
@@ -2516,6 +2552,9 @@ impl Graph {
                 }
                 cur = next;
             }
+            // A step can interrupt another program's leaf. Natural ends
+            // from step_node below already go straight to leaf_ends.
+            self.route_leaf_ends(finished, from);
             let started = std::mem::take(&mut self.started);
             if started.is_empty() {
                 break;
@@ -2529,7 +2568,6 @@ impl Graph {
             }
         }
         self.advancing = false;
-        self.route_leaf_ends(finished);
         if self.programs.is_empty() {
             // Ends of steps no program waits for.
             self.leaf_ends.clear();
@@ -3848,6 +3886,51 @@ mod tests {
         g.tick(0.5, &mut f);
         assert_eq!(g.value(2), Some(stopped));
         assert!(!g.is_animating());
+    }
+
+    #[test]
+    fn a_loop_reset_preserves_the_order_of_composite_ends() {
+        let mut g = Graph::default();
+        let mut f = vec![Finished::new(7, true)];
+        values(&mut g, &mut f, &[1, 2]);
+        let leaf = |node, ms| Composite::Run {
+            node,
+            driver: timing(1.0, ms),
+        };
+        // On the second tick the sequence replaces the last child's leaf.
+        // The loop reset routes that interruption before the child is polled.
+        let group = Composite::Parallel {
+            children: vec![
+                Composite::Sequence(vec![Composite::Delay(20.0), leaf(1, 100.0)]),
+                Composite::Loop {
+                    child: Box::new(leaf(2, 20.0)),
+                    iterations: Some(2),
+                    reset: true,
+                },
+                leaf(1, 100.0),
+            ],
+            stop_together: true,
+        };
+        for (key, spec) in [(8, group), (9, Composite::Delay(20.0))] {
+            g.apply(
+                AnimationOp::StartComposite {
+                    animation: key,
+                    key,
+                    spec,
+                },
+                &mut f,
+            );
+        }
+        g.tick(0.0, &mut f);
+        g.tick(0.03, &mut f);
+        assert_eq!(
+            f,
+            [
+                Finished::new(7, true),
+                Finished::new(8, false),
+                Finished::new(9, true)
+            ]
+        );
     }
 
     #[test]
@@ -6052,6 +6135,22 @@ mod tests {
         assert!(g.slot(13).unwrap().dirty.get());
         assert!(!g.slot(21).unwrap().dirty.get());
         assert_matches_full_eval(&g, &all);
+    }
+
+    #[test]
+    fn repeated_inputs_and_replacement_add_one_reverse_edge() {
+        let mut g = Graph::default();
+        let mut f = Vec::new();
+        for _ in 0..2 {
+            g.apply(add(2, 1, Operand::Node(1)), &mut f);
+            assert_eq!(g.pending_dependents[&1], [2]);
+            values(&mut g, &mut f, &[1]);
+            g.apply(add(2, 1, Operand::Node(1)), &mut f);
+            assert_eq!(g.slot(1).unwrap().dependents, [g.index[&2]]);
+            g.apply(AnimationOp::Release { node: 1 }, &mut f);
+        }
+        g.apply(AnimationOp::Release { node: 2 }, &mut f);
+        assert!(g.pending_dependents.is_empty());
     }
 
     #[test]
