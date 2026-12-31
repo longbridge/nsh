@@ -709,9 +709,11 @@ fn links_on(path: &Path) -> Vec<PathBuf> {
                         let leads = folder.join(target);
                         let link = folder.join(part);
                         let same = |at: &Path| from_root(at).starts_with(from_root(&link));
-                        // Its text may only seem to: a `..` in it goes up from where
-                        // the link before leads. It saves asking the disk of others.
-                        let own = same(&lexical(&leads))
+                        // Only one with a prefix to take off can. Its text may only
+                        // seem to: a `..` in it goes up from where the link before
+                        // leads. Both save asking the disk of others.
+                        let own = from_root(&leads).as_os_str() != leads.as_os_str()
+                            && same(&lexical(&leads))
                             && crate::access::canonicalize(&leads).is_ok_and(|at| same(&at));
                         if !own {
                             links.push(link);
