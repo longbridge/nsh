@@ -50,7 +50,7 @@
 
 use std::time::Duration;
 
-use super::{Core, Key, Kind, NO_KEY};
+use super::{Core, Key, Kind, NO_KEY, prop_bit};
 use crate::{text::TextEngine, time::Instant};
 
 /// Views a turn makes before views out of sight start to wait.
@@ -108,8 +108,9 @@ pub(super) struct Pace {
     pub(super) waiting: Vec<(Key, crate::NodeId)>,
     /// Views that waited in a made parent when a view around it was taken
     /// out of the tree (a page kept to be shown elsewhere): they wait again
-    /// once a made view is put in the tree ([`Pace::rejoin`]).
-    apart: Vec<(Key, crate::NodeId)>,
+    /// once a view around them that is marked `prop_bit::WAITS_APART` is
+    /// put in the tree ([`Pace::rejoin`]).
+    pub(super) apart: Vec<(Key, crate::NodeId)>,
     /// Content culling left views it would have made for the budget.
     pub(super) culled_waiting: bool,
     /// Monotonic turn counter; lists only widen `Core::sight` on active
@@ -136,15 +137,10 @@ impl Default for Pace {
 }
 
 impl Pace {
-    /// Whether views wait in a part of the tree that was taken out.
-    pub(super) fn has_apart(&self) -> bool {
-        !self.apart.is_empty()
-    }
-
-    /// The views kept apart wait again: a made view was put in the tree,
-    /// maybe with some of them in it, and nothing else would make those, as
-    /// their own parents are not made anew. [`Core::sync_paced`] keeps the
-    /// ones still out of the tree apart again.
+    /// The views kept apart wait again: a view around some of them was put
+    /// in the tree, and nothing else would make those, as their own parents
+    /// are not made anew. [`Core::sync_paced`] keeps the ones still out of
+    /// the tree apart again.
     #[cold]
     pub(super) fn rejoin(&mut self) {
         self.waiting.append(&mut self.apart);
@@ -382,6 +378,22 @@ impl<M: TextEngine> Core<M> {
         })
     }
 
+    /// Whether `key` is in the tree. When it is not, it and the views
+    /// around it are marked, for [`Pace::rejoin`] once one is put back:
+    /// putting any other view in the tree costs nothing for them.
+    fn in_tree_or_marked(&mut self, key: Key) -> bool {
+        let found = self.in_tree(key);
+        if !found {
+            let mut k = key;
+            while k != NO_KEY {
+                let node = &mut self.nodes[k as usize];
+                node.prop_bits |= prop_bit::WAITS_APART;
+                k = node.parent;
+            }
+        }
+        found
+    }
+
     /// Keeps `key`, which waits in a part of the tree that was taken out,
     /// for [`Pace::rejoin`]. Those gone since leave as the list would
     /// grow.
@@ -406,6 +418,8 @@ impl<M: TextEngine> Core<M> {
                 break;
             }
             ranked.clear();
+            // Siblings follow one another: their parent is looked up once.
+            let mut last = (NO_KEY, false);
             for (key, id) in waiting {
                 // Made by now, gone, or its parent given up (its parent
                 // holds it back again when it is made). Taken out of its
@@ -414,7 +428,11 @@ impl<M: TextEngine> Core<M> {
                 if !self.waits(key, id) {
                     continue;
                 }
-                if !self.in_tree(key) {
+                let parent = self.nodes[key as usize].parent;
+                if parent != last.0 {
+                    last = (parent, self.in_tree_or_marked(parent));
+                }
+                if !last.1 {
                     self.wait_apart(key, id);
                     continue;
                 }

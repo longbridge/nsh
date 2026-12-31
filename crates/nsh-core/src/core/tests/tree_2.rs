@@ -576,6 +576,54 @@ fn views_waiting_in_a_list_taken_out_are_made_once_it_is_put_back() {
 }
 
 #[test]
+fn moving_a_view_leaves_the_views_of_a_page_kept_out_alone() {
+    // A page is kept out of the tree with views waiting in it: a row moved
+    // or put back in another page looks at none of them.
+    let (mut c, view, _) = paced_cells();
+    let mut ops = child_view(5000, ROOT_ID, 10.0, &[]);
+    ops.extend(child_view(5001, ROOT_ID, 10.0, &[]));
+    ops.push(Op::Remove {
+        parent: ROOT_ID,
+        child: 2,
+    });
+    apply(&mut c, ops);
+    drain_paced_without(&mut c, view);
+    // Waits no more: looked at, it would leave.
+    let row = c.key(5000).unwrap();
+    c.pace.apart.push((row, 5000));
+    let apart = c.pace.apart.clone();
+    assert!(apart.len() > 1);
+    apply(
+        &mut c,
+        vec![Op::Insert {
+            parent: ROOT_ID,
+            child: 5000,
+            before: None,
+        }],
+    );
+    c.commit();
+    apply(
+        &mut c,
+        vec![Op::Remove {
+            parent: ROOT_ID,
+            child: 5001,
+        }],
+    );
+    c.commit();
+    apply(
+        &mut c,
+        vec![Op::Insert {
+            parent: ROOT_ID,
+            child: 5001,
+            before: None,
+        }],
+    );
+    c.commit();
+    assert_eq!(c.pace.apart, apart);
+    assert!(!c.has_paced_mounts());
+}
+
+#[test]
 fn a_waiting_view_whose_parent_is_released_is_not_made() {
     // Its parent goes, released before it: the view is an orphan until its
     // own release comes.
