@@ -32,7 +32,8 @@ themselves out in the view: the page fits what is left.
 On [Linux](./linux.md) a web view is a WebKitGTK page drawn inside its view: NSH content over it (a dialog, a sheet)
 covers it, and its parents clip it. The `webview` capability also applies to the navigations of frames there (an
 `iframe` of a host that is not granted stays empty), and `scrollable: false` stops the page itself from scrolling
-(elements inside it still scroll). Apps need WebKitGTK 6.0 installed; without it a web view shows a neutral
+(elements inside it still scroll). A script then scrolls the page with `window.scrollTo()`, also one that otherwise
+scrolls its `body`; Windows does the same. Apps need WebKitGTK 6.0 installed; without it a web view shows a neutral
 placeholder. Videos play the formats the installed GStreamer plugins decode; `rate` is not supported (they
 play at 1×), and `onEnd` only comes for videos that do not loop.
 
