@@ -754,6 +754,39 @@ impl NativeComponent for ImageView {
 }
 ```
 
+手指与触控笔也会送给 `pointer`，每个触点有自己的 `id`，组件因此能分清捏合手势里的各个手指；`pointer_type`（`nsh_core::PointerType`：`Mouse`、`Pen`、`Touch`）区分输入来源。
+
+系统没有名字的光标（远程屏幕发来的指针、画笔）由组件自己创建句柄（`CreateIconIndirect`），再用 `ComponentContext::set_cursor` 设置：在组件命中的地方显示它，取代 `cursor` 给出的光标名；即使鼠标停着不动也会立即显示，直到组件设置另一个句柄或 `None`。组件要让句柄一直有效，直到那时或组件被销毁。在 UI 线程上调用时，`set_cursor` 返回后被它替换的句柄已不再显示，组件可以随即销毁它；最后一个句柄在组件的 `Drop` 里销毁，那时已没有地方显示它。在其他线程上调用时，窗口稍后才在 UI 线程上换上新句柄，此前仍显示旧句柄：组件要在 UI 线程上销毁旧句柄（在 `Drop` 里，或在 UI 线程上设置了另一个句柄之后）。组件被替换或其视图移除后，它保留的 context 不再设置任何光标：
+
+```rust
+use nsh_platform_windows::windows::Win32::UI::WindowsAndMessaging::{DestroyCursor, HCURSOR};
+
+impl RemoteScreen {
+    /// 远程端发来了新的指针图像（在 UI 线程上）。
+    fn pointer_image(&mut self, cursor: Option<HCURSOR>) {
+        self.context.set_cursor(cursor);
+        // `set_cursor` 在 UI 线程上返回后，旧句柄已不再显示。
+        if let Some(old) = std::mem::replace(&mut self.cursor, cursor) {
+            // SAFETY: 由本组件创建，已不再被设置，也不再显示。
+            unsafe { let _ = DestroyCursor(old); }
+        }
+    }
+}
+
+impl Drop for RemoteScreen {
+    fn drop(&mut self) {
+        if let Some(cursor) = self.cursor.take() {
+            // SAFETY: 由本组件创建；组件被销毁前它已不再显示。
+            unsafe { let _ = DestroyCursor(cursor); }
+        }
+    }
+}
+```
+
+自带窗口并接管键盘的组件（终端、远程屏幕）会收到它所在窗口永远听不到的按键。使用某个按下的键之前，它在 UI 线程上用 `ComponentContext::shortcut(vk, repeat)` 询问应用的快捷键（`nsh` 的 `keymap`）：返回 `true` 表示某个快捷键接走了这个键，组件就不要再处理它。对绑定的 `when` 条件而言，这个键算作输入到获得焦点的文本框。应用菜单的快捷键不在其中：它们只听窗口自己的按键。
+
+合成型组件用 `Placement::matrix` 放置自己的 visual，它是传给 `SetTransformMatrix` 的 `windows_numerics::Matrix3x2`（组件直接依赖与 `windows` 匹配的 `windows-numerics = "0.3"` 即可）。
+
 ## 在 Android 上注册（Rust）
 
 在 Android 上，组件是通过 JNI 创建的 `View`，注册到[应用 crate](#从应用的-crate-注册) 的 `Components` 上。组件若要在自己里面运行

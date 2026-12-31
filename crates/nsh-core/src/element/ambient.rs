@@ -2334,7 +2334,8 @@ impl KeyBindingHandle {
     }
 
     /// The key that fired this binding goes on to the next binding below it,
-    /// for a handler that turns out to have no use for it.
+    /// then to the application menu, for a handler that turns out to have
+    /// no use for it.
     #[doc(hidden)]
     pub fn pass_on(&self) {
         act_if_running(Action::PassKey { binding: self.id });
