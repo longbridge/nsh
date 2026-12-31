@@ -3022,22 +3022,14 @@ impl<M: TextEngine> Core<M> {
             // A slot filled or emptied: the component's slot prop follows
             // (it is marked).
             Op::Insert { parent, .. } | Op::Remove { parent, .. }
-                if self.components.slot_hosts.contains_key(&parent) =>
+                if let Some(&host) = self.components.slot_hosts.get(&parent) =>
             {
-                if let Ok(k) = self.key(parent) {
-                    self.flush_detached_node(k);
-                }
-                let empty = |core: &Self| {
-                    core.key(parent)
-                        .map_or(true, |k| core.slot_content(k).next().is_none())
-                };
-                let before = empty(self);
+                let holder = self.key(parent)?;
+                self.flush_detached_node(holder);
+                let before = self.slot_is_empty(holder);
                 self.apply_op(op)?;
-                if let Ok(k) = self.key(parent) {
-                    self.flush_detached_node(k);
-                }
-                if empty(self) != before {
-                    let host = self.components.slot_hosts[&parent];
+                self.flush_detached_node(holder);
+                if self.slot_is_empty(holder) != before {
                     self.components.mark(host);
                 }
                 // The slot's props follow its one element.
@@ -4549,10 +4541,7 @@ impl<M: TextEngine> Core<M> {
                 if let Some(spec) = &inst.spec {
                     for name in spec.slots() {
                         let filled = inst.slots.iter().any(|(s, node)| {
-                            *s == name
-                                && self
-                                    .key(*node)
-                                    .is_ok_and(|k| self.slot_content(k).next().is_some())
+                            *s == name && self.key(*node).is_ok_and(|k| !self.slot_is_empty(k))
                         }) || inst
                             .fills
                             .iter()
@@ -7204,17 +7193,13 @@ impl<M: TextEngine> Core<M> {
         inst: &mut Instance,
     ) -> Expanded {
         let bound = super::views::Bound::take(&mut el);
-        // The tooltip it gives: an element of this view, which the slot's
-        // target shows as it shows JS's.
-        let mut old_children = prev
-            .as_mut()
-            .map(|p| std::mem::take(&mut p.children))
-            .unwrap_or_default();
-        let tooltip =
-            self.reconcile_given_tooltip(node, &mut old_children, &mut el.children, host, inst);
-        if let Some(prop) = tooltip.as_ref().and_then(given_tooltip_prop) {
-            crate::element::host::set_in(&mut el.attrs.props, prop);
-        }
+        // The tooltip it gives: few slots have one.
+        let children =
+            if el.children.is_empty() && prev.as_ref().is_none_or(|p| p.children.is_empty()) {
+                Vec::new()
+            } else {
+                self.reconcile_slot_tooltip(prev.as_mut(), node, &mut el, host, inst)
+            };
         // What its bindings applied since it was placed is what the node
         // has (an `Expanded` keeps what was applied with it).
         let applied = inst.bound.remove(&node);
@@ -7252,8 +7237,29 @@ impl<M: TextEngine> Core<M> {
             list: None,
             part: Part::Slot,
             filled_placement: 0,
-            children: tooltip.into_iter().collect(),
+            children,
         }
+    }
+
+    /// The tooltip slot node `node` is given: an element of this view, which
+    /// the slot's target shows as it shows JS's.
+    #[inline(never)]
+    fn reconcile_slot_tooltip(
+        &mut self,
+        prev: Option<&mut Expanded>,
+        node: NodeId,
+        el: &mut ElNode,
+        host: NodeId,
+        inst: &mut Instance,
+    ) -> Vec<Expanded> {
+        let mut old = prev
+            .map(|p| std::mem::take(&mut p.children))
+            .unwrap_or_default();
+        let tooltip = self.reconcile_given_tooltip(node, &mut old, &mut el.children, host, inst);
+        if let Some(prop) = tooltip.as_ref().and_then(given_tooltip_prop) {
+            crate::element::host::set_in(&mut el.attrs.props, prop);
+        }
+        tooltip.into_iter().collect()
     }
 
     /// Stamps the placement version of a `Part::Slot` node: a placeholder
@@ -8332,8 +8338,10 @@ impl<M: TextEngine> Core<M> {
                     self.left_holder(outer);
                 }
                 // The tooltip it gave is this view's own element.
-                for c in e.children {
-                    self.release_expanded_in(c, deleted);
+                if !e.children.is_empty() {
+                    for c in e.children {
+                        self.release_expanded_in(c, deleted);
+                    }
                 }
                 return;
             }

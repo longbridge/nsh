@@ -404,17 +404,31 @@ impl<M: TextEngine> Core<M> {
         Some(self.nodes[parent as usize].id).filter(|&p| self.is_slot_holder(p))
     }
 
-    /// What slot holder `key` holds of the app's: its children but the hint
-    /// overlay of the `tooltip` its component gives it, which it shows
-    /// itself while it has no one element.
-    pub(super) fn slot_content(&self, key: Key) -> impl Iterator<Item = Key> + '_ {
+    /// Whether child `c` of slot holder `holder` is the hint overlay of the
+    /// `tooltip` its component gives it, which it shows itself while it has
+    /// no one element: not the app's.
+    #[inline(always)]
+    fn is_slot_hint(&self, holder: NodeId, c: Key) -> bool {
+        self.nodes[c as usize].kind == Kind::Overlay && self.is_tooltip_of(holder, c)
+    }
+
+    /// Apart, as few slots hold an overlay.
+    #[cold]
+    #[inline(never)]
+    fn is_tooltip_of(&self, holder: NodeId, c: Key) -> bool {
+        let tooltip = self.overlay_state.tooltips.get(&holder);
+        tooltip.is_some_and(|t| self.key(t.overlay).is_ok_and(|k| k == c))
+    }
+
+    /// Whether slot holder `key` holds nothing of the app's.
+    #[inline(always)]
+    pub(super) fn slot_is_empty(&self, key: Key) -> bool {
         let node = &self.nodes[key as usize];
-        let tooltip = self.overlay_state.tooltips.get(&node.id);
-        let hint = tooltip.and_then(|t| self.key(t.overlay).ok());
-        node.children
-            .iter()
-            .copied()
-            .filter(move |&c| Some(c) != hint)
+        match node.children[..] {
+            [] => true,
+            [c] => self.is_slot_hint(node.id, c),
+            _ => false,
+        }
     }
 
     /// The node slot holder `holder`'s props go to: its one element (a
@@ -429,11 +443,12 @@ impl<M: TextEngine> Core<M> {
                 return holder;
             };
             self.flush_detached_node(k);
-            let mut content = self.slot_content(k);
-            let (Some(child), None) = (content.next(), content.next()) else {
-                return holder;
-            };
             let node = &self.nodes[k as usize];
+            let child = match node.children[..] {
+                [c] if !self.is_slot_hint(node.id, c) => c,
+                [c, hint] | [hint, c] if self.is_slot_hint(node.id, hint) => c,
+                _ => return holder,
+            };
             let child = &self.nodes[child as usize];
             if node.kind == Kind::List
                 || child.kind == Kind::RawText
