@@ -45,7 +45,9 @@
 
 use taffy::Position;
 
-use super::{Core, FrameGeometry, Key, Kind, NO_KEY, Origin, centers_content, scroll_extent};
+use super::{
+    Core, FrameGeometry, Key, Kind, NO_KEY, Origin, centers_content, prop_bit, scroll_extent,
+};
 use crate::{geometry::Bounds, mount::MountItem, ops::EventKind, text::TextEngine};
 
 /// How far around its viewport a scroll view mounts its content, in
@@ -159,38 +161,53 @@ impl<M: TextEngine> Core<M> {
     /// The scroll view that culls the children of `parent` (`parent`
     /// itself, or the nearest scroll view around it), when there is one.
     pub(super) fn cull_scope(&self, parent: Key) -> Option<Key> {
+        self.cull_scope_or(parent, |_| None, Some)
+    }
+
+    /// [`Core::cull_scope`]: `found` with it, or `none` with the view that
+    /// keeps what it holds from being culled ([`NO_KEY`] when nothing around
+    /// `parent` does).
+    #[inline(always)]
+    fn cull_scope_or<T>(
+        &self,
+        parent: Key,
+        none: impl Fn(Key) -> T,
+        found: impl Fn(Key) -> T,
+    ) -> T {
         // A terminal's views are its Cells, as cheap as the core's nodes,
         // and its search and focus keys read all of them.
         if self.layout.grid().is_some() || !self.culls_content {
-            return None;
+            return none(NO_KEY);
         }
         let mut key = parent;
         while key != NO_KEY {
             let node = &self.nodes[key as usize];
             if node.list.is_some() || node.kind == Kind::Cell || node.is_layout_root() {
-                return None;
+                return none(key);
             }
             // A view inside a text (an attachment) is laid out on its own
             // and placed by its text, which makes it with its view:
             // culling's walk never reaches into it, so what it holds
             // would wait for good.
             if node.inline && node.kind != Kind::Text && node.layout.is_some() {
-                return None;
+                return none(key);
             }
             if node.kind == Kind::Scroll {
-                return node
-                    .scroll
-                    .as_ref()
-                    .is_some_and(|s| !s.behavior.zooms())
-                    .then_some(key);
+                return if node.scroll.as_ref().is_some_and(|s| !s.behavior.zooms()) {
+                    found(key)
+                } else {
+                    none(key)
+                };
             }
             // Content that moves as a whole by more than can be told: where
             // its children show is not near their frames. A translation of
             // known reach widens their rectangles instead (`sync_culled_in`).
-            self.reach_of(key)?;
+            if self.reach_of(key).is_none() {
+                return none(key);
+            }
             key = node.parent;
         }
-        None
+        none(NO_KEY)
     }
 
     /// Whether `key` is made with its parent wherever it is: it may show
@@ -202,7 +219,9 @@ impl<M: TextEngine> Core<M> {
             || node.decoration
             || node.is_overlay()
             || node.is_layout_root()
-            || self.reach_of(key).is_none()
+            // Most views are not moved: told here, without a call.
+            || ((node.rare().sticky.is_some() || !node.view_style.transform.ops().is_empty())
+                && self.reach_of(key).is_none())
     }
 
     /// How far `key`'s transform may move it from its frame, in points
@@ -261,21 +280,76 @@ impl<M: TextEngine> Core<M> {
             self.ask_row(child);
             return true;
         }
-        let Some(scope) = scope else {
+        if scope.is_none() {
             return self.pace_hold(child);
-        };
+        }
         if self.nodes[child as usize].created || self.never_culled(child) {
             return false;
         }
-        self.nodes[child as usize].culled = true;
-        if let Some(scroll) = self.nodes[scope as usize].scroll.as_mut()
-            && !scroll.culls
-        {
-            scroll.culls = true;
-            self.culling.push(scope);
+        let node = &mut self.nodes[child as usize];
+        node.culled = true;
+        let parent = node.parent;
+        // Marked, it held some before: the scroll view is looked at already.
+        if self.nodes[parent as usize].prop_bits & prop_bit::HOLDS_CULLED == 0 {
+            self.holds_culled(parent);
         }
         self.cull_dirty = true;
         true
+    }
+
+    /// A child of `parent` is culled: marks it and the views around it, up
+    /// to the scroll view that culls, which is looked at from now on, so
+    /// that whichever of them is moved takes the child to what is around its
+    /// new place ([`Core::culled_moved`]). A marked view has marked those
+    /// around it, and its scroll view is looked at.
+    #[inline(never)]
+    fn holds_culled(&mut self, parent: Key) {
+        let mut key = parent;
+        while let Some(node) = self.nodes.get_mut(key as usize) {
+            if node.prop_bits & prop_bit::HOLDS_CULLED != 0 {
+                return;
+            }
+            if node.kind == Kind::Scroll {
+                if let Some(scroll) = node.scroll.as_mut()
+                    && !scroll.culls
+                {
+                    scroll.culls = true;
+                    self.culling.push(key);
+                }
+                return;
+            }
+            node.prop_bits |= prop_bit::HOLDS_CULLED;
+            key = node.parent;
+        }
+    }
+
+    /// Made view `key`, moved or put back, holds views culled where it was
+    /// (`prop_bit::HOLDS_CULLED`), which only the scroll view around them
+    /// looks at: the one around `key` now takes them over. With none, they
+    /// are made, or wait for their turn in a list's cell (`pace.rs`). Put in
+    /// a part that is out of the tree, they wait for it to be put back.
+    /// Whether `key` is made ([`Core::ensure_created`]'s answer).
+    #[cold]
+    #[inline(never)]
+    pub(super) fn culled_moved(&mut self, key: Key) -> bool {
+        let node = &self.nodes[key as usize];
+        let (parent, created) = (node.parent, node.created);
+        // Among siblings that are looked at already, or wait as it does: a
+        // row moved in its column.
+        if (self.nodes.get(parent as usize))
+            .is_some_and(|p| p.prop_bits & prop_bit::HOLDS_CULLED != 0)
+        {
+            return created;
+        }
+        match self.cull_scope_or(key, Err, Ok) {
+            Ok(_) => {
+                self.holds_culled(parent);
+                self.cull_dirty = true;
+            }
+            Err(NO_KEY) if !self.in_tree(key) => self.holds_culled(parent),
+            Err(_) => self.uncull_subtree(key, true),
+        }
+        created
     }
 
     /// The frame of culled `key` and its subtree's, as
@@ -1009,7 +1083,12 @@ impl<M: TextEngine> Core<M> {
     /// `position: fixed`, which becomes a layout root that the outer scroll
     /// view's `sync_culled_in` skips). Stops at nested scroll views, lists,
     /// overlays, and layout roots, which manage their own subtrees.
-    pub(super) fn uncull_subtree(&mut self, root: Key) {
+    ///
+    /// `moved`: `root` left the scroll view that culled them, so only views
+    /// marked as holding some are looked in, and in a list's cell they wait
+    /// for the turn's budget.
+    #[inline(never)]
+    pub(super) fn uncull_subtree(&mut self, root: Key, moved: bool) {
         let node = &self.nodes[root as usize];
         if !node.created
             || !node.kind.is_container()
@@ -1018,8 +1097,15 @@ impl<M: TextEngine> Core<M> {
         {
             return;
         }
-        let mut stack = vec![root];
+        self.cull_epoch += 1;
+        let paces = moved && self.in_tree(root);
+        let mut stack = std::mem::take(&mut self.cull_reclaim_stack);
+        stack.clear();
+        stack.push(root);
         while let Some(parent) = stack.pop() {
+            self.nodes[parent as usize].prop_bits &= !prop_bit::HOLDS_CULLED;
+            // Within a walk of culling's, making a view leaves this to it.
+            self.invalidate_column(parent);
             // Its children as they are: not those a deferred detach still
             // lists (released ones among them).
             self.flush_detached_node(parent);
@@ -1033,7 +1119,11 @@ impl<M: TextEngine> Core<M> {
                     continue;
                 }
                 if c.created {
-                    if c.kind.is_container() && c.kind != Kind::Scroll && c.list.is_none() {
+                    if c.kind.is_container()
+                        && c.kind != Kind::Scroll
+                        && c.list.is_none()
+                        && (!moved || c.prop_bits & prop_bit::HOLDS_CULLED != 0)
+                    {
                         stack.push(child);
                     }
                     continue;
@@ -1041,12 +1131,13 @@ impl<M: TextEngine> Core<M> {
                 if c.culled {
                     if c.placeholder {
                         self.ask_row(child);
-                    } else {
+                    } else if !(paces && self.hold_back(None, child)) {
                         self.make_culled_at(parent, child, pos, Some(&mut next_anchor));
                     }
                 }
             }
         }
+        self.cull_reclaim_stack = stack;
     }
 
     /// Text block `key` gets its view: what it was laid out with while
@@ -1253,11 +1344,20 @@ impl<M: TextEngine> Core<M> {
         true
     }
 
+    /// `key`, about to be given up, leaves its parent mounted: that one holds
+    /// a culled view now, and may lose its last overflowing child. A call of
+    /// its own, as the walk [`Core::reclaim`] is inlined in looks at every
+    /// child near the viewport and this is for the few that leave.
+    #[inline(never)]
+    fn parent_loses_view(&mut self, key: Key) {
+        self.holds_culled(self.nodes[key as usize].parent);
+        self.queue_parent_overflow(key);
+    }
+
     /// Gives up the views of made `key`'s subtree: it is culled again, its
     /// layout and measurements kept, and made again as it comes near.
     fn reclaim(&mut self, key: Key) {
-        // The parent stays mounted and may lose its last overflowing child.
-        self.queue_parent_overflow(key);
+        self.parent_loses_view(key);
         let id = self.nodes[key as usize].id;
         self.mount.push(MountItem::Remove { id });
         // Children first, each from the view it is in.
