@@ -191,7 +191,7 @@ and an end that scrolled away cover the lines no row shows. Lines hidden behind 
 not in it. A `DiffView` inside an app's `selectable` view is part of that one area and selects only its mounted rows,
 and so does the web, whose selection is the browser's.
 
-A soft-wrapped line with more than 512 wraps on a native side has its own
+A soft-wrapped line with more than 1,024 wraps on a native side has its own
 `RowWindow` inside the logical row. It follows the scroll with ten extra
 wraps at either end, keeping the full height and the wrap boundaries. It
 cuts the styled spans only for wraps entering the window.

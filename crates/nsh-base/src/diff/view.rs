@@ -35,7 +35,7 @@ pub(crate) const DELETED: AdaptiveColor = AdaptiveColor::rgb(0xdc2626, 0xf87171)
 const BAR: f32 = 3.0;
 /// On medium lines replacing wraps while scrolling can cost more
 /// than mounting the line once.
-const FULL_WRAPS: usize = 512;
+const FULL_WRAPS: usize = 1024;
 /// The room around a gutter's numbers and before a line's text.
 pub(crate) const PAD: f32 = 8.0;
 
