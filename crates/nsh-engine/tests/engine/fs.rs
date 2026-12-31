@@ -522,6 +522,11 @@ import fs from "fs/promises";
   await fs.writeFile("beside", new Uint8Array(64 * 1024 * 1024));
   await streamed;
   await fs.writeFile("body", new Response("from a response").body);
+  // Bytes are written whole, whatever they were given to iterate with.
+  const bytes = Object.defineProperty(new Uint8Array([104, 105]), Symbol.asyncIterator, {
+    get() { throw new Error("looked up"); },
+  });
+  await fs.writeFile("bytes", bytes);
   await fs.writeFile("empty", "old");
   await fs.writeFile("empty", (async function* () {})());
   report("ok");
@@ -540,6 +545,7 @@ import fs from "fs/promises";
     }
     assert_eq!(&large[5 * size..], "end é".as_bytes());
     assert_eq!(std::fs::read(app.join("body")).unwrap(), b"from a response");
+    assert_eq!(std::fs::read(app.join("bytes")).unwrap(), b"hi");
     assert_eq!(std::fs::read(app.join("empty")).unwrap(), b"");
     let _ = std::fs::remove_dir_all(root);
 }

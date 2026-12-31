@@ -317,6 +317,12 @@ impl JsValue for WriteData {
     }
 
     fn from_js(value: JsIn<'_>) -> Result<Self, PropError> {
+        // Bytes are bytes even with a `Symbol.asyncIterator` of their own, as
+        // in Node: it is only looked up on what is neither text nor bytes.
+        let not_whole = match FileData::from_js(value) {
+            Ok(data) => return Ok(WriteData::Whole(data)),
+            Err(e) => e,
+        };
         if value.kind() == JsKind::Object
             && let Some(pull) = value.host().chunk_puller(value.raw())?
         {
@@ -325,7 +331,7 @@ impl JsValue for WriteData {
                 return Ok(WriteData::Chunks(Chunks(Callback::from_handle(handle))));
             }
         }
-        FileData::from_js(value).map(WriteData::Whole)
+        Err(not_whole)
     }
 
     fn to_js<'a>(&self, host: &'a dyn JsHost) -> Result<JsOwned<'a>, PropError> {
