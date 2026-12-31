@@ -31,7 +31,8 @@ use nsh_platform_macos::{
 
 /// What the page does next: 1 focuses the stop, 2 the field, 3 blurs the
 /// stop, 4 dismisses the keyboard, 5 widens the stop, 6 disables the stop,
-/// 7 the field.
+/// 7 disables the field, 8 makes the field readonly and changes its
+/// alignment, 9 restores it.
 static ACTION: AtomicU8 = AtomicU8::new(0);
 /// Focus and blur events, in order, as `focus field` / `blur stop`.
 static EVENTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -51,6 +52,7 @@ fn Page() -> impl IntoElement {
     let wide = signal(false);
     let disabled = signal(false);
     let field_disabled = signal(false);
+    let field_readonly = signal(false);
     let (stop, field) = (element_ref(), element_ref());
     set_interval(Duration::from_millis(5), move || {
         match ACTION.swap(0, Ordering::SeqCst) {
@@ -61,6 +63,8 @@ fn Page() -> impl IntoElement {
             5 => wide.set(true),
             6 => disabled.set(true),
             7 => field_disabled.set(true),
+            8 => field_readonly.set(true),
+            9 => field_readonly.set(false),
             _ => {}
         }
     });
@@ -86,6 +90,8 @@ fn Page() -> impl IntoElement {
                 .element_ref(&field)
                 .test_id("field")
                 .disabled(move || field_disabled.get())
+                .readonly(move || field_readonly.get())
+                .style_when(move || field_readonly.get(), |s| s.text_center())
                 .w(px(240.0))
                 .h(px(32.0))
                 .p(px(6.0))
@@ -347,6 +353,25 @@ pub(super) fn run() {
         "disabling the stop did not return focus to the root",
         || window.firstResponder().as_deref() == Some(&*root_responder),
     );
+    // Restyling a focused field as it becomes readonly (for example, changing
+    // alignment or font) ends editing without restarting it; firstResponder
+    // must return to the root, not stay on NSWindow.
+    act(&app, 2);
+    until(&app, "the field took no focus", || {
+        focused_in(&window, &field)
+    });
+    act(&app, 8);
+    until(&app, "the readonly field heard no blur", || {
+        events().last().is_some_and(|e| e == "blur field")
+    });
+    assert_eq!(
+        window.firstResponder().as_deref(),
+        Some(&*root_responder),
+        "restyling a focused readonly field left firstResponder on {:?} instead of root",
+        window.firstResponder()
+    );
+    act(&app, 9);
+
     act(&app, 2);
     until(&app, "the field took no focus", || {
         focused_in(&window, &field)
