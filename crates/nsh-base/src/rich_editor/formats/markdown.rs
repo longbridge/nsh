@@ -1696,7 +1696,7 @@ impl Writer<'_> {
                     return None;
                 }
                 let text = self.inline(paragraph.content(), None);
-                if text.contains('\n') {
+                if text.contains(['\r', '\n']) {
                     return None;
                 }
                 if i == 0 {
@@ -1794,20 +1794,23 @@ impl Writer<'_> {
 
     /// A textblock's inline content with its marks.
     fn inline(&self, block: &Fragment, heading_level: Option<u64>) -> String {
-        if block.child_count() == 0 {
+        let Some(last) = block.last_child() else {
             return String::new();
-        }
+        };
         let n = self.names;
         let mut out = String::new();
-        // A single run can reuse its escaped string. For several runs,
-        // allow for the two references a final CRLF can need.
-        if block.child_count() > 1
-            && block
-                .last_child()
-                .and_then(Node::text)
-                .is_some_and(|s| matches!(s.as_bytes().last(), Some(b'\r' | b'\n')))
+        let break_len = if heading_level.is_none()
+            && let Some(text) = last.text()
         {
-            out.reserve(block.size() + 2 * (LINE_FEED_REFERENCE.len() - 1));
+            text.len() - trim_end_line_break(text, 0, text.len())
+        } else {
+            0
+        };
+        // A single run can reuse its escaped string. For several runs,
+        // allow for the final references and paired bold or strike delimiters.
+        if break_len != 0 && block.child_count() > 1 {
+            let delimiters = 4 * (block.child_count() - 1);
+            out.reserve(block.size() + break_len * (LINE_FEED_REFERENCE.len() - 1) + delimiters);
         }
         let mut open: Vec<Mark> = Vec::new();
         let mut marks = Vec::new();
@@ -1901,15 +1904,13 @@ impl Writer<'_> {
                     code_span(text)
                 } else {
                     let next = block.children().get(i + 1);
-                    let final_break = next.is_none()
-                        && !referenced
-                        && matches!(text.as_bytes().last(), Some(b'\r' | b'\n'));
+                    let final_break = break_len != 0 && next.is_none() && link.is_none();
                     // A break on its own follows spaces moved outside
                     // the previous run when we closed its marks.
                     if final_break
                         && i > 0
                         && (marks.is_empty() || leading_break)
-                        && matches!(text, "\r" | "\n" | "\r\n")
+                        && text.len() == break_len
                     {
                         escape_trailing_space(&mut out);
                         write_soft_break(&mut out, text, true);
@@ -1999,10 +2000,15 @@ impl Writer<'_> {
                     if final_break && marks.is_empty() {
                         // A literal final break would end the paragraph.
                         // Reserve its references before escaping the text.
-                        let (body, br) = text.split_at(trim_end_line_break(text, 0, text.len()));
-                        let extra = br.len() * LINE_FEED_REFERENCE.len();
+                        let (body, br) = text.split_at(text.len() - break_len);
+                        let (body, space) = match body.chars().next_back().and_then(space_reference)
+                        {
+                            Some(space) => (&body[..body.len() - 1], space),
+                            None => (body, ""),
+                        };
+                        let extra = break_len * LINE_FEED_REFERENCE.len() + space.len();
                         let mut content = escape(body, line_start, false, 0, false, extra);
-                        escape_trailing_space(&mut content);
+                        content.push_str(space);
                         write_soft_break(&mut content, br, true);
                         // Earlier marks and escapes can exceed the estimate.
                         // The last run needs no room for further growth.
@@ -2100,6 +2106,10 @@ impl Writer<'_> {
                 }
             }
             line_start = matches!(out.as_bytes().last(), Some(b'\r' | b'\n'));
+        }
+        // With no marks left, only a trailing space or tab needs work.
+        if open.is_empty() && !matches!(out.as_bytes().last(), Some(b' ' | b'\t')) {
+            return out;
         }
         let trailing_space = self.close_marks(&mut out, &open, None);
         // Keep the reference outside the marks. Leave blank paragraphs alone.
@@ -3974,6 +3984,8 @@ mod tests {
     fn paragraphs_keep_a_final_soft_break() {
         for md in [
             "Plan&#10;",
+            "ok&#32;&#10;",
+            "ok&#9;&#13;&#10;",
             "&#32;&#10;",
             "&#32;&#32;&#13;",
             "&#9;&#13;&#10;",
@@ -4479,6 +4491,27 @@ mod tests {
         // Rows short of cells are filled.
         let doc = f.parse(&schema, "| a | b |\n| - | - |\n| c |\n").unwrap();
         assert_eq!(doc.child(0).child(1).child_count(), 2);
+    }
+
+    #[test]
+    fn a_carriage_return_in_a_cell_does_not_split_the_table() {
+        use crate::rich_editor::tables::test_util::{doc, schema, table, td, th, tr};
+        let f = MarkdownFormat::default();
+        for (text, escaped) in [("a\rb\n", "a&#13;b&#10;"), ("a\rb", "a&#13;b")] {
+            let source = doc(vec![table(vec![
+                tr(vec![th(text), th("H")]),
+                tr(vec![td("c"), td("d")]),
+            ])]);
+            let md = f.serialize(&source).unwrap();
+            assert!(md.starts_with("<table") && md.contains(escaped), "{md:?}");
+            let back = f.parse(&schema(), &md).unwrap();
+            assert_eq!(back.child_count(), 1, "{md:?}");
+            let table = back.child(0);
+            assert_eq!(table.ty().name(), "table");
+            assert_eq!(table.child_count(), 2);
+            assert_eq!(table.child(0).child(1).text_content(), "H");
+            assert_eq!(table.child(1).child(0).text_content(), "c");
+        }
     }
 
     #[test]
