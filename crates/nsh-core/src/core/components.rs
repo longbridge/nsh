@@ -944,6 +944,15 @@ impl Instance {
             .collect()
     }
 
+    /// The JS children of this one, `host`'s, changed: published at the next
+    /// flush, which goes by `dirty`.
+    fn js_children_changed(&mut self, host: NodeId, dirty: &mut Vec<NodeId>) {
+        if self.js_kids.is_some() && !self.js_kids_dirty {
+            self.js_kids_dirty = true;
+            dirty.push(host);
+        }
+    }
+
     /// Node `child` left its JS children; returns whether it was present.
     fn forget_js_child(&mut self, child: NodeId) -> bool {
         let removed = self.js_children.remove(child);
@@ -3264,6 +3273,7 @@ impl<M: TextEngine> Core<M> {
                     inst.js_texts.remove(&child);
                 }
                 let place = inst.children_at;
+                inst.js_children_changed(parent, &mut self.components.js_kids_dirty);
                 // Back in the host it left: its element there stays its own,
                 // and takes it again before the views render.
                 if !self.components.left_each.is_empty() {
@@ -3283,7 +3293,6 @@ impl<M: TextEngine> Core<M> {
                         }
                     }
                 }
-                self.mark_js_children_changed(parent);
                 if was_empty || matches!(place, Placement::Each { .. }) {
                     self.components.mark(parent);
                 }
@@ -3320,13 +3329,13 @@ impl<M: TextEngine> Core<M> {
                 let empty = inst.js_children.is_empty();
                 let mut left = None;
                 if removed {
+                    inst.js_children_changed(parent, &mut self.components.js_kids_dirty);
                     if matches!(place, Placement::Each { .. }) {
                         let was_in = self
                             .key(child)
                             .map_or(NO_KEY, |key| self.nodes[key as usize].parent);
                         left = Some(self.note_left(child, parent, was_in));
                     }
-                    self.mark_js_children_changed(parent);
                     if empty || matches!(place, Placement::Each { .. }) {
                         self.components.mark(parent);
                     }
@@ -3900,12 +3909,8 @@ impl<M: TextEngine> Core<M> {
     /// Queues `host` to publish its `js_kids` signal once before the next view
     /// drain, coalescing bursts of inserts or removals in one turn.
     fn mark_js_children_changed(&mut self, host: NodeId) {
-        if let Some(inst) = self.components.instances.get_mut(&host)
-            && inst.js_kids.is_some()
-            && !inst.js_kids_dirty
-        {
-            inst.js_kids_dirty = true;
-            self.components.js_kids_dirty.push(host);
+        if let Some(inst) = self.components.instances.get_mut(&host) {
+            inst.js_children_changed(host, &mut self.components.js_kids_dirty);
         }
     }
 
@@ -4309,7 +4314,9 @@ impl<M: TextEngine> Core<M> {
     #[inline(never)]
     pub(super) fn forget_left(&mut self, id: NodeId) {
         self.components.left_each.remove(&id);
-        if let Some(too) = &mut self.left_too {
+        if self.components.left_each.is_empty() {
+            self.forget_all_left();
+        } else if let Some(too) = &mut self.left_too {
             too.remove(&id);
         }
     }
@@ -7085,7 +7092,7 @@ impl<M: TextEngine> Core<M> {
             match e.part {
                 Part::Filled(name) => self.passed_nodes(state.host, name, out, nodes),
                 Part::Region(inner) => self.fill_region_nodes(inner, out, nodes),
-                _ => nodes.extend(self.placed(e)),
+                _ => self.add_placed(std::slice::from_ref(e), nodes),
             }
         }
     }
@@ -8812,7 +8819,8 @@ impl<M: TextEngine> Core<M> {
             // Its content is this view's, released below: deleting it
             // detaches it.
             Part::Component(_) => {
-                let content: Vec<NodeId> = e.children.iter().flat_map(|c| self.placed(c)).collect();
+                let mut content = Vec::with_capacity(e.children.len());
+                self.add_placed(&e.children, &mut content);
                 self.release_component(e.id, &content, deleted || !self.is_alias(e.id));
             }
             // Its nodes are the region's.

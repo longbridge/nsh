@@ -1223,3 +1223,22 @@ fn stays_in_the_third<Second: Component>(shown: bool) {
         );
     }
 }
+
+#[test]
+fn a_child_released_as_it_leaves_leaves_no_work_for_later_commits() {
+    let mut c = mount_js::<WrapsEach>(&[4, 6]);
+    apply(
+        &mut c,
+        vec![
+            Op::Remove {
+                parent: 2,
+                child: 4,
+            },
+            Op::Release { id: 4 },
+        ],
+    );
+    assert!(!c.components.child_away);
+    let _ = c.commit();
+    assert!(within(&c, 2).contains(&"kid-6".into()));
+    assert!(!within(&c, 2).contains(&"kid-4".into()));
+}

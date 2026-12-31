@@ -550,21 +550,42 @@ impl<M: TextEngine> Core<M> {
 
     /// The nodes of region `region` now, in order.
     pub(super) fn region_nodes(&self, region: u32) -> Vec<NodeId> {
-        self.components
-            .regions
-            .get(&region)
-            .map(|state| state.children.iter().flat_map(|e| self.placed(e)).collect())
-            .unwrap_or_default()
+        let mut nodes = Vec::new();
+        self.add_region_nodes(region, &mut nodes);
+        nodes
+    }
+
+    fn add_region_nodes(&self, region: u32, nodes: &mut Vec<NodeId>) {
+        if let Some(state) = self.components.regions.get(&region) {
+            nodes.reserve(state.children.len());
+            self.add_placed(&state.children, nodes);
+        }
     }
 
     /// The nodes an expanded element puts in its parent (a region its own).
     pub(super) fn placed(&self, e: &Expanded) -> Vec<NodeId> {
         match e.part {
             Part::Region(region) => self.region_nodes(region),
-            Part::Fill(_) => e.children.iter().flat_map(|c| self.placed(c)).collect(),
+            Part::Fill(_) => {
+                let mut nodes = Vec::new();
+                self.add_placed(&e.children, &mut nodes);
+                nodes
+            }
             // Shown by a nested component's root, not put in a parent.
             Part::Filled(_) | Part::Tooltip => Vec::new(),
             _ => vec![e.id],
+        }
+    }
+
+    /// Adds what `elements` put in their parent ([`Self::placed`]) to `nodes`.
+    pub(super) fn add_placed(&self, elements: &[Expanded], nodes: &mut Vec<NodeId>) {
+        for e in elements {
+            match e.part {
+                Part::Region(region) => self.add_region_nodes(region, nodes),
+                Part::Fill(_) => self.add_placed(&e.children, nodes),
+                Part::Filled(_) | Part::Tooltip => {}
+                _ => nodes.push(e.id),
+            }
         }
     }
 
@@ -1080,7 +1101,9 @@ impl<M: TextEngine> Core<M> {
                         nodes.extend(self.fill_nodes_here(fill, None));
                     }
                 }
-                Part::Region(_) | Part::Fill(_) => nodes.extend(self.placed(e)),
+                Part::Region(_) | Part::Fill(_) => {
+                    self.add_placed(std::slice::from_ref(e), &mut nodes)
+                }
                 // (As `placed` has it, without a list of its own for each.)
                 _ => nodes.push(e.id),
             }
@@ -1341,7 +1364,9 @@ impl<M: TextEngine> Core<M> {
                             nodes.extend(self.fill_nodes_here(fill, None));
                         }
                     }
-                    Part::Region(_) | Part::Fill(_) => nodes.extend(self.placed(e)),
+                    Part::Region(_) | Part::Fill(_) => {
+                        self.add_placed(std::slice::from_ref(e), &mut nodes)
+                    }
                     Part::Tooltip => {}
                     _ => nodes.push(e.id),
                 }
@@ -1482,7 +1507,11 @@ impl<M: TextEngine> Core<M> {
         }
         let mut back = std::mem::take(&mut self.components.back_each);
         while let Some(&(host, _)) = back.first() {
-            let (of_host, others) = back.into_iter().partition(|&(h, _)| h == host);
+            let (of_host, others) = if back.iter().all(|&(h, _)| h == host) {
+                (back, Vec::new())
+            } else {
+                back.into_iter().partition(|&(h, _)| h == host)
+            };
             back = others;
             // (One may have left again since: a nested component it was
             // passed on to still has it until that region runs.)
@@ -1636,7 +1665,8 @@ impl<M: TextEngine> Core<M> {
     /// Adds [`Self::children_here`] to `nodes`.
     fn add_children_here(&self, host: NodeId, inst: &Instance, nodes: &mut Vec<NodeId>) {
         if self.components.child_away {
-            nodes.extend(self.children_here(host, inst));
+            let children = inst.js_children.iter().copied();
+            nodes.extend(children.filter(|&id| !self.left_view(id, host)));
         } else {
             inst.js_children.extend_into(nodes);
         }
@@ -1704,6 +1734,10 @@ impl<M: TextEngine> Core<M> {
         let left = &self.components.left_each;
         if left.is_empty() {
             return false;
+        }
+        // (All are back: asked of every child, so the node first.)
+        if !self.components.child_away {
+            return self.is_detached(id) && left.contains_key(&id);
         }
         // (One that joined another component is as new there, though out of
         // the tree until its region puts it in.)
