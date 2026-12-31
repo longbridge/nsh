@@ -8,17 +8,22 @@
 //! its parent's key state, as AppKit's own popover windows do: the window
 //! keeps `_hasKeyAppearance` while the keyboard is in its panel.
 //!
-//! The blur gave the key back to the window, and a panel that is not key
-//! draws its glass (`NSGlassEffectView`) as an inactive window's: a flat
+//! The blur gave the key back to the window, and a panel that was not key
+//! drew its glass (`NSGlassEffectView`) as an inactive window's: a flat
 //! grey card between two items (#6943). A view of the overlay that lets
 //! the focus go leaves it to the panel itself, which stays key and hands
 //! its keys to the root view (Tab is checked).
 //!
+//! An overlay opens without the keyboard, so the panel of a menu just opened
+//! is not key, and its glass was that flat grey card until the pointer
+//! focused an item. The panel looks active while its window is the
+//! key or the main one (`_hasActiveAppearance`), and takes no focus for it.
+//!
 //! A process started from a terminal may never be the active app
 //! (activation is cooperative); no window has the key appearance then, so
-//! the window's appearance is checked only while the app is active (the
-//! check says so when it is not). The panel's answer to AppKit is checked
-//! either way.
+//! how the window and the panel look is checked only while the app is
+//! active (the check says so when it is not). That the panel shares its
+//! window's key state is checked either way.
 
 use std::{
     sync::atomic::{AtomicU8, Ordering},
@@ -179,21 +184,21 @@ fn has_key_appearance(window: &NSWindow) -> bool {
     unsafe { msg_send![window, _hasKeyAppearance] }
 }
 
-pub(super) fn run() {
-    let mtm = MainThreadMarker::new().expect("the checks run on the main thread");
-    let app = NSApplication::sharedApplication(mtm);
-    // A bare test binary is no regular app until told so, and never
-    // becomes the active app.
-    app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
-    app.finishLaunching();
+/// AppKit's own answer to whether what `window` holds draws as in the
+/// active window, which `NSGlassEffectView` asks:
+/// `-[NSWindow _hasActiveAppearance]`. Private, read by this check only.
+fn has_active_appearance(window: &NSWindow) -> bool {
+    // SAFETY: a BOOL getter every NSWindow answers since macOS 10.6.
+    unsafe { msg_send![window, _hasActiveAppearance] }
+}
+
+/// A titled window of `size` at `origin`.
+fn make_window(mtm: MainThreadMarker, origin: NSPoint, size: NSSize) -> Retained<NSWindow> {
     // SAFETY: The window is created on the process main thread.
     let window = unsafe {
         NSWindow::initWithContentRect_styleMask_backing_defer(
             NSWindow::alloc(mtm),
-            NSRect::new(
-                NSPoint::new(240.0, 240.0),
-                NSSize::new(VIEWPORT.0, VIEWPORT.1),
-            ),
+            NSRect::new(origin, size),
             NSWindowStyleMask::Titled
                 | NSWindowStyleMask::Closable
                 | NSWindowStyleMask::Miniaturizable,
@@ -201,8 +206,23 @@ pub(super) fn run() {
             false,
         )
     };
-    // SAFETY: This scope retains the window until after it closes.
+    // SAFETY: The caller retains the window until after it closes.
     unsafe { window.setReleasedWhenClosed(false) };
+    window
+}
+
+pub(super) fn run() {
+    let mtm = MainThreadMarker::new().expect("the checks run on the main thread");
+    let app = NSApplication::sharedApplication(mtm);
+    // A bare test binary is no regular app until told so, and never
+    // becomes the active app.
+    app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
+    app.finishLaunching();
+    let window = make_window(
+        mtm,
+        NSPoint::new(240.0, 240.0),
+        NSSize::new(VIEWPORT.0, VIEWPORT.1),
+    );
     window.setTitle(&NSString::from_str("NSH popup key appearance"));
     let options = platform::AppOptions {
         size: (VIEWPORT.0 as i32, VIEWPORT.1 as i32),
@@ -239,9 +259,19 @@ pub(super) fn run() {
     }
 
     let mut failures = Vec::new();
+    // Just opened: the window keeps the keyboard, and the panel looks
+    // active with it.
+    if !window.isKeyWindow() || panel.isKeyWindow() {
+        failures.push("just opened: the popover took the keyboard from its window".into());
+    }
+    if !has_active_appearance(&panel) {
+        failures.push(
+            "just opened: the panel does not look active as its window does (its glass is grey)"
+                .into(),
+        );
+    }
     // As the pointer crosses the items: each takes the focus, and leaving
-    // one gives it back. The panel stays the key window throughout: its
-    // glass draws as an inactive window's while it is not (#6943).
+    // one gives it back. The panel stays the key window throughout (#6943).
     for step in [1, 2, 3, 1, 3] {
         FOCUS.store(step, Ordering::SeqCst);
         let case = match step {
@@ -303,10 +333,25 @@ pub(super) fn run() {
         failures.push("Tab after a blur: the trigger did not take the focus".into());
     }
 
+    // The keyboard is the window's again (Tab): the panel looks active until
+    // another window is the one being used, and not after. Asked at once:
+    // the popover closes for the other window in the next turn.
+    let other = make_window(mtm, NSPoint::new(700.0, 240.0), NSSize::new(120.0, 80.0));
+    if panel.isKeyWindow() || !has_active_appearance(&panel) {
+        failures.push("focus back in the window: the panel does not look active".into());
+    }
+    other.makeKeyAndOrderFront(None);
+    if !other.isKeyWindow() || !other.isMainWindow() {
+        failures.push("the other window did not become the key and main window".into());
+    } else if has_active_appearance(&panel) {
+        failures.push("another window in use: the panel still looks active".into());
+    }
+
+    other.close();
     surface.stop();
     window.close();
     assert!(failures.is_empty(), "{}", failures.join("\n"));
     println!(
-        "popup_key_appearance: the window keeps its key appearance while its overlay's panel has the keyboard"
+        "popup_key_appearance: the window keeps its key appearance while its overlay's panel has the keyboard, and the panel looks active without it"
     );
 }

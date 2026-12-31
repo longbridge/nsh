@@ -58,6 +58,51 @@ pub(crate) fn clear_thread_cache() {
     let _ = PLACEHOLDER_FORMAT.try_with(|format| format.borrow_mut().take());
 }
 
+/// Whether `call` runs without a panic on a thread that is ending, once the
+/// thread's value `table` is gone.
+#[cfg(all(test, feature = "webview"))]
+fn runs_after_thread_value<T: 'static>(
+    table: &'static std::thread::LocalKey<T>,
+    call: fn(),
+) -> bool {
+    use std::{
+        cell::RefCell,
+        sync::mpsc::{Sender, channel},
+    };
+
+    struct AtExit(Box<dyn Fn() -> bool>, fn(), Sender<bool>);
+    impl Drop for AtExit {
+        fn drop(&mut self) {
+            if (self.0)() {
+                // Caught here: a panic while a thread's values are dropped
+                // ends the process.
+                let _ = self.2.send(std::panic::catch_unwind(self.1).is_ok());
+            }
+        }
+    }
+    // Made before and after the value: one of them goes after it, whatever
+    // the order.
+    thread_local! {
+        static BEFORE: RefCell<Option<AtExit>> = const { RefCell::new(None) };
+        static AFTER: RefCell<Option<AtExit>> = const { RefCell::new(None) };
+    }
+
+    let (send, ran) = channel();
+    std::thread::spawn(move || {
+        let at_exit = || {
+            let gone = Box::new(move || table.try_with(|_| ()).is_err());
+            Some(AtExit(gone, call, send.clone()))
+        };
+        BEFORE.set(at_exit());
+        table.with(|_| ());
+        AFTER.set(at_exit());
+    })
+    .join()
+    .unwrap();
+    let ran: Vec<bool> = ran.iter().collect();
+    !ran.is_empty() && ran.iter().all(|ok| *ok)
+}
+
 #[cfg(test)]
 pub(crate) fn is_cached() -> bool {
     PLACEHOLDER_FORMAT.with_borrow(Option::is_some)
