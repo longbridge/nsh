@@ -335,7 +335,8 @@ impl ChildProcess {
     }
 
     /// Queues UTF-8 for stdin (`stdin: "pipe"`); at most 1 MiB may wait
-    /// (`ERR_NSH_QUOTA_EXCEEDED` past it; `EPIPE` once the child is gone).
+    /// (`ERR_NSH_QUOTA_EXCEEDED` past it; `EPIPE` once the child is gone,
+    /// is being ended or has closed its stdin).
     pub(crate) fn write(&self, text: String) -> Result<(), JsError> {
         if !self.child.stdin_open.get() {
             return Err(JsError::Type(
@@ -456,6 +457,10 @@ mod native {
     const ABANDON: Duration = Duration::from_secs(2);
     /// stdin queued for one child.
     const MAX_STDIN: usize = 1024 * 1024;
+    /// Set in a child's `queued_input` once its writer has ended: nothing
+    /// takes from the queue any more. Far above [`MAX_STDIN`], so a write
+    /// meets it in the check for that limit.
+    const STDIN_CLOSED: usize = 1 << (usize::BITS - 1);
     /// Host variables every child gets; others only when
     /// `capabilities.process.env` grants them. Names match regardless of
     /// case; `LC_*` are included too. The Windows names are system folders
@@ -550,6 +555,7 @@ mod native {
     /// What the object and its task use to reach the child.
     pub(super) struct Control {
         input: mpsc::Sender<Input>,
+        /// The bytes waiting for the writer, and [`STDIN_CLOSED`].
         queued_input: Arc<AtomicUsize>,
     }
 
@@ -1079,8 +1085,13 @@ mod native {
     pub(super) fn write(child: &Child, text: String) -> Result<(), JsError> {
         let control = &child.control;
         let len = text.len();
-        if control.queued_input.fetch_add(len, Ordering::AcqRel) + len > MAX_STDIN {
+        let closed = || JsError::Error("process input is closed".into()).with_code("EPIPE");
+        let queued = control.queued_input.fetch_add(len, Ordering::AcqRel);
+        if queued + len > MAX_STDIN {
             control.queued_input.fetch_sub(len, Ordering::AcqRel);
+            if queued & STDIN_CLOSED != 0 {
+                return Err(closed());
+            }
             return Err(
                 JsError::Error("stdin queue exceeded 1 MB".into()).with_code(codes::QUOTA_EXCEEDED)
             );
@@ -1088,7 +1099,10 @@ mod native {
         control
             .input
             .send(Input::Write(text.into_bytes()))
-            .map_err(|_| JsError::Error("process input is closed".into()).with_code("EPIPE"))
+            .map_err(|_| {
+                control.queued_input.fetch_sub(len, Ordering::AcqRel);
+                closed()
+            })
     }
 
     /// Output past what the runtime holds, as Node's `maxBuffer`.
@@ -1284,7 +1298,7 @@ mod native {
     fn write_pipe(
         mut pipe: impl Write + Pipe,
         input: mpsc::Receiver<Input>,
-        queued: Arc<AtomicUsize>,
+        queued: &AtomicUsize,
         stop: Arc<AtomicBool>,
     ) {
         if prepare_pipe(&pipe).is_err() {
@@ -1672,7 +1686,10 @@ mod native {
         let io_stop = Arc::new(AtomicBool::new(false));
         let (writer_tx, writer_rx) = mpsc::channel();
         let writer_stop = io_stop.clone();
-        let writer = thread::spawn(move || write_pipe(stdin, writer_rx, queued_input, writer_stop));
+        let writer = thread::spawn(move || {
+            write_pipe(stdin, writer_rx, &queued_input, writer_stop);
+            queued_input.fetch_or(STDIN_CLOSED, Ordering::AcqRel);
+        });
         let (out_mail, err_mail) = (mailbox.clone(), mailbox.clone());
         let (out_stop, err_stop) = (io_stop.clone(), io_stop.clone());
         let out = thread::spawn(move || read_pipe(stdout, out_mail, false, out_stop));
