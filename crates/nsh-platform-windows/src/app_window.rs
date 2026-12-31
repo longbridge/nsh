@@ -1888,6 +1888,15 @@ pub(crate) fn primary(surface: &Surface) -> Option<(Size<Points>, f32)> {
         .find_map(|w| w.reported.get().map(|size| (size, w.scale.get())))
 }
 
+/// The native window of [`primary`].
+pub(crate) fn primary_hwnd(surface: &Surface) -> Option<HWND> {
+    surface
+        .windows
+        .borrow()
+        .iter()
+        .find_map(|w| w.reported.get().map(|_| w.hwnd))
+}
+
 /// Closes every window of the app's own (the app stopped).
 pub(crate) fn close_all(surface: &Surface) {
     let windows = std::mem::take(&mut *surface.windows.borrow_mut());

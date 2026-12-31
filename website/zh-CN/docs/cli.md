@@ -321,11 +321,15 @@ nsh package my-app --target miniprogram --out dist
 
 ## nsh upgrade
 
-把已安装的 `nsh` 更新到所在渠道的最新构建；指定渠道即切换（与 `rustup update nightly` 一致）（[安装](./installation.md#更新)）。
+把已安装的 `nsh` 更新到所在渠道的最新构建；`--stable` 或 `--nightly` 切换渠道（[安装](./installation.md#更新)）。
 
 ```sh
-nsh upgrade [stable|nightly]
+nsh upgrade             # 当前渠道的最新构建
+nsh upgrade --stable    # 最新正式版
+nsh upgrade --nightly   # 最新 nightly 构建
 ```
+
+两个渠道各自保留一份安装（包括组件），切换回来时只下载更新的内容。`nsh upgrade stable` 和 `nsh upgrade nightly` 效果相同。
 
 发布服务器或代理停止响应时，命令会报告超时。
 
@@ -347,7 +351,7 @@ nsh add nsh-extra --features camera                  # 开启 crate 的 Cargo fe
 
 `--features` 开启 Rust nshm 的 Cargo feature，即应用用到的模块，已列出的会保留（在 `camera` 之后 `nsh add nsh-extra --features push` 仍保留 `camera`）；crate 未定义的名字会让 `nsh add` 停止。要关闭某个 feature，从 `nsh.json` 和应用 crate 的 `Cargo.toml` 依赖中删掉它。crate 在 `[package.metadata.nsh]` 中为开启的 feature 声明的内容会进入打包结果，除 entitlements 外也进入开发宿主（[打包的应用需要什么](./nshm.md#打包的应用需要什么)）。
 
-版本是语义化版本要求，含义与 Cargo 相同：`1.2` 和 `^1.2` 接受 1.2.0 起的任何 1.x，`~1.2`、`=1.2.3`、`>=1.2, <2` 和 `*` 与 `Cargo.toml` 中一样（在 shell 里要加引号：`nsh add "acme-gauge@>=1.2, <2"`）。Git 上的 nshm 以标签（`v1.4.0` 或 `1.4.0`）为版本。`nsh.json` 写可以接受什么，`nsh.lock` 记录解析出了什么：只要锁定的版本仍满足要求，所有命令都用它构建，不访问网络；要求改变时重新解析。整个应用中每个包只解析出一个版本，即所有要求都接受的最新版本；没有满足的版本时，错误会指出谁要求了什么。nshm 适用的 NSH 版本是它 `nsh.json` 中的 `"nsh"` 要求，Rust nshm 还有它的 `nsh-core` 要求，二者都会与当前运行的 `nsh` 比对。
+版本是语义化版本要求，含义与 Cargo 相同：`1.2` 和 `^1.2` 接受 1.2.0 起的任何 1.x，`~1.2`、`=1.2.3`、`>=1.2, <2` 和 `*` 与 `Cargo.toml` 中一样（在 shell 里要加引号：`nsh add "acme-gauge@>=1.2, <2"`）。Git 上的 nshm 以标签（`v1.4.0` 或 `1.4.0`）为版本。`nsh.json` 写可以接受什么，`nsh.lock` 记录解析出了什么：只要锁定的版本仍满足要求，所有命令都用它构建，不访问网络；要求改变时重新解析。整个应用中每个包只解析出一个版本，即所有要求都接受的最新版本；没有满足的版本时，错误会指出谁要求了什么。nshm 适用的 NSH 版本是它 `nsh.json` 中的 `"nsh"` 要求，Rust nshm 还有它的 `nsh-core` 要求。为较早的 NSH 写的，直接用当前 `nsh` 构建；需要更新的 NSH 的会停下，并提示运行 `nsh upgrade`。只写在应用 crate 的 `Cargo.toml` 里、来自 crates.io 或 Git 的 nshm 必须接受当前 `nsh`：把它以相同版本也列入 `nsh.json`（`nsh add`），或换用适配当前 NSH 的版本。
 
 nshm 的构建脚本和过程宏会在应用构建时执行，它的代码以应用的权限运行：请像审查应用自己的代码一样审查它的源码和 `nsh.lock` 的变更。
 

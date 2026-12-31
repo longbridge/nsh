@@ -9,6 +9,8 @@ use nsh_core::{
     picker::{PickedFile, mime_for_file},
 };
 
+#[cfg(target_os = "android")]
+use super::android_video as platform;
 #[cfg(target_os = "ios")]
 use super::ios_video as platform;
 use super::{PhotosError, backend};
@@ -22,7 +24,8 @@ pub struct PickedVideo {
     /// [`data`](PickedFile::data) is a file mapped into memory: it goes
     /// with its last holder.
     pub file: PickedFile,
-    /// How long it plays.
+    /// How long it plays; zero when the file does not say (some recordings
+    /// Android has).
     pub duration: Duration,
 }
 
@@ -40,11 +43,11 @@ impl JsValue for PickedVideo {
             format!(
                 "/** A video the user picked (`Photos.pickVideo`). */\n\
                  export interface PickedVideo {{\n\
-                 \x20 /** The video's file: its name, type (`video/quicktime`), size in bytes and bytes, which stay on disk. */\n\
+                 \x20 /** The video's file: its name, type (`video/quicktime`, `video/mp4`), size in bytes and bytes, which stay on disk. */\n\
                  \x20 file: File;\n\
                  \x20 /** Its size in pixels, as it shows (its orientation applied). */\n\
                  \x20 size: {size};\n\
-                 \x20 /** How long it plays, in seconds. */\n\
+                 \x20 /** How long it plays, in seconds; 0 when the file does not say. */\n\
                  \x20 duration: number;\n\
                  }}"
             )
@@ -69,11 +72,11 @@ impl JsValue for PickedVideo {
 }
 
 /// Shows the system's picker with the videos of the user's library and
-/// resolves with the one the user chose, in a format every device plays
-/// where the system can convert it; `None` when the user cancels. It needs
+/// resolves with the one the user chose, on iOS in a format every device
+/// plays, on Android as it is; `None` when the user cancels. It needs
 /// no access to the library: the app gets only what the user picks. A video
-/// stored only in iCloud is downloaded, and converting a long one takes a
-/// while: the future resolves after the picker has closed. Dropping it then
+/// stored only in the cloud is downloaded, and converting or copying a long
+/// one takes a while: the future resolves after the picker has closed. Dropping it then
 /// cancels the read. Fails with [`UNAVAILABLE`](super::UNAVAILABLE) where
 /// there is no such picker, with `ENOSPC` when the device has no room for the
 /// copy, and otherwise mostly without a code. One picker shows at a time:
@@ -100,7 +103,7 @@ pub async fn pick_video() -> Result<Option<PickedVideo>, PhotosError> {
 }
 
 /// Where NSH shows no picker of videos.
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 mod platform {
     use super::{PhotosError, PickedVideo};
 

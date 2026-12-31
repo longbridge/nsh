@@ -988,3 +988,30 @@ fn the_first_and_last_rows_come_into_view_with_the_lists_padding() {
     )
     .unwrap();
 }
+
+/// Without a search field the keyboard's focus is on the command itself,
+/// which is then the list box with the name: it holds the header too, and
+/// there is no second one inside it (#8659).
+#[test]
+fn without_a_search_field_the_view_with_the_focus_is_the_named_list_box() {
+    for searchable in [false, true] {
+        let mut app = start(HarnessProps {
+            searchable,
+            loading: true,
+            ..props()
+        });
+        see(&mut app, "Header");
+        let screen = app.screen();
+        assert_eq!(screen.count("role:listbox"), Ok(1));
+        let of = |selector: &str| screen.layout(selector).unwrap().unwrap().bounds;
+        let list = of("role:listbox[Commands]");
+        let header = of("text:Header");
+        assert_eq!(
+            list.origin.y <= header.origin.y,
+            !searchable,
+            "searchable: {searchable}"
+        );
+        let state = screen.accessibility_state("role:listbox").unwrap();
+        assert!(state.busy);
+    }
+}

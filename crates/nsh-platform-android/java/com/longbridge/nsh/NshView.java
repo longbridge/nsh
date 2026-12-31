@@ -117,6 +117,7 @@ public class NshView extends FrameLayout {
 
     @Override
     public boolean dispatchTouchEvent(android.view.MotionEvent e) {
+        mounter.landPops(this, e);
         if (mounter.contextClick(this, e)) return true;
         android.view.MotionEvent t = mounter.keyboardTap(e);
         boolean tracking = touches.onTouch(t);
@@ -1778,6 +1779,8 @@ public class NshView extends FrameLayout {
         getViewTreeObserver().removeOnTouchModeChangeListener(keyboardFocus);
         // While the window's observer is still the view's.
         cancelUnfocusedReport();
+        // The keyboard may go while the view is out: back in, it would still wait for it to come.
+        mounter.keyboardMotionEnds(this);
         watchFold(false);
         super.onDetachedFromWindow();
         keys.focusLost();
