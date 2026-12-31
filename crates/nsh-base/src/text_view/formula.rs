@@ -126,7 +126,7 @@ pub(super) fn formula(tex: &str, display: bool) -> Option<AnyElement> {
             warn_no_math();
             return None;
         };
-        return (engine.formula)(tex, display);
+        (engine.formula)(tex, display)
     }
     #[cfg(all(
         feature = "math",
