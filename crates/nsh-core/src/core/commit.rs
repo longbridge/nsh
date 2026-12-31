@@ -407,7 +407,7 @@ impl<M: TextEngine> Core<M> {
             }
             if !self.edge_pinned.is_empty() {
                 self.keep_edge_pins();
-                if rescaled {
+                if rescaled && !self.edge_pinned.is_empty() {
                     self.take_pinned_scrolls(commit_anchors);
                 }
             }
