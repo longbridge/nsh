@@ -1038,7 +1038,7 @@ fn is_source_extension(path: &Path) -> bool {
     )
 }
 
-fn is_asset_extension(path: &Path) -> bool {
+pub(crate) fn is_asset_extension(path: &Path) -> bool {
     // Images, audio, video, and fonts imported by `nsh-bundler`.
     has_extension(
         path,
