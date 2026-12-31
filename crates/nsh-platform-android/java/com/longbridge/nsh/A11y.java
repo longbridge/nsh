@@ -44,6 +44,7 @@ final class A11y extends View.AccessibilityDelegate {
         "navigation", "tree", "tree item", "menu item", "menu item", "dialog", "alert dialog", null,
         "tab panel", "status", null,
     };
+    static final int ROLE_LINK = 2;
     private static final int ROLE_IMAGE = 4;
     private static final int ROLE_ADJUSTABLE = 8;
     private static final int ROLE_HEADER = 9;
@@ -52,6 +53,21 @@ final class A11y extends View.AccessibilityDelegate {
     private static final int ROLE_SPLITTER = 48;
     /** Ids of custom actions (outside the framework's action ids). */
     private static final int CUSTOM_ACTION_BASE = 0x3f000000;
+    /**
+     * API 36's {@code AccessibilityNodeInfo.setFieldRequired(boolean)}, looked up once so the
+     * runtime compiles against {@code android-35/android.jar} while using the native property on
+     * API 36+.
+     */
+    private static final java.lang.reflect.Method SET_FIELD_REQUIRED = lookupSetFieldRequired();
+
+    private static java.lang.reflect.Method lookupSetFieldRequired() {
+        if (Build.VERSION.SDK_INT < 36) return null;
+        try {
+            return AccessibilityNodeInfo.class.getMethod("setFieldRequired", boolean.class);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
 
     final Mounter mounter;
     final int id;
@@ -290,6 +306,13 @@ final class A11y extends View.AccessibilityDelegate {
         if ((state & 2) != 0) info.setSelected(true);
         // ARIA's `aria-invalid`: the content does not pass the app's checks.
         if ((state & (1 << 14)) != 0) info.setContentInvalid(true);
+        // ARIA's `aria-required`: native `setFieldRequired` on API 36+, localized state word below.
+        if ((state & (1 << 15)) != 0 && SET_FIELD_REQUIRED != null) {
+            try {
+                SET_FIELD_REQUIRED.invoke(info, Boolean.TRUE);
+            } catch (Throwable ignored) {
+            }
+        }
         if ((state & 8) != 0) {
             info.setCheckable(true);
             info.setChecked((state & 16) != 0);
@@ -456,8 +479,9 @@ final class A11y extends View.AccessibilityDelegate {
 
     private String stateDescription(String value) {
         // In the language the app's text shows in, as the rest the service reads.
+        int sdk = SET_FIELD_REQUIRED != null ? 36 : Math.min(Build.VERSION.SDK_INT, 35);
         return A11yChanges.stateDescription(state, value, (state & 256) != 0 || role == ROLE_SWITCH,
-                mounter.textLocale);
+                mounter.textLocale, sdk);
     }
 
     /**

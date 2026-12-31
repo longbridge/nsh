@@ -16,6 +16,8 @@ mod access;
 mod app_directory;
 mod cache;
 mod error;
+#[cfg(any(feature = "js-core", feature = "nshs"))]
+mod extension_run;
 #[cfg(not(all(feature = "shader", feature = "link-gates")))]
 #[cfg_attr(not(feature = "shader"), path = "gpu_off.rs")]
 pub mod gpu;
@@ -37,8 +39,16 @@ mod local_storage;
 pub mod logging;
 #[cfg(feature = "net")]
 pub mod net;
+#[cfg(feature = "nshs")]
+mod nshs;
 pub mod perf;
 mod script;
+#[cfg(all(feature = "nshs", feature = "js-core"))]
+mod script_both;
+#[cfg(feature = "nshs")]
+mod script_nshs;
+#[cfg(feature = "nshs")]
+pub use nshs::NshsApp;
 #[cfg(not(all(feature = "shader", feature = "link-gates")))]
 #[cfg_attr(not(feature = "shader"), path = "shader_off.rs")]
 pub mod shader;
@@ -63,7 +73,7 @@ mod shader_surfaces;
 mod storage;
 #[cfg(feature = "js-core")]
 mod symbolicate;
-#[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "packages", not(target_arch = "wasm32")))]
 pub mod updates;
 #[cfg(feature = "shader")]
 mod vulkan_guard;
@@ -91,7 +101,7 @@ use std::{
 pub use app_directory::app_dir_name;
 use crossbeam_channel::{Receiver, Sender};
 pub use host_profile::HOST_PARTS;
-#[cfg(feature = "js-core")]
+#[cfg(feature = "packages")]
 pub use host_profile::host_profile;
 pub use local_storage::local_storage_prefix;
 use nsh_core::{
@@ -121,12 +131,22 @@ pub use nsh_core::{
 pub use nsh_js::BYTECODE_VERSION;
 #[cfg(feature = "js-core")]
 #[doc(hidden)]
-pub use nsh_js::with_inline_root;
-#[cfg(feature = "js-core")]
-#[doc(hidden)]
 pub use nsh_js::{CoverageSink, CoverageSnapshot};
+/// The version of the compiled apps this runtime runs: without QuickJS,
+/// nshs's ([`Bundle::compiled`]).
+#[cfg(all(feature = "nshs", not(feature = "js-core")))]
+pub use nsh_nshs::PACKAGE_VERSION as BYTECODE_VERSION;
+/// The versions of the compiled apps this runtime runs ([`Bundle::compiled`]),
+/// one per VM it has.
+#[cfg(any(feature = "js-core", feature = "nshs"))]
+pub const COMPILED_VERSIONS: &[&str] = &[
+    #[cfg(feature = "js-core")]
+    nsh_js::BYTECODE_VERSION,
+    #[cfg(feature = "nshs")]
+    nsh_nshs::PACKAGE_VERSION,
+];
 /// Signed packages, release-key certificates, revocations and trust stores.
-#[cfg(feature = "js-core")]
+#[cfg(feature = "packages")]
 pub use nsh_package as package;
 use rustc_hash::FxHashMap;
 #[cfg(not(target_arch = "wasm32"))]
@@ -163,6 +183,7 @@ const PERF_MEMORY_INTERVAL: Duration = IDLE_GC_LONGEST;
 /// engine collects only after commits that made or detached nodes
 /// ([`State::nodes_changed_since_gc`]): other garbage holds no native view
 /// and is left to QuickJS's own collections, which run as the heap grows.
+/// (nshs has no other way to free any: see [`Script::keeps_garbage`].)
 const IDLE_GC_INTERVAL: Duration = Duration::from_secs(1);
 
 /// How long the engine has had nothing to do (no message, no timer due)
@@ -175,6 +196,18 @@ const IDLE_GC_QUIET: Duration = Duration::from_millis(300);
 
 /// The longest time between idle collections, quiet or not.
 const IDLE_GC_LONGEST: Duration = Duration::from_secs(5);
+
+/// The same for the first one on a VM that keeps all garbage until it collects
+/// ([`Script::keeps_garbage`]): what starting the app took is given back soon.
+const IDLE_GC_LONGEST_STARTING: Duration = Duration::from_secs(2);
+
+/// The longest time between idle collections of a VM that keeps garbage
+/// ([`Script::keeps_garbage`]) for code that ran, no nodes made or detached:
+/// [`IDLE_GC_LONGEST`] at first, and twice as long after each that freed
+/// little ([`Driver::next_collection`]). A heap of [`IDLE_GC_LARGE_HEAP`]
+/// may let go of a lot at any time: no more than twice as long.
+const IDLE_GC_GARBAGE_LONGEST: Duration = Duration::from_secs(60);
+const IDLE_GC_LARGE_HEAP: u64 = 4 << 20;
 
 /// The longest time between idle collections while the engine answers one
 /// display frame after another ([`Message::paces_frames`]: an animation, a
@@ -280,9 +313,7 @@ pub fn desktop_context(standalone: bool) -> EngineContext {
             .unwrap_or_else(SecondInstance::current);
         return context.with(launch);
     }
-    #[cfg(feature = "js-core")]
-    let context = with_inline_root(context);
-    context
+    context.with_inline_root()
 }
 
 impl App {
@@ -376,7 +407,7 @@ pub struct Bundle {
     pub(crate) source_map_path: Option<std::path::PathBuf>,
     /// The file [`Bundle::read_trusted`] read the code from, which
     /// [`updates::Launcher`] reads again.
-    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+    #[cfg(all(feature = "packages", not(target_arch = "wasm32")))]
     pub(crate) path: Option<std::path::PathBuf>,
     /// What the code may do.
     pub policy: Policy,
@@ -427,23 +458,23 @@ pub struct Bundle {
     /// The extensions that run beside the app's code, in id order
     /// (`updates::launch`): each one's code is the module `ext/<id>.js`,
     /// which the app activates (`nsh/extensions`).
-    #[cfg(feature = "js-core")]
+    #[cfg(feature = "packages")]
     pub extensions: Vec<LaunchedExtension>,
     /// Extensions installed but not run (another host API, a newer
     /// runtime, more capabilities than the app's): `nsh/extensions` lists
     /// them.
-    #[cfg(feature = "js-core")]
+    #[cfg(feature = "packages")]
     pub unloaded_extensions: Vec<UnloadedExtension>,
     /// The requirements of the signed package the bundle came from
     /// ([`Bundle::from_package`]): an engine whose UI sets do not meet them
     /// ([`host_profile()`]) runs none of its code and reports why.
-    #[cfg(feature = "js-core")]
+    #[cfg(feature = "packages")]
     pub(crate) requirements: Option<Arc<nsh_package::Requirements>>,
     /// What launches the app again ([`Bundle::launcher`]).
-    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+    #[cfg(all(feature = "packages", not(target_arch = "wasm32")))]
     pub(crate) launcher: Option<Arc<updates::Launcher>>,
     /// Counts the app a launch picked until its engine starts.
-    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+    #[cfg(all(feature = "packages", not(target_arch = "wasm32")))]
     pub(crate) picked: updates::Picked,
     /// What runs the app's launcher in this bundle's place
     /// ([`Bundle::with_relaunch`]).
@@ -453,12 +484,12 @@ pub struct Bundle {
 }
 
 /// The code of an extension: as a bundle's.
-#[cfg(feature = "js-core")]
+#[cfg(feature = "packages")]
 pub type ExtensionCode = BundleCode;
 
 /// An extension the app runs ([`Bundle::extensions`]): verified for this
 /// app, its host API and this runtime.
-#[cfg(feature = "js-core")]
+#[cfg(feature = "packages")]
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
 pub struct LaunchedExtension {
@@ -484,11 +515,12 @@ pub struct LaunchedExtension {
     pub trial: Option<Arc<dyn Trial>>,
 }
 
-#[cfg(feature = "js-core")]
+#[cfg(feature = "packages")]
 impl LaunchedExtension {
     /// An extension a development server sends with the app (`nsh run
-    /// --extension`): its module as source, its files served with the app's,
-    /// on no trial. `None` when `api` is not `MAJOR.MINOR`.
+    /// --extension`): its module as source (for an app on nshs, its
+    /// sources as `nsh_nshs::extensions::ExtensionCode::to_text` has them), its
+    /// files served with the app's, on no trial. `None` when `api` is not `MAJOR.MINOR`.
     pub fn development(
         id: impl Into<String>,
         version: impl Into<String>,
@@ -510,7 +542,7 @@ impl LaunchedExtension {
     }
 }
 
-#[cfg(feature = "js-core")]
+#[cfg(feature = "packages")]
 impl Default for BundleCode {
     fn default() -> Self {
         BundleCode::Source(String::new())
@@ -518,7 +550,7 @@ impl Default for BundleCode {
 }
 
 /// Why an installed extension does not run ([`Bundle::unloaded_extensions`]).
-#[cfg(feature = "js-core")]
+#[cfg(feature = "packages")]
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
 pub struct UnloadedExtension {
@@ -658,6 +690,27 @@ pub enum BundleCode {
     Bytecode(Vec<u8>),
     /// JS source; slower to start than bytecode.
     Source(String),
+    /// A TypeScript app for nshs (`nsh-nshs`): its entry module's path
+    /// and source (the modules it imports are read from disk).
+    #[cfg(feature = "nshs")]
+    Nshs {
+        /// The entry module's path.
+        path: String,
+        /// Its source.
+        source: String,
+        /// Where the compiled app is kept; `None`: with what the engine
+        /// caches ([`EngineConfig::cache`]).
+        cache: Option<std::path::PathBuf>,
+        /// What `appInfo()` reports; `None`: the app's `nsh.json`'s.
+        app_info: Option<nsh_core::platform::AppInfo>,
+        /// Counts what runs of the modules in this directory
+        /// ([`Bundle::with_coverage_sink`]).
+        coverage: Option<std::path::PathBuf>,
+    },
+    /// A TypeScript app nshs compiled ahead ([`nsh_nshs::App::package`]):
+    /// it needs neither its sources nor their compiler's time.
+    #[cfg(feature = "nshs")]
+    NshsPackage(Arc<nsh_nshs::Package>),
 }
 
 impl Default for Bundle {
@@ -681,7 +734,7 @@ impl Bundle {
             code: BundleCode::Bytecode(bytes),
             source_map: None,
             source_map_path: None,
-            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            #[cfg(all(feature = "packages", not(target_arch = "wasm32")))]
             path: None,
             #[cfg(feature = "js-core")]
             coverage: None,
@@ -696,18 +749,119 @@ impl Bundle {
             trial: None,
             main_window: None,
             application: None,
-            #[cfg(feature = "js-core")]
+            #[cfg(feature = "packages")]
             extensions: Vec::new(),
-            #[cfg(feature = "js-core")]
+            #[cfg(feature = "packages")]
             unloaded_extensions: Vec::new(),
-            #[cfg(feature = "js-core")]
+            #[cfg(feature = "packages")]
             requirements: None,
-            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            #[cfg(all(feature = "packages", not(target_arch = "wasm32")))]
             launcher: None,
-            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            #[cfg(all(feature = "packages", not(target_arch = "wasm32")))]
             picked: updates::Picked::default(),
             relaunch: None,
         }
+    }
+
+    /// A TypeScript app run by nshs (`nsh-nshs`): its entry module.
+    #[cfg(feature = "nshs")]
+    pub fn nshs(path: String, source: String) -> Self {
+        Self {
+            code: BundleCode::Nshs {
+                path,
+                source,
+                cache: None,
+                app_info: None,
+                coverage: None,
+            },
+            ..Self::source(String::new())
+        }
+    }
+
+    /// A TypeScript app nshs compiled ahead, as
+    /// [`nsh_nshs::Package::to_bytes`] wrote it; `None` for other bytes. It
+    /// runs with the UI sets it was compiled for. As with bytecode, `bytes`
+    /// are to come from a trusted source: the app's own signed resources.
+    #[cfg(feature = "nshs")]
+    pub fn nshs_package(bytes: impl Into<nsh_nshs::Bytes>) -> Option<Self> {
+        let package = nsh_nshs::Package::from_bytes(bytes)?;
+        Some(Self {
+            code: BundleCode::NshsPackage(Arc::new(package)),
+            ..Self::source(String::new())
+        })
+    }
+
+    /// The app of `package`, compiled for another version of this runtime,
+    /// from its source.
+    #[cfg(feature = "packages")]
+    fn of_package_source(package: &nsh_package::VerifiedPackage) -> Bundle {
+        #[cfg(feature = "nshs")]
+        if let Some(app) = nsh_nshs::Package::from_sources(&package.source) {
+            return Bundle {
+                code: BundleCode::NshsPackage(Arc::new(app)),
+                ..Bundle::source(String::new())
+            };
+        }
+        Bundle::source(package.source.clone())
+    }
+
+    /// Whether nshs runs the app.
+    #[cfg(all(feature = "nshs", not(target_arch = "wasm32")))]
+    pub(crate) fn is_nshs(&self) -> bool {
+        matches!(
+            self.code,
+            BundleCode::Nshs { .. } | BundleCode::NshsPackage(_)
+        )
+    }
+
+    /// What `appInfo()` of an nshs app ([`Bundle::nshs`]) reports, in
+    /// place of its `nsh.json`'s.
+    #[cfg(feature = "nshs")]
+    pub fn with_app_info(mut self, info: nsh_core::platform::AppInfo) -> Self {
+        if let BundleCode::Nshs { app_info, .. } = &mut self.code {
+            *app_info = Some(info);
+        }
+        self
+    }
+
+    /// Compiles an nshs app ([`Bundle::nshs`]) to run with `ui_sets`
+    /// ahead of its start, into the directory it is kept in
+    /// ([`Bundle::with_code_cache`]); `Err` with what does not compile.
+    /// Nothing for other bundles, and without such a directory.
+    #[cfg(feature = "nshs")]
+    pub fn compile(&self, ui_sets: &[nsh_core::element::Registry]) -> Result<(), String> {
+        match &self.code {
+            BundleCode::Nshs {
+                path,
+                source,
+                cache: Some(cache),
+                coverage,
+                ..
+            } => nsh_nshs::App::compile(path, source, ui_sets, cache, coverage.as_deref())
+                .map_err(|e| e.0),
+            _ => Ok(()),
+        }
+    }
+
+    /// Has the modules of an nshs app ([`Bundle::nshs`]) that are in
+    /// `root` count what of them runs, for [`Bundle::with_coverage_sink`].
+    #[cfg(feature = "nshs")]
+    #[doc(hidden)]
+    pub fn with_coverage_of(mut self, root: Option<&std::path::Path>) -> Self {
+        if let BundleCode::Nshs { coverage, .. } = &mut self.code {
+            *coverage = root.map(std::path::Path::to_path_buf);
+        }
+        self
+    }
+
+    /// Keeps an nshs app ([`Bundle::nshs`]) compiled in `dir`, in
+    /// place of the engine's cache.
+    #[cfg(feature = "nshs")]
+    pub fn with_code_cache(mut self, dir: std::path::PathBuf) -> Self {
+        if let BundleCode::Nshs { cache, .. } = &mut self.code {
+            *cache = Some(dir);
+        }
+        self
     }
 
     /// A JS source bundle.
@@ -716,7 +870,7 @@ impl Bundle {
             code: BundleCode::Source(code),
             source_map: None,
             source_map_path: None,
-            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            #[cfg(all(feature = "packages", not(target_arch = "wasm32")))]
             path: None,
             #[cfg(feature = "js-core")]
             coverage: None,
@@ -731,15 +885,15 @@ impl Bundle {
             trial: None,
             main_window: None,
             application: None,
-            #[cfg(feature = "js-core")]
+            #[cfg(feature = "packages")]
             extensions: Vec::new(),
-            #[cfg(feature = "js-core")]
+            #[cfg(feature = "packages")]
             unloaded_extensions: Vec::new(),
-            #[cfg(feature = "js-core")]
+            #[cfg(feature = "packages")]
             requirements: None,
-            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            #[cfg(all(feature = "packages", not(target_arch = "wasm32")))]
             launcher: None,
-            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            #[cfg(all(feature = "packages", not(target_arch = "wasm32")))]
             picked: updates::Picked::default(),
             relaunch: None,
         }
@@ -758,7 +912,7 @@ impl Bundle {
 
     /// The extensions that run beside the app's code
     /// ([`Bundle::extensions`]).
-    #[cfg(feature = "js-core")]
+    #[cfg(feature = "packages")]
     pub fn with_extensions(mut self, extensions: Vec<LaunchedExtension>) -> Self {
         self.extensions = extensions;
         self
@@ -851,7 +1005,7 @@ impl Bundle {
     /// same process, its paths resolved now: for the platform's view as it
     /// loads the bundle. `None` when the app takes no updates or its shipped
     /// bundle came from no file.
-    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+    #[cfg(all(feature = "packages", not(target_arch = "wasm32")))]
     #[doc(hidden)]
     pub fn launcher(&self) -> Option<updates::Launcher> {
         self.launcher.as_ref()?.resolved()
@@ -886,18 +1040,56 @@ impl Bundle {
         unsafe { Self::read_trusted(path) }
     }
 
-    /// Like [`Bundle::read`], also reading `bundle.nshc` as bytecode.
+    /// The contents of a `bundle.nshc`: an app nshs compiled
+    /// ([`Bundle::nshs_package`]), or bytecode.
+    ///
+    /// # Safety
+    ///
+    /// As for [`Bundle::bytecode`].
+    pub unsafe fn compiled(bytes: Vec<u8>) -> io::Result<Bundle> {
+        #[cfg(feature = "nshs")]
+        if nsh_nshs::Package::is(&bytes) {
+            return Bundle::nshs_package(bytes)
+                .ok_or_else(|| io::Error::other("a damaged nshs app"));
+        }
+        // SAFETY: guaranteed by the caller.
+        Ok(unsafe { Bundle::bytecode(bytes) })
+    }
+
+    /// [`Bundle::compiled`] of a file. An app nshs compiled is used where
+    /// it is there: it takes no memory of the process's own.
+    ///
+    /// # Safety
+    ///
+    /// As for [`Bundle::read_trusted`].
+    unsafe fn read_compiled(path: &std::path::Path) -> io::Result<Bundle> {
+        #[cfg(feature = "nshs")]
+        {
+            // SAFETY: guaranteed by the caller.
+            let bytes = unsafe { nsh_nshs::map_file(path)? };
+            if nsh_nshs::Package::is(&bytes) {
+                return Bundle::nshs_package(bytes)
+                    .ok_or_else(|| io::Error::other("a damaged nshs app"));
+            }
+        }
+        // SAFETY: guaranteed by the caller.
+        unsafe { Bundle::compiled(std::fs::read(path)?) }
+    }
+
+    /// Like [`Bundle::read`], also reading `bundle.nshc`
+    /// ([`Bundle::compiled`]).
     ///
     /// # Safety
     ///
     /// A `.nshc` file must be trusted as [`Bundle::bytecode`] requires (e.g.
-    /// inside the app's own signed bundle).
+    /// inside the app's own signed bundle), and not be written to while the
+    /// app runs (another can take its place).
     pub unsafe fn read_trusted(path: &std::path::Path) -> io::Result<Bundle> {
-        let bytes = std::fs::read(path)?;
         let mut bundle = if path.extension().is_some_and(|e| e == "nshc") {
             // SAFETY: guaranteed by the caller.
-            unsafe { Bundle::bytecode(bytes) }
+            unsafe { Bundle::read_compiled(path)? }
         } else {
+            let bytes = std::fs::read(path)?;
             Bundle::source(String::from_utf8(bytes).map_err(io::Error::other)?)
         };
         // Defer reading `bundle.js.map` (often several megabytes) until an
@@ -955,7 +1147,7 @@ impl Bundle {
         bundle.system_paths.plugin_dir = nsh_core::access::canonicalize(path)?
             .parent()
             .map(std::path::Path::to_path_buf);
-        #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+        #[cfg(all(feature = "packages", not(target_arch = "wasm32")))]
         {
             bundle.path = Some(path.to_owned());
         }
@@ -963,9 +1155,10 @@ impl Bundle {
     }
 }
 
-#[cfg(feature = "js-core")]
+#[cfg(feature = "packages")]
 impl Bundle {
     /// Receives the counters when each VM that runs this instrumented bundle stops.
+    #[cfg(feature = "js-core")]
     #[doc(hidden)]
     pub fn with_coverage_sink(mut self, sink: Option<CoverageSink>) -> Self {
         self.coverage = sink;
@@ -990,8 +1183,12 @@ impl Bundle {
         let bundle = match package.bytecode() {
             // SAFETY: verified: signed by a certified release key, hashed,
             // and compiled for this runtime.
-            Some(bytecode) => unsafe { Bundle::bytecode(bytecode.to_vec()) },
-            None => Bundle::source(package.source.clone()),
+            Some(bytecode) => unsafe { Bundle::compiled(bytecode.to_vec()) }
+                .map_err(|e| format!("{}: {e}", package.app.id))?,
+            None => {
+                runs_code(package)?;
+                Bundle::of_package_source(package)
+            }
         };
         let mut bundle = match &package.source_map {
             Some(map) => bundle.with_source_map(map.clone()),
@@ -1024,7 +1221,7 @@ fn read_app_json(path: &std::path::Path) -> Option<serde_json::Value> {
 }
 
 /// A verified package, unpacked ([`load_package`], [`verify_package`]).
-#[cfg(feature = "js-core")]
+#[cfg(feature = "packages")]
 #[derive(Debug)]
 pub struct LoadedPackage {
     /// Its bundle.
@@ -1044,7 +1241,7 @@ pub struct LoadedPackage {
 /// [`verify_package`], then [`accept_package`]. A package whose
 /// requirements `host` does not meet is refused before anything is written
 /// or accepted, its message naming every unmet one.
-#[cfg(feature = "js-core")]
+#[cfg(feature = "packages")]
 pub fn load_package(
     trust: &mut nsh_package::TrustStore,
     bytes: &[u8],
@@ -1064,7 +1261,7 @@ pub fn load_package(
 /// (its first frame drawn, no fatal error for a while) calls
 /// [`accept_package`]; if it fails before, the app can go back to the
 /// package it ran before, which still verifies.
-#[cfg(feature = "js-core")]
+#[cfg(feature = "packages")]
 pub fn verify_package(
     trust: &nsh_package::TrustStore,
     bytes: &[u8],
@@ -1081,7 +1278,7 @@ pub fn verify_package(
 }
 
 /// Why [`unpack_verified_package`] failed.
-#[cfg(feature = "js-core")]
+#[cfg(feature = "packages")]
 pub(crate) enum UnpackError {
     /// The package's bundle cannot be read.
     Bundle(String),
@@ -1092,7 +1289,7 @@ pub(crate) enum UnpackError {
 /// Whether `host` meets `package`'s requirements. Its minimum runtime was
 /// checked when it was verified (with its own message), so only the nshm
 /// and the parts can be unmet here.
-#[cfg(feature = "js-core")]
+#[cfg(feature = "packages")]
 pub(crate) fn runs_on(
     package: &nsh_package::VerifiedPackage,
     host: &nsh_package::HostProfile,
@@ -1100,13 +1297,36 @@ pub(crate) fn runs_on(
     host.check(&package.requirements)
 }
 
+/// Whether the VM of this runtime is the one `package`'s app was published
+/// for: `Err` says so.
+#[cfg(feature = "packages")]
+pub(crate) fn runs_code(package: &nsh_package::VerifiedPackage) -> Result<(), String> {
+    if package.bytecode().is_some() {
+        return Ok(());
+    }
+    let nshs = package.source.starts_with("NSHSSRC");
+    match nshs {
+        true if !cfg!(feature = "nshs") => Err(format!(
+            "{} was published for an app on nshs (`nsh publish --nshs`), this one runs on \
+             QuickJS",
+            package.app.id
+        )),
+        false if cfg!(not(feature = "js-core")) => Err(format!(
+            "{} was published for an app on QuickJS, this one runs on nshs (`nsh publish \
+             --nshs`)",
+            package.app.id
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// Held while a package's assets are written or deleted: callers at once do
 /// not write, or delete, the same ones.
-#[cfg(feature = "js-core")]
+#[cfg(feature = "packages")]
 pub(crate) static UNPACKED: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// In the directory of a package's assets once they are all written.
-#[cfg(feature = "js-core")]
+#[cfg(feature = "packages")]
 pub(crate) const COMPLETE: &str = ".complete";
 
 /// Writes the assets of `package`, already verified, under `assets_root`
@@ -1114,7 +1334,7 @@ pub(crate) const COMPLETE: &str = ".complete";
 /// of [`verify_package`], for callers that check the verified header first
 /// (`updates::open`) and so verify once. What a failure leaves there is not
 /// [`COMPLETE`]; it is not deleted, as another process may be writing it.
-#[cfg(feature = "js-core")]
+#[cfg(feature = "packages")]
 pub(crate) fn unpack_verified_package(
     package: nsh_package::VerifiedPackage,
     assets_root: &std::path::Path,
@@ -1158,7 +1378,7 @@ pub fn symbolicate(source_map: &str, text: &str) -> String {
 /// Records the build of `package` ([`verify_package`]) in `trust`: older
 /// builds of its app are refused from now on. Refused if the package or its
 /// release key was revoked since it was verified.
-#[cfg(feature = "js-core")]
+#[cfg(feature = "packages")]
 pub fn accept_package(
     trust: &mut nsh_package::TrustStore,
     package: &LoadedPackage,
@@ -1383,13 +1603,13 @@ struct UpdaterOverNetwork {
     extensions: ExtensionStates,
     /// [`Bundle::policy`]: what an extension may declare at most.
     #[cfg_attr(
-        not(all(feature = "js-core", not(target_arch = "wasm32"))),
+        not(all(feature = "packages", not(target_arch = "wasm32"))),
         allow(dead_code)
     )]
     policy: Option<Policy>,
     /// What the app offers packages ([`host_profile()`] of its engine's UI
     /// sets): a download needing more is refused.
-    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+    #[cfg(all(feature = "packages", not(target_arch = "wasm32")))]
     host: nsh_package::HostProfile,
 }
 
@@ -1403,7 +1623,7 @@ pub(crate) type ExtensionStates = Arc<Mutex<Vec<nsh_core::runtime::ExtensionInfo
 /// The extensions of `bundle` as the launcher chose them, by id: those it
 /// loaded (on trial or running) and those it did not (incompatible).
 pub(crate) fn extension_states(bundle: &Bundle) -> ExtensionStates {
-    #[cfg(feature = "js-core")]
+    #[cfg(feature = "packages")]
     let mut infos: Vec<nsh_core::runtime::ExtensionInfo> = {
         use nsh_core::runtime::{ExtensionInfo, ExtensionState};
         let launched = bundle.extensions.iter().map(|e| {
@@ -1424,7 +1644,7 @@ pub(crate) fn extension_states(bundle: &Bundle) -> ExtensionStates {
         });
         launched.chain(unloaded).collect()
     };
-    #[cfg(not(feature = "js-core"))]
+    #[cfg(not(feature = "packages"))]
     let mut infos: Vec<nsh_core::runtime::ExtensionInfo> = {
         let _ = bundle;
         Vec::new()
@@ -1446,7 +1666,7 @@ impl UpdaterOverNetwork {
         if assets.is_none() && bundle.updater_config.is_none() {
             return None;
         }
-        #[cfg(not(all(feature = "js-core", not(target_arch = "wasm32"))))]
+        #[cfg(not(all(feature = "packages", not(target_arch = "wasm32"))))]
         let _ = ui_sets;
         Some(Arc::new(UpdaterOverNetwork {
             network: network?,
@@ -1456,7 +1676,7 @@ impl UpdaterOverNetwork {
             relaunch: bundle.relaunch.clone(),
             extensions,
             policy: Some(bundle.policy.clone()),
-            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            #[cfg(all(feature = "packages", not(target_arch = "wasm32")))]
             host: host_profile(ui_sets),
         }))
     }
@@ -1477,7 +1697,7 @@ impl UpdaterOverNetwork {
             extensions: ExtensionStates::default(),
             policy: None,
             // A Rust app takes no packages of its code.
-            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            #[cfg(all(feature = "packages", not(target_arch = "wasm32")))]
             host: host_profile(&[]),
         }))
     }
@@ -1488,7 +1708,7 @@ impl UpdaterOverNetwork {
 // package against the default profile (no runtime parts) while the launcher
 // runs it against `host_profile(ui_sets)` (#6671). Platforms turn on both.
 #[cfg(all(
-    feature = "js-core",
+    feature = "packages",
     not(feature = "updater"),
     not(target_arch = "wasm32")
 ))]
@@ -1520,14 +1740,14 @@ impl nsh_core::runtime::UpdaterHost for UpdaterOverNetwork {
     }
 
     fn runs_packages(&self) -> bool {
-        cfg!(all(feature = "js-core", not(target_arch = "wasm32")))
+        cfg!(all(feature = "packages", not(target_arch = "wasm32")))
     }
 
     fn relaunch(&self) -> Option<Arc<dyn Fn() -> bool + Send + Sync>> {
         self.relaunch.as_ref().map(|relaunch| relaunch.0.clone())
     }
 
-    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+    #[cfg(all(feature = "packages", not(target_arch = "wasm32")))]
     fn verify_package(
         &self,
         file: &std::path::Path,
@@ -1550,7 +1770,7 @@ impl nsh_core::runtime::UpdaterHost for UpdaterOverNetwork {
             .clone()
     }
 
-    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+    #[cfg(all(feature = "packages", not(target_arch = "wasm32")))]
     fn verify_extension(
         &self,
         file: &std::path::Path,
@@ -1571,7 +1791,7 @@ impl nsh_core::runtime::UpdaterHost for UpdaterOverNetwork {
         Ok(version)
     }
 
-    #[cfg(all(feature = "js-core", feature = "updater", not(target_arch = "wasm32")))]
+    #[cfg(all(feature = "packages", feature = "updater", not(target_arch = "wasm32")))]
     fn host_profile(&self) -> nsh_package::HostProfile {
         self.host.clone()
     }
@@ -1856,13 +2076,13 @@ pub trait Assets: Send + Sync + 'static {
 /// Maps extension ids to their extracted asset base directories
 /// (`<updates>/extensions/<id>/assets/<sha256>`) for runtime-installed
 /// extensions.
-#[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "packages", not(target_arch = "wasm32")))]
 pub(crate) type ExtensionAssetDirs =
     Arc<std::sync::RwLock<std::collections::BTreeMap<String, std::path::PathBuf>>>;
 
 /// Updates the dynamic asset base directory for extension `id`, returning its
 /// previous value (if any) so activation failures can restore it cleanly.
-#[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "packages", not(target_arch = "wasm32")))]
 pub(crate) fn set_extension_asset_dir(
     dirs: &ExtensionAssetDirs,
     id: &str,
@@ -1878,13 +2098,13 @@ pub(crate) fn set_extension_asset_dir(
 /// Overlays runtime-installed extension asset directories onto the host's
 /// `Assets` so `asset:/ext/<id>/…` reads work immediately after
 /// `Extensions.install` without restarting the app.
-#[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "packages", not(target_arch = "wasm32")))]
 struct DynamicAssets {
     inner: Option<Arc<dyn Assets>>,
     extension_dirs: ExtensionAssetDirs,
 }
 
-#[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "packages", not(target_arch = "wasm32")))]
 impl DynamicAssets {
     fn new(inner: Option<Arc<dyn Assets>>, extension_dirs: ExtensionAssetDirs) -> Arc<Self> {
         Arc::new(Self {
@@ -1894,7 +2114,7 @@ impl DynamicAssets {
     }
 }
 
-#[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "packages", not(target_arch = "wasm32")))]
 impl Assets for DynamicAssets {
     fn read(&self, uri: &str) -> Result<Vec<u8>, String> {
         let stripped_query = uri.split(['?', '#']).next().unwrap_or(uri);
@@ -2300,7 +2520,7 @@ fn data_dir(config: &EngineConfig) -> Option<std::path::PathBuf> {
 /// updates (from its launch on, when one picked it), and has the app
 /// launched again in its place only while it is the one
 /// ([`Bundle::with_relaunch`]).
-#[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "packages", not(target_arch = "wasm32")))]
 fn runs_from_updates(config: &mut EngineConfig) -> Option<updates::Running> {
     let updates = data_dir(config)?.join(updates::DIR);
     let App::Js(bundle) = &mut config.app else {
@@ -2318,15 +2538,34 @@ fn runs_from_updates(config: &mut EngineConfig) -> Option<updates::Running> {
 /// The context for Rust code, with the app's native directories resolved
 /// before the first synchronous module call or component runs.
 fn app_context(config: &EngineConfig) -> EngineContext {
+    let context = config.context.clone().with(runtime_info(&config.app));
     #[cfg(not(target_arch = "wasm32"))]
-    {
+    let context = {
         let mut dirs = nsh_core::element::AppDirs::default();
         dirs.data_dir = data_dir(config);
         dirs.cache_dir = app_cache_dir(config);
-        config.context.clone().with(dirs)
+        context.with(dirs)
+    };
+    context
+}
+
+/// What `runtimeInfo()` reports to `app`: the VM [`Script::start`] picks for
+/// it.
+fn runtime_info(app: &App) -> nsh_core::runtime::RuntimeInfo {
+    #[allow(unused_imports, reason = "a build may have no JS engine")]
+    use nsh_core::runtime::{JsEngine, RuntimeInfo};
+    match app {
+        #[cfg(all(feature = "nshs", not(target_arch = "wasm32")))]
+        App::Js(bundle) if bundle.is_nshs() => {
+            RuntimeInfo::js(JsEngine::Nshs, Some(nsh_nshs::NSHS_VERSION.to_owned()))
+        }
+        #[cfg(feature = "js-core")]
+        App::Js(_) => RuntimeInfo::js(JsEngine::QuickJs, Some(nsh_js::quickjs_version())),
+        #[cfg(all(feature = "browser", target_arch = "wasm32", not(feature = "js-core")))]
+        App::Js(_) => RuntimeInfo::js(JsEngine::Browser, None),
+        #[allow(unreachable_patterns, reason = "a build may have no JS engine")]
+        _ => RuntimeInfo::default(),
     }
-    #[cfg(target_arch = "wasm32")]
-    config.context.clone()
 }
 
 /// The storage of the app `config` runs: [`EngineConfig::storage`], or a
@@ -2460,35 +2699,35 @@ enum Message {
     #[cfg(not(target_arch = "wasm32"))]
     TrialHealthy(Arc<dyn Trial>),
     /// A runtime `Extensions.install` request from JS.
-    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
-    ExtensionInstall(u64, nsh_js::runtime_extensions::Source),
+    #[cfg(all(feature = "packages", not(target_arch = "wasm32")))]
+    ExtensionInstall(u64, nsh_core::runtime::extension_requests::Source),
     /// Off-thread verification/staging result for a runtime `Extensions.install`.
-    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+    #[cfg(all(feature = "packages", not(target_arch = "wasm32")))]
     ExtensionInstallDone(
         u64,
         Box<Result<updates::RuntimeExtensionInstall, (String, Option<&'static str>)>>,
     ),
     /// A hot-installed extension's `activate(api)` completed cleanly: start
     /// its `TRIAL_PERIOD` timer.
-    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+    #[cfg(all(feature = "packages", not(target_arch = "wasm32")))]
     ExtensionActivated(String),
     /// A failed runtime upgrade preserved or restored the previous working
     /// generation: restore its state and refresh asset roots.
-    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+    #[cfg(all(feature = "packages", not(target_arch = "wasm32")))]
     ExtensionRestored(String),
     /// Dynamic extension assets changed on rollback: refresh `image_context`
     /// and `system_asset_base`.
-    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+    #[cfg(all(feature = "packages", not(target_arch = "wasm32")))]
     ExtensionAssetsChanged,
     /// A runtime `Extensions.uninstall` request from JS (after any disposer ran).
-    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+    #[cfg(all(feature = "packages", not(target_arch = "wasm32")))]
     ExtensionUninstall(u64, String),
     /// Off-thread removal result for a runtime `Extensions.uninstall`.
-    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+    #[cfg(all(feature = "packages", not(target_arch = "wasm32")))]
     ExtensionUninstallDone(u64, String, Result<(), (String, Option<&'static str>)>),
     /// A hot-installed extension survived its `TRIAL_PERIOD` with the main
     /// thread answering: accept its build and mark it `Running`.
-    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+    #[cfg(all(feature = "packages", not(target_arch = "wasm32")))]
     ExtensionTrialHealthy(String, Arc<updates::ExtensionTrial>),
     ShaderPipelineRefused(NodeId, u64),
     ShaderFirstFrame(NodeId, u64),
@@ -3266,7 +3505,7 @@ impl Engine {
     /// starts: what it sends (a theme, the environment) is applied before
     /// the first frame.
     pub fn start_with<M, F, S>(
-        #[cfg_attr(not(feature = "js-core"), allow(unused_mut))] mut config: EngineConfig,
+        #[cfg_attr(not(feature = "packages"), allow(unused_mut))] mut config: EngineConfig,
         make_text_engine: F,
         sink: S,
         setup: impl FnOnce(&EngineControl),
@@ -3302,7 +3541,7 @@ impl Engine {
         // panic is caught, so it must not be read from the thread-local
         // context `run` drops while unwinding.
         let on_lost = config.context.get::<OnEnginePanic>();
-        #[cfg(feature = "js-core")]
+        #[cfg(feature = "packages")]
         let running = runs_from_updates(&mut config);
         let panicked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let thread_panicked = panicked.clone();
@@ -3311,7 +3550,7 @@ impl Engine {
             .stack_size(ENGINE_STACK_SIZE)
             .spawn(move || {
                 // Until the thread ends.
-                #[cfg(feature = "js-core")]
+                #[cfg(feature = "packages")]
                 let _running = running;
                 let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     run(
@@ -3513,7 +3752,7 @@ fn run<M: TextEngine + 'static, F: FnOnce() -> M, S: MountSink>(
         if let Some(trial) = &driver.trial {
             trial.healthy();
         }
-        #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+        #[cfg(all(feature = "packages", not(target_arch = "wasm32")))]
         for trial in driver.active_extension_trials.values() {
             trial.healthy();
         }
@@ -3560,6 +3799,12 @@ fn drive<M: TextEngine + 'static>(driver: &mut Driver<M>, rx: &Receiver<Message>
             // never empties still collects once the longest wait is over.
             if rx.is_empty() || driver.collection_overdue() {
                 driver.collect_if_idle();
+            }
+            // What the next turns would stop for is done while nothing
+            // waits, a fraction of a millisecond at a time.
+            while rx.is_empty() && driver.work_while_idle() {}
+            if rx.is_empty() {
+                driver.release_collected();
             }
             true
         });
@@ -3671,15 +3916,15 @@ impl<M: TextEngine + 'static> LocalEngine<M> {
     /// part was registered while the app runs: the web runtime's late
     /// gates) to what is mounted from now on.
     pub fn extend_ui_sets(&mut self, ui_sets: &[nsh_core::element::Registry]) {
-        #[cfg(feature = "js-core")]
+        #[cfg(feature = "packages")]
         let sets: Vec<_> = nsh_core::runtime::registries()
             .iter()
             .chain(ui_sets)
             .cloned()
             .collect();
-        #[cfg(not(feature = "js-core"))]
+        #[cfg(not(feature = "packages"))]
         let sets = ui_sets;
-        #[cfg(feature = "js-core")]
+        #[cfg(feature = "packages")]
         let sets = sets.as_slice();
         self.driver
             .state
@@ -3699,7 +3944,7 @@ impl<M: TextEngine + 'static> LocalEngine<M> {
     /// `stroke` is the adapter's own canonical shortcut stroke for this
     /// transition (what its existing shortcut matcher uses); capture
     /// matching uses it as is, never the event's `key` or `code`. `None`: a
-    /// key no shortcut names, which only `KeyCapture::All` captures.
+    /// key no shortcut names, which only a rule for every key captures.
     /// `payload` should be [`EventPayload::Key`]; any other payload is
     /// routed unchanged and the answer is false.
     #[doc(hidden)]
@@ -3843,6 +4088,11 @@ struct Driver<M: TextEngine + 'static> {
     last_gc: Instant,
     /// Bytes the JS heap held right after the last idle collection.
     heap_after_gc: u64,
+    /// See [`IDLE_GC_GARBAGE_LONGEST`].
+    garbage_wait: Duration,
+    /// An idle collection has run since the script started: one is due soon
+    /// after the start, animation or not.
+    settled: bool,
     /// When the last idle collection ran (`last_gc` also moves when one is
     /// put off).
     collected_at: Instant,
@@ -3889,21 +4139,21 @@ struct Driver<M: TextEngine + 'static> {
     trial_tx: Sender<Message>,
     /// Context needed to verify and stage runtime `Extensions.install` and
     /// `Extensions.uninstall` requests off-thread.
-    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+    #[cfg(all(feature = "packages", not(target_arch = "wasm32")))]
     extension_runtime: Option<RuntimeExtensionContext>,
     /// Shared asset overlay for runtime-installed extensions.
-    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+    #[cfg(all(feature = "packages", not(target_arch = "wasm32")))]
     dynamic_assets: Option<Arc<DynamicAssets>>,
     /// Core image loader context kept so dynamic extension asset updates can
     /// refresh `asset_base` without rebuilding the engine.
-    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+    #[cfg(all(feature = "packages", not(target_arch = "wasm32")))]
     image_context: nsh_core::image::loader::Context,
     /// Deadlines for runtime-installed extensions currently on trial.
-    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+    #[cfg(all(feature = "packages", not(target_arch = "wasm32")))]
     extension_trial_ends: Vec<(Instant, String, Arc<updates::ExtensionTrial>)>,
     /// Active runtime-installed extension trials whose `activate` succeeded
     /// and that should be accepted on clean shutdown if not yet promoted.
-    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+    #[cfg(all(feature = "packages", not(target_arch = "wasm32")))]
     active_extension_trials: std::collections::HashMap<String, Arc<updates::ExtensionTrial>>,
     /// Tells the dropping [`Engine`] whether the app has quit listeners, or
     /// is on a trial.
@@ -3918,7 +4168,7 @@ struct Driver<M: TextEngine + 'static> {
 /// Immutable host configuration bound at startup for verifying, staging, and
 /// removing extensions at run time. Never falls back to replaceable package
 /// assets.
-#[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "packages", not(target_arch = "wasm32")))]
 #[derive(Clone)]
 struct RuntimeExtensionContext {
     host: Option<updates::ExtensionHost>,
@@ -3934,7 +4184,11 @@ struct LaunchResources {
     media_files: Arc<nsh_core::access::MediaFiles>,
     #[cfg(not(target_arch = "wasm32"))]
     image_cache: Option<nsh_core::image::DiskCache>,
-    #[cfg(any(feature = "js-core", all(feature = "browser", target_arch = "wasm32")))]
+    #[cfg(any(
+        feature = "packages",
+        feature = "nshs",
+        all(feature = "browser", target_arch = "wasm32")
+    ))]
     bundle_paths: Option<nsh_core::access::TrustedPaths>,
 }
 
@@ -3953,7 +4207,11 @@ impl LaunchResources {
             media_files,
             #[cfg(not(target_arch = "wasm32"))]
             image_cache,
-            #[cfg(any(feature = "js-core", all(feature = "browser", target_arch = "wasm32")))]
+            #[cfg(any(
+                feature = "packages",
+                feature = "nshs",
+                all(feature = "browser", target_arch = "wasm32")
+            ))]
             bundle_paths,
         }
     }
@@ -3978,11 +4236,19 @@ impl<M: TextEngine + 'static> Driver<M> {
             App::Js(bundle) => bundle.trial.clone(),
             App::Rust(_) => None,
         };
-        #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+        #[cfg(all(feature = "packages", not(target_arch = "wasm32")))]
         updates::started();
-        #[cfg(any(feature = "js-core", all(feature = "browser", target_arch = "wasm32")))]
+        #[cfg(any(
+            feature = "packages",
+            feature = "nshs",
+            all(feature = "browser", target_arch = "wasm32")
+        ))]
         let system_tx = tx.clone();
-        #[cfg(any(feature = "js-core", all(feature = "browser", target_arch = "wasm32")))]
+        #[cfg(any(
+            feature = "packages",
+            feature = "nshs",
+            all(feature = "browser", target_arch = "wasm32")
+        ))]
         let host_bridge = config.host.bridge(tx.clone());
         let host_tx = tx.clone();
         #[cfg(not(target_arch = "wasm32"))]
@@ -4019,15 +4285,15 @@ impl<M: TextEngine + 'static> Driver<M> {
         // `process`, `net`, ...) and the UI sets the host serves. Pure Rust
         // builds without `js-core` instantiate components directly by Rust
         // type and never resolve JS module specs through `Core`.
-        #[cfg(feature = "js-core")]
+        #[cfg(feature = "packages")]
         let sets: Vec<_> = nsh_core::runtime::registries()
             .iter()
             .chain(&config.ui_sets)
             .cloned()
             .collect();
-        #[cfg(not(feature = "js-core"))]
+        #[cfg(not(feature = "packages"))]
         let sets = config.ui_sets.as_slice();
-        #[cfg(feature = "js-core")]
+        #[cfg(feature = "packages")]
         let sets = sets.as_slice();
         core.set_components(nsh_core::element::Registry::merged(sets));
         // The JS calls Rust posts queue in one place, which the core
@@ -4048,9 +4314,9 @@ impl<M: TextEngine + 'static> Driver<M> {
         // reads files (where it has a file system: the desktops).
         let media_files = resources.media_files;
         core.set_media_files(media_files.clone());
-        #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+        #[cfg(all(feature = "packages", not(target_arch = "wasm32")))]
         let extension_assets: ExtensionAssetDirs = Default::default();
-        #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+        #[cfg(all(feature = "packages", not(target_arch = "wasm32")))]
         let (dynamic_assets, effective_assets): (
             Option<Arc<DynamicAssets>>,
             Option<Arc<dyn Assets>>,
@@ -4063,7 +4329,7 @@ impl<M: TextEngine + 'static> Driver<M> {
             }
             App::Rust(_) => (None, config.assets.clone()),
         };
-        #[cfg(not(all(feature = "js-core", not(target_arch = "wasm32"))))]
+        #[cfg(not(all(feature = "packages", not(target_arch = "wasm32"))))]
         let effective_assets = config.assets.clone();
         #[cfg(not(target_arch = "wasm32"))]
         let image_context = nsh_core::image::loader::Context {
@@ -4079,9 +4345,9 @@ impl<M: TextEngine + 'static> Driver<M> {
             // ([`nsh_core::image::loader::set_transport`]).
             transport: (config.network.as_ref()).and_then(|network| network.image_transport()),
         };
-        #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+        #[cfg(all(feature = "packages", not(target_arch = "wasm32")))]
         core.set_image_context(image_context.clone());
-        #[cfg(all(not(feature = "js-core"), not(target_arch = "wasm32")))]
+        #[cfg(all(not(feature = "packages"), not(target_arch = "wasm32")))]
         core.set_image_context(image_context);
         core.set_storage(app_storage(&config));
         core.set_data_dir(data_dir(&config));
@@ -4102,9 +4368,17 @@ impl<M: TextEngine + 'static> Driver<M> {
         core.set_app_links(config.app.links().clone());
         core.set_app_info(config.app.app_info().cloned());
         // Every VM reads the core's address where it is (`UrlScheme.url()`).
-        #[cfg(any(feature = "js-core", all(feature = "browser", target_arch = "wasm32")))]
+        #[cfg(any(
+            feature = "packages",
+            feature = "nshs",
+            all(feature = "browser", target_arch = "wasm32")
+        ))]
         let app_url = core.app_url_cell();
-        #[cfg(any(feature = "js-core", all(feature = "browser", target_arch = "wasm32")))]
+        #[cfg(any(
+            feature = "packages",
+            feature = "nshs",
+            all(feature = "browser", target_arch = "wasm32")
+        ))]
         let media_session = core.media_session_cell();
         core.set_audio(config.audio.clone());
         core.set_window_backend(config.windows.clone());
@@ -4311,6 +4585,8 @@ impl<M: TextEngine + 'static> Driver<M> {
             stopped: false,
             last_gc: Instant::now(),
             heap_after_gc: 0,
+            garbage_wait: IDLE_GC_LONGEST,
+            settled: false,
             collected_at: Instant::now(),
             last_memory: Instant::now(),
             last_active: Instant::now(),
@@ -4327,15 +4603,15 @@ impl<M: TextEngine + 'static> Driver<M> {
             trial_ends: None,
             #[cfg(not(target_arch = "wasm32"))]
             trial_tx,
-            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            #[cfg(all(feature = "packages", not(target_arch = "wasm32")))]
             extension_runtime: None,
-            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            #[cfg(all(feature = "packages", not(target_arch = "wasm32")))]
             dynamic_assets,
-            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            #[cfg(all(feature = "packages", not(target_arch = "wasm32")))]
             image_context,
-            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            #[cfg(all(feature = "packages", not(target_arch = "wasm32")))]
             extension_trial_ends: Vec::new(),
-            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            #[cfg(all(feature = "packages", not(target_arch = "wasm32")))]
             active_extension_trials: std::collections::HashMap::new(),
             quit_listeners: Arc::default(),
             culls: Arc::default(),
@@ -4343,10 +4619,14 @@ impl<M: TextEngine + 'static> Driver<M> {
         };
         let eval_us = match &config.app {
             App::Js(bundle) => {
-                #[cfg(any(feature = "js-core", all(feature = "browser", target_arch = "wasm32")))]
+                #[cfg(any(
+                    feature = "packages",
+                    feature = "nshs",
+                    all(feature = "browser", target_arch = "wasm32")
+                ))]
                 let system = {
                     let extensions = extension_states(bundle);
-                    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+                    #[cfg(all(feature = "packages", not(target_arch = "wasm32")))]
                     let (extension_runtime, extension_assets_changed) = {
                         let profile = host_profile(&config.ui_sets);
                         driver.extension_runtime = Some(RuntimeExtensionContext {
@@ -4355,21 +4635,22 @@ impl<M: TextEngine + 'static> Driver<M> {
                             extensions: extensions.clone(),
                         });
                         let runtime_tx = system_tx.clone();
-                        let runtime_handler: Rc<dyn Fn(nsh_js::runtime_extensions::Event)> =
-                            Rc::new(move |event| {
-                                use nsh_js::runtime_extensions::Event;
-                                let msg = match event {
-                                    Event::Install { request_id, source } => {
-                                        Message::ExtensionInstall(request_id, source)
-                                    }
-                                    Event::Uninstall { request_id, id } => {
-                                        Message::ExtensionUninstall(request_id, id)
-                                    }
-                                    Event::Activated(id) => Message::ExtensionActivated(id),
-                                    Event::Restored(id) => Message::ExtensionRestored(id),
-                                };
-                                let _ = runtime_tx.send(msg);
-                            });
+                        let runtime_handler: Rc<
+                            dyn Fn(nsh_core::runtime::extension_requests::Event),
+                        > = Rc::new(move |event| {
+                            use nsh_core::runtime::extension_requests::Event;
+                            let msg = match event {
+                                Event::Install { request_id, source } => {
+                                    Message::ExtensionInstall(request_id, source)
+                                }
+                                Event::Uninstall { request_id, id } => {
+                                    Message::ExtensionUninstall(request_id, id)
+                                }
+                                Event::Activated(id) => Message::ExtensionActivated(id),
+                                Event::Restored(id) => Message::ExtensionRestored(id),
+                            };
+                            let _ = runtime_tx.send(msg);
+                        });
                         let assets_tx = system_tx.clone();
                         let assets_changed: Rc<dyn Fn()> = Rc::new(move || {
                             let _ = assets_tx.send(Message::ExtensionAssetsChanged);
@@ -4389,11 +4670,11 @@ impl<M: TextEngine + 'static> Driver<M> {
                             &config.ui_sets,
                         ),
                         extensions,
-                        #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+                        #[cfg(all(feature = "packages", not(target_arch = "wasm32")))]
                         extension_assets,
-                        #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+                        #[cfg(all(feature = "packages", not(target_arch = "wasm32")))]
                         extension_runtime,
-                        #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+                        #[cfg(all(feature = "packages", not(target_arch = "wasm32")))]
                         extension_assets_changed,
                         app_url: app_url.clone(),
                         media_session: media_session.clone(),
@@ -4414,7 +4695,8 @@ impl<M: TextEngine + 'static> Driver<M> {
                     }
                 };
                 #[cfg(not(any(
-                    feature = "js-core",
+                    feature = "packages",
+                    feature = "nshs",
                     all(feature = "browser", target_arch = "wasm32")
                 )))]
                 let system = script::SystemConfig;
@@ -4459,7 +4741,7 @@ impl<M: TextEngine + 'static> Driver<M> {
                 Message::Advance(..) | Message::Flush(..) | Message::HoldClock(..) => {
                     moves.push(message);
                 }
-                #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+                #[cfg(all(feature = "packages", not(target_arch = "wasm32")))]
                 Message::ExtensionInstall(..)
                 | Message::ExtensionInstallDone(..)
                 | Message::ExtensionActivated(..)
@@ -4517,8 +4799,7 @@ impl<M: TextEngine + 'static> Driver<M> {
     /// (on the system's clock; a manual one moves only when told), or the
     /// idle collection (the system's time, whatever the clock).
     fn deadline(&self) -> Option<Instant> {
-        let gc_deadline =
-            (self.script.is_some() && self.state.nodes_changed_since_gc).then(|| self.next_gc());
+        let gc_deadline = self.next_collection();
         // The text kept for the next width only lets go of memory when it
         // comes due, which changes nothing a test waits for: it wakes the
         // loop, but is not part of `due` (a flush's report).
@@ -4531,13 +4812,13 @@ impl<M: TextEngine + 'static> Driver<M> {
             let trial_ends = self.trial_ends;
             #[cfg(target_arch = "wasm32")]
             let trial_ends = None;
-            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            #[cfg(all(feature = "packages", not(target_arch = "wasm32")))]
             let ext_trial_ends = self
                 .extension_trial_ends
                 .iter()
                 .map(|(ends, _, _)| *ends)
                 .min();
-            #[cfg(not(all(feature = "js-core", not(target_arch = "wasm32"))))]
+            #[cfg(not(all(feature = "packages", not(target_arch = "wasm32"))))]
             let ext_trial_ends = None;
             [
                 self.due(),
@@ -4617,7 +4898,7 @@ impl<M: TextEngine + 'static> Driver<M> {
     /// Syncs the core image loader and JS system asset base with the current
     /// runtime-installed extension asset directories and invalidates cached
     /// decoded images so upgraded or removed assets take effect immediately.
-    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+    #[cfg(all(feature = "packages", not(target_arch = "wasm32")))]
     fn refresh_extension_asset_base(&mut self) {
         let Some(dynamic) = &self.dynamic_assets else {
             return;
@@ -4643,11 +4924,11 @@ impl<M: TextEngine + 'static> Driver<M> {
 
     /// Verifies and stages a runtime `Extensions.install` request off the
     /// engine thread.
-    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+    #[cfg(all(feature = "packages", not(target_arch = "wasm32")))]
     fn start_extension_install(
         &mut self,
         request_id: u64,
-        source: nsh_js::runtime_extensions::Source,
+        source: nsh_core::runtime::extension_requests::Source,
     ) {
         let Some(ctx) = self.extension_runtime.clone() else {
             if let Some(script) = &self.script {
@@ -4722,7 +5003,7 @@ impl<M: TextEngine + 'static> Driver<M> {
     /// Cancels active trials and removes an extension's on-disk files off the
     /// engine thread while preserving trust-store rollback floors. Runtime
     /// registry and asset state are cleared only after disk removal succeeds.
-    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+    #[cfg(all(feature = "packages", not(target_arch = "wasm32")))]
     fn start_extension_uninstall(&mut self, request_id: u64, id: String) {
         let Some(ctx) = self.extension_runtime.clone() else {
             if let Some(script) = &self.script {
@@ -4856,12 +5137,12 @@ impl<M: TextEngine + 'static> Driver<M> {
                 done();
                 running
             }
-            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            #[cfg(all(feature = "packages", not(target_arch = "wasm32")))]
             Message::ExtensionInstall(request_id, source) => {
                 self.start_extension_install(request_id, source);
                 true
             }
-            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            #[cfg(all(feature = "packages", not(target_arch = "wasm32")))]
             Message::ExtensionInstallDone(request_id, result) => {
                 if let Some(script) = &self.script {
                     let assets_changed = script.install_extension_done(request_id, *result);
@@ -4871,7 +5152,7 @@ impl<M: TextEngine + 'static> Driver<M> {
                 }
                 true
             }
-            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            #[cfg(all(feature = "packages", not(target_arch = "wasm32")))]
             Message::ExtensionActivated(id) => {
                 if let Some(script) = &self.script
                     && let Some(trial) = script.on_extension_activated(&id)
@@ -4887,7 +5168,7 @@ impl<M: TextEngine + 'static> Driver<M> {
                 }
                 true
             }
-            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            #[cfg(all(feature = "packages", not(target_arch = "wasm32")))]
             Message::ExtensionRestored(id) => {
                 if let Some(script) = &self.script {
                     script.on_extension_restored(&id);
@@ -4895,17 +5176,17 @@ impl<M: TextEngine + 'static> Driver<M> {
                 }
                 true
             }
-            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            #[cfg(all(feature = "packages", not(target_arch = "wasm32")))]
             Message::ExtensionAssetsChanged => {
                 self.refresh_extension_asset_base();
                 true
             }
-            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            #[cfg(all(feature = "packages", not(target_arch = "wasm32")))]
             Message::ExtensionUninstall(request_id, id) => {
                 self.start_extension_uninstall(request_id, id);
                 true
             }
-            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            #[cfg(all(feature = "packages", not(target_arch = "wasm32")))]
             Message::ExtensionUninstallDone(request_id, id, result) => {
                 let assets_changed = result.is_ok()
                     && self
@@ -4920,7 +5201,7 @@ impl<M: TextEngine + 'static> Driver<M> {
                 }
                 true
             }
-            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            #[cfg(all(feature = "packages", not(target_arch = "wasm32")))]
             Message::ExtensionTrialHealthy(id, trial) => {
                 let same = self
                     .active_extension_trials
@@ -5241,7 +5522,7 @@ impl<M: TextEngine + 'static> Driver<M> {
                 });
             }
         }
-        #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+        #[cfg(all(feature = "packages", not(target_arch = "wasm32")))]
         if !self.extension_trial_ends.is_empty() {
             let now = nsh_core::time::now();
             let mut remaining = Vec::with_capacity(self.extension_trial_ends.len());
@@ -5300,7 +5581,7 @@ impl<M: TextEngine + 'static> Driver<M> {
         let on_trial = self.trial.is_some();
         #[cfg(target_arch = "wasm32")]
         let on_trial = false;
-        #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+        #[cfg(all(feature = "packages", not(target_arch = "wasm32")))]
         let on_trial = on_trial || !self.active_extension_trials.is_empty();
         self.quit_listeners.store(
             on_trial || self.state.core.has_quit_listeners(),
@@ -5334,6 +5615,11 @@ impl<M: TextEngine + 'static> Driver<M> {
                 !self.state.core.quit_pending() || self.stopped
             });
             if done {
+                // What the listeners called last may run in a turn of its own
+                // (nshs's calls into Rust are the commit's).
+                if !self.stopped {
+                    with_autorelease_pool(|| self.turn());
+                }
                 break;
             }
             let wake = self.deadline().map_or(deadline, |at| at.min(deadline));
@@ -5368,11 +5654,26 @@ impl<M: TextEngine + 'static> Driver<M> {
         (self.last_gc + IDLE_GC_INTERVAL).max(quiet)
     }
 
+    /// When the next idle collection may run ([`Driver::next_gc`]), if there
+    /// is a reason for one: nodes made or detached, or on a VM that keeps
+    /// all garbage until it collects, code that ran since the last. That is
+    /// no hurry ([`IDLE_GC_GARBAGE_LONGEST`]).
+    fn next_collection(&self) -> Option<Instant> {
+        let script = self.script.as_ref()?;
+        if self.state.nodes_changed_since_gc {
+            return Some(self.next_gc());
+        }
+        let ran = script.keeps_garbage() && script.heap_bytes() != self.heap_after_gc;
+        ran.then(|| self.next_gc().max(self.last_gc + self.garbage_wait))
+    }
+
     /// The longest wait between idle collections now: [`IDLE_GC_LONGEST`],
-    /// or [`IDLE_GC_LONGEST_ANIMATING`] while display frames come one after
-    /// another.
+    /// [`IDLE_GC_LONGEST_ANIMATING`] while display frames come one after
+    /// another, or [`IDLE_GC_LONGEST_STARTING`] for the first.
     fn gc_longest(&self) -> Duration {
-        if self.animating() {
+        if !self.settled && (self.script.as_ref()).is_some_and(|script| script.keeps_garbage()) {
+            IDLE_GC_LONGEST_STARTING
+        } else if self.animating() && self.settled {
             IDLE_GC_LONGEST_ANIMATING
         } else {
             IDLE_GC_LONGEST
@@ -5394,19 +5695,30 @@ impl<M: TextEngine + 'static> Driver<M> {
         self.last_gc.elapsed() >= self.gc_longest()
     }
 
+    /// Does some of what the script would have to stop for soon (a
+    /// collection); `false`: there is nothing.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn work_while_idle(&self) -> bool {
+        (self.script.as_ref()).is_some_and(|script| script.work_while_idle())
+    }
+
     /// Collects cycles when the engine has been idle long enough after
-    /// nodes were made or detached, so released nodes free their views.
+    /// nodes were made or detached, so released nodes free their views
+    /// ([`Driver::next_collection`]).
     fn collect_if_idle(&mut self) {
         let Some(script) = &self.script else {
             return;
         };
-        if !self.state.nodes_changed_since_gc || Instant::now() < self.next_gc() {
+        if (self.next_collection()).is_none_or(|due| Instant::now() < due) {
             return;
         }
         // Between display frames, only when there is garbage to free: the
         // pause costs frames whatever it frees. Otherwise the next quiet
         // moment (the frames stopping) collects.
-        if self.animating() && self.collected_at.elapsed() < IDLE_GC_ANIMATING_CEILING {
+        if self.animating()
+            && self.settled
+            && self.collected_at.elapsed() < IDLE_GC_ANIMATING_CEILING
+        {
             let floor = self.heap_after_gc;
             let growth = IDLE_GC_ANIMATING_GROWTH.max(floor / 8);
             if script.heap_bytes() <= floor + growth {
@@ -5415,13 +5727,29 @@ impl<M: TextEngine + 'static> Driver<M> {
             }
         }
         let start = (self.state.trace || self.state.perf.is_some()).then(Instant::now);
+        let held = script.heap_bytes();
         script.collect_garbage();
+        // (Frames that come one after another use the memory again, but not
+        // what starting the app took.)
+        if !self.animating() || !self.settled {
+            script.trim_memory();
+        }
+        self.settled = true;
         self.heap_after_gc = script.heap_bytes();
+        let freed = held.saturating_sub(self.heap_after_gc);
+        self.garbage_wait = if freed > IDLE_GC_ANIMATING_GROWTH.max(held / 8) {
+            IDLE_GC_LONGEST
+        } else if self.heap_after_gc >= IDLE_GC_LARGE_HEAP {
+            IDLE_GC_LONGEST * 2
+        } else {
+            (self.garbage_wait * 2).min(IDLE_GC_GARBAGE_LONGEST)
+        };
         self.collected_at = Instant::now();
         if let Some(start) = start {
             let pause = start.elapsed();
             if self.state.trace {
-                log::info!(target: "nsh::perf", "gc: {}µs", pause.as_micros());
+                let (us, left) = (pause.as_micros(), self.heap_after_gc / 1024);
+                log::info!(target: "nsh::perf", "gc: {us}µs, {left} KB left");
             }
             if let Some(monitor) = &self.state.perf {
                 monitor.record_gc(pause);
@@ -5431,6 +5759,19 @@ impl<M: TextEngine + 'static> Driver<M> {
         self.read_memory();
         self.last_gc = Instant::now();
         self.state.nodes_changed_since_gc = false;
+        self.commit_released();
+    }
+
+    /// Frees the nodes that collections while idle found, before the next
+    /// turn has to.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn release_collected(&mut self) {
+        if (self.script.as_ref()).is_some_and(|script| script.has_released()) {
+            self.commit_released();
+        }
+    }
+
+    fn commit_released(&mut self) {
         let batch = self.state.commit(self.script.as_ref());
         self.state.submit_mount(&*self.sink, batch);
         self.state.run_on_main_thread(&*self.sink);
@@ -6429,8 +6770,8 @@ impl<M: TextEngine> State<M> {
                 || self.core.wants_frame()
                 || self.core.has_paced_mounts()
                 || self.work_left_over(script)
-                || (script.is_some()
-                    && (self.core.has_paced_list_binds() || !self.binds.is_empty())))
+                || !self.binds.is_empty()
+                || (script.is_some() && self.core.has_paced_list_binds()))
         {
             self.frame_requested = true;
             sink.request_frame();
@@ -6572,8 +6913,8 @@ impl<M: TextEngine> State<M> {
         for _ in 0..MAX_LIST_ROUNDS {
             // Requests from the previous round (or frame) first.
             let js_start = start.is_some().then(Instant::now);
-            // Without JS, lists bind nowhere (Rust components' lists bind in
-            // the core).
+            // Rust components' lists bind in the core: theirs come without
+            // cells, for the commit below to go on with them.
             let binds = self.binds.drain(..);
             if let Some(script) = script {
                 // What JS queued before this round (a timer, a handler) may
@@ -6583,7 +6924,7 @@ impl<M: TextEngine> State<M> {
                 // cell would be bound to an item that is gone.
                 script.take_ops(&mut self.ops, &mut self.op_runs);
                 let unapplied = !self.ops.is_empty();
-                for bind in binds {
+                for bind in binds.filter(|bind| !bind.binds.is_empty()) {
                     script.bind_list(bind.list, &bind.binds);
                 }
                 script.take_ops(&mut self.ops, &mut self.op_runs);
@@ -6661,7 +7002,9 @@ impl<M: TextEngine> State<M> {
             if let Some(apply_start) = apply_start {
                 apply += apply_start.elapsed();
             }
-            if let Some(batch) = self.core.commit() {
+            if let Some(batch) = self.core.commit_with_item_types(|list, index| {
+                script.map_or(0, |s| s.list_item_type(list, index))
+            }) {
                 if !self.screen.insets.is_empty() {
                     for item in &batch.items {
                         if let nsh_core::MountItem::Delete { id } = item {
@@ -7774,7 +8117,7 @@ fn handle_in_app_points<M: TextEngine>(
         }
         #[cfg(not(target_arch = "wasm32"))]
         Message::TrialHealthy(trial) => trial.healthy(),
-        #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+        #[cfg(all(feature = "packages", not(target_arch = "wasm32")))]
         Message::ExtensionInstall(..)
         | Message::ExtensionInstallDone(..)
         | Message::ExtensionActivated(..)
@@ -8107,7 +8450,7 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "js-core")]
+    #[cfg(feature = "packages")]
     #[test]
     fn an_apps_directory_is_its_own_or_the_one_named_by_its_id() {
         let app = || super::Bundle::source(String::new()).with_app_id(Some("com.a"));
@@ -8133,7 +8476,7 @@ mod tests {
         assert_eq!(super::data_dir(&config), None);
     }
 
-    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+    #[cfg(all(feature = "packages", not(target_arch = "wasm32")))]
     #[test]
     fn android_apps_get_separate_directories_under_the_hosts_roots() {
         use std::path::Path;
@@ -8810,7 +9153,7 @@ mod updater_range_tests {
     /// `checkForPackage` checks a package against the profile the launcher
     /// runs it against: the runtime parts of the app's UI sets and
     /// standard modules, not the default (runtime only) profile (#6671).
-    #[cfg(all(feature = "js-core", feature = "updater", not(target_arch = "wasm32")))]
+    #[cfg(all(feature = "packages", feature = "updater", not(target_arch = "wasm32")))]
     #[test]
     fn checks_packages_against_the_launchers_host_profile() {
         let (net, _) = host_with(|_| Vec::new());
@@ -8975,7 +9318,7 @@ mod updater_range_tests {
             relaunch: None,
             extensions: ExtensionStates::default(),
             policy: None,
-            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            #[cfg(all(feature = "packages", not(target_arch = "wasm32")))]
             host: nsh_package::HostProfile::new(nsh_package::RUNTIME_VERSION),
         };
         (net, host)
@@ -9062,7 +9405,7 @@ mod updater_range_tests {
             relaunch: None,
             extensions: ExtensionStates::default(),
             policy: None,
-            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            #[cfg(all(feature = "packages", not(target_arch = "wasm32")))]
             host: nsh_package::HostProfile::new(nsh_package::RUNTIME_VERSION),
         };
         let mut body = Vec::new();
@@ -9337,7 +9680,7 @@ mod updater_range_tests {
             relaunch: None,
             extensions: ExtensionStates::default(),
             policy: None,
-            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            #[cfg(all(feature = "packages", not(target_arch = "wasm32")))]
             host: nsh_package::HostProfile::new(nsh_package::RUNTIME_VERSION),
         };
         let url = format!("http://127.0.0.1:{redirect_port}/latest/app.tar.gz");
@@ -9887,6 +10230,124 @@ mount(App);
         }
     }
 
+    /// Heterogeneous JS `<List>` with `itemType` reuses same-type cells on
+    /// scroll instead of tearing down and rebuilding subtrees across types.
+    #[test]
+    fn typed_js_list_reuses_same_type_cells_without_cross_type_teardown() {
+        let run = |typed: bool| -> usize {
+            let item_type = if typed {
+                "itemType={(row) => row.kind}"
+            } else {
+                ""
+            };
+            let app = format!(
+                r#"
+import {{ List, mount, Text, View }} from "nsh";
+const kinds = ["user", "activities", "assistant"];
+const rows = Array.from({{ length: 200 }}, (_, i) => ({{ id: `r${{i}}`, kind: kinds[i % 3], i }}));
+function App() {{
+  return (
+    <View style={{{{ flex: 1 }}}}>
+      <List each={{rows}} {item_type} estimatedItemSize={{40}} style={{{{ flex: 1 }}}}>
+        {{(row) => (
+          <View style={{{{ height: 40 }}}}>
+            <If when={{row().kind === "user"}}>
+              <View><Text>{{`user ${{row().i}}`}}</Text></View>
+            </If>
+            <If when={{row().kind === "activities"}}>
+              <View><Text>{{`act ${{row().i}}`}}</Text><Text>detail</Text></View>
+            </If>
+            <If when={{row().kind === "assistant"}}>
+              <View><Text>{{`asst ${{row().i}}`}}</Text><Text>body</Text><Text>footer</Text></View>
+            </If>
+          </View>
+        )}}
+      </List>
+    </View>
+  );
+}}
+mount(App);
+"#
+            );
+            let dir = std::env::temp_dir().join(format!(
+                "nsh-engine-typed-list-{}-{}",
+                std::process::id(),
+                typed
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let entry = dir.join("App.tsx");
+            std::fs::write(&entry, app).unwrap();
+            let bundled = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+                entry,
+                minify: false,
+                split: false,
+                ui_sets: vec![nsh_base::registry().into()],
+                ..Default::default()
+            });
+            let _ = std::fs::remove_dir_all(&dir);
+            let bytecode = nsh_js::compile_bytecode(&bundled.unwrap().code, false).unwrap();
+            // SAFETY: compiled just now by this runtime.
+            let bundle = unsafe { Bundle::bytecode(bytecode) };
+            let (mut engine, seen) = start_within_time(|| {
+                let mut config = EngineConfig::new(App::Js(bundle.clone()));
+                config.viewport = Size::new(Points(400.0), Points(400.0));
+                config.content_culling = true;
+                config
+            });
+            let list_id = seen
+                .batches
+                .lock()
+                .unwrap()
+                .iter()
+                .flat_map(|b| b.items.iter())
+                .find_map(|item| match item {
+                    MountItem::ScrollContent { id, .. } => Some(*id),
+                    _ => None,
+                })
+                .expect("list node created");
+            seen.batches.lock().unwrap().clear();
+
+            // Scroll 60 rows down in 40pt steps; count Delete mount items after
+            // the first 10 steps (once per-type warm pool is populated).
+            let mut steady_deletes = 0usize;
+            for step in 1..=60u32 {
+                engine.control().scroll(
+                    list_id,
+                    nsh_core::geometry::Point::new(Points::ZERO, Points((step * 40) as f32)),
+                    0,
+                );
+                engine.control().frame();
+                engine.pump();
+                while frame(&mut engine, &seen) {}
+                let batches = std::mem::take(&mut *seen.batches.lock().unwrap());
+                if step > 10 {
+                    for b in &batches {
+                        steady_deletes += b
+                            .items
+                            .iter()
+                            .filter(|item| matches!(item, MountItem::Delete { .. }))
+                            .count();
+                    }
+                }
+            }
+            steady_deletes
+        };
+
+        let untyped_deletes = run(false);
+        let typed_deletes = run(true);
+        eprintln!(
+            "typed_js_list_reuses_same_type_cells: untyped steady deletes = {untyped_deletes}, typed steady deletes = {typed_deletes}"
+        );
+        assert!(
+            untyped_deletes > 100,
+            "expected untyped heterogeneous list to tear down views on scroll, got {untyped_deletes} deletes"
+        );
+        assert_eq!(
+            typed_deletes, 0,
+            "expected typed heterogeneous list to reuse same-type cells with 0 steady-state deletes (untyped had {untyped_deletes})"
+        );
+    }
+
     /// Initial mount of a Rust virtual `list(...).key_at(...)` with nested
     /// row views settles its overscan on Frame 1 without requesting extra
     /// post-first-present frames.
@@ -10105,7 +10566,7 @@ mount(App);
         );
     }
 
-    #[cfg(feature = "js-core")]
+    #[cfg(feature = "packages")]
     #[test]
     fn read_trusted_defers_source_map_until_js_error() {
         use std::sync::{Arc, Mutex};

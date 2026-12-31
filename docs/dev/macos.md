@@ -31,6 +31,8 @@ cargo test -p nsh-platform-macos --features dev   # includes AppKit tests that n
 cargo test -p nsh-platform-macos --test accessibility
 cargo build -p nsh-macos-host                     # ./target/debug/nsh-macos-host
 cargo test -p nsh-platform-macos --test native -- --ignored # desktop session required
+# A tap on a web button when an input method answers mouseUp first:
+NSH_WEB_MOUSE_ORDER_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored
 # A hosted native component keeps its size when glass activates Auto Layout:
 NSH_NATIVE_LAYOUT_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored
 # Host bounds scaling, composed with NSH scroll zoom:
@@ -200,6 +202,15 @@ row containing column headers, and each column and cell links to its column head
 
 ## Architecture
 
+On WebKit builds before [325795@main](https://commits.webkit.org/325795@main), an input method can
+answer `mouseUp` before `mouseDown` during a trackpad tap. The page then misses the click. While
+`NshWKWebView` handles a mouse event, `native/web_mouse.rs` forwards the input context’s asynchronous
+answers to WebKit in event order per view. A drag joins them only while an earlier event waits for its
+answer, and moves without a button never do, so neither costs more once the press is answered. Keyboard
+input keeps the original context. Leaving a window
+flushes outstanding events. A move within the same window keeps them pending so the input method can
+still consume them. Closing the view or losing the web process discards them.
+
 Web view downloads (`native.rs`) are opt-in through `onDownload`. Response policy uses WebKit's MIME support
 flag when it does not select a download, preserving the default cancellation of unshowable types. A response
 converted into a download suppresses only its own `WebKitErrorDomain` 102 navigation failure. Downloads are
@@ -285,7 +296,9 @@ before each redirect and cancels one the grant does not allow, reporting it to t
   subview, below its fill layer and effects; see "Not implemented, or different".
 - **Why not `drawRect:`**: `drawRect:` views are redrawn by AppKit's display pass whenever a scroll moves their
   container; plain content layers are not, and are drawn again only when their content or size changes. A canvas
-  that paints often draws asynchronously (`canvas.rs` `Cadence`), one with a long static part keeps it as a
+  that paints often draws asynchronously (`canvas.rs` `Cadence`), the first of the process once a hidden layer drawn
+  on another thread has made Core Animation set up its Metal renderer (`canvas/warm.rs`: that takes the main thread
+  10 ms or more otherwise), one with a long static part keeps it as a
   `CGLayer`. Shorter drawings with a small source-over animated suffix can instead keep that suffix in a small
   sibling content layer (`canvas.rs` `layer_split`, `NshView::update_canvas_overlay`). Animated values redraw only
   that surface; a new drawing redraws both. The geometry scan includes every suffix paint, including constant
@@ -828,7 +841,8 @@ nothing), and dark mode is the
 system's as the app sees it (`system::simulate_system_scheme`): every window follows it unless the app forces an appearance. `dev.rs`'s `Tester` attaches
 the agent's model to the surface when the server says it runs a test session, before the first bundle. A step ends
 once the app is quiet and no native animation runs (`Surface::animating`: the animation graph, the platform's own
-motion on the display link, batches waiting for a frame); a scroll indicator fading out after a scroll does not count
+motion on the display link, batches waiting for a frame, a shader or a GPU view in sight whose picture is on its way:
+`picture_due`); a scroll indicator fading out after a scroll does not count
 (`Surface::cosmetic_frame`), so a key that scrolls the page (an arrow on a view that binds none) costs the scroll's
 200 ms rather than the indicator's second.
 
@@ -1027,7 +1041,8 @@ thread and only affects the standalone runner; an embedded host retains its own
 application lifecycle. `WindowRef::close()` (TS `WindowRef.close()`) remains a window-close
 request; an Exit or restart uses `quit_app()` from the host, or the app's
 `quit()` (TS: `Application.quit()`), which takes the same path. `restart()` (TS: `Application.restart()`) takes it
-too (`app.rs` `restart_app`) and marks the run; once `app.run()` returns, `run_app` calls
+too (`app.rs` `restart_app`). If a system quit is pending, both run cleanup and approve termination
+without relaunching into logout. Otherwise restart marks the run; once `app.run()` returns, `run_app` calls
 `nsh_core::restart::spawn_after_exit`, whose shell waits for the process to exit and for Launch Services to drop it
 (an instance started before that gets a second Dock icon) before `open -n` starts the bundle again (the executable
 itself outside a bundle). A development host (feature `dev`) only quits: `nsh run` ends with

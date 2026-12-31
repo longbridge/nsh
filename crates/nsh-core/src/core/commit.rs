@@ -2,15 +2,30 @@
 
 use super::*;
 
+/// For how many items of the next batch there is room ahead at most: what an
+/// app that waits holds on to (memory it does not touch until then).
+const MOST_ITEMS_AHEAD: usize = 2048;
+
 impl<M: TextEngine> Core<M> {
     /// Finishes a turn: rebuilds text, runs layout, updates lists and
     /// returns the mount items, or `None` when nothing changed.
     pub fn commit(&mut self) -> Option<MountBatch> {
+        self.commit_with_item_types(|_, _| 0)
+    }
+
+    /// [`Core::commit`], consulting `item_type(list, index)` for lists with
+    /// typed cell pooling enabled (`itemType`) so recycled cells match
+    /// incoming item types lazily without scanning the full data set.
+    #[doc(hidden)]
+    pub fn commit_with_item_types(
+        &mut self,
+        mut item_type: impl FnMut(NodeId, u32) -> u32,
+    ) -> Option<MountBatch> {
         self.components.committing = true;
         if !self.components.slots_waiting.is_empty() {
             self.settle_slots();
         }
-        let batch = self.commit_items();
+        let batch = self.commit_items(&mut item_type);
         self.components.committing = false;
         // The hosts the children left have rendered: an entry left (a host
         // that made no element for the child) must not spare a later one.
@@ -36,7 +51,10 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// [`Core::commit`] without counting it.
-    pub(super) fn commit_items(&mut self) -> Option<MountBatch> {
+    pub(super) fn commit_items(
+        &mut self,
+        item_type: &mut impl FnMut(NodeId, u32) -> u32,
+    ) -> Option<MountBatch> {
         self.start_laps();
         if !self.components.parted.is_empty() {
             self.release_parted();
@@ -63,7 +81,7 @@ impl<M: TextEngine> Core<M> {
         }
         self.lap(Phase::Components);
         let mut commit_anchors = Vec::new();
-        self.commit_round(&mut commit_anchors);
+        self.commit_round(&mut commit_anchors, item_type);
         // The components' own lists bind the cells the layout asked for
         // here, and lay out again (JS's lists ask JS, through the engine);
         // a list in its parent's viewport that changed length lays the
@@ -96,7 +114,7 @@ impl<M: TextEngine> Core<M> {
             if settled {
                 break;
             }
-            self.commit_round(&mut commit_anchors);
+            self.commit_round(&mut commit_anchors, item_type);
         }
         // Rounds that never settled stop here. A measure watch still
         // moving its own element (its placing moves it again) takes this
@@ -109,13 +127,13 @@ impl<M: TextEngine> Core<M> {
         }
         // Once the rounds made the views of a hot update.
         if self.hot_focus.is_some() && self.keep_hot_focus() {
-            self.commit_round(&mut commit_anchors);
+            self.commit_round(&mut commit_anchors, item_type);
         }
         // What mounted in the rounds listens already.
         let quit = self.sync_quit_requests();
         self.lap(Phase::Lists);
         if quit {
-            self.commit_round(&mut Vec::new());
+            self.commit_round(&mut Vec::new(), item_type);
         }
         // Commands too can make culled views after layout.
         self.flush_overflow();
@@ -207,8 +225,14 @@ impl<M: TextEngine> Core<M> {
         } else {
             self.batches += 1;
             self.scale_mount();
+            // While a list scrolls or an animation runs, one batch is about as
+            // long as the one before. Growing each from nothing copies it, and
+            // the system may take back a block outgrown at once, which costs
+            // more than all else the batch does.
+            let room = self.mount.len().next_power_of_two();
+            let next = Vec::with_capacity(room.min(MOST_ITEMS_AHEAD));
             Some(MountBatch {
-                items: std::mem::take(&mut self.mount),
+                items: std::mem::replace(&mut self.mount, next),
             })
         }
     }
@@ -258,7 +282,11 @@ impl<M: TextEngine> Core<M> {
 
     /// One round of a commit: views, layout, lists, commands, into the
     /// mount items.
-    pub(super) fn commit_round(&mut self, commit_anchors: &mut Vec<resize_anchor::ResizeAnchor>) {
+    pub(super) fn commit_round(
+        &mut self,
+        commit_anchors: &mut Vec<resize_anchor::ResizeAnchor>,
+        item_type: &mut impl FnMut(NodeId, u32) -> u32,
+    ) {
         // Pointers components pass on, onto the layout they were over.
         if !self.components.hovers.is_empty() {
             self.pass_hovers();
@@ -409,7 +437,7 @@ impl<M: TextEngine> Core<M> {
             self.sync_culled();
         }
         self.lap(Phase::Cull);
-        self.update_lists(relayout);
+        self.update_lists(relayout, item_type);
         self.lap(Phase::Lists);
         // A list gives the views in a cell their frames as it places the
         // cell, after culling looked: a scroll view made in a cell in this
@@ -590,7 +618,8 @@ impl<M: TextEngine> Core<M> {
         let mut kept = Vec::new();
         // The views a `ScrollBy` of this batch asked something of.
         let mut by_asked: Vec<Key> = Vec::new();
-        for (id, mut command) in std::mem::take(&mut self.commands) {
+        let mut commands = std::mem::take(&mut self.commands).into_iter();
+        while let Some((id, mut command)) = commands.next() {
             // Answered here, with this commit's layout (null for views that
             // are gone or not shown).
             if let Command::Measure { call } = command {
@@ -607,11 +636,17 @@ impl<M: TextEngine> Core<M> {
                 // silence as the writer having stopped.
                 continue;
             };
+            // Not for a view taken out and kept: Android would hold the focus
+            // for it, and give it if the view came back soon.
+            if matches!(command, Command::Focus) && !self.in_tree(key) {
+                continue;
+            }
             // A culled view is made for it.
             if !self.nodes[key as usize].created {
                 if !self.uncull(key) {
                     continue;
                 }
+                self.uncull_for(commands.as_slice());
                 self.flush_dirty();
             }
             let node = &self.nodes[key as usize];
@@ -911,5 +946,21 @@ impl<M: TextEngine> Core<M> {
         }
         self.commands.append(&mut kept);
         self.lap(Phase::Commands);
+    }
+
+    /// Makes the culled views the rest of a round's `commands` are for, so
+    /// that one flush does for all of them.
+    #[inline(never)]
+    fn uncull_for(&mut self, commands: &[(NodeId, Command)]) {
+        for (id, command) in commands {
+            if !matches!(
+                command,
+                Command::Measure { .. } | Command::MeasureScrollPosition { .. }
+            ) && let Ok(key) = self.key(*id)
+                && !self.nodes[key as usize].created
+            {
+                self.uncull(key);
+            }
+        }
     }
 }

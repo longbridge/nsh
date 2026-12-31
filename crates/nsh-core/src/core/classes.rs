@@ -385,6 +385,94 @@ impl<M: TextEngine> Core<M> {
         self.apply_class_environment(env);
     }
 
+    /// The environment `key`'s classes resolve in: the app's, with the dark
+    /// appearance of the window it shows in where that has a color scheme
+    /// of its own ([`Core::own_scheme_of`]). Class resolutions ask: inlined
+    /// there, it costs one check while no window has one.
+    #[inline(always)]
+    pub(super) fn class_env_for(&self, key: Key) -> ClassEnvironment {
+        if self.window_schemes.is_empty() {
+            return self.class_env;
+        }
+        self.class_env_in_window(key)
+    }
+
+    /// [`Core::class_env_for`] once a window has a color scheme of its own.
+    #[inline(never)]
+    fn class_env_in_window(&self, key: Key) -> ClassEnvironment {
+        let mut env = self.class_env;
+        if let Some(scheme) = self.own_scheme_of(key) {
+            env.dark = scheme == ColorScheme::Dark;
+        }
+        env
+    }
+
+    /// The dark appearance `key` is styled with where it is now; `None`
+    /// while no window has a color scheme of its own (it is the app's).
+    pub(super) fn styled_dark(&self, key: Key) -> Option<bool> {
+        (!self.window_schemes.is_empty()).then(|| self.class_env_for(key).dark)
+    }
+
+    /// `key` went into the tree, or moved in it, from where it was styled
+    /// `was` dark ([`Core::styled_dark`], taken before: out of the tree, the
+    /// appearance of the window it was taken out of, else the app's): where
+    /// the window it shows in now has another appearance, its views that
+    /// read it are styled again.
+    /// Each insert asks: inlined, it costs one check while no window has a
+    /// color scheme of its own.
+    #[inline(always)]
+    pub(super) fn window_scheme_moved(&mut self, key: Key, was: Option<bool>) {
+        if self.window_schemes.is_empty() {
+            return;
+        }
+        self.window_scheme_moved_in(key, was);
+    }
+
+    /// [`Core::window_scheme_moved`] once a window has a color scheme of
+    /// its own.
+    #[inline(never)]
+    fn window_scheme_moved_in(&mut self, key: Key, was: Option<bool>) {
+        // In the tree, it has its window's.
+        self.taken_out_schemes.remove(&key);
+        let was = was.unwrap_or(self.class_env.dark);
+        if self.class_env_for(key).dark != was {
+            self.restyle_dark_in(key);
+        }
+    }
+
+    /// Restyles `key` and the views inside it whose classes, or whose
+    /// parts' classes, read the appearance (`dark:`, theme colors).
+    pub(super) fn restyle_dark_in(&mut self, key: Key) {
+        let mut keys = Vec::new();
+        let mut parts = Vec::new();
+        let mut stack = vec![key];
+        while let Some(k) = stack.pop() {
+            self.flush_detached_node(k);
+            let node = &self.nodes[k as usize];
+            stack.extend_from_slice(&node.children);
+            if node
+                .classes
+                .as_ref()
+                .is_some_and(|c| c.deps() & deps::DARK != 0)
+            {
+                keys.push(k);
+            }
+            if let Some(node_parts) = node.parts.as_deref() {
+                for (part, classes) in &node_parts.classes {
+                    if classes.deps() & deps::DARK != 0 {
+                        parts.push((k, *part));
+                    }
+                }
+            }
+        }
+        for k in keys {
+            self.restyle(k);
+        }
+        for (k, part) in parts {
+            self.part_changed(k, part);
+        }
+    }
+
     /// Dark appearance as shown: the app's, else the system's.
     pub(super) fn shown_dark(&self) -> bool {
         let system = if self.system_dark {
@@ -1435,7 +1523,7 @@ impl<M: TextEngine> Core<M> {
             Some(classes) => {
                 let group = |_: &str| 0;
                 let cx = Context {
-                    env: self.class_env,
+                    env: self.class_env_for(key),
                     window: self.class_window(),
                     rtl,
                     states: 0,
@@ -1995,20 +2083,38 @@ impl<M: TextEngine> Core<M> {
         if !group_reader(node) && node.group_inside == 0 {
             return;
         }
+        // The one reader is `key`, by its classes: it looks as it did unless
+        // they read a state that a group is in (a disabled handle's line,
+        // which reads its hover).
+        let alone = match &node.classes {
+            Some(c) if node.group_inside == 0 && node.parts.is_none() => Some(c),
+            _ => None,
+        };
         let mut k = parent;
         loop {
             if k == NO_KEY {
                 return;
             }
             let n = &self.nodes[k as usize];
-            if (n.states | n.projected | u16::from(n.passed) != 0 || !n.rare().data.is_empty())
-                && n.classes.as_ref().is_some_and(|c| !c.groups().is_empty())
+            let data = !n.rare().data.is_empty();
+            if (n.states | n.projected | u16::from(n.passed) != 0 || data)
+                && let Some(groups) = n.classes.as_ref().map(|c| c.groups())
+                && !groups.is_empty()
+                && alone.is_none_or(|c| {
+                    let shown = GroupChange {
+                        names: Some(groups),
+                        states: self.styled_states(k),
+                        data,
+                    };
+                    shown.read_by(c, 0)
+                })
             {
                 break;
             }
             k = n.parent;
         }
         if reads {
+            self.group_work(0, 1);
             self.restyle(key);
         }
         if self.nodes[key as usize]
@@ -2671,10 +2777,17 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// A child that counts among its siblings (`:last-child`, `first:`):
-    /// not a raw text, a tooltip's overlay or a scroll view's built-in bar.
+    /// not a raw text, a tooltip's overlay, a scroll view's built-in bar or
+    /// a menu's component, which draws nothing.
     pub(super) fn is_element_child(&self, key: Key) -> bool {
         let node = &self.nodes[key as usize];
-        node.kind != Kind::RawText && !node.decoration && !self.is_tooltip_overlay(key)
+        node.kind != Kind::RawText
+            && !node.decoration
+            && !self.is_tooltip_overlay(key)
+            && !(node.kind == Kind::Native
+                && node.rare().component.as_ref().is_some_and(|c| {
+                    c.name.as_deref() == Some(crate::platform::CONTEXT_MENU_COMPONENT)
+                }))
     }
 
     /// `parent`'s children changed (`moved` joined it, or one left): the
@@ -2780,9 +2893,20 @@ impl<M: TextEngine> Core<M> {
         // step with `update_direction`: if its final parent differs from
         // `node.rtl`, `flip_direction` refreshes its parts on insert.
         let rtl = node.rtl;
+        // The app's environment where it is while no window has a color
+        // scheme of its own, as the cache key reads a few of its fields: a
+        // copy for each resolution cost a scheme switch 0.2% more
+        // instructions.
+        let in_window;
+        let env = if self.window_schemes.is_empty() {
+            &self.class_env
+        } else {
+            in_window = self.class_env_in_window(key);
+            &in_window
+        };
         let cache_key = ResolvedKey::new(
             &classes,
-            &self.class_env,
+            env,
             self.class_window(),
             rtl,
             states,
@@ -2796,7 +2920,7 @@ impl<M: TextEngine> Core<M> {
             self.work.style_cache_misses += 1;
             let group = |_: &str| 0;
             let cx = Context {
-                env: self.class_env,
+                env: *env,
                 window: self.class_window(),
                 rtl,
                 states,
@@ -3119,7 +3243,7 @@ impl<M: TextEngine> Core<M> {
             let positional = pos != 0 && node.parent != NO_KEY;
             let window = self.class_window();
             let cx = Context {
-                env: self.class_env,
+                env: self.class_env_for(key),
                 window,
                 // The direction it lays out in once styled (a node created
                 // detached takes the root's), so its sided classes land

@@ -111,6 +111,9 @@ impl<M: TextEngine> Core<M> {
             sticky_views: Vec::new(),
             sticky_nodes: Vec::new(),
             sticky_scrollers: Vec::new(),
+            pinning_scrolls: 0,
+            anchor_paths_epoch: 0,
+            anchor_paths: Default::default(),
             builtin_scrollbars: None,
             scrollbars_pending: Vec::new(),
             watched_inputs: Vec::new(),
@@ -246,6 +249,8 @@ impl<M: TextEngine> Core<M> {
             resolve_uncached: false,
             class_env: ClassEnvironment::default(),
             appearance: crate::platform::Appearance::System,
+            window_schemes: rustc_hash::FxHashMap::default(),
+            taken_out_schemes: rustc_hash::FxHashMap::default(),
             system_dark: false,
             overlays: Vec::new(),
             overlay_state: overlay::Overlays::default(),
@@ -263,9 +268,13 @@ impl<M: TextEngine> Core<M> {
     /// a large title (status bar excluded).
     pub fn set_header_heights(&mut self, normal: Points, large: Points) {
         self.header_heights_source.get_mut().take();
+        let native = self.native_header();
         if self.header_heights.replace((normal, large)) != (normal, large) {
             // Whether a screen's header slot is a root view of its own.
             self.nodes.invalidate_pages();
+            if self.native_header() != native {
+                self.forget_anchor_paths();
+            }
             self.needs_layout = true;
         }
     }

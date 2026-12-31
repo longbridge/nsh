@@ -13,7 +13,7 @@ use std::{
 use nsh_core::{
     desktop::QuitRequestOptions,
     element::desktop::{
-        cancel_quit_request, on_quit_request, quit, set_quit_request_options, window,
+        cancel_quit_request, on_quit_request, quit, restart, set_quit_request_options, window,
     },
     prelude::*,
 };
@@ -36,6 +36,8 @@ fn App() -> impl IntoElement {
         on_quit_request(move || {
             if case == "approves" {
                 quit();
+            } else if case == "restarts" {
+                restart();
             } else {
                 cancel_quit_request();
                 set_timeout(Duration::from_millis(300), quit);
@@ -99,7 +101,12 @@ pub(super) fn run_case() {
         std::process::exit(2);
     });
     // What an update waiting for the app to quit sets.
-    nsh_core::restart::set_at_exit(Some(Box::new(|| println!("at exit"))));
+    nsh_core::restart::set_at_exit(Some(Box::new(|| {
+        println!("at exit");
+        if std::env::var("NSH_QUIT_ANSWER_CASE").as_deref() == Ok("restarts") {
+            std::process::exit(0);
+        }
+    })));
     let options = platform::AppOptions {
         headless: true,
         ..Default::default()
@@ -120,6 +127,7 @@ pub(super) fn run() {
         ("default", false, 0, "at exit\nreturned\n"),
         // AppKit ends the process.
         ("approves", true, 0, "at exit\n"),
+        ("restarts", true, 0, "at exit\n"),
         ("approves", false, 0, "at exit\nreturned\n"),
         // The app quits by itself later.
         ("refuses", true, CANCELLED, "at exit\nreturned\n"),
@@ -139,11 +147,13 @@ pub(super) fn run() {
         let mut ready = String::new();
         stdout.read_line(&mut ready).unwrap();
         assert_eq!(ready, "ready\n", "{case}");
-        assert_eq!(ask_to_quit(app.id(), system), answer, "{case}, {system}");
+        assert!(app.try_wait().unwrap().is_none());
+        let reply = ask_to_quit(app.id(), system);
         let mut rest = String::new();
         stdout.read_to_string(&mut rest).unwrap();
         assert_eq!(rest, end, "{case}, {system}");
         assert!(app.wait().unwrap().success(), "{case}, {system}");
+        assert_eq!(reply, answer, "{case}, {system}");
     }
     println!("quit_answer: an app that quits does not answer that the user cancelled");
 }

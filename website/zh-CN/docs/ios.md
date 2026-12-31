@@ -25,6 +25,7 @@ Rust 应用在自己的目录里运行，TSX 应用写明入口：
 nsh run --target ios                                  # Rust 应用
 nsh run --target ios --device "iPhone 16 Pro"
 nsh run App.tsx --target ios                          # TSX 应用
+nsh run --target ios --silent                         # 模拟器窗口留在你正在用的应用后面
 ```
 
 `nsh` 会使用已启动的模拟器，或者启动最新的 iPhone。对 Rust 应用，它用你的 crate 构建应用自己的 runner 并安装，在终端显示日志；

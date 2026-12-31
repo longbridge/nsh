@@ -262,11 +262,33 @@ struct Appearance {
 
 /// A dialog over a surface.
 struct Overlay {
+    surface: Weak<Surface>,
     /// The root view that hosts it: the surface's, or that of the app's
     /// window of its own the user was in.
     root: NshView,
     widget: gtk::Widget,
     kind: OverlayKind,
+    closing: bool,
+    fade: Option<Rc<Fade>>,
+}
+
+struct Fade {
+    widget: glib::WeakRef<gtk::Widget>,
+    tick: Cell<Option<gtk::TickCallbackId>>,
+    unmap: Cell<Option<glib::SignalHandlerId>>,
+}
+
+impl Fade {
+    fn cancel(&self) {
+        if let Some(id) = self.tick.take() {
+            id.remove();
+        }
+        if let Some(handler) = self.unmap.take()
+            && let Some(widget) = self.widget.upgrade()
+        {
+            widget.disconnect(handler);
+        }
+    }
 }
 
 enum OverlayKind {
@@ -1311,24 +1333,42 @@ fn set_menu_tokens(tokens: &nsh_core::element::Tokens) {
     });
 }
 
-/// The batch is applied: overlays stay over views mounted on the root.
+/// The batch is applied: overlays stay over views mounted on every root.
 pub(crate) fn end_batch(surface: &Surface) {
-    let root = &surface.root;
-    SYSTEM.with(|s| {
-        let s = s.borrow();
-        if s.overlays.is_empty() {
-            return;
+    if SYSTEM.with(|s| s.borrow().overlays.is_empty()) {
+        return;
+    }
+    raise_overlays(surface);
+}
+
+/// Puts the overlays of `surface` back on top of their roots, oldest first,
+/// when a view came over one of them.
+#[inline(never)]
+fn raise_overlays(surface: &Surface) {
+    let raise: Vec<(NshView, gtk::Widget)> = SYSTEM.with(|s| {
+        let overlays = &s.borrow().overlays;
+        let ours = |o: &Overlay| std::ptr::eq(o.surface.as_ptr(), surface);
+        // Each is followed by the next one of its root, the newest by nothing.
+        let in_order = overlays.iter().enumerate().all(|(i, overlay)| {
+            !ours(overlay) || {
+                let above = overlays[i + 1..].iter().find(|o| o.root == overlay.root);
+                let above = above.map_or(std::ptr::null_mut(), |o| o.widget.as_ptr());
+                // SAFETY: the overlay is alive; the pointer is only compared.
+                unsafe { gtk::ffi::gtk_widget_get_next_sibling(overlay.widget.as_ptr()) == above }
+            }
+        });
+        if in_order {
+            return Vec::new();
         }
-        let Some(last) = root.last_child() else {
-            return;
-        };
-        if s.overlays.iter().any(|o| o.widget == last) {
-            return;
-        }
-        for overlay in s.overlays.iter().filter(|o| &o.root == root) {
-            overlay.widget.insert_before(root, gtk::Widget::NONE);
-        }
+        overlays
+            .iter()
+            .filter(|o| ours(o) && o.widget.parent().as_ref() == Some(o.root.upcast_ref()))
+            .map(|o| (o.root.clone(), o.widget.clone()))
+            .collect()
     });
+    for (root, widget) in raise {
+        widget.insert_before(&root, gtk::Widget::NONE);
+    }
 }
 
 /// The surface is `width` × `height`: overlays follow.
@@ -1348,6 +1388,11 @@ pub(crate) fn root_resized(root: &NshView, width: f32, height: f32) {
 
 /// The app stopped: its dialogs go too.
 pub(crate) fn clear(surface: &Surface) {
+    DIALOGS.with(|dialogs| {
+        dialogs
+            .borrow_mut()
+            .retain(|d| !std::ptr::eq(d.surface.as_ptr(), surface as *const Surface));
+    });
     // Those in its windows of its own too (still open: they close after).
     let mut roots = vec![surface.root.clone()];
     roots.extend(crate::window::roots(surface).into_iter().map(|(_, r)| r));
@@ -1360,6 +1405,9 @@ pub(crate) fn clear(surface: &Surface) {
         removed
     });
     for overlay in removed {
+        if let Some(fade) = overlay.fade {
+            fade.cancel();
+        }
         overlay.root.remove_native(&overlay.widget);
     }
 }
@@ -1388,67 +1436,182 @@ fn place(overlay: &Overlay, width: f32, height: f32) {
 }
 
 /// Hosts `widget` over the views of root view `root` (a window's) and
-/// fades it in (at once with `reduce_motion`).
-fn add_overlay(root: &NshView, widget: gtk::Widget, kind: OverlayKind, reduce_motion: bool) {
+/// fades it in (at once when `reduce_motion` is on).
+fn add_overlay(surface: &Rc<Surface>, root: &NshView, widget: gtk::Widget, kind: OverlayKind) {
     widget.add_css_class("nsh-overlay");
+    let size = root.state().frame.size;
     let overlay = Overlay {
+        surface: Rc::downgrade(surface),
         root: root.clone(),
         widget: widget.clone(),
         kind,
+        closing: false,
+        fade: None,
     };
-    let size = root.state().frame.size;
     place(&overlay, size.width.0, size.height.0);
-    SYSTEM.with(|s| s.borrow_mut().overlays.push(overlay));
     widget.set_opacity(0.0);
-    fade(
+    let fade_in = fade(
         &widget,
         1.0,
-        if reduce_motion { 0.0 } else { FADE_IN },
+        if surface.environment.get().reduce_motion {
+            0.0
+        } else {
+            FADE_IN
+        },
         || {},
     );
+    let mut overlay = overlay;
+    overlay.fade = fade_in;
+    SYSTEM.with(|s| s.borrow_mut().overlays.push(overlay));
 }
 
-/// Fades `widget` out and removes it.
+/// Fades `widget` out and removes it (at once when `reduce_motion` is on).
 fn remove_overlay(widget: &gtk::Widget) {
-    let found = SYSTEM.with(|s| {
+    enum Plan {
+        None,
+        Immediate(Overlay),
+        Fade {
+            root: NshView,
+            prev_fade: Option<Rc<Fade>>,
+        },
+    }
+
+    let plan = SYSTEM.with(|s| {
         let mut s = s.borrow_mut();
-        let i = s.overlays.iter().position(|o| &o.widget == widget)?;
-        Some(s.overlays.remove(i))
+        let Some(i) = s.overlays.iter().position(|o| &o.widget == widget) else {
+            return Plan::None;
+        };
+        if s.overlays[i].closing {
+            return Plan::None;
+        }
+        let reduce = s.overlays[i]
+            .surface
+            .upgrade()
+            .is_none_or(|surface| surface.environment.get().reduce_motion);
+        if reduce {
+            Plan::Immediate(s.overlays.remove(i))
+        } else {
+            s.overlays[i].closing = true;
+            let prev_fade = s.overlays[i].fade.take();
+            let root = s.overlays[i].root.clone();
+            Plan::Fade { root, prev_fade }
+        }
     });
-    let Some(overlay) = found else { return };
-    // No more input while it fades.
-    widget.set_can_target(false);
-    let root = overlay.root;
-    let w = widget.clone();
-    fade(widget, 0.0, FADE_OUT, move || root.remove_native(&w));
+
+    match plan {
+        Plan::None => {}
+        Plan::Immediate(overlay) => {
+            if let Some(fade) = overlay.fade {
+                fade.cancel();
+            }
+            widget.set_can_target(false);
+            widget.set_sensitive(false);
+            widget.set_focusable(false);
+            widget.set_opacity(0.0);
+            overlay.root.remove_native(widget);
+        }
+        Plan::Fade { root, prev_fade } => {
+            if let Some(fade) = prev_fade {
+                fade.cancel();
+            }
+            // No more input while it fades. Still sensitive: its buttons must
+            // not change to their disabled look on the way out.
+            widget.set_can_target(false);
+            widget.set_can_focus(false);
+            let w = widget.clone();
+            let fade_out = fade(widget, 0.0, FADE_OUT, move || {
+                let removed = SYSTEM.with(|s| {
+                    let mut s = s.borrow_mut();
+                    let i = s.overlays.iter().position(|o| o.widget == w)?;
+                    Some(s.overlays.remove(i))
+                });
+                if let Some(overlay) = removed {
+                    overlay.root.remove_native(&overlay.widget);
+                } else {
+                    root.remove_native(&w);
+                }
+            });
+            if let Some(fade_out) = fade_out {
+                SYSTEM.with(|s| {
+                    let mut s = s.borrow_mut();
+                    if let Some(overlay) = s.overlays.iter_mut().find(|o| &o.widget == widget) {
+                        overlay.fade = Some(fade_out);
+                    } else {
+                        fade_out.cancel();
+                    }
+                });
+            }
+        }
+    }
 }
 
 /// Animates `widget`'s opacity to `to` over `ms` on its frame clock, then
 /// calls `done`.
-fn fade(widget: &gtk::Widget, to: f64, ms: f64, done: impl FnOnce() + 'static) {
+fn fade(widget: &gtk::Widget, to: f64, ms: f64, done: impl FnOnce() + 'static) -> Option<Rc<Fade>> {
     if ms <= 0.0 || !widget.is_mapped() {
         widget.set_opacity(to);
-        return done();
+        done();
+        return None;
     }
     let from = widget.opacity();
     let start = Cell::new(None::<i64>);
-    let done = Cell::new(Some(done));
-    widget.add_tick_callback(move |widget, clock| {
-        let now = clock.frame_time();
-        let t0 = start.get().unwrap_or(now);
-        start.set(Some(t0));
-        let t = ((now - t0) as f64 / 1000.0 / ms).min(1.0);
-        // Ease out.
-        let eased = 1.0 - (1.0 - t) * (1.0 - t);
-        widget.set_opacity(from + (to - from) * eased);
-        if t < 1.0 {
-            return glib::ControlFlow::Continue;
-        }
-        if let Some(done) = done.take() {
-            done();
-        }
-        glib::ControlFlow::Break
+    let done = Rc::new(Cell::new(Some(done)));
+    let handle = Rc::new(Fade {
+        widget: widget.downgrade(),
+        tick: Cell::new(None),
+        unmap: Cell::new(None),
     });
+    let id = widget.add_tick_callback({
+        let handle = handle.clone();
+        let done = done.clone();
+        move |widget, clock| {
+            if widget.parent().is_none() {
+                handle.tick.set(None);
+                if let Some(handler) = handle.unmap.take() {
+                    widget.disconnect(handler);
+                }
+                if let Some(done) = done.take() {
+                    done();
+                }
+                return glib::ControlFlow::Break;
+            }
+            let now = clock.frame_time();
+            let t0 = start.get().unwrap_or(now);
+            start.set(Some(t0));
+            let t = ((now - t0) as f64 / 1000.0 / ms).min(1.0);
+            // Ease out.
+            let eased = 1.0 - (1.0 - t) * (1.0 - t);
+            widget.set_opacity(from + (to - from) * eased);
+            if t < 1.0 {
+                return glib::ControlFlow::Continue;
+            }
+            handle.tick.set(None);
+            if let Some(handler) = handle.unmap.take() {
+                widget.disconnect(handler);
+            }
+            if let Some(done) = done.take() {
+                done();
+            }
+            glib::ControlFlow::Break
+        }
+    });
+    handle.tick.set(Some(id));
+    let handler = widget.connect_unmap({
+        let handle = handle.clone();
+        move |widget| {
+            handle.cancel();
+            if widget.parent().is_some() {
+                widget.set_opacity(to);
+            }
+            if let Some(done) = done.take() {
+                // Defer past `gtk_widget_unparent`, which emits `unmap`
+                // before clearing `parent`.
+                glib::idle_add_local_once(done);
+            }
+        }
+    });
+    handle.unmap.set(Some(handler));
+    Some(handle)
 }
 
 /// Reports one dialog's answer, once, and closes it.
@@ -1594,7 +1757,8 @@ pub(crate) fn blocks_activation(view: &NshView) -> bool {
     SYSTEM.with(|system| {
         system.try_borrow().map_or(true, |system| {
             system.overlays.iter().any(|overlay| {
-                matches!(overlay.kind, OverlayKind::Dialog { .. })
+                !overlay.closing
+                    && matches!(overlay.kind, OverlayKind::Dialog { .. })
                     && (view == &overlay.root || view.is_ancestor(&overlay.root))
             })
         })
@@ -1934,6 +2098,7 @@ fn show_dialog(surface: &Rc<Surface>, dialog: &AlertDialogRequest) {
     backdrop.add_controller(keys);
 
     add_overlay(
+        surface,
         &host,
         backdrop.upcast(),
         OverlayKind::Dialog {
@@ -1942,7 +2107,6 @@ fn show_dialog(surface: &Rc<Surface>, dialog: &AlertDialogRequest) {
             gutter,
             dismiss: cancelable.then(|| answer.clone()),
         },
-        surface.environment.get().reduce_motion,
     );
     if let Some(entry) = &entry {
         if input.is_some_and(|i| i.select_all) {
@@ -1979,7 +2143,7 @@ pub(crate) fn answer_dialog(surface: &Surface, button: Option<&str>) -> Result<(
                 .rev()
                 .find_map(|o| match &o.kind {
                     OverlayKind::Dialog { dismiss, .. }
-                        if roots.contains(&o.root) && o.widget.can_target() =>
+                        if !o.closing && roots.contains(&o.root) && o.widget.can_target() =>
                     {
                         Some((o.widget.clone(), dismiss.clone()))
                     }
@@ -2745,6 +2909,346 @@ mod tests {
         );
         // Not a color.
         assert_eq!(accent_color(&1_u32.to_variant()), None);
+    }
+
+    #[test]
+    fn end_batch_keeps_overlays_above_new_views_on_all_roots_in_order() {
+        use nsh_core::{MountItem, ViewKind, desktop::DesktopCommand};
+
+        crate::gtk_test::run(|| {
+            let surface = crate::gtk_test::surface();
+            let create = |id, kind| MountItem::Create { id, kind };
+            let insert = |parent, child| MountItem::Insert {
+                parent,
+                child,
+                before: None,
+            };
+            let open = Command::Desktop(Box::new(DesktopCommand::OpenWindow(Box::default())));
+            {
+                let mut mounter = surface.mounter.borrow_mut();
+                for item in [
+                    create(7, ViewKind::Modal),
+                    insert(ROOT_ID, 7),
+                    MountItem::Command {
+                        id: 7,
+                        command: open,
+                    },
+                ] {
+                    mounter.apply(&surface, &item);
+                }
+                mounter.end_batch(&surface);
+            }
+            let secondary = crate::gtk_test::view(&surface, 7);
+            let secondary_window = secondary
+                .root()
+                .and_downcast::<gtk::Window>()
+                .expect("secondary window");
+
+            let make_overlay = |root: &NshView| {
+                let widget: gtk::Widget = gtk::Box::new(gtk::Orientation::Vertical, 0).upcast();
+                add_overlay(
+                    &surface,
+                    root,
+                    widget.clone(),
+                    OverlayKind::Dialog {
+                        sized: widget.clone(),
+                        max: 340.0,
+                        gutter: 32.0,
+                        dismiss: None,
+                    },
+                );
+                widget
+            };
+            let children = |root: &NshView| -> Vec<gtk::Widget> {
+                let mut out = Vec::new();
+                let mut child = root.first_child();
+                while let Some(c) = child {
+                    child = c.next_sibling();
+                    out.push(c);
+                }
+                out
+            };
+
+            let main_first = make_overlay(&surface.root);
+            let main_second = make_overlay(&surface.root);
+            let sec_first = make_overlay(&secondary);
+            let sec_second = make_overlay(&secondary);
+
+            // Newly mounted views append to each root's children after the overlays.
+            crate::gtk_test::apply(
+                &surface,
+                &[
+                    create(10, ViewKind::View),
+                    insert(ROOT_ID, 10),
+                    create(11, ViewKind::View),
+                    insert(7, 11),
+                ],
+            );
+            surface.mounter.borrow_mut().end_batch(&surface);
+
+            let main_view: gtk::Widget = crate::gtk_test::view(&surface, 10).upcast();
+            let sec_view: gtk::Widget = crate::gtk_test::view(&surface, 11).upcast();
+            assert_eq!(
+                children(&surface.root),
+                vec![main_view, main_first.clone(), main_second.clone()]
+            );
+            assert_eq!(
+                children(&secondary),
+                vec![sec_view.clone(), sec_first.clone(), sec_second.clone()]
+            );
+
+            // A view inserted between two overlays (leaving the newest overlay last)
+            // still raises the buried overlay while keeping their relative order.
+            crate::gtk_test::apply(&surface, &[create(12, ViewKind::View)]);
+            let between_view: gtk::Widget = crate::gtk_test::view(&surface, 12).upcast();
+            between_view.insert_before(&secondary, Some(&sec_second));
+            assert_eq!(secondary.last_child(), Some(sec_second.clone()));
+
+            end_batch(&surface);
+            assert_eq!(
+                children(&secondary),
+                vec![sec_view, between_view, sec_first, sec_second]
+            );
+
+            clear(&surface);
+            secondary_window.destroy();
+        });
+    }
+
+    #[test]
+    fn remove_overlay_respects_live_reduce_motion_on_mapped_window() {
+        crate::gtk_test::run(|| {
+            let surface = crate::gtk_test::surface();
+            let window = crate::gtk_test::show(&surface);
+            assert!(crate::gtk_test::wait_until(|| surface.root.is_mapped()));
+
+            let set_reduce_motion = |on: bool| {
+                let mut env = surface.environment.get();
+                env.reduce_motion = on;
+                surface.environment.set(env);
+            };
+            let add_test_overlay_on = |root: &NshView| {
+                let widget: gtk::Widget = gtk::Box::new(gtk::Orientation::Vertical, 0).upcast();
+                add_overlay(
+                    &surface,
+                    root,
+                    widget.clone(),
+                    OverlayKind::Dialog {
+                        sized: widget.clone(),
+                        max: 340.0,
+                        gutter: 32.0,
+                        dismiss: None,
+                    },
+                );
+                assert!(crate::gtk_test::wait_until(|| widget.is_mapped()));
+                widget
+            };
+            let add_test_overlay = || add_test_overlay_on(&surface.root);
+
+            // 1. reduce_motion: true removes synchronously.
+            set_reduce_motion(true);
+            let immediate = add_test_overlay();
+            remove_overlay(&immediate);
+            assert_eq!(immediate.parent(), None);
+
+            // 2. Dynamic transition false -> true removes synchronously and stops fade-in.
+            set_reduce_motion(false);
+            let dynamic = add_test_overlay();
+            set_reduce_motion(true);
+            remove_overlay(&dynamic);
+            assert_eq!(dynamic.parent(), None);
+            let settle = std::time::Instant::now() + Duration::from_millis(40);
+            assert!(crate::gtk_test::wait_until(
+                || std::time::Instant::now() >= settle
+            ));
+            assert_eq!(dynamic.parent(), None);
+
+            // 3. reduce_motion: false keeps overlay attached while fading out, then detaches.
+            set_reduce_motion(false);
+            let animated = add_test_overlay();
+            remove_overlay(&animated);
+            assert!(animated.parent().is_some());
+            assert!(!animated.can_target());
+            assert!(crate::gtk_test::wait_until(|| animated.parent().is_none()));
+
+            // 4. Unparenting mid-fade stops the tick callback cleanly.
+            let unparented = add_test_overlay();
+            remove_overlay(&unparented);
+            assert!(unparented.parent().is_some());
+            surface.root.remove_native(&unparented);
+            assert_eq!(unparented.parent(), None);
+            let settle = std::time::Instant::now() + Duration::from_millis(160);
+            assert!(crate::gtk_test::wait_until(
+                || std::time::Instant::now() >= settle
+            ));
+            assert_eq!(unparented.parent(), None);
+
+            // 5. Unmapping and closing a secondary `<Window>` mid-fade detaches
+            //    and drops the overlay cleanly without leaking.
+            {
+                let create = |id, kind| nsh_core::MountItem::Create { id, kind };
+                let insert = |parent, child| nsh_core::MountItem::Insert {
+                    parent,
+                    child,
+                    before: None,
+                };
+                let open = Command::Desktop(Box::new(
+                    nsh_core::desktop::DesktopCommand::OpenWindow(Box::default()),
+                ));
+                let mut mounter = surface.mounter.borrow_mut();
+                for item in [
+                    create(7, nsh_core::ViewKind::Modal),
+                    insert(ROOT_ID, 7),
+                    nsh_core::MountItem::Command {
+                        id: 7,
+                        command: open,
+                    },
+                ] {
+                    mounter.apply(&surface, &item);
+                }
+                mounter.end_batch(&surface);
+            }
+            let secondary = crate::gtk_test::view(&surface, 7);
+            let secondary_window = secondary
+                .root()
+                .and_downcast::<gtk::Window>()
+                .expect("secondary window");
+            secondary_window.present();
+            assert!(crate::gtk_test::wait_until(|| secondary.is_mapped()));
+
+            let hidden_mid_fade = add_test_overlay_on(&secondary);
+            remove_overlay(&hidden_mid_fade);
+            assert!(hidden_mid_fade.parent().is_some());
+            secondary_window.set_visible(false);
+            assert!(crate::gtk_test::wait_until(|| hidden_mid_fade
+                .parent()
+                .is_none()));
+
+            secondary_window.present();
+            assert!(crate::gtk_test::wait_until(|| secondary.is_mapped()));
+            let weak_overlay = {
+                let closed_mid_fade = add_test_overlay_on(&secondary);
+                let weak_overlay = closed_mid_fade.downgrade();
+                remove_overlay(&closed_mid_fade);
+                assert!(closed_mid_fade.parent().is_some());
+                weak_overlay
+            };
+            drop(secondary);
+            drop(secondary_window);
+            crate::gtk_test::apply(&surface, &[nsh_core::MountItem::Remove { id: 7 }]);
+            surface.mounter.borrow_mut().end_batch(&surface);
+            assert!(crate::gtk_test::wait_until(|| weak_overlay
+                .upgrade()
+                .is_none()));
+
+            window.destroy();
+        });
+    }
+
+    #[test]
+    fn closing_animated_overlay_stays_above_new_views_until_fade_completes() {
+        use nsh_core::{MountItem, ViewKind};
+
+        crate::gtk_test::run(|| {
+            let surface = crate::gtk_test::surface();
+            let window = crate::gtk_test::show(&surface);
+            assert!(crate::gtk_test::wait_until(|| surface.root.is_mapped()));
+
+            let overlay: gtk::Widget = gtk::Box::new(gtk::Orientation::Vertical, 0).upcast();
+            overlay.set_focusable(true);
+            add_overlay(
+                &surface,
+                &surface.root,
+                overlay.clone(),
+                OverlayKind::Dialog {
+                    sized: overlay.clone(),
+                    max: 340.0,
+                    gutter: 32.0,
+                    dismiss: None,
+                },
+            );
+            assert!(crate::gtk_test::wait_until(|| overlay.is_mapped()));
+
+            remove_overlay(&overlay);
+            // Duplicate close while already fading out is a no-op.
+            remove_overlay(&overlay);
+
+            assert!(overlay.parent().is_some());
+            assert!(!overlay.can_target());
+            assert!(!overlay.can_focus());
+            assert!(overlay.is_sensitive());
+            assert!(!blocks_activation(&surface.root));
+
+            // Mount a new view in the same batch while fade-out is in flight.
+            crate::gtk_test::apply(
+                &surface,
+                &[
+                    MountItem::Create {
+                        id: 10,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: 10,
+                        before: None,
+                    },
+                ],
+            );
+            surface.mounter.borrow_mut().end_batch(&surface);
+
+            let new_view: gtk::Widget = crate::gtk_test::view(&surface, 10).upcast();
+            assert_eq!(surface.root.last_child(), Some(overlay.clone()));
+            assert_eq!(overlay.prev_sibling(), Some(new_view.clone()));
+
+            // Once fade-out finishes, the overlay detaches cleanly leaving the new view.
+            assert!(crate::gtk_test::wait_until(|| overlay.parent().is_none()));
+            assert_eq!(surface.root.last_child(), Some(new_view));
+
+            window.destroy();
+        });
+    }
+
+    #[test]
+    fn clear_drops_dialog_entries_so_reloaded_app_can_close_reused_id() {
+        use nsh_core::{AlertDialogRequest, DialogButton, DialogButtonStyle};
+
+        crate::gtk_test::run(|| {
+            let surface = crate::gtk_test::surface();
+            let other = crate::gtk_test::surface();
+            let dialog = |id| AlertDialogRequest {
+                id,
+                title: Some("Alert".into()),
+                message: None,
+                buttons: vec![DialogButton {
+                    text: "OK".into(),
+                    style: DialogButtonStyle::Default,
+                }],
+                cancelable: true,
+                sheet: false,
+                input: None,
+            };
+
+            show_dialog(&surface, &dialog(1));
+            show_dialog(&other, &dialog(1));
+            assert!(surface.root.last_child().is_some());
+            assert!(other.root.last_child().is_some());
+
+            // Reloading the app on `surface` clears its unanswered dialogs
+            // without touching other surfaces.
+            clear(&surface);
+            assert_eq!(surface.root.last_child(), None);
+            assert!(other.root.last_child().is_some());
+
+            // A restarted engine starts dialog IDs at 1 again: closing ID 1
+            // must close the new dialog rather than matching the stale entry.
+            show_dialog(&surface, &dialog(1));
+            assert!(surface.root.last_child().is_some());
+            close_dialog(&surface, 1);
+            assert_eq!(surface.root.last_child(), None);
+
+            close_dialog(&other, 1);
+            assert_eq!(other.root.last_child(), None);
+        });
     }
 
     #[test]

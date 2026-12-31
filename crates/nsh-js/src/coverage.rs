@@ -26,6 +26,13 @@ pub struct CoveredModule {
     pub hits: Vec<u64>,
 }
 
+impl CoveredModule {
+    /// Module `path`, with one count in `hits` for each of `points`.
+    pub fn new(path: String, points: Vec<CoveragePoint>, hits: Vec<u64>) -> Self {
+        Self { path, points, hits }
+    }
+}
+
 /// Coverage from one QuickJS context, or an error reading its counters.
 #[doc(hidden)]
 pub type CoverageSnapshot = Result<Vec<CoveredModule>, String>;
@@ -39,6 +46,11 @@ impl CoverageSink {
     /// Calls `receive` when a covered VM stops.
     pub fn new(receive: impl Fn(CoverageSnapshot) + Send + Sync + 'static) -> Self {
         Self(Arc::new(receive))
+    }
+
+    /// Hands over what one VM counted.
+    pub fn send(&self, snapshot: CoverageSnapshot) {
+        (self.0)(snapshot);
     }
 
     pub(crate) fn collect(self, cx: Ctx<'_>) {
@@ -73,7 +85,7 @@ impl CoverageSink {
                 })
                 .collect()
         });
-        (self.0)(snapshot);
+        self.send(snapshot);
     }
 }
 

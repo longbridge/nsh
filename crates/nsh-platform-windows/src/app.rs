@@ -110,7 +110,7 @@ pub(crate) fn ui_sets() -> Vec<nsh_core::element::Registry> {
 /// (`nsh_engine::updates::launch`) or verifying one
 /// (`nsh_engine::load_package`) passes it, so a package needing a Rust
 /// nshm or a runtime part this build lacks is refused before it runs.
-#[cfg(feature = "js")]
+#[cfg(any(feature = "js", feature = "nshs"))]
 pub fn host_profile() -> nsh_engine::package::HostProfile {
     nsh_engine::host_profile(&ui_sets())
 }
@@ -822,23 +822,38 @@ pub(crate) fn request_restart() -> bool {
 /// standby list without disk reads. A view embedded in another app leaves the
 /// process to that app.
 pub(crate) fn release_process_memory() {
-    use windows::Win32::{
-        Foundation::HANDLE,
-        System::{
-            Memory::{GetProcessHeaps, HEAP_FLAGS, HeapCompact},
-            Threading::{GetCurrentProcess, SetProcessWorkingSetSize},
+    use windows::Win32::System::{
+        Memory::{
+            GetProcessHeap, HEAP_FLAGS, HeapCompact, HeapOptimizeResources, HeapSetInformation,
         },
+        SystemServices::{
+            HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION, HEAP_OPTIMIZE_RESOURCES_INFORMATION,
+        },
+        Threading::{GetCurrentProcess, SetProcessWorkingSetSize},
     };
     if !STANDALONE.get() {
         return;
     }
-    // SAFETY: the process's own heap handles, read into a buffer of the
-    // count asked for; `usize::MAX` for both sizes empties the working set.
+    let optimize = HEAP_OPTIMIZE_RESOURCES_INFORMATION {
+        Version: HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION,
+        Flags: 0,
+    };
+    // SAFETY: the process heap lives as long as the process. The other heaps
+    // are left to Windows, which walks them under its own lock: they belong
+    // to system libraries and drivers, and one of their threads may destroy
+    // its heap at any time. `usize::MAX` for both sizes empties the working
+    // set.
     unsafe {
-        let mut heaps = vec![HANDLE::default(); GetProcessHeaps(&mut []) as usize];
-        let count = GetProcessHeaps(&mut heaps) as usize;
-        for heap in &heaps[..count.min(heaps.len())] {
-            HeapCompact(*heap, HEAP_FLAGS(0));
+        if let Ok(heap) = GetProcessHeap() {
+            HeapCompact(heap, HEAP_FLAGS(0));
+        }
+        if let Err(error) = HeapSetInformation(
+            None,
+            HeapOptimizeResources,
+            Some((&raw const optimize).cast()),
+            size_of_val(&optimize),
+        ) {
+            log::debug!("could not optimize the heaps: {error}");
         }
         if let Err(error) = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX) {
             log::debug!("could not empty the working set: {error}");

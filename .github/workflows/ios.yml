@@ -26,6 +26,7 @@ on:
       - "crates/nsh-extra/**"
       - "crates/nsh-gpu/**"
       - "crates/nsh-i18n/**"
+      - "crates/nsh-intl/**"
       - "crates/nsh-ios-app/**"
       - "crates/nsh-ios-host/**"
       - "crates/nsh-js/**"
@@ -118,3 +119,9 @@ jobs:
           -p nsh-platform-ios -p nsh-ios-host -p nsh-ios-app -p nsh-extra
           --features nsh-platform-ios/embed,nsh-platform-ios/dev,nsh-extra/camera,nsh-extra/photos,nsh-extra/location,nsh-extra/push,nsh-extra/share,nsh-extra/speech
           -- -D warnings
+      # `cargo xtask dist` builds the release runner with `link-gates`, where
+      # shaders and GPU views go through nsh-engine's `shader_gates`: a method
+      # missing there compiles everywhere else and fails the release, as it did
+      # on macOS (Rust application checks the desktops' runners).
+      - name: Check the release runner
+        run: cargo check --locked --target aarch64-apple-ios -p nsh-ios-app --features link-gates

@@ -2231,6 +2231,7 @@ absent 8
 # Each item is as wide as `itemClass` says, in a row with the app's gap:
 # the current page after Previous, 1, the ellipsis, 3 and 4.
 frame parent:text:5 160 0 30 30
+frame parent:text:20 288 0 30 30
 style text:5 fontSize 12
 # The current page is selected for screen readers (`selected:` styles
 # it); every page is a button that takes presses, and so are Previous
@@ -2264,6 +2265,8 @@ expect Page 6 of 20
 # press, so it is nothing to tap.
 tap text:20
 expect Page 20 of 20
+# The last page stays put when only one ellipsis is visible.
+frame parent:text:20 288 0 30 30
 prop label:Next accessibilityState disabled=true
 style label:Next opacity 0.5
 prop label:Previous accessibilityState {}
@@ -2287,18 +2290,18 @@ tap id:disable
 prop label:Previous accessibilityState {}
 # `renderItem` draws every item from its state: its kind and page, the
 # current one, what takes no press, the pages an ellipsis leaves out.
-# As many pages show near either end as in the middle.
+# Near either end one more page takes the place of the second ellipsis.
 expect previous 1 off
 expect page 1 now
 expect page 3
-expect page 4
-expect 5-9999 hidden
+expect page 5
+expect 6-9999 hidden
 expect page 10000
 expect next 2
 tap text:page 10000
 expect page 10000 now
-expect 2-9996 hidden
-expect page 9997
+expect 2-9995 hidden
+expect page 9996
 expect next 10000 off
 expect previous 9999
 covers [nsh/base] Pagination
@@ -5278,7 +5281,36 @@ tap id:suffix
 expect Edits: 2:3-2:4=!
 tap id:suffix
 expect Edits: 0:5-0:5=!
+# The pairs in b|a|r share the middle letter.
+tap id:transpose
+expect Edits: 1:0-1:2=ab
 covers [nsh/base] Editor
+
+# base-editor-composition
+tap id:case-base-editor-composition
+listens label:EditorCompositionSink onCompositionChange
+event label:EditorCompositionSink onCompositionChange composing=true text=n
+expect Heard: true
+event label:EditorCompositionSink onCompositionChange composing=true text=ni
+expect Heard: true
+event label:EditorCompositionSink onCompositionChange composing=false text=""
+expect Heard: true,false
+expect Text: Seed
+# A commit is heard before the end.
+event label:EditorCompositionSink onCompositionChange composing=true text=ri
+event label:EditorCompositionSink onChange text=日
+event label:EditorCompositionSink onCompositionChange composing=false text=""
+expect Heard: true,false,true,日Seed,false
+# The app's text ends a composition, which types nothing into it.
+event label:EditorCompositionSink onCompositionChange composing=true text=ni
+tap id:replace
+expect Heard: true,false,true,日Seed,false,true,false
+event label:EditorCompositionSink onChange text=ni
+event label:EditorCompositionSink onCompositionChange composing=false text=""
+expect Heard: true,false,true,日Seed,false,true,false
+expect Text: Replaced
+covers [nsh/base] Editor
+covers [events] onCompositionChange
 
 # base-editor-value-selection
 tap id:case-base-editor-value-selection
@@ -5307,6 +5339,10 @@ tap id:swap
 expect Primary column: 1
 tap id:read
 expect Value selection: 0:2-0:3 0:0-0:1
+# From HTTPP|arser move back to P, then select Parser.
+tap id:subword
+tap id:read
+expect Value selection: 0:4-0:10
 
 # base-diff
 tap id:case-base-diff
@@ -5404,6 +5440,7 @@ expect line TWENTY-FIVE
 tap id:whitespace
 expect Whitespace: 0 0 0
 expect Renamed (100%)  old.ts → new.ts
+expect Mode 100644 → 100755  docs/start here.sh
 covers [props] DiffView.softWrap
 covers [props] DiffView.annotations
 covers [props] DiffView.renderAnnotation
@@ -5818,6 +5855,7 @@ expect Navigate: true true
 expect Fix: false
 expect DeleteTable: true none
 expect Markdown: *a|*b/c|d 3
+expect CodeCell: one||  two
 expect Text: "a\tb\nc\td"
 expect Configure: true
 covers [nsh/base] TableKit
@@ -5904,6 +5942,7 @@ expect ReplaceCurrent: true false one 2 one|2 []
 expect ReplaceNoWrap: true 0ne 2 one|2 7-8
 expect ReplaceAll: true 1 two 1|1 0 one two one|one
 expect Regexp: 1-3,4-6 ba dc efg
+expect LineEnds: 5 2 a!|b 6
 expect Invalid: true 0 false false
 expect Literal: 1 true
 expect Without: true 0
@@ -6124,6 +6163,20 @@ covers [nsh/base] RichEditorPlugin
 tap id:case-base-rich-editor-paste-hooks
 expect PasteHooks true paste true
 expect PasteHTML true true false <p>a <em>b c</em></p>
+
+# base-rich-editor-menu-keys
+tap id:case-base-rich-editor-menu-keys
+type label:Notes x
+expect Bold: false
+# Bold's shortcut is the editor's: the menu's item with it is not chosen.
+key mod+b
+expect Bold: true
+expect Chosen: none
+# The editor has no use for this one, so the menu's item is chosen.
+key mod+n
+expect Chosen: New
+covers [nsh/base] RichEditor
+covers [nsh/desktop] Menu
 
 # base-rich-editor-view
 tap id:case-base-rich-editor-view
@@ -6458,6 +6511,36 @@ expect Toolbar c of 0
 tap id:toolbar-tab-b
 expect Toolbar b of 1
 covers [props] DockArea.renderToolbar
+
+# base-dock-bottom-span
+# 390 × 300, each dock 100 and each tab bar 24: the bottom dock sits
+# beneath the center, then a side dock as well, then both.
+tap id:case-base-dock-bottom-span
+expect Panel terminal
+frame id:span-terminal 0 0 190 76
+frame id:span-files 0 0 100 276
+frame id:span-outline 0 0 100 276
+tap id:span-to-leftAndCenter
+frame id:span-terminal 0 0 290 76
+frame id:span-files 0 0 100 176
+frame id:span-outline 0 0 100 276
+tap id:span-to-centerAndRight
+frame id:span-terminal 0 0 290 76
+frame id:span-files 0 0 100 276
+frame id:span-outline 0 0 100 176
+tap id:span-to-full
+frame id:span-terminal 0 0 390 76
+frame id:span-files 0 0 100 176
+frame id:span-outline 0 0 100 176
+# A zoomed group still shows its panel after another arrangement.
+tap id:span-zoom
+frame id:span-main 0 0 390 276
+absent Panel terminal
+tap id:span-to-center
+frame id:span-main 0 0 390 276
+expect Panel main
+absent Panel terminal
+covers [props] DockArea.bottomDockSpan
 
 # base-tree-slots
 # The header shows above the rows; `empty` shows while no item does.

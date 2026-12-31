@@ -2741,3 +2741,47 @@ fn every_cell_of_a_popup_s_box_and_frame_covers_the_page_under_it() {
         }
     }
 }
+
+/// Runs on a highlight: in a color of their own, and in the text's.
+#[component]
+fn Highlights() -> impl IntoElement {
+    use nsh_core::color::rgb;
+    view()
+        .flex_1()
+        .child(
+            text("")
+                .child(text("A").text_color(rgb(0xbe123c)))
+                .child(text("B").bg(rgb(0xfef9c3)))
+                .child(text("C").bg(rgb(0xfef9c3)).text_color(rgb(0xbe123c)))
+                .child(text("D").bg(rgb(0xfef9c3)).text_color(rgb(0x18181b))),
+        )
+        // Darker than the text's own fill: reversed there, but not on a
+        // highlight in it.
+        .child(
+            text("")
+                .bg(rgb(0x3f3f46))
+                .child(text("E").bg(rgb(0xfde047)).text_color(rgb(0x450a0a))),
+        )
+        .child(text("ready"))
+}
+
+/// A run's own hue is told apart on a highlight, as beside it; one in the
+/// text's color or a gray takes the highlight's accent.
+#[test]
+fn a_run_keeps_its_own_accent_on_a_highlight() {
+    let (mut view, rx) = surfaces();
+    let mut terminal = Terminal::new(TestBackend::new(12, 4)).unwrap();
+    view.load(App::Rust(Root::new::<Highlights>(|| ())))
+        .unwrap();
+    draw_until(&mut view, &mut terminal, &rx, "ready");
+    let buffer = terminal.backend().buffer();
+    let fg = |x| buffer[(x, 0)].fg;
+    assert_eq!([fg(0), fg(1)], [Color::Red, Color::Yellow]);
+    assert_eq!([fg(2), fg(3)], [Color::Red, Color::Yellow]);
+    // The highlight itself is the same whatever is on it.
+    let bg = |x| buffer[(x, 0)].bg;
+    assert_ne!(bg(1), Color::Reset);
+    assert_eq!([bg(2), bg(3)], [bg(1); 2]);
+    assert_eq!(buffer[(0, 1)].symbol(), "E");
+    assert_eq!(buffer[(0, 1)].fg, Color::Red);
+}

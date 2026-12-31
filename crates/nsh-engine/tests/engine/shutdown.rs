@@ -8,7 +8,7 @@ use std::{
 };
 
 use nsh_core::{ApproxTextEngine, MountBatch, Size, geometry::px};
-use nsh_engine::{Bundle, Engine, EngineConfig, MountSink};
+use nsh_engine::{Engine, EngineConfig, MountSink};
 
 /// Records the errors reported.
 struct Sink(Arc<Mutex<Vec<String>>>);
@@ -25,7 +25,7 @@ impl MountSink for Sink {
 /// took and the errors reported.
 fn stop_spinning(code: &str) -> (Duration, Vec<String>) {
     let config = EngineConfig {
-        app: nsh_engine::App::Js(Bundle::source(code.to_owned())),
+        app: nsh_engine::App::Js(crate::vm::source(code.to_owned())),
         viewport: Size::new(px(390.0), px(844.0)),
         trace: false,
         content_culling: false,

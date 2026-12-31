@@ -201,6 +201,17 @@ impl Value {
             0.0,
         ))
     }
+    /// [`Value::get`] by a name that is mostly a literal of the program:
+    /// the browser keeps it by its address, and reads it there only once.
+    pub(super) fn get_named(&self, key: &str) -> Result<Self, PropError> {
+        Self::checked(invoke(
+            9,
+            self.0,
+            key.as_ptr() as u32,
+            key.len() as u32,
+            1.0,
+        ))
+    }
     pub(super) fn index(&self, i: usize) -> Result<Self, PropError> {
         Self::checked(invoke(8, self.0, i as u32, 0, 0.0))
     }
@@ -361,7 +372,7 @@ impl HostInput for Value {
         }
     }
     fn field(&self, key: &str) -> Option<Self> {
-        self.get(key).ok()
+        self.get_named(key).ok()
     }
     fn as_list(&self) -> Option<Self::List> {
         (self.kind() == 5).then(|| self.clone())

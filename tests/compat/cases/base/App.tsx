@@ -27,6 +27,7 @@ import BaseDiff from "./base-diff";
 import BaseDock from "./base-dock";
 import BaseDockTabScroll from "./base-dock-tab-scroll";
 import BaseDockRenderHandle from "./base-dock-render-handle";
+import BaseDockBottomSpan from "./base-dock-bottom-span";
 import BaseDockToolbar from "./base-dock-toolbar";
 import BaseSplitView from "./base-split-view";
 import BaseEditor from "./base-editor";
@@ -38,6 +39,7 @@ import BaseEditorProps from "./base-editor-props";
 import BaseEditorOffset from "./base-editor-offset";
 import BaseEditorEdits from "./base-editor-edits";
 import BaseEditorValueSelection from "./base-editor-value-selection";
+import BaseEditorComposition from "./base-editor-composition";
 import BaseHoverCard from "./base-hover-card";
 import BaseHostAccessibility from "./base-host-accessibility";
 import BaseHostProps from "./base-host-props";
@@ -70,6 +72,7 @@ import BaseRichEditorComposition from "./base-rich-editor-composition";
 import BaseRichEditorCorrections from "./base-rich-editor-corrections";
 import BaseRichEditorDetails from "./base-rich-editor-details";
 import BaseRichEditorKit from "./base-rich-editor-kit";
+import BaseRichEditorMenuKeys from "./base-rich-editor-menu-keys";
 import BaseRichEditorPasteHooks from "./base-rich-editor-paste-hooks";
 import BaseRichEditorReadonlyInput from "./base-rich-editor-readonly-input";
 import BaseRichEditorDecorationView from "./base-rich-editor-decoration-view";
@@ -152,6 +155,7 @@ const cases: Record<string, () => JSX.Element> = {
   "base-dock": BaseDock,
   "base-dock-tab-scroll": BaseDockTabScroll,
   "base-dock-render-handle": BaseDockRenderHandle,
+  "base-dock-bottom-span": BaseDockBottomSpan,
   "base-dock-toolbar": BaseDockToolbar,
   "base-split-view": BaseSplitView,
   "base-editor": BaseEditor,
@@ -163,6 +167,7 @@ const cases: Record<string, () => JSX.Element> = {
   "base-editor-offset": BaseEditorOffset,
   "base-editor-edits": BaseEditorEdits,
   "base-editor-value-selection": BaseEditorValueSelection,
+  "base-editor-composition": BaseEditorComposition,
   "base-hover-card": BaseHoverCard,
   "base-host-accessibility": BaseHostAccessibility,
   "base-host-props": BaseHostProps,
@@ -196,6 +201,7 @@ const cases: Record<string, () => JSX.Element> = {
   "base-rich-editor-corrections": BaseRichEditorCorrections,
   "base-rich-editor-details": BaseRichEditorDetails,
   "base-rich-editor-kit": BaseRichEditorKit,
+  "base-rich-editor-menu-keys": BaseRichEditorMenuKeys,
   "base-rich-editor-paste-hooks": BaseRichEditorPasteHooks,
   "base-rich-editor-readonly-input": BaseRichEditorReadonlyInput,
   "base-rich-editor-decoration-view": BaseRichEditorDecorationView,
