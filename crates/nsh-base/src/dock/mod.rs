@@ -146,8 +146,8 @@ mod value;
 // (`SplitView`): rendered in their own view, with events of their own.
 pub(crate) use dock_area::{AreaBounds, AreaCx, SizeBounds, area_view};
 pub use dock_area::{
-    DockArea, DockAreaApi, DockAreaElement, DockAreaEvent, DockAreaProps, DockDropIndicator,
-    DockInfo, DockPanel, DockPanelOptions, DockTab, DockTarget, dock_area,
+    BottomDockSpan, DockArea, DockAreaApi, DockAreaElement, DockAreaEvent, DockAreaProps,
+    DockDropIndicator, DockInfo, DockPanel, DockPanelOptions, DockTab, DockTarget, dock_area,
 };
 pub use dock_placement::{Dock, DockSizing};
 pub use drag::DropPlaceholderBounds;

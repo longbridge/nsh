@@ -1691,14 +1691,11 @@ impl NshView {
             unsafe { glib::translate::from_glib_borrow(parent) };
         parent.downcast_ref::<NshView>().is_some_and(|parent| {
             let (mark, around) = (&self.imp().measured, &parent.imp().measured);
-            let at = (frame.origin.x.0, frame.origin.y.0);
+            let at = frame.origin;
             if old == frame.size {
                 return nsh_core::overlay::room::moved_inside(mark, around, at);
             }
-            let sizes = (
-                (old.width.0, old.height.0),
-                (frame.size.width.0, frame.size.height.0),
-            );
+            let sizes = (old, frame.size);
             let views = self.has_children();
             nsh_core::overlay::room::resized_inside(mark, around, at, sizes, views)
         })
