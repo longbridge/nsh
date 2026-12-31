@@ -2002,7 +2002,7 @@ impl Previous {
     /// Its layer has the next picture: lets go of it off the main thread
     /// (freeing the surface of a 4K picture takes over a millisecond), and
     /// keeps its surface for the buffer after that.
-    fn retire(self) {
+    fn retire(self: Box<Self>) {
         in_background(move || {
             let surface = match &*self.picture.frames {
                 [Frame::Surface(surface)] => Some(surface.clone()),
@@ -2037,10 +2037,10 @@ pub(crate) struct ImageState {
     load: Option<Load>,
     /// The pixel buffer before this one, which the layer shows until this one
     /// is ready.
-    previous: Option<Previous>,
+    previous: Option<Box<Previous>>,
     /// The first load of an earlier pixel buffer, and its generation: when
     /// buffers come faster than they load, it still gets to its end.
-    earlier: Option<(u64, ImageSource, Load)>,
+    earlier: Option<Box<(u64, ImageSource, Load)>>,
     /// Background stat check refreshing a cached unbundled file.
     refresh: Option<Ticket>,
     /// The longest side the last larger size was asked for with (0 after it
@@ -2068,16 +2068,16 @@ impl ImageState {
             return false;
         }
         if let Some(picture) = self.image.take() {
-            self.previous = Some(Previous {
+            self.previous = Some(Box::new(Previous {
                 picture,
                 _lease: std::mem::take(&mut self.lease),
-            });
+            }));
         } else if self.earlier.is_none()
             && let (Some(mut source), Some(load)) = (self.source.take(), self.load.take())
         {
             // Only its size is read from here on: the app's pixels go now.
             source.data = None;
-            self.earlier = Some((self.generation, source, load));
+            self.earlier = Some(Box::new((self.generation, source, load)));
         }
         self.previous.is_some()
     }
@@ -2773,23 +2773,23 @@ fn loaded_earlier(
         let Some(image) = s.image.as_mut() else {
             return;
         };
-        let Some((_, source, _)) = image.earlier.take_if(|(g, ..)| *g == generation) else {
+        let Some(earlier) = image.earlier.take_if(|e| e.0 == generation) else {
             return;
         };
         let Ok((picture, lease)) = result else {
             return;
         };
-        let shown = Previous {
+        let shown = Box::new(Previous {
             picture: picture.clone(),
             _lease: lease,
-        };
+        });
         if let Some(older) = image.previous.replace(shown) {
             older.retire();
         }
         // It shows: the placeholder is no longer needed.
         image.placeholder_lease = DisplayLease::none();
         image.placeholder_load = None;
-        let natural = natural(picture.natural, Some(&source));
+        let natural = natural(picture.natural, Some(&earlier.1));
         quiet(|| s.decor_mut().set_image(Some((&picture, natural)), 0.0));
     }
     view.changed();

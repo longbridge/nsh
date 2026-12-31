@@ -847,10 +847,7 @@ mod tests {
         assert_eq!(stores.settle(signed_in, &response, tagged), again);
         assert_eq!(made(&[], true, false), Keep::Allowed);
         assert_eq!(made(&header("Cookie"), false, true), Keep::Nothing);
-        assert_eq!(
-            stores.settle(Keep::Nothing, &response, signs_in),
-            Keep::Nothing
-        );
+        assert_eq!(stores.settle(Keep::Nothing, &response, signs_in), Keep::Nothing);
         assert_eq!(stores.settle(Keep::Allowed, &response, signs_in), once);
         // Another response signed the user in or out while it was under way.
         assert_eq!(stores.settle(keep, &response, plain), once);
