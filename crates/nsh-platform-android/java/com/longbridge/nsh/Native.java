@@ -231,6 +231,9 @@ final class Native {
      */
     static native boolean allowsWebMedia(long handle, String kind);
 
+    /** The script that keeps the user from scrolling the page it runs in, or lets them again ({@code scrollable}). */
+    static native String scrollScript(boolean scrolls);
+
     /**
      * The URL a media load redirected from {@code base} to {@code location}
      * goes on to, or null if the running app may not load it.

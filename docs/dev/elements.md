@@ -1160,10 +1160,10 @@ for an event without one. What no US key types is committed through the focused 
 `scrollable={false}` stops only the user scrolling the page's viewport: the page still
 gets every touch (its own drag handlers, sliders and sortable lists work) and its scripts
 still scroll it, as a `UIScrollView` with `scrollEnabled` off on iOS. macOS keeps wheel and
-trackpad scrolls from the page. Android puts `html { overflow: hidden !important; }` in each
-document (from `WebBox.java` as the document starts and when the prop changes, never by keeping
-moves from the WebView). Windows and Linux run `nsh_core::webview::scroll_script` in it, which
-adds that rule and one for the body. The viewport takes the `overflow` of `html`, or the body's
+trackpad scrolls from the page. Android, Windows and Linux run `nsh_core::webview::scroll_script`
+in each document (Android's `WebBox` as the document starts, as it is first drawn and when the prop
+changes; it never keeps moves from the WebView). The script adds `html { overflow: hidden
+!important; }` and a rule for the body. The viewport takes the `overflow` of `html`, or the body's
 when `html` has none and neither has containment. With `html` hidden, a body whose `overflow` was
 the viewport's would keep it for itself: a box that the user can scroll, or that cuts the page off
 and hides its size from the page's scripts. So it gets `visible`. In every other page the body's
@@ -1174,15 +1174,18 @@ the host runs it again on `DOMContentLoaded` and once the page has loaded.
 
 The script holds the page in two ways, since the page can undo either. The rules are in a constructed
 style sheet, which works while the page loads and which no content security policy refuses, as it can
-a `<style>` element. They are in a cascade layer, so they go before the `!important` ones in the
-page's own sheets. Once the document is parsed, the `style` attributes of `html` and `body` get the
-same values: these go before a layer of the page's own as well, and stay when the page sets
-`document.adoptedStyleSheets` anew. There they are `overflow-inline` and `overflow-block`: what a
-page reads and writes as `overflow` stays its own, so a dialog that puts back what it found does no
-harm, and the script only takes the two away when the user may scroll again. One of the two that the
-page sets there itself is left as it is. Engines older than Chromium 135 and Safari 26 do not know
-the two, and only the style sheet holds a page there. An `overflow` that a script of the page sets
-with `!important` once the page has loaded lets the user scroll.
+a `<style>` element. They weigh two ids, so they go before the `!important` ones in the page's own
+sheets; a WebView on Android can be too old for cascade layers. Chromium goes through the whole page
+when a sheet comes, goes or changes. So this one is there before the page, with the rules that fit
+most pages, and a look takes them off the two elements by an attribute (`nsh-look`). Once the document
+is parsed, the `style` attributes of `html` and `body` get the same values: these go before a layer of
+the page's own as well, and stay when the page sets `document.adoptedStyleSheets` anew. There they are
+`overflow-inline` and `overflow-block`: what a page reads and writes as `overflow` stays its own, so a
+dialog that puts back what it found does no harm, and the script only takes the two away when the user
+may scroll again. One of the two that the page sets there itself is left as it is. Engines older than
+Chromium 135 and Safari 26 do not know the two, and only the style sheet holds a page there. Before
+Chromium 73 the rules are in a `<style>` element. An `overflow` that a script of the page sets with
+`!important` once the page has loaded lets the user scroll.
 
 Inside an app scroll view, a drag the page does not use is that scroll view's, as WebKit
 leaves it to an enclosing `UIScrollView` on iOS. Android's `WebBox` keeps enclosing scroll
