@@ -5679,7 +5679,10 @@ mod tests {
 
     #[test]
     fn the_registry_has_the_languages_windows_gives() {
-        assert_eq!(stored_languages(), listed_languages());
+        // Not every profile has a list there.
+        if let Some(stored) = stored_languages() {
+            assert_eq!(Some(stored), listed_languages());
+        }
     }
 
     #[test]
