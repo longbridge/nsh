@@ -1506,6 +1506,525 @@ mount(() => <Text>{`reserved [${show()}]`}</Text>);
     read("reserved []");
 }
 
+const WINDOW_SCHEME_APP: &str = r#"import { colorScheme, mount, signal, Text, View } from "nsh";
+import { Window } from "nsh/desktop";
+import { ReadsScheme, SchemedWindow } from "test/ui";
+
+console.log("window scheme app starts");
+const scheme = signal<"light" | "dark" | null>("dark");
+mount(() => (
+  <Window id="main">
+    <View onPress={() => scheme.set(scheme() === "dark" ? null : "dark")}>
+      <ReadsScheme />
+      <Text>{`js main ${colorScheme()}`}</Text>
+      <Window id="viewer" title="Viewer" colorScheme={scheme()}>
+        <View>
+          <ReadsScheme />
+          <Text>{`js viewer ${colorScheme()}`}</Text>
+        </View>
+      </Window>
+      <SchemedWindow dark={scheme() === "dark"} />
+    </View>
+  </Window>
+));
+"#;
+
+/// A window's own color scheme (`<Window colorScheme>`) reaches a Rust
+/// component in it, through `dark()` and the theme's colors, and TSX's
+/// `colorScheme()`, from the frame it opens in; clearing it gives it the
+/// app's again, and the main window keeps the app's throughout.
+#[test]
+fn a_windows_scheme_reaches_rust_and_js_inside_it() {
+    crate::logs::capture();
+    let (engine, rx) = crate::components::start_with(
+        WINDOW_SCHEME_APP,
+        Environment {
+            os: Os::MacOs,
+            idiom: Idiom::Desktop,
+            ..Environment::default()
+        },
+        None,
+        None,
+    );
+    let texts = |batches: &[MountBatch]| -> Vec<String> {
+        batches
+            .iter()
+            .flat_map(|b| &b.items)
+            .filter_map(|item| match item {
+                MountItem::Text { text, .. } => Some(text.text.to_string()),
+                _ => None,
+            })
+            .collect()
+    };
+    let (light, dark) = ("#ffffffff", "#0a0a0aff");
+    let opened = crate::components::until(&rx, |b| crate::components::shows(b, "js viewer dark"));
+    let first = texts(&opened);
+    assert!(first.contains(&"js viewer dark".to_string()), "{first:?}");
+    assert!(first.contains(&format!("viewer dark {dark}")), "{first:?}");
+    assert!(first.contains(&format!("rust dark {dark}")), "{first:?}");
+    assert!(
+        !first.iter().any(|t| t.starts_with("rust light")),
+        "a window of Rust's opens in its scheme too: {first:?}"
+    );
+    assert!(first.contains(&format!("main light {light}")), "{first:?}");
+    assert!(first.contains(&"js main light".to_string()), "{first:?}");
+    assert!(
+        !first.iter().any(|t| t.starts_with("viewer light")),
+        "it opens in its scheme: {first:?}"
+    );
+    let trigger = opened
+        .iter()
+        .flat_map(|b| &b.items)
+        .find_map(|item| match item {
+            MountItem::Events { id, events } if events.contains(EventKind::Press) => Some(*id),
+            _ => None,
+        })
+        .expect("the trigger");
+    let press = || {
+        engine
+            .control()
+            .dispatch_event(trigger, EventKind::Press, EventPayload::None)
+    };
+    press();
+    let cleared = texts(&crate::components::until(&rx, |b| {
+        crate::components::shows(b, "js viewer light")
+    }));
+    assert!(
+        cleared.contains(&"js viewer light".to_string()),
+        "{cleared:?}"
+    );
+    assert!(
+        cleared.contains(&format!("viewer light {light}")),
+        "{cleared:?}"
+    );
+    assert!(
+        cleared.contains(&format!("rust light {light}")),
+        "{cleared:?}"
+    );
+    press();
+    let again = texts(&crate::components::until(&rx, |b| {
+        crate::components::shows(b, "js viewer dark")
+    }));
+    assert!(again.contains(&"js viewer dark".to_string()), "{again:?}");
+    assert!(again.contains(&format!("viewer dark {dark}")), "{again:?}");
+    assert!(again.contains(&format!("rust dark {dark}")), "{again:?}");
+    // Nothing is written in a run: the app's effects send the attributes.
+    let warned = crate::logs::lines_containing_on_thread_of(
+        "window scheme app starts",
+        "a signal was written in",
+    );
+    assert!(warned.is_empty(), "{warned:?}");
+}
+
+const PRESS_SCHEME_APP: &str = r#"import { colorScheme, mount, signal, Text, token, View } from "nsh";
+import { Window } from "nsh/desktop";
+import { PressInSchemedWindow, PressReadsScheme } from "test/ui";
+
+console.log("press scheme app starts");
+const scheme = signal<"light" | "dark">("dark");
+const read = signal("none");
+mount(() => (
+  <Window id="main">
+    <View>
+      <Text>{`js main ${colorScheme()}`}</Text>
+      <Window id="viewer" title="Viewer" colorScheme={scheme()}>
+        <View
+          onPress={() => {
+            read.set(`${colorScheme()} ${token("background")}`);
+            scheme.set(colorScheme() === "dark" ? "light" : "dark");
+          }}
+        >
+          <Text>{`js toggle ${scheme()} read ${read()}`}</Text>
+        </View>
+        <PressReadsScheme />
+      </Window>
+      <PressInSchemedWindow />
+    </View>
+  </Window>
+));
+"#;
+
+/// A handler runs with no owner: `colorScheme()` and `token()` in a TSX
+/// `onPress`, and `dark()` in a Rust listener, answer for the window of the
+/// view pressed (a dark window of a light app), not the main window, so a
+/// press can toggle its window's scheme by what it reads. So does a Rust
+/// window's view whose component is placed in the main window.
+#[test]
+fn a_press_reads_the_scheme_of_its_window() {
+    let (engine, rx) = crate::components::start_with(
+        PRESS_SCHEME_APP,
+        Environment {
+            os: Os::MacOs,
+            idiom: Idiom::Desktop,
+            ..Environment::default()
+        },
+        None,
+        None,
+    );
+    let mut shown: Vec<MountBatch> = Vec::new();
+    for text in [
+        "js main light",
+        "js toggle dark read none",
+        "rust pressed none",
+        "rust window pressed none",
+    ] {
+        wait_for_text(&rx, &mut shown, &|t| t == text);
+    }
+    // The view a text is in: the one pressed.
+    let view_of = |shown: &[MountBatch], wanted: &str| {
+        let items = || shown.iter().flat_map(|b| &b.items);
+        let text = items()
+            .find_map(|item| match item {
+                MountItem::Text { id, text, .. } if text.text == wanted => Some(*id),
+                _ => None,
+            })
+            .expect("shown");
+        items()
+            .find_map(|item| match item {
+                MountItem::Insert { parent, child, .. } if *child == text => Some(*parent),
+                _ => None,
+            })
+            .expect("in a view")
+    };
+    let toggle = view_of(&shown, "js toggle dark read none");
+    let rust = view_of(&shown, "rust pressed none");
+    let rust_window = view_of(&shown, "rust window pressed none");
+    let press = |id| {
+        engine
+            .control()
+            .dispatch_event(id, EventKind::Press, EventPayload::None)
+    };
+    press(rust);
+    wait_for_text(&rx, &mut shown, &|t| t == "rust pressed dark");
+    press(rust_window);
+    wait_for_text(&rx, &mut shown, &|t| t == "rust window pressed dark");
+    // The viewer's dark, read in the press, makes it light.
+    press(toggle);
+    let dark = wait_for_text(&rx, &mut shown, &|t| {
+        t.starts_with("js toggle light read dark #")
+    });
+    press(rust);
+    wait_for_text(&rx, &mut shown, &|t| t == "rust pressed light");
+    press(toggle);
+    let light = wait_for_text(&rx, &mut shown, &|t| {
+        t.starts_with("js toggle dark read light #")
+    });
+    let token = |text: &str| text.rsplit(' ').next().map(str::to_owned);
+    assert_ne!(
+        token(&dark),
+        token(&light),
+        "token() reads its window's too"
+    );
+}
+
+/// A text `is` holds for, in the batches `shown` or those `rx` sends next
+/// (kept in `shown`).
+fn wait_for_text(
+    rx: &Receiver<MountBatch>,
+    shown: &mut Vec<MountBatch>,
+    is: &dyn Fn(&str) -> bool,
+) -> String {
+    let find = |batches: &[MountBatch]| {
+        batches
+            .iter()
+            .flat_map(|b| &b.items)
+            .find_map(|item| match item {
+                MountItem::Text { text, .. } if is(&text.text) => Some(text.text.to_string()),
+                _ => None,
+            })
+    };
+    if let Some(text) = find(shown) {
+        return text;
+    }
+    let more = crate::components::until(rx, |b| find(std::slice::from_ref(b)).is_some());
+    let text = find(&more);
+    shown.extend(more);
+    text.expect("shown")
+}
+
+const KEYS_SCHEME_APP: &str = r#"import { colorScheme, keymap, mount, signal, Text, token, View } from "nsh";
+import { Menu, Window } from "nsh/desktop";
+
+const scheme = signal<"light" | "dark">("dark");
+const read = signal("none");
+const toggle = (how: string) => () => {
+  read.set(`${how} ${colorScheme()} ${token("background")}`);
+  scheme.set(colorScheme() === "dark" ? "light" : "dark");
+};
+const reads = (how: string) => () => read.set(`${how} ${colorScheme()}`);
+// The app's: bound and set in no window.
+keymap.bind("mod+k", reads("app key"), { scope: "app" });
+Menu.setApplicationMenu([{ label: "View", submenu: [{ label: "Read", onSelect: reads("app menu") }] }]);
+
+function Viewer() {
+  keymap.bind("mod+j", toggle("key"));
+  return (
+    <View contextMenu={[{ label: "Toggle", onSelect: toggle("menu") }]}>
+      <Text>{`js ${scheme()} read ${read()}`}</Text>
+      <View onPress={() => Menu.popup([{ label: "Read", onSelect: reads("popup") }])}>
+        <Text>Pop up</Text>
+      </View>
+    </View>
+  );
+}
+
+mount(() => (
+  <Window id="main">
+    <View>
+      <Text>{`js main ${colorScheme()}`}</Text>
+      <Window id="viewer" title="Viewer" colorScheme={scheme()}>
+        <Viewer />
+      </Window>
+    </View>
+  </Window>
+));
+"#;
+
+/// A shortcut of a window's and its `contextMenu`'s items run from the
+/// root's events, with no owner: `colorScheme()` and `token()` in them
+/// answer for that window (a dark window of a light app), so they can
+/// toggle it by what they read, as a press does. So do the items of a menu
+/// a press in it pops up. The app's own shortcut and application menu
+/// answer for the focused window, the main window's while none of the
+/// app's is.
+#[test]
+fn shortcuts_and_menus_read_the_scheme_of_their_window() {
+    use nsh_core::{
+        PayloadValue, ROOT_ID,
+        desktop::{MenuItem, WindowMode, WindowPlacement, WindowState},
+        geometry::{Bounds, point, size},
+        keymap::{KeyMatch, Keystroke},
+    };
+    let (engine, rx) = crate::components::start_with(
+        KEYS_SCHEME_APP,
+        Environment {
+            os: Os::MacOs,
+            idiom: Idiom::Desktop,
+            ..Environment::default()
+        },
+        None,
+        None,
+    );
+    let mut shown: Vec<MountBatch> = Vec::new();
+    wait_for_text(&rx, &mut shown, &|t| t == "js main light");
+    wait_for_text(&rx, &mut shown, &|t| t == "js dark read none");
+    // The table, once it has the viewer's binding.
+    let table = wait_for(&rx, &mut shown, &|item| match item {
+        MountItem::Keymap(k) if k.bindings().iter().any(|b| b.window.is_some()) => Some(k.clone()),
+        _ => None,
+    });
+    let viewer = table
+        .bindings()
+        .iter()
+        .find_map(|b| b.window)
+        .expect("the viewer's binding");
+    let fired = |key: &str| {
+        let key = Keystroke::parse(key, Os::MacOs).unwrap();
+        match table.find_in(viewer, key, false, false) {
+            KeyMatch::Fire(id) => id,
+            other => panic!("{other:?}"),
+        }
+    };
+    let (key, app_key) = (fired("mod+j"), fired("mod+k"));
+    let action = |items: &[MenuItem], label: &str| {
+        items.iter().find_map(|i| match i {
+            MenuItem::Action(a) if a.label == label => Some(a.id),
+            _ => None,
+        })
+    };
+    let toggle = wait_for(&rx, &mut shown, &|item| match item {
+        MountItem::ViewProps { props, .. } => action(props.context_menu.as_deref()?, "Toggle"),
+        _ => None,
+    });
+    let app_menu = wait_for(&rx, &mut shown, &|item| match item {
+        MountItem::Command {
+            command: Command::Desktop(command),
+            ..
+        } => match &**command {
+            DesktopCommand::SetMenu(Some(menu)) => match &menu[0] {
+                MenuItem::Submenu { items, .. } => action(items, "Read"),
+                _ => None,
+            },
+            _ => None,
+        },
+        _ => None,
+    });
+    let key_command = |id: u32| {
+        engine.control().dispatch_event(
+            ROOT_ID,
+            EventKind::KeyCommand,
+            EventPayload::Value(PayloadValue::Number(f64::from(id))),
+        );
+    };
+    let choose = |id: u32| {
+        engine.control().dispatch_event(
+            ROOT_ID,
+            EventKind::Menu,
+            EventPayload::Map(vec![("id", PayloadValue::Number(f64::from(id)))]),
+        );
+    };
+    // The viewer's shortcut and context menu: its dark, then its light.
+    key_command(key);
+    let dark = wait_for_text(&rx, &mut shown, &|t| {
+        t.starts_with("js light read key dark #")
+    });
+    choose(toggle);
+    let light = wait_for_text(&rx, &mut shown, &|t| {
+        t.starts_with("js dark read menu light #")
+    });
+    let token = |text: &str| text.rsplit(' ').next().map(str::to_owned);
+    assert_ne!(
+        token(&dark),
+        token(&light),
+        "token() reads its window's too"
+    );
+    // The app's, with no window of the app's focused: the main window's.
+    key_command(app_key);
+    wait_for_text(&rx, &mut shown, &|t| t == "js dark read app key light");
+    choose(app_menu);
+    wait_for_text(&rx, &mut shown, &|t| t == "js dark read app menu light");
+    // The viewer focused: its own.
+    let bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(300.0), px(200.0)));
+    let mut state = WindowState::new(bounds, WindowPlacement::new(WindowMode::Normal, bounds));
+    state.focused = true;
+    engine.control().dispatch_event(
+        viewer,
+        EventKind::Window,
+        EventPayload::Window(Box::new(WindowEvent::State(Box::new(state)))),
+    );
+    key_command(app_key);
+    wait_for_text(&rx, &mut shown, &|t| t == "js dark read app key dark");
+    choose(app_menu);
+    wait_for_text(&rx, &mut shown, &|t| t == "js dark read app menu dark");
+    // A menu a press in the viewer pops up: the viewer's.
+    let pop_up = {
+        let items = || shown.iter().flat_map(|b| &b.items);
+        let text = items()
+            .find_map(|item| match item {
+                MountItem::Text { id, text, .. } if text.text == "Pop up" => Some(*id),
+                _ => None,
+            })
+            .expect("shown");
+        items()
+            .find_map(|item| match item {
+                MountItem::Insert { parent, child, .. } if *child == text => Some(*parent),
+                _ => None,
+            })
+            .expect("in a view")
+    };
+    engine
+        .control()
+        .dispatch_event(pop_up, EventKind::Press, EventPayload::None);
+    let popup = wait_for(&rx, &mut shown, &|item| match item {
+        MountItem::Command {
+            command: Command::Desktop(command),
+            ..
+        } => match &**command {
+            DesktopCommand::PopupMenu { items, .. } => action(items, "Read"),
+            _ => None,
+        },
+        _ => None,
+    });
+    choose(popup);
+    wait_for_text(&rx, &mut shown, &|t| t == "js dark read popup dark");
+}
+
+/// What `find` finds in an item of the batches `shown` or those `rx` sends
+/// next (kept in `shown`).
+fn wait_for<T>(
+    rx: &Receiver<MountBatch>,
+    shown: &mut Vec<MountBatch>,
+    find: &dyn Fn(&MountItem) -> Option<T>,
+) -> T {
+    let found = |batches: &[MountBatch]| batches.iter().flat_map(|b| &b.items).find_map(find);
+    if let Some(found) = found(shown) {
+        return found;
+    }
+    let more = crate::components::until(rx, |b| found(std::slice::from_ref(b)).is_some());
+    let found = found(&more);
+    shown.extend(more);
+    found.expect("shown")
+}
+
+/// The first color scheme a window gets comes after its content read the
+/// app's: what read it runs again, in Rust and in JS, in that window only.
+#[test]
+fn a_windows_first_scheme_reaches_what_already_read_the_apps() {
+    let app = WINDOW_SCHEME_APP.replace(
+        r#"signal<"light" | "dark" | null>("dark")"#,
+        r#"signal<"light" | "dark" | null>(null)"#,
+    );
+    assert_ne!(app, WINDOW_SCHEME_APP);
+    let app = app.replace("window scheme app starts", "window scheme app starts late");
+    crate::logs::capture();
+    let (engine, rx) = crate::components::start_with(
+        &app,
+        Environment {
+            os: Os::MacOs,
+            idiom: Idiom::Desktop,
+            ..Environment::default()
+        },
+        None,
+        None,
+    );
+    let texts = |batches: &[MountBatch]| -> Vec<String> {
+        batches
+            .iter()
+            .flat_map(|b| &b.items)
+            .filter_map(|item| match item {
+                MountItem::Text { text, .. } => Some(text.text.to_string()),
+                _ => None,
+            })
+            .collect()
+    };
+    let opened = crate::components::until(&rx, |b| crate::components::shows(b, "js viewer light"));
+    let first = texts(&opened);
+    assert!(first.contains(&"js viewer light".to_string()), "{first:?}");
+    assert!(
+        first.contains(&"viewer light #ffffffff".to_string()),
+        "{first:?}"
+    );
+    assert!(
+        first.contains(&"rust light #ffffffff".to_string()),
+        "{first:?}"
+    );
+    let trigger = opened
+        .iter()
+        .flat_map(|b| &b.items)
+        .find_map(|item| match item {
+            MountItem::Events { id, events } if events.contains(EventKind::Press) => Some(*id),
+            _ => None,
+        })
+        .expect("the trigger");
+    // `null` → `"dark"`.
+    engine
+        .control()
+        .dispatch_event(trigger, EventKind::Press, EventPayload::None);
+    let dark = texts(&crate::components::until(&rx, |b| {
+        crate::components::shows(b, "js viewer dark")
+    }));
+    assert!(dark.contains(&"js viewer dark".to_string()), "{dark:?}");
+    assert!(
+        dark.contains(&"viewer dark #0a0a0aff".to_string()),
+        "{dark:?}"
+    );
+    assert!(
+        dark.contains(&"rust dark #0a0a0aff".to_string()),
+        "{dark:?}"
+    );
+    assert!(
+        !dark
+            .iter()
+            .any(|t| t.starts_with("main dark") || t == "js main dark"),
+        "the main window keeps the app's: {dark:?}"
+    );
+    let warned = crate::logs::lines_containing_on_thread_of(
+        "window scheme app starts late",
+        "a signal was written in",
+    );
+    assert!(warned.is_empty(), "{warned:?}");
+}
+
 const RUST_IN_JS_WINDOWS_APP: &str = r#"import { mount, View } from "nsh";
 import { Window } from "nsh/desktop";
 import { WindowArea } from "test/ui";
@@ -2274,7 +2793,9 @@ mount(() => {
         None,
     );
     let batch = rx.recv_timeout(Duration::from_secs(5)).unwrap();
-    assert!(batch.items.iter().any(
-        |i| matches!(i, MountItem::ScrollBehavior { behavior, .. } if behavior.smooth_wheel)
-    ));
+    assert!(
+        batch.items.iter().any(
+            |i| matches!(i, MountItem::ScrollBehavior { behavior, .. } if behavior.smooth_wheel)
+        )
+    );
 }
