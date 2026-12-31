@@ -116,7 +116,24 @@ Roots are absolute paths, `${dataDir}` (this app's data directory, chosen by the
 
 Failures carry Node's error properties: `code` (`ENOENT`, `EEXIST`, `ENOTDIR`, `EISDIR`, `ENOTEMPTY`, `ELOOP`, `EACCES`, `EPERM`, ...; `EILSEQ` for text that is not UTF-8, `ERR_FS_FILE_TOO_LARGE` past the read limit), `syscall` and `path`, so `error.code === "ENOENT"` tells a missing file apart. A path outside the grants rejects with `ERR_ACCESS_DENIED`, a call in a browser without OPFS with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`, and a wrong argument (an unknown encoding or option) with a `TypeError`.
 
-`readFile` returns a `Uint8Array`, or a string with `"utf8"`, and reads files up to 64 MiB. `writeFile` writes a string or `Uint8Array` of up to 64 MiB (text counts in UTF-8 bytes), creating or replacing a regular file. `readdir` lists up to 10 000 names (1 MiB of them; a larger directory rejects with a `RangeError`, `code` `ERR_OUT_OF_RANGE`), sorted, or `Dirent`s (`name`, `isDirectory()`) with `{ withFileTypes: true }`. `stat` and `lstat` resolve a `Stats` with `size`, `mode`, `mtimeMs` / `atimeMs` / `birthtimeMs`, `mtime` / `atime` / `birthtime` as `Date`s, and `isFile()`, `isDirectory()` and `isSymbolicLink()`. `rmdir` removes one empty directory. One VM runs up to 1024 operations at a time and holds up to 64 MiB of file data in flight (data handed to `writeFile` until it is written, data read until its promise settles); a call past these limits rejects with `ERR_NSH_QUOTA_EXCEEDED`, and a `writeFile` past 64 MiB with a `RangeError` (`code` `ERR_OUT_OF_RANGE`). Reads and writes share the 64 MiB, so await a large `writeFile` before starting other reads or writes.
+`readFile` returns a `Uint8Array`, or a string with `"utf8"`, and reads files up to 64 MiB as text and up to 2 GiB as bytes (2 GiB less one byte, [large files](#large-files)). `writeFile` writes a string or `Uint8Array` of up to 64 MiB (text counts in UTF-8 bytes), creating or replacing a regular file. `readdir` lists up to 10 000 names (1 MiB of them; a larger directory rejects with a `RangeError`, `code` `ERR_OUT_OF_RANGE`), sorted, or `Dirent`s (`name`, `isDirectory()`) with `{ withFileTypes: true }`. `stat` and `lstat` resolve a `Stats` with `size`, `mode`, `mtimeMs` / `atimeMs` / `birthtimeMs`, `mtime` / `atime` / `birthtime` as `Date`s, and `isFile()`, `isDirectory()` and `isSymbolicLink()`. `rmdir` removes one empty directory. One VM runs up to 1024 operations at a time and holds up to 64 MiB of file data in flight (data handed to `writeFile` until it is written, data read until its promise settles); a call past these limits rejects with `ERR_NSH_QUOTA_EXCEEDED`, and a `writeFile` past 64 MiB with a `RangeError` (`code` `ERR_OUT_OF_RANGE`). Reads and writes share the 64 MiB, so await a large `writeFile` before starting other reads or writes.
+
+### Large files
+
+A file past 64 MiB is not read into memory. Its `Uint8Array` stands for a private copy on the disk, whose bytes are loaded as they are used, so an upload can cut its parts with `subarray`:
+
+```tsx
+import { readFile } from "fs/promises";
+
+const PART = 64 * 1024 * 1024;
+
+async function upload(path: string, put: (part: Uint8Array, index: number) => Promise<void>) {
+  const bytes = await readFile(path);
+  for (let at = 0; at < bytes.length; at += PART) await put(bytes.subarray(at, at + PART), at / PART);
+}
+```
+
+Use `subarray` and not `slice`, which copies the part into memory; so does all that takes the whole array at once, such as `new Blob([bytes])`. The array does not change when the file does, and writing to it does not change the file. The copy goes when the array and its parts are no longer used. It takes no space for a file on the same APFS volume (macOS, iOS) and as much as the file elsewhere, unless the file system shares blocks (Btrfs, XFS); a full disk rejects with `ENOSPC`. Large files are not of the 64 MiB in flight: the arrays of one VM may stand for 4 GiB of them together, and a read past that rejects with `ERR_NSH_QUOTA_EXCEEDED`. On Windows an array also reserves as much of the system's memory (RAM and page file) as it is long. A larger file, and one past 64 MiB read as text or in a browser, rejects with `ERR_FS_FILE_TOO_LARGE`.
 
 Browser storage is scoped to the page's origin and the app's own namespace, with the same file grants and size limits checked in Rust. OPFS requires a secure context, such as HTTPS or localhost. File modification times come from browser metadata; unknown access/birth times and modes are zero. `rename` uses an atomic browser handle move and reports `ENOTSUP` when the browser does not provide it. Browser entries are regular files or directories, and `readlink` reports `EINVAL`.
 

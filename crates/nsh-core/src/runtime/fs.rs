@@ -12,6 +12,8 @@
 use std::path::{Path, PathBuf};
 
 #[cfg(not(target_arch = "wasm32"))]
+use super::file_copy::FileCopy;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::access::{fs_roots, in_root, resolved};
 use crate::{
     access::{inside, lexical},
@@ -21,10 +23,19 @@ use crate::{
     },
 };
 
-/// The largest file `readFile` returns.
+/// The largest file `readFile` reads into memory: the largest one it returns
+/// as text, and in a browser.
 const MAX_READ: usize = 64 * 1024 * 1024;
-/// The most data one `writeFile` writes: what `readFile` returns, so an app
-/// can read back every file it writes.
+/// The largest file `readFile` returns as bytes, past [`MAX_READ`] in a
+/// [`FileCopy`]: the longest `ArrayBuffer` QuickJS makes.
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_COPIED: usize = i32::MAX as usize;
+/// The most bytes of such files a VM's arrays may stand for: memory once
+/// written to, and disk where a copy shares no blocks with its file.
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_COPIES: usize = 2 * MAX_COPIED;
+/// The most data one `writeFile` writes: what `readFile` returns as text too,
+/// so an app can read back every file it writes.
 const MAX_WRITE: usize = MAX_READ;
 /// Operations one VM may have outstanding.
 const MAX_PENDING: usize = 1024;
@@ -36,6 +47,9 @@ const MAX_IN_FLIGHT: usize = 64 * 1024 * 1024;
 const PENDING: &str = "fs.pending";
 /// The [`Quotas`] kind of bytes in flight.
 const IN_FLIGHT: &str = "fs.bytes";
+/// The [`Quotas`] kind of [`MAX_COPIES`].
+#[cfg(not(target_arch = "wasm32"))]
+const COPIES: &str = "fs.copies";
 /// What a read holds of the budget at a time past the size the file had
 /// when it was opened.
 #[cfg(not(target_arch = "wasm32"))]
@@ -58,7 +72,9 @@ pub(crate) struct Fs;
 
 #[module(flat, default)]
 impl Fs {
-    /// Reads at most 64 MiB. Omitted encoding returns Uint8Array. A runtime
+    /// Reads at most 64 MiB as text. Omitted encoding returns Uint8Array, of
+    /// at most 2 GiB (64 MiB in a browser): a file past 64 MiB stays on the
+    /// disk, in a private copy the array reads from as it is used. A runtime
     /// holds at most 64 MiB of file data in flight. Like every function
     /// here, it fails with an `Error & { code?: string; syscall?: string;
     /// path?: string }` (`error.code === "ENOENT"`).
@@ -74,7 +90,7 @@ impl Fs {
         let text = encoding.is_some();
         Ok(Later::new(async move {
             let _pending = pending;
-            grant.read(&sys.quotas, text).await
+            grant.read(&sys, text).await
         }))
     }
 
@@ -97,6 +113,9 @@ impl Fs {
         let bytes = match data {
             FileData::Text(text) => text.into_bytes(),
             FileData::Bytes(bytes) => bytes,
+            // Only `readFile` makes one.
+            #[cfg(not(target_arch = "wasm32"))]
+            FileData::Copied(copy) => return Err(too_long(copy.0.len())),
             FileData::TooLong(len) => return Err(too_long(len)),
         };
         if bytes.len() > MAX_WRITE {
@@ -250,10 +269,13 @@ impl JsValue for Encoding {
 }
 
 /// A file's contents: UTF-8 text or bytes.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub(crate) enum FileData {
     Text(String),
     Bytes(Vec<u8>),
+    /// A large file's, left on the disk.
+    #[cfg(not(target_arch = "wasm32"))]
+    Copied(std::rc::Rc<(FileCopy, Held)>),
     /// Bytes past what one `writeFile` writes, left uncopied: their length.
     TooLong(usize),
 }
@@ -285,6 +307,8 @@ impl JsValue for FileData {
         match self {
             FileData::Text(text) => text.to_js(host),
             FileData::Bytes(bytes) => bytes.to_js(host),
+            #[cfg(not(target_arch = "wasm32"))]
+            FileData::Copied(copy) => Ok(JsOwned::new(host, host.new_file_bytes(copy.clone())?)),
             FileData::TooLong(_) => Err(PropError("file data past the write limit".into())),
         }
     }
@@ -1265,6 +1289,18 @@ fn exceeded(name: &str) -> JsError {
     .with_code(codes::QUOTA_EXCEEDED)
 }
 
+/// Where large files are copied to be read: on the disk the app's own files
+/// are on, which on Apple's platforms makes a copy of one of them free.
+#[cfg(not(target_arch = "wasm32"))]
+fn copies_in(sys: &System) -> PathBuf {
+    match sys.paths.cache_dir.as_ref().or(sys.data_dir.as_ref()) {
+        Some(directory) => directory.clone(),
+        // `/tmp` may be memory.
+        None if cfg!(target_os = "linux") => PathBuf::from("/var/tmp"),
+        None => std::env::temp_dir(),
+    }
+}
+
 /// Runs `work` off the engine thread (on the tasks' runtime's blocking
 /// threads, else a thread of its own).
 #[cfg(not(target_arch = "wasm32"))]
@@ -1590,11 +1626,12 @@ impl Grant {
         .with("path", self.path.as_str())
     }
 
-    async fn read(self, quotas: &Quotas, text: bool) -> Result<Holding<FileData>, JsError> {
+    async fn read(self, sys: &System, text: bool) -> Result<Holding<FileData>, JsError> {
+        let quotas = &sys.quotas;
         let name = self.name.clone();
-        let too_big = move |len: usize| {
+        let too_big = move |len: usize, limit: usize| {
             JsError::Error(format!(
-                "`{name}` is {len} bytes, over the {MAX_READ}-byte limit for fs.readFile; read it in pieces or keep it out of the script"
+                "`{name}` is {len} bytes, over the {limit}-byte limit for fs.readFile; read it in pieces or keep it out of the script"
             ))
             .with_code("ERR_FS_FILE_TOO_LARGE")
         };
@@ -1611,8 +1648,44 @@ impl Grant {
         })
         .await?;
         let size = usize::try_from(size).unwrap_or(usize::MAX);
+        let limit = if text { MAX_READ } else { MAX_COPIED };
+        if size > limit {
+            return Err(too_big(size, limit));
+        }
         if size > MAX_READ {
-            return Err(too_big(size));
+            let directory = copies_in(sys);
+            let copied = grant.name.clone();
+            let hold = |bytes: usize| {
+                quotas.reserve(COPIES, bytes, MAX_COPIES).ok_or_else(|| {
+                    JsError::Error(format!(
+                        "cannot read `{copied}`: arrays of large files would stand for over {MAX_COPIES} bytes at once"
+                    ))
+                    .with_code(codes::QUOTA_EXCEEDED)
+                })
+            };
+            let held = hold(size)?;
+            let copy = blocking(move || {
+                FileCopy::of(&file.into_std(), &directory, MAX_COPIED as u64)
+                    .map_err(|e| grant.error("read", "copyfile", e))
+            })
+            .await?;
+            let value = match copy {
+                Some(copy) if copy.len() > MAX_COPIED => {
+                    return Err(too_big(copy.len(), MAX_COPIED));
+                }
+                Some(copy) => {
+                    // It may have grown since it was opened.
+                    drop(held);
+                    let held = hold(copy.len())?;
+                    FileData::Copied(std::rc::Rc::new((copy, held)))
+                }
+                // Emptied since it was opened.
+                None => FileData::Bytes(Vec::new()),
+            };
+            return Ok(Holding {
+                value,
+                _held: Vec::new(),
+            });
         }
         let mut held = vec![
             quotas
@@ -1646,7 +1719,7 @@ impl Grant {
                 break;
             }
             if bytes.len() > MAX_READ {
-                return Err(too_big(bytes.len()));
+                return Err(too_big(bytes.len(), MAX_READ));
             }
             let chunk = GROWTH.min(MAX_READ + 1 - reserved);
             held.push(
@@ -1657,26 +1730,28 @@ impl Grant {
             reserved += chunk;
         }
         if bytes.len() > MAX_READ {
-            return Err(too_big(bytes.len()));
+            return Err(too_big(bytes.len(), MAX_READ));
         }
         let value = if text {
             let decoder = grant.clone();
             // Valid UTF-8 keeps its length, and so what it holds of the
             // budget.
-            blocking(move || {
-                String::from_utf8(bytes).map(FileData::Text).map_err(|e| {
+            let decoded = blocking(move || {
+                String::from_utf8(bytes).map_err(|e| {
                     JsError::Error(format!("cannot decode `{}` as UTF-8: {e}", decoder.name))
                         .with_code("EILSEQ")
                         .with("path", decoder.path.as_str())
                 })
             })
-            .await?
+            .await?;
+            FileData::Text(decoded)
         } else {
             FileData::Bytes(bytes)
         };
         let len = match &value {
             FileData::Text(text) => text.len(),
             FileData::Bytes(bytes) => bytes.len(),
+            FileData::Copied(copy) => copy.0.len(),
             FileData::TooLong(len) => *len,
         };
         drop(held);
@@ -1891,8 +1966,9 @@ impl VirtualGrant {
             .with("path", self.path.as_str())
     }
 
-    async fn read(self, quotas: &Quotas, text: bool) -> Result<Holding<FileData>, JsError> {
+    async fn read(self, sys: &System, text: bool) -> Result<Holding<FileData>, JsError> {
         use crate::filesystem::{FileOperation as O, FileResponse as R};
+        let quotas = &sys.quotas;
         // Reserve before the host allocates file bytes, including concurrent reads.
         let held = quotas
             .reserve(IN_FLIGHT, MAX_READ, MAX_IN_FLIGHT)
@@ -3165,7 +3241,7 @@ pub(crate) mod tests {
         use std::{future::Future, pin::Pin, sync::Arc};
 
         use crate::{
-            element::{JsError, Quotas},
+            element::{JsError, System},
             filesystem::*,
         };
         struct Fake;
@@ -3195,16 +3271,17 @@ pub(crate) mod tests {
                 relative: "note.txt".into(),
                 path: "${dataDir}/note.txt".into(),
             };
-            let quotas = Quotas::default();
-            let value = make().read(&quotas, true).await.unwrap();
-            assert_eq!(value.value, super::FileData::Text("hello".into()));
+            let sys = System::default();
+            let quotas = &sys.quotas;
+            let value = make().read(&sys, true).await.unwrap();
+            assert!(matches!(&value.value, super::FileData::Text(text) if text == "hello"));
             assert_eq!(quotas.held(super::IN_FLIGHT), 5);
             drop(value);
             assert_eq!(quotas.held(super::IN_FLIGHT), 0);
             let held = quotas
                 .reserve(super::IN_FLIGHT, 1, super::MAX_IN_FLIGHT)
                 .unwrap();
-            assert!(make().read(&quotas, false).await.is_err());
+            assert!(make().read(&sys, false).await.is_err());
             drop(held);
             let error = make().stat(false).await.unwrap_err();
             assert_eq!(error.code(), Some("ENOENT"));

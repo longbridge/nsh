@@ -465,7 +465,7 @@ fn read_and_write_limits_match_the_reference() {
 import fs from "fs/promises";
 (async () => {
   let read = false;
-  try { await fs.readFile("over-read-limit"); } catch (e) { read = e.constructor === Error && e.message.includes("67108864"); }
+  try { await fs.readFile("over-read-limit", "utf8"); } catch (e) { read = e.constructor === Error && e.message.includes("67108864"); }
   const refused = (p) => p.then(() => "written", (e) => `${e.constructor.name}:${e.code}`);
   const limit = 64 * 1024 * 1024;
   let write = await refused(fs.writeFile("not-created", "x".repeat(limit + 1))) === "RangeError:ERR_OUT_OF_RANGE";
@@ -1120,5 +1120,92 @@ import fs from "fs/promises";
             .is_symlink()
     );
     assert!(!outside.join("made").exists());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// A file past what is read into memory is an array like any other, of a
+/// copy: what happens to the file afterwards does not reach it, nor does
+/// what the app writes to it reach the file.
+#[test]
+fn a_large_file_is_read_as_bytes_of_its_own() {
+    use std::os::unix::fs::FileExt;
+
+    let (root, app) = support_dir("large-read");
+    let size: u64 = 200 * 1024 * 1024 + 3;
+    let file = std::fs::File::create(app.join("large")).unwrap();
+    file.set_len(size).unwrap();
+    file.write_all_at(b"first", 0).unwrap();
+    file.write_all_at(b"middle", 100 * 1024 * 1024).unwrap();
+    file.write_all_at(b"last", size - 4).unwrap();
+    let largest = std::fs::File::create(app.join("too-large")).unwrap();
+    largest.set_len(2 * 1024 * 1024 * 1024).unwrap();
+    let (_engine, rx) = start(
+        r#"
+import fs from "fs/promises";
+const text = (bytes) => new TextDecoder().decode(bytes);
+const code = (p) => p.then(() => "read", (e) => `${e.code} ${e.message.match(/over the (\d+)-byte/)?.[1]}`);
+(async () => {
+  const mib = 1024 * 1024;
+  // Two at once: neither counts toward the data in flight.
+  const [bytes, other] = await Promise.all([fs.readFile("large"), fs.readFile("large")]);
+  bytes[0] = 70;
+  const kept = text(other.subarray(0, 5)) === "first" && text((await fs.readFile("large")).subarray(0, 5)) === "first";
+  // Shortened in place, then gone.
+  await fs.writeFile("large", "x");
+  const shortened = text(await fs.readFile("large")) === "x";
+  await fs.unlink("large");
+  let sum = 0;
+  for (let i = 0; i < bytes.length; i += mib) sum += bytes[i];
+  report([
+    Object.getPrototypeOf(bytes) === Uint8Array.prototype, bytes.length, kept, shortened, sum,
+    text(bytes.subarray(0, 5)), text(bytes.subarray(100 * mib, 100 * mib + 6)), text(bytes.subarray(-4)),
+    await code(fs.readFile("too-large")), await code(fs.readFile("too-large", "utf8")),
+    (await fs.readdir(".")).join(),
+  ].join("|"));
+})().catch((e) => report(String(e)));
+"#,
+        DATA_GRANT,
+        Some(root.clone()),
+        Default::default(),
+    );
+    assert_eq!(
+        shown(&rx, "done"),
+        format!(
+            "done true|{size}|true|true|{}|First|middle|last|\
+             ERR_FS_FILE_TOO_LARGE 2147483647|ERR_FS_FILE_TOO_LARGE 67108864|too-large",
+            u32::from(b'F') + u32::from(b'm')
+        )
+    );
+    assert_eq!(std::fs::read_dir(&app).unwrap().count(), 1);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// The arrays of large files an app holds stand for so much, and no more.
+/// Where a copy shares the file's blocks: elsewhere this is 4 GiB written.
+#[cfg(target_os = "macos")]
+#[test]
+fn arrays_of_large_files_are_bounded_together() {
+    let (root, app) = support_dir("large-reads");
+    let file = std::fs::File::create(app.join("largest")).unwrap();
+    file.set_len(2 * 1024 * 1024 * 1024 - 1).unwrap();
+    let (_engine, rx) = start(
+        r#"
+import fs from "fs/promises";
+(async () => {
+  const read = () => fs.readFile("largest");
+  const held = [await read(), await read()];
+  const third = await read().then(() => "read", (e) => e.code);
+  held.pop();
+  report([held[0].length, third, (await read()).length].join());
+})().catch((e) => report(String(e)));
+"#,
+        DATA_GRANT,
+        Some(root.clone()),
+        Default::default(),
+    );
+    assert_eq!(
+        shown(&rx, "done"),
+        "done 2147483647,ERR_NSH_QUOTA_EXCEEDED,2147483647"
+    );
     let _ = std::fs::remove_dir_all(root);
 }

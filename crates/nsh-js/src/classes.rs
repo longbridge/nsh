@@ -1193,6 +1193,14 @@ impl JsHost for CallHost<'_> {
         self.checked(js::uint8_array(self.cx, bytes))
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    fn new_file_bytes(
+        &self,
+        copy: std::rc::Rc<(nsh_core::runtime::FileCopy, nsh_core::element::Held)>,
+    ) -> Result<JsRaw, PropError> {
+        self.checked(js::file_array(self.cx, copy))
+    }
+
     fn new_file(
         &self,
         data: &nsh_core::ImageData,

@@ -23,6 +23,8 @@ mod desktop;
 mod desktop_files;
 mod device;
 mod extensions;
+#[cfg(not(target_arch = "wasm32"))]
+mod file_copy;
 mod fonts;
 mod fps;
 pub(crate) mod fs;
@@ -42,6 +44,9 @@ mod websocket;
 mod webview;
 
 pub use extensions::{ExtensionInfo, ExtensionState};
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)]
+pub use file_copy::FileCopy;
 pub use fs::grant_user_files;
 pub use updater::{
     AndroidInstallOutcome, AndroidUpdater, PackageVersion, UpdatePrompt, UpdatePromptOptions,

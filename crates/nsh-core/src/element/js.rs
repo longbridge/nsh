@@ -352,6 +352,18 @@ pub trait JsHost {
     fn new_string(&self, s: &str) -> Result<JsRaw, PropError>;
     /// A `Uint8Array` of `bytes` (copied).
     fn new_bytes(&self, bytes: &[u8]) -> Result<JsRaw, PropError>;
+    /// A `Uint8Array` of a large file's `copy`, which the array keeps, with
+    /// what that takes of the app's quota, and may write to; copied by a
+    /// host whose arrays have only memory of their own.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[doc(hidden)]
+    fn new_file_bytes(
+        &self,
+        copy: std::rc::Rc<(crate::runtime::FileCopy, super::Held)>,
+    ) -> Result<JsRaw, PropError> {
+        // SAFETY: the copy's bytes, which nothing else uses meanwhile.
+        self.new_bytes(unsafe { std::slice::from_raw_parts(copy.0.as_ptr(), copy.0.len()) })
+    }
     /// A `Date` of `millis` since the Unix epoch.
     fn new_date(&self, millis: f64) -> Result<JsRaw, PropError>;
     /// An array of `items` (taken).

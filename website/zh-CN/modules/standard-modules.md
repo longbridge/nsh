@@ -116,7 +116,24 @@ async function loadSettings(): Promise<string> {
 
 失败时的错误带有 Node 的错误属性：`code`（`ENOENT`、`EEXIST`、`ENOTDIR`、`EISDIR`、`ENOTEMPTY`、`ELOOP`、`EACCES`、`EPERM` 等；文本不是 UTF-8 时为 `EILSEQ`，超出读取上限时为 `ERR_FS_FILE_TOO_LARGE`）、`syscall` 和 `path`，因此可以用 `error.code === "ENOENT"` 判断文件不存在。授权范围之外的路径以 `ERR_ACCESS_DENIED` 拒绝，在不提供 OPFS 的浏览器中，调用以 `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` 拒绝，参数错误（未知的编码或选项）以 `TypeError` 拒绝。
 
-`readFile` 返回 `Uint8Array`，指定 `"utf8"` 时返回字符串，可读取最大 64 MiB 的文件。`writeFile` 写入最多 64 MiB 的字符串或 `Uint8Array`（文本按 UTF-8 字节数计算），创建或替换一个普通文件。`readdir` 最多列出 10 000 个按名称排序的条目名（名称合计最多 1 MiB；更大的目录以 `code` 为 `ERR_OUT_OF_RANGE` 的 `RangeError` 拒绝），传入 `{ withFileTypes: true }` 时返回 `Dirent`（`name`、`isDirectory()`）。`stat` 和 `lstat` 返回 `Stats`，包含 `size`、`mode`、`mtimeMs` / `atimeMs` / `birthtimeMs`、`Date` 类型的 `mtime` / `atime` / `birthtime`，以及 `isFile()`、`isDirectory()` 和 `isSymbolicLink()`。`rmdir` 删除一个空目录。每个 VM 同时最多进行 1024 个操作，进行中的文件数据最多 64 MiB（交给 `writeFile` 直到写完的数据，以及读取后直到 Promise 完成的数据）；超出这些限制的调用以 `ERR_NSH_QUOTA_EXCEEDED` 拒绝，超过 64 MiB 的 `writeFile` 以 `RangeError`（`code` 为 `ERR_OUT_OF_RANGE`）拒绝。读和写共用这 64 MiB，因此请先等待大的 `writeFile` 完成，再开始其他读写。
+`readFile` 返回 `Uint8Array`，指定 `"utf8"` 时返回字符串，文本最大可读 64 MiB，字节最大可读 2 GiB 减 1 字节（见[大文件](#大文件)）。`writeFile` 写入最多 64 MiB 的字符串或 `Uint8Array`（文本按 UTF-8 字节数计算），创建或替换一个普通文件。`readdir` 最多列出 10 000 个按名称排序的条目名（名称合计最多 1 MiB；更大的目录以 `code` 为 `ERR_OUT_OF_RANGE` 的 `RangeError` 拒绝），传入 `{ withFileTypes: true }` 时返回 `Dirent`（`name`、`isDirectory()`）。`stat` 和 `lstat` 返回 `Stats`，包含 `size`、`mode`、`mtimeMs` / `atimeMs` / `birthtimeMs`、`Date` 类型的 `mtime` / `atime` / `birthtime`，以及 `isFile()`、`isDirectory()` 和 `isSymbolicLink()`。`rmdir` 删除一个空目录。每个 VM 同时最多进行 1024 个操作，进行中的文件数据最多 64 MiB（交给 `writeFile` 直到写完的数据，以及读取后直到 Promise 完成的数据）；超出这些限制的调用以 `ERR_NSH_QUOTA_EXCEEDED` 拒绝，超过 64 MiB 的 `writeFile` 以 `RangeError`（`code` 为 `ERR_OUT_OF_RANGE`）拒绝。读和写共用这 64 MiB，因此请先等待大的 `writeFile` 完成，再开始其他读写。
+
+### 大文件
+
+超过 64 MiB 的文件不会读进内存。返回的 `Uint8Array` 对应磁盘上的一份私有副本，用到哪些字节才载入哪些，因此上传时可以用 `subarray` 切分：
+
+```tsx
+import { readFile } from "fs/promises";
+
+const PART = 64 * 1024 * 1024;
+
+async function upload(path: string, put: (part: Uint8Array, index: number) => Promise<void>) {
+  const bytes = await readFile(path);
+  for (let at = 0; at < bytes.length; at += PART) await put(bytes.subarray(at, at + PART), at / PART);
+}
+```
+
+请用 `subarray`，不要用 `slice`，后者会把这一段复制到内存；一次用到整个数组的操作也是如此，例如 `new Blob([bytes])`。文件之后的改动不影响数组，改写数组也不影响文件。数组和它的切片都不再使用时，副本随之释放。文件在同一个 APFS 卷上时（macOS、iOS）副本不占空间，在其他地方占用与文件同样大的空间，除非文件系统能共享数据块（Btrfs、XFS）；磁盘已满时以 `ENOSPC` 拒绝。大文件不计入进行中的 64 MiB：一个 VM 的这类数组合计最多对应 4 GiB，超出的读取以 `ERR_NSH_QUOTA_EXCEEDED` 拒绝。在 Windows 上，数组还会按自身长度预留系统内存（物理内存加页面文件）。更大的文件，以及超过 64 MiB 而按文本读取或在浏览器中读取的文件，以 `ERR_FS_FILE_TOO_LARGE` 拒绝。
 
 浏览器存储按页面来源和应用命名空间隔离，文件授权与大小限制同样由 Rust 检查。OPFS 需要 HTTPS 或 localhost 等安全上下文。文件修改时间来自浏览器元数据；未知的访问时间、创建时间和权限模式为零。`rename` 使用浏览器句柄的原子移动操作，浏览器未提供该操作时返回 `ENOTSUP`。浏览器条目为普通文件或目录，`readlink` 返回 `EINVAL`。
 
