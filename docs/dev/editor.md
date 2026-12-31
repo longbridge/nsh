@@ -200,8 +200,9 @@ animated, when the editor took the focus. While the text scrolls it stays where 
 goes to the caret when the scroll ends, the caret moves or an input method starts to compose (`sink_place.rs`, which
 `RichEditor`'s sink uses too): in its parent it moves, unlike the text, and on macOS a view that moves has AppKit lay
 out the whole window and update its tracking areas on that frame. An input method can ask where the caret is before
-the editor hears of the key, so the sink also says which point of the text it follows and in which scroll views
-(`MountItem::ScrolledPlace`, the same all through a scroll), and macOS answers from their offsets. It holds only what was just typed: each `onChange` is
+the editor hears of the key, so while it waits the sink also says which point of the text it follows and in which
+scroll views (`Command::FollowScrolled`, sent with the sink's own first move of a scroll and taken back with its move at the end,
+or as the caret moves), and macOS answers from their offsets. It holds only what was just typed: each `onChange` is
 compared with what it held around the place in it the caret stands for, and the difference becomes Backspaces,
 forward deletions (one per grapheme deleted) and typed text at every selection (`sink_changed`, `sink_text.rs`), which is how autocorrection and
 input methods that replace their text work. The caret stands for the sink's end until the platform moves the sink's

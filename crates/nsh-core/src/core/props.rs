@@ -2886,13 +2886,6 @@ impl<M: TextEngine> Core<M> {
                 };
                 let c = &mut input.config;
                 let remeasure = match prop {
-                    Prop::ScrolledPlace(place) => {
-                        if input.scrolled_place.as_deref() != place.as_ref() {
-                            input.scrolled_place = place.map(Box::new);
-                            self.mark(key, dirty::INPUT_PLACE);
-                        }
-                        return Ok(());
-                    }
                     Prop::Placeholder(text) => {
                         c.placeholder = text;
                         true

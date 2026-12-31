@@ -5297,7 +5297,10 @@ fn watch_sink_places(app: &mut Headless) -> (Seen<f32>, Seen<Option<nsh_core::Sc
                     sink = Some(*id);
                 }
                 // The only input that follows one.
-                MountItem::ScrolledPlace { place, .. } => {
+                MountItem::Command {
+                    command: nsh_core::Command::FollowScrolled(place),
+                    ..
+                } => {
                     into_places.lock().unwrap().push(*place);
                 }
                 MountItem::Frame { id, frame } if Some(*id) == sink => {
@@ -5332,15 +5335,23 @@ fn the_sink_waits_for_the_end_of_a_scroll() {
 }
 
 /// What a platform reads of the held sink's place when an input method asks
-/// for it: the same all through a scroll, so nothing is sent for it.
+/// for it: told as the hold begins and taken back with it, the same all
+/// through the scroll, and nothing for a caret that moves otherwise.
 #[test]
 fn a_held_sink_says_where_its_caret_scrolled_to() {
     let text = ["line"; 200].join("\n");
     let (mut app, _) = start_accessibility(&text);
     let (tops, places) = watch_sink_places(&mut app);
     let caret = *tops.lock().unwrap().last().expect("the sink's place");
-    let place = places.lock().unwrap().last().copied().flatten();
-    let place = place.expect("the place it follows");
+    keys(&mut app, &["down", "x", "up"]);
+    assert_eq!(*tops.lock().unwrap().last().unwrap(), caret);
+    assert_eq!(*places.lock().unwrap(), [], "the sink is at the caret");
+
+    app.scroll("id:editor", px(100.0)).unwrap();
+    let told = std::mem::take(&mut *places.lock().unwrap());
+    let [Some(place), None] = told[..] else {
+        panic!("once at each end of the scroll: {told:?}");
+    };
     assert!(place.vertical.is_some() && place.horizontal.is_some());
     let at = |y: f32| {
         let (sink, editor) = (
@@ -5350,12 +5361,48 @@ fn a_held_sink_says_where_its_caret_scrolled_to() {
         place.at(Point::new(px(0.0), px(y)), sink, editor).y
     };
     assert_eq!(at(0.0), px(caret));
-    places.lock().unwrap().clear();
-
-    app.scroll("id:editor", px(100.0)).unwrap();
     assert_eq!(at(100.0), px(*tops.lock().unwrap().last().unwrap()));
     assert_eq!(at(caret + 50.0), px(0.0), "held inside the editor");
-    assert_eq!(*places.lock().unwrap(), [], "a scroll sends none");
+}
+
+/// A notch of a wheel has no end: its place goes out in the batch that moves
+/// the sink, and the caret's next move takes it back, once.
+#[test]
+fn a_notch_of_a_wheel_says_where_the_caret_scrolled_to() {
+    let text = ["line"; 200].join("\n");
+    let (mut app, _) = start_accessibility(&text);
+    drop(watch_sink(&mut app));
+    // Whether each command gave a place, and the tops its batch placed at.
+    let seen = Seen::default();
+    let into = seen.clone();
+    app.observe(move |_, batch| {
+        let tops: Vec<f32> = batch
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                MountItem::Frame { frame, .. } => Some(frame.origin.y.0),
+                _ => None,
+            })
+            .collect();
+        for item in &batch.items {
+            if let MountItem::Command {
+                command: nsh_core::Command::FollowScrolled(place),
+                ..
+            } = item
+            {
+                into.lock().unwrap().push((place.is_some(), tops.clone()));
+            }
+        }
+    });
+    app.wheel("id:editor", Point::new(px(0.0), px(20.0)))
+        .unwrap();
+    keys(&mut app, &["down", "x", "up", "down"]);
+    let seen = seen.lock().unwrap();
+    let [(true, told), (false, taken)] = &seen[..] else {
+        panic!("once with the notch and once with the caret: {seen:?}");
+    };
+    assert!(told.contains(&100.0), "with the sink's move: {told:?}");
+    assert!(taken.contains(&120.0), "with the caret's move: {taken:?}");
 }
 
 /// A wheel's turn tells no end here, and the caret may move meanwhile.

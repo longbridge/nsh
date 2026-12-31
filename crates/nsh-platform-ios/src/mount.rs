@@ -1432,7 +1432,6 @@ impl Mounter {
             | MountItem::LayoutAnimation(_)
             | MountItem::Animation(_)
             | MountItem::Directions(_)
-            | MountItem::ScrolledPlace { .. }
             | MountItem::ScreenConfig { .. }
             | MountItem::ModalConfig { .. } => {}
         }
@@ -2892,8 +2891,7 @@ impl Mounter {
             MountItem::Keymap(keymap) => self.target.keymap().set(keymap),
             MountItem::TreeOrder(_)
             | MountItem::ProjectStates { .. }
-            | MountItem::Directions(_)
-            | MountItem::ScrolledPlace { .. } => {}
+            | MountItem::Directions(_) => {}
         }
         false
     }
@@ -3182,6 +3180,8 @@ impl Mounter {
             }
             (Command::ClearJsResponder, _) => self.clear_js_responder(),
             (Command::EndPresses, _) => self.end_presses(id),
+            // Only macOS answers an input method from it.
+            (Command::FollowScrolled(_), _) => {}
             (Command::Announce(text), _) => crate::system::announce(&text),
             (Command::Haptic(haptic), _) => self.target.haptics().play(haptic, self.mtm),
             (Command::Orientations(bits), _) if id == nsh_core::ROOT_ID => {

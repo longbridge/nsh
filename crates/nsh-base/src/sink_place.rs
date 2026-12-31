@@ -12,6 +12,7 @@ use std::{
 };
 
 use nsh_core::{
+    ScrolledPlace,
     prelude::*,
     time::{Instant, now},
 };
@@ -61,8 +62,9 @@ impl Scrolling {
 
     /// The scroll view came to rest.
     pub(crate) fn ended(&self) {
-        self.on.set(false);
+        // First: `hold` reads it as `on` changes.
         self.last.set(None);
+        self.on.set(false);
     }
 
     /// Ends the scroll once it reported nothing for [`QUIET`].
@@ -87,10 +89,19 @@ impl Scrolling {
     /// editor bringing its caret into view makes one and leaves it there.
     /// `None` keeps the sink at the caret all the same (an input method
     /// opens its candidates there).
+    ///
+    /// Tells the platform which point the `sink` follows (`follows` of its
+    /// place) from the first move on, as an input method may ask before the
+    /// sink is there, and takes it back at the end or as the caret moves.
+    /// Both go out with the sink's own move: a batch of their own would cost
+    /// the platform's thread, and an effect or a bound property would run
+    /// for each move of the caret.
     pub(crate) fn hold<K, P>(
         &self,
+        sink: ElementRef,
         held: impl Fn() -> Option<K> + 'static,
         place: impl Fn() -> P + 'static,
+        follows: impl Fn(&P) -> ScrolledPlace + 'static,
     ) -> Memo<P>
     where
         K: PartialEq + 'static,
@@ -101,31 +112,45 @@ impl Scrolling {
             at: P,
             /// The moves before the first it followed.
             moves: u64,
+            /// The moves when the key last changed.
+            keyed: u64,
         }
-        let (on, moves) = (self.on, self.moves.clone());
+        let (on, moves, reported) = (self.on, self.moves.clone(), self.last.clone());
+        let told = Cell::new(None);
+        let tell = move |place: Option<ScrolledPlace>| {
+            if told.get() != place {
+                told.set(place);
+                sink.follow_scrolled(place);
+            }
+        };
         let last: RefCell<Option<Last<K, P>>> = RefCell::default();
         computed(move || {
             let on = on.get();
             let Some(key) = held() else {
                 *last.borrow_mut() = None;
-                return place();
+                let at = place();
+                tell(on.then(|| follows(&at)));
+                return at;
             };
-            let since = match &*last.borrow() {
+            let (since, keyed) = match &*last.borrow() {
                 Some(last) if on && last.key == key => {
                     if moves.get() > last.moves + 1 {
                         return last.at.clone();
                     }
-                    last.moves
+                    (last.moves, last.keyed)
                 }
                 // A move brought it here: the scroll's first.
-                Some(last) if last.key == key => moves.get().saturating_sub(1),
-                _ => moves.get(),
+                Some(last) if last.key == key => (moves.get().saturating_sub(1), last.keyed),
+                _ => (moves.get(), moves.get()),
             };
             let at = place();
+            let scrolls = on || (moves.get() > keyed && reported.get().is_some());
+            tell(scrolls.then(|| follows(&at)));
             *last.borrow_mut() = Some(Last {
                 key,
                 at: at.clone(),
                 moves: since,
+                keyed,
             });
             at
         })

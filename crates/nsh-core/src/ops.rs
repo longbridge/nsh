@@ -3480,6 +3480,13 @@ pub enum Command {
     /// rather than commit it first: committing would be a newer edit that
     /// drops the value as stale. Nothing happens without a composition.
     CommitComposition,
+    /// The point of scrolled content the input stands for from outside its
+    /// scroll views, while its component leaves it behind there
+    /// (`ElementRef::follow_scrolled`); `None` once it is there again. A
+    /// platform an input method asks where the input is answers from it;
+    /// the others ignore it.
+    #[doc(hidden)]
+    FollowScrolled(Option<crate::ScrolledPlace>),
     /// Have the screen reader read a message (on the root).
     Announce(String),
     /// Turn the performance monitor on or off (on the root;
@@ -4693,11 +4700,6 @@ pub enum Prop {
     /// (`Element::__document_line`), never by JS.
     #[doc(hidden)]
     DocumentLine(Option<u32>),
-    /// The point of scrolled content the input follows from outside
-    /// ([`crate::MountItem::ScrolledPlace`]). Set by components
-    /// (`Element::__scrolled_place`), never by JS.
-    #[doc(hidden)]
-    ScrolledPlace(Option<crate::ScrolledPlace>),
     /// The view's children take its own position among its siblings
     /// (`first:`, `last:`, `odd:`, `even:`, `only:`), not theirs among
     /// its children: a node that only wraps its content. In a text it is

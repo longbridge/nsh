@@ -7061,10 +7061,10 @@ fn commit_for_input_method(area: &TextArea) {
 }
 
 /// How far right and down of `area` the place it follows in scroll views
-/// beside it is by now ([`MountItem::ScrolledPlace`]): its editor's caret.
+/// beside it is by now ([`Command::FollowScrolled`]): its editor's caret.
 /// The scroll views are ahead of what the core last placed.
 ///
-/// [`MountItem::ScrolledPlace`]: nsh_core::MountItem::ScrolledPlace
+/// [`Command::FollowScrolled`]: nsh_core::Command::FollowScrolled
 fn scrolled_on(area: &TextArea) -> (f64, f64) {
     let on = || {
         let (surface, view, input) = area.ivars().get()?.get()?;

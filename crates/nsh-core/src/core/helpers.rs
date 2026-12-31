@@ -576,7 +576,6 @@ pub(super) fn shown_by(item: &MountItem) -> Shown {
         | M::TrackStates { .. }
         | M::Directions(_)
         | M::InputContent { .. }
-        | M::ScrolledPlace { .. }
         | M::Remove { .. }
         | M::Delete { .. } => Shown::Nothing,
         M::Insert { child, .. } => Shown::View(*child),

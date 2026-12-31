@@ -44,7 +44,7 @@ fn Page() -> impl IntoElement {
         [Keyframe::new(0.0), Keyframe::new(40.0)],
         KeyframeTiming::new(800.0).infinite(),
     );
-    let scrolls = element_ref();
+    let (scrolls, sink) = (element_ref(), element_ref());
     let beside = input()
         .test_id("beside")
         .multiline(true)
@@ -55,13 +55,15 @@ fn Page() -> impl IntoElement {
         .top(px(200.0))
         .w(px(40.0))
         .h(px(20.0))
-        .__scrolled_place(move || {
-            Some(nsh_core::ScrolledPlace {
-                vertical: scrolls.node(),
-                horizontal: None,
-                origin: Point::new(px(300.0), px(FOLLOWS as f32)),
-            })
-        });
+        .element_ref(&sink);
+    // Once both are there: a ref reaches only what is rendered.
+    drop(set_timeout(Duration::from_millis(1), move || {
+        sink.follow_scrolled(Some(nsh_core::ScrolledPlace {
+            vertical: scrolls.node(),
+            horizontal: None,
+            origin: Point::new(px(300.0), px(FOLLOWS as f32)),
+        }));
+    }));
     let fields = scroll()
         .element_ref(&scrolls)
         .flex_1()

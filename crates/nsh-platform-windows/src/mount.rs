@@ -143,7 +143,6 @@ fn item_keeps_selection_geometry(item: &MountItem) -> bool {
             | MountItem::AnimationBindings { .. }
             | MountItem::Gestures { .. }
             | MountItem::InputValue { .. }
-            | MountItem::ScrolledPlace { .. }
             | MountItem::ComponentPropSlots { .. }
             | MountItem::ComponentProps { .. }
             | MountItem::ViewStyle { .. }
@@ -784,8 +783,7 @@ impl Mounter {
             | MountItem::AnimationBindings { .. }
             | MountItem::ComponentPropSlots { .. }
             | MountItem::ProjectStates { .. }
-            | MountItem::Directions(_)
-            | MountItem::ScrolledPlace { .. } => {}
+            | MountItem::Directions(_) => {}
             MountItem::TreeOrder(nodes) => {
                 for (order, id) in nodes.iter().enumerate() {
                     if let Some(view) = self.get(*id) {
@@ -1023,7 +1021,6 @@ fn redrawn(item: &MountItem) -> Redraw {
         | MountItem::TreeOrder(_)
         | MountItem::ProjectStates { .. }
         | MountItem::Directions(_)
-        | MountItem::ScrolledPlace { .. }
         | MountItem::Shader { .. }
         | MountItem::GpuView { .. }
         | MountItem::NavShader { .. }

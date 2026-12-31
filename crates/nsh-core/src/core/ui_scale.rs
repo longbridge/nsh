@@ -472,6 +472,7 @@ fn command(command: &mut Command, s: f32) {
         Command::ScrollToIndex { view_offset, .. } => *view_offset *= s,
         Command::ZoomTo { center, .. } => *center = center.map(|c| c * s),
         Command::OpenEditMenu { bounds, .. } => *bounds *= s,
+        Command::FollowScrolled(Some(place)) => place.origin *= s,
         Command::Desktop(desktop) => desktop_command(desktop, s),
         // The rest carry no lengths of the surface.
         _ => {}
@@ -526,11 +527,6 @@ fn scale_item(item: &mut MountItem, s: f32, ratio: f32) {
         M::ViewProps { props, .. } => view_props(props, s, ratio),
         M::Input { config, .. } => input_config(config, s),
         M::InputContent { content, .. } => *content *= s,
-        M::ScrolledPlace { place, .. } => {
-            if let Some(place) = place {
-                place.origin *= s;
-            }
-        }
         M::ScreenConfig { config, .. } => screen_config(config, s),
         M::ModalConfig { config, .. } => {
             for d in &mut config.detents {

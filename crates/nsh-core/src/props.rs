@@ -643,7 +643,7 @@ pub struct ViewProps {
 }
 
 /// The point of scrolled content an input follows from outside its scroll
-/// views ([`crate::MountItem::ScrolledPlace`]): an editor's keyboard sink, which
+/// views ([`crate::Command::FollowScrolled`]): an editor's keyboard sink, which
 /// the editor leaves where it is while its text scrolls. It stays the same
 /// through a scroll, so a scroll sends nothing; a platform that is asked
 /// where the input belongs meanwhile (an input method opening its

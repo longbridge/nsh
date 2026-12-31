@@ -3290,7 +3290,7 @@ fn sink_anchor(rv: &Rv) -> Point<Points> {
 /// over the scroll view, not in it: the platforms scroll a focused field
 /// into view, which the editor does itself for its caret.
 /// While the text scrolls it stays where it is ([`Scrolling`]); a platform
-/// whose input method asks meanwhile has the place from `scrolled_place`.
+/// whose input method asks meanwhile has the place from `Scrolling::hold`.
 ///
 /// [`Scrolling`]: crate::sink_place::Scrolling
 fn sink(rv: Rv) -> impl IntoElement {
@@ -3304,9 +3304,15 @@ fn sink(rv: Rv) -> impl IntoElement {
             );
             held_rv.composition.with(Option::is_none).then_some(key)
         };
-        let scrolling = rv.scrolling.clone();
+        let (scrolling, sink) = (rv.scrolling.clone(), rv.input);
         let rv = rv.clone();
-        scrolling.hold(held, move || {
+        let of = rv.clone();
+        let follows = move |at: &(_, _, Point<Points>)| nsh_core::ScrolledPlace {
+            vertical: of.scroll.node(),
+            horizontal: None,
+            origin: at.2,
+        };
+        let place = move || {
             rv.sel_rev.get();
             rv.layout_rev.get();
             let anchor = sink_anchor(&rv);
@@ -3317,21 +3323,12 @@ fn sink(rv: Rv) -> impl IntoElement {
                 position.y.min(size.height - px(1.0)).max(px(0.0)),
             );
             (at, anchor + (at - position), anchor)
-        })
+        };
+        scrolling.hold(sink, held, place, follows)
     };
     // The sink's origin in the content box changes on scroll only when
     // clamped. While it follows the caret, reuse the selection rects.
     let sink_origin = computed(move || at.get().1);
-    let scrolled_place = {
-        let rv = rv.clone();
-        computed(move || {
-            Some(nsh_core::ScrolledPlace {
-                vertical: rv.scroll.node(),
-                horizontal: None,
-                origin: at.get().2,
-            })
-        })
-    };
     let text_selection_rects = {
         let rv = rv.clone();
         computed(move || {
@@ -3414,7 +3411,6 @@ fn sink(rv: Rv) -> impl IntoElement {
         .top(move || Length::from(at.get().0.y))
         .w(px(1.0))
         .h(px(SINK_HEIGHT))
-        .__scrolled_place(move || scrolled_place.get())
         .pointer_events(PointerEvents::None)
         .p_0()
         .border(px(0.0))

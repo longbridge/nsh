@@ -647,8 +647,6 @@ impl Mounter {
                 }
             }
             MountItem::Command { id, command } => self.command(surface, *id, command),
-            // Only macOS asks for it between frames.
-            MountItem::ScrolledPlace { .. } => {}
             MountItem::Directions(directions) => {
                 for &(id, rtl, from_left) in directions {
                     if let Some(view) = self.get(id) {

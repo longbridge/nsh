@@ -232,9 +232,6 @@ mod dirty {
     pub(super) const SCREEN_ANIMATION: u32 = 1 << 22;
     /// Tell which way it is laid out ([`crate::MountItem::Directions`]).
     pub(super) const DIRECTION: u32 = 1 << 23;
-    /// Tell the point of scrolled content the input follows
-    /// ([`crate::MountItem::ScrolledPlace`]).
-    pub(super) const INPUT_PLACE: u32 = 1 << 24;
 }
 
 /// What a node's props say in a bit each (`Node::prop_bits`).
@@ -716,7 +713,7 @@ struct InputState {
     /// it ([`Core::input_composing`]). Measured in place of the value, so
     /// a composition that wraps a line grows the input as the text it
     /// commits will; the value and `onChangeText` stay as they are.
-    composing: Option<Box<str>>,
+    composing: Option<String>,
     /// Everything but the text style, which comes from the node's style.
     config: InputConfig,
     /// Last content box sent to the platform.
@@ -749,9 +746,6 @@ struct InputState {
     /// How far the platform scrolled its text, while it has a built-in
     /// bar or a watch ([`Core::set_input_scroll`]).
     scroll: Option<InputScroll>,
-    /// The point of scrolled content it follows from outside
-    /// (`Element::__scrolled_place`); boxed, as only editors' sinks have it.
-    scrolled_place: Option<Box<crate::ScrolledPlace>>,
 }
 
 /// A multiline input's scrolling, as its platform reports it.

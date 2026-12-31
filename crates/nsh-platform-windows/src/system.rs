@@ -975,6 +975,8 @@ pub(crate) fn command(surface: &Rc<Surface>, id: NodeId, command: &Command) {
         | Command::CancelPress
         // `SetJsResponder` ends them.
         | Command::EndPresses
+        // Only macOS answers an input method from it.
+        | Command::FollowScrolled(_)
         // The app's address: this platform keeps none.
         | Command::SetAppUrl(_)
         | Command::PushAppUrl(_) => {}

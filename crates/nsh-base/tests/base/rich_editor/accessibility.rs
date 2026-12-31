@@ -73,8 +73,8 @@ fn selection_rects_follow_the_clamped_sink() {
 fn the_sink_waits_for_the_end_of_a_scroll() {
     let mut app = start_labelled(paragraphs(&["line"; 64]), "Message");
     let tops = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let place = Arc::new(std::sync::Mutex::new(None));
-    let (into, into_place, mut sink) = (tops.clone(), place.clone(), None);
+    let places = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (into, into_places, mut sink) = (tops.clone(), places.clone(), None);
     app.observe(move |_, batch| {
         for item in &batch.items {
             match item {
@@ -83,8 +83,11 @@ fn the_sink_waits_for_the_end_of_a_scroll() {
                 {
                     sink = Some(*id);
                 }
-                nsh_core::MountItem::ScrolledPlace { place, .. } => {
-                    *into_place.lock().unwrap() = *place;
+                nsh_core::MountItem::Command {
+                    command: nsh_core::Command::FollowScrolled(place),
+                    ..
+                } => {
+                    into_places.lock().unwrap().push(*place);
                 }
                 nsh_core::MountItem::Frame { id, frame } if Some(*id) == sink => {
                     into.lock().unwrap().push(frame.origin.y);
@@ -105,7 +108,9 @@ fn the_sink_waits_for_the_end_of_a_scroll() {
     let expected = [caret - px(10.0), caret - px(50.0)];
     assert_eq!(*tops.lock().unwrap(), expected, "at its start and its end");
     // Where a platform finds the caret while the sink waits.
-    let place = place.lock().unwrap().expect("the place it follows");
+    let [Some(place), None] = places.lock().unwrap()[..] else {
+        panic!("once at each end of the scroll: {places:?}");
+    };
     assert!(place.vertical.is_some());
     let sizes = (
         Size::new(px(1.0), px(20.0)),

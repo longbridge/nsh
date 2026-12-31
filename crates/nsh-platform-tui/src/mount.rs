@@ -644,8 +644,10 @@ impl Mounter {
                 // colors, as its other programs are, and the app's views
                 // already have the tokens resolved in the core: there is
                 // nothing left for them to change here.
+                // `FollowScrolled`: only macOS answers an input method from it.
                 MountItem::Command {
-                    command: Command::Tokens(_) | Command::MediaSession(_),
+                    command:
+                        Command::Tokens(_) | Command::MediaSession(_) | Command::FollowScrolled(_),
                     ..
                 } => {}
                 MountItem::Command {
@@ -709,9 +711,7 @@ impl Mounter {
                 MountItem::Overflow { .. }
                 | MountItem::LayoutDirection { .. }
                 | MountItem::Directions(_)
-                | MountItem::FrameFrom { .. }
-                // No input method asks for it.
-                | MountItem::ScrolledPlace { .. } => {}
+                | MountItem::FrameFrom { .. } => {}
                 other => {
                     if self.unhandled.insert(discriminant(&other)) {
                         log::warn!("terminal: mount operation not implemented: {other:?}");

@@ -657,6 +657,18 @@ impl ElementRef {
         self.send(Command::CommitComposition);
     }
 
+    /// Says which point of scrolled content an input stands for while its
+    /// component leaves it behind outside the scroll views
+    /// ([`Command::FollowScrolled`]); `None` once it is there again. Only
+    /// the editors of `nsh-base` use it, from the binding that places the
+    /// input: it goes out with that commit, without a wake of the engine.
+    #[doc(hidden)]
+    pub fn follow_scrolled(&self, place: Option<crate::ScrolledPlace>) {
+        self.reach(|node, executor| {
+            executor.act_awake(Action::Command(node, Command::FollowScrolled(place)));
+        });
+    }
+
     /// Opens the system's edit menu over `bounds` (in the root view) on a
     /// focused input, offering `actions` ([`Command::OpenEditMenu`]): a
     /// chosen action comes back as [`super::EventKind::EditAction`], a
@@ -1090,6 +1102,29 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    /// A turn of the engine for nothing at each end of a scroll otherwise.
+    #[test]
+    fn the_place_an_input_follows_wakes_no_engine() {
+        let runtime = Runtime::default();
+        let _entered = runtime.enter();
+        let executor = Rc::new(Executor::default());
+        let wakes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let woken = wakes.clone();
+        executor.set_notify(std::sync::Arc::new(move || {
+            woken.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }));
+        let (_owner, input) = create_root(|| ElementRef::new(&executor));
+        input.target().expect("live").attach(7);
+        input.follow_scrolled(None);
+        assert_eq!(wakes.load(std::sync::atomic::Ordering::Relaxed), 0);
+        input.focus();
+        assert_eq!(wakes.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(
+            commands(&executor),
+            [(7, Command::FollowScrolled(None)), (7, Command::Focus)]
+        );
     }
 
     #[test]

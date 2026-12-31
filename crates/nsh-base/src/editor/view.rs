@@ -1694,12 +1694,12 @@ fn carets(ed: Ed) -> impl IntoElement {
 /// the platforms scroll a focused field into view, which the editor does
 /// itself for its caret, and would scroll the text from under it.
 /// While the text scrolls it stays where it is ([`Scrolling`]); a platform
-/// whose input method asks meanwhile has the place from `scrolled_place`.
+/// whose input method asks meanwhile has the place from `Scrolling::hold`.
 ///
 /// [`Scrolling`]: crate::sink_place::Scrolling
 fn sink(ed: Ed) -> impl IntoElement {
     // The sink in the viewport, its height, its origin in the rows' box and
-    // its caret in the editor with the text at its start.
+    // its caret there.
     let at = {
         let held_ed = ed.clone();
         let held = move || {
@@ -1712,9 +1712,15 @@ fn sink(ed: Ed) -> impl IntoElement {
             );
             held_ed.st.borrow().composition.is_none().then_some(key)
         };
-        let scrolling = ed.scrolling.clone();
+        let (scrolling, sink) = (ed.scrolling.clone(), ed.input);
         let ed = ed.clone();
-        scrolling.hold(held, move || {
+        let of = ed.clone();
+        let follows = move |at: &(_, _, _, Point<Points>)| nsh_core::ScrolledPlace {
+            vertical: of.vscroll.node(),
+            horizontal: of.hscroll.node(),
+            origin: of.in_editor_at(at.3, Point::default()),
+        };
+        let place = move || {
             ed.text_rev.get();
             ed.sel_rev.get();
             let (caret, height) = {
@@ -1727,9 +1733,9 @@ fn sink(ed: Ed) -> impl IntoElement {
                 anchor.x.min(size.width - px(1.0)).max(px(0.0)),
                 anchor.y.min(size.height - height).max(px(0.0)),
             );
-            let start = ed.in_editor_at(caret, Point::default());
-            (at, height, caret + (at - anchor), start)
-        })
+            (at, height, caret + (at - anchor), caret)
+        };
+        scrolling.hold(sink, held, place, follows)
     };
     let document_text = {
         let ed = ed.clone();
@@ -1756,16 +1762,6 @@ fn sink(ed: Ed) -> impl IntoElement {
     // While the sink follows the caret, scrolling within a row leaves
     // their relative positions unchanged. Only clamping shifts the origin.
     let sink_origin = computed(move || at.get().2);
-    let scrolled_place = {
-        let ed = ed.clone();
-        computed(move || {
-            Some(nsh_core::ScrolledPlace {
-                vertical: ed.vscroll.node(),
-                horizontal: ed.hscroll.node(),
-                origin: at.get().3,
-            })
-        })
-    };
     let selection_accessibility = {
         let ed = ed.clone();
         computed(move || {
@@ -1802,7 +1798,6 @@ fn sink(ed: Ed) -> impl IntoElement {
         .top(move || Length::from(at.get().0.y))
         .w(px(1.0))
         .h(move || Length::from(at.get().1))
-        .__scrolled_place(move || scrolled_place.get())
         // Presses at the caret are the rows' (a click there places it).
         .pointer_events(PointerEvents::None)
         .p_0()

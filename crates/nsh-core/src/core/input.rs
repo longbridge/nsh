@@ -53,7 +53,7 @@ impl<M: TextEngine> Core<M> {
         // The size a composition ends with is reported again, even when
         // its text measures as the composition did (no new layout).
         let settle = shown.is_none() && input.composed_size;
-        input.composing = shown.map(Into::into);
+        input.composing = shown.map(str::to_owned);
         self.measure_input(key);
         if settle && self.nodes[key as usize].created {
             self.queue_input_content_size(key);

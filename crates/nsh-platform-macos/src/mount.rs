@@ -256,7 +256,6 @@ fn item_keeps_selection_geometry(item: &MountItem) -> bool {
             | MountItem::AnimationBindings { .. }
             | MountItem::Gestures { .. }
             | MountItem::InputValue { .. }
-            | MountItem::ScrolledPlace { .. }
             | MountItem::ComponentPropSlots { .. }
             | MountItem::ComponentProps { .. }
             | MountItem::ViewStyle { .. }
@@ -1400,11 +1399,6 @@ impl Mounter {
                     crate::text_input::content(view, *content);
                 }
             }
-            MountItem::ScrolledPlace { id, place } => {
-                if let Some(input) = self.get(*id).and_then(|v| v.state().input.clone()) {
-                    input.scrolled_place.set(*place);
-                }
-            }
             MountItem::ScreenConfig { id, config } => {
                 if let Some(view) = self.get(*id) {
                     crate::navigation::screen_config(surface, view, config);
@@ -1508,6 +1502,11 @@ impl Mounter {
             Command::CommitComposition => {
                 if let Some(view) = view {
                     crate::text_input::commit_composition(view);
+                }
+            }
+            Command::FollowScrolled(place) => {
+                if let Some(input) = view.and_then(|v| v.state().input.clone()) {
+                    input.scrolled_place.set(*place);
                 }
             }
             Command::ScrollTo { y, animated, .. }
