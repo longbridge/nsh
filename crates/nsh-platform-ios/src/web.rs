@@ -897,6 +897,7 @@ pub(crate) struct WebHost {
 }
 
 impl WebHost {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         mtm: MainThreadMarker,
         id: NodeId,

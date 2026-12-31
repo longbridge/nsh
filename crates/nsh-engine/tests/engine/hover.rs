@@ -12,7 +12,7 @@ use nsh_core::{
     MouseEvent, NodeId, ROOT_ID, Size, TouchEvent, TouchPhase, TouchPoint, geometry::px,
     keymap::Modifiers,
 };
-use nsh_engine::{Bundle, Engine, EngineConfig};
+use nsh_engine::{Engine, EngineConfig};
 
 use crate::ChannelSink;
 
@@ -53,7 +53,7 @@ fn start(name: &str) -> (Engine, Receiver<MountBatch>) {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("App.tsx"), APP).unwrap();
-    let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+    let bundle = crate::vm::bundle(&nsh_bundler::BundleOptions {
         entry: dir.join("App.tsx"),
         minify: false,
         ui_sets: vec![nsh_base::registry().into()],
@@ -65,7 +65,7 @@ fn start(name: &str) -> (Engine, Receiver<MountBatch>) {
     let (tx, rx) = crossbeam_channel::unbounded();
     let config = EngineConfig {
         // SAFETY: compiled just now by this runtime.
-        app: nsh_engine::App::Js(unsafe { Bundle::bytecode(bytecode) }),
+        app: nsh_engine::App::Js(unsafe { crate::vm::bytecode(bytecode) }),
         viewport: Size::new(px(390.0), px(844.0)),
         trace: false,
         content_culling: false,

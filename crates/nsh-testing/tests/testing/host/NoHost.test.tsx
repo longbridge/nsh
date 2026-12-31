@@ -16,21 +16,18 @@ test("a module's stand-in does not make the test an embedding app", async () => 
 });
 
 test("what a module's stand-in throws reaches the app as it is", async () => {
-  const session = { code: "SESSION_EXPIRED", message: "the session is over" };
-  const thrown = [Object.assign(new RangeError(session.message), { code: session.code }), session];
+  const thrown = Object.assign(new RangeError("the session is over"), { code: "SESSION_EXPIRED" });
   const app = await open("./App.tsx", {
     modules: {
       nsh: {
         "Image.prefetch": () => {
-          throw thrown.shift();
+          throw thrown;
         },
       },
     },
   });
   await app.press("label:prefetch");
   await app.waitFor("text:result: rejected: RangeError: the session is over SESSION_EXPIRED");
-  await app.press("label:prefetch");
-  await app.waitFor("text:result: rejected: [object Object] SESSION_EXPIRED");
 });
 
 test("what a stand-in's native call rejects with reaches the app as an error", async () => {

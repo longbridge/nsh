@@ -880,7 +880,8 @@ no `file:` URLs; `openPath` is their way. Opening a program, a script or an app 
 the file manager does, so grant `fs.read` only to folders the app means to open from. `moveToTrash` removes the item,
 so it needs `capabilities.fs.write` to cover the absolute path (or a path chosen in `FileDialog.saveFile`). It resolves
 with where the item went when the system says (macOS) and `null` otherwise; a link is moved itself, not what it points
-to. All three reject with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` on iOS, Android and the web.
+to. The root `"/"` does not cover a WSL distribution here, as it does for `fs/promises`: all three reject such a path with
+`ERR_ACCESS_DENIED`. They reject with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` on iOS, Android and the web.
 
 ### Single instance
 

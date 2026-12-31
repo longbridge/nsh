@@ -877,6 +877,8 @@ fn show_covered_in_tests(web: &AnyObject, key: u64) {
     }
 }
 
+mod web_mouse;
+
 /// The `WKWebView` the web views are: one that reports its page taking and
 /// leaving the keyboard, which a click does without NSH ([`page_focus`]).
 /// Made at run time, as WebKit is loaded then.
@@ -886,6 +888,7 @@ fn web_view_class() -> Option<&'static AnyClass> {
         return Some(made);
     }
     let mut builder = ClassBuilder::new(NAME, class(c"WKWebView")?)?;
+    web_mouse::register(&mut builder);
     // SAFETY: both methods have `NSResponder`'s signatures.
     unsafe {
         builder.add_method(
@@ -2508,6 +2511,7 @@ const BRIDGE: &str = "window.nsh = window.nsh || { postMessage: function (data) 
 /// Ivars of [`WebHandler`].
 struct WebIvars {
     emitter: Emitter,
+    mouse: web_mouse::MouseOrder,
     /// What the app may show (its `webview` capability); `None`: nothing
     /// is known about the app, so nothing is refused.
     access: Option<Arc<Access>>,
@@ -2778,6 +2782,7 @@ define_class!(
         #[unsafe(method(webViewWebContentProcessDidTerminate:))]
         fn process_terminated(&self, _web: &AnyObject) {
             self.close_dialogs();
+            self.ivars().mouse.clear();
             self.ivars().evaluations.process_terminated();
             self.ivars().loading.set(false);
             // The app keeps running; the page comes back on its next reload.
@@ -2883,6 +2888,7 @@ impl WebHandler {
     ) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(WebIvars {
             emitter,
+            mouse: web_mouse::MouseOrder::default(),
             access,
             download,
             defer_downloads: Cell::default(),
@@ -3564,6 +3570,7 @@ impl Drop for WebHost {
         // its staging directory afterwards.
         self.handler.cancel_downloads();
         self.handler.close_dialogs();
+        self.handler.ivars().mouse.clear();
         self.handler.ivars().evaluations.dispose();
         // SAFETY: breaks the cycle web view → content controller → handler
         // and stops the page.
