@@ -33,7 +33,7 @@ pub(crate) fn template(s: &str) -> Option<Template> {
     }
     let mut out = Vec::new();
     let mut names: Vec<Vec<String>> = vec![Vec::new()];
-    for word in words(s) {
+    for &word in words(s).iter() {
         if let Some(group) = word.strip_prefix('[') {
             // Adjacent groups name the same line (`[a] [b]` is `[a b]`).
             names
@@ -71,7 +71,7 @@ pub(crate) fn template(s: &str) -> Option<Template> {
 fn named_track_list(s: &str) -> Option<(Vec<TrackSizingFunction>, Vec<Vec<String>>)> {
     let mut tracks = Vec::new();
     let mut names: Vec<Vec<String>> = vec![Vec::new()];
-    for word in words(s) {
+    for &word in words(s).iter() {
         if let Some(group) = word.strip_prefix('[') {
             names
                 .last_mut()?
@@ -117,7 +117,7 @@ pub(crate) fn auto_tracks(s: &str) -> Option<Vec<TrackSizingFunction>> {
 }
 
 fn track_list(s: &str) -> Option<Vec<TrackSizingFunction>> {
-    words(s).into_iter().map(track).collect()
+    words(s).iter().map(|t| track(t)).collect()
 }
 
 /// One track size: `1fr`, `100px`, `25%`, `auto`, `min-content`,
@@ -126,7 +126,7 @@ fn track(s: &str) -> Option<TrackSizingFunction> {
     let s = s.trim();
     if let Some(args) = s.strip_prefix("minmax(") {
         let parts = split_top(args.strip_suffix(')')?, ',');
-        let [min, max] = parts.as_slice() else {
+        let [min, max] = &*parts else {
             return None;
         };
         return Some(TrackSizingFunction {

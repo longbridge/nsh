@@ -18,9 +18,54 @@ use crate::{
 /// Points per `rem` in style strings.
 pub(crate) const REM: f32 = 16.0;
 
+/// The parts of a value ([`words`], [`split_top`]): most have a few, which
+/// take no allocation.
+pub(crate) struct Parts<'a> {
+    few: [&'a str; Parts::FEW],
+    len: usize,
+    /// All of them, once they are more.
+    many: Vec<&'a str>,
+}
+
+impl<'a> Parts<'a> {
+    const FEW: usize = 6;
+
+    pub(crate) const fn new() -> Self {
+        Parts {
+            few: [""; Parts::FEW],
+            len: 0,
+            many: Vec::new(),
+        }
+    }
+
+    pub(crate) fn push(&mut self, part: &'a str) {
+        if self.len < Parts::FEW {
+            self.few[self.len] = part;
+        } else {
+            if self.len == Parts::FEW {
+                self.many.extend_from_slice(&self.few);
+            }
+            self.many.push(part);
+        }
+        self.len += 1;
+    }
+}
+
+impl<'a> std::ops::Deref for Parts<'a> {
+    type Target = [&'a str];
+
+    fn deref(&self) -> &[&'a str] {
+        if self.len <= Parts::FEW {
+            &self.few[..self.len]
+        } else {
+            &self.many
+        }
+    }
+}
+
 /// Splits `s` at `sep` outside parentheses and brackets.
-pub(crate) fn split_top(s: &str, sep: char) -> Vec<&str> {
-    let mut parts = Vec::new();
+pub(crate) fn split_top(s: &str, sep: char) -> Parts<'_> {
+    let mut parts = Parts::new();
     let mut depth = 0i32;
     let mut start = 0;
     for (i, c) in s.char_indices() {
@@ -40,8 +85,8 @@ pub(crate) fn split_top(s: &str, sep: char) -> Vec<&str> {
 
 /// The whitespace-separated words of `s`, keeping functions (`rgb(0 0 0)`)
 /// whole.
-pub(crate) fn words(s: &str) -> Vec<&str> {
-    let mut out = Vec::new();
+pub(crate) fn words(s: &str) -> Parts<'_> {
+    let mut out = Parts::new();
     let mut depth = 0i32;
     let mut start: Option<usize> = None;
     for (i, c) in s.char_indices() {
@@ -158,7 +203,7 @@ pub(crate) fn amount(s: &str) -> Option<f32> {
 pub(crate) fn flex(s: &str) -> Option<(f32, f32, Option<&str>)> {
     let factor = |w: &str| number(w).filter(|n| *n >= 0.0);
     let w = words(s);
-    Some(match w.as_slice() {
+    Some(match &*w {
         ["none"] => (0.0, 0.0, Some("auto")),
         ["auto"] => (1.0, 1.0, Some("auto")),
         ["initial"] => (0.0, 1.0, Some("auto")),
@@ -543,7 +588,7 @@ fn mix_args(args: &str, depth: usize) -> Option<[&str; 3]> {
 fn mix_method(s: &str) -> Option<(MixSpace, Option<HueMethod>)> {
     let lower = s.to_ascii_lowercase();
     let w: Vec<&str> = lower.split_whitespace().collect();
-    let (space, rest) = match w.as_slice() {
+    let (space, rest) = match &*w {
         ["in", space, rest @ ..] => (*space, rest),
         _ => return None,
     };
@@ -578,7 +623,7 @@ fn mix_color(s: &str, depth: usize) -> Option<(Color, Option<f32>)> {
         let p = number(w.strip_suffix('%')?)?;
         (0.0..=100.0).contains(&p).then_some(p / 100.0)
     };
-    match words(s).as_slice() {
+    match &*words(s) {
         [c] => Some((color_in(c, depth)?, None)),
         [a, b] if a.ends_with('%') => Some((color_in(b, depth)?, Some(percent(a)?))),
         [a, b] => Some((color_in(a, depth)?, Some(percent(b)?))),
@@ -692,7 +737,7 @@ fn shadow_layers_inner(s: &str, allow_inset_spread: bool) -> Option<Vec<(BoxShad
         return Some(Vec::new());
     }
     split_top(s, ',')
-        .into_iter()
+        .iter()
         .map(|layer| shadow_layer(layer, allow_inset_spread))
         .collect()
 }
@@ -726,16 +771,17 @@ fn shadow_layer(s: &str, allow_inset_spread: bool) -> Option<(BoxShadow, bool)> 
         color: Color(0x0000_00ff),
         ..BoxShadow::default()
     };
-    let mut lengths = Vec::with_capacity(4);
+    let (mut lengths, mut count) = ([0.0; 4], 0);
     let mut color_seen = false;
-    for word in words(s) {
+    for &word in words(s).iter() {
         if word == "inset" {
             if !allow_inset_spread || shadow.inset {
                 return None;
             }
             shadow.inset = true;
         } else if let Some(l) = length(word) {
-            lengths.push(l);
+            *lengths.get_mut(count)? = l;
+            count += 1;
         } else if !color_seen && let Some(c) = color(word) {
             shadow.color = c;
             color_seen = true;
@@ -743,7 +789,7 @@ fn shadow_layer(s: &str, allow_inset_spread: bool) -> Option<(BoxShadow, bool)> 
             return None;
         }
     }
-    match lengths.as_slice() {
+    match &lengths[..count] {
         [x, y] => (shadow.offset_x, shadow.offset_y) = (px(*x), px(*y)),
         [x, y, blur] if *blur >= 0.0 => {
             (shadow.offset_x, shadow.offset_y, shadow.blur) = (px(*x), px(*y), px(*blur))
@@ -763,7 +809,7 @@ pub(crate) fn gradients(s: &str) -> Option<Vec<Gradient>> {
     if s.is_empty() || s == "none" {
         return Some(Vec::new());
     }
-    split_top(s, ',').into_iter().map(gradient).collect()
+    split_top(s, ',').iter().map(|g| gradient(g)).collect()
 }
 
 /// `linear-gradient(...)`, `radial-gradient(...)`, `conic-gradient(...)`
@@ -778,7 +824,7 @@ pub(crate) fn gradient(s: &str) -> Option<Gradient> {
         None => (false, name),
     };
     let parts = split_top(args, ',');
-    let mut parts = parts.as_slice();
+    let mut parts = &*parts;
     let mut kind = match base {
         "linear-gradient" => GradientKind::Linear { angle: deg(180.0) },
         "radial-gradient" => GradientKind::Radial {
@@ -1286,7 +1332,7 @@ fn configure(kind: &mut GradientKind, arg: &str) -> bool {
             true
         }
         GradientKind::Conic { from, x, y } => {
-            let mut rest = w.as_slice();
+            let mut rest = &*w;
             let next_from = if let ["from", a, tail @ ..] = rest {
                 let Some(a) = angle(a) else {
                     return false;
@@ -1393,14 +1439,15 @@ fn clip_inset(args: &str) -> Option<ClipInset> {
 /// `polygon()`'s arguments: optionally a fill rule, then the points, each
 /// two lengths or percentages.
 fn clip_polygon(args: &str) -> Option<ClipPath> {
-    let mut parts = split_top(args, ',');
+    let parts = split_top(args, ',');
+    let mut parts = &*parts;
     let fill_rule = match parts[0] {
         "nonzero" => Some(FillRule::NonZero),
         "evenodd" => Some(FillRule::EvenOdd),
         _ => None,
     };
     if fill_rule.is_some() {
-        parts.remove(0);
+        parts = &parts[1..];
     }
     if parts.is_empty() {
         return None;
@@ -1640,7 +1687,7 @@ pub(crate) fn filter_list(s: &str) -> Option<Vec<(Filter, bool)>> {
     if s.is_empty() || s == "none" {
         return Some(Vec::new());
     }
-    words(s).into_iter().map(filter).collect()
+    words(s).iter().map(|f| filter(f)).collect()
 }
 
 fn filter(s: &str) -> Option<(Filter, bool)> {
@@ -2802,7 +2849,12 @@ mod tests {
         assert_eq!(color("hsl(120DEG 100% 50%)"), color("hsl(120deg 100% 50%)"));
         assert_eq!(length("4pxx"), None);
         assert_eq!(length("é"), None);
-        assert_eq!(words("a rgb(0 0 0) b"), ["a", "rgb(0 0 0)", "b"]);
-        assert_eq!(split_top("a(1,2), b", ','), ["a(1,2)", "b"]);
+        assert_eq!(*words("a rgb(0 0 0) b"), ["a", "rgb(0 0 0)", "b"]);
+        // More than are kept in place.
+        for n in 0..15 {
+            let all: Vec<String> = (0..n).map(|i| format!("w{i}")).collect();
+            assert_eq!(*words(&all.join(" ")), *all, "{n}");
+        }
+        assert_eq!(*split_top("a(1,2), b", ','), ["a(1,2)", "b"]);
     }
 }

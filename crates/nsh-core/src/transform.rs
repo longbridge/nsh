@@ -509,7 +509,10 @@ pub(crate) fn parse_css(s: &str) -> Option<Vec<TransformOp>> {
     while !rest.is_empty() {
         let open = rest.find('(')?;
         let close = open + rest[open..].find(')')?;
-        let args: Vec<&str> = rest[open + 1..close].split(',').map(str::trim).collect();
+        let mut args = crate::css::Parts::new();
+        for arg in rest[open + 1..close].split(',') {
+            args.push(arg.trim());
+        }
         function(rest[..open].trim(), &args, &mut out)?;
         rest = rest[close + 1..].trim_start();
     }
