@@ -869,7 +869,9 @@ impl<'a, 'input> References<'a, 'input> {
         let mut found = Found::new(slots, asked);
         // That takes about as long as to look for the names in so many bytes.
         if length > 2 * self.doc.descendants().len() {
-            found.classes = sheets.class_bits(self.doc);
+            found.classes = self
+                .class_bits()
+                .unwrap_or_else(|| sheets.class_bits(self.doc));
         }
         // An element may get what a rule names for the one around it.
         let is_told = !self.inherits_group;
@@ -919,6 +921,32 @@ impl<'a, 'input> References<'a, 'input> {
             }
         }
         (names, nested)
+    }
+
+    /// The [`class_bit`] of each class that [`Self::find`] looks at: of what was read,
+    /// and of what is around an element with an id. `None` if it takes less to look at
+    /// the whole document.
+    fn class_bits(&self) -> Option<u64> {
+        let mut bits = 0;
+        let mut add = |value: &str| {
+            for class in value.split_ascii_whitespace() {
+                bits |= class_bit(class.as_bytes());
+            }
+        };
+        self.classes.iter().for_each(|(value, ..)| add(value));
+        let mut left = self.doc.descendants().len() / 8;
+        for id in &self.ids {
+            let node = self.doc.get_node(id.node)?;
+            for around in node.ancestors() {
+                left = left.checked_sub(1)?;
+                for class in around.attributes().filter(|it| it.name() == "class") {
+                    // Many may be in one with a long list.
+                    left = left.checked_sub(class.value().len() / 8)?;
+                    add(class.value());
+                }
+            }
+        }
+        Some(bits)
     }
 
     /// Finds the elements that have what the selectors ask for, and what of them is
@@ -1235,6 +1263,17 @@ impl<'a, 'input> References<'a, 'input> {
             && !self.doc.descendants().any(has_more)
     }
 
+    /// Whether the element of `target` is a resource.
+    pub(super) fn is_resource(&self, target: u32) -> bool {
+        let node = self.target(target);
+        node.is_some_and(|node| ResourceKind::of(node.tag_name().name()).is_some())
+    }
+
+    /// Whether an element may have a resource that another one names.
+    pub(super) fn may_inherit_resources(&self) -> bool {
+        self.has_markers || self.has_patterns || self.has_images || self.inherits
+    }
+
     /// Whether a resource has an id that takes quotes to name, or a filter may be
     /// named by a `url` with a space after it. Such documents are too rare to
     /// refuse one without [`exact`](super::exact).
@@ -1422,13 +1461,23 @@ impl<'a, 'input> References<'a, 'input> {
         if !repeats {
             return self.read(node, tag, refers);
         }
+        self.repeated(node, |this| this.read(node, tag, refers))
+    }
+
+    /// What `read` reads of `node`, which it does twice at most.
+    #[inline(always)]
+    fn repeated(
+        &mut self,
+        node: Node<'a, 'input>,
+        read: impl FnOnce(&mut Self) -> Element,
+    ) -> Element {
         let index = node.id().get_usize();
         if let Some(place) = self.places.get(index)
             && let Some(element) = self.elements.get((*place as usize).wrapping_sub(1))
         {
             return *element;
         }
-        let element = self.read(node, tag, refers);
+        let element = read(self);
         if self.drawn.is_empty() {
             self.drawn = vec![0; self.doc.descendants().len().div_ceil(32)];
         }
@@ -1443,6 +1492,18 @@ impl<'a, 'input> References<'a, 'input> {
         }
         *bits |= bit;
         element
+    }
+
+    /// [`Self::element`] for one that can only refer to something by its values.
+    #[inline(always)]
+    pub(super) fn leaf(&mut self, node: Node<'a, 'input>, tag: &str, repeats: bool) -> Element {
+        if self.resources.is_empty() {
+            Element::default()
+        } else if repeats {
+            self.repeated(node, |this| this.read_own(node, tag, Element::default()))
+        } else {
+            self.read_own(node, tag, Element::default())
+        }
     }
 
     fn read(&mut self, node: Node<'a, 'input>, tag: &str, refers: bool) -> Element {
@@ -1467,6 +1528,12 @@ impl<'a, 'input> References<'a, 'input> {
         if self.resources.is_empty() {
             return element;
         }
+        self.read_own(node, tag, element)
+    }
+
+    /// Adds what the attributes of `node` say to `element`.
+    #[inline(always)]
+    fn read_own(&mut self, node: Node<'a, 'input>, tag: &str, mut element: Element) -> Element {
         let start = self.value_links.len();
         if self.has_markers {
             self.last_read = self.last_read.max(node.id().get_usize());
@@ -2367,7 +2434,7 @@ struct Found {
     lasts: u64,
     /// The byte that all classes among them end in, if it is the same.
     class_end: Option<u8>,
-    /// The [`class_bits`] of the document, or all. Other classes are not looked for.
+    /// The [`class_bit`] of each class there may be, or all. Others are not looked for.
     classes: u64,
 }
 
