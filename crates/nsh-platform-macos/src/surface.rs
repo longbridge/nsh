@@ -2657,6 +2657,78 @@ mod tests {
         }
     }
 
+    /// The content of a scroll view shows from a whole pixel, and a stuck
+    /// header stays at the viewport's top with it at every offset, while the
+    /// offset shows as a layer transform, once it is committed, and as the
+    /// view changes size at rest.
+    #[test]
+    fn a_stuck_header_stays_at_the_top_between_pixels() {
+        use nsh_core::{Size, StickyCell};
+        let _guard = detached_views_lock();
+        let surface = detached_surface();
+        let mut items = Vec::new();
+        // The header is laid out off the pixels, 30.3 points down.
+        for (id, kind, parent, y, h) in [
+            (100, ViewKind::Scroll, nsh_core::ROOT_ID, 0.0, 300.0),
+            (101, ViewKind::View, 100, 0.0, 2000.0),
+            (102, ViewKind::View, 100, 30.3, 40.0),
+        ] {
+            items.push(MountItem::Create { id, kind });
+            items.push(MountItem::Insert {
+                parent,
+                child: id,
+                before: None,
+            });
+            items.push(MountItem::Frame {
+                id,
+                frame: Bounds::new(
+                    Point::new(Points(0.0), Points(y)),
+                    Size::new(Points(300.0), Points(h)),
+                ),
+            });
+        }
+        items.push(MountItem::ScrollContent {
+            id: 100,
+            size: Size::new(Points(300.0), Points(2000.0)),
+        });
+        let mut header = StickyCell::default();
+        (header.cell, header.start, header.end) = (102, Points(30.3), Points(1000.0));
+        items.push(MountItem::StickyCells {
+            id: 100,
+            cells: vec![header],
+        });
+        surface.apply(&MountBatch { items });
+        let (scroll, header) = {
+            let views = &surface.mounter.borrow().views;
+            (views[&100].clone(), views[&102].clone())
+        };
+        // Where the header's top shows in the viewport.
+        let top = || {
+            let container = scroll.container_view().unwrap();
+            let moved = container.layer().unwrap().sublayerTransform().m42;
+            header.layer_origin().y - container.bounds().origin.y + moved
+        };
+        for tenth in 0..=20 {
+            let y = 100.0 + tenth as f32 / 10.0 + if tenth % 2 == 0 { 0.05 } else { 0.0 };
+            let command = nsh_core::Command::ScrollTo {
+                x: Points(0.0),
+                y: Points(y),
+                animated: false,
+            };
+            crate::scroll::command(&surface, &scroll, &command);
+            assert!(top().abs() < 1e-3, "at {y}: {}", top());
+            scroll.commit_bounds();
+            assert!(top().abs() < 1e-3, "at {y}, committed: {}", top());
+            let frame = Bounds::new(
+                Point::new(Points(0.0), Points(0.0)),
+                Size::new(Points(300.0), Points(280.0 - tenth as f32)),
+            );
+            let items = vec![MountItem::Frame { id: 100, frame }];
+            surface.apply(&MountBatch { items });
+            assert!(top().abs() < 1e-3, "at {y}, resized: {}", top());
+        }
+    }
+
     /// A batch that resizes a list has the built-in bars of the wider lists
     /// in it at its edge, however many more bars there are.
     #[test]

@@ -428,6 +428,9 @@ pub(crate) struct Live {
     /// their layers moved, their `NSView` frames wait for the bounds
     /// commit ([`pin_sticky`], [`place_shifted`]).
     shifted: Shifted,
+    /// The pixels per point the content's origin was last snapped to
+    /// ([`snapped_to`]), 0 before it was.
+    grid: f64,
     /// Since when the armed commit found the view at rest (ms). Without
     /// inputs it waits at most [`REST_WAIT`] from then for the display link.
     rested_at: Option<f64>,
@@ -1341,6 +1344,13 @@ pub(crate) fn bounds_origin(view: &NshView) -> (f32, f32) {
     scroll.map_or((0.0, 0.0), |s| origin_of(&state, s))
 }
 
+/// [`bounds_origin`] and [`zoom`].
+pub(crate) fn origin_and_zoom(view: &NshView) -> ((f32, f32), f32) {
+    let state = view.state();
+    let scroll = state.scroll.as_ref();
+    scroll.map_or(((0.0, 0.0), 1.0), |s| (origin_of(&state, s), s.zoom))
+}
+
 /// [`bounds_origin`] of the scroll view with state `state`, `s` its scroll
 /// state.
 pub(crate) fn origin_of(state: &ViewState, s: &ScrollState) -> (f32, f32) {
@@ -1373,7 +1383,6 @@ const COMMIT_MS: u64 = 140;
 /// clipped away still has its text drawn (its `visibleRect` counts it as
 /// shown, nsh#7123), so revealing one draws nothing new.
 fn apply_offset(surface: &Rc<Surface>, view: &NshView) {
-    let origin = bounds_origin(view);
     // Every offset, inset, zoom and mirroring change comes through here:
     // scrolling can only reveal deferred views inside this view's subtree.
     if view.has_waiting() {
@@ -1388,15 +1397,43 @@ fn apply_offset(surface: &Rc<Surface>, view: &NshView) {
     };
     let live = zooms || (inputs && crate::text_input::needs_live_bounds(surface, view));
     if live {
-        view.commit_bounds(origin.0, origin.1);
+        view.commit_bounds();
     } else {
-        let committed = view.container_bounds_origin();
-        view.set_layer_scroll(committed.0 - origin.0, committed.1 - origin.1);
+        let origin = bounds_origin(view);
+        view.set_layer_scroll(origin.0, origin.1);
         arm_commit(surface, view);
     }
     // The effects around it (and a screen effect reading the surface)
     // picture the changed viewport again.
     crate::shader::ui_changed(view);
+}
+
+/// The content of `view` shows from an origin snapped to `grid` pixels per
+/// point: its sticky cells go by the same one ([`pin_sticky`]).
+pub(crate) fn snapped_to(view: &NshView, grid: f64) {
+    if let Some(s) = view.state_mut().scroll.as_mut() {
+        s.live.grid = grid;
+    }
+}
+
+/// `at` on the grid the content was last snapped to.
+fn snapped(s: &ScrollState, (x, y): (f32, f32)) -> (f32, f32) {
+    let grid = s.live.grid;
+    if grid > 0.0 {
+        let snap = |at| crate::view::snap_to_scale(at, grid) as f32;
+        (snap(x), snap(y))
+    } else {
+        (x, y)
+    }
+}
+
+/// [`bounds_origin`] on the grid the content was last snapped to, and
+/// [`zoom`].
+pub(crate) fn snapped_origin(view: &NshView) -> ((f32, f32), f32) {
+    let state = view.state();
+    state.scroll.as_ref().map_or(((0.0, 0.0), 1.0), |s| {
+        (snapped(s, origin_of(&state, s)), s.zoom)
+    })
 }
 
 /// Schedules the trailing bounds commit, `COMMIT_MS` after the offset
@@ -1430,11 +1467,18 @@ impl std::fmt::Debug for Shifted {
 /// Gives the sticky cells of `view` pinned by their layers alone
 /// ([`pin_sticky`]) their `NSView` frames, as its offset reaches its
 /// container's bounds ([`NshView::commit_bounds`]): AppKit's hit tests,
-/// conversions and accessibility read the frames.
-pub(crate) fn place_shifted(view: &NshView) {
+/// conversions and accessibility read the frames. The bounds were snapped to
+/// `grid` ([`snapped_to`]).
+pub(crate) fn place_shifted(view: &NshView, grid: f64) {
     let cells = match view.state_mut().scroll.as_mut() {
-        Some(s) if !s.live.shifted.0.is_empty() => std::mem::take(&mut s.live.shifted.0),
-        _ => return,
+        Some(s) => {
+            s.live.grid = grid;
+            if s.live.shifted.0.is_empty() {
+                return;
+            }
+            std::mem::take(&mut s.live.shifted.0)
+        }
+        None => return,
     };
     for cell in cells {
         cell.place();
@@ -1508,8 +1552,7 @@ pub(crate) fn commit_ancestors(view: &NshView) {
 }
 
 fn commit_now(view: &NshView) {
-    let origin = bounds_origin(view);
-    crate::surface::quiet(|| view.commit_bounds(origin.0, origin.1));
+    crate::surface::quiet(|| view.commit_bounds());
 }
 
 /// How long [`commit`] waits before checking again (ms): sleeps straight to
@@ -1571,8 +1614,7 @@ fn commit(key: u64, id: nsh_core::NodeId) {
         later(delay, move || commit(key, id));
         return;
     }
-    let origin = bounds_origin(&view);
-    crate::surface::quiet(|| view.commit_bounds(origin.0, origin.1));
+    crate::surface::quiet(|| view.commit_bounds());
 }
 
 /// Moves `view`'s offset to `to` (not clamped: drags rubber band) and
@@ -2730,7 +2772,14 @@ fn pin_sticky_with(surface: &Surface, view: &NshView, layer_owner: Option<&NshVi
         // frame on a long page. Their frames follow with the bounds.
         let layered = s.live.commit_armed;
         let inset = s.behavior.content_inset;
-        let origin = point(Points(s.x - inset.left.0), Points(s.y - inset.top.0));
+        // From where the content shows, not from the offset itself: up to
+        // half a pixel apart, which would show a line of the content past a
+        // cell's edge.
+        let mut shown = (s.x - inset.left.0, s.y - inset.top.0);
+        if s.zoom == 1.0 {
+            shown = snapped(s, shown);
+        }
+        let origin = point(Points(shown.0), Points(shown.1));
         // The list is shared: this runs on every scroll frame.
         (Rc::clone(&s.sticky), origin, s.horizontal, layered, lifted)
     };

@@ -4101,8 +4101,8 @@ impl NshView {
     fn size_container(&self) {
         if let Some(c) = &*self.ivars().container.borrow() {
             let f = self.state().frame;
-            let origin = crate::scroll::bounds_origin(self);
-            let zoom = CGFloat::from(crate::scroll::zoom(self));
+            let (origin, zoom) = crate::scroll::snapped_origin(self);
+            let zoom = CGFloat::from(zoom);
             let frame = ns_rect(0.0, 0.0, f.size.width.0, f.size.height.0);
             c.setFrame(frame);
             c.setBounds(NSRect::new(
@@ -4117,31 +4117,27 @@ impl NshView {
         crate::scroll::update_fade(self);
     }
 
-    /// The origin of the container's bounds as AppKit has it: the last
-    /// committed scroll offset, possibly stale while the offset shows as
-    /// a layer transform.
-    pub(crate) fn container_bounds_origin(&self) -> (f32, f32) {
-        self.container_view().map_or((0.0, 0.0), |c| {
-            let o = c.bounds().origin;
-            (o.x as f32, o.y as f32)
-        })
-    }
-
-    /// Shows the scroll offset by translating the container layer's
-    /// sublayers `(dx, dy)` points: the pixels move without view geometry
-    /// changing, so AppKit walks no descendant geometry (`setBoundsOrigin`
-    /// invalidates every descendant's window geometry — focus, tracking
-    /// areas, cursor rects — each scroll step, which is the scroll jank).
+    /// Shows the content from `(x, y)`, snapped to the backing pixels, by
+    /// translating the container layer's sublayers from the committed
+    /// origin: the pixels move without view geometry changing, so AppKit
+    /// walks no descendant geometry (`setBoundsOrigin` invalidates every
+    /// descendant's window geometry — focus, tracking areas, cursor rects —
+    /// each scroll step, which is the scroll jank).
     /// [`NshView::commit_bounds`] syncs the views once it settles.
-    pub(crate) fn set_layer_scroll(&self, dx: f32, dy: f32) {
-        let Some(layer) = self.container_view().and_then(|c| c.layer()) else {
+    pub(crate) fn set_layer_scroll(&self, x: f32, y: f32) {
+        let Some(container) = self.container_view() else {
+            return;
+        };
+        let Some(layer) = container.layer() else {
             return;
         };
         let scale = self.backing_scale().max(1.0);
+        let committed = container.bounds().origin;
         let mut t = IDENTITY;
-        t.m41 = snap_to_scale(dx, scale);
-        t.m42 = snap_to_scale(dy, scale);
+        t.m41 = committed.x - snap_to_scale(x, scale);
+        t.m42 = committed.y - snap_to_scale(y, scale);
         layer.setSublayerTransform(t);
+        crate::scroll::snapped_to(self, scale);
     }
 
     /// Commits the scroll offset to the container's bounds origin (and the
@@ -4151,10 +4147,11 @@ impl NshView {
     /// they are there. The origin is snapped to the backing pixels, as the
     /// live transform is ([`NshView::set_layer_scroll`]): a content point
     /// is `zoom` points on screen.
-    pub(crate) fn commit_bounds(&self, x: f32, y: f32) {
+    pub(crate) fn commit_bounds(&self) {
         let c = self.ensure_container();
+        let ((x, y), zoom) = crate::scroll::origin_and_zoom(self);
         // In AppKit's floats: unzoomed, the bounds' size is the frame's.
-        let zoom = CGFloat::from(crate::scroll::zoom(self));
+        let zoom = CGFloat::from(zoom);
         let grid = self.backing_scale().max(1.0) * zoom;
         let size = c.frame().size;
         let bounds = NSRect::new(
@@ -4167,7 +4164,7 @@ impl NshView {
         if let Some(layer) = c.layer() {
             layer.setSublayerTransform(IDENTITY);
         }
-        crate::scroll::place_shifted(self);
+        crate::scroll::place_shifted(self, grid);
         // A fading-edge mask stays over the viewport the bounds moved to.
         crate::scroll::update_fade(self);
     }
@@ -7374,7 +7371,7 @@ impl crate::sight::Tree for Views {
 
 /// Rounds a scroll offset in points to the display's physical backing grid so
 /// stacked cell fills stay pixel-aligned while scrolling and once committed.
-fn snap_to_scale(offset: f32, scale: CGFloat) -> CGFloat {
+pub(crate) fn snap_to_scale(offset: f32, scale: CGFloat) -> CGFloat {
     let scale = scale.max(1.0);
     (offset as CGFloat * scale).round() / scale
 }
@@ -7432,15 +7429,9 @@ mod tests {
     }
 
     #[test]
-    fn scroll_offsets_snap_to_backing_pixels_consistently_across_commit() {
+    fn scroll_offsets_snap_to_backing_pixels() {
         assert_eq!(snap_to_scale(-14.37, 2.0), -14.5);
         assert_eq!(snap_to_scale(14.37, 2.0), 14.5);
-        // Live delta (`committed - origin`) plus committed origin stays identical
-        // to the snapped target when `commit_bounds` drops the transform.
-        let committed = snap_to_scale(10.12, 2.0);
-        let target: f32 = 24.37;
-        let live_dx = snap_to_scale(committed as f32 - target, 2.0);
-        assert_eq!(committed - live_dx, snap_to_scale(target, 2.0));
     }
 
     #[test]
