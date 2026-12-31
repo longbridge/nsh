@@ -71,6 +71,7 @@ user-facing page is `website/elements/editor.md`; how each module works inside i
   to the smallest unit around it that is larger, without a syntax tree: the word, a string's contents (the language's
   `string_quotes`, paired on the line), the string, a bracket pair's contents, the pair, the line's text, the whole
   lines, the text; `shrinkSelection` retraces those steps while nothing else moved the selections.
+  `transposeCharacters` takes pairs in text order and skips a pair that shares a grapheme with the previous swap.
 - **The text is controlled or the editor's own.** `value` replaces the text as one undoable edit that changes only
   what differs (the common prefix and suffix stay, so carets and folds away from the change stay with their text); the
   value `onChange` just reported is recognized and costs nothing. `defaultValue` is the first text of an uncontrolled

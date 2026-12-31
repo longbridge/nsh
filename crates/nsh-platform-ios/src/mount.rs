@@ -424,7 +424,7 @@ pub(crate) struct KeyboardMotion {
 
 impl KeyboardMotion {
     /// Easing in and out from now, over `duration` seconds.
-    fn now(duration: f64) -> Self {
+    pub(crate) fn now(duration: f64) -> Self {
         Self {
             // UIViewAnimationCurveEaseInOut.
             curve: 0,

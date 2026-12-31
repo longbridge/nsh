@@ -7364,6 +7364,177 @@ fn a_passed_on_key_runs_the_binding_below() {
     assert!(key_commands(&mut c).is_empty());
 }
 
+/// `key` bound around an input only to pass it on, in an app with a menu and
+/// an older binding of Command+K.
+#[component]
+fn PassesOnToMenu(props: PassesOnAroundProps) -> impl IntoElement {
+    use crate::{
+        desktop::MenuRole,
+        element::desktop::{MenuItem, set_application_menu},
+    };
+    let chosen = signal(String::new());
+    let always = KeyOptions {
+        when: crate::keymap::When::Always,
+        ..Default::default()
+    };
+    on_key_with("mod+k", always, move |_| chosen.set("bound".into()));
+    let item = move |label: &'static str, shortcut: &str| {
+        MenuItem::new(label)
+            .shortcut(shortcut)
+            .on_select(move || chosen.set(label.into()))
+    };
+    let mut items = vec![
+        item("New", "mod+n"),
+        item("Find", "mod+e").shortcut_when(crate::keymap::When::NotEditing),
+        item("Save", "mod+s").disabled(true),
+        item("Send", "mod+s"),
+        item("Kill", "ctrl+k"),
+    ];
+    let role = |role, shortcut: &str| {
+        MenuItem::role(role)
+            .shortcut(shortcut)
+            .on_select(move || chosen.set("Role".into()))
+    };
+    // Each only for its own key: macOS adds no Window menu to one with the
+    // first role, no app menu to one with the second and no Edit menu to one
+    // with the third.
+    if props.key.ends_with("+j") {
+        items.push(role(MenuRole::Close, "mod+j"));
+    }
+    if props.key.ends_with("+o") {
+        items.push(role(MenuRole::HideOthers, "mod+o"));
+        items.push(item("Open", "mod+o"));
+    }
+    if props.key.ends_with("+u") {
+        items.push(role(MenuRole::Undo, "mod+u"));
+        items.push(item("Upload", "mod+u"));
+    }
+    set_application_menu(vec![MenuItem::submenu("File", items)]);
+    view()
+        .child(text(move || format!("chosen {}", chosen.get())))
+        .child(PassesOnAround::element(props))
+}
+
+#[test]
+fn a_passed_on_key_no_binding_takes_chooses_from_the_application_menu() {
+    use crate::{
+        desktop::{DesktopCommand, MenuRole},
+        platform::{Idiom, Os},
+    };
+    /// The item chosen by `key`, passed on while the input has the focus if
+    /// `focused`, and the roles the platform is to perform.
+    fn press(
+        c: &mut Core<FakeEngine>,
+        key: &'static str,
+        focused: bool,
+    ) -> (String, Vec<MenuRole>) {
+        c.mount_root(&Root::new::<PassesOnToMenu>(move || PassesOnAroundProps {
+            key: key.into(),
+            dialog: false,
+            own: false,
+        }));
+        let batch = c.commit().unwrap();
+        let (passing, input) = passing_binding_and_input(&batch);
+        let mut shown = texts(&batch);
+        if focused {
+            c.set_states(input, crate::tailwind::state::FOCUSED);
+            c.commit();
+        }
+        assert!(fire_binding(c, passing));
+        let batch = c.commit();
+        shown.extend(batch.iter().flat_map(texts));
+        let performed = batch
+            .iter()
+            .flat_map(|batch| &batch.items)
+            .filter_map(|i| match i {
+                MountItem::Command {
+                    command: crate::Command::Desktop(command),
+                    ..
+                } => match **command {
+                    DesktopCommand::PerformMenuRole(role) => Some(role),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        (shown.pop().unwrap(), performed)
+    }
+    let on = |os, idiom| {
+        let mut c = core();
+        c.set_environment(crate::element::Environment {
+            os,
+            idiom,
+            ctrl_for_command: idiom == Idiom::Terminal,
+            ..Default::default()
+        });
+        c
+    };
+    for (os, key, focused, chosen, performed) in [
+        (Os::MacOs, "mod+n", true, "New", None),
+        (Os::Windows, "mod+n", true, "New", None),
+        (Os::Ios, "mod+n", true, "New", None),
+        (Os::Android, "mod+n", true, "", None),
+        (Os::MacOs, "mod+shift+n", true, "", None),
+        // The first item keeps a shortcut on Apple's platforms, also while
+        // it is disabled.
+        (Os::MacOs, "mod+s", true, "", None),
+        (Os::Ios, "mod+s", true, "", None),
+        (Os::Windows, "mod+s", true, "Send", None),
+        // Or a text field's own. An iPad's menu shows no such item.
+        (Os::MacOs, "mod+u", true, "", None),
+        (Os::Ios, "mod+u", true, "Upload", None),
+        (Os::Windows, "mod+u", true, "Upload", None),
+        // The item leaves its key to a text field.
+        (Os::MacOs, "mod+e", true, "", None),
+        (Os::MacOs, "mod+e", false, "Find", None),
+        // The standard Undo would press its key again where it came from.
+        (Os::MacOs, "mod+z", true, "", None),
+        // Close is in the Window menu macOS adds to the app's.
+        (Os::MacOs, "mod+w", true, "", Some(MenuRole::Close)),
+        (Os::Linux, "mod+w", true, "", None),
+        // AppKit runs a role without the item's handler, iPadOS shows none
+        // but About.
+        (Os::MacOs, "mod+j", true, "", Some(MenuRole::Close)),
+        (Os::Linux, "mod+j", true, "Role", Some(MenuRole::Close)),
+        (Os::Ios, "mod+j", true, "", None),
+        // Only macOS shows Hide Others: elsewhere its key is the next item's.
+        (Os::MacOs, "mod+o", true, "", Some(MenuRole::HideOthers)),
+        (Os::Windows, "mod+o", true, "Open", None),
+        (Os::Ios, "mod+o", true, "Open", None),
+        (Os::MacOs, "ctrl+n", true, "", None),
+        (Os::MacOs, "ctrl+k", true, "Kill", None),
+    ] {
+        assert_eq!(
+            press(&mut on(os, Idiom::Phone), key, focused),
+            (format!("chosen {chosen}"), Vec::from_iter(performed)),
+            "{key} on {os:?}, focused {focused}"
+        );
+    }
+    // A terminal on macOS that cannot report Command sends Ctrl for it. It
+    // shows the app's menu alone, so Ctrl+W closes nothing.
+    for (key, chosen, performed) in [
+        ("ctrl+n", "New", None),
+        ("ctrl+k", "bound", None),
+        ("ctrl+s", "Send", None),
+        ("ctrl+w", "", None),
+        ("ctrl+j", "Role", Some(MenuRole::Close)),
+        ("ctrl+o", "Open", None),
+    ] {
+        assert_eq!(
+            press(&mut on(Os::MacOs, Idiom::Terminal), key, true),
+            (format!("chosen {chosen}"), Vec::from_iter(performed)),
+            "{key} in a terminal"
+        );
+    }
+    // The platform shows no menu of an app without the capability.
+    let mut c = on(Os::MacOs, Idiom::Phone);
+    c.set_access(std::sync::Arc::new(crate::access::Access {
+        declared: crate::access::Capabilities::from_json(&serde_json::json!({})).unwrap(),
+        granted: None,
+    }));
+    assert_eq!(press(&mut c, "mod+n", true).0, "chosen ");
+}
+
 #[component]
 fn PassesOnOnly() -> impl IntoElement {
     let own = Rc::new(std::cell::RefCell::new(

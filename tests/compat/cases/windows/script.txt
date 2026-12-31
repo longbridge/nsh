@@ -41,6 +41,10 @@ style text:Ctrl+R color #440000ff
 style text:✓ color #550000ff
 style below:parent:parent:text:Watch backgroundColor #660000ff
 frame below:parent:parent:text:Watch 0 26 70 3
+# A row with a role runs the app's handler too.
+expect Infos: 0
+tap text:Info
+expect Infos: 1
 covers [nsh/base] MenuBar
 covers [props] MenuBar.titleClass
 covers [props] MenuBar.popupClass

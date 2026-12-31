@@ -39,8 +39,8 @@ use objc2_ui_kit::{
     UIKeyboardType, UILabel, UIPress, UIPressesEvent, UIResponder, UIReturnKeyType,
     UITextAutocapitalizationType, UITextAutocorrectionType, UITextField,
     UITextInlinePredictionType, UITextInput, UITextRange, UITextSelectionRect,
-    UITextSmartDashesType, UITextSmartQuotesType, UITextSpellCheckingType, UITextView, UIView,
-    UIViewAutoresizing,
+    UITextSmartDashesType, UITextSmartInsertDeleteType, UITextSmartQuotesType,
+    UITextSpellCheckingType, UITextView, UIView, UIViewAutoresizing,
 };
 
 use crate::{target::EventTarget, text};
@@ -3248,14 +3248,20 @@ fn traits(view: &AnyObject, config: &InputConfig) {
     } else {
         UITextAutocorrectionType::No
     };
-    // Smart quotes and dashes are corrections too: off with `autoCorrect`.
-    let smart = if config.auto_correct && !password {
+    // Smart quotes, dashes, and the spaces iOS adds or removes around a cut
+    // or a paste are corrections too: off with `autoCorrect`.
+    let (quotes, dashes, spaces) = if config.auto_correct && !password {
         (
-            UITextSmartQuotesType::Default.0,
-            UITextSmartDashesType::Default.0,
+            UITextSmartQuotesType::Default,
+            UITextSmartDashesType::Default,
+            UITextSmartInsertDeleteType::Default,
         )
     } else {
-        (UITextSmartQuotesType::No.0, UITextSmartDashesType::No.0)
+        (
+            UITextSmartQuotesType::No,
+            UITextSmartDashesType::No,
+            UITextSmartInsertDeleteType::No,
+        )
     };
     // A sink's text is drawn by its editor, not by the sink: spelling
     // underlines and inline predictions (iOS 17) would show at the sink
@@ -3279,8 +3285,9 @@ fn traits(view: &AnyObject, config: &InputConfig) {
         send(view, sel!(setReturnKeyType:), return_key.0);
         send(view, sel!(setAutocapitalizationType:), capitalize.0);
         send(view, sel!(setAutocorrectionType:), correct.0);
-        send(view, sel!(setSmartQuotesType:), smart.0);
-        send(view, sel!(setSmartDashesType:), smart.1);
+        send(view, sel!(setSmartQuotesType:), quotes.0);
+        send(view, sel!(setSmartDashesType:), dashes.0);
+        send(view, sel!(setSmartInsertDeleteType:), spaces.0);
         send(view, sel!(setSpellCheckingType:), spelling.0);
         let predicts: bool = msg_send![view, respondsToSelector: sel!(setInlinePredictionType:)];
         if predicts {
@@ -4142,6 +4149,45 @@ mod tests {
         new.max_length = Some(10);
         new.secure = true;
         assert!(!keyboard_traits_changed(&old, &new));
+    }
+
+    /// `autoCorrect` off, and a password shown as text, keep a cut or a paste
+    /// as it is: no space added or removed around it (nsh#9167).
+    #[test]
+    // InputConfig is non-exhaustive outside nsh-core.
+    #[allow(clippy::field_reassign_with_default)]
+    fn smart_insert_and_delete_follow_auto_correct() {
+        // SAFETY: the views are made, used and dropped on this thread alone,
+        // outside any window: UIKit never sees them.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let (field, area) = (Field::new(mtm), UITextView::new(mtm));
+        let read = |view: &AnyObject| {
+            // SAFETY: the getter's real signature; sent as [`send`] does, as
+            // a text field answers it by message forwarding.
+            unsafe {
+                let get: unsafe extern "C-unwind" fn(&AnyObject, Sel) -> isize =
+                    std::mem::transmute(objc2::ffi::objc_msgSend as unsafe extern "C-unwind" fn());
+                get(view, sel!(smartInsertDeleteType))
+            }
+        };
+        let mut plain = InputConfig::default();
+        plain.auto_correct = false;
+        let mut password = InputConfig::default();
+        password.auto_fill = AutoFill::Password;
+        assert!(password.visible_password());
+        for view in [field.as_ref(), area.as_ref()] as [&AnyObject; 2] {
+            for (config, expected) in [
+                (&plain, UITextSmartInsertDeleteType::No),
+                (
+                    &InputConfig::default(),
+                    UITextSmartInsertDeleteType::Default,
+                ),
+                (&password, UITextSmartInsertDeleteType::No),
+            ] {
+                traits(view, config);
+                assert_eq!(read(view), expected.0);
+            }
+        }
     }
 
     /// An `autoFocus` asked for while the input had no window: UIKit answers
