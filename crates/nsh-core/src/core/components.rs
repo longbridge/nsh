@@ -5368,14 +5368,16 @@ impl<M: TextEngine> Core<M> {
         }
         let stale =
             !self.components.paint_patched.is_empty() && self.components.paint_patched.remove(&id);
-        let own = if !stale && style == old_style {
+        // Lowered with no classes beside, a style prop's declarations share
+        // the element's rules: classes coming or going lower it again.
+        let own = if !stale && style == old_style && user.is_some() == old.1.is_some() {
             old.0.clone()
         } else if style.is_empty() {
             None
         } else if self.restyling_bound && !style.is_bound() {
             // A binding's value: lowered afresh, not cached (see
             // `Core::restyling_bound`).
-            Some(std::rc::Rc::new(style.lower()))
+            Some(std::rc::Rc::new(style.lower_as(user.is_none())))
         } else {
             Some(self.components.lowered(style))
         };

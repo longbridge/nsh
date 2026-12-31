@@ -1436,6 +1436,260 @@ fn a_style_props_typed_styles_win_over_the_parts_classes() {
     assert_eq!(after(&c, &batch), [9.0; 4]);
 }
 
+/// A part style given beside classes of a state and of a group, and its
+/// own variants over theirs.
+#[component]
+fn PartsInStates() -> impl IntoElement {
+    use crate::element::{Style, StyleRefinement};
+    let given = || Style::from(StyleRefinement::default().h(px(20.0)));
+    let class = |c: &'static str| Some(SharedString::from(c));
+    view()
+        .app_class(class("group"))
+        .child(
+            view()
+                .app_class(class("h-[8px] hover:h-[12px]"))
+                .inline_style(given()),
+        )
+        .child(
+            view()
+                .app_class(class("h-[8px] group-hover:h-[14px]"))
+                .inline_style(given()),
+        )
+        // Its own variant over the class's of the same.
+        .child(
+            view()
+                .app_class(class("h-[8px] group-hover:h-[14px]"))
+                .inline_style(Style::from(
+                    StyleRefinement::default()
+                        .h(px(20.0))
+                        .group_hover(|s| s.h(px(16.0))),
+                )),
+        )
+}
+
+#[test]
+fn a_style_props_typed_styles_stay_under_a_states_classes() {
+    let mut c = core();
+    c.mount_root(&Root::new::<PartsInStates>(|| ()));
+    let batch = c.commit().unwrap();
+    let top = views::root_host(&batch);
+    let parts = c.nodes[c.key(top).unwrap() as usize].children.to_vec();
+    let heights = |c: &Core<FakeEngine>| {
+        parts
+            .iter()
+            .map(|&p| c.nodes[p as usize].frame.size.height.0)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(heights(&c), [20.0; 3]);
+    c.set_states(
+        c.nodes[parts[0] as usize].id,
+        crate::tailwind::state::HOVERED,
+    );
+    c.commit().unwrap();
+    assert_eq!(heights(&c), [12.0, 20.0, 20.0]);
+    c.set_states(c.nodes[parts[0] as usize].id, 0);
+    c.set_states(top, crate::tailwind::state::HOVERED);
+    c.commit().unwrap();
+    assert_eq!(heights(&c), [20.0, 14.0, 16.0]);
+}
+
+/// A bound part style, then classes coming and going under it.
+#[component]
+fn ClassUnderAPartStyle() -> impl IntoElement {
+    use crate::element::{Style, StyleRefinement};
+    let step = signal(0u32);
+    let height = move || match step.get() {
+        0 => 21.0,
+        4 => 22.0,
+        _ => 20.0,
+    };
+    view().on_press(move || step.update(|s| *s += 1)).child(
+        view()
+            .h(px(10.0))
+            .inline_style(move || Style::from(StyleRefinement::default().h(px(height()))))
+            .app_class(move || matches!(step.get(), 2 | 4).then(|| SharedString::from("h-[8px]"))),
+    )
+}
+
+#[test]
+fn a_part_style_lowered_without_classes_is_lowered_again_for_them() {
+    let mut c = core();
+    c.mount_root(&Root::new::<ClassUnderAPartStyle>(|| ()));
+    let batch = c.commit().unwrap();
+    let top = views::root_host(&batch);
+    let part = c.nodes[c.key(top).unwrap() as usize].children[0];
+    let mut heights = vec![c.nodes[part as usize].frame.size.height.0];
+    for _ in 0..4 {
+        assert!(c.component_event(top, EventKind::Press, &EventPayload::None));
+        let _ = c.commit();
+        heights.push(c.nodes[part as usize].frame.size.height.0);
+    }
+    // The part style's, over the class whenever it is there.
+    assert_eq!(heights, [21.0, 20.0, 20.0, 20.0, 22.0]);
+}
+
+/// A part of [`RandomParts`]: `(how, kind, n)` of each declaration (`how`:
+/// 0 its own, 1 its own bound, 2 a part style's, 3 a bound part style's, 4
+/// a part style's while the value is odd; `kind`: [`declared`]), and its
+/// class (0 none, 1 always, 2 while the value's second bit is set, 3 a
+/// decoration's while that bit is set).
+#[derive(Clone, Debug)]
+struct PartRecipe {
+    decls: Vec<(u8, usize, usize)>,
+    class: u8,
+}
+
+thread_local! {
+    /// [`RandomParts`]'s parts and the values their signals start at.
+    static RECIPES: std::cell::RefCell<(Vec<PartRecipe>, Vec<u32>)> =
+        const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+    /// The signals of the parts [`RandomParts`] made last.
+    static VALUES: std::cell::RefCell<Vec<Signal<u32>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// `s` with declaration `kind` (a background, an opacity, a translation, a
+/// scale, a height, a gradient background, a perspective, an underline, a
+/// line through, no decoration) of value `n`.
+fn declared<S: crate::element::Styled>(s: S, kind: usize, n: usize) -> S {
+    let colors = [rgb(0xff0000), rgb(0x00ff00), rgb(0x0000ff), rgb(0x123456)];
+    match kind {
+        0 => s.bg(colors[n % 4]),
+        1 => s.opacity(0.25 * (n % 4) as f32),
+        2 => s.translate_x(px(n as f32)),
+        3 => s.scale(1.0 + n as f32 / 10.0),
+        4 => s.h(px(10.0 + n as f32)),
+        5 => s
+            .bg_linear(crate::geometry::deg(10.0 * n as f32))
+            .gradient_from(colors[n % 4])
+            .gradient_to(colors[(n + 2) % 4]),
+        6 => s.perspective(px(100.0 + n as f32)),
+        7 => s.underline(),
+        8 => s.line_through(),
+        _ => s.no_underline(),
+    }
+}
+
+/// [`declared`], bound to `value` (plus `at`).
+fn bound<S: crate::element::Styled>(s: S, kind: usize, value: Signal<u32>, at: usize) -> S {
+    let n = move || value.get() as usize + at;
+    let colors = [rgb(0xff0000), rgb(0x00ff00), rgb(0x0000ff), rgb(0x123456)];
+    match kind {
+        0 => s.bg(move || colors[n() % 4]),
+        1 => s.opacity(move || 0.25 * (n() % 4) as f32),
+        2 => s.translate_x(move || px(n() as f32)),
+        3 => s.scale(move || 1.0 + n() as f32 / 10.0),
+        4 => s.h(move || px(10.0 + n() as f32)),
+        5 => s
+            .bg_linear(move || crate::geometry::deg(10.0 * n() as f32))
+            .gradient_from(move || colors[n() % 4]),
+        6 => s.perspective(move || px(100.0 + n() as f32)),
+        // Decorations take no value.
+        kind => declared(s, kind, 0),
+    }
+}
+
+#[component]
+fn RandomParts() -> impl IntoElement {
+    use crate::element::{Style, StyleRefinement};
+    let (recipes, values) = RECIPES.with(|r| r.borrow().clone());
+    let mut signals = Vec::new();
+    let mut parts = view();
+    for (recipe, value) in recipes.into_iter().zip(values) {
+        let value = signal(value);
+        signals.push(value);
+        let mut part = view().w(px(5.0));
+        for (at, &(how, kind, n)) in recipe.decls.iter().enumerate() {
+            let given = move |n: usize| Style::from(declared(StyleRefinement::default(), kind, n));
+            part = match how {
+                0 => declared(part, kind, n),
+                1 => bound(part, kind, value, at),
+                2 => part.inline_style(given(n)),
+                3 => part.inline_style(move || given(value.get() as usize + at)),
+                _ => part.state_inline_style(move || match value.get() % 2 {
+                    1 => given(n),
+                    _ => Style::default(),
+                }),
+            };
+        }
+        let class = recipe.class;
+        let class = move || match class {
+            1 => Some("h-[8px] bg-[#abcdef]"),
+            2 if value.get() & 2 != 0 => Some("h-[8px] bg-[#abcdef]"),
+            3 if value.get() & 2 != 0 => Some("line-through"),
+            _ => None,
+        };
+        parts = parts.child(part.app_class(move || class().map(SharedString::from)));
+    }
+    VALUES.with(|v| *v.borrow_mut() = signals);
+    parts
+}
+
+/// [`RandomParts`] mounted, and the view holding its parts.
+fn mount_random_parts() -> (Core<FakeEngine>, Key) {
+    let mut c = core();
+    c.mount_root(&Root::new::<RandomParts>(|| ()));
+    let batch = c.commit().unwrap();
+    let top = c.key(views::root_host(&batch)).unwrap();
+    (c, top)
+}
+
+/// What each part in `top` draws, the text style it gives, and its frame.
+fn drawn_parts(c: &Core<FakeEngine>, top: Key) -> Vec<String> {
+    c.nodes[top as usize]
+        .children
+        .iter()
+        .map(|&p| {
+            let n = &c.nodes[p as usize];
+            format!("{:?} {:?} {:?}", *n.view_style, *n.text_style, n.frame)
+        })
+        .collect()
+}
+
+#[test]
+fn bound_styles_beside_part_styles_draw_what_a_fresh_mount_draws() {
+    for seed in 0..200u64 {
+        let mut random = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut below = move |n: usize| {
+            random ^= random >> 12;
+            random ^= random << 25;
+            random ^= random >> 27;
+            (random.wrapping_mul(0x2545_F491_4F6C_DD1D) % n as u64) as usize
+        };
+        let recipes: Vec<_> = (0..6)
+            .map(|_| PartRecipe {
+                decls: (0..1 + below(4))
+                    .map(|_| (below(5) as u8, below(10), below(8)))
+                    .collect(),
+                class: [0, 0, 1, 2, 3][below(5)] as u8,
+            })
+            .collect();
+        RECIPES.with(|r| *r.borrow_mut() = (recipes.clone(), vec![0; recipes.len()]));
+        let (mut c, top) = mount_random_parts();
+        let signals = VALUES.with(|v| v.borrow().clone());
+        let mut values = vec![0u32; recipes.len()];
+        for round in 0..8 {
+            {
+                let _entered = c.components.runtime.enter();
+                for (i, signal) in signals.iter().enumerate() {
+                    if below(3) != 0 {
+                        values[i] += 1 + below(2) as u32;
+                        signal.set(values[i]);
+                    }
+                }
+            }
+            let _ = c.commit();
+            RECIPES.with(|r| r.borrow_mut().1 = values.clone());
+            let (fresh, fresh_top) = mount_random_parts();
+            assert_eq!(
+                drawn_parts(&c, top),
+                drawn_parts(&fresh, fresh_top),
+                "seed {seed}, round {round}: {recipes:?} at {values:?}"
+            );
+        }
+    }
+}
+
 #[component]
 fn TokenChild() -> impl IntoElement {
     view().w(px(9.0)).h(px(2.0))

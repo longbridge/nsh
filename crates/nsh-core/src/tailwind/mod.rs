@@ -456,13 +456,19 @@ const BREAKPOINT_UNITS: [&str; 4] = ["", "pt", "px", "rem"];
 /// highest, and a rule with one more variant comes later. Plain
 /// utilities have none and come first.
 #[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct Rank(Vec<Key>);
+pub(crate) struct Rank {
+    keys: Vec<Key>,
+    /// Of a style prop's typed styles (`trackStyle`, Rust's): compared
+    /// after the keys, so over the rules of the same variants without it
+    /// and under every rule of one more variant.
+    pub(crate) given: bool,
+}
 
 impl Rank {
     /// Adds `key`, keeping the keys highest first.
     pub(crate) fn add(&mut self, key: Key) {
-        if let Err(i) = self.0.binary_search_by(|k| key.cmp(k)) {
-            self.0.insert(i, key);
+        if let Err(i) = self.keys.binary_search_by(|k| key.cmp(k)) {
+            self.keys.insert(i, key);
         }
     }
 
@@ -479,7 +485,10 @@ impl Rank {
 
 impl From<Key> for Rank {
     fn from(key: Key) -> Self {
-        Rank(vec![key])
+        Rank {
+            keys: vec![key],
+            given: false,
+        }
     }
 }
 
@@ -488,9 +497,6 @@ impl From<Key> for Rank {
 pub(crate) mod rank {
     use super::Key;
 
-    /// A style prop's typed styles (`trackStyle`, Rust's): over the plain
-    /// utilities, under every variant's.
-    pub(crate) const GIVEN: Key = Key::new(0);
     /// `group-*`: before the pseudo-elements and `first:` ... `even:`.
     pub(crate) const GROUP: u16 = 1;
     pub(crate) const SELECTION: Key = Key::new(10);
@@ -758,6 +764,12 @@ fn normalized(mut rule: Rule) -> Rule {
 }
 
 impl ClassList {
+    /// How many rules it has.
+    #[cfg(test)]
+    pub(crate) fn rule_count(&self) -> usize {
+        self.rules.len()
+    }
+
     /// [`deps`] bits.
     #[inline]
     pub fn deps(&self) -> u16 {
@@ -1680,7 +1692,7 @@ fn variant(theme: &Theme, v: &str, cond: &mut Condition) -> Option<Key> {
                     }
                     let mut group = Rank::default();
                     group.add_group(&Key::data(data), name);
-                    return group.0.pop();
+                    return group.keys.pop();
                 }
                 let (bit, inner) = match s {
                     "hover" => (HOVERED, rank::HOVER),
@@ -1707,7 +1719,7 @@ fn variant(theme: &Theme, v: &str, cond: &mut Condition) -> Option<Key> {
                 entry.1 |= bit;
                 let mut group = Rank::default();
                 group.add_group(&inner, name);
-                return group.0.pop();
+                return group.keys.pop();
             }
             if let Some(query) = v.strip_prefix('@') {
                 return container_variant(theme, query, cond);
