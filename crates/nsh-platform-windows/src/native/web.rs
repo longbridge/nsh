@@ -136,7 +136,7 @@ use webview2_com::{
     CallDevToolsProtocolMethodCompletedHandler, ContentLoadingEventHandler,
     CreateCoreWebView2CompositionControllerCompletedHandler,
     CreateCoreWebView2EnvironmentCompletedHandler, CursorChangedEventHandler,
-    DownloadStartingEventHandler, FocusChangedEventHandler,
+    DOMContentLoadedEventHandler, DownloadStartingEventHandler, FocusChangedEventHandler,
     Microsoft::Web::WebView2::Win32::{
         COREWEBVIEW2_COLOR, COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON,
         COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_HASH_MISMATCH,
@@ -999,6 +999,9 @@ pub(crate) struct WebItem {
     opening: RefCell<Vec<String>>,
     /// The navigation reported with `onLoadStart` and not ended yet.
     loading: RefCell<Option<Loading>>,
+    /// Whether the page shown runs scripts: it keeps the `javaScriptEnabled`
+    /// it was loaded with.
+    page_scripts: Cell<bool>,
     /// Where the last frame put it.
     at: Cell<Option<Placement>>,
     /// The controller's bounds applied (window pixels; `None`: hidden).
@@ -1060,6 +1063,7 @@ impl WebItem {
             defer_pending: Cell::new(0),
             opening: RefCell::default(),
             loading: RefCell::default(),
+            page_scripts: Cell::new(true),
             flushing_pending: Cell::new(false),
             scripts: RefCell::default(),
             scroll_script: RefCell::default(),
@@ -1756,6 +1760,20 @@ impl WebItem {
             Ok(())
         }));
         let weak = Rc::downgrade(self);
+        let parsed = DOMContentLoadedEventHandler::create(Box::new(move |sender, _| {
+            let (Some(item), Some(sender)) =
+                (weak.upgrade().filter(|item| item.is_active()), sender)
+            else {
+                return Ok(());
+            };
+            let none = None::<&ICoreWebView2ExecuteScriptCompletedHandler>;
+            for script in item.scripts_left() {
+                // SAFETY: a WebView2 call on the live web view, on its thread.
+                unsafe { sender.ExecuteScript(&HSTRING::from(script), none)? };
+            }
+            Ok(())
+        }));
+        let weak = Rc::downgrade(self);
         let completed = NavigationCompletedEventHandler::create(Box::new(move |sender, args| {
             let (Some(item), Some(sender), Some(args)) =
                 (weak.upgrade().filter(|item| item.is_active()), sender, args)
@@ -1864,6 +1882,9 @@ impl WebItem {
             let _ = webview.add_NewWindowRequested(&popup, &mut token);
             let _ = webview.add_NavigationStarting(&starting, &mut token);
             let _ = webview.add_ContentLoading(&committed, &mut token);
+            if let Ok(webview) = webview.cast::<ICoreWebView2_2>() {
+                let _ = webview.add_DOMContentLoaded(&parsed, &mut token);
+            }
             let _ = webview.add_NavigationCompleted(&completed, &mut token);
             let _ = webview.add_WebMessageReceived(&message, &mut token);
             let _ = webview.add_ProcessFailed(&failed, &mut token);
@@ -1919,10 +1940,27 @@ impl WebItem {
     /// The page of navigation `id` replaced the one before it and is still
     /// loading, perhaps for long: its URL is the current one from now on.
     fn on_load_committed(&self, id: u64, state: impl FnOnce() -> Navigation) {
+        let applied = self.applied.borrow();
+        self.page_scripts
+            .set(applied.as_ref().is_none_or(|p| p.javascript_enabled));
+        drop(applied);
         if self.is_loading(id) {
             self.emitter
                 .emit(EventKind::NavigationStateChange, || state().payload());
         }
+    }
+
+    /// The document scripts to run again now that the document is parsed.
+    /// Those that wait for it do so with a listener, and in a page without
+    /// scripts Chromium calls none, the app's own included.
+    fn scripts_left(&self) -> Vec<String> {
+        let applied = self.applied.borrow();
+        let Some(p) = applied.as_ref().filter(|_| !self.page_scripts.get()) else {
+            return Vec::new();
+        };
+        let scroll = (!p.scrollable).then(|| scroll_style(false));
+        let injected = p.injected_js.as_deref().map(after_content);
+        scroll.into_iter().chain(injected).collect()
     }
 
     /// Navigation `id` ended without loading its page: the page shown is
@@ -6316,6 +6354,34 @@ mod tests {
         assert_eq!(navigations(&surface)[0].1, NEXT);
         item.on_load_failed(3, || page(NEXT, false));
         assert_eq!(navigations(&surface), []);
+    }
+
+    /// In a page without scripts nothing hears `DOMContentLoaded`: what the
+    /// document scripts leave to it runs from the host.
+    #[test]
+    fn a_page_without_scripts_gets_what_waits_for_its_document_from_the_host() {
+        let (_surface, item) = test_web_item();
+        let scripts = |on| {
+            *item.applied.borrow_mut() = Some(WebProps {
+                injected_js: Some("x()".into()),
+                injected_js_before: Some("y()".into()),
+                scrollable: false,
+                javascript_enabled: on,
+                ..WebProps::default()
+            });
+        };
+        let load = |id| item.on_load_committed(id, Navigation::default);
+        scripts(true);
+        load(1);
+        assert!(item.scripts_left().is_empty());
+        // The page shown keeps its scripts.
+        scripts(false);
+        assert!(item.scripts_left().is_empty());
+        load(2);
+        assert_eq!(
+            item.scripts_left(),
+            [scroll_style(false), after_content("x()")]
+        );
     }
 
     #[test]
