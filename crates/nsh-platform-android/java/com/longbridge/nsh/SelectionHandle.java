@@ -93,6 +93,8 @@ final class SelectionHandle extends View {
     }
 
     private boolean dragging;
+    /** Where the finger dragging it is (raw, so of the screen). */
+    float rawX, rawY;
 
     boolean dragging() {
         return dragging;
@@ -129,6 +131,8 @@ final class SelectionHandle extends View {
     @SuppressLint("ClickableViewAccessibility")
     @Override
     public boolean onTouchEvent(android.view.MotionEvent e) {
+        rawX = e.getRawX();
+        rawY = e.getRawY();
         switch (e.getActionMasked()) {
             case android.view.MotionEvent.ACTION_DOWN: {
                 // The finger's distance from the point the handle marks

@@ -55,6 +55,9 @@ final class SelectableView implements SelectionHandle.Owner {
 
     private static native int[] nativeKept(long handle);
 
+    /** {@code nsh_core::selection::autoscroll_step} (dp). */
+    private static native float nativeAutoscrollStep(float at, float extent);
+
     private final Mounter mounter;
     /** The area's view. */
     final View view;
@@ -293,6 +296,7 @@ final class SelectableView implements SelectionHandle.Owner {
                     float[] p = toArea(e.getRawX(), e.getRawY(), true);
                     if (gesture(DRAG, p[0] / mounter.density, p[1] / mounter.density)) tick();
                     magnify(-1, p[0], p[1]);
+                    fingerMoved(e.getRawX(), e.getRawY());
                     break;
                 }
                 float slop = android.view.ViewConfiguration.get(view.getContext()).getScaledTouchSlop();
@@ -302,6 +306,7 @@ final class SelectableView implements SelectionHandle.Owner {
             case MotionEvent.ACTION_UP:
             case MotionEvent.ACTION_CANCEL:
                 view.removeCallbacks(longPress);
+                endAutoscroll();
                 dismissMagnifier();
                 if (extending) {
                     extending = false;
@@ -320,6 +325,7 @@ final class SelectableView implements SelectionHandle.Owner {
         if (!view.isAttachedToWindow() || !begin()) return;
         float[] p = toArea(downX, downY, true);
         extending = true;
+        fingerDown(downX, downY);
         loadIcons();
         gesture(SELECT_WORD, p[0] / mounter.density, p[1] / mounter.density);
         if (empty()) {
@@ -366,6 +372,7 @@ final class SelectableView implements SelectionHandle.Owner {
     /** Ends the selection, its highlight, handles and toolbar. */
     void clear() {
         view.removeCallbacks(longPress);
+        endAutoscroll();
         dismissMagnifier();
         extending = false;
         if (handle == 0) return;
@@ -402,7 +409,13 @@ final class SelectableView implements SelectionHandle.Owner {
 
     /** Whether the screen point is on one of the handles (a touch there keeps the selection). */
     boolean selectionContains(float rawX, float rawY) {
-        return startHandle != null && (startHandle.contains(rawX, rawY) || endHandle.contains(rawX, rawY));
+        return handleAt(rawX, rawY) != null;
+    }
+
+    /** The handle at the screen point, null for none. */
+    SelectionHandle handleAt(float rawX, float rawY) {
+        if (startHandle == null) return null;
+        return startHandle.contains(rawX, rawY) ? startHandle : endHandle.contains(rawX, rawY) ? endHandle : null;
     }
 
     /** A text got new content or left the window: the selection follows the area's texts. */
@@ -875,17 +888,160 @@ final class SelectableView implements SelectionHandle.Owner {
         if (mode != null) mode.hide(android.view.ViewConfiguration.getDefaultActionModeHideDuration());
     }
 
+    // A finger that drags an end (a handle, a long press held on) and rests at the edge of a scroll view around it
+    // scrolls that, the selection following, as nsh-core's `autoscroll_step` has it.
+
+    /** Where the finger dragging an end is (the window's px), and the least and greatest it was at. */
+    private float fingerX, fingerY, minX, minY, maxX, maxY;
+    /** A finger drags an end: {@link #fingerX} and the others are its. */
+    private boolean fingerDown;
+    /** The handle it drags (null: a long press) and the window point that marks, as it last moved. */
+    private SelectionHandle dragged;
+    private float markX, markY;
+    /** The autoscroll runs, and when its last frame was (0: none yet). */
+    private boolean autoscrolling;
+    private long lastFrame;
+    private final Runnable autoscroll = this::autoscroll;
+
+    private void fingerDown(float rawX, float rawY) {
+        int[] offset = SelectionHandle.windowOffset(view);
+        fingerX = minX = maxX = rawX - offset[0];
+        fingerY = minY = maxY = rawY - offset[1];
+        fingerDown = true;
+    }
+
+    private void fingerMoved(float rawX, float rawY) {
+        if (!fingerDown || handle == 0) return;
+        int[] offset = SelectionHandle.windowOffset(view);
+        fingerX = rawX - offset[0];
+        fingerY = rawY - offset[1];
+        minX = Math.min(minX, fingerX);
+        minY = Math.min(minY, fingerY);
+        maxX = Math.max(maxX, fingerX);
+        maxY = Math.max(maxY, fingerY);
+        if (autoscrolling || !autoscrollBy(0)) return;
+        autoscrolling = true;
+        lastFrame = 0;
+        view.postOnAnimation(autoscroll);
+    }
+
+    private void endAutoscroll() {
+        fingerDown = false;
+        dragged = null;
+        autoscrolling = false;
+        view.removeCallbacks(autoscroll);
+    }
+
+    /** A frame of the autoscroll: until the finger lifts, comes back inside or the content ends. */
+    private void autoscroll() {
+        if (!autoscrolling) return;
+        // The handle went mid-drag (`placeHandles`): no lift of the finger will be heard.
+        if (dragged != null && !dragged.dragging()) {
+            endAutoscroll();
+            return;
+        }
+        long now = android.view.animation.AnimationUtils.currentAnimationTimeMillis();
+        // Frames as long as at 60 Hz move as far whatever the display's rate.
+        float frames = lastFrame == 0 ? 1 : Math.max(0.25f, Math.min(4, (now - lastFrame) * 0.06f));
+        lastFrame = now;
+        if (handle == 0 || !view.isAttachedToWindow() || !autoscrollBy(frames)) {
+            autoscrolling = false;
+            return;
+        }
+        // The texts moved: the end follows the finger over them.
+        if (dragged != null) {
+            moveHandle(dragged.start, markX, markY);
+        } else {
+            float[] p = toArea(fingerX, fingerY, false);
+            gesture(DRAG, p[0] / mounter.density, p[1] / mounter.density);
+            magnify(-1, p[0], p[1]);
+        }
+        if (autoscrolling) view.postOnAnimation(autoscroll);
+    }
+
+    /**
+     * Scrolls the innermost scroll view around the dragged end that can still move towards where the finger is near
+     * or past its edge, {@code frames} frames at 60 Hz (0: scrolls nothing); false when there is none.
+     */
+    private boolean autoscrollBy(float frames) {
+        float d = mounter.density;
+        View root = view.getRootView();
+        android.view.WindowInsets insets = root.getRootWindowInsets();
+        for (View v = focused(); v != null; v = v.getParent() instanceof View ? (View) v.getParent() : null) {
+            if (!(v instanceof ScrollBox) || !((ScrollBox) v).scrollEnabled()) continue;
+            ScrollBox box = (ScrollBox) v;
+            float[] finger = {fingerX, fingerY};
+            if (!TouchTracker.toLocal(root, box, finger)) continue;
+            // What the system bars and the keyboard leave of it: a finger does not reach well under them.
+            float left = 0, top = 0, right = box.getWidth(), bottom = box.getHeight();
+            if (insets != null) {
+                box.getLocationInWindow(at);
+                left = Math.max(left, insets.getSystemWindowInsetLeft() - at[0]);
+                top = Math.max(top, insets.getSystemWindowInsetTop() - at[1]);
+                right = Math.min(right, root.getWidth() - insets.getSystemWindowInsetRight() - at[0]);
+                bottom = Math.min(bottom, root.getHeight() - insets.getSystemWindowInsetBottom() - at[1]);
+            }
+            float[] room = box.scrollRoom();
+            float dx = towards(nativeAutoscrollStep((finger[0] - left) / d, (right - left) / d), fingerX, minX, maxX);
+            float dy = towards(nativeAutoscrollStep((finger[1] - top) / d, (bottom - top) / d), fingerY, minY, maxY);
+            if (room[dx < 0 ? 0 : 1] < 1) dx = 0;
+            if (room[dy < 0 ? 2 : 3] < 1) dy = 0;
+            if (dx == 0 && dy == 0) continue;
+            if (frames > 0) {
+                box.hostStop();
+                box.hostScrollBy(Math.round(dx * d * frames), Math.round(dy * d * frames), false);
+            }
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * {@code step}, or 0 while the finger, at {@code at}, has not moved a press's slop towards that edge: a word
+     * pressed or a handle taken near one stays put.
+     */
+    private float towards(float step, float at, float min, float max) {
+        float moved = step < 0 ? max - at : at - min;
+        return moved > PRESS_SLOP * mounter.density ? step : 0;
+    }
+
+    /** {@code nsh_core::input::PRESS_SLOP} (dp). */
+    private static final float PRESS_SLOP = 10;
+
+    /** The text the dragged end is in, else the area. */
+    private View focused() {
+        int[] ends = nativeEnds(handle, this);
+        for (int i = 0; ends != null && ends.length >= 4 && i < texts.size(); i++) {
+            if (texts.get(i).id == ends[2]) return texts.get(i);
+        }
+        return view;
+    }
+
     @Override
     public void handleMoved(boolean start, float x, float y) {
+        SelectionHandle moved = start ? startHandle : endHandle;
+        if (dragged != moved) {
+            endAutoscroll();
+            fingerDown(moved.rawX, moved.rawY);
+            dragged = moved;
+        }
+        markX = x;
+        markY = y;
+        if (moveHandle(start, x, y)) tick();
+        fingerMoved(moved.rawX, moved.rawY);
+    }
+
+    /** Handle {@code start} marks the window point ({@code x}, {@code y}): whether the selection changed. */
+    private boolean moveHandle(boolean start, float x, float y) {
         int[] before = bounds();
-        if (before == null) return;
+        if (before == null) return false;
         boolean moveStart = start != swapped;
         float[] point = toArea(x, y, false);
         float d = mounter.density;
         // Just above the line's bottom: the line the handle hangs from.
-        if (gesture(moveStart ? MOVE_START : MOVE_END, point[0] / d, point[1] / d - 2)) tick();
+        boolean changed = gesture(moveStart ? MOVE_START : MOVE_END, point[0] / d, point[1] / d - 2);
         int[] after = bounds();
-        if (after == null) return;
+        if (after == null) return changed;
         // The end that stayed is now on the other side: the handles passed.
         boolean passed = moveStart
                 ? after[0] == before[2] && after[1] == before[3] && !(after[2] == before[2] && after[3] == before[3])
@@ -895,6 +1051,7 @@ final class SelectableView implements SelectionHandle.Owner {
             placeHandles();
         }
         magnify(moveStart != passed ? 0 : 1, point[0], point[1]);
+        return changed;
     }
 
     /** Android's magnifier while an end of the selection is dragged (API 28 and later), as TextView shows it. */
@@ -955,6 +1112,7 @@ final class SelectableView implements SelectionHandle.Owner {
 
     @Override
     public void handleUp() {
+        if (dragged == null || !dragged.dragging()) endAutoscroll();
         if (handleDragging()) return;
         dismissMagnifier();
         if (swapped) {

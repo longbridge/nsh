@@ -301,6 +301,7 @@ The `cursor` style follows updates while the mouse rests over a view. When a bat
 Windows applies the new shape or `"none"` after the whole batch, using the view under the pointer in
 the client area of the app window, including an app-owned window. Removing a view with `cursor: "grab"`
 or `"grabbing"`, such as a drag preview, also refreshes the cursor under the pointer.
+`"grab"` shows an open hand and `"grabbing"` a closed hand. Both follow the system pointer size.
 The title bar and resize borders keep their system cursors.
 
 An app declares its windows with [`<Window>` and `Window.open`](../modules/nsh-desktop.md#windows): each is a

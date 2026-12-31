@@ -5,7 +5,8 @@
 //! [`nsh_core::selection`]; this module lists the texts of an area
 //! ([`Texts`]: their frames through the views' frames, transforms and
 //! scroll offsets, hit-testing on their layouts), feeds the model the
-//! mouse's presses and drags and hands each text the part to highlight
+//! mouse's presses and drags and the keys that extend them, and hands
+//! each text the part to highlight
 //! ([`crate::text::DrawnText::area_range`]).
 //!
 //! An area inside another is part of the outer one. Texts outside areas
@@ -27,8 +28,8 @@ use nsh_core::{
     AttributedText, Bounds, EventKind, EventPayload, NodeId, PayloadValue, Point, Points,
     geometry::point,
     selection::{
-        KeptRows, SelectionDocument, SelectionModel, SelectionTexts, autoscroll_step,
-        expand_hit_frame, marker_of, reading_order, reorder,
+        Direction, KeptRows, Movement, SelectionDocument, SelectionModel, SelectionTexts,
+        autoscroll_step, expand_hit_frame, marker_of, reading_order, reorder,
     },
 };
 
@@ -1093,8 +1094,32 @@ pub(crate) fn has_selection(surface: &Surface) -> bool {
     })
 }
 
-/// Keys for the current area's selection (Ctrl+C / Ctrl+Insert, Ctrl+A,
-/// Escape); true when handled.
+fn extend_key(event: &KeyEvent) -> Option<(Movement, Direction)> {
+    use nsh_core::keymap::Key;
+
+    let m = event.modifiers;
+    if !m.shift || m.alt || m.meta {
+        return None;
+    }
+    let key = Key::from_virtual_key(event.vk)?;
+    let movement = match (key, m.ctrl) {
+        (Key::Left | Key::Right, false) => Movement::Character,
+        (Key::Left | Key::Right, true) => Movement::Word,
+        (Key::Up | Key::Down, false) => Movement::Line,
+        (Key::Up | Key::Down, true) => Movement::Paragraph,
+        (Key::Home | Key::End, false) => Movement::LineEdge,
+        (Key::Home | Key::End, true) => Movement::Document,
+        _ => return None,
+    };
+    let direction = match key {
+        Key::Left | Key::Up | Key::Home => Direction::Backward,
+        _ => Direction::Forward,
+    };
+    Some((movement, direction))
+}
+
+/// Keys for the current area's selection (Shift with an arrow, Home or
+/// End, Ctrl+C / Ctrl+Insert, Ctrl+A, Escape); true when handled.
 pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
     const VK_A: u16 = 0x41;
     const VK_C: u16 = 0x43;
@@ -1113,6 +1138,39 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
     };
     if !crate::navigation::receives_selection_keys(surface, &area) {
         return false;
+    }
+    if let Some((movement, direction)) = extend_key(event) {
+        let Some(mut current) = take(key, Some(&area)) else {
+            return false;
+        };
+        let texts = current
+            .cached_texts
+            .take()
+            .unwrap_or_else(|| Texts::of(&area));
+        let changed = current.model.texts_changed(&texts);
+        if current.model.focus().is_none() {
+            if changed {
+                current.unhighlight();
+            }
+            put(current, changed);
+            return false;
+        }
+        if current.model.extend(&texts, movement, direction) || changed {
+            current.apply(&texts);
+        }
+        let focus = current.model.focus();
+        let caret = current.model.focus_caret(&texts);
+        put(current, true);
+        if let Some((focus, caret)) = focus.zip(caret) {
+            let transform = &texts.to_area[focus.text];
+            if let Some((x, y)) = transform.unproject(caret.left().0, caret.top().0)
+                && let Some((u, v)) = transform.unproject(caret.left().0, caret.bottom().0)
+            {
+                let local = rect(x.min(u), y.min(v), (u - x).abs(), (v - y).abs());
+                crate::scroll::reveal_rect(surface, &texts.views[focus.text], local);
+            }
+        }
+        return true;
     }
     let m = event.modifiers;
     let ctrl = m.ctrl && !m.alt && !m.shift && !m.meta;
@@ -1515,6 +1573,110 @@ mod tests {
             keyboard_dismiss: Default::default(),
             mirrored: false,
         }
+    }
+
+    #[test]
+    fn shift_keys_move_the_dragged_end_and_reveal_it_inside_the_area() {
+        use nsh_core::{MountItem, ResolvedTextStyle, Size, ViewKind};
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            VK_DOWN, VK_END, VK_HOME, VK_LEFT, VK_RIGHT, VK_UP,
+        };
+
+        let surface = Surface::new(Default::default());
+        surface.resized((300, 120), 1.0);
+        let area = NshView::new(70, ViewKind::View);
+        area.state_mut().props.selectable_view = true;
+        area.state_mut().frame = rect(0.0, 0.0, 300.0, 120.0);
+        area.insert_before(&surface.root, None);
+        let scroll = NshView::new(71, ViewKind::Scroll);
+        scroll.state_mut().frame = rect(0.0, 0.0, 300.0, 40.0);
+        scroll.state_mut().scroll.as_mut().unwrap().content =
+            Size::new(Points(300.0), Points(120.0));
+        scroll.insert_before(&area, None);
+        let engine = crate::text::DWriteTextEngine::default();
+        let row = |id, y, label| {
+            let view = NshView::new(id, ViewKind::Text);
+            view.state_mut().frame = rect(0.0, y, 300.0, 30.0);
+            view.insert_before(&scroll, None);
+            let mut body = AttributedText::default();
+            body.push(
+                label,
+                ResolvedTextStyle {
+                    font_size: Points(16.0),
+                    ..Default::default()
+                },
+            );
+            let (
+                MountItem::Text {
+                    text,
+                    layout,
+                    content,
+                    ..
+                },
+                _,
+            ) = make_text_item(&engine, id, Arc::new(body), 300.0)
+            else {
+                unreachable!()
+            };
+            crate::text::set(&view, &text, &layout, content);
+            view
+        };
+        let first = row(72, 0.0, "First row");
+        row(73, 90.0, "Last row");
+        let press = |vk, ctrl| {
+            crate::input::key(
+                &surface,
+                KeyEvent {
+                    vk,
+                    down: true,
+                    repeat: false,
+                    modifiers: crate::input::Modifiers {
+                        shift: true,
+                        ctrl,
+                        ..Default::default()
+                    },
+                    scan: 0,
+                    extended: true,
+                    sys: false,
+                    translated: false,
+                    time: None,
+                },
+            )
+        };
+        let selected = || selected_text(surface.key(), Some(&area)).unwrap_or_default();
+        let drag = |from, to| {
+            for (kind, x) in [
+                (PointerKind::Down, from),
+                (PointerKind::Move, to),
+                (PointerKind::Up, to),
+            ] {
+                pointer(&surface, &area, &first, &pointer_event(kind, x, 10.0));
+            }
+            assert_eq!(selected(), "First row");
+        };
+        drag(200.0, 0.0);
+        assert!(press(VK_RIGHT.0, false));
+        assert_eq!(selected(), "irst row");
+        drag(0.0, 200.0);
+        assert!(press(VK_LEFT.0, false));
+        assert_eq!(selected(), "First ro");
+        assert!(press(VK_LEFT.0, true));
+        assert_eq!(selected(), "First ");
+        assert!(press(VK_END.0, false));
+        assert_eq!(selected(), "First row");
+        assert!(press(VK_END.0, true));
+        assert_eq!(selected(), "First row\n\nLast row");
+        assert!(crate::scroll::settle_key_scroll(&surface, &scroll).0 > 0.0);
+        assert!(press(VK_HOME.0, true));
+        assert_eq!(selected(), "");
+        assert_eq!(crate::scroll::settle_key_scroll(&surface, &scroll).0, 0.0);
+        assert!(press(VK_DOWN.0, false));
+        assert_eq!(selected(), "First row");
+        assert!(press(VK_DOWN.0, true));
+        assert_eq!(selected(), "First row\n\nLast row");
+        assert!(press(VK_UP.0, true));
+        assert_eq!(selected(), "First row");
+        clear();
     }
 
     /// Native wheel / touchpad / programmatic scrolling while a drag selection
