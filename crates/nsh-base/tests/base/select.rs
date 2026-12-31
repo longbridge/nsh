@@ -3537,7 +3537,7 @@ fn loaded(at: usize) -> Vec<SelectItem> {
         2 => vec![short(), wide()],
         3 => vec![short().group(WIDE)],
         5 => vec![short().group("G"), wide().group("H")],
-        6 => vec![short().group("G")],
+        6 => vec![short().group(WIDE)],
         8 => vec![wide()],
         _ => vec![],
     }
@@ -3599,13 +3599,13 @@ impl Loaded {
         config.environment.idiom = Idiom::Desktop;
         let mut app = Headless::start(config).expect("the engine starts");
         app.first_render().unwrap();
-        app.idle(Duration::from_millis(40)).unwrap();
+        app.settle();
         Self(app)
     }
 
     fn next(&mut self) -> f32 {
         self.0.press("id:next").unwrap();
-        self.0.idle(Duration::from_millis(40)).unwrap();
+        self.0.settle();
         self.width()
     }
 
@@ -3644,7 +3644,7 @@ fn a_popup_is_as_wide_as_the_items_that_come_while_it_is_open() {
             match (list, item) {
                 ("", "") => {
                     let wide: Vec<_> = widths.iter().map(|w| *w > 250.0).collect();
-                    let of = |at| [2, 3, 5, 8].contains(&at);
+                    let of = |at| [2, 3, 5, 6, 8].contains(&at);
                     assert_eq!(wide, (0..=8).map(of).collect::<Vec<_>>(), "{what}");
                 }
                 ("px-5", _) => assert_eq!(widths[3..=4], [440.0, 160.0], "{what}"),

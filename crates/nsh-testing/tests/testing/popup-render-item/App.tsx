@@ -1,30 +1,38 @@
-// A list whose app draws its items, or leaves that to the list, while it is open.
+// A list whose app draws its items or its sections' headers (`drawn`), or leaves that to the list, while it is open.
 import { host, mount, signal, Text, View } from "nsh";
-import { Combobox, Select, type SelectEntry } from "nsh/base";
+import { Combobox, Select } from "nsh/base";
 import { Window } from "nsh/desktop";
 
 const items = [
-  { value: "a", title: "A" },
-  { value: "b", title: "B" },
+  { value: "a", title: "A", group: "G" },
+  { value: "b", title: "B", group: "G" },
 ];
 const drawings = [
   undefined,
-  (item: SelectEntry) => <View testID={`narrow ${item.value}`} style={{ width: 200, height: 20 }} />,
-  (item: SelectEntry) => <View testID={`wide ${item.value}`} style={{ width: 300, height: 20 }} />,
+  () => <View style={{ width: 200, height: 20 }} />,
+  () => <View style={{ width: 300, height: 20 }} />,
 ];
 const at = signal(0);
+const drawn = (part: string) => (host.params?.drawn === part ? drawings[at()] : undefined);
 
 mount(() => (
   <Window id="main">
     <View style={{ width: 800, height: 600 }}>
       {host.params?.kind === "Combobox" ? (
-        <Combobox items={items} open renderItem={drawings[at()]} style={{ width: 160, height: 24 }} />
+        <Combobox
+          items={items}
+          open
+          renderItem={drawn("items")}
+          renderGroup={drawn("headers")}
+          style={{ width: 160, height: 24 }}
+        />
       ) : (
         <Select
           items={items}
           cover={false}
           open
-          renderItem={drawings[at()]}
+          renderItem={drawn("items")}
+          renderGroup={drawn("headers")}
           accessibilityLabel="Field"
           trigger={<View style={{ width: 160, height: 24 }} />}
         />

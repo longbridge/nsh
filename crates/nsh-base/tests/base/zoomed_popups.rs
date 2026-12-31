@@ -24,8 +24,10 @@ use nsh_core::{
 use nsh_engine::{Clock, EngineConfig};
 use nsh_testing::{DragOptions, Headless, LayoutNode, TouchAction, TouchPointer};
 
-/// How long nothing comes any more once a popup has its width.
-const SETTLED: Duration = Duration::from_millis(40);
+/// Until the engine has nothing left to do, however long a busy machine takes.
+fn settle(app: &mut Headless) {
+    assert!((0..10).any(|_| app.settle()), "the app never comes to rest");
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Which {
@@ -139,7 +141,7 @@ fn page(app: &Headless) -> NodeId {
 
 fn zoom(app: &mut Headless, scale: f32) {
     app.engine().control().zoom(page(app), scale);
-    app.idle(SETTLED).unwrap();
+    settle(app);
 }
 
 /// The widths of the popups that show: of the views beside the scroll view.
@@ -175,14 +177,14 @@ fn open_padded(which: Which, least: Option<f32>, padding: f32) -> Headless {
             }
         }))
     });
-    app.idle(SETTLED).unwrap();
+    settle(&mut app);
     app
 }
 
 /// Closes the popup, or opens it.
 fn toggle(app: &mut Headless) {
     app.press("id:toggle").unwrap();
-    app.idle(SETTLED).unwrap();
+    settle(app);
 }
 
 /// A zoom while a popup is open writes no signal in an effect, which the
@@ -347,7 +349,7 @@ fn a_popup_as_wide_as_its_trigger_stays_so_with_a_border() {
                         );
                         if border != "none again" {
                             app.press("id:border").unwrap();
-                            app.idle(Duration::from_millis(50)).unwrap();
+                            settle(&mut app);
                         }
                     }
                 }
@@ -524,7 +526,7 @@ fn open_parts(which: Which, rtl: bool, popup: &str, list: &str, titles: &[&str])
 
 fn open_parts_with(props: PartsProps) -> Headless {
     let mut app = start(move || parts_config(props));
-    app.idle(SETTLED).unwrap();
+    settle(&mut app);
     app
 }
 
@@ -658,7 +660,7 @@ fn a_popup_wide_enough_as_it_opened_follows_its_trigger() {
             let own = list_popup_width(&app);
             assert!(160.0 < own && own < 480.0, "{own}: {what}");
             app.press("id:classed").unwrap();
-            app.idle(Duration::from_millis(50)).unwrap();
+            settle(&mut app);
             assert_eq!(list_popup_width(&app), own, "{what}");
             for (scale, width) in [(3.0, 480.0), (4.0, 640.0), (1.0, own), (3.0, 480.0)] {
                 zoom(&mut app, scale);
@@ -763,7 +765,7 @@ fn an_open_popup_follows_its_trigger_as_its_minimum_comes_and_goes() {
                 // And changed at a zoom that no layout follows.
                 zoom(&mut app, 2.0);
                 app.press("id:classed").unwrap();
-                app.idle(Duration::from_millis(50)).unwrap();
+                settle(&mut app);
                 assert_eq!(list_popup_width(&app), 320.0, "{which:?} turn {turn}");
             }
         }
@@ -786,7 +788,7 @@ fn open_slowly(which: Which, look: Look) -> Headless {
         clock: Clock::manual(SystemTime::now()),
         ..parts_config(props)
     });
-    app.idle(SETTLED).unwrap();
+    settle(&mut app);
     app
 }
 
@@ -901,7 +903,7 @@ fn a_popup_of_a_zoomed_trigger_goes_where_a_sticky_view_holds_it() {
                 },
             ))
         });
-        app.idle(SETTLED).unwrap();
+        settle(&mut app);
         let inner = (app.screen().layout_nodes().iter())
             .find(|n| n.test_id.as_deref() == Some("inner"))
             .expect("the inner scroll view")
@@ -925,7 +927,7 @@ fn a_popup_of_a_zoomed_trigger_goes_where_a_sticky_view_holds_it() {
             for y in [600.0, 30.0, 0.0, 48.0, 600.0] {
                 let control = app.engine().control();
                 control.scroll(inner, point(px(0.0), px(y)), u32::MAX);
-                app.idle(Duration::from_millis(100)).unwrap();
+                settle(&mut app);
                 let bar = (50.0 - y).max(5.0);
                 let at = popup(&app);
                 let shown = (20.0 * scale, (bar + 8.0 + 24.0) * scale + gap);
@@ -944,7 +946,7 @@ fn a_popup_of_a_zoomed_trigger_goes_where_a_sticky_view_holds_it() {
 /// Has the trigger laid out this wide.
 fn resize(app: &mut Headless, wide: f32) {
     app.press(&format!("id:{wide}")).unwrap();
-    app.idle(Duration::from_millis(50)).unwrap();
+    settle(app);
 }
 
 /// An editor at (20, 20) of the scroll view, scrolled down; `id:read` shows
@@ -1094,6 +1096,11 @@ fn start_editor() -> Headless {
     app
 }
 
+fn zoom_editor(app: &mut Headless, scale: f32) {
+    app.engine().control().zoom(page(app), scale);
+    app.idle(Duration::from_millis(40)).unwrap();
+}
+
 fn scroll_editor(app: &mut Headless) {
     app.press("id:scroll").unwrap();
     app.idle(Duration::from_millis(300)).unwrap();
@@ -1133,7 +1140,7 @@ fn an_editors_boxes_in_the_root_view_are_where_its_zoomed_text_shows() {
     let plain = read(&mut app);
     assert_near(&plain, &at_zoom(plain, 1.0), "plain");
     for scale in [2.0, 0.5, 1.0] {
-        zoom(&mut app, scale);
+        zoom_editor(&mut app, scale);
         let now = read(&mut app);
         assert_near(&now, &at_zoom(plain, scale), &format!("at {scale}"));
     }
@@ -1146,13 +1153,13 @@ fn an_editor_mounted_in_a_zoomed_view_has_its_boxes_where_its_text_shows() {
     let plain = read(&mut app);
     for scale in [2.0, 0.5] {
         app.press("id:toggle").unwrap();
-        zoom(&mut app, scale);
+        zoom_editor(&mut app, scale);
         app.press("id:toggle").unwrap();
         app.idle(Duration::from_millis(300)).unwrap();
         scroll_editor(&mut app);
         let now = read(&mut app);
         assert_near(&now, &at_zoom(plain, scale), &format!("mounted at {scale}"));
-        zoom(&mut app, 1.0);
+        zoom_editor(&mut app, 1.0);
         let now = read(&mut app);
         assert_near(&now, &at_zoom(plain, 1.0), &format!("from {scale} to 1"));
     }
@@ -1165,7 +1172,7 @@ fn a_mouse_over_a_zoomed_editor_keeps_its_boxes_where_its_text_shows() {
     let mut app = start_editor();
     let plain = read(&mut app);
     for scale in [1.0, 2.0, 0.5] {
-        zoom(&mut app, scale);
+        zoom_editor(&mut app, scale);
         let expected = at_zoom(plain, scale);
         // The second character of line 12, in the rows and on the page.
         let (w, h) = (plain[2] / 4.0, plain[3]);
@@ -1212,7 +1219,7 @@ fn a_drag_in_a_zoomed_editor_selects_what_the_pointer_goes_over() {
     for scale in [1.0, 2.0, 0.5] {
         let mut app = start_editor();
         let [_, _, four, row, ..] = read(&mut app);
-        zoom(&mut app, scale);
+        zoom_editor(&mut app, scale);
         // From the middle of line 12, its fourth character, to line 10's second character.
         let left = four / 4.0 * 1.2 - line_12(&app).size.width.0 * 0.5;
         app.drag(
@@ -1244,7 +1251,7 @@ fn a_touch_selection_in_a_zoomed_editor_follows_the_finger() {
         scroll_editor(&mut app);
         let [_, _, four, row, ..] = read(&mut app);
         let advance = four / 4.0;
-        zoom(&mut app, scale);
+        zoom_editor(&mut app, scale);
         let at = point(px(advance * 1.5), px(row * 0.5));
         app.long_press_at("text:line 12", at).unwrap();
         app.idle(Duration::from_millis(100)).unwrap();
