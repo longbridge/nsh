@@ -575,6 +575,7 @@ impl Ctx {
         let Some((surface, view, input)) = self.get() else {
             return;
         };
+        crate::caret_blink::sync_pad(&input.pad);
         input.update_placeholder();
         input.editing.set(false);
         if input.applying.get() {
@@ -624,6 +625,7 @@ impl Ctx {
         let Some(input) = self.input.upgrade() else {
             return;
         };
+        crate::caret_blink::sync_pad(&input.pad);
         // Marked text is in the editor's text, though no change is told.
         input.update_placeholder();
         if input.applying.get() {
@@ -713,6 +715,7 @@ impl Ctx {
         let Some((surface, view, input)) = self.get() else {
             return;
         };
+        crate::caret_blink::sync_pad(&input.pad);
         // A programmatic change is reported once, where it ends.
         if input.applying.get() || input.focusing.get() {
             return;
@@ -901,8 +904,10 @@ impl Ctx {
             if let Some(editor) = editor {
                 input.align_editor(&editor);
             }
+            crate::caret_blink::sync_pad(&input.pad);
         }
         if !focused {
+            crate::caret_blink::detach_pad(&input.pad);
             // Leaving the input ends its composition.
             input.editing.set(false);
             self.compose(&input, None);
@@ -4823,7 +4828,6 @@ impl InputState {
 
 /// Sets up an input view.
 pub(crate) fn create(surface: &Rc<Surface>, view: &NshView) {
-    crate::caret_blink::install();
     warm_later(surface);
     let mtm = surface.mtm;
     let input = Rc::new_cyclic(|weak| {
@@ -5124,6 +5128,7 @@ fn new_editor(
 
 impl Drop for InputState {
     fn drop(&mut self) {
+        crate::caret_blink::detach_pad(&self.pad);
         let fallback = self.undo_manager.get_mut().clone();
         self.editor.get_mut().clear_undo(fallback.as_ref());
         // A pad hosted above the transforms around its input would outlive

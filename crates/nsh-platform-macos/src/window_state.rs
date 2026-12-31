@@ -173,7 +173,9 @@ impl Watch {
             // SAFETY: an observer token of the default center.
             unsafe { center.removeObserver(observer.as_ref()) };
         }
-        self.window.replace(None);
+        if let Some(window) = self.window.replace(None).and_then(|w| w.load()) {
+            crate::caret_blink::detach_window(&window);
+        }
         self.was_key.set(false);
     }
 
@@ -474,6 +476,9 @@ pub(crate) fn observe(surface: &Surface, target: Target, watch: &Watch, window: 
             report(&surface, target);
             // Shown, hidden, minimized, covered, on another screen or the
             // key one: the display link follows a window that shows.
+            if let Some(window) = with_watch(&surface, target, Watch::window).flatten() {
+                crate::caret_blink::sync_window(&window);
+            }
             surface.follow_windows();
             crate::shader::window_shown(&surface);
             crate::system::sync_lifecycle();

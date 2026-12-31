@@ -1,17 +1,30 @@
-//! `NSTextInsertionIndicator` full-screen blink-animation guard.
+//! `NSTextInsertionIndicator` full-screen blink replacement using public
+//! `displayMode` + timer blinking.
 //!
 //! On macOS 14+, `NSTextView` draws the caret through `NSTextInsertionIndicator`,
 //! whose `base_animation_N` `CAAnimationGroup` degrades ProMotion frame pacing
 //! in native full-screen windows. This test verifies with real AppKit-created
 //! `NSTextInsertionIndicator` instances (no synthetic fallback) across multiline
-//! `<Input multiline>`, single-line `<Input>`, `<Input secureTextEntry>`, and a
+//! `<Input multiline>`, single-line `<Input>`, `<Input masked>`, and a
 //! transformed `<Popover>` input hosted in an `NshPopupPanel` / `NshPopupHost`
-//! that NSH suppresses `base_animation_*` only for NSH-owned inputs in
-//! full-screen windows, survives real typing (`insertText:replacementRange:`),
-//! keeps the caret visible, hides cleanly on selection/IME/blur, restores
-//! native blinking on leaving full screen, and leaves non-NSH host views
-//! (including a sibling view in the same embedded window) alone. AppKit views
-//! live on the main thread, so this test runs without libtest's harness.
+//! that NSH:
+//!
+//! - eliminates `base_animation_*` using public `displayMode` only (zero
+//!   private selectors / swizzling),
+//! - preserves caret blinking in full screen via timer toggles between
+//!   `.visible` and `.hidden` (and resets to `.visible` on typing, surviving
+//!   `waitForTyping`),
+//! - honors the non-blinking cursor preference live (steady `.visible` when
+//!   preferred, blinking again when re-enabled),
+//! - never resurrects the caret during non-empty selection, IME candidate
+//!   highlight, inactive window, or blur,
+//! - restores native AppKit blinking on leaving full screen (even when leaving
+//!   during the hidden phase of a blink cycle),
+//! - leaves non-NSH host views (both a sibling `NSTextView` and a sibling
+//!   `NSTextField` sharing the window's field editor) completely untouched.
+//!
+//! AppKit views live on the main thread, so this test runs without libtest's
+//! harness.
 
 #[cfg(target_os = "macos")]
 fn main() {
@@ -41,19 +54,30 @@ mod macos {
         objc2_app_kit::{
             NSAccessibility, NSApplication, NSApplicationActivationPolicy, NSBackingStoreType,
             NSTextField, NSTextInputClient, NSTextView, NSView, NSWindow,
-            NSWindowDidEnterFullScreenNotification, NSWindowDidExitFullScreenNotification,
-            NSWindowStyleMask,
+            NSWindowDidBecomeKeyNotification, NSWindowDidEnterFullScreenNotification,
+            NSWindowDidExitFullScreenNotification, NSWindowDidResignKeyNotification,
+            NSWindowStyleMask, NSWorkspace,
+            NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification,
         },
         objc2_foundation::{
-            NSDate, NSNotificationCenter, NSObjectProtocol, NSPoint, NSRange, NSRect, NSRunLoop,
-            NSSize, NSString,
+            NSDate, NSDictionary, NSNotificationCenter, NSNumber, NSObjectProtocol, NSPoint,
+            NSRange, NSRect, NSRunLoop, NSSize, NSString, NSUserDefaults, ns_string,
         },
     };
+
+    const DISPLAY_MODE_AUTOMATIC: isize = 0;
+    const DISPLAY_MODE_HIDDEN: isize = 1;
+    const DISPLAY_MODE_VISIBLE: isize = 2;
+
+    struct WindowFlags {
+        full_screen: Cell<bool>,
+        key: Cell<bool>,
+    }
 
     define_class!(
         #[unsafe(super(NSWindow))]
         #[thread_kind = MainThreadOnly]
-        #[ivars = Cell<bool>]
+        #[ivars = WindowFlags]
         struct FullScreenTestWindow;
 
         unsafe impl NSObjectProtocol for FullScreenTestWindow {}
@@ -63,7 +87,7 @@ mod macos {
             fn style_mask(&self) -> NSWindowStyleMask {
                 // SAFETY: `NSWindow`'s own `styleMask`.
                 let base: NSWindowStyleMask = unsafe { msg_send![super(self), styleMask] };
-                if self.ivars().get() {
+                if self.ivars().full_screen.get() {
                     base | NSWindowStyleMask::FullScreen
                 } else {
                     base - NSWindowStyleMask::FullScreen
@@ -77,14 +101,17 @@ mod macos {
 
             #[unsafe(method(isKeyWindow))]
             fn is_key_window(&self) -> Bool {
-                Bool::YES
+                Bool::new(self.ivars().key.get())
             }
         }
     );
 
     impl FullScreenTestWindow {
         fn new(mtm: MainThreadMarker, frame: NSRect, full_screen: bool) -> Retained<Self> {
-            let this = Self::alloc(mtm).set_ivars(Cell::new(full_screen));
+            let this = Self::alloc(mtm).set_ivars(WindowFlags {
+                full_screen: Cell::new(full_screen),
+                key: Cell::new(true),
+            });
             // SAFETY: `NSWindow`'s designated initializer on the main thread.
             let win: Retained<Self> = unsafe {
                 msg_send![
@@ -101,7 +128,11 @@ mod macos {
         }
 
         fn set_full_screen(&self, full_screen: bool) {
-            self.ivars().set(full_screen);
+            self.ivars().full_screen.set(full_screen);
+        }
+
+        fn set_key(&self, key: bool) {
+            self.ivars().key.set(key);
         }
     }
 
@@ -168,6 +199,34 @@ mod macos {
             assert!(Instant::now() < deadline, "{what} never happened");
             let soon = NSDate::dateWithTimeIntervalSinceNow(0.02);
             NSRunLoop::currentRunLoop().runUntilDate(&soon);
+        }
+    }
+
+    fn display_mode(indicator: &NSView) -> isize {
+        // SAFETY: public macOS 14+ property on `NSTextInsertionIndicator`.
+        unsafe { msg_send![indicator, displayMode] }
+    }
+
+    fn set_test_blink_defaults(on_ms: f64, off_ms: f64) {
+        let defaults = NSUserDefaults::standardUserDefaults();
+        // Use in-memory registration domain so nothing is written to disk.
+        let keys = [
+            ns_string!("NSTextInsertionPointBlinkPeriodOn"),
+            ns_string!("NSTextInsertionPointBlinkPeriodOff"),
+        ];
+        let on = NSNumber::new_f64(on_ms);
+        let off = NSNumber::new_f64(off_ms);
+        let values: [&AnyObject; 2] = [&*on, &*off];
+        let dict = NSDictionary::from_slices(&keys, &values);
+        // SAFETY: registering in-memory default values in this test process.
+        unsafe { defaults.registerDefaults(&dict) };
+        let workspace_center = NSWorkspace::sharedWorkspace().notificationCenter();
+        // SAFETY: immutable AppKit notification constant.
+        unsafe {
+            workspace_center.postNotificationName_object(
+                NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification,
+                None,
+            );
         }
     }
 
@@ -239,18 +298,6 @@ mod macos {
             .any(|k| k.starts_with("base_animation"))
     }
 
-    fn indicator_sublayer_opacity(indicator: &NSView) -> Option<f32> {
-        let layer = indicator.layer()?;
-        // SAFETY: `layer` is the indicator's backing layer on the main thread.
-        let sublayers = unsafe { layer.sublayers() }?;
-        for sub in sublayers.iter() {
-            if sub.name().is_some_and(|n| n.to_string() == "indicator") {
-                return Some(sub.opacity());
-            }
-        }
-        None
-    }
-
     fn focus_and_wait_for_real_indicator(
         label: &str,
         focus_window: &NSWindow,
@@ -283,11 +330,42 @@ mod macos {
         (editor, indicator)
     }
 
+    /// Asserts that `indicator` completes a full timer-driven blink cycle
+    /// (`.visible` -> `.hidden` -> `.visible`) without ever attaching
+    /// `base_animation_*`.
+    fn verify_timer_blink_cycle(label: &str, indicator: &NSView) {
+        until(&format!("{label}: caret visible phase"), || {
+            assert!(
+                !has_blink_animation(indicator),
+                "{label}: base_animation_* appeared during full-screen blink: {:?}",
+                animation_keys(indicator)
+            );
+            display_mode(indicator) == DISPLAY_MODE_VISIBLE && !indicator.isHidden()
+        });
+        until(&format!("{label}: caret blinks off (.hidden)"), || {
+            assert!(
+                !has_blink_animation(indicator),
+                "{label}: base_animation_* appeared waiting for blink-off: {:?}",
+                animation_keys(indicator)
+            );
+            display_mode(indicator) == DISPLAY_MODE_HIDDEN && indicator.isHidden()
+        });
+        until(&format!("{label}: caret blinks back on (.visible)"), || {
+            assert!(
+                !has_blink_animation(indicator),
+                "{label}: base_animation_* appeared waiting for blink-on: {:?}",
+                animation_keys(indicator)
+            );
+            display_mode(indicator) == DISPLAY_MODE_VISIBLE && !indicator.isHidden()
+        });
+    }
+
     fn verify_ime_lifecycle(label: &str, editor: &NSTextView, indicator: &NSView) {
         let marked = NSString::from_str("ni");
         let not_found = NSRange::new(isize::MAX as usize, 0);
 
-        // Candidate highlight (non-empty selection inside marked text) hides the caret.
+        // Candidate highlight (non-empty selection inside marked text) hides
+        // the caret and the blink timer must NOT resurrect it past a full cycle.
         // SAFETY: public `NSTextInputClient` method on `NSTextView`.
         unsafe {
             editor.setMarkedText_selectedRange_replacementRange(
@@ -300,13 +378,14 @@ mod macos {
             editor.hasMarkedText(),
             "{label}: setMarkedText did not enter composition"
         );
-        pump(0.1);
+        pump(0.45);
         assert!(
-            indicator.isHidden(),
-            "{label}: IME candidate highlight must hide caret in full screen"
+            indicator.isHidden() && display_mode(indicator) == DISPLAY_MODE_HIDDEN,
+            "{label}: IME candidate highlight must stay hidden in full screen"
         );
 
-        // Collapsed caret inside marked text shows the caret without resurrecting blinking.
+        // Collapsed caret inside marked text shows the caret and blinks without
+        // `base_animation_*`.
         // SAFETY: public `NSTextInputClient` method on `NSTextView`.
         unsafe {
             editor.setMarkedText_selectedRange_replacementRange(
@@ -315,23 +394,15 @@ mod macos {
                 not_found,
             );
         }
-        pump(0.95);
+        pump(0.05);
         assert!(
             editor.hasMarkedText(),
             "{label}: marked text must remain active"
         );
-        assert!(
-            !indicator.isHidden(),
-            "{label}: collapsed IME caret must be visible in full screen"
-        );
-        assert!(
-            !has_blink_animation(indicator),
-            "{label}: collapsed IME caret in full screen must keep blink animation suppressed, got {:?}",
-            animation_keys(indicator)
-        );
-        assert_eq!(indicator_sublayer_opacity(indicator), Some(1.0));
+        verify_timer_blink_cycle(&format!("{label}: collapsed IME"), indicator);
 
-        // Committing composition (`unmarkText`) keeps caret visible and non-blinking.
+        // Committing composition (`unmarkText`) keeps timer blinking without
+        // re-attaching `base_animation_*`.
         editor.unmarkText();
         pump(0.95);
         assert!(
@@ -339,15 +410,11 @@ mod macos {
             "{label}: unmarkText did not end composition"
         );
         assert!(
-            !indicator.isHidden(),
-            "{label}: committing IME must keep caret visible in full screen"
-        );
-        assert!(
             !has_blink_animation(indicator),
             "{label}: committing IME in full screen must not re-attach blink animation, got {:?}",
             animation_keys(indicator)
         );
-        assert_eq!(indicator_sublayer_opacity(indicator), Some(1.0));
+        verify_timer_blink_cycle(&format!("{label}: post-unmark"), indicator);
     }
 
     fn verify_input_lifecycle(
@@ -360,6 +427,7 @@ mod macos {
     ) {
         let center = NSNotificationCenter::defaultCenter();
         window.set_full_screen(false);
+        window.set_key(true);
 
         let (editor, indicator) =
             focus_and_wait_for_real_indicator(label, window, container, target, indicator_cls);
@@ -369,8 +437,9 @@ mod macos {
             has_blink_animation(&indicator)
         });
 
-        // 2. Enter full screen while focused: `window_state` notification clears
-        // the blink animation and keeps the visible caret opaque.
+        // 2. Enter full screen while focused: `window_state` notification
+        // switches to public `.visible` (clearing `base_animation_*`) and the
+        // timer blinks cleanly between `.visible` and `.hidden`.
         window.set_full_screen(true);
         // SAFETY: immutable AppKit notification name.
         unsafe {
@@ -379,24 +448,22 @@ mod macos {
                 Some(&**window),
             );
         }
-        pump(0.15);
+        pump(0.05);
         assert!(
             !has_blink_animation(&indicator),
             "{label}: entering full screen must clear blink animation, got {:?}",
             animation_keys(&indicator)
         );
-        assert!(
-            !indicator.isHidden(),
-            "{label}: caret must stay visible in full screen"
-        );
-        assert_eq!(
-            indicator_sublayer_opacity(&indicator),
-            Some(1.0),
-            "{label}: indicator sublayer must stay opaque when blink animation is suppressed"
-        );
+        assert_eq!(display_mode(&indicator), DISPLAY_MODE_VISIBLE);
+        verify_timer_blink_cycle(label, &indicator);
 
-        // 3. Real typing (`insertText:replacementRange:`, which triggers AppKit's
-        // `waitForTyping` blink timer) in full screen must NOT resurrect `base_animation_*`.
+        // 3. Real typing during the hidden half of a blink cycle resets to
+        // visible immediately, survives AppKit's `waitForTyping` (> 0.9s)
+        // without resurrecting `base_animation_*`, and keeps blinking.
+        until(
+            &format!("{label}: wait for hidden phase before typing"),
+            || display_mode(&indicator) == DISPLAY_MODE_HIDDEN,
+        );
         let before_len = editor.string().length();
         let typed = NSString::from_str("x");
         // SAFETY: public `NSTextInputClient` method on `NSTextView`.
@@ -407,78 +474,88 @@ mod macos {
             editor.string().length() > before_len,
             "{label}: insertText did not insert text"
         );
-        pump(0.95);
-        assert!(
-            !indicator.isHidden(),
-            "{label}: caret must stay visible after typing in full screen"
+        assert_eq!(
+            display_mode(&indicator),
+            DISPLAY_MODE_VISIBLE,
+            "{label}: typing must reset caret to visible immediately"
         );
+        pump(1.0);
         assert!(
             !has_blink_animation(&indicator),
-            "{label}: typing in full screen must not re-attach blink animation, got {:?}",
+            "{label}: typing + waitForTyping in full screen must not re-attach blink animation, got {:?}",
             animation_keys(&indicator)
         );
-        assert_eq!(
-            indicator_sublayer_opacity(&indicator),
-            Some(1.0),
-            "{label}: caret must remain opaque after typing in full screen"
-        );
+        verify_timer_blink_cycle(&format!("{label}: post-typing"), &indicator);
 
-        // 4. Real IME composition hide/show/commit (skipped for secure fields,
-        // where AppKit disables IME).
+        // 4. Real IME composition hide/show/commit (skipped for secure fields).
         if test_ime {
             verify_ime_lifecycle(label, &editor, &indicator);
         }
 
-        // 5. Real non-empty selection hides the caret, and collapsing it shows the
-        // caret again without re-attaching `base_animation_*`.
+        // 5. Real non-empty selection hides the caret and stays hidden even
+        // past a full blink cycle; collapsing it resumes timer blinking.
         if editor.string().length() > 0 {
             editor.setSelectedRange(NSRange::new(0, 1));
             // SAFETY: public `NSTextView` method.
             let _: () =
                 unsafe { msg_send![&*editor, updateInsertionPointStateAndRestartTimer: true] };
-            pump(0.1);
+            pump(0.45);
             assert!(
-                indicator.isHidden(),
-                "{label}: non-empty selection must hide caret in full screen"
+                indicator.isHidden() && display_mode(&indicator) == DISPLAY_MODE_HIDDEN,
+                "{label}: non-empty selection must stay hidden past blink interval"
             );
             editor.setSelectedRange(NSRange::new(1, 0));
             // SAFETY: public `NSTextView` method.
             let _: () =
                 unsafe { msg_send![&*editor, updateInsertionPointStateAndRestartTimer: true] };
-            pump(0.95);
-            assert!(
-                !indicator.isHidden(),
-                "{label}: collapsed selection must show caret again in full screen"
-            );
-            assert!(
-                !has_blink_animation(&indicator),
-                "{label}: collapsed selection in full screen must keep blink animation suppressed"
-            );
-            assert_eq!(indicator_sublayer_opacity(&indicator), Some(1.0));
+            pump(0.05);
+            verify_timer_blink_cycle(&format!("{label}: post-selection"), &indicator);
         }
 
-        // 6. Real blur hides the caret; refocusing shows it again without blinking.
+        // 6. Window resigning key pauses blinking (never resurrects caret in an
+        // inactive window); becoming key again resumes timer blinking.
+        until(
+            &format!("{label}: wait for hidden phase before resign key"),
+            || display_mode(&indicator) == DISPLAY_MODE_HIDDEN,
+        );
+        window.set_key(false);
+        // SAFETY: immutable AppKit notification name.
+        unsafe {
+            center.postNotificationName_object(NSWindowDidResignKeyNotification, Some(&**window));
+        }
+        pump(0.45);
+        assert_eq!(
+            display_mode(&indicator),
+            DISPLAY_MODE_HIDDEN,
+            "{label}: blink timer must not resurrect caret while window is not key"
+        );
+        window.set_key(true);
+        // SAFETY: immutable AppKit notification name.
+        unsafe {
+            center.postNotificationName_object(NSWindowDidBecomeKeyNotification, Some(&**window));
+        }
+        pump(0.05);
+        verify_timer_blink_cycle(&format!("{label}: post-key"), &indicator);
+
+        // 7. Real blur hides the caret; refocusing resumes timer blinking.
         assert!(window.makeFirstResponder(None));
-        pump(0.1);
+        pump(0.45);
         assert!(
             indicator.isHidden()
                 || find_indicator(container, indicator_cls).is_none_or(|i| i.isHidden()),
-            "{label}: blur must hide caret in full screen"
+            "{label}: blur must stay hidden in full screen"
         );
         let (_, indicator) =
             focus_and_wait_for_real_indicator(label, window, container, target, indicator_cls);
-        pump(0.95);
-        assert!(
-            !indicator.isHidden(),
-            "{label}: refocus must show caret in full screen"
-        );
-        assert!(
-            !has_blink_animation(&indicator),
-            "{label}: refocus in full screen must keep blink animation suppressed"
-        );
-        assert_eq!(indicator_sublayer_opacity(&indicator), Some(1.0));
+        pump(0.05);
+        verify_timer_blink_cycle(&format!("{label}: post-refocus"), &indicator);
 
-        // 7. Exit full screen while focused: native blinking resumes automatically.
+        // 8. Exit full screen while focused (deliberately during the hidden
+        // half of a blink cycle): native AppKit blinking resumes cleanly.
+        until(
+            &format!("{label}: wait for hidden phase before exit"),
+            || display_mode(&indicator) == DISPLAY_MODE_HIDDEN,
+        );
         window.set_full_screen(false);
         // SAFETY: immutable AppKit notification name.
         unsafe {
@@ -489,8 +566,70 @@ mod macos {
         }
         until(
             &format!("{label}: exiting full screen restores native blink animation"),
-            || has_blink_animation(&indicator),
+            || {
+                display_mode(&indicator) == DISPLAY_MODE_AUTOMATIC
+                    && has_blink_animation(&indicator)
+            },
         );
+    }
+
+    fn verify_non_blinking_preference(
+        window: &FullScreenTestWindow,
+        container: &NSView,
+        target: &NSView,
+        indicator_cls: &AnyClass,
+    ) {
+        let label = "non_blinking_pref";
+        let center = NSNotificationCenter::defaultCenter();
+        window.set_full_screen(true);
+        window.set_key(true);
+
+        let (_, indicator) =
+            focus_and_wait_for_real_indicator(label, window, container, target, indicator_cls);
+        // SAFETY: immutable AppKit notification name.
+        unsafe {
+            center.postNotificationName_object(
+                NSWindowDidEnterFullScreenNotification,
+                Some(&**window),
+            );
+        }
+        pump(0.05);
+        verify_timer_blink_cycle(label, &indicator);
+
+        // Enable non-blinking preference live: caret must stay `.visible`
+        // across well over a full blink cycle with no `base_animation_*`.
+        set_test_blink_defaults(180.0, 0.0);
+        pump(0.05);
+        assert_eq!(
+            display_mode(&indicator),
+            DISPLAY_MODE_VISIBLE,
+            "{label}: enabling non-blinking preference must show caret steadily"
+        );
+        for _ in 0..10 {
+            pump(0.06);
+            assert_eq!(
+                display_mode(&indicator),
+                DISPLAY_MODE_VISIBLE,
+                "{label}: caret must stay steady while non-blinking preference is active"
+            );
+            assert!(!indicator.isHidden());
+            assert!(!has_blink_animation(&indicator));
+        }
+
+        // Restore blinking preference live: timer blinking resumes immediately.
+        set_test_blink_defaults(180.0, 140.0);
+        pump(0.05);
+        verify_timer_blink_cycle(&format!("{label}: restored"), &indicator);
+
+        window.set_full_screen(false);
+        // SAFETY: immutable AppKit notification name.
+        unsafe {
+            center.postNotificationName_object(
+                NSWindowDidExitFullScreenNotification,
+                Some(&**window),
+            );
+        }
+        pump(0.05);
     }
 
     fn verify_transformed_popover_input(
@@ -502,6 +641,7 @@ mod macos {
         let label = "popover_lifted";
         let center = NSNotificationCenter::defaultCenter();
         window.set_full_screen(false);
+        window.set_key(true);
         app_view.load(Root::of::<TransformedPopoverInput>().into());
 
         // Wait for the popover to open its own `NshPopupPanel` and lift the
@@ -545,8 +685,7 @@ mod macos {
         );
         // Override `isKeyWindow` on `NshPopupPanel` in this off-activation test
         // binary so AppKit creates the panel's real `NSTextInsertionIndicator`
-        // (matching `FullScreenTestWindow::is_key_window`) without activating
-        // the test process or stealing focus from the user's desktop.
+        // without activating the test process or stealing desktop focus.
         unsafe extern "C" fn always_key(_this: *mut AnyObject, _cmd: Sel) -> Bool {
             Bool::YES
         }
@@ -582,8 +721,7 @@ mod macos {
 
         // 2. Owner enters full screen while popover panel holds focus:
         // `sync_window(&owner)` reaches `PopupPanel` via `popup::focus_window`
-        // and clears `base_animation_*` even though the panel itself never has
-        // `NSWindowStyleMask::FullScreen`.
+        // and replaces `base_animation_*` with timer blinking.
         window.set_full_screen(true);
         // SAFETY: immutable AppKit notification name.
         unsafe {
@@ -592,16 +730,11 @@ mod macos {
                 Some(&**window),
             );
         }
-        pump(0.15);
-        assert!(
-            !has_blink_animation(&indicator),
-            "{label}: entering full screen on owner must clear popup blink animation, got {:?}",
-            animation_keys(&indicator)
-        );
-        assert!(!indicator.isHidden());
-        assert_eq!(indicator_sublayer_opacity(&indicator), Some(1.0));
+        pump(0.05);
+        verify_timer_blink_cycle(label, &indicator);
 
-        // 3. Typing + IME inside the full-screen popover panel stay suppressed.
+        // 3. Typing + IME inside the full-screen popover panel keep timer
+        // blinking without re-attaching `base_animation_*`.
         let typed = NSString::from_str("z");
         // SAFETY: public `NSTextInputClient` method on `NSTextView`.
         unsafe {
@@ -613,7 +746,7 @@ mod macos {
             "{label}: typing in full-screen popover must not re-attach blink animation, got {:?}",
             animation_keys(&indicator)
         );
-        assert_eq!(indicator_sublayer_opacity(&indicator), Some(1.0));
+        verify_timer_blink_cycle(&format!("{label}: post-typing"), &indicator);
         verify_ime_lifecycle(label, &editor, &indicator);
 
         // 4. Owner exits full screen: native blinking resumes in the popup panel.
@@ -627,7 +760,10 @@ mod macos {
         }
         until(
             &format!("{label}: exiting full screen on owner restores popup blink animation"),
-            || has_blink_animation(&indicator),
+            || {
+                display_mode(&indicator) == DISPLAY_MODE_AUTOMATIC
+                    && has_blink_animation(&indicator)
+            },
         );
     }
 
@@ -640,6 +776,11 @@ mod macos {
         let mtm = MainThreadMarker::new().expect("the main thread");
         let app = NSApplication::sharedApplication(mtm);
         app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+
+        // Shorten blink cadence in memory for fast deterministic test cycles
+        // (180 ms on / 140 ms off) while exercising the real `NSUserDefaults`
+        // cadence reader.
+        set_test_blink_defaults(180.0, 140.0);
 
         // Keep the test window invisible on screen (alpha 0, Accessory policy,
         // never activated) so `window.screen()` is valid for `<Popover>` panels
@@ -684,12 +825,16 @@ mod macos {
         let secure_tf = find_text_field(&secure).expect("NshSecureTextField");
         verify_input_lifecycle("secure", &window, &secure, &secure_tf, indicator_cls, false);
 
+        // Live toggle of the non-blinking cursor preference in full screen.
+        verify_non_blinking_preference(&window, &multiline, &multiline_tv, indicator_cls);
+
         // Transformed `<Popover>` input inside an `NshPopupPanel` / `NshPopupHost`.
         verify_transformed_popover_input(mtm, &window, &app_view, indicator_cls);
 
-        // Same-window embedded `AppView` + sibling non-NSH host `NSTextView` in
-        // a full-screen window: the host view must remain untouched through both
-        // hook invocation and `NSWindowDidEnterFullScreenNotification`.
+        // Same-window embedded `AppView` + sibling non-NSH host `NSTextView`
+        // and `NSTextField` (sharing the window's field editor after an NSH
+        // input blurs) in a full-screen window: host views must keep native
+        // AppKit blinking completely untouched.
         let host_window = FullScreenTestWindow::new(mtm, frame, true);
         host_window.setAlphaValue(0.0);
         let host_container = NSView::initWithFrame(
@@ -708,14 +853,53 @@ mod macos {
             NSPoint::new(0.0, 0.0),
             NSSize::new(200.0, 120.0),
         ));
+        embedded.load(Root::of::<AllInputs>().into());
         let host_tv = NSTextView::initWithFrame(
             NSTextView::alloc(mtm),
             NSRect::new(NSPoint::new(200.0, 0.0), NSSize::new(200.0, 120.0)),
         );
         host_tv.setString(&NSString::from_str("host"));
+        let host_tf = NSTextField::initWithFrame(
+            NSTextField::alloc(mtm),
+            NSRect::new(NSPoint::new(200.0, 130.0), NSSize::new(180.0, 28.0)),
+        );
+        host_tf.setStringValue(&NSString::from_str("host field"));
         host_container.addSubview(&embedded_root);
         host_container.addSubview(&host_tv);
+        host_container.addSubview(&host_tf);
         host_window.setContentView(Some(&host_container));
+
+        until("embedded single input mounted", || {
+            find_by_id(&embedded_root, "single").is_some()
+        });
+        let emb_single = find_by_id(&embedded_root, "single").expect("embedded single");
+        let emb_tf = find_text_field(&emb_single).expect("embedded NshTextField");
+        let (_, emb_ind) = focus_and_wait_for_real_indicator(
+            "embedded_single",
+            &host_window,
+            &emb_single,
+            &emb_tf,
+            indicator_cls,
+        );
+        verify_timer_blink_cycle("embedded_single", &emb_ind);
+
+        // Move focus from the embedded NSH `NSTextField` to the sibling host
+        // `NSTextField` (reusing the window's shared field editor): host field
+        // must keep native AppKit `base_animation_*` untouched.
+        let (_, host_tf_ind) = focus_and_wait_for_real_indicator(
+            "host_field",
+            &host_window,
+            &host_tf,
+            &host_tf,
+            indicator_cls,
+        );
+        until(
+            "same-window sibling host NSTextField keeps native blink animation in full screen",
+            || {
+                display_mode(&host_tf_ind) == DISPLAY_MODE_AUTOMATIC
+                    && has_blink_animation(&host_tf_ind)
+            },
+        );
 
         let (_, host_indicator) = focus_and_wait_for_real_indicator(
             "host_sibling",
@@ -732,8 +916,11 @@ mod macos {
             );
         }
         until(
-            "same-window sibling host view keeps native blink animation in full screen",
-            || has_blink_animation(&host_indicator),
+            "same-window sibling host NSTextView keeps native blink animation in full screen",
+            || {
+                display_mode(&host_indicator) == DISPLAY_MODE_AUTOMATIC
+                    && has_blink_animation(&host_indicator)
+            },
         );
 
         embedded.stop();
