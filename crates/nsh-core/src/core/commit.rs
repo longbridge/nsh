@@ -356,9 +356,16 @@ impl<M: TextEngine> Core<M> {
             self.needs_layout = false;
             self.cull_epoch += 1;
             let settling = std::mem::take(&mut self.resize_settling);
-            if (settling || self.measure_cache.resizing.is_some()) && commit_anchors.is_empty() {
-                *commit_anchors = self.resize_anchors();
+            if commit_anchors.is_empty() {
+                if settling || self.measure_cache.resizing.is_some() {
+                    *commit_anchors = self.resize_anchors();
+                } else {
+                    for &root in &self.resized_roots {
+                        self.resize_anchors_in(root, commit_anchors);
+                    }
+                }
             }
+            self.resized_roots.clear();
             if self.measure_cache.resizing.is_some() {
                 self.mark_near_screen();
             }

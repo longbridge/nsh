@@ -2830,6 +2830,30 @@ fn a_resize_does_not_anchor_virtual_spacers_or_offscreen_rows() {
 }
 
 #[test]
+fn sizing_a_modal_does_not_scroll_the_page_behind_it() {
+    use StyleValue::Number;
+    let mut c = core();
+    add(
+        &mut c,
+        2,
+        Tag::Scroll,
+        ROOT_ID,
+        &[("height", Number(100.0))],
+    );
+    apply(&mut c, child_view(4, 2, 20.0, &[]));
+    apply(&mut c, child_view(5, 2, 300.0, &[]));
+    c.commit().unwrap();
+    c.set_scroll_offset(2, point(px(0.0), px(100.0)), 0);
+
+    add(&mut c, 3, Tag::Modal, ROOT_ID, &[]);
+    for (width, height) in [(100.0, 60.0), (140.0, 20.0)] {
+        c.apply(style_op(4, &[("height", Number(height))])).unwrap();
+        c.set_root_size(3, size_pt(width, 100.0), Default::default());
+        assert_eq!(scrolled_from(&c.commit().unwrap(), 100.0), 100.0);
+    }
+}
+
+#[test]
 fn a_scroll_view_keeps_its_place_when_the_modal_resizes() {
     use StyleValue::{Number, Str};
     let mut c = core();

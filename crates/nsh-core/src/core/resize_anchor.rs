@@ -26,26 +26,41 @@ impl<M: TextEngine> Core<M> {
     pub(super) fn resize_anchors(&self) -> Vec<ResizeAnchor> {
         self.nodes
             .iter()
-            .filter_map(|(view, node)| {
-                let scroll = node.scroll.as_deref()?;
-                let offset = scroll.offset.1;
-                let plain = node.kind == Kind::Scroll
-                    && !scroll.horizontal
-                    && node.list.is_none()
-                    && scroll.dependents.is_empty();
-                if !plain || offset <= 0.0 {
-                    return None;
-                }
-                let view = view as Key;
-                let (anchor, at) = self.first_shown(view, offset)?;
-                Some(ResizeAnchor {
-                    view,
-                    anchor,
-                    at,
-                    applied_by: 0.0,
-                })
-            })
+            .filter_map(|(view, node)| self.resize_anchor(view as Key, node))
             .collect()
+    }
+
+    /// A dialog or window inside this one reports its own size.
+    pub(super) fn resize_anchors_in(&self, root: Key, anchors: &mut Vec<ResizeAnchor>) {
+        for &child in &self.nodes[root as usize].children {
+            let node = &self.nodes[child as usize];
+            if node.shows_apart() {
+                continue;
+            }
+            if let Some(anchor) = self.resize_anchor(child, node) {
+                anchors.push(anchor);
+            }
+            self.resize_anchors_in(child, anchors);
+        }
+    }
+
+    fn resize_anchor(&self, view: Key, node: &Node) -> Option<ResizeAnchor> {
+        let scroll = node.scroll.as_deref()?;
+        let offset = scroll.offset.1;
+        let plain = node.kind == Kind::Scroll
+            && !scroll.horizontal
+            && node.list.is_none()
+            && scroll.dependents.is_empty();
+        if !plain || offset <= 0.0 {
+            return None;
+        }
+        let (anchor, at) = self.first_shown(view, offset)?;
+        Some(ResizeAnchor {
+            view,
+            anchor,
+            at,
+            applied_by: 0.0,
+        })
     }
 
     /// The first view shown at `offset` in scroll view `view` and where it
