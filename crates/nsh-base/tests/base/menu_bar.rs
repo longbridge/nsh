@@ -185,3 +185,54 @@ fn a_disabled_nested_submenu_renders_disabled_and_does_not_open() {
     app.wait_for("Export 1").unwrap();
     app.wait_for("Recent 0").unwrap();
 }
+
+/// File, a disabled Format menu and View, drawn by a `MenuBar`; an item of
+/// File enables Format.
+#[component]
+fn DisabledMenuBar() -> impl IntoElement {
+    let format = signal(false);
+    effect(move || {
+        set_application_menu(vec![
+            MenuItem::submenu(
+                "File",
+                [MenuItem::new("Allow format").on_select(move || format.set(true))],
+            ),
+            MenuItem::submenu("Format", [MenuItem::new("Bold")]).disabled(!format.get()),
+            MenuItem::submenu("View", [MenuItem::new("Sidebar")]),
+        ]);
+    });
+    view().child(menu_bar().title_class("px-2"))
+}
+
+#[test]
+fn a_disabled_menu_of_the_bar_does_not_open_until_it_is_enabled() {
+    let mut app = start_with(nsh_testing::windowed_root::<DisabledMenuBar>(), Os::Linux);
+    app.wait_for("Format").unwrap();
+    assert!(!app.screen().enabled("Format").unwrap());
+    assert!(app.press("Format").is_err());
+    assert!(!app.shows("Bold"));
+
+    // The keyboard passes it over: Right goes from File to Edit, then View.
+    app.press_key("tab").unwrap();
+    app.press_key("right").unwrap();
+    app.press_key("right").unwrap();
+    app.press_key("enter").unwrap();
+    app.wait_for("Sidebar").unwrap();
+    assert!(!app.shows("Bold"));
+    app.press_key("escape").unwrap();
+    app.wait(Duration::from_millis(250)).unwrap();
+
+    // With a menu open, the pointer over its title leaves that menu open.
+    app.press("File").unwrap();
+    app.wait_for("Allow format").unwrap();
+    app.hover("Format").unwrap();
+    app.wait(Duration::from_millis(250)).unwrap();
+    assert!(app.shows("Allow format"));
+    assert!(!app.shows("Bold"));
+
+    app.press("Allow format").unwrap();
+    app.wait(Duration::from_millis(250)).unwrap();
+    assert!(app.screen().enabled("Format").unwrap());
+    app.press("Format").unwrap();
+    app.wait_for("Bold").unwrap();
+}
