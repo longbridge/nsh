@@ -110,10 +110,10 @@ pub(crate) fn make(dir: &Path) -> anyhow::Result<()> {
             about.starts_by_itself.join(", ")
         ));
     }
-    ui::note(format!(
+    ui::note(
         "publish it with the nshm: `prebuilt/` belongs in the package and the repository. Make it \
-         again for every version: apps refuse one of another version"
-    ));
+         again for every version: apps refuse one of another version",
+    );
     Ok(())
 }
 
