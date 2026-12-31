@@ -1120,6 +1120,16 @@ fn context(font_map: &pango::FontMap, rendering: FontRendering, draw: bool) -> p
     context
 }
 
+/// The metrics of the face `font` names. The context's own are the tallest
+/// of all the fonts its language's sample text falls back to, which moves
+/// the baseline of a font without those letters (an icon font).
+fn face_metrics(context: &pango::Context, font: &pango::FontDescription) -> pango::FontMetrics {
+    context.load_font(font).map_or_else(
+        || context.metrics(Some(font), None),
+        |face| face.metrics(None),
+    )
+}
+
 /// The height of a line of `font` and its line gap, as a text is measured.
 /// A widget's own context may round them: GTK 4.14 hints its metrics.
 pub(crate) fn line_height_and_gap(
@@ -1127,7 +1137,7 @@ pub(crate) fn line_height_and_gap(
     font: &pango::FontDescription,
 ) -> (f32, f32) {
     let context = context(font_map, font_rendering(), false);
-    let metrics = context.metrics(Some(font), None);
+    let metrics = face_metrics(&context, font);
     let height = metrics.ascent() + metrics.descent();
     let pixels = |units: i32| units as f32 / pango::SCALE as f32;
     (pixels(height), pixels((metrics.height() - height).max(0)))
@@ -1201,7 +1211,7 @@ impl PangoTextEngine {
         if let Some(&m) = self.line_heights.borrow().get(desc) {
             return m;
         }
-        let metrics = context.metrics(Some(desc), None);
+        let metrics = face_metrics(context, desc);
         let (ascent, descent) = (metrics.ascent(), metrics.descent());
         let m = FontMetrics {
             ascent,
@@ -7067,6 +7077,34 @@ mod fallback_tests {
         let layout = engine.layout(&prepared, engine.measure(&prepared, None));
         let baseline = layout.downcast::<LinuxLayout>().unwrap().lines[0].baseline;
         assert!((baseline - from_pango(m.ascent + m.gap / 2)).abs() < 0.01);
+    }
+
+    /// A font's metrics are its own face's, whatever the desktop's language:
+    /// one without that language's letters (an icon font) is not given the
+    /// box of the font they fall back to, which would move its baseline.
+    #[test]
+    fn metrics_do_not_come_from_the_languages_fallback_font() {
+        for language in ["en", "zh-cn", "ja", "th"] {
+            let engine = PangoTextEngine::new("sans-serif".into());
+            engine
+                .register_font(include_bytes!(
+                    "../../../examples/gallery/fonts/RobotoFlex-Subset.ttf"
+                ))
+                .expect("registered");
+            engine
+                .ltr
+                .set_language(Some(&pango::Language::from_string(language)));
+            let mut desc = pango::FontDescription::from_string("Roboto Flex");
+            desc.set_absolute_size(f64::from(24 * pango::SCALE));
+            let face = engine.ltr.load_font(&desc).expect("registered");
+            let own = face.metrics(None);
+            let m = engine.natural_metrics(&engine.ltr, &desc);
+            assert_eq!(
+                (m.ascent, m.descent),
+                (own.ascent(), own.descent()),
+                "{language}"
+            );
+        }
     }
 
     /// Lines without characters (an empty text's, the one after a final
