@@ -247,7 +247,7 @@ public final class InputCompositionRegression extends Instrumentation {
         InputConnection method = view.onCreateInputConnection(info);
         int caret = method.getTextBeforeCursor(9, 0).length();
         // The system asks for connections it does not use.
-        view.onCreateInputConnection(new EditorInfo());
+        InputConnection unused = view.onCreateInputConnection(new EditorInfo());
 
         // A keyboard that corrects a word, one that makes a full stop of two spaces.
         for (String letter : new String[] {"t", "e", "h"}) method.commitText(letter, 1);
@@ -298,9 +298,25 @@ public final class InputCompositionRegression extends Instrumentation {
         method.commitText("\n", 1);
         method.endBatchEdit();
         method.setComposingText("ni", 1);
+        unused.closeConnection();
         view.cancelCustomComposition();
         method.finishComposingText();
         hears(heard, "(ni)[\u4f60]()(hao)[hao]()~(ni)()");
+
+        // However much it has typed, the keyboard finds the last of it, and the app hears each edit.
+        String much = new String(new char[5000]).replace('\0', 'm');
+        method.commitText(much, 1);
+        method.commitText("ab", 1);
+        method.deleteSurroundingText(1, 0);
+        String found = method.getTextBeforeCursor(9999, 0).toString();
+        check(found.endsWith("mma") && found.length() < 2100, "the keyboard finds " + found.length() + " characters");
+        hears(heard, "[" + much + "][ab]<");
+
+        // The keyboard leaves in the middle of a word.
+        method.setComposingText("ni", 1);
+        method.closeConnection();
+        view.cancelCustomComposition();
+        hears(heard, "(ni)()");
     }
 
     private static void hears(StringBuilder heard, String expected) {

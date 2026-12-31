@@ -177,6 +177,8 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
     private final class CustomTextInputConnection extends BaseInputConnection {
         /** Stands before the text: some keyboards send no Backspace where they find nothing to delete. */
         static final String START = "\n";
+        /** How much of its text a keyboard finds at least: it looks back a few words, and each edit reads all of it. */
+        private static final int KEPT = 1000;
 
         /** The text as the app knows it, without what is being composed. */
         private String heard = "";
@@ -241,6 +243,11 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
 
             TypedChange change = new TypedChange(heard, done);
             heard = done;
+            if (to < 0 && heard.length() > 2 * KEPT) {
+                int old = heard.length() - KEPT;
+                heard = heard.substring(old);
+                text.delete(start, start + old);
+            }
             // A Backspace before all it has typed: the app may have text there.
             int deletes = now.isEmpty() ? Math.max(1, change.deletes) : change.deletes;
             // While the view composes, `KeyDispatch` leaves the keys to the keyboard.
@@ -311,9 +318,12 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
 
         @Override
         public void closeConnection() {
-            // It finishes the composition, which would commit it.
-            restart();
+            CustomTextInputConnection used = typing;
+            if (used == this) restart();
+            // It finishes the composition here, which is no edit of the keyboard's.
+            batches++;
             super.closeConnection();
+            typing = used == this ? null : used;
         }
     }
 
