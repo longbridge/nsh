@@ -21,8 +21,8 @@
 //!   ([`attach`]). A later launch with a URL finds that window, hands it the
 //!   URL in a `WM_COPYDATA` and exits; the running instance fires the app
 //!   root's `reopen` event (the hidden host does not show) and sends the URL,
-//!   so the app opens or focuses the window it wants. A launch without a URL
-//!   opens another window.
+//!   so the window the app opens or focuses for it comes to the front. A
+//!   launch without a URL opens another window.
 //! - Files (nsh.json `fileTypes`): `HKCU\Software\Classes\<app id>.<n>` is a
 //!   ProgID per file type whose `shell\open\command` runs the executable with
 //!   the file, listed under each extension's `OpenWithProgids`, so the app
@@ -36,8 +36,10 @@
 //!   running instance its arguments and working directory
 //!   ([`nsh_core::single_instance::SecondInstance`], JSON in a
 //!   `WM_COPYDATA`) and exits before it opens a window; the running instance
-//!   shows its window as for a URL, reports the launch
-//!   (`EventKind::SecondInstance`) and sends the URLs among the arguments.
+//!   fires the app root's `reopen` event (the hidden host stays hidden, and
+//!   the window the app opens or focuses for it comes to the front), reports
+//!   the launch (`EventKind::SecondInstance`) and sends the URLs among the
+//!   arguments.
 
 use std::{
     cell::RefCell,
@@ -334,15 +336,17 @@ fn relaunched(surface: &Surface, launch: nsh_core::single_instance::SecondInstan
     }
 }
 
-/// A URL or a launch from a later launch: fires the app root's `reopen`
-/// (the host stays hidden; the app opens or focuses the window it wants)
-/// and hands `deliver` the surface.
+/// A URL or a launch from a later launch: lets the window the app opens for it
+/// come to the front ([`crate::notifications::user_called`]), fires the app
+/// root's `reopen` (the host stays hidden; the app opens or focuses the window
+/// it wants) and hands `deliver` the surface.
 fn received(_window: HWND, deliver: impl FnOnce(&Surface)) {
     let surface = SURFACE.with(|s| s.borrow().as_ref().and_then(Weak::upgrade));
     // The host is not a user window: the app root's `reopen` listeners
     // decide which window to open or focus.
     match surface {
         Some(surface) => {
+            crate::notifications::user_called();
             surface.control(|control| {
                 control.dispatch_event(
                     ROOT_ID,
@@ -898,5 +902,295 @@ mod tests {
     fn names_are_sanitized() {
         assert_eq!(sanitize("com.example.app"), "com.example.app");
         assert_eq!(sanitize("a\\b c"), "a_b_c");
+    }
+
+    struct AttachedHost {
+        view: Rc<crate::app::AppView>,
+    }
+
+    impl AttachedHost {
+        fn new(id: &str) -> Self {
+            let view = crate::app::AppView::new(
+                None,
+                crate::AppOptions {
+                    skip_taskbar: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            PROPERTY.with(|p| *p.borrow_mut() = Some(property(id)));
+            attach(view.surface());
+            Self { view }
+        }
+
+        fn hwnd(&self) -> HWND {
+            self.view.hwnd()
+        }
+
+        fn surface(&self) -> &Rc<Surface> {
+            self.view.surface()
+        }
+    }
+
+    impl Drop for AttachedHost {
+        fn drop(&mut self) {
+            crate::app_window::close_all(self.view.surface());
+            // SAFETY: destroys the test's own window, whose `WM_NCDESTROY`
+            // removes the subclass installed by `attach`.
+            let _ =
+                unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(self.view.hwnd()) };
+            PROPERTY.with(|p| *p.borrow_mut() = None);
+            SURFACE.with(|s| *s.borrow_mut() = None);
+            SCHEMES.with(|s| s.borrow_mut().clear());
+            FILE_TYPES.with(|t| t.borrow_mut().clear());
+            LAUNCH.with(|l| l.borrow_mut().clear());
+            let _ = crate::notifications::take_front(std::time::Instant::now());
+        }
+    }
+
+    fn send_copy_data(hwnd: HWND, copy: Option<&COPYDATASTRUCT>) -> LRESULT {
+        let lparam = copy.map_or(LPARAM(0), |c| LPARAM(c as *const COPYDATASTRUCT as isize));
+        // SAFETY: synchronous `WM_COPYDATA` to the test's own subclassed
+        // window; `copy` outlives the call.
+        unsafe {
+            windows::Win32::UI::WindowsAndMessaging::SendMessageW(
+                hwnd,
+                WM_COPYDATA,
+                Some(WPARAM(0)),
+                Some(lparam),
+            )
+        }
+    }
+
+    fn instance_payload(args: Vec<String>) -> Vec<u8> {
+        nsh_core::single_instance::SecondInstance::new(args, "")
+            .to_json()
+            .to_string()
+            .into_bytes()
+    }
+
+    fn link_payload(url: &str) -> Vec<u8> {
+        url.encode_utf16().flat_map(u16::to_ne_bytes).collect()
+    }
+
+    fn has_visible_style(hwnd: HWND) -> bool {
+        use windows::Win32::UI::WindowsAndMessaging::{GWL_STYLE, GetWindowLongPtrW, WS_VISIBLE};
+        // SAFETY: plain style query on the live test window.
+        unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & WS_VISIBLE.0 != 0 }
+    }
+
+    /// Another process has the keyboard when a second launch or URL is
+    /// forwarded: the window the app opens for it takes the front, once and
+    /// only soon after; invalid `WM_COPYDATA` messages grant nothing.
+    #[test]
+    fn a_forwarded_launch_brings_the_next_window_to_the_front_once() {
+        use std::time::Instant;
+
+        use crate::notifications::{CALLED_LIFETIME, take_front};
+
+        std::thread::spawn(|| {
+            let host = AttachedHost::new("com.example.nsh.forwarded.token");
+            let hwnd = host.hwnd();
+
+            assert!(!take_front(Instant::now()));
+
+            // Null `COPYDATASTRUCT`, unknown tag, null buffer and invalid
+            // `COPY_INSTANCE` payloads must not grant the foreground token.
+            assert_eq!(send_copy_data(hwnd, None), LRESULT(0));
+            assert!(!take_front(Instant::now()));
+
+            let payload = instance_payload(vec!["--open".into()]);
+            let unknown = COPYDATASTRUCT {
+                dwData: 0x1234_5678,
+                cbData: payload.len() as u32,
+                lpData: payload.as_ptr() as *mut _,
+            };
+            assert_eq!(send_copy_data(hwnd, Some(&unknown)), LRESULT(0));
+            assert!(!take_front(Instant::now()));
+
+            for kind in [COPY_LINK, COPY_INSTANCE] {
+                let empty = COPYDATASTRUCT {
+                    dwData: kind,
+                    cbData: 0,
+                    lpData: std::ptr::null_mut(),
+                };
+                assert_eq!(send_copy_data(hwnd, Some(&empty)), LRESULT(0));
+                assert!(!take_front(Instant::now()));
+            }
+
+            for bad in [b"".as_slice(), b"not json".as_slice()] {
+                let invalid = COPYDATASTRUCT {
+                    dwData: COPY_INSTANCE,
+                    cbData: bad.len() as u32,
+                    lpData: bad.as_ptr() as *mut _,
+                };
+                assert_eq!(send_copy_data(hwnd, Some(&invalid)), LRESULT(0));
+                assert!(!take_front(Instant::now()));
+            }
+
+            // A valid forwarded URL grants the token once.
+            let link = link_payload("myapp://open?x=1");
+            let copy = COPYDATASTRUCT {
+                dwData: COPY_LINK,
+                cbData: link.len() as u32,
+                lpData: link.as_ptr() as *mut _,
+            };
+            assert_eq!(send_copy_data(hwnd, Some(&copy)), LRESULT(1));
+            assert!(take_front(Instant::now()));
+            assert!(!take_front(Instant::now()));
+
+            // A valid forwarded single-instance launch grants the token once.
+            let copy = COPYDATASTRUCT {
+                dwData: COPY_INSTANCE,
+                cbData: payload.len() as u32,
+                lpData: payload.as_ptr() as *mut _,
+            };
+            assert_eq!(send_copy_data(hwnd, Some(&copy)), LRESULT(1));
+            assert!(take_front(Instant::now()));
+            assert!(!take_front(Instant::now()));
+
+            // The token expires if no window opens for the forwarded launch.
+            assert_eq!(send_copy_data(hwnd, Some(&copy)), LRESULT(1));
+            assert!(!take_front(Instant::now() + CALLED_LIFETIME * 2));
+            assert!(!take_front(Instant::now()));
+
+            // Without a live surface, `received` grants no token.
+            SURFACE.with(|s| *s.borrow_mut() = None);
+            received(hwnd, |_| unreachable!("no surface"));
+            assert!(!take_front(Instant::now()));
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// A window opened or re-shown in response to a forwarded launch consumes
+    /// the foreground token in normal mode.
+    #[test]
+    fn a_window_opened_or_reshown_after_a_forwarded_launch_consumes_the_front_token() {
+        use std::time::Instant;
+
+        use nsh_core::desktop::{DesktopCommand, WindowRequest};
+        use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
+
+        use crate::notifications::take_front;
+
+        std::thread::spawn(|| {
+            let host = AttachedHost::new("com.example.nsh.forwarded.show");
+            let surface = host.surface();
+
+            // 1. Opening a new AppWindow after a forwarded launch consumes the
+            // foreground token on `first_show`.
+            let payload = instance_payload(vec![]);
+            let copy = COPYDATASTRUCT {
+                dwData: COPY_INSTANCE,
+                cbData: payload.len() as u32,
+                lpData: payload.as_ptr() as *mut _,
+            };
+            assert_eq!(send_copy_data(host.hwnd(), Some(&copy)), LRESULT(1));
+
+            let hwnd = crate::app_window::tests::open_test_window(surface, 7, None);
+            // SAFETY: delivers the test window's own first-show message.
+            unsafe { SendMessageW(hwnd, crate::window::WM_NSH_SHOW, None, None) };
+            assert!(has_visible_style(hwnd));
+            assert!(
+                !take_front(Instant::now()),
+                "opening an AppWindow must consume the foreground token"
+            );
+
+            // 2. Re-showing a hidden AppWindow after another forwarded launch
+            // also consumes the foreground token.
+            crate::app_window::command(
+                surface,
+                7,
+                None,
+                &DesktopCommand::Request(WindowRequest::Hide),
+            );
+            assert!(!has_visible_style(hwnd));
+
+            let link = link_payload("myapp://reopen");
+            let copy = COPYDATASTRUCT {
+                dwData: COPY_LINK,
+                cbData: link.len() as u32,
+                lpData: link.as_ptr() as *mut _,
+            };
+            assert_eq!(send_copy_data(host.hwnd(), Some(&copy)), LRESULT(1));
+
+            crate::app_window::command(
+                surface,
+                7,
+                None,
+                &DesktopCommand::Request(WindowRequest::Show),
+            );
+            assert!(has_visible_style(hwnd));
+            assert!(
+                !take_front(Instant::now()),
+                "re-showing a hidden AppWindow must consume the foreground token"
+            );
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// Under background mode (`--background` / `--headless`), a forwarded
+    /// launch must still keep opened or re-shown windows from stealing the
+    /// system foreground.
+    #[test]
+    fn a_forwarded_launch_in_background_mode_keeps_windows_in_the_background() {
+        use nsh_core::desktop::{DesktopCommand, WindowRequest};
+        use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, SendMessageW};
+
+        // Run on a dedicated thread so `run_in_background()` isolates
+        // thread-local focus state from other unit tests.
+        std::thread::spawn(|| {
+            crate::window::run_in_background();
+            let host = AttachedHost::new("com.example.nsh.forwarded.background");
+            let surface = host.surface();
+
+            let payload = instance_payload(vec![]);
+            let copy = COPYDATASTRUCT {
+                dwData: COPY_INSTANCE,
+                cbData: payload.len() as u32,
+                lpData: payload.as_ptr() as *mut _,
+            };
+            assert_eq!(send_copy_data(host.hwnd(), Some(&copy)), LRESULT(1));
+
+            let hwnd = crate::app_window::tests::open_test_window(surface, 7, None);
+            // SAFETY: delivers the test window's own first-show message.
+            unsafe { SendMessageW(hwnd, crate::window::WM_NSH_SHOW, None, None) };
+            assert!(has_visible_style(hwnd));
+            assert_eq!(crate::window::background_key(), Some(hwnd));
+            // SAFETY: plain query.
+            assert_ne!(
+                unsafe { GetForegroundWindow() },
+                hwnd,
+                "opening a window on a forwarded launch in background mode must not steal focus"
+            );
+
+            crate::app_window::command(
+                surface,
+                7,
+                None,
+                &DesktopCommand::Request(WindowRequest::Hide),
+            );
+            assert!(!has_visible_style(hwnd));
+            assert_eq!(send_copy_data(host.hwnd(), Some(&copy)), LRESULT(1));
+
+            crate::app_window::command(
+                surface,
+                7,
+                None,
+                &DesktopCommand::Request(WindowRequest::Show),
+            );
+            assert!(has_visible_style(hwnd));
+            assert_eq!(crate::window::background_key(), Some(hwnd));
+            // SAFETY: plain query.
+            assert_ne!(
+                unsafe { GetForegroundWindow() },
+                hwnd,
+                "re-showing a window on a forwarded launch in background mode must not steal focus"
+            );
+        })
+        .join()
+        .unwrap();
     }
 }
