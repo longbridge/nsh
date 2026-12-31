@@ -2,7 +2,7 @@
 use std::time::{Duration, Instant};
 
 use nsh_core::{ApproxTextEngine, MountItem, Size, platform::Os};
-use nsh_engine::{Bundle, Engine, EngineConfig, Environment};
+use nsh_engine::{Engine, EngineConfig, Environment};
 
 use crate::ChannelSink;
 
@@ -56,7 +56,7 @@ mount(() => <Text>{status()}</Text>);
     .unwrap();
     let bundled = nsh_bundler::bundle_hot(&entry, &[]).unwrap();
     let (code, _) = bundled.script();
-    let bundle = Bundle::source(code)
+    let bundle = crate::vm::script(&entry, code)
         .with_app_id(Some("com.example.system"))
         .with_capabilities_json(Some(r#"{"fs":{"read":["${dataDir}"]}}"#))
         .unwrap();
@@ -144,7 +144,7 @@ Promise.all([
 mount(() => <Text>{status()}</Text>);"#,
     )
     .unwrap();
-    let bundled = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+    let bundled = crate::vm::bundle(&nsh_bundler::BundleOptions {
         entry,
         minify: false,
         split: false,
@@ -155,7 +155,7 @@ mount(() => <Text>{status()}</Text>);"#,
     let mut paths = nsh_core::access::TrustedPaths::default();
     paths.plugin_dir = Some(plugin);
     paths.home_dir = Some(home);
-    let bundle = Bundle::source(bundled.code)
+    let bundle = crate::vm::source(bundled.code)
         .with_app_id(Some("com.example.anchors"))
         .with_system_paths(paths)
         .with_capabilities_json(Some(r#"{"fs":{"read":["${pluginDir}","${homeDir}"]}}"#))
@@ -218,7 +218,7 @@ mount(() => <Text>{status()}</Text>);"#,
 
 #[test]
 fn process_exit_requests_the_platform_to_close_the_app() {
-    let bundle = Bundle::source("import process from 'process'; process.exit(7);".to_owned())
+    let bundle = crate::vm::source("import process from 'process'; process.exit(7);".to_owned())
         .with_capabilities_json(Some(r#"{"process":{"exit":true}}"#))
         .unwrap();
     let (tx, rx) = crossbeam_channel::unbounded();

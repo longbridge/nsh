@@ -37,6 +37,12 @@ const CURSORS = [
   "s-resize",
   "w-resize",
   "vertical-text",
+  "context-menu",
+  "alias",
+  "copy",
+  "cell",
+  "all-scroll",
+  "no-drop",
 ] as const;
 
 function App() {

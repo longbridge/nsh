@@ -97,6 +97,9 @@ impl RustApp {
         let js = self.has_js_members();
         let mut members = vec!["hack", "describe"];
         if js {
+            if self.nsh.has_nshs() {
+                members.push("compile-nshs");
+            }
             members.extend(JS_MEMBERS);
         }
         // A Rust app's runners too (`nsh.json` "root"), only then: they
@@ -217,10 +220,14 @@ incremental = false
 
     /// Writes the members of [`JS_MEMBERS`].
     fn write_js_members(&self, ws: &Path) -> anyhow::Result<()> {
+        let has_nshs = self.nsh.has_nshs();
         let src = |c: &str| self.nsh.dep(c, "");
         let app = self.dependencies();
         let sets = self.sets();
         self.write_test(ws)?;
+        if has_nshs {
+            self.write_nshs_compiler(ws)?;
+        }
         for (dir, lib, what) in [
             ("ios-host", "nsh-ios-host", "development host"),
             ("ios-app", "nsh-ios-app", "release runner"),
@@ -255,13 +262,20 @@ incremental = false
             .map(|f| format!("{f:?}"))
             .collect::<Vec<_>>()
             .join(", ");
+        // (`nsh package --nshs`; the development library runs apps on either
+        // VM.)
+        let (nshs, dev) = if has_nshs {
+            ("nshs = [\"nsh-platform-android/nshs\"]\n", ", \"nshs\"")
+        } else {
+            ("", "")
+        };
         let off = ", default-features = false";
         write(
             &ws.join("android/Cargo.toml"),
             &format!(
                 "[package]\nname = {:?}\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n\n\
                  [lib]\nname = {:?}\npath = \"lib.rs\"\ncrate-type = [\"cdylib\"]\n\n\
-                 [features]\ndefault = [{default}]\ndev = [\"nsh-platform-android/dev\"]\n{forward}\n\
+                 [features]\ndefault = [{default}]\ndev = [\"nsh-platform-android/dev\"{dev}]\n{forward}{nshs}\n\
                  [dependencies]\nnsh-core = {}\nnsh-platform-android = {}\nnsh-base = {}\n{app}\n",
                 self.bin("android"),
                 self.android_lib(false),
@@ -438,11 +452,49 @@ incremental = false
         )
     }
 
+    /// Writes the crate `<ws>/compile-nshs`: the program that compiles the
+    /// app with nshs for a package (`nsh package --nshs`,
+    /// [`RustApp::nshs_package`]), which needs the sets of its crates as
+    /// they are, not as data.
+    pub(super) fn write_nshs_compiler(&self, ws: &Path) -> anyhow::Result<()> {
+        write(
+            &ws.join("compile-nshs/Cargo.toml"),
+            &format!(
+                "[package]\nname = {:?}\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n\n\
+                 [[bin]]\nname = {:?}\npath = \"main.rs\"\n\n[dependencies]\n\
+                 nsh-core = {}\nnsh-nshs = {}\nnsh-base = {}\n{}\n",
+                self.bin("compile-nshs"),
+                self.bin("compile-nshs"),
+                self.nsh.dep("nsh-core", ""),
+                self.nsh.dep("nsh-nshs", ""),
+                // Every part, as a runner on nshs has.
+                self.nsh.dep(
+                    "nsh-base",
+                    ", features = [\"editor\", \"emoji-picker\", \"highlight\", \"math\", \"plot\", \"rich-editor\", \"term\"]"
+                ),
+                self.dependencies(),
+            ),
+        )?;
+        write(
+            &ws.join("compile-nshs/main.rs"),
+            &format!(
+                "//! Compiles the app with nshs for `nsh package --nshs`.\n\n\
+                 fn main() -> std::process::ExitCode {{\n    nsh_nshs::package_main(&{})\n}}\n{}",
+                self.sets(),
+                self.app_sets("")
+            ),
+        )
+    }
+
     /// Writes the crate `<ws>/test`: the app's headless runner (`nsh test`,
     /// `nsh_testing::runner`) with `nsh/base` and the app's sets, and a
     /// Rust app's root. It bundles nothing (`nsh-testing` with `js`, without
     /// `bundle`): `nsh` builds the entries it asks for.
     pub(super) fn write_test(&self, ws: &Path) -> anyhow::Result<()> {
+        let vms = match self.nsh.has_nshs() {
+            true => ", features = [\"js\", \"nshs\"]",
+            false => ", features = [\"js\"]",
+        };
         write(
             &ws.join("test/Cargo.toml"),
             &format!(
@@ -452,7 +504,7 @@ incremental = false
                 self.bin("test"),
                 self.bin("test"),
                 self.nsh.dep("nsh-core", ""),
-                self.nsh.dep("nsh-testing", ", features = [\"js\"]"),
+                self.nsh.dep("nsh-testing", vms),
                 self.nsh.dep("nsh-base", ", features = [\"emoji-picker\"]"),
                 self.dependencies(),
                 self.hack_dependency(),
@@ -1298,8 +1350,11 @@ opt-level = \"s\"
                     .map(|c| c.package()),
             );
         }
-        for package in DEV_OPTIMIZED_CRATES
-            .iter()
+        let nshs: &[&str] = match self.nsh.has_nshs() {
+            true => NSHS_OPTIMIZED_CRATES,
+            false => &[],
+        };
+        for package in (DEV_OPTIMIZED_CRATES.iter().chain(nshs))
             .copied()
             .filter(|package| !changing.contains(package))
         {
@@ -1511,6 +1566,9 @@ opt-level = \"s\"
             let all = runner_features(platform);
             let forward: String = all
                 .iter()
+                .copied()
+                // (`nsh package --nshs`.)
+                .chain(self.nsh.has_nshs().then_some("nshs"))
                 .map(|f| format!("{f} = [\"{lib}/{f}\"]\n"))
                 .collect();
             let default = all
@@ -1530,10 +1588,15 @@ opt-level = \"s\"
             // system library to build): its build turns them on when the
             // app may make one ([`dev_host_web_view`]).
             let lib_dep = if dir == "linux-host" {
-                self.nsh.dep(lib, ", default-features = false")
+                let vms = match self.nsh.has_nshs() {
+                    true => ", default-features = false, features = [\"js\", \"nshs\"]",
+                    false => ", default-features = false, features = [\"js\"]",
+                };
+                self.nsh.dep(lib, vms)
             } else {
                 src(lib)
             };
+            let platform_dep = src(platform);
             let features = if self_describe {
                 "\n[features]\ndefault = [\"nsh-core/declarations\"]\n".to_owned()
             } else {
@@ -1542,7 +1605,7 @@ opt-level = \"s\"
             (
                 lib_dep,
                 self.nsh.dep("nsh-base", HIGHLIGHT),
-                src(platform),
+                platform_dep,
                 features,
             )
         };
@@ -1818,8 +1881,8 @@ opt-level = \"s\"
 
 /// The platform (`#[native_components(<platform>)]`) whose native
 /// components the generated crate `dir` registers: the desktops' standalone
-/// backends and iOS (`windows-host`, `windows-app`, `rust-windows`,
-/// `ios-host`, ...).
+/// backends and iOS (`windows-host`, `windows-app`,
+/// `rust-windows`, `ios-host`, ...).
 pub(super) fn components_platform(dir: &str) -> Option<&'static str> {
     let platform = dir.strip_prefix("rust-").unwrap_or(dir);
     ["windows", "macos", "linux", "ios"]

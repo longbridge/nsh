@@ -37,21 +37,32 @@
 //!   answer input as shown ones do, with `--background`'s effects (`nsh test
 //!   --target windows --headless` passes it).
 //!
+//! - `nsh-windows-host --nshs <App.tsx>` compiles the app from its
+//!   TypeScript sources with nshs and runs it, `nsh.json` beside the entry giving its window, id and
+//!   capabilities, the assets read where they are.
+//!
 //! Without arguments it connects to the dev server on this machine.
 //!
 //! A library so that an app with Rust components of its own (`nsh.json`
 //! `"rust"`) builds the development host with them: its `main` calls
 //! `nsh_platform_windows::set_ui_sets` and then [`main`].
 
+#[cfg(all(windows, not(any(feature = "js", feature = "nshs"))))]
+compile_error!("nsh-windows-host needs feature `js` or `nshs`");
+
 /// Runs the development host (until its window closes).
 #[cfg(windows)]
 pub fn main() -> std::process::ExitCode {
     use std::{env, path::PathBuf};
 
-    use nsh_platform_windows::{AppOptions, AppSource, AssetBase, Bundle, Limits, dev, run_app};
+    use nsh_platform_windows::{AppOptions, AppSource, Limits, dev, run_app};
+    #[cfg(feature = "js")]
+    use nsh_platform_windows::{AssetBase, Bundle};
 
     dev::init_logging();
-    let mut source = None;
+    let mut source: Option<AppSource> = None;
+    #[cfg(feature = "nshs")]
+    let mut entry: Option<PathBuf> = None;
     let mut name = None;
     // As the release runner runs the app: on its own.
     let mut options = AppOptions {
@@ -63,6 +74,9 @@ pub fn main() -> std::process::ExitCode {
         match arg.as_str() {
             "--" => break,
             "--dev-server" => source = args.next().map(AppSource::DevServer),
+            #[cfg(feature = "nshs")]
+            "--nshs" => entry = args.next().map(PathBuf::from),
+            #[cfg(feature = "js")]
             "--bundle" => {
                 let path = PathBuf::from(args.next().unwrap_or_default());
                 // SAFETY: the developer names the file to run on the
@@ -117,11 +131,26 @@ pub fn main() -> std::process::ExitCode {
         }
     }
     let _launch = nsh_engine::dev_launch(args);
+    // nshs: the app from its entry and `nsh.json` (the window's title,
+    // size, the app's id). (`nsh run --nshs` compiles it itself: the host
+    // takes it from the dev server.)
+    #[cfg(feature = "nshs")]
+    if let Some(entry) = entry {
+        match nsh_platform_windows::nshs_app(&entry, &mut options, name.take()) {
+            Ok(app) => source = Some(app),
+            Err(err) => {
+                log::error!("{err}");
+                return std::process::ExitCode::FAILURE;
+            }
+        }
+    }
     let source = source.unwrap_or_else(|| {
         use nsh_dev::protocol::{DEFAULT_PORT, WS_PATH};
         AppSource::DevServer(format!("ws://127.0.0.1:{DEFAULT_PORT}{WS_PATH}"))
     });
-    options.title = name.unwrap_or_else(|| "nsh".to_owned());
+    if let Some(name) = name {
+        options.title = name;
+    }
     run_app(source, options)
 }
 

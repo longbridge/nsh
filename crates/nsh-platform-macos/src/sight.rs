@@ -9,9 +9,10 @@
 //! root per view.
 //!
 //! What a view's visibility depends on (frames, hidden views, windows,
-//! scroll offsets, transforms) changes at a few places, which call [`moved`]; the
-//! display link's frames revisit only when that counter moved, while an
-//! endless animation elsewhere keeps the frames coming.
+//! scroll offsets, clips, transforms) changes at a few places, which call
+//! [`moved`]; batches and the display link's frames revisit only when that
+//! counter moved: neither an endless animation elsewhere nor words that keep
+//! coming in sight look at the rows put off.
 
 use std::cell::Cell;
 
@@ -33,7 +34,9 @@ thread_local! {
 }
 
 /// Something views' visibility depends on changed: a frame, a view hidden
-/// or shown, a view attached or detached, a scroll offset or a transform.
+/// or shown, a view attached or detached, a clip, a scroll offset or a
+/// transform. Where that is told only if something waits in the view
+/// (`NshView::has_waiting`), nothing else can come into sight by it.
 pub(crate) fn moved() {
     MOVES.with(|m| m.set(m.get().wrapping_add(1)));
 }
