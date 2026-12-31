@@ -259,6 +259,10 @@ pub(crate) enum Cursor {
     ContextMenu,
     /// A hand (`cursor: pointer`: links).
     Hand,
+    /// An open hand over something that can be dragged.
+    Grab,
+    /// A closed hand holding it.
+    Grabbing,
     /// The I-beam (text).
     Text,
     /// The I-beam on its side (vertical text).
@@ -289,8 +293,8 @@ pub(crate) enum Cursor {
     Help,
     /// No cursor (`cursor: none`).
     Hidden,
-    /// A cursor of the system's or a page's (an `HCURSOR`): a web view's.
-    #[cfg_attr(not(feature = "webview"), allow(dead_code))]
+    /// A cursor by its handle (an `HCURSOR`): a page's in a web view, or a
+    /// native component's own.
     Native(isize),
 }
 
@@ -1340,15 +1344,13 @@ pub(crate) fn css_cursor(cursor: nsh_core::Cursor) -> Option<Cursor> {
         C::Help => Cursor::Help,
         C::Crosshair => Cursor::Crosshair,
         C::Move | C::AllScroll => Cursor::Move,
-        // Windows has no grab cursors: the hand offers to take, the four
-        // arrows show it is being moved.
-        C::Grab => Cursor::Hand,
-        C::Grabbing => Cursor::Move,
+        C::Grab => Cursor::Grab,
+        C::Grabbing => Cursor::Grabbing,
         C::NotAllowed | C::NoDrop => Cursor::NotAllowed,
         C::ZoomIn => Cursor::ZoomIn,
         C::ZoomOut => Cursor::ZoomOut,
-        // Nor single-arrow or barred resize cursors: each resize cursor
-        // shows its axis's double arrow.
+        // Windows has no single-arrow or barred resize cursors: each
+        // resize cursor shows its axis's double arrow.
         C::ColResize | C::EwResize | C::EResize | C::WResize => Cursor::ResizeEw,
         C::RowResize | C::NsResize | C::NResize | C::SResize => Cursor::ResizeNs,
         C::NwseResize | C::NwResize | C::SeResize => Cursor::ResizeNwse,
@@ -6162,6 +6164,9 @@ mod tests {
         assert_eq!(css_cursor(C::AllScroll), Some(Cursor::Move));
         assert_eq!(css_cursor(C::NoDrop), Some(Cursor::NotAllowed));
         assert_eq!(css_cursor(C::Pointer), Some(Cursor::Hand));
+        assert_eq!(css_cursor(C::Grab), Some(Cursor::Grab));
+        assert_eq!(css_cursor(C::Grabbing), Some(Cursor::Grabbing));
+        assert_eq!(css_cursor(C::Move), Some(Cursor::Move));
         assert_eq!(css_cursor(C::NotAllowed), Some(Cursor::NotAllowed));
         assert_eq!(css_cursor(C::None), Some(Cursor::Hidden));
         assert_eq!(css_cursor(C::NwseResize), Some(Cursor::ResizeNwse));

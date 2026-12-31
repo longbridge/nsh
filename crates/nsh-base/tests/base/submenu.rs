@@ -184,6 +184,31 @@ fn the_keyboard_on_a_submenus_own_trigger_keeps_it_open() {
     );
 }
 
+/// Keys typed ahead of the app: the one after Right goes on from the item
+/// Right moves to, though the submenu was open already.
+#[test]
+fn a_key_typed_after_the_one_that_enters_an_open_submenu_goes_on_in_it() {
+    let mut app = start_paused();
+    app.hover("id:share").unwrap();
+    app.run_for(ms(1000)).unwrap();
+    app.wait_for("Dismiss").unwrap();
+    // `Dismiss`, the second item of `Share`, closes the menu.
+    app.press_keys(&["right", "down"]).unwrap();
+    app.press_key("enter").unwrap();
+    app.run_for(ms(1000)).unwrap();
+    app.wait_for_gone("Dismiss", WAIT).unwrap();
+    shows_log(&mut app, "share open Hover");
+}
+
+/// Each key typed ahead goes on from the one before it, a letter too.
+#[test]
+fn keys_typed_ahead_in_a_menu_the_pointer_opened_act_in_order() {
+    let mut app = start_paused();
+    app.press_keys(&["down", "end", "n"]).unwrap();
+    app.press_key("enter").unwrap();
+    shows_log(&mut app, "chose new");
+}
+
 #[test]
 fn escape_closes_a_desktop_submenu_as_a_cancel() {
     let mut app = start(Os::MacOs, Idiom::Desktop);

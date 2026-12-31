@@ -816,6 +816,52 @@ impl NativeComponent for ImageView {
 }
 ```
 
+Fingers and pens reach `pointer` too, each with its own `id`, so a component tells the contacts of a pinch apart;
+`pointer_type` (`nsh_core::PointerType`: `Mouse`, `Pen`, `Touch`) tells what kind of input made the contact.
+
+A cursor the system has no name for (the pointer a remote screen sends, a brush) is a handle the component makes
+(`CreateIconIndirect`) and sets with `ComponentContext::set_cursor`: it shows wherever the component hits, in place of
+what `cursor` names, at once even under a mouse that does not move, until the component sets another one or `None`.
+The component keeps the handle alive until then, or until it is dropped. Called on the UI thread, `set_cursor` leaves
+the handle it replaces shown nowhere when it returns, so the component may destroy that one right after; its last one
+it destroys in its `Drop`, as nothing shows it by then. From another thread the window takes the new handle on the UI
+thread a moment later and shows the old one until then: the component destroys that one on the UI thread, in `Drop`
+or after it sets another one there. Once the component is replaced or its view goes, a context it kept sets nothing:
+
+```rust
+use nsh_platform_windows::windows::Win32::UI::WindowsAndMessaging::{DestroyCursor, HCURSOR};
+
+impl RemoteScreen {
+    /// The remote side sent a new pointer image (on the UI thread).
+    fn pointer_image(&mut self, cursor: Option<HCURSOR>) {
+        self.context.set_cursor(cursor);
+        // Shown no more now that `set_cursor` returned on the UI thread.
+        if let Some(old) = std::mem::replace(&mut self.cursor, cursor) {
+            // SAFETY: made by this component, no longer set nor shown.
+            unsafe { let _ = DestroyCursor(old); }
+        }
+    }
+}
+
+impl Drop for RemoteScreen {
+    fn drop(&mut self) {
+        if let Some(cursor) = self.cursor.take() {
+            // SAFETY: made by this component; it went before it is dropped.
+            unsafe { let _ = DestroyCursor(cursor); }
+        }
+    }
+}
+```
+
+A component with a window of its own that takes the keyboard (a terminal, a remote screen) gets the keys the window it
+is in never hears. Before it uses a key down, it asks the app's shortcuts (`nsh`'s `keymap`) with
+`ComponentContext::shortcut(vk, repeat)`, on the UI thread: `true` when one took the key, which the component then
+leaves alone. To the bindings' `when` the key is typed into a focused text input. The application menu's shortcuts are
+not among them: they hear the window's own keys.
+
+A composed component places its visual with `Placement::matrix`, a `windows_numerics::Matrix3x2` for
+`SetTransformMatrix` (depend on `windows-numerics = "0.3"` to match the `windows` crate).
+
 ## Registering on Android (Rust)
 
 On Android the component is a `View` made over JNI, registered on the `Components` of

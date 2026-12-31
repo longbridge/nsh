@@ -64,9 +64,9 @@ fn config(bundle: Bundle, limits: nsh_engine::Limits) -> EngineConfig {
 }
 
 /// The errors `code` (JS source) reports, until none came for a while.
-fn reports(code: &str, limits: nsh_engine::Limits) -> Vec<AppError> {
+pub(crate) fn reports(code: &str, limits: nsh_engine::Limits) -> Vec<AppError> {
     let (tx, rx) = mpsc::channel();
-    let bundle = Bundle::source(code.to_owned());
+    let bundle = crate::vm::source(code.to_owned());
     let _engine = Engine::start(
         config(bundle, limits),
         || ApproxTextEngine,
@@ -104,7 +104,7 @@ fn bundle_app(name: &str, minify: bool, source: &str) -> nsh_bundler::Bundle {
     std::fs::create_dir_all(&dir).unwrap();
     let entry = dir.join("App.tsx");
     std::fs::write(&entry, source).unwrap();
-    let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+    let bundle = crate::vm::bundle(&nsh_bundler::BundleOptions {
         entry,
         minify,
         split: false,
@@ -161,7 +161,7 @@ fn uncaught_errors_point_at_app_sources() {
     let bundle = failing_app("errors", false);
     let bytecode = nsh_js::compile_bytecode(&bundle.code, false).unwrap();
     // SAFETY: compiled just now by this runtime.
-    let bundle = unsafe { Bundle::bytecode(bytecode) }
+    let bundle = unsafe { crate::vm::bytecode(bytecode) }
         .with_source_map(bundle.source_map.expect("source map"));
     let error = first_error(bundle);
     assert!(error.contains("Error: boom"), "{error}");
@@ -177,14 +177,21 @@ fn published_bytecode_keeps_positions_for_the_source_map() {
     let bundle = failing_app("published-errors", true);
     let map = bundle.source_map.clone().expect("source map");
     let bytecode = nsh_js::compile_bytecode(&bundle.code, nsh_js::Strip::Source).unwrap();
+    if crate::vm::nshs() {
+        // Its compiled code has the source's positions itself.
+        // SAFETY: as below; the app bundled last runs.
+        let error = first_error(unsafe { crate::vm::bytecode(bytecode) });
+        assert!(error.contains("App.tsx:5:"), "no position: {error}");
+        return;
+    }
 
     // SAFETY: compiled just now by this runtime.
-    let with_map = unsafe { Bundle::bytecode(bytecode.clone()) }.with_source_map(map.clone());
+    let with_map = unsafe { crate::vm::bytecode(bytecode.clone()) }.with_source_map(map.clone());
     let error = first_error(with_map);
     assert!(error.contains("App.tsx:5:"), "not symbolicated: {error}");
 
     // SAFETY: as above.
-    let error = first_error(unsafe { Bundle::bytecode(bytecode) });
+    let error = first_error(unsafe { crate::vm::bytecode(bytecode) });
     assert!(error.contains("bundle.js:1:"), "no position: {error}");
     let mapped = nsh_engine::symbolicate(&map, &error);
     assert!(mapped.contains("App.tsx:5:"), "not symbolicated: {mapped}");
@@ -193,7 +200,7 @@ fn published_bytecode_keeps_positions_for_the_source_map() {
     // Without the line tables there is nothing to map.
     let stripped = nsh_js::compile_bytecode(&bundle.code, nsh_js::Strip::All).unwrap();
     // SAFETY: as above.
-    let error = first_error(unsafe { Bundle::bytecode(stripped) }.with_source_map(map));
+    let error = first_error(unsafe { crate::vm::bytecode(stripped) }.with_source_map(map));
     assert!(error.contains("Error: boom"), "{error}");
     assert!(!error.contains("App.tsx:5:"), "{error}");
 }
@@ -223,12 +230,15 @@ fn non_ascii_text_keeps_minified_positions() {
     let bytecode = nsh_js::compile_bytecode(&bundle.code, nsh_js::Strip::Source).unwrap();
     // SAFETY: compiled just now by this runtime.
     let error =
-        first_error(unsafe { Bundle::bytecode(bytecode.clone()) }.with_source_map(map.clone()));
+        first_error(unsafe { crate::vm::bytecode(bytecode.clone()) }.with_source_map(map.clone()));
     assert!(error.contains("App.tsx:5:"), "wrong position: {error}");
 
+    if crate::vm::nshs() {
+        return; // (Its stacks name the sources: there is no map.)
+    }
     // A stack reported without the map, mapped later (`nsh symbolicate`).
     // SAFETY: as above.
-    let raw = first_error(unsafe { Bundle::bytecode(bytecode) });
+    let raw = first_error(unsafe { crate::vm::bytecode(bytecode) });
     let mapped = nsh_engine::symbolicate(&map, &raw);
     assert!(
         mapped.contains("App.tsx:5:"),
@@ -256,7 +266,7 @@ fn unhandled_rejections_are_logged_at_app_sources() {
          mount(() => <View />);\n",
     );
     let bundle =
-        Bundle::source(bundle.code).with_source_map(bundle.source_map.expect("source map"));
+        crate::vm::source(bundle.code).with_source_map(bundle.source_map.expect("source map"));
     let error = first_error(bundle);
     assert!(error.contains("after the rejection"), "{error}");
     let lines = crate::logs::wait_for("nobody handles this");
@@ -304,8 +314,16 @@ fn a_stopped_vm_is_reported_as_fatal() {
         memory_bytes: 16 << 20,
         ..nsh_engine::Limits::default()
     };
+    // (nshs needs the type of an array filled in a callback.)
+    let ty = if crate::vm::nshs() {
+        ": number[][]"
+    } else {
+        ""
+    };
     let errors = reports(
-        "const kept = []; setTimeout(() => { for (;;) kept.push(new Array(100000).fill(1)); }, 0);",
+        &format!(
+            "const kept{ty} = []; setTimeout(() => {{ for (;;) kept.push(new Array(100000).fill(1)); }}, 0);"
+        ),
         limits,
     );
     let stopped: Vec<_> = errors.iter().filter(|e| e.is_stopped()).collect();
@@ -326,7 +344,7 @@ fn a_ref_naming_a_const_object_says_what_to_write() {
     );
     let bytecode = nsh_js::compile_bytecode(&bundle.code, false).unwrap();
     // SAFETY: compiled just now by this runtime.
-    let bundle = unsafe { Bundle::bytecode(bytecode) }
+    let bundle = unsafe { crate::vm::bytecode(bytecode) }
         .with_source_map(bundle.source_map.expect("source map"));
     let error = first_error(bundle);
     assert!(
@@ -355,12 +373,17 @@ fn an_import_the_runtime_was_built_without_names_it() {
         let core = nsh_base::parts::core as nsh_base::parts::Part;
         let config = EngineConfig {
             ui_sets: vec![nsh_base::registry_of([core])],
-            ..EngineConfig::new(nsh_engine::App::Js(Bundle::source(import.to_owned())))
+            ..EngineConfig::new(nsh_engine::App::Js(crate::vm::source(import.to_owned())))
         };
         let _engine = Engine::start(config, || ApproxTextEngine, sink).unwrap();
         let error = rx
             .recv_timeout(Duration::from_secs(5))
             .expect("error reported");
-        assert!(error.contains(named), "{error}");
+        // (nshs quotes names like this: `Editor`.)
+        let named = match crate::vm::nshs() {
+            true => named.replace('\'', "`"),
+            false => named.to_owned(),
+        };
+        assert!(error.contains(&named), "{error}");
     }
 }

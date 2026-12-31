@@ -2,7 +2,7 @@
 //! user's scheme is turned a quarter turn. Turning theirs, rather than
 //! shipping an image, keeps the color they chose. `copy`, `alias` and
 //! `context-menu` put a badge on the user's arrow. For `zoom-in` and
-//! `zoom-out`, which no scheme has anything like, a magnifier is drawn. The
+//! `zoom-out` a magnifier is drawn, for `grab` and `grabbing` a hand. The
 //! system sizes its own cursors for each display and for the pointer size of
 //! the accessibility settings but shows an app's as it was made, so each is
 //! made at that size. Made on first use, then kept for the thread.
@@ -42,6 +42,10 @@ pub(crate) enum Made {
     ZoomIn,
     /// A magnifier with a minus.
     ZoomOut,
+    /// An open hand.
+    Grab,
+    /// A closed hand.
+    Grabbing,
     /// The arrow with a plus.
     Copy,
     /// The arrow with a shortcut symbol.
@@ -73,7 +77,7 @@ struct Kept {
 
 thread_local! {
     /// By [`Made`].
-    static KEPT: RefCell<[Option<Kept>; 6]> = const { RefCell::new([const { None }; 6]) };
+    static KEPT: RefCell<[Option<Kept>; 8]> = const { RefCell::new([const { None }; 8]) };
 }
 
 /// Shows `made` at `dpi`. False when it could not be made.
@@ -86,7 +90,7 @@ pub(crate) fn set(made: Made, dpi: u32) -> bool {
     let file = match made {
         Made::VerticalText => cursor_file(w!("IBeam"), &mut path),
         Made::Copy | Made::Alias | Made::ContextMenu => cursor_file(w!("Arrow"), &mut path),
-        Made::ZoomIn | Made::ZoomOut => None,
+        Made::ZoomIn | Made::ZoomOut | Made::Grab | Made::Grabbing => None,
     };
     KEPT.with_borrow_mut(|kept| {
         let last = &mut kept[made as usize];
@@ -158,6 +162,8 @@ fn make(made: Made, from: &Source) -> Option<HCURSOR> {
         }
         Made::ZoomIn => create(&magnifier(side as usize, true)),
         Made::ZoomOut => create(&magnifier(side as usize, false)),
+        Made::Grab => create(&hand(side as usize, false)),
+        Made::Grabbing => create(&hand(side as usize, true)),
         Made::Copy => badged(plus),
         Made::Alias => badged(shortcut),
         Made::ContextMenu => badged(menu),
@@ -238,6 +244,70 @@ fn magnifier(side: usize, plus: bool) -> Images {
     const HANDLE: (f32, f32) = (17.0, 21.5);
     const EDGE: f32 = 1.0;
 
+    draw(side, (CENTER, CENTER), |x, y| {
+        let (dx, dy) = ((x - CENTER).abs(), (y - CENTER).abs());
+        let lens = dx.hypot(dy) - RADIUS;
+        // The handle runs down the diagonal: the nearest point of it.
+        let along = ((x + y) / 2.0).clamp(HANDLE.0, HANDLE.1);
+        let handle = (x - along).hypot(y - along) - 1.4;
+        let bar = |along: f32, across: f32| (along - 3.0).max(across - 0.75);
+        let mut sign = bar(dx, dy);
+        if plus {
+            sign = sign.min(bar(dy, dx));
+        }
+        (
+            (lens.abs() - 0.75).min(handle).min(sign),
+            (lens - 0.75).min(handle) - EDGE,
+        )
+    })
+}
+
+/// The fingers fold in over the palm. Both hands point with the same
+/// spot on the palm so the wrist stays put when the hand closes.
+fn hand(side: usize, closed: bool) -> Images {
+    let tips = if closed {
+        [(10.5, 10.5), (14.5, 9.5), (18.5, 10.5), (22.5, 11.5)]
+    } else {
+        [(7.5, 6.5), (13.5, 4.5), (19.5, 5.5), (25.5, 9.0)]
+    };
+    draw(side, (16.5, 17.5), |x, y| {
+        // The distance to a finger with round ends, negative inside.
+        let finger = |a: f32, b: f32, c: f32, d: f32, radius: f32| {
+            let (dx, dy) = (c - a, d - b);
+            let t = (((x - a) * dx + (y - b) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
+            (x - a - t * dx).hypot(y - b - t * dy) - radius
+        };
+        let mut fingers = f32::INFINITY;
+        for (i, (a, b)) in tips.into_iter().enumerate() {
+            let end = if closed { b + 3.0 } else { 15.5 };
+            fingers = fingers.min(finger(a, b, 10.5 + 4.0 * i as f32, end, 2.0));
+        }
+        // Rounded palm and wrist.
+        let dx = ((x - 16.5).abs() - 3.5).max(0.0);
+        let mut palm = dx.hypot(((y - 17.5).abs() - 1.5).max(0.0)) - 4.5;
+        let wrist = dx.hypot(((y - 22.5).abs() - 1.5).max(0.0)) - 1.5;
+        let thumb = if closed {
+            palm = palm.min(finger(8.3, 15.7, 11.2, 20.8, 2.2));
+            finger(8.3, 15.7, 13.8, 14.7, 2.2)
+        } else {
+            finger(5.2, 15.2, 12.5, 21.3, 2.3)
+        };
+        let outline = palm.min(wrist).min(fingers).min(thumb);
+        let mut ink = outline.abs();
+        if closed {
+            // The curled fingers show in front of the palm, the thumb
+            // in front of the fingers, joined to the palm on the left.
+            ink = ink
+                .min(fingers.abs().max(-thumb))
+                .min(thumb.abs().max(9.5 - x));
+        }
+        (ink - 0.7, outline - 1.45)
+    })
+}
+
+/// In the units of a 32-pixel cursor, `shape` gives the signed distances
+/// to the black ink and to the outer edge of the white backing.
+fn draw(side: usize, hot: (f32, f32), shape: impl Fn(f32, f32) -> (f32, f32)) -> Images {
     let scale = side as f32 / 32.0;
     // How much of a pixel a shape covers whose edge is `distance` away.
     let cover = |distance: f32| (0.5 - distance * scale).clamp(0.0, 1.0);
@@ -245,18 +315,9 @@ fn magnifier(side: usize, plus: bool) -> Images {
         .map(|i| {
             let x = ((i % side) as f32 + 0.5) / scale;
             let y = ((i / side) as f32 + 0.5) / scale;
-            let (dx, dy) = ((x - CENTER).abs(), (y - CENTER).abs());
-            let lens = dx.hypot(dy) - RADIUS;
-            // The handle runs down the diagonal: the nearest point of it.
-            let along = ((x + y) / 2.0).clamp(HANDLE.0, HANDLE.1);
-            let handle = (x - along).hypot(y - along) - 1.4;
-            let bar = |along: f32, across: f32| (along - 3.0).max(across - 0.75);
-            let mut sign = bar(dx, dy);
-            if plus {
-                sign = sign.min(bar(dy, dx));
-            }
-            let ink = cover((lens.abs() - 0.75).min(handle).min(sign));
-            let alpha = cover((lens - 0.75).min(handle) - EDGE);
+            let (ink, edge) = shape(x, y);
+            let ink = cover(ink);
+            let alpha = cover(edge);
             let gray = (255.0 * (1.0 - ink)).round() as u32;
             ((255.0 * alpha).round() as u32) << 24 | gray << 16 | gray << 8 | gray
         })
@@ -270,7 +331,7 @@ fn magnifier(side: usize, plus: bool) -> Images {
             .map(|c| if c >> 24 >= 128 { 0 } else { 0x00FF_FFFF })
             .collect(),
         color: Some(color),
-        hot_spot: ((CENTER * scale) as usize, (CENTER * scale) as usize),
+        hot_spot: ((hot.0 * scale) as usize, (hot.1 * scale) as usize),
     }
 }
 
@@ -876,6 +937,39 @@ mod tests {
     }
 
     #[test]
+    fn grab_hands_close_around_the_same_hot_spot() {
+        for side in [32usize, 48, 64, 96, 128] {
+            for closed in [false, true] {
+                let cursor = create(&hand(side, closed)).unwrap();
+                let images = read(cursor).unwrap();
+                assert_eq!((images.width, images.height), (side, side));
+                assert_eq!(images.hot_spot, (side * 33 / 64, side * 35 / 64));
+                for gray in [0u32, 0x80, 0xFF] {
+                    let shown = drawn(cursor, side, gray);
+                    let at = |x: f32, y: f32| {
+                        let at = |v: f32| (v * side as f32 / 32.0) as usize;
+                        shown[at(y) * side + at(x)] & 0xFF
+                    };
+                    assert_eq!(at(1.0, 1.0), gray);
+                    assert!(at(16.5, 17.5) > 0xC0, "inside the palm");
+                    assert!(at(16.5, 25.5) < 0x40, "the wrist");
+                    if closed {
+                        assert_eq!(at(13.5, 4.5), gray, "fingers tucked in");
+                        assert!(at(14.5, 7.5) < 0x40, "top of the fist");
+                        assert!(at(12.5, 15.0) > 0xC0, "thumb over the fingers");
+                    } else {
+                        assert!(at(13.5, 2.5) < 0x40, "middle fingertip");
+                        assert!(at(13.5, 4.5) > 0xC0, "inside the finger");
+                        assert!(at(5.2, 15.2) > 0xC0, "outstretched thumb");
+                    }
+                }
+                // SAFETY: a cursor made here, not on show.
+                unsafe { DestroyCursor(cursor) }.unwrap();
+            }
+        }
+    }
+
+    #[test]
     fn each_cursor_is_kept_beside_the_others() {
         // SAFETY: reads this thread's cursor.
         let shown = |made| {
@@ -886,6 +980,8 @@ mod tests {
             Made::ZoomIn,
             Made::ZoomOut,
             Made::VerticalText,
+            Made::Grab,
+            Made::Grabbing,
             Made::Copy,
             Made::Alias,
             Made::ContextMenu,
@@ -895,7 +991,8 @@ mod tests {
             assert!(!first[..i].contains(cursor));
         }
         assert_eq!(all.map(shown), first);
+        let copy = shown(Made::Copy);
         scheme_changed();
-        assert_ne!(shown(Made::Copy), first[3]);
+        assert_ne!(shown(Made::Copy), copy);
     }
 }

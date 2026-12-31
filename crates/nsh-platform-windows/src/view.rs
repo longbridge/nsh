@@ -265,7 +265,7 @@ pub(crate) struct ViewState {
     /// Text content (text views).
     pub(crate) text: Option<crate::text::DrawnText>,
     /// Image content (image views).
-    pub(crate) image: Option<crate::image::ImageState>,
+    pub(crate) image: Option<Box<crate::image::ImageState>>,
     /// Canvas content.
     pub(crate) canvas: Option<crate::canvas::CanvasState>,
     /// What a shader draws under the content and children

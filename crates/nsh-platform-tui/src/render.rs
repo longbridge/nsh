@@ -101,11 +101,13 @@ pub(crate) struct Hit {
 #[derive(Clone, Copy)]
 pub(crate) struct Geometry {
     pub(crate) id: NodeId,
+    pub(crate) scope: NodeId,
     pub(crate) bounds: CellBounds,
     pub(crate) visible: Rect,
     pub(crate) frame: Bounds<Points>,
     pub(crate) text_frame: Option<Bounds<Points>>,
     pub(crate) scroll_origin: Point<Points>,
+    pub(crate) disabled: bool,
 }
 
 /// How a frame is drawn: the size of a Cell, the app's appearance at the
@@ -166,7 +168,10 @@ pub(crate) fn draw(
         sticky: Vec::new(),
     };
     painter.pane = focus_pane(painter.tree);
-    let root = Layer::default();
+    let root = Layer {
+        scope: ROOT_ID,
+        ..Default::default()
+    };
     painter.view(ROOT_ID, Point::default(), clip, 1.0, page, root, true, None);
     join_lines(painter.buffer, &painter.dividers);
     let mut index = 0;
@@ -182,20 +187,8 @@ pub(crate) fn draw(
                 overlay: true,
                 modal: true,
                 in_modal: true,
-                boxed: false,
-                title: None,
-                viewport: None,
-                disabled: false,
-                pane: false,
-                right_line: None,
-                field_group: false,
-                lined_group: false,
-                handle: false,
-                rule: false,
-                track: false,
-                frame: None,
-                parent: None,
-                in_text: false,
+                scope: modal,
+                ..Default::default()
             };
             let joined = painter.dividers.len();
             painter.view(modal, Point::default(), clip, 1.0, page, layer, true, None);
@@ -207,6 +200,7 @@ pub(crate) fn draw(
     painter.tree.text_cells = std::mem::take(&mut painter.text_cells);
     painter.tree.links = std::mem::take(&mut painter.links);
     painter.tree.spans = std::mem::take(&mut painter.spans);
+    painter.tree.geometry_stale = false;
     if painter.tree.menus.is_open() {
         painter.hits.clear();
         painter
@@ -242,6 +236,8 @@ struct Layer {
     /// Inside a disabled view: drawn faint (dim) whatever the view's own
     /// frame, as its content may stand outside it.
     disabled: bool,
+    /// Focus scope (`ROOT_ID` or the enclosing modal's `NodeId`).
+    scope: NodeId,
     /// Inside the innermost box with a line around the focused view (a
     /// pane): its selected rows are where the keys go, an accent band.
     pane: bool,
@@ -432,7 +428,7 @@ impl Painter<'_> {
         // Any input group, which a line of its own may frame.
         let field_box = input_group(self.tree, id);
         // Such a group whose field has the keys shows it on its band.
-        let group_focused = holds_field && focused_field_in(self.tree, id, 3);
+        let group_focused = !layer.disabled && holds_field && focused_field_in(self.tree, id, 3);
         let rule_box = holds_rule(self.tree, id, 3);
         // A row of lines among marks (a slider's track), anything in a
         // progress bar (its track, empty at 0) and anything in a picture (a
@@ -510,6 +506,9 @@ impl Painter<'_> {
         let cell_origin = bounds.origin(cells, area);
 
         let pointer = pointer && view.props.pointer_events != PointerEvents::None;
+        let disabled_in_tree = layer.disabled
+            || view.props.accessibility.state.disabled
+            || view.states & state::DISABLED != 0;
         let press = if pointer
             && view.props.pointer_events != PointerEvents::BoxNone
             && !view.props.accessibility.state.disabled
@@ -687,7 +686,9 @@ impl Painter<'_> {
             Some(_) => {
                 !layer.field_group
                     && (view.states | view.projected) & state::FOCUSED != 0
+                    && !layer.disabled
                     && !view.props.accessibility.state.disabled
+                    && view.states & state::DISABLED == 0
             }
             None => group && group_focused,
         };
@@ -718,17 +719,19 @@ impl Painter<'_> {
         view.geometry_index = self.geometry.len();
         self.geometry.push(Geometry {
             id,
+            scope: layer.scope,
             bounds,
             visible,
             frame: Bounds::new(cell_origin, frame.size),
             text_frame: text_bounds.map(|text| text.points(cells, area)),
             scroll_origin,
+            disabled: disabled_in_tree,
         });
         // A text's links that are stops of Tab stand after it, each where
         // its characters are drawn.
         if let (Some(content), Some((layout, _)), Some(text_bounds)) =
             (&view.text_content, &view.text, text_bounds)
-            && !view.props.accessibility.state.disabled
+            && !disabled_in_tree
             && let Some(layout) = layout.downcast::<CellLayout>()
             && content.links.iter().any(|link| link.focus_stop)
         {
@@ -750,11 +753,13 @@ impl Painter<'_> {
                 let link_bounds = CellBounds::new(frame, cells, area).fitted(text_bounds);
                 self.geometry.push(Geometry {
                     id: link.node,
+                    scope: layer.scope,
                     bounds: link_bounds,
                     visible: link_bounds.clipped(visible),
                     frame,
                     text_frame: None,
                     scroll_origin: Point::default(),
+                    disabled: false,
                 });
                 self.spans.insert(
                     link.node,
@@ -1550,6 +1555,7 @@ impl Painter<'_> {
                 popup: popup_item,
                 lined_group: layer.lined_group,
                 pointer_focus: self.tree.pointer_focus,
+                disabled: layer.disabled,
             };
             match ground.ramp {
                 Some(ramp) => mark_surface(
@@ -1566,6 +1572,7 @@ impl Painter<'_> {
                     layer.modal,
                     layer.pane,
                     self.tree.pointer_focus,
+                    layer.disabled,
                 ),
                 None => mark_state(
                     self.buffer,
@@ -2908,12 +2915,14 @@ fn input_group(tree: &Mounter, id: NodeId) -> bool {
 /// Whether a text field down to `depth` levels below `id` has the keys.
 fn focused_field_in(tree: &Mounter, id: NodeId, depth: usize) -> bool {
     tree.get(id).is_some_and(|view| {
-        (view.input.is_some() && view.states & state::FOCUSED != 0)
-            || depth > 0
-                && view
-                    .children
-                    .iter()
-                    .any(|&child| focused_field_in(tree, child, depth - 1))
+        !view.props.accessibility.state.disabled
+            && view.states & state::DISABLED == 0
+            && ((view.input.is_some() && view.states & state::FOCUSED != 0)
+                || (depth > 0
+                    && view
+                        .children
+                        .iter()
+                        .any(|&child| focused_field_in(tree, child, depth - 1))))
     })
 }
 
@@ -2941,6 +2950,8 @@ struct Marks {
     lined_group: bool,
     /// The pointer moved the focus (`Mounter::pointer_focus`).
     pointer_focus: bool,
+    /// Inside a disabled view (`Layer::disabled`): disabled with no band.
+    disabled: bool,
 }
 
 /// The states a view's marks show: its own and those projected on it as
@@ -2970,7 +2981,8 @@ fn mark_state(
     // A part shows its control's states as its own (a list's highlighted
     // option is focused while the keys stay in the search field).
     let flags = shown_states(view, marks.pointer_focus);
-    let disabled = view.props.accessibility.state.disabled || flags & state::DISABLED != 0;
+    let disabled =
+        marks.disabled || view.props.accessibility.state.disabled || flags & state::DISABLED != 0;
     let selected = banded(view);
     let field = view.input.is_some();
     let adjustable = matches!(
@@ -3139,11 +3151,14 @@ fn mark_surface(
     dialog: bool,
     pane: bool,
     pointer_focus: bool,
+    ancestor_disabled: bool,
 ) {
     // A part shows its control's states as its own (a list's highlighted
     // option is focused while the keys stay in the search field).
     let flags = shown_states(view, pointer_focus);
-    let disabled = view.props.accessibility.state.disabled || flags & state::DISABLED != 0;
+    let disabled = ancestor_disabled
+        || view.props.accessibility.state.disabled
+        || flags & state::DISABLED != 0;
     let selected = banded(view);
     let field = view.input.is_some();
     let tab = view.props.accessibility.role == AccessibilityRole::Tab;

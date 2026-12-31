@@ -24,7 +24,7 @@ use std::{
 
 use nsh_base::{
     ContextMenuEvents, MenuButtonItem, MenuEvent, PopoverEvent, SubmenuEvent, context_menu, dialog,
-    input, menu, menu_item, popover, submenu, toolbar, toolbar_group,
+    input, menu, menu_button, menu_item, popover, submenu, toolbar, toolbar_group,
 };
 use nsh_core::{
     Checked, Command, MountItem, NodeId, Size,
@@ -3454,7 +3454,8 @@ fn the_web_marks_an_enabled_context_menus_trigger_only() {
     }
 }
 
-/// The warnings logged while the tests run (no other test here logs).
+/// The warnings logged since a test first called [`capture_log`], every
+/// test's.
 static LOGGED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 struct Capture;
@@ -3474,13 +3475,21 @@ impl log::Log for Capture {
     fn flush(&self) {}
 }
 
+pub(crate) fn capture_log() {
+    static LOGGER: Capture = Capture;
+    let _ = log::set_logger(&LOGGER);
+    log::set_max_level(log::LevelFilter::Warn);
+}
+
+/// The captured warnings that have all of `parts`.
+pub(crate) fn logged_with(parts: &[&str]) -> Vec<String> {
+    let logged = LOGGED.lock().unwrap_or_else(|e| e.into_inner());
+    let has = |line: &&String| parts.iter().all(|part| line.contains(part));
+    logged.iter().filter(has).cloned().collect()
+}
+
 fn warned_of_no_trigger() -> usize {
-    LOGGED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .filter(|m| m.contains("`ContextMenu` has no `trigger`"))
-        .count()
+    logged_with(&["`ContextMenu` has no `trigger`"]).len()
 }
 
 #[component]
@@ -3538,9 +3547,7 @@ fn MenuWithForwardedTrigger() -> impl IntoElement {
 /// One test, the cases one after another: the log is shared.
 #[test]
 fn a_context_menu_without_a_trigger_warns_and_one_with_does_not() {
-    static LOGGER: Capture = Capture;
-    let _ = log::set_logger(&LOGGER);
-    log::set_max_level(log::LevelFilter::Warn);
+    capture_log();
     let cases = [
         ("a trigger", nsh_testing::windowed_root::<PressableRow>()),
         (
@@ -3680,4 +3687,35 @@ fn hovering_disabled_bar_menu_trigger_does_not_open_it_or_close_active_menu() {
     app.app.hover("text:Edit").unwrap();
     app.app.wait_for("text:Undo").unwrap();
     assert!(!app.app.shows("New File"));
+}
+
+#[component]
+fn DisabledSectionButton() -> impl IntoElement {
+    menu_button()
+        .items(vec![
+            MenuButtonItem::section("Sync", [MenuButtonItem::new("now", "Sync now")])
+                .disabled(true),
+            MenuButtonItem::new("about", "About"),
+        ])
+        .child(text("Actions"))
+}
+
+#[test]
+fn a_disabled_sections_items_cannot_be_chosen_from_a_desktops_menu_button() {
+    let mut app = start_on(
+        nsh_testing::windowed_root::<DisabledSectionButton>(),
+        Os::Windows,
+    );
+    app.app.press("text:Actions").unwrap();
+    let disabled: Vec<_> = app
+        .app
+        .menu()
+        .expect("the menu opens")
+        .into_iter()
+        .map(|entry| (entry.label, entry.disabled))
+        .collect();
+    assert_eq!(
+        disabled,
+        [("Sync now".into(), true), ("About".into(), false)]
+    );
 }
