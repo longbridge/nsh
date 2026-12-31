@@ -118,6 +118,9 @@ jobs:
           # A headless Wayland compositor, for the tests that need Wayland.
           sudo apt-get install -y --no-install-recommends sway
 
+      - name: Test the release runner's link kit
+        run: node --test crates/nsh-linux-app/script/link-kit.test.mjs
+
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
@@ -201,6 +204,9 @@ jobs:
           dbus-run-session -- xvfb-run -a cargo test -p nsh-platform-linux --no-default-features --features dev --lib -- --include-ignored --nocapture window::tests::a_token_is_the_only_activation_on_wayland window::tests::a_newer_press_drops_the_activation_token
           # A window hidden after it was minimized once shows restored (#8647).
           dbus-run-session -- xvfb-run -a cargo test -p nsh-platform-linux --no-default-features --features dev --lib window::tests::a_window_hidden_after_minimizing -- --ignored --nocapture
+          # The host exits at the end of a test, not three seconds later when
+          # `nsh test` ends it.
+          dbus-run-session -- xvfb-run -a cargo test -p nsh-platform-linux --no-default-features --features dev --lib app::tests::a_tests_quit -- --nocapture
           # An open overlay's popup the compositor took down shows again with
           # the window's focus.
           dbus-run-session -- xvfb-run -a cargo test -p nsh-platform-linux --no-default-features --features dev --lib popup::tests::a_popup_the_compositor -- --nocapture

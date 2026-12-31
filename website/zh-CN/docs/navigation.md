@@ -645,7 +645,7 @@ Escape、Android 返回键、点击背景（TSX 的背景，Rust 中是原生表
 
 全部属性见 [Dialog](../elements/dialog.md)。在对话框内部，`env(safe-area-inset-*)` 变量和 inset 都是对话框自己的。系统对话框（带操作的提示框、操作表）请用 `nsh_base`（TSX：`nsh/base`）的 [`AlertDialog`](../modules/nsh-base.md#alertdialog)。一次按压可以同时关掉对话框或表单并弹出系统界面（提示框、选择器、分享面板），先后顺序不限：系统界面会留着，在 iOS 上对话框等它关掉后才离开，关闭也在那时报告。
 
-要让用户输入一小段文字（例如新名字），给提示框加上 `input`：iOS、Android、macOS、Windows 和 Web 会在提示框里显示一个文本框并让它获得焦点，结果的 `value` 就是框里的文字。回车会选中最后一个 `"default"` 操作；设了 `required` 时，文本框为空期间除取消操作外的操作都不可用。在 Linux 和终端里，提示框不带文本框显示，`value` 为 `null`，那里请自己画一个 `Dialog`。
+要让用户输入一小段文字（例如新名字），给提示框加上 `input`：iOS、Android、macOS、Windows、Linux 和 Web 会在提示框里显示一个文本框并让它获得焦点，结果的 `value` 就是框里的文字。回车会选中最后一个 `"default"` 操作；设了 `required` 时，文本框为空期间除取消操作外的操作都不可用。在终端和 GPUI 里，提示框不带文本框显示，`value` 为 `null`，那里请自己画一个 `Dialog`。
 
 ```tsx
 const { action, value } = await AlertDialog.show({
@@ -663,10 +663,11 @@ if (action === "rename" && value !== null) name.set(value);
 
 在 Android 上，返回键（或返回手势）按以下顺序处理：
 
-1. 最上层的对话框：报告取消（`on_cancel`、`onCancel`），`close_on_escape` / `closeOnEscape` 为 true（默认）时关闭。
-2. 你的返回监听器（Rust 中是 `on_back_press`，TSX 中是 `nsh/mobile` 的 `BackHandler`），最近添加的最先执行。
-3. 最上层的栈：栈顶页面报告返回事件，`pop_on_back` / `popOnBack` 为 true 时弹出。
-4. 都没有处理：应用退出。
+1. 最上层的对话框里（没有打开的对话框时是页面上）打开着的菜单、弹出框或其他监听 `on_cancel` / `onCancel` 的[浮层](../elements/overlay.md)。
+2. 最上层的对话框：报告取消（`on_cancel`、`onCancel`），`close_on_escape` / `closeOnEscape` 为 true（默认）时关闭。
+3. 你的返回监听器（Rust 中是 `on_back_press`，TSX 中是 `nsh/mobile` 的 `BackHandler`），最近添加的最先执行。
+4. 最上层的栈：栈顶页面报告返回事件，`pop_on_back` / `popOnBack` 为 true 时弹出。
+5. 都没有处理：应用退出。
 
 监听器处理了按键时返回 `true`，栈就不会弹出。注册了监听器时，Android 的返回手势不会预览弹出效果（手势结束后应用才给出答复），所以只在监听器可能处理按键时才注册它：
 
