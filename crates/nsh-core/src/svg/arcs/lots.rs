@@ -410,7 +410,7 @@ impl<const HAS_EXPONENT: bool> Look for Wide<'_, HAS_EXPONENT> {
 ///
 /// All numbers are less than 1e10, and take a byte each and one for each digit, so all
 /// moves in the largest document lead to less than 3e16. Entities may add up to four times
-/// as much, which takes a quarter more curves.
+/// as much, which takes nearly a third more curves.
 #[inline(always)]
 pub(super) fn has_even_arcs(data: Data<'_>, exponents: Powers) -> bool {
     match exponents {
