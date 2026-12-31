@@ -23,6 +23,8 @@ use nsh_core::{
 use nsh_engine::EngineConfig;
 use nsh_testing::{Headless, Screen};
 
+use crate::zoomed_popups::settle;
+
 #[derive(Clone, PartialEq, Props)]
 struct HarnessProps {
     /// The items.
@@ -3599,13 +3601,13 @@ impl Loaded {
         config.environment.idiom = Idiom::Desktop;
         let mut app = Headless::start(config).expect("the engine starts");
         app.first_render().unwrap();
-        app.settle();
+        settle(&mut app);
         Self(app)
     }
 
     fn next(&mut self) -> f32 {
         self.0.press("id:next").unwrap();
-        self.0.settle();
+        settle(&mut self.0);
         self.width()
     }
 

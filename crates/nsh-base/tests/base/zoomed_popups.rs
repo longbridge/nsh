@@ -25,7 +25,7 @@ use nsh_engine::{Clock, EngineConfig};
 use nsh_testing::{DragOptions, Headless, LayoutNode, TouchAction, TouchPointer};
 
 /// Until the engine has nothing left to do, however long a busy machine takes.
-fn settle(app: &mut Headless) {
+pub(crate) fn settle(app: &mut Headless) {
     assert!((0..10).any(|_| app.settle()), "the app never comes to rest");
 }
 
@@ -1238,6 +1238,11 @@ fn a_drag_in_a_zoomed_editor_selects_what_the_pointer_goes_over() {
 }
 
 /// A touch selection's menu goes over it, and its handles follow the finger.
+///
+/// On a manual clock, where a rest lasts until the editor has heard of what
+/// it scrolled. Told of its first scroll only after the second, it takes the
+/// first offset for the latest, and a menu opened then is off by the second
+/// scroll: a busy machine got there with rests of real time.
 #[test]
 fn a_touch_selection_in_a_zoomed_editor_follows_the_finger() {
     let mut plain = Vec::new();
@@ -1246,6 +1251,7 @@ fn a_touch_selection_in_a_zoomed_editor_follows_the_finger() {
         config.viewport = Size::new(px(1000.0), px(700.0));
         config.environment.os = Os::Ios;
         config.environment.idiom = Idiom::Phone;
+        config.clock = Clock::manual(SystemTime::now());
         let mut app = launch(config);
         app.idle(Duration::from_millis(300)).unwrap();
         scroll_editor(&mut app);
@@ -1326,6 +1332,9 @@ fn a_touch_selection_in_a_zoomed_editor_follows_the_finger() {
         assert!(plain[1].0[2] >= 20.0, "{plain:?}");
         let scrolled = start - read(&mut app)[1];
         assert!(scrolled > 0.0, "the handle scrolled the editor");
+        // Line 12 went up by that, and the menu with it.
+        let top = |step: usize| plain[step].1[1];
+        assert_near(&[top(1)], &[top(0) - scrolled], "the menu's top");
     }
 }
 
