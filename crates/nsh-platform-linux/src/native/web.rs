@@ -1544,38 +1544,39 @@ mod tests {
              scroller.scrollTo(30, 40);\
              told.push(scrollX, scrollY, body.scrollLeft, body.scrollTop);\
              scroller.scrollTo(0, 0); }\
-             return [root.scrollWidth, root.scrollHeight, body.scrollWidth, ...told].join(' '); })()";
+             return [inline, root.scrollWidth, root.scrollHeight, body.scrollWidth, ...told].join(' '); })()";
         const STYLES: &str = "[document.documentElement, document.body]\
              .map((element) => getComputedStyle(element).overflow).join(', ')";
+        const OWN: &str = "[document.documentElement, document.body]\
+             .map((element) => element.style.cssText).join(', ')";
         crate::gtk_test::run(|| {
             if let Err(err) = UserContentManager::new() {
                 eprintln!("{err}: skipped");
                 return;
             }
             let session = NetworkSession::new_ephemeral().unwrap();
-            let open = |scrolls, style: &str| {
+            let show = |scrolls: bool, page: &str| {
                 let content = UserContentManager::new().unwrap();
                 if !scrolls {
-                    content.add_script(
-                        &webview::scroll_script(false),
-                        UserScriptInjectionTime::Start,
-                    );
+                    let script = webview::scroll_script(false);
+                    content.add_script(&script, UserScriptInjectionTime::Start);
                 }
                 let web = WebView::new(&session, &content).unwrap();
-                // The page's own scripts have no part in it.
-                web.settings().unwrap().set_enable_javascript_markup(false);
+                web.load_html(page, None);
+                web
+            };
+            let open = |scrolls: bool, style: &str| {
+                let page = format!(
+                    "<!doctype html><style>html, body {{ height: 100%; margin: 0 }} {style}</style>\
+                     <div style='width: 3000px; height: 4000px'></div>\
+                     <script>var inline = document.documentElement.scrollWidth</script>"
+                );
+                let web = show(scrolls, &page);
                 let loaded = Rc::new(Cell::new(false));
                 web.connect_load_changed({
                     let loaded = loaded.clone();
                     move |_, event| loaded.set(event == LoadEvent::Finished)
                 });
-                web.load_html(
-                    &format!(
-                        "<!doctype html><style>html, body {{ height: 100%; margin: 0 }} {style}</style>\
-                         <div style='width: 3000px; height: 4000px'></div>"
-                    ),
-                    None,
-                );
                 assert!(crate::gtk_test::wait_until(|| loaded.get()));
                 web
             };
@@ -1588,6 +1589,18 @@ mod tests {
                 assert!(crate::gtk_test::wait_until(|| told.borrow().is_some()));
                 told.take().flatten()
             };
+            // While it loads too, as one that waits for a script at its end.
+            let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = server.local_addr().unwrap();
+            let page =
+                format!("<!doctype html><p>Text</p><script src='http://{address}'></script>");
+            let web = show(false, &page);
+            let state = "document.querySelector('p') && document.readyState";
+            assert!(crate::gtk_test::wait_until(
+                || ask(&web, state).as_deref() == Some("loading")
+            ));
+            assert_eq!(ask(&web, STYLES).as_deref(), Some("hidden, visible"));
+
             for (style, held) in [
                 ("", "hidden, visible"),
                 ("body { overflow: auto }", "hidden, visible"),
@@ -1596,7 +1609,11 @@ mod tests {
                 ("html, body { overflow: auto }", "hidden, hidden"),
                 ("html, body { overflow-x: hidden }", "hidden, hidden"),
                 ("body { overflow: auto; contain: layout }", "hidden, hidden"),
-                // Outside the sheet, where no sheet's `!important` reaches.
+                // An `!important` that comes before those in the script's sheet.
+                (
+                    "@layer { html { overflow: auto !important } }",
+                    "hidden, visible",
+                ),
                 (
                     "</style><html style='overflow: auto !important'>",
                     "hidden, visible",
@@ -1605,9 +1622,13 @@ mod tests {
                 let (free, fixed) = (open(true, style), open(false, style));
                 assert_eq!(ask(&fixed, STYLES).as_deref(), Some(held), "{style}");
                 assert_eq!(ask(&fixed, READ), ask(&free, READ), "{style}");
+                // The page can take the sheet away.
+                fixed.evaluate_javascript("document.adoptedStyleSheets = []", |_| {});
+                assert_eq!(ask(&fixed, STYLES).as_deref(), Some(held), "{style}");
                 // Turned back on, the page has its own styles again.
                 fixed.evaluate_javascript(&webview::scroll_script(true), |_| {});
                 assert_eq!(ask(&fixed, STYLES), ask(&free, STYLES), "{style}");
+                assert_eq!(ask(&fixed, OWN), ask(&free, OWN), "{style}");
             }
         });
     }

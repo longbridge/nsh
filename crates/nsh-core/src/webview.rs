@@ -119,41 +119,64 @@ pub fn reply(id: u64, result: Result<JsonValue, String>) -> EventPayload {
 /// neither has containment: then the body is no box of its own, and must not
 /// become one by a rule for the root. In every other page the body is a box
 /// already. No style can tell these pages apart, so the script looks at them
-/// as they are, once the document is parsed and again when its style sheets
-/// have loaded. It doesn't follow later changes: each look costs the page two
-/// passes over its styles.
+/// as they are: when the body appears, before it is drawn, once the document
+/// is parsed, and when its style sheets have loaded. It doesn't follow later
+/// changes: each look costs the page two passes over its styles.
 ///
-/// The sheet is a constructed one, as a page's content security policy can
-/// refuse a `<style>` element. It goes back each time, for the page may have
-/// set the list anew. In a layer its `!important` comes before those in the
-/// page's sheets, but after one in a `style` attribute, which is taken off.
+/// Two things hold the page, as it can undo either. A constructed sheet works
+/// while the page loads, whatever its content security policy. In a layer, its
+/// `!important` comes before those in the page's sheets. The `style`
+/// attributes of both elements come before a layer of the page's own too, and
+/// stay when the page sets `adoptedStyleSheets` anew. They wait for the
+/// parser: it drops an attribute of a late `<html>` or `<body>` tag that the
+/// element has already. An `!important` that a script of the page sets there
+/// after the last look lets the user scroll.
 #[doc(hidden)]
 pub fn scroll_script(scrolls: bool) -> String {
     format!("({SCROLL_SCRIPT})({scrolls});")
 }
 
 const SCROLL_SCRIPT: &str = r"function (scrolls) {
-  const sheet = (document.nshNoScroll ??= new CSSStyleSheet());
-  sheet.scrolls = scrolls;
+  const hold = (document.nshNoScroll ??= { sheet: new CSSStyleSheet(), own: [] });
+  hold.scrolls = scrolls;
   const look = () => {
-    const others = document.adoptedStyleSheets.filter((other) => other !== sheet);
+    // First the page gets its own back, unless it has set another since.
+    const others = document.adoptedStyleSheets.filter((other) => other !== hold.sheet);
     document.adoptedStyleSheets = others;
-    if (sheet.scrolls || document.readyState === 'loading') return;
-    const root = document.documentElement, body = document.body ?? root;
-    const styles = [root, body].map((element) => getComputedStyle(element));
-    const taken = styles[0].overflow === 'visible'
-      && styles.every(({ contain, containerType, contentVisibility = 'visible' }) =>
-        contain === 'none' && containerType === 'normal' && contentVisibility === 'visible');
-    const kept = taken ? 'visible' : styles[1].overflow.replace(/auto|scroll/g, 'hidden');
-    for (const { style } of [root, body])
-      for (const side of ['overflow-x', 'overflow-y'])
-        if (style?.getPropertyPriority(side)) style.setProperty(side, style.getPropertyValue(side));
-    sheet.replaceSync(`@layer {
+    for (const [style, held, sides] of hold.own)
+      if (style.overflow === held && style.getPropertyPriority('overflow'))
+        for (const side of sides) style.setProperty(...side);
+    hold.own = [];
+    if (hold.scrolls) return;
+    const root = document.documentElement, body = document.body;
+    let kept = 'visible';
+    if (body) {
+      const styles = [root, body].map((element) => getComputedStyle(element));
+      const taken = styles[0].overflow === 'visible'
+        && styles.every(({ contain, containerType, contentVisibility = 'visible' }) =>
+          contain === 'none' && containerType === 'normal' && contentVisibility === 'visible');
+      if (!taken) kept = styles[1].overflow.replace(/auto|scroll/g, 'hidden');
+    }
+    if (document.readyState !== 'loading')
+      for (const [element, overflow] of [[root, 'hidden'], [body, kept]]) {
+        const style = element?.style;
+        if (!style) continue;
+        const sides = ['overflow-x', 'overflow-y'].map((side) =>
+          [side, style.getPropertyValue(side), style.getPropertyPriority(side)]);
+        style.setProperty('overflow', overflow, 'important');
+        hold.own.push([style, style.overflow, sides]);
+      }
+    hold.sheet.replaceSync(`@layer {
       html { overflow: hidden !important; }
       body { overflow: ${kept} !important; }
     }`);
-    document.adoptedStyleSheets = [...others, sheet];
+    document.adoptedStyleSheets = [...others, hold.sheet];
   };
-  look();
   document.addEventListener('readystatechange', look);
+  if (document.body) return look();
+  new MutationObserver((_, observer) => {
+    if (!document.body) return;
+    observer.disconnect();
+    look();
+  }).observe(document, { childList: true, subtree: true });
 }";

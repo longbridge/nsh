@@ -1168,11 +1168,18 @@ when `html` has none and neither has containment. With `html` hidden, a body who
 the viewport's would keep it for itself: a box that the user can scroll, or that cuts the page off
 and hides its size from the page's scripts. So it gets `visible`. In every other page the body's
 makes it a box in a browser too, and stays, with `hidden` for what the user could scroll. The
-script looks at the page's own styles once the document is parsed, and again when its style sheets
-have loaded. It adds a constructed style sheet, as a page's content security policy can refuse a
-`<style>` element, with the rules in a cascade layer: they go before the `!important` ones in the
-page's own sheets. One in the `style` attribute of `html` or `body` would go before them, so the
-script takes the `!important` off it.
+script looks at the page's own styles when its body appears, before that is drawn, again once the
+document is parsed, and when its style sheets have loaded. In a page without scripts on Windows it
+looks once, on `DOMContentLoaded`.
+
+The script holds the page in two ways, since the page can undo either. The rules are in a constructed
+style sheet, which works while the page loads and which no content security policy refuses, as it can
+a `<style>` element. They are in a cascade layer, so they go before the `!important` ones in the
+page's own sheets. Once the document is parsed, the `style` attributes of `html` and `body` get the
+same values: these go before a layer of the page's own as well, and stay when the page sets
+`document.adoptedStyleSheets` anew. When the user may scroll again, the attributes get back what the
+page had there. An `overflow` that a script of the page sets there with `!important` once the page has
+loaded lets the user scroll.
 
 Inside an app scroll view, a drag the page does not use is that scroll view's, as WebKit
 leaves it to an enclosing `UIScrollView` on iOS. Android's `WebBox` keeps enclosing scroll
