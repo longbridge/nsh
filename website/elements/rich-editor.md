@@ -1070,7 +1070,8 @@ The commands, each a helper of `nsh/base`:
 
 Tables read from and write to HTML (`<table>` with `<th>` / `<td>`, `colspan`, `rowspan` and `data-colwidth`) and
 Markdown: a table with a header row whose cells are each one paragraph is a GFM pipe table, and any other table is
-written as its HTML, which reads back the same. In plain text a row is a line of its cells separated by tabs.
+written as its HTML. Code blocks in cells keep their line breaks when you save and reopen the Markdown.
+In plain text a row is a line of its cells separated by tabs.
 
 ## Accessibility
 
