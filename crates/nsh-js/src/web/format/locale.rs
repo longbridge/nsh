@@ -14,7 +14,7 @@
 //! `percentBefore`, `currencyGroup`, `currencyDecimal`, `currencyMark` and `digits` with `numberingSystem`, which a language
 //! may leave out when they are what English writes: `+`, `NaN`, `E`, no
 //! mark and Latin digits; and in `dates` the `calendar` (Gregorian),
-//! `buddhistEra`, `short`, `shortMinute` and the names' `monthsNarrow`,
+//! `buddhistEra`, `dateTimeAt`, `short`, `shortMinute` and the names' `monthsNarrow`,
 //! `monthsAlone` and `monthsStanding`, which only some languages have,
 //! as is `compactLongOne` in `numbers`.
 //!
@@ -287,6 +287,10 @@ pub(crate) struct Dates {
     pub(crate) weekday_sep: String,
     /// Between the date and the time.
     pub(crate) date_time_sep: String,
+    /// The same after `month: "long"`, where it differs (`October 16,
+    /// 2026 at 3:04 PM`).
+    #[serde(default)]
+    pub(crate) date_time_at: Option<String>,
     /// `None`: English's ([`english_names`]).
     pub(crate) names: Option<Names>,
     /// The calendar dates are in where a tag asks for none: CLDR's
