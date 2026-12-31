@@ -91,6 +91,8 @@ function App() {
           }
           style={{ marginHorizontal: 16, height: boxed() ? 600 : Math.max(height(), 120), fontSize: 17 }}
         />
+        {/* Room to scroll past the note, so that its last line can come 12 dp above the keyboard. */}
+        <View style={{ height: 40 }} />
       </Scroll>
     </View>
   );
