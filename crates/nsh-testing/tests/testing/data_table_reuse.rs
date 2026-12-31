@@ -110,10 +110,9 @@ mount(() => (
         .iter()
         .filter(|i| matches!(i, MountItem::Delete { .. }))
         .collect();
-    // The row just out of view goes when a scroll ends. The next one makes its
-    // cells again, twice: a render's first two do not reuse views.
+    // A slot goes straight from the row that leaves to the one that comes in.
     assert!(
-        creates.len() <= 24 && deletes.len() <= 24,
+        creates.is_empty() && deletes.is_empty(),
         "steady TSX scroll creates={} ({:?}) deletes={} ({:?})",
         creates.len(),
         &creates[..creates.len().min(10)],
@@ -157,13 +156,12 @@ mount(() => (
         .iter()
         .filter(|i| matches!(i, MountItem::Delete { .. }))
         .count();
-    // One row of 10 cells, as above.
     assert!(
-        exact_creates <= 40,
+        exact_creates == 0,
         "exact #8374 repro created views: {exact_creates}"
     );
     assert!(
-        exact_deletes <= 40,
+        exact_deletes == 0,
         "exact #8374 repro deleted views: {exact_deletes}"
     );
 }
@@ -331,7 +329,7 @@ mount(() => (
         app.screen().texts()
     );
 
-    // 6. Shrinking `data` (99 -> 2 -> 0) unrenders spare slots cleanly.
+    // 6. Shrinking `data` (99 -> 2 -> 0) leaves no cell behind.
     app.press("id:btn-two").unwrap();
     app.settle();
     assert!(
@@ -687,7 +685,7 @@ mount(() => (
 }
 
 #[test]
-fn tsx_data_table_shrink_height_renderer_switch_and_accessibility_hide_spare_cells() {
+fn tsx_data_table_shrink_height_renderer_switch_and_accessibility() {
     let source = r##"
 import { cleanup, mount, signal, Text, View } from "nsh";
 import { DataTable } from "nsh/base";
@@ -744,7 +742,7 @@ mount(() => (
     let tall: usize = tall_text["Live=".len()..].parse().unwrap();
     assert!(tall >= 25, "expected >= 25 live cells when tall: {tall}");
 
-    // Shrink 600 -> 100: live cells drop immediately (visible rows + at most 1 spare).
+    // Shrink 600 -> 100: the cells out of the window go at once.
     app.press("id:shrink").unwrap();
     app.settle();
     app.press("id:count").unwrap();
@@ -761,7 +759,7 @@ mount(() => (
         "shrinking height kept too many cells alive: {short} (was {tall})"
     );
 
-    // Check accessibility hides any spare row slot outside the active window.
+    // A row out of the window is not in the accessibility tree.
     let tree = app
         .screen()
         .accessibility(Some("id:table"))
@@ -778,7 +776,7 @@ mount(() => (
     );
 
     // Switch renderCell B -> A while small, then grow tall: newly filled rows
-    // 26..28 must draw with A (no stale B renderer in kept spare slots).
+    // 26..28 must draw with A.
     app.press("id:switch").unwrap();
     app.settle();
     app.press("id:grow").unwrap();
@@ -795,29 +793,29 @@ mount(() => (
         app.screen().texts()
     );
 
-    // Also verify single-spare-row invalidation directly: scroll Row-0 out of
+    // The same for a row that was drawn before: scroll Row-0 out of
     // view, switch renderCell B -> A, and scroll back up so Row-0 uses A.
-    let mut spare_app = start_tsx(source, Size::new(px(400.0), px(720.0)));
-    spare_app.wait_for("text:B:Row-0").unwrap();
-    spare_app.press("id:shrink").unwrap();
-    spare_app.settle();
+    let mut scrolled = start_tsx(source, Size::new(px(400.0), px(720.0)));
+    scrolled.wait_for("text:B:Row-0").unwrap();
+    scrolled.press("id:shrink").unwrap();
+    scrolled.settle();
     for _ in 0..16 {
-        spare_app
+        scrolled
             .wheel("id:table", point(px(0.0), px(10.0)))
             .unwrap();
-        spare_app.settle();
+        scrolled.settle();
     }
-    assert!(!spare_app.shows("B:Row-0"));
-    spare_app.press("id:switch").unwrap();
-    spare_app.settle();
+    assert!(!scrolled.shows("B:Row-0"));
+    scrolled.press("id:switch").unwrap();
+    scrolled.settle();
     for _ in 0..16 {
-        spare_app
+        scrolled
             .wheel("id:table", point(px(0.0), px(-10.0)))
             .unwrap();
-        spare_app.settle();
+        scrolled.settle();
     }
-    spare_app.wait_for("text:A:Row-0").unwrap();
-    assert!(!spare_app.shows("B:Row-0"));
+    scrolled.wait_for("text:A:Row-0").unwrap();
+    assert!(!scrolled.shows("B:Row-0"));
 }
 
 #[test]
@@ -1307,9 +1305,7 @@ mount(() => (
         .iter()
         .filter(|i| matches!(i, MountItem::Delete { .. }))
         .count();
-    // One cell of 43 views, as above: made twice, gone when the scroll ends.
-    assert!(creates <= 86, "41-view plain cell created views: {creates}");
-    assert!(deletes <= 86, "41-view plain cell deleted views: {deletes}");
+    assert_eq!((creates, deletes), (0, 0), "a cell of 43 plain nodes");
     drop(items);
 
     // 2. Mixed cell (40 views, every other with `onPress`) and oversized plain

@@ -1741,7 +1741,7 @@ impl Screen {
 
     fn is_accessibility_hidden(&self, mut id: NodeId) -> bool {
         while let Some(v) = self.nodes.get(&id) {
-            if v.accessibility_hidden || v.hidden {
+            if v.accessibility_hidden {
                 return true;
             }
             let Some(parent) = v.parent else {
@@ -1783,7 +1783,7 @@ impl Screen {
             let Some(v) = self.nodes.get(&c) else {
                 continue;
             };
-            if v.accessibility_hidden || v.hidden {
+            if v.accessibility_hidden {
                 continue;
             }
             if v.role != AccessibilityRole::None || v.label.is_some() {
@@ -4003,12 +4003,7 @@ impl Screen {
         let mut texts = Vec::new();
         let mut stack = vec![id];
         while let Some(cur) = stack.pop() {
-            if cur != id
-                && self
-                    .nodes
-                    .get(&cur)
-                    .is_some_and(|v| v.accessibility_hidden || v.hidden)
-            {
+            if cur != id && self.nodes.get(&cur).is_some_and(|v| v.accessibility_hidden) {
                 continue;
             }
             if let Some(text) = self.nodes.get(&cur).and_then(|v| v.text.as_deref())
@@ -7767,103 +7762,5 @@ mod tests {
         assert_eq!(screen.id("role:button[User menu: Ada]").unwrap(), 5);
         assert_eq!(screen.count("id:drawn-account").unwrap(), 1);
         assert_eq!(screen.count("id:native-account").unwrap(), 0);
-    }
-
-    #[test]
-    fn accessibility_tree_and_names_skip_style_hidden_subtrees() {
-        let mut screen = Screen::default();
-        let props = |id, mut edit: Box<dyn FnMut(&mut nsh_core::ViewProps)>| {
-            let mut p = nsh_core::ViewProps::default();
-            edit(&mut p);
-            MountItem::ViewProps {
-                id,
-                props: Box::new(p),
-            }
-        };
-        let label_text = |id, value: &str| MountItem::Text {
-            id,
-            text: Arc::new(nsh_core::AttributedText {
-                text: value.into(),
-                ..Default::default()
-            }),
-            layout: nsh_core::TextLayout(Arc::new(())),
-            content: Bounds::default(),
-        };
-        let hidden_style = |id, hidden| MountItem::ViewStyle {
-            id,
-            style: Box::new(nsh_core::ViewStyle {
-                hidden,
-                ..Default::default()
-            }),
-        };
-        screen.apply(&batch(vec![
-            create(2, ViewKind::View),
-            create(3, ViewKind::View),
-            create(4, ViewKind::View),
-            create(5, ViewKind::Text),
-            create(6, ViewKind::View),
-            create(7, ViewKind::Text),
-            create(8, ViewKind::Text),
-            frame(2, 0.0, 0.0, 400.0, 200.0),
-            frame(3, 0.0, 0.0, 200.0, 40.0),
-            frame(4, 0.0, 0.0, 100.0, 40.0),
-            frame(5, 0.0, 0.0, 100.0, 40.0),
-            frame(6, 0.0, 40.0, 200.0, 40.0),
-            frame(7, 0.0, 0.0, 100.0, 40.0),
-            frame(8, 100.0, 0.0, 60.0, 40.0),
-            insert(1, 2),
-            insert(2, 3),
-            insert(3, 4),
-            insert(4, 5),
-            insert(2, 6),
-            insert(6, 7),
-            insert(6, 8),
-            props(3, Box::new(|p| p.test_id = Some("spare-row".into()))),
-            hidden_style(3, true),
-            props(
-                4,
-                Box::new(|p| {
-                    p.test_id = Some("spare-btn".into());
-                    p.accessibility.role = AccessibilityRole::Button;
-                }),
-            ),
-            label_text(5, "Shown"),
-            props(
-                6,
-                Box::new(|p| {
-                    p.test_id = Some("shown-btn".into());
-                    p.accessibility.role = AccessibilityRole::Button;
-                }),
-            ),
-            label_text(7, "Shown"),
-            hidden_style(8, true),
-            label_text(8, "HiddenTail"),
-        ]));
-
-        let tree = screen.accessibility(None).unwrap().unwrap();
-        assert_eq!(tree.children.len(), 1);
-        assert_eq!(tree.children[0].name, "Shown");
-        assert!(
-            screen
-                .accessibility(Some("id:spare-row"))
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            screen
-                .accessibility(Some("id:spare-btn"))
-                .unwrap()
-                .is_none()
-        );
-        let by_role = screen
-            .accessibility(Some("role:button[Shown]"))
-            .unwrap()
-            .unwrap();
-        assert_eq!(by_role.name, "Shown");
-
-        // Unhiding the spare container exposes its button again.
-        screen.apply(&batch(vec![hidden_style(3, false)]));
-        let tree = screen.accessibility(None).unwrap().unwrap();
-        assert_eq!(tree.children.len(), 2);
     }
 }

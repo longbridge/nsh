@@ -24,22 +24,12 @@ supplies padding, colors, borders and state feedback through `classes` and `styl
 
 A cell is drawn by its column's `renderCell`, else the table's, else shown as native text. In `view.rs`, `cell`
 follows the recycled slot's current column (`layout_rev`) with one boolean memo whose `when` picks `cell_content`'s
-custom or native path (keeping the mounted branch across off-window `def == None` gaps); tables with no renderer
-anywhere skip it. Native cells get no renderer holder, render key or `CustomCells` registration, and never call
-JavaScript. Each custom cell view has one stable render key (`cell:<n>`), and `Renderer::render_into`
-(given its last placement) keeps its previous placement in place inside the memo's existing `Rc` only for the single spare row
-or scrolling column slot immediately past the active window (`Slots::is_spare`, without an extra per-cell `KeptCell`
-copy), dropping it as soon as the scroll ends (`Dt::scrolling`), `rowCount`, `columns`, the viewport, or the effective `renderCell` changes (each decoded
-JS `Renderer` carries a monotonic generation so switching `renderCell` invalidates kept slots) so `Unrender` frees
-excess views. Hidden row and cell slots of custom-cell tables set `visibility: hidden` (`s.invisible()`), which
-preserves cached layout frames and hides spare subtrees from assistive technologies across all platform backends and
-headless `Screen::accessibility` without extra per-row or per-cell `accessibility_elements_hidden` effects or
-`ViewProps`. When a recycled slot claims a new row or column, JS disposes the previous render's reactive root, updates a
-lone raw text child in place (`dom::update_lone_text`), recycles bounded (`<= 64`-node) unreferenced stateless plain
-subtrees in the holder in place from Render #3 onward (`nsh-js` `Renders::render`, `dom::RecyclePool`), and leaves
-non-plain or oversized cells on the untracked path. A column's renderer comes from column data
+custom or native path; tables with no renderer anywhere skip it. Native cells get no renderer holder, render key or
+`CustomCells` registration, and never call JavaScript. A column's renderer comes from column data
 (`Renderer`'s `JsValue`, nsh-core's `Kind::JsData`): JS calls it again for each value, as a prop's function. A
-`columns` value decoded again holds new renderers, so its custom cells render again.
+`columns` value decoded again holds new renderers, so its custom cells render again. A slot goes straight from the row
+or column that leaves to the one that comes in, and JS writes the new content into the plain views the slot has
+(`components.md`, `$render`), so a scroll makes no views for such cells.
 `tests/base/data_table.rs`, `crates/nsh-testing/tests/testing/data_table_reuse.rs` and
 `tests/compat/cases/base/base-data-table-render.tsx` cover it.
 

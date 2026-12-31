@@ -4,58 +4,28 @@ Performance is the project's first priority; the rules are in `AGENTS.md`. Chang
 after `nsh test --trace` timings and item counts (`nsh trace` before it, in the records below). Current baselines
 (Apple Silicon except where noted):
 
-Reuse plain views in render props and `DataTable` custom cells (`nsh-base` `data_table/view.rs`, `nsh-core`
-`element/{mod,reactive,renderer}.rs`, `nsh-js` `{animated,components,dom,host,reactive,touch}.rs`, `nsh-testing`
-`screen.rs`, 2026-12-30, Windows x86-64, against `2e33185cb`). `DataTable` custom cell slots keep their mounted branch
-and previous placement inside the memo's existing `Rc` (`Renderer::render_into` given its last placement, with no extra
-per-cell `KeptCell` storage) only for the single spare row or scrolling column slot immediately past the active window
-(`Slots::is_spare`) and only while the table scrolls, hiding spare slots via `visibility: hidden` (`s.invisible()`, which hides subtrees from assistive
-technologies across all platforms and headless `Screen::accessibility` without extra per-row or per-cell
-`accessibility_elements_hidden` effects or `ViewProps`) and invalidating them when `renderCell` changes. `$render`
-(`Renders::render`) leaves Render #1 untracked (zero first-mount overhead), updates a lone raw text child in place when
-the callback returns a string, number or `BigInt` (`dom::lone_text`, `dom::update_lone_text`), gates view updates with a
-zero-allocation `1..=64`-node intrusive plain-view subtree check (`MAX_SLOT_NODES = 64`), disarms non-plain or oversized
-(`> 64`-node) slots onto the untracked path with zero `RecycleMeta` or `RecyclePool` work (reset only if the render
-function changes), arms prop tracking on Render #2 of eligible plain slots, and recycles unreferenced stateless plain
-views (`View`, `Text`), raw text nodes and intact static templates from Render #3 onward via one persistent O(1)
-`dom::RecyclePool` (`views` / `text_elems` `VecDeque`s, flat `old_kids_arena`, `recycle_flags: u8` in existing
-`NodeData` padding, and cold-isolated `apply_tracked_prop`).
+Reuse plain views in render props and `DataTable` custom cells (`nsh-js` `{animated,components,dom,host,reactive,touch}.rs`,
+2026-12-31, Mac mini arm64, a real window, release build, against `1800740c2`). A cell that returns a string writes into the
+text node it has (`dom::update_lone_text`). Slots of up to 64 plain views (`MAX_SLOT_NODES`) are tracked from their second
+render and reused from the third (`dom::RecyclePool`); all others stay on the untracked path. A table of 400 rows and 8
+columns, millions of instructions, main thread + engine thread, 5 processes of each build (`main` against itself differs by
+0.7% at most in these steps, 1.4% for the main thread of the slow scrolls):
 
-`nsh test [--release] --trace` on a 1,200 × 600 `DataTable` of 10 × 120 pt columns and 400 rows (`rowHeight={44}`),
-scrolled 9,000 pt vertically from row 0 (`app.scroll("id:table", 9000)`, 900 frames at 10 pt; medians of seven
-alternating pairs). The remaining `Create` / `Delete` items on plain cells after the fix are the 155 / 255 top-overscan
-fill plus the one-time Render #2 arming pass (220 views for `custom`, 660 for `badge`), with zero `Create`, `Insert`,
-`Remove` or `Delete` thereafter, and `ViewProps` counts match `main` (`55 → 55`):
+| Cell | Step | Before | After |
+|---|---|---:|---:|
+| a string | update | 0.0 + 13.3 | 0.0 + 11.6 |
+| a string | scroll | 25.1 + 78.5 | 25.0 + 73.6 |
+| `<Text>` | update | 52.3 + 30.7 | 52.1 + 29.1 |
+| `<Text>` | scroll | 234.0 + 125.9 | 134.6 + 100.0 |
+| `<Text>` | slow scroll, 10 points a step | 167.9 + 242.6 | 120.8 + 226.1 |
+| a view, a dot and a text | scroll | 411.0 + 173.8 | 170.9 + 135.3 |
+| a view, a dot and a text | slow scroll, 10 points a step | 249.8 + 266.6 | 136.6 + 243.2 |
+| a view, a dot and a text | close after the scrolls | 65.1 + 17.2 | 66.5 + 16.9 |
+| `onPress` (not reused) | scroll | 633.8 + 146.7 | 634.1 + 141.8 |
+| about 1,000 views (not reused) | open | 583.0 + 290.2 | 581.6 + 290.1 |
 
-| Cell | Release commit total, before | After | Debug commit total, before | After | `Create`, before → after | `Delete`, before → after | Peak working set (release), before → after |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| `renderCell={(c) => <Text>{c.text}</Text>}` (#8374) | 76.55 ms | 45.72 ms (−40.3%) | 498.50 ms | 336.96 ms (−32.4%) | 4,155 → 375 | 4,000 → 220 | 49,172 → 46,528 KB (−5.4%) |
-| `renderCell` badge (`<View>` + dot `<View>` + `<Text>`) | 96.55 ms | 57.01 ms (−41.0%) | 599.43 ms | 362.85 ms (−39.5%) | 8,255 → 915 | 8,000 → 660 | 53,216 → 49,784 KB (−6.4%) |
-| Native cell text (no `renderCell`, control) | 38.23 ms | 38.31 ms (+0.2%) | 274.23 ms | 294.61 ms (+7.4%) | 105 → 105 | 0 → 0 | 45,068 → 45,288 KB (+0.5%) |
-
-Native text control mount items are identical (`18,430 → 18,430` post-open items, `ViewProps 55 → 55`, `0 → 0` JS ops;
-`main` vs `main` release control noise on `native` is `39.59 → 37.38 ms`, −5.6%). Plain string cells
-(`renderCell={(c) => c.text}`) write into the existing lone text node in place (`0` `Create` / `Delete` / `ViewProps`,
-`855 → 855` ops across 5 data reverses), cutting Updates #1–2 commit from `2.17 → 1.73 ms` (−20.3%), Updates #3–5
-commit from `2.57 → 2.00 ms` (−22.2%, peak private commit `19,364 → 18,940 KB`, −2.2%), and a 3,000 pt scroll from
-`22.80 → 12.44 ms` (−45.4%, `Create 735 → 105`, `Delete 640 → 0`, `ViewProps 55 → 55`). Scrolling 41-view plain cells
-(outer `<View>` + 39 `<View>`s + `<Text>`, 3,000 pt) cuts release commit total from `137.60 → 69.20 ms` (−49.7%,
-`Create 28,615 → 11,175`, `Delete 26,880 → 9,020`, `ViewProps 55 → 55`, peak working set `94,676 → 94,488 KB`, −0.2%).
-Disarmed non-plain, mixed and oversized cells stay on the untracked path with no extra live heap or peak memory
-(release, medians of seven alternating pairs):
-
-- `<View onPress>` open (~230 cells, 1,200 × 1,060): identical `2,984` ops / `4,802` mount items / `1,174` nodes, peak working set `53,136 → 52,952 KB` (−0.3%), peak private commit `29,012 → 28,556 KB` (−1.6%, −456 KB).
-- `<View onPress>` cell root (5 data reverses): Updates #1–2 commit `5.39 → 5.12 ms` (−5.0%), Updates #3–5 commit `7.80 → 7.49 ms` (−4.0%), peak working set `48,500 → 48,076 KB` (−0.9%), peak private commit `22,980 → 22,996 KB` (+0.1%), identical `1,600` `Create` / `1,600` `Delete`.
-- `hover:` class cell root (5 data reverses): Updates #1–2 commit `5.29 → 5.28 ms` (−0.2%), Updates #3–5 commit `7.73 → 7.65 ms` (−1.0%), peak working set `48,540 → 48,048 KB` (−1.0%), peak private commit `22,952 → 22,392 KB` (−2.4%), identical `1,600` `Create` / `1,600` `Delete`.
-- 2,000 repeated `<View><Text>` groups per cell (`> 64`-node bailout, 5 data reverses): Updates #1–2 commit `311.40 → 289.36 ms` (−7.1%), Updates #3–5 commit `489.57 → 475.37 ms` (−2.9%), peak working set `354,732 → 353,144 KB` (−0.4%), identical `120,030` `Create` / `120,030` `Delete`.
-- Mixed 40-view cell (every other `<View>` with `onPress`, 9,000 pt scroll): commit `681.75 → 538.82 ms` (−21.0%; `159.63 → 139.29 ms`, −12.7% at 3,000 pt), `ViewProps 55 → 55`, steady peak working set `115,104 → 114,944 KB` (−0.1%; peak private commit `100,560 → 100,180 KB`, −0.4%).
-
-First-mount parity (release, medians of seven alternating pairs, identical op / mount-item / node counts; `main` vs
-`main` control noise −1.9% / +0.1%):
-
-- 41-view `DataTable` custom cell: commit `25.79 → 25.59 ms` (−0.8%), first-frame total `30.10 → 29.94 ms` (−0.5%), peak working set `94,680 → 94,464 KB` (−0.2%), 14,974 ops / 29,842 mount items / 7,394 nodes.
-- 3,000 plain `<View><Text>` rows (outside `DataTable`): commit `19.62 → 19.46 ms` (−0.8%), first-frame total `28.02 → 27.99 ms` (−0.1%), peak working set `72,388 → 72,224 KB` (−0.2%), 24,006 ops / 21,015 mount items / 6,004 nodes.
-- `examples/counter/App.tsx` (debug, single run): 50 ops / 50 mount items / 15 nodes unchanged.
+Closing such a table takes about 1.4 M more on the main thread, once, if it was scrolled away and back (0.5% or less after
+the data changed).
 
 DataTable row hashes for custom cells (`nsh-base` `data_table/data.rs`, 2026-12-29, Apple M5, against
 `eb705aec5`). Loading 20,000 objects with a shared `name` and a different field per row into a 580-point
