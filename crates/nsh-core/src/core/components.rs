@@ -8450,8 +8450,11 @@ impl<M: TextEngine> Core<M> {
             // the host before (detached then): JS may have put it in a
             // view of its own since (#5306).
             Part::JsChild => {
+                // The entry stays until the commit ends: when the row is a
+                // component that places its children one by one too, both
+                // views have an element for the child.
                 if self.components.left_each.is_empty()
-                    || self.components.left_each.remove(&e.id).is_none()
+                    || !self.components.left_each.contains_key(&e.id)
                 {
                     self.leave_released(e.id, deleted);
                 }
