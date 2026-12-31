@@ -44,6 +44,9 @@ pub(crate) type MeasureFn = Rc<dyn Fn(&CanvasFont, &str) -> crate::canvas::TextM
 /// How wide text is on one line, in a text style.
 pub(crate) type MeasureStyledFn = Rc<dyn Fn(ResolvedTextStyle, &str) -> Points>;
 
+/// How text is measured on one line in a canvas font and explicit locale.
+pub(crate) type MeasureLocaleFn = Rc<dyn Fn(&CanvasFont, &str, Locale) -> Points>;
+
 /// What the core gives components that run once.
 #[derive(Default)]
 pub(crate) struct Ambient {
@@ -54,6 +57,8 @@ pub(crate) struct Ambient {
     /// The insets of the screens or modals components are on, by host.
     insets: FxHashMap<NodeId, Signal<EdgeInsets>>,
     measure: Option<MeasureFn>,
+    measure_in_locale: Option<MeasureLocaleFn>,
+    shaping_locale: Option<Signal<Locale>>,
     measure_styled: Option<MeasureStyledFn>,
     /// What classes resolve against ([`class_text_measurer`]).
     class_styles: Option<(Weak<Theme>, ClassEnvironment)>,
@@ -241,6 +246,25 @@ impl super::Runtime {
     pub(crate) fn set_measure(&self, measure: MeasureFn) {
         let _entered = self.enter();
         with_data(|d| d.ambient.measure = Some(measure));
+    }
+
+    /// How text is measured in the app's resolved text locale.
+    pub(crate) fn set_measure_in_locale(&self, measure: MeasureLocaleFn) {
+        let _entered = self.enter();
+        with_data(|d| d.ambient.measure_in_locale = Some(measure));
+    }
+
+    /// The resolved locale used to shape drawn `Text` elements.
+    pub(crate) fn set_shaping_locale(&self, locale: Locale) {
+        let _entered = self.enter();
+        let signal = with_data(|d| d.ambient.shaping_locale);
+        match signal {
+            Some(signal) => signal.set(locale),
+            None => {
+                let signal = Owner::detached().run(|| super::signal(locale));
+                with_data(|d| d.ambient.shaping_locale = Some(signal));
+            }
+        }
     }
 
     /// How wide text is in a text style (the core's text engine).
@@ -693,6 +717,37 @@ pub fn set_tokens(tokens: impl Into<Tokens>) {
 /// (TS: a canvas's `measureText(text).width`).
 pub fn measure_text(font: &str, text: &str) -> Points {
     text_metrics(font, text).width
+}
+
+/// The width of `text` on one line in `font` (the CSS `font` shorthand; an
+/// invalid one measures in `10px sans-serif`), shaped in the app's resolved
+/// text locale (the same locale drawn `Text` elements use). Reading this
+/// subscribes to changes in the app's resolved text locale. Unlike
+/// [`measure_text`], which matches canvas `measureText` with no locale, this
+/// matches drawn `Text` width when locale-dependent shaping (such as CJK
+/// punctuation spacing) applies.
+#[doc(hidden)]
+pub fn measure_text_in_locale(font: &str, text: &str) -> Points {
+    let locale_measurer = with_data(|d| {
+        d.ambient
+            .measure_in_locale
+            .clone()
+            .zip(d.ambient.shaping_locale)
+    });
+    if let Some((measure, locale)) = locale_measurer {
+        let parsed = CanvasFont::parse(font).unwrap_or_default();
+        return measure(&parsed, text, locale.get());
+    }
+    measure_text(font, text)
+}
+
+/// The resolved locale used to shape drawn `Text` elements (reading this
+/// subscribes to changes from both `Environment` and `Translations`).
+#[doc(hidden)]
+pub fn shaping_locale() -> Locale {
+    with_data(|d| d.ambient.shaping_locale)
+        .map(|s| s.get())
+        .unwrap_or_else(locale)
 }
 
 /// Captures the platform text measurer while a component's runtime is entered.
@@ -2286,7 +2341,8 @@ impl KeyBindingHandle {
     }
 
     /// The key that fired this binding goes on to the next binding below it,
-    /// for a handler that turns out to have no use for it.
+    /// then to the application menu, for a handler that turns out to have
+    /// no use for it.
     #[doc(hidden)]
     pub fn pass_on(&self) {
         act_if_running(Action::PassKey { binding: self.id });
@@ -2576,7 +2632,8 @@ pub fn watch_order(
 /// (not those on no node yet), and returns whether it changed anything. The
 /// core looks after a round that took a node out of the subtree the
 /// elements share too, and while an element is away, after any that put a
-/// node in or took one out.
+/// node in or took one out. Elements that are all out below one node are
+/// looked at again once that node is back.
 #[doc(hidden)]
 pub fn watch_placement(
     elements: impl Fn() -> Vec<super::ElementRef> + 'static,

@@ -1627,10 +1627,6 @@ pub(super) struct Components {
     /// The parents nodes left, or came to from outside the tree, since: for
     /// the watches that follow their elements' placement.
     pub(super) relinked: Vec<NodeId>,
-    /// Subtrees that may carry a placement container across the tree boundary.
-    pub(super) placement_roots: Vec<NodeId>,
-    /// The way down from those to the containers in them.
-    pub(super) placement_marks: super::placement::PlacementMarks,
     /// [`Watches::counts`](crate::element::watch::Watches::counts), read for
     /// each node that comes or goes.
     pub(super) placement_counts: Rc<crate::element::watch::PlacementCounts>,
@@ -1918,8 +1914,6 @@ impl Default for Components {
             flipping: false,
             moved: Vec::new(),
             relinked: Vec::new(),
-            placement_roots: Vec::new(),
-            placement_marks: Default::default(),
             placement_counts,
             lists: FxHashMap::default(),
             environment: Environment::default(),
@@ -2389,6 +2383,7 @@ impl<M: TextEngine> Core<M> {
             crate::i18n::text_locale(&translations, env.locale, env.locale_settings.languages);
         if self.components.shaping_locale != locale {
             self.components.shaping_locale = locale;
+            self.components.runtime.set_shaping_locale(locale);
             self.relayout_text();
         }
     }
@@ -2677,6 +2672,9 @@ impl<M: TextEngine> Core<M> {
         // On a grid surface, lengths and frames are put on its Cells.
         self.cell_changed(environment.cell, environment.dark);
         self.resnap_borders(old_border_ratio);
+        if language_changed {
+            self.update_shaping_locale();
+        }
         if changed {
             // What reads a part that changed runs again.
             self.components.runtime.set_environment(environment);
@@ -2684,7 +2682,6 @@ impl<M: TextEngine> Core<M> {
         if language_changed {
             self.dirty_overlay_listeners();
             self.localize_platform();
-            self.update_shaping_locale();
         }
         // A main window that keeps its placement saves it as it changes.
         if let Some(state) = environment.window_state {
@@ -3231,8 +3228,8 @@ impl<M: TextEngine> Core<M> {
                 self.update_user_class(id);
                 Ok(None)
             }
-            // The root listens to the back button while JS, a component or
-            // an overlay does.
+            // The root listens to the back button while JS or a component
+            // does (and while an overlay in it does: `watch::BACK`).
             Op::Listen {
                 id: crate::ROOT_ID,
                 event: EventKind::BackPress,
@@ -3243,7 +3240,7 @@ impl<M: TextEngine> Core<M> {
                 Ok(Some(Op::Listen {
                     id: crate::ROOT_ID,
                     event: EventKind::BackPress,
-                    enabled: enabled || rust || self.overlay_state.back,
+                    enabled: enabled || rust,
                 }))
             }
             // The root listens to the back gesture's steps while JS or a
@@ -9291,7 +9288,10 @@ impl<M: TextEngine> Core<M> {
                 state.next = id.wrapping_add(1);
                 let icon = notification.icon.as_ref().and_then(|i| i.data.clone());
                 state.shows.insert(id, (answer, icon));
-                NotificationCommand::Show { id, notification }
+                NotificationCommand::Show {
+                    id,
+                    notification: Box::new(notification),
+                }
             }
             NotificationRequest::Close(id) => {
                 if !available {
@@ -9751,7 +9751,7 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// The key that fired `binding` goes on to the bindings below it, as if
-    /// that one were not there.
+    /// that one were not there, then to the application menu.
     fn pass_key(&mut self, binding: u32) {
         let _entered = self.components.runtime.enter();
         let keymap = self.keymap();
@@ -9779,28 +9779,58 @@ impl<M: TextEngine> Core<M> {
             editing: focused.is_some_and(|(key, _)| self.nodes[key as usize].kind == Kind::Input),
             ..KeyFocus::default()
         };
-        let mut below = binding;
-        loop {
-            let found = keymap.find_below(below, window, keystroke, focus, false);
-            let (KeyMatch::Fire(id) | KeyMatch::Notify(id)) = found else {
-                break;
-            };
-            if id < crate::element::keys::FIRST_ID {
-                self.events.push(JsEvent::Event(
-                    crate::ROOT_ID,
-                    EventKind::KeyCommand,
-                    EventPayload::Value(crate::PayloadValue::Number(f64::from(id))),
-                ));
-            } else {
-                self.run_view_key(id, None);
-            }
-            if matches!(found, KeyMatch::Fire(_)) {
-                return;
-            }
-            below = id;
+        // A terminal that cannot report Command sends Ctrl for it: the key
+        // is first the one with Ctrl, then the one with Command, for the
+        // bindings as for the menu.
+        let ctrl_for_command = self.components.environment.ctrl_for_command;
+        let pressed = keystroke.pressed(ctrl_for_command);
+        let mut keystrokes = vec![pressed];
+        if ctrl_for_command && pressed.modifiers.ctrl && !pressed.modifiers.cmd {
+            let mut command = pressed;
+            command.modifiers.ctrl = false;
+            command.modifiers.cmd = true;
+            keystrokes.push(command);
         }
-        // The platform took the key as used, so an Escape in a dialog, which
-        // closes it unused, goes back from here, in the dialog's window.
+        let mut below = Some(binding);
+        for &keystroke in keystrokes.iter().skip_while(|&&k| k != keystroke) {
+            loop {
+                let found = match below.take() {
+                    Some(below) => keymap.find_below(below, window, keystroke, focus, false),
+                    None => keymap.find_with(window, keystroke, focus, false),
+                };
+                let (KeyMatch::Fire(id) | KeyMatch::Notify(id)) = found else {
+                    break;
+                };
+                if id < crate::element::keys::FIRST_ID {
+                    self.events.push(JsEvent::Event(
+                        crate::ROOT_ID,
+                        EventKind::KeyCommand,
+                        EventPayload::Value(crate::PayloadValue::Number(f64::from(id))),
+                    ));
+                } else {
+                    self.run_view_key(id, None);
+                }
+                if matches!(found, KeyMatch::Fire(_)) {
+                    return;
+                }
+                below = Some(id);
+            }
+        }
+        // The platform took the key as used, so what it does with one no
+        // binding takes runs from here. First the item with that shortcut in
+        // the application menu, which an app needs `application` to show.
+        if self.access.allows_application()
+            && let Some(item) = keystrokes
+                .into_iter()
+                .find_map(crate::element::desktop::application_menu_shortcut)
+            && (!focus.editing || item.fires_while_editing())
+        {
+            crate::element::desktop::choose_application_menu_item(&item);
+            self.apply_actions();
+            return;
+        }
+        // An Escape in a dialog, which closes it unused, goes back, in the
+        // dialog's window.
         let escape = crate::keymap::Keystroke {
             modifiers: crate::keymap::Modifiers::default(),
             key: crate::keymap::Key::Escape,
@@ -9917,6 +9947,9 @@ impl<M: TextEngine> Core<M> {
     fn apply_action(&mut self, action: Action) {
         match action {
             Action::Command(id, command) => {
+                if matches!(command, Command::Focus | Command::ScrollToIndex { .. }) {
+                    self.note_reached(id);
+                }
                 let _ = self.apply_op(Op::Command { id, command });
             }
             Action::LiveResize(active) => {
@@ -11149,22 +11182,25 @@ impl<M: TextEngine> Core<M> {
                 }
                 true
             }
-            EventKind::BackPress if id == crate::ROOT_ID => {
-                // The main window's top overlay listening to it takes it
-                // first.
-                if self.overlay_cancel(crate::ROOT_ID, true) {
+            EventKind::BackPress => {
+                // The top overlay listening to it in the root view that
+                // heard it takes it first: the surface's, or a dialog's,
+                // which listens for its overlays alone.
+                if self.overlay_cancel(id, true) {
                     return true;
                 }
-                let listeners = self.components.executor.back.borrow().newest_first();
-                for listener in listeners {
-                    if self.back_pressed(&listener) {
-                        return true;
+                if id == crate::ROOT_ID {
+                    let listeners = self.components.executor.back.borrow().newest_first();
+                    for listener in listeners {
+                        if self.back_pressed(&listener) {
+                            return true;
+                        }
                     }
-                }
-                // JS's listeners run next (and go back when none handles
-                // it).
-                if self.components.js_back {
-                    return false;
+                    // JS's listeners run next (and go back when none
+                    // handles it).
+                    if self.components.js_back {
+                        return false;
+                    }
                 }
                 let _ = self.apply_op(Op::Command {
                     id: crate::ROOT_ID,
@@ -11180,7 +11216,8 @@ impl<M: TextEngine> Core<M> {
                 // `onCancel` takes is the overlay's: the app follows only
                 // the gestures that start without one.
                 if event.phase == crate::BackPhase::Start {
-                    self.components.back_gesture = !self.overlay_state.back;
+                    self.components.back_gesture =
+                        self.top_cancel_overlay(crate::ROOT_ID, true).is_none();
                 }
                 if !self.components.back_gesture {
                     return true;
@@ -11545,9 +11582,8 @@ impl<M: TextEngine> Core<M> {
         })
     }
 
-    /// The root listens to the back button while JS, a component or an
-    /// overlay does: follows the components' listeners and the overlays
-    /// coming and going.
+    /// The root listens to the back button while JS or a component does:
+    /// follows the components' listeners coming and going.
     pub(super) fn sync_back(&mut self) {
         let rust = {
             let mut back = self.components.executor.back.borrow_mut();
@@ -11559,7 +11595,7 @@ impl<M: TextEngine> Core<M> {
         let _ = self.apply_op(Op::Listen {
             id: crate::ROOT_ID,
             event: EventKind::BackPress,
-            enabled: rust || self.components.js_back || self.overlay_state.back,
+            enabled: rust || self.components.js_back,
         });
     }
 

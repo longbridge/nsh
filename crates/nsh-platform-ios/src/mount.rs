@@ -424,7 +424,7 @@ pub(crate) struct KeyboardMotion {
 
 impl KeyboardMotion {
     /// Easing in and out from now, over `duration` seconds.
-    fn now(duration: f64) -> Self {
+    pub(crate) fn now(duration: f64) -> Self {
         Self {
             // UIViewAnimationCurveEaseInOut.
             curve: 0,
@@ -5336,6 +5336,11 @@ impl Mounter {
         if let Native::Web(web) = &slot.native {
             web.set_events(events);
         }
+        if let Native::Modal(modal) = &slot.native {
+            modal
+                .controller
+                .set_hears_back(events.contains(EventKind::BackPress));
+        }
         if let Native::Input(input) = &mut slot.native {
             input.set_paste_listens(events.contains(EventKind::Paste));
             input.set_floating_listens(events.contains(EventKind::FloatingCursor));
@@ -7330,10 +7335,12 @@ impl Mounter {
 
     /// Give a tapped `focusable` view that takes no presses keyboard focus.
     /// An input using the software keyboard keeps focus so the layout stays
-    /// in place under the finger.
+    /// in place under the finger, unless the view takes text itself: then the
+    /// keyboard stays for it.
     pub(crate) fn focus_node(&mut self, id: NodeId) {
-        if !self.typing()
-            && let Some(view) = self.slot(id).and_then(|s| s.native.focus_view())
+        if let Some(slot) = self.slot(id)
+            && (!self.typing() || slot.events.contains(EventKind::TextInput))
+            && let Some(view) = slot.native.focus_view()
             && view.is_focus_stop()
             && view.becomeFirstResponder()
         {

@@ -613,6 +613,11 @@ impl<M: TextEngine> Core<M> {
                 // silence as the writer having stopped.
                 continue;
             };
+            // Not for a view taken out and kept: Android would hold the focus
+            // for it, and give it if the view came back soon.
+            if matches!(command, Command::Focus) && !self.in_tree(key) {
+                continue;
+            }
             // A culled view is made for it.
             if !self.nodes[key as usize].created {
                 if !self.uncull(key) {

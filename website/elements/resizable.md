@@ -137,7 +137,8 @@ the whole drag, wherever the pointer goes.
 </ResizablePanelGroup>
 ```
 
-`disabled` keeps every handle where it is (a locked layout).
+`disabled` keeps every handle where it is (a locked layout). Tab passes over a control `renderHandle` draws in it, as
+in any disabled view.
 
 While you drag a handle with the mouse, NSH keeps the handle's cursor and pauses hover changes on the content under
 the pointer. Text in a panel keeps its line breaks and glyph shape during the drag. It wraps to the new width when
@@ -196,7 +197,7 @@ you release.
 
 ## Accessibility
 
-- Each handle is an adjustable element for screen readers, with `handleAccessibilityLabel` as its label. Its value
+- Each handle is a `"splitter"` for screen readers, with `handleAccessibilityLabel` as its label. Its value
   is the size of the panel before it, within that panel's `minSize` and `maxSize`.
 - Swiping up or down on a handle with VoiceOver, or TalkBack's volume keys, moves it 10 points, as a drag would; the
   group reports it with `onResize`. A `disabled` group's handles stay where they are.

@@ -6432,7 +6432,7 @@ fn fast_linker_selection_prefers_wild_then_mold_then_lld_then_bundled() {
         Some(&bundled),
     )
     .unwrap();
-    assert!(cfg.contains("-fuse-ld="), "{cfg}");
+    assert!(cfg.contains("-fuse-ld=lld"), "{cfg}");
     assert!(cfg.contains("bundled"), "{cfg}");
 
     // ld.lld on PATH beats bundled.
@@ -6482,6 +6482,57 @@ fn fast_linker_selection_prefers_wild_then_mold_then_lld_then_bundled() {
             .as_deref(),
         Some("target.x86_64-pc-windows-msvc.linker=\"lld-link.exe\"")
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// GCC and clang read `-fuse-ld` differently, so both link a program with the
+/// flags for the bundled linker. A stand-in for it notes that it ran and calls
+/// the system's `ld`. Naming the compiler keeps rustc from adding a linker of
+/// its own.
+#[cfg(target_os = "linux")]
+#[test]
+fn bundled_linker_links_with_gcc_and_clang() {
+    use std::process::Command;
+
+    let dir = std::env::temp_dir().join(format!("nsh bundled linker {}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let lld = dir.join("linker/bin/ld.lld");
+    std::fs::create_dir_all(lld.parent().unwrap()).unwrap();
+    // A shell writes the script: were it open for writing here, a process that
+    // another test starts meanwhile would inherit it ("Text file busy").
+    let written = Command::new("sh")
+        .args(["-c", r#"printf '%s\n' "$2" > "$1" && chmod 755 "$1""#, "sh"])
+        .arg(&lld)
+        .arg("#!/bin/sh\n: > \"$0.ran\"\nexec ld \"$@\"")
+        .status()
+        .unwrap();
+    assert!(written.success());
+    std::fs::write(dir.join("main.rs"), "fn main() {}\n").unwrap();
+
+    let config = super::fast_linker_config_linux("host", None, Some(&lld)).unwrap();
+    let flags: Vec<String> =
+        serde_json::from_str(config.strip_prefix("target.host.rustflags=").unwrap()).unwrap();
+    let ran = dir.join("linker/bin/ld.lld.ran");
+    let mut linked = 0;
+    for cc in ["gcc", "clang"] {
+        if Command::new(cc).arg("--version").output().is_err() {
+            eprintln!("skipped {cc}: not installed");
+            continue;
+        }
+        let out = Command::new("rustc")
+            .current_dir(&dir)
+            .args(["main.rs", "-o", cc, "-C", &format!("linker={cc}")])
+            .args(&flags)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{cc}: {stderr}");
+        assert!(ran.is_file(), "{cc} did not run the bundled linker");
+        std::fs::remove_file(&ran).unwrap();
+        assert!(Command::new(dir.join(cc)).status().unwrap().success());
+        linked += 1;
+    }
+    assert!(linked > 0, "neither gcc nor clang is installed");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -6661,6 +6712,124 @@ fn pure_rust_desktop_runners_wire_optional_dev_dylib_and_respect_opt_out() {
         assert!(main.contains("#[cfg(feature = \"dev-dylib\")]"), "{main}");
         let build = std::fs::read_to_string(app.workspace.join(runner).join("build.rs")).unwrap();
         assert!(build.contains("CARGO_FEATURE_DEV_DYLIB"), "{build}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn only_undefined_symbols_of_the_runner_drop_the_dev_dylib() {
+    let output = |linker: &str, package: &str| {
+        format!(
+            "\u{1b}[1m\u{1b}[91merror\u{1b}[0m: linking with `cc` failed: exit status: 1\n  = note: {linker}\n\n\
+             \u{1b}[1m\u{1b}[91merror\u{1b}[0m: could not compile `{package}` (bin \"{package}\") due to 1 previous error\n"
+        )
+    };
+    let runner = "nsh-app-a-rust-macos";
+    let undefined = |linker| super::undefined_symbols(&output(linker, runner), runner);
+    assert!(undefined(
+        "Undefined symbols for architecture arm64:\n  \"_ZSTD_decompressStream\", referenced from:"
+    ));
+    assert!(undefined(
+        "/usr/bin/ld: zstd.rs:(.text+0x1): undefined reference to `ZSTD_decompressStream'"
+    ));
+    assert!(undefined(
+        "rust-lld: error: undefined symbol: ZSTD_decompressStream"
+    ));
+    assert!(undefined(
+        "wild: error: Undefined symbol ZSTD_decompressStream, referenced by zstd.o"
+    ));
+    // Another link error, another crate's, or the app's code not compiling.
+    assert!(!undefined("ld: library 'missing' not found"));
+    let other = output("Undefined symbols for architecture arm64:", "app");
+    assert!(!super::undefined_symbols(&other, runner));
+    let code = format!(
+        "error[E0425]: undefined symbol: x\nerror: could not compile `{runner}` (bin \"{runner}\")"
+    );
+    assert!(!super::undefined_symbols(&code, runner));
+}
+
+/// The runner is linked again only when the dylib may be why it failed.
+#[cfg(unix)]
+#[test]
+fn a_build_with_the_dev_dylib_tells_undefined_symbols_apart() {
+    let dir = std::env::temp_dir().join(format!("nsh-undefined-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let app = app(&dir, &[], None);
+    std::fs::create_dir_all(&app.workspace).unwrap();
+    let build = |linker: &str, extra: &[&str]| {
+        let cargo = dir.join("cargo.sh");
+        let script = format!(
+            "echo 'error: linking with `cc` failed: exit status: 1' >&2\necho '{linker}' >&2\n\
+             echo 'error: could not compile `runner` (bin \"runner\") due to 1 previous error' >&2\nexit 101\n"
+        );
+        std::fs::write(&cargo, script).unwrap();
+        let mut cmd = std::process::Command::new("sh");
+        cmd.arg(&cargo);
+        let build = super::Build {
+            workspace: &app.workspace,
+            package: "runner",
+            triple: None,
+            release: false,
+            profile: None,
+            extra,
+            artifact: "runner",
+            what: "the runner",
+        };
+        app.build_with(cmd, &build).unwrap_err()
+    };
+    let undefined = "Undefined symbols for architecture arm64:";
+    let dylib = ["--features", "dev-dylib"];
+    assert!(build(undefined, &dylib).is::<super::UndefinedInDevDylib>());
+    assert!(!build(undefined, &[]).is::<super::UndefinedInDevDylib>());
+    let error = build("ld: library not found", &dylib);
+    assert!(!error.is::<super::UndefinedInDevDylib>());
+    assert!(crate::ui::with_details(&error).contains("library not found"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_static_link_is_remembered_until_the_apps_crates_change() {
+    let dir = std::env::temp_dir().join(format!("nsh-static-link-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    for member in ["rust-dev-dylib", "rust-macos"] {
+        std::fs::create_dir_all(dir.join(member)).unwrap();
+        std::fs::write(dir.join(member).join("Cargo.toml"), member).unwrap();
+    }
+    let math = [
+        "--features".to_owned(),
+        "nsh-platform-macos/math".to_owned(),
+    ];
+    let link = |features| super::StaticLink {
+        workspace: &dir,
+        dir: "rust-macos",
+        hack: "hack",
+        features,
+    };
+    // Cargo has not resolved the crates yet.
+    link(&math).remember();
+    assert!(!link(&math).remembered());
+    std::fs::write(dir.join("Cargo.lock"), "zstd").unwrap();
+    assert!(!link(&math).remembered());
+    link(&math).remember();
+    assert!(link(&math).remembered());
+    assert!(!link(&[]).remembered());
+    // The workspace hack is made again without the runner's crates changing.
+    std::fs::write(
+        dir.join("Cargo.lock"),
+        "zstd[[package]]\nname = \"hack\"\ndependencies = []\n",
+    )
+    .unwrap();
+    assert!(link(&math).remembered());
+    for file in [
+        "Cargo.lock",
+        "rust-dev-dylib/Cargo.toml",
+        "rust-macos/Cargo.toml",
+    ] {
+        let before = std::fs::read(dir.join(file)).unwrap();
+        std::fs::write(dir.join(file), "changed").unwrap();
+        assert!(!link(&math).remembered(), "{file}");
+        std::fs::write(dir.join(file), before).unwrap();
+        assert!(link(&math).remembered(), "{file}");
     }
     let _ = std::fs::remove_dir_all(&dir);
 }

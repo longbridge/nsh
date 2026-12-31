@@ -1404,6 +1404,8 @@ diff --git a/b.rs b/b.rs
     assert!(first.2 > 20.0 && first.2 % 20.0 == 0.0, "{both:?}");
     assert_eq!((second.2, first.3, second.3), (20.0, 800.0, 800.0));
     assert!(second.1 >= first.1 + first.2, "{both:?}");
+    app.press("id:next").unwrap();
+    see(&mut app, "Hunk Some(0)");
     // File a collapsed: its change has no rows, the other moves up by
     // them.
     app.press("id:toggle-a").unwrap();
@@ -1414,6 +1416,10 @@ diff --git a/b.rs b/b.rs
     assert_eq!(one.len(), 1, "{one:?}");
     assert_eq!(one[0].0, 1);
     assert!(one[0].1 <= second.1 - first.2, "{one:?} after {both:?}");
+    app.press("id:current").unwrap();
+    see(&mut app, "Hunk Some(1) now");
+    app.press("id:next").unwrap();
+    see(&mut app, "Hunk Some(1)");
 }
 
 /// How many times the view reported where its changes are.
@@ -4966,4 +4972,94 @@ fn bench_diff_header_and_separator_reuse() {
             "custom={custom} loop_ms: {elapsed_ms:.3} creates={total_creates} deletes={total_deletes}"
         );
     }
+}
+
+/// Long lines in the split layout, with a button for each layout.
+#[component]
+fn Layouts() -> impl IntoElement {
+    let layout = signal(DiffLayout::Split);
+    let long = |word: &str| format!("start {}\n", format!("{word} ").repeat(80));
+    let button = |id: &'static str, to: DiffLayout| {
+        view()
+            .test_id(id)
+            .size(px(20.0))
+            .on_press(move || layout.set(to))
+    };
+    view()
+        .child(
+            view().w(px(800.0)).h(px(300.0)).child(
+                diff_view()
+                    .test_id("diff")
+                    .layout(move || layout.get())
+                    .old_value(long("old"))
+                    .new_value(long("new"))
+                    .size_full(),
+            ),
+        )
+        .child(button("split", DiffLayout::Split))
+        .child(button("unified", DiffLayout::Unified))
+}
+
+/// Where the code of the old and the new line starts, scrolled as it is.
+fn code_starts(app: &Headless) -> Vec<f32> {
+    let mut starts: Vec<f32> = app
+        .screen()
+        .layout_nodes()
+        .into_iter()
+        .filter(|n| {
+            n.text.as_ref().is_some_and(|t| {
+                t.text.text.starts_with("start old") || t.text.text.starts_with("start new")
+            })
+        })
+        .map(|n| n.bounds.origin.x.0)
+        .collect();
+    starts.sort_by(f32::total_cmp);
+    starts
+}
+
+#[test]
+fn the_split_sides_stay_in_step_after_another_layout() {
+    let mut app =
+        Headless::start(EngineConfig::new(nsh_testing::windowed_root::<Layouts>())).unwrap();
+    app.wait_for("id:diff").unwrap();
+    app.wait(Duration::from_millis(100)).unwrap();
+    let at_start = code_starts(&app);
+    assert_eq!(at_start.len(), 2, "{at_start:?}");
+    let apart = at_start[1] - at_start[0];
+    let scroll = |app: &mut Headless, by: f32| {
+        app.scroll("text:/^start old/", px(by)).unwrap();
+        app.wait(Duration::from_millis(100)).unwrap();
+    };
+    let press = |app: &mut Headless, id: &str| {
+        app.press(id).unwrap();
+        app.wait(Duration::from_millis(100)).unwrap();
+    };
+    // Both sides scrolled by `by`.
+    let assert_scrolled = |app: &Headless, by: f32, when: &str| {
+        let old = at_start[0] - by;
+        assert_eq!(code_starts(app), [old, old + apart], "{when}");
+    };
+    scroll(&mut app, 200.0);
+    assert_scrolled(&app, 200.0, "the new side follows");
+    press(&mut app, "id:unified");
+    press(&mut app, "id:split");
+    assert_scrolled(&app, 200.0, "where they were");
+    scroll(&mut app, 100.0);
+    assert_scrolled(&app, 300.0, "in step again");
+    // The unified text goes on from there, and the sides from it.
+    press(&mut app, "id:unified");
+    scroll(&mut app, 50.0);
+    press(&mut app, "id:split");
+    assert_scrolled(&app, 350.0, "scrolled while unified");
+    // The end of the sides is past the end of the wider unified text.
+    scroll(&mut app, 5000.0);
+    press(&mut app, "id:unified");
+    press(&mut app, "id:split");
+    let ended = code_starts(&app);
+    assert_eq!(ended[1] - ended[0], apart, "from the end: {ended:?}");
+    // Back at the start, a new side starts there too.
+    scroll(&mut app, -5000.0);
+    press(&mut app, "id:unified");
+    press(&mut app, "id:split");
+    assert_scrolled(&app, 0.0, "back at the start");
 }
