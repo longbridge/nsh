@@ -20,7 +20,10 @@
 //! and the panel the key window while the keyboard is in the window's
 //! group, as a popover's window is; the window stays the main window and
 //! looks active (the panel shares its parent's key state,
-//! `_sharesParentKeyState`, as a popover's window does).
+//! `_sharesParentKeyState`, as a popover's window does). An overlay that
+//! opens takes no focus, and its panel looks active all the same while its
+//! window is the key or the main one (`_hasActiveAppearance`), so its glass
+//! is the active one.
 //! [`make_first_responder`] moves the focus within a window and its panels,
 //! [`focus_enters`] does as AppKit focuses a pressed input, and
 //! [`focus_window`] tells which of them holds it. The host hands the
@@ -1342,6 +1345,26 @@ define_class!(
         #[unsafe(method(_sharesParentKeyState))]
         fn shares_parent_key_state(&self) -> bool {
             true
+        }
+
+        /// Whether the panel draws as an active window's: also while the
+        /// window it belongs to is the key or the main window. Glass
+        /// (`NSGlassEffectView`) and materials that follow their window ask
+        /// their own window alone, and an overlay opens without taking the
+        /// keyboard, so a menu was flat grey until the pointer focused an
+        /// item of it. AppKit has the panel's views ask again as its window
+        /// becomes or stops being either, but not as another panel of the
+        /// window does, so that one's key state is no reason here. AppKit
+        /// asks this private method, also before it offers a key equivalent
+        /// to the menus of its own controls in the panel; nothing public
+        /// sets it.
+        #[unsafe(method(_hasActiveAppearance))]
+        fn has_active_appearance(&self) -> bool {
+            // SAFETY: NSWindow's own answer, a BOOL getter.
+            let own: bool = unsafe { msg_send![super(self), _hasActiveAppearance] };
+            own || self
+                .parentWindow()
+                .is_some_and(|window| window.isKeyWindow() || window.isMainWindow())
         }
 
         // While the panel is its own first responder, no view of the
