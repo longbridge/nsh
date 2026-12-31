@@ -562,7 +562,8 @@ impl Updates {
             .join(UPDATES);
         let target = resolved(&updates).ok().filter(|target| *target != updates);
         let parts = |path: PathBuf| {
-            path.components()
+            from_root(&path)
+                .components()
                 .map(|part| (part.as_os_str().to_owned(), folded(part)))
                 .collect()
         };
@@ -584,6 +585,7 @@ impl Updates {
     /// Whether `real`, with its links resolved, is there or below, or, when
     /// `moved`, above.
     fn hold(&self, real: &Path, moved: bool) -> bool {
+        let real = from_root(real);
         self.0.iter().any(|kept| {
             let mut parts = real.components();
             for (name, fold) in kept {
@@ -598,8 +600,33 @@ impl Updates {
     }
 }
 
+/// `path`, absolute, by the name it has from `/`. macOS has every file below
+/// `/.nofollow` too, and the user's files under the path of their volume;
+/// resolving a path leaves both.
+#[cfg(not(target_arch = "wasm32"))]
+fn from_root(path: &Path) -> &Path {
+    #[cfg(target_vendor = "apple")]
+    let path = ["/.nofollow", "/System/Volumes/Data"]
+        .iter()
+        .fold(path, |path, root| {
+            use std::os::unix::ffi::OsStrExt;
+
+            let bytes = path.as_os_str().as_bytes();
+            match bytes.split_at_checked(root.len()) {
+                Some((start, rest)) if start.eq_ignore_ascii_case(root.as_bytes()) => match rest {
+                    [] => Path::new("/"),
+                    [b'/', ..] => Path::new(std::ffi::OsStr::from_bytes(rest)),
+                    _ => path,
+                },
+                _ => path,
+            }
+        });
+    path
+}
+
 /// The links that are followed from the root to `path`, which is absolute, each
-/// in the resolved directory it is in.
+/// in the resolved directory it is in. Not one that [`from_root`] gives the name
+/// of where it leads, as `/home` of macOS: that would be all there is below.
 #[cfg(not(target_arch = "wasm32"))]
 fn links_on(path: &Path) -> Vec<PathBuf> {
     use std::path::Component;
@@ -608,6 +635,7 @@ fn links_on(path: &Path) -> Vec<PathBuf> {
         parts.map(|part| part.as_os_str().into()).collect()
     };
     let mut links = Vec::new();
+    let mut hops = 0;
     let mut current = PathBuf::new();
     let mut rest = reversed(path);
     while let Some(part) = rest.pop() {
@@ -621,9 +649,15 @@ fn links_on(path: &Path) -> Vec<PathBuf> {
             Some(Component::Normal(_)) => {
                 let next = current.join(&part);
                 match std::fs::read_link(&next) {
-                    Ok(target) if links.len() < MAX_LINK_HOPS => {
+                    Ok(target) if hops < MAX_LINK_HOPS => {
+                        hops += 1;
                         rest.extend(reversed(&target));
-                        links.push(resolved(&current).unwrap_or(current.clone()).join(part));
+                        let folder = resolved(&current).unwrap_or(current.clone());
+                        let leads = lexical(&folder.join(target));
+                        let link = folder.join(part);
+                        if !from_root(&leads).starts_with(from_root(&link)) {
+                            links.push(link);
+                        }
                     }
                     _ => current = next,
                 }
@@ -651,7 +685,21 @@ fn folded(part: std::path::Component<'_>) -> String {
         let name = name.split(':').next().unwrap_or_default();
         return name.trim_end_matches(['.', ' ']).to_owned();
     }
+    #[cfg(windows)]
+    if matches!(part, std::path::Component::Prefix(_)) {
+        return plain_prefix(name);
+    }
     name
+}
+
+/// The prefix `name` (upper case) of a Windows path without its `\\?\`, which
+/// a resolved path keeps when it may not go without: when it is long, say.
+#[cfg(any(windows, test))]
+fn plain_prefix(name: String) -> String {
+    match name.strip_prefix(r"\\?\UNC\") {
+        Some(share) => format!(r"\\{share}"),
+        None => name.strip_prefix(r"\\?\").unwrap_or(&name).to_owned(),
+    }
 }
 
 /// Whether a disk may have an entry under `name` that [`Updates::hold`] does not
@@ -2358,6 +2406,101 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(&data).unwrap();
         assert!(super::is_kept(&data, &data, true));
         assert!(!super::is_kept(&data, &temp.join("other"), true));
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    /// The prefix of a path that Windows has only with `\\?\`.
+    #[test]
+    fn a_long_prefix_is_the_plain_one() {
+        for (long, plain) in [
+            (r"\\?\C:", "C:"),
+            ("C:", "C:"),
+            (r"\\?\UNC\SERVER\SHARE", r"\\SERVER\SHARE"),
+            (r"\\SERVER\SHARE", r"\\SERVER\SHARE"),
+        ] {
+            assert_eq!(super::plain_prefix(long.into()), plain);
+        }
+    }
+
+    /// macOS has the user's files under the path of their volume, and every file
+    /// below `/.nofollow`, too.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_directory_of_updates_is_known_under_other_roots() {
+        let temp = std::env::temp_dir().join(format!("nsh-kept-roots-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp);
+        std::fs::create_dir_all(temp.join("data/updates")).unwrap();
+        let data = std::fs::canonicalize(temp.join("data")).unwrap();
+        std::fs::write(data.join("updates/a.txt"), "a").unwrap();
+        let mut sys = writable_system(std::path::Path::new("/"));
+        sys.data_dir = Some(data.clone());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        for root in [
+            "/System/Volumes/Data",
+            "/system/volumes/DATA",
+            "/.nofollow",
+            "/.nofollow/System/Volumes/Data",
+        ] {
+            let again = std::path::Path::new(root).join(data.strip_prefix("/").unwrap());
+            if !again.exists() {
+                // Of a disk that tells case apart, or an older macOS.
+                assert_ne!(root, "/System/Volumes/Data");
+                continue;
+            }
+            let kept = |path: &std::path::Path, moved| super::is_kept(&data, path, moved);
+            assert!(kept(&again.join("updates/new"), false), "{root}");
+            assert!(kept(&again, true) && !kept(&again, false), "{root}");
+            assert!(!kept(&again.join("mine"), true), "{root}");
+            // A data directory named that way is the same.
+            assert!(super::is_kept(&again, &data.join("updates"), false));
+
+            let write = |name: &str| runtime.block_on(write_file(&sys, &again.join(name), b"b"));
+            let error = write("updates/a.txt").unwrap_err();
+            assert_eq!(error.code(), Some("ERR_ACCESS_DENIED"), "{error:?}");
+            if !root.starts_with("/.nofollow") {
+                write("mine").unwrap();
+            }
+        }
+        assert_eq!(std::fs::read(data.join("updates/a.txt")).unwrap(), b"a");
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    /// `/home` of macOS is a link to the directory of that name on the volume of
+    /// the user's files. A data directory below it is the app's to write.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_link_to_its_own_name_on_the_volume_keeps_nothing_else() {
+        let volume = std::path::Path::new("/System/Volumes/Data/home");
+        if std::fs::read_link("/home").ok().as_deref() != Some(volume) {
+            return;
+        }
+        for home in [std::path::Path::new("/home"), volume] {
+            let data = home.join("nsh-nobody/data");
+            for again in [std::path::Path::new("/home"), volume] {
+                let again = again.join("nsh-nobody/data");
+                let kept = |name: &str, moved| super::is_kept(&data, &again.join(name), moved);
+                assert!(!kept("mine", false) && !kept("mine", true), "{data:?}");
+                assert!(kept("updates/new", false) && kept("", true), "{data:?}");
+            }
+        }
+    }
+
+    /// Windows keeps the `\\?\` of a path too long to go without.
+    #[cfg(windows)]
+    #[test]
+    fn the_directory_of_updates_is_known_by_a_long_path() {
+        let temp = std::env::temp_dir().join(format!("nsh-kept-long-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp);
+        let data = temp.join("data");
+        let long = |name: &str| {
+            let path = data.join(name).join("a".repeat(150)).join("b".repeat(150));
+            std::fs::create_dir_all(&path).unwrap();
+            path
+        };
+        assert!(super::is_kept(&data, &long("updates"), false));
+        assert!(!super::is_kept(&data, &long("mine"), true));
         let _ = std::fs::remove_dir_all(&temp);
     }
 
