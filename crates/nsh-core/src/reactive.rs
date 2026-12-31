@@ -248,6 +248,11 @@ struct Node<H: Host> {
     cleans: bool,
     /// Roots go with it: it has a list in [`Graph::companions`].
     accompanied: bool,
+    /// Something in it, or it, once ran while an owner went, or ran what let
+    /// one go: only such an owner can hold a computation that runs
+    /// ([`Graph::mark_runs`]).
+    #[cfg(any(panic = "abort", test))]
+    ran_around: bool,
 }
 
 impl<H: Host> Node<H> {
@@ -279,6 +284,8 @@ impl<H: Host> Node<H> {
             parked: false,
             cleans: false,
             accompanied: false,
+            #[cfg(any(panic = "abort", test))]
+            ran_around: false,
         }
     }
 
@@ -315,6 +322,8 @@ impl<H: Host> Node<H> {
             parked,
             cleans,
             accompanied,
+            #[cfg(any(panic = "abort", test))]
+            ran_around,
         } = self;
         debug_assert!(!*accompanied, "a freed slot kept companions");
         debug_assert!(cleanups.is_empty(), "a freed slot kept cleanups");
@@ -342,6 +351,10 @@ impl<H: Host> Node<H> {
         *shares_reads = false;
         *parked = false;
         *cleans = false;
+        #[cfg(any(panic = "abort", test))]
+        {
+            *ran_around = false;
+        }
     }
 
     /// Marks a slot that holds nothing any more.
@@ -487,6 +500,11 @@ pub struct Graph<H: Host> {
     /// ([`dispose_during_run`]).
     #[cfg(any(panic = "abort", test))]
     let_go: Vec<SlotRef>,
+    /// The run token of the computation that ran innermost when
+    /// [`Graph::mark_runs`] last marked what is around those that run, or `0`
+    /// once a run was let go.
+    #[cfg(any(panic = "abort", test))]
+    marked_run: u64,
     exec: u64,
     runs: u64,
     /// Monotonic per-run counter used to ignore superseded failure rollbacks.
@@ -550,6 +568,8 @@ impl<H: Host> Graph<H> {
             kept: Vec::new(),
             #[cfg(any(panic = "abort", test))]
             let_go: Vec::new(),
+            #[cfg(any(panic = "abort", test))]
+            marked_run: 0,
             exec: 1,
             runs: 0,
             run_seq: 0,
@@ -1070,6 +1090,60 @@ impl<H: Host> Graph<H> {
         }
     }
 
+    /// Notes on every computation that runs, and on the owners around each,
+    /// that a computation in there runs ([`Node::ran_around`]). As with
+    /// [`Self::mark_cleans`] a mark stays, so the way up is walked once in an
+    /// owner's life and not for each run, or for each row that goes. `false`
+    /// where what runs around the innermost one is not known ([`runs_within`]).
+    #[cfg(any(panic = "abort", test))]
+    #[inline(never)]
+    fn mark_runs(&mut self) -> bool {
+        let (mut run, mut seen, mut steps) = (self.running, NONE, 0u32);
+        while run != NONE {
+            let Some(n) = self.slot(run) else {
+                return false;
+            };
+            if run == seen || !n.is_computation() || n.last_run == 0 {
+                return false;
+            }
+            let next = n.linked;
+            if !n.ran_around {
+                self.mark_around(run);
+            }
+            if steps.is_power_of_two() {
+                seen = run;
+            }
+            steps += 1;
+            run = next;
+        }
+        // What runs around a run stays for as long as it lasts, and so do the
+        // marks, also where one of those runs again inside it and the way
+        // there is lost.
+        self.marked_run = self.nodes[self.running as usize].last_run;
+        true
+    }
+
+    /// Marks node `id` and the owners around it, up to one that is marked.
+    #[cfg(any(panic = "abort", test))]
+    #[cold]
+    #[inline(never)]
+    fn mark_around(&mut self, mut id: u32) {
+        while let Some(n) = self.slot_mut(id).filter(|n| !n.ran_around) {
+            n.ran_around = true;
+            id = self.around(id);
+        }
+    }
+
+    /// The owner around node `id`, for a root the first that it goes with
+    /// ([`dispose_with`]).
+    #[cfg(any(panic = "abort", test))]
+    fn around(&self, id: u32) -> u32 {
+        match self.slot(id) {
+            Some(n) if n.kind == Kind::Root && n.linked != NONE => n.linked,
+            _ => self.owner_of(id),
+        }
+    }
+
     /// Removes from owner `id` the first cleanup `matches` accepts, which
     /// then never runs: what it was to undo ended by itself.
     pub fn remove_cleanup(
@@ -1382,6 +1456,8 @@ impl<H: Host> Graph<H> {
         let entry = SlotRef::new(root, self.nodes[root as usize].generation);
         let n = &mut self.nodes[root as usize];
         let first = n.linked == NONE;
+        #[cfg(any(panic = "abort", test))]
+        let ran_around = n.ran_around;
         if first {
             n.linked = owner;
         }
@@ -1389,6 +1465,10 @@ impl<H: Host> Graph<H> {
         // later: any other is marked now.
         if n.cleans || !first {
             self.mark_cleans(owner);
+        }
+        #[cfg(any(panic = "abort", test))]
+        if ran_around {
+            self.mark_around(owner);
         }
         self.nodes[owner as usize].accompanied = true;
         let list = self.companions.entry(owner).or_default();
@@ -2250,10 +2330,13 @@ fn clean_owner<H: Host>(h: H, id: u32) {
         && owns
         && !graph.holds
         && finishes_runs::<H>()
+        && !holds_no_run(graph, id)
         && stops_a_run(graph, id)
     {
         return keep_for_run(h, || clean_owner(h, id));
     }
+    #[cfg(any(panic = "abort", test))]
+    let n = &graph.nodes[id as usize];
     let mut last = (owns && !graph.holds).then(|| Holding::new(h, graph));
     if owns {
         graph.holds |= n.cleans;
@@ -2377,9 +2460,8 @@ fn free_kept_from<H: Host>(h: H, from: usize) {
     let mut graph = g(h);
     // A cleanup let a run go that goes on, and may read these too.
     #[cfg(any(panic = "abort", test))]
-    if graph.running != NONE && !graph.let_go.is_empty() {
-        graph.let_go.extend(graph.kept.drain(from..));
-        return;
+    if !graph.let_go.is_empty() && graph.running != NONE {
+        return leave_kept_from(h, from);
     }
     for at in from..graph.kept.len() {
         let value = graph.kept[at];
@@ -2397,6 +2479,15 @@ fn free_kept_from<H: Host>(h: H, from: usize) {
     graph.kept.truncate(from);
     // A large tree that went should not pin its room.
     shrink_spare(&mut graph.kept);
+}
+
+/// Leaves what was kept since `from` to the end of the round.
+#[cfg(any(panic = "abort", test))]
+#[cold]
+#[inline(never)]
+fn leave_kept_from<H: Host>(h: H, from: usize) {
+    let graph = g(h);
+    graph.let_go.extend(graph.kept.drain(from..));
 }
 
 /// Disposes the roots that go with owner `id`, the last added first. They go
@@ -2889,12 +2980,34 @@ pub(crate) fn finishes_runs<H: Host>() -> bool {
     aborts && TypeId::of::<H>() == TypeId::of::<crate::element::reactive::Rust>()
 }
 
+/// Whether [`stops_a_run`] is known to be false while a computation runs.
+/// Nearly always it is: a list's memo lets go a row that nothing ran in while
+/// another row went.
+#[cfg(any(panic = "abort", test))]
+#[inline(always)]
+fn holds_no_run<H: Host>(graph: &Graph<H>, id: u32) -> bool {
+    let marked = graph
+        .slot(graph.running)
+        .is_some_and(|r| r.last_run == graph.marked_run);
+    marked && graph.slot(id).is_none_or(|n| !n.ran_around)
+}
+
 /// Whether disposing `id` disposes a computation that runs. Once one was, so
 /// does every other until the round ends: what runs may read any of them.
 #[cfg(any(panic = "abort", test))]
-#[inline]
-fn stops_a_run<H: Host>(graph: &Graph<H>, id: u32) -> bool {
-    graph.running != NONE && (!graph.let_go.is_empty() || runs_within(graph, id))
+#[inline(never)]
+fn stops_a_run<H: Host>(graph: &mut Graph<H>, id: u32) -> bool {
+    if graph.running == NONE {
+        return false;
+    }
+    let stops = !graph.let_go.is_empty()
+        || !(holds_no_run(graph, id) || graph.mark_runs() && holds_no_run(graph, id))
+            && runs_within(graph, id);
+    if stops {
+        // Not known for any other from here on.
+        graph.marked_run = 0;
+    }
+    stops
 }
 
 /// The rest of [`stops_a_run`]: looks through the computations that run.
@@ -2902,6 +3015,7 @@ fn stops_a_run<H: Host>(graph: &Graph<H>, id: u32) -> bool {
 #[inline(never)]
 fn runs_within<H: Host>(graph: &Graph<H>, id: u32) -> bool {
     let (mut run, mut seen, mut steps) = (graph.running, NONE, 0u32);
+    let mut beside = None;
     while run != NONE {
         let Some(n) = graph.slot(run) else {
             return true;
@@ -2909,9 +3023,15 @@ fn runs_within<H: Host>(graph: &Graph<H>, id: u32) -> bool {
         // One that ran again inside its own run leads to what ran it then,
         // so back to itself, or to a slot freed and used again since, and no
         // longer to what runs around it: what goes stays then, to be safe.
-        if run == seen || !n.is_computation() || n.last_run == 0 || is_around(graph, id, run) {
+        if run == seen || run == id || !n.is_computation() || n.last_run == 0 {
             return true;
         }
+        // Those made beside each other have the same owners around them.
+        let made_by = (n.owner, n.owner_generation);
+        if beside != Some(made_by) && is_around(graph, id, run) {
+            return true;
+        }
+        beside = Some(made_by);
         if steps.is_power_of_two() {
             seen = run;
         }
@@ -2960,10 +3080,7 @@ fn is_around<H: Host>(graph: &Graph<H>, id: u32, run: u32) -> bool {
     // Roots made to go with each other lead round: what goes stays then.
     let mut left = graph.nodes.len();
     while is_node(at) && at != id && left > 0 {
-        at = match graph.slot(at) {
-            Some(n) if n.kind == Kind::Root && n.linked != NONE => n.linked,
-            _ => graph.owner_of(at),
-        };
+        at = graph.around(at);
         left -= 1;
     }
     at == id || left == 0
@@ -3015,6 +3132,7 @@ pub(crate) fn goes_with_run<H: Host>(h: H, id: u32) -> bool {
     let graph = g(h);
     let goes = graph.running != NONE && finishes_runs::<H>();
     if goes {
+        graph.marked_run = 0;
         let generation = graph.generation(id);
         graph.let_go.push(SlotRef::new(id, generation));
     }
@@ -3056,10 +3174,25 @@ fn free_let_go<H: Host>(h: H) {
 /// Disposes owner `id`, untracked.
 pub fn dispose_owner<H: Host>(h: H, id: u32) {
     #[cfg(any(panic = "abort", test))]
-    if finishes_runs::<H>() && stops_a_run(g(h), id) {
-        return untracked(h, || dispose_during_run(h, id));
+    if finishes_runs::<H>() && g(h).running != NONE && !holds_no_run(g(h), id) {
+        return dispose_in_run(h, id);
     }
     untracked(h, || dispose(h, id));
+}
+
+/// [`dispose_owner`] where it may stop a run.
+#[cfg(any(panic = "abort", test))]
+#[cold]
+#[inline(never)]
+fn dispose_in_run<H: Host>(h: H, id: u32) {
+    let stops = stops_a_run(g(h), id);
+    untracked(h, || {
+        if stops {
+            dispose_during_run(h, id);
+        } else {
+            dispose(h, id);
+        }
+    });
 }
 
 #[cfg(test)]
