@@ -188,6 +188,8 @@ struct ScreenNav {
     reported: Reported,
     /// The size the background was placed at.
     backdrop_size: (f32, f32),
+    /// Its background is dark: its window's color scheme.
+    dark: bool,
 }
 
 /// One stack.
@@ -405,8 +407,11 @@ pub(crate) struct Nav {
     presenting: Vec<NodeId>,
     transitions: Transitions<Motion>,
     ticking: bool,
-    /// The appearance the backgrounds have.
+    /// The app's appearance as the backgrounds last followed it.
     dark: Option<bool>,
+    /// A window had a color scheme of its own then: each screen's
+    /// background followed its window's.
+    own_schemes: bool,
     /// The `transitionShader`s of pages and dialogs.
     shaders: FxHashMap<NodeId, nsh_core::NavShader>,
 }
@@ -746,6 +751,7 @@ impl ScreenNav {
             items: Vec::new(),
             reported: Reported::default(),
             backdrop_size: (-1.0, -1.0),
+            dark,
         }
     }
 
@@ -838,7 +844,7 @@ impl Nav {
     fn screen(&mut self, surface: &Surface, view: &NshView) -> &mut ScreenNav {
         self.screens
             .entry(view.id())
-            .or_insert_with(|| ScreenNav::new(view, crate::system::dark(surface)))
+            .or_insert_with(|| ScreenNav::new(view, crate::window::view_dark(surface, view)))
     }
 
     /// Ends the transitions `which` selects at once.
@@ -1565,15 +1571,27 @@ impl Nav {
         report(surface, id, &mut m.reported, size, insets);
     }
 
-    /// Colors the screens' backgrounds for the appearance, when it changed
-    /// since they were colored.
+    /// Colors the screens' backgrounds for their windows' appearance, when
+    /// it changed since they were colored: the app's, or once a window has
+    /// a color scheme of its own, each screen's window's.
     fn follow_appearance(&mut self, surface: &Surface) {
         let dark = crate::system::dark(surface);
-        if self.dark.replace(dark).is_none_or(|d| d == dark) {
+        let app_changed = self.dark.replace(dark).is_some_and(|d| d != dark);
+        let own = !surface.window_schemes.borrow().is_empty();
+        let had_own = std::mem::replace(&mut self.own_schemes, own);
+        if !app_changed && !own && !had_own {
             return;
         }
-        for s in self.screens.values() {
-            set_layer_color(&s.backdrop, Some(window_color(dark)));
+        for s in self.screens.values_mut() {
+            let dark = if own {
+                crate::window::view_dark(surface, &s.view)
+            } else {
+                dark
+            };
+            if s.dark != dark {
+                s.dark = dark;
+                set_layer_color(&s.backdrop, Some(window_color(dark)));
+            }
         }
     }
 }

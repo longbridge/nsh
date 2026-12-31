@@ -451,23 +451,27 @@ fn panel_appearance(root: &NshView, owner: &NSWindow) -> Option<Retained<NSAppea
 }
 
 /// The app's appearance changed (`setColorScheme`, or the host window's
-/// effective appearance under `"system"`): open popups of `surface` follow,
-/// falling back to their owner window's appearance when cleared.
-pub(crate) fn set_appearance(surface: &Surface, appearance: Option<&NSAppearance>) {
+/// effective appearance under `"system"`), or that of the window whose root
+/// is `root_id` (`None`: every one; its own color scheme): open popups of
+/// `surface` take their root's again, falling back to their owner window's
+/// when it has none.
+pub(crate) fn set_appearance_of(surface: &Surface, root_id: Option<NodeId>) {
     let key = surface.key();
     OPEN.with_borrow(|open| {
-        for popup in open.iter().filter(|p| p.surface == key) {
-            let fallback;
-            let target = match appearance {
-                Some(appearance) => Some(appearance),
-                None => {
-                    fallback = popup.owner.appearance();
-                    fallback.as_deref()
-                }
-            };
-            popup.panel.setAppearance(target);
+        for popup in open
+            .iter()
+            .filter(|p| p.surface == key && root_id.is_none_or(|id| p.root_id == id))
+        {
+            popup
+                .panel
+                .setAppearance(panel_appearance(&popup.root, &popup.owner).as_deref());
         }
     });
+}
+
+/// [`set_appearance_of`] every window.
+pub(crate) fn set_appearance(surface: &Surface) {
+    set_appearance_of(surface, None);
 }
 
 /// The app took the window `owner` out of screen captures or put it back

@@ -734,6 +734,11 @@ impl RustApp {
             // The runner profile strips, but `symbols/<abi>` below keeps the
             // symbol table for crash reports: the APK's copy is stripped here.
             cargo.env("CARGO_PROFILE_RUNNER_STRIP", "false");
+            if build.profile == Some(RUNNER_PROFILE) {
+                // Only here: a development session's link would pay for it on
+                // every edit (`templates/android_build.rs`).
+                cargo.env("NSH_FOLD_IDENTICAL_CODE", "1");
+            }
             let lib = self.build_with(cargo, &build)?;
             let dir = out.join("lib").join(&abi);
             fs::create_dir_all(&dir)?;

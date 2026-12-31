@@ -130,6 +130,19 @@ impl Editor {
         }
     }
 
+    /// Where the selection starts, in UTF-16.
+    fn selection_start(&self) -> u32 {
+        let start = self.selection().0.max(0);
+        match self {
+            Editor::Line(..) => char_to_utf16(&self.text(), start as usize),
+            Editor::Area { view, .. } => {
+                let b = view.buffer();
+                let before = b.text(&b.start_iter(), &b.iter_at_offset(start), false);
+                before.encode_utf16().count() as u32
+            }
+        }
+    }
+
     /// The caret's bounds in `target`'s coordinates (`onCaretMove`'s
     /// `bounds`): where the editor draws it, its scrolling applied.
     fn caret_bounds(&self, target: &gtk::Widget) -> Option<Bounds<Points>> {
@@ -578,9 +591,13 @@ impl Ctx {
         if input.composition.borrow().as_deref() == Some(text) {
             return;
         }
+        let starts = input.composition.borrow().is_none();
         *input.composition.borrow_mut() = Some(text.to_owned());
         input.set_composing(true);
-        self.send_composition(true, text);
+        // What the input method committed before it composes on (a Korean
+        // syllable, then the next) is reported first.
+        self.flush_change();
+        self.send_composition(true, text, starts);
     }
 
     /// Cancels an active input-method composition, returning whether one was
@@ -620,7 +637,7 @@ impl Ctx {
                 return;
             }
             c.flush_change();
-            c.send_composition(false, "");
+            c.send_composition(false, "", false);
             let held = input.held.borrow_mut().take();
             if let Some((text, count)) = held {
                 value(&view, &text, count);
@@ -628,12 +645,19 @@ impl Ctx {
         });
     }
 
-    fn send_composition(&self, composing: bool, text: &str) {
+    /// One that `starts` says where in the text it does: the rich editor's
+    /// sink can still hold an older text than it set.
+    fn send_composition(&self, composing: bool, text: &str, starts: bool) {
         self.send(EventKind::CompositionChange, || {
-            EventPayload::Map(vec![
+            let mut fields = vec![
                 ("composing", PayloadValue::Bool(composing)),
                 ("text", PayloadValue::Str(text.to_owned())),
-            ])
+            ];
+            if starts && let Some(input) = self.input.upgrade() {
+                let at = input.editor.borrow().selection_start();
+                fields.push(("at", PayloadValue::Number(f64::from(at))));
+            }
+            EventPayload::Map(fields)
         });
     }
 
@@ -2787,7 +2811,8 @@ pub(crate) fn place_caret(view: &NshView, at: Point<Points>) {
 /// `Command::CommitComposition`: GTK resets the input method, as it does
 /// when the focus leaves or the text changes under it, and the input method
 /// ends its preedit there (`preedit_changed`), committing it or dropping it
-/// as on a blur. A value JS wrote during the composition replaces what was
+/// as on a blur; one that composes on is ended, and what it composed is
+/// typed. A value JS wrote during the composition replaces what was
 /// composed now rather than at that end: a commit coming then would be a
 /// newer edit, and the value would be dropped as stale.
 pub(crate) fn commit_composition(view: &NshView) {
@@ -2805,7 +2830,25 @@ pub(crate) fn commit_composition(view: &NshView) {
         Editor::Area { view, .. } => view.upcast_ref(),
     };
     if let Some(im) = im_context(widget) {
+        let composed = input.composition.borrow().clone();
+        let text = editor.text();
         im.reset();
+        // Over Wayland a reset does not reach every input method (fcitx5
+        // composes on, and would commit wherever the caret went), but the
+        // focus leaving does, and drops what is composed.
+        if input.composition.borrow().is_some() {
+            im.focus_out();
+            im.focus_in();
+            if let Some(cx) = input.cx.get() {
+                cx.composition_ended();
+            }
+            let replaced = held
+                .as_ref()
+                .is_some_and(|(_, count)| *count >= input.count.get());
+            if let Some(composed) = composed.filter(|_| !replaced && editor.text() == text) {
+                insert_text(view, &composed);
+            }
+        }
     }
     if let Some((text, count)) = held
         && count >= input.count.get()
