@@ -2787,6 +2787,17 @@ pub trait Interactive: Element {
         self
     }
 
+    /// Where its content gives the view's size along its flex direction, its
+    /// items share it by the largest flex fraction any of them needs (CSS
+    /// Flexbox's intrinsic main size), rather than by what each needs: items
+    /// sharing it equally (`flex_1`) are each as wide as the widest. For
+    /// components whose rows are columns of equal width.
+    #[doc(hidden)]
+    fn intrinsic_flex_fraction(mut self) -> Self {
+        super::host::set(self.node(), Prop::IntrinsicFlexFraction(true));
+        self
+    }
+
     /// The elevation shadow (Android).
     fn elevation(mut self, elevation: impl Into<Points>) -> Self {
         super::host::set(self.node(), Prop::Elevation(elevation.into()));
