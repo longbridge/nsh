@@ -3891,9 +3891,10 @@ final class Mounter {
         }
     }
 
-    /** The back button: the newest modal asks to close, else the app's
-     * listeners hear it (and send {@code Command::Back} when none takes it),
-     * else the innermost stack pops. Returns false if nothing did. */
+    /** The back button: the newest modal takes it (an overlay in it, else
+     * it asks to close), else the app's listeners hear it (and send
+     * {@code Command::Back} when none takes it), else the innermost stack
+     * pops. Returns false if nothing did. */
     boolean handleBack() {
         // A page's full screen covers everything else: back leaves it first.
         if (leaveWebFullScreen()) return true;

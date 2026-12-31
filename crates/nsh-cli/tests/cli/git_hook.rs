@@ -11,7 +11,7 @@ impl Drop for Directory {
 }
 
 /// `git <args>` in `dir`; what it and its hooks print.
-fn git(dir: &Path, args: &str) -> String {
+pub(super) fn git(dir: &Path, args: &str) -> String {
     let mut command = Command::new("git");
     for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"] {
         command.env_remove(name);

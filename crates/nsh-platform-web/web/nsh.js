@@ -6281,14 +6281,15 @@ class Player {
   op_e([, id, events]) {
     const el = this.view(id);
     if (!el) return;
-    const listened = el === this.root && el._events?.has("onBackPress");
+    const listened = !!el._events?.has("onBackPress");
     el._events = new Set(events);
     // `onRequestClose` closes one too (`modalCloses`).
     if (el._kind === "modal") this.syncPages();
-    if (el === this.root && listened !== el._events.has("onBackPress")) {
-      // The app started or stopped hearing the back button: its entry
-      // (`holdsBack`) comes or goes.
-      if (!listened) this.backLetGo = false;
+    if (listened !== el._events.has("onBackPress")) {
+      // The app, or a dialog for an overlay in it, started or stopped
+      // hearing the back button: its entry (`holdsBack`, `backDepth`)
+      // comes or goes.
+      if (el === this.root && !listened) this.backLetGo = false;
       this.syncHistorySoon();
     }
     if (el._events.has("onMouseMove")) this.mouseTracked.add(id);
@@ -12430,16 +12431,18 @@ class Player {
   }
 
   /**
-   * Going back (Escape, the browser's or the mouse's back button): a stack
-   * inside the newest modal pops, else that modal asks to close; without a
-   * modal the app's `onBackPress` hears it first when it listens (it sends
-   * `Command::Back` when no listener takes it), else the innermost stack
-   * pops. Decided here from what is mounted, as on Android and desktops.
-   * Whether something took it.
+   * Going back (Escape, the browser's or the mouse's back button): the root
+   * view in front hears it first when it listens (the newest modal's for the
+   * overlays in it, the app's for its own and `onBackPress`; `Command::Back`
+   * comes when none takes it), else a stack inside the newest modal pops,
+   * else that modal asks to close; without a modal the innermost stack pops.
+   * Decided here from what is mounted, as on Android and desktops. Whether
+   * something took it.
    */
   back() {
-    if (!this.backModal() && this.root._events?.has("onBackPress")) {
-      this.event(ROOT_ID, "onBackPress");
+    const front = this.backModal() ?? this.root;
+    if (front._events?.has("onBackPress")) {
+      this.event(front._id, "onBackPress");
       return true;
     }
     return this.defaultBack();
@@ -12947,7 +12950,14 @@ class Player {
   }
 
   backDepth() {
-    let depth = [...this.root.children].filter((el) => el._kind === "modal" && !this.modalGoing(el)).length;
+    let depth = 0;
+    for (const el of this.root.children) {
+      if (el._kind !== "modal" || this.modalGoing(el)) continue;
+      // One more above a dialog's own while an overlay in it hears the back
+      // button, as the app's (`holdsBack`): the dialog keeps its entry when
+      // the overlay takes a back.
+      depth += el._events?.has("onBackPress") ? 2 : 1;
+    }
     for (const el of this.views.values()) {
       if (el._kind === "stack" && this.stackShown(el) && !this.inGoingModal(el)) {
         depth += Math.max(0, this.screensOf(el).length - 1);
