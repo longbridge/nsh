@@ -2191,7 +2191,10 @@ impl Hosted for InputState {
             let (x, y, cw, ch) = self.caret_rect_on(e);
             // On whole pixels, so that the caret stays sharp.
             let snap = |v: f32| (v * cx.scale).round() / cx.scale;
-            let tint = config.caret_color.unwrap_or(color);
+            let tint = config
+                .caret_color
+                .unwrap_or(color)
+                .with_alpha(e.caret_opacity());
             // SAFETY: as above.
             unsafe {
                 cx.dc.FillRectangle(
@@ -9047,6 +9050,37 @@ mod tests {
         );
         draw_once();
         assert_eq!(input.record_count.get(), after_focus + 3);
+    }
+
+    #[test]
+    fn a_composed_syllable_shows_through_the_caret_that_covers_it() {
+        let size = (400, 120);
+        let Ok(mut frame) = crate::render::TestFrameHarness::new(size, 1.0) else {
+            return;
+        };
+        let surface = Surface::new(Default::default());
+        surface.resized(size, 1.0);
+        let (view, input, mut cfg) = make_input_with_family(&surface, 303, "Segoe UI", "M");
+        cfg.style.color = Color(0xff00_00ff);
+        cfg.caret_color = Some(Color(0x0000_ffff));
+        config(&surface, &view, &cfg);
+        view.state_mut().frame = crate::geom::rect(0.0, 0.0, 340.0, 100.0);
+        view.insert_before(&surface.root, None);
+        focus(&view);
+        set_selection(&view, 0, 0);
+        frame.draw_whole(&surface).expect("layout");
+        editor(&input).start_composition();
+        editor(&input).set_caret_width(24);
+        frame.draw_whole(&surface).expect("paint");
+        let pixels = frame.read_all().expect("pixels");
+        let (pixels, _) = pixels.as_chunks::<4>();
+        // The letter's red, darker for the blue caret over it.
+        assert!(
+            pixels
+                .iter()
+                .any(|[blue, _, red, _]| red > blue && *red < 255)
+        );
+        blur(&view);
     }
 
     #[test]

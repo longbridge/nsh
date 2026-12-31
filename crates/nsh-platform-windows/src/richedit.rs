@@ -1519,6 +1519,22 @@ impl Editor {
         self.host().caret.get()
     }
 
+    /// How opaque a field draws the caret: the Korean input method composes
+    /// a syllable under one as wide as the syllable, which must show through.
+    /// (Windows' own fields invert what the caret covers.)
+    pub(crate) fn caret_opacity(&self) -> f32 {
+        let caret = self.caret();
+        let covers_syllable = self.is_composing() && caret.width * 4 > caret.height;
+        if covers_syllable { 0.3 } else { 1.0 }
+    }
+
+    /// Makes the caret `width` wide, as an input method can.
+    #[cfg(test)]
+    pub(crate) fn set_caret_width(&self, width: i32) {
+        let caret = self.caret();
+        self.host().caret.set(Caret { width, ..caret });
+    }
+
     pub(crate) fn line_metrics(
         &self,
         mut width: i32,

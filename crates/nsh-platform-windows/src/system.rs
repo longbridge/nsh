@@ -2539,10 +2539,11 @@ impl DialogField {
             let cw = (caret.width as f32 / s).max(1.0 / s);
             let ch = caret.height as f32 / s;
             let snap = (x * s).round() / s;
+            let tint = p.text.with_alpha(e.caret_opacity());
             // SAFETY: a COM call between BeginDraw and EndDraw.
             unsafe {
                 cx.dc
-                    .FillRectangle(&rect_f(snap, y, cw, ch), cx.solid(p.text));
+                    .FillRectangle(&rect_f(snap, y, cw, ch), cx.solid(tint));
             }
         }
         cx.pop();
