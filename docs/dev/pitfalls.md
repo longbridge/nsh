@@ -764,7 +764,9 @@ Things that were found the hard way. Read the section of the area you change bef
   clips at the last line shown, reported and hit (`TextLayouts.shownLines`), not at its box, which may be taller;
   build layouts from `PrecomputedText` with the same break strategy / hyphenation / text direction as its params, or it
   measures again. A layout of precomputed text does not draw `UnderlineSpan` / `StrikethroughSpan` (even ones set after
-  `create`): runs carry a `TextLayouts.Decoration` marker and `TextBox` draws the lines. Text
+  `create`): runs carry a `TextLayouts.Decoration` marker and `TextBox` draws the lines.
+  `PrecomputedText.getWidth` sums advances and knows neither tab stops nor margins: a text with tabs takes its natural width from
+  `Layout.getDesiredWidth`, which counts both, or its last word wraps (`TextLayouts.Prepared.desired`). Text
   that ends in an ellipsis after a hard break is neither measured nor laid out at its natural width: that is the line's own, with
   no room for the ellipsis, and characters go. `Layout.Alignment` is relative to each
   paragraph's direction: absolute left / right alignment sets an `AlignmentSpan` per paragraph from its resolved direction.
@@ -888,7 +890,7 @@ Things that were found the hard way. Read the section of the area you change bef
 - **Android, damage of a small animation**: hwui redraws only what changed (the damage of each frame,
   `CanvasContext::computeDirtyRect`), but two things made it the whole scroll view or window on every frame of one
   sweeping progress bar. A node that does not clip to its bounds damages everything up to the nearest one that does
-  (`RenderNode::damageSelf`), and boxes draw their children unclipped, as CSS's `overflow: visible` does
+  (`RenderNode::damageSelf`), and ordinary boxes draw their children unclipped, as CSS's `overflow: visible` does
   (`setClipChildren(false)`, which sets every child's `clipToBounds`). A box therefore clips its children when all
   of them draw only inside their bounds (no outer shadow, outline, filter or elevation) and lie inside it or under its
   `overflow: hidden` (`Box.recheck`): that clips nothing. A canvas or an image does; a box does when its children
@@ -1002,6 +1004,13 @@ Things that were found the hard way. Read the section of the area you change bef
   push) would otherwise cover the revealed one. A push or replace keeps the new top in front. The views' order does
   not matter to a `transitionShader`, which draws both pages itself. `tests/stack-pop-order/run.py` checks push, pop,
   a `setRoutes` two pages shorter, a pop during a push and the back button on a device or emulator.
+- **Android, a page the app pops is deleted before it has slid away**: a Rust app's in the batch that takes it out,
+  what is in it first; a TSX app's in the next collection (`collect_if_idle`), which comes at once after 5 s without
+  one, as when someone has read the page for a while. The stack changes only once the batch is applied, so the page
+  vanished. `Flattener` puts the `Remove` of a page ahead of the batch, and what is deleted in a page that shows
+  without being one of the app's (`StackBox.keeps`), its header items and the page itself included, stays until its
+  motion ends (`StackBox.over`). Its node and event mask are gone by then: it is told the end without asking `wants`.
+  `tests/hero-flight/run.py` checks the views, `tests/nav-transition.test.tsx` the events.
 - **Android, a view removed under a layout animation**: JS releases what it removes at once, so the batch that starts
   the `delete` phase's animation also deletes the view and everything in it. Deleting took each view down, which ended
   the animation as it started: the view vanished in one frame. `Mounter.leaving` keeps the views deleted in one that
@@ -1133,13 +1142,18 @@ Things that were found the hard way. Read the section of the area you change bef
   device or emulator.
 - **Android, the bars over a dialog**: the system bars follow the window with the focus, so a modal's dialog window
   brought back the ones a host had hidden. The dialog hides the navigation bar where the app's window does
-  (`SystemUi.matchNavigationBar`), and the status bar too until the app sets its own (`Mounter.dialogBarHidden`).
-  `tests/dialog-bars/run.py` checks both on a device or emulator.
+  (`SystemUi.matchNavigationBar`), and the status bar too until the app sets its own (`Mounter.dialogBarHidden`). A
+  window tells what it hides a moment after it changed: a dialog the app opens as it shows the navigation bar again
+  would read it hidden, so it takes the bar from what the apps and the host want (`HostStatusBar.navigationBarHidden`)
+  instead. `tests/dialog-bars/run.py` checks these on a device or emulator.
 - **Android, the status bar an app leaves**: it is set on the host activity's window, so an app that stopped left it
   there. `HostStatusBar` keeps the host's own from before the first app that sets one, by window, and gives it back with
   the last. An app that replaces another keeps the old one until its first batch (`Mounter.settleLeft`): given back as
-  the old app stops, it would flash on every reload. `tests/host-status-bar/run.py` checks this on a device or emulator,
-  above and below API 30.
+  the old app stops, it would flash on every reload. The navigation bar an app hides (`systemBarsHidden`) is kept there
+  too (`NavigationBars`): hidden while any app of the window hides it, and the host's own, read before the first app hid
+  it and forgotten once the last gave it back, as the host may change its own meanwhile. What a swipe does is read with
+  the rest before an app changes either bar, as hiding one sets it. `tests/host-status-bar/run.py` checks this on a
+  device or emulator, above and below API 30, and `NavigationBarTest` on a plain JDK.
 - **Android, inputs**: `EditText` reconfiguration (input type, filters, single line) sets the same text again and fires
   `afterTextChanged`: only text that differs from the last known one counts as an edit, or JS values are rejected as stale.
   Soft keyboards edit through the input connection (`KeyConnection`: composing text, commits, deletes), hardware keys arrive
@@ -1344,11 +1358,13 @@ Things that were found the hard way. Read the section of the area you change bef
   stick to the window (`handleResumeActivity` hands the view root its own attributes back), so `VideoBox` clears it while the window is
   hidden; a player plays on in the background, so `VideoBox` pauses it as the activity stops (`NshView.stopped`), unless its
   `audioSession` says it is to be heard there; `WebView` JavaScript bridge calls arrive on a binder thread (post to the UI thread).
-- **Android, native views draw unclipped**: boxes do not clip their children, so a view whose `onDraw` calls
-  `Canvas.drawColor` fills the window, not its own bounds. A `WebView` does until its page first paints: `WebBox` clips
-  its children. Do not clip a web view's canvas in `onDraw`: where nothing of it shows, HWUI still draws it, and inside a
-  layer (`opacity`, a sliding screen) the GL renderer's RenderThread crashes on the empty clip. A view its parent clips is
-  left out instead.
+- **Android, native component views clip to their box**: ordinary boxes do not clip their children, so a view whose
+  `onDraw` calls `Canvas.drawColor` would fill the window, not its own bounds. A registered component's `ComponentBox`
+  clips its view to the box bounds like any Android parent unless the element's explicit `overflow: "visible"`
+  (`.overflow_visible()`) lets it draw past the box. A `WebView` fills its color until its page first paints: `WebBox`
+  always clips its children. Do not clip a web view's canvas in `onDraw`: where nothing of it shows, HWUI still draws it,
+  and inside a layer (`opacity`, a sliding screen) the GL renderer's RenderThread crashes on the empty clip. A view its
+  parent clips is left out instead.
 - **Android's WebView finishes a page that failed too**: `onPageFinished` comes after `onReceivedError`, for the error page
   it shows. A page refused for its certificate gets no `onReceivedError` at all, only `onReceivedSslError` (which a
   page's images and frames call as well, without saying whose the URL is) and `onPageFinished` with the refused URL over

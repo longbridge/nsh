@@ -530,6 +530,24 @@ scroll().flex_1().refreshing(refreshing).on_refresh(reload).child(content)
 
 iOS 上的控件是 UIRefreshControl；Android 上是 Material 的下拉刷新指示器：一个带转圈的圆盘从顶边落下、盖在内容上，内容不动；在 Mac Catalyst 的 Mac 界面风格中，NSH 显示自己的加载指示器，行为相同。列表也接受这些属性。由于鼠标滚动时不拖动，在桌面和浏览器中下拉是触摸屏（或 macOS 的触控板，它能拉过顶部）的手势；请在这些地方另外提供刷新方式，比如按钮或键盘快捷键。
 
+在 iOS 和 Android 上，控件显示在视图的 `contentInset` 下方。列表要滚到状态栏或透明页头下面时，把它们的高度写在 `contentInset` 里。只给内容加内边距的话，行会往下移，控件不会，它仍然在状态栏后面。
+
+```tsx tabs
+const insets = safeAreaInsets();
+
+<Scroll style={{ flex: 1 }} contentInset={{ top: insets().top }} refreshing={refreshing()} onRefresh={reload}>…</Scroll>
+```
+
+```rust tabs
+// `cx` 是组件的 `Scope`。
+scroll()
+    .flex_1()
+    .content_inset(move || EdgeInsets { top: cx.insets().top, ..EdgeInsets::default() })
+    .refreshing(refreshing)
+    .on_refresh(reload)
+    .child(content)
+```
+
 ### 自己的指示器
 
 下拉的样子由应用决定。`refreshIndicator={{ height }}` 表示应用自己绘制指示器，高 `height` 点：平台的转圈隐藏，下拉到 `height` 即刷新，刷新中在内容上方为指示器留出 `height`。`pullValue` 把内容被拉过顶部的距离写进一个动画值：静止时为 0，随下拉增大，刷新中为 `height`。把指示器画在滚动视图顶部之上，用这个值插值出它的样式：样式在 UI 线程上跟随手指，每帧不经过 JS。

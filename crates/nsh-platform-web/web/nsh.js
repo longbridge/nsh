@@ -10698,7 +10698,8 @@ class Player {
     const [x0, x1] = [-fw, cw];
     const [y0, y1] = [-fh, ch];
     const box = `${x0} ${x1} ${y0} ${y1}`;
-    if (el._fadeBox !== box) {
+    const newBox = el._fadeBox !== box;
+    if (newBox) {
       el._fadeBox = box;
       s.boxSizing = "border-box";
       s.left = `${x0}px`;
@@ -10718,14 +10719,18 @@ class Player {
     const across = (el._content[1 - axis] * z + el._frame[3 - axis]) / z;
     const image = `linear-gradient(${h ? "to right" : "to bottom"}, rgba(0,0,0,${1 - s0}) ${pad}px, #000 ${pad + l0 / z}px, `
       + `#000 ${pad + len - l1 / z}px, rgba(0,0,0,${1 - s1}) ${pad + len}px)`;
-    if (el._fadeImage !== image) {
+    const newImage = el._fadeImage !== image;
+    if (newImage) {
       el._fadeImage = image;
       s[`${p}Image`] = image;
-      s[`${p}Size`] = h ? `${len + 2 * pad}px ${2 * across}px` : `${2 * across}px ${len + 2 * pad}px`;
       s[`${p}Repeat`] = "no-repeat";
       // Placed from the content's origin, over the whole box.
       s[`${p}Origin`] = "padding-box";
       s[`${p}Clip`] = "border-box";
+    }
+    // A change across the axis leaves the image the same, not the box.
+    if (newImage || newBox) {
+      s[`${p}Size`] = h ? `${len + 2 * pad}px ${2 * across}px` : `${2 * across}px ${len + 2 * pad}px`;
     }
     const position = h ? `${start - pad}px ${-across}px` : `${-across}px ${start - pad}px`;
     if (el._fadePosition !== position) {

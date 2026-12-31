@@ -32,6 +32,21 @@ for (const platform of ["macos", "windows", "linux"] as const) {
     await expect(() => app.back()).rejects.toMatchObject({ code: "ERR_NSH_TEST_NO_BACK" });
   });
 
+  test(`a back listener that returns false lets the stack pop on ${platform}`, async () => {
+    const app = await open("./App.tsx", { platform });
+    await app.press("id:push-detail");
+    await app.waitFor("Detail page");
+    await app.press("id:arm-fall-back");
+
+    // The listener hears the press and declines it: the default back (the
+    // top stack pops) still runs after it (#9242). The stack is at home
+    // now, and the listener went with the detail page it was armed on.
+    await app.back();
+    await app.waitFor("Fall hits: 1");
+    expect(app.shows("Detail page")).toBe(false);
+    expect(app.shows("Home page")).toBe(true);
+  });
+
   test(`back closes a menu before popping a stack on ${platform}`, async () => {
     const app = await open("./App.tsx", { platform });
     await app.press("id:push-detail");

@@ -3549,6 +3549,77 @@ fn a_rust_app_s_web_runtime_gates_a_set_made_of_parts() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// What `nsh package`, `nsh build` and `nsh check` build a Rust app in has
+/// no member that depends on the JS engine, so Cargo resolves none of its
+/// crates (#9079). `nsh test` runs TypeScript, and an app with a TSX entry
+/// runs on the JS engine: their workspaces keep every member.
+#[test]
+fn a_rust_apps_package_workspace_has_no_js_members() {
+    let dir = std::env::temp_dir().join(format!("nsh-rust-no-js-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let members = |root: bool, unify: bool| {
+        let dir = dir.join(format!("{root}-{unify}"));
+        let mut app = app(
+            &dir,
+            &[("app-native", dir.join("native"))],
+            root.then(|| super::RootConfig {
+                component: "App".into(),
+                theme: None,
+                appearance: None,
+                app_id: None,
+                status_bar: None,
+                url_schemes: Vec::new(),
+                links: None,
+                window: None,
+                application: None,
+                capabilities: None,
+                translations: None,
+                app_info: "{}".into(),
+            }),
+        );
+        app.unify = unify;
+        app.write_workspace().unwrap();
+        let text = std::fs::read_to_string(app.workspace.join("Cargo.toml")).unwrap();
+        let members: Vec<String> = text
+            .lines()
+            .find_map(|line| line.strip_prefix("members = "))
+            .map(|list| serde_json::from_str(list).unwrap())
+            .unwrap();
+        // Each is written, and nothing else is.
+        for dir in super::JS_MEMBERS {
+            assert_eq!(
+                app.workspace.join(dir).join("Cargo.toml").is_file(),
+                members.iter().any(|m| m == dir),
+                "{dir}"
+            );
+        }
+        members
+    };
+    let has_js = |members: &[String]| super::JS_MEMBERS.map(|js| members.iter().any(|m| m == js));
+    let package = members(true, false);
+    assert_eq!(has_js(&package), [false; 11], "{package:?}");
+    for member in &package {
+        let manifest = dir
+            .join("true-false/.nsh/rust")
+            .join(member)
+            .join("Cargo.toml");
+        let manifest = std::fs::read_to_string(manifest).unwrap();
+        for name in ["nsh-js", "nsh-testing", "nsh-dev"] {
+            assert!(
+                !manifest.contains(name),
+                "{member} names {name}: {manifest}"
+            );
+        }
+    }
+    for member in ["describe", "rust-macos", "rust-android", "rust-web"] {
+        assert!(package.iter().any(|m| m == member), "{package:?}");
+    }
+    assert_eq!(has_js(&members(true, true)), [true; 11]);
+    assert_eq!(has_js(&members(false, false)), [true; 11]);
+    assert_eq!(has_js(&members(false, true)), [true; 11]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_tsx_app_has_no_rust_runners() {
     let dir = std::env::temp_dir().join(format!("nsh-rust-tsx-{}", std::process::id()));

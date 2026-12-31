@@ -237,6 +237,18 @@ struct Gestures {
     refresh: Option<Refresh>,
 }
 
+impl Gestures {
+    /// Those that follow moving fingers: the pan, the pinch and the
+    /// rotation. Not the pan's gate, which also tells the engine when a view
+    /// with `panActivation` may take the touches over.
+    fn moving(&self) -> impl Iterator<Item = &UIGestureRecognizer> {
+        let pan = self.pan.as_deref().map(|g| &**g);
+        let pinch = self.pinch.as_deref().map(|g| &**g);
+        let rotation = self.rotation.as_deref().map(|g| &**g);
+        [pan, pinch, rotation].into_iter().flatten()
+    }
+}
+
 /// The scroll view touched inside a cooperating pan. Its starting offset
 /// is consumed before the panel moves, including within one continuous drag.
 struct PanScroll {
@@ -944,6 +956,9 @@ pub(crate) struct Mounter {
     /// what reads its height) may still come: the content moves once it
     /// came ([`Mounter::keyboard_settled`]).
     keyboard_pending: bool,
+    /// The inputs made in the current batch with `autoFocus`, which take the
+    /// focus once it is applied ([`Mounter::take_auto_focus`]).
+    auto_focus: Vec<NodeId>,
     /// Where the keyboard is, for the pages of web views.
     web_keyboard: Rc<crate::web::KeyboardEdge>,
     /// Animates the frames, insertions and removals of the current batch.
@@ -999,8 +1014,11 @@ pub(crate) struct Mounter {
     /// after the batch's pushes and pops, and after any transition under
     /// way (a turn started during a push can make UIKit cancel the push).
     orientations: Option<u8>,
-    /// Where it asks for them, with the view's earlier apps.
-    asked_orientations: Option<crate::system::AskedOrientations>,
+    /// What it asks of the controllers around the view, with the view's
+    /// earlier apps.
+    asked: Option<crate::system::Asked>,
+    /// What the last of them left that this one has not answered yet.
+    left: crate::system::Left,
     /// Whether applying them waits for a transition to end.
     orientations_waiting: bool,
     /// Screens whose header changed in the current batch.
@@ -1078,6 +1096,8 @@ pub(crate) struct Mounter {
     shaders: crate::shader::Shaders,
     /// GPU views and the display link they render on.
     gpu: crate::gpu::SurfaceGpu,
+    /// The web view kept ready for the next `<webview>`.
+    spare_web: std::rc::Rc<crate::web::SpareWeb>,
     /// Texts whose color transitions.
     text_colors: crate::interaction::TextColors,
     /// The `transitionShader`s of pages and dialogs.
@@ -1193,6 +1213,7 @@ impl Mounter {
             avoiding: None,
             panned: None,
             keyboard_pending: false,
+            auto_focus: Vec::new(),
             web_keyboard: Rc::default(),
             layout_animation: None,
             frame_content: None,
@@ -1209,6 +1230,7 @@ impl Mounter {
             frame_requested: Cell::new(false),
             shaders,
             gpu,
+            spare_web: Default::default(),
             text_colors: crate::interaction::TextColors::new(&target_for_link),
             nav_shaders: rustc_hash::FxHashMap::default(),
             leaving_screens: rustc_hash::FxHashMap::default(),
@@ -1220,7 +1242,8 @@ impl Mounter {
             bottom_bar_dirty: false,
             deferred_stacks: Vec::new(),
             orientations: None,
-            asked_orientations: None,
+            asked: None,
+            left: Default::default(),
             orientations_waiting: false,
             dirty_headers: Vec::new(),
             following_scroll: Vec::new(),
@@ -1260,12 +1283,41 @@ impl Mounter {
         self.handoff.get_or_insert_default();
     }
 
-    /// Asks for orientations as the view's apps before did, with `asked`.
-    /// What the last one left applies until the first batch (or the error
-    /// that comes instead) says what this app wants, or gives it back.
-    pub(crate) fn ask_orientations(&mut self, asked: crate::system::AskedOrientations) {
-        self.orientations = asked.app_started().then_some(0);
-        self.asked_orientations = Some(asked);
+    /// Asks the controllers around the view as its apps before did, with
+    /// `asked`. What the last one left applies until the first batch (or the
+    /// error that comes instead) says what this app wants, or gives it back.
+    pub(crate) fn ask_as(&mut self, asked: crate::system::Asked) {
+        self.left = asked.app_started();
+        self.asked = Some(asked);
+    }
+
+    /// Gives back what the view's app before left and this one did not ask
+    /// for in its first batch.
+    pub(crate) fn give_back_left(&mut self) {
+        if self.left == Default::default() {
+            return;
+        }
+        let left = std::mem::take(&mut self.left);
+        if left.orientations && self.orientations.is_none() {
+            self.orientations = Some(0);
+        }
+        if let Some(asked) = self.asked.clone()
+            && let Some(root) = self.ui_view(nsh_core::ROOT_ID)
+        {
+            if left.appearance {
+                Self::with_app_appearance(&root, || asked.give_back_appearance(&root));
+            }
+            if left.status_bar {
+                asked.give_back_status_bar(&root);
+            }
+        }
+    }
+
+    fn with_app_appearance(root: &UIView, apply: impl FnOnce()) {
+        match root.downcast_ref::<crate::surface::RootView>() {
+            Some(root) => root.with_app_appearance(apply),
+            None => apply(),
+        }
     }
 
     /// Measures the surface's frames and commits with a performance
@@ -1310,6 +1362,9 @@ impl Mounter {
             }
             animation_changed |= self.apply_item(item, &initial_inputs, previews.as_ref());
         }
+        if !self.auto_focus.is_empty() {
+            self.take_auto_focus();
+        }
         if !self.dirty_sticky.is_empty() {
             let mut dirty = std::mem::take(&mut self.dirty_sticky);
             for id in dirty.drain() {
@@ -1327,6 +1382,7 @@ impl Mounter {
         self.stale_values.clear();
         self.finish_navigation();
         self.batch_motion = 0.0;
+        self.give_back_left();
         self.apply_orientations();
         if backdrop_changed {
             self.animated_backdrop = None;
@@ -1863,6 +1919,7 @@ impl Mounter {
                         self.control.clone(),
                         self.access.clone(),
                         self.web_keyboard.clone(),
+                        self.spare_web.clone(),
                     ))),
                     ViewKind::Native => Native::Component(Box::new(
                         crate::component::ComponentHost::new(NshView::new(self.mtm)),
@@ -2362,13 +2419,12 @@ impl Mounter {
             }
             MountItem::Events { id, events } => self.set_events(id, events),
             MountItem::Appearance { appearance } => {
-                if let Some(root) = self.slot(nsh_core::ROOT_ID) {
+                self.left.appearance = false;
+                if let Some(asked) = &self.asked
+                    && let Some(root) = self.slot(nsh_core::ROOT_ID)
+                {
                     let view = root.native.view();
-                    let apply = || crate::system::set_appearance(appearance, view);
-                    match view.downcast_ref::<crate::surface::RootView>() {
-                        Some(root) => root.with_app_appearance(apply),
-                        None => apply(),
-                    }
+                    Self::with_app_appearance(view, || asked.set_appearance(appearance, view));
                 }
             }
             MountItem::LayoutDirection { rtl } => {
@@ -2506,6 +2562,7 @@ impl Mounter {
             }
             MountItem::ScrollBehavior { id, behavior } => {
                 let mtm = self.mtm;
+                let mut pinch = None;
                 let target = self.target.clone();
                 if let Some(s) = self.slot_mut(id)
                     && let Native::Scroll(scroll) = &s.native
@@ -2600,14 +2657,15 @@ impl Mounter {
                         crate::native_view::pause_fade(scroll);
                     }
                     let zoom = crate::zoom::set_zoomable(scroll, b.zooms(), mtm);
-                    if let Some(pinch) = scroll.pinchGestureRecognizer() {
-                        pinch.setEnabled(b.pinch);
-                    }
+                    pinch = scroll.pinchGestureRecognizer().map(|p| (p, b.pinch));
                     let center = b.center_content;
                     s.behavior = Some(behavior);
                     if let Some(zoom) = zoom {
                         crate::zoom::layout(scroll, &zoom, zoom.bounds().size, center);
                     }
+                }
+                if let Some((pinch, on)) = pinch {
+                    self.enable_gesture(&pinch, on);
                 }
                 self.sync_fade(id);
                 self.sync_refresh(id);
@@ -2788,8 +2846,11 @@ impl Mounter {
                     ..
                 }) = self.slot_mut(id)
                 {
-                    input.configure(*config, &target, mtm);
+                    let asks_focus = input.configure(*config, &target, mtm);
                     input.set_accessory(accessory.as_deref(), false);
+                    if asks_focus {
+                        self.auto_focus.push(id);
+                    }
                 }
             }
             MountItem::InputValue { id, text, count } => {
@@ -2901,7 +2962,32 @@ impl Mounter {
         false
     }
 
+    /// Gives the inputs the batch made with `autoFocus` the focus. UIKit
+    /// scrolls to a field as it takes the focus, to where the field is at
+    /// that moment, and the frames around a new input may come after its
+    /// configuration: in the middle of the batch a list would scroll away
+    /// from the field (#9182).
+    #[cold]
+    #[inline(never)]
+    fn take_auto_focus(&mut self) {
+        for id in std::mem::take(&mut self.auto_focus) {
+            if let Some(Slot {
+                native: Native::Input(input),
+                ..
+            }) = self.slot(id)
+            {
+                crate::input::auto_focus_now(input.editor_view());
+            }
+        }
+    }
+
     fn command(&mut self, id: NodeId, command: Command) {
+        // What the app asks for in the batch comes after `autoFocus`, and
+        // wins: a `focus()` or a selection elsewhere, a scroll to a place.
+        // The core sends commands after the frames.
+        if !self.auto_focus.is_empty() {
+            self.take_auto_focus();
+        }
         if let Command::Native { name, args } = &command {
             if let Some(Slot {
                 native: Native::Component(host),
@@ -3051,7 +3137,10 @@ impl Mounter {
                 }
             }
             (Command::StatusBar(config), native) if id == nsh_core::ROOT_ID => {
-                crate::system::set_status_bar(config, native.view());
+                if let Some(asked) = &self.asked {
+                    asked.set_status_bar(config, native.view());
+                }
+                self.left.status_bar = false;
             }
             (Command::Dialog(dialog), native) if id == nsh_core::ROOT_ID => {
                 crate::system::show_dialog(
@@ -3961,37 +4050,52 @@ impl Mounter {
         if !block {
             return;
         }
-        let Some(s) = self.slot(id) else { return };
-        let mut current = s.native.view().superview();
+        // Empty since the clear above; put back below.
+        let mut blocked = std::mem::take(&mut self.blocked_gestures);
+        let mut block = |gesture: &UIGestureRecognizer| {
+            if gesture.isEnabled() {
+                // Turning it off also cancels a gesture that began.
+                gesture.setEnabled(false);
+                blocked.push(gesture.retain());
+            }
+        };
+        let mut current = self.slot(id).and_then(|s| s.native.view().superview());
         while let Some(v) = current {
             for recognizer in v.gestureRecognizers().iter().flat_map(|r| r.iter()) {
                 end_press(&recognizer);
             }
-            let scroll = v
-                .downcast_ref::<UIScrollView>()
-                .map(|scroll| Retained::into_super(scroll.panGestureRecognizer()));
+            let slot = self.slot(v.tag() as NodeId);
+            if let Some(scroll) = v.downcast_ref::<UIScrollView>() {
+                block(&scroll.panGestureRecognizer());
+                // Only one that zooms has a pinch.
+                if slot.is_some_and(|s| s.behavior.as_ref().is_some_and(|b| b.zooms()))
+                    && let Some(pinch) = scroll.pinchGestureRecognizer()
+                {
+                    block(&pinch);
+                }
+            }
+            // The view's own gestures: a drag on a list's index inside a
+            // sheet is no drag of the sheet, and a second finger on it no
+            // pinch of what holds it.
+            if let Some(s) = slot {
+                for gesture in s.gestures.moving() {
+                    if gesture.view().is_some_and(|on| std::ptr::eq(&*on, &*v)) {
+                        block(gesture);
+                    }
+                }
+            }
             // A stack's view: its controller is the next responder.
-            let swipes = v
+            if let Some(nav) = v
                 .nextResponder()
                 .and_then(|r| r.downcast::<UINavigationController>().ok())
-                .map(|nav| crate::navigation::back_swipes(&nav))
-                .unwrap_or_default();
-            // The view's own pan: a drag on a list's index inside a sheet
-            // is no drag of the sheet.
-            let pan = self
-                .slot(v.tag() as NodeId)
-                .and_then(|s| s.gestures.pan.as_ref())
-                .filter(|pan| pan.view().is_some_and(|on| std::ptr::eq(&*on, &*v)))
-                .map(|pan| Retained::into_super(pan.clone()));
-            for gesture in scroll.into_iter().chain(pan).chain(swipes) {
-                if gesture.isEnabled() {
-                    // Turning it off also cancels a gesture that began.
-                    gesture.setEnabled(false);
-                    self.blocked_gestures.push(gesture);
+            {
+                for swipe in crate::navigation::back_swipes(&nav) {
+                    block(&swipe);
                 }
             }
             current = v.superview();
         }
+        self.blocked_gestures = blocked;
     }
 
     /// A responder took the touches on `id` as they moved: the presses on
@@ -4008,6 +4112,23 @@ impl Mounter {
                     end_press(&recognizer);
                 }
             }
+        }
+    }
+
+    /// Turns `gesture` on or off as the app asks. One a responder blocks
+    /// ([`Mounter::set_js_responder`]) stays off, and comes back when it lets
+    /// go only if the app still wants it.
+    fn enable_gesture(&mut self, gesture: &UIGestureRecognizer, on: bool) {
+        let blocked = self
+            .blocked_gestures
+            .iter()
+            .position(|g| std::ptr::eq(&**g, gesture));
+        match blocked {
+            Some(_) if on => {}
+            Some(at) => {
+                self.blocked_gestures.swap_remove(at);
+            }
+            None => gesture.setEnabled(on),
         }
     }
 
@@ -6165,8 +6286,8 @@ impl Mounter {
             self.orientations_waiting = false;
         }
         self.orientations = None;
-        if let Some(asked) = &self.asked_orientations {
-            asked.set(bits, &root);
+        if let Some(asked) = &self.asked {
+            asked.set_orientations(bits, &root);
         }
     }
 
@@ -7658,6 +7779,11 @@ impl Mounter {
         self.shaders.trim();
     }
 
+    /// The web view kept ready goes, with its processes.
+    pub(crate) fn clear_spare_web(&mut self) {
+        self.spare_web.clear();
+    }
+
     /// The GPU device the shaders asked for opened (`None`: there is none,
     /// which the app hears: `shadersAvailable()`).
     pub(crate) fn shaders_opened(&mut self, renderer: Option<nsh_engine::shader::Renderer>) {
@@ -8300,6 +8426,7 @@ impl Mounter {
     }
 
     pub(crate) fn scrolled(&mut self, id: NodeId, offset: CGPoint, discrete: bool) {
+        self.spare_web.scrolled();
         let start = self.fps.is_some().then(Instant::now);
         self.follow_scroll(id, offset, discrete);
         if let (Some(fps), Some(start)) = (&self.fps, start) {
@@ -8771,7 +8898,7 @@ impl Drop for Mounter {
     fn drop(&mut self) {
         // The app stopped: the host's handles to its scroll views die.
         self.scrolls.clear(&self.scroll_watchers);
-        if let Some(asked) = &self.asked_orientations {
+        if let Some(asked) = &self.asked {
             asked.app_stopped(self.mtm);
         }
         // Its application menu goes, as `setApplicationMenu(null)` does.
@@ -10825,7 +10952,7 @@ mod tests {
         )
         .expect("engine starts");
         let shared = SharedMounter::new(MainThreadBound::new(RefCell::new(None), mtm));
-        crate::system::observe_shaders(&shared);
+        crate::system::observe_mounter(&shared);
         let mut mounter = Mounter::new(
             mtm,
             UIView::new(mtm),
@@ -12014,5 +12141,130 @@ mod tests {
         drop(controller);
         drop(mounter);
         drop(engine);
+    }
+
+    /// A view that took the touches keeps the pinch, rotation and pan of the
+    /// views around it off, and the pinch of a scroll view that zooms, until
+    /// it lets go (#9192).
+    #[test]
+    fn a_responder_blocks_the_pinches_and_rotations_around_it() {
+        use std::cell::RefCell;
+
+        use dispatch2::MainThreadBound;
+        use nsh_core::prelude::*;
+
+        struct NoopSink;
+        impl nsh_engine::MountSink for NoopSink {
+            fn submit(&self, _batch: MountBatch) {}
+        }
+
+        #[component]
+        fn EmptyApp() -> impl IntoElement {
+            view()
+        }
+
+        // SAFETY: the views are made, used and dropped on this thread alone,
+        // outside any window, as in the tests above.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let engine = nsh_engine::Engine::start(
+            nsh_engine::EngineConfig::new(
+                nsh_engine::App::Rust(nsh_engine::Root::of::<EmptyApp>()),
+            ),
+            crate::text::CoreTextEngine::default,
+            NoopSink,
+        )
+        .expect("engine starts");
+        // Never dropped, even by a failed assertion: dropping the mounter's
+        // cell waits for the main thread, which no test runs.
+        let shared = std::mem::ManuallyDrop::new(SharedMounter::new(MainThreadBound::new(
+            RefCell::new(None),
+            mtm,
+        )));
+        let mut mounter = Mounter::new(
+            mtm,
+            UIView::new(mtm),
+            &engine,
+            SharedMounter::clone(&shared),
+            None,
+            std::sync::Arc::new(nsh_engine::Access::default()),
+            crate::component::Components::default(),
+        );
+
+        let (scroll, outer, inner) = (10, 11, 12);
+        let make = |parent, child, kind| {
+            [
+                MountItem::Create { id: child, kind },
+                MountItem::Insert {
+                    parent,
+                    child,
+                    before: None,
+                },
+            ]
+        };
+        let mut events = EventMask::default();
+        for kind in [
+            EventKind::PinchStart,
+            EventKind::RotationStart,
+            EventKind::PanStart,
+        ] {
+            events.set(kind, true);
+        }
+        mounter.apply(MountBatch {
+            items: make(nsh_core::ROOT_ID, scroll, ViewKind::Scroll)
+                .into_iter()
+                .chain(make(scroll, outer, ViewKind::View))
+                .chain(make(outer, inner, ViewKind::View))
+                .chain([outer, inner].map(|id| MountItem::Events { id, events }))
+                .collect(),
+        });
+        let zooms = |pinch| {
+            let mut behavior = nsh_core::ScrollBehavior::default();
+            behavior.max_zoom = 4.0;
+            behavior.pinch = pinch;
+            MountBatch {
+                items: vec![MountItem::ScrollBehavior {
+                    id: scroll,
+                    behavior: Box::new(behavior),
+                }],
+            }
+        };
+        mounter.apply(zooms(true));
+
+        // Whether each of them is on: the scroll view's pan and pinch, then
+        // the pan, pinch and rotation of the outer and the inner view.
+        let on = |mounter: &Mounter| -> [Vec<bool>; 3] {
+            let view = mounter.slot(scroll).expect("scroll slot").native.view();
+            let scroll = view.downcast_ref::<UIScrollView>().expect("a scroll view");
+            let own = |id| {
+                let g = &mounter.slot(id).expect("slot").gestures;
+                g.moving().map(|g| g.isEnabled()).collect::<Vec<_>>()
+            };
+            let mut around = vec![scroll.panGestureRecognizer().isEnabled()];
+            around.extend(scroll.pinchGestureRecognizer().map(|p| p.isEnabled()));
+            [around, own(outer), own(inner)]
+        };
+        let command = |command| MountBatch {
+            items: vec![MountItem::Command { id: inner, command }],
+        };
+        let before = on(&mounter);
+        assert_eq!(before, [vec![true; 2], vec![true; 3], vec![true; 3]]);
+
+        mounter.apply(command(Command::SetJsResponder { block: true }));
+        let held = on(&mounter);
+        assert!(held[0].iter().chain(&held[1]).all(|on| !on), "{held:?}");
+        assert_eq!(held[2], vec![true; 3], "its own gestures go on");
+
+        // A change of the scroll view meanwhile does not bring its pinch back.
+        mounter.apply(zooms(true));
+        assert!(!on(&mounter)[0][1]);
+
+        mounter.apply(command(Command::ClearJsResponder));
+        assert_eq!(on(&mounter), before);
+
+        // One the app turned off meanwhile stays off.
+        mounter.apply(command(Command::SetJsResponder { block: true }));
+        mounter.apply(zooms(false));
+        mounter.apply(command(Command::ClearJsResponder));
+        assert_eq!(on(&mounter)[0], [true, false]);
     }
 }

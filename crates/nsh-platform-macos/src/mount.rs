@@ -105,13 +105,13 @@ fn transform_or_opacity_only(a: &nsh_core::ViewStyle, b: &nsh_core::ViewStyle) -
         borders,
         opacity: _,
         overflow_hidden,
+        overflow_visible,
         transform: _,
         tint_color,
         accent_color,
         elevation,
         transform_origin,
         object_position,
-        image_rendering,
         backface_hidden,
         effects,
         blend_mode,
@@ -141,12 +141,12 @@ fn transform_or_opacity_only(a: &nsh_core::ViewStyle, b: &nsh_core::ViewStyle) -
         && *continuous_corners == b.continuous_corners
         && *borders == b.borders
         && *overflow_hidden == b.overflow_hidden
+        && *overflow_visible == b.overflow_visible
         && *tint_color == b.tint_color
         && *accent_color == b.accent_color
         && *elevation == b.elevation
         && *transform_origin == b.transform_origin
         && *object_position == b.object_position
-        && *image_rendering == b.image_rendering
         && *effects == b.effects
         && *blend_mode == b.blend_mode
         && *backdrop_material == b.backdrop_material
@@ -173,13 +173,13 @@ fn background_color_only(a: &nsh_core::ViewStyle, b: &nsh_core::ViewStyle) -> bo
         borders,
         opacity,
         overflow_hidden,
+        overflow_visible,
         transform,
         tint_color,
         accent_color,
         elevation,
         transform_origin,
         object_position,
-        image_rendering,
         backface_hidden,
         effects,
         blend_mode,
@@ -207,13 +207,13 @@ fn background_color_only(a: &nsh_core::ViewStyle, b: &nsh_core::ViewStyle) -> bo
         && *borders == b.borders
         && *opacity == b.opacity
         && *overflow_hidden == b.overflow_hidden
+        && *overflow_visible == b.overflow_visible
         && *transform == b.transform
         && *tint_color == b.tint_color
         && *accent_color == b.accent_color
         && *elevation == b.elevation
         && *transform_origin == b.transform_origin
         && *object_position == b.object_position
-        && *image_rendering == b.image_rendering
         && *backface_hidden == b.backface_hidden
         && *effects == b.effects
         && *blend_mode == b.blend_mode
