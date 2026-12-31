@@ -3278,9 +3278,22 @@ impl PropertyValue {
     ) -> Option<Result<PropertyValue, StyleError>> {
         match self {
             PropertyValue::Rem(text, _) => Some(key.parse_at(text, rem)),
-            PropertyValue::Rems(n) => Some(key.length_value(px(n.0 * rem.0).into())),
+            PropertyValue::Rems(crate::geometry::Rems(n))
+            | PropertyValue::LineHeight(LineHeight::Rems(n)) => {
+                Some(key.length_value(px(n * rem.0).into()))
+            }
             _ => None,
         }
+    }
+
+    /// Whether [`PropertyValue::at_rem`] has a value.
+    pub(crate) fn reads_rem(&self) -> bool {
+        matches!(
+            self,
+            PropertyValue::Rem(..)
+                | PropertyValue::Rems(_)
+                | PropertyValue::LineHeight(LineHeight::Rems(_))
+        )
     }
 
     /// Whether the value is `currentColor` or writes it inside.
@@ -3501,12 +3514,9 @@ impl StylePatch {
     /// Whether a declaration has lengths in `rem`, which follow the base
     /// font size.
     pub(crate) fn reads_rem(&self) -> bool {
-        self.decls.iter().any(|d| {
-            matches!(
-                d,
-                StyleDecl::Set(_, PropertyValue::Rem(..) | PropertyValue::Rems(_))
-            )
-        })
+        self.decls
+            .iter()
+            .any(|d| matches!(d, StyleDecl::Set(_, value) if value.reads_rem()))
     }
 
     /// Applies the values the style gives properties that nothing sets

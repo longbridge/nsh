@@ -409,10 +409,8 @@ impl Decl {
             {
                 deps::REM | deps::CURRENT_COLOR
             }
-            Decl::Rem(..)
-            | Decl::Style(StyleDecl::Set(_, PropertyValue::Rem(..) | PropertyValue::Rems(_))) => {
-                deps::REM
-            }
+            Decl::Rem(..) => deps::REM,
+            Decl::Style(StyleDecl::Set(_, value)) if value.reads_rem() => deps::REM,
             _ => 0,
         }
     }
@@ -2450,7 +2448,7 @@ static PREFIXES: &[(&str, Handler)] = &[
     ("h", |t, v, _| size(t, v, K::Height, false)),
     ("basis", |t, v, _| {
         if let Some(w) = t.containers.get(v) {
-            return one(setn(K::FlexBasis, *w));
+            return one(setn(K::FlexBasis, *w * t.rem_scale));
         }
         one(set(K::FlexBasis, length_value(t, v, false, true)?))
     }),

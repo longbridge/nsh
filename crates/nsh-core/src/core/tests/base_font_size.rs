@@ -48,6 +48,7 @@ fn classes_in_rem_follow_and_those_in_points_stay() {
     class_sizes("w-[2rem] h-[calc(1rem+4px)]", (32.0, 20.0), (40.0, 24.0));
     class_sizes("w-[30px] h-[7px]", (30.0, 7.0), (30.0, 7.0));
     class_sizes("max-w-3xs w-full h-px", (256.0, 1.0), (320.0, 1.0));
+    class_sizes("basis-3xs shrink-0 w-px", (1.0, 256.0), (1.0, 320.0));
     // The window's breakpoints stay: `sm` is 640 points, the window 320.
     class_sizes("w-1 h-1 sm:w-2", (4.0, 4.0), (5.0, 5.0));
     class_sizes("w-1 h-1 min-[20rem]:w-2", (8.0, 4.0), (10.0, 5.0));
@@ -246,6 +247,31 @@ fn one_inline_length_in_rem_is_the_points_it_stands_for() {
             assert_eq!(style(rem, scale), style(points, 1.0), "{key} at {scale}");
         }
         assert_ne!(style(rem, 1.0), style(rem, 1.25), "{key}");
+    }
+}
+
+/// A line height in `rems()` that a `Style` was given as a value.
+#[test]
+fn a_line_height_in_rems_of_a_style_follows() {
+    use crate::{LineHeight, PropertyValue, StyleKey, geometry::rems};
+    let value = PropertyValue::LineHeight(LineHeight::Rems(rems(1.5).0));
+    let mut patch = crate::StylePatch::default();
+    let decl = crate::StyleDecl::Set(StyleKey::LineHeight, value);
+    patch
+        .push(&mut Default::default(), decl)
+        .expect("a line height");
+    assert!(patch.reads_rem());
+    for (scale, points) in [(1.0, 24.0), (1.25, 30.0)] {
+        let mut style = crate::Style::default();
+        patch.apply_at(&mut style, scale);
+        let mut expected = crate::Style::default();
+        expected
+            .set(
+                StyleKey::LineHeight.name(),
+                StyleValue::Str(&format!("{points}px")),
+            )
+            .unwrap();
+        assert_eq!(format!("{style:?}"), format!("{expected:?}"), "at {scale}");
     }
 }
 
