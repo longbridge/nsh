@@ -356,13 +356,17 @@ impl Drop for SchemeServer {
 /// Cancels and fails the requests of server `server` under way that were
 /// made before request id `before`.
 fn cancel_pending(server: u64, before: u64) {
-    let gone: Vec<Pending> = PENDING.with(|pending| {
-        pending
-            .borrow_mut()
-            .extract_if(|&id, p| p.server == server && id < before)
-            .map(|(_, p)| p)
-            .collect()
-    });
+    // `try_with`: a server dropped as its thread ends may find the requests
+    // gone already.
+    let gone: Vec<Pending> = PENDING
+        .try_with(|pending| {
+            pending
+                .borrow_mut()
+                .extract_if(|&id, p| p.server == server && id < before)
+                .map(|(_, p)| p)
+                .collect()
+        })
+        .unwrap_or_default();
     for p in gone {
         p.cancel.cancel();
         p.finish(None);
@@ -622,7 +626,9 @@ fn asked_by(
 
 /// Answers the request `id`, if it is still under way.
 fn finish(id: u64, answer: Option<WebResource>) {
-    let ready = PENDING.with(|pending| {
+    // `try_with`: the app may let a request go as its thread ends, once the
+    // requests are gone.
+    let ready = PENDING.try_with(|pending| {
         let mut pending = pending.borrow_mut();
         if let Some(waiting) = pending.get_mut(&id).filter(|p| p.waits) {
             waiting.answer = Some(answer);
@@ -630,7 +636,7 @@ fn finish(id: u64, answer: Option<WebResource>) {
         }
         Some((pending.remove(&id)?, answer))
     });
-    if let Some((pending, answer)) = ready {
+    if let Ok(Some((pending, answer))) = ready {
         pending.finish(answer.as_ref());
     }
 }
@@ -825,6 +831,20 @@ mod tests {
         assert_eq!(r.want(["late", "gallery"]), ["late"]);
         assert!(r.want(["late"]).is_empty());
         assert_eq!(r.fix(), ["app-image", "gallery"]);
+    }
+
+    #[test]
+    fn a_server_dropped_as_its_thread_ends_does_not_panic() {
+        assert!(crate::native::runs_after_thread_value(&PENDING, || {
+            cancel_pending(1, u64::MAX)
+        }));
+    }
+
+    #[test]
+    fn a_request_let_go_as_its_thread_ends_does_not_panic() {
+        assert!(crate::native::runs_after_thread_value(&PENDING, || {
+            finish(1, None)
+        }));
     }
 
     #[test]

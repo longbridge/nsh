@@ -27,8 +27,11 @@ follows the recycled slot's current column (`layout_rev`) with one boolean memo 
 custom or native path; tables with no renderer anywhere skip it. Native cells get no renderer holder, render key or
 `CustomCells` registration, and never call JavaScript. A column's renderer comes from column data
 (`Renderer`'s `JsValue`, nsh-core's `Kind::JsData`): JS calls it again for each value, as a prop's function. A
-`columns` value decoded again holds new renderers, so its custom cells render again.
-`tests/base/data_table.rs` and `tests/compat/cases/base/base-data-table-render.tsx` cover it.
+`columns` value decoded again holds new renderers, so its custom cells render again. A slot goes straight from the row
+or column that leaves to the one that comes in, and JS writes the new content into the plain views the slot has
+(`components.md`, `$render`), so a scroll makes no views for such cells.
+`tests/base/data_table.rs`, `crates/nsh-testing/tests/testing/data_table_reuse.rs` and
+`tests/compat/cases/base/base-data-table-render.tsx` cover it.
 
 For `renderCell`, a row hash covers fields the app may read even if no column shows them. A sparse table
 indexes its field names and dense columns on the first hash. Later hashes visit those columns and only the

@@ -68,6 +68,7 @@ The checks run on pull requests and on `main` every three hours when it moved (a
 pull request already ran them, and the scheduled run saves the dependencies' caches pull requests restore. Each workflow runs only when what it builds changes: the Rust workflows list their crates one by one in `paths`,
 derived from the dependency graph. A new crate, a new path dependency or a new workflow updates those lists
 (`python3 .github/ci/paths.py --print`); the `CI paths` workflow fails when a list misses a crate its workflow builds.
+Dev-dependencies count only for the packages the workflow tests, as Cargo builds no others.
 It runs on every pull request: its `check` job is the status check main requires, so a pull request no other workflow
 reports `check` for (one touching only `crates/gpui`) can still merge. The Compat workflow's `compat` job is required
 too, so it also runs on every pull request, and its `dorny/paths-filter` step (held to the graph by `paths.py` the same
