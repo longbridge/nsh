@@ -307,6 +307,10 @@ final class Effects {
             case 17: type = PointerIcon.TYPE_TOP_LEFT_DIAGONAL_DOUBLE_ARROW; break;
             case 18: type = PointerIcon.TYPE_TOP_RIGHT_DIAGONAL_DOUBLE_ARROW; break;
             case 19: type = PointerIcon.TYPE_VERTICAL_TEXT; break;
+            case 20: type = PointerIcon.TYPE_CONTEXT_MENU; break;
+            case 21: type = PointerIcon.TYPE_ALIAS; break;
+            case 22: type = PointerIcon.TYPE_COPY; break;
+            case 23: type = PointerIcon.TYPE_CELL; break;
             default: type = PointerIcon.TYPE_ARROW;
         }
         v.setPointerIcon(PointerIcon.getSystemIcon(v.getContext(), type));

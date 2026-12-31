@@ -27,7 +27,10 @@ use std::{cell::RefCell, collections::HashMap, ffi::c_int, rc::Rc};
 
 use nsh_core::{
     element::{PropEnum as _, codes},
-    runtime::{ExtensionInfo, ExtensionState},
+    runtime::{
+        ExtensionInfo, ExtensionState,
+        extension_requests::{Event, MAX_PACKAGE_BYTES, Source},
+    },
 };
 use rquickjs::qjs;
 
@@ -36,42 +39,6 @@ use crate::{
     modules::{Export, Item, Ts},
     web::js::{self, Ctx, Deferred, R, Raw, UNDEFINED, V, native},
 };
-
-/// Maximum accepted raw `.nshpkg` payload passed to `Extensions.install(bytes)`.
-pub const MAX_PACKAGE_BYTES: usize = 64 * 1024 * 1024;
-
-/// What `Extensions.install(source)` installs from.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Source {
-    /// Raw bytes of a signed `.nshpkg` extension package.
-    Bytes(Vec<u8>),
-    /// Extension id whose signed `.nshpkg` was already staged by
-    /// `nsh/updater`'s `downloadExtension` (`updates/extensions/<id>/next.nshpkg`).
-    Staged(String),
-}
-
-/// Engine-internal runtime extension events emitted from JS to `nsh-engine`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Event {
-    /// `Extensions.install(source)` reached the head of the FIFO queue.
-    Install {
-        /// Request identifier passed back to `complete_extension_install`.
-        request_id: u64,
-        /// Raw `.nshpkg` bytes or staged extension id.
-        source: Source,
-    },
-    /// `Extensions.uninstall(id)` ran any disposer and asks the host to remove disk files.
-    Uninstall {
-        /// Request identifier passed back to `complete_extension_uninstall`.
-        request_id: u64,
-        /// Validated extension id to remove.
-        id: String,
-    },
-    /// A hot-installed extension's `activate(api)` completed without throwing.
-    Activated(String),
-    /// A failed runtime upgrade preserved or restored the previous working generation.
-    Restored(String),
-}
 
 pub(crate) type RuntimeHandler = Rc<dyn Fn(Event)>;
 

@@ -105,6 +105,7 @@ use objc2_quartz_core::{CALayer, CAShapeLayer};
 use rustc_hash::FxHashMap;
 
 use crate::{
+    links::Stop,
     surface::Surface,
     view::{NshView, ns_rect},
 };
@@ -418,6 +419,8 @@ pub(crate) struct InputState {
     lift: RefCell<Option<Lift>>,
     /// Clips copied from the ancestors the lifted pad left behind.
     clips: RefCell<Vec<PadClip>>,
+    /// Its view was deleted; it may still animate out ([`sync`]).
+    deleted: Cell<bool>,
     /// User edits reported to the engine.
     count: Cell<u32>,
     /// A change made here, not by the user, is being applied.
@@ -1378,6 +1381,18 @@ pub(crate) fn sorting_direction(view: &NSView) -> Option<NSUserInterfaceLayoutDi
     })
 }
 
+/// Whether the children of `view` go along a row from the right, as
+/// [`sorting_direction`] has it.
+pub(crate) fn children_from_right(surface: &Surface, view: &NshView) -> bool {
+    let from_left = |view: &NshView| view.try_state().map(|s| s.directions.children_from_left());
+    if from_left(view).unwrap_or(true) {
+        return false;
+    }
+    std::iter::successors(Some(view.clone()), NshView::parent_view)
+        .find_map(|view| view.try_state()?.directions.right_to_left())
+        .unwrap_or_else(|| surface.mounter.try_borrow().is_ok_and(|m| m.rtl))
+}
+
 impl Sorting {
     /// The direction `view` is laid out in: that of the nearest view around
     /// it that says so (`MountItem::Directions`), itself first, else the
@@ -1449,6 +1464,11 @@ impl KeyLoop {
             }
         }
         order
+    }
+
+    /// Whether an overlay's panel comes right after `view`.
+    fn joined(&self, view: &NSView) -> bool {
+        self.links.iter().any(|(prev, _)| &**prev == view)
     }
 
     fn next(&self, at: &NSView, backward: bool) -> Option<Retained<NSView>> {
@@ -1526,8 +1546,6 @@ fn tab_walk(surface: &Surface, from: &NSView, backward: bool, leave: bool) -> bo
     let Some(window) = from.window() else {
         return false;
     };
-    let scope = crate::navigation::focus_scope(surface);
-    let order = KeyLoop::new(surface, &window);
     // An editor whose pad is raised above transformed views (`place_pad`)
     // sits in the loop beside the highest of them, away from its input:
     // the loop is walked from the input's place, and a raised editor is
@@ -1539,16 +1557,90 @@ fn tab_walk(surface: &Surface, from: &NSView, backward: bool, leave: bool) -> bo
         Some(input) => Retained::from(input.ns()),
         None => Retained::from(from),
     };
-    let mut at = start.clone();
+    // A text can have more stops than itself: the links in it.
+    let text = NshView::from_ns(&start).filter(|_| !leave);
+    if let Some(stop) = text
+        .as_ref()
+        .and_then(|t| crate::links::beside(t, backward))
+    {
+        return crate::links::move_to(&window, &start, stop);
+    }
+    let scope = crate::navigation::focus_scope(surface);
+    // Whether the focus can go to a view there.
+    let within = |view: &NSView| {
+        crate::view::is_descendant(view, &scope) && !(leave && view.isDescendantOf(from))
+    };
+    crate::links::settle(surface, &start, None, within);
+    let go = |view: &NSView, stop: Stop| {
+        let direction = if backward {
+            nsh_core::FocusDirection::Backward
+        } else {
+            nsh_core::FocusDirection::Forward
+        };
+        crate::native::moving_focus(direction, || crate::links::move_to(&window, view, stop))
+    };
+    // The next link in the texts of `host` that are only layers, after `from`.
+    let in_leaves = |host: &NshView, from: Option<&NshView>| {
+        within(host.ns())
+            .then(|| crate::links::among_leaves(surface, host, from, backward))
+            .flatten()
+    };
+    // Around all of the window to the text it started in.
+    let around = |text: &NshView| {
+        crate::links::around(text, backward).is_some_and(|stop| go(text.ns(), stop))
+    };
+    let leaf = text.as_ref().filter(|text| text.is_leaf_layer());
+    let home = leaf.and_then(crate::links::drawn_in);
+    let first = match (&home, &text) {
+        (Some(host), _) => in_leaves(host, leaf),
+        (None, Some(view)) if !backward => in_leaves(view, None),
+        _ => None,
+    };
+    if let Some((text, stop)) = first {
+        return go(text.ns(), stop);
+    }
+    let mut order = KeyLoop::new(surface, &window);
+    // From there on past the view its text is drawn in, which has nothing
+    // but leaves: what an overlay comes after ([`KeyLoop`]) is that view.
+    let origin = home.as_ref().map_or(&*start, NshView::ns);
+    let mut at = match &home {
+        Some(home) if backward || order.joined(home.ns()) => Retained::from(home.ns()),
+        _ => start.clone(),
+    };
     // Bounded: a loop always comes back, but a broken one must not hang.
     for _ in 0..1 << 16 {
         let Some(next) = order.next(&at, backward) else {
             return false;
         };
+        let ours = NshView::from_ns(&next);
+        // The view of a text that is only a layer has its place among the
+        // leaves of the view around it, not in this loop.
+        if ours.as_ref().is_some_and(NshView::is_leaf_layer) {
+            at = next;
+            continue;
+        }
+        // Cells there that were only layers are in the loop now, and one of
+        // them can come before `next`.
+        if crate::links::settle(surface, &next, Some(&at), within) {
+            order = KeyLoop::new(surface, &window);
+            continue;
+        }
+        // Tab comes to a view and then to its leaves, Shift+Tab the other
+        // way round. Back where it started, the view was passed already.
+        let back = &*next == origin;
+        if (backward || back && home.is_some())
+            && let Some((text, stop)) = ours.as_ref().and_then(|host| in_leaves(host, None))
+        {
+            return if leaf == Some(&text) {
+                around(&text)
+            } else {
+                go(text.ns(), stop)
+            };
+        }
         // A raised field can come between its input and the end of the
         // panel. Pass over it until we return to the input's own place.
-        if next == start {
-            return false;
+        if back {
+            return home.is_none() && text.as_ref().is_some_and(around);
         }
         if raised_input(&next).is_some() {
             at = next;
@@ -1557,35 +1649,34 @@ fn tab_walk(surface: &Surface, from: &NSView, backward: bool, leave: bool) -> bo
         let (target, stop) = match raised_editor(&next) {
             Some((input, editor)) => {
                 let stop = input.seen_by_keys() && held_stop(&editor);
-                (editor, stop)
+                (editor, stop.then_some(Stop::View))
             }
             None if crate::view::is_ours(&next) => {
                 let stop =
-                    NshView::from_ns(&next).is_some_and(|view| crate::input::is_key_stop(&view));
+                    NshView::from_ns(&next).and_then(|view| crate::links::reached(&view, backward));
                 (next.clone(), stop)
             }
             None => {
                 let stop = held_seen(&next) && held_stop(&next);
-                (next.clone(), stop)
+                (next.clone(), stop.then_some(Stop::View))
             }
         };
-        let stop = stop && target.canBecomeKeyView();
         // A text view's clip view comes right before it in the loop and
-        // gives the focus back to it: skip the views around `from`.
-        if stop
-            && crate::view::is_descendant(&next, &scope)
-            && !from.isDescendantOf(&next)
-            && !start.isDescendantOf(&next)
-            && !(leave && next.isDescendantOf(from))
+        // gives the focus back to it: skip the views around `from`. A link
+        // is around nothing, though its text can be (a view in the text).
+        let takes = |stop: &Stop| {
+            *stop != Stop::View
+                || (target.canBecomeKeyView()
+                    && !from.isDescendantOf(&next)
+                    && !start.isDescendantOf(&next))
+        };
+        if let Some(stop) = stop.filter(takes)
+            && within(&next)
         {
-            let direction = if backward {
-                nsh_core::FocusDirection::Backward
-            } else {
-                nsh_core::FocusDirection::Forward
-            };
-            return crate::native::moving_focus(direction, || {
-                crate::popup::make_first_responder(&window, Some(&target))
-            });
+            return go(&target, stop);
+        }
+        if !backward && let Some((text, stop)) = ours.and_then(|host| in_leaves(&host, None)) {
+            return go(text.ns(), stop);
         }
         at = next;
     }
@@ -2758,6 +2849,17 @@ define_text_view!(
             })
         }
 
+        #[unsafe(method(isAccessibilityRequired))]
+        fn is_accessibility_required(&self) -> bool {
+            crate::access::on_main(|| {
+                match self.editor_field() {
+                    Some(field) => field.required,
+                    // SAFETY: NSTextView's own state.
+                    None => unsafe { msg_send![super(self), isAccessibilityRequired] },
+                }
+            })
+        }
+
         #[unsafe(method_id(accessibilityAttributeNames))]
         fn accessibility_attribute_names(&self) -> Retained<NSArray> {
             crate::access::on_main(|| {
@@ -3146,7 +3248,7 @@ define_text_view!(
     /// ivars own the spelling override state of this window's editor.
     #[unsafe(super(NSTextView, NSText, NSView, NSResponder, NSObject))]
     #[thread_kind = MainThreadOnly]
-    #[ivars = Cell<FieldSpelling>]
+    #[ivars = Cell<FieldOverrides>]
     #[name = "NshFieldEditor"]
     struct FieldEditor;
     surface = editor_surface;
@@ -3482,6 +3584,17 @@ macro_rules! define_field_cell {
                     })
                 }
 
+                #[unsafe(method(isAccessibilityRequired))]
+                fn is_accessibility_required(&self) -> bool {
+                    crate::access::on_main(|| {
+                        match cell_editor_field(self) {
+                            Some(field) => field.required,
+                            // SAFETY: NSTextFieldCell's own state.
+                            None => unsafe { msg_send![super(self), isAccessibilityRequired] },
+                        }
+                    })
+                }
+
                 #[unsafe(method_id(accessibilityAttributeNames))]
                 fn accessibility_attribute_names(&self) -> Retained<NSArray> {
                     crate::access::on_main(|| {
@@ -3589,7 +3702,7 @@ thread_local! {
         const { RefCell::new(Vec::new()) };
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct SpellingSwitches {
     spelling: bool,
     correction: bool,
@@ -3605,6 +3718,10 @@ impl SpellingSwitches {
 
     fn apply(self, text: &NSTextView) {
         text.setContinuousSpellCheckingEnabled(self.spelling);
+        self.apply_corrections(text);
+    }
+
+    fn apply_corrections(self, text: &NSTextView) {
         text.setAutomaticSpellingCorrectionEnabled(self.correction);
         text.setAutomaticQuoteSubstitutionEnabled(self.quotes);
         text.setAutomaticDashSubstitutionEnabled(self.dashes);
@@ -3669,15 +3786,38 @@ impl FieldSpelling {
     }
 }
 
-/// Applies a single-line field's spelling to its editor.
+#[derive(Clone, Copy, Default)]
+struct FieldOverrides {
+    spelling: FieldSpelling,
+    corrections: Option<SpellingSwitches>,
+}
+
+/// Applies a single-line field's spelling and a shown password's corrections.
 fn apply_field_spelling(view: &NSTextView, config: &InputConfig) {
     let required = field_spelling(config);
     if let Some(editor) = view.downcast_ref::<FieldEditor>() {
         let current = view.isContinuousSpellCheckingEnabled();
-        let (state, write) = editor.ivars().get().plan(current, required);
+        let mut state = editor.ivars().get();
+        let (spelling, write) = state.spelling.plan(current, required);
+        state.spelling = spelling;
+        let corrections = if config.visible_password() {
+            state.corrections.get_or_insert_with(|| SpellingSwitches {
+                spelling: current,
+                correction: view.isAutomaticSpellingCorrectionEnabled(),
+                quotes: view.isAutomaticQuoteSubstitutionEnabled(),
+                dashes: view.isAutomaticDashSubstitutionEnabled(),
+                replacement: view.isAutomaticTextReplacementEnabled(),
+            });
+            Some(SpellingSwitches::default())
+        } else {
+            state.corrections.take()
+        };
         editor.ivars().set(state);
         if let Some(enabled) = write {
             view.setContinuousSpellCheckingEnabled(enabled);
+        }
+        if let Some(switches) = corrections {
+            switches.apply_corrections(view);
         }
     } else if let Some(enabled) = required
         && view.isContinuousSpellCheckingEnabled() != enabled
@@ -3773,7 +3913,7 @@ fn field_editor(mtm: MainThreadMarker, window: &objc2_app_kit::NSWindow) -> Reta
         {
             return editor.clone();
         }
-        let this = FieldEditor::alloc(mtm).set_ivars(Cell::new(FieldSpelling::default()));
+        let this = FieldEditor::alloc(mtm).set_ivars(Cell::default());
         // SAFETY: NSTextView's initializer (it makes its own text system).
         let editor: Retained<FieldEditor> =
             unsafe { msg_send![super(this), initWithFrame: ns_rect(0.0, 0.0, 0.0, 0.0)] };
@@ -4743,6 +4883,7 @@ pub(crate) fn create(surface: &Rc<Surface>, view: &NshView) {
             content: Cell::new(None),
             lift: RefCell::new(None),
             clips: RefCell::new(Vec::new()),
+            deleted: Cell::new(false),
             count: Cell::new(0),
             applying: Cell::new(false),
             clipping: Cell::new(false),
@@ -4771,6 +4912,7 @@ pub(crate) fn create(surface: &Rc<Surface>, view: &NshView) {
         }
     });
     view.state_mut().input = Some(input);
+    surface.inputs.borrow_mut().push(view.clone());
 }
 
 // A zero-delta begin has no direction. The first move owns the gesture
@@ -5261,6 +5403,10 @@ pub(crate) fn deleted(view: &NshView) {
     let Some(input) = view.state().input.clone() else {
         return;
     };
+    input.deleted.set(true);
+    if let Some(surface) = input.cx.surface.upgrade() {
+        surface.recall_inputs();
+    }
     let editor = input.editor.borrow().clone();
     input.clear_undo(&editor);
 }
@@ -5818,8 +5964,9 @@ pub(crate) fn resized(view: &NshView) {
 
 /// One display frame: the views above an input can move, scale or fade (a
 /// camera, an animation, a layout) without the input's own frame changing,
-/// and the pad is hosted above them ([`lifted`]). Walks only the branches
-/// that hold inputs.
+/// and the pad is hosted above them ([`lifted`]). Goes through the surface's
+/// inputs, not down the tree to them: what stands beside them and around
+/// them can be thousands of views (#9078).
 pub(crate) fn sync(surface: &Rc<Surface>) {
     #[cfg(test)]
     surface.input_syncs.set(surface.input_syncs.get() + 1);
@@ -5835,41 +5982,58 @@ pub(crate) fn sync(surface: &Rc<Surface>) {
             FORGOTTEN.with(|q| q.borrow_mut().extend(again));
         }
     }
-    let roots = std::iter::once(surface.root.clone()).chain(crate::window::roots(surface));
     let mut lifted = false;
-    for root in roots {
-        sync_view(&root, &mut lifted);
-        // Overlays shown in panels of their own are not among the root
-        // view's subviews any more, but their inputs are still its.
-        for overlay in crate::popup::overlays_of(&root) {
-            sync_view(&overlay, &mut lifted);
+    let mut at = 0;
+    // Read anew for each: placing one reaches AppKit, which may end an edit
+    // and mount or delete another before it returns.
+    loop {
+        let Some(view) = surface.inputs.borrow().get(at).cloned() else {
+            break;
+        };
+        let Some(input) = view.state().input.clone() else {
+            at += 1;
+            continue;
+        };
+        if view.ns().window().is_none() {
+            if input.deleted.get() {
+                // The last one takes its place in the list.
+                surface.inputs.borrow_mut().swap_remove(at);
+                continue;
+            }
+            let raised = input.lift.borrow().is_some();
+            if raised {
+                at += 1;
+            } else {
+                // Before hiding its pad, which may recall it.
+                let view = surface.inputs.borrow_mut().swap_remove(at);
+                surface.inputs_aside.borrow_mut().push(view);
+            }
+            // One out of the tree keeps its pad as it is, ready for the
+            // window it goes into ([`left`]).
+            if (raised || !input.pad.isHidden()) && mounted(&view) {
+                set_hidden(&input, true);
+                lifted |= raised;
+            }
+            continue;
         }
+        let bounds = bounds_of(view.state().frame);
+        let content = input.content.get().unwrap_or(bounds);
+        let around = surroundings(&view, bounds, content);
+        set_hidden(&input, around.hidden);
+        if !around.hidden {
+            place_pad(&view, &input, bounds, around.lifted);
+        }
+        lifted |= input.lift.borrow().is_some();
+        at += 1;
     }
     surface.inputs_lifted.set(lifted);
 }
 
-/// Places the inputs in `view`'s subtree; `lifted` is set when one of their
-/// pads is hosted above its transforms.
-fn sync_view(view: &NshView, lifted: &mut bool) {
-    // Clone before placing: hosting the pad reaches AppKit, which may end
-    // an edit (and change this view's state) before it returns.
-    let input = view.state().input.clone();
-    if let Some(input) = input {
-        let bounds = bounds_of(view.state().frame);
-        let content = input.content.get().unwrap_or(bounds);
-        let around = surroundings(view, bounds, content);
-        set_hidden(&input, around.hidden);
-        if !around.hidden {
-            place_pad(view, &input, bounds, around.lifted);
-        }
-        *lifted |= input.lift.borrow().is_some();
-    }
-    if view.state().input_count == 0 {
-        return;
-    }
-    for child in view.child_views() {
-        sync_view(&child, lifted);
-    }
+/// Whether `view` is under the root of its surface or of a window.
+fn mounted(view: &NshView) -> bool {
+    std::iter::successors(Some(view.clone()), NshView::parent_view)
+        .last()
+        .is_some_and(|top| top.is_root())
 }
 
 /// Lays out and draws the editors of `views` that show, all in visible
@@ -5957,6 +6121,18 @@ fn set_hidden(input: &InputState, hidden: bool) {
     if input.pad.isHidden() != hidden {
         input.pad.setHidden(hidden);
         input.cx.shows_anew();
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn pad_hidden(input: &InputState) -> bool {
+    input.pad.isHidden()
+}
+
+/// The input's view came into a window: [`sync`] places it again.
+pub(crate) fn entered(input: &InputState) {
+    if let Some(surface) = input.cx.surface.upgrade() {
+        surface.recall_inputs();
     }
 }
 
@@ -7380,6 +7556,58 @@ mod tests {
         );
         assert!(brightest(&area) > 0.8, "multiline input");
         assert!(brightest(&line) > 0.8, "single-line input");
+    }
+
+    #[test]
+    fn a_shown_password_disables_substitutions_only_while_it_has_the_editor() {
+        let _appkit = crate::test_appkit::lock();
+        let mtm = crate::test_appkit::marker();
+        let frame = ns_rect(0.0, 0.0, 200.0, 30.0);
+        // SAFETY: NSTextView's initializer on a detached field editor.
+        let editor: Retained<FieldEditor> = unsafe {
+            msg_send![super(FieldEditor::alloc(mtm).set_ivars(Cell::default())), initWithFrame: frame]
+        };
+        without_input_context(&editor, c"SubstitutionTestFieldEditor");
+        editor.setFieldEditor(true);
+        editor.setAutomaticSpellingCorrectionEnabled(true);
+        editor.setAutomaticQuoteSubstitutionEnabled(true);
+        editor.setAutomaticDashSubstitutionEnabled(true);
+        editor.setAutomaticTextReplacementEnabled(true);
+        let switches = || {
+            [
+                editor.isAutomaticSpellingCorrectionEnabled(),
+                editor.isAutomaticQuoteSubstitutionEnabled(),
+                editor.isAutomaticDashSubstitutionEnabled(),
+                editor.isAutomaticTextReplacementEnabled(),
+            ]
+        };
+        assert_eq!(switches(), [true; 4]);
+        let ordinary = InputConfig {
+            auto_correct: false,
+            ..Default::default()
+        };
+        apply_field_spelling(&editor, &ordinary);
+        assert_eq!(switches(), [true; 4]);
+        let config = InputConfig {
+            auto_correct: false,
+            auto_fill: nsh_core::AutoFill::Password,
+            ..Default::default()
+        };
+        apply_field_spelling(&editor, &config);
+        assert!(!editor.isContinuousSpellCheckingEnabled());
+        assert_eq!(switches(), [false; 4]);
+        apply_field_spelling(&editor, &config);
+        apply_field_spelling(&editor, &ordinary);
+        assert_eq!(switches(), [true; 4]);
+        editor.setAutomaticDashSubstitutionEnabled(false);
+        let new_password = InputConfig {
+            auto_fill: nsh_core::AutoFill::NewPassword,
+            ..Default::default()
+        };
+        apply_field_spelling(&editor, &new_password);
+        assert_eq!(switches(), [false; 4]);
+        apply_field_spelling(&editor, &InputConfig::default());
+        assert_eq!(switches(), [true, true, false, true]);
     }
 
     #[test]

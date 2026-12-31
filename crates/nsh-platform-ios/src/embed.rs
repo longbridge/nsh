@@ -744,6 +744,14 @@ pub extern "C" fn nsh_status_bar_hidden() -> bool {
     crate::prefers_status_bar_hidden()
 }
 
+/// Whether the app hid the system's bars, for
+/// `prefersHomeIndicatorAutoHidden`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nsh_home_indicator_auto_hidden() -> bool {
+    main_thread();
+    crate::prefers_home_indicator_auto_hidden()
+}
+
 /// How status bar changes animate, for `preferredStatusBarUpdateAnimation`.
 #[unsafe(no_mangle)]
 pub extern "C" fn nsh_status_bar_animation() -> objc2_ui_kit::UIStatusBarAnimation {
@@ -753,7 +761,8 @@ pub extern "C" fn nsh_status_bar_animation() -> objc2_ui_kit::UIStatusBarAnimati
 
 /// Internal: the bridge behind `NshAppView.supportedInterfaceOrientations`
 /// (`NativeShell.swift`), which host apps use: the orientations the page
-/// shown asked for (`supportedOrientations`), empty when no page asks.
+/// shown asked for (`supportedOrientations`), else the app
+/// (`setSupportedOrientations`), empty when neither asks.
 #[unsafe(no_mangle)]
 pub extern "C" fn nsh_supported_orientations() -> objc2_ui_kit::UIInterfaceOrientationMask {
     main_thread();

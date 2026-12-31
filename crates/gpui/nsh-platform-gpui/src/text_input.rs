@@ -1614,12 +1614,20 @@ fn report_composition(surface: &Surface, view: &NshView, input: &InputState) {
         .filter(|c| !c.text.is_empty())
         .map(|c| c.text.clone());
     if *input.composed.borrow() != now {
-        input.composed.replace(now.clone());
+        let starts = input.composed.replace(now.clone()).is_none();
         send(surface, view, EventKind::CompositionChange, || {
-            EventPayload::Map(vec![
+            let mut fields = vec![
                 ("composing", PayloadValue::Bool(now.is_some())),
                 ("text", PayloadValue::Str(now.unwrap_or_default())),
-            ])
+            ];
+            // Where in the text it starts: the rich editor's sink can still
+            // hold an older one than it set.
+            if starts {
+                let model = input.model.borrow();
+                let at = model::byte_to_utf16(model.text(), model.caret());
+                fields.push(("at", PayloadValue::Number(f64::from(at))));
+            }
+            EventPayload::Map(fields)
         });
     }
     if input.composed.borrow().is_none() {

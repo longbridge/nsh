@@ -63,9 +63,6 @@ pub(crate) const MAX_DEPTH: u32 = 64;
 /// at each level of nesting.
 pub(crate) const MAX_ARRAY_ITEMS: u32 = 1 << 20;
 
-/// The host owns the surface: mount plain content without an implicit window.
-pub(crate) struct InlineRoot;
-
 /// The renderer's part of a context's state.
 pub(crate) struct Dom {
     shared: Rc<Shared>,
@@ -124,6 +121,8 @@ pub(crate) struct Dom {
     merge_live: Cell<Option<JsValue>>,
     /// The atoms of [`ELEMENT_PROPS`] (owned).
     element_atoms: [qjs::JSAtom; ELEMENT_PROPS.len()],
+    /// The atoms of [`STATE_FIELDS`], only held (owned).
+    state_atoms: [qjs::JSAtom; STATE_FIELDS.len()],
 }
 
 #[derive(Clone, Copy)]
@@ -449,7 +448,7 @@ impl Dom {
             next_id: Cell::new(2),
             nodes: RefCell::new(nsh_core::id_table::IdTable::new()),
             root: Cell::new(UNDEFINED),
-            inline_root: nsh_core::element::engine_context::<InlineRoot>().is_some(),
+            inline_root: nsh_core::element::inline_root(),
             os: Cell::new(Os::Ios),
             desktop: Cell::new(false),
             rtl: Cell::new(None),
@@ -469,6 +468,10 @@ impl Dom {
             element_atoms: ELEMENT_PROPS.map(|name| unsafe {
                 qjs::JS_NewAtomLen(raw, name.as_ptr().cast(), name.len() as _)
             }),
+            // SAFETY: as above.
+            state_atoms: STATE_FIELDS.map(|name| unsafe {
+                qjs::JS_NewAtomLen(raw, name.as_ptr().cast(), name.len() as _)
+            }),
         })
     }
 
@@ -482,6 +485,10 @@ impl Dom {
         }
         for atom in std::mem::take(&mut self.element_atoms) {
             // SAFETY: made in `new`; the null atom it leaves needs no free.
+            unsafe { qjs::JS_FreeAtom(raw, atom) };
+        }
+        for atom in std::mem::take(&mut self.state_atoms) {
+            // SAFETY: as above.
             unsafe { qjs::JS_FreeAtom(raw, atom) };
         }
         for page in self.departing.take() {
@@ -2702,10 +2709,25 @@ fn set_prop(
     }
     match decoded {
         Ok(Some(op)) => dom(cx).push(cx, op),
-        Ok(None) => Ok(()),
+        Ok(None) => unset_prop(cx, id, name, prev),
         Err(rquickjs::Error::Exception) => Err(qjs::JS_EXCEPTION),
         Err(e) => Err(throw_type(cx, &format!("nsh: prop `{name}`: {e}"))),
     }
+}
+
+/// What [`set_prop`] sends for a value that sets nothing. A `captureKeys`
+/// that no longer names keys takes back the ones set before: a view starts
+/// with no rule, so with nothing set before there is none to take back.
+/// Out of line, so that the other props do not pay for it.
+#[cold]
+#[inline(never)]
+fn unset_prop(cx: *mut JsContext, id: NodeId, name: &str, prev: JsValue) -> Result<(), JsValue> {
+    // SAFETY: an inline check of a borrowed value.
+    if unsafe { qjs::JS_IsUndefined(prev) } || name != "captureKeys" {
+        return Ok(());
+    }
+    let prop = nsh_core::Prop::KeyCapture(nsh_core::KeyCapture::None);
+    dom(cx).push(cx, Op::SetProp { id, prop })
 }
 
 /// The props whose value is an element, shown aside from the children.
@@ -2716,6 +2738,14 @@ fn set_prop(
 /// read with the others, the element would be built again each time any of
 /// them changed, and a `Tooltip` on screen would go with the one replaced.
 const ELEMENT_PROPS: [&str; 2] = ["tooltip", "dragPreview"];
+
+/// The fields of `accessibilityState`, which decoding one looks up by name.
+/// Most are not there, and the atom of a name nothing else in the app uses
+/// would be made and freed again at each lookup, for each view.
+const STATE_FIELDS: [&str; 10] = [
+    "disabled", "selected", "checked", "busy", "expanded", "pressed", "current", "hasPopup",
+    "invalid", "required",
+];
 
 /// Whether prop `name` is one of [`ELEMENT_PROPS`].
 pub(crate) fn takes_element(name: &str) -> bool {
@@ -7506,176 +7536,6 @@ pub(crate) const RT_EXPORTS: &[crate::modules::Item] = &[
     ),
 ];
 
-/// WHATWG URL path percent-encode set plus `%` and path separators, so literal
-/// filesystem characters (` `, `#`, `?`, `%`, non-ASCII) survive a `file:` URL
-/// -> `fileURLToPath` round trip intact.
-const FILE_PATH_SEGMENT: &percent_encoding::AsciiSet = &percent_encoding::CONTROLS
-    .add(b' ')
-    .add(b'"')
-    .add(b'#')
-    .add(b'%')
-    .add(b'/')
-    .add(b'<')
-    .add(b'>')
-    .add(b'?')
-    .add(b'\\')
-    .add(b'`')
-    .add(b'{')
-    .add(b'}');
-
-fn encode_segment(segment: &str) -> percent_encoding::PercentEncode<'_> {
-    percent_encoding::utf8_percent_encode(segment, FILE_PATH_SEGMENT)
-}
-
-fn encode_relative_path(path: &str) -> String {
-    path.split('/')
-        .map(|seg| match seg {
-            "" | "." | ".." => std::borrow::Cow::Borrowed(seg),
-            _ => std::borrow::Cow::Owned(encode_segment(seg).to_string()),
-        })
-        .collect::<Vec<_>>()
-        .join("/")
-}
-
-/// Normalizes path segments separated by `/` (and `\` for Windows paths),
-/// collapsing `.`, `..`, and empty interior segments while preserving a
-/// trailing separator when present.
-fn normalize_path_segments(rest: &str, windows: bool) -> Vec<&str> {
-    let trailing_sep = rest.ends_with('/') || (windows && rest.ends_with('\\'));
-    let mut out = Vec::new();
-    for part in rest.split(|c| c == '/' || (windows && c == '\\')) {
-        match part {
-            "" | "." => {}
-            ".." => {
-                out.pop();
-            }
-            seg => out.push(seg),
-        }
-    }
-    if trailing_sep {
-        out.push("");
-    }
-    out
-}
-
-/// Converts an absolute POSIX (`/…`), Windows drive (`C:/…`, `C:\…`,
-/// `\\?\C:\…`, `//?/C:/…`), or Windows UNC (`//host/share/…`,
-/// `\\host\share\…`, `\\?\UNC\host\share\…`, `//?/UNC/host/share/…`)
-/// filesystem path into a `file:` URL. Returns `None` for relative paths.
-fn absolute_file_url(path: &str) -> Option<url::Url> {
-    use std::fmt::Write as _;
-
-    if let Some(rest) = path
-        .strip_prefix(r"\\?\")
-        .or_else(|| path.strip_prefix("//?/"))
-    {
-        if let Some(unc) = rest
-            .get(..4)
-            .filter(|p| p.eq_ignore_ascii_case("unc\\") || p.eq_ignore_ascii_case("unc/"))
-            .map(|_| &rest[4..])
-        {
-            return unc_file_url(unc);
-        }
-        return windows_drive_file_url(rest);
-    }
-
-    if let Some(url) = windows_drive_file_url(path) {
-        return Some(url);
-    }
-
-    if let Some(rest) = path.strip_prefix(r"\\").or_else(|| path.strip_prefix("//"))
-        && let Some(url) = unc_file_url(rest)
-    {
-        return Some(url);
-    }
-
-    if let Some(rest) = path.strip_prefix('/') {
-        let segments = normalize_path_segments(rest, false);
-        let mut raw = String::from("file://");
-        if segments.is_empty() {
-            raw.push('/');
-        } else {
-            for seg in segments {
-                let _ = write!(raw, "/{}", encode_segment(seg));
-            }
-        }
-        return url::Url::parse(&raw).ok();
-    }
-
-    None
-}
-
-fn windows_drive_file_url(path: &str) -> Option<url::Url> {
-    use std::fmt::Write as _;
-
-    let bytes = path.as_bytes();
-    if bytes.len() < 3
-        || !bytes[0].is_ascii_alphabetic()
-        || bytes[1] != b':'
-        || !matches!(bytes[2], b'/' | b'\\')
-    {
-        return None;
-    }
-    let drive = bytes[0] as char;
-    let segments = normalize_path_segments(&path[3..], true);
-    let mut raw = format!("file:///{drive}:");
-    if segments.is_empty() {
-        raw.push('/');
-    } else {
-        for seg in segments {
-            let _ = write!(raw, "/{}", encode_segment(seg));
-        }
-    }
-    url::Url::parse(&raw).ok()
-}
-
-fn unc_file_url(rest: &str) -> Option<url::Url> {
-    use std::fmt::Write as _;
-
-    let sep = rest.find(['/', '\\'])?;
-    let host = &rest[..sep];
-    if host.is_empty() {
-        return None;
-    }
-    let after_host = &rest[sep + 1..];
-    let (share, tail) = match after_host.find(['/', '\\']) {
-        Some(i) => (&after_host[..i], Some(&after_host[i + 1..])),
-        None => (after_host, None),
-    };
-    if share.is_empty() {
-        return None;
-    }
-    let mut base = url::Url::parse("file:///").ok()?;
-    base.set_host(Some(host)).ok()?;
-    let mut raw = base.as_str().trim_end_matches('/').to_owned();
-    let _ = write!(raw, "/{}", encode_segment(share));
-    if let Some(tail) = tail {
-        let segments = normalize_path_segments(tail, true);
-        if segments.is_empty() {
-            raw.push('/');
-        } else {
-            for seg in segments {
-                let _ = write!(raw, "/{}", encode_segment(seg));
-            }
-        }
-    }
-    url::Url::parse(&raw).ok()
-}
-
-/// Resolves a module path passed to `metaUrl(path)` against `base`.
-/// On native hosts (`native == true`), absolute filesystem paths become
-/// `file:` URLs directly instead of being joined onto `base` (which would
-/// misparse Windows drive letters like `D:/...` as URL schemes or prepend
-/// `asset:/` on POSIX).
-fn resolve_meta_url(path: &str, base: Option<&url::Url>, native: bool) -> String {
-    if native && let Some(url) = absolute_file_url(path) {
-        return url.into();
-    }
-    let encoded = encode_relative_path(path);
-    base.and_then(|base| base.join(&encoded).ok())
-        .map_or_else(|| format!("asset:/{encoded}"), String::from)
-}
-
 /// `metaUrl(path)`: what `import.meta.url` of the app's module `path`
 /// (relative to the app's directory, or an absolute filesystem path for a
 /// module outside it) compiles to. Absolute filesystem paths become `file:`
@@ -7707,7 +7567,7 @@ unsafe extern "C" fn meta_url(
     let base = located
         .or_else(|| crate::web::web(cx).base_url.clone())
         .or_else(|| url::Url::parse("asset:/").ok());
-    let url = resolve_meta_url(&path, base.as_ref(), !cfg!(target_arch = "wasm32"));
+    let url = nsh_core::module_url::resolve(&path, base.as_ref(), !cfg!(target_arch = "wasm32"));
     match crate::web::js::string(cx, &url) {
         Ok(v) => v.take(),
         Err(_) => qjs::JS_EXCEPTION,
@@ -7812,7 +7672,7 @@ mod tests {
     fn inline_root_keeps_its_window_ref_after_opening_a_detached_main() {
         use nsh_core::platform::{Environment, Idiom, Os};
 
-        let context = crate::with_inline_root(nsh_core::element::EngineContext::default());
+        let context = nsh_core::element::EngineContext::default().with_inline_root();
         let _context = context.enter();
         let host = Host::new().unwrap();
         host.set_environment(&Environment {
@@ -10168,6 +10028,75 @@ mod tests {
         assert_eq!(values(&host), ["12"]);
     }
 
+    /// The `captureKeys` rules sent since the last call, each as whether it
+    /// names no keys.
+    fn key_captures(host: &Host) -> Vec<bool> {
+        let mut ops = Vec::new();
+        for op in host.take_ops().ops {
+            match op {
+                Op::CreateTemplate { id, template } => {
+                    assert!(template.for_each_op(id, |op| ops.push(op)));
+                }
+                op => ops.push(op),
+            }
+        }
+        ops.into_iter()
+            .filter_map(|op| match op {
+                Op::SetProp {
+                    prop: nsh_core::Prop::KeyCapture(rule),
+                    ..
+                } => Some(rule.is_none()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A view starts with no key capture rule, so a `captureKeys` that names
+    /// none sends nothing until there is one to take back.
+    #[test]
+    fn a_view_without_a_key_capture_rule_is_not_sent_one_that_names_no_keys() {
+        let host = Host::new().unwrap();
+        let rules = || key_captures(&host);
+        host.eval_source(
+            r#"
+            import { signal } from "nsh";
+            import { bindProp, clone, element, prop, spread, template } from "nsh:rt";
+            for (const none of [undefined, null, false]) {
+                prop(element("view"), "captureKeys", none);
+                bindProp(element("view"), "captureKeys", () => none);
+                spread(element("view"), { captureKeys: none });
+                clone(template(["view", { captureKeys: none }]));
+            }
+            globalThis.keys = signal(false);
+            bindProp(element("view"), "captureKeys", () => keys());
+            "#,
+        )
+        .unwrap();
+        assert_eq!(rules(), [] as [bool; 0]);
+        for (script, sent) in [("keys.set(['down'])", false), ("keys.set(undefined)", true)] {
+            host.eval_script("write.js", script).unwrap();
+            assert_eq!(rules(), [sent], "{script}");
+        }
+    }
+
+    /// `"none"` is a rule of its own: it replaces a list set before it, also in
+    /// the first run of a spread, which has no previous value.
+    #[test]
+    fn a_spread_capture_keys_none_replaces_a_static_list() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            import { clone, element, prop, spread, template } from "nsh:rt";
+            const set = element("view");
+            prop(set, "captureKeys", ["down"]);
+            spread(set, { captureKeys: "none" });
+            spread(clone(template(["view", { captureKeys: ["down"] }])), { captureKeys: "none" });
+            "#,
+        )
+        .unwrap();
+        assert_eq!(key_captures(&host), [false, true, false, true]);
+    }
+
     /// An input (node 2) that `props`, an expression, are spread on, which
     /// read the signals `code` ("12") and `hint`.
     fn spread_input(props: &str) -> Host {
@@ -12325,145 +12254,6 @@ mod tests {
             ops.extend(host.take_ops().ops);
             println!("{label}: {ms:.2}ms ({} ops)", ops.len());
         }
-    }
-
-    #[test]
-    fn meta_url_resolves_relative_paths_against_base() {
-        let file_base = url::Url::parse("file:///D:/my%20app/").unwrap();
-        let web_base = url::Url::parse("https://example.com/app/index.html").unwrap();
-        let asset_base = url::Url::parse("asset:/").unwrap();
-
-        assert_eq!(
-            super::resolve_meta_url("App.tsx", Some(&file_base), true),
-            "file:///D:/my%20app/App.tsx"
-        );
-        assert_eq!(
-            super::resolve_meta_url("lib/my helper #1 100%.ts", Some(&file_base), true),
-            "file:///D:/my%20app/lib/my%20helper%20%231%20100%25.ts"
-        );
-        assert_eq!(
-            super::resolve_meta_url("../shared/util.ts", Some(&file_base), true),
-            "file:///D:/shared/util.ts"
-        );
-        assert_eq!(
-            super::resolve_meta_url("App.tsx", Some(&web_base), false),
-            "https://example.com/app/App.tsx"
-        );
-        assert_eq!(
-            super::resolve_meta_url("lib/helper.js", Some(&asset_base), true),
-            "asset:/lib/helper.js"
-        );
-        assert_eq!(
-            super::resolve_meta_url("lib/my helper.js", Some(&asset_base), true),
-            "asset:/lib/my%20helper.js"
-        );
-    }
-
-    #[test]
-    fn meta_url_converts_absolute_posix_paths_to_file_urls() {
-        let asset_base = url::Url::parse("asset:/").unwrap();
-        let file_base = url::Url::parse("file:///other/app/").unwrap();
-
-        assert_eq!(
-            super::resolve_meta_url(
-                "/home/alice/project/tests/foo.test.ts",
-                Some(&asset_base),
-                true,
-            ),
-            "file:///home/alice/project/tests/foo.test.ts"
-        );
-        assert_eq!(
-            super::resolve_meta_url(
-                "/home/alice/project/tests/foo.test.ts",
-                Some(&file_base),
-                true,
-            ),
-            "file:///home/alice/project/tests/foo.test.ts"
-        );
-        assert_eq!(
-            super::resolve_meta_url("/home/alice/my dir/a #1 100%.ts", Some(&asset_base), true,),
-            "file:///home/alice/my%20dir/a%20%231%20100%25.ts"
-        );
-        assert_eq!(
-            super::resolve_meta_url("/", Some(&asset_base), true),
-            "file:///"
-        );
-        assert_eq!(
-            super::resolve_meta_url("/a/b/../c/", Some(&asset_base), true),
-            "file:///a/c/"
-        );
-        assert_eq!(
-            super::resolve_meta_url("///foo/bar.ts", Some(&asset_base), true),
-            "file:///foo/bar.ts"
-        );
-    }
-
-    #[test]
-    fn meta_url_converts_windows_drive_and_unc_paths_to_file_urls() {
-        let asset_base = url::Url::parse("asset:/").unwrap();
-        let file_base = url::Url::parse("file:///C:/app/").unwrap();
-
-        assert_eq!(
-            super::resolve_meta_url("D:/foo/bar.ts", Some(&asset_base), true),
-            "file:///D:/foo/bar.ts"
-        );
-        assert_eq!(
-            super::resolve_meta_url("D:/foo/bar.ts", Some(&file_base), true),
-            "file:///D:/foo/bar.ts"
-        );
-        assert_eq!(
-            super::resolve_meta_url(r"d:\My Docs\中文 #1 100%.ts", Some(&asset_base), true),
-            "file:///d:/My%20Docs/%E4%B8%AD%E6%96%87%20%231%20100%25.ts"
-        );
-        assert_eq!(
-            super::resolve_meta_url("C:/", Some(&asset_base), true),
-            "file:///C:/"
-        );
-        assert_eq!(
-            super::resolve_meta_url("D:/a/../../b.ts", Some(&asset_base), true),
-            "file:///D:/b.ts"
-        );
-        assert_eq!(
-            super::resolve_meta_url(r"\\?\D:\foo\my file.ts", Some(&asset_base), true),
-            "file:///D:/foo/my%20file.ts"
-        );
-        assert_eq!(
-            super::resolve_meta_url("//?/D:/foo/my file.ts", Some(&asset_base), true),
-            "file:///D:/foo/my%20file.ts"
-        );
-        assert_eq!(
-            super::resolve_meta_url("//server/share/my dir/bar.ts", Some(&asset_base), true),
-            "file://server/share/my%20dir/bar.ts"
-        );
-        assert_eq!(
-            super::resolve_meta_url(r"\\server\share\my dir\bar.ts", Some(&asset_base), true),
-            "file://server/share/my%20dir/bar.ts"
-        );
-        assert_eq!(
-            super::resolve_meta_url(
-                "//?/UNC/server/share/my dir/bar.ts",
-                Some(&asset_base),
-                true
-            ),
-            "file://server/share/my%20dir/bar.ts"
-        );
-        assert_eq!(
-            super::resolve_meta_url(
-                r"\\?\UNC\server\share\my dir\bar.ts",
-                Some(&asset_base),
-                true
-            ),
-            "file://server/share/my%20dir/bar.ts"
-        );
-    }
-
-    #[test]
-    fn meta_url_non_native_stays_on_page_base() {
-        let web_base = url::Url::parse("https://example.com/app/").unwrap();
-        assert_eq!(
-            super::resolve_meta_url("/foo/bar.ts", Some(&web_base), false),
-            "https://example.com/foo/bar.ts"
-        );
     }
 
     #[test]

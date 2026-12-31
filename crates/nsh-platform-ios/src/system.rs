@@ -5,23 +5,25 @@
 
 use std::{
     cell::{Cell, RefCell},
-    collections::HashMap,
     ptr::NonNull,
     rc::{Rc, Weak},
     sync::Once,
+    thread::LocalKey,
     time::{Duration, Instant},
 };
 
 use block2::RcBlock;
 use dispatch2::{
-    DispatchQueue, DispatchQueueGlobalPriority, GlobalQueueIdentifier, MainThreadBound,
+    DispatchQueue, DispatchQueueGlobalPriority, DispatchTime, GlobalQueueIdentifier,
+    MainThreadBound,
 };
 use nsh_core::{
-    AlertDialogRequest, DialogButtonStyle, EventKind, EventPayload, PayloadValue, StatusBarConfig,
-    StatusBarStyle,
+    AlertDialogRequest, DialogButtonStyle, EventKind, EventPayload, NodeId, PayloadValue,
+    StatusBarConfig, StatusBarStyle,
     platform::{Appearance, clipboard},
 };
 use nsh_engine::EngineControl;
+use nsh_platform_apple::web_dialog::WebDialog;
 use objc2::{
     AllocAnyThread, ClassType, MainThreadMarker, MainThreadOnly, msg_send,
     rc::Retained,
@@ -46,7 +48,10 @@ use objc2_ui_kit::{
     UIWindowSceneGeometryPreferencesIOS,
 };
 
-use crate::image::{ImageCaches, Trim};
+use crate::{
+    image::{ImageCaches, Trim},
+    mount::Mounter,
+};
 
 /// A surface's image caches while its app runs, which the process's memory
 /// observer trims ([`observe_memory`]).
@@ -57,21 +62,22 @@ thread_local! {
     /// thread's), as [`observe_memory`] registered them.
     static SURFACE_IMAGES: RefCell<Vec<Weak<RefCell<Option<ImageCaches>>>>> = const { RefCell::new(Vec::new()) };
     /// The mounters of the apps running on this thread, whose shaders the
-    /// background trims ([`observe_shaders`]).
+    /// background trims and whose spare web views it and memory pressure
+    /// end ([`observe_mounter`]).
     static SURFACE_MOUNTERS: RefCell<Vec<std::sync::Weak<crate::mount::MounterCell>>> = const { RefCell::new(Vec::new()) };
-    /// The status bar the app asked for (one per process, like the bar).
-    static STATUS_BAR: Cell<StatusBarConfig> = Cell::new(StatusBarConfig::default());
-    /// The appearance the app asked for last (`setColorScheme`), for what
+    /// The status bar the app in each view asked for. Per process, like the
+    /// bar: UIKit asks controllers, which may be the host's.
+    static STATUS_BAR: RefCell<Asks<StatusBarConfig>> = const { RefCell::new(Asks::new()) };
+    /// The appearance the app in each view asked for (`setColorScheme`), for what
     /// is not a subview of a surface: the standalone window, status bar, alerts and modals.
-    static APPEARANCE: Cell<UIUserInterfaceStyle> = const { Cell::new(UIUserInterfaceStyle::Unspecified) };
+    static APPEARANCE: RefCell<Asks<UIUserInterfaceStyle>> = const { RefCell::new(Asks::new()) };
     /// The embedding app's appearance (`AppView::set_appearance`), which
     /// stands in for the system's under [`APPEARANCE`]'s `Unspecified`.
     static HOST_APPEARANCE: Cell<UIUserInterfaceStyle> = const { Cell::new(UIUserInterfaceStyle::Unspecified) };
     /// The orientations the page shown in each view asked for
-    /// (`supportedOrientations`), by the view's [`AskedOrientations`]; the
-    /// last to ask decides, with none the app's own apply. Per process like
-    /// the status bar: UIKit asks controllers, which may be the host's.
-    static ORIENTATIONS: RefCell<Vec<(*const Asker, UIInterfaceOrientationMask)>> = const { RefCell::new(Vec::new()) };
+    /// (`supportedOrientations`); with none the app's own apply. Per process
+    /// like the status bar.
+    static ORIENTATIONS: RefCell<Asks<UIInterfaceOrientationMask>> = const { RefCell::new(Asks::new()) };
     /// How the app's own pages (no page's setting) showed the screen when
     /// a page's setting came, to turn back to when it goes and the device
     /// says nothing (lying flat). Like `ORIENTATIONS` and `TURNING`, one
@@ -94,6 +100,8 @@ const TURN_TIME: Duration = Duration::from_secs(2);
 /// when the app goes to the background (`UIApplicationDidEnterBackgroundNotification`:
 /// it is in the background once all its scenes are, so every surface is)
 /// and under memory pressure (`UIApplicationDidReceiveMemoryWarningNotification`).
+/// On the first an `NSCache` also empties itself (not on Mac Catalyst), on
+/// the second it does not.
 /// Registers `images`, a new surface's; observes once per process, with
 /// its first surface.
 pub(crate) fn observe_memory(images: &SurfaceImages) {
@@ -128,16 +136,17 @@ pub(crate) fn observe_memory(images: &SurfaceImages) {
     });
 }
 
-/// Lets go of what is kept only to draw faster once the app is in the
-/// background: each surface's decoded images and shader picture canvases,
-/// cached canvas shadows, then the decoded images and drawings no view
-/// holds (L4). Clearing the budget
+/// Lets go of what is kept only to be faster once the app is in the
+/// background: each surface's decoded images, shader picture canvases and
+/// spare web view, cached canvas shadows, then the decoded images and
+/// drawings no view holds (L4). Clearing the budget
 /// last hands the freed memory back to the system (`Budget::clear`) with
 /// the surfaces' included.
 fn trim_background_caches() {
     trim_surface_images(Trim::Background);
     if let Some(mtm) = MainThreadMarker::new() {
         trim_shaders(mtm);
+        each_mounter(mtm, Mounter::clear_spare_web);
     }
     nsh_platform_apple::canvas_shadow::trim();
     nsh_core::image::budget().clear();
@@ -148,8 +157,12 @@ fn trim_background_caches() {
 /// remembered failures (L3), cached canvas shadows, then the decoded
 /// images and drawings no view holds (L4). The budget clears last, as in
 /// the background, so the memory it hands back includes everything freed
-/// before it.
+/// before it. The spare web views go too, as the processes WebKit itself
+/// keeps ready do.
 fn trim_on_memory_pressure() {
+    if let Some(mtm) = MainThreadMarker::new() {
+        each_mounter(mtm, Mounter::clear_spare_web);
+    }
     trim_surface_images(Trim::Pressure);
     nsh_core::image::loader::loader().clear();
     nsh_platform_apple::canvas_shadow::trim();
@@ -158,8 +171,9 @@ fn trim_on_memory_pressure() {
 
 /// Registers the mounter of an app that starts, whose shaders let go of
 /// their picture canvases when the app goes to the background
-/// ([`trim_background_caches`]).
-pub(crate) fn observe_shaders(mounter: &crate::mount::SharedMounter) {
+/// ([`trim_background_caches`]), and whose spare web view goes then and
+/// under memory pressure ([`trim_on_memory_pressure`]).
+pub(crate) fn observe_mounter(mounter: &crate::mount::SharedMounter) {
     SURFACE_MOUNTERS.with(|mounters| {
         let mut mounters = mounters.borrow_mut();
         mounters.retain(|m| m.strong_count() > 0);
@@ -167,10 +181,14 @@ pub(crate) fn observe_shaders(mounter: &crate::mount::SharedMounter) {
     });
 }
 
-/// Lets the shaders of this thread's apps go of their picture canvases. A
-/// mounter that is borrowed (mounting while UIKit posts) keeps them this
-/// time.
+/// Lets the shaders of this thread's apps go of their picture canvases.
 pub(crate) fn trim_shaders(mtm: MainThreadMarker) {
+    each_mounter(mtm, Mounter::trim_shaders);
+}
+
+/// Runs `trim` on the mounter of each of this thread's apps. One that is
+/// borrowed (mounting while UIKit posts) keeps what it has this time.
+fn each_mounter(mtm: MainThreadMarker, trim: impl Fn(&mut Mounter)) {
     let mounters: Vec<_> = SURFACE_MOUNTERS.with(|mounters| {
         let mut mounters = mounters.borrow_mut();
         mounters.retain(|m| m.strong_count() > 0);
@@ -183,7 +201,7 @@ pub(crate) fn trim_shaders(mtm: MainThreadMarker) {
         if let Ok(mut mounter) = mounter.get(mtm).try_borrow_mut()
             && let Some(mounter) = mounter.as_mut()
         {
-            mounter.trim_shaders();
+            trim(mounter);
         }
     }
 }
@@ -235,10 +253,15 @@ pub(crate) fn alert_tint_color(
     (!filled || color.contrast_ratio(nsh_core::color::white()) >= 3.0).then_some(color)
 }
 
+/// The appearance the app asked for (`Unspecified`: none).
+fn app_appearance() -> UIUserInterfaceStyle {
+    last_asked(&APPEARANCE).unwrap_or(UIUserInterfaceStyle::Unspecified)
+}
+
 /// The appearance the app asked for, else the embedding app's
 /// (`Unspecified`: the system's).
 pub(crate) fn appearance() -> UIUserInterfaceStyle {
-    match APPEARANCE.get() {
+    match app_appearance() {
         UIUserInterfaceStyle::Unspecified => HOST_APPEARANCE.get(),
         style => style,
     }
@@ -260,7 +283,7 @@ pub(crate) fn set_host_appearance(appearance: Appearance, container: &UIView) {
     let style = style_of(appearance);
     HOST_APPEARANCE.set(style);
     container.setOverrideUserInterfaceStyle(style);
-    if APPEARANCE.get() == UIUserInterfaceStyle::Unspecified {
+    if app_appearance() == UIUserInterfaceStyle::Unspecified {
         style_presented_by(container, style);
     }
 }
@@ -278,17 +301,16 @@ fn style_presented_by(view: &UIView, style: UIUserInterfaceStyle) {
     }
 }
 
-/// Applies the app's appearance to the surface `root` and to what is
-/// shown outside of it (the standalone window, status bar, alerts and modals).
-pub(crate) fn set_appearance(appearance: Appearance, root: &UIView) {
-    let style = style_of(appearance);
-    APPEARANCE.set(style);
+/// Gives the surface `root` the app's `style`, and what is shown outside
+/// of it the one that applies now (the standalone window, status bar,
+/// alerts and modals).
+fn apply_appearance(style: UIUserInterfaceStyle, root: &UIView) {
     // The root inherits the embedding app's style when the app has none.
     root.setOverrideUserInterfaceStyle(style);
     if let Some((standalone, window)) = crate::app::RootController::for_surface(root) {
         standalone.apply_appearance(&window, style);
     }
-    style_presented_by(root, self::appearance());
+    style_presented_by(root, appearance());
 }
 
 /// Gives a modal the app's appearance, and its presentation's container
@@ -312,12 +334,17 @@ pub(crate) fn style_presented(c: &UIViewController, style: UIUserInterfaceStyle)
     }
 }
 
+/// The status bar the app asked for (the default: none).
+fn asked_status_bar() -> StatusBarConfig {
+    last_asked(&STATUS_BAR).unwrap_or_default()
+}
+
 /// The status bar style the app asked for, for view controllers'
 /// `preferredStatusBarStyle` (embedders forward theirs here too).
 pub fn preferred_status_bar_style() -> UIStatusBarStyle {
-    match STATUS_BAR.get().style {
+    match asked_status_bar().style {
         // The default follows the app's appearance when it has one.
-        StatusBarStyle::Default => match APPEARANCE.get() {
+        StatusBarStyle::Default => match app_appearance() {
             UIUserInterfaceStyle::Dark => UIStatusBarStyle::LightContent,
             UIUserInterfaceStyle::Light => UIStatusBarStyle::DarkContent,
             _ => UIStatusBarStyle::Default,
@@ -329,34 +356,31 @@ pub fn preferred_status_bar_style() -> UIStatusBarStyle {
 
 /// Whether the app hid the status bar, for `prefersStatusBarHidden`.
 pub fn prefers_status_bar_hidden() -> bool {
-    STATUS_BAR.get().hidden
+    asked_status_bar().hidden
+}
+
+/// Whether the page or dialog shown hides the system's bars (`systemBarsHidden`),
+/// for `prefersHomeIndicatorAutoHidden`.
+pub fn prefers_home_indicator_auto_hidden() -> bool {
+    asked_status_bar().full_screen
 }
 
 /// How status bar changes animate, for `preferredStatusBarUpdateAnimation`.
 pub fn status_bar_animation() -> UIStatusBarAnimation {
-    if STATUS_BAR.get().animated {
+    if asked_status_bar().animated {
         UIStatusBarAnimation::Fade
     } else {
         UIStatusBarAnimation::None
     }
 }
 
-/// Applies `config`: asks the controllers of `view`'s window to update.
-pub(crate) fn set_status_bar(config: StatusBarConfig, view: &UIView) {
-    STATUS_BAR.set(config);
-    let Some(window) = view.window() else { return };
-    let update = move || {
-        let mut controller = window.rootViewController();
-        while let Some(c) = controller {
-            c.setNeedsStatusBarAppearanceUpdate();
-            controller = c.presentedViewController();
-        }
-    };
-    if config.animated {
-        let block = RcBlock::new(update);
-        UIView::animateWithDuration_animations(0.25, &block, view.mtm());
-    } else {
-        update();
+/// Has UIKit ask `window`'s controllers for the status bar and the home indicator again.
+fn update_status_bar(window: &UIWindow) {
+    let mut controller = window.rootViewController();
+    while let Some(c) = controller {
+        c.setNeedsStatusBarAppearanceUpdate();
+        c.setNeedsUpdateOfHomeIndicatorAutoHidden();
+        controller = c.presentedViewController();
     }
 }
 
@@ -386,15 +410,69 @@ pub(crate) fn orientation_mask(bits: u8) -> UIInterfaceOrientationMask {
 /// The orientations the page shown asked for, for view controllers'
 /// `supportedInterfaceOrientations` (`None`: the controller's own).
 pub(crate) fn page_orientations() -> Option<UIInterfaceOrientationMask> {
-    ORIENTATIONS.with_borrow(|asked| asked.last().map(|&(_, mask)| mask))
+    last_asked(&ORIENTATIONS)
 }
 
-/// The orientations the apps of one view ask for, one app after the other.
-/// They outlast the app: one started in its place in the same turn of the
-/// main queue says in its first batch what it wants, so a reload does not
-/// turn the screen away and back ([`crate::mount::Mounter::ask_orientations`]).
+/// What the apps in each view asked for, by the view's [`Asked`]: the last
+/// to ask decides.
+#[derive(Debug)]
+struct Asks<T>(Vec<(*const Asker, T)>);
+
+impl<T: Copy> Asks<T> {
+    const fn new() -> Self {
+        Asks(Vec::new())
+    }
+
+    fn last(&self) -> Option<T> {
+        self.0.last().map(|&(_, value)| value)
+    }
+
+    fn has(&self, asker: *const Asker) -> bool {
+        self.0.iter().any(|&(by, _)| by == asker)
+    }
+
+    fn set(&mut self, asker: *const Asker, value: T) {
+        self.remove(asker);
+        self.0.push((asker, value));
+    }
+
+    /// False when `asker` had not asked.
+    fn remove(&mut self, asker: *const Asker) -> bool {
+        let before = self.0.len();
+        self.0.retain(|&(by, _)| by != asker);
+        self.0.len() < before
+    }
+}
+
+/// What the last view to ask in `asks` asked for. UIKit may ask as the
+/// process exits, after the list is gone: nothing then.
+fn last_asked<T: Copy>(asks: &'static LocalKey<RefCell<Asks<T>>>) -> Option<T> {
+    asks.try_with(|asks| asks.borrow().last()).ok().flatten()
+}
+
+/// Whether `asker` asked in `asks`; not as the process exits, as above.
+fn has_asked<T: Copy>(asks: &'static LocalKey<RefCell<Asks<T>>>, asker: *const Asker) -> bool {
+    asks.try_with(|asks| asks.borrow().has(asker))
+        .unwrap_or(false)
+}
+
+/// What an app left that asked in a view before the one that starts there:
+/// the new one says in its first batch what it wants, or gives it back.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Left {
+    pub(crate) status_bar: bool,
+    pub(crate) appearance: bool,
+    pub(crate) orientations: bool,
+}
+
+/// What the apps of one view ask of the controllers around it, one app after
+/// the other: the status bar, the appearance and the orientations. It
+/// outlasts the app: one started in its place in the same turn of the main
+/// queue says in its first batch what it wants, so a reload does not turn
+/// the screen away and back, or show the host's status bar in between
+/// ([`crate::mount::Mounter::ask_as`]).
 #[derive(Debug, Clone, Default)]
-pub(crate) struct AskedOrientations(Rc<Asker>);
+pub(crate) struct Asked(Rc<Asker>);
 
 #[derive(Debug, Default)]
 struct Asker {
@@ -405,14 +483,15 @@ struct Asker {
     window: RefCell<objc2::rc::Weak<UIWindow>>,
 }
 
-impl AskedOrientations {
-    /// Whether an app of the view set orientations that still apply to it.
-    fn any(&self) -> bool {
+impl Asked {
+    /// What an app of the view asked for that still applies to it.
+    pub(crate) fn left(&self) -> Left {
         let asker = Rc::as_ptr(&self.0);
-        // An app can stop as the process exits, after the list is gone.
-        ORIENTATIONS
-            .try_with(|asked| asked.borrow().iter().any(|&(by, _)| by == asker))
-            .unwrap_or(false)
+        Left {
+            status_bar: has_asked(&STATUS_BAR, asker),
+            appearance: has_asked(&APPEARANCE, asker),
+            orientations: has_asked(&ORIENTATIONS, asker),
+        }
     }
 
     /// The view is in `window` now.
@@ -420,38 +499,77 @@ impl AskedOrientations {
         *self.0.window.borrow_mut() = objc2::rc::Weak::new(window);
     }
 
+    /// Applies `config` ([`nsh_core::Command::StatusBar`]): asks the
+    /// controllers of `view`'s window to update.
+    pub(crate) fn set_status_bar(&self, config: StatusBarConfig, view: &UIView) {
+        STATUS_BAR.with_borrow_mut(|asks| asks.set(Rc::as_ptr(&self.0), config));
+        let Some(window) = view.window() else { return };
+        if config.animated {
+            let block = RcBlock::new(move || update_status_bar(&window));
+            UIView::animateWithDuration_animations(0.25, &block, view.mtm());
+        } else {
+            update_status_bar(&window);
+        }
+    }
+
+    /// The app in the surface `root` asks for no status bar, as the one
+    /// before it did: another view's app decides, or the host.
+    pub(crate) fn give_back_status_bar(&self, root: &UIView) {
+        STATUS_BAR.with_borrow_mut(|asks| asks.remove(Rc::as_ptr(&self.0)));
+        if let Some(window) = root.window() {
+            update_status_bar(&window);
+        }
+    }
+
+    /// Applies the app's appearance to the surface `root` and to what is
+    /// shown outside of it (the standalone window, status bar, alerts and modals).
+    pub(crate) fn set_appearance(&self, appearance: Appearance, root: &UIView) {
+        let style = style_of(appearance);
+        APPEARANCE.with_borrow_mut(|asks| asks.set(Rc::as_ptr(&self.0), style));
+        apply_appearance(style, root);
+    }
+
+    /// The app in the surface `root` has no appearance of its own, as the
+    /// one before it had: it follows the system, and the status bar and the
+    /// modals another view's app, or the host.
+    pub(crate) fn give_back_appearance(&self, root: &UIView) {
+        APPEARANCE.with_borrow_mut(|asks| asks.remove(Rc::as_ptr(&self.0)));
+        apply_appearance(UIUserInterfaceStyle::Unspecified, root);
+    }
+
     /// Applies the page's `supportedOrientations`
     /// ([`nsh_core::Command::Orientations`]) for the view `view` is in.
-    pub(crate) fn set(&self, bits: u8, view: &UIView) {
+    pub(crate) fn set_orientations(&self, bits: u8, view: &UIView) {
         let was_own = page_orientations().is_none();
-        self.replace(orientation_mask(bits));
+        self.replace_orientations(orientation_mask(bits));
         turn_screen(was_own, view);
     }
 
-    fn replace(&self, mask: UIInterfaceOrientationMask) {
+    fn replace_orientations(&self, mask: UIInterfaceOrientationMask) {
         let asker = Rc::as_ptr(&self.0);
-        ORIENTATIONS.with_borrow_mut(|asked| {
-            asked.retain(|&(by, _)| by != asker);
-            if !mask.is_empty() {
-                asked.push((asker, mask));
+        ORIENTATIONS.with_borrow_mut(|asks| {
+            if mask.is_empty() {
+                asks.remove(asker);
+            } else {
+                asks.set(asker, mask);
             }
         });
     }
 
-    /// An app of the view starts; true when the one before it left
-    /// orientations it has to give back unless it asks for its own.
-    pub(crate) fn app_started(&self) -> bool {
+    /// An app of the view starts: what the one before it left, which it has
+    /// to give back unless it asks for its own.
+    pub(crate) fn app_started(&self) -> Left {
         self.0.apps.update(|n| n + 1);
-        self.any()
+        self.left()
     }
 
     /// An app of the view stopped. Without another one by the next turn of
-    /// the main queue, its orientations are given back. Not at once: the
+    /// the main queue, what it asked for is given back. Not at once: the
     /// view can go as its host's controller does, which UIKit must not
     /// reach then.
     pub(crate) fn app_stopped(&self, mtm: MainThreadMarker) {
         self.0.apps.update(|n| n - 1);
-        if self.any() {
+        if self.left() != Left::default() {
             self.release_later(mtm);
         }
     }
@@ -464,14 +582,27 @@ impl AskedOrientations {
         });
     }
 
-    /// The other views' orientations, or the host's, apply again, unless an
-    /// app of the view runs. After a transition under way, as
-    /// `Mounter::apply_orientations`: a turn can make UIKit cancel it.
+    /// What the other views' apps asked for, or the host's own, applies
+    /// again, unless an app of the view runs.
     fn release(self, mtm: MainThreadMarker) {
-        if self.0.apps.get() > 0 || !self.any() {
+        if self.0.apps.get() > 0 {
             return;
         }
+        let asker = Rc::as_ptr(&self.0);
         let window = self.0.window.borrow().load();
+        // The default status bar follows the appearance.
+        let bar = STATUS_BAR.with_borrow_mut(|asks| asks.remove(asker));
+        let appearance = APPEARANCE.with_borrow_mut(|asks| asks.remove(asker));
+        if (bar || appearance)
+            && let Some(window) = &window
+        {
+            update_status_bar(window);
+        }
+        if !has_asked(&ORIENTATIONS, asker) {
+            return;
+        }
+        // After a transition under way, as `Mounter::apply_orientations`: a
+        // turn can make UIKit cancel it.
         let root = window.as_ref().and_then(|w| w.rootViewController());
         if let Some(moving) = root.and_then(|c| c.transitionCoordinator()) {
             let asked = self.clone();
@@ -485,7 +616,7 @@ impl AskedOrientations {
                 return;
             }
         }
-        self.replace(UIInterfaceOrientationMask::empty());
+        self.replace_orientations(UIInterfaceOrientationMask::empty());
         if page_orientations().is_none() && WATCHING.replace(false) {
             UIDevice::currentDevice(mtm).endGeneratingDeviceOrientationNotifications();
         }
@@ -624,17 +755,24 @@ pub(crate) fn top_presented(root: Retained<UIViewController>) -> Retained<UIView
     top
 }
 
+/// Who hears a dialog's answer.
+enum AnswerTo {
+    /// The app: the core's dialog of this id.
+    App(u32, EngineControl),
+    /// The page in this web view.
+    Page(NodeId, WebDialog),
+}
+
 /// Reports one dialog's answer, once.
 struct DialogAnswer {
-    id: u32,
-    control: EngineControl,
+    to: AnswerTo,
     answered: Cell<bool>,
     /// Its presentation finished: it can be dismissed.
     presented: Cell<bool>,
     /// The app closed it ([`close_dialog`]); dismissed as soon as it can be.
     closed: Cell<bool>,
     /// Its surface's alerts, which it leaves once answered.
-    dialogs: std::rc::Weak<RefCell<HashMap<u32, ShownDialog>>>,
+    dialogs: Weak<RefCell<Vec<ShownDialog>>>,
     /// The alert's text field (`Dialog::input`), whose text goes with the
     /// answer.
     field: RefCell<Option<objc2::rc::Weak<UITextField>>>,
@@ -642,14 +780,15 @@ struct DialogAnswer {
     observer: RefCell<Option<Retained<ProtocolObject<dyn NSObjectProtocol>>>>,
 }
 
-/// A surface's alerts shown and not answered yet, by dialog id: what
-/// [`close_dialog`] takes back.
-pub(crate) type Dialogs = Rc<RefCell<HashMap<u32, ShownDialog>>>;
+/// A surface's alerts shown and not answered yet: what [`close`] takes back.
+pub(crate) type Dialogs = Rc<RefCell<Vec<ShownDialog>>>;
 
 /// An alert on the screen, for [`close_dialog`].
 pub(crate) struct ShownDialog {
     alert: objc2::rc::Weak<UIAlertController>,
-    answer: Rc<DialogAnswer>,
+    /// The alert's actions own it: a page's dialog is cancelled when its
+    /// alert goes without one of them (UIKit dismissed what it was over).
+    answer: Weak<DialogAnswer>,
 }
 
 impl DialogAnswer {
@@ -661,18 +800,24 @@ impl DialogAnswer {
         if let Some(dialogs) = self.dialogs.upgrade()
             && let Ok(mut dialogs) = dialogs.try_borrow_mut()
         {
-            dialogs.remove(&self.id);
+            dialogs.retain(|d| !std::ptr::eq(d.answer.as_ptr(), self));
         }
+        let text = self.field.borrow().as_ref().map(|field| {
+            let text = field.load().and_then(|f| f.text());
+            text.map(|t| t.to_string()).unwrap_or_default()
+        });
+        let (id, control) = match &self.to {
+            AnswerTo::App(id, control) => (*id, control),
+            AnswerTo::Page(_, dialog) => return dialog.answer(index, text.as_deref()),
+        };
         let mut payload = vec![
-            ("id", PayloadValue::Number(self.id as f64)),
+            ("id", PayloadValue::Number(id as f64)),
             ("index", PayloadValue::Number(index as f64)),
         ];
-        if let Some(field) = self.field.borrow().as_ref() {
-            let text = field.load().and_then(|f| f.text());
-            let text = text.map(|t| t.to_string()).unwrap_or_default();
+        if let Some(text) = text {
             payload.push(("value", PayloadValue::Str(text)));
         }
-        self.control.dispatch_event(
+        control.dispatch_event(
             nsh_core::ROOT_ID,
             EventKind::Dialog,
             EventPayload::Map(payload),
@@ -685,6 +830,12 @@ impl DialogAnswer {
             // SAFETY: the observer `addObserverForName…` returned.
             unsafe { NSNotificationCenter::defaultCenter().removeObserver(observer.as_ref()) };
         }
+    }
+}
+
+impl Drop for DialogAnswer {
+    fn drop(&mut self) {
+        self.stop_following();
     }
 }
 
@@ -752,8 +903,7 @@ fn add_text_field(
     *answer.observer.borrow_mut() = Some(observer);
 }
 
-/// Shows `dialog` over `view`'s window (a `UIAlertController`), tinted
-/// with `tint` ([`alert_tint`]).
+/// Shows the app's `dialog` over `view`'s window ([`show`]).
 pub(crate) fn show_dialog(
     dialog: &AlertDialogRequest,
     tint: Option<nsh_core::element::AdaptiveColor>,
@@ -761,10 +911,36 @@ pub(crate) fn show_dialog(
     control: &EngineControl,
     dialogs: &Dialogs,
 ) {
+    let to = AnswerTo::App(dialog.id, control.clone());
+    show(dialog, to, tint, view, dialogs);
+}
+
+/// Shows what the page in web view `id` (in `view`) asks as `dialog`, in
+/// the system's tint ([`show`]).
+pub(crate) fn show_web_dialog(
+    request: &AlertDialogRequest,
+    dialog: WebDialog,
+    id: NodeId,
+    view: &UIView,
+    dialogs: &Dialogs,
+) {
+    if dialog.may_show() {
+        show(request, AnswerTo::Page(id, dialog), None, view, dialogs);
+    }
+}
+
+/// Shows `dialog` over `view`'s window (a `UIAlertController`), tinted
+/// with `tint` ([`alert_tint`]).
+fn show(
+    dialog: &AlertDialogRequest,
+    to: AnswerTo,
+    tint: Option<nsh_core::element::AdaptiveColor>,
+    view: &UIView,
+    dialogs: &Dialogs,
+) {
     let mtm = view.mtm();
     let answer = Rc::new(DialogAnswer {
-        id: dialog.id,
-        control: control.clone(),
+        to,
         answered: Cell::new(false),
         presented: Cell::new(false),
         closed: Cell::new(false),
@@ -865,16 +1041,21 @@ pub(crate) fn show_dialog(
         popover.setPermittedArrowDirections(UIPopoverArrowDirection::empty());
     }
     let weak = objc2::rc::Weak::from_retained(&alert);
-    dialogs.borrow_mut().insert(
-        dialog.id,
-        ShownDialog {
-            alert: weak.clone(),
-            answer: answer.clone(),
-        },
-    );
+    let coming =
+        (dialogs.borrow().iter()).any(|d| d.answer.upgrade().is_some_and(|a| !a.presented.get()));
+    dialogs.borrow_mut().push(ShownDialog {
+        alert: weak.clone(),
+        answer: Rc::downgrade(&answer),
+    });
     // Closed while it was still coming up: UIKit cannot dismiss it before
     // its presentation ends, so it goes then.
-    let presented = RcBlock::new(move || {
+    //
+    // A page asks at any time, also while a modal comes or goes, and waits:
+    // an alert UIKit drops would stop it for good. The app's would be
+    // dropped too while another alert, as a page's, is still coming up.
+    let settles = matches!(answer.to, AnswerTo::Page(..)) || coming;
+    let (refused, answer_closed) = (answer.clone(), answer.clone());
+    let presented = move || {
         answer.presented.set(true);
         // The field has the keyboard now: select its text without the
         // edit menu `selectAll:` brings up.
@@ -888,41 +1069,112 @@ pub(crate) fn show_dialog(
         if answer.closed.get()
             && let Some(alert) = weak.load()
         {
-            alert.dismissViewControllerAnimated_completion(true, None);
+            dismiss_alone(alert, true);
         }
-    });
-    top.presentViewController_animated_completion(&alert, true, Some(&presented));
+    };
+    if settles {
+        let going = answer_closed;
+        let wanted = move || !going.closed.get();
+        crate::presenting::present_settled_while(view, alert.into_super(), wanted, move |shown| {
+            if shown {
+                presented();
+            } else {
+                refused.answer(-1);
+            }
+        });
+    } else {
+        let presented = RcBlock::new(presented);
+        top.presentViewController_animated_completion(&alert, true, Some(&presented));
+    }
 }
 
 /// Takes back the alert [`show_dialog`] showed as `id` (`Command::CloseDialog`):
 /// the core answered it already, so it reports nothing.
 pub(crate) fn close_dialog(dialogs: &Dialogs, id: u32) {
-    let shown = dialogs.borrow_mut().remove(&id);
-    if let Some(shown) = shown {
-        shown.close(true);
-    }
+    close(
+        dialogs,
+        true,
+        |to| matches!(to, AnswerTo::App(own, _) if *own == id),
+    );
+}
+
+/// The page of web view `id` is going: its alerts go too, cancelled.
+pub(crate) fn close_web_dialogs(dialogs: &Dialogs, id: NodeId) {
+    close(
+        dialogs,
+        true,
+        |to| matches!(to, AnswerTo::Page(own, _) if *own == id),
+    );
+}
+
+/// The alerts of the pages in web views that are `gone` from the tree go
+/// too: JS may hold on to such a view, which is deleted much later.
+pub(crate) fn close_removed(dialogs: &Dialogs, gone: impl Fn(NodeId) -> bool) {
+    close(
+        dialogs,
+        true,
+        |to| matches!(to, AnswerTo::Page(id, _) if gone(*id)),
+    );
 }
 
 /// Takes every alert of a surface off the screen at once: its app stopped.
 pub(crate) fn close_dialogs(dialogs: &Dialogs) {
-    let shown = std::mem::take(&mut *dialogs.borrow_mut());
-    for shown in shown.into_values() {
-        shown.close(false);
+    close(dialogs, false, |_| true);
+}
+
+/// Dismisses the alerts `which` picks, now or once they can be, and reports
+/// nothing to the app; a page hears it was cancelled.
+fn close(dialogs: &Dialogs, animated: bool, which: impl Fn(&AnswerTo) -> bool) {
+    let mut closing = Vec::new();
+    dialogs.borrow_mut().retain(|shown| {
+        let Some(answer) = shown.answer.upgrade() else {
+            return false;
+        };
+        let ours = which(&answer.to);
+        if ours {
+            closing.push((shown.alert.clone(), answer));
+        }
+        !ours
+    });
+    // The last one shown is over the others.
+    for (alert, answer) in closing.into_iter().rev() {
+        answer.answered.set(true);
+        answer.stop_following();
+        answer.closed.set(true);
+        if let AnswerTo::Page(_, dialog) = &answer.to {
+            dialog.answer(-1, None);
+        }
+        if answer.presented.get()
+            && let Some(alert) = alert.load()
+            && !alert.isBeingDismissed()
+        {
+            dismiss_alone(alert, animated);
+        }
     }
 }
 
-impl ShownDialog {
-    /// Dismisses it, now or once it can be, and reports nothing.
-    fn close(self, animated: bool) {
-        self.answer.answered.set(true);
-        self.answer.stop_following();
-        self.answer.closed.set(true);
-        if self.answer.presented.get()
-            && let Some(alert) = self.alert.load()
-            && !alert.isBeingDismissed()
+/// How long [`dismiss_alone`] waits before it looks again, in milliseconds.
+const COVERED_MS: u64 = 100;
+
+/// Dismisses `alert` once nothing is over it: UIKit dismisses what a
+/// controller presents instead of the controller, here the app's dialog
+/// over a page's or the other way around, which then never answers.
+fn dismiss_alone(alert: Retained<UIAlertController>, animated: bool) {
+    if alert.presentedViewController().is_none() {
+        alert.dismissViewControllerAnimated_completion(animated, None);
+        return;
+    }
+    let alert = MainThreadBound::new(objc2::rc::Weak::from_retained(&alert), alert.mtm());
+    let when = DispatchTime::NOW.time((COVERED_MS * 1_000_000) as i64);
+    let waits = DispatchQueue::main().after(when, move || {
+        if let Some(mtm) = MainThreadMarker::new()
+            && let Some(alert) = alert.get(mtm).load()
         {
-            alert.dismissViewControllerAnimated_completion(animated, None);
+            dismiss_alone(alert, animated);
         }
+    });
+    if let Err(err) = waits {
+        log::error!("cannot wait to close a dialog: {err:?}");
     }
 }
 
@@ -1645,12 +1897,15 @@ pub(crate) fn accessibility_focus(view: &UIView) {
 
 #[cfg(test)]
 mod tests {
-    use nsh_core::element::AdaptiveColor;
+    use nsh_core::{StatusBarConfig, StatusBarStyle, element::AdaptiveColor, platform::Appearance};
     use objc2::MainThreadMarker;
-    use objc2_ui_kit::UIInterfaceOrientationMask as Mask;
+    use objc2_ui_kit::{
+        UIInterfaceOrientationMask as Mask, UIStatusBarStyle as Bar, UIUserInterfaceStyle, UIView,
+    };
 
     use super::{
-        AskedOrientations, alert_tint, alert_tint_color, observe_memory, page_orientations,
+        Asked, alert_tint, alert_tint_color, observe_memory, page_orientations,
+        preferred_status_bar_style, prefers_home_indicator_auto_hidden, prefers_status_bar_hidden,
     };
 
     /// The files a pasteboard held as data are copied in their order, each
@@ -1695,22 +1950,22 @@ mod tests {
     fn a_view_that_goes_gives_back_its_orientations_only() {
         // SAFETY: nothing here reaches UIKit: no view is in a window.
         let mtm = unsafe { MainThreadMarker::new_unchecked() };
-        let (first, second) = (AskedOrientations::default(), AskedOrientations::default());
-        first.replace(Mask::Landscape);
-        second.replace(Mask::Portrait);
+        let (first, second) = (Asked::default(), Asked::default());
+        first.replace_orientations(Mask::Landscape);
+        second.replace_orientations(Mask::Portrait);
         assert_eq!(page_orientations(), Some(Mask::Portrait));
 
         first.clone().release(mtm);
         assert_eq!(page_orientations(), Some(Mask::Portrait));
-        first.replace(Mask::Landscape);
+        first.replace_orientations(Mask::Landscape);
         assert_eq!(page_orientations(), Some(Mask::Landscape));
 
         // A page of the second view goes: the first's still applies.
-        second.replace(Mask::empty());
+        second.replace_orientations(Mask::empty());
         assert_eq!(page_orientations(), Some(Mask::Landscape));
         first.clone().release(mtm);
         assert_eq!(page_orientations(), None);
-        assert!(!first.any() && !second.any());
+        assert_eq!((first.left(), second.left()), Default::default());
     }
 
     /// An app started in the place of another hears what that one left; what
@@ -1719,17 +1974,62 @@ mod tests {
     fn a_view_keeps_its_orientations_while_an_app_runs_in_it() {
         // SAFETY: as above.
         let mtm = unsafe { MainThreadMarker::new_unchecked() };
-        let view = AskedOrientations::default();
-        assert!(!view.app_started());
-        view.replace(Mask::Landscape);
+        let view = Asked::default();
+        assert!(!view.app_started().orientations);
+        view.replace_orientations(Mask::Landscape);
         // The next app starts before the first is counted out.
-        assert!(view.app_started());
+        assert!(view.app_started().orientations);
         view.0.apps.set(1);
         view.clone().release(mtm);
         assert_eq!(page_orientations(), Some(Mask::Landscape));
         view.0.apps.set(0);
         view.release(mtm);
         assert_eq!(page_orientations(), None);
+    }
+
+    /// The status bar as the orientations: the last view to ask decides,
+    /// and what an app asked for, its appearance included, goes with it.
+    #[test]
+    fn a_status_bar_goes_with_the_app_that_asked_for_it() {
+        // SAFETY: a test's view, in no window, which no other thread sees.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let view = UIView::new(mtm);
+        let shown = || {
+            // The home indicator goes with the bars the app hid.
+            assert_eq!(
+                prefers_home_indicator_auto_hidden(),
+                prefers_status_bar_hidden()
+            );
+            (preferred_status_bar_style(), prefers_status_bar_hidden())
+        };
+        let bar = |style, hidden| StatusBarConfig {
+            style,
+            hidden,
+            animated: false,
+            full_screen: hidden,
+        };
+        let (first, second) = (Asked::default(), Asked::default());
+        assert_eq!(first.app_started(), Default::default());
+        first.set_status_bar(bar(StatusBarStyle::Light, true), &view);
+        assert_eq!(shown(), (Bar::LightContent, true));
+        // A default that is asked for is an answer too.
+        second.set_status_bar(bar(StatusBarStyle::Default, false), &view);
+        assert_eq!(shown(), (Bar::Default, false));
+        // It follows the appearance the app asked for.
+        second.set_appearance(Appearance::Dark, &view);
+        assert_eq!(shown(), (Bar::LightContent, false));
+
+        second.clone().release(mtm);
+        assert_eq!(shown(), (Bar::LightContent, true));
+        // It stays while an app of the view runs.
+        first.clone().release(mtm);
+        assert_eq!(shown(), (Bar::LightContent, true));
+        // The next app hears what this one left.
+        assert!(first.app_started().status_bar);
+        first.0.apps.set(0);
+        first.release(mtm);
+        assert_eq!(shown(), (Bar::Default, false));
+        assert_eq!(super::appearance(), UIUserInterfaceStyle::Unspecified);
     }
 
     /// A surface's alert tint comes from its own tokens alone (each
@@ -1768,8 +2068,9 @@ mod tests {
 
     /// Posted as UIKit posts them, the background lets go of each surface's
     /// decoded images and of the shared decoded images no view holds, and
-    /// keeps fetched and encoded bytes; a memory warning lets go of those
-    /// too. What a view holds (leased) stays through both.
+    /// keeps the shared encoded bytes; a memory warning lets go of those and
+    /// of each surface's fetched bytes too. What a view holds (leased) stays
+    /// through both.
     #[test]
     fn background_and_memory_warnings_reclaim_unleased_images_and_keep_leased_ones() {
         use std::{cell::RefCell, rc::Rc, sync::mpsc};
@@ -1833,10 +2134,12 @@ mod tests {
         // posted, before it returns.
         // SAFETY: an immutable UIKit constant.
         post(unsafe { UIApplicationDidEnterBackgroundNotification });
+        // NSH leaves the fetched bytes, but on iOS the `NSCache` they are in
+        // empties itself then.
         assert_eq!(
             surface.holds("ios-system-surface"),
-            (false, true),
-            "the background lets go of a surface's decoded images and keeps its fetched bytes"
+            (false, cfg!(target_abi = "macabi")),
+            "the background lets go of a surface's decoded images, and NSH keeps its fetched bytes"
         );
         assert!(cache.contains(&"ios-system-shown"));
         assert!(!cache.contains(&"ios-system-unshown-bg"));

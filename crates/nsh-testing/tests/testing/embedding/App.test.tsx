@@ -19,7 +19,7 @@ test("the test's handlers answer the app's calls and hear its posts", async () =
   const app = await open("./App.tsx", {
     host: {
       handlers: {
-        profile: async (data) => ({ name: `Ada ${(data as { id: number }).id}` }),
+        profile: async (data: unknown) => ({ name: `Ada ${(data as { id: number }).id}` }),
         fixed: { name: "Grace" },
         failing: () => {
           throw new Error("offline");

@@ -120,6 +120,10 @@ step, the details only when something fails. Every command prints through it:
   word on a terminal), plain lines for the app's own output. Paths are relative to the current directory when inside
   it. Colors on terminals unless `NO_COLOR` is set; redirected, the result lines and the slow steps' lines, no ANSI. All of it is stderr:
   stdout is the commands' results (`nsh test --trace`'s mount items, the signing commands' lines).
+- A Rust app `nsh run` runs on the desktop has the terminal as its own stdout and stderr. Not on Windows, where its
+  runner is a windowed program and what it writes to a console it is not attached to is lost: `ui::forward` reads both
+  through a pipe and prints them line by line, in the order they were written; redirected, each through a pipe of its
+  own to the stream it came from.
 - Tools run captured: `element::cargo` (every cargo build: the app's crate, the hosts, `cargo xtask android`) shows the
   crate being compiled in its spinner, counts cargo's warnings into the `✓` line and, when the build fails, returns a
   `element::failure` whose details are cargo's whole output; `element::report` prints `error <message>` and those details (the
@@ -981,7 +985,8 @@ driven by `Animated`. With `--target` the platform runs the animations and the m
 it uses layout for those entries and still applies the other transforms. The `Agent` takes each step on a thread of its own: it resolves the
 selector on the model, scrolls the view into view when it is not (the innermost scroll view around it, inside the modal it is in, that
 hides it and can still move it, a gesture at a time: one already at the end a gesture would move it towards,
-`Native::scroll_room`, is not dragged past it, where a pull to refresh starts or a page sheet closes; on a page or
+`Native::scroll_room`, is not dragged past it, where a pull to refresh starts or a page sheet closes, and where the
+browser's wheel would only take the mouse off the view it hovers; on a page or
 a view with snap points (`Scene::scroll_snaps`), a point already in sight can be pressed right up to the edge,
 since scrolling to center it can turn the page; a view under
 what draws over a scroll view's edges, `Native::scroll_insets` (on iOS a system bar over it, a transparent header or a
@@ -1124,8 +1129,8 @@ GTK field's own signals (GTK 4 takes no made-up events), dialogs' `GtkButton`s c
 offscreen (`docs/dev/linux.md`). Windows (`nsh-platform-windows`, feature `dev`): input at the input module's entry
 points as on GPUI, screenshots captured with `PrintWindow` (`docs/dev/windows.md`). iOS (`nsh-platform-ios`,
 feature `dev`; `nsh-cli/src/test_ios.rs`): the CLI installs the host in a simulator (the one `--device` names, else a
-booted one, else the newest iPhone; the Simulator app opened behind the app in use, where `nsh run`
-brings it to the front: `run::SimulatorWindow`) and launches it per `open` with `--dev-server` and a fresh `--data-dir` (the
+booted one, else the newest iPhone; the Simulator app opened behind the app in use, where `nsh run` without
+`--silent` brings it to the front: `run::SimulatorWindow`) and launches it per `open` with `--dev-server` and a fresh `--data-dir` (the
 simulator shares the Mac's network and files). As `nsh run --target ios` and
 `nsh package --target ios-simulator --run` do, it passes the app the variables of its environment that the app's
 `capabilities.process.env` declares (`run::simctl_app_env`), so `process.env` reads them as on the desktops, whose
@@ -1188,8 +1193,8 @@ context of its own (storage apart) on a dev server of its own that also serves t
 (`DevServer::serve_web`). The development runtime (`nsh-dev.wasm`, feature `dev` of `nsh-platform-web`, the app on the
 browser's JavaScript engine, its timers, clock and `fetch` through the engine while the test runs) keeps the
 `Model` once the server's hello says `test`, and answers the steps' questions about it (`TestStep::Scene` with a
-`SceneQuery`: `nsh_testing::agent::answer`; where views are, the viewport, inputs' text and dialogs' buttons from the
-DOM, in `nsh.js`'s `testPage`). The CLI's agent sees the app through `RemoteScene`, which asks those questions
+`SceneQuery`: `nsh_testing::agent::answer`; where views are, how far scroll views can still scroll, the viewport,
+inputs' text and dialogs' buttons from the DOM, in `nsh.js`'s `testPage`). The CLI's agent sees the app through `RemoteScene`, which asks those questions
 through `DevServer::step`, and acts with the browser's trusted input over the DevTools protocol (`Input.dispatch*`:
 mouse presses, wheel events of 20 px a frame apart, key events with macOS's editing commands, as Playwright sends
 them), `history.back()` for back and `history.forward()` for forward (`app.forward()`), `Emulation.*` for the viewport and the color scheme and `Page.captureScreenshot`.
@@ -1275,7 +1280,12 @@ program that describes them, builds the hosts and runners with them, and does ev
   components or modules of the same name when an engine starts. Crates may depend on each other, or on crates not
   listed (a shared crate of components), through plain Cargo path dependencies; only listed ones export to TS.
 - A Cargo workspace in `<app>/.nsh/rust`, written on every command (files only when they change; the `cli` crate and
-  `app.json` earlier versions wrote are removed), each member depending on every listed crate:
+  `app.json` earlier versions wrote are removed), each member depending on every listed crate. For a Rust app (`"root"`),
+  the workspace of `nsh package`, `nsh build` and `nsh check` (`.nsh/rust-describe`) has only `describe` and the `rust-*`
+  members: `test`, the hosts, the `*-app` runners, `android` and `web` (`JS_MEMBERS`) link QuickJS, and a member makes
+  Cargo resolve its crates even when it is not built. For the same reason no feature a Rust app
+  turns on may name one weakly (`nsh-js?/…`): Cargo locks such a crate as if it were on, so `nsh-js` takes `websocket`
+  from `nsh-core` (`__if_websocket!`). `nsh vendor` vendors the workspace of `nsh test` too. The members:
   - `describe` (nsh-core and the app's crates, nothing else): calls each crate's entry and prints one JSON document,
     `nsh_core::element::description::Description` (format `FORMAT`, the nsh-core version that wrote it, then per crate in
     `"rust"`'s order its specifier, exports with their kinds, TypeScript declarations, re-exported runtime values and
@@ -1380,8 +1390,10 @@ program that describes them, builds the hosts and runners with them, and does ev
   with `rust_app::Restart` (the hosts it started are stopped with it), and the command starts again in the same
   process (`main.rs` `run`): the app is described again, the hosts are built again and start anew; JS and TSX edits
   stay hot. The watch loops act once the changes pause (`debounce::Changes`): 200 ms without one for TSX, assets and
-  configuration, 1 s for Rust code, whose build is slow and may restart the app, and at most ten times that when they
-  never pause. Events queued while a build blocks the loop are read together, so they make one more build. A TSX
+  configuration, 500 ms for Rust code, whose build is slow and may restart the app, and at most 2 s when they
+  never pause. Events queued while a build blocks the loop are read together, so they make one more build. A
+  session that restarts the app does not watch while it builds: it compares the crates' contents from before the build
+  (`RustApp::before_build`) with those once it watches again, and builds once more when they were edited. A TSX
   change that waits together with a Rust one is not built first: the session that starts with the new Rust code builds it
   against the sets described anew, or the running one does when that Rust code fails to build. After a restart a failing build reports the error and waits for the next change
   (`RustApp::wait_after`).
@@ -1411,7 +1423,9 @@ program that describes them, builds the hosts and runners with them, and does ev
   On macOS and Linux, debug `nsh run` builds of `rust-macos` / `rust-linux` link dynamically against `rust-dev-dylib`
   (`--features dev-dylib`, with `-Wl,-rpath` embedded by `build.rs`; `NSH_DEV_DYLIB=0` opts out) so incremental Rust
   edits link a ~200 KB binary instead of a 100+ MB static executable, while `nsh package` and `--release` stay
-  statically linked. `RustApp::runtime`, `android` and `web` build those
+  statically linked. An app that inlines calls into a C library the dylib contains (`zstd`, with `math`) finds
+  them undefined, since a dylib exports only Rust symbols: `rust_runner` then links it again without the dylib, and
+  `StaticLink` (`.nsh/rust/.built/rust-<os>-static-link`) skips the dylib until the app's crates or features change. `RustApp::runtime`, `android` and `web` build those
   instead; `nsh package` ships no bundle (`build::rust_root`: the crates' assets only); `nsh run` runs the desktops'
   runner in debug in place (`NSH_APP_DIR`: its `nsh` directory, and the app's logs on stderr; a release build ignores
   it), Catalyst's in an app
@@ -1487,7 +1501,8 @@ fetched through `nshm::fetch::Fetch`, compared by `nsh_js::surface`); its tests 
   repositories two directories: `<host>/<path>` for an `https` address whose host and path are plain names,
   `<name>+<hash of the address>` for any other. A clone whose `origin` is another repository (`is_clone_of`) is made
   again. Every Git command of the CLI starts from `git::command`, without the variables Git sets in a hook: they name
-  the user's repository and come before the directory.
+  the user's repository and come before the directory. Those on a clone go through `fetch::git_in_clone`, which
+  names it with `--git-dir`: Git refuses to find a bare repository by itself where `safe.bareRepository` is `explicit`.
 - `resolve.rs`: a depth-first search over the app's dependencies and each chosen nshm's, one version per package,
   trying the locked version first (unless the command upgrades that package), then the others newest first, and
   backtracking out of dead ends. A locked Git nshm installs by its commit, whatever named it then; the lock's `dir` counts
@@ -1569,7 +1584,9 @@ Builds that link nothing of the app's own (`rust_app.rs`):
   its binaries anew each time makes macOS check the signature again on launch.
 - For native host builds (`triple.is_none()`), `apply_fast_linker` automatically passes a faster linker when the user
   has not configured `RUSTFLAGS` / `CARGO_TARGET_*_LINKER` or set `NSH_FAST_LINKER=0`: `wild` → `mold` → `ld.lld` →
-  NSH's bundled `ld.lld` on Linux, and `lld-link.exe` on Windows (macOS leaves Xcode's `ld` untouched).
+  NSH's bundled `ld.lld` on Linux, and `lld-link.exe` on Windows (macOS leaves Xcode's `ld` untouched). The bundled one
+  is passed as `-B<its directory> -fuse-ld=lld`, as GCC takes no path in `-fuse-ld`. Where rustc adds its own `ld.lld`
+  (x86_64), that one is found first.
 - For generated workspace Cargo builds, `apply_rustc_cache` (`crates/nsh-cli/src/rustc_cache.rs`) wires `nsh` itself as
   Cargo's `RUSTC_WRAPPER` (with `NSH_RUSTC_CACHE_ACTIVE=~/.nsh/cache/rustc`) when the user has not set `RUSTC_WRAPPER`
   or `NSH_RUSTC_CACHE=0`. It caches non-primary library and proc-macro `rustc` outputs (`.rlib`, `.rmeta`, `.d`,
@@ -1683,13 +1700,30 @@ The release builds them with thin LTO over 16 codegen units (`CARGO_PROFILE_RELE
 the profile's fat LTO over one, which linked each executable single-threaded for up to 25 minutes; `web` and Android's release library, whose link kit needs the one object it leaves
 (`cargo_lib_with_kit`), keep fat LTO.
 `xtask dist` strips the executables it copies (`copy_executable`: about a sixth of each), after the build rather
-than with the profile's `strip`, so the release builds a checkout keeps for profiling stay as they are. Asset
+than with the profile's `strip`, so the release builds a checkout keeps for profiling stay as they are.
+
+Each platform is built in parts, on machines of their own, as its executables are linked one after the other:
+`cargo xtask dist --part <part>` (repeatable) builds only the CLI (`cli`), this system's host and runner (`desktop`),
+`gpui`, `tui`, `ios`, `ios-embed`, `web` or `android` into `dist/nsh`. No file is in two parts, so the workflow's
+`package` job joins the parts' trees and packs them as it does a whole distribution. A part named on a machine that
+cannot build it fails, where a plain `cargo xtask dist` leaves it out.
+
+Asset
 names carry no version, so `releases/latest/download/<asset>` always resolves; the installers and package managers
 rely on that. To release, set `version` in the root `Cargo.toml` and commit both lock files refreshed (`Cargo.lock`,
 `crates/gpui/Cargo.lock`: the release builds `--locked`), push the tag `v<version>` (a tag that does not match fails
 the run) and publish the draft release the run creates once every platform has built. Running the workflow by hand
 without a tag builds the archives only (the run's artifacts): a dry run before tagging, and how to check a change to
-the workflow or to how xtask builds the distribution (`dist.rs`, `android.rs`, `ios.rs`, `cargo.rs`).
+the workflow or to how xtask builds the distribution (`dist.rs`, `android.rs`, `ios.rs`, `cargo.rs`), from any branch
+or commit of this repository:
+
+```sh
+gh workflow run nsh.yml -R native-shell/publisher -f ref=<branch>
+```
+
+The nightly rehearses the steps only a stable release has too: the release notes, the web player and the crates'
+packages. Look at the last nightly before tagging; pull requests check the release runners' `link-gates` build
+(`rust-app.yml` for the desktops, `ios.yml` for iOS).
 
 At 18:30 UTC (except Wednesday release day in Singapore) the same workflow builds the latest `main` and publishes it as the release `nightly`, a
 prerelease never marked latest, so `releases/latest` and the package managers keep the stable release. A night
@@ -1722,10 +1756,10 @@ How users get it (`website/docs/installation.md`):
   user's `PATH`. The CLI resolves its own symlink (`runtime::cli_exe`) to find `bin/../runtime`: macOS reports
   `current_exe` as it was run.
 - `install.sh --nightly` installs the `nightly` release the same way (`NSH_VERSION=nightly` does too).
-- `nsh upgrade [stable|nightly]` (`crates/nsh-cli/src/self_update.rs`) replaces the installed
+- `nsh upgrade [--stable|--nightly]` (`crates/nsh-cli/src/self_update.rs`) replaces the installed
   distribution in place: the directory holding `bin/nsh` with a `runtime/` beside it, never a checkout's build or
   what Homebrew, Scoop or mise installed (it names their command). It stays on the channel stamped at build time
-  unless one is named (as `rustup update nightly`); the stable channel reads the latest tag from the redirect of `releases/latest`, the
+  unless one is named (`nsh upgrade nightly` is the same as `--nightly`); the stable channel reads the latest tag from the redirect of `releases/latest`, the
   nightly one compares `nsh-release.json`'s commit with its own (neither is an API call, so no rate limit). The
   archive is checked against its `.sha256` and swapped by `nsh_updater::install::Installation::directory`, the
   machinery packaged apps update with (on Windows, entry by entry, descending into `bin` past the running exe).
@@ -1733,6 +1767,11 @@ How users get it (`website/docs/installation.md`):
   (`self_update::download_config`). DNS and connection setup each have 30 s. Response headers
   and individual reads each have 60 s. The total limit is 30 minutes per GET, with a separate
   budget for each manual redirect in the release client.
+  The channel not in use waits whole, components included, in `channels/<channel>` of the distribution's directory.
+  A switch installs into that directory only when its build is older than the channel's, then exchanges the two by
+  renames (`self_update::exchange`), entry by entry with `bin` last, undone if one fails. The first installation of a
+  channel gets the components in use; after that each channel keeps its own. Upgrades and the install scripts keep `channels`; an nsh
+  from before it (0.12.0 and earlier) removes it when it upgrades itself.
 - `install.sh --source` clones the latest `main` into `~/.nsh/source`, builds the release CLI with
   Cargo's existing configuration and links to that executable. Re-running fetches `main`; dirty checkouts
   are preserved and rejected. The checkout stays available for on-demand native runtime builds.

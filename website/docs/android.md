@@ -75,6 +75,9 @@ complete library to `ndk-stack` or upload it to Play Console as native debug sym
 | TSX with Rust crates | `.nsh/rust/android-release/symbols/<abi>/libnsh.so` |
 | Rust | `.nsh/rust/android-rust-release/symbols/<abi>/libnsh.so` |
 
+In an app with Rust crates, functions of equal machine code are stored once, so a frame can carry the name of another
+function with the same code.
+
 ## Upload to Google Play
 
 `nsh publish android` uploads an Android App Bundle (`.aab`) to a Google Play track, internal testing unless `--track`
@@ -485,6 +488,24 @@ let application = unsafe { jni::objects::JObject::from_raw(context.context().cas
 `ndk-context` holds one context per process and panics when it is set again, so do not call
 `ndk_context::initialize_android_context` yourself in an NSH app. To show a system UI from the activity in front,
 start one for a result through `activity` below, or ask for permissions through `permissions` above.
+
+Some crates want the context handed to them. `rustls-platform-verifier`, which checks TLS certificates against the
+roots the system trusts and which `reqwest` uses by default since 0.13, panics at the first connection until it has
+one. Hand it over before your Rust code connects to anything:
+
+```rust
+let android = ndk_context::android_context();
+// SAFETY: the VM lives as long as the process.
+let vm = unsafe { jni::JavaVM::from_raw(android.vm().cast()) }; // jni 0.22, as that crate uses
+vm.attach_current_thread(|env| {
+    // SAFETY: a global reference NSH keeps for the life of the process.
+    let application = unsafe { jni::objects::JObject::from_raw(env, android.context().cast()) };
+    rustls_platform_verifier::android::init_with_env(env, application)
+})?;
+```
+
+NSH ships the Java part of `rustls-platform-verifier` 0.7 with every app, so skip the Gradle and ProGuard steps of its
+README.
 
 ## Activities from Rust
 
