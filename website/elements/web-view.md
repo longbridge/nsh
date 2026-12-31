@@ -232,7 +232,8 @@ When the app declares [capabilities](../docs/sandbox-and-capabilities.md) in `ns
 navigates to the hosts listed under `webview`. A `src` on another host, or `html` in an app without `webview`, shows an
 empty view; a `baseUrl` on another host is dropped, and the HTML loads without it; a top-level navigation to another
 host (a link the user taps) is cancelled natively. Each reports
-`onError` with `code` `"ERR_ACCESS_DENIED"`.
+`onError` with `code` `"ERR_ACCESS_DENIED"`. A cancelled navigation also reports its whole `url`; the app's log names
+only the host, as a link may carry a one-time token.
 
 A page's own `blob:` URL (`URL.createObjectURL`, a `<a download>` link) counts as the origin it embeds: it shows
 and downloads when that origin is granted, while an opaque `blob:null/…` is refused.
