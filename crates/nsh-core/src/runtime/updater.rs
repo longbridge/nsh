@@ -685,10 +685,17 @@ mod prompt;
 use abort::AbortSignal;
 pub use prompt::{UpdatePrompt, UpdatePromptOptions, prompt_for_update, set_update_presenter};
 
+/// An error with the code of what this run cannot do. One function for all of
+/// them: a runner that keeps the updater links these beside it.
+#[cold]
+#[inline(never)]
+fn refused(why: &str) -> JsError {
+    JsError::Error(why.to_owned()).with_code(codes::UNAVAILABLE)
+}
+
 /// Why no package can be downloaded.
 fn no_package() -> JsError {
-    JsError::Error("no package to download: checkForPackage found none".into())
-        .with_code(codes::UNAVAILABLE)
+    refused("no package to download: checkForPackage found none")
 }
 
 /// What a download its `signal` stopped rejects with, as Node's `AbortError`.
@@ -700,12 +707,10 @@ fn aborted() -> JsError {
 
 /// Why nothing can be downloaded or installed.
 fn unavailable() -> JsError {
-    JsError::Error(
+    refused(
         "no update this run can install: check `canInstall` of `checkForUpdate`'s update, or \
-         send the user to its `url`"
-            .into(),
+         send the user to its `url`",
     )
-    .with_code(codes::UNAVAILABLE)
 }
 
 #[cfg(all(
@@ -6491,14 +6496,19 @@ mod native {
 
 /// Nothing updates on the web (a deploy updates its apps), in a build
 /// without the `updater` feature, nor in a runner linked without it
-/// ([`gate`]).
+/// ([`gate`]). Nothing here waits, so the answers are [`Ready`](std::future::Ready)
+/// at once: an `async fn` each would add its own state and boxed type to
+/// every runner that keeps the updater.
 #[cfg(any(
     target_arch = "wasm32",
     not(feature = "updater"),
     feature = "updater-gate"
 ))]
 mod off {
-    use std::rc::Rc;
+    use std::{
+        future::{Ready, ready},
+        rc::Rc,
+    };
 
     use super::*;
 
@@ -6513,12 +6523,10 @@ mod off {
             .as_ref()
             .is_some_and(|host| host.config().is_some())
         {
-            return Err(JsError::Error(
+            return Err(refused(
                 "this runtime has no updater: keep it with `\"features\": [\"updater\"]` in `nsh.json`, \
-                 or build with the NSH platform crate's feature `updater`"
-                    .into(),
-            )
-            .with_code(codes::UNAVAILABLE));
+                 or build with the NSH platform crate's feature `updater`",
+            ));
         }
         Ok(())
     }
@@ -6538,88 +6546,85 @@ mod off {
         None
     }
 
-    pub(super) async fn download_held(
+    pub(super) fn download_held(
         _: System,
         _: Rc<Pending>,
         _: Option<Box<dyn Fn(UpdateProgress)>>,
-    ) -> Result<(), JsError> {
-        Err(unavailable())
+    ) -> Ready<Result<(), JsError>> {
+        ready(Err(unavailable()))
     }
 
-    pub(super) async fn check(
+    pub(super) fn check(
         sys: System,
         _: UpdateCheckOptions,
-    ) -> Result<Option<AppUpdate>, JsError> {
-        configured(&sys)?;
-        Ok(None)
+    ) -> Ready<Result<Option<AppUpdate>, JsError>> {
+        ready(configured(&sys).map(|()| None))
     }
 
-    pub(super) async fn shipped(_: System) -> (Option<String>, Option<String>) {
-        (None, None)
+    pub(super) fn shipped(_: System) -> Ready<(Option<String>, Option<String>)> {
+        ready((None, None))
     }
 
     pub(super) fn updating(_: &System) -> bool {
         false
     }
 
-    pub(super) async fn download(
+    pub(super) fn download(
         _: System,
         _: Option<Box<dyn Fn(UpdateProgress)>>,
         signal: Option<AbortSignal>,
-    ) -> Result<(), JsError> {
-        if signal.is_some_and(|signal| signal.aborted()) {
-            return Err(aborted());
-        }
-        Err(unavailable())
+    ) -> Ready<Result<(), JsError>> {
+        ready(Err(if signal.is_some_and(|signal| signal.aborted()) {
+            aborted()
+        } else {
+            unavailable()
+        }))
     }
 
-    pub(super) async fn install(_: System, _: Option<Rc<Pending>>) -> Result<(), JsError> {
-        Err(unavailable())
+    pub(super) fn install(_: System, _: Option<Rc<Pending>>) -> Ready<Result<(), JsError>> {
+        ready(Err(unavailable()))
     }
 
-    pub(super) async fn install_on_quit(_: System, _: Option<Rc<Pending>>) -> Result<(), JsError> {
-        Err(unavailable())
+    pub(super) fn install_on_quit(_: System, _: Option<Rc<Pending>>) -> Ready<Result<(), JsError>> {
+        ready(Err(unavailable()))
     }
 
-    pub(super) async fn check_package(
+    pub(super) fn check_package(
         sys: System,
         _: Option<String>,
         _: Option<String>,
-    ) -> Result<Option<PackageUpdate>, JsError> {
-        configured(&sys)?;
-        Ok(None)
+    ) -> Ready<Result<Option<PackageUpdate>, JsError>> {
+        ready(configured(&sys).map(|()| None))
     }
 
-    pub(super) async fn download_package(
+    pub(super) fn download_package(
         _: System,
         _: Option<Callback<UpdateProgress>>,
-    ) -> Result<(), JsError> {
-        Err(no_package())
+    ) -> Ready<Result<(), JsError>> {
+        ready(Err(no_package()))
     }
 
-    pub(super) async fn restart_to_package(_: System) -> Result<(), JsError> {
-        Err(no_package())
+    pub(super) fn restart_to_package(_: System) -> Ready<Result<(), JsError>> {
+        ready(Err(no_package()))
     }
 
-    pub(super) async fn check_extension(
+    pub(super) fn check_extension(
         sys: System,
         _: String,
         _: Option<String>,
         _: Option<String>,
-    ) -> Result<Option<ExtensionUpdate>, JsError> {
-        configured(&sys)?;
-        Ok(None)
+    ) -> Ready<Result<Option<ExtensionUpdate>, JsError>> {
+        ready(configured(&sys).map(|()| None))
     }
 
-    pub(super) async fn download_extension(
+    pub(super) fn download_extension(
         _: System,
         _: ExtensionUpdate,
         _: Option<Callback<UpdateProgress>>,
-    ) -> Result<(), JsError> {
-        Err(
-            JsError::Error("no extension to download: checkForExtension found none".into())
-                .with_code(codes::UNAVAILABLE),
-        )
+    ) -> Ready<Result<(), JsError>> {
+        ready(Err(refused(
+            "no extension to download: checkForExtension found none",
+        )))
     }
 
     #[cfg(all(test, not(target_arch = "wasm32")))]
