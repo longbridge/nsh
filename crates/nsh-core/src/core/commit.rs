@@ -2,15 +2,30 @@
 
 use super::*;
 
+/// For how many items of the next batch there is room ahead at most: what an
+/// app that waits holds on to (memory it does not touch until then).
+const MOST_ITEMS_AHEAD: usize = 2048;
+
 impl<M: TextEngine> Core<M> {
     /// Finishes a turn: rebuilds text, runs layout, updates lists and
     /// returns the mount items, or `None` when nothing changed.
     pub fn commit(&mut self) -> Option<MountBatch> {
+        self.commit_with_item_types(|_, _| 0)
+    }
+
+    /// [`Core::commit`], consulting `item_type(list, index)` for lists with
+    /// typed cell pooling enabled (`itemType`) so recycled cells match
+    /// incoming item types lazily without scanning the full data set.
+    #[doc(hidden)]
+    pub fn commit_with_item_types(
+        &mut self,
+        mut item_type: impl FnMut(NodeId, u32) -> u32,
+    ) -> Option<MountBatch> {
         self.components.committing = true;
         if !self.components.slots_waiting.is_empty() {
             self.settle_slots();
         }
-        let batch = self.commit_items();
+        let batch = self.commit_items(&mut item_type);
         self.components.committing = false;
         // The hosts the children left have rendered: an entry left (a host
         // that made no element for the child) must not spare a later one.
@@ -36,7 +51,10 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// [`Core::commit`] without counting it.
-    pub(super) fn commit_items(&mut self) -> Option<MountBatch> {
+    pub(super) fn commit_items(
+        &mut self,
+        item_type: &mut impl FnMut(NodeId, u32) -> u32,
+    ) -> Option<MountBatch> {
         self.start_laps();
         if !self.components.parted.is_empty() {
             self.release_parted();
@@ -63,7 +81,7 @@ impl<M: TextEngine> Core<M> {
         }
         self.lap(Phase::Components);
         let mut commit_anchors = Vec::new();
-        self.commit_round(&mut commit_anchors);
+        self.commit_round(&mut commit_anchors, item_type);
         // The components' own lists bind the cells the layout asked for
         // here, and lay out again (JS's lists ask JS, through the engine);
         // a list in its parent's viewport that changed length lays the
@@ -96,7 +114,7 @@ impl<M: TextEngine> Core<M> {
             if settled {
                 break;
             }
-            self.commit_round(&mut commit_anchors);
+            self.commit_round(&mut commit_anchors, item_type);
         }
         // Rounds that never settled stop here. A measure watch still
         // moving its own element (its placing moves it again) takes this
@@ -109,13 +127,13 @@ impl<M: TextEngine> Core<M> {
         }
         // Once the rounds made the views of a hot update.
         if self.hot_focus.is_some() && self.keep_hot_focus() {
-            self.commit_round(&mut commit_anchors);
+            self.commit_round(&mut commit_anchors, item_type);
         }
         // What mounted in the rounds listens already.
         let quit = self.sync_quit_requests();
         self.lap(Phase::Lists);
         if quit {
-            self.commit_round(&mut Vec::new());
+            self.commit_round(&mut Vec::new(), item_type);
         }
         // Commands too can make culled views after layout.
         self.flush_overflow();
@@ -196,6 +214,7 @@ impl<M: TextEngine> Core<M> {
             }
             self.mount.push(MountItem::TreeOrder(order));
         }
+        self.show_new_items();
         self.drop_superseded_keymaps();
         self.end_laps(Phase::Mount);
         if !self.pace.in_turn {
@@ -207,8 +226,14 @@ impl<M: TextEngine> Core<M> {
         } else {
             self.batches += 1;
             self.scale_mount();
+            // While a list scrolls or an animation runs, one batch is about as
+            // long as the one before. Growing each from nothing copies it, and
+            // the system may take back a block outgrown at once, which costs
+            // more than all else the batch does.
+            let room = self.mount.len().next_power_of_two();
+            let next = Vec::with_capacity(room.min(MOST_ITEMS_AHEAD));
             Some(MountBatch {
-                items: std::mem::take(&mut self.mount),
+                items: std::mem::replace(&mut self.mount, next),
             })
         }
     }
@@ -258,7 +283,11 @@ impl<M: TextEngine> Core<M> {
 
     /// One round of a commit: views, layout, lists, commands, into the
     /// mount items.
-    pub(super) fn commit_round(&mut self, commit_anchors: &mut Vec<resize_anchor::ResizeAnchor>) {
+    pub(super) fn commit_round(
+        &mut self,
+        commit_anchors: &mut Vec<resize_anchor::ResizeAnchor>,
+        item_type: &mut impl FnMut(NodeId, u32) -> u32,
+    ) {
         // Pointers components pass on, onto the layout they were over.
         if !self.components.hovers.is_empty() {
             self.pass_hovers();
@@ -409,7 +438,7 @@ impl<M: TextEngine> Core<M> {
             self.sync_culled();
         }
         self.lap(Phase::Cull);
-        self.update_lists(relayout);
+        self.update_lists(relayout, item_type);
         self.lap(Phase::Lists);
         // A list gives the views in a cell their frames as it places the
         // cell, after culling looked: a scroll view made in a cell in this
@@ -909,7 +938,7 @@ impl<M: TextEngine> Core<M> {
                 let node = &mut self.nodes[key as usize];
                 let ends = node.events.contains(EventKind::ScrollEnd);
                 if let Some(scroll) = node.scroll.as_mut() {
-                    scroll.target = Some((scroll.issued, (x.0, y.0)));
+                    scroll.target = Some((scroll.issued, scroll_to_offset(scroll, (x.0, y.0))));
                     scroll.landing =
                         ends.then(|| Box::new(parent_viewport::Landing::new(scroll.issued, to)));
                 }

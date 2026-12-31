@@ -256,7 +256,9 @@
   on by them, Shift+click extends; Ctrl / Cmd+A, Ctrl / Cmd+C, Escape; a press elsewhere clears, unless it is on a
   link or a control that selects no text itself (`nsh_core::input::keeps_selection`), whose action may be about the
   selected text, as native buttons leave it; an `Editor`, pressed or focused by the app, ends it; a dialog over the
-  selection has the keys; other text put where an end is clears it (`SelectionModel::texts_changed`); keys extend the
+  selection has the keys; other text put where an end is clears it (`SelectionModel::texts_changed`). When text
+  grows before a trailing inline view with no `copyText`, a drag through that view still selects only the original
+  words. Keys extend the
   selection's focus with `SelectionModel::extend` by a `Movement` (a character cluster, a word, a line at a kept x, a
   line's or paragraph's edge, the document's) and the backend reveals `focus_caret`: macOS and Windows so far), touch screens with a
   long press (a word) and then the platform's handles and edit menu (Copy, Select All). Texts with `userSelect: "none"`
@@ -344,6 +346,9 @@
   the link's index in `links`, `Core::collect_text`). It is metadata, as `test_ids`: a new one is mounted without
   typesetting again (`metadata_eq`), on a fitted text's drawn spans too (`set_metadata`). Platforms that make a
   link a hyperlink take it: the web draws the link's characters as an `a` (`docs/dev/web.md` "Links of text").
+  iOS finds the link a finger holds by it, for the menu of a `TextView`'s links (`linkMenus`): one interaction on the
+  root view opens the menu of a link that listens to `EventKind::Menu`, and `ContextMenu`'s native component, made while
+  the link is held, has the items.
 - **Span backgrounds**: `backgroundColor` / `borderRadius` on a nested `<Text>` (its view style, which spans otherwise
   ignore) become `ResolvedTextStyle::background` (`TextBackground`: color, radius and the span's node, so neighboring
   spans that look the same stay apart), inherited by the spans inside it; the block's own background stays its view's.

@@ -2039,7 +2039,8 @@ pub fn presses_focused_control(
 pub struct ContextMenuHop {
     /// It listens to `onContextMenu`.
     pub listens: bool,
-    /// A text field, which has its own edit menu.
+    /// A text field, which has its own edit menu, or a web page, which has
+    /// its own menu too, where NSH sees the click before the page (Linux).
     pub field: bool,
     /// Selectable text (`userSelect: "text"`).
     pub selectable_text: bool,
@@ -2057,7 +2058,7 @@ pub struct ContextMenuHop {
 pub enum ContextMenuTarget {
     /// The view hears `onContextMenu`.
     Listener(usize),
-    /// A text field shows its own menu.
+    /// A text field or a web page shows its own menu.
     Field(usize),
     /// Selectable text or a selectable view shows the platform's edit menu.
     EditMenu(usize),
