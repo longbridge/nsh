@@ -5082,6 +5082,46 @@ mod tests {
         });
     }
 
+    /// The host window never shows: a menu's roles act on the window of the
+    /// app's own with the focus, and on the field with the focus in it.
+    #[cfg(feature = "dev")]
+    #[test]
+    fn menu_roles_act_on_the_focused_window() {
+        use nsh_core::desktop::MenuRole;
+
+        use crate::{gtk_test::wait_until, xtest::Xtest};
+
+        crate::gtk_test::run(|| {
+            let surface = crate::gtk_test::surface();
+            let views = [40, 41].map(|id| {
+                let view = NshView::new(id, nsh_core::ViewKind::View);
+                open(&surface, &view, &OpenWindow::default());
+                show(&surface, id);
+                view
+            });
+            let windows = [40, 41].map(|id| surface.windows.borrow()[&id].window.clone());
+            let field = gtk::Text::new();
+            field.set_text("text");
+            field.set_parent(&views[0]);
+            assert!(wait_until(|| windows.iter().all(|w| w.is_mapped())));
+            Xtest::with(|x| x.focus(&windows[0])).expect("real XTest is required");
+            assert!(wait_until(|| windows[0].is_active()));
+            field.grab_focus_without_selecting();
+            assert_eq!(field.selection_bounds(), None);
+            let perform = |role| {
+                crate::chrome::command(&surface, &DesktopCommand::PerformMenuRole(role));
+            };
+            perform(MenuRole::SelectAll);
+            assert!(wait_until(|| field.selection_bounds() == Some((0, 4))));
+            perform(MenuRole::Close);
+            assert!(wait_until(|| !windows[0].is_visible()));
+            assert!(windows[1].is_visible());
+            for view in &views {
+                assert!(removed(&surface, view));
+            }
+        });
+    }
+
     #[test]
     fn a_new_window_is_opening_until_its_first_frame() {
         crate::gtk_test::run(|| {
