@@ -775,7 +775,9 @@ fn read(
     region: &str,
     system: Option<numbering::System>,
 ) -> Result<(Numbers, Dates, Lists, Relative), serde_json::Error> {
-    let over = data.get("regions").and_then(|r| r.get(region));
+    let over = data
+        .get("regions")
+        .and_then(|r| r.get(region_data(lang, region)));
     let merged = |key: &str| {
         let mut base = data.get(key).cloned().unwrap_or(Value::Null);
         overlay(&mut base, over.and_then(|o| o.get(key)));
@@ -800,11 +802,11 @@ fn read(
     }
     let mut numbers = Numbers::deserialize(numbers_value)?;
     numbers.numbering = numbering;
-    numbers.currencies = currencies(data, region)?;
+    numbers.currencies = currencies(data, lang, region)?;
     if numbers.compact_long.is_empty() {
         numbers.compact_long = numbers.compact_short.clone();
     }
-    numbers.units = Rc::new(units(data, region)?);
+    numbers.units = Rc::new(units(data, region_data(lang, region))?);
     numbers.plural_tag = if region.is_empty() {
         lang.to_owned()
     } else {
@@ -814,6 +816,16 @@ fn read(
     let lists = Lists::deserialize(data.get("lists").cloned().unwrap_or(Value::Null))?;
     let relative = Relative::deserialize(data.get("relative").cloned().unwrap_or(Value::Null))?;
     Ok((numbers, dates, lists, relative))
+}
+
+/// The region whose data `region` of `lang` is written with: Spanish in the
+/// regions that write both `1,234.5` and `3:04 p. m.` as `419`, their
+/// parent in CLDR (`parentLocales`); any other as itself.
+fn region_data<'a>(lang: &str, region: &'a str) -> &'a str {
+    match (lang, region) {
+        ("es", "CU" | "DO" | "GT" | "HN" | "NI" | "PA" | "PE" | "PR" | "SV") => "419",
+        _ => region,
+    }
 }
 
 /// `data`'s unit patterns in `region`: its `units`, then the entries
@@ -835,11 +847,13 @@ fn units(data: &Value, region: &str) -> Result<Units, serde_json::Error> {
 }
 
 /// `data`'s currency symbols in `region`: its `currencies`, then the
-/// entries `currencyRegions` holds for the region. An entry is the symbol
+/// entries `currencyRegions` holds for the region, else for the one it is
+/// written with ([`region_data`]). An entry is the symbol
 /// (`"€"`) or, where the narrow one differs, both (`["US$", "$"]`);
 /// `nsh-i18n`'s `currencies.py` writes them from CLDR.
 fn currencies(
     data: &Value,
+    lang: &str,
     region: &str,
 ) -> Result<HashMap<String, (String, String)>, serde_json::Error> {
     use serde::de::Error as _;
@@ -850,7 +864,7 @@ fn currencies(
     };
     let regional = data
         .get("currencyRegions")
-        .and_then(|r| r.get(region))
+        .and_then(|r| r.get(region).or_else(|| r.get(region_data(lang, region))))
         .and_then(Value::as_object);
     let mut out = HashMap::new();
     for table in [data.get("currencies").and_then(Value::as_object), regional]
