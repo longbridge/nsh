@@ -4637,7 +4637,7 @@ fn a_patched_crates_io_dependency_uses_the_patched_checkout() {
             "-m",
             "fixture",
         ],
-        vec!["tag", "nightly"],
+        vec!["tag", "--no-sign", "nightly"],
     ] {
         let output = crate::git::command()
             .args(args)
