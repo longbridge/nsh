@@ -361,6 +361,58 @@ const status: DataTableColumn = {
 
 `fontFamily` 和 `fontSize`（默认 `14`）设置单元格的字体，表格也用它来测量文字以适配列宽。列的 `cellClass`、`positiveClass`、`negativeClass` 和 `cellClasses` 改变文字样式时（例如 `tabular-nums`、`font-bold`），按改变后的样式测量；这些类的内边距用 `fitPadding` 补上。
 
+<a id="a-menu-for-each-row"></a>
+
+### 每一行的菜单
+
+用 `onContextMenu` 为指针下的那一行打开 [`Menu`](./menu.md)。`Menu` 在触发元素旁边打开，所以把它放进一个一点大小的视图，再把这个视图放到事件发生的位置。`x` 和 `y` 是根视图中的坐标，`fixed` 也按根视图定位：
+
+```tsx
+import { signal, Text, View } from "nsh";
+import { DataTable, type DataTableContextMenu, type DataTableRef, Menu, MenuItem } from "nsh/base";
+
+function People() {
+  let table: DataTableRef | undefined;
+  const people = signal([{ name: "Ada" }, { name: "Grace" }]);
+  const at = signal<DataTableContextMenu>({ x: 0, y: 0 });
+  const open = signal(false);
+  return (
+    <View class="flex-1">
+      <DataTable
+        ref={(ref) => { table = ref; }}
+        class="flex-1"
+        columns={[{ key: "name", title: "Name", width: 160 }]}
+        data={people()}
+        onContextMenu={(event) => {
+          if (typeof event.row !== "number") return;
+          at.set(event);
+          open.set(true);
+        }}
+      />
+      <View class="fixed size-px" style={{ left: at().x, top: at().y }}>
+        <Menu
+          open={open()}
+          onOpenChange={(event) => {
+            open.set(event.open);
+            if (!event.open) table?.clearMenuTarget();
+          }}
+          trigger={<View class="size-px" />}
+          popupClass="rounded-lg bg-white p-1 shadow-lg"
+        >
+          <MenuItem class="px-3 py-1" onSelect={() => people.set(people().filter((_, row) => row !== at().row))}>
+            <Text>Remove</Text>
+          </MenuItem>
+        </Menu>
+      </View>
+    </View>
+  );
+}
+```
+
+菜单关闭时，`clearMenuTarget()` 清除那一行的标记。标题没有 `row`，这个例子会忽略它。
+
+用 `ContextMenu` 包住表格不会打开菜单，因为表格自己处理次要按下。
+
 <a id="the-ref"></a>
 
 ## Ref

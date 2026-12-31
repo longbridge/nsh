@@ -542,12 +542,7 @@ impl RichEditorSession {
     /// Whether the document is empty: one empty textblock or less.
     #[getter]
     pub(crate) fn is_empty(&self) -> bool {
-        let state = self.session.state();
-        let doc = state.doc();
-        doc.content().size() == 0
-            || (doc.child_count() == 1
-                && doc.child(0).is_textblock()
-                && doc.child(0).content().size() == 0)
+        self.session.state().doc().is_blank()
     }
 
     /// How many changes `undo` can undo (with the `history` plugin).
@@ -562,8 +557,8 @@ impl RichEditorSession {
         history::redo_depth(&self.session.state())
     }
 
-    /// Whether an input method is composing (its text is not in the
-    /// document until it commits).
+    /// Whether an input method is composing. What is read of the document
+    /// has the text composed so far, which can still change.
     #[getter]
     pub(crate) fn composing(&self) -> bool {
         self.session.composing()

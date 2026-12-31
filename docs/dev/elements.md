@@ -1144,6 +1144,12 @@ that URL is a page of its own). Every other document then gets it from `evaluate
 runs after the document's first scripts; run there for the `html` document, it landed in the blank document before it
 and never ran.
 
+In a page with `javaScriptEnabled={false}` WebKit treats only the page's own scripts as off. Chromium turns off everything
+the page would call: WebView2 still runs a script the host hands it, but no listener, timer or observer that script sets
+up. So what the document scripts leave to a listener (`injectedJavaScript` and the style of `scrollable={false}` wait for
+the document) runs again from the host on `DOMContentLoaded` (`WebItem::scripts_left`). Android's WebView runs no script
+of the host's either.
+
 A ref's `sendInput` (`Command::SendInput`, where `Environment::web_input` is set) gives the page trusted input. macOS
 sends the `WKWebView` AppKit events, Windows goes through the composition controller's mouse input and DevTools' key
 events. Android's `WebBox.sendInput` hands the WebView itself a finger's down and up (at `getScale()`, the pixels of a
