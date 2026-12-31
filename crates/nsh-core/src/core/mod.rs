@@ -2415,6 +2415,10 @@ pub struct Core<M: TextEngine> {
     cull_settled_epoch: u64,
     cull_settled_reclaim_epoch: u64,
     cull_settled_holders: Vec<Key>,
+    /// By parent, a child that was culled or held culled views when they were
+    /// last gone through ([`Core::hold_none`]). A hint, checked when it is
+    /// read: neither has to be there any more.
+    cull_witness: rustc_hash::FxHashMap<Key, Key>,
     /// [`Core::sync_culled`] is making views: those it makes it notes in
     /// its columns itself.
     cull_walking: bool,

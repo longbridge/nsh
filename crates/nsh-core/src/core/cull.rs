@@ -213,13 +213,20 @@ impl<M: TextEngine> Core<M> {
     /// Whether `key` is made with its parent wherever it is: it may show
     /// away from its frame, or lays out on its own (a dialog's modal, which
     /// [`Core::sync_culled`] never comes back to).
+    #[inline]
     pub(super) fn never_culled(&self, key: Key) -> bool {
+        self.kind_never_culled(key) || self.reach_of(key).is_none()
+    }
+
+    /// [`Core::never_culled`] by what `key` is, whatever its transform: for
+    /// culling's walk, which has its reach already.
+    #[inline]
+    fn kind_never_culled(&self, key: Key) -> bool {
         let node = &self.nodes[key as usize];
         node.rare().follow.is_some()
             || node.decoration
             || node.is_overlay()
             || node.is_layout_root()
-            || self.reach_of(key).is_none()
     }
 
     /// How far `key`'s transform may move it from its frame, in points
@@ -347,17 +354,44 @@ impl<M: TextEngine> Core<M> {
     /// `parents`, those around others first, may hold no culled views any
     /// more: the ones that do not lose their mark, so that moving them is
     /// moving any made view.
+    ///
+    /// A child found to hold the mark is noted (`cull_witness`) and looked at
+    /// first the next time: a long page whose ends are made while its middle
+    /// is culled is not gone through on every scroll.
     #[inline(never)]
-    fn hold_none(&mut self, parents: &[Key]) {
+    pub(super) fn hold_none(&mut self, parents: &[Key]) {
         for &parent in parents.iter().rev() {
-            let holds = self.nodes[parent as usize].children.iter().any(|&child| {
-                let child = &self.nodes[child as usize];
-                child.culled || child.prop_bits & prop_bit::HOLDS_CULLED != 0
+            let noted = self.cull_witness.get(&parent);
+            if noted.is_some_and(|&child| self.keeps_mark(parent, child)) {
+                continue;
+            }
+            let children = &self.nodes[parent as usize].children;
+            let found = children.iter().copied().find(|&child| {
+                self.scrolling();
+                self.keeps_mark(parent, child)
             });
-            if !holds {
+            if let Some(child) = found {
+                if self.cull_witness.len() == self.cull_witness.capacity() {
+                    // Before it grows: those of parents that are gone.
+                    let mut noted = std::mem::take(&mut self.cull_witness);
+                    noted.retain(|&parent, &mut child| self.keeps_mark(parent, child));
+                    self.cull_witness = noted;
+                }
+                self.cull_witness.insert(parent, child);
+            } else {
+                self.cull_witness.remove(&parent);
                 self.nodes[parent as usize].prop_bits &= !prop_bit::HOLDS_CULLED;
             }
         }
+    }
+
+    /// Whether `child` is in `parent` and culled, or holds culled views. Either
+    /// may be gone, its key another view's by now.
+    #[inline]
+    pub(super) fn keeps_mark(&self, parent: Key, child: Key) -> bool {
+        self.nodes.get(child as usize).is_some_and(|c| {
+            c.parent == parent && (c.culled || c.prop_bits & prop_bit::HOLDS_CULLED != 0)
+        })
     }
 
     /// Made view `key`, moved or put back, holds views culled where it was
@@ -692,6 +726,8 @@ impl<M: TextEngine> Core<M> {
                 }
             };
             let mut last_created_rank0 = 0u32;
+            // Whether it passed a culled child that is not near.
+            let mut leaves_culled = false;
             for &(start, end) in &ranges[..range_count] {
                 let mut next_anchor: Option<Option<usize>> = None;
                 let mut i = start;
@@ -772,12 +808,14 @@ impl<M: TextEngine> Core<M> {
                     if !c.culled {
                         continue;
                     }
+                    // `never_culled`, its reach known: infinite without one.
+                    let always = ox == f32::INFINITY || self.kind_never_culled(child);
                     if let Some(owner) = settle_owner
                         && (c.placeholder
                             || f.origin.x.0.is_nan()
                             || cw <= 0.0
                             || ch <= 0.0
-                            || self.never_culled(child))
+                            || always)
                     {
                         settle_candidates.insert(owner, false);
                     }
@@ -789,8 +827,9 @@ impl<M: TextEngine> Core<M> {
                         || cw <= 0.0
                         || ch <= 0.0
                         || near
-                        || self.never_culled(child);
+                        || always;
                     if !shows {
+                        leaves_culled = true;
                         continue;
                     }
                     if self.nodes[child as usize].placeholder {
@@ -808,7 +847,7 @@ impl<M: TextEngine> Core<M> {
                         && !f.origin.x.0.is_nan()
                         && cw > 0.0
                         && ch > 0.0
-                        && !self.never_culled(child)
+                        && !always
                         && !self.pace_overscan()
                     {
                         if let Some(owner) = settle_owner {
@@ -834,8 +873,9 @@ impl<M: TextEngine> Core<M> {
             if full_walk {
                 node.created_end = last_created_rank0;
             }
-            // Told by its ends, mostly: content is made around the viewport.
-            if node.prop_bits & prop_bit::HOLDS_CULLED != 0 {
+            // Told by what was looked at, or by its ends, mostly: content is
+            // made around the viewport.
+            if !leaves_culled && node.prop_bits & prop_bit::HOLDS_CULLED != 0 {
                 let ends = [node.children.first(), node.children.last()].map(|c| c.copied());
                 if !(ends.into_iter().flatten()).any(|c| self.nodes[c as usize].culled) {
                     all_made.push(parent);

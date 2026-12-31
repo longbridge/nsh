@@ -317,3 +317,114 @@ fn a_part_put_in_a_page_kept_out_while_nothing_is_culled_is_made() {
     settle(&mut c);
     assert_eq!(rows_made(&c), 40);
 }
+
+/// Rows with a field in each are never given up: scrolled through the first
+/// half, then to the end, so that only the middle is culled.
+fn made_at_both_ends() -> Core<FakeEngine> {
+    let rows = 200;
+    let mut c = culled_rows(rows, 50.0);
+    for i in 0..rows {
+        apply(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: 5000 + i,
+                    tag: Tag::Input,
+                },
+                insert(10 + 2 * i, 5000 + i),
+            ],
+        );
+    }
+    let half = rows as f32 * 25.0;
+    let mut y = 0.0;
+    while y < half {
+        scroll_to(&mut c, 2, y);
+        y += 100.0;
+    }
+    // A little up, so that nothing culled is near, then about the end until
+    // the rows far away are looked at no more.
+    let end = rows as f32 * 50.0 - 100.0;
+    for up in [0.0, 200.0, 400.0, 200.0, 0.0, 3.0, 0.0, 3.0, 0.0] {
+        scroll_to(&mut c, 2, end - up);
+    }
+    c
+}
+
+#[test]
+fn a_page_of_which_only_the_middle_is_culled_is_not_gone_through_again() {
+    let mut c = made_at_both_ends();
+    let page = c.key(4).unwrap();
+    assert!(is_made(&c, 10) && is_made(&c, 408));
+    let culled = |c: &Core<FakeEngine>| (0..200).filter(|i| !is_made(c, 10 + 2 * i)).count();
+    assert!(culled(&c) > 0);
+    assert!(c.keeps_mark(page, c.cull_witness[&page]));
+    // Only what is near is looked at, not the rows up to the culled ones.
+    c.components.scroll_work.set(0);
+    for n in 0..10 {
+        scroll_to(&mut c, 2, 9900.0 - 3.0 * (n % 2) as f32);
+    }
+    let work = c.components.scroll_work.get();
+    assert!(work < 10 * 40, "{work} looked at");
+    // Up through the rest: the mark goes with the last culled row.
+    let mut y = 9900.0;
+    while y > 0.0 {
+        scroll_to(&mut c, 2, y);
+        let marked = c.nodes[page as usize].prop_bits & prop_bit::HOLDS_CULLED != 0;
+        assert_eq!(marked, culled(&c) > 0, "at {y}");
+        y -= 70.0;
+    }
+    assert_eq!(culled(&c), 0);
+    assert!(!c.cull_witness.contains_key(&page));
+}
+
+#[test]
+fn a_page_of_which_only_the_middle_is_culled_is_made_when_moved_out() {
+    let mut c = made_at_both_ends();
+    apply(&mut c, vec![insert(ROOT_ID, 4)]);
+    settle(&mut c);
+    assert!((0..200).all(|i| is_made(&c, 10 + 2 * i)));
+}
+
+#[test]
+fn what_was_noted_of_a_released_page_says_nothing_of_the_next() {
+    let mut c = made_at_both_ends();
+    let page = c.key(4).unwrap();
+    let row = c.cull_witness[&page];
+    let rows = (0..200).map(|i| Op::Release { id: 10 + 2 * i });
+    apply(&mut c, rows.chain([Op::Release { id: 4 }]).collect());
+    settle(&mut c);
+    scroll_to(&mut c, 2, 0.0);
+    // Their keys go to other views: culled rows of a long page, after a short
+    // one that is all made.
+    let mut ops = child_view(9000, 2, 100.0, &[]);
+    ops.extend(child_view(9001, 9000, 10.0, &[]));
+    ops.extend(child_view(8000, 2, 15_000.0, &[]));
+    for i in 0..300 {
+        ops.extend(child_view(8001 + i, 8000, 50.0, &[]));
+    }
+    apply(&mut c, ops);
+    settle(&mut c);
+    let page = c.key(9000).unwrap();
+    assert!(is_made(&c, 9001));
+    assert!(c.nodes[row as usize].culled && c.nodes[row as usize].parent != page);
+    c.cull_witness.insert(page, row);
+    c.nodes[page as usize].prop_bits |= prop_bit::HOLDS_CULLED;
+    c.hold_none(&[page]);
+    assert_eq!(c.nodes[page as usize].prop_bits & prop_bit::HOLDS_CULLED, 0);
+    assert!(!c.cull_witness.contains_key(&page));
+}
+
+#[test]
+fn what_was_noted_of_pages_that_are_gone_is_dropped() {
+    let mut c = made_at_both_ends();
+    let page = c.key(4).unwrap();
+    c.cull_witness.clear();
+    let mut gone = Key::MAX - 1;
+    while c.cull_witness.len() < c.cull_witness.capacity() {
+        c.cull_witness.insert(gone, gone);
+        gone -= 1;
+    }
+    c.hold_none(&[page]);
+    assert_eq!(c.cull_witness.len(), 1);
+    assert!(c.cull_witness.contains_key(&page));
+}
