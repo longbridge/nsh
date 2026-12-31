@@ -2023,6 +2023,11 @@ impl Components {
         self.virtual_lists.contains_key(&list)
     }
 
+    /// Whether components have lists of their own at all.
+    pub(super) fn has_virtual_lists(&self) -> bool {
+        !self.virtual_lists.is_empty()
+    }
+
     pub(super) fn for_viewport(viewport: crate::Size<crate::Points>) -> Self {
         let mut components = Self::default();
         components.environment.window = viewport;
@@ -8559,6 +8564,8 @@ impl<M: TextEngine> Core<M> {
     /// it.
     fn release_virtual_list(&mut self, id: NodeId) {
         if let Some(state) = self.components.virtual_lists.remove(&id) {
+            // What a commit that ran out of rounds left it.
+            self.list_binds.retain(|bind| bind.list != id);
             let parts = state.contents.into_iter().chain(state.cells);
             for part in parts.filter(|&c| c != 0) {
                 self.release_instance(part);
