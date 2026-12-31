@@ -199,6 +199,7 @@ Each platform shows a kind as its own windows of that role: an `NSPanel` on macO
 | Chrome | `title` | Shown in the title bar, the taskbar, the window switcher and to assistive technologies. In a browser there is no window: the page's title is its [`Head`](./nsh-web.md#head)'s, shown on its tab. |
 | | `titleBar` | `{ style: "default" \| "hidden"; height?; controlsOffset?; controls?: "system" \| "app" }`: the system's title bar, or a title bar of the app's own ([below](#a-title-bar-of-your-own)). `controls: "app"` hides the system's window buttons in a hidden title bar, for an app that draws its own ([below](#window-buttons-of-your-own)); `"system"` (the default) keeps them. `controlsOffset` (`{ x, y }`) places macOS's traffic lights in a hidden title bar; on Windows it moves the caption buttons `x` in from the top right corner and `y` down, with the same inset below them, so their hover fill stays inside an inset header, and `y` stops where the buttons are 24 points tall; it has no effect on Linux (GTK follows the desktop's button layout). |
 | | `frame` | `"default"`, or `"none"`: no title bar or border, the app draws everything. |
+| Appearance | `colorScheme` | `"light"`, `"dark"`, or `null` (the default): its own color scheme, or the app's. Its title bar and frame, its backdrop, the menus and popovers opened from it, and inside it `colorScheme()`, `dark()`, `dark:` classes and the theme's colors follow it. See [A window's color scheme](#a-windows-color-scheme). |
 | Size | `minSize`, `maxSize` | The least and largest content size the user or `sizeToContent` may give it, `{ width, height }` in points; `null` clears it. |
 | | `aspectRatio` | The shape the user's resizes keep the content at: width divided by height (`16 / 9`), so a video or a canvas fills the window as the user drags an edge or a corner. `null` clears it. It limits only the user's resizes: `setBounds`, `sizeToContent` and maximizing do not keep it, and the window keeps its current size until the user resizes it. Windows and macOS keep it (in GPUI apps, macOS only); Linux does not yet ([below](#aspect-ratio)). |
 | | `sizeToContent` | `true`, `"width"` or `"height"`: the window follows its content's laid-out size, natively, without JS on the path. |
@@ -224,6 +225,100 @@ For screenshot selection, set `level: "screenSaver"` and list `"screenSaver"` in
 passes clicks through. Set `pointerEvents: "auto"` to receive clicks in the overlay.
 
 An attribute a platform's windows do not have is kept and has no effect there: on Linux under Wayland the compositor places and stacks windows itself, while under X11 positions, levels and `taskbar` are requested through EWMH hints.
+
+### A window's color scheme
+
+A window can show in a color scheme of its own while the app shows in another: a viewer or a terminal in dark next to a
+light main window, as SwiftUI's `preferredColorScheme`, UIKit's `UIWindow.overrideUserInterfaceStyle`, AppKit's
+`NSWindow.appearance` and WinUI's `RequestedTheme` do. It opens in it, without a frame in the app's first.
+
+```tsx tabs
+import { signal } from "nsh";
+import { currentWindow, Window } from "nsh/desktop";
+
+const dark = signal(true);
+
+function Viewer() {
+  return (
+    <Window id="viewer" title="Viewer" colorScheme={dark() ? "dark" : null}>
+      <ViewerContent />
+    </Window>
+  );
+}
+
+function ViewerContent() {
+  const win = currentWindow();
+  // Or on its ref, as any attribute: `null` follows the app again.
+  const light = () => win.set({ colorScheme: "light" });
+  // …
+}
+```
+
+```rust tabs
+use nsh_core::platform::ColorScheme;
+
+fn viewer(dark: Signal<bool>) -> impl IntoElement {
+    window()
+        .id("viewer")
+        .title("Viewer")
+        .attributes(move || {
+            let mut attributes = WindowAttributes::default();
+            attributes.color_scheme = Some(dark.get().then_some(ColorScheme::Dark));
+            attributes
+        })
+        .content(viewer_content)
+}
+```
+
+Inside the window, `colorScheme()`, `accentColor()`'s shade, `token()`, `dark:` classes, and in Rust `dark()` and the
+colors of `theme()` give the window's scheme, in the components of `nsh/base` too. A window without one follows the
+app's (`setColorScheme`, `nsh.json` `"appearance"`, else the system's), whatever the window around it shows. Setting it
+never changes the app's choice. In the app root, `currentWindow()` is the main window: the attribute applies to it as to
+any other. On iOS, Android, the web and in a terminal there are no windows and it has no effect, as the other window
+attributes.
+
+An event handler (`onPress` and the others, a Rust listener) reads the scheme of the window of the view the event is
+on, so a press can switch its window by what it reads. Shortcuts and menus read the window they belong to:
+
+- A window's shortcut (`keymap.bind` in a component of the window, Rust's `on_key`): that window's.
+- A `contextMenu` item: the window of its view.
+- An item of a menu `Menu.popup` shows: the window the code that showed it reads, in a press that of the view pressed.
+- The app's own, which belong to no window: a shortcut bound with `scope: "app"` or in the app root, `keymap.onAction`
+  handlers, the application menu, the Dock and tray menus and global shortcuts. They read the focused window's scheme,
+  the window the key went to or the menu bar acts on, and the main window's while none of the app's has the focus.
+
+Code that runs later on its own, a timer's callback or what follows an `await`, is in no window: it reads the main
+window's. Read the scheme in the handler, before the first `await`, or keep it in a signal of your own and switch that:
+
+```tsx
+import { colorScheme } from "nsh";
+import { Button } from "nsh/base";
+import { currentWindow } from "nsh/desktop";
+
+function SchemeButton() {
+  const win = currentWindow();
+  return (
+    <Button
+      onPress={async () => {
+        // The viewer's, read before awaiting.
+        const scheme = colorScheme();
+        await saveLayout();
+        win.set({ colorScheme: scheme === "dark" ? "light" : "dark" });
+      }}
+    />
+  );
+}
+```
+
+- **macOS**: the window's `NSWindow.appearance`, which its title bar, backdrop, sheets and menus take, its popovers'
+  panels and the background behind its root.
+- **Windows**: the frame and title bar (DWM's immersive dark mode, which tints Mica and Acrylic too), the caption's
+  buttons and menu bar, the background behind its root and its overlays' popup windows.
+- **Linux**: the window's background and NSH's content, its window controls over a hidden title bar and its context
+  menus. GTK's dark preference is a setting of the whole display: what GTK's theme draws itself (a header bar from the
+  theme, the file chooser and other GTK dialogs, GTK widgets an app embeds) stays in the app's scheme.
+- **GPUI** (embedding): NSH's content in the window follows it; the window's frame and what GPUI draws itself are the
+  host app's and keep its appearance.
 
 ### Aspect ratio
 
@@ -785,7 +880,8 @@ no `file:` URLs; `openPath` is their way. Opening a program, a script or an app 
 the file manager does, so grant `fs.read` only to folders the app means to open from. `moveToTrash` removes the item,
 so it needs `capabilities.fs.write` to cover the absolute path (or a path chosen in `FileDialog.saveFile`). It resolves
 with where the item went when the system says (macOS) and `null` otherwise; a link is moved itself, not what it points
-to. All three reject with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` on iOS, Android and the web.
+to. The root `"/"` does not cover a WSL distribution here, as it does for `fs/promises`: all three reject such a path with
+`ERR_ACCESS_DENIED`. They reject with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` on iOS, Android and the web.
 
 ### Single instance
 
@@ -1132,7 +1228,7 @@ Call `setApplicationMenu` again to change the menu. Inside an `effect` it follow
 
 Every application menu gets the platform's standard menus, so an app lists only its own: on macOS, the app menu (About, Hide, Hide Others, Show All, Quit) first, an Edit menu after the app's first menu, and a Window menu (Minimize, Zoom, Full Screen, Close) last; on Windows and Linux, the Edit menu after the first menu and Exit at the end of the first menu. The edit roles pass Undo, Redo, Cut, Copy, Paste and Select All to the focused text field, and the platform labels the added items in the app's language. A menu that already has the part keeps its own: an edit role anywhere keeps NSH's Edit menu out, About or Hide in the first menu makes it the app menu, a window role makes a Window menu. On macOS, a `quit` role in another menu (a cross-platform File menu's Exit) moves to the app menu. Without `setApplicationMenu`, macOS shows the standard bar and Windows and Linux show none.
 
-On an iPad the app's menus are added to the system's main menu, which has the edit commands and Close already. An app menu with the title of one of the system's (File, View) adds to it, as does one with edit roles. Items with a `role` are left out, except `about` with an `onSelect`. A shortcut of the app replaces the system's for the same key (`mod+f`, `mod+,`), and the first of two items with one shortcut keeps it. When `keymap` binds the same key, only the binding runs. A text field keeps its own editing keys, and no item is chosen while an input method composes. On an iPhone the shortcuts work on a hardware keyboard, but nothing lists them. An app embedded in another iOS app adds nothing to that app's menu.
+On an iPad the app's menus are added to the system's main menu, which has the edit commands and Close already. An app menu with the title of one of the system's (File, View) adds to it, as does one with edit roles. The title can be in any language the built-in menu translations cover, not only the iPad's, and the system's menu then shows it. Items with a `role` are left out, except `about` with an `onSelect`. A shortcut of the app replaces the system's for the same key (`mod+f`, `mod+,`), and the first of two items with one shortcut keeps it. When `keymap` binds the same key, only the binding runs. A text field keeps its own editing keys, and no item is chosen while an input method composes. On an iPhone the shortcuts work on a hardware keyboard, but nothing lists them. An app embedded in another iOS app adds nothing to that app's menu.
 
 ### A menu bar in the title bar
 

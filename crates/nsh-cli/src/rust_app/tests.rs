@@ -469,7 +469,13 @@ fn android_runtimes_link_as_nsh_s_own() {
             .map(|line| line.trim().to_owned())
             .collect()
     };
-    let generated = link_args(super::ANDROID_BUILD_RS);
+    // Only the libraries `nsh package` builds with Cargo fold code: the link
+    // kit's arguments are the platform crate's, and folding would make each
+    // package of a TSX app slower.
+    let (always, folded) = super::ANDROID_BUILD_RS
+        .split_once("if std::env::var_os(\"NSH_FOLD_IDENTICAL_CODE\").is_some() {")
+        .expect("the guard of the arguments that fold code");
+    let generated = link_args(always);
     assert_eq!(
         generated,
         link_args(include_str!("../../../nsh-platform-android/build.rs"))
@@ -479,6 +485,13 @@ fn android_runtimes_link_as_nsh_s_own() {
             .iter()
             .any(|arg| arg.contains("-Wl,--pack-dyn-relocs=android\")")),
         "{generated:?}"
+    );
+    assert_eq!(
+        link_args(folded),
+        [
+            r#"println!("cargo:rustc-link-arg-cdylib=-Wl,--icf=all");"#,
+            r#"println!("cargo:rustc-link-arg-cdylib=-Wl,-O2");"#,
+        ]
     );
 }
 
@@ -3639,7 +3652,7 @@ fn a_tsx_app_has_no_rust_runners() {
         "{test}"
     );
     let cargo = std::fs::read_to_string(app.workspace.join("test/Cargo.toml")).unwrap();
-    assert!(cargo.contains("features = [\"js\"]"), "{cargo}");
+    assert!(cargo.contains("features = [\"js\", \"nshs\"]"), "{cargo}");
     assert!(
         cargo.lines().any(|line| line.starts_with("nsh-base = ")
             && line.contains("features = [\"emoji-picker\"]")),
@@ -4004,8 +4017,24 @@ fn generated_hosts_optimize_interaction_dependencies_in_debug() {
                 "{file} must keep {package} fast in debug builds"
             );
         }
+        for package in super::NSHS_OPTIMIZED_CRATES {
+            let table = format!("[profile.dev.package.{package}]\nopt-level = 3");
+            assert!(manifest.contains(&table), "{file}: {package}");
+        }
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// nshs is as fast in an app's own hosts as in nsh's.
+#[test]
+fn nshs_is_optimized_in_debug_as_in_nsh_s_own_builds() {
+    let manifest = include_str!("../../../../Cargo.toml");
+    let (_, ours) = manifest
+        .split_once("# nshs compiles an app when it starts")
+        .unwrap();
+    let ours = ours.split("[profile.dev.package.").skip(1);
+    let ours: Vec<&str> = ours.filter_map(|t| Some(t.split_once(']')?.0)).collect();
+    assert_eq!(ours, super::NSHS_OPTIMIZED_CRATES);
 }
 
 #[test]

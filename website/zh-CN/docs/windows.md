@@ -79,12 +79,12 @@ nsh package App.tsx --target windows [--run]   # TSX 应用
   WebView2Loader.dll     启动 WebView2；使用 nsh 的 x86_64 发布版运行器且应用可能显示 Web 视图时才有，许可证放在旁边
 .nsh\out\<Name>.zip
 .nsh\out\<Name>.iss        安装程序的 Inno Setup 脚本
-.nsh\out\<Name>-setup.exe  安装程序，装有 Inno Setup 6 时生成
+.nsh\out\<Name>-setup.exe  安装程序，装有 Inno Setup 时生成
 ```
 
 可执行文件会在自身旁边找到 `nsh\`；把整个目录复制到（或把 `.zip` 解压到）应用要放的位置即可，也可以分发安装程序。`nsh package` 还会写出
-`.nsh\out\<Name>.iss`，一个 [Inno Setup](https://jrsoftware.org/isinfo.php) 脚本；装有 Inno Setup 6 时（`winget install
-JRSoftware.InnoSetup`）会把它编译成 `.nsh\out\<Name>-setup.exe`。安装程序不需要管理员权限：它为当前用户安装到
+`.nsh\out\<Name>.iss`，一个 [Inno Setup](https://jrsoftware.org/isinfo.php) 脚本；装有 Inno Setup 时（`winget install
+JRSoftware.InnoSetup.7`）会把它编译成 `.nsh\out\<Name>-setup.exe`。安装程序使用 Windows 的显示语言，Inno Setup 没有这种语言的译文时使用英文：Inno Setup 7 有中文，6 没有。它不需要管理员权限：它为当前用户安装到
 `%LOCALAPPDATA%\Programs\<Name>`，添加开始菜单快捷方式（带应用 id，任务栏和通知都用它），并在“已安装的应用”中添加可卸载它的条目，条目显示已安装的版本，[应用更新](./app-updates.md)后也会随之改变。
 它的 AppId 就是应用 id，所以新版本的安装程序会先关闭应用，再原地升级已安装的版本；升级和卸载都会保留应用的数据，只有 `nsh.json` `windows.removeOnUninstall` 列出的除外：它们是应用数据目录
 （`%APPDATA%\<id>`，或 `"dataDir"`）里的路径，卸载程序会删掉，比如应用解压或缓存在那里的文件

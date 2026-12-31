@@ -4,6 +4,7 @@
 //! Java libraries an app lists).
 
 use std::{
+    borrow::Cow,
     collections::BTreeMap,
     env, fs,
     io::{Read as _, Write as _},
@@ -17,6 +18,7 @@ use serde::Deserialize;
 use crate::apple::{Color, LaunchScreen, Themed};
 
 mod class_file;
+mod deflate;
 mod dev_route;
 mod libraries;
 mod library_manifest;
@@ -1813,17 +1815,12 @@ fn add_files(
             zip.raw_copy_file_rename(file, format!("{}{name}", layout.linked))?;
         }
     }
-    // Level 9 shrinks the compressed native library by about 4% over the
-    // default level 6. Decompression speed does not depend on the level.
+    // Smaller than the default level 6. Decompression speed does not depend
+    // on the level.
     let deflate = SimpleFileOptions::default()
         .compression_method(CompressionMethod::Deflated)
         .compression_level(Some(9));
     let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
-    let lib = if compressed_libraries {
-        deflate
-    } else {
-        stored
-    };
     zip.start_file(layout.dex, deflate)?;
     let mut dex = Vec::new();
     fs::File::open(apk.runtime.join("classes.dex"))
@@ -1871,6 +1868,7 @@ fn add_files(
     } else {
         apk.abis
     };
+    let mut to_deflate = Vec::new();
     for abi in abis {
         if !available.contains(abi) {
             bail!(
@@ -1878,13 +1876,24 @@ fn add_files(
                 available.join(", ")
             );
         }
-        let so = libs.join(abi).join("libnsh.so");
-        zip.start_file(format!("{}/{abi}/libnsh.so", layout.lib), lib)?;
-        zip.write_all(&fs::read(&so)?)?;
+        let mut files = vec![(
+            format!("{}/{abi}/libnsh.so", layout.lib),
+            Cow::Owned(fs::read(libs.join(abi).join("libnsh.so"))?),
+        )];
         for (name, bytes) in libraries::native_for(&java.native, abi)? {
-            zip.start_file(format!("{}/{abi}/{name}", layout.lib), lib)?;
-            zip.write_all(bytes)?;
+            files.push((format!("{}/{abi}/{name}", layout.lib), Cow::Borrowed(bytes)));
         }
+        if compressed_libraries {
+            to_deflate.push(files);
+            continue;
+        }
+        for (name, bytes) in files {
+            zip.start_file(name, stored)?;
+            zip.write_all(&bytes)?;
+        }
+    }
+    for mut library in deflate::deflate_libraries(&to_deflate)? {
+        zip.raw_copy_file(library.by_index_raw(0)?)?;
     }
     for (path, bytes) in &apk.assets {
         // Bytecode and images are compressed already or small.

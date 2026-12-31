@@ -981,12 +981,14 @@ fn run_rust_local(app: &crate::rust_app::RustApp, command: &mut Command) -> anyh
         use std::os::windows::process::CommandExt as _;
         command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP);
     }
-    let mut child = command
-        .stdin(Stdio::null())
-        .spawn()
-        .with_context(|| format!("launch {}", command.get_program().to_string_lossy()))?;
+    command.stdin(Stdio::null());
+    let launching = format!("launch {}", command.get_program().to_string_lossy());
     #[cfg(windows)]
-    let _job = KillOnClose::assign(&child);
+    let (mut child, output) = ui::forward(command).with_context(|| launching)?;
+    #[cfg(not(windows))]
+    let mut child = command.spawn().with_context(|| launching)?;
+    #[cfg(windows)]
+    let job = KillOnClose::assign(&child);
     let stoppable = ui::Stoppable::new();
     let result = app.watch(|| match child.try_wait()? {
         Some(status) if status.success() => Ok(true),
@@ -995,6 +997,12 @@ fn run_rust_local(app: &crate::rust_app::RustApp, command: &mut Command) -> anyh
     });
     let _ = child.kill();
     let _ = child.wait();
+    #[cfg(windows)]
+    {
+        // The processes the app started hold its pipes too: they end first.
+        drop(job);
+        output.finish();
+    }
     drop(stoppable);
     result
 }
