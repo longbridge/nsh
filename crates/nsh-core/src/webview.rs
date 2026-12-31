@@ -139,13 +139,18 @@ pub fn scroll_script(scrolls: bool) -> String {
 const SCROLL_SCRIPT: &str = r"function (scrolls) {
   const hold = (document.nshNoScroll ??= { sheet: new CSSStyleSheet(), own: [] });
   hold.scrolls = scrolls;
+  // The whole says more than its sides only when it has a variable.
+  const read = (style) => ['overflow-x', 'overflow-y', 'overflow']
+    .map((name) => [name, style.getPropertyValue(name), style.getPropertyPriority(name)])
+    .filter(([name, value]) => value || name !== 'overflow');
   const look = () => {
-    // First the page gets its own back, unless it has set another since.
+    // First the page gets its own back, and keeps what it has set since.
     const others = document.adoptedStyleSheets.filter((other) => other !== hold.sheet);
     document.adoptedStyleSheets = others;
-    for (const [style, held, side, ...own] of hold.own)
-      if (style.getPropertyValue(side) === held && style.getPropertyPriority(side))
-        style.setProperty(side, ...own);
+    for (const [style, own, held] of hold.own) {
+      const since = read(style).filter((declaration) => !held.includes(`${declaration}`));
+      for (const declaration of [...own, ...since]) style.setProperty(...declaration);
+    }
     hold.own = [];
     if (hold.scrolls) return;
     const root = document.documentElement, body = document.body;
@@ -161,11 +166,9 @@ const SCROLL_SCRIPT: &str = r"function (scrolls) {
       for (const [element, overflow] of [[root, 'hidden'], [body, kept]]) {
         const style = element?.style;
         if (!style) continue;
-        const own = ['overflow-x', 'overflow-y'].map((side) =>
-          [side, style.getPropertyValue(side), style.getPropertyPriority(side)]);
+        const own = read(style);
         style.setProperty('overflow', overflow, 'important');
-        for (const side of own)
-          hold.own.push([style, style.getPropertyValue(side[0]), ...side]);
+        hold.own.push([style, own, read(style).map(String)]);
       }
     hold.sheet.replaceSync(`@layer {
       html { overflow: hidden !important; }

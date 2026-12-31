@@ -1618,6 +1618,10 @@ mod tests {
                     "</style><html style='overflow: auto !important'>",
                     "hidden, visible",
                 ),
+                (
+                    "</style><html style='--shown: auto; overflow: var(--shown)'>",
+                    "hidden, visible",
+                ),
             ] {
                 let (free, fixed) = (open(true, style), open(false, style));
                 assert_eq!(ask(&fixed, STYLES).as_deref(), Some(held), "{style}");
