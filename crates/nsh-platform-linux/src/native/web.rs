@@ -1605,13 +1605,27 @@ mod tests {
             ));
             assert_eq!(ask(&web, STYLES).as_deref(), Some("hidden, visible"));
 
-            // A document without a body.
-            let svg = "data:image/svg+xml,\
-                       <svg xmlns='http://www.w3.org/2000/svg' width='3000' height='4000'/>";
-            let (free, fixed) = (open(true, svg), open(false, svg));
-            assert_eq!(ask(&fixed, STYLES).as_deref(), Some("hidden"));
-            fixed.evaluate_javascript(&webview::scroll_script(true), |_| {});
-            assert_eq!(ask(&fixed, STYLES), ask(&free, STYLES));
+            // A document without a body, and one that sets what the script does.
+            for (page, held) in [
+                (
+                    "data:image/svg+xml,\
+                     <svg xmlns='http://www.w3.org/2000/svg' width='3000' height='4000'/>",
+                    "hidden",
+                ),
+                (
+                    "<!doctype html><html style='overflow-block: hidden'><p>Text</p>",
+                    "hidden, visible",
+                ),
+            ] {
+                let (free, fixed) = (open(true, page), open(false, page));
+                assert_eq!(ask(&fixed, STYLES).as_deref(), Some(held), "{page}");
+                for web in [&free, &fixed] {
+                    let set = "document.documentElement.style.overflowInline = 'scroll'";
+                    web.evaluate_javascript(set, |_| {});
+                }
+                fixed.evaluate_javascript(&webview::scroll_script(true), |_| {});
+                assert_eq!(ask(&fixed, STYLES), ask(&free, STYLES), "{page}");
+            }
 
             for (style, held) in [
                 ("", "hidden, visible"),
