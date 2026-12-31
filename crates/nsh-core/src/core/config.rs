@@ -111,6 +111,9 @@ impl<M: TextEngine> Core<M> {
             sticky_views: Vec::new(),
             sticky_nodes: Vec::new(),
             sticky_scrollers: Vec::new(),
+            pinning_scrolls: 0,
+            anchor_paths_epoch: 0,
+            anchor_paths: Default::default(),
             builtin_scrollbars: None,
             scrollbars_pending: Vec::new(),
             watched_inputs: Vec::new(),
@@ -263,10 +266,14 @@ impl<M: TextEngine> Core<M> {
     /// a large title (status bar excluded).
     pub fn set_header_heights(&mut self, normal: Points, large: Points) {
         self.header_heights_source.get_mut().take();
+        let native = self.native_header();
         if self.header_heights.replace((normal, large)) != (normal, large) {
             // Whether a screen's header slot is a root view of its own.
             self.nodes.invalidate_pages();
             self.scales_changed();
+            if self.native_header() != native {
+                self.forget_anchor_paths();
+            }
             self.needs_layout = true;
         }
     }
@@ -398,6 +405,10 @@ impl<M: TextEngine> Core<M> {
     /// the header it shows (`None`: estimate it from the bar's height and
     /// the safe area). Used for screens that lay their content out below
     /// the header (not large titles or transparent headers).
+    ///
+    /// `height` is in the platform's points, unlike the other sizes the core
+    /// is given: the header does not grow with the UI scale, and a platform
+    /// reports it only when it changes ([`Core::set_ui_scale`]).
     pub fn set_screen_header(&mut self, id: NodeId, height: Option<Points>) {
         let Ok(key) = self.key(id) else { return };
         let height = height.map(|h| h.0).filter(|h| h.is_finite() && *h >= 0.0);

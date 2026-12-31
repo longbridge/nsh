@@ -3082,9 +3082,9 @@ mod tests {
     /// once the view becomes one.
     #[test]
     fn a_view_that_becomes_an_element_has_the_state_it_got_before() {
+        let _appkit = crate::test_appkit::lock();
         ASKED.set(true);
-        // SAFETY: a detached view, on this thread alone.
-        let mtm = unsafe { objc2::MainThreadMarker::new_unchecked() };
+        let mtm = crate::test_appkit::marker();
         let view = NshView::mounted(mtm, 22, ViewKind::View);
         let change = |f: &dyn Fn(&mut Accessibility)| {
             f(&mut view.state_mut().props_mut().accessibility);

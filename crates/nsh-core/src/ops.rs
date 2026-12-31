@@ -2794,6 +2794,15 @@ pub enum ScreenProp {
     /// and dialogs share it.
     #[prop(js = "statusBar", on = SCREEN | MODAL)]
     StatusBar(Option<StatusBarSetting>),
+    /// `systemBarsHidden`: the page or dialog fills the screen (iOS and
+    /// Android; ignored on the desktops and the web): `true` hides the status
+    /// bar whatever its `statusBar` says, and with it Android's navigation
+    /// bar, which a swipe from the edge shows for a moment, and iOS's home
+    /// indicator, which shows again on a touch. Not set, it is what the page
+    /// or dialog below says, as the fields of `statusBar`; the bars come back
+    /// when the page or dialog that hid them goes.
+    #[prop(js = "systemBarsHidden", on = SCREEN | MODAL)]
+    SystemBarsHidden(Option<bool>),
     /// `ios={{ supportedOrientations }}` / `android={{ supportedOrientations }}`:
     /// the orientations the screen may take while the page is shown
     /// (default: the app's). Of the pages in the tree and displayed (not
@@ -3843,6 +3852,10 @@ pub struct StatusBarConfig {
     pub hidden: bool,
     /// Animate the change.
     pub animated: bool,
+    /// The page or dialog shown fills the screen (`systemBarsHidden`): the
+    /// status bar is hidden, and with it Android's navigation bar and iOS's
+    /// home indicator.
+    pub full_screen: bool,
 }
 
 /// A status bar setting: what it sets; the fields it leaves out keep the

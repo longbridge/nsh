@@ -735,6 +735,7 @@ pub(crate) fn encode(
                         });
                         e.bool(c.hidden);
                         e.bool(c.animated);
+                        e.bool(c.full_screen);
                     }
                     Command::Dialog(d) => {
                         // Unbox first: moving `buttons` and then `input` out of
@@ -1978,6 +1979,7 @@ fn key_capture(e: &mut Encoded, capture: &KeyCapture) {
                 e.int(crate::keymap::capture_modifiers(key.modifiers));
             }
         }
+        KeyCapture::AllButTab => e.int(3),
         // A future rule this Android runtime does not know captures none.
         _ => e.int(0),
     }
@@ -3007,6 +3009,18 @@ mod tests {
                 0,
             ]
         );
+
+        // The rules without keys: their mode alone, as `KeyCaptures.java`
+        // names it.
+        for (rule, mode) in [
+            (KeyCapture::None, 0),
+            (KeyCapture::All, 1),
+            (KeyCapture::AllButTab, 3),
+        ] {
+            let mut e = Encoded::default();
+            key_capture(&mut e, &rule);
+            assert_eq!(e.bytes, i32::to_le_bytes(mode), "{rule:?}");
+        }
 
         for (focusable, expected) in [(None, -1), (Some(false), 0), (Some(true), 1)] {
             let props = ViewProps {

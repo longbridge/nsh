@@ -1545,6 +1545,10 @@ impl<M: TextEngine> Core<M> {
             self.set_status_bar(key, setting);
             return Ok(());
         }
+        if let Prop::Screen(ScreenProp::SystemBarsHidden(hidden)) = prop {
+            self.set_system_bars_hidden(key, hidden);
+            return Ok(());
+        }
         if let Prop::Screen(ScreenProp::Orientations(bits)) = prop {
             self.set_page_orientations(key, bits);
             return Ok(());
@@ -2535,7 +2539,9 @@ impl<M: TextEngine> Core<M> {
                             }
                         }
                         // Taken by `set_prop`.
-                        ScreenProp::StatusBar(_) | ScreenProp::Orientations(_) => {}
+                        ScreenProp::StatusBar(_)
+                        | ScreenProp::SystemBarsHidden(_)
+                        | ScreenProp::Orientations(_) => {}
                     }
                     // Header changes move the content.
                     root.laid_out = None;
@@ -2708,11 +2714,18 @@ impl<M: TextEngine> Core<M> {
                 if let Some(root) = node.root.as_mut()
                     && root.slot != slot
                 {
+                    let changes_boundary = node.kind == Kind::HeaderItem
+                        && (root.slot == HeaderSlot::Header) != (slot == HeaderSlot::Header);
                     root.slot = slot;
                     let parent = node.parent;
                     // Drawn in its screen or placed by the platform, in a
                     // root view of its own.
                     self.scales_changed();
+                    if changes_boundary && !self.native_header() {
+                        // A drawn header shares its screen's ancestors.
+                        // A slot change can cross that boundary without layout.
+                        self.forget_anchor_paths();
+                    }
                     if parent != NO_KEY {
                         self.mark(parent, dirty::SCREEN);
                     }
