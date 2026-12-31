@@ -797,7 +797,7 @@ fn at_three(props: GroupProps, shown: bool) -> impl IntoElement {
     let children = props.children;
     view().child(when(
         move || (pages.get() == 3) == shown,
-        move || children.clone(),
+        move || children,
     ))
 }
 
@@ -829,7 +829,7 @@ fn RowAtThree(props: GroupProps) -> impl IntoElement {
     let children = props.children;
     view().child(when(
         move || pages.get() == 3,
-        move || view().test_id("row").child(children.clone()),
+        move || view().test_id("row").child(children),
     ))
 }
 
@@ -841,7 +841,7 @@ fn PassesAtThree(props: GroupProps) -> impl IntoElement {
     let children = props.children;
     view().child(when(
         move || pages.get() == 3,
-        move || shell().child(children.clone()),
+        move || shell().child(children),
     ))
 }
 
