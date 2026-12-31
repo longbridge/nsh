@@ -460,9 +460,6 @@ fn hit_layer(dt: Dt, lead: Lead) -> impl IntoElement {
             {
                 scroll_dt.wheel_y.set(None);
             }
-            if !scroll_dt.scrolling.get_untracked() {
-                scroll_dt.scrolling.set(true);
-            }
             scroll_dt.scroll_y.set(e.offset.y);
         })
         .on_scroll_drag_start({
@@ -522,9 +519,6 @@ fn hit_layer(dt: Dt, lead: Lead) -> impl IntoElement {
                                 .is_some_and(|to| (to.0 - e.offset.x.0).abs() < 0.5)
                             {
                                 hscroll_dt.wheel_x.set(None);
-                            }
-                            if !hscroll_dt.scrolling.get_untracked() {
-                                hscroll_dt.scrolling.set(true);
                             }
                             hscroll_dt.scroll_x.set(e.offset.x);
                             // The desktops' bar follows, unless it leads.
@@ -1112,19 +1106,6 @@ impl Slots {
             (item < end).then_some(item)
         })
     }
-
-    /// Whether `slot` is the single spare slot immediately past `window.1`
-    /// while the window is one item shy of `count` (e.g. between partial-item
-    /// scroll boundaries) and the axis still has at least `count` items.
-    fn is_spare(self, slot: usize, has_more: bool) -> bool {
-        let n = self.count.get();
-        let (start, end) = self.window.get();
-        n > 0
-            && end > start
-            && end - start + 1 == n
-            && has_more
-            && start + (slot + n - start % n) % n == end
-    }
 }
 
 /// One region of the body: its box (clipped, holding the rows) and the
@@ -1187,14 +1168,12 @@ fn region(dt: Dt, which: Region, w: Windows, custom: bool) -> impl IntoElement {
                         }
                         _ => Length::from(px(0.0)),
                     })
-                    // `region` passes the row slot index to `body_row`.
                     .child(each(
                         w.row_slots.list(),
                         |slot: &usize| *slot,
                         move |slot, _| {
-                            let row_slot = slot.get_untracked();
-                            let row = w.row_slots.item(row_slot);
-                            body_row(rows_dt.clone(), row, which, w, custom, row_slot)
+                            let row = w.row_slots.item(slot.get_untracked());
+                            body_row(rows_dt.clone(), row, which, w, custom)
                         },
                     )),
             )
@@ -1427,7 +1406,6 @@ fn body_row(
     which: Region,
     w: Windows,
     custom: bool,
-    row_slot: usize,
 ) -> impl IntoElement {
     let props = dt.props;
     let (top_dt, height_dt, width_dt) = (dt.clone(), dt.clone(), dt.clone());
@@ -1450,13 +1428,7 @@ fn body_row(
             .when(voice_over(), |v| v.accessible(false))
             .absolute()
             .left_0()
-            .map(|v| {
-                if custom {
-                    v.style_when(move || row.get().is_none(), |s| s.invisible())
-                } else {
-                    v.style_when(move || row.get().is_none(), |s| s.hidden())
-                }
-            })
+            .style_when(move || row.get().is_none(), |s| s.hidden())
             // The table is one stop of Tab, its hit layer.
             .focusable(false)
             .project_hovered(row_hovered)
@@ -1520,7 +1492,6 @@ fn body_row(
                         which,
                         w,
                         row_hash,
-                        CellSlot::fixed(row_slot),
                     )
                 },
             )),
@@ -1528,8 +1499,7 @@ fn body_row(
             w.col_slots.list(),
             |slot: &usize| *slot,
             move |slot, _| {
-                let col_slot = slot.get_untracked();
-                let display = w.col_slots.item(col_slot);
+                let display = w.col_slots.item(slot.get_untracked());
                 let def = {
                     let dt = dt.clone();
                     computed(move || {
@@ -1539,15 +1509,7 @@ fn body_row(
                         (display < st.columns.len()).then(|| st.columns.def(display))
                     })
                 };
-                cell(
-                    dt.clone(),
-                    row,
-                    def,
-                    which,
-                    w,
-                    row_hash,
-                    CellSlot::scroll(row_slot, col_slot),
-                )
+                cell(dt.clone(), row, def, which, w, row_hash)
             },
         )),
     }
@@ -1605,32 +1567,6 @@ fn next_cell_key() -> u64 {
     })
 }
 
-const NO_SLOT: u16 = u16::MAX;
-
-/// The row and scrolling-column slot indices of a body cell (`NO_SLOT` for
-/// fixed, end and row-header columns, or if a slot index exceeds `u16`).
-#[derive(Clone, Copy)]
-struct CellSlot {
-    row: u16,
-    col: u16,
-}
-
-impl CellSlot {
-    fn fixed(row_slot: usize) -> Self {
-        Self {
-            row: u16::try_from(row_slot).unwrap_or(NO_SLOT),
-            col: NO_SLOT,
-        }
-    }
-
-    fn scroll(row_slot: usize, col_slot: usize) -> Self {
-        Self {
-            row: u16::try_from(row_slot).unwrap_or(NO_SLOT),
-            col: u16::try_from(col_slot).unwrap_or(NO_SLOT),
-        }
-    }
-}
-
 /// A cell of `row`, drawn by its column's `renderCell`, else the table's,
 /// else shown as native text. A recycled slot follows its current column.
 /// Tables without a renderer keep the native path without this binding.
@@ -1641,48 +1577,33 @@ fn cell(
     which: Region,
     w: Windows,
     row_hash: Option<Memo<u64>>,
-    slot: CellSlot,
 ) -> impl IntoElement {
     let Some(row_hash) = row_hash else {
-        return cell_content(dt, row, def, which, w, None, slot).into_element();
+        return cell_content(dt, row, def, which, w, None).into_element();
     };
     let custom = {
         let dt = dt.clone();
         let props = dt.props;
-        let col_slots = w.col_slots;
-        let col_slot = slot.col;
-        let drawn = Cell::new(false);
         computed(move || {
             if props.render_cell.with(Option::is_some) {
-                drawn.set(true);
-                return true;
+                return def.get().is_some();
             }
             dt.layout_rev.get();
-            let Some(def) = def.get() else {
-                // Keep the mounted branch only for the single spare scrolling
-                // column slot between boundaries, until the scroll ends.
-                let keep = drawn.get() && col_slot != NO_SLOT && dt.scrolling.get() && {
-                    let (s, e) = col_slots.window.get();
-                    let st = dt.st.borrow();
-                    col_slots.is_spare(
-                        col_slot as usize,
-                        s > st.columns.fixed_len() || e < st.columns.end_start(),
-                    )
-                };
-                drawn.set(keep);
-                return keep;
-            };
-            let own = (dt.st.borrow().defs.get(def)).is_some_and(|c| c.render_cell.is_some());
-            drawn.set(own);
-            own
+            def.get().is_some_and(|def| {
+                dt.st
+                    .borrow()
+                    .defs
+                    .get(def)
+                    .is_some_and(|column| column.render_cell.is_some())
+            })
         })
     };
     let native_dt = dt.clone();
     when(
         move || custom.get(),
-        move || cell_content(dt.clone(), row, def, which, w, Some(row_hash), slot),
+        move || cell_content(dt.clone(), row, def, which, w, Some(row_hash)),
     )
-    .otherwise(move || cell_content(native_dt.clone(), row, def, which, w, None, slot))
+    .otherwise(move || cell_content(native_dt.clone(), row, def, which, w, None))
     .into_element()
 }
 
@@ -1696,7 +1617,6 @@ fn cell_content(
     which: Region,
     w: Windows,
     row_hash: Option<Memo<u64>>,
-    slot: CellSlot,
 ) -> impl IntoElement {
     let custom = row_hash.is_some();
     let props = dt.props;
@@ -1741,7 +1661,6 @@ fn cell_content(
     let width_dt = dt.clone();
     let height_dt = dt.clone();
     let col_dt = dt.clone();
-    let col_origin = w.col_origin;
     // A cell the app draws gets the presses on its own pressable views,
     // passed on by the hit layer over the body.
     let view_ref = custom.then(|| {
@@ -1771,13 +1690,7 @@ fn cell_content(
             .absolute()
             .top_0()
             .h(move || Length::from(px(height_dt.row_height())))
-            .map(|v| {
-                if custom {
-                    v.style_when(move || def.get().is_none(), |s| s.invisible())
-                } else {
-                    v.style_when(move || def.get().is_none(), |s| s.hidden())
-                }
-            })
+            .style_when(move || def.get().is_none(), |s| s.hidden())
             .left(move || {
                 left_dt.layout_rev.get();
                 let st = left_dt.st.borrow();
@@ -1786,7 +1699,7 @@ fn cell_content(
                 };
                 let start = st.columns.start(display);
                 let origin = match which {
-                    Region::Scroll => st.columns.start(col_origin.get().min(st.columns.len())),
+                    Region::Scroll => st.columns.start(w.col_origin.get().min(st.columns.len())),
                     Region::End => st.columns.start(st.columns.end_start()),
                     _ => 0.0,
                 };
@@ -1829,101 +1742,42 @@ fn cell_content(
         // The cell holds what the app draws itself: no view of the
         // render's own between them.
         let render_dt = dt.clone();
-        let (row_slots, col_slots) = (w.row_slots, w.col_slots);
         // One key per cell view, not per row: a view showing another row
         // as the table scrolls keeps JS's holder, the app's function
         // renders the new row into it. A row whose fields change renders
         // again though its cell's text stays: the app's function reads its
         // row past that text.
         let key: SharedString = format!("cell:{}", next_cell_key()).into();
-        Renderer::render_into(el, move |prev| {
-            let (cur_row, cur_def) = (row.get(), def.get());
+        Renderer::render_into(el, move || {
+            let (row, def) = (row.get()?, def.get()?);
             render_dt.layout_rev.get();
-            render_dt.data_rev.get();
-            let total_rows = render_dt.row_count();
-            let table_render = props.render_cell.get();
-            if let (Some(row), Some(def)) = (cur_row, cur_def) {
-                if row >= total_rows {
-                    return Some(None);
-                }
-                let (own, col_key, selected) = {
-                    let st = render_dt.st.borrow();
-                    let Some(column) = st.defs.get(def) else {
-                        return Some(None);
-                    };
-                    let selected = matches!(st.selection, Selection::Row(r) if r == row)
-                        || st.selection == Selection::Cell(row, def);
-                    (column.render_cell.clone(), column.key.clone(), selected)
-                };
-                let Some(render) = own.or(table_render) else {
-                    return Some(None);
-                };
-                let value = DataTableCell {
+            let own = render_dt
+                .st
+                .borrow()
+                .defs
+                .get(def)
+                .and_then(|column| column.render_cell.clone());
+            let render = own.or_else(|| props.render_cell.get())?;
+            let value = {
+                render_dt.data_rev.get();
+                let st = render_dt.st.borrow();
+                DataTableCell {
                     row: row as u32,
                     column: def as u32,
-                    key: col_key,
-                    text: render_dt.cell_text(row, def),
-                    selected,
-                };
-                // Which cell it is: what a view of one holds never goes to
-                // another's.
-                let cell = u64::from(value.row) << 32 | u64::from(value.column);
-                return Some(Some((render, key.clone(), cell, value, row_hash.get())));
-            }
-            // Keep at most the single spare row and column slot hidden between
-            // partial-item boundaries; drop it as soon as the scroll ends, the
-            // table shrinks, the axis runs out of items, or the effective
-            // renderer changes.
-            if !render_dt.scrolling.get() {
-                return Some(None);
-            }
-            let (row_start, row_end) = row_slots.window.get();
-            let (col_start, col_end) = col_slots.window.get();
-            let Some((prev_render, _, _, prev_cell, _)) = prev else {
-                return Some(None);
-            };
-            let prev_row = prev_cell.row as usize;
-            let prev_def = prev_cell.column as usize;
-            let row_ok = match cur_row {
-                Some(r) => r < total_rows,
-                None => {
-                    slot.row != NO_SLOT
-                        && prev_row < total_rows
-                        && !(row_start..row_end).contains(&prev_row)
-                        && row_slots
-                            .is_spare(slot.row as usize, row_start > 0 || row_end < total_rows)
+                    key: st.defs.get(def)?.key.clone(),
+                    text: SharedString::default(),
+                    selected: matches!(st.selection, Selection::Row(r) if r == row)
+                        || st.selection == Selection::Cell(row, def),
                 }
             };
-            if !row_ok {
-                return Some(None);
-            }
-            let st = render_dt.st.borrow();
-            let check_def = cur_def.unwrap_or(prev_def);
-            let Some(column) = st.defs.get(check_def) else {
-                return Some(None);
+            let value = DataTableCell {
+                text: render_dt.cell_text(row, def),
+                ..value
             };
-            let cur_render = column.render_cell.clone().or(table_render);
-            if cur_render.as_ref() != Some(prev_render) {
-                return Some(None);
-            }
-            let fixed_len = st.columns.fixed_len();
-            let end_start = st.columns.end_start();
-            let col_ok = match cur_def {
-                Some(d) => st.columns.display_of(d).is_some(),
-                None => {
-                    slot.col != NO_SLOT
-                        && st.columns.display_of(prev_def).is_some_and(|display| {
-                            display >= fixed_len
-                                && display < end_start
-                                && !(col_start..col_end).contains(&display)
-                        })
-                        && col_slots.is_spare(
-                            slot.col as usize,
-                            col_start > fixed_len || col_end < end_start,
-                        )
-                }
-            };
-            if col_ok { None } else { Some(None) }
+            // Which cell it is: what a view of one holds never goes to
+            // another's.
+            let cell = u64::from(value.row) << 32 | u64::from(value.column);
+            Some((render, key.clone(), cell, value, row_hash.get()))
         })
         .into_element()
     } else {

@@ -19,7 +19,6 @@ use std::{
     cell::{Cell, RefCell},
     fmt,
     rc::Rc,
-    sync::atomic::{AtomicU64, Ordering},
 };
 
 use rustc_hash::FxHashMap;
@@ -44,14 +43,8 @@ pub struct Renderer<T> {
 
 enum Kind<T> {
     /// The app's JS function: the prop of this name of the component on
-    /// node `host`, with a monotonic generation assigned by [`Renderer::__js`]
-    /// so replacing the JS function notifies subscribers without changing
-    /// [`RenderPlace`].
-    Js {
-        prop: &'static str,
-        host: NodeId,
-        generation: u64,
-    },
+    /// node `host`.
+    Js { prop: &'static str, host: NodeId },
     /// A JS function a Rust component holds itself (not a prop's), for
     /// the component on node `host`: called once per key with props that
     /// read the latest value, which later values update in place.
@@ -149,15 +142,7 @@ impl<T> Clone for Renderer<T> {
     fn clone(&self) -> Self {
         Self {
             kind: match &self.kind {
-                Kind::Js {
-                    prop,
-                    host,
-                    generation,
-                } => Kind::Js {
-                    prop,
-                    host: *host,
-                    generation: *generation,
-                },
+                Kind::Js { prop, host } => Kind::Js { prop, host: *host },
                 Kind::JsFn { prop, host, func } => Kind::JsFn {
                     prop,
                     host: *host,
@@ -176,18 +161,7 @@ impl<T> Clone for Renderer<T> {
 impl<T> PartialEq for Renderer<T> {
     fn eq(&self, other: &Self) -> bool {
         match (&self.kind, &other.kind) {
-            (
-                Kind::Js {
-                    prop: a,
-                    host: h,
-                    generation: g1,
-                },
-                Kind::Js {
-                    prop: b,
-                    host: k,
-                    generation: g2,
-                },
-            ) => a == b && h == k && g1 == g2,
+            (Kind::Js { prop: a, host: h }, Kind::Js { prop: b, host: k }) => a == b && h == k,
             (
                 Kind::JsFn {
                     prop: a,
@@ -212,7 +186,7 @@ impl<T> PartialEq for Renderer<T> {
 impl<T> fmt::Debug for Renderer<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.kind {
-            Kind::Js { prop, host, .. } | Kind::JsFn { prop, host, .. } => {
+            Kind::Js { prop, host } | Kind::JsFn { prop, host, .. } => {
                 write!(f, "Renderer({prop} of {host})")
             }
             Kind::JsData { host, .. } => write!(f, "Renderer(<function> of {host})"),
@@ -255,25 +229,14 @@ impl<T: JsValue + Clone + PartialEq + 'static> Renderer<T> {
     /// being decoded ([`__decoding_props_of`]).
     #[doc(hidden)]
     pub fn __js(prop: &'static str) -> Self {
-        static NEXT_JS_RENDERER_GEN: AtomicU64 = AtomicU64::new(1);
-        Self {
-            kind: Kind::Js {
-                prop,
-                host: DECODING.with(Cell::get),
-                generation: NEXT_JS_RENDERER_GEN.fetch_add(1, Ordering::Relaxed),
-            },
-        }
+        Self::__js_of(prop, DECODING.with(Cell::get))
     }
 
     /// The app's function in prop `prop` of the component on node `host`.
     #[doc(hidden)]
     pub fn __js_of(prop: &'static str, host: NodeId) -> Self {
         Self {
-            kind: Kind::Js {
-                prop,
-                host,
-                generation: 0,
-            },
+            kind: Kind::Js { prop, host },
         }
     }
 
@@ -326,7 +289,7 @@ impl<T: JsValue + Clone + PartialEq + 'static> Renderer<T> {
             Kind::Rust(r) => node
                 .children
                 .push(Self::rust_content(r, key.into(), value).0),
-            Kind::Js { prop, host, .. } => {
+            Kind::Js { prop, host } => {
                 node.attrs.rare_mut().render = Some(RenderAt(Rc::new(RenderPlace {
                     host: *host,
                     prop,
@@ -445,27 +408,21 @@ impl<T: JsValue + Clone + PartialEq + 'static> Renderer<T> {
     /// input's draft, a scroll offset, the focus, a press): they are made
     /// anew then, as a component and all of a JS function's content are.
     ///
-    /// `place` is given what it gave last, and `None` in place of an answer
-    /// keeps that, without another copy of it: a spare cell, out of view for
-    /// a moment.
-    ///
     /// For a view a component makes many of, a list's or a table's cells:
     /// each is one view fewer than with [`Renderer::render`] placed in it.
     /// Hidden while `nsh-base`'s DataTable is its only user.
     #[doc(hidden)]
     pub fn render_into<E: Element>(
         mut el: E,
-        place: impl Fn(Option<&Placed<T>>) -> Option<Option<Placed<T>>> + 'static,
+        place: impl Fn() -> Option<(Self, SharedString, u64, T, u64)> + 'static,
     ) -> E {
-        let place = super::reactive::computed_keep(move |prev: Option<&Option<Placed<T>>>| {
-            place(prev.and_then(Option::as_ref))
-        });
+        let place = crate::element::computed(place);
         let set = Rc::new(move |attrs: &mut Attrs| {
             let at = place.with(|place| {
                 let (renderer, key, _, value, rev) = place.as_ref()?;
                 let (prop, host, func, call) = match &renderer.kind {
                     Kind::Rust(_) => return None,
-                    Kind::Js { prop, host, .. } => (*prop, *host, None, true),
+                    Kind::Js { prop, host } => (*prop, *host, None, true),
                     Kind::JsFn { prop, host, func } => (*prop, *host, Some(func.clone()), false),
                     Kind::JsData { host, func } => (DATA_PROP, *host, Some(func.clone()), true),
                 };
@@ -513,10 +470,6 @@ impl<T: JsValue + Clone + PartialEq + 'static> Renderer<T> {
         el
     }
 }
-
-/// What [`Renderer::render_into`] renders: with what, for which key, item and
-/// value, and the value's revision.
-type Placed<T> = (Renderer<T>, SharedString, u64, T, u64);
 
 /// A renderer in a prop's data (a field of an object a prop holds, as a
 /// table column's `renderCell`): in JS the app's function, made for the

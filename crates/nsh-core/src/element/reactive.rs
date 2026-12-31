@@ -707,7 +707,7 @@ impl Drop for ReadValue {
 fn compare<T: PartialEq + 'static>(a: &dyn Any, b: &dyn Any) -> bool {
     match both_of(a, b, TypeId::of::<T>()) {
         // SAFETY: `both_of` checked that both are `T`s.
-        Ok((a, b)) => std::ptr::eq(a, b) || unsafe { *a.cast::<T>() == *b.cast::<T>() },
+        Ok((a, b)) => unsafe { *a.cast::<T>() == *b.cast::<T>() },
         Err(equal) => equal,
     }
 }
@@ -1117,25 +1117,6 @@ impl<T> fmt::Debug for Memo<T> {
 /// A memo of `f`, owned by the current owner.
 pub fn computed<T: PartialEq + 'static>(f: impl Fn() -> T + 'static) -> Memo<T> {
     let func: Func = Rc::new(move |_| Some(Rc::new(f()) as Rc<dyn Any>));
-    Memo {
-        handle: make_memo(func, compare::<T>),
-        _t: PhantomData,
-    }
-}
-
-/// A memo of `f`, owned by the current owner: returning `None` keeps the
-/// previous value (`T::default()` on the first run) in place without
-/// allocating or cloning `T`.
-pub(super) fn computed_keep<T: Default + PartialEq + 'static>(
-    f: impl Fn(Option<&T>) -> Option<T> + 'static,
-) -> Memo<T> {
-    let func: Func = Rc::new(move |prev: Value| {
-        let prev_ref = prev.as_deref().and_then(|v| v.downcast_ref::<T>());
-        match f(prev_ref) {
-            Some(next) => Some(Rc::new(next) as Rc<dyn Any>),
-            None => prev.or_else(|| Some(Rc::new(T::default()) as Rc<dyn Any>)),
-        }
-    });
     Memo {
         handle: make_memo(func, compare::<T>),
         _t: PhantomData,
