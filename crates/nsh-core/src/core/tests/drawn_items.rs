@@ -34,7 +34,7 @@ fn DrawnItem() -> impl IntoElement {
     let render = Renderer::new(|&item: &u32| {
         let hear = move || HEARD.with_borrow_mut(|heard| heard.push(item));
         view()
-            .children((item == 5).then(input))
+            .children((item == 5).then(|| input().test_id("field")))
             .child(view().test_id("button").on_press(hear))
             .child(
                 view()
@@ -150,6 +150,8 @@ fn runs_before_the_commit_are_told_from_what_is_shown() {
     assert_ne!(named(&c, "button"), button);
     // Item 5 held a draft: not what is shown last, nor what comes.
     show(&mut c, 5);
+    let field = named(&c, "field");
+    c.input_changed(field, "draft", 1);
     let button = named(&c, "button");
     write(&mut c, [27, 42]);
     assert_ne!(named(&c, "button"), button);
@@ -362,7 +364,6 @@ fn a_transition_does_not_run_from_one_item_to_another() {
     thread_local! {
         static RED: Cell<bool> = const { Cell::new(false) };
     }
-    let red = Color::rgba(0xff, 0, 0, 0xff);
     let mut c = drawn(|item| {
         let color = match item % 2 == 1 || RED.get() {
             true => rgb(0xff0000),
@@ -389,30 +390,32 @@ fn a_transition_does_not_run_from_one_item_to_another() {
             (batch.iter())
                 .filter_map(|m| match m {
                     MountItem::ViewStyle { id, style } if *id == of => {
-                        Some(if style.transition.is_some() {
+                        // It keeps one either way.
+                        let transition = style.transition.unwrap();
+                        Some(if transition.run_ms() + transition.delay > 0.0 {
                             "eases"
                         } else {
-                            "plain"
+                            "still"
                         })
                     }
-                    MountItem::Text { id, text, .. } if *id == of => {
-                        assert_eq!(text.uniform_color(), Some(red));
-                        Some("text")
-                    }
+                    MountItem::Text { id, .. } if *id == of => Some("text"),
                     _ => None,
                 })
                 .collect::<Vec<_>>()
         })
     };
-    assert_eq!(
-        changes(&mut c, 27),
-        [vec!["plain", "eases"], vec!["plain", "text", "eases"]]
-    );
+    assert_eq!(changes(&mut c, 27), [vec!["still"], vec!["still", "text"]]);
     // The same look: nothing goes out for it.
     assert_eq!(changes(&mut c, 29), [vec![""; 0], vec![]]);
-    let mut c = drawn(KIND.get());
+    // The platform has the text's style without its time already.
+    assert_eq!(changes(&mut c, 30), [vec!["still"], vec!["text"]]);
+    // The item itself changes: a transition runs, the text's too, which gets
+    // its whole style once.
     RED.set(true);
-    assert_eq!(changes(&mut c, 12), [vec!["eases"], vec!["text"]]);
+    assert_eq!(changes(&mut c, 30), [vec!["eases"], vec!["eases", "text"]]);
+    RED.set(false);
+    assert_eq!(changes(&mut c, 30), [vec!["eases"], vec!["text"]]);
+    assert_eq!(changes(&mut c, 31), [vec!["still"], vec!["still", "text"]]);
 }
 
 #[test]

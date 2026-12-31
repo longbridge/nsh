@@ -1643,8 +1643,11 @@ pub(super) struct Components {
     /// The views whose content took another item's in this commit
     /// ([`Core::show_new_items`]).
     pub(super) new_items: Vec<NodeId>,
-    /// The texts in them that changed color and would ease to the new one.
+    /// The texts that changed color and have a transition for it: in a view
+    /// of `new_items`, or `prop_bit::STILL`.
     pub(super) recolored: Vec<NodeId>,
+    /// Whether any node was ever `prop_bit::STILL`.
+    pub(super) still: bool,
     /// The parents nodes moved out of and into since the order watches
     /// last looked (`core/watch.rs`), as an app's keyed reorder moves its
     /// rows: only a watch whose elements share one of them (or an ancestor
@@ -1946,6 +1949,7 @@ impl Default for Components {
             in_item: InItem::No,
             new_items: Vec::new(),
             recolored: Vec::new(),
+            still: false,
             moved: Vec::new(),
             relinked: Vec::new(),
             placement_counts,

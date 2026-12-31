@@ -250,6 +250,9 @@ mod prop_bit {
     /// The core asks whether it is pressed, whatever its classes do
     /// ([`super::Core::item_held`]).
     pub(super) const TRACKS_PRESS: u8 = 8;
+    /// The platform has its `transition` with no time
+    /// ([`super::Core::show_new_items`]).
+    pub(super) const STILL: u8 = 16;
 }
 
 /// What a node's `pointer-events-*` classes and style say in a bit each

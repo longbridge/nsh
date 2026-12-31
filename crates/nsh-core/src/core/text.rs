@@ -451,10 +451,10 @@ impl<M: TextEngine> Core<M> {
             .expect("text block has layout");
         let colors_at_draw = self.text_engine.draws_colors_from_text();
         let merge_paint_spans = self.text_engine.shapes_across_paint_spans();
-        let new_item = !self.components.new_items.is_empty();
         let node = &self.nodes[key as usize];
-        let eases =
-            node.view_style.transition.is_some() || node.inherits.color_transition.is_some();
+        let restyles = (!self.components.new_items.is_empty()
+            || node.prop_bits & super::prop_bit::STILL != 0)
+            && (node.view_style.transition.is_some() || node.inherits.color_transition.is_some());
         let cx = self.text_cx(layout);
         cx.deferred = deferred;
         cx.spacers = spacers;
@@ -470,7 +470,7 @@ impl<M: TextEngine> Core<M> {
             }
             return unplaced || pretty_changed;
         }
-        let recolored = new_item && eases && cx.text.uniform_color() != text.uniform_color();
+        let recolored = restyles && cx.text.uniform_color() != text.uniform_color();
         if !cx.text.same_copy(&text) {
             self.selected_texts_changed(key);
         }

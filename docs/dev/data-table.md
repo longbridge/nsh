@@ -112,7 +112,7 @@ content is made for each row. A Rust closure's content is matched with the last 
 left (`Core::item_held`, `touch.rs`): the focus, a press, a gesture, a drag, a finger, an end of the selected text, an
 edited input, a scroll offset, or what only the platform knows of (a web page, a video, a native component, a GPU view).
 A listener or a transition alone holds nothing. A view with a `transition` takes the new row's look at once: its style
-goes out without the transition, then with it (`Core::show_new_items`).
+goes out with no time for the transition, until the row's own look changes (`Core::show_new_items`).
 
 `onScroll` and `scrollOffset()` use the body's logical offsets (`Geo.cx`, `Geo.cy`).
 `Dt::report` reads the same geometry for visible ranges, content and viewport sizes,

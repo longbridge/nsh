@@ -100,19 +100,6 @@ pub(crate) fn value(layer: &CALayer, key: &NSString) -> Option<Retained<AnyObjec
     unsafe { msg_send![layer, valueForKey: key] }
 }
 
-/// `layer`'s value for `key` that a change starts from: what is on screen
-/// mid-animation, else its own. The two differ without an animation when
-/// this batch set the value without a transition, to be shown at once.
-fn shown(layer: &CALayer, key: &NSString) -> Option<Retained<AnyObject>> {
-    // SAFETY: only reads the installed animation and the presentation copy.
-    let presented = unsafe {
-        layer
-            .animationForKey(key)
-            .and_then(|_| layer.presentationLayer())
-    };
-    value(presented.as_deref().unwrap_or(layer), key)
-}
-
 /// `from` and `to`, two values of a property, for an animation between them.
 /// Two outlines of boxes get the same segments, which Core Animation needs to
 /// move one to the other.
@@ -214,7 +201,10 @@ pub(crate) fn animate_geometry(layer: &CALayer, key: &NSString, apply: impl FnOn
         apply();
         return;
     }
-    let from = shown(layer, key);
+    // From what is on screen now, mid-animation included.
+    // SAFETY: the presentation layer is only read.
+    let presented = unsafe { layer.presentationLayer() };
+    let from = value(presented.as_deref().unwrap_or(layer), key);
     apply();
     let (Some(from), Some(to)) = (from, value(layer, key)) else {
         return;
@@ -245,7 +235,11 @@ pub(crate) fn animate_geometry(layer: &CALayer, key: &NSString, apply: impl FnOn
 pub(crate) fn transition(view: &UIView, t: &Transition, apply: impl FnOnce()) {
     let layer = view.layer();
     let keys = keys(t.properties);
-    let before: Vec<Option<Retained<AnyObject>>> = keys.iter().map(|k| shown(&layer, k)).collect();
+    // From what is on screen now, mid-animation included.
+    // SAFETY: a plain getter; the presentation copy is only read.
+    let from_layer = unsafe { layer.presentationLayer() }.unwrap_or_else(|| layer.clone());
+    let before: Vec<Option<Retained<AnyObject>>> =
+        keys.iter().map(|k| value(&from_layer, k)).collect();
     let duration = t.run_ms() as f64 / 1000.0;
     let spring = t.spring;
     let curve = if spring.is_some() {

@@ -38,6 +38,14 @@ pub(super) const GESTURES: [(EventKind, EventKind); 3] = [
     (EventKind::RotationStart, EventKind::RotationEnd),
 ];
 
+/// Makes `transition` take no time. It is not left out: platforms choose how
+/// to draw a view by whether it has one.
+fn stop(transition: &mut crate::effects::Transition) {
+    transition.duration = 0.0;
+    transition.delay = 0.0;
+    transition.spring = None;
+}
+
 /// The touches the components hear and their responder.
 #[derive(Default)]
 pub(crate) struct TouchState {
@@ -523,59 +531,74 @@ impl<T: TextEngine> Core<T> {
 
     /// The views that took another item's content in this commit show its
     /// look at once: a `transition` is from one look of an item to another,
-    /// not from another item's. Each that would run one gets its new style
-    /// without it, and with it again once the batch is through.
+    /// not from another item's. Each that has one gets its new style with no
+    /// time for it (`prop_bit::STILL`). Its next style is whole again, and a
+    /// text, whose color changes without one, gets it before its next color.
     pub(super) fn show_new_items(&mut self) {
-        if self.components.new_items.is_empty() {
+        if self.components.new_items.is_empty() && !self.components.still {
             return;
         }
         let mut items = std::mem::take(&mut self.components.new_items);
         let recolored = std::mem::take(&mut self.components.recolored);
         items.sort_unstable();
         let mut mount = std::mem::take(&mut self.mount);
-        let shows_new = |id: NodeId| {
-            let mut at = self.key(id).unwrap_or(super::NO_KEY);
-            while at != super::NO_KEY {
-                let node = &self.nodes[at as usize];
-                if items.binary_search(&node.id).is_ok() {
-                    return true;
-                }
-                at = node.parent;
-            }
-            false
-        };
-        let mut eased: Vec<(NodeId, Box<crate::ViewStyle>)> = Vec::new();
         for item in &mut mount {
             if let MountItem::ViewStyle { id, style } = item
-                && style.transition.is_some()
-                && shows_new(*id)
+                && let Some(transition) = &mut style.transition
+                && let Ok(key) = self.key(*id)
             {
-                eased.retain(|(other, _)| other != id);
-                eased.push((*id, style.clone()));
-                style.transition = None;
+                let still = self.in_one_of(key, &items);
+                if still {
+                    stop(transition);
+                }
+                self.set_still(key, still);
             }
         }
-        // Texts whose color alone changed: theirs, or what they inherit.
+        // Texts whose color changed without a style: theirs, or what they
+        // inherit.
         let mut first = Vec::new();
         for id in recolored {
-            if let Ok(key) = self.key(id)
-                && shows_new(id)
-                && eased.iter().all(|(other, _)| *other != id)
-            {
-                let style = self.mounted_view_style(key);
-                let mut plain = style.clone();
-                plain.transition = None;
-                first.push(MountItem::ViewStyle { id, style: plain });
-                eased.push((id, style));
+            let Ok(key) = self.key(id) else { continue };
+            let still = self.in_one_of(key, &items);
+            if still != (self.nodes[key as usize].prop_bits & super::prop_bit::STILL != 0) {
+                let mut style = self.mounted_view_style(key);
+                if still && let Some(transition) = &mut style.transition {
+                    stop(transition);
+                }
+                self.set_still(key, still);
+                first.push(MountItem::ViewStyle { id, style });
             }
         }
         if !first.is_empty() {
             mount.splice(0..0, first);
         }
-        mount.extend((eased.into_iter()).map(|(id, style)| MountItem::ViewStyle { id, style }));
         self.mount = mount;
         items.clear();
         self.components.new_items = items;
+    }
+
+    /// Whether `key` is one of the views `items` (sorted), or inside one.
+    fn in_one_of(&self, key: super::Key, items: &[NodeId]) -> bool {
+        let mut at = key;
+        while !items.is_empty() && at != super::NO_KEY {
+            let node = &self.nodes[at as usize];
+            if items.binary_search(&node.id).is_ok() {
+                return true;
+            }
+            at = node.parent;
+        }
+        false
+    }
+
+    /// Whether the platform has the `transition` of `key` with no time.
+    fn set_still(&mut self, key: super::Key, still: bool) {
+        let bits = &mut self.nodes[key as usize].prop_bits;
+        if still {
+            *bits |= super::prop_bit::STILL;
+            self.components.still = true;
+        } else {
+            *bits &= !super::prop_bit::STILL;
+        }
     }
 
     /// Whether view `key` is inside the view whose press was cancelled.
