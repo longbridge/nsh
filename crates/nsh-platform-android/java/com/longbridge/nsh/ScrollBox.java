@@ -1901,6 +1901,11 @@ final class ScrollBox extends FrameLayout implements Node {
         return horizontal;
     }
 
+    /** Whether the user can scroll it ({@code scrollEnabled}). */
+    boolean scrollEnabled() {
+        return scroller != null && enabled;
+    }
+
     /** `sign` along this view's axis: Left and Right follow what a mirrored (right-to-left) list shows. */
     private int keySign(int sign, boolean across) {
         return across && mounter.mirrored(id) ? -sign : sign;

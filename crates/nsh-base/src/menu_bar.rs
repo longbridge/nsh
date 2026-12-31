@@ -24,6 +24,7 @@ use nsh_core::{
 
 use crate::{
     menu::{menu, menu_item, menu_separator, submenu},
+    roving::{bar, nested_bar, provide_bar},
     toolbar::toolbar,
 };
 
@@ -108,11 +109,49 @@ pub fn MenuBar(props: MenuBarProps, _cx: Scope<NoEvent>) -> impl IntoElement {
                         .unwrap_or_default()
                 })
             };
-            menu()
+            let disabled = move || {
+                bar.with(|bar| {
+                    bar.iter().any(|item| {
+                        matches!(item, DesktopMenuItem::Submenu {
+                            label: l, enabled: false, ..
+                        } if *l == title.get())
+                    })
+                })
+            };
+            bar_menu()
+                .label(label)
+                .disabled(disabled)
+                .title_class(looks.title)
                 .popup_class(looks.popup)
-                .trigger(view().app_class(looks.title).child(text(label)))
                 .child(dynamic(move || rows(&items(), looks)))
         }))
+}
+
+#[derive(Debug, Clone, PartialEq, Props)]
+struct BarMenuProps {
+    label: Prop<String>,
+    disabled: Prop<bool>,
+    title_class: Prop<Option<SharedString>>,
+    popup_class: Prop<Option<SharedString>>,
+    children: Prop<Children>,
+}
+
+/// One menu of the bar. A component of its own to say which bar its title
+/// joins: while the app disables the menu, a disabled part of the toolbar,
+/// as a `ToolbarGroup`'s, with no view around the `Menu`.
+#[component]
+fn BarMenu(props: BarMenuProps, _cx: Scope<NoEvent>) -> impl IntoElement {
+    if let Some(outer) = bar() {
+        provide_bar(nested_bar(outer, props.disabled));
+    }
+    menu()
+        .popup_class(props.popup_class)
+        .trigger(
+            view()
+                .app_class(props.title_class)
+                .child(text(props.label.get_untracked())),
+        )
+        .child(props.children)
 }
 
 type Look = Prop<Option<SharedString>>;

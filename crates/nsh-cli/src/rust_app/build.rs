@@ -734,6 +734,11 @@ impl RustApp {
             // The runner profile strips, but `symbols/<abi>` below keeps the
             // symbol table for crash reports: the APK's copy is stripped here.
             cargo.env("CARGO_PROFILE_RUNNER_STRIP", "false");
+            if build.profile == Some(RUNNER_PROFILE) {
+                // Only here: a development session's link would pay for it on
+                // every edit (`templates/android_build.rs`).
+                cargo.env("NSH_FOLD_IDENTICAL_CODE", "1");
+            }
             let lib = self.build_with(cargo, &build)?;
             let dir = out.join("lib").join(&abi);
             fs::create_dir_all(&dir)?;
@@ -2530,16 +2535,17 @@ pub(super) fn fast_linker_config_linux(
             }
         }
     }
-    if let Some(lld) = bundled_lld.filter(|p| p.is_file()) {
-        let escaped = lld
-            .to_string_lossy()
-            .replace('\\', "\\\\")
-            .replace('"', "\\\"");
-        return Some(format!(
-            "target.{host}.rustflags=[\"-C\", \"link-arg=-fuse-ld={escaped}\"]"
-        ));
-    }
-    None
+    // GCC takes only a linker's name in `-fuse-ld` (clang takes a path, too), so
+    // `-B` adds the directory to where both look for it. A rustc that brings its
+    // own `ld.lld` names that directory first, and its linker runs.
+    let dir = bundled_lld.filter(|p| p.is_file())?.parent()?;
+    let dir = dir
+        .to_string_lossy()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
+    Some(format!(
+        "target.{host}.rustflags=[\"-C\", \"link-arg=-B{dir}\", \"-C\", \"link-arg=-fuse-ld=lld\"]"
+    ))
 }
 
 /// Selects `lld-link.exe` on Windows when present on `PATH`.

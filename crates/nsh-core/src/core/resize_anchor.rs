@@ -208,9 +208,9 @@ impl<M: TextEngine> Core<M> {
             else {
                 continue;
             };
-            let node = &mut self.nodes[entry.view as usize];
+            let node = &self.nodes[entry.view as usize];
             let viewport = node.frame.size.height.0;
-            let Some(scroll) = node.scroll.as_deref_mut() else {
+            let Some(scroll) = node.scroll.as_deref() else {
                 continue;
             };
             if !entry.unsent && scroll.issued != entry.issued {
@@ -238,11 +238,10 @@ impl<M: TextEngine> Core<M> {
                 continue;
             }
             entry.applied_by += delta;
-            // Reports of the platform follow; what the next commit picks
-            // should not wait for them.
-            scroll.offset.1 = to;
             if !entry.unsent {
-                self.ask_outer(entry.view, None, delta);
+                self.scroll_ahead(entry.view, to);
+            } else if let Some(scroll) = self.kept_scroll(entry) {
+                scroll.offset.1 = to;
             }
         }
     }
@@ -255,6 +254,7 @@ impl<M: TextEngine> Core<M> {
         for entry in anchors {
             if let Some(scroll) = self.kept_scroll(entry) {
                 scroll.asked = scroll.asked.take().filter(|a| a.is_absolute());
+                scroll.ahead = 0.0;
             }
         }
     }

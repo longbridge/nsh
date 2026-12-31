@@ -292,7 +292,9 @@ origin, while an ordinary one translates by `clamp(offset + value - start, 0, en
 - **List scroll commands**: the core resolves a list's `scrollToEnd` / `scrollToIndex` to a `ScrollTo` with the sizes it
   knows, which are estimates for rows never rendered; the target stays pinned (`ListState::follow_pin`), and as the rows
   around it are measured the list follows it (a `ScrollBy`, or a retargeted `ScrollTo` while an animated scroll is in
-  flight) until the rows in the viewport are all measured, the user scrolls away or the items change; an animated scroll
+  flight) until the rows in the viewport and the row `scrollToIndex` went to are all measured, the user scrolls away or
+  the items change. That row is bound until then even out of the window (`ListState::unmeasured_target`): a `viewOffset`
+  far into a tall row puts its estimated box above everything the list renders. An animated scroll
   that moves away from its target (farther than anchoring moved the target) once every scroll the core issued is applied
   was taken over by the user (a wheel, a drag, the scroll bar). On native desktops a vertical Home or End key reaches
   the core through `EngineControl::key_scrolled` before the native offset changes. A distant jump (more than three viewports) mounts

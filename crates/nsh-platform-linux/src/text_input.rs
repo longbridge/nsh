@@ -130,6 +130,19 @@ impl Editor {
         }
     }
 
+    /// Where the selection starts, in UTF-16.
+    fn selection_start(&self) -> u32 {
+        let start = self.selection().0.max(0);
+        match self {
+            Editor::Line(..) => char_to_utf16(&self.text(), start as usize),
+            Editor::Area { view, .. } => {
+                let b = view.buffer();
+                let before = b.text(&b.start_iter(), &b.iter_at_offset(start), false);
+                before.encode_utf16().count() as u32
+            }
+        }
+    }
+
     /// The caret's bounds in `target`'s coordinates (`onCaretMove`'s
     /// `bounds`): where the editor draws it, its scrolling applied.
     fn caret_bounds(&self, target: &gtk::Widget) -> Option<Bounds<Points>> {
@@ -578,9 +591,13 @@ impl Ctx {
         if input.composition.borrow().as_deref() == Some(text) {
             return;
         }
+        let starts = input.composition.borrow().is_none();
         *input.composition.borrow_mut() = Some(text.to_owned());
         input.set_composing(true);
-        self.send_composition(true, text);
+        // What the input method committed before it composes on (a Korean
+        // syllable, then the next) is reported first.
+        self.flush_change();
+        self.send_composition(true, text, starts);
     }
 
     /// Cancels an active input-method composition, returning whether one was
@@ -620,7 +637,7 @@ impl Ctx {
                 return;
             }
             c.flush_change();
-            c.send_composition(false, "");
+            c.send_composition(false, "", false);
             let held = input.held.borrow_mut().take();
             if let Some((text, count)) = held {
                 value(&view, &text, count);
@@ -628,12 +645,19 @@ impl Ctx {
         });
     }
 
-    fn send_composition(&self, composing: bool, text: &str) {
+    /// One that `starts` says where in the text it does: the rich editor's
+    /// sink can still hold an older text than it set.
+    fn send_composition(&self, composing: bool, text: &str, starts: bool) {
         self.send(EventKind::CompositionChange, || {
-            EventPayload::Map(vec![
+            let mut fields = vec![
                 ("composing", PayloadValue::Bool(composing)),
                 ("text", PayloadValue::Str(text.to_owned())),
-            ])
+            ];
+            if starts && let Some(input) = self.input.upgrade() {
+                let at = input.editor.borrow().selection_start();
+                fields.push(("at", PayloadValue::Number(f64::from(at))));
+            }
+            EventPayload::Map(fields)
         });
     }
 
@@ -1401,9 +1425,11 @@ pub(crate) fn config(surface: &Rc<Surface>, view: &NshView, config: &InputConfig
         gtk::TextDirection::Ltr
     };
     let xalign = xalign(config.align, config.rtl);
-    let pango_lang = config
+    let language = config
         .locale
         .map(|locale| gtk::pango::Language::from_string(locale.as_str()));
+    // GTK does not draw a text again for a new language of its Pango context.
+    let translated = input.config.borrow().locale != config.locale;
     let (purpose, hints) = purpose(config);
     match &editor {
         Editor::Line(t, _) => {
@@ -1414,7 +1440,10 @@ pub(crate) fn config(surface: &Rc<Surface>, view: &NshView, config: &InputConfig
             t.set_input_purpose(purpose);
             t.set_input_hints(hints);
             t.set_direction(direction);
-            t.pango_context().set_language(pango_lang.as_ref());
+            t.pango_context().set_language(language.as_ref());
+            if translated {
+                t.queue_resize();
+            }
         }
         Editor::Area { scroller, view } => {
             // A built-in bar of the app's takes the indicator's place.
@@ -1435,20 +1464,32 @@ pub(crate) fn config(surface: &Rc<Surface>, view: &NshView, config: &InputConfig
             view.set_input_purpose(purpose);
             view.set_input_hints(hints);
             view.set_direction(direction);
-            // GTK 4's GtkTextView builds private LTR/RTL Pango contexts and
-            // GtkTextLayout's add_text_attrs() does not forward GtkTextTag's
-            // language property to Pango for committed body runs, so only
-            // single-line GtkText and the placeholder GtkLabel shape by locale.
+            // A text view lays its lines out in contexts of its own, and
+            // does not pass on the language of a tag.
+            for context in [view.pango_context(), view.ltr_context(), view.rtl_context()] {
+                context.set_language(language.as_ref());
+            }
+            if translated {
+                // Setting the tabs, also the same ones, drops the lines laid
+                // out.
+                view.set_property("tabs", view.tabs());
+            }
         }
     }
     if let Editor::Area { view, .. } = &editor {
-        input.lines.borrow_mut().configure(view, &config.style);
+        let composition = input.composition.borrow();
+        let preedit = composition.as_deref().unwrap_or_default();
+        let mut lines = input.lines.borrow_mut();
+        lines.configure(view, &config.style, preedit);
     }
     let label = &input.placeholder;
     label.set_label(&crate::text::sanitize_nul(&config.placeholder));
     label.set_xalign(xalign);
     label.set_direction(direction);
-    label.pango_context().set_language(pango_lang.as_ref());
+    label.pango_context().set_language(language.as_ref());
+    if translated {
+        label.queue_resize();
+    }
     if config.multiline {
         label.set_yalign(0.0);
         label.set_wrap(true);
@@ -1705,7 +1746,12 @@ pub(crate) fn allocate(input: &InputState, widget: &gtk::Widget, allocate: impl 
 /// either kind of line.
 struct LineBoxes {
     /// The text view and what the boxes were measured for.
-    measured: Option<(gtk::TextView, gtk::pango::FontDescription, f32)>,
+    measured: Option<(
+        gtk::TextView,
+        gtk::pango::FontDescription,
+        f32,
+        Option<gtk::pango::Language>,
+    )>,
     /// The font as [`LineBoxes::natural_boxes`] looks for fonts with it.
     attrs: Option<gtk::pango::AttrList>,
     /// The height of a line that pixels do not make: one without a
@@ -1744,10 +1790,12 @@ impl Default for LineBoxes {
 
 impl LineBoxes {
     /// Measures the boxes for `style`, unless they are measured already.
-    fn configure(&mut self, view: &gtk::TextView, style: &ResolvedTextStyle) {
+    fn configure(&mut self, view: &gtk::TextView, style: &ResolvedTextStyle, preedit: &str) {
         let font = crate::text::main_font_description(style);
         let height = style.line_height.0;
-        let measured = (view.clone(), font, height);
+        // The fallback fonts go by the language.
+        let language = view.pango_context().language();
+        let measured = (view.clone(), font, height, language);
         if self.measured.as_ref() == Some(&measured) {
             return;
         }
@@ -1775,7 +1823,7 @@ impl LineBoxes {
         view.set_pixels_below_lines(main.below);
         view.set_pixels_inside_wrap(main.inside);
         self.measured = Some(measured);
-        self.apply(view, 0, view.buffer().line_count() - 1, "");
+        self.apply(view, 0, view.buffer().line_count() - 1, preedit);
     }
 
     /// The box of the lines without a tag. The empty line at the end of a text
@@ -2763,7 +2811,8 @@ pub(crate) fn place_caret(view: &NshView, at: Point<Points>) {
 /// `Command::CommitComposition`: GTK resets the input method, as it does
 /// when the focus leaves or the text changes under it, and the input method
 /// ends its preedit there (`preedit_changed`), committing it or dropping it
-/// as on a blur. A value JS wrote during the composition replaces what was
+/// as on a blur; one that composes on is ended, and what it composed is
+/// typed. A value JS wrote during the composition replaces what was
 /// composed now rather than at that end: a commit coming then would be a
 /// newer edit, and the value would be dropped as stale.
 pub(crate) fn commit_composition(view: &NshView) {
@@ -2781,7 +2830,25 @@ pub(crate) fn commit_composition(view: &NshView) {
         Editor::Area { view, .. } => view.upcast_ref(),
     };
     if let Some(im) = im_context(widget) {
+        let composed = input.composition.borrow().clone();
+        let text = editor.text();
         im.reset();
+        // Over Wayland a reset does not reach every input method (fcitx5
+        // composes on, and would commit wherever the caret went), but the
+        // focus leaving does, and drops what is composed.
+        if input.composition.borrow().is_some() {
+            im.focus_out();
+            im.focus_in();
+            if let Some(cx) = input.cx.get() {
+                cx.composition_ended();
+            }
+            let replaced = held
+                .as_ref()
+                .is_some_and(|(_, count)| *count >= input.count.get());
+            if let Some(composed) = composed.filter(|_| !replaced && editor.text() == text) {
+                insert_text(view, &composed);
+            }
+        }
     }
     if let Some((text, count)) = held
         && count >= input.count.get()
@@ -3164,7 +3231,7 @@ mod tests {
             provider.load_from_string("textview { font-size: 15px; }");
             add_provider(&view, &provider);
             let mut lines = LineBoxes::default();
-            lines.configure(&view, &style);
+            lines.configure(&view, &style, "");
             let window = gtk::Window::new();
             window.set_child(Some(&view));
             window.present();
@@ -3199,7 +3266,7 @@ mod tests {
                 window.present();
                 crate::gtk_test::wait_until(|| view.height() > 0);
                 let mut lines = LineBoxes::default();
-                lines.configure(&view, &style);
+                lines.configure(&view, &style, "");
                 let font = crate::text::main_font_description(&style);
                 let buffer = view.buffer();
                 let mut set = |text: &str| {
@@ -3408,7 +3475,7 @@ mod tests {
                         add_provider(&view, &provider);
                         column.append(&view);
                         let mut boxes = LineBoxes::default();
-                        boxes.configure(&view, &style);
+                        boxes.configure(&view, &style, "");
                         let buffer = view.buffer();
                         buffer.set_text(text);
                         boxes.apply(&view, 0, buffer.line_count() - 1, "");
@@ -3547,7 +3614,7 @@ mod tests {
                         add_provider(&view, &provider);
                         column.append(&view);
                         let mut boxes = LineBoxes::default();
-                        boxes.configure(&view, &style);
+                        boxes.configure(&view, &style, "");
                         view.buffer().set_text(&text);
                         boxes.apply(&view, 0, 0, "");
                         views.push((family, font_size, text, view));
@@ -3618,7 +3685,7 @@ mod tests {
             }));
             add_provider(&view, &provider);
             let boxes = Rc::new(RefCell::new(LineBoxes::default()));
-            boxes.borrow_mut().configure(&view, &style);
+            boxes.borrow_mut().configure(&view, &style, "");
             // As `preedit_changed` does, before the view shows the text.
             let b = boxes.clone();
             view.connect_preedit_changed(move |view, text| {
@@ -3676,6 +3743,29 @@ mod tests {
                 let grown = if preedit.is_ascii() { 0.0 } else { taller };
                 assert!(((during - before) as f32 - grown).abs() <= 1.0, "{name}");
             }
+        });
+    }
+
+    /// Lines measured again for another language have the composition in the
+    /// caret's, as its own changes give it.
+    #[test]
+    fn lines_measured_again_keep_the_composition() {
+        crate::gtk_test::run(|| {
+            if !has_chinese_font() {
+                return;
+            }
+            let mut area = Area::new();
+            let shown = |area: &Area| boxes(&area.view(), &area.input.lines.borrow());
+            let without = shown(&area);
+            let preedit = "\u{4f60}";
+            *area.input.composition.borrow_mut() = Some(preedit.into());
+            area.input.composed_line(preedit);
+            assert_ne!(shown(&area), without);
+            area.config.locale = nsh_core::platform::Locale::parse("ja");
+            area.configure(&area.config);
+            let measured = shown(&area);
+            area.input.composed_line(preedit);
+            assert_eq!(measured, shown(&area));
         });
     }
 
@@ -3766,7 +3856,7 @@ mod tests {
             add_providers(&view, &self.input);
             view.buffer().set_text(&self.input.editor.borrow().text());
             let mut lines = LineBoxes::default();
-            lines.configure(&view, &self.input.config.borrow().style);
+            lines.configure(&view, &self.input.config.borrow().style, "");
             let got = boxes(&self.view(), &self.input.lines.borrow());
             assert_eq!(got, boxes(&view, &lines), "{name}");
         }
@@ -4851,94 +4941,98 @@ mod tests {
         });
     }
 
+    /// The app's language decides which glyphs Chinese, Japanese and Korean
+    /// characters have. Changed while an input is shown, its text and its
+    /// placeholder are drawn again.
     #[test]
-    fn single_line_input_and_placeholder_follow_pango_language() {
-        use nsh_core::{MountItem, ROOT_ID, ViewKind};
+    fn an_input_follows_the_language_of_the_app() {
+        use std::time::{Duration, Instant};
 
-        use crate::gtk_test::{apply, frame, run, surface, view};
+        use nsh_core::{MountItem, ROOT_ID, ViewKind, platform::Locale};
+
+        use crate::gtk_test::{apply, frame, run, show, surface, view, wait_until};
 
         run(|| {
-            let surface = surface();
-            let zh = nsh_core::platform::Locale::parse("zh-CN").unwrap();
-            let ja = nsh_core::platform::Locale::parse("ja").unwrap();
-            let mut cfg = InputConfig {
-                multiline: false,
-                placeholder: "直骨海".into(),
-                locale: Some(zh),
-                ..Default::default()
-            };
-            apply(
-                &surface,
-                &[
-                    MountItem::Create {
-                        id: 2,
-                        kind: ViewKind::Input,
-                    },
-                    MountItem::Insert {
-                        parent: ROOT_ID,
-                        child: 2,
-                        before: None,
-                    },
-                    MountItem::Frame {
-                        id: 2,
-                        frame: frame(0.0, 0.0, 160.0, 32.0),
-                    },
-                    MountItem::Input {
-                        id: 2,
-                        config: Box::new(cfg.clone()),
-                    },
-                ],
-            );
-            let field = view(&surface, 2);
-            let input = field.state().input.clone().expect("input state");
-            let Editor::Line(text, _) = input.editor.borrow().clone() else {
-                panic!("expected single-line GtkText");
-            };
-            assert_eq!(
-                text.pango_context()
-                    .language()
-                    .map(|l| l.to_string())
-                    .as_deref(),
-                Some("zh-cn")
-            );
-            assert_eq!(
-                input
-                    .placeholder
-                    .pango_context()
-                    .language()
-                    .map(|l| l.to_string())
-                    .as_deref(),
-                Some("zh-cn")
-            );
-
-            cfg.locale = Some(ja);
-            config(&surface, &field, &cfg);
-            assert_eq!(
-                text.pango_context()
-                    .language()
-                    .map(|l| l.to_string())
-                    .as_deref(),
-                Some("ja")
-            );
-            assert_eq!(
-                input
-                    .placeholder
-                    .pango_context()
-                    .language()
-                    .map(|l| l.to_string())
-                    .as_deref(),
-                Some("ja")
-            );
-
-            cfg.locale = None;
-            config(&surface, &field, &cfg);
-            assert_ne!(
-                text.pango_context()
-                    .language()
-                    .map(|l| l.to_string())
-                    .as_deref(),
-                Some("ja")
-            );
+            for multiline in [false, true] {
+                let surface = surface();
+                let input = |language| MountItem::Input {
+                    id: 2,
+                    config: Box::new(InputConfig {
+                        multiline,
+                        placeholder: "直骨海".into(),
+                        locale: Some(Locale::parse(language).unwrap()),
+                        ..Default::default()
+                    }),
+                };
+                apply(
+                    &surface,
+                    &[
+                        MountItem::Create {
+                            id: 2,
+                            kind: ViewKind::Input,
+                        },
+                        MountItem::Insert {
+                            parent: ROOT_ID,
+                            child: 2,
+                            before: None,
+                        },
+                        MountItem::Frame {
+                            id: 2,
+                            frame: frame(0.0, 0.0, 160.0, 32.0),
+                        },
+                        input("en"),
+                    ],
+                );
+                let window = show(&surface);
+                let state = view(&surface, 2).state().input.clone().unwrap();
+                let editor = state.editor.borrow().clone();
+                let (text, contexts) = match &editor {
+                    Editor::Line(text, _) => (
+                        text.clone().upcast::<gtk::Widget>(),
+                        vec![text.pango_context()],
+                    ),
+                    Editor::Area { view, .. } => (
+                        view.clone().upcast(),
+                        vec![view.ltr_context(), view.rtl_context()],
+                    ),
+                };
+                let label = state.placeholder.clone();
+                for (typed, shown, contexts, language) in [
+                    (
+                        "",
+                        label.clone().upcast(),
+                        vec![label.pango_context()],
+                        "zh-cn",
+                    ),
+                    ("直骨海", text, contexts, "ja"),
+                ] {
+                    editor.set_text(typed);
+                    assert!(wait_until(|| shown.is_mapped() && shown.width() > 0));
+                    let drawn = Rc::new(Cell::new(false));
+                    let paintable = gtk::WidgetPaintable::new(Some(&shown));
+                    paintable.connect_invalidate_contents({
+                        let drawn = drawn.clone();
+                        move |_| drawn.set(true)
+                    });
+                    // Until nothing else is left to draw.
+                    let mut last = Instant::now();
+                    assert!(wait_until(|| {
+                        if drawn.replace(false) {
+                            last = Instant::now();
+                        }
+                        last.elapsed() > Duration::from_millis(100)
+                    }));
+                    apply(&surface, &[input(language)]);
+                    for context in contexts {
+                        assert_eq!(context.language().unwrap().to_string(), language);
+                    }
+                    assert!(
+                        wait_until(|| drawn.get()),
+                        "not drawn again (multiline={multiline}, typed={typed:?})"
+                    );
+                }
+                window.destroy();
+            }
         });
     }
 
