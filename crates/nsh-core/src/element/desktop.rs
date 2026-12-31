@@ -62,7 +62,7 @@ use crate::{
     },
     geometry::{Bounds, Edges, Point, Points, Size},
     keymap::When,
-    platform::Os,
+    platform::{Idiom, Os},
 };
 
 /// The current window's ([`current_window`]) custom title bar: its height
@@ -1218,43 +1218,57 @@ pub fn application_menu() -> Vec<desktop::MenuItem> {
     if !desktop_os() || super::os() == Os::MacOs {
         return Vec::new();
     }
-    let menu = super::menus::app_menu(&super::view_menus()).get();
-    let Some(items) = menu.items else {
-        return Vec::new();
+    super::menus::app_menu(&super::view_menus())
+        .get()
+        .bar(false)
+}
+
+/// The item of the application menu whose shortcut is `keystroke`, for a
+/// key the bindings pass on, as the platform finds it for one no binding
+/// takes. None on Android and the web, which show no such menu.
+pub(crate) fn application_menu_shortcut(
+    keystroke: crate::keymap::Keystroke,
+) -> Option<desktop::MenuAction> {
+    let pressed = desktop::Shortcut::pressed(keystroke);
+    let (os, terminal) = (super::os(), super::idiom() == Idiom::Terminal);
+    // AppKit and UIKit leave a shortcut to the first item that has it, also
+    // while that one is disabled or edits text.
+    let first_keeps = !terminal && matches!(os, Os::MacOs | Os::Ios);
+    // Each platform leaves out the items of the roles it has no use for.
+    let shown = |item: &desktop::MenuAction| match item.role {
+        Some(role) if terminal => matches!(role, MenuRole::Quit | MenuRole::Close),
+        Some(role) if os == Os::Ios => role == MenuRole::About && item.id != 0,
+        Some(MenuRole::HideOthers | MenuRole::ShowAll) => os == Os::MacOs,
+        _ => true,
     };
-    let mut bar = desktop::menu_bar(&items, false);
-    menu.labels.title_menus(&mut bar);
-    // A role's item shows the label and shortcut the platform gives it.
-    fn roles(items: &mut [desktop::MenuItem], labels: &desktop::MenuLabels) {
-        for item in items {
-            match item {
-                desktop::MenuItem::Action(action) => {
-                    if let Some(role) = action.role {
-                        if action.label.is_empty() {
-                            action.label = labels.label(role).to_owned();
-                        }
-                        if action.shortcut.is_none() {
-                            action.shortcut = role.shortcut(false);
-                        }
-                    }
-                }
-                desktop::MenuItem::Submenu { items, .. } => roles(items, labels),
-                desktop::MenuItem::Separator => {}
-            }
-        }
-    }
-    roles(&mut bar, &menu.labels);
-    bar
+    let find = |items: &[_]| {
+        let (item, chosen) =
+            desktop::MenuItem::find_shortcut_among(items, true, &pressed, &|item, chosen| {
+                (chosen || first_keeps) && shown(item)
+            })?;
+        chosen.then(|| item.clone())
+    };
+    super::menus::app_menu(&super::view_menus()).with_untracked(|menu| match os {
+        // A terminal and iPadOS add nothing to the app's menu.
+        _ if terminal || os == Os::Ios => find(menu.items.as_deref()?),
+        Os::MacOs | Os::Windows | Os::Linux => find(&menu.bar(os == Os::MacOs)),
+        _ => None,
+    })
 }
 
 /// Chooses `item` of [`application_menu`], as the platform's menu bar does:
-/// its role ([`perform_menu_role`]) or its handler (the app's `onSelect`,
-/// in Rust or JS).
+/// its role ([`perform_menu_role`]) and its handler (the app's `onSelect`,
+/// in Rust or JS). In macOS's own menu bar an item with a role runs no
+/// handler.
 pub fn choose_application_menu_item(item: &desktop::MenuAction) {
-    match item.role {
-        Some(role) => perform_menu_role(role),
-        None if item.id != 0 => super::act(super::task::Action::ChooseMenuItem(item.id)),
-        None => {}
+    if let Some(role) = item.role {
+        perform_menu_role(role);
+        if super::os() == Os::MacOs && super::idiom() != Idiom::Terminal {
+            return;
+        }
+    }
+    if item.id != 0 {
+        super::act(super::task::Action::ChooseMenuItem(item.id));
     }
 }
 
@@ -1262,7 +1276,8 @@ pub fn choose_application_menu_item(item: &desktop::MenuAction) {
 /// paste and the other edit roles act on the focused view, window roles on
 /// the focused window, `quit` asks as the Quit item does (TS:
 /// `Menu.perform`). For menus the app draws itself (`MenuBar`). Standalone
-/// apps on macOS, Windows and Linux; elsewhere it does nothing.
+/// apps on macOS, Windows and Linux; in a terminal only `quit` and `close`,
+/// which end the app. Elsewhere it does nothing.
 pub fn perform_menu_role(role: crate::desktop::MenuRole) {
     if desktop_os() {
         super::desktop_command(DesktopCommand::PerformMenuRole(role));
@@ -1636,7 +1651,8 @@ impl MenuItem {
     }
 
     /// Runs `f` when it is chosen, by a click or its shortcut, under the
-    /// owner that showed the menu.
+    /// owner that showed the menu. An item with a [`role`](Self::role) runs
+    /// the role first; on macOS it runs only the role.
     pub fn on_select(mut self, f: impl Fn() + 'static) -> Self {
         self.on_select = Some(Rc::new(f));
         self
