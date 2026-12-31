@@ -159,6 +159,13 @@ impl<V> MouseDownTracker<V> {
         }
     }
 
+    /// Whether a view still waits for the release of `button`.
+    pub fn holds(&self, button: MouseButton) -> bool {
+        self.held
+            .iter()
+            .any(|held| !held.told && held.button == button)
+    }
+
     /// Where the last button went down, for a release nobody saw.
     pub const fn pressed_at(&self) -> Point<Points> {
         self.at
@@ -3480,7 +3487,9 @@ mod tests {
         // Told early, not again when the release comes; the next is new.
         tracker.press(Left, p(1.0, 1.0), vec![1]);
         tracker.press(Right, p(1.0, 1.0), vec![1]);
+        assert!(tracker.holds(Right) && !tracker.holds(Middle));
         assert_eq!(tracker.lost(Some(Right)), [(Right, vec![1])]);
+        assert!(!tracker.holds(Right) && tracker.holds(Left));
         assert_eq!(tracker.lost(None), [(Left, vec![1])]);
         assert!(tracker.lost(None).is_empty());
         assert_eq!(tracker.release(Right, vec![1, 2]), [2]);

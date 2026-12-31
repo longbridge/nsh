@@ -72,14 +72,19 @@ use nsh_core::{
     platform::InputModality,
     tailwind::state::{FOCUSED, HOVERED, PRESSED},
 };
-use objc2::{AnyThread, ClassType, rc::Retained, sel};
+use objc2::{
+    AnyThread, ClassType,
+    rc::Retained,
+    runtime::{NSObjectProtocol, ProtocolObject},
+    sel,
+};
 use objc2_app_kit::{
     NSCursor, NSCursorFrameResizeDirections, NSCursorFrameResizePosition, NSEvent, NSEventMask,
-    NSEventModifierFlags, NSEventPhase, NSEventTrackingRunLoopMode, NSEventType, NSImage, NSView,
-    NSWindow,
+    NSEventModifierFlags, NSEventPhase, NSEventTrackingRunLoopMode, NSEventType, NSImage,
+    NSMenuDidBeginTrackingNotification, NSView, NSWindow,
 };
 use objc2_core_graphics::{CGEventSource, CGEventSourceStateID, CGEventType};
-use objc2_foundation::{NSDate, NSSize};
+use objc2_foundation::{NSDate, NSNotification, NSNotificationCenter, NSSize};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
@@ -225,6 +230,20 @@ pub(crate) struct Input {
     hosted: EventMonitor,
     /// True while a hosted AppKit view tracks a left-button press.
     hosted_left_down: Cell<bool>,
+    /// The secondary and extra buttons that went down over a hosted AppKit
+    /// view while a view listens to `onMouseDown`, a bit each.
+    hosted_buttons: Cell<u8>,
+    /// The last press or release of those told to the views around it: a
+    /// hosted view may pass the event on, and they hear it once.
+    hosted_button: Cell<Option<MouseMark>>,
+    /// What [`hosted_button`] found under a press that is no hosted view's,
+    /// for the view that gets the event ([`pressed_hit`]).
+    picked: RefCell<Option<(MouseMark, Hit)>>,
+    /// Of each [`MouseButton`], how many presses [`mouse_down`] told and the
+    /// root view of the last.
+    presses: Cell<[(u32, Option<NodeId>); 5]>,
+    /// Hears a native menu open, once a view listens to `onMouseDown`.
+    menus: MenuWatch,
     /// Latest hosted mouse event observed, avoiding duplicate handling when
     /// a hosted view forwards up the responder chain or a synthetic test
     /// invokes `mouseDown:` directly.
@@ -248,6 +267,20 @@ impl Drop for EventMonitor {
             // SAFETY: a monitor `addLocalMonitorForEventsMatchingMask`
             // returned.
             unsafe { NSEvent::removeMonitor(&monitor) };
+        }
+    }
+}
+
+/// An observer of `NSMenuDidBeginTrackingNotification` removed when the
+/// surface's input drops.
+#[derive(Default)]
+struct MenuWatch(RefCell<Option<Retained<ProtocolObject<dyn NSObjectProtocol>>>>);
+
+impl Drop for MenuWatch {
+    fn drop(&mut self) {
+        if let Some(observer) = self.0.borrow_mut().take() {
+            // SAFETY: an observer token of the default center.
+            unsafe { NSNotificationCenter::defaultCenter().removeObserver(observer.as_ref()) };
         }
     }
 }
@@ -344,6 +377,9 @@ pub(crate) fn reset(surface: &Surface) {
     input.pointer.borrow_mut().take();
     input.aux_clicks.borrow_mut().cancel_all();
     input.mouse_downs.take();
+    input.hosted_buttons.set(0);
+    input.hosted_button.set(None);
+    input.picked.take();
     input.hosted_left_down.set(false);
     input.hosted_last.set(None);
     input.pinch.borrow_mut().take();
@@ -559,11 +595,14 @@ pub(crate) fn gestures(surface: &Rc<Surface>, view: &NshView, values: GestureVal
 pub(crate) fn events_changed(surface: &Rc<Surface>, view: &NshView) {
     let events = update_hover_tracking(surface, view);
     surface.input.cursor_dirty.set(true);
-    surface
-        .input
-        .mouse_downs
-        .borrow_mut()
-        .events_changed(events);
+    if events.contains(EventKind::MouseDown) {
+        surface
+            .input
+            .mouse_downs
+            .borrow_mut()
+            .events_changed(events);
+        watch_menus(surface);
+    }
 }
 
 /// The view's props changed (`pointerEvents`, `windowResize`, `disabled`).
@@ -1139,11 +1178,27 @@ pub(crate) fn window_resigned_key(surface: &Surface, root: NodeId) {
 /// AppKit resigns the owner before its overlay panel becomes key. By the
 /// next turn a different press may already have started.
 pub(crate) fn cancel_press_on_blur(surface: &Surface, root: NodeId) {
-    let pointer = surface.input.pointer.borrow();
-    let Some(press) = pointer.as_ref().filter(|p| p.root == root) else {
+    let input = &surface.input;
+    let pointer = input.pointer.borrow();
+    let id = pointer.as_ref().filter(|p| p.root == root).map(|p| p.id);
+    // The buttons that `onMouseDown` told of, held in this window.
+    let presses = input.presses.get();
+    let mut held = [
+        MouseButton::Left,
+        MouseButton::Right,
+        MouseButton::Middle,
+        MouseButton::Back,
+        MouseButton::Forward,
+    ]
+    .map(Some);
+    for held in &mut held {
+        held.take_if(|button| {
+            presses[*button as usize].1 != Some(root) || !input.mouse_downs.borrow().holds(*button)
+        });
+    }
+    if id.is_none() && held.iter().all(Option::is_none) {
         return;
-    };
-    let id = press.id;
+    }
     let key = surface.key();
     DispatchQueue::main().exec_async(move || {
         let Some(surface) = Surface::with_key(key) else {
@@ -1154,14 +1209,18 @@ pub(crate) fn cancel_press_on_blur(surface: &Surface, root: NodeId) {
         {
             return;
         }
+        for button in held.into_iter().flatten() {
+            if surface.input.presses.get()[button as usize] == presses[button as usize] {
+                release_lost(&surface, Some(button));
+            }
+        }
         let press = surface
             .input
             .pointer
             .borrow_mut()
-            .take_if(|p| p.root == root && p.id == id);
+            .take_if(|p| p.root == root && Some(p.id) == id);
         if let Some(press) = press {
             surface.input.hosted_left_down.set(false);
-            release_lost(&surface, Some(MouseButton::Left));
             finish(&surface, press, true);
         }
     });
@@ -1494,9 +1553,11 @@ fn dispatch_event(surface: &Rc<Surface>, event: &NSEvent) {
         {
             remember_pointer(surface, position, event);
             input.control_click.set(true);
-            mouse_down(surface, x, y, Mouse::of(event), MouseButton::Right);
-            if !context_menu(surface, x, y, event.modifierFlags()) {
-                aux_click_down(surface, &root, x, y, AuxClickButton::Right);
+            let hit = pick(&root, x, y);
+            let flags = event.modifierFlags();
+            mouse_down(surface, hit.as_ref(), x, y, flags, MouseButton::Right);
+            if !context_menu(surface, hit.as_ref(), x, y, flags) {
+                aux_click_down(surface, &root, hit, x, y, AuxClickButton::Right);
             } else {
                 input
                     .aux_clicks
@@ -1505,9 +1566,13 @@ fn dispatch_event(surface: &Rc<Surface>, event: &NSEvent) {
             }
         }
         NSEventType::RightMouseDown => {
-            mouse_down(surface, x, y, Mouse::of(event), MouseButton::Right);
-            if !context_menu(surface, x, y, event.modifierFlags()) {
-                aux_click_down(surface, &root, x, y, AuxClickButton::Right);
+            let hit = pressed_hit(surface, &root, event, x, y);
+            let flags = event.modifierFlags();
+            if !told_hosted(surface, event) {
+                mouse_down(surface, hit.as_ref(), x, y, flags, MouseButton::Right);
+            }
+            if !context_menu(surface, hit.as_ref(), x, y, flags) {
+                aux_click_down(surface, &root, hit, x, y, AuxClickButton::Right);
             } else {
                 input
                     .aux_clicks
@@ -1600,14 +1665,18 @@ fn dispatch_event(surface: &Rc<Surface>, event: &NSEvent) {
         NSEventType::RightMouseUp => {
             remember_pointer(surface, position, event);
             let mouse = Mouse::of(event);
-            mouse_up(surface, x, y, mouse, MouseButton::Right);
+            if !told_hosted(surface, event) {
+                mouse_up(surface, x, y, mouse, MouseButton::Right);
+            }
             aux_click_up(surface, &root, x, y, mouse.modifiers, AuxClickButton::Right);
         }
         NSEventType::OtherMouseUp => {
             remember_pointer(surface, position, event);
             let number = event.buttonNumber();
             let mouse = Mouse::of(event);
-            if let Some(button) = other_button(number) {
+            if let Some(button) = other_button(number)
+                && !told_hosted(surface, event)
+            {
                 mouse_up(surface, x, y, mouse, button);
             }
             if let Some(button) = aux_other_button(number) {
@@ -1635,8 +1704,15 @@ fn dispatch_event(surface: &Rc<Surface>, event: &NSEvent) {
         }
         NSEventType::OtherMouseDown => {
             let number = event.buttonNumber();
-            if let Some(button) = other_button(number) {
-                mouse_down(surface, x, y, Mouse::of(event), button);
+            let mut hit = None;
+            if let Some(button) = other_button(number)
+                && input.mouse_downs.borrow().listens()
+                && !told_hosted(surface, event)
+            {
+                let at = hit
+                    .insert(pressed_hit(surface, &root, event, x, y))
+                    .as_ref();
+                mouse_down(surface, at, x, y, event.modifierFlags(), button);
             }
             if number == BACK_BUTTON && crate::navigation::go_back(surface) {
                 input
@@ -1644,7 +1720,8 @@ fn dispatch_event(surface: &Rc<Surface>, event: &NSEvent) {
                     .borrow_mut()
                     .cancel_button(&root.id(), &0, AuxClickButton::Back);
             } else if let Some(button) = aux_other_button(number) {
-                aux_click_down(surface, &root, x, y, button);
+                let hit = hit.unwrap_or_else(|| pick(&root, x, y));
+                aux_click_down(surface, &root, hit, x, y, button);
             }
         }
         NSEventType::ScrollWheel => scroll_event(surface, event, x, y, time),
@@ -1665,8 +1742,14 @@ fn context_link(links: &[nsh_core::TextLink], at: u32) -> Option<nsh_core::TextL
 /// ([`nsh_core::input::context_menu_target`], as on Linux and Windows).
 /// Text fields are AppKit's views, which show their own menu. Returns
 /// `true` when a view or edit menu handled the click.
-fn context_menu(surface: &Surface, x: f32, y: f32, flags: NSEventModifierFlags) -> bool {
-    let Some(hit) = pick(&event_root(surface), x, y) else {
+fn context_menu(
+    surface: &Surface,
+    hit: Option<&Hit>,
+    x: f32,
+    y: f32,
+    flags: NSEventModifierFlags,
+) -> bool {
+    let Some(hit) = hit else {
         return false;
     };
     let views = chain(&hit.view);
@@ -2755,8 +2838,6 @@ fn put(surface: &Surface, p: Pointer) {
     *surface.input.pointer.borrow_mut() = Some(p);
 }
 
-/// The primary button went down: `onMouseDown`, then the press, both of the
-/// one view under it.
 fn down(
     surface: &Rc<Surface>,
     x: f32,
@@ -2775,10 +2856,7 @@ fn down(
     end_momentum(surface);
     let root = event_root(surface);
     let hit = pick(&root, x, y);
-    if surface.input.mouse_downs.borrow().listens() {
-        let over = hit.as_ref().map(|hit| &hit.view);
-        mouse_down_over(surface, over, x, y, modifiers(flags), MouseButton::Left);
-    }
+    mouse_down(surface, hit.as_ref(), x, y, flags, MouseButton::Left);
     // A selectable view around the view selects across its texts; else a
     // selectable text selects alone.
     let selecting = hit.as_ref().filter(|h| h.native.is_none()).and_then(|h| {
@@ -4351,58 +4429,53 @@ fn tell_mouse_up(
     surface.event(id, EventKind::MouseUp, EventPayload::Mouse(with_pen(event)));
 }
 
-/// [`mouse_down_over`] of the view at `(x, y)`, for the buttons other than
-/// the primary one, whose [`down`] has found that view.
-fn mouse_down(surface: &Surface, x: f32, y: f32, mouse: Mouse, button: MouseButton) {
-    if surface.input.mouse_downs.borrow().listens() {
-        let hit = pick(&event_root(surface), x, y);
-        let over = hit.as_ref().map(|hit| &hit.view);
-        mouse_down_over(surface, over, x, y, mouse.modifiers, button);
-    }
-}
-
-/// `onMouseDown` of `over`, the view under the mouse at `(x, y)` (root
-/// coordinates), and the views it is inside, inside out, before what the
-/// press does. They hear the button's `onMouseUp` wherever it is released
-/// ([`mouse_up`]). Only while a view listens ([`input::MouseDownTracker::listens`]).
-fn mouse_down_over(
+/// `onMouseDown` of the view at `(x, y)` (root coordinates), `hit`, and the
+/// views it is inside, inside out, before what the press does. They hear the
+/// button's `onMouseUp` wherever it is released ([`mouse_up`]).
+fn mouse_down(
     surface: &Surface,
-    over: Option<&NshView>,
+    hit: Option<&Hit>,
     x: f32,
     y: f32,
-    modifiers: nsh_core::keymap::Modifiers,
+    flags: NSEventModifierFlags,
     button: MouseButton,
 ) {
+    let input = &surface.input;
+    if !input.mouse_downs.borrow().listens() {
+        return;
+    }
     release_lost(surface, Some(button));
+    let mut presses = input.presses.get();
+    let press = &mut presses[button as usize];
+    *press = (press.0.wrapping_add(1), Some(event_root(surface).id()));
+    input.presses.set(presses);
     let mut heard = Vec::new();
-    let mut current = over.cloned();
+    let mut current = hit.map(|hit| hit.view.clone());
     while let Some(view) = current {
         current = view.parent_view();
-        if view.state().events.contains(EventKind::MouseDown) {
-            heard.push(view);
-        }
-    }
-    for view in &heard {
-        let (location_x, location_y) = local(surface, view, x, y);
+        let id = {
+            let state = view.state();
+            if !state.events.contains(EventKind::MouseDown) {
+                continue;
+            }
+            state.id
+        };
+        let (location_x, location_y) = local(surface, &view, x, y);
         let event = nsh_core::MouseEvent::pressed(
             point(Points(location_x), Points(location_y)),
             point(Points(x), Points(y)),
-            modifiers,
+            modifiers(flags),
             button,
         );
-        let id = view.state().id;
         surface.event(
             id,
             EventKind::MouseDown,
             EventPayload::Mouse(with_pen(event)),
         );
+        heard.push(view);
     }
     let at = point(Points(x), Points(y));
-    surface
-        .input
-        .mouse_downs
-        .borrow_mut()
-        .press(button, at, heard);
+    input.mouse_downs.borrow_mut().press(button, at, heard);
 }
 
 /// `button` (every button held without one) goes up for the views that heard
@@ -4424,8 +4497,15 @@ fn release_lost(surface: &Surface, button: Option<MouseButton>) {
     }
 }
 
-fn aux_click_down(surface: &Surface, root: &NshView, x: f32, y: f32, button: AuxClickButton) {
-    let Some(hit) = pick(root, x, y).filter(|hit| hit.native.is_none()) else {
+fn aux_click_down(
+    surface: &Surface,
+    root: &NshView,
+    hit: Option<Hit>,
+    x: f32,
+    y: f32,
+    button: AuxClickButton,
+) {
+    let Some(hit) = hit.filter(|hit| hit.native.is_none()) else {
         surface
             .input
             .aux_clicks
@@ -4509,8 +4589,13 @@ pub(crate) fn install(surface: &Rc<Surface>) {
         }
         event.as_ptr()
     });
-    let mask =
-        NSEventMask::LeftMouseDown | NSEventMask::LeftMouseDragged | NSEventMask::LeftMouseUp;
+    let mask = NSEventMask::LeftMouseDown
+        | NSEventMask::LeftMouseDragged
+        | NSEventMask::LeftMouseUp
+        | NSEventMask::RightMouseDown
+        | NSEventMask::RightMouseUp
+        | NSEventMask::OtherMouseDown
+        | NSEventMask::OtherMouseUp;
     // SAFETY: the block returns the event unmodified; the monitor is removed
     // when the surface's input drops.
     *monitor.borrow_mut() =
@@ -4571,6 +4656,14 @@ fn window_root_for(surface: &Surface, window: &NSWindow) -> Option<Option<NshVie
 }
 
 fn hosted_mouse(surface: &Rc<Surface>, raw: &NSEvent) {
+    let button = match raw.r#type() {
+        NSEventType::RightMouseDown | NSEventType::RightMouseUp => Some(MouseButton::Right),
+        NSEventType::OtherMouseDown | NSEventType::OtherMouseUp => other_button(raw.buttonNumber()),
+        _ => None,
+    };
+    if button.is_some() && !surface.input.mouse_downs.borrow().listens() {
+        return;
+    }
     #[cfg(feature = "dev")]
     let placed = crate::synth::placed(raw);
     #[cfg(feature = "dev")]
@@ -4578,15 +4671,26 @@ fn hosted_mouse(surface: &Rc<Surface>, raw: &NSEvent) {
     #[cfg(not(feature = "dev"))]
     let e = raw;
 
+    if crate::view::not_the_tests(surface, e) {
+        return;
+    }
+    let released = match e.r#type() {
+        NSEventType::LeftMouseUp if surface.input.control_click.get() => Some(MouseButton::Right),
+        NSEventType::LeftMouseUp => Some(MouseButton::Left),
+        NSEventType::RightMouseUp | NSEventType::OtherMouseUp => button,
+        _ => None,
+    };
+    if let Some(button) = released
+        && surface.input.mouse_downs.borrow().holds(button)
+    {
+        release_unseen(surface, button);
+    }
     let Some(window) = e.window(surface.mtm) else {
         return;
     };
     let Some(window_root) = window_root_for(surface, &window) else {
         return;
     };
-    if crate::view::not_the_tests(surface, e) {
-        return;
-    }
     match e.r#type() {
         NSEventType::LeftMouseDown => {
             if crate::window::is_blocked(surface, window_root.as_ref()) {
@@ -4619,13 +4723,129 @@ fn hosted_mouse(surface: &Rc<Surface>, raw: &NSEvent) {
             enter(surface, window_root);
             surface.measure(false, || event(surface, e));
         }
-        // A Control-click's release (a web view's; a text field's menu may
-        // keep it, [`hosted_press_ended`]).
-        NSEventType::LeftMouseUp if surface.input.control_click.get() => {
-            release_lost(surface, Some(MouseButton::Right));
+        kind => {
+            if let Some(button) = button {
+                let down = matches!(
+                    kind,
+                    NSEventType::RightMouseDown | NSEventType::OtherMouseDown
+                );
+                hosted_button(surface, window_root, raw, e, button, down);
+            }
         }
-        _ => {}
     }
+}
+
+/// `button` went up. Where no view gets the event (the popover it went down
+/// in closed, a dialog or a sheet holds its window, a hosted view keeps a
+/// Control-click's), those that heard the press hear the release after it.
+fn release_unseen(surface: &Surface, button: MouseButton) {
+    let of = move |surface: &Surface| surface.input.presses.get()[button as usize];
+    let (key, press) = (surface.key(), of(surface));
+    DispatchQueue::main().exec_async(move || {
+        if let Some(surface) = Surface::with_key(key)
+            && of(&surface) == press
+        {
+            release_lost(&surface, Some(button));
+        }
+    });
+}
+
+/// The secondary or an extra button over a hosted AppKit view, which keeps
+/// its events (a text field's menu): the views around it hear `onMouseDown`,
+/// and `onMouseUp` wherever that button is released.
+fn hosted_button(
+    surface: &Rc<Surface>,
+    window_root: Option<NshView>,
+    raw: &NSEvent,
+    event: &NSEvent,
+    button: MouseButton,
+    down: bool,
+) {
+    let input = &surface.input;
+    let root = window_root.clone().unwrap_or_else(|| surface.root.clone());
+    let bit = 1 << button as u8;
+    let others = input.hosted_buttons.get() & !bit;
+    let mut hit = None;
+    input.picked.take();
+    let p = if down {
+        input.hosted_buttons.set(others);
+        if crate::window::is_blocked(surface, window_root.as_ref()) {
+            return;
+        }
+        let Some(p) = crate::popup::event_point(&root, event) else {
+            return;
+        };
+        hit = pick(&root, p.x as f32, p.y as f32);
+        if hit.as_ref().is_none_or(|hit| hit.native.is_none()) {
+            *input.picked.borrow_mut() = hit.map(|hit| (MouseMark::of(raw), hit));
+            return;
+        }
+        input.hosted_buttons.set(others | bit);
+        p
+    } else {
+        if input.hosted_buttons.replace(others) == others {
+            return;
+        }
+        crate::popup::event_point(&root, event).unwrap_or_else(|| {
+            root.ns()
+                .convertPoint_fromView(event.locationInWindow(), None)
+        })
+    };
+    input.hosted_button.set(Some(MouseMark::of(raw)));
+    pen_sample(event, event.r#type());
+    enter(surface, window_root);
+    let (x, y) = (p.x as f32, p.y as f32);
+    let root = root.id();
+    remember_pointer(surface, PointerPosition { root, x, y }, event);
+    surface.measure(false, || {
+        if down {
+            mouse_down(surface, hit.as_ref(), x, y, event.modifierFlags(), button);
+        } else {
+            mouse_up(surface, x, y, Mouse::of(event), button);
+        }
+    });
+}
+
+/// The view under a secondary or an extra button's press at `(x, y)`, as
+/// [`hosted_button`] found it when it looked.
+fn pressed_hit(surface: &Surface, root: &NshView, event: &NSEvent, x: f32, y: f32) -> Option<Hit> {
+    match surface.input.picked.take() {
+        Some((mark, hit)) if mark == MouseMark::of(event) => Some(hit),
+        _ => pick(root, x, y),
+    }
+}
+
+/// Whether [`hosted_button`] told the views of `event` already, which the
+/// hosted view passed on.
+fn told_hosted(surface: &Surface, event: &NSEvent) -> bool {
+    surface.input.hosted_button.get() == Some(MouseMark::of(event))
+}
+
+/// Hears a native menu open from now on: the app's, a text's or a hosted
+/// view's own. It tracks the mouse until it closes and keeps the release of
+/// the button that opened it, so the views that heard the press hear the
+/// release now.
+fn watch_menus(surface: &Surface) {
+    let watch = &surface.input.menus.0;
+    if watch.borrow().is_some() {
+        return;
+    }
+    let key = surface.key();
+    let block = block2::RcBlock::new(move |_: std::ptr::NonNull<NSNotification>| {
+        if let Some(surface) = Surface::with_key(key) {
+            release_lost(&surface, None);
+        }
+    });
+    // SAFETY: AppKit posts it on the main thread, where the block runs; the
+    // observer is removed with the surface's input.
+    *watch.borrow_mut() = Some(unsafe {
+        NSNotificationCenter::defaultCenter().addObserverForName_object_queue_usingBlock(
+            Some(NSMenuDidBeginTrackingNotification),
+            None,
+            None,
+            &block,
+        )
+    });
 }
 
 /// Fallback when a synthetic test invokes `NSWindow::sendEvent` directly on a
@@ -4663,7 +4883,7 @@ pub(crate) fn hosted_press_ended(
     end_event: Option<&NSEvent>,
 ) {
     if !surface.input.hosted_left_down.replace(false) {
-        // A Control-click's release stays with the control and its menu.
+        // A Control-click's release, which the control kept without a menu.
         if surface.input.control_click.get() {
             release_lost(surface, Some(MouseButton::Right));
         }

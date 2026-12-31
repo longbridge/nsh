@@ -137,6 +137,8 @@ mod momentum_bounce;
 #[cfg(target_os = "macos")]
 mod mount;
 #[cfg(target_os = "macos")]
+mod mouse_down;
+#[cfg(target_os = "macos")]
 mod multi_view;
 #[cfg(target_os = "macos")]
 mod navigation_unmount;
@@ -477,6 +479,8 @@ fn main() {
                 inserted_text::run();
             } else if std::env::var_os("NSH_INPUT_PRESS_CHECK_ONLY").is_some() {
                 input_press::run();
+            } else if std::env::var_os("NSH_MOUSE_DOWN_CHECK_ONLY").is_some() {
+                mouse_down::run();
             } else if std::env::var_os("NSH_SCROLL_THUMB_PRESS_CHECK_ONLY").is_some() {
                 scroll_thumb_press::run();
             } else if std::env::var_os("NSH_SCROLL_THUMB_CURSOR_CHECK_ONLY").is_some() {
@@ -770,6 +774,7 @@ fn main() {
                 input_smoothing::run();
                 input_spelling::run();
                 input_press::run();
+                mouse_down::run();
                 scroll_thumb_press::run();
                 scroll_thumb_cursor::run();
                 scrollbar_pinning::run();
