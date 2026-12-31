@@ -155,9 +155,6 @@ impl<M: TextEngine> Core<M> {
         let mut moved = false;
         if let Some(scroll) = node.scroll.as_mut() {
             moved = scroll.offset != (x, y);
-            if moved && scroll.offset == (0.0, 0.0) && node.kind == Kind::Scroll {
-                self.scrolled_views.insert(key);
-            }
             // A scroll the core sent is a jump, not the user's motion.
             let issued = scroll.target.is_some_and(|(n, _)| n <= applied);
             scroll.step = match issued {

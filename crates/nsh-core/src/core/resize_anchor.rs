@@ -39,15 +39,15 @@ impl<M: TextEngine> Core<M> {
             .collect()
     }
 
-    /// Look up from the scroll views, not through a dialog's untouched rows.
-    pub(super) fn resized_root_anchors(&self, anchors: &mut Vec<ResizeAnchor>) {
-        for &view in &self.scrolled_views {
-            if let Some(offset) = anchor_offset(&self.nodes[view as usize])
-                && self.in_resized_root(view)
-                && let Some(anchor) = self.resize_anchor(view, offset)
-            {
-                anchors.push(anchor);
-            }
+    /// Notes what scroll view `key` shows as the layout of its resized window
+    /// or modal reaches it, before new frames go to it and to what is in it:
+    /// one that is not laid out again keeps its place anyway.
+    pub(super) fn anchor_before_frames(&mut self, key: Key) {
+        if let Some(offset) = anchor_offset(&self.nodes[key as usize])
+            && self.in_resized_root(key)
+            && let Some(anchor) = self.resize_anchor(key, offset)
+        {
+            self.resized_anchors.push(anchor);
         }
     }
 

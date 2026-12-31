@@ -2330,8 +2330,8 @@ pub struct Core<M: TextEngine> {
     resize_settling: bool,
     /// Windows and modals whose reported size changed before the next layout.
     resized_roots: Vec<Key>,
-    /// Scroll views that have moved off their origin (`resize_anchor`).
-    scrolled_views: rustc_hash::FxHashSet<Key>,
+    /// What their scroll views showed before this layout (`resize_anchor`).
+    resized_anchors: Vec<resize_anchor::ResizeAnchor>,
     /// Ops applied, commits and their mount items ([`Core::work_counts`]).
     work: WorkCounts,
     /// The time of the commit under way by phase ([`Core::set_phase_timing`]).

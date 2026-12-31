@@ -356,14 +356,13 @@ impl<M: TextEngine> Core<M> {
             self.needs_layout = false;
             self.cull_epoch += 1;
             let settling = std::mem::take(&mut self.resize_settling);
-            if commit_anchors.is_empty() {
-                if settling || self.measure_cache.resizing.is_some() {
-                    *commit_anchors = self.resize_anchors();
-                } else if !self.resized_roots.is_empty() {
-                    self.resized_root_anchors(commit_anchors);
-                }
+            if (settling || self.measure_cache.resizing.is_some()) && commit_anchors.is_empty() {
+                *commit_anchors = self.resize_anchors();
             }
-            self.resized_roots.clear();
+            // The walks below find theirs (`Core::anchor_before_frames`).
+            if !commit_anchors.is_empty() {
+                self.resized_roots.clear();
+            }
             if self.measure_cache.resizing.is_some() {
                 self.mark_near_screen();
             }
@@ -395,6 +394,10 @@ impl<M: TextEngine> Core<M> {
                 {
                     self.queue_parent_overflow(key);
                 }
+            }
+            if !self.resized_roots.is_empty() {
+                self.resized_roots.clear();
+                commit_anchors.append(&mut self.resized_anchors);
             }
             if !commit_anchors.is_empty() {
                 self.keep_resize_anchors(commit_anchors);

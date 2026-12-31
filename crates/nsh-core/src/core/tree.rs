@@ -1284,7 +1284,6 @@ impl<M: TextEngine> Core<M> {
             self.release_relator(key);
         }
         if let Some(scroll) = node.scroll.as_ref() {
-            self.scrolled_views.remove(&key);
             self.pinning_scrolls -=
                 usize::from(super::parent_viewport::holds_any(&scroll.page_sticky));
             if !scroll.dependents.is_empty() {
