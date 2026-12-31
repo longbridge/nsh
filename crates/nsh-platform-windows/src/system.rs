@@ -131,7 +131,7 @@ use windows::{
             LibraryLoader::{GetModuleHandleW, GetProcAddress},
             Registry::{
                 HKEY, HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, RRF_RT_ANY, RRF_RT_REG_BINARY,
-                RRF_RT_REG_DWORD, RegGetValueW,
+                RRF_RT_REG_DWORD, RRF_RT_REG_MULTI_SZ, RegGetValueW,
             },
             SystemInformation::OSVERSIONINFOW,
             Threading::GetCurrentProcessId,
@@ -660,19 +660,49 @@ fn user_locale_name() -> Option<String> {
 pub(crate) fn han_language() -> Locale {
     static HAN: OnceLock<Locale> = OnceLock::new();
     *HAN.get_or_init(|| {
-        // The languages in Settings: the display languages
-        // ([`preferred_languages`]) leave out the ones the user only reads
-        // and types.
-        let settings = GlobalizationPreferences::Languages().ok();
-        settings
-            .into_iter()
-            .flatten()
-            .filter_map(|tag| Locale::parse(&tag.to_string()))
+        stored_languages()
+            .or_else(listed_languages)
+            .iter()
+            .flat_map(Languages::iter)
             .chain([user_locale(user_locale_name().as_deref())])
             .find(|&locale| crate::text::has_han_fonts(locale))
             .or_else(|| Locale::parse("zh-CN"))
             .unwrap_or_default()
     })
+}
+
+/// The languages in Settings, most preferred first, from the registry. The
+/// display languages ([`preferred_languages`]) leave out the ones the user
+/// only reads and types.
+fn stored_languages() -> Option<Languages> {
+    let mut names = [0u16; 512];
+    let mut size = std::mem::size_of_val(&names) as u32;
+    // SAFETY: an out value of the size given.
+    let result = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Control Panel\\International\\User Profile"),
+            w!("Languages"),
+            RRF_RT_REG_MULTI_SZ,
+            None,
+            Some(names.as_mut_ptr().cast()),
+            Some(&mut size),
+        )
+    };
+    if result.is_err() {
+        return None;
+    }
+    // Null-terminated names.
+    Languages::parse(String::from_utf16_lossy(&names).split('\0'))
+}
+
+/// The languages in Settings as Windows gives them, by a WinRT component whose
+/// start takes longer than the first text. It is for when they are not where
+/// [`stored_languages`] looks, a place Windows does not document.
+fn listed_languages() -> Option<Languages> {
+    let tags = GlobalizationPreferences::Languages().ok()?;
+    let tags: Vec<String> = tags.into_iter().map(|tag| tag.to_string()).collect();
+    Languages::parse(tags.iter().map(String::as_str))
 }
 
 /// The locale of a Windows locale name (`en-US`, `zh-Hans-CN`,
@@ -5645,6 +5675,11 @@ mod tests {
         // The invariant locale, or none.
         assert_eq!(tag(Some("")), "en-US");
         assert_eq!(tag(None), "en-US");
+    }
+
+    #[test]
+    fn the_registry_has_the_languages_windows_gives() {
+        assert_eq!(stored_languages(), listed_languages());
     }
 
     #[test]
