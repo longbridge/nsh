@@ -1411,7 +1411,7 @@ impl NshView {
     }
 
     /// Whether this view's mounted capture rule captures `stroke` (`None`
-    /// for a key no keystroke names: only `KeyCapture::All` captures it).
+    /// for a key no keystroke names: only a rule for every key captures it).
     pub(crate) fn captures_key(&self, stroke: Option<&Keystroke>) -> bool {
         let props = self.ivars().props.borrow();
         !props.accessibility.state.disabled && props.key_capture.captures_key(stroke)

@@ -310,7 +310,7 @@ struct RootState {
     insets: EdgeInsets,
     /// Height of the header the platform measured above the content
     /// (screens; until then, estimated from the bar's height and the safe
-    /// area).
+    /// area), in the platform's points ([`Core::set_screen_header`]).
     header: Option<f32>,
     /// The size and header height the root was last laid out with.
     laid_out: Option<(Size<Points>, f32)>,
@@ -345,8 +345,10 @@ struct RootState {
     native_id: Option<Box<str>>,
     /// `statusBar` (screens and modals).
     status_bar: Option<crate::StatusBarSetting>,
-    /// Its entry in the surface's status bars, while the node is in the
-    /// tree ([`Core::sync_status_bars`]).
+    /// `systemBarsHidden` (screens and modals).
+    system_bars_hidden: Option<bool>,
+    /// The entry of both in the surface's status bars, while the node is in
+    /// the tree ([`Core::sync_status_bars`]).
     status_bar_entry: Option<crate::element::status_bar::StatusBarEntry>,
     /// Placement and root view (overlays).
     overlay: Option<Box<overlay::OverlayState>>,
@@ -2438,6 +2440,21 @@ pub struct Core<M: TextEngine> {
     sticky_nodes: Vec<Key>,
     /// The scroll views their ranges were last sent to.
     sticky_scrollers: Vec<Key>,
+    /// How many scroll views hold views or rows in place
+    /// ([`parent_viewport::holds_any`]): while none does and no view is styled
+    /// sticky, overlays do not look for what holds their anchors.
+    pinning_scrolls: usize,
+    /// Moves on when the views around an overlay's anchor, or which of them
+    /// may stick, may be others than before
+    /// ([`Core::anchor_path_changed`]), or one of them got or lost its sticky
+    /// range ([`Core::holds_others`]). A
+    /// view put in the tree does not move it, as what is around an anchor
+    /// already there stays the same, nor does a range that only moves: it is
+    /// read as an overlay is placed.
+    anchor_paths_epoch: u64,
+    /// The anchors looked up in this epoch and the views around them
+    /// ([`Core::anchor_path`]).
+    anchor_paths: std::cell::RefCell<measure::AnchorPaths>,
     /// What makes the views' bars when the app draws them with the
     /// built-in one ([`Core::set_builtin_scrollbars`]).
     builtin_scrollbars: Option<(crate::element::ScrollbarSource, crate::element::AnyValue)>,

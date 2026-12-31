@@ -8729,8 +8729,8 @@ impl<M: TextEngine> Core<M> {
     /// mounted [`crate::KeyCapture`] rule (`captureKeys`). The platform
     /// decides before native defaults from the stroke its own shortcut
     /// vocabulary names, never from [`crate::KeyEvent`]'s `key` or `code`;
-    /// `None` (a key no shortcut names) is captured only by
-    /// [`crate::KeyCapture::All`]. A focused native text input keeps the
+    /// `None` (a key no shortcut names) is captured only by a rule
+    /// for every key ([`crate::KeyCapture::All`]). A focused native text input keeps the
     /// keys that edit it: nothing captures them.
     #[doc(hidden)]
     pub fn key_captured(&self, id: NodeId, keystroke: Option<&crate::keymap::Keystroke>) -> bool {

@@ -1667,6 +1667,84 @@ fn a_slot_passed_on_gives_its_props_to_the_apps_element() {
     assert!(is_trigger(&c, 6));
 }
 
+/// A pressable with a label of its own.
+#[component]
+fn PlainButton() -> impl IntoElement {
+    view()
+        .label("Open")
+        .on_press(|| HEARD.with(|h| h.set(h.get() + 10)))
+}
+
+/// A component whose view's root is another one's, as a styled button's.
+#[component]
+fn StyledButton() -> impl IntoElement {
+    plain_button()
+}
+
+/// The app's element may be a component whose view's root is another
+/// component, made after the slot was placed: every part it takes moves to
+/// the id that one makes the node under.
+#[test]
+fn a_slot_passed_on_gives_its_props_to_a_component_built_on_another() {
+    let mut registry = Registry::new();
+    registry.register::<PassedOnHeard>();
+    registry.register::<StyledButton>();
+    let mut c = core();
+    c.set_components(registry);
+    HEARD.with(|h| h.set(0));
+    let component = |id, name: &str| Op::SetProp {
+        id,
+        prop: Prop::Component(name.into()),
+    };
+    let insert = |parent, child| Op::Insert {
+        parent,
+        child,
+        before: None,
+    };
+    apply(
+        &mut c,
+        vec![
+            app_view(2),
+            component(2, std::any::type_name::<PassedOnHeard>()),
+            insert(ROOT_ID, 2),
+            app_view(4),
+            Op::SetProp {
+                id: 4,
+                prop: Prop::ComponentSlot("trigger".into()),
+            },
+            app_view(6),
+            component(6, std::any::type_name::<StyledButton>()),
+            insert(4, 6),
+            insert(2, 4),
+        ],
+    );
+    c.commit().unwrap();
+    assert!(is_trigger(&c, 6));
+    let trigger = props_of(&c, 6).accessibility;
+    assert_eq!(trigger.label.as_deref(), Some("Open"));
+    assert_eq!(trigger.description.as_deref(), Some("passed on"));
+
+    let node = c.nodes[c.key(6).unwrap() as usize].id;
+    c.component_event(node, EventKind::Press, &EventPayload::None);
+    c.commit();
+    assert_eq!(props_of(&c, 6).accessibility.state.expanded, Some(true));
+    assert_eq!(HEARD.with(Cell::get), 11);
+
+    // The parts go: its own is left.
+    let placed = PLACED.with(Cell::get).expect("placed");
+    {
+        let _entered = c.components.runtime.enter();
+        placed.set(false);
+    }
+    c.commit();
+    assert!(!is_trigger(&c, 6));
+    let own = props_of(&c, 6).accessibility;
+    assert_eq!(own.label.as_deref(), Some("Open"));
+    assert_eq!(own.description, None);
+    c.component_event(node, EventKind::Press, &EventPayload::None);
+    assert_eq!(HEARD.with(Cell::get), 21);
+}
+
 /// The component passing a slot on may listen to it and describe it
 /// itself: the app's element takes both parts, the one's it is passed on
 /// to over the other's, and both hear its events.
