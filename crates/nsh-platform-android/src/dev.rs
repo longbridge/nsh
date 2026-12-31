@@ -10,7 +10,7 @@ use nsh_dev::{
     DevClient, DevEvent, HostInfo,
     protocol::{BundleFormat, HostPlatform},
 };
-use nsh_engine::{BYTECODE_VERSION, Bundle, Limits, Policy};
+use nsh_engine::{BYTECODE_VERSION, Bundle, COMPILED_VERSIONS, Limits, Policy};
 
 use crate::host::Host;
 
@@ -56,6 +56,7 @@ impl DevSession {
         let mut host_info = HostInfo::new(HostPlatform::Android);
         host_info.device = device_name();
         host_info.bytecode_version = BYTECODE_VERSION.to_owned();
+        host_info.compiled_versions = COMPILED_VERSIONS.iter().map(ToString::to_string).collect();
         host_info.ui_sets = crate::ui_sets()
             .iter()
             .flat_map(nsh_core::element::Registry::sets)

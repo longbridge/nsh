@@ -418,6 +418,7 @@ cargo run                                      # the gallery in an AppKit (macOS
 cargo run -- examples/counter                  # another app: its directory (App.tsx is the entry) or entry module
 cargo run -- --target ios                      # in an iOS simulator
 cargo run -- --target android                  # on an Android device or emulator
+cargo run -- --nshs                            # on nshs in place of QuickJS
 ```
 
 `--target catalyst` runs the iOS backend in a Mac Catalyst window. Use it only for work on Catalyst itself (its

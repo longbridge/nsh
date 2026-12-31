@@ -77,7 +77,8 @@ enum Task {
         /// Only classes.dex: no libnsh.so (an app builds its own).
         #[arg(long)]
         dex_only: bool,
-        /// With nshs in place of QuickJS (`nsh package --nshs`).
+        /// With nshs in place of QuickJS (`nsh package --nshs`); the
+        /// development runtime has both.
         #[arg(long)]
         nshs: bool,
     },

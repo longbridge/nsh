@@ -191,7 +191,7 @@ pub(crate) fn root() -> PathBuf {
 /// Builds `libnsh.so` for `abis` (unless `dex_only`, for an app that
 /// builds its own library) and `classes.dex` into
 /// `target/android/<profile>[-dev][-nshs]` (`nshs`: with nshs in place of
-/// QuickJS), returning that directory. With `runtime`, `libnsh.so` is that crate's library, and the directory is in
+/// QuickJS; the development runtime has both), returning that directory. With `runtime`, `libnsh.so` is that crate's library, and the directory is in
 /// its target directory: `nsh/android/<profile>[-dev]`.
 ///
 /// Release libraries go into `lib/<abi>` without their symbol tables and
@@ -216,6 +216,7 @@ pub(crate) fn build(
     } else {
         profile.to_owned()
     };
+    let nshs = nshs && !dev;
     if nshs {
         variant.push_str("-nshs");
     }
@@ -560,9 +561,8 @@ fn cargo_lib(
         cmd.arg("--release");
     }
     match (nshs, dev) {
-        (true, true) => cmd.args(["--no-default-features", "--features", "nshs,dev"]),
+        (_, true) => cmd.args(["--features", "nshs,dev"]),
         (true, false) => cmd.args(["--no-default-features", "--features", "nshs,parts"]),
-        (false, true) => cmd.args(["--features", "dev"]),
         (false, false) => &mut cmd,
     };
     term::cargo(&mut cmd, &format!("libnsh.so for {abi}"))?;

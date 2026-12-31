@@ -13,11 +13,10 @@ repository.workspace = true
 workspace = true
 
 [features]
-default = ["js"]
+default = ["js", "nshs"]
 # Apps' JS bundles on QuickJS.
 js = ["nsh-platform-ios/dev", "nsh-platform-ios/js", "nsh-platform-ios/zlib", "nsh-platform-ios/crypto", "nsh-engine/js"]
-# Apps compiled by nshs in place of QuickJS, from the dev server: built with
-# `--no-default-features --features nshs` (`nsh run --nshs`).
+# Apps compiled by nshs, beside QuickJS's (`--nshs`).
 nshs = ["nsh-platform-ios/nshs", "nsh-platform-ios/dev"]
 
 [dependencies]

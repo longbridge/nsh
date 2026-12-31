@@ -425,8 +425,7 @@ enum Command {
             value_parser = clap::builder::BoolishValueParser::new()
         )]
         auto_reload: bool,
-        /// Run the app on nshs, as `nsh run --nshs`. With --server-only the
-        /// hosts started elsewhere are ones built for it.
+        /// Run the app on nshs, as `nsh run --nshs`.
         #[arg(long)]
         nshs: bool,
     },
@@ -548,8 +547,7 @@ enum Command {
         )]
         auto_reload: bool,
         /// Run the app on nshs (an experiment: compiled from its TypeScript
-        /// sources, in a host built for it from this checkout) in place of
-        /// QuickJS (its JS bundle, from the dev server). With `--target web`
+        /// sources) in place of QuickJS (its JS bundle). With `--target web`
         /// nshs checks the sources, and the browser runs their JS.
         #[arg(long)]
         nshs: bool,

@@ -12,11 +12,10 @@ repository.workspace = true
 workspace = true
 
 [features]
-default = ["js"]
+default = ["js", "nshs"]
 # Apps' JS bundles on QuickJS.
 js = ["nsh-platform-gpui/js", "nsh-platform-gpui/zlib", "nsh-platform-gpui/crypto", "nsh-engine/js"]
-# Apps compiled by nshs in place of QuickJS: built with
-# `--no-default-features --features nshs` (`--nshs`).
+# Apps compiled by nshs, beside QuickJS's (`--nshs`).
 nshs = ["nsh-platform-gpui/nshs"]
 # Compile GPUI's Metal shaders at run time: builds on macOS without a Metal Toolchain.
 runtime-shaders = ["nsh-platform-gpui/runtime-shaders"]

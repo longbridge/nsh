@@ -39,7 +39,7 @@ use nsh_dev::{
     protocol::{BundleFormat, HostPlatform},
 };
 use nsh_engine::{
-    App, AppError, AppErrorKind, BYTECODE_VERSION, Bundle, HotUpdate, Limits, Policy,
+    App, AppError, AppErrorKind, BYTECODE_VERSION, Bundle, COMPILED_VERSIONS, HotUpdate, Limits, Policy,
 };
 
 use crate::{app::AppView, image::AssetBase, input::KeyEvent};
@@ -328,6 +328,7 @@ pub(crate) fn start(this: &AppView, url: String, held: bool, cx: &mut Context<Ap
     let mut host = HostInfo::new(HostPlatform::Gpui);
     host.device = device_name(host_name().as_deref());
     host.bytecode_version = BYTECODE_VERSION.to_owned();
+    host.compiled_versions = COMPILED_VERSIONS.iter().map(ToString::to_string).collect();
     host.ui_sets = crate::app::ui_sets()
         .iter()
         .flat_map(nsh_core::element::Registry::sets)

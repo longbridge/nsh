@@ -195,7 +195,7 @@ CARGO_TARGET_WASM32_WASIP1_RUNNER="node $PWD/.github/ci/wasi-test.mjs" cargo tes
 
 ## nshs
 
-`nsh run | build | package --nshs --target web` (the CLI's feature `nshs`) type-checks the app with nshs before
+`nsh run | build | package --nshs --target web` type-checks the app with nshs before
 bundling it; the browser's engine still runs it, so there is no other runtime and no other `Player`. An app may then use
 what nshs's language adds to TypeScript (`{ [K in keyof point as …]: … }` as a value, `new Promise<T>()` with
 `fulfill` / `fail`, `reflect`): `nsh_nshs::check` gives back the modules that do as TypeScript with the same lines, and

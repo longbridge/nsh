@@ -670,10 +670,6 @@ impl RustApp {
 
     /// The app's headless runner (`nsh test`), built for this machine.
     pub(crate) fn test_runner(&self) -> anyhow::Result<PathBuf> {
-        let features: &[&str] = match crate::nshs::runs_tests() {
-            true => &["--features", "nshs"],
-            false => &[],
-        };
         let what = format!("the headless runner of {}", self.packages());
         let (release, what) = self.development_build(release_hosts(), what);
         self.build(
@@ -681,7 +677,7 @@ impl RustApp {
             &self.bin("test"),
             None,
             release,
-            features,
+            &[],
             &what,
         )
     }

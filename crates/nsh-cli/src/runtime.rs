@@ -257,7 +257,8 @@ pub(crate) fn test_android(abis: &[String]) -> anyhow::Result<PathBuf> {
 /// else only `abis` (none named: xtask's defaults, every ABI).
 fn android_xtask_args(release: bool, dev: bool, abis: &[String], dex_only: bool) -> Vec<&str> {
     let mut args = vec!["android"];
-    if crate::nshs::packages_apps() {
+    // (The development runtime runs apps on either VM.)
+    if crate::nshs::packages_apps() && !dev {
         args.push("--nshs");
     }
     if release {
@@ -288,7 +289,7 @@ fn prebuilt_android(dev: bool, abis: &[String], dex_only: bool) -> anyhow::Resul
     let bin = exe.parent().context("cli has no parent directory")?;
     let dist = bin.join("../runtime/android").join(variant);
     // (No distribution has a library of nshs: [`locate`].)
-    let nshs = crate::nshs::packages_apps() && !dex_only;
+    let nshs = crate::nshs::packages_apps() && !dev && !dex_only;
     if nshs && cli_build().is_none() {
         bail!("--nshs packages with a runner built from an nsh checkout (or NSH_RUNTIME)");
     }
@@ -325,7 +326,7 @@ fn prebuilt_android(dev: bool, abis: &[String], dex_only: bool) -> anyhow::Resul
     } else {
         profile.into_owned()
     };
-    if crate::nshs::packages_apps() {
+    if crate::nshs::packages_apps() && !dev {
         name.push_str("-nshs");
     }
     let built = bin
@@ -696,11 +697,11 @@ pub(crate) fn locate(
     }
     let exe = cli_exe()?;
     let bin = exe.parent().context("cli has no parent directory")?;
-    // No distribution ships a runner or host of nshs apps: a checkout
-    // builds it.
-    let nshs = crate::nshs::packages_apps();
+    // A development host runs apps on either VM; a release runner has the
+    // app's only, and no distribution ships nshs's: a checkout builds it.
+    let nshs = runner && crate::nshs::packages_apps();
     if nshs && cli_build().is_none() {
-        bail!("--nshs runs apps in a host or runner built from an nsh checkout (or NSH_RUNTIME)");
+        bail!("--nshs packages with a runner built from an nsh checkout (or NSH_RUNTIME)");
     }
     // Distribution: bin/nsh + runtime/.
     let dist = bin.join("../runtime").join(platform.dir()).join(&file_name);
@@ -727,11 +728,8 @@ pub(crate) fn locate(
         let web_views = !matches!(platform, Platform::Linux) || runner || linux_web_views();
         if nshs {
             args.extend(["--no-default-features", "--features", "nshs"]);
-            if matches!(platform, Platform::Linux) && !runner && web_views {
-                args.extend(["--features", "webview"]);
-            }
         } else if !web_views {
-            args.extend(["--no-default-features", "--features", "js"]);
+            args.extend(["--no-default-features", "--features", "js,nshs"]);
         }
         // GPUI has its own workspace. Run there so Cargo reads its config,
         // and ask Cargo where it builds rather than imposing the CLI's target.

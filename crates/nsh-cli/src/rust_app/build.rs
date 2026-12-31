@@ -121,7 +121,6 @@ impl RustApp {
     ) -> Option<(IosBinary, PathBuf)> {
         [
             (IosBinary::Host, "ios-host"),
-            (IosBinary::Host, "ios-host-nshs"),
             (IosBinary::App, "ios-app"),
             (IosBinary::RustApp, "rust-ios"),
         ]
@@ -520,13 +519,10 @@ impl RustApp {
         triple: Option<&str>,
     ) -> anyhow::Result<PathBuf> {
         let name = match (platform, runner) {
-            (Platform::Linux, false) if crate::nshs::packages_apps() => "linux-host-nshs",
             (Platform::Linux, false) => "linux-host",
             (Platform::Linux, true) => "linux-app",
-            (Platform::MacOs, false) if crate::nshs::packages_apps() => "macos-host-nshs",
             (Platform::MacOs, false) => "macos-host",
             (Platform::MacOs, true) => "macos-app",
-            (Platform::Windows, false) if crate::nshs::packages_apps() => "windows-host-nshs",
             (Platform::Windows, false) => "windows-host",
             (Platform::Windows, true) => "windows-app",
             (Platform::Tui, false) => "tui-host",
@@ -535,7 +531,6 @@ impl RustApp {
             }
             (Platform::Gpui, false) => "gpui-host",
             (Platform::Gpui, true) => unreachable!("GPUI apps are embedded, never packaged"),
-            (_, false) if crate::nshs::packages_apps() => "ios-host-nshs",
             (_, false) => "ios-host",
             (_, true) => "ios-app",
         };
@@ -787,9 +782,7 @@ impl RustApp {
                 Vec::new()
             };
             let trimmed: Vec<&str> = trimmed.iter().map(String::as_str).collect();
-            let features: &[&str] = if dev && !rust && crate::nshs::packages_apps() {
-                &["--no-default-features", "--features", "nshs,dev"]
-            } else if dev && !rust {
+            let features: &[&str] = if dev && !rust {
                 &["--features", "dev"]
             } else {
                 &trimmed
@@ -2610,10 +2603,9 @@ pub(super) fn web_runtime_file(kind: crate::runtime::WebKind, rust: bool) -> &'s
 pub(super) const DEV_OPTIMIZED_CRATES: &[&str] =
     &["quickjs-jit-sys", "taffy", "objc2", "objc2-encode"];
 
-/// The same where the workspace has hosts on nshs
-/// ([`Nsh::has_nshs_hosts`]): they compile the app from its TypeScript when
-/// it starts, which takes minutes with an unoptimized compiler. nsh's own
-/// `Cargo.toml` optimizes the same ones (a test checks).
+/// The same where the hosts have nshs ([`Nsh::has_nshs`]): it compiles an
+/// app from its TypeScript, which takes minutes with an unoptimized compiler.
+/// nsh's own `Cargo.toml` optimizes the same ones (a test checks).
 pub(super) const NSHS_OPTIMIZED_CRATES: &[&str] = &[
     "nshs",
     "cranelift-codegen",

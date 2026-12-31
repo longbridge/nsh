@@ -38,9 +38,8 @@
 //!   is kept under the id its bundle carries, in the system's data
 //!   directory.
 //!
-//! - `nsh-macos-host --nshs <App.tsx>` (built with feature `nshs` and
-//!   without `js`) compiles the app from its TypeScript sources with nshs
-//!   and runs it, `nsh.json` beside the entry giving its window, id and
+//! - `nsh-macos-host --nshs <App.tsx>` compiles the app from its
+//!   TypeScript sources with nshs and runs it, `nsh.json` beside the entry giving its window, id and
 //!   capabilities, the assets read where they are.
 //!
 //! Without arguments it connects to the dev server on this machine.

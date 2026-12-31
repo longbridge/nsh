@@ -950,6 +950,7 @@ async fn serve_client(mut socket: WebSocket, shared: Arc<Shared>) -> Result<(), 
     let ClientMessage::Hello {
         protocol,
         bytecode_version,
+        compiled_versions,
         device,
         platform,
         ui_sets,
@@ -966,7 +967,9 @@ async fn serve_client(mut socket: WebSocket, shared: Arc<Shared>) -> Result<(), 
             format!("{device}: protocol {protocol}, server speaks {PROTOCOL_VERSION}").into(),
         );
     }
-    let format = if bytecode_version == shared.bytecode_version {
+    let format = if bytecode_version == shared.bytecode_version
+        || compiled_versions.contains(&shared.bytecode_version)
+    {
         BundleFormat::Bytecode
     } else if bytecode_version.is_empty() {
         BundleFormat::Source

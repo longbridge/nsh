@@ -36,7 +36,7 @@ use nsh_dev::{
     DevClient, DevEvent, HostInfo,
     protocol::{BundleFormat, HostPlatform},
 };
-use nsh_engine::{App, BYTECODE_VERSION, Bundle, HotUpdate, Limits, Policy};
+use nsh_engine::{App, BYTECODE_VERSION, Bundle, COMPILED_VERSIONS, HotUpdate, Limits, Policy};
 use objc2::{
     DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained,
     runtime::AnyObject, sel,
@@ -152,6 +152,7 @@ pub(crate) fn start(view: &Rc<AppView>, url: String) {
     let mut host = HostInfo::new(HostPlatform::MacOs);
     host.device = device_name();
     host.bytecode_version = BYTECODE_VERSION.to_owned();
+    host.compiled_versions = COMPILED_VERSIONS.iter().map(ToString::to_string).collect();
     host.ui_sets = crate::app::ui_sets()
         .iter()
         .flat_map(nsh_core::element::Registry::sets)

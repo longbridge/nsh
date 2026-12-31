@@ -16,7 +16,7 @@ use nsh_dev::{
     DevClient, DevEvent, HostInfo,
     protocol::{BundleFormat, HostPlatform},
 };
-use nsh_engine::{App, BYTECODE_VERSION, Bundle, Limits, Policy};
+use nsh_engine::{App, BYTECODE_VERSION, Bundle, COMPILED_VERSIONS, Limits, Policy};
 use objc2::{
     DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained, sel,
 };
@@ -86,6 +86,7 @@ impl DevSession {
         });
         host.device = device_name(mtm);
         host.bytecode_version = BYTECODE_VERSION.to_owned();
+        host.compiled_versions = COMPILED_VERSIONS.iter().map(ToString::to_string).collect();
         host.ui_sets = crate::ui_sets()
             .iter()
             .flat_map(nsh_core::element::Registry::sets)

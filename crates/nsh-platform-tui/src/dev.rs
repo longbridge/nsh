@@ -13,7 +13,7 @@ use nsh_dev::{
     DevClient, DevEvent, HostInfo,
     protocol::{BundleFormat, HostPlatform},
 };
-use nsh_engine::{App, BYTECODE_VERSION, Bundle, HotUpdate, Limits, Policy};
+use nsh_engine::{App, BYTECODE_VERSION, Bundle, COMPILED_VERSIONS, HotUpdate, Limits, Policy};
 use ratatui_core::{
     buffer::Buffer,
     layout::{Constraint, Layout, Rect},
@@ -86,6 +86,7 @@ impl DevSession {
         let mut host = HostInfo::new(HostPlatform::Tui);
         host.device = format!("Terminal ({})", std::env::consts::OS);
         host.bytecode_version = BYTECODE_VERSION.to_owned();
+        host.compiled_versions = COMPILED_VERSIONS.iter().map(ToString::to_string).collect();
         host.ui_sets = options
             .ui_sets
             .iter()

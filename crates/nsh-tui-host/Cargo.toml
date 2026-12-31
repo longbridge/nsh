@@ -13,11 +13,10 @@ repository.workspace = true
 workspace = true
 
 [features]
-default = ["js"]
+default = ["js", "nshs"]
 # Apps' JS bundles on QuickJS.
 js = ["nsh-platform-tui/js"]
-# Apps compiled by nshs in place of QuickJS: built with
-# `--no-default-features --features nshs` (`--nshs`).
+# Apps compiled by nshs, beside QuickJS's (`--nshs`).
 nshs = ["nsh-platform-tui/nshs"]
 
 [dependencies]

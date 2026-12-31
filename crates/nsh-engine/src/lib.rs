@@ -136,6 +136,15 @@ pub use nsh_js::{CoverageSink, CoverageSnapshot};
 /// nshs's ([`Bundle::compiled`]).
 #[cfg(all(feature = "nshs", not(feature = "js-core")))]
 pub use nsh_nshs::PACKAGE_VERSION as BYTECODE_VERSION;
+/// The versions of the compiled apps this runtime runs ([`Bundle::compiled`]),
+/// one per VM it has.
+#[cfg(any(feature = "js-core", feature = "nshs"))]
+pub const COMPILED_VERSIONS: &[&str] = &[
+    #[cfg(feature = "js-core")]
+    nsh_js::BYTECODE_VERSION,
+    #[cfg(feature = "nshs")]
+    nsh_nshs::PACKAGE_VERSION,
+];
 /// Signed packages, release-key certificates, revocations and trust stores.
 #[cfg(feature = "packages")]
 pub use nsh_package as package;

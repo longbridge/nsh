@@ -3364,7 +3364,7 @@ fn a_tsx_app_has_no_rust_runners() {
         "{test}"
     );
     let cargo = std::fs::read_to_string(app.workspace.join("test/Cargo.toml")).unwrap();
-    assert!(cargo.contains("features = [\"js\"]"), "{cargo}");
+    assert!(cargo.contains("features = [\"js\", \"nshs\"]"), "{cargo}");
     assert!(
         cargo.lines().any(|line| line.starts_with("nsh-base = ")
             && line.contains("features = [\"emoji-picker\"]")),
@@ -3729,11 +3729,9 @@ fn generated_hosts_optimize_interaction_dependencies_in_debug() {
                 "{file} must keep {package} fast in debug builds"
             );
         }
-        // nshs where a host runs apps on it: here, not GPUI's.
-        let wanted = file == "Cargo.toml";
         for package in super::NSHS_OPTIMIZED_CRATES {
             let table = format!("[profile.dev.package.{package}]\nopt-level = 3");
-            assert_eq!(manifest.contains(&table), wanted, "{file}: {package}");
+            assert!(manifest.contains(&table), "{file}: {package}");
         }
     }
     let _ = std::fs::remove_dir_all(&dir);
@@ -6107,14 +6105,7 @@ fn desktop_dev_hosts_support_nsh_describe_in_one_binary() {
     write_crate(&native, "app-native", "", "");
     let app = app(&dir, &[("app-native", native)], None);
     app.write_workspace().unwrap();
-    assert!(app.nsh.has_nshs_hosts());
-    // (`nsh run --nshs` describes the app with its own hosts.)
-    for host in [
-        "macos-host",
-        "windows-host",
-        "macos-host-nshs",
-        "windows-host-nshs",
-    ] {
+    for host in ["macos-host", "windows-host"] {
         let manifest =
             std::fs::read_to_string(app.workspace.join(host).join("Cargo.toml")).unwrap();
         assert!(

@@ -69,18 +69,16 @@ pub(crate) fn test_bundle(
 }
 
 /// Whether this command's hosts and runners run the app as nshs compiled
-/// it ([`package_apps`]).
+/// it ([`package_apps`]). (The hosts have both VMs, a runner its app's.)
 static PACKAGE_APPS: OnceLock<()> = OnceLock::new();
 
-/// Has this command compile apps with nshs, and the runners it packages
-/// them with and the hosts it runs them in (from the dev server) built with
-/// it.
+/// Has this command compile apps with nshs, and build the runners it packages
+/// them with with it.
 pub(crate) fn package_apps() {
     let _ = PACKAGE_APPS.set(());
 }
 
-/// Whether this command's hosts and runners are nshs's
-/// ([`package_apps`]).
+/// Whether this command's apps run on nshs ([`package_apps`]).
 pub(crate) fn packages_apps() -> bool {
     PACKAGE_APPS.get().is_some()
 }

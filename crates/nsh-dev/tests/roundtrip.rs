@@ -1546,6 +1546,32 @@ fn a_server_that_drops_each_session_at_once_is_retried_with_backoff() {
     assert!((1..=8).contains(&sessions), "{sessions} sessions in 3 s");
 }
 
+/// A host with two engines takes the compiled apps of either.
+#[test]
+fn a_host_gets_the_compiled_app_of_any_engine_it_has() {
+    for (published, format) in [
+        ("bc-1", BundleFormat::Bytecode),
+        ("nshs-1", BundleFormat::Bytecode),
+        ("nshs-2", BundleFormat::Source),
+    ] {
+        let server =
+            DevServer::start("127.0.0.1:0".parse().unwrap(), published, None, |_| {}).unwrap();
+        publish(&server, 1, None);
+        let mut info = host("mac", "bc-1");
+        info.compiled_versions = vec!["bc-1".into(), "nshs-1".into()];
+        let (tx, rx) = mpsc::channel();
+        let url = format!("ws://{}{WS_PATH}", server.local_addr());
+        let _client = DevClient::start(url, info, move |e| {
+            let _ = tx.send(e);
+        })
+        .unwrap();
+        assert!(
+            matches!(next_non_status(&rx), DevEvent::Bundle { format: actual, .. } if actual == format),
+            "{published}"
+        );
+    }
+}
+
 #[test]
 fn scheme_claims_survive_source_bytecode_and_rebuilds_including_removal() {
     let server =

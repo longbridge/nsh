@@ -13,7 +13,7 @@ repository.workspace = true
 workspace = true
 
 [features]
-default = ["js"]
+default = ["js", "nshs"]
 # Apps' JS bundles on QuickJS, from the dev server (`--dev-server`) or a file
 # (`--bundle`).
 js = [
@@ -25,10 +25,9 @@ js = [
     "nsh-platform-macos/updater",
     "nsh-engine/js",
 ]
-# Apps compiled from their TypeScript sources by nshs (`--nshs
-# <App.tsx>`, with `--dev-server` reloading on every build) in place of
-# QuickJS: build with `--no-default-features --features nshs` (`nsh run
-# --nshs`). Without the parts only QuickJS has (`zlib`, `crypto`, `websocket`,
+# Apps compiled from their TypeScript sources by nshs, from the dev server
+# (`nsh run --nshs`) or by the host itself (`--nshs <App.tsx>`). Alone, a host
+# without the parts only QuickJS has (`zlib`, `crypto`, `websocket`,
 # `updater`).
 nshs = ["parts", "nsh-platform-macos/nshs"]
 # The development client and the parts of `nsh/base` either VM's host has.
