@@ -36,10 +36,11 @@ pub struct FileCopy(ManuallyDrop<Map>);
 struct Map {
     at: NonNull<c_void>,
     len: usize,
-    /// What a part is mapped from again. On Windows the file goes with its
-    /// last handle, so every mapping holds one.
-    #[cfg(any(windows, target_os = "linux"))]
+    /// What a part is mapped from again.
+    #[cfg(target_os = "linux")]
     file: std::sync::Arc<File>,
+    #[cfg(windows)]
+    file: std::sync::Arc<Section>,
 }
 
 // SAFETY: memory of its own, which only its one user reads and writes.
@@ -182,11 +183,11 @@ impl Map {
 
     #[cfg(windows)]
     fn again(&self, range: Range<usize>) -> Option<Self> {
-        use windows_sys::Win32::System::Memory::{FILE_MAP_READ, PAGE_READONLY};
+        use windows_sys::Win32::System::Memory::FILE_MAP_READ;
         if !self.unwritten(range.clone()) {
             return None;
         }
-        let at = map_at(&self.file, range.clone(), PAGE_READONLY, FILE_MAP_READ).ok()?;
+        let at = self.file.map(range.clone(), FILE_MAP_READ).ok()?;
         Some(Self {
             at,
             len: range.len(),
@@ -203,6 +204,10 @@ impl Map {
 
     /// Whether `range` still has the file's bytes: the first write to a page
     /// makes it an ordinary one.
+    ///
+    /// This also goes through the pages in memory after the range (17 ms for
+    /// 1 GiB). `QueryWorkingSetEx` would not, but calls a written page shared
+    /// again once Windows has combined it with an equal one.
     #[cfg(windows)]
     fn unwritten(&self, range: Range<usize>) -> bool {
         use windows_sys::Win32::System::Memory::{
@@ -231,12 +236,13 @@ impl Map {
 
 #[cfg(windows)]
 fn map(file: File) -> io::Result<Option<FileCopy>> {
-    use windows_sys::Win32::System::Memory::{FILE_MAP_COPY, PAGE_WRITECOPY};
+    use windows_sys::Win32::System::Memory::FILE_MAP_COPY;
     let len = usize::try_from(file.metadata()?.len()).map_err(io::Error::other)?;
     if len == 0 {
         return Ok(None);
     }
-    let at = map_at(&file, 0..len, PAGE_WRITECOPY, FILE_MAP_COPY)?;
+    let file = Section::of(file)?;
+    let at = file.map(0..len, FILE_MAP_COPY)?;
     Ok(Some(FileCopy(ManuallyDrop::new(Map {
         at,
         len,
@@ -244,49 +250,61 @@ fn map(file: File) -> io::Result<Option<FileCopy>> {
     }))))
 }
 
-/// Maps `range` of `file`, from a multiple of [`STEP`].
+/// A file to map from. Made once: making another for each part kept the
+/// caller waiting for the disk now and then, for up to seconds.
 #[cfg(windows)]
-fn map_at(
-    file: &File,
-    range: Range<usize>,
-    protection: u32,
-    access: u32,
-) -> io::Result<NonNull<c_void>> {
-    use std::os::windows::io::AsRawHandle;
+#[derive(Debug)]
+struct Section {
+    handle: std::os::windows::io::OwnedHandle,
+    /// The file goes with its last handle.
+    _file: File,
+}
 
-    use windows_sys::Win32::{
-        Foundation::CloseHandle,
-        System::Memory::{CreateFileMappingW, MapViewOfFile},
-    };
-    // SAFETY: an open file, and no name or attributes.
-    let mapping = unsafe {
-        CreateFileMappingW(
-            file.as_raw_handle(),
-            std::ptr::null(),
-            protection,
-            0,
-            0,
-            std::ptr::null(),
-        )
-    };
-    if mapping.is_null() {
-        return Err(io::Error::last_os_error());
+#[cfg(windows)]
+impl Section {
+    fn of(file: File) -> io::Result<Self> {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+
+        use windows_sys::Win32::System::Memory::{CreateFileMappingW, PAGE_READONLY};
+        // SAFETY: an open file, and no name or attributes.
+        let handle = unsafe {
+            CreateFileMappingW(
+                file.as_raw_handle(),
+                std::ptr::null(),
+                PAGE_READONLY,
+                0,
+                0,
+                std::ptr::null(),
+            )
+        };
+        if handle.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self {
+            // SAFETY: a new handle, no one else's.
+            handle: unsafe { OwnedHandle::from_raw_handle(handle) },
+            _file: file,
+        })
     }
-    let from = range.start as u64;
-    // SAFETY: the mapping from above, bytes the file has.
-    let view = unsafe {
-        MapViewOfFile(
-            mapping,
-            access,
-            (from >> 32) as u32,
-            from as u32,
-            range.len(),
-        )
-    };
-    let at = NonNull::new(view.Value).ok_or_else(io::Error::last_os_error);
-    // SAFETY: the handle from above, once; the view keeps the mapping.
-    unsafe { CloseHandle(mapping) };
-    at
+
+    /// Maps `range`, from a multiple of [`STEP`].
+    fn map(&self, range: Range<usize>, access: u32) -> io::Result<NonNull<c_void>> {
+        use std::os::windows::io::AsRawHandle;
+
+        use windows_sys::Win32::System::Memory::MapViewOfFile;
+        let from = range.start as u64;
+        // SAFETY: an open mapping, bytes the file has.
+        let view = unsafe {
+            MapViewOfFile(
+                self.handle.as_raw_handle(),
+                access,
+                (from >> 32) as u32,
+                from as u32,
+                range.len(),
+            )
+        };
+        NonNull::new(view.Value).ok_or_else(io::Error::last_os_error)
+    }
 }
 
 impl Drop for FileCopy {
@@ -655,6 +673,7 @@ mod tests {
         let copy = map(copy).unwrap().unwrap();
         assert_eq!(bytes(&copy), [7; 4_001]);
         drop(copy);
+        until(|| std::fs::read_dir(&dir).unwrap().count() == 1);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
