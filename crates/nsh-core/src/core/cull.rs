@@ -48,7 +48,14 @@ use taffy::Position;
 use super::{
     Core, FrameGeometry, Key, Kind, NO_KEY, Node, Origin, centers_content, prop_bit, scroll_extent,
 };
-use crate::{geometry::Bounds, mount::MountItem, ops::EventKind, text::TextEngine};
+use crate::{
+    Points,
+    geometry::{Bounds, Size},
+    mount::MountItem,
+    ops::EventKind,
+    text::TextEngine,
+    transform::{TransformKind, TransformOp},
+};
 
 /// How far around its viewport a scroll view mounts its content, in
 /// viewports on each side (as lists' overscan).
@@ -77,6 +84,10 @@ const LEAD_MAX: f32 = 8.0;
 /// The fewest children a parent has for culling to note it as a
 /// [`Column`]: fewer are walked as quickly.
 const COLUMN_MIN: usize = 64;
+
+/// Up to how many children are gone through each time to tell whether any is
+/// culled, instead of one that is being remembered.
+const FEW: usize = 8;
 
 /// A parent's children as culling found them, invalidated locally on
 /// structural or direct-child changes.
@@ -136,6 +147,22 @@ enum Rendered {
     Flow(f32, f32),
     /// All placed absolutely.
     Placed,
+}
+
+/// How far a translation of 1 moves a view of `size` along x and along y;
+/// `None` for an entry that is no translation, or one by a part of a size not
+/// known yet.
+#[inline(always)]
+fn moves_along(kind: TransformKind, size: Size<Points>) -> Option<(f32, f32)> {
+    match kind {
+        TransformKind::TranslateX => Some((1.0, 0.0)),
+        TransformKind::TranslateY => Some((0.0, 1.0)),
+        TransformKind::TranslateXFraction if size.width.0.is_finite() => Some((size.width.0, 0.0)),
+        TransformKind::TranslateYFraction if size.height.0.is_finite() => {
+            Some((0.0, size.height.0))
+        }
+        _ => None,
+    }
 }
 
 impl<M: TextEngine> Core<M> {
@@ -251,37 +278,60 @@ impl<M: TextEngine> Core<M> {
         self.reach_of_moved(node)
     }
 
-    /// [`Core::reach_of`] for a view with a transform.
+    /// [`Core::reach_of`] for a view with a transform: mostly one no
+    /// animation drives, told without asking for its values.
     #[inline(never)]
     fn reach_of_moved(&self, node: &Node) -> Option<(f32, f32)> {
-        use crate::{animation::AnimationProp, transform::TransformKind};
-        let ops = node.view_style.transform.ops();
+        if node.rare.as_ref().is_some_and(|r| !r.animated.is_empty()) {
+            return self.reach_of_animated(node);
+        }
+        Self::reach_of_ops(node, |_, op| Some(op.value.abs()), |_| false)
+    }
+
+    /// [`Core::reach_of`] for a view with a transform and animated styles.
+    #[inline(never)]
+    fn reach_of_animated(&self, node: &Node) -> Option<(f32, f32)> {
+        use crate::animation::AnimationProp;
+        let animated = &node.rare().animated[..];
+        let of = |i: usize| {
+            let by = AnimationProp::Transform(i as u8);
+            animated.iter().find(|(prop, _)| *prop == by)
+        };
+        let far = |i: usize, op: &TransformOp| match of(i) {
+            Some(&(_, value)) => {
+                let (lo, hi) = self.reach.range(value)?;
+                Some(lo.abs().max(hi.abs()))
+            }
+            None => Some(op.value.abs()),
+        };
+        // Mostly one entry.
+        if let [op] = node.view_style.transform.ops()
+            && let Some((x, y)) = moves_along(op.kind, node.frame.size)
+        {
+            let far = far(0, op)?;
+            let (x, y) = (far * x, far * y);
+            return (x.is_finite() && y.is_finite()).then_some((x, y));
+        }
+        Self::reach_of_ops(node, far, |i| of(i).is_some())
+    }
+
+    /// How far the entries of `node`'s transform move it. `far`: how far one
+    /// goes, `None` without a bound; `animated`: whether a value drives it.
+    #[inline(always)]
+    fn reach_of_ops(
+        node: &Node,
+        far: impl Fn(usize, &TransformOp) -> Option<f32>,
+        animated: impl Fn(usize) -> bool,
+    ) -> Option<(f32, f32)> {
         let (mut x, mut y) = (0.0f32, 0.0f32);
-        for (i, op) in ops.iter().enumerate() {
-            let animated = node
-                .rare()
-                .animated
-                .iter()
-                .find(|(prop, _)| *prop == AnimationProp::Transform(i as u8))
-                .map(|&(_, value)| value);
-            let (lo, hi) = match animated {
-                Some(value) => self.reach.range(value)?,
-                None => (op.value, op.value),
-            };
-            let far = lo.abs().max(hi.abs());
-            let size = node.frame.size;
-            match op.kind {
-                TransformKind::TranslateX => x += far,
-                TransformKind::TranslateY => y += far,
-                TransformKind::TranslateXFraction if size.width.0.is_finite() => {
-                    x += far * size.width.0
-                }
-                TransformKind::TranslateYFraction if size.height.0.is_finite() => {
-                    y += far * size.height.0
-                }
-                // An entry that changes nothing (a scale of 1).
-                kind if animated.is_none() && op.value == kind.identity() => {}
-                _ => return None,
+        for (i, op) in node.view_style.transform.ops().iter().enumerate() {
+            if let Some((along_x, along_y)) = moves_along(op.kind, node.frame.size) {
+                let far = far(i, op)?;
+                x += far * along_x;
+                y += far * along_y;
+            } else if op.value != op.kind.identity() || animated(i) {
+                // One that changes nothing (a scale of 1) is let through.
+                return None;
             }
         }
         (x.is_finite() && y.is_finite()).then_some((x, y))
@@ -357,7 +407,8 @@ impl<M: TextEngine> Core<M> {
     ///
     /// A child found to hold the mark is noted (`cull_witness`) and looked at
     /// first the next time: a long page whose ends are made while its middle
-    /// is culled is not gone through on every scroll.
+    /// is culled is not gone through on every scroll. One of up to [`FEW`]
+    /// children is not worth it: the walk goes through it itself.
     #[inline(never)]
     pub(super) fn hold_none(&mut self, parents: &[Key]) {
         for &parent in parents.iter().rev() {
@@ -380,9 +431,39 @@ impl<M: TextEngine> Core<M> {
                 self.cull_witness.insert(parent, child);
             } else {
                 self.cull_witness.remove(&parent);
-                self.nodes[parent as usize].prop_bits &= !prop_bit::HOLDS_CULLED;
+                self.lose_mark(parent);
             }
         }
+    }
+
+    /// `parent` holds no culled views any more: it loses its mark, and so do
+    /// those around it that held some only in there. One with more than
+    /// [`FEW`] children is left to [`Core::hold_none`].
+    fn lose_mark(&mut self, parent: Key) {
+        let mut key = parent;
+        loop {
+            let node = &mut self.nodes[key as usize];
+            node.prop_bits &= !prop_bit::HOLDS_CULLED;
+            key = node.parent;
+            let Some(around) = self.nodes.get(key as usize) else {
+                return;
+            };
+            if around.prop_bits & prop_bit::HOLDS_CULLED == 0
+                || around.children.len() > FEW
+                || self.few_hold(&around.children)
+            {
+                return;
+            }
+        }
+    }
+
+    /// Whether any of `children`, a few, is culled or holds culled views.
+    #[inline]
+    fn few_hold(&self, children: &[Key]) -> bool {
+        children.iter().any(|&child| {
+            let c = &self.nodes[child as usize];
+            c.culled || c.prop_bits & prop_bit::HOLDS_CULLED != 0
+        })
     }
 
     /// Whether `child` is in `parent` and culled, or holds culled views. Either
@@ -684,7 +765,8 @@ impl<M: TextEngine> Core<M> {
         stack.push((scope, 0.0f32, 0.0f32, 0.0f32, 0.0f32, None));
         let mut settle_candidates: rustc_hash::FxHashMap<Key, bool> = Default::default();
         let mut walked_columns: Vec<WalkedColumn> = Vec::new();
-        let mut all_made: Vec<Key> = Vec::new();
+        let mut all_made = std::mem::take(&mut self.cull_all_made);
+        all_made.clear();
         // `ex`, `ey`: how far the transforms between the scroll view and
         // `parent` may move what it holds; each child's rectangle is
         // widened by them and its own (`Core::reach_of`).
@@ -808,14 +890,13 @@ impl<M: TextEngine> Core<M> {
                     if !c.culled {
                         continue;
                     }
-                    // `never_culled`, its reach known: infinite without one.
-                    let always = ox == f32::INFINITY || self.kind_never_culled(child);
                     if let Some(owner) = settle_owner
                         && (c.placeholder
                             || f.origin.x.0.is_nan()
                             || cw <= 0.0
                             || ch <= 0.0
-                            || always)
+                            || ox == f32::INFINITY
+                            || self.kind_never_culled(child))
                     {
                         settle_candidates.insert(owner, false);
                     }
@@ -827,7 +908,8 @@ impl<M: TextEngine> Core<M> {
                         || cw <= 0.0
                         || ch <= 0.0
                         || near
-                        || always;
+                        || ox == f32::INFINITY
+                        || self.kind_never_culled(child);
                     if !shows {
                         leaves_culled = true;
                         continue;
@@ -847,7 +929,8 @@ impl<M: TextEngine> Core<M> {
                         && !f.origin.x.0.is_nan()
                         && cw > 0.0
                         && ch > 0.0
-                        && !always
+                        && ox != f32::INFINITY
+                        && !self.kind_never_culled(child)
                         && !self.pace_overscan()
                     {
                         if let Some(owner) = settle_owner {
@@ -876,15 +959,23 @@ impl<M: TextEngine> Core<M> {
             // Told by what was looked at, or by its ends, mostly: content is
             // made around the viewport.
             if !leaves_culled && node.prop_bits & prop_bit::HOLDS_CULLED != 0 {
-                let ends = [node.children.first(), node.children.last()].map(|c| c.copied());
-                if !(ends.into_iter().flatten()).any(|c| self.nodes[c as usize].culled) {
-                    all_made.push(parent);
+                let children = &self.nodes[parent as usize].children;
+                if children.len() <= FEW {
+                    if !self.few_hold(children) {
+                        self.lose_mark(parent);
+                    }
+                } else {
+                    let ends = [children[0], children[children.len() - 1]];
+                    if !ends.iter().any(|&c| self.nodes[c as usize].culled) {
+                        all_made.push(parent);
+                    }
                 }
             }
         }
         if !all_made.is_empty() {
             self.hold_none(&all_made);
         }
+        self.cull_all_made = all_made;
         for (candidate, ok) in settle_candidates {
             if ok
                 && self

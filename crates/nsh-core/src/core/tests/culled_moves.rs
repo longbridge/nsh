@@ -428,3 +428,225 @@ fn what_was_noted_of_pages_that_are_gone_is_dropped() {
     assert_eq!(c.cull_witness.len(), 1);
     assert!(c.cull_witness.contains_key(&page));
 }
+
+#[test]
+fn a_short_page_loses_its_mark_with_its_last_culled_row() {
+    for rows in [1, 7, 8, 9, 20] {
+        let mut c = core();
+        let mut ops = scroll_view(2, ROOT_ID);
+        ops.extend(child_view(4, 2, 300.0 * rows as f32, &[]));
+        for i in 0..rows {
+            ops.extend(child_view(10 + 2 * i, 4, 300.0, &[]));
+            // Made once, it is never given up.
+            ops.push(Op::Create {
+                id: 5000 + i,
+                tag: Tag::Input,
+            });
+            ops.push(insert(10 + 2 * i, 5000 + i));
+        }
+        apply(&mut c, ops);
+        settle(&mut c);
+        let page = c.key(4).unwrap() as usize;
+        let check = |c: &Core<FakeEngine>, at: u32| {
+            // A row or the field in it.
+            let culled = (0..rows)
+                .filter(|i| !is_made(c, 10 + 2 * i) || !is_made(c, 5000 + i))
+                .count();
+            let marked = c.nodes[page].prop_bits & prop_bit::HOLDS_CULLED != 0;
+            assert_eq!(marked, culled > 0, "{rows} rows, at row {at}");
+            assert!(rows > 8 || c.cull_witness.is_empty());
+            culled
+        };
+        assert_eq!(check(&c, 0) > 0, rows > 1);
+        // The ends first, so that only the middle is culled.
+        for at in std::iter::once(rows - 1).chain(0..rows) {
+            scroll_to(&mut c, 2, 300.0 * at as f32);
+            scroll_to(&mut c, 2, 300.0 * at as f32 + 1.0);
+            check(&c, at);
+        }
+        assert_eq!(check(&c, rows), 0);
+        // Moved out and back it is any made view: nothing is marked again.
+        apply(&mut c, vec![insert(ROOT_ID, 4)]);
+        settle(&mut c);
+        apply(&mut c, vec![insert(2, 4)]);
+        settle(&mut c);
+        assert_eq!(check(&c, rows), 0);
+    }
+}
+
+#[test]
+fn how_far_a_transform_moves_a_view_is_told_alike_for_each_form() {
+    use crate::animation::{AnimationOp, AnimationProp};
+    let by = |i, value| (AnimationProp::Transform(i), value);
+    let faded = (AnimationProp::Opacity, 7);
+    // 7 goes from 0 to 5; nothing is known of 9.
+    type Case<'a> = (&'a str, &'a [(AnimationProp, u32)], Option<(f32, f32)>);
+    let cases: &[Case] = &[
+        ("translateX(-4px)", &[], Some((4.0, 0.0))),
+        ("translateY(4px)", &[], Some((0.0, 4.0))),
+        ("translateX(10%)", &[], Some((8.0, 0.0))),
+        ("translateY(-50%)", &[], Some((0.0, 20.0))),
+        ("scale(1)", &[], Some((0.0, 0.0))),
+        ("scale(1.1)", &[], None),
+        ("translateX(4px) scale(1.1)", &[], None),
+        (
+            "translateX(4px) translateX(-2px) rotate(0deg)",
+            &[],
+            Some((6.0, 0.0)),
+        ),
+        ("translateX(4px)", &[faded], Some((4.0, 0.0))),
+        ("translateX(4px)", &[by(0, 7)], Some((5.0, 0.0))),
+        ("translateY(4px)", &[faded, by(0, 7)], Some((0.0, 5.0))),
+        ("translateX(10%)", &[by(0, 7)], Some((400.0, 0.0))),
+        ("translateY(10%)", &[by(0, 7)], Some((0.0, 200.0))),
+        ("translateX(4px)", &[by(0, 9)], None),
+        ("scale(1)", &[faded], Some((0.0, 0.0))),
+        ("scale(1)", &[by(0, 7)], None),
+        (
+            "translateX(4px) translateY(3px)",
+            &[by(0, 7), by(1, 7)],
+            Some((5.0, 5.0)),
+        ),
+        (
+            "translateX(4px) translateY(3px)",
+            &[by(1, 7)],
+            Some((4.0, 5.0)),
+        ),
+        ("translateX(4px) translateY(3px)", &[by(1, 9)], None),
+        ("translateX(4px) scale(1)", &[by(1, 7)], None),
+        ("translateX(4px) scale(1)", &[by(0, 7)], Some((5.0, 0.0))),
+    ];
+    for (list, animated, expected) in cases {
+        let mut c = core();
+        for op in [
+            AnimationOp::CreateValue {
+                node: 7,
+                value: 0.0,
+            },
+            AnimationOp::Set {
+                node: 7,
+                value: 5.0,
+            },
+        ] {
+            apply(&mut c, vec![Op::Animation(op)]);
+        }
+        let mut style = Box::<Style>::default();
+        let mut patch = StylePatch::default();
+        for (key, value) in [
+            ("width", StyleValue::Number(80.0)),
+            ("height", StyleValue::Number(40.0)),
+            ("transform", StyleValue::Str(list)),
+        ] {
+            patch.set(&mut style, key, value).unwrap();
+        }
+        style.animated.extend(animated.iter().copied());
+        apply(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: 2,
+                    tag: Tag::View,
+                },
+                Op::SetStyle {
+                    id: 2,
+                    style,
+                    patch,
+                },
+                insert(ROOT_ID, 2),
+            ],
+        );
+        c.commit();
+        let reach = c.reach_of(c.key(2).unwrap());
+        assert_eq!(reach, *expected, "{list}, {animated:?}");
+    }
+}
+
+#[test]
+fn a_part_of_a_size_not_known_yet_moves_a_view_no_one_knows_how_far() {
+    for (list, expected) in [
+        ("translateX(0%)", Some((0.0, 0.0))),
+        ("translateX(10%)", None),
+    ] {
+        let mut c = core();
+        let mut ops = child_view(2, ROOT_ID, 40.0, &[("transform", StyleValue::Str(list))]);
+        ops.extend(child_view(3, 2, 10.0, &[]));
+        apply(&mut c, ops);
+        let key = c.key(2).unwrap();
+        assert!(!c.nodes[key as usize].frame.size.width.0.is_finite());
+        assert_eq!(c.reach_of(key), expected, "{list}");
+    }
+}
+
+/// Long and short parents in each other: whatever is culled is marked all the
+/// way up, and once nothing is, no mark is left.
+#[test]
+fn marks_in_nested_parts_go_with_the_last_culled_view_in_them() {
+    for (sections, rows) in [(3, 2), (3, 12), (12, 2), (12, 12)] {
+        let mut c = core();
+        let mut ops = scroll_view(2, ROOT_ID);
+        let row_height = 60.0;
+        let section_height = row_height * rows as f32;
+        let mut views = vec![4];
+        ops.extend(child_view(4, 2, section_height * sections as f32, &[]));
+        for s in 0..sections {
+            // A view with one child around each section.
+            let around = 1000 * (s + 1);
+            ops.extend(child_view(around, 4, section_height, &[]));
+            ops.extend(child_view(around + 1, around, section_height, &[]));
+            views.extend([around, around + 1]);
+            for i in 0..rows {
+                let row = around + 10 + 2 * i;
+                ops.extend(child_view(row, around + 1, row_height, &[]));
+                ops.push(Op::Create {
+                    id: row + 1,
+                    tag: Tag::Input,
+                });
+                ops.push(insert(row, row + 1));
+                views.extend([row, row + 1]);
+            }
+        }
+        apply(&mut c, ops);
+        settle(&mut c);
+        let marked = |c: &Core<FakeEngine>, key: Key| {
+            c.nodes[key as usize].prop_bits & prop_bit::HOLDS_CULLED != 0
+        };
+        let check = |c: &Core<FakeEngine>, y: f32| {
+            let mut culled = 0;
+            for &id in &views {
+                let node = &c.nodes[c.key(id).unwrap() as usize];
+                if node.culled {
+                    culled += 1;
+                    let mut key = node.parent;
+                    while c.nodes[key as usize].created
+                        && c.nodes[key as usize].kind != Kind::Scroll
+                    {
+                        assert!(marked(c, key), "{sections} of {rows}, at {y}: {id}");
+                        key = c.nodes[key as usize].parent;
+                    }
+                }
+            }
+            culled
+        };
+        let end = section_height * sections as f32 - 100.0;
+        assert!(check(&c, 0.0) > 0);
+        // The end first, so that what is culled is in the middle.
+        for y in [end, 0.0] {
+            scroll_to(&mut c, 2, y);
+            check(&c, y);
+        }
+        let mut y = 0.0;
+        while y < end {
+            scroll_to(&mut c, 2, y);
+            check(&c, y);
+            y += 45.0;
+        }
+        scroll_to(&mut c, 2, end);
+        assert_eq!(check(&c, end), 0);
+        for &id in &views {
+            assert!(
+                !marked(&c, c.key(id).unwrap()),
+                "{sections} of {rows}: {id}"
+            );
+        }
+    }
+}
