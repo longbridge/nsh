@@ -605,6 +605,15 @@ test('fading edges follow a resize, a pull and the browser', () => {
   // Taller: the viewport and the image grow with it.
   p.op_f(['f', 0, 0, 0, 300, 400]);
   assert.match(layer.style.maskImage, /#000 1780px, rgba\(0,0,0,0\) 1800px\)$/);
+  // Wider: the image is the same, its size is not.
+  const image = layer.style.maskImage;
+  p.op_f(['f', 0, 0, 0, 600, 400]);
+  p.op_scs(['scs', 0, 600, 1000]);
+  assert.equal(layer.style.maskImage, image);
+  assert.equal(layer.style.maskSize, `2400px ${400 + 2 * 1400}px`);
+  assert.equal(layer.style.maskPosition, `-1200px -1400px`);
+  p.op_f(['f', 0, 0, 0, 300, 400]);
+  p.op_scs(['scs', 0, 300, 1000]);
   // Pulled to refresh: the layer moves down, the mask in it up.
   el._pull = 30;
   p.placeLayer(el);
@@ -1533,6 +1542,50 @@ test('scrollTakes checks whether an inner scroll view can move along a touch dra
   v.scrollTop = 80;
   assert.equal(p.scrollTakes([v], 0, 20), true, 'scrolled vertical view takes downward drag');
   assert.equal(p.scrollTakes([v], 20, 0), false, 'vertical scroll ignores horizontal drag');
+});
+
+test('a test\'s agent hears how far a scroll view can still scroll each way', () => {
+  const p = Object.create(Player.prototype);
+  const box = (left, top, width, height) => ({ left, top, right: left + width, bottom: top + height });
+  // 300 wide at (40, 30), its content `length` long and scrolled by `offset`: the browser's sizes are whole pixels.
+  const view = (offset, { horizontal = false, height = 200, length = 800, ...more } = {}) => ({
+    ...scroll(horizontal), isConnected: true, clientHeight: Math.round(height),
+    [horizontal ? 'scrollWidth' : 'scrollHeight']: Math.round(length), [horizontal ? 'scrollLeft' : 'scrollTop']: offset,
+    getBoundingClientRect: () => box(40, 30, 300, height),
+    _spacer: {
+      getBoundingClientRect: () => (horizontal ? box(40 - offset, 30, length, height) : box(40, 30 - offset, 300, length)),
+    },
+    ...more,
+  });
+  const room = (el, horizontal = !!el._horizontal) => {
+    p.views = new Map([[2, el]]);
+    return p.testPage({ query: 'scroll_room', id: 2, horizontal });
+  };
+  assert.deepEqual(room(view(0)), [0, 600]);
+  assert.deepEqual(room(view(250)), [250, 350]);
+  assert.deepEqual(room(view(600)), [600, 0]);
+  assert.deepEqual(room(view(0, { length: 120 })), [0, 0], 'its content fits');
+  assert.deepEqual(room(view(250), true), [0, 0], 'across its axis');
+  const horizontal = { horizontal: true, length: 1200 };
+  assert.deepEqual(room(view(100, horizontal)), [100, 800]);
+  assert.deepEqual(room(view(100, horizontal), false), [0, 0], 'across its axis');
+  // Left and right of a right-to-left list too, which starts at its right.
+  assert.deepEqual(room(view(900, { ...horizontal, _mirrored: true, _mirrorMax: 900 })), [900, 0]);
+  const _behavior = { enabled: true, minZoom: 1, maxZoom: 1 };
+  assert.deepEqual(room(view(250, { _behavior })), [250, 350]);
+  assert.deepEqual(room(view(250, { _behavior: { ..._behavior, enabled: false } })), [0, 0], 'its scrolling is off');
+  // One that zooms scrolls both ways.
+  const _spacer = { getBoundingClientRect: () => box(40 - 100, 30 - 400, 600, 1600) };
+  const zoomed = view(400, { _behavior: { ..._behavior, maxZoom: 3 }, _spacer });
+  assert.deepEqual([room(zoomed, false), room(zoomed, true)], [[400, 1000], [100, 200]]);
+  // At an end 600.3 down, rounded sizes leave a whole pixel: 1001 - 400 - 600.
+  const [back, on] = room(view(600, { height: 400.2, length: 1000.5 }));
+  assert.equal(back, 600);
+  assert.ok(on >= 0 && on < 1, `${on}`);
+  // Nothing to say of what is no scroll view, or not on the page.
+  assert.equal(room({ ...view(250), _kind: 'view' }), null);
+  assert.equal(room(view(250, { isConnected: false })), null);
+  assert.equal(p.testPage({ query: 'scroll_room', id: 7, horizontal: false }), null);
 });
 
 test('a pager at rest on its second page has the bar of that page on its edge', () => {

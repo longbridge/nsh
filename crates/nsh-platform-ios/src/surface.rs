@@ -373,9 +373,12 @@ define_class!(
                 return;
             };
             // On the next turn: a batch being applied may hold the mounter.
+            let surface = MainThreadBound::new(Weak::from(self), self.mtm());
             DispatchQueue::main().exec_async(move || {
                 let mtm = MainThreadMarker::new().expect("main queue");
+                let surface = surface.get(mtm).load();
                 if let Some(m) = mounter.get(mtm).borrow_mut().as_mut() {
+                    m.suspend(surface.is_some_and(|v| v.in_background()));
                     m.window_changed();
                 }
             });
@@ -977,6 +980,7 @@ impl RootView {
                     crate::native_view::cancel_ime_composition_in(&view);
                 }
                 view.publish_environment();
+                view.follow_background_state();
                 // Nothing of the surface shows until it comes back: its
                 // decoded images no view holds only add to what the
                 // system weighs when it ends background apps. The app's
@@ -1026,6 +1030,41 @@ impl RootView {
     /// The scene of the window the surface is in, if any.
     fn scene(&self) -> Option<Retained<UIWindowScene>> {
         self.window()?.windowScene()
+    }
+
+    /// Whether the surface's scene (the application without one) is in the
+    /// background now, as against a scene not attached yet, whose first
+    /// frames are about to show.
+    fn in_background(&self) -> bool {
+        match self.scene() {
+            Some(scene) => scene.activationState() == UISceneActivationState::Background,
+            None => lifecycle(self.mtm()) == Lifecycle::Background,
+        }
+    }
+
+    /// The surface's display links rest while [`Self::lifecycle`] is the
+    /// background ([`Mounter::suspend`]).
+    fn follow_background_state(&self) {
+        let running = self.ivars().running.borrow();
+        let Some(running) = running.as_ref() else {
+            return;
+        };
+        let mtm = self.mtm();
+        if let Ok(mut mounter) = running.mounter.get(mtm).try_borrow_mut() {
+            if let Some(m) = mounter.as_mut() {
+                m.suspend(self.ivars().lifecycle.get() == Lifecycle::Background);
+            }
+            return;
+        }
+        // The mounter is at work (a run loop inside it delivers the
+        // notification): on a later turn, or the links would rest for good.
+        let view = MainThreadBound::new(Weak::from(self), mtm);
+        DispatchQueue::main().exec_async(move || {
+            let mtm = MainThreadMarker::new().expect("main queue");
+            if let Some(view) = view.get(mtm).load() {
+                view.follow_background_state();
+            }
+        });
     }
 
     /// The state of the surface's scene now, before its notifications say
@@ -1409,7 +1448,7 @@ impl RootView {
             _ => (crate::net::network(), None),
         };
         let mounter: SharedMounter = Arc::new(MainThreadBound::new(RefCell::new(None), mtm));
-        crate::system::observe_shaders(&mounter);
+        crate::system::observe_mounter(&mounter);
         self.ivars().appearance_set.set(false);
         #[allow(unused_mut)]
         let mut config = EngineConfig {
@@ -1529,6 +1568,7 @@ impl RootView {
         if self.ivars().options.fps || nsh_engine::perf::enabled_by_env() {
             installed.measure();
         }
+        installed.suspend(self.in_background());
         *mounter.get(mtm).borrow_mut() = Some(installed);
         *self.ivars().running.borrow_mut() = Some(Running {
             header: ReleaseHeader(header),
@@ -2088,7 +2128,7 @@ fn time_zone() -> nsh_engine::TimeZone {
 
 /// The app's state as UIApplication reports it now, before its
 /// notifications say more.
-fn lifecycle(mtm: MainThreadMarker) -> Lifecycle {
+pub(crate) fn lifecycle(mtm: MainThreadMarker) -> Lifecycle {
     match UIApplication::sharedApplication(mtm).applicationState() {
         UIApplicationState::Active => Lifecycle::Active,
         UIApplicationState::Background => Lifecycle::Background,

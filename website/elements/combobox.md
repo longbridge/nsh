@@ -157,8 +157,8 @@ The trigger is a text input in the combobox's row (its `class` and `style`: the 
 app's `prefix` before it (the chosen items as chips, an icon) and, after it, the clear button, the app's
 `triggerButton` (a chevron) and `suffix`.
 
-- Typing opens the list and filters the items by title and `keywords`, ignoring case. `empty` shows while nothing matches. Down and
-  Up open it too, and a press on the trigger button opens and closes it. So does a press on the input, unless a typed
+- Typing opens the list and filters the items by title and `keywords`, ignoring case and the spaces around what was typed. `empty`
+  shows while nothing matches. Down and Up open it too, and a press on the trigger button opens and closes it. So does a press on the input, unless a typed
   query is showing: that press only places the caret. On touch screens the tap that focuses the input opens it.
 - With one value, the input shows the chosen item's title (`placeholder` while there is none). It is selected when
   the input gets the focus, so what is typed replaces it.
