@@ -190,7 +190,10 @@ final class TestAgent {
             long now = SystemClock.uptimeMillis();
             if (action == MotionEvent.ACTION_DOWN) {
                 downTime = now;
-                touchTarget = target(host);
+                // A selection handle is a window of its own, over the app's: it takes the touches on it.
+                SelectableView area = host.mounter().selectedArea;
+                SelectionHandle handle = area != null ? area.handleAt(x, y) : null;
+                touchTarget = handle != null ? handle : target(host);
             }
             View root = touchTarget != null ? touchTarget : target(host);
             MotionEvent e = MotionEvent.obtain(downTime, now, action, x, y, 0);

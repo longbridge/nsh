@@ -81,7 +81,9 @@ pub(crate) mod watch;
 pub(crate) use element_ref::RefTarget;
 #[doc(hidden)]
 pub use events::scroll_landed;
-pub(crate) use events::{download_target, with_scroll_landed};
+pub(crate) use events::{
+    AppWindow, EventWindow, download_target, for_app, with_event_window, with_scroll_landed,
+};
 
 /// Whether this build carries the text of declarations: the documentation
 /// and TypeScript of the specs, which only make `.nsh/types` (feature
@@ -175,7 +177,7 @@ pub use self::{
         ComponentRef, ElementRef, ElementTarget, ElementTargets, EvaluateOptions, Evaluation,
         FollowTarget, ScrollEdgeTarget,
     },
-    engine_context::{EngineContext, EngineContextGuard, engine_context},
+    engine_context::{EngineContext, EngineContextGuard, engine_context, inline_root},
     env::Environment,
     events::{
         CaretEvent, Composition, FileDragEvent, FileDropEvent, GestureEvent, GpuViewErrorEvent,

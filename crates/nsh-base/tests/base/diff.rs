@@ -33,6 +33,8 @@ enum Frame {
     /// A container of the `height` signal (400), the view filling it.
     #[default]
     Fill,
+    /// Fill the width as the window resizes.
+    Fluid,
     /// A container with no height, the view given none.
     Content,
     /// As `Content`, with `max-h-96` (384) on the view.
@@ -261,7 +263,7 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
         })
         .component_ref(&dv);
     el = match props.frame {
-        Frame::Fill => el.size_full(),
+        Frame::Fill | Frame::Fluid => el.size_full(),
         Frame::Content => el,
         Frame::Capped => el.max_h(px(384.0)),
         Frame::FlexOne => el.flex_1(),
@@ -299,6 +301,7 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
     }
     let container = match props.frame {
         Frame::Fill => container.h(move || Length::from(height.get())),
+        Frame::Fluid => container.w_full().h(px(400.0)),
         Frame::Content | Frame::Capped => container,
         Frame::FlexOne => container.flex_col().h(px(300.0)),
         Frame::Height => container.flex_col().h(px(300.0)),
@@ -1404,6 +1407,8 @@ diff --git a/b.rs b/b.rs
     assert!(first.2 > 20.0 && first.2 % 20.0 == 0.0, "{both:?}");
     assert_eq!((second.2, first.3, second.3), (20.0, 800.0, 800.0));
     assert!(second.1 >= first.1 + first.2, "{both:?}");
+    app.press("id:next").unwrap();
+    see(&mut app, "Hunk Some(0)");
     // File a collapsed: its change has no rows, the other moves up by
     // them.
     app.press("id:toggle-a").unwrap();
@@ -1414,6 +1419,10 @@ diff --git a/b.rs b/b.rs
     assert_eq!(one.len(), 1, "{one:?}");
     assert_eq!(one[0].0, 1);
     assert!(one[0].1 <= second.1 - first.2, "{one:?} after {both:?}");
+    app.press("id:current").unwrap();
+    see(&mut app, "Hunk Some(1) now");
+    app.press("id:next").unwrap();
+    see(&mut app, "Hunk Some(1)");
 }
 
 /// How many times the view reported where its changes are.
@@ -2734,6 +2743,125 @@ fn a_selection_keeps_an_end_that_scrolled_out_of_view() {
         see(&mut app, "row 3 old");
         assert_lines(&copy(&mut app), code, "row 3 old", to);
     }
+}
+
+/// The first and last pieces identify the selection ends. In between the
+/// same words repeat, so the text of a piece cannot say where it belongs.
+#[test]
+fn a_long_line_copies_across_unmounted_wraps_in_both_directions() {
+    let line = format!("FIRST {}LAST", "long text ".repeat(12000));
+    for layout in [DiffLayout::Split, DiffLayout::Unified] {
+        let mut app = start(HarnessProps {
+            layout,
+            soft_wrap: true,
+            ..texts("", &format!("{line}\n"))
+        });
+        let height = wait_rows_height(&mut app, "a long line", |h| h > 3000.);
+        let end = |app: &Headless, marker: &str| {
+            app.screen()
+                .texts()
+                .into_iter()
+                .find(|t| t.contains(marker))
+                .map(|s| format!("text:{s}"))
+        };
+        for (from, to, scroll) in [
+            ("FIRST", "LAST", "id:scroll-far"),
+            ("LAST", "FIRST", "id:scroll-0"),
+        ] {
+            let here = end(&app, from).unwrap();
+            assert!(end(&app, to).is_none());
+            mouse(&mut app, &here);
+            app.press(scroll).unwrap();
+            let there = end(&app, to).unwrap();
+            assert!(end(&app, from).is_none());
+            assert_eq!(rows_height(app.screen()), Some(height));
+            app.hold_keys("shift", true).unwrap();
+            mouse(&mut app, &there);
+            app.hold_keys("shift", false).unwrap();
+            let copied = copy(&mut app);
+            assert!(
+                copied.len() > line.len() - 200,
+                "{layout:?} {from} {}",
+                copied.len()
+            );
+            assert!(line.contains(&copied), "keep spaces at soft breaks");
+        }
+        app.press_key("mod+a").unwrap();
+        assert_eq!(copy(&mut app), line);
+    }
+}
+
+#[test]
+fn a_medium_line_keeps_all_its_wraps_mounted() {
+    for words in [649, 1999] {
+        let line = format!("FIRST {}LAST", "long text ".repeat(words));
+        let mut app = start(HarnessProps {
+            soft_wrap: true,
+            ..texts("short\n", &format!("short\n{line}\n"))
+        });
+        wait_rows_height(&mut app, "wrapped", |h| h > 2600.);
+        let texts = app.screen().texts();
+        assert!(texts.iter().any(|s| s.starts_with("FIRST")));
+        assert!(texts.iter().any(|s| s.ends_with("LAST")));
+    }
+}
+
+#[test]
+fn a_long_line_keeps_all_its_wraps_for_browser_selection() {
+    let line = format!("FIRST {}LAST", "long text ".repeat(12000));
+    let mut app = start_on(
+        HarnessProps {
+            soft_wrap: true,
+            ..texts("", &format!("{line}\n"))
+        },
+        Os::Web,
+        Idiom::Desktop,
+    );
+    wait_rows_height(&mut app, "wrapped", |h| h > 6000.);
+    let shown = app.screen().texts();
+    assert!(shown.iter().any(|s| s.starts_with("FIRST")));
+    assert!(shown.iter().any(|s| s.ends_with("LAST")));
+}
+
+#[test]
+fn a_long_line_rewraps_in_the_middle_and_keeps_its_annotation_below_it() {
+    let line = format!("FIRST {}LAST", "long text ".repeat(12000));
+    let mut app = start(HarnessProps {
+        soft_wrap: true,
+        frame: Frame::Fluid,
+        annotations: vec![annotation("below@80", DiffSide::New, 0)],
+        ..texts("", &format!("{line}\n"))
+    });
+    let height = wait_rows_height(&mut app, "wrapped", |h| h > 6000.);
+    app.wheel("id:diff", point(px(0.), px(height / 2.)))
+        .unwrap();
+    let middle = |s: &Screen| {
+        let texts = s.texts();
+        !texts
+            .iter()
+            .any(|t| t.contains("FIRST") || t.contains("LAST"))
+            && texts.iter().any(|t| t.contains("long text"))
+    };
+    assert!(middle(app.screen()));
+    app.set_viewport(Size::new(px(680.), px(900.))).unwrap();
+    wait_rows_height(&mut app, "rewrapped", |h| h > height + 1000.);
+    assert!(middle(app.screen()));
+    app.press("id:scroll-far").unwrap();
+    see(&mut app, "Note below");
+    let last = app
+        .screen()
+        .texts()
+        .into_iter()
+        .find(|t| t.ends_with("LAST"))
+        .unwrap();
+    assert!(y_of(&app, "Note below").unwrap() > y_of(&app, last.trim()).unwrap());
+    app.press("id:scroll-0").unwrap();
+    assert!(
+        app.screen()
+            .texts()
+            .into_iter()
+            .any(|t| t.starts_with("FIRST"))
+    );
 }
 
 /// Two 3000-line texts: the new side changes every fifth line in one and

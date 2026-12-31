@@ -13,12 +13,17 @@ repository.workspace = true
 workspace = true
 
 [features]
-default = ["js", "shader", "editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "term", "zlib", "crypto", "websocket", "updater", "svg", "net", "sound", "webp"]
+default = ["js", "zlib", "crypto", "parts"]
 # JS apps (bundles, signed packages); without it, the library only runs a
 # Rust app and links no QuickJS.
 js = ["nsh-engine/js-core"]
+# Apps compiled from TypeScript by nshs (`nsh-nshs`, an experiment) in place
+# of QuickJS; turn `js` off with it.
+nshs = ["nsh-engine/nshs"]
+# What an app may use on either VM.
+parts = ["shader", "editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "term", "websocket", "updater", "svg", "net", "sound", "webp"]
 # Development support: dev server client, log forwarding, error overlay.
-dev = ["js", "shader", "editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "term", "zlib", "crypto", "websocket", "updater", "dep:nsh-dev", "dep:nsh-testing", "svg", "net", "sound", "webp"]
+dev = ["parts", "dep:nsh-dev", "dep:nsh-testing"]
 # Web views with WebKitGTK 6.0 (`libwebkitgtk-6.0-4` to run, nothing to
 # build): opened with `dlopen` the first time a page is made
 # (`native/webkit.rs`), so hosts that show no page never load it. Without

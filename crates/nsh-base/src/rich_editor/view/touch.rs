@@ -363,7 +363,7 @@ impl Rv {
     /// The touch selection's range while it is the selection.
     pub(crate) fn touch_range(&self) -> Option<(usize, usize)> {
         let range = self.touch.inner.borrow().range?;
-        let state = self.session.state();
+        let state = self.session.settled_state();
         let s = state.selection();
         (s.from() == range.0 && s.to() == range.1 && s.from() < s.to()).then_some(range)
     }
@@ -396,6 +396,21 @@ impl Rv {
             Menu::Caret(at) => !s.empty() || s.head() != at,
         };
         if stale {
+            self.close_edit_menu();
+        }
+    }
+
+    /// An input method composes over the selection, which stays until the
+    /// commit: its handles are not shown and its menu closes, as when typed
+    /// text replaces it.
+    pub(crate) fn touch_composes(&self) {
+        let menu = {
+            let mut inner = self.touch.inner.borrow_mut();
+            inner.drag = None;
+            inner.sweep = None;
+            inner.menu
+        };
+        if matches!(menu, Menu::Selection(..)) {
             self.close_edit_menu();
         }
     }
@@ -480,7 +495,7 @@ impl Rv {
         if !self.focused.get_untracked() {
             return None;
         }
-        let state = self.session.state();
+        let state = self.session.settled_state();
         let s = state.selection();
         if !s.empty() || s.head() != at {
             return None;
@@ -536,6 +551,7 @@ impl Rv {
         let Some(Hit::Text(pos, side)) = self.hit(at) else {
             return;
         };
+        let pos = self.geo.borrow().read_pos(pos);
         let state = self.session.state();
         let s = state.selection();
         if s.empty() && s.head() == pos {
@@ -759,7 +775,7 @@ impl Rv {
     /// content box, while it is a range and the editor has the focus.
     fn end_caret(&self, edge: Edge) -> Option<Bounds<Points>> {
         let (from, to) = self.touch_range()?;
-        let state = self.session.state();
+        let state = self.session.settled_state();
         let doc = state.doc();
         // An all selection's ends are outside the text: its first and last
         // text positions take the handles.
@@ -785,7 +801,7 @@ impl Rv {
         if !self.focused.get_untracked() {
             return None;
         }
-        let state = self.session.state();
+        let state = self.session.settled_state();
         let s = state.selection();
         if s.as_text().is_none() && !s.is_all() {
             return None;
@@ -1053,7 +1069,8 @@ pub(crate) fn handles(rv: Rv) -> impl IntoElement {
         move || {
             rv.sel_rev.get();
             rv.touch.rev.get();
-            rv.focused.get() && rv.touch_range().is_some()
+            // Composed over, it is about to be replaced.
+            rv.focused.get() && !rv.composing_text.get() && rv.touch_range().is_some()
         }
     };
     when(shown, move || {

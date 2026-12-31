@@ -182,8 +182,9 @@ impl ViewGeometry for GeometryHandle {
 
     fn table_viewport(&self, pos: usize) -> Option<Bounds<Points>> {
         self.with(|local| {
-            let id = local.tree.borrow().id_at(pos)?;
-            local.geo.borrow().table_viewport(id)
+            let geo = local.geo.borrow();
+            let id = local.tree.borrow().id_at(geo.settled_pos(pos))?;
+            geo.table_viewport(id)
         })
     }
 
@@ -191,6 +192,7 @@ impl ViewGeometry for GeometryHandle {
         self.with(|local| {
             let tree = local.tree.borrow();
             let geo = local.geo.borrow();
+            let pos = geo.settled_pos(pos);
             super::controller::node_box(&tree, &geo, &local.state.borrow(), pos)
         })
     }
@@ -201,12 +203,15 @@ impl ViewGeometry for GeometryHandle {
         } else {
             Affinity::Downstream
         };
-        self.with(|local| local.geo.borrow().caret_rect(pos, affinity))
+        self.with(|local| local.geo.borrow().read_caret_rect(pos, affinity))
     }
 
     fn pos_at_coords(&self, point: Point<Points>) -> Option<usize> {
-        self.with(|local| match local.geo.borrow().hit(point)? {
-            Hit::Text(pos, _) | Hit::Node(pos) => Some(pos),
+        self.with(|local| {
+            let geo = local.geo.borrow();
+            match geo.hit(point)? {
+                Hit::Text(pos, _) | Hit::Node(pos) => Some(geo.read_pos(pos)),
+            }
         })
     }
 
@@ -333,6 +338,7 @@ mod tests {
                 start: 1,
                 lines: vec![line("ab ", 0, 0.0), line("cd", 3, 12.0)],
                 map: InlineMap {
+                    composed: None,
                     runs: vec![Run {
                         doc: 0,
                         doc_len: 5,
@@ -340,7 +346,7 @@ mod tests {
                         text_len: 5,
                         side: 0,
                     }],
-                    size: 5,
+                    units: 5,
                     len: 5,
                 },
                 frame: Bounds::new(Point::default(), Size::new(px(100.0), px(24.0))),

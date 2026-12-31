@@ -340,15 +340,33 @@ for a correction that shortens the word it falls inside the old word, and the ch
 before the word's end ("helllo" to "hell|o"). The caret of an announced edit is skipped only until the edit's text, the
 next key or a caret the editor follows (`follow_sink_caret`), so an edit whose text never comes does not keep a later
 move there from being followed.
-While an input method composes, its text shows in the line at the caret with the block's
-typography, and the document waits; the caret is drawn after it, as a native text view draws it after its marked
+What an input method composes is the document's text as anyone reads it, as in ProseMirror (`Rv::compose`, #8498), so a
+read has what the user sees and a clear takes it with the rest. A key of a composition is not a transaction, though: an
+edit would cost more than drawing the text. The session holds it beside its state (`EditorSession::compose`), and the
+view draws it over the document (`Rv::compose_over`: `ComposedOver`, in its block's `InlineMap`, maps the positions).
+`EditorSession::state()` gives the state with it, made when something reads it; the view's own drawing reads
+`settled_state()`, without it. The state takes it for good, as one transaction, when the composition ends or something
+else dispatches (`settle`). The transaction has the composition's id (`composition` meta, which the history groups with
+the commit). No one hears of a key, except that an empty document is not empty any more, or is again
+(`tell_composed`), which a Send button needs. A composition over a selection is drawn at
+the selection's head, and the selection stays until the commit, so a cancel leaves it; a selected block or a gap cursor
+has no place to draw it (`ComposedPlace::at`). A transaction started from the state as read takes the text in, also one
+without steps: a meta can hold positions in the document it was read from. The composition keeps the state it replaced
+the selection of (`Composition::replaced`), and with all of its text gone puts that content back (`restore`): text, an
+inline node or a whole document, not a selected block or table cells. A transaction
+started before the text composed was read applies beside it (`EditorState::read_over`): an app that commits a word a
+turn later (`dispatchTransaction`) finds the next one being composed. The composed text is underlined, the caret is drawn after it, as a native text view draws it after its marked
 text (on its line, also where the text after it wraps to the next), while the sink (where the candidates open) stays
-at its start. The commit is one transaction tagged with the composition's id (`composition`
-meta, which the history groups). `RichEditorEvent::CompositionChange(bool)` (Rust
+at its start. Platforms report it in three ways: in the input's text (UIKit, Android, a browser), with its place there
+but not always the text (AppKit's `start`), or apart from the text, which changes only with a commit (GTK, RichEdit,
+GPUI); `Composition::text` makes the sink's text with it for the last two. The third kind says where in its text a
+composition starts (`at`, which does not reach JS): the platform may compose in a text the sink held before
+(`Sink::emptied`), when the app was busy as the caret moved. The plugins' `handle_text_input` (input rules)
+hears of it once it ends, before it goes in, as of typed text; when a change of the app's had taken some of it in,
+after that (`composed_rules`), and text a plugin takes comes out again. An app's change of the text around the caret, or of the caret, ends it (`composition_moved`). `RichEditorEvent::CompositionChange(bool)` (Rust
 `.on_composition_change`, JS `onCompositionChange({ composing })`) reports each view's start/end transitions,
-including cancellation, after its session flag, held input and composition signal are updated. Updates within an
-active composition keep the same state and emit no further transition. Starting and canceling composition leave
-the document and transaction revision unchanged; a text commit remains a normal transaction. Observers can retain
+including cancellation, after its session flag and the document are updated. Updates within an
+active composition keep the same state and emit no further transition. Observers can retain
 the view while composing and release it on the end notification. While the editor cannot be edited (`editable` false,
 the session's `editable` / `setEditable(false)`, or a plugin's `editable`), the sink still takes text and the document keeps it out: each sink change that inserts
 text reports `RichEditorEvent::ReadonlyInput` (Rust
@@ -834,7 +852,8 @@ view reads: `cellMinWidth`, `resizable`, `lastColumnResizable`, `fullWidth`), `t
 - Formats: Markdown reads GFM pipe tables (the first row as header cells, short rows filled) and HTML blocks
   starting with `<table` (through `DomParser`); it writes a pipe table when the table has a header row of header
   cells only, no merged cells and one paragraph of text per cell, and the table's HTML on one line otherwise, which
-  reads back as it was (tables are not among `MarkdownFormat::losses`). Plain text writes a row as a line of
+  reads back as it was (tables are not among `MarkdownFormat::losses`). As in a details summary, character
+  references preserve line breaks in the HTML, including blank lines in code blocks. Plain text writes a row as a line of
   tab-separated cells.
 
 Not ported yet: pasting cells into tables (prosemirror-tables' `clipCells` / `insertCells`; pasting into a cell

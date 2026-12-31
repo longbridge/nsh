@@ -24,9 +24,15 @@
 //! the desktops. UIKit sends a held key's press once: a binding that
 //! repeats (`repeat: true`) fires again on a timer of its own while the key
 //! is held, at the system's usual pace.
+//!
+//! What a key types reaches a text input some turns of the main queue after
+//! its press, so a binding pressed right after a letter would overtake it (a
+//! terminal's Return, #9184). [`Order`] has the binding wait for the letters
+//! pressed before it.
 
 use std::{
     cell::{Cell, RefCell},
+    collections::VecDeque,
     sync::Arc,
     time::Duration,
 };
@@ -49,6 +55,59 @@ const ESCAPE: u16 = 0x29;
 const REPEAT_DELAY: Duration = Duration::from_millis(400);
 const REPEAT_INTERVAL: Duration = Duration::from_millis(100);
 
+/// How long a binding waits for a letter that types nothing, in steps of
+/// the main queue: a busy main thread, which holds the letter up as well,
+/// takes longer over them.
+const WAIT_STEPS: u8 = 8;
+const WAIT_STEP: Duration = Duration::from_millis(16);
+
+/// Keeps the bindings that fire in a text input in the order of the keys.
+#[derive(Default)]
+struct Order {
+    /// Keys that type, handed to UIKit, whose text did not arrive yet.
+    typing: usize,
+    /// Bindings that wait, each with how many of those keys came before it.
+    waiting: VecDeque<(u32, usize)>,
+    /// The [`WAIT_STEPS`] left until they wait no longer.
+    steps: u8,
+    /// A step is scheduled.
+    stepping: bool,
+}
+
+impl Order {
+    /// Whether binding `id` has to wait for letters pressed before it.
+    fn waits(&mut self, id: u32) -> bool {
+        let waits = self.typing > 0;
+        if waits {
+            self.waiting.push_back((id, self.typing));
+            self.steps = WAIT_STEPS;
+        }
+        waits
+    }
+
+    /// The text of the oldest key arrived (or it types nothing): the
+    /// bindings that waited for no other.
+    fn arrived(&mut self) -> Vec<u32> {
+        self.typing = self.typing.saturating_sub(1);
+        self.steps = WAIT_STEPS;
+        for (_, before) in &mut self.waiting {
+            *before -= 1;
+        }
+        let ready = self.waiting.iter().take_while(|(_, n)| *n == 0).count();
+        self.waiting.drain(..ready).map(|(id, _)| id).collect()
+    }
+
+    /// A step passed: all that waits, once the last one did.
+    fn step(&mut self) -> Vec<u32> {
+        self.steps = self.steps.saturating_sub(1);
+        if self.steps > 0 {
+            return Vec::new();
+        }
+        self.typing = 0;
+        self.waiting.drain(..).map(|(id, _)| id).collect()
+    }
+}
+
 /// A surface's table, and the keys it consumed that are still down.
 #[derive(Default)]
 pub(crate) struct KeymapState {
@@ -59,6 +118,7 @@ pub(crate) struct KeymapState {
     /// Bumped by every press and release: a repeat timer of an older
     /// generation stops.
     generation: Cell<u64>,
+    order: RefCell<Order>,
 }
 
 impl KeymapState {
@@ -309,8 +369,91 @@ fn typed_text(characters: &str) -> Option<&str> {
     }
 }
 
-/// Reports binding `id` to JS.
+/// Reports binding `id` to JS, after what the keys pressed before it type.
 fn fire(target: &EventTarget, id: u32) {
+    let mut order = target.keymap().order.borrow_mut();
+    if !order.waits(id) {
+        drop(order);
+        report(target, id);
+    } else if !std::mem::replace(&mut order.stepping, true) {
+        drop(order);
+        schedule_step(target);
+    }
+}
+
+/// `presses` go on to UIKit's text system in text input `view`: those that
+/// edit its text hold back the bindings pressed after them.
+fn types(target: &EventTarget, view: &UIView, presses: &NSSet<UIPress>) {
+    let state = target.keymap();
+    if !state.active() {
+        return;
+    }
+    let mtm = MainThreadMarker::from(target);
+    let area = view.downcast_ref::<crate::input::Area>().is_some();
+    let mut order = state.order.borrow_mut();
+    for key in keys(presses, mtm) {
+        let edits = match code(&key) {
+            // Backspace, with something to delete.
+            // SAFETY: UIKeyInput's getter, which text inputs implement.
+            0x2A => order.typing > 0 || unsafe { objc2::msg_send![view, hasText] },
+            // Return and the keypad's Enter: a line break in a text area.
+            0x28 | 0x58 => area,
+            _ => {
+                !modifiers(&key).cmd
+                    && !modifiers(&key).ctrl
+                    && typed_text(&key.characters().to_string()).is_some()
+            }
+        };
+        order.typing += usize::from(edits);
+    }
+}
+
+/// The user's edit of a text input arrived, or was refused: the bindings
+/// pressed after its key go now.
+pub(crate) fn text_arrived(target: &EventTarget) {
+    let state = target.keymap();
+    if state.order.borrow().typing == 0 {
+        return;
+    }
+    let ready = state.order.borrow_mut().arrived();
+    for id in ready {
+        report(target, id);
+    }
+}
+
+/// Runs the next [`Order::step`], and those after it while a binding waits.
+fn schedule_step(target: &EventTarget) {
+    let mtm = MainThreadMarker::from(target);
+    let weak = dispatch2::MainThreadBound::new(objc2::rc::Weak::from(target), mtm);
+    let when = dispatch2::DispatchTime::NOW.time(WAIT_STEP.as_nanos() as i64);
+    dispatch2::DispatchQueue::main()
+        .after(when, move || {
+            let mtm = MainThreadMarker::new().expect("main queue");
+            let Some(target) = weak.into_inner(mtm).load() else {
+                return;
+            };
+            let (ready, more) = {
+                let mut order = target.keymap().order.borrow_mut();
+                // Nothing waits any more: the letters still on their way
+                // are left to arrive.
+                let ready = match order.waiting.is_empty() {
+                    true => Vec::new(),
+                    false => order.step(),
+                };
+                order.stepping = !order.waiting.is_empty();
+                (ready, order.stepping)
+            };
+            for id in ready {
+                report(&target, id);
+            }
+            if more {
+                schedule_step(&target);
+            }
+        })
+        .ok();
+}
+
+fn report(target: &EventTarget, id: u32) {
     target.dispatch(
         ROOT_ID,
         EventKind::KeyCommand,
@@ -318,18 +461,19 @@ fn fire(target: &EventTarget, id: u32) {
     );
 }
 
-/// A Tab delivered as a `UIKeyCommand` (`wantsPriorityOverSystemBehavior`,
-/// which has no `UIPress`): runs the app's binding for it first, as a press
-/// does. True when a binding consumed the key; a pass-through binding fires
-/// and the key goes on. `editing`: the focus is in a text input; `control`:
-/// the focused view takes presses ([`Keymap::find_at`]).
-pub(crate) fn tab_binding_consumes(
+/// A key delivered without a `UIPress` (Tab as a `UIKeyCommand` with
+/// `wantsPriorityOverSystemBehavior`, the on-screen keyboard's Backspace and
+/// Return): runs the app's binding for it first, as a press does. True when a
+/// binding consumed the key; a pass-through binding fires and the key goes
+/// on. `editing`: the focus is in a text input; `control`: the focused view
+/// takes presses ([`Keymap::find_at`]).
+pub(crate) fn binding_consumes(
     target: &EventTarget,
     stroke: Keystroke,
     editing: bool,
     control: bool,
 ) -> bool {
-    match tab_match(target, &stroke, editing, control) {
+    match find(target, &stroke, editing, control) {
         KeyMatch::Fire(id) => {
             fire(target, id);
             true
@@ -346,10 +490,10 @@ pub(crate) fn tab_binding_consumes(
 /// focused view's Tab is taken before UIKit's focus traversal, so a
 /// priority `UIKeyCommand` is registered for it ([`crate::keyboard`]).
 pub(crate) fn tab_bound(target: &EventTarget, stroke: &Keystroke, control: bool) -> bool {
-    !matches!(tab_match(target, stroke, false, control), KeyMatch::None)
+    !matches!(find(target, stroke, false, control), KeyMatch::None)
 }
 
-fn tab_match(target: &EventTarget, stroke: &Keystroke, editing: bool, control: bool) -> KeyMatch {
+fn find(target: &EventTarget, stroke: &Keystroke, editing: bool, control: bool) -> KeyMatch {
     let state = target.keymap();
     let Some(table) = state.table.borrow().clone() else {
         return KeyMatch::None;
@@ -400,7 +544,13 @@ pub(crate) fn input_began(view: &UIView, presses: &NSSet<UIPress>) -> bool {
     if crate::input::marked_text(view).is_some() {
         return false;
     }
-    crate::input::target_of(view).is_some_and(|target| began(&target, presses, true, false))
+    crate::input::target_of(view).is_some_and(|target| {
+        let consumed = began(&target, presses, true, false);
+        if !consumed {
+            types(&target, view, presses);
+        }
+        consumed
+    })
 }
 
 /// `pressesEnded:` / `pressesCancelled:` of text input `view`.
@@ -460,7 +610,41 @@ pub(crate) fn root_began(target: &EventTarget, presses: &NSSet<UIPress>) -> bool
 mod tests {
     use nsh_core::{keymap::Keystroke, platform::Os};
 
-    use super::{Modifiers, keystroke_of, typed_text};
+    use super::{Modifiers, Order, WAIT_STEPS, keystroke_of, typed_text};
+
+    /// `ls`, Return, `c`, Return typed ahead of the main thread: each
+    /// Return goes when the letters before it are there, and before those
+    /// after it.
+    #[test]
+    fn a_binding_waits_for_the_letters_pressed_before_it() {
+        let mut order = Order::default();
+        assert!(!order.waits(1), "nothing is on its way");
+        order.typing += 2;
+        assert!(order.waits(1));
+        order.typing += 1;
+        assert!(order.waits(2));
+        assert!(order.arrived().is_empty());
+        assert_eq!(order.arrived(), [1]);
+        assert_eq!(order.arrived(), [2]);
+        assert!(!order.waits(3));
+        assert!(order.arrived().is_empty(), "an edit no key made");
+    }
+
+    /// A key that types nothing holds the binding up no longer than the
+    /// steps, counted anew when other text arrives.
+    #[test]
+    fn a_letter_that_never_arrives_holds_no_binding_for_good() {
+        let mut order = Order::default();
+        order.typing += 2;
+        assert!(order.waits(1));
+        assert!(order.step().is_empty());
+        assert!(order.arrived().is_empty());
+        for _ in 1..WAIT_STEPS {
+            assert!(order.step().is_empty());
+        }
+        assert_eq!(order.step(), [1]);
+        assert!(!order.waits(2));
+    }
 
     /// The keypad's operators match the bindings the main keyboard's
     /// characters do: `+` is `shift+=`, `*` is `shift+8`, and `-`, `/` and

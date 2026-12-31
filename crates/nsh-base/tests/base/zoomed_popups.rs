@@ -165,7 +165,7 @@ fn open(which: Which, least: Option<f32>) -> Headless {
 }
 
 fn open_padded(which: Which, least: Option<f32>, padding: f32) -> Headless {
-    crate::menu::capture_warnings();
+    crate::menu::capture_log();
     let mut app = start(move || {
         EngineConfig::new(nsh_testing::windowed_root_with::<Zoomed>(move || {
             TriggerProps {
@@ -188,7 +188,7 @@ fn toggle(app: &mut Headless) {
 /// A zoom while a popup is open writes no signal in an effect, which the
 /// app would be warned of and could do nothing about.
 fn no_warning() {
-    let warnings = crate::menu::warnings_with("written in an effect");
+    let warnings = crate::menu::logged_with(&["written in an effect"]);
     let ours: Vec<_> = warnings
         .iter()
         .filter(|w| w.contains("listbox.rs") || w.contains("popup.rs"))

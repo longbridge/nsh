@@ -3454,7 +3454,8 @@ fn the_web_marks_an_enabled_context_menus_trigger_only() {
     }
 }
 
-/// The warnings logged while the tests run, from [`capture_warnings`] on.
+/// The warnings logged since a test first called [`capture_log`], every
+/// test's.
 static LOGGED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 struct Capture;
@@ -3474,26 +3475,21 @@ impl log::Log for Capture {
     fn flush(&self) {}
 }
 
-/// Keeps what the tests log from now on, for [`warnings_with`].
-pub(crate) fn capture_warnings() {
+pub(crate) fn capture_log() {
     static LOGGER: Capture = Capture;
     let _ = log::set_logger(&LOGGER);
     log::set_max_level(log::LevelFilter::Warn);
 }
 
-/// The warnings kept that contain `part`.
-pub(crate) fn warnings_with(part: &str) -> Vec<String> {
-    LOGGED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .filter(|m| m.contains(part))
-        .cloned()
-        .collect()
+/// The captured warnings that have all of `parts`.
+pub(crate) fn logged_with(parts: &[&str]) -> Vec<String> {
+    let logged = LOGGED.lock().unwrap_or_else(|e| e.into_inner());
+    let has = |line: &&String| parts.iter().all(|part| line.contains(part));
+    logged.iter().filter(has).cloned().collect()
 }
 
 fn warned_of_no_trigger() -> usize {
-    warnings_with("`ContextMenu` has no `trigger`").len()
+    logged_with(&["`ContextMenu` has no `trigger`"]).len()
 }
 
 #[component]
@@ -3551,7 +3547,7 @@ fn MenuWithForwardedTrigger() -> impl IntoElement {
 /// One test, the cases one after another: the log is shared.
 #[test]
 fn a_context_menu_without_a_trigger_warns_and_one_with_does_not() {
-    capture_warnings();
+    capture_log();
     let cases = [
         ("a trigger", nsh_testing::windowed_root::<PressableRow>()),
         (

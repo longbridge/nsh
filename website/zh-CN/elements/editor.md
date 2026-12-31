@@ -142,6 +142,36 @@ fn native(registry: &mut Registry) {
 
 `readOnly` 保持文本不变，同时仍可选择、搜索和复制。
 
+<a id="input-methods"></a>
+
+### 输入法
+
+输入法开始组合输入（选字前的拼音、变换前的假名）时，`onCompositionChange({ composing })` 报告 `true`；结束时报告 `false`，在所提交文本的 `onChange` 之后触发。取消组合也会报告结束，但没有 `onChange`。正在组合的文本在提交之前不在 `value` 中。应用可以把会改写文本的操作推迟到组合结束：
+
+```tsx
+let composing = false;
+let pending: string | undefined;
+
+<Editor
+  value={text()}
+  onChange={(e) => text.set(e.value)}
+  onCompositionChange={(e) => {
+    composing = e.composing;
+    if (!composing && pending !== undefined) {
+      text.set(pending);
+      pending = undefined;
+    }
+  }}
+/>;
+
+function fileChanged(contents: string) {
+  if (composing) pending = contents;
+  else text.set(contents);
+}
+```
+
+组合输入期间设置另一段文本（`value` 或 `setValue`）时，如果改动涉及正在组合的那一行，这次组合就此结束：正在组合的文本被丢弃，`onCompositionChange` 报告 `false`。改动只在更靠上或更靠下的行时，不会打断组合输入。
+
 <a id="keys"></a>
 
 ## 按键
@@ -776,7 +806,8 @@ let editor!: EditorRef;
 | `sortLinesAscending`、`sortLinesDescending` | 对所选的行排序（只有一个光标时为所有行）。 |
 | `transformToUppercase`、`transformToLowercase`、`transformToTitleCase` | 改变选区的大小写（光标：它所在的单词）。 |
 | `trimTrailingWhitespace` | 删除每行末尾的空白。 |
-| `moveLinesUp`、`moveLinesDown`、`duplicateLinesUp`、`duplicateLinesDown`、`joinLines`、`transposeCharacters` | 重新排列。 |
+| `moveLinesUp`、`moveLinesDown`、`duplicateLinesUp`、`duplicateLinesDown`、`joinLines` | 重新排列行。 |
+| `transposeCharacters` | 交换每个光标两侧的字符。光标在行尾时，交换最后两个字符。编辑器从左到右处理，每个字符最多交换一次。 |
 | `undo`、`redo` | 撤销和重做。 |
 | `fold`、`unfold`、`foldAll`、`unfoldAll` | 在光标所在行折叠，或折叠全部。 |
 | `foldRecursive`、`unfoldRecursive` | 折叠光标所在的折叠及其中的每个折叠，或把它们展开。 |
@@ -909,6 +940,7 @@ let editor!: EditorRef;
 | `onChange` | `.on_change(\|change: &EditorChange\| ..)` | 文本改变了：`{ value, edits }`，完整的新文本，以及产生它的[各处编辑](#the-text)。 |
 | `onSelectionChange` | `.on_selection_change(\|selections: &Vec<EditorSelection>\| ..)` | 选区改变了：`{ selections }`，所有选区，主选区在最后。 |
 | `onFocus`、`onBlur` | `.on_focus(\|\| ..)`、`.on_blur(\|\| ..)` | 编辑器获得或失去焦点。 |
+| `onCompositionChange` | `.on_composition_change(\|composing: &bool\| ..)` | 输入法开始或结束组合输入：`{ composing }`（[输入法](#input-methods)）。 |
 | `onSearchChange` | `.on_search_change(\|result: &EditorSearchResult\| ..)` | 搜索的匹配项改变了：`{ result }`，即 `{ count, current, error }`。 |
 | `onLineNumberPress` | `.on_line_number_press(\|line: &u32\| ..)` | 行号被点击：`{ line }`，行号，从 0 开始。 |
 | `onContextMenu` | `.on_context_menu(\|event: &EditorContextMenuEvent\| ..)` | 在文本上按下了辅助按键，或触摸选中了文本：`{ position, x, y, selection? }`。 |
