@@ -545,7 +545,7 @@ c.drain().then(async ()=>{
 #[test]
 fn drain_after_quota_waits_for_the_reader_and_allows_retry() {
     let app = App::start(
-        r#"const c = process.spawn("/bin/sh", ["-c", "sleep 0.2; wc -c"], {stdin:"pipe"});
+        r#"const c = process.spawn("/bin/sh", ["-c", "while [ ! -f read-now ]; do sleep 0.01; done; wc -c"], {stdin:"pipe"});
 let out="";
 c.on("stdout", t=>out+=t);
 c.on("exit", ()=>report(out.trim()));
@@ -556,10 +556,13 @@ const block="x".repeat(900000);
     try { c.write(block); }
     catch(e) {
       if(e.code!=="ERR_NSH_QUOTA_EXCEEDED") throw e;
-      full=true;
       const wait=c.drain();
-      try { await c.drain(); throw Error("concurrent drain accepted"); }
-      catch(e) { if(e.code!=="ERR_NSH_QUOTA_EXCEEDED") throw e; }
+      if (!full) {
+        full=true;
+        try { await c.drain(); throw Error("concurrent drain accepted"); }
+        catch(e) { if(e.code!=="ERR_NSH_QUOTA_EXCEEDED") throw e; }
+        await process.run("/bin/sh", ["-c", ": > read-now"]);
+      }
       await wait;
       c.write(block);
     }
