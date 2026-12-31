@@ -399,8 +399,11 @@ final class Mounter {
         return menu.performShortcut(e.getKeyCode(), e, 0);
     }
 
-    /** Ends the selection there is; false when there is none. */
-    private boolean endSelection() {
+    /**
+     * Ends the selection there is; false when there is none. Back does, and so does the focus arriving in a field or an
+     * `Editor` (a Reply button opening the composer), as on iOS.
+     */
+    boolean endSelection() {
         if (selectedArea != null) {
             selectedArea.clear();
             return true;
@@ -461,13 +464,55 @@ final class Mounter {
                 : v instanceof ScrollBox && ((ScrollBox) v).tookSince(touchedSince);
     }
 
-    /** A finger went down at the screen point: a tap away from the selection will end it ({@link #touchUp}). */
-    void touchDown(float rawX, float rawY, long time) {
-        touchedSince = time;
+    /**
+     * A finger went down on {@code root} (the surface, a modal): a tap away from the selection will end it
+     * ({@link #touchUp}), unless it presses something that may act on what is selected ({@link #keepsSelection}).
+     */
+    void touchDown(View root, android.view.MotionEvent e) {
+        touchedSince = e.getDownTime();
         letGlassGo();
-        tapEndsSelection = selectedArea != null && !selectedArea.selectionContains(rawX, rawY);
-        tapX = rawX;
-        tapY = rawY;
+        tapX = e.getRawX();
+        tapY = e.getRawY();
+        tapEndsSelection = selectedArea != null && !selectedArea.selectionContains(tapX, tapY)
+                && !keepsSelection(root, e);
+    }
+
+    /**
+     * Whether a tap at {@code e} of {@code root} leaves the selection: it is outside the selected view, on a link or
+     * a control, whose action may be about the selected text (a Reply button, an app's own menu). The rule is
+     * `nsh_core::input::keeps_selection`'s, with iOS's exception: a view that listens to long presses alone takes no
+     * tap. So a field, and a view that hears touches itself (an `Editor`, a slider), end the selection.
+     */
+    private boolean keepsSelection(View root, android.view.MotionEvent e) {
+        View under = TouchTracker.target(root, e.getX(), e.getY());
+        if (under == null || within(under, selectedArea.view)) return false;
+        float[] at = new float[2];
+        for (View v = under; v != null; v = outer(v, root)) {
+            if (!(v instanceof Node)) continue;
+            at[0] = e.getX();
+            at[1] = e.getY();
+            boolean mapped = TouchTracker.toLocal(root, v, at);
+            if (mapped && v == under && v instanceof TextBox && ((TextBox) v).tapsLink(at[0], at[1])) return true;
+            // A small button near the finger takes the touch by its `hitSlop`.
+            View near = mapped && v instanceof Box ? ((Box) v).slopTarget(at[0], at[1]) : null;
+            if (near != null && !within(near, selectedArea.view) && keepsSelection(near)) return true;
+            if (endsSelection(v)) return false;
+            // A component's own button lies under the content the app gives it (`MenuButton`).
+            if (mapped && (v == under || v instanceof ComponentBox)
+                    && TouchTracker.onNativeControl(v, at[0], at[1])) return true;
+            if (keepsSelection(v)) return true;
+            if (focusProps.get(((Node) v).nodeId(), -1) == 1) return false;
+        }
+        return false;
+    }
+
+    /** Whether node view {@code v} handles touches or keys itself, so a tap on it is not about the selected text. */
+    private boolean endsSelection(View v) {
+        return v instanceof InputBox || wants(((Node) v).nodeId(), Native.TOUCH);
+    }
+
+    private boolean keepsSelection(View v) {
+        return !endsSelection(v) && handlesTap(((Node) v).nodeId());
     }
 
     /** The finger moved: past the slop it is no tap, the selection stays and {@link #holdGlass} ends. */
@@ -2976,8 +3021,8 @@ final class Mounter {
                 policy[3 + i * 2] = b.getInt();
             }
             keyCaptures.put(id, policy);
-        } else if (captureMode == KeyCaptures.ALL) {
-            keyCaptures.put(id, new int[] {KeyCaptures.ALL});
+        } else if (captureMode == KeyCaptures.ALL || captureMode == KeyCaptures.ALL_BUT_TAB) {
+            keyCaptures.put(id, new int[] {captureMode});
         } else {
             keyCaptures.remove(id);
         }
@@ -3891,9 +3936,10 @@ final class Mounter {
         }
     }
 
-    /** The back button: the newest modal asks to close, else the app's
-     * listeners hear it (and send {@code Command::Back} when none takes it),
-     * else the innermost stack pops. Returns false if nothing did. */
+    /** The back button: the newest modal takes it (an overlay in it, else
+     * it asks to close), else the app's listeners hear it (and send
+     * {@code Command::Back} when none takes it), else the innermost stack
+     * pops. Returns false if nothing did. */
     boolean handleBack() {
         // A page's full screen covers everything else: back leaves it first.
         if (leaveWebFullScreen()) return true;
@@ -5000,6 +5046,7 @@ final class Mounter {
             // still waiting for another view would take it from the field.
             dropPendingFocus();
             this.focused = input;
+            endSelection();
             host.post(this::revealFocused);
         } else if (this.focused == input) {
             this.focused = null;
@@ -5176,6 +5223,11 @@ final class Mounter {
     private ScrollBox tapScroll;
     /** A view of the touch reported a long press: it is no tap. */
     private boolean longPressed;
+
+    /** Whether a long press of the current touch was reported: its release is no tap. */
+    boolean longPressed() {
+        return longPressed;
+    }
 
     void startTapOnly(ScrollBox s) {
         tapScroll = s;
@@ -6208,7 +6260,12 @@ final class Mounter {
 
     /** Listens to taps: a press listener other than `onLongPress`, which alone leaves the taps to the views around. */
     boolean handlesTap(int id) {
-        return wants(id, Native.PRESS) || wants(id, Native.PRESS_IN) || wants(id, Native.PRESS_OUT);
+        return hasTap(events.get(id));
+    }
+
+    /** Whether event mask {@code events} holds a tap listener ({@link #handlesTap}). */
+    static boolean hasTap(long events) {
+        return (events & (1L << Native.PRESS | 1L << Native.PRESS_IN | 1L << Native.PRESS_OUT)) != 0;
     }
 
     boolean hasPan(int id) {

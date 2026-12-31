@@ -34,7 +34,7 @@ impl<M: TextEngine> Core<M> {
 
     /// Whether list `key` (`id`) or a nested `viewport="parent"` list whose
     /// spacer contributes to `key`'s layout still has visible cells waiting
-    /// for JS binds (`self.list_binds`) or JS render-slot holders
+    /// for binds (`self.list_binds`) or JS render-slot holders
     /// (`self.awaiting_renders`) before their real heights can be measured.
     pub(super) fn list_has_pending_rows(&self, key: Key, id: NodeId) -> bool {
         let affects = |list_key: Key| -> bool {

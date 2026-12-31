@@ -312,6 +312,14 @@ jobs:
           }
           ./target/debug/nsh check examples/gallery-rs
           check describe '(rquickjs|quickjs-jit|nsh-js|nsh-bundler|rolldown|oxc)([ _-]|$)' "a JS engine or the bundler"
+          # Nor does Cargo resolve them for the workspace `nsh package` builds
+          # the app's runners in (the same one). The lock ends with the
+          # patches it left unused, which name them.
+          if sed '/^\[\[patch.unused\]\]/,$d' examples/gallery-rs/.nsh/rust-describe/Cargo.lock |
+            grep -E '^name = "(rquickjs|quickjs-jit|nsh-js|nsh-bundler)'; then
+            echo "The Rust app's package workspace unexpectedly resolves a JS engine or the bundler"
+            exit 1
+          fi
           ./target/debug/nsh test examples/gallery-rs
           check test '(nsh-bundler|rolldown|oxc_parser)([ _-]|$)' "the bundler"
           for program in describe test; do
@@ -335,9 +343,10 @@ jobs:
       # The smoke set (`examples/gallery/tests/smoke.test.tsx`: typing, the
       # focus a press gives, the keymap's shortcuts; and
       # `crates/nsh-testing/tests/testing/clock-navigation`: a wait's clock
-      # step runs the engine on the page) in Chrome on pull requests that
-      # touch the web backend, the components or the test runner; the full
-      # set below runs on main.
+      # step runs the engine on the page; and `hover-at-end` beside it: a
+      # press keeps the mouse on a row at a list's end) in Chrome on pull
+      # requests that touch the web backend, the components or the test
+      # runner; the full set below runs on main.
       - name: Check whether the web smoke set applies
         if: github.event_name == 'pull_request'
         id: web-smoke
@@ -353,6 +362,7 @@ jobs:
         run: |
           ./target/debug/nsh test examples/gallery/tests/smoke.test.tsx --target web
           ./target/debug/nsh test crates/nsh-testing/tests/testing/clock-navigation --target web
+          ./target/debug/nsh test crates/nsh-testing/tests/testing/hover-at-end --target web
       - name: Install the wasm-bindgen CLI
         run: |
           # rust-exports registers a GPU view renderer, so its web runtime

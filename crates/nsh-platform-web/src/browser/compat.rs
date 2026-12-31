@@ -157,6 +157,10 @@ impl<'a> Object<'a> {
     pub(super) fn get<K: AsRef<str>, T: FromValue<'a>>(&self, key: K) -> Result<T> {
         T::from_value(Value::new(self.0.0.get(key.as_ref())?))
     }
+    /// [`Object::get`] by a literal ([`super::values::Value::get_named`]).
+    pub(super) fn field(&self, key: &str) -> Result<Value<'a>> {
+        Ok(Value::new(self.0.0.get_named(key)?))
+    }
     pub(super) fn props<K: From<String>, T: FromValue<'a>>(
         &self,
     ) -> impl Iterator<Item = Result<(K, T)>> {
