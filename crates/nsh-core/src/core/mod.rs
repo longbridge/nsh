@@ -247,6 +247,19 @@ mod prop_bit {
     /// The platform was told which way it is laid out
     /// ([`crate::MountItem::Directions`]).
     pub(super) const TOLD_DIRECTION: u8 = 4;
+    /// The core asks whether it is pressed, whatever its classes do
+    /// ([`super::Core::item_held`]).
+    pub(super) const TRACKS_PRESS: u8 = 8;
+    /// The platform has its `transition` with no time
+    /// ([`super::Core::show_new_items`]).
+    pub(super) const STILL: u8 = 16;
+    /// A native component, a GPU view, a web view or a video that was sent
+    /// a command, or the first two that reported an event: it may show
+    /// more than its props ([`super::Core::item_held`]).
+    pub(super) const BEYOND_PROPS: u8 = 32;
+    /// Views in it wait to be made while it is out of the tree
+    /// ([`super::Core::wait_apart`]): they wait again once it is put back.
+    pub(super) const WAITS_APART: u8 = 64;
 }
 
 /// What a node's `pointer-events-*` classes and style say in a bit each
@@ -674,6 +687,19 @@ fn scroll_axis_range(
     let min = -lead.0;
     let most = content.map_or(f32::INFINITY, |c| (c * zoom + trail - viewport).0);
     (min, most.max(min))
+}
+
+/// Where `ScrollTo` puts a scroll view asked to go to `(x, y)`: content that
+/// zooms goes to both, any other along its axis, keeping its cross-axis
+/// offset.
+fn scroll_to_offset(scroll: &ScrollState, (x, y): (f32, f32)) -> (f32, f32) {
+    if scroll.behavior.zooms() {
+        (x, y)
+    } else if scroll.horizontal {
+        (x, scroll.offset.1)
+    } else {
+        (scroll.offset.0, y)
+    }
 }
 
 /// Where `ScrollToEnd` scrolls `node`, keeping its cross-axis offset: the
@@ -2328,6 +2354,11 @@ pub struct Core<M: TextEngine> {
     /// waited through a burst of resizes: scroll views keep their place
     /// through it (`resize_anchor`).
     resize_settling: bool,
+    /// Windows and modals whose reported size changed, until the commit that
+    /// lays them out ends.
+    resized_roots: Vec<Key>,
+    /// What their scroll views showed before that (`resize_anchor`).
+    resized_anchors: Vec<resize_anchor::ResizeAnchor>,
     /// Ops applied, commits and their mount items ([`Core::work_counts`]).
     work: WorkCounts,
     /// The time of the commit under way by phase ([`Core::set_phase_timing`]).
@@ -2917,6 +2948,10 @@ pub struct Core<M: TextEngine> {
     /// [`crate::desktop::QuitMode::Explicit`] in a bare core,
     /// [`crate::desktop::QuitMode::Platform`] in an engine host.
     default_quit_mode: crate::desktop::QuitMode,
+    /// The updater asked for the next restart command
+    /// (`Action::UpdaterRestart`), which then leaves without the
+    /// `application` capability; the app's own restarts need it.
+    updater_restart: bool,
     /// nsh.json's `"window"` launch defaults ([`Core::set_main_window`]):
     /// the first app window inherits them, since the host has no visible
     /// window of its own.

@@ -46,6 +46,9 @@ pub(crate) struct RunArgs {
     /// Log per-commit timings.
     #[arg(long)]
     trace: bool,
+    /// Experimental: run the app on nshs in place of QuickJS.
+    #[arg(long)]
+    nshs: bool,
 }
 
 /// Set by SIGINT / SIGTERM: the app runs in its own process group (so a
@@ -184,6 +187,9 @@ fn launch(root: &Path, args: &RunArgs) -> anyhow::Result<App> {
     }
     if args.trace {
         cmd.arg("--trace");
+    }
+    if args.nshs {
+        cmd.arg("--nshs");
     }
     if term::verbose() {
         cmd.arg("--verbose");

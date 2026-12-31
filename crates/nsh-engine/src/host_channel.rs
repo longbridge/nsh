@@ -37,7 +37,11 @@ use std::{
 };
 
 use crossbeam_channel::{Receiver, SendError, Sender};
-#[cfg(any(feature = "js-core", all(feature = "browser", target_arch = "wasm32")))]
+#[cfg(any(
+    feature = "js-core",
+    feature = "nshs",
+    all(feature = "browser", target_arch = "wasm32")
+))]
 use nsh_core::host_channel::HostBridge;
 use nsh_core::{
     JsonValue,
@@ -421,7 +425,7 @@ impl HostChannel {
     /// The attached engine as the calls of the engine whose queue is `tx`
     /// see it: `None` (their senders closed) when another engine runs the
     /// view, or none does.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "js-core", not(target_arch = "wasm32")))]
     fn caller(&self, tx: &Sender<Message>) -> Option<Arc<Caller>> {
         self.caller_locked(&self.lock(), tx)
     }
@@ -501,7 +505,11 @@ impl HostChannel {
     /// The bridge an app's `nsh/host` reaches this channel through, from
     /// the engine whose queue is `tx`: its parameters and module stand-ins
     /// as they are now.
-    #[cfg(any(feature = "js-core", all(feature = "browser", target_arch = "wasm32")))]
+    #[cfg(any(
+        feature = "js-core",
+        feature = "nshs",
+        all(feature = "browser", target_arch = "wasm32")
+    ))]
     pub(crate) fn bridge(&self, tx: Sender<Message>) -> EngineBridge {
         let inner = self.lock();
         EngineBridge {
@@ -572,7 +580,11 @@ impl Drop for HostAttachment {
 
 /// What an engine's `nsh/host` reaches of the channel
 /// ([`nsh_core::host_channel::HostBridge`]).
-#[cfg(any(feature = "js-core", all(feature = "browser", target_arch = "wasm32")))]
+#[cfg(any(
+    feature = "js-core",
+    feature = "nshs",
+    all(feature = "browser", target_arch = "wasm32")
+))]
 pub(crate) struct EngineBridge {
     params: JsonValue,
     // A copy, so making a module's exports takes no lock.
@@ -581,7 +593,11 @@ pub(crate) struct EngineBridge {
     tx: Sender<Message>,
 }
 
-#[cfg(any(feature = "js-core", all(feature = "browser", target_arch = "wasm32")))]
+#[cfg(any(
+    feature = "js-core",
+    feature = "nshs",
+    all(feature = "browser", target_arch = "wasm32")
+))]
 impl EngineBridge {
     /// Runs the handler of call `id` of `name` (of the stand-ins' calls
     /// with `fake`), answered back to this engine; `false` without one.
@@ -595,7 +611,11 @@ impl EngineBridge {
     }
 }
 
-#[cfg(any(feature = "js-core", all(feature = "browser", target_arch = "wasm32")))]
+#[cfg(any(
+    feature = "js-core",
+    feature = "nshs",
+    all(feature = "browser", target_arch = "wasm32")
+))]
 impl HostBridge for EngineBridge {
     fn available(&self) -> bool {
         self.channel.lock().configured

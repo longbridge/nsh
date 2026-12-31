@@ -356,22 +356,45 @@ impl Drop for SchemeServer {
 /// Cancels and fails the requests of server `server` under way that were
 /// made before request id `before`.
 fn cancel_pending(server: u64, before: u64) {
-    let gone: Vec<Pending> = PENDING.with(|pending| {
-        pending
-            .borrow_mut()
-            .extract_if(|&id, p| p.server == server && id < before)
-            .map(|(_, p)| p)
-            .collect()
-    });
+    // `try_with`: a server dropped as its thread ends may find the requests
+    // gone already.
+    let gone: Vec<Pending> = PENDING
+        .try_with(|pending| {
+            pending
+                .borrow_mut()
+                .extract_if(|&id, p| p.server == server && id < before)
+                .map(|(_, p)| p)
+                .collect()
+        })
+        .unwrap_or_default();
     for p in gone {
         p.cancel.cancel();
         p.finish(None);
     }
 }
 
+/// Asks for `WebResourceRequested` for the requests `filter` matches, those
+/// of iframes too, where the runtime can tell them (the older filter misses
+/// some of theirs).
+pub(super) fn watch(webview: &ICoreWebView2, filter: &HSTRING) -> windows::core::Result<()> {
+    let all = COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL;
+    // SAFETY: WebView2 calls on the live web view, on its thread.
+    unsafe {
+        match webview.cast::<ICoreWebView2_22>() {
+            Ok(webview) => webview.AddWebResourceRequestedFilterWithRequestSourceKinds(
+                filter,
+                all,
+                COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL,
+            ),
+            Err(_) => webview.AddWebResourceRequestedFilter(filter, all),
+        }
+    }
+}
+
 /// Serves `schemes` to `webview`'s pages; `None` when there is nothing to
-/// serve. `own` answers a request itself, before the app is asked, and says
-/// whether it did (the document of HTML whose base URL is of a scheme).
+/// serve. `own` answers a request to one of them itself, before the app is
+/// asked, and says whether it did (the document of HTML whose base URL is of
+/// a scheme).
 pub(super) fn serve(
     webview: &ICoreWebView2,
     env: &ICoreWebView2Environment,
@@ -391,10 +414,8 @@ pub(super) fn serve(
     }));
     let readers = pages.clone();
     let handler = WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
-        if let Some(args) = args
-            && !own(&args)
-        {
-            start(id, &served, &env, ui, &readers, args);
+        if let Some(args) = args {
+            start(id, &served, &own, &env, ui, &readers, args);
         }
         Ok(())
     }));
@@ -466,30 +487,18 @@ pub(super) fn serve(
         loading: 0,
         completed: 0,
     };
-    let with_kinds = webview.cast::<ICoreWebView2_22>().ok();
+    for scheme in schemes {
+        let filter = HSTRING::from(format!("{}:*", scheme.scheme()));
+        if let Err(err) = watch(webview, &filter) {
+            log::warn!(
+                "web view: cannot serve the URL scheme `{}`: {err}",
+                scheme.scheme()
+            );
+        }
+    }
     // SAFETY: WebView2 calls on the live web view, on its thread; the
     // handlers own what they use.
     unsafe {
-        for scheme in schemes {
-            let filter = HSTRING::from(format!("{}:*", scheme.scheme()));
-            // Requests from iframes too, where the runtime can tell them
-            // (the older filter misses some of theirs).
-            let added = match &with_kinds {
-                Some(webview) => webview.AddWebResourceRequestedFilterWithRequestSourceKinds(
-                    &filter,
-                    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
-                    COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL,
-                ),
-                None => webview
-                    .AddWebResourceRequestedFilter(&filter, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL),
-            };
-            if let Err(err) = added {
-                log::warn!(
-                    "web view: cannot serve the URL scheme `{}`: {err}",
-                    scheme.scheme()
-                );
-            }
-        }
         if let Err(err) = webview.add_WebResourceRequested(&handler, &mut server.requested) {
             log::warn!("web view: cannot serve URL schemes: {err}");
         }
@@ -505,6 +514,7 @@ pub(super) fn serve(
 fn start(
     server: u64,
     served: &[WebUrlScheme],
+    own: &impl Fn(&ICoreWebView2WebResourceRequestedEventArgs) -> bool,
     env: &ICoreWebView2Environment,
     ui: UiThread,
     pages: &RefCell<Pages>,
@@ -536,6 +546,9 @@ fn start(
     else {
         return;
     };
+    if own(&args) {
+        return;
+    }
     // Who asks matters only while a navigation is under way: any other
     // request is of the page shown, and costs nothing more to read.
     let going = pages.borrow().next.is_some();
@@ -613,7 +626,9 @@ fn asked_by(
 
 /// Answers the request `id`, if it is still under way.
 fn finish(id: u64, answer: Option<WebResource>) {
-    let ready = PENDING.with(|pending| {
+    // `try_with`: the app may let a request go as its thread ends, once the
+    // requests are gone.
+    let ready = PENDING.try_with(|pending| {
         let mut pending = pending.borrow_mut();
         if let Some(waiting) = pending.get_mut(&id).filter(|p| p.waits) {
             waiting.answer = Some(answer);
@@ -621,7 +636,7 @@ fn finish(id: u64, answer: Option<WebResource>) {
         }
         Some((pending.remove(&id)?, answer))
     });
-    if let Some((pending, answer)) = ready {
+    if let Ok(Some((pending, answer))) = ready {
         pending.finish(answer.as_ref());
     }
 }
@@ -816,6 +831,20 @@ mod tests {
         assert_eq!(r.want(["late", "gallery"]), ["late"]);
         assert!(r.want(["late"]).is_empty());
         assert_eq!(r.fix(), ["app-image", "gallery"]);
+    }
+
+    #[test]
+    fn a_server_dropped_as_its_thread_ends_does_not_panic() {
+        assert!(crate::native::runs_after_thread_value(&PENDING, || {
+            cancel_pending(1, u64::MAX)
+        }));
+    }
+
+    #[test]
+    fn a_request_let_go_as_its_thread_ends_does_not_panic() {
+        assert!(crate::native::runs_after_thread_value(&PENDING, || {
+            finish(1, None)
+        }));
     }
 
     #[test]

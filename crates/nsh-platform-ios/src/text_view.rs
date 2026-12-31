@@ -5,8 +5,9 @@ use nsh_core::{
     transition::{Recolor, TextColor},
 };
 use nsh_platform_apple::core_text::{
-    RunUnderline, decoration_key, is_attachment_run, line_underlines, run_visual_span,
-    strikethrough_key, stroke_decoration, stroke_underline, underline_key,
+    RunUnderline, decoration_key, flush_factor, is_attachment_run, line_underlines,
+    paragraph_is_rtl, run_visual_span, strikethrough_key, stroke_decoration, stroke_underline,
+    underline_key,
 };
 use objc2::{
     DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send,
@@ -29,7 +30,7 @@ use objc2_ui_kit::{
     NSWritingDirection, UIAccessibilityTraitStaticText, UIAccessibilityTraits, UIColor, UIEvent,
     UIGraphicsGetCurrentContext, UIKeyInput, UIResponder, UITextInput, UITextInputDelegate,
     UITextInputTokenizer, UITextInputTraits, UITextLayoutDirection, UITextPosition, UITextRange,
-    UITextSelectionRect, UITextStorageDirection, UITouch, UIView,
+    UITextSelectionRect, UITextStorageDirection, UITouch, UIView, UIViewContentMode,
 };
 
 use crate::{
@@ -688,8 +689,27 @@ impl TextView {
         view.setOpaque(false);
         // Text can arrive before the view's frame (a list cell laid out
         // before it is placed): draw again when the size changes.
-        view.setContentMode(objc2_ui_kit::UIViewContentMode::Redraw);
+        view.setContentMode(UIViewContentMode::Redraw);
         view
+    }
+
+    /// Keeps its picture in its own size from now on, at the side of its box
+    /// its lines are flush with. For a layout animation about to resize the
+    /// text: UIKit draws it once, at the size it ends with, and
+    /// `UIViewContentMode::Redraw` would stretch that over the box, with the
+    /// letters out of shape on the way.
+    pub(crate) fn pin(&self) {
+        let text = self.ivars().text.borrow();
+        // The mounter comes back here when the batch brought the first one.
+        let Some(text) = text.as_ref() else { return };
+        let rtl = paragraph_is_rtl(text.writing_direction, &text.text, 0);
+        self.setContentMode(match flush_factor(text.align, text.rtl, rtl) {
+            0.0 => UIViewContentMode::TopLeft,
+            1.0 => UIViewContentMode::TopRight,
+            _ => UIViewContentMode::Top,
+        });
+        // Setting a content mode turns this off.
+        self.layer().setNeedsDisplayOnBoundsChange(true);
     }
 
     /// Draws the whole text in `color` (an animated `color`), or in its
@@ -957,6 +977,35 @@ impl TextView {
             point.y - content.origin.y.0 as CGFloat,
         ))?;
         text.link_at(u32::try_from(index).ok()?).copied()
+    }
+
+    /// The link with a menu (`EventKind::Menu`) under `point` (view
+    /// coordinates), where it goes (`AttributedText::link_hrefs`), and the
+    /// text it is of.
+    pub(crate) fn menu_link_at(
+        &self,
+        point: CGPoint,
+    ) -> Option<(TextLink, Arc<str>, Arc<AttributedText>)> {
+        let text = self.ivars().text.borrow().clone()?;
+        if text.link_hrefs.is_empty() {
+            return None;
+        }
+        let layout = self.ivars().layout.borrow();
+        let (layout, content) = layout.as_ref()?;
+        let layout = layout.downcast::<CoreTextLayout>()?;
+        let index = layout.char_at(CGPoint::new(
+            point.x - content.origin.x.0 as CGFloat,
+            point.y - content.origin.y.0 as CGFloat,
+        ))?;
+        let index = u32::try_from(index).ok()?;
+        let (link, href) = text
+            .link_hrefs
+            .iter()
+            .filter_map(|h| Some((*text.links.get(h.link as usize)?, h.href.clone())))
+            .filter(|(l, _)| index >= l.start && index < l.end)
+            .min_by_key(|(l, _)| l.end - l.start)
+            .filter(|(l, _)| l.events.contains(nsh_core::EventKind::Menu))?;
+        Some((link, href, text))
     }
 
     fn has_text(&self) -> bool {

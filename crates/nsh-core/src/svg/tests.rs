@@ -189,7 +189,7 @@ fn svg_raster_size_percentages() {
 fn svg_size_from_the_root_alone_is_that_of_the_whole_document() {
     let is_alone = |text: &str| {
         let doc = xml(text).unwrap();
-        root_alone(&doc, text, Nesting::of(&doc).unwrap()).is_some()
+        root_alone(&doc, text, Nesting::of(&doc, true).unwrap()).is_some()
     };
     let ns = r#"xmlns="http://www.w3.org/2000/svg""#;
     let filler = format!(
@@ -253,7 +253,7 @@ fn svg_size_from_the_root_alone_is_that_of_the_whole_document() {
             r#"{prolog}<svg {ns} xmlns:xlink="{XLINK_NS}" {attributes}>{content}{filler}</svg>"#
         );
         assert_eq!(is_alone(&text), alone, "{text}");
-        let whole = parse(checked(&text).unwrap(), &text).map(|tree| points(tree.size()));
+        let whole = parse(checked(&text).unwrap().0, &text).map(|tree| points(tree.size()));
         assert_eq!(size(text.as_bytes()), whole, "{text}");
     }
     // Sooner converted than another document is parsed.
@@ -1357,7 +1357,7 @@ fn on_gcd_worker(doc: String) -> Result<Size<Points>, Error> {
 }
 
 fn nesting(doc: &str) -> Nesting {
-    Nesting::of(&xml(doc).unwrap()).unwrap()
+    Nesting::of(&xml(doc).unwrap(), true).unwrap()
 }
 
 /// Whether `doc` is drawn on a stack of its own.
@@ -1663,7 +1663,7 @@ fn svg_safety_references_in_a_document_are_limited() {
     for (doc, at) in docs.iter().zip(0..) {
         // Not with `xml`, which refuses the styles of one before this.
         let xml = roxmltree::Document::parse(doc).unwrap();
-        assert_eq!(Nesting::of(&xml), None, "{at}");
+        assert_eq!(Nesting::of(&xml, true), None, "{at}");
         assert_eq!(
             size(doc.as_bytes()).err(),
             Some(Error::TooManyNodes),
@@ -2088,9 +2088,34 @@ fn svg_safety_nesting_is_found_in_linear_time() {
     for (doc, at) in docs.iter().zip(0..) {
         let doc = xml(doc).unwrap();
         let start = Instant::now();
-        let _ = Nesting::of(&doc);
+        let _ = Nesting::of(&doc, true);
         let took = start.elapsed();
         assert!(took.as_secs() < 5, "{at}: {took:?}");
+    }
+}
+
+#[test]
+fn svg_safety_long_tags_are_looked_at_in_linear_time() {
+    let spaces = " ".repeat(5_121);
+    // Tags that nothing ends, and what may end one of them only at the end.
+    for tag in [
+        format!("<{spaces}"),
+        format!("<a {spaces}="),
+        format!("<a b='{spaces}"),
+        format!("<a b=\"'\"{spaces}"),
+        format!("<a b=''{spaces}"),
+    ] {
+        for end in ["", "\"", "'", ">", "\"'>"] {
+            let doc = format!("{OPEN}{}{end}", tag.repeat((8 << 20) / tag.len()));
+            // A search to the end for each takes over 6 seconds. This takes far less, but
+            // for a busy machine.
+            let is_quick = (0..3).any(|_| {
+                let start = Instant::now();
+                assert!(size(doc.as_bytes()).is_err());
+                start.elapsed().as_secs() < 4
+            });
+            assert!(is_quick, "{:?} {end}", &tag[..8]);
+        }
     }
 }
 
@@ -3017,7 +3042,7 @@ fn svg_safety_stylesheets_are_looked_up_in_linear_time() {
     for doc in [nested, tags] {
         let doc = xml(&doc).unwrap();
         let mut sheets = matching::Sheets::default();
-        let mut references = References::of(&doc, &mut sheets);
+        let mut references = References::of(&doc, &mut sheets, None);
         references.styled(&sheets.styles);
     }
     // A long list of one filter, in a rule that is skipped, and masks that copy
@@ -3364,4 +3389,69 @@ fn svg_safety_rules_for_what_the_walk_skips_are_counted() {
     // Comments are no elements, however many there are.
     let doc = format!("{OPEN}{}{}</svg>", text(1), "<!---->".repeat(1_000_001));
     assert_eq!(check(&doc), Ok(true));
+}
+
+/// The text of what [`is_tiny`] tells to have few references is not walked
+/// through, which would find nothing.
+#[test]
+fn svg_text_of_tiny_documents_is_not_walked() {
+    let mut seen = [0; 2];
+    for (deep, inner, wide) in [
+        (1, 1, 1),
+        (4, 4, 0),
+        (20, 20, 9),
+        (100, 1, 0),
+        (170, 170, 0),
+        (174, 174, 0),
+        (340, 1, 0),
+        (400, 1, 0),
+    ] {
+        for refers in [false, true] {
+            let url = if refers {
+                " mask='url(#m)' fill='url(#m)'"
+            } else {
+                ""
+            };
+            let text = format!(
+                "<svg xmlns='{SVG_NS}'><mask id='m' fill='url(#m)'>{}{}</mask>{}{}{}</svg>",
+                "<g>".repeat(inner),
+                "</g>".repeat(inner),
+                format!("<g{url}>").repeat(deep),
+                "<path mask='url(#m)'/>".repeat(wide),
+                "</g>".repeat(deep),
+            );
+            let doc = xml_checked(&text).unwrap();
+            let mut sheets = matching::Sheets::default();
+            let references = References::of(&doc, &mut sheets, None);
+            assert_eq!(references.plain_resource(), Some(true));
+            let tiny = is_tiny(&doc);
+            seen[usize::from(tiny)] += 1;
+            if tiny {
+                let walked = walk_text(&doc, &sheets, references);
+                assert!(matches!(walked, Ok(false)), "{deep} {inner} {wide}");
+            }
+        }
+    }
+    assert!(seen.iter().all(|seen| *seen > 2), "{seen:?}");
+}
+
+/// Text is told from other bytes wherever the first one is that is not ASCII.
+#[test]
+fn svg_utf8_is_told_wherever_it_is() {
+    for before in (0..20).chain(240..270).chain(500..520) {
+        for middle in [
+            &b""[..],
+            "\u{e9}".as_bytes(),
+            "\u{1f600}".as_bytes(),
+            b"\xff",
+            b"\xc3",
+            b"\x80",
+        ] {
+            for after in [0, 1, 255, 256, 300] {
+                let bytes = [&vec![b' '; before][..], middle, &vec![b'a'; after]].concat();
+                let expected = std::str::from_utf8(&bytes).is_ok();
+                assert_eq!(is_utf8(&bytes), expected, "{before} {middle:?} {after}");
+            }
+        }
+    }
 }

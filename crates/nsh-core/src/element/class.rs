@@ -585,7 +585,9 @@ pub struct MemberSpec {
     pub overloads: Vec<super::OverloadSpec>,
 }
 
-/// What a class is to JS and its declarations.
+/// What a class is to JS and its declarations. Its members and their types
+/// are only in a [described](super::Registry::described) registry's: what
+/// runs goes by [`Self::def`].
 #[derive(Debug, Clone)]
 pub struct ClassSpec {
     /// Its JS name.
@@ -601,53 +603,18 @@ pub struct ClassSpec {
 }
 
 impl ClassSpec {
-    pub(crate) fn of(def: &'static ClassDef) -> Self {
-        let mut types = TsTypes::default();
-        let members = def
-            .members
+    pub(crate) fn of(def: &'static ClassDef, mut types: TsTypes) -> Self {
+        let described: &[Member] = if types.wanted() { def.members } else { &[] };
+        let members = described
             .iter()
             .map(|m| MemberSpec {
                 name: m.name,
                 doc: m.doc,
                 kind: m.kind,
-                params: m
-                    .params
-                    .iter()
-                    .map(|(n, ts, optional)| {
-                        (
-                            *n,
-                            if crate::element::DECLARATIONS {
-                                ts(&mut types)
-                            } else {
-                                String::new()
-                            },
-                            *optional,
-                        )
-                    })
-                    .collect(),
-                returns: m.returns.map(|ts| {
-                    if crate::element::DECLARATIONS {
-                        ts(&mut types)
-                    } else {
-                        String::new()
-                    }
-                }),
+                params: types.params(m.params),
+                returns: m.returns.map(|ts| types.text(ts)),
                 is_async: m.call.is_async(),
-                overloads: if crate::element::DECLARATIONS {
-                    m.overloads
-                        .iter()
-                        .map(|o| {
-                            let params = o
-                                .params
-                                .iter()
-                                .map(|(n, ts, optional)| (*n, ts(&mut types), *optional))
-                                .collect();
-                            (params, o.returns.map(|ts| ts(&mut types)))
-                        })
-                        .collect()
-                } else {
-                    Vec::new()
-                },
+                overloads: types.overloads(m.overloads),
             })
             .collect();
         Self {

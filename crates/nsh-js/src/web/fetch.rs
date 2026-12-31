@@ -21,6 +21,8 @@ use std::{
     rc::Rc,
 };
 
+use nsh_core::web_body;
+
 use super::{
     Class, Key, Object, Spec,
     blob::{self, FormValue},
@@ -623,7 +625,7 @@ native!(
                     let essence = mime.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
                     let entries = match essence.as_str() {
                         "multipart/form-data" => {
-                            let boundary = blob::header_param(&mime, "boundary")
+                            let boundary = web_body::header_param(&mime, "boundary")
                                 .ok_or_else(|| js::type_error(cx, "the multipart body has no boundary"))?;
                             blob::parse_multipart(cx, b, &boundary)?
                                 .ok_or_else(|| js::type_error(cx, "the multipart body is malformed"))?
@@ -1434,79 +1436,6 @@ fn cancel_upload(cx: Ctx, body: Option<V>, reason: Raw) -> R<()> {
     Ok(())
 }
 
-/// The data: URL `url` as a response (`None`: not a valid one).
-fn data_url(url: &str) -> Option<(Vec<u8>, String)> {
-    let rest = url.strip_prefix("data:")?;
-    let rest = rest.split('#').next().unwrap_or(rest);
-    let (meta, data) = rest.split_once(',')?;
-    let mut mime = meta.trim().to_owned();
-    let bytes: Vec<u8> = percent_encoding::percent_decode_str(data).collect();
-    let base64 = mime
-        .to_ascii_lowercase()
-        .trim_end()
-        .strip_suffix("base64")
-        .is_some_and(|m| m.trim_end().ends_with(';'));
-    let bytes = if base64 {
-        let cut = mime
-            .to_ascii_lowercase()
-            .rfind("base64")
-            .unwrap_or(mime.len());
-        mime.truncate(cut);
-        let m = mime.trim_end().trim_end_matches(';').trim_end().to_owned();
-        mime = m;
-        forgiving_base64(&bytes)?
-    } else {
-        bytes
-    };
-    if mime.starts_with(';') {
-        mime = format!("text/plain{mime}");
-    }
-    if mime.is_empty() || !mime.contains('/') {
-        mime = "text/plain;charset=US-ASCII".to_owned();
-    }
-    Some((bytes, mime))
-}
-
-/// The infra standard's forgiving-base64 decode.
-fn forgiving_base64(input: &[u8]) -> Option<Vec<u8>> {
-    let mut data: Vec<u8> = input
-        .iter()
-        .copied()
-        .filter(|b| !b.is_ascii_whitespace())
-        .collect();
-    if data.len().is_multiple_of(4) {
-        if data.ends_with(b"==") {
-            data.truncate(data.len() - 2);
-        } else if data.ends_with(b"=") {
-            data.truncate(data.len() - 1);
-        }
-    }
-    if data.len() % 4 == 1 {
-        return None;
-    }
-    let value = |b: u8| -> Option<u32> {
-        Some(match b {
-            b'A'..=b'Z' => b - b'A',
-            b'a'..=b'z' => b - b'a' + 26,
-            b'0'..=b'9' => b - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            _ => return None,
-        } as u32)
-    };
-    let mut out = Vec::with_capacity(data.len() * 3 / 4);
-    let (mut buffer, mut bits) = (0u32, 0u32);
-    for b in data {
-        buffer = (buffer << 6) | value(b)?;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((buffer >> bits) as u8);
-        }
-    }
-    Some(out)
-}
-
 /// A local response (data: and blob: URLs).
 fn local_response(cx: Ctx, url: &str, bytes: Vec<u8>, mime: &str) -> R<V> {
     let len = bytes.len().to_string();
@@ -1569,7 +1498,7 @@ fn start_fetch(cx: Ctx, input: Raw, init: Raw) -> R<V> {
         .to_ascii_lowercase();
     match scheme.as_str() {
         "data" => {
-            let Some((bytes, mime)) = data_url(&url) else {
+            let Some((bytes, mime)) = web_body::data_url(&url) else {
                 return js::rejected(cx, network_error(cx, "invalid data: URL").raw());
             };
             let r = local_response(cx, &url, bytes, &mime)?;
@@ -2175,22 +2104,3 @@ interface ResponseInit {
   headers?: HeadersInit;
 }
 "#;
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn data_urls_and_base64() {
-        assert_eq!(super::forgiving_base64(b"aGk=").unwrap(), b"hi");
-        assert_eq!(super::forgiving_base64(b" aG k ").unwrap(), b"hi");
-        assert!(super::forgiving_base64(b"a").is_none());
-        let (b, m) = super::data_url("data:text/plain;base64,aGk=").unwrap();
-        assert_eq!((b.as_slice(), m.as_str()), (&b"hi"[..], "text/plain"));
-        let (b, m) = super::data_url("data:,a%20b").unwrap();
-        assert_eq!(
-            (b.as_slice(), m.as_str()),
-            (&b"a b"[..], "text/plain;charset=US-ASCII")
-        );
-        let (_, m) = super::data_url("data:;charset=utf-8,x").unwrap();
-        assert_eq!(m, "text/plain;charset=utf-8");
-    }
-}

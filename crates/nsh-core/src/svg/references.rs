@@ -13,7 +13,9 @@ use std::{borrow::Cow, cell::Cell, collections::HashMap, ops::Range};
 use resvg::usvg::roxmltree::{Attribute, Document, NS_XML_URI, Node, NodeId};
 
 use super::{
-    Expansion, MAX_DEPTH, SVG_NS, XLINK_NS, href,
+    Expansion, SVG_NS, XLINK_NS,
+    arcs::{Arcs, Curves},
+    href,
     limits::{count, is_known, style_text},
     matching::{Random, Sheets, class_bit, contains, few_bytes, has_entities},
     nesting::skip,
@@ -422,6 +424,9 @@ pub(super) struct References<'a, 'input> {
     /// The first element `painted` was looked up for. Most documents have their
     /// resources in one, and need no list.
     first_painted: Option<(NodeId, bool)>,
+    /// Whether an element lays out text or draws another one. Not looked for any
+    /// more after a second resource, see [`Self::plain_resource`].
+    expands: bool,
     known: Vec<Expansion>,
     /// The cuts made where the elements being expanded are, in that order.
     cuts: Vec<Cut>,
@@ -446,8 +451,13 @@ pub(super) struct References<'a, 'input> {
 }
 
 impl<'a, 'input> References<'a, 'input> {
-    /// Adds the elements to `sheets` too, which reads them at once.
-    pub(super) fn of(doc: &'a Document<'input>, sheets: &mut Sheets<'a, 'input>) -> Self {
+    /// Adds the elements to `sheets` too, and their attributes to `arcs`, which
+    /// reads them at once.
+    pub(super) fn of(
+        doc: &'a Document<'input>,
+        sheets: &mut Sheets<'a, 'input>,
+        mut arcs: Option<&mut Arcs>,
+    ) -> Self {
         let mut this = Self {
             doc,
             ids: Vec::new(),
@@ -467,6 +477,7 @@ impl<'a, 'input> References<'a, 'input> {
             has_images: false,
             painted: Vec::new(),
             first_painted: None,
+            expands: false,
             known: Vec::new(),
             cuts: Vec::new(),
             latest: [Named::default(); 32],
@@ -479,15 +490,42 @@ impl<'a, 'input> References<'a, 'input> {
             links: Vec::new(),
         };
         for node in doc.descendants() {
-            if node.is_element() {
-                sheets.add(node);
+            if !node.is_element() {
+                continue;
             }
-            if node.attributes().any(|attribute| attribute.name() == "id") {
+            let tag = node.tag_name().name();
+            // Most elements have curves, and those are nothing else that counts here.
+            let curves = Curves::of(tag);
+            if curves.is_some() {
+                sheets.add_other();
+            } else {
+                sheets.add(node);
+                if !this.expands && this.resources.len() < 2 {
+                    this.expands = matches!(tag, "use" | "text" | "tref" | "feImage");
+                }
+            }
+            let is_id = |attribute: Attribute<'_, '_>| attribute.name() == "id";
+            // Few other elements have as many attributes as a path.
+            let has_id = match (&mut arcs, curves) {
+                (Some(arcs), Some(curves)) => node.attributes().fold(false, |has_id, attribute| {
+                    // Not `||`: it has to be called for each.
+                    arcs.add(curves, &attribute) | has_id
+                }),
+                _ => node.attributes().any(is_id),
+            };
+            if has_id {
                 this.add_ids(node);
             }
         }
         this.has_styles = !sheets.styles.is_empty();
         this
+    }
+
+    /// Whether there is a resource that elements may draw. None if there are more,
+    /// if there may be text, or an element that is drawn where it is not.
+    pub(super) fn plain_resource(&self) -> Option<bool> {
+        let is_plain = self.resources.len() < 2 && !self.expands && !self.has_markers;
+        is_plain.then_some(!self.resources.is_empty())
     }
 
     fn add_ids(&mut self, node: Node<'a, 'input>) {
@@ -1161,20 +1199,6 @@ impl<'a, 'input> References<'a, 'input> {
             let property = Property::of(name).filter(|&of| of as usize >= Property::Fill as usize);
             property.is_some() && func_iri(value).is_some_and(|id| self.last(id).is_some())
         })
-    }
-
-    /// Whether the document is no more than its elements, too few of them to be
-    /// nested too deep.
-    pub(super) fn is_plain(&self) -> bool {
-        let has_more = |node: Node<'_, '_>| {
-            matches!(
-                node.tag_name().name().as_bytes(),
-                b"text" | b"use" | b"tref" | b"feImage"
-            )
-        };
-        self.resources.is_empty()
-            && self.doc.descendants().len() <= MAX_DEPTH as usize
-            && !self.doc.descendants().any(has_more)
     }
 
     /// Whether the element of `target` is a resource.
@@ -2433,7 +2457,7 @@ mod tests {
         let text = format!("{OPEN}{body}</svg>");
         let doc = xml(&text).unwrap();
         let mut sheets = Sheets::default();
-        let mut references = References::of(&doc, &mut sheets);
+        let mut references = References::of(&doc, &mut sheets, None);
         for node in doc.descendants().filter(Node::is_element) {
             references.element(node, node.tag_name().name(), false);
         }

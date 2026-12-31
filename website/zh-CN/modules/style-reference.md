@@ -221,7 +221,8 @@ view()
 | 键 | 类型 | Rust | 说明 |
 |---|---|---|---|
 | `backgroundColor` | `ColorValue \| AnimatedNode` | `.bg(color)`、`.bind_background(&node)` | 填充色。接受原生动画颜色。 |
-| `backgroundImage` | `string` | `.bg_linear(angle)`、`.bg_radial()`、`.bg_conic()` 配合 `.gradient_from` / `_via` / `_to` | 画在背景色之上的 CSS 渐变：`linear-gradient(...)`、`radial-gradient(...)`、`conic-gradient(...)`，多个用逗号分隔。 |
+| `backgroundImage` | `string` | `.bg_linear(angle)`、`.bg_radial()`、`.bg_conic(angle)` 配合 `.gradient_from` / `_via` / `_to` | 画在背景色之上的 CSS 渐变：`linear-gradient(...)`、`radial-gradient(...)`、`conic-gradient(...)`，多个用逗号分隔。三种渐变都有 `repeating-` 形式，色标会沿渐变方向重复：`repeating-linear-gradient(45deg, #6366f1 0 10px, #ec4899 10px 20px)` 画出条纹。Rust 没有对应 `repeating-` 形式的方法。 |
+| `backgroundClip` | `"border-box" \| "text"` | `.bg_clip_text()` | `backgroundColor` 和 `backgroundImage` 画在哪里。默认值 `"border-box"` 填满整个盒子；`"text"`（`bg-clip-text`）只填充 `<Text>` 的字形。要设在 `<Text>` 自身上，再配合 `color: "transparent"`，渐变就成为文字的颜色。GPUI 只用一种颜色绘制文字，取渐变中第一个可见色标，没有时用 `backgroundColor`。 |
 
 ```tsx tabs
 <View style={{ height: 120, borderRadius: 16, backgroundImage: "linear-gradient(135deg, #6366f1, #ec4899)" }} />
@@ -364,6 +365,7 @@ const angle = createAnimatedValue(0);
 | `backdropFilter` | `string` | `.backdrop_blur(r)`、`.backdrop_brightness(…)` 等 | 作用于视图背后内容的 CSS 滤镜，例如毛玻璃效果 `"blur(10px)"`。 |
 | `maskImage` | `string` | `.mask_linear(angle, stops)`、`.mask_radial(stops)`、`.mask_none()` | 一个 CSS 渐变，它的 alpha 决定视图绘制多少：不透明处完全绘制，透明处完全不绘制：`linear-gradient(...)`、`radial-gradient(...)`、`conic-gradient(...)`。遮罩视图绘制的一切，包括它的背景滤镜。 此时模糊不带系统材质的色调。过渡可以为它播放动画（`transitionProperty: "mask-image"`、`.transition_mask()`），在种类和色标数量都相同的渐变之间逐个色标变化；其他变化，以及变成 `"none"` 或从 `"none"` 变过来，都立即生效，与 CSS 一致。GPUI 上不绘制。 |
 | `glassEffect` | `"none" \| "regular" \| "clear" \| "regular interactive" \| "clear interactive"` | `.glass_effect(GlassEffect::Regular)` | 在 iOS 26、macOS 26 及更高版本中，于视图内容背后绘制 Liquid Glass，在 Android 13 及更高版本绘制外观一致的玻璃材质。`"regular"` 使用标准材质，`"clear"` 从背景获取的颜色更少，默认值为 `"none"`。加上 `interactive`（Rust 为 `GlassEffect::Regular.interactive()`）时，玻璃在 iOS 26、macOS 27、Android 13 及更高版本上响应按压，并按玻璃形状裁剪内容；其他系统上与普通材质相同。配合 `backdropFilter`，可在更早的系统及其他平台上显示模糊效果。 |
+| `glassTintColor` | `ColorValue` | `.glass_tint_color(c)` | `glassEffect` 材质的着色，在 iOS 26、macOS 26、Android 13 及更高版本上生效。`null`（Rust 为 `None`）恢复系统默认；透明色也算一种着色，不等于恢复默认。没有 `glassEffect` 时不起作用，也不改变 `backdropFilter` 的后备效果。 |
 | `mixBlendMode` | `"normal" \| "multiply" \| "screen" \| "overlay" \| "darken" \| "lighten" \| "color-dodge" \| "color-burn" \| "hard-light" \| "soft-light" \| "difference" \| "exclusion" \| "hue" \| "saturation" \| "color" \| "luminosity" \| "plus-darker" \| "plus-lighter"` | `.mix_blend_mode(mode)` | 视图与背后内容的混合方式。 |
 
 > [!WARNING]
@@ -424,6 +426,20 @@ view()
 | `pointerEvents` | `"auto" \| "none" \| "box-none" \| "box-only"` | `.pointer_events(PointerEvents::BoxNone)` | 视图及其中的视图接收哪些触摸（`pointer-events-none`、`pointer-events-auto`、`pointer-events-box-none`）。`"none"`：都不接收，其中的视图也不接收，除非某个视图设置了 `"auto"`，与 CSS 一样会继承。`"box-none"`：视图本身不接收，其中的视图照常接收；`"box-only"`：视图本身接收，其中的视图都不接收（两者都来自 React Native，只作用于该视图）。默认为 `"auto"`。见 [触摸与手势](../docs/touch-and-gestures.md#pointerevents)。 |
 | `userSelect` | `"auto" \| "none" \| "text"` | `.select_text()`、`.select_none()` | `<Text>` 能否被选择和复制：`"text"`（`select-text`）可以，`"none"`（`select-none`）不可以；设在视图上时，作用于其中未自行设置的文本。`"auto"`（`select-auto`）为默认值，交给外层视图决定，没有则由平台决定。见 [text](../elements/text.md)。 |
 
+用 `cursor-cell` 提示可以选择单元格，`cursor-all-scroll` 提示可以向任意方向平移，`cursor-context-menu` 提示有上下文菜单。
+拖动时，`copy` 表示复制，`alias` 表示创建快捷方式，`no-drop` 表示当前位置不能放下拖动项。
+光标只改变指针外观。用 [`canDrop`](../elements/drag-and-drop.md#candrop) 指定目标能接收哪些拖动项。
+
+web、Linux 和 Android 用各自的系统光标表示这些操作。macOS 和 GPUI 有上下文菜单、复制和快捷方式光标。
+Windows 在你的鼠标指针旁加上小菜单（`context-menu`）、快捷方式箭头（`alias`）或加号（`copy`）。
+`cell` 显示普通箭头。
+
+### 系统控件
+
+| 键 | 类型 | Rust | 说明 |
+|---|---|---|---|
+| `accentColor` | `ColorValue` | `.accent_color(c)` | 即 CSS 的 `accent-color`（`accent-*`）：系统控件用来表示状态的颜色，例如系统开关打开时的轨道色。原生组件会收到同名的 `accentColor` 属性。它不会继承，要设在控件自身上；不设置时，控件用自己的颜色。 |
+
 ### SVG 绘制
 
 CSS 中 SVG 图形的绘制属性：任何元素都可以设置，并像在浏览器中一样由内部元素继承。它们决定 Rust 组件在画布上绘制的内容的颜色和线条。
@@ -460,6 +476,7 @@ CSS 中 SVG 图形的绘制属性：任何元素都可以设置，并像在浏�
 | `lineHeight` | `number` | `.line_height(h)` | 行高，单位为点。 |
 | `letterSpacing` | `number` | `.letter_spacing(s)` | 字符间的额外间距，单位为点。 |
 | `textAlign` | `"auto" \| "left" \| "center" \| "right" \| "justify" \| "start" \| "end"` | `.text_left()`、`.text_center()`、`.text_right()`、`.text_justify()` | 水平对齐。`"left"` 和 `"right"` 在从右到左布局中保持各自的一侧；`"start"` 和 `"end"` 跟随方向。 |
+| `textIndent` | ``number \| `${number}em` `` | `.text_indent(l)` | `<Text>` 中每个段落第一行从起始边缩进的距离（`indent-*`）：单位为点，或相对字号的 `em`（`"2em"`）。Rust 方法不接受 `em`。会继承。默认 0，负值按 0 处理。 |
 | `writingDirection` | `"auto" \| "ltr" \| "rtl"` | `.writing_direction(d)` | 文字的基础方向；`"auto"` 由内容决定。 |
 | `textTransform` | `"none" \| "uppercase" \| "lowercase" \| "capitalize"` | `.uppercase()`、`.lowercase()`、`.capitalize()`、`.normal_case()` | 大小写转换。 |
 
@@ -514,7 +531,7 @@ text("Title").text_shadow([TextShadow {
 ```
 
 > [!NOTE]
-> iOS 不会在 `<Text>` 上绘制渐变（`backgroundImage`）或内阴影。
+> iOS 不会在 `<Text>` 上绘制渐变（`backgroundImage`）或内阴影。设置 `backgroundClip: "text"` 后，渐变会画在字形内。
 
 ## ImageStyle
 

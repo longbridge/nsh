@@ -9,7 +9,8 @@ import { explain, notStarted } from "../demos/chat/local";
 const desktop = { platform: "macos", width: 1440, height: 1000, clock: {} } as const;
 const phone = { platform: "ios", width: 390, height: 844, clock: {} } as const;
 
-const start = async (options: typeof desktop | typeof phone, more = {}) => {
+type Device = { platform: "macos" | "ios"; width: number; height: number; clock: {} };
+const start = async (options: Device, more = {}) => {
   const app = await open("../App.tsx", { ...options, ...more });
   await app.press("label:AI Chat");
   await app.waitFor("What should we build?");
@@ -452,7 +453,7 @@ test("a reply written again keeps its card, the card's state and its sources", a
 test("the suggestions stay in the composer's width, two and two where they do not fit, and make way for the commands", async () => {
   const labels = ["Build me a focus timer", "What is in this photo?", "Plot my focus time", "Why is an NSH list fast?"];
   for (const width of [1440, 1100, 800]) {
-    const app = await start({ ...desktop, width } as never);
+    const app = await start({ ...desktop, width });
     const at = labels.map((l) => app.layout(`label:${l}`)!);
     // Where a line holds them all depends on the font; none is ever alone on one.
     for (const { y } of at) expect(at.filter((b) => b.y === y).length % 2).toBe(0);
@@ -505,7 +506,7 @@ test("the dots play, wait while the code is busy, and stop", async () => {
 });
 
 test("the arrows reach a command that is out of sight", async () => {
-  const app = await start({ ...desktop, height: 620 } as never);
+  const app = await start({ ...desktop, height: 620 });
   await app.type("id:composer", "/");
   await app.keyboard.press("up");
   await app.clock!.runFor(300);
