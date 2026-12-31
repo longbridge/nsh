@@ -521,7 +521,12 @@ pub(crate) fn pointer_style(
     mtm: MainThreadMarker,
 ) -> Option<Retained<UIPointerStyle>> {
     Some(match cursor {
-        Cursor::Auto | Cursor::Default => return None,
+        Cursor::Auto
+        | Cursor::Default
+        | Cursor::ContextMenu
+        | Cursor::Alias
+        | Cursor::Copy
+        | Cursor::Cell => return None,
         Cursor::None => UIPointerStyle::hiddenPointerStyle(mtm),
         Cursor::Text | Cursor::VerticalText => {
             let size = view.bounds().size;
