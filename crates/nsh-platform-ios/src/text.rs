@@ -3740,12 +3740,21 @@ mod beside_cjk {
         }
         let engine = CoreTextEngine::default();
         let prepared = engine.prepare(&text);
-        let size = engine.measure(&prepared, None);
-        let layout = engine.layout(&prepared, size);
+        let layout = engine.layout(&prepared, engine.measure(&prepared, None));
         let caret = |offset| {
             let position = TextPosition::new(offset, Affinity::default());
             f64::from(engine.caret_rect(&layout, position).unwrap().origin.x.0)
         };
+        let rows = painted_backgrounds(&text);
+        (rows[rows.len() / 2].clone(), caret(1), caret(3))
+    }
+
+    /// The alpha of the backgrounds of `text`, at 2x, row by row.
+    fn painted_backgrounds(text: &AttributedText) -> Vec<Vec<u8>> {
+        let engine = CoreTextEngine::default();
+        let prepared = engine.prepare(text);
+        let size = engine.measure(&prepared, None);
+        let layout = engine.layout(&prepared, size);
         let (w, h) = (
             (size.width.0 * 2.0).ceil() as usize,
             (size.height.0 * 2.0).ceil() as usize,
@@ -3769,14 +3778,51 @@ mod beside_cjk {
         CGContext::scale_ctm(Some(&cx), 2.0, 2.0);
         draw_backgrounds(
             &cx,
-            &text,
+            text,
             layout.downcast().expect("CoreText"),
             nsh_core::Bounds::new(nsh_core::Point::default(), size),
         );
         drop(cx);
-        let row = h / 2 * w * 4;
-        let alphas = pixels[row..row + w * 4].iter().skip(3).step_by(4);
-        (alphas.copied().collect(), caret(1), caret(3))
+        pixels
+            .chunks_exact(w * 4)
+            .map(|row| row.iter().skip(3).step_by(4).copied().collect())
+            .collect()
+    }
+
+    /// A background with a radius has round corners, and one without has
+    /// square ones, which are filled another way.
+    #[test]
+    fn a_background_is_round_only_with_a_radius() {
+        for radius in [0.0, 10.0] {
+            let mut text = AttributedText::default();
+            let style = ResolvedTextStyle {
+                font_size: Points(32.0),
+                background: Some(TextBackground {
+                    color: nsh_core::Color(0x0000_00ff),
+                    radius: Points(radius),
+                    node: 1,
+                    top: Points(0.0),
+                    bottom: Points(0.0),
+                }),
+                ..Default::default()
+            };
+            text.push("hzhz", style);
+            let rows = painted_backgrounds(&text);
+            let solid = |a: &u8| *a == 255;
+            let row = &rows[rows.len() / 2];
+            let left = row.iter().position(solid).expect("filled");
+            let right = row.iter().rposition(solid).expect("filled");
+            let column: Vec<u8> = rows.iter().map(|row| row[row.len() / 2]).collect();
+            let top = column.iter().position(solid).expect("filled");
+            let bottom = column.iter().rposition(solid).expect("filled");
+            let corners = [(top, left), (top, right), (bottom, left), (bottom, right)];
+            let corner = if radius > 0.0 { 0 } else { 255 };
+            assert_eq!(
+                corners.map(|(y, x)| rows[y][x]),
+                [corner; 4],
+                "a radius of {radius}"
+            );
+        }
     }
 
     #[test]

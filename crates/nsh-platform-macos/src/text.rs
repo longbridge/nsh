@@ -6908,6 +6908,43 @@ mod tests {
         }
     }
 
+    /// A background with a radius has round corners, and one without has
+    /// square ones, which are filled another way.
+    #[test]
+    fn a_background_is_round_only_with_a_radius() {
+        for radius in [0.0, 10.0] {
+            let mut text = AttributedText::default();
+            let style = ResolvedTextStyle {
+                font_size: Points(32.0),
+                color: nsh_core::Color(0),
+                background: Some(nsh_core::TextBackground {
+                    color: nsh_core::Color(0x0000_00ff),
+                    radius: Points(radius),
+                    node: 1,
+                    top: Points(0.0),
+                    bottom: Points(0.0),
+                }),
+                ..Default::default()
+            };
+            text.push("hzhz", style);
+            let (rows, _) = painted(&text);
+            let solid = |a: &u8| *a == 255;
+            let row = &rows[rows.len() / 2];
+            let left = row.iter().position(solid).expect("filled");
+            let right = row.iter().rposition(solid).expect("filled");
+            let column: Vec<u8> = rows.iter().map(|row| row[row.len() / 2]).collect();
+            let top = column.iter().position(solid).expect("filled");
+            let bottom = column.iter().rposition(solid).expect("filled");
+            let corners = [(top, left), (top, right), (bottom, left), (bottom, right)];
+            let corner = if radius > 0.0 { 0 } else { 255 };
+            assert_eq!(
+                corners.map(|(y, x)| rows[y][x]),
+                [corner; 4],
+                "a radius of {radius}"
+            );
+        }
+    }
+
     /// A layout typeset for one text draws another that differs only in
     /// its colors, spans split elsewhere, in that text's colors: glyphs and
     /// CoreText's underlines (`TextEngine::draws_colors_from_text`).
