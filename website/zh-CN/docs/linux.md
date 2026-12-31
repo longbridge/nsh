@@ -236,7 +236,7 @@ Web 视图是绘制在 NSH 视图之内的 WebKitGTK 页面：sheet、对话框�
 - **`mixBlendMode` 和 `backdropFilter`**（背景色仍会绘制）。背景模糊尚未实现；使用 GTK 4.22 copy 和 paste 节点的实验不属于当前渲染实现。
 - **窗口的 `backdrop`**：不绘制系统材质，窗口保留自身的背景。
 - **输入辅助视图**和**状态栏**（桌面上没有对应物）。
-- **无障碍**：`accessible` 分组、自定义 `accessibilityActions`；实时区域改为播报。
+- **无障碍**：`accessible` 分组；实时区域改为播报。自定义 `accessibilityActions` 通过 `GAction` 名称暴露且不包含 `label`（仅含 ASCII 字母、数字、`-` 和 `.` 且不以 `x-` 开头的名称原样暴露；其他名称会按十六进制编码为 `x-<hex>`，例如 `move_up` 变为 `x-6d6f76655f7570`，因此在 Linux 上建议使用 ASCII 字母、数字、`-` 和 `.` 命名）。
 
 ## 另见
 

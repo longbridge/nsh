@@ -1,7 +1,7 @@
 import { Input } from "nsh/base";
 import { keyboardFrame, mount, Scroll, signal, Text, View } from "nsh";
 
-/** A field above three scroll views, one for each
+/** A field and a view that takes text above three scroll views, one for each
  * `keyboardShouldPersistTaps`, each with a button and blank space, and one
  * more field in the first. */
 function App() {
@@ -30,6 +30,7 @@ function App() {
       <Text>{`presses:${presses()}`}</Text>
       <Text>{`released:${released()}`}</Text>
       {field("name")}
+      <View testID="pad" focusable onTextInput={() => {}} onFocus={() => focus.set("pad")} style={{ height: 24, backgroundColor: "#bbbbbb" }} />
       <Scroll style={{ height: 180, flexGrow: 0 }}>
         {button("never-button")}
         <View testID="never-blank" style={{ height: 32 }} />
