@@ -53,7 +53,7 @@ mod macos {
         },
         objc2_app_kit::{
             NSAccessibility, NSApplication, NSApplicationActivationPolicy, NSBackingStoreType,
-            NSTextField, NSTextInputClient, NSTextView, NSView, NSWindow,
+            NSSecureTextField, NSTextField, NSTextInputClient, NSTextView, NSView, NSWindow,
             NSWindowDidBecomeKeyNotification, NSWindowDidEnterFullScreenNotification,
             NSWindowDidExitFullScreenNotification, NSWindowDidResignKeyNotification,
             NSWindowStyleMask, NSWorkspace,
@@ -424,6 +424,7 @@ mod macos {
         target: &NSView,
         indicator_cls: &AnyClass,
         test_ime: bool,
+        pump_before_exit_notif: bool,
     ) {
         let center = NSNotificationCenter::defaultCenter();
         window.set_full_screen(false);
@@ -551,12 +552,29 @@ mod macos {
         verify_timer_blink_cycle(&format!("{label}: post-refocus"), &indicator);
 
         // 8. Exit full screen while focused (deliberately during the hidden
-        // half of a blink cycle): native AppKit blinking resumes cleanly.
+        // half of a blink cycle): native AppKit blinking resumes cleanly,
+        // including when a blink timer fires after `styleMask` clears
+        // `FullScreen` and before `NSWindowDidExitFullScreenNotification`.
         until(
             &format!("{label}: wait for hidden phase before exit"),
             || display_mode(&indicator) == DISPLAY_MODE_HIDDEN,
         );
         window.set_full_screen(false);
+        if pump_before_exit_notif {
+            // Let at least one blink interval elapse before the exit
+            // notification arrives so `handle_timer_fire` sees
+            // `!pad_in_full_screen` first and must still restore `.automatic`.
+            pump(0.35);
+            until(
+                &format!(
+                    "{label}: timer firing during full-screen exit transition restores native blink"
+                ),
+                || {
+                    display_mode(&indicator) == DISPLAY_MODE_AUTOMATIC
+                        && has_blink_animation(&indicator)
+                },
+            );
+        }
         // SAFETY: immutable AppKit notification name.
         unsafe {
             center.postNotificationName_object(
@@ -815,15 +833,32 @@ mod macos {
             &multiline_tv,
             indicator_cls,
             true,
+            true,
         );
 
         let single = find_by_id(&root, "single").expect("single");
         let single_tf = find_text_field(&single).expect("NshTextField");
-        verify_input_lifecycle("single", &window, &single, &single_tf, indicator_cls, true);
+        verify_input_lifecycle(
+            "single",
+            &window,
+            &single,
+            &single_tf,
+            indicator_cls,
+            true,
+            false,
+        );
 
         let secure = find_by_id(&root, "secure").expect("secure");
         let secure_tf = find_text_field(&secure).expect("NshSecureTextField");
-        verify_input_lifecycle("secure", &window, &secure, &secure_tf, indicator_cls, false);
+        verify_input_lifecycle(
+            "secure",
+            &window,
+            &secure,
+            &secure_tf,
+            indicator_cls,
+            false,
+            false,
+        );
 
         // Live toggle of the non-blinking cursor preference in full screen.
         verify_non_blinking_preference(&window, &multiline, &multiline_tv, indicator_cls);
@@ -831,46 +866,71 @@ mod macos {
         // Transformed `<Popover>` input inside an `NshPopupPanel` / `NshPopupHost`.
         verify_transformed_popover_input(mtm, &window, &app_view, indicator_cls);
 
-        // Same-window embedded `AppView` + sibling non-NSH host `NSTextView`
-        // and `NSTextField` (sharing the window's field editor after an NSH
-        // input blurs) in a full-screen window: host views must keep native
-        // AppKit blinking completely untouched.
-        let host_window = FullScreenTestWindow::new(mtm, frame, true);
+        // Same-window multi-`AppView` + sibling non-NSH host `NSTextView`,
+        // `NSTextField`, and `NSSecureTextField` (sharing AppKit's window
+        // secure field editor) in a full-screen window:
+        // - stopping a sibling `AppView` must not detach or freeze the active
+        //   `AppView`'s full-screen caret (even mid-`.hidden` phase),
+        // - host views must keep native AppKit blinking completely untouched.
+        let host_frame = NSRect::new(NSPoint::new(120.0, 120.0), NSSize::new(500.0, 320.0));
+        let host_window = FullScreenTestWindow::new(mtm, host_frame, true);
         host_window.setAlphaValue(0.0);
         let host_container = NSView::initWithFrame(
             NSView::alloc(mtm),
-            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(400.0, 260.0)),
+            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(500.0, 320.0)),
         );
         let embedded = AppView::new(
             mtm,
             AppOptions {
-                size: (200, 120),
+                size: (280, 150),
                 ..AppOptions::default()
             },
         );
         let embedded_root = embedded.view();
         embedded_root.setFrame(NSRect::new(
             NSPoint::new(0.0, 0.0),
-            NSSize::new(200.0, 120.0),
+            NSSize::new(280.0, 150.0),
         ));
-        embedded.load(Root::of::<AllInputs>().into());
+        let sibling_app = AppView::new(
+            mtm,
+            AppOptions {
+                size: (280, 150),
+                ..AppOptions::default()
+            },
+        );
+        let sibling_root = sibling_app.view();
+        sibling_root.setFrame(NSRect::new(
+            NSPoint::new(0.0, 160.0),
+            NSSize::new(280.0, 150.0),
+        ));
         let host_tv = NSTextView::initWithFrame(
             NSTextView::alloc(mtm),
-            NSRect::new(NSPoint::new(200.0, 0.0), NSSize::new(200.0, 120.0)),
+            NSRect::new(NSPoint::new(290.0, 0.0), NSSize::new(200.0, 100.0)),
         );
         host_tv.setString(&NSString::from_str("host"));
         let host_tf = NSTextField::initWithFrame(
             NSTextField::alloc(mtm),
-            NSRect::new(NSPoint::new(200.0, 130.0), NSSize::new(180.0, 28.0)),
+            NSRect::new(NSPoint::new(290.0, 110.0), NSSize::new(180.0, 28.0)),
         );
         host_tf.setStringValue(&NSString::from_str("host field"));
+        let host_secure = NSSecureTextField::initWithFrame(
+            NSSecureTextField::alloc(mtm),
+            NSRect::new(NSPoint::new(290.0, 148.0), NSSize::new(180.0, 28.0)),
+        );
+        host_secure.setStringValue(&NSString::from_str("host secret"));
         host_container.addSubview(&embedded_root);
+        host_container.addSubview(&sibling_root);
         host_container.addSubview(&host_tv);
         host_container.addSubview(&host_tf);
+        host_container.addSubview(&host_secure);
         host_window.setContentView(Some(&host_container));
+        embedded.load(Root::of::<AllInputs>().into());
+        sibling_app.load(Root::of::<AllInputs>().into());
 
-        until("embedded single input mounted", || {
+        until("embedded inputs mounted", || {
             find_by_id(&embedded_root, "single").is_some()
+                && find_by_id(&embedded_root, "secure").is_some()
+                && find_by_id(&sibling_root, "single").is_some()
         });
         let emb_single = find_by_id(&embedded_root, "single").expect("embedded single");
         let emb_tf = find_text_field(&emb_single).expect("embedded NshTextField");
@@ -883,9 +943,49 @@ mod macos {
         );
         verify_timer_blink_cycle("embedded_single", &emb_ind);
 
-        // Move focus from the embedded NSH `NSTextField` to the sibling host
-        // `NSTextField` (reusing the window's shared field editor): host field
-        // must keep native AppKit `base_animation_*` untouched.
+        // Stop and remove the sibling `AppView` while `embedded`'s caret is in
+        // the `.hidden` half of its blink cycle: `embedded`'s caret must keep
+        // blinking and later restore `.automatic` when leaving full screen.
+        until(
+            "embedded_single: wait for hidden phase before stopping sibling AppView",
+            || display_mode(&emb_ind) == DISPLAY_MODE_HIDDEN,
+        );
+        sibling_app.stop();
+        sibling_root.removeFromSuperview();
+        verify_timer_blink_cycle("embedded_single_after_sibling_stop", &emb_ind);
+
+        // Focus `embedded`'s secure input (`NshSecureTextField`, which shares
+        // AppKit's window secure field editor), then move focus to the sibling
+        // host `NSSecureTextField`: the host secure field must keep native
+        // AppKit `base_animation_*` untouched.
+        let emb_secure = find_by_id(&embedded_root, "secure").expect("embedded secure");
+        let emb_secure_tf = find_text_field(&emb_secure).expect("embedded NshSecureTextField");
+        let (_, emb_secure_ind) = focus_and_wait_for_real_indicator(
+            "embedded_secure",
+            &host_window,
+            &emb_secure,
+            &emb_secure_tf,
+            indicator_cls,
+        );
+        verify_timer_blink_cycle("embedded_secure", &emb_secure_ind);
+
+        let (_, host_secure_ind) = focus_and_wait_for_real_indicator(
+            "host_secure",
+            &host_window,
+            &host_secure,
+            &host_secure,
+            indicator_cls,
+        );
+        until(
+            "same-window sibling host NSSecureTextField keeps native blink animation in full screen",
+            || {
+                display_mode(&host_secure_ind) == DISPLAY_MODE_AUTOMATIC
+                    && has_blink_animation(&host_secure_ind)
+            },
+        );
+
+        // Sibling host `NSTextField` and `NSTextView` also keep native AppKit
+        // `base_animation_*` untouched.
         let (_, host_tf_ind) = focus_and_wait_for_real_indicator(
             "host_field",
             &host_window,
@@ -920,6 +1020,32 @@ mod macos {
             || {
                 display_mode(&host_indicator) == DISPLAY_MODE_AUTOMATIC
                     && has_blink_animation(&host_indicator)
+            },
+        );
+
+        // Refocus `embedded` and verify leaving full screen after the sibling
+        // `AppView` stopped still restores native `.automatic` blinking.
+        let (_, emb_ind_again) = focus_and_wait_for_real_indicator(
+            "embedded_single_exit",
+            &host_window,
+            &emb_single,
+            &emb_tf,
+            indicator_cls,
+        );
+        verify_timer_blink_cycle("embedded_single_exit", &emb_ind_again);
+        host_window.set_full_screen(false);
+        // SAFETY: immutable AppKit notification name.
+        unsafe {
+            NSNotificationCenter::defaultCenter().postNotificationName_object(
+                NSWindowDidExitFullScreenNotification,
+                Some(&*host_window),
+            );
+        }
+        until(
+            "embedded_single restores native blink animation on leaving full screen",
+            || {
+                display_mode(&emb_ind_again) == DISPLAY_MODE_AUTOMATIC
+                    && has_blink_animation(&emb_ind_again)
             },
         );
 

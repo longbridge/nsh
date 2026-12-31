@@ -144,6 +144,8 @@ pub(crate) enum Target {
 pub(crate) struct Watch {
     /// The window observed.
     window: RefCell<Option<Weak<NSWindow>>>,
+    /// The surface that owns this watch (for scoped teardown).
+    surface_key: Cell<Option<u64>>,
     /// The last physical key state, before holding a popup handoff open.
     was_key: Cell<bool>,
     /// Its notifications' observers (tokens of the default center).
@@ -173,8 +175,11 @@ impl Watch {
             // SAFETY: an observer token of the default center.
             unsafe { center.removeObserver(observer.as_ref()) };
         }
-        if let Some(window) = self.window.replace(None).and_then(|w| w.load()) {
-            crate::caret_blink::detach_window(&window);
+        if let (Some(surface_key), Some(window)) = (
+            self.surface_key.replace(None),
+            self.window.replace(None).and_then(|w| w.load()),
+        ) {
+            crate::caret_blink::detach_window(surface_key, &window);
         }
         self.was_key.set(false);
     }
@@ -573,6 +578,7 @@ pub(crate) fn observe(surface: &Surface, target: Target, watch: &Watch, window: 
         add(NSWindowDidExitFullScreenNotification, &left_full_screen);
     }
     watch.observers.replace(observers);
+    watch.surface_key.set(Some(key));
     watch
         .window
         .replace(Some(Weak::from_retained(&window.retain())));

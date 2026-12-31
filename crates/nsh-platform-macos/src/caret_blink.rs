@@ -58,8 +58,8 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{
     NSDictionary, NSKeyValueObservingOptions, NSNotification, NSNotificationCenter, NSObject,
-    NSObjectNSKeyValueObserverRegistration, NSObjectProtocol, NSRunLoop, NSRunLoopCommonModes,
-    NSString, NSTimer, NSUserDefaults, ns_string,
+    NSObjectNSKeyValueObserverRegistration, NSObjectProtocol, NSOperationQueue, NSRunLoop,
+    NSRunLoopCommonModes, NSString, NSTimer, NSUserDefaults, ns_string,
 };
 
 /// `NSTextInsertionIndicatorDisplayModeAutomatic` (macOS 14+).
@@ -300,6 +300,7 @@ impl BlinkTimerTarget {
 /// and invalidates any pending blink timer before `indicator` is released.
 struct TrackedCaret {
     id: u64,
+    surface_key: Option<u64>,
     pad: Weak<NSView>,
     indicator: Retained<NSView>,
     observer: Retained<DisplayModeObserver>,
@@ -323,6 +324,7 @@ impl TrackedCaret {
         }
         Self {
             id,
+            surface_key: crate::text_input::pad_surface_key(pad),
             pad: Weak::from(pad),
             indicator: indicator.retain(),
             observer,
@@ -404,6 +406,7 @@ fn ensure_pref_observers() {
         return;
     }
 
+    let queue = NSOperationQueue::mainQueue();
     let handler = RcBlock::new(|_: NonNull<NSNotification>| {
         refresh_all_cadence();
     });
@@ -411,26 +414,28 @@ fn ensure_pref_observers() {
     let default_center = NSNotificationCenter::defaultCenter();
     if let Some(addr) = ax_api().did_change_notification {
         // SAFETY: `addr` was validated non-null from the system framework's
-        // exported `NSNotificationName const` symbol.
+        // exported `NSNotificationName const` symbol; delivering on
+        // `NSOperationQueue::mainQueue()` guarantees `refresh_all_cadence`
+        // runs on the main thread even if posted from a background thread.
         let name: &NSString = unsafe { &*(addr as *const NSString) };
-        // SAFETY: observer runs on the main thread (posting queue `None`).
         let token = unsafe {
             default_center.addObserverForName_object_queue_usingBlock(
                 Some(name),
                 None,
-                None,
+                Some(&queue),
                 &handler,
             )
         };
         tokens.push(token);
     }
     let workspace_center = NSWorkspace::sharedWorkspace().notificationCenter();
-    // SAFETY: immutable AppKit notification constant.
+    // SAFETY: immutable AppKit notification constant delivered on the main
+    // operation queue.
     let token = unsafe {
         workspace_center.addObserverForName_object_queue_usingBlock(
             Some(NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification),
             None,
-            None,
+            Some(&queue),
             &handler,
         )
     };
@@ -453,7 +458,7 @@ pub(crate) fn sync_pad(pad: &NSView) {
         return;
     };
     if !pad_in_full_screen(pad) {
-        detach_pad(pad);
+        detach_and_restore(detach_pad_entries(pad));
         return;
     }
     ensure_pref_observers();
@@ -462,9 +467,7 @@ pub(crate) fn sync_pad(pad: &NSView) {
     }
 }
 
-/// Detaches full-screen caret tracking for an NSH `InputPad` (called on blur
-/// and `InputState::drop`).
-pub(crate) fn detach_pad(pad: &NSView) {
+fn detach_pad_entries(pad: &NSView) -> Vec<TrackedCaret> {
     STATE.with_borrow_mut(|state| {
         state.pending_sync.retain(|(_, existing)| {
             existing
@@ -472,25 +475,37 @@ pub(crate) fn detach_pad(pad: &NSView) {
                 .is_some_and(|p| !ptr::eq(&*p as *const NSView, pad as *const NSView))
         });
     });
-    let removed = take_tracked(|entry| {
+    take_tracked(|entry| {
         entry
             .pad
             .load()
             .is_none_or(|p| ptr::eq(&*p as *const NSView, pad as *const NSView))
-    });
-    drop(removed);
+    })
 }
 
-/// Detaches any tracked carets belonging to `window` when its watch stops.
-pub(crate) fn detach_window(window: &NSWindow) {
+/// Detaches full-screen caret tracking for an NSH `InputPad` (called on blur
+/// and `InputState::drop`).
+pub(crate) fn detach_pad(pad: &NSView) {
+    drop(detach_pad_entries(pad));
+}
+
+/// Detaches any tracked carets owned by `surface_key` in `window` (or already
+/// moved out of full screen / orphaned) when that surface's window watch stops.
+pub(crate) fn detach_window(surface_key: u64, window: &NSWindow) {
     let owner = crate::popup::key_window(window.retain());
     let removed = take_tracked(|entry| {
-        entry
-            .indicator
-            .window()
-            .is_none_or(|w| crate::popup::key_window(w) == owner)
+        if entry.pad.load().is_none() || entry.indicator.window().is_none() {
+            return true;
+        }
+        if entry.surface_key != Some(surface_key) {
+            return false;
+        }
+        entry.indicator.window().is_none_or(|w| {
+            let ind_owner = crate::popup::key_window(w);
+            ind_owner == owner || !crate::chrome::full_screen(&ind_owner)
+        })
     });
-    drop(removed);
+    detach_and_restore(removed);
 }
 
 /// Synchronizes any focused NSH text input in `window` after entering/leaving
@@ -513,23 +528,7 @@ pub(crate) fn sync_window(window: &NSWindow) {
                 .window()
                 .is_none_or(|w| crate::popup::key_window(w) == owner)
         });
-        let had_for_owner = !removed.is_empty();
-        drop(removed);
-        if !had_for_owner {
-            return;
-        }
-        // Restore AppKit's native automatic blink if the window still has a
-        // focused NSH input with a collapsed caret.
-        let focus = crate::popup::focus_window(&owner);
-        if let Some((pad, editor)) = focused_nsh_pad_and_editor(&focus)
-            && editor_shows_caret(&focus, &editor)
-        {
-            visit_indicators(&pad, indicator_cls, &mut |indicator| {
-                if display_mode(indicator) != DISPLAY_MODE_AUTOMATIC {
-                    set_display_mode(indicator, DISPLAY_MODE_AUTOMATIC);
-                }
-            });
-        }
+        detach_and_restore(removed);
         return;
     }
 
@@ -567,13 +566,9 @@ fn sync_pad_now(mtm: MainThreadMarker, pad: &NSView, indicator_cls: &AnyClass) -
         return true;
     };
 
-    let mut found = None;
-    visit_indicators(pad, indicator_cls, &mut |indicator| {
-        if found.is_none() {
-            found = Some(indicator.retain());
-        }
-    });
-    let Some(indicator) = found else {
+    let Some(indicator) =
+        find_indicator(&editor, indicator_cls).or_else(|| find_indicator(pad, indicator_cls))
+    else {
         return false;
     };
 
@@ -714,10 +709,10 @@ fn handle_external_display_mode(id: u64, indicator: &NSView) {
     };
 
     // If the indicator moved out of our NSH pad or left full screen, detach
-    // immediately and leave AppKit untouched.
+    // immediately; restore native `.automatic` blinking if the pad is still
+    // focused outside full screen.
     if !indicator.isDescendantOf(&pad) || !pad_in_full_screen(&pad) {
-        let removed = take_tracked(|e| e.id == id);
-        drop(removed);
+        detach_and_restore(take_tracked(|e| e.id == id));
         return;
     }
 
@@ -740,10 +735,11 @@ fn handle_external_display_mode(id: u64, indicator: &NSView) {
         return;
     }
 
-    if mode == DISPLAY_MODE_AUTOMATIC {
-        // AppKit reset to `.automatic` (e.g. after typing / `waitForTyping`):
-        // switch immediately back to `.visible` to prevent `base_animation_N`
-        // from running, and restart our visible blink phase.
+    if mode != DISPLAY_MODE_VISIBLE {
+        // AppKit switched to `.automatic` (e.g. after typing / `waitForTyping`)
+        // or a transient non-visible/non-hidden mode: switch immediately back
+        // to `.visible` to prevent `base_animation_N` from running, and restart
+        // our visible blink phase.
         set_display_mode(indicator, DISPLAY_MODE_VISIBLE);
     }
     arm_visible_phase(mtm, id);
@@ -772,8 +768,7 @@ fn handle_timer_fire(id: u64) {
         return;
     };
     if !indicator.isDescendantOf(&pad) || !pad_in_full_screen(&pad) {
-        let removed = take_tracked(|e| e.id == id);
-        drop(removed);
+        detach_and_restore(take_tracked(|e| e.id == id));
         return;
     }
     let Some(focus_window) = pad.window() else {
@@ -837,8 +832,7 @@ fn refresh_all_cadence() {
             continue;
         };
         if !indicator.isDescendantOf(&pad) || !pad_in_full_screen(&pad) {
-            let removed = take_tracked(|e| e.id == id);
-            drop(removed);
+            detach_and_restore(take_tracked(|e| e.id == id));
             continue;
         }
         let Some(focus_window) = pad.window() else {
@@ -855,6 +849,42 @@ fn refresh_all_cadence() {
             set_display_mode(&indicator, DISPLAY_MODE_VISIBLE);
         }
         arm_visible_phase(mtm, id);
+    }
+}
+
+/// Drops detached trackers (removing KVO observers and timers first), then
+/// restores AppKit's native `.automatic` blink for any tracker whose pad is
+/// still focused with a collapsed caret outside native full screen.
+fn detach_and_restore(removed: Vec<TrackedCaret>) {
+    if removed.is_empty() {
+        return;
+    }
+    let to_restore: Vec<(Retained<NSView>, Retained<NSView>)> = removed
+        .iter()
+        .filter_map(|e| Some((e.pad.load()?, e.indicator.retain())))
+        .collect();
+    drop(removed);
+    for (pad, indicator) in to_restore {
+        if !pad_in_full_screen(&pad) {
+            restore_automatic_if_focused(&pad, &indicator);
+        }
+    }
+}
+
+fn restore_automatic_if_focused(pad: &NSView, indicator: &NSView) {
+    if !indicator.isDescendantOf(pad) {
+        return;
+    }
+    let Some(focus_window) = pad.window() else {
+        return;
+    };
+    let Some(editor) = focused_editor_in_pad(&focus_window, pad) else {
+        return;
+    };
+    if editor_shows_caret(&focus_window, &editor)
+        && display_mode(indicator) != DISPLAY_MODE_AUTOMATIC
+    {
+        set_display_mode(indicator, DISPLAY_MODE_AUTOMATIC);
     }
 }
 
@@ -919,14 +949,13 @@ fn indicator_scope(responder: &NSView) -> Option<Retained<NSView>> {
     None
 }
 
-fn visit_indicators(root: &NSView, indicator_cls: &AnyClass, visit: &mut impl FnMut(&NSView)) {
+fn find_indicator(root: &NSView, indicator_cls: &AnyClass) -> Option<Retained<NSView>> {
     // SAFETY: `isKindOfClass:` is an `NSObject` method; `indicator_cls` is valid.
     let matches: bool = unsafe { msg_send![root, isKindOfClass: indicator_cls] };
     if matches {
-        visit(root);
-        return;
+        return Some(root.retain());
     }
-    for subview in root.subviews().iter() {
-        visit_indicators(&subview, indicator_cls, visit);
-    }
+    root.subviews()
+        .iter()
+        .find_map(|subview| find_indicator(&subview, indicator_cls))
 }

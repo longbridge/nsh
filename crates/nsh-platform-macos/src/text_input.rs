@@ -3966,6 +3966,17 @@ pub(crate) fn pad_owner(view: &NSView) -> Option<NshView> {
     NshView::from_ns(&owner)
 }
 
+pub(crate) fn pad_surface_key(view: &NSView) -> Option<u64> {
+    Some(
+        view.downcast_ref::<InputPad>()?
+            .ivars()
+            .cx
+            .surface
+            .upgrade()?
+            .key(),
+    )
+}
+
 define_class!(
     /// Fills an input's view and holds its editor (and placeholder), so a
     /// click anywhere in the input edits, its padding and the space around
