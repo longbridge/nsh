@@ -107,9 +107,7 @@ impl AssetBase {
             AssetBase::Directories(dirs) => {
                 let mut files = dirs
                     .iter()
-                    .filter(|dir| {
-                        extension_of_dir(dir).is_none_or(|id| is_extension_file(dir, id, path))
-                    })
+                    .filter(|dir| is_looked_in(dir, path))
                     .map(|dir| {
                         // `join` allocates twice.
                         let len = dir.as_os_str().len() + 1 + path.len();
@@ -134,6 +132,15 @@ impl AssetBase {
             AssetBase::Directory(dir) => std::slice::from_ref(dir),
             AssetBase::Directories(dirs) => dirs,
         }
+    }
+
+    /// The [`directories`](Self::directories) `path` is looked for in, as
+    /// [`file`](Self::file) does.
+    pub(crate) fn directories_for(&self, path: &str) -> impl Iterator<Item = &PathBuf> {
+        let all = matches!(self, AssetBase::Directory(_));
+        self.directories()
+            .iter()
+            .filter(move |dir| all || is_looked_in(dir, path))
     }
 
     /// Whether `path` is one of its bundled files (by its text, `..`
@@ -172,6 +179,12 @@ impl AssetBase {
     }
 }
 
+/// Whether `path` is looked for in `dir`, one of several: any is, but in the
+/// directory an extension is unpacked in, where its `ext/<id>/…` alone is.
+fn is_looked_in(dir: &std::path::Path, path: &str) -> bool {
+    extension_of_dir(dir).is_none_or(|id| is_extension_file(id, path))
+}
+
 /// The id of the extension the engine unpacked in `dir`, by its place:
 /// `extensions/<id>/assets/<sha256>`. Compared from the end, as bytes: it
 /// runs for each directory of a lookup.
@@ -190,16 +203,39 @@ fn extension_of_dir(dir: &std::path::Path) -> Option<&[u8]> {
     (root.is_empty() || parent(root).is_some()).then(|| &dir[id..])
 }
 
-/// Whether `path` is under `ext/<id>/` in `dir`, `..` resolved.
-fn is_extension_file(dir: &std::path::Path, id: &[u8], path: &str) -> bool {
+/// Whether `path` is under `ext/<id>/`, `..` resolved. One that leaves the
+/// directory on the way is not. No allocation: it runs for each directory of
+/// a lookup.
+fn is_extension_file(id: &[u8], path: &str) -> bool {
+    let is_separator = |byte: &u8| std::path::is_separator(char::from(*byte));
     let name = path.as_bytes();
-    if name.windows(2).any(|two| two == b"./" || two == b".\\") {
-        let own = dir.join("ext").join(String::from_utf8_lossy(id).as_ref());
-        return crate::access::lexical(&dir.join(path)).starts_with(crate::access::lexical(&own));
+    if !name.windows(2).any(|two| two == b"./" || two == b".\\") {
+        return name
+            .strip_prefix(b"ext/")
+            .and_then(|name| name.strip_prefix(id))
+            .is_some_and(|name| name.first() == Some(&b'/'));
     }
-    name.strip_prefix(b"ext/")
-        .and_then(|name| name.strip_prefix(id))
-        .is_some_and(|name| name.first() == Some(&b'/'))
+    // A root, and a drive on Windows, lead out of any directory.
+    if name.first().is_some_and(is_separator) || cfg!(windows) && name.contains(&b':') {
+        return false;
+    }
+    // How deep the parts so far lead, and whether the first two of them are
+    // `ext` and the id.
+    let (mut depth, mut own) = (0, [false; 2]);
+    for part in name.split(is_separator) {
+        match part {
+            b"" | b"." => (),
+            b".." if depth == 0 => return false,
+            b".." => depth -= 1,
+            _ => {
+                if let Some(own) = own.get_mut(depth) {
+                    *own = part == [b"ext".as_slice(), id][depth];
+                }
+                depth += 1;
+            }
+        }
+    }
+    depth > 2 && own == [true; 2]
 }
 
 /// Reads an `asset:/…` URI (the engine's [`Context::read_asset`]): blocking.

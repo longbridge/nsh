@@ -615,23 +615,37 @@ fn an_extension_directory_answers_its_own_names_alone() {
             put(dir, path);
         }
     }
+    std::fs::create_dir_all(tools.join("ext/more")).unwrap();
     put(&app, "a.png");
     // The app's own `ext` directory, where its Rust modules are.
     put(&app, "ext/module/i.png");
     let base = AssetBase::Directories(vec![more, tools.clone(), app.clone()]);
     let file = |path: &str| base.file(path).unwrap();
     assert_eq!(file("ext/tools/i.png"), tools.join("ext/tools/i.png"));
-    assert_eq!(file("./ext/tools/i.png"), tools.join("./ext/tools/i.png"));
+    for path in [
+        "./ext/tools/i.png",
+        "ext/./tools//i.png",
+        "ext/more/../tools/i.png",
+        "ext/tools/../../ext/tools/i.png",
+    ] {
+        assert_eq!(file(path), tools.join(path), "{path}");
+    }
     for path in [
         "a.png",
         "only.png",
         "ext/module/i.png",
         "ext/tools/../../a.png",
+        "ext/tools/../module/i.png",
         "ext/toolsmith/i.png",
     ] {
         assert_eq!(file(path), app.join(path), "{path}");
     }
-    assert_eq!(AssetBase::Directories(vec![tools]).file("a.png"), None);
+    let alone = AssetBase::Directories(vec![tools]);
+    assert_eq!(alone.file("a.png"), None);
+    assert_eq!(alone.file("/./ext/tools/i.png"), None);
+    if cfg!(windows) {
+        assert_eq!(alone.file("C:/../ext/tools/i.png"), None);
+    }
     std::fs::remove_dir_all(&root).unwrap();
 }
 
