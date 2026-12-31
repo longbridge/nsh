@@ -9,14 +9,14 @@
 //! Each piece is a kernel plugin made from [`LinkOptions`], so the
 //! extension system can wrap them as one extension.
 
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, OnceLock};
 
 use regex::Regex;
 use serde_json::{Value, json};
 
 use crate::rich_editor::{
     commands::{BoxCommand, command, tiptap},
-    extensions::history::is_history_transaction,
+    extensions::{history::is_history_transaction, markdown::re},
     model::{Attrs, Fragment, Mark, MarkType, Node, Slice, utf16_len},
     state::{
         ClickEvent, EditorState, Plugin, PluginKey, PluginSpec, Transaction, TransactionOrigin,
@@ -220,18 +220,18 @@ fn starts_with_scheme<'a>(uri: &str, mut schemes: impl Iterator<Item = &'a str>)
     })
 }
 
-static HAS_PROTOCOL: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)^[a-z][a-z0-9+.\-]*://").expect("valid"));
-static HAS_MAYBE_PROTOCOL: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)^[a-z][a-z0-9+.\-]*:").expect("valid"));
-static IPV4: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^\d{1,3}(?:\.\d{1,3}){3}$").expect("valid"));
+static HAS_PROTOCOL: OnceLock<Regex> = OnceLock::new();
+static HAS_MAYBE_PROTOCOL: OnceLock<Regex> = OnceLock::new();
+static IPV4: OnceLock<Regex> = OnceLock::new();
 
 /// Whether a found `url` is linked automatically (Tiptap's default
 /// `shouldAutoLink`): URLs with a protocol are; without one, not IP
 /// addresses or host names without a dot (`localhost`).
 pub fn should_auto_link(url: &str) -> bool {
-    if HAS_PROTOCOL.is_match(url) || (HAS_MAYBE_PROTOCOL.is_match(url) && !url.contains('@')) {
+    if re(&HAS_PROTOCOL, r"(?i)^[a-z][a-z0-9+.\-]*://").is_match(url)
+        || (re(&HAS_MAYBE_PROTOCOL, r"(?i)^[a-z][a-z0-9+.\-]*:").is_match(url)
+            && !url.contains('@'))
+    {
         return true;
     }
     let without_userinfo = url.rsplit('@').next().unwrap_or(url);
@@ -239,7 +239,7 @@ pub fn should_auto_link(url: &str) -> bool {
         .split(['/', '?', '#', ':'])
         .next()
         .unwrap_or_default();
-    !IPV4.is_match(hostname) && hostname.contains('.')
+    !re(&IPV4, r"^\d{1,3}(?:\.\d{1,3}){3}$").is_match(hostname) && hostname.contains('.')
 }
 
 // --- Finding links -----------------------------------------------------------
@@ -416,21 +416,9 @@ fn is_tld(tld: &str) -> bool {
 
 const URL_CHARS: &str = r#"[^\s<>"'`\u{A0}\u{3000}]"#;
 
-static SCHEME_URL: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(&format!(r"(?i)\b([a-z][a-z0-9+.\-]*):(//)?{URL_CHARS}+")).expect("valid")
-});
-static EMAIL: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?i)[a-z0-9.!#$%&*+/=?^_{|}~\-]+@((?:[a-z0-9](?:[a-z0-9\-]{0,61}[a-z0-9])?\.)+([a-z][a-z0-9\-]{1,62}))",
-    )
-    .expect("valid")
-});
-static DOMAIN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(&format!(
-        r"(?i)(?:[a-z0-9](?:[a-z0-9\-]{{0,61}}[a-z0-9])?\.)+([a-z][a-z0-9\-]{{1,62}})(?::\d{{1,5}})?(?:[/?#]{URL_CHARS}*)?"
-    ))
-    .expect("valid")
-});
+static SCHEME_URL: OnceLock<Regex> = OnceLock::new();
+static EMAIL: OnceLock<Regex> = OnceLock::new();
+static DOMAIN: OnceLock<Regex> = OnceLock::new();
 
 // Trims what a link written in text does not end with: trailing
 // punctuation and closing brackets without their opening one.
@@ -482,7 +470,10 @@ pub fn find_links(text: &str, default_protocol: &str, protocols: &[String]) -> V
             found.push(link);
         }
     };
-    for m in SCHEME_URL.captures_iter(text) {
+    let scheme_url = SCHEME_URL.get_or_init(|| {
+        Regex::new(&format!(r"(?i)\b([a-z][a-z0-9+.\-]*):(//)?{URL_CHARS}+")).expect("valid")
+    });
+    for m in scheme_url.captures_iter(text) {
         let whole = m.get(0).expect("match");
         let scheme = m[1].to_ascii_lowercase();
         let slashes = m.get(2).is_some();
@@ -512,7 +503,11 @@ pub fn find_links(text: &str, default_protocol: &str, protocols: &[String]) -> V
             },
         );
     }
-    for m in EMAIL.captures_iter(text) {
+    let email = re(
+        &EMAIL,
+        r"(?i)[a-z0-9.!#$%&*+/=?^_{|}~\-]+@((?:[a-z0-9](?:[a-z0-9\-]{0,61}[a-z0-9])?\.)+([a-z][a-z0-9\-]{1,62}))",
+    );
+    for m in email.captures_iter(text) {
         let whole = m.get(0).expect("match");
         if !is_tld(&m[2]) || !starts_on_boundary(text, whole.start()) {
             continue;
@@ -529,7 +524,13 @@ pub fn find_links(text: &str, default_protocol: &str, protocols: &[String]) -> V
             },
         );
     }
-    for m in DOMAIN.captures_iter(text) {
+    let domain = DOMAIN.get_or_init(|| {
+        Regex::new(&format!(
+            r"(?i)(?:[a-z0-9](?:[a-z0-9\-]{{0,61}}[a-z0-9])?\.)+([a-z][a-z0-9\-]{{1,62}})(?::\d{{1,5}})?(?:[/?#]{URL_CHARS}*)?"
+        ))
+        .expect("valid")
+    });
+    for m in domain.captures_iter(text) {
         let whole = m.get(0).expect("match");
         if !is_tld(&m[1]) || !starts_on_boundary(text, whole.start()) {
             continue;

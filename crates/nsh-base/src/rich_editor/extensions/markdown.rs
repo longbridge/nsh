@@ -375,7 +375,9 @@ static CODE: OnceLock<Regex> = OnceLock::new();
 static STRIKE: OnceLock<Regex> = OnceLock::new();
 static LOOKS_LIKE: OnceLock<Regex> = OnceLock::new();
 
-fn re<'a>(cell: &'a OnceLock<Regex>, pattern: &str) -> &'a Regex {
+/// `pattern`, compiled on first use. A `LazyLock` would hold a pointer to the code that compiles it, and LLVM merges
+/// such a static with unrelated ones on Apple platforms: apps without a rich editor can then keep the whole regex engine.
+pub(super) fn re<'a>(cell: &'a OnceLock<Regex>, pattern: &str) -> &'a Regex {
     cell.get_or_init(|| Regex::new(pattern).expect("a valid pattern"))
 }
 
