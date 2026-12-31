@@ -328,7 +328,24 @@ impl MarkdownPlugin {
 
     /// `slice` as Markdown.
     pub fn serialize_slice(&self, slice: &Slice) -> String {
-        self.format.serialize_fragment(&slice.content)
+        let mut out = self.format.serialize_fragment(&slice.content);
+        let mut block = None;
+        let mut last = slice.content.last_child();
+        for _ in 0..slice.open_end {
+            block = last;
+            last = block.and_then(Node::last_child);
+        }
+        // Cut out with the line before it, a break at the end ends no
+        // paragraph: more of it follows in the document.
+        let names = &self.options.names;
+        if last.is_some_and(|node| node.ty().name() == names.hard_break)
+            && block.is_none_or(|node| node.ty().name() != names.heading)
+            && out.ends_with("&#10;")
+        {
+            out.truncate(out.len() - "&#10;".len());
+            out.push_str("\\\n");
+        }
+        out
     }
 }
 
@@ -730,6 +747,17 @@ mod tests {
         assert_eq!(
             p.clipboard_text_serializer(&s, &inline).unwrap(),
             "some **bold** text"
+        );
+        // A line copied with the break after it, out of its paragraph.
+        let s = state(&schema, "one\\\ntwo");
+        let mut tr = s.tr();
+        let line = TextSelection::create(tr.doc(), 1, Some(5));
+        tr.set_selection(line);
+        let s = s.apply(tr).unwrap();
+        assert_eq!(
+            p.clipboard_text_serializer(&s, &s.selection().content())
+                .unwrap(),
+            "one\\\n"
         );
         let off = MarkdownPlugin::new(MarkdownOptions {
             copy_as_markdown: false,
