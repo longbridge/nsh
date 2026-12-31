@@ -1958,6 +1958,12 @@ fn handle(
         }
         // `WM_UAHDRAWMENU`, `WM_UAHDRAWMENUITEM`: the menu bar.
         0x0091 | 0x0092 => return crate::chrome::draw_menu_bar(surface, hwnd, msg, lparam),
+        // The bar's menus (`wparam` is 0; a context menu's is 1).
+        WM_ENTERMENULOOP | WM_EXITMENULOOP
+            if wparam.0 == 0 && (data.top_level || data.window.is_some()) =>
+        {
+            crate::chrome::menu_loop(surface, hwnd, msg == WM_ENTERMENULOOP);
+        }
         WM_COMMAND if (wparam.0 >> 16) & 0xFFFF == 0 && lparam.0 == 0 => {
             crate::chrome::menu_command(surface, hwnd, (wparam.0 & 0xFFFF) as u16);
             return Some(LRESULT(0));
