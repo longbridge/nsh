@@ -306,9 +306,10 @@ match only redraws the matches. Selection, copying and link presses work over th
 
 The ranges are offsets into `TextView.plainText(document)` in UTF-16 code units, which is how JS strings index, so the
 matches of a plain `indexOf` loop can be passed as they are. An emoji or another character of two code units is never
-split: a range that cuts one takes all of it. Ranges inside code blocks, formulas, images and custom nodes count
-toward the offsets but are not drawn. Ranges belong to the text they were given with: when the text changes, they stop
-showing until new ranges are given.
+split: a range that cuts one takes all of it. Ranges inside code blocks, formulas and images count toward the offsets
+but are not drawn. Ranges inside custom nodes are drawn where the nodes show as their content; with `renderCustom` or
+Markdown plugins, which may show them another way, they only count. Ranges belong to the text they were given with:
+when the text changes, they stop showing until new ranges are given.
 
 ```tsx
 const text = TextView.plainText(TextView.parse(reply));
@@ -502,8 +503,51 @@ The default is the link's two items, so a right click outside links keeps the pl
 All over a selection). `contextMenu={[]}` leaves every right click to the platform. Whether the text outside links
 listens, which an item of the app's or `copy` asks for, is read when the view is made; the items themselves follow
 changes. The menu is the system's (`Menu.popup` of `nsh/desktop`), so it looks as each desktop's menus do. On the web,
-a link to a page is an `<a href>` and the browser shows its own menu for links. On iOS and Android a held finger keeps
-the platform's own text gestures.
+a link to a page is an `<a href>` and the browser shows its own menu for links.
+
+### The menu of links
+
+On iOS and Android a long press on a link, or on a linked image, opens the system's context menu with **Open Link** and
+**Copy Link**, instead of selecting the link's text. On iOS the link itself lifts, and the page is not loaded; the menu's
+title is the link's scheme, host and port. A long press anywhere else selects text as always.
+
+`linkMenus` gives links a menu of the app's, on these and on the desktops (a right click). It takes the same items as
+[`ContextMenu`'s `items`](./menu.md): ids, labels, icons, submenus and sections. The ids `openLink` and `copyLink` do
+what they say, and every choice reports its `id` and the link's `url` to `onContextMenuSelect`.
+
+```tsx tabs
+<TextView
+  markdown={reply}
+  linkMenus={[
+    { id: "openLink", label: "Open Link", icon: "safari" },
+    { id: "copyLink", label: "Copy Link", icon: "doc.on.doc" },
+    { id: "share", label: "Share…", icon: "square.and.arrow.up" },
+  ]}
+  onContextMenuSelect={({ id, url }) => {
+    if (id === "share") shareLink(url);
+  }}
+/>
+```
+
+```rust tabs
+use nsh_base::{MenuButtonItem, TextViewContextMenuSelectEvent, text_view};
+
+text_view()
+    .markdown(reply)
+    .link_menus(Some(vec![
+        MenuButtonItem::new("openLink", "Open Link").icon("safari"),
+        MenuButtonItem::new("copyLink", "Copy Link").icon("doc.on.doc"),
+        MenuButtonItem::new("share", "Share…").icon("square.and.arrow.up"),
+    ]))
+    .on_context_menu_select(|e: &TextViewContextMenuSelectEvent| {
+        if e.id == "share" {
+            share_link(e.url.clone());
+        }
+    })
+```
+
+`linkMenus={[]}` gives links no menu: a long press on one selects its text. Without `linkMenus`, a right click on a link
+shows `contextMenu`'s items for it; iOS and Android do not use `contextMenu`.
 
 ## Render functions
 
@@ -1007,6 +1051,7 @@ impl Abbreviations {
 | `currentSearchMatch` | `.current_search_match(..)` | `number \| null` | `null` | Which of `searchMatches` (from 0) is the current one, drawn stronger. |
 | `links` | `.links(..)` | `"report" \| "open"` | `"report"` | What a press on a link does: reports it (`onLinkPress`), and with `"open"` also opens a link to another site or app outside the app ([Links](#links)). |
 | `contextMenu` | `.context_menu(..)` | `TextViewMenuItem[]` (`{ id, label?, linkSchemes? }`) | `[{ id: "openLink" }, { id: "copyLink" }]` | The items of the menu a right click opens on the desktops: the built-in `openLink`, `copyLink` (over links) and `copy`, and the app's ([Context menu](#context-menu)). |
+| `linkMenus` | `.link_menus(..)` | `MenuButtonItem[]` | Open Link and Copy Link | The items of the menu of its links, as `ContextMenu`'s `items`: opened by a long press on iOS and Android and a right click on the desktops ([The menu of links](#the-menu-of-links)). |
 | `codeBlockScrollbar` | `.code_block_scrollbar(..)` | `boolean` | `true` | Code blocks show their horizontal scroll indicator. |
 | `codeBlockLanguageLabel` | `.code_block_language_label(..)` | `boolean` | `true` | Code blocks name their language above the code in a terminal. Turn it off when the app shows the language itself, in a header of its own around the view; the code is still highlighted by its language. |
 | `tableScrollbar` | `.table_scrollbar(..)` | `boolean` | `true` | Tables show their horizontal scroll indicator. |

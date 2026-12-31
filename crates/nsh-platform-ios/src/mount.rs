@@ -981,6 +981,8 @@ pub(crate) struct Mounter {
     web_keyboard: Rc<crate::web::KeyboardEdge>,
     /// Animates the frames, insertions and removals of the current batch.
     layout_animation: Option<LayoutAnimation>,
+    /// The texts it resizes ([`TextView::pin`](crate::text_view::TextView::pin)).
+    pinned: RefCell<Vec<NodeId>>,
     /// How the content of a view follows its next frame
     /// (`MountItem::FrameContent`): the view, the mode and the size its
     /// children are laid out at.
@@ -1073,6 +1075,10 @@ pub(crate) struct Mounter {
     asset_base: Option<AssetBase>,
     /// Report touches to JS: on the root and on each modal's root.
     touch_trackers: Vec<(NodeId, Retained<crate::touch::TouchTracker>)>,
+    /// The menus of links: one for the root view and one for each modal,
+    /// once a link had one (`links_have_menus`).
+    link_menus: Vec<(NodeId, Retained<crate::system_context_menu::LinkMenus>)>,
+    links_have_menus: bool,
     /// Views listening to touches (the trackers run while there are any).
     touch_listeners: usize,
     /// The native gestures a JS responder keeps from taking its touches:
@@ -1237,6 +1243,7 @@ impl Mounter {
             auto_focus: Vec::new(),
             web_keyboard: Rc::default(),
             layout_animation: None,
+            pinned: RefCell::default(),
             frame_content: None,
             carried: Vec::new(),
             follow_runs: Cell::new(0),
@@ -1279,6 +1286,8 @@ impl Mounter {
             sticky: Default::default(),
             dirty_sticky: Default::default(),
             touch_trackers: Vec::new(),
+            link_menus: Vec::new(),
+            links_have_menus: false,
             touch_listeners: 0,
             blocked_gestures: Vec::new(),
             content_sizes: Default::default(),
@@ -1397,6 +1406,17 @@ impl Mounter {
         }
         if let Some(animation) = self.layout_animation.take() {
             self.animate_appearing(&animation, previews.as_ref());
+            // A batch brings a text's new size before its new lines, which
+            // may be flush with the other side.
+            for id in self.pinned.take() {
+                if let Some(Slot {
+                    native: Native::Text(text),
+                    ..
+                }) = self.slot(id)
+                {
+                    text.pin();
+                }
+            }
         }
         self.frame_content = None;
         self.carried.clear();
@@ -1995,6 +2015,9 @@ impl Mounter {
                     if self.touch_listeners > 0 {
                         self.add_touch_tracker(id);
                     }
+                    if self.links_have_menus {
+                        self.add_link_menus(id);
+                    }
                 }
                 if self.layout_animation.is_some() {
                     self.created.push(id);
@@ -2166,6 +2189,7 @@ impl Mounter {
                         self.touch_listener_changed(false);
                     }
                     self.touch_trackers.retain(|(root, _)| *root != id);
+                    self.link_menus.retain(|(root, _)| *root != id);
                     let earlier = s.image_earlier.as_ref().map(|e| &e.0);
                     for key in [s.image_key.as_ref(), s.placeholder_key.as_ref(), earlier]
                         .into_iter()
@@ -2298,6 +2322,16 @@ impl Mounter {
                     let moves = match update {
                         // Views that already had a frame move; new ones appear.
                         Some(t) if !self.appears(id) && from != CGSize::ZERO => {
+                            let to = CGSize::new(
+                                frame.size.width.0 as CGFloat,
+                                frame.size.height.0 as CGFloat,
+                            );
+                            if let Native::Text(text) = &s.native
+                                && from != to
+                            {
+                                text.pin();
+                                self.pinned.borrow_mut().push(id);
+                            }
                             let target = view.retain();
                             // A shared element's content follows the move
                             // until it ends ([`Mounter::content_followed`]).
@@ -2436,6 +2470,11 @@ impl Mounter {
                 }) = self.views.get(id as usize).map(Box::as_ref)
                 {
                     let links = !text.links.is_empty() || view.has_links();
+                    let menus = !self.links_have_menus
+                        && text
+                            .links
+                            .iter()
+                            .any(|link| link.events.contains(EventKind::Menu));
                     let events = *events;
                     if let Some(old) = view.text() {
                         // Its color moves to the new one over the
@@ -2447,6 +2486,9 @@ impl Mounter {
                     // Pressable spans need the block's press recognizer.
                     if links {
                         self.set_events(id, events);
+                    }
+                    if menus {
+                        self.give_links_menus();
                     }
                 }
             }
@@ -2639,23 +2681,24 @@ impl Mounter {
                     // UIKit keeps the offset when the inset changes: content
                     // resting at its start would end up under the new inset
                     // (a page's first rows under a header it scrolls under),
-                    // or short of it. It rests at the new start instead.
-                    let horizontal = s.horizontal;
+                    // or short of it. It rests at the new start instead, on
+                    // either axis: a strip keeps the room above its cards.
                     let start = |scroll: &UIScrollView| {
                         let inset = scroll.adjustedContentInset();
-                        if horizontal { -inset.left } else { -inset.top }
+                        CGPoint::new(-inset.left, -inset.top)
                     };
-                    let along = |offset: CGPoint| if horizontal { offset.x } else { offset.y };
-                    let at_start =
-                        !scroll.isDragging() && along(scroll.contentOffset()) <= start(scroll);
+                    let (at, rest) = (scroll.contentOffset(), start(scroll));
+                    // UIKit rounds an offset to whole pixels.
+                    let still = !scroll.isDragging();
+                    let left = still && at.x <= rest.x + 0.5;
+                    let top = still && at.y <= rest.y + 0.5;
                     target.with_discrete_scroll(|| scroll.setContentInset(inset));
-                    if at_start && along(scroll.contentOffset()) != start(scroll) {
-                        let mut offset = scroll.contentOffset();
-                        if horizontal {
-                            offset.x = start(scroll);
-                        } else {
-                            offset.y = start(scroll);
-                        }
+                    let (at, rest) = (scroll.contentOffset(), start(scroll));
+                    let offset = CGPoint::new(
+                        if left { rest.x } else { at.x },
+                        if top { rest.y } else { at.y },
+                    );
+                    if offset != at {
                         target.with_discrete_scroll(|| scroll.setContentOffset(offset));
                     }
                     // The indicators' insets by the same change, keeping the
@@ -3143,10 +3186,20 @@ impl Mounter {
                 let bounds = scroll.bounds().size;
                 let max_x = (size.width + inset.right - bounds.width).max(-inset.left);
                 let max_y = (size.height + inset.bottom - bounds.height).max(-inset.top);
-                let offset = CGPoint::new(
+                let mut offset = CGPoint::new(
                     (x.0 as CGFloat).clamp(-inset.left, max_x),
                     (y.0 as CGFloat).clamp(-inset.top, max_y),
                 );
+                // Zoomable content goes to both; any other view along its
+                // axis, keeping the inset beside its content.
+                if s.zoom_view().is_none() {
+                    let at = scroll.contentOffset();
+                    if s.horizontal {
+                        offset.y = at.y;
+                    } else {
+                        offset.x = at.x;
+                    }
+                }
                 self.target.scroll_applied(id);
                 self.target.set_offset(scroll, offset, animated);
             }
@@ -4015,6 +4068,26 @@ impl Mounter {
         self.touch_trackers.push((root, tracker));
     }
 
+    /// A link has a menu: from now on the root view and every modal open
+    /// those of the links in them.
+    fn give_links_menus(&mut self) {
+        self.links_have_menus = true;
+        self.add_link_menus(nsh_core::ROOT_ID);
+        let modals: Vec<NodeId> = self.modal_attached.iter().map(|&(id, _)| id).collect();
+        for modal in modals {
+            self.add_link_menus(modal);
+        }
+    }
+
+    fn add_link_menus(&mut self, root: NodeId) {
+        let Some(view) = self.slot(root).map(|s| s.native.view().retain()) else {
+            return;
+        };
+        let control = self.control.clone();
+        let menus = crate::system_context_menu::LinkMenus::attach(&view, control, self.mtm);
+        self.link_menus.push((root, menus));
+    }
+
     /// The node under a touch at `point` of `view` (the view UIKit hit,
     /// which skips views without interaction such as text) and the nodes
     /// around it listening to touches, innermost first.
@@ -4036,6 +4109,14 @@ impl Mounter {
                 Some(s) => {
                     if target.is_none() {
                         target = Some((id, v.retain()));
+                        if let Native::Text(tv) = &s.native {
+                            let local = v.convertPoint_fromView(point, Some(view));
+                            if let Some(link) = tv.link_at(local)
+                                && link.events.contains(EventKind::Touch)
+                            {
+                                path.push(link.node);
+                            }
+                        }
                     }
                     if s.events.contains(EventKind::Touch) {
                         path.push(id);
@@ -5402,6 +5483,9 @@ impl Mounter {
             .is_some_and(|s| s.events.contains(EventKind::Touch));
         if listened != listens {
             self.touch_listener_changed(listens);
+        }
+        if events.contains(EventKind::Menu) && !self.links_have_menus {
+            self.give_links_menus();
         }
     }
 

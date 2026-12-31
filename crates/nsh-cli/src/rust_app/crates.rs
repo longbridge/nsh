@@ -375,6 +375,15 @@ impl Nsh {
         self.source().map(|dir| nsh_crate(dir, name))
     }
 
+    /// Whether the generated crates run apps on nshs too (`--nshs`): nsh's
+    /// crates are a checkout with it (no published ones have it, and Cargo
+    /// refuses a workspace that asks for a feature a crate lacks).
+    pub(super) fn has_nshs(&self) -> bool {
+        self.crate_dir("nsh-macos-host")
+            .and_then(|dir| std::fs::read_to_string(dir.join("Cargo.toml")).ok())
+            .is_some_and(|manifest| manifest.lines().any(|l| l.starts_with("nshs = ")))
+    }
+
     /// The dependency on nsh's crate `name` for a generated manifest, with
     /// `extra` keys (`, default-features = false`): `{ version = "=0.1.1" }`
     /// or `{ path = "…" }`.
@@ -1996,6 +2005,7 @@ pub(crate) const NSH_CRATES: &[&str] = &[
     "nsh-package",
     "nsh-js",
     "nsh-engine",
+    "nsh-nshs",
     "nsh-gpu",
     "nsh-testing",
     "nsh-bundler",
@@ -2011,6 +2021,7 @@ pub(crate) const NSH_CRATES: &[&str] = &[
     "nsh-gpui-host",
     "nsh-platform-tui",
     "nsh-i18n",
+    "nsh-intl",
     "nsh-updater",
     "nsh-tui-host",
     "nsh-ios-host",

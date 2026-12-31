@@ -82,10 +82,10 @@ pub use nsh_engine::{
 /// Signed packages: verifying, unpacking and accepting them
 /// (`docs/dev/signed-packages.md`), and what this host offers them
 /// ([`host_profile`]).
-#[cfg(feature = "js")]
+#[cfg(any(feature = "js", feature = "nshs"))]
 pub use nsh_engine::{LoadedPackage, accept_package, load_package, package, verify_package};
 
-#[cfg(feature = "js")]
+#[cfg(any(feature = "js", feature = "nshs"))]
 pub use crate::app::host_profile;
 #[cfg(feature = "dev")]
 pub use crate::app::set_root;
