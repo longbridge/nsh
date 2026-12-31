@@ -416,7 +416,9 @@ cells in view only, with a `DataTableCell`: `row`, `column`, `key`, `text` (the 
 The app looks up its own data by `row`: a cell in view is drawn again when any field of its row changes, those no
 column shows included. The views it draws take presses and the pointer as views outside the table do:
 `onPress`, `hover:` classes, `onMouseEnter` / `onMouseMove` / `onMouseLeave`, and with `classes.row` set to `"group"`
-the `group-hover:` classes of the row under the pointer. `renderHeaderCell` draws a title across its cell, told a `DataTableHeaderCell`:
+the `group-hover:` classes of the row under the pointer. What the views hold themselves (the text typed in an `Input`,
+the focus) goes with its row once that is a few rows out of view: keep what must last in the app's data, by `row`.
+`renderHeaderCell` draws a title across its cell, told a `DataTableHeaderCell`:
 `column`, `key`, `title`, `sort` (the direction, or none) and `selected`.
 
 ```tsx

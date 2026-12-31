@@ -102,7 +102,24 @@ A changed key sequence ends it, since `resizing` holds a definition index.
 Rows come from `RowWindow::following` (`window.rs`): the rows and columns in view and a few past each edge. The rows'
 and the scrolling columns' origins move by whole device pixels (`region`, `on_pixel`, `view.rs`). The rows and the
 scrolling columns are *slots* (`Slots`, `view.rs`): views made once and reused for the items the window brings into
-reach, so no view is made or dropped while scrolling, however far, and the cost of a scroll is the cells that change.
+reach, so no slot is made or dropped while scrolling, however far, and the cost of a scroll is the cells that change.
+Away from the ends of the rows the window of rows is as long at every offset (`RowWindow::rows_fitting`), though one
+row more is in view between two rows. So a row leaves and the next one comes in one commit, and what `renderCell` drew
+for the one is replaced by what it draws for the other, in the same holder. The reach is a row shorter there: behind,
+when the scroll moved several rows at once, so that no row comes in nearer the viewport. The window is never a row
+longer: the slots are as many as it ever held, and one more of them gives every row in view another slot, so another
+view. In a table that was taller, which has slots to spare, a scroll of several rows at once has the row more.
+
+What a drawn cell holds is its row's (by its index in the data): signals, an input's draft, the focus. In JS the
+content is made for each row. A Rust closure's content is matched with the last row's (`Renderer::render_into`,
+`Region::Item`), so its views are updated in place. They are made anew only while they hold something of the row that
+left (`Core::item_held`, `touch.rs`): the focus, a press, a gesture, a drag, a finger, an end of the selected text, an
+edited input, or a scroll offset. A web view, a video, a native component or a GPU view is taken to show its props
+alone until it is sent a command (`ElementRef::command`, `seek`) or, the last two, reports an event (`onNativeEvent`):
+made anew for each row it would cost the platform's view each time, so what one changed by itself without either (a
+web page's history, a paused video) can show in the next row.
+A listener or a transition alone holds nothing. A view with a `transition` takes the new row's look at once: its style
+goes out with no time for the transition, until the row's own look changes (`Core::show_new_items`).
 
 `onScroll` and `scrollOffset()` use the body's logical offsets (`Geo.cx`, `Geo.cy`).
 `Dt::report` reads the same geometry for visible ranges, content and viewport sizes,
