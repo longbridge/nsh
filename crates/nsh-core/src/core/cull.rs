@@ -281,6 +281,7 @@ impl<M: TextEngine> Core<M> {
     /// The frame of culled `key` and its subtree's, as
     /// [`Core::emit_frames_in`] gives made views theirs, with no mount
     /// items: what `onLayout`, `measure()` and [`Core::sync_culled`] read.
+    /// Only a view in it that is made has them (`Core::made_frames_in`).
     ///
     /// A subtree whose frames stand ([`Core::frames_stand`]) is not walked
     /// again: a row that grows at the end of a long document (a reply
@@ -371,29 +372,46 @@ impl<M: TextEngine> Core<M> {
         let mut escapes = escaping;
         let node = &self.nodes[key as usize];
         if node.kind.is_container() && node.kind != Kind::List {
-            let inner = Origin::of(
-                taffy::Point {
-                    x: containing.at.x + unrounded.location.x,
-                    y: containing.at.y + unrounded.location.y,
-                },
-                unrounded.size,
-                ratio,
-            );
             let children = std::mem::take(&mut self.nodes[key as usize].children);
-            for &child in &children {
-                let c = &self.nodes[child as usize];
-                if !c.is_layout_root() && !c.created {
-                    self.cull_frames_in(child, hidden, inner);
-                    escapes |= self.nodes[child as usize].escapes;
+            if !children.is_empty() {
+                let inner = Origin::of(
+                    taffy::Point {
+                        x: containing.at.x + unrounded.location.x,
+                        y: containing.at.y + unrounded.location.y,
+                    },
+                    unrounded.size,
+                    ratio,
+                );
+                for &child in &children {
+                    let c = &self.nodes[child as usize];
+                    if !c.is_layout_root() {
+                        if c.created {
+                            self.made_frames_in(child, hidden, inner);
+                        } else {
+                            self.cull_frames_in(child, hidden, inner);
+                        }
+                        escapes |= self.nodes[child as usize].escapes;
+                    }
                 }
+                self.nodes[key as usize].children = children;
             }
-            self.nodes[key as usize].children = children;
         }
         let node = &mut self.nodes[key as usize];
         node.escapes = escapes;
         // Laid out again when it is shown, and when it is made
         // (`Core::mount_state`).
         node.emitted = (!hidden).then_some((origin, ratio));
+    }
+
+    /// The frames of `key`, which was made before it was put in a culled
+    /// view, and its subtree's. With the frame of its old place,
+    /// [`Core::sync_culled`] would take it for far away once the view around
+    /// it is made, and it would stay blank. Not inlined: few views need it,
+    /// and [`Core::cull_frames_in`] runs for every culled one.
+    #[cold]
+    #[inline(never)]
+    fn made_frames_in(&mut self, key: Key, hidden: bool, origin: Origin) {
+        self.emit_frames_in(key, hidden, origin);
     }
 
     /// Scroll view `key` scrolled or was laid out again: what it culls is
