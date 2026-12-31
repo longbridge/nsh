@@ -351,7 +351,18 @@ fn spec_metadata_respects_declarations_while_preserving_runtime_shape() {
         .module::<SampleModule>()
         .class::<SampleClass>();
 
+    // (What apps run with: the same, without TypeScript.)
+    let running = registry.specs();
+    let named = |props: &[nsh_core::element::PropSpec]| -> Vec<_> {
+        props.iter().map(|p| (p.name, p.kind, p.optional)).collect()
+    };
+    assert!(running[0].props.iter().all(|p| p.ts.is_empty()));
+    assert!(running[0].events.iter().all(|e| e.data.is_empty()));
+    assert!(registry.class_specs()[0].members.is_empty());
+    let registry = registry.described();
+
     let specs = registry.specs();
+    assert_eq!(named(&running[0].props), named(&specs[0].props));
     assert_eq!(specs.len(), 1);
     let comp = &specs[0];
     assert_eq!(comp.export, "Sample");
@@ -390,11 +401,7 @@ fn spec_metadata_respects_declarations_while_preserving_runtime_shape() {
     let classes = registry.class_specs();
     assert_eq!(classes.len(), 1);
     let class = &classes[0];
-    let format_member = class
-        .members
-        .iter()
-        .find(|m| m.name == "format")
-        .expect("format");
+    assert!(class.def.members.iter().any(|m| m.name == "format"));
 
     let mut types = TsTypes::default();
     let tone_ts = Tone::ts_type(&mut types);
@@ -421,7 +428,8 @@ fn spec_metadata_respects_declarations_while_preserving_runtime_shape() {
         assert_eq!(event("change").data, "{ next: number }");
         assert_eq!(event("moved").data, "{ x: number; y: number }");
         assert_eq!(func("read").overloads.len(), 2);
-        assert_eq!(format_member.overloads.len(), 1);
+        let format_member = class.members.iter().find(|m| m.name == "format");
+        assert_eq!(format_member.expect("format").overloads.len(), 1);
         assert_eq!(tone_ts, "Tone");
         assert_eq!(range_ts, "RangeSpec");
         assert_eq!(change_ts, "SampleChange");
@@ -518,7 +526,7 @@ fn spec_metadata_respects_declarations_while_preserving_runtime_shape() {
         assert!(module.doc.is_empty());
         assert!(func("read").overloads.is_empty());
         assert!(class.doc.is_empty());
-        assert!(format_member.overloads.is_empty());
+        assert!(class.members.is_empty());
         assert!(tone_ts.is_empty());
         assert!(range_ts.is_empty());
         assert!(change_ts.is_empty());

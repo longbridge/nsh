@@ -47,6 +47,21 @@ for (const platform of ["macos", "windows", "linux"] as const) {
     expect(app.shows("Home page")).toBe(true);
   });
 
+  test(`the mouse's back button closes a popover before popping a stack on ${platform}`, async () => {
+    const app = await open("./App.tsx", { platform });
+    await app.press("id:push-detail");
+    await app.waitFor("Detail page");
+    await app.press("id:open-popover");
+    await app.waitFor("Popover body");
+
+    await app.press("id:arm-back", { button: "back" });
+    await app.waitFor("Popover body", { state: "gone" });
+    expect(app.shows("Detail page")).toBe(true);
+
+    await app.press("id:arm-back", { button: "back" });
+    expect(app.shows("Home page")).toBe(true);
+  });
+
   test(`back closes a menu before popping a stack on ${platform}`, async () => {
     const app = await open("./App.tsx", { platform });
     await app.press("id:push-detail");

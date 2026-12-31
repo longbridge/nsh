@@ -176,7 +176,7 @@ pub use self::{
         ComponentRef, ElementRef, ElementTarget, ElementTargets, EvaluateOptions, Evaluation,
         FollowTarget, ScrollEdgeTarget,
     },
-    engine_context::{EngineContext, EngineContextGuard, engine_context},
+    engine_context::{EngineContext, EngineContextGuard, engine_context, inline_root},
     env::Environment,
     events::{
         CaretEvent, Composition, FileDragEvent, FileDropEvent, GestureEvent, GpuViewErrorEvent,

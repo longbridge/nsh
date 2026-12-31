@@ -13,8 +13,8 @@ use nsh_core::{
     ApproxTextEngine, MountBatch, MountItem, Size, element::Root, geometry::px, prelude::*,
 };
 use nsh_engine::{
-    App, Assets, Bundle, Engine, EngineConfig, FetchEvent, FetchEvents, FetchTask, HttpHead,
-    HttpRequest, Network,
+    App, Assets, Engine, EngineConfig, FetchEvent, FetchEvents, FetchTask, HttpHead, HttpRequest,
+    Network,
 };
 
 use crate::ChannelSink;
@@ -487,7 +487,7 @@ fn refused_files_are_neither_looked_up_nor_downloaded() {
 const JS_APP: &str = r#"
 import { mount, signal, Text } from "nsh";
 const shown = signal("reading");
-const read = (url) =>
+const read = (url: string) =>
   fetch(url).then(
     async (r) =>
       `${r.status} ${r.headers.get("content-length")} ${r.headers.get("content-type")} ${r.url} ${await r.text()}`,
@@ -507,7 +507,7 @@ fn js_reads_the_files_the_app_ships_with_fetch() {
     std::fs::create_dir_all(&dir).unwrap();
     let entry = dir.join("App.tsx");
     std::fs::write(&entry, JS_APP).unwrap();
-    let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+    let bundle = crate::vm::bundle(&nsh_bundler::BundleOptions {
         entry,
         minify: false,
         split: false,
@@ -517,7 +517,7 @@ fn js_reads_the_files_the_app_ships_with_fetch() {
     .unwrap();
     // SAFETY: compiled just now by this runtime.
     let app = App::Js(unsafe {
-        Bundle::bytecode(nsh_js::compile_bytecode(&bundle.code, false).unwrap())
+        crate::vm::bytecode(nsh_js::compile_bytecode(&bundle.code, false).unwrap())
     });
     let read = Arc::new(Mutex::new(Vec::new()));
     let (_engine, rx) = start(app, Some(Arc::new(LocaleAssets(read.clone()))), None);
