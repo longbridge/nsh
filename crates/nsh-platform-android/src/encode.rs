@@ -735,6 +735,7 @@ pub(crate) fn encode(
                         });
                         e.bool(c.hidden);
                         e.bool(c.animated);
+                        e.bool(c.full_screen);
                     }
                     Command::Dialog(d) => {
                         // Unbox first: moving `buttons` and then `input` out of

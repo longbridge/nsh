@@ -944,6 +944,9 @@ pub(crate) struct Mounter {
     /// what reads its height) may still come: the content moves once it
     /// came ([`Mounter::keyboard_settled`]).
     keyboard_pending: bool,
+    /// The inputs made in the current batch with `autoFocus`, which take the
+    /// focus once it is applied ([`Mounter::take_auto_focus`]).
+    auto_focus: Vec<NodeId>,
     /// Where the keyboard is, for the pages of web views.
     web_keyboard: Rc<crate::web::KeyboardEdge>,
     /// Animates the frames, insertions and removals of the current batch.
@@ -1081,6 +1084,8 @@ pub(crate) struct Mounter {
     shaders: crate::shader::Shaders,
     /// GPU views and the display link they render on.
     gpu: crate::gpu::SurfaceGpu,
+    /// The web view kept ready for the next `<webview>`.
+    spare_web: std::rc::Rc<crate::web::SpareWeb>,
     /// Texts whose color transitions.
     text_colors: crate::interaction::TextColors,
     /// The `transitionShader`s of pages and dialogs.
@@ -1196,6 +1201,7 @@ impl Mounter {
             avoiding: None,
             panned: None,
             keyboard_pending: false,
+            auto_focus: Vec::new(),
             web_keyboard: Rc::default(),
             layout_animation: None,
             frame_content: None,
@@ -1212,6 +1218,7 @@ impl Mounter {
             frame_requested: Cell::new(false),
             shaders,
             gpu,
+            spare_web: Default::default(),
             text_colors: crate::interaction::TextColors::new(&target_for_link),
             nav_shaders: rustc_hash::FxHashMap::default(),
             leaving_screens: rustc_hash::FxHashMap::default(),
@@ -1342,6 +1349,9 @@ impl Mounter {
                 self.mark_preview_dirty(&item, previews);
             }
             animation_changed |= self.apply_item(item, &initial_inputs, previews.as_ref());
+        }
+        if !self.auto_focus.is_empty() {
+            self.take_auto_focus();
         }
         if !self.dirty_sticky.is_empty() {
             let mut dirty = std::mem::take(&mut self.dirty_sticky);
@@ -1897,6 +1907,7 @@ impl Mounter {
                         self.control.clone(),
                         self.access.clone(),
                         self.web_keyboard.clone(),
+                        self.spare_web.clone(),
                     ))),
                     ViewKind::Native => Native::Component(Box::new(
                         crate::component::ComponentHost::new(NshView::new(self.mtm)),
@@ -2821,8 +2832,11 @@ impl Mounter {
                     ..
                 }) = self.slot_mut(id)
                 {
-                    input.configure(*config, &target, mtm);
+                    let asks_focus = input.configure(*config, &target, mtm);
                     input.set_accessory(accessory.as_deref(), false);
+                    if asks_focus {
+                        self.auto_focus.push(id);
+                    }
                 }
             }
             MountItem::InputValue { id, text, count } => {
@@ -2934,7 +2948,32 @@ impl Mounter {
         false
     }
 
+    /// Gives the inputs the batch made with `autoFocus` the focus. UIKit
+    /// scrolls to a field as it takes the focus, to where the field is at
+    /// that moment, and the frames around a new input may come after its
+    /// configuration: in the middle of the batch a list would scroll away
+    /// from the field (#9182).
+    #[cold]
+    #[inline(never)]
+    fn take_auto_focus(&mut self) {
+        for id in std::mem::take(&mut self.auto_focus) {
+            if let Some(Slot {
+                native: Native::Input(input),
+                ..
+            }) = self.slot(id)
+            {
+                crate::input::auto_focus_now(input.editor_view());
+            }
+        }
+    }
+
     fn command(&mut self, id: NodeId, command: Command) {
+        // What the app asks for in the batch comes after `autoFocus`, and
+        // wins: a `focus()` or a selection elsewhere, a scroll to a place.
+        // The core sends commands after the frames.
+        if !self.auto_focus.is_empty() {
+            self.take_auto_focus();
+        }
         if let Command::Native { name, args } = &command {
             if let Some(Slot {
                 native: Native::Component(host),
@@ -7689,6 +7728,11 @@ impl Mounter {
         self.shaders.trim();
     }
 
+    /// The web view kept ready goes, with its processes.
+    pub(crate) fn clear_spare_web(&mut self) {
+        self.spare_web.clear();
+    }
+
     /// The GPU device the shaders asked for opened (`None`: there is none,
     /// which the app hears: `shadersAvailable()`).
     pub(crate) fn shaders_opened(&mut self, renderer: Option<nsh_engine::shader::Renderer>) {
@@ -8331,6 +8375,7 @@ impl Mounter {
     }
 
     pub(crate) fn scrolled(&mut self, id: NodeId, offset: CGPoint, discrete: bool) {
+        self.spare_web.scrolled();
         let start = self.fps.is_some().then(Instant::now);
         self.follow_scroll(id, offset, discrete);
         if let (Some(fps), Some(start)) = (&self.fps, start) {
@@ -10856,7 +10901,7 @@ mod tests {
         )
         .expect("engine starts");
         let shared = SharedMounter::new(MainThreadBound::new(RefCell::new(None), mtm));
-        crate::system::observe_shaders(&shared);
+        crate::system::observe_mounter(&shared);
         let mut mounter = Mounter::new(
             mtm,
             UIView::new(mtm),

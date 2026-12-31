@@ -1545,6 +1545,10 @@ impl<M: TextEngine> Core<M> {
             self.set_status_bar(key, setting);
             return Ok(());
         }
+        if let Prop::Screen(ScreenProp::SystemBarsHidden(hidden)) = prop {
+            self.set_system_bars_hidden(key, hidden);
+            return Ok(());
+        }
         if let Prop::Screen(ScreenProp::Orientations(bits)) = prop {
             self.set_page_orientations(key, bits);
             return Ok(());
@@ -2196,6 +2200,13 @@ impl<M: TextEngine> Core<M> {
                     self.needs_layout = true;
                 }
             }
+            Prop::IntrinsicFlexFraction(value) => {
+                if let Some(layout) = node.layout
+                    && self.layout.set_flex_fraction(layout, value)
+                {
+                    self.needs_layout = true;
+                }
+            }
             Prop::BackdropMaterial(value) => {
                 if node.rare().backdrop_material != value {
                     node.set_rare(value, |r| &mut r.backdrop_material);
@@ -2528,7 +2539,9 @@ impl<M: TextEngine> Core<M> {
                             }
                         }
                         // Taken by `set_prop`.
-                        ScreenProp::StatusBar(_) | ScreenProp::Orientations(_) => {}
+                        ScreenProp::StatusBar(_)
+                        | ScreenProp::SystemBarsHidden(_)
+                        | ScreenProp::Orientations(_) => {}
                     }
                     // Header changes move the content.
                     root.laid_out = None;

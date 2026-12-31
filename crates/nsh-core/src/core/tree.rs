@@ -1101,9 +1101,30 @@ impl<M: TextEngine> Core<M> {
             return;
         };
         root.status_bar = setting;
+        self.status_bar_changed(key);
+    }
+
+    /// A page's or dialog's `systemBarsHidden`, in the same entry as its
+    /// `statusBar` ([`Core::set_status_bar`]).
+    pub(super) fn set_system_bars_hidden(&mut self, key: Key, hidden: Option<bool>) {
+        let Some(root) = self.nodes[key as usize].root.as_mut() else {
+            return;
+        };
+        root.system_bars_hidden = hidden;
+        self.status_bar_changed(key);
+    }
+
+    /// The entry of `key`'s `statusBar` and `systemBarsHidden` follows them:
+    /// one while either is set.
+    fn status_bar_changed(&mut self, key: Key) {
+        let Some(root) = self.nodes[key as usize].root.as_mut() else {
+            return;
+        };
+        let (setting, hidden) = (root.status_bar, root.system_bars_hidden);
+        let set = (setting.is_some() || hidden.is_some()).then(|| setting.unwrap_or_default());
         let entry = root.status_bar_entry;
-        match (setting, entry) {
-            (Some(s), Some(e)) => self.components.status_bars.set(e, s),
+        match (set, entry) {
+            (Some(s), Some(e)) => self.components.status_bars.set(e, s, hidden),
             (Some(_), None) => {
                 if !self.status_bar_nodes.contains(&key) {
                     self.status_bar_nodes.push(key);
@@ -1135,9 +1156,15 @@ impl<M: TextEngine> Core<M> {
             let Some(root) = self.nodes[key as usize].root.as_mut() else {
                 continue;
             };
-            match (in_tree, root.status_bar_entry, root.status_bar) {
-                (true, None, Some(setting)) => {
-                    root.status_bar_entry = Some(self.components.status_bars.add(setting));
+            let set = root.status_bar.is_some() || root.system_bars_hidden.is_some();
+            match (in_tree, root.status_bar_entry, set) {
+                (true, None, true) => {
+                    let setting = root.status_bar.unwrap_or_default();
+                    let entry = self
+                        .components
+                        .status_bars
+                        .add(setting, root.system_bars_hidden);
+                    root.status_bar_entry = Some(entry);
                 }
                 (false, Some(entry), _) => {
                     root.status_bar_entry = None;
@@ -1279,7 +1306,7 @@ impl<M: TextEngine> Core<M> {
             self.overlay_released(key, state);
         }
         if let Some(root) = node.root.as_ref()
-            && root.status_bar.is_some()
+            && (root.status_bar.is_some() || root.system_bars_hidden.is_some())
         {
             if let Some(entry) = root.status_bar_entry {
                 self.components.status_bars.remove(entry);
