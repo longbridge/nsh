@@ -449,7 +449,11 @@ the edited lines).
 
 `diagnostics` and `decorations` are resolved into byte ranges once when the app sets them (`diagnostics::resolve`)
 and carried through every edit (`adjust`, through `map_offset`), so a mark stays on its text while the user types and
-the linter has not answered yet. A diagnostic underlines its text with a 1 point wavy line in its severity's part, as GPUI
+the linter has not answered yet. For many marks and a batch of separated changes, `change_index` records where each
+change starts before and after earlier edits. Each endpoint then needs only the last change starting at or before it.
+Undo visits the changes in reverse. Small batches and changes sharing a boundary use the original replay order.
+
+A diagnostic underlines its text with a 1 point wavy line in its severity's part, as GPUI
 Kit draws it: the spans are cut at its bounds and carry the most serious severity over them (`SpanTags`), so the text
 engine draws the line; an empty range marks the character after it (the one before it at a line's end), and on an
 empty line a short line a space wide is drawn under the row (`diagnostic_rects`). A decoration's `class` / `style` style its text (the spans are cut at its

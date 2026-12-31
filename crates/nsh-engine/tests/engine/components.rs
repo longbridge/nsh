@@ -3140,6 +3140,110 @@ fn the_app_decides_the_orientations_under_the_pages() {
     }
 }
 
+const SYSTEM_BARS: &str = r##"import { mount, signal, View } from "nsh";
+import { Dialog, NavPage, NavStack, createNavStack } from "nsh/base";
+
+type Route = { name: string };
+const nav = createNavStack<Route>([{ name: "home" }]);
+const playing = signal(true);
+const dialog = signal<"closed" | "plain" | "bars">("closed");
+const steps = [
+  () => nav.push({ name: "player" }),
+  () => dialog.set("plain"),
+  () => dialog.set("bars"),
+  () => dialog.set("closed"),
+  // As a player does at the end: the bars back and a dialog, in one turn.
+  () => {
+    playing.set(false);
+    dialog.set("plain");
+  },
+  () => {
+    dialog.set("closed");
+    playing.set(true);
+  },
+  () => nav.pop(),
+];
+let step = 0;
+
+mount(() => (
+  <View style={{ flex: 1 }}>
+    <View onPress={() => steps[step++]()} />
+    <NavStack state={nav} style={{ flex: 1 }}>
+      {(route) => (
+        <NavPage title={route.name} systemBarsHidden={route.name === "player" ? playing() : undefined}>
+          <View />
+        </NavPage>
+      )}
+    </NavStack>
+    <Dialog open={dialog() !== "closed"} systemBarsHidden={dialog() === "bars" ? false : undefined}>
+      <View />
+    </Dialog>
+  </View>
+));
+"##;
+
+/// `systemBarsHidden` hides every bar while its page or dialog is up: a
+/// dialog that does not set it keeps them hidden, one that sets `false`
+/// shows them, and they come back with the page that hid them.
+#[test]
+fn a_page_that_fills_the_screen_hides_the_system_bars() {
+    let (engine, rx) = start(SYSTEM_BARS);
+    let bars = |item: &MountItem| match item {
+        MountItem::Command {
+            id: ROOT_ID,
+            command: Command::StatusBar(config),
+        } => Some((config.hidden, config.full_screen)),
+        _ => None,
+    };
+    let first = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("first frame");
+    let trigger = first
+        .items
+        .iter()
+        .find_map(|item| match item {
+            MountItem::Events { id, events } if events.contains(EventKind::Press) => Some(*id),
+            _ => None,
+        })
+        .expect("the trigger");
+    for (what, expected) in [
+        ("the player page", Some((true, true))),
+        ("a dialog that does not say", None),
+        ("a dialog that shows them", Some((false, false))),
+        ("that dialog closed", Some((true, true))),
+        (
+            "the page shows them as a dialog opens",
+            Some((false, false)),
+        ),
+        ("the page hides them again", Some((true, true))),
+        ("the page popped", Some((false, false))),
+    ] {
+        engine
+            .control()
+            .dispatch_event(trigger, EventKind::Press, EventPayload::None);
+        let sent: Vec<_> = match expected {
+            Some(_) => until(&rx, |batch| {
+                batch.items.iter().any(|item| bars(item).is_some())
+            })
+            .iter()
+            .flat_map(|batch| &batch.items)
+            .filter_map(bars)
+            .collect(),
+            None => {
+                let end = std::time::Instant::now() + Duration::from_millis(300);
+                let mut sent = Vec::new();
+                while let Some(left) = end.checked_duration_since(std::time::Instant::now()) {
+                    if let Ok(batch) = rx.recv_timeout(left) {
+                        sent.extend(batch.items.iter().filter_map(bars));
+                    }
+                }
+                sent
+            }
+        };
+        assert_eq!(sent, expected.into_iter().collect::<Vec<_>>(), "{what}");
+    }
+}
+
 const BACK: &str = r#"import { mount, signal, Text } from "nsh";
 import { BackHandler } from "nsh/mobile";
 
@@ -9793,6 +9897,26 @@ fn the_tab_bar_is_the_systems_component_on_ios_and_android() {
             },
         );
         let batches = until(&rx, |batch| batch.items.iter().any(is_tab_bar));
+        let bar = batches
+            .iter()
+            .flat_map(|batch| &batch.items)
+            .find_map(|item| match item {
+                MountItem::Component { id, .. } if is_tab_bar(item) => Some(*id),
+                _ => None,
+            })
+            .expect("the system bar");
+        let opts_out = batches.iter().flat_map(|batch| &batch.items).any(|item| {
+            matches!(
+                item,
+                MountItem::ViewStyle { id, style }
+                    if *id == bar && style.overflow_visible
+            )
+        });
+        assert_eq!(
+            opts_out,
+            os == Os::Android,
+            "the bar opts out of the Android box clip ({os:?})"
+        );
         let props = batches.iter().find_map(|batch| {
             batch.items.iter().find_map(|i| match i {
                 MountItem::ComponentProps { props, .. } => Some(props.clone()),
