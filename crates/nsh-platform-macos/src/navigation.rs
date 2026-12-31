@@ -1465,19 +1465,20 @@ impl Nav {
         }
     }
 
-    /// Going back: a stack inside the newest modal pops, else the modal
-    /// asks to close; without a modal the app's `onBackPress` hears it
-    /// first when it listens (it sends `Command::Back` when no listener
-    /// takes it), else the innermost stack pops. Whether something took it.
+    /// Going back: the root view in front hears it first when it listens
+    /// (the newest modal's for the overlays in it, the app's for its own
+    /// and `onBackPress`; `Command::Back` comes when none takes it). Else
+    /// a stack inside the newest modal pops, else the modal asks to close;
+    /// without a modal the innermost stack pops. Whether something took it.
     ///
     /// In the window of `root`: a window of the app's own has its modals
-    /// and stacks, and no `onBackPress`.
+    /// and stacks, and hears no `BackPress`.
     fn go_back(&mut self, surface: &Rc<Surface>, root: &NshView) -> bool {
-        if *root == surface.root
-            && self.newest_in(root).is_none()
-            && surface.root.state().events.contains(EventKind::BackPress)
-        {
-            surface.event(ROOT_ID, EventKind::BackPress, EventPayload::None);
+        let modal = self.newest_in(root);
+        let front = modal.and_then(|id| self.modals.get(&id)?.view.as_ref());
+        let front = front.unwrap_or(root);
+        if front.state().events.contains(EventKind::BackPress) {
+            surface.event(front.id(), EventKind::BackPress, EventPayload::None);
             return true;
         }
         self.default_back(surface, root)
