@@ -5234,8 +5234,10 @@ fn custom_cells_reuse_views_while_scrolling_and_drop_excess_slots_on_shrink() {
         .iter()
         .filter(|i| matches!(i, MountItem::Delete { .. }))
         .collect();
+    // The row just out of view goes when a scroll ends, so a scroll makes one
+    // again: 6 cells of a view and a text.
     assert!(
-        creates.is_empty() && deletes.is_empty(),
+        creates.len() <= 12 && deletes.len() <= 12,
         "steady vertical scroll creates={} ({:?}) deletes={} ({:?})",
         creates.len(),
         &creates[..creates.len().min(10)],
@@ -5305,6 +5307,55 @@ fn custom_cells_reuse_views_while_scrolling_and_drop_excess_slots_on_shrink() {
     assert!(
         !app.screen().texts().iter().any(|t| t.starts_with("r0:")),
         "empty table must show no row cells"
+    );
+}
+
+/// The cells of the row just out of view are kept while the table scrolls,
+/// not once it rests: closing it then has no more to take down than was seen.
+#[test]
+fn a_table_at_rest_keeps_no_cells_of_the_row_out_of_view() {
+    let viewport = Size::new(px(700.0), px(700.0));
+    let mut app = Headless::start(EngineConfig {
+        viewport,
+        environment: Environment {
+            window: viewport,
+            os: Os::Linux,
+            idiom: Idiom::Desktop,
+            ..Environment::default()
+        },
+        ..EngineConfig::new(nsh_testing::windowed_root::<ScrollingCustomCells>())
+    })
+    .unwrap();
+    app.first_render().unwrap();
+    app.wait_for("text:r0:c0").unwrap();
+    // Views made less those gone since the start.
+    let alive = Arc::new(Mutex::new(0_i64));
+    let into = alive.clone();
+    app.observe(move |_, batch| {
+        for item in &batch.items {
+            match item {
+                MountItem::Create { .. } => *into.lock().unwrap() += 1,
+                MountItem::Delete { .. } => *into.lock().unwrap() -= 1,
+                _ => {}
+            }
+        }
+    });
+    app.scroll("id:table", px(450.0)).unwrap();
+    app.settle();
+    // Over a row's height, the window is a row short of its most at some
+    // offsets: a view and a text of each of its 6 cells.
+    let at_rest: Vec<i64> = (0..5)
+        .map(|_| {
+            app.scroll("id:table", px(10.0)).unwrap();
+            app.settle();
+            *alive.lock().unwrap()
+        })
+        .collect();
+    let (least, most) = (at_rest.iter().min(), at_rest.iter().max());
+    assert_eq!(
+        most.zip(least).map(|(most, least)| most - least),
+        Some(12),
+        "views alive at rest: {at_rest:?}"
     );
 }
 

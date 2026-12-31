@@ -29,7 +29,7 @@ anywhere skip it. Native cells get no renderer holder, render key or `CustomCell
 JavaScript. Each custom cell view has one stable render key (`cell:<n>`), and `Renderer::render_into`
 (given its last placement) keeps its previous placement in place inside the memo's existing `Rc` only for the single spare row
 or scrolling column slot immediately past the active window (`Slots::is_spare`, without an extra per-cell `KeptCell`
-copy), dropping it as soon as `rowCount`, `columns`, the viewport, or the effective `renderCell` changes (each decoded
+copy), dropping it as soon as the scroll ends (`Dt::scrolling`), `rowCount`, `columns`, the viewport, or the effective `renderCell` changes (each decoded
 JS `Renderer` carries a monotonic generation so switching `renderCell` invalidates kept slots) so `Unrender` frees
 excess views. Hidden row and cell slots of custom-cell tables set `visibility: hidden` (`s.invisible()`), which
 preserves cached layout frames and hides spare subtrees from assistive technologies across all platform backends and

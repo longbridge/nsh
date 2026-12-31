@@ -460,6 +460,9 @@ fn hit_layer(dt: Dt, lead: Lead) -> impl IntoElement {
             {
                 scroll_dt.wheel_y.set(None);
             }
+            if !scroll_dt.scrolling.get_untracked() {
+                scroll_dt.scrolling.set(true);
+            }
             scroll_dt.scroll_y.set(e.offset.y);
         })
         .on_scroll_drag_start({
@@ -519,6 +522,9 @@ fn hit_layer(dt: Dt, lead: Lead) -> impl IntoElement {
                                 .is_some_and(|to| (to.0 - e.offset.x.0).abs() < 0.5)
                             {
                                 hscroll_dt.wheel_x.set(None);
+                            }
+                            if !hscroll_dt.scrolling.get_untracked() {
+                                hscroll_dt.scrolling.set(true);
                             }
                             hscroll_dt.scroll_x.set(e.offset.x);
                             // The desktops' bar follows, unless it leads.
@@ -1654,8 +1660,8 @@ fn cell(
             dt.layout_rev.get();
             let Some(def) = def.get() else {
                 // Keep the mounted branch only for the single spare scrolling
-                // column slot between boundaries.
-                let keep = drawn.get() && col_slot != NO_SLOT && {
+                // column slot between boundaries, until the scroll ends.
+                let keep = drawn.get() && col_slot != NO_SLOT && dt.scrolling.get() && {
                     let (s, e) = col_slots.window.get();
                     let st = dt.st.borrow();
                     col_slots.is_spare(
@@ -1862,8 +1868,12 @@ fn cell_content(
                 return Some(Some((render, key.clone(), value, row_hash.get())));
             }
             // Keep at most the single spare row and column slot hidden between
-            // partial-item boundaries; drop it as soon as the table shrinks,
-            // the axis runs out of items, or the effective renderer changes.
+            // partial-item boundaries; drop it as soon as the scroll ends, the
+            // table shrinks, the axis runs out of items, or the effective
+            // renderer changes.
+            if !render_dt.scrolling.get() {
+                return Some(None);
+            }
             let (row_start, row_end) = row_slots.window.get();
             let (col_start, col_end) = col_slots.window.get();
             let Some((prev_render, _, prev_cell, _)) = prev else {

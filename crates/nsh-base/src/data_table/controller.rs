@@ -193,6 +193,9 @@ pub(crate) struct Table {
     pub(super) wheel_y: Signal<Option<Points>>,
     pub(crate) scroll_x: Signal<Points>,
     pub(crate) scroll_y: Signal<Points>,
+    /// Whether the body moves: from a scroll until it comes to rest. The cells
+    /// of the row or column just out of the window are kept only meanwhile.
+    pub(crate) scrolling: Signal<bool>,
     pub(crate) viewport: Signal<Size<Points>>,
     /// The width of the hit layer's content, inside its scroll view: less
     /// than the viewport's by the column a terminal's bar takes.
@@ -358,6 +361,7 @@ impl Dt {
             wheel_y: signal(None),
             scroll_x: signal(Points::ZERO),
             scroll_y: signal(Points::ZERO),
+            scrolling: signal(false),
             viewport: signal(Size::default()),
             rows_width: signal(None),
             hover: signal(None),
@@ -1754,6 +1758,7 @@ impl Dt {
     /// reserved near either end. The scroll views move to that anchor,
     /// unseen, when they are not already there ([`settle`]).
     pub(crate) fn rest(&self) {
+        self.scrolling.set(false);
         if let Some(goal) = self.scroll_goal_y.get() {
             let g = untracked(|| self.geo());
             if (g.cy - goal).abs() < 0.5 {
