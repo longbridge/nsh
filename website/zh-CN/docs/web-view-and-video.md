@@ -89,7 +89,7 @@ pub fn App() -> impl IntoElement {
 | `allowNavigation` | `string[]` | | 收窄这个网页视图可以显示和导航到的主机，写法与 `webview.hosts` 相同（`*`、`*.example.com` 或主机名）。不在其中的页面在发出请求前就被拒绝（[在 Windows 上](./sandbox-and-capabilities.md#webview)它的 `GET` 仍可能发出），并通过 `onError` 报告，`code` 为 `ERR_ACCESS_DENIED`，带上 `url`。Android 上，已授权的网站用 307、308 转发表单的 `POST` 时，请求发出后才拒绝，网页视图变为空白。它不会放宽应用的授权；空列表拒绝所有网页；无法解析的模式会被拒绝并给出提示。其他 scheme（`about:blank`、应用自己的文件和 URL scheme）仍按应用自己的规则。在 Web 上不起作用。 |
 | `injectedJavaScript` | `string` | | 每个页面加载完成后运行。 |
 | `injectedJavaScriptBeforeContentLoaded` | `string` | | 在每个页面自己的脚本之前运行。请通过 `window` 与页面共享名称（`window.bridge = {…}`）：在 Android 和 Windows 上，顶层的 `const`、`let`、`class` 只在这段脚本内有效。在 Android 9 之前的系统或旧版 Android System WebView 上，从 URL 加载的页面可能在自己最早的脚本之后才运行它。 |
-| `javaScriptEnabled` | `boolean` | `true` | 页面可以运行脚本。 |
+| `javaScriptEnabled` | `boolean` | `true` | 页面可以运行脚本。关闭后，页面自己的脚本不再运行；应用的脚本（`injectedJavaScript`、`injectJavaScript`）在 iOS、macOS 和 Linux 上照常运行，在 Android 和 Web 上不运行，Windows 上未验证（见[下文](#只运行应用的脚本)）。 |
 | `scrollable` | `boolean` | `true` | 用户可以滚动页面。关闭时页面仍会收到触摸，它自己的拖动处理（滑块、拖拽排序）照常工作，脚本也仍可滚动它。在 `Scroll` 中时，页面没有用到的拖动（页面自己的滚动区域在滚动，或用 `preventDefault`、`touch-action: none` 占用的除外）会滚动这个 `Scroll`，与 iOS 一致。 |
 | `userAgent` | `string` | | 浏览器的 user agent 字符串。 |
 | `incognito` | `boolean` | `false` | 页面的网站数据只与网页视图同存亡，各平台的做法见[下文](#网站数据)。在网页视图创建时读取。 |
@@ -309,6 +309,37 @@ web_view("https://example.com")
     .injected_java_script("window.nsh.postMessage(document.title);")
     .on_message(|title: &str| log::info!("title {title}"))
 ```
+
+### 只运行应用的脚本
+
+`javaScriptEnabled={false}`（`.java_script_enabled(false)`）停用页面自己的脚本。应用的脚本是否还运行，由各平台的网页引擎决定：在 iOS、macOS 和 Linux 上，`injectedJavaScript` 和 `injectJavaScript` 照常运行；在 Android 和 Web 上，任何脚本都不运行。Windows 上的情况未验证。
+
+如果要停用页面自己的脚本，在 Android 和 Web 上也保留应用的脚本，就让 `javaScriptEnabled` 保持开启，在 HTML 的最前面写一条 Content-Security-Policy，禁止其后的脚本。应用的脚本放在 `injectedJavaScriptBeforeContentLoaded` 里：
+
+```tsx tabs
+<WebView
+  html={`<!doctype html><meta http-equiv="Content-Security-Policy" content="script-src 'none'">${body}`}
+  injectedJavaScriptBeforeContentLoaded={`addEventListener("load", () => {
+    window.nsh.postMessage(String(document.documentElement.scrollHeight));
+  });`}
+  onMessage={(e) => height.set(Number(e.data))}
+/>
+```
+
+```rust tabs
+let html = format!(
+    r#"<!doctype html><meta http-equiv="Content-Security-Policy" content="script-src 'none'">{body}"#
+);
+web_view_html(html, None)
+    .injected_java_script_before_content(
+        r#"addEventListener("load", () => {
+            window.nsh.postMessage(String(document.documentElement.scrollHeight));
+        });"#,
+    )
+    .on_message(move |data: &str| height.set(data.parse().unwrap_or(0.0)))
+```
+
+其他网站的 frame 仍会运行自己的脚本；在策略里加上 `frame-src 'none'`，就不加载这些 frame。在 Web 上，`injectedJavaScript` 和 `injectJavaScript` 排在这条策略之后，也会被挡住。
 
 ### 应用提供的资源
 

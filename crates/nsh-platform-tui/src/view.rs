@@ -41,6 +41,19 @@ pub(crate) struct NshView {
 }
 
 impl NshView {
+    /// Whether the view is a text field the keyboard and the pointer work
+    /// on: an editable one, or a read-only one made `focusable`, whose text
+    /// can still be selected and copied. Not a read-only editor's sink,
+    /// which draws neither caret nor text: its own text is not the
+    /// document, and the editor's bindings move the caret.
+    pub(crate) fn takes_field_input(&self) -> bool {
+        self.input.as_ref().is_some_and(|config| {
+            config.editable
+                || (self.props.focusable == Some(true)
+                    && !(config.caret_hidden && config.style.color.is_transparent()))
+        }) && !self.props.accessibility.state.disabled
+    }
+
     pub(crate) fn new(kind: ViewKind) -> Self {
         Self {
             tree_order: usize::MAX,

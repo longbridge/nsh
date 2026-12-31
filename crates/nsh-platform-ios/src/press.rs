@@ -516,6 +516,23 @@ impl PressRecognizer {
     }
 }
 
+/// Whether a tap at `point` (in `view`'s coordinates) acts on `view`
+/// itself: its press recognizer has tap handlers
+/// ([`PressRecognizer::handles_tap`]), or the point is on a pressable text
+/// span that has one. A view that only takes long presses, or only shows a
+/// pressed style, leaves taps to the views around it.
+pub(crate) fn takes_tap(view: &UIView, point: CGPoint) -> bool {
+    view.downcast_ref::<TextView>()
+        .and_then(|t| t.link_at(point))
+        .is_some_and(|link| nsh_core::input::has_tap(link.events))
+        || view.gestureRecognizers().is_some_and(|recognizers| {
+            recognizers.iter().any(|r| {
+                r.downcast_ref::<PressRecognizer>()
+                    .is_some_and(PressRecognizer::handles_tap)
+            })
+        })
+}
+
 /// A tap recognizer UIKit attaches to a window or a navigation bar (the
 /// top-edge tap interaction, keyboard dismissal): it ignores controls, so it
 /// must not prevent a press either. Edge-gesture gates are not taps and

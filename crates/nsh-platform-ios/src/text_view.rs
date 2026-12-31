@@ -278,8 +278,28 @@ define_class!(
                 view.paint(cx);
             }
         }
+
+        /// `NSNull`: no implicit animation. The layer is no view's own, so
+        /// Core Animation would stretch and fade each new text over 0.25 s.
+        #[unsafe(method_id(actionForLayer:forKey:))]
+        fn action_for_layer(
+            &self,
+            _layer: &CALayer,
+            _key: &NSString,
+        ) -> Option<Retained<AnyObject>> {
+            // SAFETY: `+[NSNull null]` returns the shared instance.
+            unsafe { msg_send![objc2::class!(NSNull), null] }
+        }
     }
 );
+
+impl OverflowDrawer {
+    fn new(view: &TextView, mtm: MainThreadMarker) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(objc2::rc::Weak::from_retained(&view.retain()));
+        // SAFETY: NSObject's initializer.
+        unsafe { msg_send![super(this), init] }
+    }
+}
 
 define_class!(
     /// Draws a `CTFrame` laid out on the engine thread. No text layout
@@ -805,13 +825,14 @@ impl TextView {
                     .map_or(0.0, |l| content.origin.y.0 as CGFloat + l.underline_bottom)
             })
         };
-        let tall = under.ceil() > size.height;
+        let tall = self.passes(under, size.height);
         let reach = match reach {
             Some((w, h)) => Some((w, h.max(under))),
             None if tall => Some((size.width, under)),
             None => None,
         };
-        let Some((width, height)) = reach.filter(|(w, _)| w.ceil() > size.width || tall) else {
+        let Some((width, height)) = reach.filter(|&(w, _)| self.passes(w, size.width) || tall)
+        else {
             if let Some((layer, _)) = self.ivars().overflow.borrow_mut().take() {
                 layer.removeFromSuperlayer();
             }
@@ -824,16 +845,16 @@ impl TextView {
         let mut overflow = self.ivars().overflow.borrow_mut();
         let (layer, _) = overflow.get_or_insert_with(|| {
             let mtm = MainThreadMarker::from(self);
-            let drawer = mtm
-                .alloc::<OverflowDrawer>()
-                .set_ivars(objc2::rc::Weak::from_retained(&self.retain()));
-            // SAFETY: NSObject's initializer.
-            let drawer: Retained<OverflowDrawer> = unsafe { msg_send![super(drawer), init] };
+            let drawer = OverflowDrawer::new(self, mtm);
             let layer = CALayer::new();
-            layer.setDelegate(Some(ProtocolObject::from_ref(&*drawer)));
             layer.setAnchorPoint(CGPoint::new(0.0, 0.0));
+            layer.setContentsScale(self.contentScaleFactor());
+            layer.setFrame(frame);
             // Where the view's own picture is: under its other sublayers.
             self.layer().insertSublayer_atIndex(&layer, 0);
+            // Last: Core Animation asks it for an action at every change, and
+            // a new layer has nothing to animate.
+            layer.setDelegate(Some(ProtocolObject::from_ref(&*drawer)));
             (layer, drawer)
         });
         let scale = self.contentScaleFactor();
@@ -843,6 +864,12 @@ impl TextView {
         if layer.frame() != frame {
             layer.setFrame(frame);
         }
+    }
+
+    /// Whether text that ends at `end` needs a pixel past a box of `size`.
+    /// The core rounds a box up to whole pixels, not to whole points.
+    fn passes(&self, end: CGFloat, size: CGFloat) -> bool {
+        end > size && passes_pixels(end, size, self.contentScaleFactor())
     }
 
     fn selectable(&self) -> bool {
@@ -1074,6 +1101,13 @@ impl TextView {
     }
 }
 
+/// Whether text ending at `end` reaches a pixel that a box of `size` does
+/// not have, at `scale` pixels a point. Both come from `f32` layout, so a
+/// hundredth of a pixel is none.
+fn passes_pixels(end: CGFloat, size: CGFloat, scale: CGFloat) -> bool {
+    (end * scale - 0.01).ceil() > (size * scale).round()
+}
+
 /// `backgroundClip: "text"`: paints the view's background (a box of
 /// `size`) inside the glyphs of `text`, laid out in `content`, under them.
 fn paint_clipped_background(
@@ -1220,5 +1254,54 @@ mod beside_cjk {
             (left - from).abs() <= 0.75 && (right - to).abs() <= 0.75,
             "{left}..{right}, not {from}..{to}"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The box is the text's width rounded up to whole pixels: at 3 pixels a
+    /// point, "le]" in its own box of 16 2/3 points overflows nothing.
+    #[test]
+    fn a_text_in_the_box_of_its_own_pixels_does_not_overflow() {
+        for (width, scale) in [
+            (16.4f32, 3.0f32),
+            (53.41, 3.0),
+            (30.1, 3.0),
+            (20.3, 2.0),
+            (33.0, 1.0),
+        ] {
+            let size = (width * scale).ceil() / scale;
+            for end in [width, size] {
+                assert!(
+                    !passes_pixels(end as CGFloat, size as CGFloat, scale as CGFloat),
+                    "{end} in {size} at {scale}"
+                );
+            }
+        }
+        assert!(passes_pixels(17.0, 50.0 / 3.0, 3.0), "one pixel more");
+        assert!(passes_pixels(117.0, 60.0, 3.0));
+    }
+
+    /// Core Animation asks the overflow layer's delegate for the animation
+    /// of each change, and `NSNull` is none; `nil` would leave it the default.
+    #[test]
+    fn the_overflow_layer_changes_at_once() {
+        // SAFETY: the view and layer are made, used and dropped on this
+        // thread alone, in no window.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let view = TextView::new(mtm);
+        let drawer = OverflowDrawer::new(&view, mtm);
+        let layer = CALayer::new();
+        for key in ["bounds", "contents", "position"] {
+            let name = NSString::from_str(key);
+            // SAFETY: the method's real signature. Asked directly: off the
+            // main thread a layer has no action, whatever its delegate says.
+            let action: Option<Retained<AnyObject>> =
+                unsafe { msg_send![&*drawer, actionForLayer: &*layer, forKey: &*name] };
+            let action = action.expect("not the default animation");
+            assert_eq!(action.class().name(), c"NSNull", "{key}");
+        }
     }
 }
