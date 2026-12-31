@@ -109,8 +109,9 @@ pub(super) struct Pace {
     /// Views that waited in a made parent when a view around it was taken
     /// out of the tree (a page kept to be shown elsewhere): they wait again
     /// once a view around them that is marked `prop_bit::WAITS_APART` is
-    /// put in the tree ([`Pace::rejoin`]).
-    pub(super) apart: Vec<(Key, crate::NodeId)>,
+    /// put in the tree ([`Pace::rejoin`]). A list for each commit that found
+    /// some out.
+    pub(super) apart: Vec<Vec<(Key, crate::NodeId)>>,
     /// Content culling left views it would have made for the budget.
     pub(super) culled_waiting: bool,
     /// Monotonic turn counter; lists only widen `Core::sight` on active
@@ -143,7 +144,13 @@ impl Pace {
     /// the tree apart again.
     #[cold]
     pub(super) fn rejoin(&mut self) {
-        self.waiting.append(&mut self.apart);
+        for mut out in self.apart.drain(..) {
+            if self.waiting.is_empty() {
+                self.waiting = out;
+            } else {
+                self.waiting.append(&mut out);
+            }
+        }
     }
 
     /// Whether the turn may make another waiting view out of sight.
@@ -378,20 +385,16 @@ impl<M: TextEngine> Core<M> {
         })
     }
 
-    /// Whether `key` is in the tree. When it is not, it and the views
-    /// around it are marked, for [`Pace::rejoin`] once one is put back:
-    /// putting any other view in the tree costs nothing for them.
-    fn in_tree_or_marked(&mut self, key: Key) -> bool {
-        let found = self.in_tree(key);
-        if !found {
-            let mut k = key;
-            while k != NO_KEY {
-                let node = &mut self.nodes[k as usize];
-                node.prop_bits |= prop_bit::WAITS_APART;
-                k = node.parent;
-            }
+    /// Marks `key`, which is not in the tree, and the views around it, for
+    /// [`Pace::rejoin`] once one is put back: putting any other view in the
+    /// tree costs nothing for them.
+    #[cold]
+    fn mark_apart(&mut self, mut key: Key) {
+        while key != NO_KEY {
+            let node = &mut self.nodes[key as usize];
+            node.prop_bits |= prop_bit::WAITS_APART;
+            key = node.parent;
         }
-        found
     }
 
     /// The views kept apart wait again if marked `key` is in the tree now.
@@ -399,39 +402,68 @@ impl<M: TextEngine> Core<M> {
     /// around it: they bring them back.
     #[cold]
     pub(super) fn rejoin_paced(&mut self, key: Key) {
-        if self.in_tree_or_marked(key) {
-            self.nodes[key as usize].prop_bits &= !prop_bit::WAITS_APART;
+        let (mut k, mut top) = (key, key);
+        while k != NO_KEY {
+            let node = &mut self.nodes[k as usize];
+            node.prop_bits |= prop_bit::WAITS_APART;
+            top = k;
+            k = node.parent;
+        }
+        if top == self.root {
+            // Those apart all wait again: what is still out is marked anew.
+            let mut k = key;
+            while k != NO_KEY {
+                let node = &mut self.nodes[k as usize];
+                node.prop_bits &= !prop_bit::WAITS_APART;
+                k = node.parent;
+            }
             self.pace.rejoin();
         }
     }
 
-    /// Keeps `key`, which waits in a part of the tree that was taken out,
-    /// for [`Pace::rejoin`]. Those gone since leave as the list would
-    /// grow.
-    fn wait_apart(&mut self, key: Key, id: crate::NodeId) {
-        if self.pace.apart.len() == self.pace.apart.capacity() {
-            let mut apart = std::mem::take(&mut self.pace.apart);
-            apart.retain(|&(key, id)| self.waits(key, id));
-            self.pace.apart = apart;
+    /// Keeps `out`, views that wait in a part of the tree that was taken
+    /// out, for [`Pace::rejoin`]. The lists of parts released since go: only
+    /// one whose first view is released is looked through, so of a part kept
+    /// out one view is looked at, however many wait in it.
+    fn wait_apart(&mut self, mut out: Vec<(Key, crate::NodeId)>) {
+        let nodes = &self.nodes;
+        let lives = |&(key, id): &(Key, crate::NodeId)| {
+            nodes.get(key as usize).is_some_and(|node| node.id == id)
+        };
+        self.pace.apart.retain_mut(|list| {
+            if !list.first().is_some_and(lives) {
+                list.retain(lives);
+            }
+            !list.is_empty()
+        });
+        // It may be kept for long, and grew with all that waited.
+        if out.len() < out.capacity() / 2 {
+            out.shrink_to_fit();
         }
-        self.pace.apart.push((key, id));
+        self.pace.apart.push(out);
     }
 
     /// Makes the waiting views that show, down to their leaves, then as
     /// many of the others as the budget allows, nearest first; whether it
     /// made any (their styles, texts and images go out in another round).
+    /// Not inlined: commits in which none wait stay as short.
+    #[inline(never)]
     pub(super) fn sync_paced(&mut self) -> bool {
         let mut made = false;
         let mut ranked: Vec<(f32, Key)> = Vec::new();
         loop {
-            let waiting = std::mem::take(&mut self.pace.waiting);
+            let mut waiting = std::mem::take(&mut self.pace.waiting);
             if waiting.is_empty() {
                 break;
             }
             ranked.clear();
-            // Siblings follow one another: their parent is looked up once.
-            let mut last = (NO_KEY, false);
-            for (key, id) in waiting {
+            // The first `out` of `waiting` are those out of the tree.
+            let mut out = 0;
+            // Siblings follow one another, and so do the cells of a list:
+            // what is around them is looked up once.
+            let (mut parent, mut around, mut inside) = (NO_KEY, NO_KEY, false);
+            for at in 0..waiting.len() {
+                let (key, id) = waiting[at];
                 // Made by now, gone, or its parent given up (its parent
                 // holds it back again when it is made). Taken out of its
                 // parent, or its parent released, it has none: it waits
@@ -439,12 +471,23 @@ impl<M: TextEngine> Core<M> {
                 if !self.waits(key, id) {
                     continue;
                 }
-                let parent = self.nodes[key as usize].parent;
-                if parent != last.0 {
-                    last = (parent, self.in_tree_or_marked(parent));
+                let of = self.nodes[key as usize].parent;
+                if of != parent {
+                    parent = of;
+                    let of = self.nodes[parent as usize].parent;
+                    if of == NO_KEY || of != around {
+                        around = of;
+                        inside = self.in_tree(parent);
+                        if !inside {
+                            self.mark_apart(parent);
+                        }
+                    } else if !inside {
+                        self.nodes[parent as usize].prop_bits |= prop_bit::WAITS_APART;
+                    }
                 }
-                if !last.1 {
-                    self.wait_apart(key, id);
+                if !inside {
+                    waiting[out] = (key, id);
+                    out += 1;
                     continue;
                 }
                 let far = if self.culls_content {
@@ -453,6 +496,12 @@ impl<M: TextEngine> Core<M> {
                     0.0
                 };
                 ranked.push((far, key));
+            }
+            if out > 0 {
+                waiting.truncate(out);
+                self.wait_apart(waiting);
+            } else {
+                drop(waiting);
             }
             if ranked.is_empty() {
                 break;
