@@ -16,6 +16,7 @@ use crate::{
     ops::{Command, NodeId, RevealOptions, ScrollAlignment},
     platform::Os,
     props::EdgeInsets,
+    tailwind::state,
     text::TextEngine,
 };
 
@@ -997,10 +998,9 @@ impl<M: TextEngine> Core<M> {
                 (left.copied().collect(), entered.copied().collect());
             for node in left {
                 let Ok(key) = self.key(node) else { continue };
-                if !std::mem::take(&mut self.nodes[key as usize].passed_hover) {
+                if !self.pass_state(key, state::HOVERED, false) {
                     continue;
                 }
-                self.states_changed(key);
                 if self.nodes[key as usize]
                     .mounted_events()
                     .contains(EventKind::MouseLeave)
@@ -1022,8 +1022,7 @@ impl<M: TextEngine> Core<M> {
                 else {
                     continue;
                 };
-                self.nodes[key as usize].passed_hover = true;
-                self.states_changed(key);
+                self.pass_state(key, state::HOVERED, true);
                 if self.nodes[key as usize]
                     .mounted_events()
                     .contains(EventKind::MouseEnter)
@@ -1043,6 +1042,60 @@ impl<M: TextEngine> Core<M> {
                 }
             }
         }
+    }
+
+    /// Shows the pointers down that components passed on into their
+    /// elements ([`crate::element::ElementRef::press_down_at`]) with the
+    /// last layout: as on a platform, every view under the pointer that
+    /// reads `active:` is pressed, while the pointer is over it.
+    pub(super) fn pass_presses_down(&mut self) {
+        for (id, page) in std::mem::take(&mut self.components.presses_down) {
+            let Some(page) = page else {
+                for node in self.passed_presses.remove(&id).unwrap_or_default() {
+                    if let Ok(key) = self.key(node) {
+                        self.pass_state(key, state::PRESSED, false);
+                    }
+                }
+                continue;
+            };
+            let mut path = Vec::new();
+            if let Some(origin) = self.measure(id).map(|m| m.page)
+                && let Ok(key) = self.key(id)
+            {
+                let at = point(page.x - origin.x, page.y - origin.y);
+                self.hover_path_in(key, at, Around::Top, &mut path);
+            }
+            let under: Vec<NodeId> = path
+                .into_iter()
+                .map(|(k, _)| &self.nodes[k as usize])
+                .filter(|n| n.tracked & state::PRESSED != 0)
+                .map(|n| n.id)
+                .collect();
+            let down = self
+                .passed_presses
+                .entry(id)
+                .or_insert_with(|| under.clone())
+                .clone();
+            for node in down {
+                if let Ok(key) = self.key(node) {
+                    self.pass_state(key, state::PRESSED, under.contains(&node));
+                }
+            }
+        }
+    }
+
+    /// Sets or clears `bit` (`HOVERED` or `PRESSED`) of the states passed on
+    /// to `key`; whether it changed.
+    fn pass_state(&mut self, key: Key, bit: u16, on: bool) -> bool {
+        let node = &mut self.nodes[key as usize];
+        let passed = u16::from(node.passed);
+        let next = if on { passed | bit } else { passed & !bit } as u8;
+        if next == node.passed {
+            return false;
+        }
+        node.passed = next;
+        self.states_changed(key);
+        true
     }
 
     /// The text of node `id` and the nodes inside it, in tree order

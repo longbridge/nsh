@@ -357,9 +357,9 @@ const status: DataTableColumn = {
 
 列自己的 `renderCell` 只绘制这一列；其他列保留原生文本、对齐、字体和正负号样式，也不调用 JavaScript。表格的 `renderCell` 绘制所有没有自己 `renderCell` 的列。Rust 中设置 `column.render_cell = Some(Renderer::new(|cell: &DataTableCell| ...))`。`autoFit`、复制和 `dump()` 使用单元格原文，不使用渲染出的内容。
 
-单元格里带 `onPress` 的视图（例如复制按钮）会收到按在它上面的按下，这时表格不会选中该行，也不会触发 `onRowPress`；按在单元格其他位置照常选中行。这类视图只收到 `onPress`，不显示悬停和按下状态的样式。
+单元格里带 `onPress` 的视图（例如复制按钮）会收到按在它上面的按下，这时表格不会选中该行，也不会触发 `onRowPress`；按在单元格其他位置照常选中行。指针按在它上面时，它的 `active:` 类和其中的 `group-active:` 类生效；滚动或拖选接管指针时，按下样式随即取消。
 
-`fontFamily` 和 `fontSize`（默认 `14`）设置单元格的字体，表格也用它来测量文字以适配列宽。
+`fontFamily` 和 `fontSize`（默认 `14`）设置单元格的字体，表格也用它来测量文字以适配列宽。列的 `cellClass`、`positiveClass`、`negativeClass` 和 `cellClasses` 改变文字样式时（例如 `tabular-nums`、`font-bold`），按改变后的样式测量；这些类的内边距用 `fitPadding` 补上。
 
 <a id="the-ref"></a>
 

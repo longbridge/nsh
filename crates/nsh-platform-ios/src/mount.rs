@@ -944,6 +944,9 @@ pub(crate) struct Mounter {
     /// what reads its height) may still come: the content moves once it
     /// came ([`Mounter::keyboard_settled`]).
     keyboard_pending: bool,
+    /// The inputs made in the current batch with `autoFocus`, which take the
+    /// focus once it is applied ([`Mounter::take_auto_focus`]).
+    auto_focus: Vec<NodeId>,
     /// Where the keyboard is, for the pages of web views.
     web_keyboard: Rc<crate::web::KeyboardEdge>,
     /// Animates the frames, insertions and removals of the current batch.
@@ -999,8 +1002,11 @@ pub(crate) struct Mounter {
     /// after the batch's pushes and pops, and after any transition under
     /// way (a turn started during a push can make UIKit cancel the push).
     orientations: Option<u8>,
-    /// Where it asks for them, with the view's earlier apps.
-    asked_orientations: Option<crate::system::AskedOrientations>,
+    /// What it asks of the controllers around the view, with the view's
+    /// earlier apps.
+    asked: Option<crate::system::Asked>,
+    /// What the last of them left that this one has not answered yet.
+    left: crate::system::Left,
     /// Whether applying them waits for a transition to end.
     orientations_waiting: bool,
     /// Screens whose header changed in the current batch.
@@ -1078,6 +1084,8 @@ pub(crate) struct Mounter {
     shaders: crate::shader::Shaders,
     /// GPU views and the display link they render on.
     gpu: crate::gpu::SurfaceGpu,
+    /// The web view kept ready for the next `<webview>`.
+    spare_web: std::rc::Rc<crate::web::SpareWeb>,
     /// Texts whose color transitions.
     text_colors: crate::interaction::TextColors,
     /// The `transitionShader`s of pages and dialogs.
@@ -1193,6 +1201,7 @@ impl Mounter {
             avoiding: None,
             panned: None,
             keyboard_pending: false,
+            auto_focus: Vec::new(),
             web_keyboard: Rc::default(),
             layout_animation: None,
             frame_content: None,
@@ -1209,6 +1218,7 @@ impl Mounter {
             frame_requested: Cell::new(false),
             shaders,
             gpu,
+            spare_web: Default::default(),
             text_colors: crate::interaction::TextColors::new(&target_for_link),
             nav_shaders: rustc_hash::FxHashMap::default(),
             leaving_screens: rustc_hash::FxHashMap::default(),
@@ -1220,7 +1230,8 @@ impl Mounter {
             bottom_bar_dirty: false,
             deferred_stacks: Vec::new(),
             orientations: None,
-            asked_orientations: None,
+            asked: None,
+            left: Default::default(),
             orientations_waiting: false,
             dirty_headers: Vec::new(),
             following_scroll: Vec::new(),
@@ -1260,12 +1271,41 @@ impl Mounter {
         self.handoff.get_or_insert_default();
     }
 
-    /// Asks for orientations as the view's apps before did, with `asked`.
-    /// What the last one left applies until the first batch (or the error
-    /// that comes instead) says what this app wants, or gives it back.
-    pub(crate) fn ask_orientations(&mut self, asked: crate::system::AskedOrientations) {
-        self.orientations = asked.app_started().then_some(0);
-        self.asked_orientations = Some(asked);
+    /// Asks the controllers around the view as its apps before did, with
+    /// `asked`. What the last one left applies until the first batch (or the
+    /// error that comes instead) says what this app wants, or gives it back.
+    pub(crate) fn ask_as(&mut self, asked: crate::system::Asked) {
+        self.left = asked.app_started();
+        self.asked = Some(asked);
+    }
+
+    /// Gives back what the view's app before left and this one did not ask
+    /// for in its first batch.
+    pub(crate) fn give_back_left(&mut self) {
+        if self.left == Default::default() {
+            return;
+        }
+        let left = std::mem::take(&mut self.left);
+        if left.orientations && self.orientations.is_none() {
+            self.orientations = Some(0);
+        }
+        if let Some(asked) = self.asked.clone()
+            && let Some(root) = self.ui_view(nsh_core::ROOT_ID)
+        {
+            if left.appearance {
+                Self::with_app_appearance(&root, || asked.give_back_appearance(&root));
+            }
+            if left.status_bar {
+                asked.give_back_status_bar(&root);
+            }
+        }
+    }
+
+    fn with_app_appearance(root: &UIView, apply: impl FnOnce()) {
+        match root.downcast_ref::<crate::surface::RootView>() {
+            Some(root) => root.with_app_appearance(apply),
+            None => apply(),
+        }
     }
 
     /// Measures the surface's frames and commits with a performance
@@ -1310,6 +1350,9 @@ impl Mounter {
             }
             animation_changed |= self.apply_item(item, &initial_inputs, previews.as_ref());
         }
+        if !self.auto_focus.is_empty() {
+            self.take_auto_focus();
+        }
         if !self.dirty_sticky.is_empty() {
             let mut dirty = std::mem::take(&mut self.dirty_sticky);
             for id in dirty.drain() {
@@ -1327,6 +1370,7 @@ impl Mounter {
         self.stale_values.clear();
         self.finish_navigation();
         self.batch_motion = 0.0;
+        self.give_back_left();
         self.apply_orientations();
         if backdrop_changed {
             self.animated_backdrop = None;
@@ -1863,6 +1907,7 @@ impl Mounter {
                         self.control.clone(),
                         self.access.clone(),
                         self.web_keyboard.clone(),
+                        self.spare_web.clone(),
                     ))),
                     ViewKind::Native => Native::Component(Box::new(
                         crate::component::ComponentHost::new(NshView::new(self.mtm)),
@@ -2362,13 +2407,12 @@ impl Mounter {
             }
             MountItem::Events { id, events } => self.set_events(id, events),
             MountItem::Appearance { appearance } => {
-                if let Some(root) = self.slot(nsh_core::ROOT_ID) {
+                self.left.appearance = false;
+                if let Some(asked) = &self.asked
+                    && let Some(root) = self.slot(nsh_core::ROOT_ID)
+                {
                     let view = root.native.view();
-                    let apply = || crate::system::set_appearance(appearance, view);
-                    match view.downcast_ref::<crate::surface::RootView>() {
-                        Some(root) => root.with_app_appearance(apply),
-                        None => apply(),
-                    }
+                    Self::with_app_appearance(view, || asked.set_appearance(appearance, view));
                 }
             }
             MountItem::LayoutDirection { rtl } => {
@@ -2788,8 +2832,11 @@ impl Mounter {
                     ..
                 }) = self.slot_mut(id)
                 {
-                    input.configure(*config, &target, mtm);
+                    let asks_focus = input.configure(*config, &target, mtm);
                     input.set_accessory(accessory.as_deref(), false);
+                    if asks_focus {
+                        self.auto_focus.push(id);
+                    }
                 }
             }
             MountItem::InputValue { id, text, count } => {
@@ -2901,7 +2948,32 @@ impl Mounter {
         false
     }
 
+    /// Gives the inputs the batch made with `autoFocus` the focus. UIKit
+    /// scrolls to a field as it takes the focus, to where the field is at
+    /// that moment, and the frames around a new input may come after its
+    /// configuration: in the middle of the batch a list would scroll away
+    /// from the field (#9182).
+    #[cold]
+    #[inline(never)]
+    fn take_auto_focus(&mut self) {
+        for id in std::mem::take(&mut self.auto_focus) {
+            if let Some(Slot {
+                native: Native::Input(input),
+                ..
+            }) = self.slot(id)
+            {
+                crate::input::auto_focus_now(input.editor_view());
+            }
+        }
+    }
+
     fn command(&mut self, id: NodeId, command: Command) {
+        // What the app asks for in the batch comes after `autoFocus`, and
+        // wins: a `focus()` or a selection elsewhere, a scroll to a place.
+        // The core sends commands after the frames.
+        if !self.auto_focus.is_empty() {
+            self.take_auto_focus();
+        }
         if let Command::Native { name, args } = &command {
             if let Some(Slot {
                 native: Native::Component(host),
@@ -3051,7 +3123,10 @@ impl Mounter {
                 }
             }
             (Command::StatusBar(config), native) if id == nsh_core::ROOT_ID => {
-                crate::system::set_status_bar(config, native.view());
+                if let Some(asked) = &self.asked {
+                    asked.set_status_bar(config, native.view());
+                }
+                self.left.status_bar = false;
             }
             (Command::Dialog(dialog), native) if id == nsh_core::ROOT_ID => {
                 crate::system::show_dialog(
@@ -6160,8 +6235,8 @@ impl Mounter {
             self.orientations_waiting = false;
         }
         self.orientations = None;
-        if let Some(asked) = &self.asked_orientations {
-            asked.set(bits, &root);
+        if let Some(asked) = &self.asked {
+            asked.set_orientations(bits, &root);
         }
     }
 
@@ -7653,6 +7728,11 @@ impl Mounter {
         self.shaders.trim();
     }
 
+    /// The web view kept ready goes, with its processes.
+    pub(crate) fn clear_spare_web(&mut self) {
+        self.spare_web.clear();
+    }
+
     /// The GPU device the shaders asked for opened (`None`: there is none,
     /// which the app hears: `shadersAvailable()`).
     pub(crate) fn shaders_opened(&mut self, renderer: Option<nsh_engine::shader::Renderer>) {
@@ -8295,6 +8375,7 @@ impl Mounter {
     }
 
     pub(crate) fn scrolled(&mut self, id: NodeId, offset: CGPoint, discrete: bool) {
+        self.spare_web.scrolled();
         let start = self.fps.is_some().then(Instant::now);
         self.follow_scroll(id, offset, discrete);
         if let (Some(fps), Some(start)) = (&self.fps, start) {
@@ -8766,7 +8847,7 @@ impl Drop for Mounter {
     fn drop(&mut self) {
         // The app stopped: the host's handles to its scroll views die.
         self.scrolls.clear(&self.scroll_watchers);
-        if let Some(asked) = &self.asked_orientations {
+        if let Some(asked) = &self.asked {
             asked.app_stopped(self.mtm);
         }
         // Its application menu goes, as `setApplicationMenu(null)` does.
@@ -10847,7 +10928,7 @@ mod tests {
         )
         .expect("engine starts");
         let shared = SharedMounter::new(MainThreadBound::new(RefCell::new(None), mtm));
-        crate::system::observe_shaders(&shared);
+        crate::system::observe_mounter(&shared);
         let mut mounter = Mounter::new(
             mtm,
             UIView::new(mtm),

@@ -126,9 +126,57 @@ impl Value {
         Self::checked(invoke(23, 0, 0, 0, 0.0))
     }
     pub(super) fn array(items: impl IntoIterator<Item = Self>) -> Result<Self, PropError> {
-        let ids: Vec<u32> = items.into_iter().map(Self::into_raw).collect();
-        // One call makes the array and releases the items.
-        Self::checked(invoke(21, 0, ids.as_ptr() as u32, ids.len() as u32, 0.0))
+        let mut items = items.into_iter();
+        match items.next() {
+            Some(first) => Self::array_from(first, &mut items),
+            None => Self::checked(invoke(21, 0, 0, 0, 0.0)),
+        }
+    }
+    /// One copy for every kind of iterator, and none of its stack for an empty
+    /// array.
+    #[inline(never)]
+    fn array_from(first: Self, items: &mut dyn Iterator<Item = Self>) -> Result<Self, PropError> {
+        // Up to three items go as the call's arguments. The page releases the
+        // items, here and below.
+        let mut few = [first.into_raw(), 0, 0];
+        let mut len = 1;
+        let fourth = loop {
+            match items.next() {
+                Some(item) if len < few.len() => {
+                    few[len] = item.into_raw();
+                    len += 1;
+                }
+                Some(item) => break item,
+                None => {
+                    let [a, b, c] = few;
+                    return Self::checked(invoke(22, a, b, c, len as f64));
+                }
+            }
+        };
+        // More go some at a time, so that a long array of values made on the
+        // way takes no handle for each of them at once.
+        let mut ids = [0u32; 16];
+        ids[..len].copy_from_slice(&few);
+        let mut array = None;
+        for item in std::iter::once(fourth).chain(items) {
+            if len == ids.len() {
+                Self::push(&mut array, &ids)?;
+                len = 0;
+            }
+            ids[len] = item.into_raw();
+            len += 1;
+        }
+        Self::push(&mut array, &ids[..len])?;
+        Ok(array.unwrap_or(Self(0)))
+    }
+    /// Adds the items `ids` to `array`, or makes it of them.
+    fn push(array: &mut Option<Self>, ids: &[u32]) -> Result<(), PropError> {
+        let to = array.as_ref().map_or(0, |array| array.0);
+        let made = Self::checked(invoke(21, to, ids.as_ptr() as u32, ids.len() as u32, 0.0))?;
+        if array.is_none() {
+            *array = Some(made);
+        }
+        Ok(())
     }
     /// The array `[a, b]`.
     pub(super) fn pair(a: u32, b: u32) -> Result<Self, PropError> {
@@ -260,11 +308,16 @@ impl HostInput for Value {
             return None;
         }
         let n = invoke(2, self.0, 0, 0, 0.0);
-        // Not a number, or one that reads as a failure does.
-        if (n.is_nan() || n == EXCEPTION as f64) && self.kind() != 3 {
-            return None;
+        if n == EXCEPTION as f64 {
+            // This number itself, a real NaN or a failure: ask which.
+            return match invoke(2, self.0, 1, 0, 0.0) {
+                1.0 => Some(n),
+                2.0 => Some(f64::NAN),
+                _ => None,
+            };
         }
-        Some(n)
+        // NaN stands for what is no number.
+        (!n.is_nan()).then_some(n)
     }
     fn as_string(&self) -> Option<String> {
         if self.0 < 4 {
@@ -272,8 +325,7 @@ impl HostInput for Value {
         }
         // One call encodes the string into the buffer, which most names and
         // short values fit; one too small gets the string's length in UTF-16
-        // units back, negated. Most text takes a byte per unit, and none
-        // takes more than three.
+        // units back, negated.
         let mut short = [0u8; 64];
         let written = invoke(4, self.0, short.as_mut_ptr() as u32, 64, 0.0);
         if written.is_nan() || written == EXCEPTION as f64 {
@@ -286,7 +338,14 @@ impl HostInput for Value {
                 .map(str::to_owned);
         }
         let units = -written as usize;
-        let mut bytes: Vec<u8> = Vec::with_capacity(units);
+        // Most text takes a byte per unit, and none takes more than three.
+        // Text whose units would have fit takes more than one.
+        let room = if units > short.len() {
+            units
+        } else {
+            units * 3
+        };
+        let mut bytes: Vec<u8> = Vec::with_capacity(room);
         loop {
             let written = invoke(
                 4,
@@ -300,6 +359,10 @@ impl HostInput for Value {
                 // SAFETY: `host_len` checked that `written` is at most
                 // `bytes.capacity()`; the host wrote those bytes in this call.
                 unsafe { bytes.set_len(written) };
+                // Long text of mostly ASCII does not keep three bytes a unit.
+                if bytes.capacity() - written > 256 {
+                    bytes.shrink_to_fit();
+                }
                 return String::from_utf8(bytes).ok();
             }
             if written.is_nan() || written >= 0.0 || bytes.capacity() >= units * 3 {

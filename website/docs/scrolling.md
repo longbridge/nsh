@@ -530,6 +530,24 @@ scroll().flex_1().refreshing(refreshing).on_refresh(reload).child(content)
 
 On iOS the control is UIRefreshControl; on Android it is Material's swipe-to-refresh indicator, a spinner on a disc that comes down over the content while the content stays in place; in the Mac idiom of Mac Catalyst, NSH shows its own spinner with the same behavior. Lists take the same props. On the desktop and in the browser the pull is a touchscreen's (or a macOS trackpad's, which pulls past the top) gesture, since the mouse scrolls without dragging; offer another way to refresh there, such as a button or a keyboard shortcut.
 
+On iOS and Android the control shows below the view's `contentInset`. A list that scrolls under the status bar or a transparent header takes their height there. Padding of the content moves the rows down but not the control, which stays behind the status bar.
+
+```tsx tabs
+const insets = safeAreaInsets();
+
+<Scroll style={{ flex: 1 }} contentInset={{ top: insets().top }} refreshing={refreshing()} onRefresh={reload}>…</Scroll>
+```
+
+```rust tabs
+// `cx` is the component's `Scope`.
+scroll()
+    .flex_1()
+    .content_inset(move || EdgeInsets { top: cx.insets().top, ..EdgeInsets::default() })
+    .refreshing(refreshing)
+    .on_refresh(reload)
+    .child(content)
+```
+
 ### An indicator of your own
 
 The look of the pull is the app's to choose. `refreshIndicator={{ height }}` says the app draws its own indicator, `height` points tall: the platform's spinner is hidden, a pull refreshes once it reaches `height`, and refreshing keeps `height` above the content for the indicator. `pullValue` feeds an animated value with how far the content is pulled past the top: 0 at rest, growing with the pull, and `height` while it refreshes. Draw the indicator over the top of the scroll view and interpolate its styles from the value: they follow the finger on the UI thread, with no JS per frame.

@@ -256,6 +256,52 @@ test("signed wasm i32 handles and high-bit u32 IDs normalize to unsigned across 
   assert.equal(values.retained, 0);
 });
 
+test("an array takes over every handle Rust hands over, also when one of them is gone and when memory grew", () => {
+  const memory = new WebAssembly.Memory({ initial: 1 });
+  const values = new Values();
+  const { value } = values.imports(() => memory);
+  const at = 64;
+  const give = ids => new Uint32Array(memory.buffer).set(ids, at / 4);
+  const array = value(21, 0, 0, 0, 0);
+  assert.deepEqual(values.get(array), []);
+  give(["a", "b"].map(v => values.put(v)));
+  assert.equal(value(21, array | 0, at, 2, 0), 0);
+  memory.grow(1);
+  give([values.put("c"), 3, 0]);
+  assert.equal(value(21, array | 0, at, 3, 0), 0);
+  assert.deepEqual(values.get(array), ["a", "b", "c", true, undefined]);
+  assert.equal(values.retained, 1);
+
+  // One of them was never made.
+  give([values.put("x"), EXCEPTION, values.put("y")]);
+  assert.equal(value(21, 0, at, 3, 0), EXCEPTION);
+  assert.equal(value(22, values.put("x") | 0, EXCEPTION | 0, values.put("y") | 0, 3), EXCEPTION);
+  assert.throws(() => values.ok(EXCEPTION), ReferenceError);
+  assert.equal(values.retained, 1);
+
+  for (const items of [["x"], ["x", "y"], ["x", "y", "z"]]) {
+    const [a, b = 0, c = 0] = items.map(v => values.put(v));
+    const made = value(22, a, b, c, items.length);
+    assert.deepEqual(values.get(made), items);
+    values.release(made);
+  }
+  values.release(array);
+  assert.equal(values.retained, 0);
+});
+
+test("text with more units than the buffer has bytes is not encoded to find that out", () => {
+  const memory = new WebAssembly.Memory({ initial: 1 });
+  const values = new Values();
+  const { value } = values.imports(() => memory);
+  const long = values.put("a".repeat(65)), wide = values.put("中".repeat(22));
+  assert.equal(value(4, long, 0, 64, 0), -65);
+  assert.ok(new Uint8Array(memory.buffer, 0, 64).every(b => b === 0));
+  // Its units fit and its 66 bytes do not.
+  assert.equal(value(4, wide, 0, 64, 0), -22);
+  assert.equal(value(4, wide, 0, 66, 0), 66);
+  assert.equal(value(4, values.put(""), 0, 0, 0), 0);
+});
+
 test("JSON FFI ops 53 and 54 round-trip values, enforce limits, and evaluate getters once", () => {
   const memory = new WebAssembly.Memory({ initial: 4 });
   const values = new Values();
