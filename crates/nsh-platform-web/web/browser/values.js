@@ -345,6 +345,28 @@ export class Values {
     const decoder = new TextDecoder();
     const bytes = (ptr, length) => new Uint8Array(memory().buffer, ptr >>> 0, length >>> 0);
     const text = (ptr, length) => decoder.decode(bytes(ptr, length));
+    // The name of a prop's field (op 9 with `number`), mostly a literal of the
+    // program: the one last read at an address serves again while the bytes
+    // there still spell it, without a view and a decode for each field of each
+    // view's props.
+    const names = new Map();
+    let heap = new Uint8Array(0);
+    const fieldName = (ptr, length) => {
+      const known = names.get(ptr);
+      if (known !== undefined && known.length === length) {
+        const { buffer } = memory();
+        if (heap.buffer !== buffer) heap = new Uint8Array(buffer);
+        let i = 0;
+        while (i < length && heap[ptr + i] === known.charCodeAt(i)) i++;
+        if (i === length) return known;
+      }
+      const name = text(ptr, length);
+      if (length <= 32 && name.length === length) {
+        if (names.size === 1024) names.clear();
+        names.set(ptr, name);
+      }
+      return name;
+    };
     // Wasm's memory as u32s, viewed again only once it grew: for a short read
     // the view would cost more than the read.
     let words = new Uint32Array(0);
@@ -502,7 +524,7 @@ export class Values {
           case 6: bytes(b, c).set(this.get(a)); return 0;
           case 7: return Array.isArray(this.get(a)) ? this.get(a).length : NaN;
           case 8: return this.put(this.get(a)[b]);
-          case 9: return this.put(this.get(a)?.[text(b, c)]);
+          case 9: return this.put(this.get(a)?.[number ? fieldName(b, c) : text(b, c)]);
           case 10: return this.put(Object.keys(this.get(a)));
           case 11: { try { return Date.prototype.getTime.call(this.get(a)); } catch { return NaN; } }
           case 12: return this.put(JSON.stringify(this.get(a)));

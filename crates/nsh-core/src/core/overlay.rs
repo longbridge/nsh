@@ -4100,7 +4100,8 @@ impl<M: TextEngine> Core<M> {
     /// laid out and kept while the overlay keeps its size `size` and the
     /// view its frame in its parent, so its content scrolling moves
     /// nothing (a new width once the trigger's is known, a row inserted
-    /// before it, the view growing or shrinking, take it again).
+    /// before it, the view growing or shrinking, take it again). It is kept
+    /// so while the view is gone as well.
     fn covering(
         &mut self,
         key: Key,
@@ -4108,8 +4109,16 @@ impl<M: TextEngine> Core<M> {
         size: Size<Points>,
     ) -> Option<Bounds<Points>> {
         let cover = config.cover?;
-        let inner = self.key(cover).ok()?;
-        let (shown, _) = self.shown(inner)?;
+        let view = self
+            .key(cover)
+            .ok()
+            .and_then(|inner| Some((inner, self.shown(inner)?.0)));
+        let Some((inner, shown)) = view else {
+            // Gone from the tree, as when its row scrolled so far that the
+            // list took its cell.
+            let (at, kept, _) = self.overlay(key)?.covered?;
+            return (kept == size).then_some(at);
+        };
         // Its frame in its parent: a scroll moves the parent's content,
         // not this; a row inserted before it does. Its size too: placed
         // while the overlay's own frame is out, the view still has its
