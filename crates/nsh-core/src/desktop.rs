@@ -1086,13 +1086,14 @@ impl MenuItem {
     /// The action of `items` (or their submenus) that `shortcut` chooses:
     /// enabled, with an id or a role that is not a text field's own.
     pub fn find_shortcut<'a>(items: &'a [MenuItem], shortcut: &Shortcut) -> Option<&'a MenuAction> {
-        MenuItem::find_shortcut_among(items, true, shortcut, &|_, enabled| enabled)
+        MenuItem::find_shortcut_among(items, true, shortcut, &|_, chosen| chosen)
             .map(|(action, _)| action)
     }
 
-    /// The first item with `shortcut` that `takes` accepts, and whether it is
-    /// enabled, which `takes` is told too: an item is not while a menu it is
-    /// in, or the whole of `items` (`enabled`), is not.
+    /// The first item with `shortcut` that `takes` accepts, and whether the
+    /// shortcut chooses it, which `takes` is told too: it does unless the item,
+    /// a menu it is in or the whole of `items` (`enabled`) is disabled, or its
+    /// role is a text field's own.
     pub(crate) fn find_shortcut_among<'a>(
         items: &'a [MenuItem],
         enabled: bool,
@@ -1101,11 +1102,10 @@ impl MenuItem {
     ) -> Option<(&'a MenuAction, bool)> {
         items.iter().find_map(|item| match item {
             MenuItem::Action(action) => {
-                let enabled = enabled && action.enabled;
-                (action.shortcut.as_ref() == Some(shortcut)
-                    && !action.role.is_some_and(MenuRole::edits_text)
-                    && takes(action, enabled))
-                .then_some((action, enabled))
+                let chosen =
+                    enabled && action.enabled && !action.role.is_some_and(MenuRole::edits_text);
+                (action.shortcut.as_ref() == Some(shortcut) && takes(action, chosen))
+                    .then_some((action, chosen))
             }
             MenuItem::Submenu {
                 enabled: own,

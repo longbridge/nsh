@@ -7559,13 +7559,18 @@ fn PassesOnToMenu(props: PassesOnAroundProps) -> impl IntoElement {
             .on_select(move || chosen.set("Role".into()))
     };
     // Each only for its own key: macOS adds no Window menu to one with the
-    // first role and no app menu to one with the second.
+    // first role, no app menu to one with the second and no Edit menu to one
+    // with the third.
     if props.key.ends_with("+j") {
         items.push(role(MenuRole::Close, "mod+j"));
     }
     if props.key.ends_with("+o") {
         items.push(role(MenuRole::HideOthers, "mod+o"));
         items.push(item("Open", "mod+o"));
+    }
+    if props.key.ends_with("+u") {
+        items.push(role(MenuRole::Undo, "mod+u"));
+        items.push(item("Upload", "mod+u"));
     }
     set_application_menu(vec![MenuItem::submenu("File", items)]);
     view()
@@ -7638,6 +7643,10 @@ fn a_passed_on_key_no_binding_takes_chooses_from_the_application_menu() {
         (Os::MacOs, "mod+s", true, "", None),
         (Os::Ios, "mod+s", true, "", None),
         (Os::Windows, "mod+s", true, "Send", None),
+        // Or a text field's own. An iPad's menu shows no such item.
+        (Os::MacOs, "mod+u", true, "", None),
+        (Os::Ios, "mod+u", true, "Upload", None),
+        (Os::Windows, "mod+u", true, "Upload", None),
         // The item leaves its key to a text field.
         (Os::MacOs, "mod+e", true, "", None),
         (Os::MacOs, "mod+e", false, "Find", None),

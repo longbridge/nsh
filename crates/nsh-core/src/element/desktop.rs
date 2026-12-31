@@ -1211,7 +1211,7 @@ pub(crate) fn application_menu_shortcut(
     let pressed = desktop::Shortcut::pressed(keystroke);
     let (os, terminal) = (super::os(), super::idiom() == Idiom::Terminal);
     // AppKit and UIKit leave a shortcut to the first item that has it, also
-    // while that one is disabled.
+    // while that one is disabled or edits text.
     let first_keeps = !terminal && matches!(os, Os::MacOs | Os::Ios);
     // Each platform leaves out the items of the roles it has no use for.
     let shown = |item: &desktop::MenuAction| match item.role {
@@ -1221,11 +1221,11 @@ pub(crate) fn application_menu_shortcut(
         _ => true,
     };
     let find = |items: &[_]| {
-        let (item, enabled) =
-            desktop::MenuItem::find_shortcut_among(items, true, &pressed, &|item, enabled| {
-                (enabled || first_keeps) && shown(item)
+        let (item, chosen) =
+            desktop::MenuItem::find_shortcut_among(items, true, &pressed, &|item, chosen| {
+                (chosen || first_keeps) && shown(item)
             })?;
-        enabled.then(|| item.clone())
+        chosen.then(|| item.clone())
     };
     super::menus::app_menu(&super::view_menus()).with_untracked(|menu| match os {
         // A terminal and iPadOS add nothing to the app's menu.
