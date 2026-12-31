@@ -162,6 +162,8 @@ crc32c = "0.6"
 httpdate = "1"
 crc32fast = "1"
 flate2 = "1"
+# The native libraries of an APK, smaller than zlib makes them (`nsh-cli`).
+libdeflater = "1.27"
 # Test payloads for the zlib module, at the versions LLRT's compression uses.
 brotli = { version = "9", default-features = false, features = ["std"] }
 zstd = { version = "0.14", default-features = false }
@@ -750,6 +752,10 @@ opt-level = 3
 [profile.dev.package.png]
 opt-level = 3
 [profile.dev.package.fdeflate]
+opt-level = 3
+# An APK's native libraries, tens of megabytes each: C, built with the
+# package's opt-level.
+[profile.dev.package.libdeflate-sys]
 opt-level = 3
 
 # nshs compiles an app when it starts (`nsh-nshs`): unoptimized, the compiler
