@@ -241,6 +241,10 @@ add` installs nshm), with each name's version kept and new names dated after tha
 check` read the record of the version an app locks to hold a package's `requires` and the app's `nsh.json` to the
 versions that offer what it uses (docs/dev/signed-packages.md).
 
+The Linux workflow checks the official `nsh-extra` crate with all its features. When its declarations
+change, run `cargo run -p nsh-cli -- compat record crates/nsh-extra` and commit the updated `nsh-api/`
+with the change. Run `cargo run -p nsh-cli -- compat check crates/nsh-extra` to check what will ship.
+
 ## What the checks do not see
 
 They hold the names, the declarations, the Tailwind classes and what the scripts check. They cannot prove that a
