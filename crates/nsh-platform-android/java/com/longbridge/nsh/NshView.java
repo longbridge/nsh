@@ -117,6 +117,7 @@ public class NshView extends FrameLayout {
 
     @Override
     public boolean dispatchTouchEvent(android.view.MotionEvent e) {
+        mounter.landPops(this, e);
         if (mounter.contextClick(this, e)) return true;
         android.view.MotionEvent t = mounter.keyboardTap(e);
         boolean tracking = touches.onTouch(t);
