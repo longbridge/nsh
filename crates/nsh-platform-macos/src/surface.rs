@@ -533,6 +533,10 @@ pub(crate) struct Surface {
     /// The inputs mounted, and those deleted that still animate out: what
     /// [`crate::text_input::sync`] places.
     pub(crate) inputs: RefCell<Vec<NshView>>,
+    /// Inputs in no window, such as those in the overlays of a hidden page.
+    /// A sync has seen them and has nothing to do for them until
+    /// [`Surface::recall_inputs`].
+    pub(crate) inputs_aside: RefCell<Vec<NshView>>,
     /// Animated values were written to an input or a view that holds one
     /// since the last tick, by an animation or from a gesture's event (pan,
     /// pinch): they can put a transform above the input.
@@ -699,6 +703,7 @@ impl Surface {
             revisited: Cell::new(0),
             inputs_lifted: Cell::new(true),
             inputs: RefCell::default(),
+            inputs_aside: RefCell::default(),
             values_written: Cell::new(false),
             calls_leaving_inputs: Cell::new(0),
             #[cfg(test)]
@@ -882,6 +887,15 @@ impl Surface {
         }
     }
 
+    /// An input entered a window, got into another parent or was deleted: the
+    /// next [`crate::text_input::sync`] looks at those set aside again.
+    pub(crate) fn recall_inputs(&self) {
+        let mut aside = self.inputs_aside.borrow_mut();
+        if !aside.is_empty() {
+            self.inputs.borrow_mut().append(&mut aside);
+        }
+    }
+
     /// Stops the app and removes its views.
     pub(crate) fn stop(&self) {
         // The confirmation and policy belong to the engine being replaced,
@@ -895,6 +909,7 @@ impl Surface {
         self.outbox.borrow_mut().take();
         self.mounter.borrow_mut().clear();
         drop(std::mem::take(&mut *self.inputs.borrow_mut()));
+        drop(std::mem::take(&mut *self.inputs_aside.borrow_mut()));
         self.native.clear();
         crate::system::clear(self);
         self.media_session.clear();
@@ -2881,16 +2896,38 @@ mod tests {
         });
         surface.apply(&MountBatch { items });
         let mounted = || {
-            let mut ids: Vec<_> = surface.inputs.borrow().iter().map(NshView::id).collect();
+            let (inputs, aside) = (surface.inputs.borrow(), surface.inputs_aside.borrow());
+            let mut ids: Vec<_> = inputs.iter().chain(&*aside).map(NshView::id).collect();
             ids.sort_unstable();
             ids
         };
         crate::text_input::sync(&surface);
         assert_eq!(mounted(), [10, 11, 12, 13, 14]);
+        // In no window, none is asked again until something happens to one.
+        assert!(surface.inputs.borrow().is_empty());
         let items = [13, 10].map(|id| MountItem::Delete { id }).to_vec();
         surface.apply(&MountBatch { items });
         crate::text_input::sync(&surface);
         assert_eq!(mounted(), [11, 12, 14]);
+        let input = |id| {
+            let view = surface.mounter.borrow().views[&id].clone();
+            let input = view.state().input.clone();
+            input.expect("an input")
+        };
+        assert!(crate::text_input::pad_hidden(&input(11)));
+        assert!(!crate::text_input::pad_hidden(&input(14)));
+        surface.apply(&MountBatch {
+            items: vec![MountItem::Insert {
+                parent: nsh_core::ROOT_ID,
+                child: 14,
+                before: None,
+            }],
+        });
+        crate::text_input::sync(&surface);
+        assert!(crate::text_input::pad_hidden(&input(14)));
+        assert!(surface.inputs.borrow().is_empty());
+        crate::text_input::entered(&input(11));
+        assert_eq!(surface.inputs.borrow().len(), 3);
         surface.stop();
         assert!(mounted().is_empty());
     }

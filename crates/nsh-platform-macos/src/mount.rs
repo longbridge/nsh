@@ -992,6 +992,9 @@ impl Mounter {
                     child.unparent();
                 }
                 child.insert_before(parent, before);
+                if child.state().input_count != 0 {
+                    surface.recall_inputs();
+                }
                 // Placed where it was in its last parent, it did not move
                 // for `place`.
                 if child.has_waiting() {

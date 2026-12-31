@@ -2572,6 +2572,11 @@ define_class!(
             if self.window().is_none() && !self.ivars().has_surface() {
                 return;
             }
+            if let Ok(s) = self.ivars().state.try_borrow()
+                && let Some(input) = &s.input
+            {
+                crate::text_input::entered(input);
+            }
             NshView(self.retain()).set_layer_geometry();
             NshView(self.retain()).rescale();
             // Leaves (#2066) are in no window for AppKit to tell.

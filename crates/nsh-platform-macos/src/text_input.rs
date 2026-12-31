@@ -5355,6 +5355,9 @@ pub(crate) fn deleted(view: &NshView) {
         return;
     };
     input.deleted.set(true);
+    if let Some(surface) = input.cx.surface.upgrade() {
+        surface.recall_inputs();
+    }
     let editor = input.editor.borrow().clone();
     input.clear_undo(&editor);
 }
@@ -5948,14 +5951,20 @@ pub(crate) fn sync(surface: &Rc<Surface>) {
                 surface.inputs.borrow_mut().swap_remove(at);
                 continue;
             }
+            let raised = input.lift.borrow().is_some();
+            if raised {
+                at += 1;
+            } else {
+                // Before hiding its pad, which may recall it.
+                let view = surface.inputs.borrow_mut().swap_remove(at);
+                surface.inputs_aside.borrow_mut().push(view);
+            }
             // One out of the tree keeps its pad as it is, ready for the
             // window it goes into ([`left`]).
-            let raised = input.lift.borrow().is_some();
             if (raised || !input.pad.isHidden()) && mounted(&view) {
                 set_hidden(&input, true);
                 lifted |= raised;
             }
-            at += 1;
             continue;
         }
         let bounds = bounds_of(view.state().frame);
@@ -6063,6 +6072,18 @@ fn set_hidden(input: &InputState, hidden: bool) {
     if input.pad.isHidden() != hidden {
         input.pad.setHidden(hidden);
         input.cx.shows_anew();
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn pad_hidden(input: &InputState) -> bool {
+    input.pad.isHidden()
+}
+
+/// The input's view came into a window: [`sync`] places it again.
+pub(crate) fn entered(input: &InputState) {
+    if let Some(surface) = input.cx.surface.upgrade() {
+        surface.recall_inputs();
     }
 }
 
