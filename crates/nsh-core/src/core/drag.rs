@@ -40,8 +40,9 @@
 //! The destination's `onDragOver` and `onDrop` give the pointer in it
 //! ([`DragEvent::position`]): logical points from the top left corner of
 //! its border box as laid out, scrolling counted, its transforms not. In a
-//! zoomed scroll view it takes a drag over the box it shows as
-//! ([`Core::shown`]), and hears of the pointer in its own points still.
+//! zoomed scroll view it still hears of the pointer in its own points.
+//! The hit box and the edges that scroll follow translations and sticky
+//! pinning as the clips do ([`Core::drag_bounds`]).
 //!
 //! The drag ends on release (a drop when a destination is under the
 //! pointer: its `onDrop`), on Escape (a
@@ -163,8 +164,8 @@ struct MadePreview {
 /// A drop destination, from the last layout.
 struct Destination {
     key: Key,
-    /// The box it shows as in its root view, whose coordinates the pointer
-    /// is in, and the scale the zooms around it show it at.
+    /// The layout box in its root view, zoomed but before translations,
+    /// for the pointer position the destination hears.
     shown: Bounds<Points>,
     scale: f32,
     /// The size it is laid out at.
@@ -550,8 +551,8 @@ impl<M: TextEngine> Core<M> {
         if !node.events.contains(EventKind::Drop) {
             return None;
         }
-        let (shown, scale) = self.shown(key)?;
-        (wanted(&shown) && self.root_view_of(key) == root).then_some(Destination {
+        let (shown, hit, scale) = self.drag_bounds(key)?;
+        (wanted(&hit) && self.root_view_of(key) == root).then_some(Destination {
             key,
             shown,
             scale,
@@ -716,7 +717,7 @@ impl<M: TextEngine> Core<M> {
             if !valid(&n.frame) || n.list.as_ref().is_some_and(|l| l.inverted) {
                 continue;
             }
-            let Some((shown, scale)) = self.shown(key) else {
+            let Some((_, shown, scale)) = self.drag_bounds(key) else {
                 continue;
             };
             if !(inside(at.x, shown.origin.x, shown.size.width)

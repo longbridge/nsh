@@ -925,7 +925,9 @@ fn a_view_moved_from_its_place_clips_where_it_is_drawn() {
             Tag::View,
             &[("overflow", Str("hidden")), ("transform", Str(by))],
         );
-        assert_eq!(over(&mut c, 2, 220.0, 160.0).map(|o| o.0), Some(6), "{by}");
+        // The destination moves with the clip: it starts at 190, not 150.
+        assert_eq!(over(&mut c, 2, 160.0, 160.0), None, "{by}");
+        assert_eq!(over(&mut c, 2, 220.0, 160.0), Some((6, 70.0, 10.0)), "{by}");
         assert_eq!(over(&mut c, 2, 245.0, 160.0), None, "{by}");
     }
     // A scale is not worked out: it cuts nothing off.
@@ -955,13 +957,37 @@ fn a_view_moved_from_its_place_clips_where_it_is_drawn() {
     add(&mut c, 8, Tag::Scroll, 6, &[("height", Number(200.0))]);
     add(&mut c, 10, Tag::View, 8, &[("height", Number(1500.0))]);
     add(&mut c, 12, Tag::View, ROOT_ID, &[("height", Number(20.0))]);
+    // Unlike 10, this small target is entirely off screen without pinning.
+    add(&mut c, 14, Tag::View, 10, &[("height", Number(30.0))]);
     apply(&mut c, listen(10, &DESTINATION));
+    apply(&mut c, listen(14, &DESTINATION));
     hold(&mut c, 12, (15.0, 410.0));
     for offset in [0.0, 500.0] {
         c.set_scroll_offset(2, point(px(0.0), px(offset)), u32::MAX);
+        assert_eq!(over(&mut c, 12, 15.0, 15.0).map(|o| o.0), Some(14));
         assert_eq!(over(&mut c, 12, 15.0, 100.0).map(|o| o.0), Some(10));
         assert_eq!(over(&mut c, 12, 15.0, 250.0), None, "{offset}");
     }
+}
+
+#[test]
+fn a_drag_reaches_a_destination_translated_past_its_layout_box() {
+    use StyleValue::Str;
+    let mut c = clipping(
+        Tag::View,
+        &[
+            ("overflow", Str("hidden")),
+            ("transform", Str("translateX(-40px)")),
+        ],
+    );
+    // Shown from 110 to 160, laid out from 150. The event still reports
+    // the pointer from the layout origin, both on the way in and on release.
+    assert_eq!(over(&mut c, 2, 120.0, 160.0), Some((6, -30.0, 10.0)));
+    assert_eq!(data(&c, 6), ["drag-over"]);
+    let drop = hears(&mut c, TouchPhase::End, 120.0, 160.0);
+    assert_eq!(drop.len(), 1);
+    assert_eq!((drop[0].0, drop[0].1), (6, EventKind::Drop));
+    assert_eq!(drop[0].2.position, point(px(-30.0), px(10.0)));
 }
 
 #[test]
@@ -1303,6 +1329,39 @@ fn zooming_under_a_held_drag_brings_a_destination_to_it_and_away() {
     // Released where it showed at 2.
     let heard = hears(&mut c, TouchPhase::End, 80.0, 90.0);
     assert!(heard.is_empty(), "{heard:?}");
+}
+
+#[test]
+fn a_destination_translated_under_zoom_moves_away_before_release() {
+    let mut c = zoomed(2.0);
+    let frame = at(20.0, 10.0, 40.0, 20.0);
+    let mut moved = frame.to_vec();
+    moved.push(("transform", StyleValue::Str("translateX(100%)")));
+    apply(&mut c, vec![style_op(6, &moved)]);
+    c.commit();
+    // From 40..120 to 120..200 on screen, still 40 points wide in events.
+    assert_eq!(over(&mut c, 2, 80.0, 80.0), None);
+    assert_eq!(over(&mut c, 2, 160.0, 80.0), Some((6, 60.0, 10.0)));
+    apply(&mut c, vec![style_op(6, &frame)]);
+    c.commit();
+    let heard = hears(&mut c, TouchPhase::End, 160.0, 80.0);
+    assert!(!heard.iter().any(|(_, kind, _)| *kind == EventKind::Drop));
+}
+
+#[test]
+fn a_translated_scroll_view_steps_at_its_drawn_edge() {
+    use StyleValue::{Number, Str};
+    let mut c = zoomed(2.0);
+    let mut style = at(20.0, 10.0, 60.0, 80.0).to_vec();
+    style.push(("transform", Str("translateY(50%)")));
+    add(&mut c, 8, Tag::Scroll, 4, &style);
+    add(&mut c, 10, Tag::View, 8, &[("height", Number(1000.0))]);
+    c.commit();
+    // Before translation the bottom was at 40 + 90 * 2, now 40 + 130 * 2.
+    hears(&mut c, TouchPhase::Move, 100.0, 212.0);
+    assert_eq!(c.auto_scroll(), None);
+    hears(&mut c, TouchPhase::Move, 100.0, 292.0);
+    assert_eq!(c.auto_scroll().map(|(id, _)| id), Some(8));
 }
 
 #[test]
