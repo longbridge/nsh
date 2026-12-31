@@ -447,6 +447,17 @@ pub(crate) fn escape_overlay(window: &objc2_ui_kit::UIWindow) -> bool {
     true
 }
 
+/// Closes the dialog in front as the escape gesture does, as no swipe closes
+/// one; false when a sheet is in front, or no modal.
+#[cfg(feature = "dev")]
+pub(crate) fn escape_dialog(window: &objc2_ui_kit::UIWindow) -> bool {
+    let Some(modal) = front_modal(window).filter(|modal| !modal.ivars().is_sheet.get()) else {
+        return false;
+    };
+    modal.cancel();
+    true
+}
+
 /// Detent heights reported by UIKit's live
 /// `UISheetPresentationControllerDetentResolutionContext`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -4422,8 +4433,12 @@ pub(crate) fn back_button(root: &UIView) -> Option<Retained<UIView>> {
     }
     let mut found = Vec::new();
     bars(root, &mut found);
-    // The front one: the last drawn.
-    found.iter().rev().find_map(|bar| back(bar))
+    // The front one: the last drawn. At a stack's first page its bar goes on
+    // showing the button of the page it left for a while.
+    found.iter().rev().find_map(|bar| {
+        bar.downcast_ref::<UINavigationBar>()?.backItem()?;
+        back(bar)
+    })
 }
 
 /// What names a bar button to a test: its identifier (the item's `key`) or
