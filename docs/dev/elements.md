@@ -98,7 +98,8 @@ download id. Backends hold native objects and streams; the common coordinator
 decides app-facing `DownloadPending` and `Download` events, destinations, publication and terminal outcomes.
 
 `source` records where the bytes come from: `Transfer` is a held browser response, `Request` a request NSH owns,
-`None` metadata after the engine released the response, and `Page` the reserved page-data source. Optional
+`None` metadata after the engine released the response, and `Page` bytes only the page has, which NSH reads from
+it. Optional
 `method`, `mime_type` and expected `bytes` are observations, not guesses. In particular, a URL-to-method cache
 cannot correlate concurrent requests or redirected POSTs to Android's `DownloadListener`.
 NSH does not silently re-request a released response.
@@ -143,9 +144,19 @@ one GET of that URL itself on a thread of its own, with the page's cookies (`Coo
 `Accept-Encoding: identity`, so the file is the bytes as served. It follows redirects only to what the web view may
 show. The listener does not say how the page asked, so the offer has no `method` and a form's POST download is
 fetched with a GET. The offer declares no `bytes`: the listener's length is the WebView's response's, maybe
-compressed, and the core holds a file to a declared size. A `data:` URL is decoded there, and a `blob:` URL, whose
-bytes only the page holds, is offered as `None`. Neither names a file, and the link's `download` attribute does not
-reach the listener: the name is the response's `Content-Disposition` one, else `download` with the type's extension.
+compressed, and the core holds a file to a declared size. A `data:` URL is decoded there. It names no file, and the
+link's `download` attribute does not reach the listener: the name is the response's `Content-Disposition` one, else
+`download` with the type's extension.
+
+Only the page holds the bytes of a `blob:` URL. Once the app listens to downloads, a script that runs before the
+page's own (`WebPageFiles.SCRIPT`, through `WebStartScript`) keeps the `Blob` behind each URL the page makes, and the
+clicked link's `download`. As the page revokes a URL its `Blob` goes, 10 seconds later if a link with it was clicked.
+The offer is `Page`, with that name and the blob's size, and the transfer thread reads the blob in parts of 512 KiB
+through `evaluateJavascript`, so the page gets no bridge to the app. It reads the object, not the URL: a page's `Content-Security-Policy` can refuse to fetch
+`blob:`, and pages revoke the URL right after the click. A download the page leaves before its end fails. A blob made
+in a frame or a worker, or before the app listened, and every blob of a WebView without start scripts (before Android
+9, or an old WebView package) is offered as `None`.
+
 `StartDownload` is answered once the staging file exists; a running download's `CancelDownload` once its writer
 stopped. A transfer still reports its stop after its web view went (the cancel's answer, else `DownloadEnd` failed
 with `ERR_NSH_DOWNLOAD_TEARDOWN`), so the staging is cleaned. Commands reach `WebBox.downloadRequest` as Mounter's

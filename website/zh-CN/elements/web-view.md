@@ -88,11 +88,11 @@ web view 接受 [view](./view.md) 的属性（它没有子元素），另外还�
 
 `WebView.available()`（Rust 为 `web_view_available()`）得到网页视图在当前环境下能否显示页面：平台没有网页引擎，或应用的能力未授予 `webview` 时为 `false`（见[没有网页引擎时](../docs/web-view-and-video.md#没有网页引擎时)）。
 
-iOS、macOS、Linux 和 Windows 支持原生下载决策及应用数据目录中的下载文件。
+iOS、Android、macOS、Linux 和 Windows 支持原生下载决策及应用数据目录中的下载文件。
 
 `WebViewDownload` 为 `{ state, id, url, filename, path, bytes?, message?, source, code?, reason? }`。`state` 为 `"started"`、`"finished"`、`"failed"` 或 `"cancelled"`。`"finished"` 表示文件已经发布到 `path`，`bytes` 是文件大小。失败包含诊断信息 `message`，以及可用时的稳定错误码 `code`。取消的 `reason` 为 `"app"`、`"timeout"`、`"teardown"` 或 `"noListener"`。
 
-`source` 描述数据来源：`"transfer"` 表示浏览器持有的原始下载，`"request"` 表示 NSH 持有的请求，`"none"` 表示浏览器报告下载时已经释放响应；`"page"` 保留给页面提供的数据。来源说明该次传输的数据归属，各引擎产生的来源类型由其实际能力决定。
+`source` 描述数据来源：`"transfer"` 表示浏览器持有的原始下载，`"request"` 表示 NSH 持有的请求，`"page"` 表示只有页面才有的文件，由 NSH 从页面读取（Android 上的 `blob:` URL），`"none"` 表示浏览器报告下载时已经释放响应。在 Android 上，由 frame 或 worker 创建、或在开始监听下载之前创建的 `blob:` URL 为 `"none"`，Android 9 之前或 WebView 版本过旧时全部为 `"none"`；文件读完之前页面跳转会使下载失败。来源说明该次传输的数据归属，各引擎产生的来源类型由其实际能力决定。
 移除全部下载监听器会以 `reason: "noListener"` 取消进行中的下载，WebView 本身保持挂载。
 
 设置 `onDownload` 后，NSH 持有数据的下载保存在应用数据目录的 `downloads/<id>/<filename>`，即 `path` 所指的位置，应用用 `fs/promises` 读取。应用负责存储预算和已完成文件的清理。移除 web view 会停止其活动下载，停写后清理专属临时输出；已发布的文件属于应用。文件名会处理路径分隔符、控制字符、双向格式字符、长度以及目标平台的保留名称。下载结果通过 `onDownload` 报告，导航错误通过 `onError` 报告。

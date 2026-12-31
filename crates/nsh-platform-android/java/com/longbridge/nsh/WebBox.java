@@ -173,6 +173,13 @@ final class WebBox extends WidgetBox {
             public boolean allows(String url) {
                 return mounter.allowsWebview(url, allowOrigin, allowNavigation);
             }
+
+            @Override
+            public boolean evaluate(String script, ValueCallback<String> answer) {
+                if (disposed || processGone) return false;
+                WebBox.this.web.evaluateJavascript(script, answer);
+                return true;
+            }
         });
         attach(web);
     }
@@ -207,6 +214,7 @@ final class WebBox extends WidgetBox {
         web.setWebViewClient(new Client());
         web.setWebChromeClient(new Chrome());
         web.setDownloadListener(downloads);
+        downloads.attach();
         web.setOnTouchListener((v, e) -> {
             int action = e.getActionMasked();
             if (action == MotionEvent.ACTION_DOWN) {
@@ -410,6 +418,7 @@ final class WebBox extends WidgetBox {
      * could read this one, which is of no use to it: no other page has that bridge.
      */
     void listen() {
+        if (source != null) downloads.listen(web, true);
         if (disposed || processGone || openBridge == null || openBridge.token != null
                 || !mounter.wants(id, Native.MESSAGE) || !guard()) return;
         web.removeJavascriptInterface("nsh");
@@ -645,6 +654,7 @@ final class WebBox extends WidgetBox {
             if (disposed || processGone || view != web) return true;
             processGone = true;
             endFullScreen();
+            downloads.pageGone();
             cancelEvaluations("ERR_NSH_WEBVIEW_ABORTED", "The web content process terminated");
             // A WebView with a lost renderer cannot be reused: drop it and
             // make a new one when the app asks for a page again.
@@ -921,6 +931,7 @@ final class WebBox extends WidgetBox {
         }
         if (this.source == null && zoomable) zoom(web.getSettings());
         if (this.source == null) addBridge();
+        downloads.listen(web, this.source != null && !revived);
         // Before the source loads: a new origin applies to the next navigation.
         if (!Objects.equals(allowOrigin, this.allowOrigin) || !Objects.equals(allowNavigation, this.allowNavigation)) {
             granted = null;
@@ -1053,6 +1064,7 @@ final class WebBox extends WidgetBox {
         startScript = null;
         addBridge();
         setStartScript();
+        downloads.listen(fresh, false);
         fresh.setVerticalScrollBarEnabled(scrollable);
         fresh.setHorizontalScrollBarEnabled(scrollable);
         return true;
