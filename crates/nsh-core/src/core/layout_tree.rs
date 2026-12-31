@@ -2077,6 +2077,7 @@ where
         // column is as wide as the item is before flexing
         // (`View::ratio_cross_size`).
         let follows = vertical
+            && view.tree.ratios
             && inputs.run_mode == RunMode::PerformLayout
             && view
                 .child_ids(node)
@@ -2661,10 +2662,11 @@ fn ratio_flexbox<C, M>(view: &mut View<'_, C, M>, node: NodeId, inputs: LayoutIn
 where
     M: FnMut(LayoutInput, NodeId, Option<&mut C>, &Style, Aligned) -> LayoutOutput,
 {
+    let style = view.node(node).style.clone();
     let mut ratios = Ratios {
         view,
         flexed: Flexed {
-            node,
+            style,
             inputs,
             last: Cell::new((std::ptr::null(), ItemRatio::default())),
         },
@@ -3200,9 +3202,11 @@ where
         }
         let mut under = 0;
         for child in self.child_ids(node) {
-            // A leaf, as most items are, has none in it.
-            if !self.node(child).children.is_empty()
-                && !fixed(&self.node(child).style, &self.node(node).style)
+            // A leaf, as most items are, has none in it: only its own gap,
+            // of a row that is empty, counts.
+            let c = self.node(child);
+            if (!c.children.is_empty() || is_percent(c.style.gap.width.into_raw()))
+                && !fixed(&c.style, &self.node(node).style)
             {
                 let inner = self.widths_in(child);
                 under = under.max(inner.under() + u8::from(inner.own()));
@@ -3983,7 +3987,7 @@ struct Ratios<'v, 't, C, M> {
 
 /// The flex container [`Ratios`] is for.
 struct Flexed {
-    node: NodeId,
+    style: Rc<Style>,
     /// What it is laid out with.
     inputs: LayoutInput,
     /// The last style of an item with an `aspectRatio` that was read, and what
@@ -4003,18 +4007,17 @@ struct ItemRatio {
 }
 
 impl Flexed {
-    /// `style` is the container's.
-    fn ratio(&self, item: &Style, style: &Style) -> ItemRatio {
+    fn ratio(&self, item: &Style) -> ItemRatio {
         let (last, ratio) = self.last.get();
         if std::ptr::eq(last, item) {
             return ratio;
         }
-        let ratio = if ratio_follows_flexing(item, style) {
+        let ratio = if ratio_follows_flexing(item, &self.style) {
             ItemRatio::default()
         } else {
             ItemRatio {
                 ratio: item.aspect_ratio,
-                held: ratio_held(item, style, &self.inputs),
+                held: ratio_held(item, &self.style, &self.inputs),
             }
         };
         self.last.set((item, ratio));
@@ -4025,16 +4028,15 @@ impl Flexed {
 /// A flex item's style as Taffy's flexbox reads it.
 struct FlexItemStyle<'a> {
     style: &'a Style,
+    /// Its container.
     flexed: &'a Flexed,
-    /// The container's.
-    container: &'a Style,
 }
 
 impl FlexItemStyle<'_> {
     /// Worked out where Taffy asks for it: most of what it reads does not.
     fn ratio(&self) -> ItemRatio {
         match self.style.aspect_ratio {
-            Some(_) => self.flexed.ratio(self.style, self.container),
+            Some(_) => self.flexed.ratio(self.style),
             None => ItemRatio::default(),
         }
     }
@@ -4079,7 +4081,7 @@ impl CoreStyle for FlexItemStyle<'_> {
     fn size(&self) -> Size<Dimension> {
         let mut size = self.style.size;
         if let Some(held) = self.ratio().held {
-            if is_row(self.container.flex_direction) {
+            if is_row(self.flexed.style.flex_direction) {
                 size.height = Dimension::length(held);
             } else {
                 size.width = Dimension::length(held);
@@ -4095,7 +4097,7 @@ impl CoreStyle for FlexItemStyle<'_> {
     fn max_size(&self) -> Size<LengthPercentageAuto> {
         let mut max = self.style.max_size;
         if self.ratio().held.is_some() {
-            let (along, across) = if is_row(self.container.flex_direction) {
+            let (along, across) = if is_row(self.flexed.style.flex_direction) {
                 (max.width, &mut max.height)
             } else {
                 (max.height, &mut max.width)
@@ -4231,7 +4233,6 @@ where
         FlexItemStyle {
             style: &self.view.node(child).style,
             flexed: &self.flexed,
-            container: &self.view.node(self.flexed.node).style,
         }
     }
 }

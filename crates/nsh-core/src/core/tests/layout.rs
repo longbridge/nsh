@@ -3074,6 +3074,56 @@ fn nested_boxes_with_percentages_do_not_multiply_layouts() {
     }
 }
 
+/// A row whose gap is a percentage counts towards the boxes nested around it
+/// ([`nested_boxes_with_percentages_do_not_multiply_layouts`]) with nothing
+/// in it, as it does with an empty box in it: the boxes around both are as
+/// tall.
+#[test]
+fn an_empty_row_with_a_percentage_gap_counts_as_nested() {
+    let (number, text) = (StyleValue::Number, StyleValue::Str);
+    let height = |gap, holds: bool| {
+        let mut c = core();
+        let view = |id| Op::Create { id, tag: Tag::View };
+        let insert = |parent, child| Op::Insert {
+            parent,
+            child,
+            before: None,
+        };
+        let mut ops = vec![view(2), style_op(2, &[("width", number(300.0))])];
+        ops.push(insert(ROOT_ID, 2));
+        // Three boxes sized by their content, each with a percentage in it.
+        for (parent, id) in [(2, 10), (10, 20), (20, 30)] {
+            ops.extend([
+                view(id),
+                style_op(id, &[("alignSelf", text("flex-start"))]),
+                view(id + 1),
+                style_op(
+                    id + 1,
+                    &[("width", number(100.0)), ("height", number(10.0))],
+                ),
+                view(id + 2),
+                style_op(id + 2, &[("paddingTop", text("20%"))]),
+                insert(id, id + 1),
+                insert(id, id + 2),
+                insert(parent, id),
+            ]);
+        }
+        ops.extend([
+            view(40),
+            style_op(40, &[("flexDirection", text("row")), ("columnGap", gap)]),
+            insert(30, 40),
+        ]);
+        if holds {
+            ops.extend([view(41), insert(40, 41)]);
+        }
+        apply(&mut c, ops);
+        frame_of(&c.commit().unwrap(), 10).unwrap().size.height.0
+    };
+    assert_eq!(height(text("5%"), false), height(text("5%"), true));
+    // One box fewer has its percentages worked out.
+    assert!(height(number(5.0), false) > height(text("5%"), false));
+}
+
 /// Only boxes whose size can reach a container count towards the ones nested
 /// in it: past a few it leaves the percentages out, and a change in a box of
 /// a fixed size does not lay the container out again to notice.
