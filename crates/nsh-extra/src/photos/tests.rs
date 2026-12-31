@@ -564,9 +564,9 @@ fn a_picked_video_needs_no_access_and_shares_its_bytes() {
     assert_eq!(error.code.as_deref(), Some(UNAVAILABLE));
 }
 
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 #[test]
-fn videos_are_picked_on_ios_only() {
+fn videos_are_picked_on_phones_only() {
     let _turn = BACKEND_TESTS.lock().unwrap_or_else(|e| e.into_inner());
     set_backend(None);
     let error = ready(pick_video()).unwrap_err();

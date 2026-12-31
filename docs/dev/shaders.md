@@ -402,7 +402,9 @@ Effects, transitions and page shaders sit on the same program, layer and rendere
   `NavTransition.java` overlay over pictures of the two sides taken once; `nsh.progress` runs on the view's
   transition clock (`start_transition`, backwards on pop and dismiss); the overlay gets only the frames that came back
   and, once its clock ends, one that replaces nothing, which settles the change, or, when no frame came back by then,
-  starts the page's or the dialog's own animation (until the first frame, what it covers shows as it is). A change
+  starts the page's or the dialog's own animation (until the first frame, what it covers shows as it is). `Native.tick`
+  sends that last one after it let go of its lock, as the views that go call back into `libnsh`. A page's shader stays
+  until its view is gone (`Native.navShadersGone`), as the app may delete a page before it went through it. A change
   that starts while one runs ends it first (`NavTransition.finish`: its `done` runs, `Native.navTransitionEnd` stops
   its run); with "Remove animations" on (`ValueAnimator.areAnimatorsEnabled`, `Environment::reduce_motion`) none runs,
   and the page's own animation is at once, as the system's animator scale makes it. An app that stops takes its

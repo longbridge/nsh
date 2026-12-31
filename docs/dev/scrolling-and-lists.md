@@ -24,6 +24,11 @@
   title), so a floor there would leave it a range to scroll over content that fits. The cross axis keeps the
   viewport's length, which the content spans, except in a zoomable view with `centerContent`: there the content's own
   extent on both axes is what every platform centers (an image narrower than the viewport).
+- **Offsets** count from the start of the content (UIKit's `contentOffset`), in what a platform reports and in what it
+  is told (`ScrollTo`): a view at its start is at minus the `contentInset` before the content. The desktops and Android
+  keep positions that count from the start of that room, and convert as they report and as they take a command
+  (`ScrollState::reported`, `ScrollBox.offsetX` / `offsetY`). An Android host's `NshScrollHandle` keeps the position of
+  the view it wraps, 0 at the start.
 - **Programmatic end scrolls**: `scrollToEnd` resolves in the core to the end of the content's zoomed extent plus
   its trailing inset, clamped at the negative leading inset, and keeps the cross-axis offset.
 - **Scrolling**: `pagingEnabled`, `snapToInterval` / `snapToOffsets` / `snapToAlignment`, `disableIntervalMomentum`,
@@ -210,7 +215,8 @@ origin, while an ordinary one translates by `clamp(offset + value - start, 0, en
   `ListDiff::first_row_is_new`, asked only for a list with the listener that is long enough to leave the zone; keys
   are searched only for a page's shape, the old first rows moved down together and as many gone at the end). Never where the list
   opens: only once the user scrolled it (an offset report that is not a pending scroll's, beyond a point of
-  rounding) or a scroll command moved it (`initialScrollIndex`, `scrollToIndex`, ...; `ListState::pin`), so a list
+  rounding, and away from the start of the range: a platform tells that a list with a `contentInset` opens at minus the
+  inset) or a scroll command moved it (`initialScrollIndex`, `scrollToIndex`, ...; `ListState::pin`), so a list
   opening at its newest item asks for nothing, and one opening at item 2 with `initialScrollIndex` does. The page
   the app prepends keeps the visible rows in place (`splice`, at the start too), so the list leaves the zone and the
   next approach fires again. The `onLoadMoreAtStart` listener also opts an inverted list
@@ -276,8 +282,7 @@ origin, while an ordinary one translates by `clamp(offset + value - start, 0, en
   view in what `contentInset` leaves of the viewport, as the scroll to a view that gets the focus does
   (`scroll::reveal`: a focused view longer than that part moves by the least that fills it, and stays while it does; one
   longer than the whole viewport stays when any of it shows; a mirrored list counts the view from its right, as its
-  offset does); not on the web, whose host keeps no room for it, nor on
-  Android, whose offsets count from after the leading inset. `start` / `end` are
+  offset does); not on the web, whose host keeps no room for it. `start` / `end` are
   physical along `horizontal` (left / right, RTL too). It walks the frames as `measure()` does: transforms and a `zoomTo`
   not reported yet are not taken into account. Lists are passed through (their offsets are their rows', `scrollToIndex`'s); platforms
   never see the command.

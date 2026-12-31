@@ -161,7 +161,8 @@
   events })`; the element is a `<native>` leaf: `component` names it, each own prop goes as `$name` (any JSON value,
   `nsh_core::JsonValue`, sent when it changes; `undefined` removes it), view props (style, classes, accessibility, `ref`)
   stay the box's. The core sends `Create` (`ViewKind::Native`, a box decorated and placed like any view), then
-  `MountItem::Component { name }` and `ComponentProps` (all props, then the changed ones). The component fills the box,
+  `MountItem::Component { name }` and `ComponentProps` (all props, then the changed ones). The component fills the box;
+  on Android its view is clipped to the box unless the element sets `overflow: "visible"` (`.overflow_visible()`). It
   emits events (`ComponentContext::emit` → `onNativeEvent` `{ name, data }` → the `on<Name>` handler) and may report
   its own size (`set_size`; the leaf measures to it where the style leaves a dimension open, like an image's natural
   size). A component is destroyed once, when its element is deleted or its app stops: on Android a stopped engine

@@ -1375,6 +1375,13 @@ impl NshView {
         }
     }
 
+    /// Whether `ref.focus()` gives the page of this web view the keyboard.
+    pub(crate) fn takes_page_focus(&self) -> bool {
+        self.ivars().props.borrow().focus_stop(true)
+            && crate::keyboard::shown(self)
+            && !crate::keyboard::in_disabled_subtree(self)
+    }
+
     /// The events the app listens to.
     pub(crate) fn events(&self) -> EventMask {
         self.ivars().events.get()

@@ -61,6 +61,7 @@ pub(crate) use cargo_toml::relative;
 use dep::Dep;
 pub(crate) use dep::{Added, Origin, Ref};
 pub(crate) use fetch::{Candidate, Fetch, Net, Unpublished, git};
+pub(crate) use manifest::needs_later;
 use nsh_core::platform::Os;
 use resolve::{Lock, Locked, Resolved};
 

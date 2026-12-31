@@ -263,6 +263,9 @@ impl<M: TextEngine> Core<M> {
         if !self.components.hovers.is_empty() {
             self.pass_hovers();
         }
+        if !self.components.presses_down.is_empty() {
+            self.pass_presses_down();
+        }
         // The built-in scroll bars that come, rendered with the rest.
         if !self.scrollbars_pending.is_empty() {
             self.sync_scrollbars();
