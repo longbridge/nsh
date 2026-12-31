@@ -2074,6 +2074,10 @@ fn state_value(props: &ViewProps, words: &crate::state_words::StateWords) -> Opt
     if a.state.invalid {
         parts.push(words.invalid.into());
     }
+    // ARIA's `aria-required`, read after the value as WebKit reads it.
+    if a.state.required {
+        parts.push(words.required.into());
+    }
     (!parts.is_empty()).then(|| parts.join(", "))
 }
 
@@ -2188,6 +2192,14 @@ mod tests {
             state_value(&page, zh).as_deref(),
             Some("已收起, 当前页面, 数据无效")
         );
+        page.accessibility.state.required = true;
+        assert_eq!(
+            state_value(&page, zh).as_deref(),
+            Some("已收起, 当前页面, 数据无效, 必填")
+        );
+        let mut req = props(AccessibilityRole::Textbox, &[]);
+        req.accessibility.state.required = true;
+        assert_eq!(state_value(&req, en).as_deref(), Some("required"));
         // Groups and toolbars are containers (a labelled toolbar names the
         // controls VoiceOver enters), others are not.
         assert!(is_container(

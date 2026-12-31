@@ -208,7 +208,7 @@ fn fruit_select() -> impl IntoElement {
 
 ## 搜索
 
-`searchable` 在条目上方放一个搜索框：输入的内容按标题和 `keywords` 筛选条目（不区分大小写），没有匹配项的分组连同标题一起隐藏。高亮移到第一个匹配项，搜索框有键盘焦点时按键继续移动高亮，Return 选中它。`empty` 是没有任何匹配项时列表显示的内容：
+`searchable` 在条目上方放一个搜索框：输入的内容按标题和 `keywords` 筛选条目（不区分大小写，忽略前后空格），没有匹配项的分组连同标题一起隐藏。高亮移到第一个匹配项，搜索框有键盘焦点时按键继续移动高亮，Return 选中它。`empty` 是没有任何匹配项时列表显示的内容：
 
 ```tsx
 <Select
@@ -242,7 +242,7 @@ const split = (title: string, q: string) => {
   onQueryChange={({ query: q }) => query.set(q)}
   onClose={() => query.set("")}
   renderItem={(item) => {
-    const parts = computed(() => split(item.title, query()));
+    const parts = computed(() => split(item.title, query().trim()));
     return (
       <Text class="px-2 py-1.5 text-sm">
         {parts()[0]}
