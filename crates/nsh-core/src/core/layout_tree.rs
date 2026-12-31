@@ -4028,17 +4028,17 @@ impl Flexed {
 /// A flex item's style as Taffy's flexbox reads it.
 struct FlexItemStyle<'a> {
     style: &'a Style,
-    /// Its container.
-    flexed: &'a Flexed,
+    /// Its container, for an item with an `aspectRatio`.
+    flexed: Option<&'a Flexed>,
 }
 
 impl FlexItemStyle<'_> {
-    /// Worked out where Taffy asks for it: most of what it reads does not.
-    fn ratio(&self) -> ItemRatio {
-        match self.style.aspect_ratio {
-            Some(_) => self.flexed.ratio(self.style),
-            None => ItemRatio::default(),
-        }
+    /// Its container and the size held for it, worked out where Taffy asks:
+    /// most of what it reads does not.
+    #[inline]
+    fn held(&self) -> Option<(&Flexed, f32)> {
+        let flexed = self.flexed?;
+        Some((flexed, flexed.ratio(self.style).held?))
     }
 }
 
@@ -4080,8 +4080,8 @@ impl CoreStyle for FlexItemStyle<'_> {
     }
     fn size(&self) -> Size<Dimension> {
         let mut size = self.style.size;
-        if let Some(held) = self.ratio().held {
-            if is_row(self.flexed.style.flex_direction) {
+        if let Some((flexed, held)) = self.held() {
+            if is_row(flexed.style.flex_direction) {
                 size.height = Dimension::length(held);
             } else {
                 size.width = Dimension::length(held);
@@ -4096,8 +4096,8 @@ impl CoreStyle for FlexItemStyle<'_> {
     /// along: the held size has it in it.
     fn max_size(&self) -> Size<LengthPercentageAuto> {
         let mut max = self.style.max_size;
-        if self.ratio().held.is_some() {
-            let (along, across) = if is_row(self.flexed.style.flex_direction) {
+        if let Some((flexed, _)) = self.held() {
+            let (along, across) = if is_row(flexed.style.flex_direction) {
                 (max.width, &mut max.height)
             } else {
                 (max.height, &mut max.width)
@@ -4109,7 +4109,7 @@ impl CoreStyle for FlexItemStyle<'_> {
         max
     }
     fn aspect_ratio(&self) -> Option<f32> {
-        self.ratio().ratio
+        self.flexed?.ratio(self.style).ratio
     }
     fn margin(&self) -> Rect<LengthPercentageAuto> {
         self.style.margin()
@@ -4230,9 +4230,10 @@ where
     }
 
     fn get_flexbox_child_style(&self, child: NodeId) -> Self::FlexboxItemStyle<'_> {
+        let style = &self.view.node(child).style;
         FlexItemStyle {
-            style: &self.view.node(child).style,
-            flexed: &self.flexed,
+            style,
+            flexed: style.aspect_ratio.is_some().then_some(&self.flexed),
         }
     }
 }
