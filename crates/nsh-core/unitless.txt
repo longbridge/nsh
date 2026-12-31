@@ -347,6 +347,8 @@ style::LineHeight::Rems.0                                        # a multiple of
 style::PropertyValue::Easing.0                                   # easing curve coordinates (unit square)
 style::PropertyValue::Flex.0                                     # a flex grow factor
 style::PropertyValue::Flex.1                                     # a flex shrink factor
+style::PropertyValue::FlexRems.0                                 # a flex grow factor
+style::PropertyValue::FlexRems.1                                 # a flex shrink factor
 style::PropertyValue::LetterSpacing.1                            # ems of the font size
 style::PropertyValue::FontSize.1                                 # a multiple of the inherited font size (em)
 style::PropertyValue::Ms.0                                       # time

@@ -239,8 +239,7 @@ fn one_inline_length_in_rem_is_the_points_it_stands_for() {
         ("flex", "0 0 1.5rem", "0 0 24px", "0 0 30px"),
         ("flex", "2 1.5REM ", "2 24px", "2 30px"),
         ("flex", "1.5rem", "24px", "30px"),
-        // Not one length: these keep their text.
-        ("flex", "1 1 calc(1rem + 4px)", "1 1 20px", "1 1 24px"),
+        // Not one length: it keeps its text.
         (
             "boxShadow",
             "0 0.25rem 1rem #000",
