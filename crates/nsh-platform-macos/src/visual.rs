@@ -1512,10 +1512,11 @@ impl Visual {
                 }
             }
         }
-        // Native glass clips its content and swells beyond its resting frame on a press.
+        // Native glass clips its content and draws past its frame: the
+        // hairline and the soft shadow around it, and on a press its swell.
         // The host still crops an oversized glass during layout animation and masks asymmetric corners below.
-        let clip_bounds = shared_radius.is_some()
-            && (!b.interactive || heading.is_some() || b.glass_size != local.size);
+        let sized = heading.is_none() && b.glass_size == local.size;
+        let clip_bounds = shared_radius.is_some() && !(b.glass.is_some() && sized);
         let shape = (local, radii, clip_bounds);
         if b.shape == Some(shape) {
             return;

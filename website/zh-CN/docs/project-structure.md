@@ -219,7 +219,7 @@ NSH 不需要 `node_modules`。取而代之的是，每个构建应用的命令�
 }
 ```
 
-`.nsh/tsconfig.json` 把 `nsh` 的导入和应用自己的 crate 指向 `.nsh/types`，包含全局声明、资源声明和令牌声明，并设置 NSH 应用使用的编译选项（`lib`、`jsx`、`strict` 等）。NSH 会让它保持最新：新版本增加了库或路径时，应用在下一次构建时就会得到，而你的 `tsconfig.json` 保持你写的样子。你在 `tsconfig.json` 中添加的选项会覆盖 NSH 的设置。
+`.nsh/tsconfig.json` 把 `nsh` 的导入和应用自己的 crate 指向 `.nsh/types`，包含全局声明、资源声明和令牌声明，并设置 NSH 应用使用的编译选项（`lib`、`jsx`、`strict` 等）。NSH 会让它保持最新：新版本增加了库或路径时，应用在下一次构建时就会得到，而你的 `tsconfig.json` 保持你写的样子。你在 `tsconfig.json` 中添加的选项会覆盖 NSH 的设置。没有写 `include` 时，应用的所有 `.ts` 和 `.tsx` 文件都会检查。
 
 | `.nsh/types/nsh/` 中的文件 | 声明的内容 |
 |---|---|

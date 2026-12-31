@@ -115,10 +115,22 @@ pub(crate) const MAX_ITEMS: usize = 1 << 20;
 
 thread_local! {
     /// The items [`Js::list`] may still read, of the value [`reading`].
+    #[allow(
+        clippy::missing_const_for_thread_local,
+        reason = "it is const; clippy misreads Android's expansion"
+    )]
     static LEFT: Cell<usize> = const { Cell::new(usize::MAX) };
     /// Whether the value being read has animated values.
+    #[allow(
+        clippy::missing_const_for_thread_local,
+        reason = "it is const; clippy misreads Android's expansion"
+    )]
     static ANIMATED: Cell<bool> = const { Cell::new(false) };
     /// Why the value being read is refused (the first reason stays).
+    #[allow(
+        clippy::missing_const_for_thread_local,
+        reason = "it is const; clippy misreads Android's expansion"
+    )]
     static REFUSED: RefCell<Option<HostError>> = const { RefCell::new(None) };
 }
 

@@ -915,7 +915,11 @@ fn run_rust_app(
             let env = android_app_env(&config);
             let out = run.join("android");
             // The device's ABI alone: each one is a build of the app's crate.
-            let abi = android::preferred_abi(&serial, &android::device_abis(&sdk, &serial)?)?;
+            let abi = android::preferred_abi(
+                &serial,
+                &android::device_abis(&sdk, &serial)?,
+                crate::nshs::packages_apps(),
+            )?;
             package_for_run(
                 &entry,
                 crate::package::PackageTarget::Android,

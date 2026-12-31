@@ -27,6 +27,8 @@ pub mod detach_batch;
 pub mod drag;
 mod effects;
 pub mod element;
+#[doc(hidden)]
+pub mod extracted;
 pub mod fake;
 pub mod file_dialog;
 pub mod file_type;
