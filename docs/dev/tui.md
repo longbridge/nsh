@@ -456,7 +456,8 @@ draws, in order:
    laid out as with surfaces, a small one's fill in the standard colors), nor on the user's hand: a box is laid out
    by the fill it rests with (`Node::resting_fill`), so a row's hover or press band keeps its line and moves nothing,
    and is laid out again for a new color only where the layout tells it from the old one (`terminal_layout::Look`; an
-   opaque fill counts for the boxes over it too: `LayoutTree::backdrop_changed`); a fill inside a frame (an
+   opaque fill counts for the boxes over it too: `LayoutTree::backdrop_changed`), as is a box in it only where it
+   read what is around it that changed (each layout is cached by the part it read: `terminal_layout::Around`); a fill inside a frame (an
    inset palette in a padded card) is laid out against the frame's line, across its padding (`band_reach`), its
    rows' text in the column where the frame's other content (a caption under it) starts. A popup's panel (the
    first face in an anchored overlay: a popover, a hover card, a menu, a tooltip; the overlay itself when the app

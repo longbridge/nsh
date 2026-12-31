@@ -54,6 +54,13 @@
 //!   (a row above it grew, a text a scroll view makes measured for real)
 //!   missed its cache, and all of them were laid out again; keyed without
 //!   the sides of its parent it does not read, a row keeps its layout.
+//! - **in a terminal, layouts cached by what they read of the boxes around
+//!   them.** A box there is laid out by the lines, the padding and the
+//!   surfaces it is in, which a color alone changes. Each layout tells which
+//!   of that it read ([`terminal_layout::Reads`]), itself or in a box in it,
+//!   and is cached by that part ([`terminal_layout::Around`]): a panel that
+//!   loses its line dirties itself and those above it, and of the boxes in it
+//!   only the ones that read the line find no layout to stand.
 
 use std::{
     cell::Cell,
@@ -77,8 +84,8 @@ use taffy::{
 };
 
 use super::{
-    layout_cache::{LayoutCache, Widths},
-    terminal_layout::{self, Grid, Role},
+    layout_cache::{LayoutCache, Place, Widths},
+    terminal_layout::{self, Around, Grid, Look, Reads, Role},
 };
 use crate::{Color, chunked_slab::Slab};
 
@@ -102,10 +109,12 @@ struct LayoutNode<C> {
     /// ([`reads_parent`]): its cached layouts are keyed by those it reads
     /// only.
     reads_parent: Size<bool>,
-    /// Whether a layout of it since its cache was last cleared depended on
-    /// its parent's width being known, whatever it was: its cached layouts
-    /// are keyed by that too (`compute_flex_layout`).
-    asks_parent: bool,
+    /// What the layouts of it since its cache was last cleared read of what is
+    /// around it: its cached layouts are keyed by that too. Off a terminal,
+    /// whether its parent's width was known, whatever it was
+    /// (`compute_flex_layout`); in one, what it or a box in it read of the
+    /// boxes around it ([`terminal_layout::Around`]).
+    reads: Reads,
     /// What only a terminal's layout keeps of it ([`Terminal`]): boxed,
     /// as off a terminal no node has one.
     terminal: Option<Box<Terminal>>,
@@ -199,7 +208,7 @@ impl<C> LayoutNode<C> {
     fn new(style: Rc<Style>, context: Option<C>) -> Self {
         LayoutNode {
             reads_parent: reads_parent(&style),
-            asks_parent: false,
+            reads: Reads::default(),
             style,
             shared_set: NOT_SHARED,
             misses: 0,
@@ -242,7 +251,7 @@ impl<C> LayoutNode<C> {
     /// Clears its cached layouts, and so what they were computed from.
     fn clear_cache(&mut self) {
         self.cache.clear();
-        self.asks_parent = false;
+        self.reads = Reads::default();
         // `None` (tracking given up) tracks again; a kept buffer keeps its
         // capacity.
         self.measured.get_or_insert_with(Vec::new).clear();
@@ -556,12 +565,9 @@ impl<C> LayoutTree<C> {
         };
         let look = |role| terminal_layout::look(role, &self.nodes[key(node)].style, behind);
         let (looked, looks) = (look(old), look(role));
-        let mut changed = recolored != role || looked != looks;
+        let mut changed = recolored != role || self.moved_by(node, looked, looks);
         if changed {
             self.role_changed(node);
-        }
-        if looks.shows_in_it(looked) {
-            self.around_changed(node);
         }
         // An opaque fill is what the boxes in it are told apart from.
         let under = |fill| match terminal_layout::opaque(fill) {
@@ -602,93 +608,30 @@ impl<C> LayoutTree<C> {
         self.mark_dirty(node);
     }
 
-    /// `node`, to be laid out again, became a surface or is one no more: so
-    /// are the boxes in it that are laid out by the surfaces and the lines
-    /// around them ([`terminal_layout::Around`]), and those around these. Only
-    /// a line (a control has none) or a popup's panel around them makes them
-    /// read any of it, so with neither there is nothing to do (a page).
-    fn around_changed(&mut self, node: NodeId) {
-        let mut above = vec![node];
-        let (mut framed, mut popup) = (false, false);
-        let mut at = Some(node);
-        while let Some(id) = at {
-            let n = &self.nodes[key(id)];
-            let role = n.role();
-            framed |= !role.control && terminal_layout::lined(&n.style);
-            popup |= role.overlay || n.host.get().is_some();
-            at = n.parent.get();
-            above.extend(at);
-        }
-        if !framed && !popup {
-            return;
-        }
-        let mut around = terminal_layout::Around::default();
-        for &id in above.iter().rev() {
-            around = self.around_in(id, around, id == node);
-        }
-        let mut pending = vec![(node, around, popup)];
-        // The box last cleared for a box in it, as those around it are.
-        let mut cleared = node;
-        while let Some((parent, around, popup)) = pending.pop() {
-            for at in 0..self.nodes[key(parent)].children.len() {
-                let child = self.nodes[key(parent)].children[at];
-                // One detached waits among them ([`Self::flush_detached`]).
-                let Some(n) = self.nodes.get(key(child)) else {
-                    continue;
-                };
-                if n.parent.get() != Some(parent) {
-                    continue;
-                }
-                let role = n.role();
-                // What is in a popup reads all of it.
-                let popup = popup || role.overlay;
-                if popup || around.read_by(role, &n.style, || self.of_bands(child)) {
-                    self.nodes[key(child)].clear_cache();
-                    let mut at = parent;
-                    while at != node && at != cleared {
-                        self.nodes[key(at)].clear_cache();
-                        let Some(above) = self.parent(at) else { break };
-                        at = above;
-                    }
-                    cleared = parent;
-                }
-                if !self.nodes[key(child)].children.is_empty() {
-                    pending.push((child, self.around_in(child, around, false), popup));
-                }
-            }
-        }
-    }
-
-    /// What the boxes in `node` may read around them, itself in `around`.
-    /// `filled`: it has a fill, or had one the boxes were laid out by.
-    fn around_in(
-        &self,
-        node: NodeId,
-        around: terminal_layout::Around,
-        filled: bool,
-    ) -> terminal_layout::Around {
-        // What is in a holder is laid out in its place.
-        if self.through(node) {
-            return around;
+    /// Whether `node`, laid out as it looked, may lie elsewhere, or a box in it
+    /// or next to it, as it looks now. Most boxes do not by being a surface
+    /// (a table's rows over another page): one of no insets that finds no line
+    /// to reach.
+    fn moved_by(&self, node: NodeId, looked: Look, looks: Look) -> bool {
+        if looked == looks {
+            return false;
         }
         let n = &self.nodes[key(node)];
-        let mut role = n.role();
-        if filled {
-            role.fill = Color::BLACK;
-        }
-        around.within(role, &n.style, || self.of_bands(node))
+        !looked.but_for_surface(looks)
+            || terminal_layout::surface_moves(n.role(), &n.style)
+            || n.cache.places().any(Around::has_edge)
+            || n.children.iter().any(|&child| {
+                let n = self.nodes.get(key(self.laid_out(child)));
+                n.is_some_and(|n| n.role().control)
+            })
+            || (self.layout_parent(node)).is_some_and(|parent| self.reads_surfaces(parent))
     }
 
-    /// Whether `node` may be a row of controls or bands: it holds nothing
-    /// else.
-    fn of_bands(&self, node: NodeId) -> bool {
-        let children = &self.nodes[key(node)].children;
-        !children.is_empty()
-            && children.iter().all(|&child| {
-                self.nodes
-                    .get(key(self.laid_out(child)))
-                    .is_none_or(|n| terminal_layout::row_of_its_own(n.role()))
-            })
+    /// Whether `node` is laid out by which of its children are surfaces: in a
+    /// row, or where it may reach a line, as a row of bands does.
+    fn reads_surfaces(&self, node: NodeId) -> bool {
+        let n = &self.nodes[key(node)];
+        is_row(n.style.flex_direction) || n.cache.places().any(Around::has_edge)
     }
 
     /// The boxes in `node` lie over the color `now` instead of `was`, up to
@@ -728,8 +671,8 @@ impl<C> LayoutTree<C> {
                         }
                     };
                     last = Some((asked, (looked, looks)));
-                    if looked != looks {
-                        changed.push((child, looks.shows_in_it(looked)));
+                    if looked != looks && self.moved_by(child, looked, looks) {
+                        changed.push(child);
                     }
                 }
                 if !terminal_layout::opaque(role.fill) && !n.children.is_empty() {
@@ -737,11 +680,8 @@ impl<C> LayoutTree<C> {
                 }
             }
         }
-        for &(node, shows_in_it) in &changed {
+        for &node in &changed {
             self.role_changed(node);
-            if shows_in_it {
-                self.around_changed(node);
-            }
         }
         !changed.is_empty()
     }
@@ -1631,7 +1571,8 @@ impl<C> LayoutTree<C> {
         let mut view = View {
             tree: self,
             measure,
-            framed: false,
+            around: Around::default(),
+            reads: Cell::default(),
             nest: 0,
         };
         loop {
@@ -1755,10 +1696,12 @@ impl<C> LayoutTree<C> {
         let mut view = View {
             tree: self,
             measure,
-            framed: false,
+            around: Around::default(),
+            reads: Cell::default(),
             nest: 0,
         };
         view.nest = view.nest_around(node);
+        view.around_first(node);
         let output = view.compute_child_layout(node, input, None);
         let n = &mut self.nodes[key(node)];
         n.reads_parent = reads;
@@ -1867,9 +1810,11 @@ impl<C> LayoutTree<C> {
         let mut view = View {
             tree: self,
             measure,
-            framed: false,
+            around: Around::default(),
+            reads: Cell::default(),
             nest: 0,
         };
+        view.around_first(node);
         view.compute_child_layout(node, input, None);
     }
 
@@ -1895,10 +1840,12 @@ impl<C> LayoutTree<C> {
         let mut view = View {
             tree: self,
             measure,
-            framed: false,
+            around: Around::default(),
+            reads: Cell::default(),
             // A window that fits its content, or a horizontal list's cell.
             nest: u8::from(available.width == AvailableSpace::MaxContent),
         };
+        view.around_first(root);
         compute_root_layout(&mut view, root, available);
     }
 
@@ -1920,9 +1867,11 @@ impl<C> LayoutTree<C> {
         let mut view = View {
             tree: self,
             measure,
-            framed: false,
+            around: Around::default(),
+            reads: Cell::default(),
             nest: 0,
         };
+        view.around_first(root);
         compute_root_layout(&mut view, root, available);
         self.restore_style(restyled);
     }
@@ -2313,7 +2262,8 @@ where
             // percentage applied to its height would narrow the parent. The
             // parent's own layout resolves it, at a known width.
             if from_height {
-                view.tree.nodes[key(node)].asks_parent = true;
+                let n = &mut view.tree.nodes[key(node)];
+                n.reads = n.reads | Reads::PARENT;
                 reads_width &= known;
             }
         }
@@ -3315,9 +3265,10 @@ pub(crate) enum Aligned {
 struct View<'t, C, M> {
     tree: &'t mut LayoutTree<C>,
     measure: M,
-    /// In a terminal, whether the nodes being laid out are inside a
-    /// bordered box (`terminal_layout::Tree::framed`).
-    framed: bool,
+    /// In a terminal, what the nodes being laid out read of the boxes around
+    /// them (`terminal_layout::Tree::around`), and what they read of it.
+    around: Around,
+    reads: Cell<Reads>,
     /// While a node is laid out, 0 where its own width does not come from
     /// its content; else one more than how many boxes with items that read
     /// their width are inside each other around those items, the node
@@ -3329,6 +3280,21 @@ impl<C, M> View<'_, C, M>
 where
     M: FnMut(LayoutInput, NodeId, Option<&mut C>, &Style, Aligned) -> LayoutOutput,
 {
+    /// In a terminal, what is around `node`, the first one laid out.
+    fn around_first(&mut self, node: NodeId) {
+        if let Some(grid) = self.tree.grid() {
+            self.around = terminal_layout::around_at(self, grid, node);
+        }
+    }
+
+    /// What `node`'s layouts are cached by that its input does not tell.
+    fn keyed_place(&self, node: NodeId) -> Place {
+        match self.tree.grid() {
+            Some(_) => self.around.key(self.node(node).reads),
+            None => Place::new(self.keyed_nest(node).into()),
+        }
+    }
+
     fn node(&self, node: NodeId) -> &LayoutNode<C> {
         &self.tree.nodes[key(node)]
     }
@@ -3437,7 +3403,7 @@ where
             let n = self.node(node);
             let reads = n.reads_parent;
             if !reads.width {
-                let known = n.asks_parent && input.parent_size.width.is_some();
+                let known = n.reads.has(Reads::PARENT) && input.parent_size.width.is_some();
                 input.parent_size.width = known.then_some(0.0);
             }
             if !reads.height {
@@ -3730,11 +3696,10 @@ where
         let output = compute_cached_layout(self, node, inputs, |view, node, _| {
             view.tree.computed += 1;
             if let Some(grid) = view.tree.grid() {
-                return if view.tree.displays_none(node) {
-                    compute_hidden_layout(view, node)
-                } else {
-                    terminal_layout::compute(view, node, inputs, grid)
-                };
+                if view.tree.displays_none(node) {
+                    return compute_hidden_layout(view, node);
+                }
+                return terminal_layout::compute(view, node, inputs, grid);
             }
             let around = view.nest;
             let display = view.node(node).style.display;
@@ -3811,15 +3776,47 @@ where
     }
 
     fn layout(&mut self, node: NodeId, inputs: LayoutInput) -> LayoutOutput {
-        View::compute_child_layout(self, node, inputs, None)
+        let (around, before) = (self.around, self.reads.take());
+        let held = (self.node(node).parent.get()).is_some_and(|p| self.tree.through(p));
+        if held && let Some(grid) = self.tree.grid() {
+            self.around = terminal_layout::in_holders(self, grid, node, around);
+        }
+        let output = View::compute_child_layout(self, node, inputs, None);
+        self.around = around;
+        // Those of the layouts it was answered from the cache with too.
+        let reads = self.node(node).reads;
+        let reads = if held { reads.in_holder() } else { reads };
+        self.reads.set(before | reads);
+        output
     }
 
     fn place(&mut self, node: NodeId, layout: &Layout) {
         LayoutPartialTree::set_unrounded_layout(self, node, layout);
     }
 
-    fn framed(&self) -> bool {
-        self.framed
+    fn through(&self, node: NodeId) -> bool {
+        self.tree.through(node)
+    }
+
+    fn around(&self) -> Around {
+        self.around
+    }
+
+    fn set_around(&mut self, around: Around) {
+        self.around = around;
+    }
+
+    fn note(&self, reads: Reads) {
+        self.reads.set(self.reads.get() | reads);
+    }
+
+    fn take_reads(&mut self) -> Reads {
+        self.reads.take()
+    }
+
+    fn has_read(&mut self, node: NodeId, reads: Reads) {
+        let n = &mut self.tree.nodes[key(node)];
+        n.reads = n.reads | reads;
     }
 
     fn insets(&self, node: NodeId) -> terminal_layout::Insets {
@@ -3838,10 +3835,6 @@ where
         if n.terminal.is_some() || labelled != terminal_layout::Labelled::No {
             n.terminal().labelled = labelled;
         }
-    }
-
-    fn set_framed(&mut self, framed: bool) {
-        self.framed = framed;
     }
 
     fn page(&self) -> crate::Color {
@@ -4002,7 +3995,7 @@ where
             .map(|(given, output)| (self.keyed(node, *given), output));
         n.cache.get(
             &self.keyed(node, *input),
-            self.keyed_nest(node),
+            self.keyed_place(node),
             last.as_ref().map(|(given, output)| (given, *output)),
         )
     }
@@ -4010,9 +4003,9 @@ where
     fn cache_store(&mut self, node: NodeId, input: &LayoutInput, output: LayoutOutput) {
         // Keyed once it is laid out, which tells what it reads.
         let input = self.keyed(node, *input);
-        let nest = self.keyed_nest(node);
+        let place = self.keyed_place(node);
         let cache = &mut self.tree.nodes[key(node)].cache;
-        cache.store(&input, nest, output);
+        cache.store(&input, place, output);
     }
 
     fn cache_clear(&mut self, node: NodeId) {

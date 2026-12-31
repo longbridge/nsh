@@ -115,6 +115,8 @@
 //! - **grids** (`display: grid`): columns from the template (`fr` fills,
 //!   points are Cells, the rest their content's), rows their content's.
 
+use std::cell::Cell;
+
 use taffy::{
     AlignContentKeyword as J, AlignItemsKeyword as A, AvailableSpace, CompactLength, Dimension,
     Display, FlexDirection, FlexWrap, GridTemplateComponent, Layout, LayoutInput, LayoutOutput,
@@ -122,6 +124,7 @@ use taffy::{
     RepetitionCount, RequestedAxis, RunMode, Size, SizingMode, Style,
 };
 
+use super::layout_cache::Place;
 use crate::Color;
 
 /// The Cell size of a terminal surface, in points.
@@ -407,11 +410,18 @@ pub(crate) trait Tree {
     fn layout(&mut self, node: NodeId, inputs: LayoutInput) -> LayoutOutput;
     /// Records its layout, relative to its parent.
     fn place(&mut self, node: NodeId, layout: &Layout);
-    /// Whether the nodes being laid out are inside a bordered box (a
-    /// card): rows between them are spared there.
-    fn framed(&self) -> bool;
-    /// Sets [`Tree::framed`] while a bordered box's children are laid out.
-    fn set_framed(&mut self, framed: bool);
+    /// Whether it is a holder its one child is laid out in the place of.
+    fn through(&self, node: NodeId) -> bool;
+    /// What the nodes being laid out read of the boxes around them.
+    fn around(&self) -> Around;
+    /// Sets [`Tree::around`] while a box's children are laid out.
+    fn set_around(&mut self, around: Around);
+    /// Notes what a node being laid out read of [`Tree::around`].
+    fn note(&self, reads: Reads);
+    /// Takes what was noted since.
+    fn take_reads(&mut self) -> Reads;
+    /// Records what a layout of `node`, and in it, read of what is around it.
+    fn has_read(&mut self, node: NodeId, reads: Reads);
     /// The border and padding its last full layout gave it.
     fn insets(&self, node: NodeId) -> Insets;
     /// Records [`Tree::insets`].
@@ -473,9 +483,8 @@ fn space_y(points: f32) -> i32 {
 /// Vertical spacing between siblings (a gap, a margin) of `points`: a
 /// row from 16pt, and from 12pt inside a bordered box (`framed`), where a
 /// card's content would otherwise run line against line.
-fn space_between(points: f32, framed: bool) -> i32 {
-    let from = if framed { 12.0 } else { 16.0 };
-    i32::from(points >= from - EPSILON)
+fn space_between(points: f32, framed: impl Fn() -> bool) -> i32 {
+    i32::from(points >= 16.0 - EPSILON || (points >= 12.0 - EPSILON && framed()))
 }
 
 /// A gap of `points` between children in a row: a column from above 0,
@@ -1015,9 +1024,10 @@ fn insets(
     parent_width: Option<f32>,
     grid: Grid,
     surface: Option<Surface>,
+    seen: &Seen,
 ) -> (Sides, Sides) {
-    let (border, mut padding) = own_insets(tree, node, kind, parent_width, grid, surface);
-    let ((_, l), (_, r)) = reach(tree, grid, node, parent_width);
+    let (border, mut padding) = own_insets(tree, node, kind, parent_width, grid, surface, seen);
+    let ((_, l), (_, r)) = reach(tree, grid, node, parent_width, seen);
     padding.l = padding.l.max(l);
     padding.r = padding.r.max(r);
     // The status line occupies a whole row even when Cells are shorter
@@ -1038,6 +1048,7 @@ fn own_insets(
     parent_width: Option<f32>,
     grid: Grid,
     surface: Option<Surface>,
+    seen: &Seen,
 ) -> (Sides, Sides) {
     let s = tree.style(node);
     let role = tree.role(node);
@@ -1064,18 +1075,16 @@ fn own_insets(
         } else {
             Sides::default()
         };
-        let popup = popup_panel(tree, node);
+        let popup = || popup_panel(tree, node, seen);
         let px = |v: LengthPercentage| {
             let p = lp(v, parent_width);
-            if popup {
-                i32::from(p >= 4.0 - EPSILON)
-            } else if p >= 12.0 - EPSILON {
+            if p >= 12.0 - EPSILON && !popup() {
                 2
             } else {
                 i32::from(p >= 4.0 - EPSILON)
             }
         };
-        let py = |v: LengthPercentage| i32::from(!popup && lp(v, parent_width) >= 12.0 - EPSILON);
+        let py = |v: LengthPercentage| i32::from(lp(v, parent_width) >= 12.0 - EPSILON && !popup());
         let padding = Sides {
             l: px(s.padding.left).max(disclosure_lead(tree, node)),
             r: px(s.padding.right) + i32::from(role.input),
@@ -1118,12 +1127,11 @@ fn own_insets(
     // A box against a frame's line with no padding of the frame's own
     // there (a tree's list inside its bordered box) keeps a column from
     // 4pt too: its rows never start or end on the line.
-    let lined = framing(tree, node);
-    let px = |v: LengthPercentage, lined: bool| {
+    let px = |v: LengthPercentage, side: Side| {
         let p = lp(v, parent_width);
         let c = space_x(p);
-        let c = if (band || lined) && p >= 4.0 - EPSILON {
-            c.max(1)
+        let c = if c == 0 && p >= 4.0 - EPSILON && (band || framing(tree, node, side, seen)) {
+            1
         } else {
             c
         };
@@ -1140,14 +1148,14 @@ fn own_insets(
         }
     };
     let padding = Sides {
-        l: px(s.padding.left, lined.0).max(disclosure_lead(tree, node)),
-        r: px(s.padding.right, lined.1) + i32::from(role.input),
+        l: px(s.padding.left, Side::Left).max(disclosure_lead(tree, node)),
+        r: px(s.padding.right, Side::Right) + i32::from(role.input),
         t: py(s.padding.top),
         b: py(s.padding.bottom),
     };
     // A framed popup's panel keeps a column each side inside its line from
     // 4pt (a menu's usual padding), no more, and no rows.
-    if bordered && popup_panel(tree, node) {
+    if bordered && popup_panel(tree, node, seen) {
         let col = |v: LengthPercentage| i32::from(lp(v, parent_width) >= 4.0 - EPSILON);
         let padding = Sides {
             l: col(s.padding.left).max(disclosure_lead(tree, node)),
@@ -1166,23 +1174,8 @@ fn own_insets(
 /// overlay with a fill or a line of its own (a select's list styled on its
 /// popup) is that first box: what is in it is no panel, as what is in a
 /// panel inside a bare overlay is not.
-fn popup_panel(tree: &impl Tree, node: NodeId) -> bool {
-    if tree.role(node).overlay {
-        return true;
-    }
-    let mut at = node;
-    while let Some(parent) = tree.parent(at) {
-        let role = tree.role(parent);
-        let face = face(tree, parent);
-        if role.overlay {
-            return !face;
-        }
-        if face || role.root {
-            return false;
-        }
-        at = parent;
-    }
-    false
+fn popup_panel(tree: &impl Tree, node: NodeId, seen: &Seen) -> bool {
+    tree.role(node).overlay || seen.popup()
 }
 
 /// Whether `node` shows a face: a line on a side or a fill.
@@ -1191,43 +1184,31 @@ fn face(tree: &impl Tree, node: NodeId) -> bool {
 }
 
 /// Whether a box has a line on a side.
-pub(crate) fn lined(style: &Style) -> bool {
+fn lined(style: &Style) -> bool {
     let b = style.border;
     [b.left, b.right, b.top, b.bottom]
         .iter()
         .any(|&v| length(v.into_raw()).is_some_and(|v| v > 0.0))
 }
 
-/// Whether `node` lies against its parent's left and right lines with no
-/// padding of the parent's between (its parent's insets as its last
-/// layout gave them): in a column every child does, in a row the first
+/// Whether `node` lies against its parent's line on a side with no padding
+/// of the parent's between: in a column every child does, in a row the first
 /// at the left and the last at the right.
-fn framing(tree: &impl Tree, node: NodeId) -> (bool, bool) {
+fn framing(tree: &impl Tree, node: NodeId, side: Side, seen: &Seen) -> bool {
     let Some(parent) = tree.parent(node) else {
-        return (false, false);
+        return false;
     };
     if tree.style(node).position.is_out_of_flow() {
-        return (false, false);
+        return false;
     }
-    let Insets { border, padding } = tree.insets(parent);
-    let (mut l, mut r) = (
-        border.l > 0 && padding.l == 0,
-        border.r > 0 && padding.r == 0,
-    );
-    let direction = tree.style(parent).flex_direction;
-    if matches!(direction, FlexDirection::Row | FlexDirection::RowReverse) {
-        let count = tree.child_count(parent);
-        let first = count > 0 && tree.child(parent, 0) == node;
-        let last = count > 0 && tree.child(parent, count - 1) == node;
-        let (start, end) = if direction == FlexDirection::Row {
-            (first, last)
-        } else {
-            (last, first)
-        };
-        l &= start;
-        r &= end;
-    }
-    (l, r)
+    let first = match tree.style(parent).flex_direction {
+        FlexDirection::Row => side == Side::Left,
+        FlexDirection::RowReverse => side == Side::Right,
+        _ => return seen.against(side),
+    };
+    let count = tree.child_count(parent);
+    let at = if first { 0 } else { count.wrapping_sub(1) };
+    at < count && tree.child(parent, at) == node && seen.against(side)
 }
 
 /// The columns `node`, a band (a filled box: an inset palette in a card)
@@ -1239,8 +1220,14 @@ fn framing(tree: &impl Tree, node: NodeId) -> (bool, bool) {
 /// that content. Only through boxes of no insets, no fill and no clip, in
 /// columns, where it spans the width; none where its own margin on the
 /// side is the app's, and none in a filled box, whose padding is its edge.
-fn band_reach(tree: &impl Tree, grid: Grid, node: NodeId, parent_w: Option<f32>) -> (i32, i32) {
-    let ((l, _), (r, _)) = reach(tree, grid, node, parent_w);
+fn band_reach(
+    tree: &impl Tree,
+    grid: Grid,
+    node: NodeId,
+    parent_w: Option<f32>,
+    seen: &Seen,
+) -> (i32, i32) {
+    let ((l, _), (r, _)) = reach(tree, grid, node, parent_w, seen);
     (l, r)
 }
 
@@ -1254,22 +1241,51 @@ fn reach(
     grid: Grid,
     node: NodeId,
     parent_w: Option<f32>,
+    seen: &Seen,
 ) -> ((i32, i32), (i32, i32)) {
     let none = ((0, 0), (0, 0));
+    let role = tree.role(node);
+    let style = tree.style(node);
+    let root = tree.is_root(node);
+    let mut reads = Reads::ROW;
+    if !root {
+        // As far as its own style tells ([`spans`]).
+        if role.text || !style.size.width.is_auto() || style.position.is_out_of_flow() {
+            return none;
+        }
+        reads = reads | Reads::GROUP;
+        // A line is a band's only to reach.
+        if shows(role.fill) {
+            reads = reads | Reads::BAND;
+        }
+    }
+    seen.note(reads);
+    // Most boxes: nothing to reach.
+    if !seen.around.has_edges() {
+        return none;
+    }
     // A list's cell (laid out apart, a root) is a row of its list, which
     // it spans: where the list's box reached a popup's line (a select's
     // options), the row lies there too and keeps what that box reached
     // across, so its band runs line to line and its text starts where the
     // panel's other content (a search field) does.
-    if tree.parent(node).is_none()
-        && let Some(list) = tree.host(node)
-    {
-        let (l, r) = rows_reach(tree, grid, list);
-        return ((0, l), (0, r));
+    if root {
+        let kept = |side| match seen.around.edge(side) {
+            Edge::Host(p) => (0, i32::from(p)),
+            _ => (0, 0),
+        };
+        return (kept(Side::Left), kept(Side::Right));
     }
-    let s = tree.style(node);
-    let role = tree.role(node);
-    if !tree.framed() || s.position.is_out_of_flow() {
+    if !spans(tree, node) {
+        return none;
+    }
+    // A margin of its own on a side is the app's spacing.
+    let edge = |side| match margin_at(tree.style(node), side, parent_w) {
+        true => Edge::None,
+        false => seen.around.edge(side).read(reads),
+    };
+    let (l, r) = (edge(Side::Left), edge(Side::Right));
+    if (l, r) == (Edge::None, Edge::None) {
         return none;
     }
     let band = kind(tree, node).container
@@ -1281,8 +1297,7 @@ fn reach(
     // So does a list, or a box of lists (a select's listbox in its
     // popup), in a popup's panel: its cells are its rows.
     let rows = holds_rows(tree, node);
-    let row = !role.text && (rows || !popup_panel(tree, node));
-    if !band && !row {
+    if !band && !rows && popup_panel(tree, node, seen) {
         return none;
     }
     // What it keeps of the panel's padding: none when what it holds are
@@ -1303,82 +1318,54 @@ fn reach(
                             && surface(r, tree.backdrop(c).unwrap_or(grid.page)).is_some())
                 })
         });
-    let keeps = |p: i32| if of_bands { 0 } else { p };
-    // Picks one side's pair out of a box's (horizontal, vertical) insets.
-    type Pick = fn(((i32, i32), (i32, i32))) -> (i32, i32);
-    let side = |margin: fn(&Style) -> LengthPercentageAuto,
-                inset: fn(&Insets) -> (i32, i32),
-                pick: Pick| {
-        // No margin of its own: that is the app's spacing.
-        if lpa(margin(tree.style(node)), parent_w).is_some_and(|m| m.abs() > EPSILON) {
-            return (0, 0);
+    let side = |edge| {
+        let keeps = |p: i32| if of_bands { 0 } else { p };
+        match edge {
+            Edge::Cell(p) | Edge::Panel(p) => (p.into(), keeps(p.into())),
+            Edge::Reached(p) => (0, keeps(p.into())),
+            Edge::Line(p) if band => (p.into(), 0),
+            Edge::Group(p) if band || role.control || of_bands => (p.into(), keeps(p.into())),
+            Edge::None | Edge::Line(_) | Edge::Group(_) | Edge::Host(_) => (0, 0),
         }
-        let mut child = node;
-        while let Some(parent) = tree.parent(child) {
-            let ps = tree.style(parent);
-            let cs = tree.style(child);
-            let block = ps.display == Display::Block;
-            let column = block
-                || matches!(
-                    ps.flex_direction,
-                    FlexDirection::Column | FlexDirection::ColumnReverse
-                );
-            let stretched = cs.size.width.is_auto()
-                && (block
-                    || align(cs.align_self.map_or(ps.align_items.keyword, |a| a.keyword))
-                        == Align::Stretch);
-            if !column || !stretched {
-                return (0, 0);
-            }
-            let (b, p) = inset(&tree.insets(parent));
-            // A list's cell keeps what its list reached across
-            // ([`rows_reach`]): the row in it (a select's option, through
-            // the holder of the app's rows) reaches across that, so its band
-            // runs line to line, its text kept where the cell's padding is.
-            if p > 0 && tree.parent(parent).is_none() && tree.host(parent).is_some() {
-                return (p, keeps(p));
-            }
-            if p > 0 && popup_panel(tree, parent) {
-                // Through a row that reached the line already (a group of
-                // items keeping none of the padding): it lies there.
-                return if child == node {
-                    (p, keeps(p))
-                } else {
-                    (0, keeps(p))
-                };
-            }
-            if b > 0 {
-                return (if band { p } else { 0 }, 0);
-            }
-            // A band, a control or a row of them in a row that reached a
-            // popup's line and kept its padding (a code block in a hover
-            // card's document, an item under a group's title, a card's
-            // buttons under its message) reaches across that padding too.
-            if p > 0
-                && child == node
-                && (band || role.control || of_bands)
-                && pick(reach(tree, grid, parent, None)).0 > 0
-            {
-                return (p, keeps(p));
-            }
-            let prole = tree.role(parent);
-            if p > 0
-                || ps.position.is_out_of_flow()
-                || lpa(margin(ps), None).is_some_and(|m| m.abs() > EPSILON)
-                || prole.scroll
-                || tree.is_root(parent)
-                || surface(prole, tree.backdrop(parent).unwrap_or(grid.page)).is_some()
-            {
-                return (0, 0);
-            }
-            child = parent;
-        }
-        (0, 0)
     };
-    (
-        side(|s| s.margin.left, |i| (i.border.l, i.padding.l), |r| r.0),
-        side(|s| s.margin.right, |i| (i.border.r, i.padding.r), |r| r.1),
-    )
+    let reached = (side(l), side(r));
+    if reached == none || !seen.framed() {
+        return none;
+    }
+    reached
+}
+
+/// Whether a box has a margin on a side.
+fn margin_at(style: &Style, side: Side, parent_w: Option<f32>) -> bool {
+    let margin = match side {
+        Side::Left => style.margin.left,
+        Side::Right => style.margin.right,
+    };
+    lpa(margin, parent_w).is_some_and(|m| m.abs() > EPSILON)
+}
+
+/// Whether a box lays its children out in a column.
+fn columnar(style: &Style) -> bool {
+    style.display == Display::Block
+        || matches!(
+            style.flex_direction,
+            FlexDirection::Column | FlexDirection::ColumnReverse
+        )
+}
+
+/// Whether `node` is stretched across a column: a root is not.
+fn spans(tree: &impl Tree, node: NodeId) -> bool {
+    let cs = tree.style(node);
+    if !cs.size.width.is_auto() {
+        return false;
+    }
+    let Some(parent) = tree.parent(node) else {
+        return false;
+    };
+    let ps = tree.style(parent);
+    columnar(ps)
+        && (ps.display == Display::Block
+            || align(cs.align_self.map_or(ps.align_items.keyword, |a| a.keyword)) == Align::Stretch)
 }
 
 /// Whether `node` is a list or a box holding only lists (a scroll view
@@ -1415,87 +1402,424 @@ fn rows_reach(tree: &impl Tree, grid: Grid, list: NodeId) -> (i32, i32) {
     (0, 0)
 }
 
-/// What the boxes in a box may read of the boxes around it, by their styles
-/// and roles alone: whether one of them has a border now is only known
-/// once it is laid out. Outside popups and lists' cells, which read more
-/// ([`popup_panel`], [`rows_reach`]).
-#[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct Around {
-    /// The box has a line and may have no padding against it
-    /// ([`framing`], [`on_line`]).
-    against_line: bool,
-    /// A band in it may reach a line ([`reach`]).
-    bands_reach: bool,
-    /// A row of controls or bands right in it may reach across its padding
-    /// ([`reach`]: the box is a band that reaches a line itself).
-    rows_reach: bool,
+/// The left or the right of a box.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Side {
+    Left,
+    Right,
 }
 
-impl Around {
-    /// What the boxes in a box of `role` and `style` may read, itself in
-    /// `self`. `of_bands`: whether all it holds are controls or bands.
-    pub(crate) fn within(self, role: Role, style: &Style, of_bands: impl Fn() -> bool) -> Around {
-        let (least, most) = side_padding(role, style);
-        let lined = lined(style) && !role.control;
-        let padded = most >= 4.0 - EPSILON;
-        Around {
-            against_line: lined && least < 8.0 - EPSILON,
-            // Through a box of no padding a band reaches what is around it.
-            bands_reach: (lined && padded)
-                || (self.bands_reach && least < 8.0 - EPSILON && !role.scroll),
-            rows_reach: padded && self.reaches(role, of_bands),
+/// What a box stretched across a column finds at a side of it, with the
+/// columns of padding between ([`reach`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Edge {
+    /// Nothing it may reach.
+    #[default]
+    None,
+    /// A list's cell, whose padding a row in it reaches across, through any
+    /// box.
+    Cell(u8),
+    /// A popup's panel, whose padding a row right in it reaches across.
+    Panel(u8),
+    /// The same, reached by the box it is in.
+    Reached(u8),
+    /// A frame's line, which a band reaches.
+    Line(u8),
+    /// A box that reached a line and kept its padding: what is right in it
+    /// reaches across that too, if a band, a control or a row of them.
+    Group(u8),
+    /// For a list's cell: what its list reached across ([`rows_reach`]).
+    Host(u8),
+}
+
+impl Edge {
+    /// The edge in five bits, 0 for none.
+    fn bits(self) -> u16 {
+        let (of, p) = match self {
+            Edge::None => return 0,
+            Edge::Cell(p) => (1, p),
+            Edge::Panel(p) => (2, p),
+            Edge::Reached(p) => (3, p),
+            Edge::Host(p) => (4, p),
+            Edge::Line(p) => (5, p),
+            Edge::Group(p) => (6, p),
+        };
+        of << 2 | u16::from(p)
+    }
+
+    fn of(bits: u16) -> Self {
+        let p = (bits & 3) as u8;
+        match bits >> 2 & 7 {
+            1 => Edge::Cell(p),
+            2 => Edge::Panel(p),
+            3 => Edge::Reached(p),
+            4 => Edge::Host(p),
+            5 => Edge::Line(p),
+            6 => Edge::Group(p),
+            _ => Edge::None,
         }
     }
 
-    /// Whether a box of `role` may reach a line around it.
-    fn reaches(self, role: Role, of_bands: impl Fn() -> bool) -> bool {
-        let band = !role.control && shows(role.fill);
-        !role.text
-            && ((band && self.bands_reach)
-                || (self.rows_reach && (row_of_its_own(role) || of_bands())))
-    }
-
-    /// Whether a box of `role` and `style` in `self` may be laid out by what
-    /// is around it.
-    pub(crate) fn read_by(self, role: Role, style: &Style, of_bands: impl Fn() -> bool) -> bool {
-        // Spacing that is a row in a frame only ([`space_between`]).
-        let spaced = |v: CompactLength| {
-            v.tag() == CompactLength::PERCENT_TAG
-                || length(v).is_some_and(|v| (12.0 - EPSILON..16.0).contains(&v))
+    /// The edge as far as `reads` tell it apart.
+    fn read(self, reads: Reads) -> Edge {
+        let read = match self {
+            Edge::Line(_) => Reads::BAND,
+            Edge::Group(_) => Reads::GROUP,
+            _ => Reads::ROW,
         };
-        let against = self.against_line && {
-            let (least, most) = side_padding(role, style);
-            role.indicator == Indicator::Vertical
-                || (most >= 4.0 - EPSILON && least < 8.0 - EPSILON)
-        };
-        against
-            || spaced(style.gap.height.into_raw())
-            || spaced(style.margin.top.into_raw())
-            || spaced(style.margin.bottom.into_raw())
-            || self.reaches(role, of_bands)
+        if reads.has(read) { self } else { Edge::None }
     }
 }
 
-/// The least and the most of the left and right padding of a box, in
-/// points, whatever its percentages are of.
-fn side_padding(role: Role, style: &Style) -> (f32, f32) {
-    let side = |v: LengthPercentage| {
-        let raw = v.into_raw();
-        length(raw).map_or((0.0, f32::INFINITY), |v| (v, v))
-    };
-    let (l, r) = (side(style.padding.left), side(style.padding.right));
-    // A disclosure's mark and a field's caret are padding too.
-    let most = match role.disclosure || role.input {
-        true => f32::INFINITY,
-        false => l.1.max(r.1),
-    };
-    (l.0.min(r.0), most)
+/// All that a box's layout reads of the boxes around it, but for the colors
+/// behind it ([`Look`]). The box they are in gives it to its children
+/// ([`given`]), and their layouts are cached by the part they read
+/// ([`Around::key`]): one that finds the same around it again stands.
+///
+/// In 14 bits, as it is handed to every box and looked up by: from the lowest
+/// up, whether it is
+/// - in a bordered box (a card), where rows between boxes are spared;
+/// - in a popup with no face around yet, where a box is its panel;
+/// - against a line of the box around at the left, and at the right, with no
+///   padding between;
+///
+/// each the bit of [`Reads`] that tells it was read, and then the [`Edge`]
+/// at the left and at the right.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Around(u16);
+
+impl Around {
+    /// Where the bits of the edge at each side start.
+    const EDGE_AT: [u16; 2] = [4, 9];
+    /// The bits of both.
+    const EDGES: u16 = 0x3ff << 4;
+
+    fn new(flags: [(bool, Reads); 4], edges: [Edge; 2]) -> Self {
+        let flags = (flags.iter())
+            .filter(|(on, _)| *on)
+            .fold(0, |bits, (_, flag)| bits | u16::from(flag.0));
+        Around(flags | edges[0].bits() << Self::EDGE_AT[0] | edges[1].bits() << Self::EDGE_AT[1])
+    }
+
+    fn is(self, flag: Reads) -> bool {
+        self.0 & u16::from(flag.0) != 0
+    }
+
+    fn has_edges(self) -> bool {
+        self.0 & Self::EDGES != 0
+    }
+
+    fn edge(self, side: Side) -> Edge {
+        Edge::of(self.0 >> Self::EDGE_AT[side as usize])
+    }
+
+    /// What a layout that read `reads` of it is cached by. One cached before
+    /// more was read was so by less: the rest is 0 in its key, and it stands
+    /// for any.
+    #[inline]
+    pub(crate) fn key(self, reads: Reads) -> Place {
+        // Most boxes: in no frame, or a text that reads nothing.
+        if self.0 == 0 || reads.0 == 0 {
+            return Place::new(0);
+        }
+        let flags = self.0 & u16::from(reads.0 & Reads::FLAGS);
+        let edge = |side| self.edge(side).read(reads).bits() << Self::EDGE_AT[side as usize];
+        let edges = match self.0 & Self::EDGES {
+            0 => 0,
+            _ => edge(Side::Left) | edge(Side::Right),
+        };
+        Place::new(flags | edges)
+    }
+
+    /// Whether a layout cached by `place` found an edge it may reach.
+    pub(crate) fn has_edge(place: Place) -> bool {
+        place.get() & Self::EDGES != 0
+    }
 }
 
-/// Whether a box of `role` is a row of its own in one that holds only such
-/// ([`reach`]): a control or, as far as its fill tells, a band.
-pub(crate) fn row_of_its_own(role: Role) -> bool {
-    role.control || (role.scroll && role.sized) || shows(role.fill)
+/// The most columns of padding an [`Edge`] tells: a box's is two
+/// ([`space_x`], [`disclosure_lead`]) and a field's one for its caret.
+const MOST_PADDING: i32 = 3;
+
+/// `cols` of padding as an [`Edge`] keeps them.
+fn edge_cols(cols: i32) -> u8 {
+    debug_assert!(
+        (0..=MOST_PADDING).contains(&cols),
+        "{cols} columns of padding"
+    );
+    cols.clamp(0, MOST_PADDING) as u8
+}
+
+/// Which parts of [`Around`] were read.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Reads(u8);
+
+impl Reads {
+    const FRAMED: Reads = Reads(1);
+    const POPUP: Reads = Reads(1 << 1);
+    /// [`Around::against`] at the left, and at the right.
+    const LEFT: Reads = Reads(1 << 2);
+    const RIGHT: Reads = Reads(1 << 3);
+    /// The edges by what they are: [`Edge::Line`], [`Edge::Group`], others.
+    const BAND: Reads = Reads(1 << 4);
+    const GROUP: Reads = Reads(1 << 5);
+    const ROW: Reads = Reads(1 << 6);
+    /// Off a terminal: whether its parent's width was known, whatever it was
+    /// (`compute_flex_layout`).
+    pub(crate) const PARENT: Reads = Reads(1 << 7);
+
+    /// Those that are flags of [`Around`].
+    const FLAGS: u8 = 0xf;
+
+    pub(crate) fn has(self, any: Reads) -> bool {
+        self.0 & any.0 != 0
+    }
+
+    /// What a box laid out in a holder's place read of what is around that:
+    /// the holder has no line or padding of its own.
+    pub(crate) fn in_holder(self) -> Reads {
+        Reads(self.0 & !(Reads::LEFT | Reads::RIGHT | Reads::GROUP).0)
+    }
+}
+
+impl std::ops::BitOr for Reads {
+    type Output = Reads;
+
+    fn bitor(self, other: Reads) -> Reads {
+        Reads(self.0 | other.0)
+    }
+}
+
+/// What is around a node, noting what is read of it.
+struct Seen {
+    around: Around,
+    reads: Cell<Reads>,
+}
+
+impl Seen {
+    fn of(around: Around) -> Self {
+        Seen {
+            around,
+            reads: Cell::default(),
+        }
+    }
+
+    /// What is around `node`, a child of the box being laid out.
+    fn by(tree: &impl Tree, grid: Grid, node: NodeId) -> Self {
+        Seen::of(in_holders(tree, grid, node, tree.around()))
+    }
+
+    fn note(&self, reads: Reads) {
+        self.reads.set(self.reads.get() | reads);
+    }
+
+    fn framed(&self) -> bool {
+        self.note(Reads::FRAMED);
+        self.around.is(Reads::FRAMED)
+    }
+
+    fn popup(&self) -> bool {
+        self.note(Reads::POPUP);
+        self.around.is(Reads::POPUP)
+    }
+
+    fn against(&self, side: Side) -> bool {
+        let read = match side {
+            Side::Left => Reads::LEFT,
+            Side::Right => Reads::RIGHT,
+        };
+        self.note(read);
+        self.around.is(read)
+    }
+}
+
+/// What a box gives its children to read ([`given`]), and what they read of
+/// it that is of the boxes around it.
+struct Given {
+    around: Around,
+    /// It frames them itself, whatever is around it.
+    frames: bool,
+    /// A side has padding: whether it is a popup's panel tells its edge.
+    padded: bool,
+    /// They may reach what is around it through it.
+    passes: bool,
+    /// They may be a popup's panel for all it shows.
+    faceless: bool,
+}
+
+impl Given {
+    /// What the box read of what is around it for its children, which read
+    /// `reads` of what it gave them.
+    fn passed(&self, reads: Reads) -> Reads {
+        let edges = Reads::BAND | Reads::GROUP | Reads::ROW;
+        let mut passed = Reads::default();
+        if reads.has(Reads::FRAMED) && !self.frames {
+            passed = passed | Reads::FRAMED | Reads::POPUP;
+        }
+        if (reads.has(Reads::POPUP) && self.faceless) || (reads.has(edges) && self.padded) {
+            passed = passed | Reads::POPUP;
+        }
+        if self.passes {
+            passed = passed | Reads(reads.0 & (Reads::BAND | Reads::ROW).0);
+        }
+        passed
+    }
+}
+
+/// What `node`, itself in `seen`, gives its children to read with its border
+/// and padding at `insets`. `frames`: it is framed by a border or a popup's
+/// line of its own.
+fn given(
+    tree: &impl Tree,
+    grid: Grid,
+    node: NodeId,
+    seen: &Seen,
+    insets: Insets,
+    frames: bool,
+) -> Given {
+    let (role, style) = (tree.role(node), tree.style(node));
+    let Insets { border, padding } = insets;
+    let root = tree.is_root(node);
+    // What is in a row reaches nothing: it spans no column.
+    let column = columnar(style);
+    // Most boxes: nothing around, and nothing of its own to give.
+    if seen.around == Around::default() && insets == Insets::default() && !frames && !role.overlay {
+        return Given {
+            around: seen.around,
+            frames,
+            padded: false,
+            passes: column && !root && !role.scroll,
+            faceless: !role.root,
+        };
+    }
+    // Its insets read their own part of what is around it already.
+    let around = seen.around;
+    let popup = around.is(Reads::POPUP);
+    let panel = role.overlay || popup;
+    let mut passes = false;
+    let mut edge = |side: Side, border: i32, padding: i32| {
+        if !column {
+            return Edge::None;
+        }
+        if padding > 0 {
+            let p = edge_cols(padding);
+            // A list's cell keeps what its list reached across
+            // ([`rows_reach`]): the row in it (a select's option, through
+            // the holder of the app's rows) reaches across that, so its band
+            // runs line to line, its text kept where the cell's padding is.
+            if root && tree.host(node).is_some() {
+                return Edge::Cell(p);
+            }
+            if panel {
+                return Edge::Panel(p);
+            }
+            if border > 0 {
+                return Edge::Line(p);
+            }
+            // A band, a control or a row of them in a row that reached a
+            // popup's line and kept its padding (a code block in a hover
+            // card's document, an item under a group's title, a card's
+            // buttons under its message) reaches across that padding too.
+            if root {
+                return Edge::None;
+            }
+            let (l, r) = reach(tree, grid, node, None, seen);
+            let (reached, _) = if side == Side::Left { l } else { r };
+            return if reached > 0 {
+                Edge::Group(p)
+            } else {
+                Edge::None
+            };
+        }
+        if border > 0 || root || role.scroll {
+            return Edge::None;
+        }
+        passes = true;
+        let through = match around.edge(side) {
+            Edge::Panel(p) | Edge::Reached(p) => Edge::Reached(p),
+            Edge::Cell(p) => Edge::Cell(p),
+            Edge::Line(p) => Edge::Line(p),
+            Edge::None | Edge::Group(_) | Edge::Host(_) => return Edge::None,
+        };
+        let stops = style.position.is_out_of_flow()
+            || margin_at(style, side, None)
+            || !spans(tree, node)
+            || surface(role, tree.backdrop(node).unwrap_or(grid.page)).is_some();
+        if stops { Edge::None } else { through }
+    };
+    let edges = [
+        edge(Side::Left, border.l, padding.l),
+        edge(Side::Right, border.r, padding.r),
+    ];
+    let shown = panel && face(tree, node);
+    Given {
+        around: Around::new(
+            [
+                (frames || around.is(Reads::FRAMED), Reads::FRAMED),
+                (
+                    (role.overlay || (popup && !role.root)) && !shown,
+                    Reads::POPUP,
+                ),
+                (border.l > 0 && padding.l == 0, Reads::LEFT),
+                (border.r > 0 && padding.r == 0, Reads::RIGHT),
+            ],
+            edges,
+        ),
+        frames,
+        padded: column && (padding.l > 0 || padding.r > 0),
+        passes,
+        faceless: !role.overlay && !role.root,
+    }
+}
+
+/// What is around `node` in a box that gives its children `around`: through
+/// the holders it is laid out in the place of.
+pub(crate) fn in_holders(tree: &impl Tree, grid: Grid, node: NodeId, around: Around) -> Around {
+    // A holder adds nothing to nothing.
+    if around == Around::default() {
+        return around;
+    }
+    match tree.parent(node) {
+        Some(holder) if tree.through(holder) => {
+            let seen = Seen::of(in_holders(tree, grid, holder, around));
+            given(tree, grid, holder, &seen, Insets::default(), false).around
+        }
+        _ => around,
+    }
+}
+
+/// What is around `node` as the last layout of the boxes it is in tells.
+pub(crate) fn around_at(tree: &impl Tree, grid: Grid, node: NodeId) -> Around {
+    let Some(parent) = tree.parent(node) else {
+        let Some(list) = tree.host(node) else {
+            return Around::default();
+        };
+        let (l, r) = rows_reach(tree, grid, list);
+        let edge = |p: i32| match edge_cols(p) {
+            0 => Edge::None,
+            p => Edge::Host(p),
+        };
+        return Around::new([(false, Reads::FRAMED); 4], [edge(l), edge(r)]);
+    };
+    let seen = Seen::of(around_at(tree, grid, parent));
+    let insets = tree.insets(parent);
+    let frames = insets.border != Sides::default() || framed_panel(tree, parent, seen.around);
+    given(tree, grid, parent, &seen, insets, frames).around
+}
+
+/// Whether `node`, itself in `around`, is a popup's panel framed by the line
+/// its overlay draws a Cell outside it (`Core::framed_box`), whether its own
+/// border takes Cells: a box in a bare overlay, or the overlay itself when it
+/// shows a face. So is a list's cell whose list reached a popup's line: a row
+/// of that panel, laid out apart.
+fn framed_panel(tree: &impl Tree, node: NodeId, around: Around) -> bool {
+    match tree.role(node).overlay {
+        true => face(tree, node),
+        false => {
+            let host = |side| matches!(around.edge(side), Edge::Host(_));
+            around.is(Reads::POPUP) || host(Side::Left) || host(Side::Right)
+        }
+    }
 }
 
 /// The columns a disclosure (a collapsible's or an accordion's trigger,
@@ -1598,12 +1922,12 @@ const FULLY_ROUND: f32 = 1000.0;
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Surface;
 
-/// The alpha above which a fill counts (8 / 255).
-const FILL_ALPHA: f32 = 0.03;
+/// The alpha from which a fill counts, of 255.
+const FILL_ALPHA: u32 = 8;
 
 /// Whether a box shows its fill.
 fn shows(fill: Color) -> bool {
-    fill.to_f64().3 as f32 > FILL_ALPHA
+    fill.0 & 0xff >= FILL_ALPHA
 }
 
 /// Whether a fill hides what is behind it: it is the backdrop of the boxes
@@ -1635,11 +1959,40 @@ pub(crate) struct Look {
 }
 
 impl Look {
-    /// Whether the boxes in one that looked like `before` are laid out by
-    /// what changed: whether it is a surface or shows a face.
-    pub(crate) fn shows_in_it(self, before: Look) -> bool {
-        self.surface != before.surface || self.shows != before.shows
+    /// Whether all that tells the two apart is that one is a surface.
+    pub(crate) fn but_for_surface(self, other: Look) -> bool {
+        Look {
+            surface: other.surface,
+            ..self
+        } == other
     }
+}
+
+/// Whether a box of `role` and `style` may have other insets or another
+/// height as a surface than as none, whatever is around it: it has a border,
+/// padding that is other columns then ([`own_insets`]), or may be a bar
+/// ([`bar`]). A control is told apart from the next by its fill.
+pub(crate) fn surface_moves(role: Role, style: &Style) -> bool {
+    let within = |v: CompactLength, tells: fn(f32) -> bool| match length(v) {
+        Some(v) => tells(v),
+        None => v.tag() == CompactLength::PERCENT_TAG,
+    };
+    let side = |v: LengthPercentage| {
+        within(v.into_raw(), |v| {
+            (4.0 - EPSILON..8.0).contains(&v) || (12.0 - EPSILON..24.0).contains(&v)
+        })
+    };
+    let end = |v: LengthPercentage| within(v.into_raw(), |v| v >= 12.0 - EPSILON);
+    let p = style.padding;
+    lined(style)
+        || side(p.left)
+        || side(p.right)
+        || end(p.top)
+        || end(p.bottom)
+        || within(style.size.height.into_raw(), |v| v < 16.0)
+        || role.control
+        || role.fills
+        || role.safe_bottom
 }
 
 /// How a box of role `role` styled `style` over `backdrop` looks to the
@@ -1732,7 +2085,7 @@ fn margins(
     grid: Grid,
     style: &Style,
     parent_width: Option<f32>,
-    framed: bool,
+    framed: impl Fn() -> bool,
     layers: bool,
 ) -> Sides {
     let x = |v| {
@@ -1744,7 +2097,7 @@ fn margins(
     let y = |v| {
         lpa(v, parent_width).map_or(0, |p| match layers {
             true => grid.rows(p).max(0),
-            false => space_between(p, framed),
+            false => space_between(p, &framed),
         })
     };
     Sides {
@@ -1758,7 +2111,7 @@ fn margins(
 /// The margins of a box with `style` in a line of text `width` wide, in
 /// points: whole Cells ([`margins`]).
 pub(super) fn inline_margin(grid: Grid, style: &Style, width: Option<f32>) -> Rect<f32> {
-    let cells = margins(grid, style, width, false, false);
+    let cells = margins(grid, style, width, || false, false);
     Rect {
         left: cells.l as f32 * grid.width,
         right: cells.r as f32 * grid.width,
@@ -1800,12 +2153,13 @@ fn bar_room(
     edges: Sides,
     parent_w: Option<f32>,
     grid: Grid,
+    seen: &Seen,
 ) -> Option<Sides> {
     let (w, h) = (size.w - edges.x(), size.h - edges.y());
     match role.indicator {
         Indicator::No => None,
         Indicator::Vertical
-            if w > 1 && content.h > h && !on_line(tree, node, size, parent_w, grid) =>
+            if w > 1 && content.h > h && !on_line(tree, node, size, parent_w, grid, seen) =>
         {
             Some(Sides {
                 r: 1,
@@ -1822,14 +2176,17 @@ fn bar_room(
 
 /// Whether scroll view `node`, `size` wide, spans its parent's content up
 /// to its right border, with no padding between: its bar is that line.
-fn on_line(tree: &impl Tree, node: NodeId, size: Cells, parent_w: Option<f32>, grid: Grid) -> bool {
-    let Some(parent) = tree.parent(node) else {
-        return false;
-    };
-    let insets = tree.insets(parent);
-    insets.border.r > 0
-        && insets.padding.r == 0
+fn on_line(
+    tree: &impl Tree,
+    node: NodeId,
+    size: Cells,
+    parent_w: Option<f32>,
+    grid: Grid,
+    seen: &Seen,
+) -> bool {
+    tree.parent(node).is_some()
         && parent_w.is_some_and(|w| grid.fit_cols(w) == size.w)
+        && seen.against(Side::Right)
 }
 
 /// The room list `role`, laid out at `own`, leaves its scroll bar when its
@@ -1939,16 +2296,6 @@ fn input(
     }
 }
 
-/// Forgets what `node` keeps of its border and padding while its children
-/// are measured, before that is known: measured by what its last full layout
-/// kept, a layout would depend on the one before it. Returns that, for
-/// [`Tree::set_insets`] after it.
-fn forget_insets(tree: &mut impl Tree, node: NodeId) -> Option<Insets> {
-    let kept = Some(tree.insets(node)).filter(|&kept| kept != Insets::default())?;
-    tree.set_insets(node, Insets::default());
-    Some(kept)
-}
-
 /// Lays `node` out in a terminal within `inputs` (in points, whole Cells
 /// of `grid`): the module's docs.
 pub(crate) fn compute(
@@ -1956,6 +2303,22 @@ pub(crate) fn compute(
     node: NodeId,
     inputs: LayoutInput,
     grid: Grid,
+) -> LayoutOutput {
+    let seen = Seen::of(tree.around());
+    let output = lay_out(tree, node, inputs, grid, &seen);
+    tree.set_around(seen.around);
+    tree.has_read(node, seen.reads.get());
+    output
+}
+
+/// [`compute`], `node` itself in `seen`.
+#[inline(always)]
+fn lay_out(
+    tree: &mut impl Tree,
+    node: NodeId,
+    inputs: LayoutInput,
+    grid: Grid,
+    seen: &Seen,
 ) -> LayoutOutput {
     let role = tree.role(node);
     let k = kind(tree, node);
@@ -1965,7 +2328,7 @@ pub(crate) fn compute(
         .container
         .then(|| surface(role, tree.backdrop(node).unwrap_or(grid.page)))
         .flatten();
-    let (border, padding) = insets(tree, node, k, parent_w, grid, surface);
+    let (border, padding) = insets(tree, node, k, parent_w, grid, surface, seen);
     let inset = border.add(padding);
     let s = tree.style(node);
     // A text's explicit width was set to hold its line in a GUI's font:
@@ -2023,11 +2386,11 @@ pub(crate) fn compute(
                 && ((k.container && w > 0 && w < SMALL_BOX)
                     || (role.control && !k.labelled && !k.empty && !k.measures)) =>
         {
-            let kept = forget_insets(tree, node);
+            // Its border and padding are not settled yet: as none.
+            let given = given(tree, grid, node, seen, Insets::default(), false);
+            tree.set_around(given.around);
             let words = children_words(tree, grid, node);
-            if let Some(kept) = kept {
-                tree.set_insets(node, kept);
-            }
+            seen.note(given.passed(tree.take_reads()));
             Some(w.max(words + inset.x()))
         }
         ew => ew,
@@ -2173,10 +2536,6 @@ pub(crate) fn compute(
     // as a box, whatever little it holds: its border is what it shows.
     let tall = framed_box(tree.style(node), role);
     let perform = inputs.run_mode == RunMode::PerformLayout;
-    let kept = match perform {
-        true => None,
-        false => forget_insets(tree, node),
-    };
     let mut flow = Vec::new();
     let mut absolute = Vec::new();
     let mut gone = Vec::new();
@@ -2190,7 +2549,6 @@ pub(crate) fn compute(
             flow.push((i as u32, child));
         }
     }
-    let outer_framed = tree.framed();
     let divided = absolute.iter().any(|&(_, c)| holds_splitter(tree, c));
     // A splitter pinned on an edge (a column header's resize handle) is
     // that edge's line: its Cell is out of the content, as a border's,
@@ -2215,7 +2573,14 @@ pub(crate) fn compute(
         && !role.fills
         && !role.root
         && absolute.is_empty()
-        && frames_one_frame(tree, node, grid, parent_w)
+        && {
+            // Its border and padding are not settled yet: as none.
+            let given = given(tree, grid, node, seen, Insets::default(), false);
+            tree.set_around(given.around);
+            let one = frames_one_frame(tree, node, grid, parent_w);
+            seen.note(given.passed(tree.take_reads()));
+            one
+        }
     {
         (border, padding) = (Sides::default(), Sides::default());
         inset = Sides::default();
@@ -2227,26 +2592,31 @@ pub(crate) fn compute(
     // border, but not a group's).
     if surface.is_none() && controls_group(tree, &flow) {
         attempt_kind.container = false;
-        (border, padding) = insets(tree, node, attempt_kind, parent_w, grid, None);
+        (border, padding) = insets(tree, node, attempt_kind, parent_w, grid, None, seen);
         inset = border.add(padding);
     }
     // The column (or row) a scroll view's bar takes once its content
     // overflows it, as a classic scroll bar does.
     let mut gutter = Sides::default();
-    // A popup's panel is framed by the line its overlay draws a Cell
-    // outside it (`Core::framed_box`), whether its own border takes Cells:
-    // a box in a bare overlay, or the overlay itself when it shows a face.
-    let panel = popup_panel(tree, node) && (!tree.role(node).overlay || face(tree, node));
-    // So is a list's cell whose list reached a popup's line: a row of that
-    // panel, laid out apart.
-    let panel = panel
-        || (tree.parent(node).is_none()
-            && tree
-                .host(node)
-                .is_some_and(|list| rows_reach(tree, grid, list) != (0, 0)));
+    let panel = framed_panel(tree, node, seen.around);
+    let mut to_children;
     let (content, mut size) = loop {
-        let framed = outer_framed || border != Sides::default() || panel;
-        tree.set_framed(framed);
+        let frames = border != Sides::default() || panel;
+        // Its children see its border and padding as they are laid out
+        // (a scroll view on its right line, [`on_line`]).
+        // While it is only measured, they are not settled: as none.
+        let settled = match perform {
+            true => Insets { border, padding },
+            false => Insets::default(),
+        };
+        to_children = given(tree, grid, node, seen, settled, frames);
+        tree.set_around(to_children.around);
+        let framed = || {
+            border != Sides::default() || {
+                seen.note(Reads::POPUP);
+                panel || seen.framed()
+            }
+        };
         let s = tree.style(node);
         let row = matches!(
             s.flex_direction,
@@ -2274,7 +2644,10 @@ pub(crate) fn compute(
                 let gap = lp(s.gap.height, parent_h);
                 space_between(gap, framed).max(i32::from(divided && gap > EPSILON))
             },
-            gap_cross: if row {
+            gap_cross: if row && s.flex_wrap == FlexWrap::NoWrap && s.display != Display::Grid {
+                // One line.
+                0
+            } else if row {
                 space_between(lp(s.gap.height, parent_h), framed)
             } else {
                 gap_x(lp(s.gap.width, parent_w))
@@ -2283,11 +2656,6 @@ pub(crate) fn compute(
             banded: surface.is_some(),
             fills: role.fills,
         };
-        // Its children see its border and padding as they are laid out
-        // (a scroll view on its right line, [`on_line`]).
-        if perform {
-            tree.set_insets(node, Insets { border, padding });
-        }
         let pinned = Sides {
             l: if padding.l > 0 { 0 } else { pinned.l },
             r: if padding.r > 0 { 0 } else { pinned.r },
@@ -2336,12 +2704,13 @@ pub(crate) fn compute(
                 clamp(eh.map_or(h, |e| h.min(e)), min_h, max_h)
             }),
         };
+        seen.note(to_children.passed(tree.take_reads()));
         // A line down one side only (an alert's or a quote's bar where
         // a terminal shows no bands) is no frame around the row: it stays.
         let bar = border.t == 0 && border.b == 0 && (border.l == 0) != (border.r == 0);
         if !card && !tall && !bar && border != Sides::default() && content.h < 2 {
             attempt_kind.container = false;
-            (border, padding) = insets(tree, node, attempt_kind, parent_w, grid, None);
+            (border, padding) = insets(tree, node, attempt_kind, parent_w, grid, None, seen);
             inset = border.add(padding);
             continue;
         }
@@ -2357,7 +2726,8 @@ pub(crate) fn compute(
             continue;
         }
         if gutter == Sides::default()
-            && let Some(side) = bar_room(tree, node, role, content, size, edges, parent_w, grid)
+            && let Some(side) =
+                bar_room(tree, node, role, content, size, edges, parent_w, grid, seen)
         {
             gutter = side;
             continue;
@@ -2464,10 +2834,7 @@ pub(crate) fn compute(
             );
         }
     }
-    if let Some(kept) = kept {
-        tree.set_insets(node, kept);
-    }
-    tree.set_framed(outer_framed);
+    seen.note(to_children.passed(tree.take_reads()));
     // From the padding box's origin to the children's ends, as Taffy's: a
     // scroll container's trailing padding follows its content (CSS's
     // scrollable overflow), which is what the core scrolls over.
@@ -2863,7 +3230,6 @@ fn arrange_flex(
     // that measures may not have: a `50%` bar would be rows tall in one
     // pass and none in another.
     let parent = wh(row, area.parent.0, area.parent.1);
-    let framed = tree.framed();
     let parent_main_pt = parent.0.map(|c| if row { grid.x(c) } else { grid.y(c) });
     let parent_cross_pt = parent.1.map(|c| if row { grid.y(c) } else { grid.x(c) });
     let parent_w = if row { parent_main_pt } else { parent_cross_pt };
@@ -2881,6 +3247,7 @@ fn arrange_flex(
         .map(|&(order, node)| {
             let style = tree.style(node);
             let k = kind(tree, node);
+            let seen = Seen::by(tree, grid, node);
             // An explicit height in points, kept or not (a badge's 26pt
             // is its row), never stretches: as CSS's, it is no `auto`.
             let cross_auto = if row {
@@ -2891,14 +3258,14 @@ fn arrange_flex(
             };
             let a = align(style.align_self.map_or(spec.align, |a| a.keyword));
             let edges = if row {
-                blank_edges(tree, grid, node, k, parent_w)
+                blank_edges(tree, grid, node, k, parent_w, &seen)
             } else {
                 (0, 0)
             };
             let style = tree.style(node);
             let m = style.margin;
             let auto = [m.left, m.right, m.top, m.bottom].map(|v| v.is_auto());
-            let mut margin = margins(grid, style, parent_w, framed, layers(tree, node));
+            let mut margin = margins(grid, style, parent_w, || seen.framed(), layers(tree, node));
             // A box that shows nothing in a row (a field's prefix holding
             // only its focus ring, its icon left out) spaces nothing.
             if row && shows_nothing(tree, node) {
@@ -2910,10 +3277,11 @@ fn arrange_flex(
                 }
             }
             if !row {
-                let (l, r) = band_reach(tree, grid, node, parent_w);
+                let (l, r) = band_reach(tree, grid, node, parent_w, &seen);
                 margin.l -= l;
                 margin.r -= r;
             }
+            tree.note(seen.reads.get());
             if spec.fills
                 && let Some(t) = lpa(m.top, parent_w)
             {
@@ -3454,14 +3822,16 @@ fn place(
         }
     }
     let Insets { border, padding } = tree.insets(node);
+    let seen = Seen::by(tree, grid, node);
     let mut margin = margins(
         grid,
         tree.style(node),
         parent_w,
-        tree.framed(),
+        || seen.framed(),
         layers(tree, node),
     );
-    let (l, r) = band_reach(tree, grid, node, parent_w);
+    let (l, r) = band_reach(tree, grid, node, parent_w, &seen);
+    tree.note(seen.reads.get());
     margin.l -= l;
     margin.r -= r;
     let mut layout = Layout::with_order(order);
@@ -3614,6 +3984,7 @@ fn holds_splitter(tree: &impl Tree, node: NodeId) -> bool {
 /// through boxes of no border or padding of their own that hold only it.
 fn frames_one_frame(tree: &impl Tree, node: NodeId, grid: Grid, parent_w: Option<f32>) -> bool {
     let mut at = node;
+    let mut around = tree.around();
     loop {
         let mut only = None;
         for i in 0..tree.child_count(at) {
@@ -3635,7 +4006,10 @@ fn frames_one_frame(tree: &impl Tree, node: NodeId, grid: Grid, parent_w: Option
             return false;
         }
         let surface = surface(role, tree.backdrop(child).unwrap_or(grid.page));
-        let (border, padding) = insets(tree, child, k, parent_w, grid, surface);
+        let seen = Seen::of(in_holders(tree, grid, child, around));
+        let (border, padding) = insets(tree, child, k, parent_w, grid, surface, &seen);
+        around = given(tree, grid, child, &seen, Insets::default(), false).around;
+        tree.note(seen.reads.get());
         if border != Sides::default() {
             return true;
         }
@@ -3654,13 +4028,14 @@ fn blank_edges(
     node: NodeId,
     k: Kind,
     parent_w: Option<f32>,
+    seen: &Seen,
 ) -> (i32, i32) {
     let role = tree.role(node);
     let surface = k
         .container
         .then(|| surface(role, tree.backdrop(node).unwrap_or(grid.page)))
         .flatten();
-    let (b, p) = insets(tree, node, k, parent_w, grid, surface);
+    let (b, p) = insets(tree, node, k, parent_w, grid, surface, seen);
     let (l, r) = (b.l + p.l, b.r + p.r + i32::from(trails(tree, node)));
     // An icon shown as its label in an explicit width wider than it (a
     // chevron in its square) has blank columns around it.
@@ -4083,7 +4458,10 @@ mod tests {
         assert_eq!([4.0, 8.0, 16.0, 24.0, 32.0].map(space_x), [0, 1, 1, 2, 2]);
         assert_eq!([8.0, 12.0, 16.0, 24.0, 48.0].map(space_y), [0, 1, 1, 1, 1]);
         assert_eq!([0.0, 4.0, 24.0].map(gap_x), [0, 1, 2]);
-        assert_eq!([8.0, 12.0, 16.0].map(|p| space_between(p, true)), [0, 1, 1]);
-        assert_eq!([12.0, 16.0].map(|p| space_between(p, false)), [0, 1]);
+        assert_eq!(
+            [8.0, 12.0, 16.0].map(|p| space_between(p, || true)),
+            [0, 1, 1]
+        );
+        assert_eq!([12.0, 16.0].map(|p| space_between(p, || false)), [0, 1]);
     }
 }

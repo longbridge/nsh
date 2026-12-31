@@ -14,7 +14,10 @@
 //! relayouts. The cache only says whether that one still stands and is
 //! handed it to answer from.
 
-use std::{cell::Cell, num::NonZeroU8};
+use std::{
+    cell::Cell,
+    num::{NonZeroU8, NonZeroU16},
+};
 
 use taffy::{
     AvailableSpace, CollapsibleMarginSet, LayoutInput, LayoutOutput, RequestedAxis, RunMode, Size,
@@ -22,6 +25,25 @@ use taffy::{
 };
 
 use super::layout_tree::Images;
+
+/// What a node's layouts are cached by that its input does not tell:
+/// `View::keyed_nest` of it, and in a terminal what it read of the boxes
+/// around it (`terminal_layout::Around::key`), in 15 bits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Place(NonZeroU16);
+
+impl Place {
+    const SET: u16 = 1 << 15;
+
+    pub(crate) fn new(bits: u16) -> Self {
+        debug_assert!(bits < Self::SET);
+        Self(NonZeroU16::new(bits | Self::SET).unwrap_or(NonZeroU16::MIN))
+    }
+
+    pub(crate) fn get(self) -> u16 {
+        self.0.get() & !Self::SET
+    }
+}
 
 /// As many measuring answers as Taffy keeps.
 const CACHE_SIZE: usize = 9;
@@ -57,12 +79,11 @@ struct Key {
     /// The parent's size, its sign bits the axes asked for.
     parent: u64,
     definite: Size<bool>,
-    /// `View::keyed_nest` of the node (`layout_tree.rs`).
-    nest: u8,
+    place: Place,
 }
 
 impl Key {
-    fn of(input: &LayoutInput, nest: u8) -> Self {
+    fn of(input: &LayoutInput, place: Place) -> Self {
         let axis = match input.axis {
             RequestedAxis::Horizontal => SIGN_BIT_1,
             RequestedAxis::Vertical => SIGN_BIT_2,
@@ -80,7 +101,7 @@ impl Key {
             definite: input
                 .known_dimensions_are_definite
                 .zip_map(known, |definite, known| definite || known.is_none()),
-            nest,
+            place,
         }
     }
 
@@ -89,7 +110,7 @@ impl Key {
         let axes = self.parent & BOTH_SIGN_BITS_MASK;
         self.known_space == other.known_space
             && self.definite == other.definite
-            && self.nest == other.nest
+            && self.place == other.place
             && self.parent & X_AXIS_VALUE_MASK & NON_SIGN_BITS_MASK
                 == other.parent & X_AXIS_VALUE_MASK & NON_SIGN_BITS_MASK
             && (axes == BOTH_SIGN_BITS_MASK || axes == other.parent & BOTH_SIGN_BITS_MASK)
@@ -127,15 +148,13 @@ impl Widths {
 /// A node's cached layouts.
 pub(crate) struct LayoutCache {
     /// The node's last full layout, which its node keeps, stands: what it
-    /// was given and gave back answers the same input again.
-    laid_out: bool,
+    /// was given and gave back answers the same input again, in this place.
+    laid_out: Option<Place>,
     measures: Vec<(Key, Size<f32>)>,
     /// Which measuring answers were used since stored: a bit each.
     used: Cell<u16>,
     next: u8,
     mode: u8,
-    /// The nest the last full layout was keyed by.
-    nest: u8,
     /// `View::widths_in` the node (`layout_tree.rs`), once asked: that only
     /// changes with its cache cleared.
     pub(super) widths_in: Cell<Option<Widths>>,
@@ -146,12 +165,11 @@ pub(crate) struct LayoutCache {
 impl LayoutCache {
     pub(crate) const fn new() -> Self {
         LayoutCache {
-            laid_out: false,
+            laid_out: None,
             measures: Vec::new(),
             used: Cell::new(0),
             next: 0,
             mode: 0,
-            nest: 0,
             widths_in: Cell::new(None),
             images: Cell::new(None),
         }
@@ -164,16 +182,16 @@ impl LayoutCache {
     pub(crate) fn get(
         &self,
         input: &LayoutInput,
-        nest: u8,
+        place: Place,
         last: Option<(&LayoutInput, &LayoutOutput)>,
     ) -> Option<LayoutOutput> {
         if self.mode != mode(input) {
             return None;
         }
-        let key = Key::of(input, nest);
+        let key = Key::of(input, place);
         match input.run_mode {
             RunMode::PerformLayout => last
-                .filter(|(given, _)| self.laid_out && Key::of(given, self.nest) == key)
+                .filter(|(given, _)| self.laid_out.is_some_and(|at| Key::of(given, at) == key))
                 .map(|(_, output)| output.clone()),
             RunMode::ComputeSize => {
                 let index = self.measures.iter().position(|(k, _)| k.answers(&key))?;
@@ -187,7 +205,7 @@ impl LayoutCache {
     /// Caches `output` as the answer to `input`. Of a full layout only the
     /// fact is kept: the caller keeps the input and output, and passes
     /// them to [`LayoutCache::get`].
-    pub(crate) fn store(&mut self, input: &LayoutInput, nest: u8, output: LayoutOutput) {
+    pub(crate) fn store(&mut self, input: &LayoutInput, place: Place, output: LayoutOutput) {
         if input.run_mode == RunMode::PerformHiddenLayout {
             return;
         }
@@ -197,11 +215,10 @@ impl LayoutCache {
             self.mode = mode;
         }
         if input.run_mode == RunMode::PerformLayout {
-            self.laid_out = true;
-            self.nest = nest;
+            self.laid_out = Some(place);
             return;
         }
-        let key = Key::of(input, nest);
+        let key = Key::of(input, place);
         if output.margins_can_collapse_through
             || output.top_margin != CollapsibleMarginSet::ZERO
             || output.bottom_margin != CollapsibleMarginSet::ZERO
@@ -230,7 +247,7 @@ impl LayoutCache {
     }
 
     pub(crate) fn clear(&mut self) {
-        self.laid_out = false;
+        self.laid_out = None;
         self.widths_in.set(None);
         self.images.set(None);
         self.clear_measures();
@@ -244,7 +261,13 @@ impl LayoutCache {
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        !self.laid_out && self.measures.is_empty()
+        self.laid_out.is_none() && self.measures.is_empty()
+    }
+
+    /// The places its layouts are cached by.
+    pub(crate) fn places(&self) -> impl Iterator<Item = Place> {
+        let measured = self.measures.iter().map(|(key, _)| key.place);
+        self.laid_out.into_iter().chain(measured)
     }
 }
 
@@ -292,29 +315,29 @@ mod tests {
             0., 1., 2., 3., 1., 4., 5., 6., 7., 8., 9., 2., 10., 1., 11., 12., 3.,
         ];
         for (i, &w) in widths.iter().enumerate() {
-            ours.store(&input(w), 0, output(w));
+            ours.store(&input(w), Place::new(0), output(w));
             theirs.store(&input(w), output(w));
             for probe in 0..14 {
                 let probe = input(probe as f32);
                 if i % 3 == 0 {
-                    assert_eq!(ours.get(&probe, 0, None), theirs.get(&probe));
+                    assert_eq!(ours.get(&probe, Place::new(0), None), theirs.get(&probe));
                 }
             }
         }
         let mut layout = input(3.);
         layout.run_mode = RunMode::PerformLayout;
-        ours.store(&layout, 0, output(3.));
+        ours.store(&layout, Place::new(0), output(3.));
         theirs.store(&layout, output(3.));
         // The node keeps the full layout's input and output.
         let last = (layout, output(3.));
         let kept = Some((&last.0, &last.1));
-        assert_eq!(ours.get(&layout, 0, kept), theirs.get(&layout));
-        assert!(ours.get(&layout, 0, kept).is_some());
+        assert_eq!(ours.get(&layout, Place::new(0), kept), theirs.get(&layout));
+        assert!(ours.get(&layout, Place::new(0), kept).is_some());
         let mut other = layout;
         other.known_dimensions.width = Some(4.);
-        assert_eq!(ours.get(&other, 0, kept), theirs.get(&other));
+        assert_eq!(ours.get(&other, Place::new(0), kept), theirs.get(&other));
         layout.sizing_mode = SizingMode::ContentSize;
-        assert_eq!(ours.get(&layout, 0, kept), theirs.get(&layout));
+        assert_eq!(ours.get(&layout, Place::new(0), kept), theirs.get(&layout));
         ours.clear();
         theirs.clear();
         assert!(ours.is_empty() && theirs.is_empty());
