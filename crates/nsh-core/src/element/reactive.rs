@@ -63,10 +63,11 @@ pub(crate) struct RustData {
     /// The hosts of JS's components that lost what they were placed in, for
     /// the core ([`Runtime::take_displaced`]).
     displaced: Vec<crate::NodeId>,
-    /// Hosts with at least one event handler registered (the core keeps
+    /// The events with a handler, by host, a bit each
+    /// ([`super::component::event_bit`]); none has no entry (the core keeps
     /// this in step with its handler lists; see
     /// [`super::Scope::has_listeners`]).
-    pub(super) listened: rustc_hash::FxHashSet<crate::NodeId>,
+    pub(super) listened: rustc_hash::FxHashMap<crate::NodeId, u32>,
     /// What components read of the core (the free functions of [`super`]).
     pub(crate) ambient: super::Ambient,
     /// The APIs views registered, by host ([`super::Scope::methods`]).
@@ -187,10 +188,10 @@ pub(crate) fn emit(host: crate::NodeId, event: Box<dyn super::builder::AnyEvent>
     graph().data.emits.push((host, event));
 }
 
-/// Whether any handler is registered for the component on `host` (the core
-/// records it as handlers register and go).
-pub(crate) fn has_listeners(host: crate::NodeId) -> bool {
-    graph().data.listened.contains(&host)
+/// The events of the component on `host` with a handler, a bit each (the
+/// core records it as handlers register and go).
+pub(crate) fn listened_events(host: crate::NodeId) -> u32 {
+    graph().data.listened.get(&host).copied().unwrap_or(0)
 }
 
 crate::pooled_thread_local! {
@@ -400,28 +401,28 @@ impl Runtime {
         std::mem::take(&mut graph().data.emits)
     }
 
-    /// Records whether the component on `host` has any handler, as the
-    /// core registers and drops them.
-    pub(crate) fn set_listened(&self, host: crate::NodeId, listened: bool) {
+    /// Records which `events` of the component on `host` have a handler, a
+    /// bit each, as the core registers and drops them.
+    pub(crate) fn set_listened(&self, host: crate::NodeId, events: u32) {
         let _entered = self.enter();
-        if listened {
-            graph().data.listened.insert(host);
-        } else {
+        if events == 0 {
             graph().data.listened.remove(&host);
+        } else {
+            graph().data.listened.insert(host, events);
         }
     }
 
     /// Whether the component on `host` has any handler.
     pub(crate) fn is_listened(&self, host: crate::NodeId) -> bool {
         let _entered = self.enter();
-        has_listeners(host)
+        listened_events(host) != 0
     }
 
     /// Every host recorded as having a handler, in order.
     #[cfg(test)]
     pub(crate) fn listened(&self) -> Vec<crate::NodeId> {
         let _entered = self.enter();
-        let mut hosts: Vec<_> = graph().data.listened.iter().copied().collect();
+        let mut hosts: Vec<_> = graph().data.listened.keys().copied().collect();
         hosts.sort_unstable();
         hosts
     }

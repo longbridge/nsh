@@ -66,7 +66,10 @@ impl Field {
                 id,
                 prop: component,
             },
-            Op::SetListened { host: id, listened },
+            Op::SetListened {
+                host: id,
+                events: u32::from(listened),
+            },
         ];
         ops.extend(props.iter().map(|(name, value)| given::<C>(name, value)));
         ops.push(Op::Insert {

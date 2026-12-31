@@ -5174,15 +5174,16 @@ pub enum Op {
         /// Whether a handler is attached.
         enabled: bool,
     },
-    /// Records whether a component node has any `on…` handler attached
-    /// from JS (the presence record `Scope::has_listeners` reads): JS
-    /// hosts queue it as they register or drop component handlers, since
+    /// Records which events of a component node have an `on…` handler
+    /// attached from JS (the presence record `Scope::has_listeners` reads):
+    /// JS hosts queue it as they register or drop component handlers, since
     /// their handler table is theirs alone.
     SetListened {
         /// Component node id.
         host: NodeId,
-        /// Whether a handler is attached.
-        listened: bool,
+        /// The events with a handler, a bit each, in the order of the
+        /// component's spec (`element::__private::event_bit`); 0 for none.
+        events: u32,
     },
     /// Inserts (or moves) `child` into `parent` before `before`, or appends.
     Insert {

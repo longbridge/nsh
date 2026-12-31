@@ -18,14 +18,21 @@ test("TSX event handlers mark the component as listened and clear it on cleanup"
   let next = 1;
   const dom = { rt: { element: () => ({ id: next++ }), prop() {} } };
   const components = createComponents((op, args) => calls.push([op, args]), {}, reactive, dom, () => {});
-  const spec = { name: "Slider", id: 0, props: [], events: ["change"], methods: [], hostProps: [] };
+  const events = ["change", "changeEnd", ...Array.from({ length: 40 }, (_, i) => `later${i}`)];
+  const spec = { name: "Slider", id: 0, props: [], events, methods: [], hostProps: [] };
   const Slider = components.make(spec, () => {});
   const listened = () => calls.filter(([op]) => op === 316).map(([, [node, on]]) => [node.id, on]);
 
   const node = Slider({ onChange() {} });
-  assert.deepEqual(listened(), [[node.id, true]]);
+  assert.deepEqual(listened(), [[node.id, 1]]);
   for (const fn of cleanups) fn();
-  assert.deepEqual(listened(), [[node.id, true], [node.id, false]]);
+  assert.deepEqual(listened(), [[node.id, 1], [node.id, 0]]);
+
+  // A bit per event; those past the last bit share it. One given as
+  // `undefined` may become a function later, so it counts.
+  calls.length = 0;
+  const other = Slider({ onChangeEnd: undefined, onLater35() {} });
+  assert.deepEqual(listened(), [[other.id, 2 ** 31 + 2]]);
 
   calls.length = 0;
   Slider({});

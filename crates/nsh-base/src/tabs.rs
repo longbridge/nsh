@@ -105,8 +105,14 @@ pub fn Tab(props: TabProps, cx: Scope<TabEvent>) -> impl IntoElement {
         .selected_style(props.selected_style)
         .hit_slop(props.hit_slop)
         .on_press(move |_: &()| cx.emit(TabEvent::Press))
-        .on_press_down(move |_: &()| cx.emit(TabEvent::PressDown))
-        .on_press_up(move |_: &()| cx.emit(TabEvent::PressUp))
+        // Few tabs have a handler of these two: the platform reports them
+        // for those only.
+        .when(cx.__hears(&TabEvent::PressDown), |view| {
+            view.on_press_down(move |_: &()| cx.emit(TabEvent::PressDown))
+        })
+        .when(cx.__hears(&TabEvent::PressUp), |view| {
+            view.on_press_up(move |_: &()| cx.emit(TabEvent::PressUp))
+        })
         .child(props.children)
 }
 

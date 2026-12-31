@@ -371,6 +371,21 @@ pub trait Event: 'static {
 
     /// Its data as a JS value of `host` (converted when JS hears it).
     fn data_js<'a>(&self, host: &'a dyn JsHost) -> Result<JsOwned<'a>, PropError>;
+
+    /// Where its variant is in [`Self::spec`] (`#[derive(Event)]` gives it);
+    /// `None` when that is not known.
+    #[doc(hidden)]
+    fn __index(&self) -> Option<usize> {
+        None
+    }
+}
+
+/// The bit of the event at `index` of a component's spec in the record of
+/// which of its events have a handler ([`super::Scope::__hears`]). The
+/// events past the last bit share it: each counts as heard while one is.
+#[doc(hidden)]
+pub fn event_bit(index: usize) -> u32 {
+    1 << index.min(u32::BITS as usize - 1)
 }
 
 /// The events of a component that has none.

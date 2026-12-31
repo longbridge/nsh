@@ -1257,6 +1257,10 @@ fn event(input: DeriveInput) -> syn::Result<TokenStream2> {
     let mut specs = Vec::new();
     let mut name_arms = Vec::new();
     let mut data_arms = Vec::new();
+    let variants = data.variants.iter().map(|v| &v.ident);
+    let index_arms = variants
+        .enumerate()
+        .map(|(i, ident)| quote!(Self::#ident { .. } => #i));
     // The listener methods: (variant docs, method, data type, pick arm).
     let mut listeners = Vec::new();
     for v in &data.variants {
@@ -1489,7 +1493,7 @@ fn event(input: DeriveInput) -> syn::Result<TokenStream2> {
                     self,
                     listener: impl #ui::IntoListener<<$event as #ui::__private::EventVariant<#i>>::Data, M>,
                 ) -> Self {
-                    Self(self.0.__on_variant(<$event as #ui::__private::EventVariant<#i>>::pick, listener))
+                    Self(self.0.__on_variant(#i, <$event as #ui::__private::EventVariant<#i>>::pick, listener))
                 }
             }
         });
@@ -1532,6 +1536,12 @@ fn event(input: DeriveInput) -> syn::Result<TokenStream2> {
                 match self {
                     #(#data_arms,)*
                 }
+            }
+
+            fn __index(&self) -> ::core::option::Option<usize> {
+                ::core::option::Option::Some(match self {
+                    #(#index_arms,)*
+                })
             }
         }
     })

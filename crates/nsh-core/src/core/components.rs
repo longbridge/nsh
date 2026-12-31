@@ -254,11 +254,10 @@ impl EventHandlers {
         self.by_node.get(&node).map_or(&[], Vec::as_slice)
     }
 
-    /// Replaces `node`'s listeners with `listeners` (must be non-empty);
-    /// returns whether `node` already had listeners.
-    pub(super) fn replace(&mut self, node: NodeId, listeners: Vec<Listener<dyn Any>>) -> bool {
+    /// Replaces `node`'s listeners with `listeners` (must be non-empty).
+    pub(super) fn replace(&mut self, node: NodeId, listeners: Vec<Listener<dyn Any>>) {
         debug_assert!(!listeners.is_empty());
-        self.by_node.insert(node, listeners).is_some()
+        self.by_node.insert(node, listeners);
     }
 
     /// Drops `node`'s listeners; returns whether `node` had any.
@@ -7467,7 +7466,7 @@ impl<M: TextEngine> Core<M> {
                 self.set_given_handlers(id, std::mem::take(&mut el.handlers));
             }
             // Made again, it hears this run's listeners only.
-            self.set_event_handlers(inst, id, c.on_event, kept);
+            self.set_event_handlers(inst, id, c.on_event, c.heard, kept);
             // Its refs: an `ElementRef` and its `ComponentRef`, both naming
             // its node.
             let element_ref = el.attrs.take_element_ref();
@@ -11873,23 +11872,22 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
-    /// Replaces `inst`'s listeners of nested component `id`'s emitted events
-    /// and updates [`Scope::has_listeners`](crate::element::Scope::has_listeners)
-    /// when `id`'s listened state changes.
+    /// Replaces `inst`'s listeners of nested component `id`'s emitted events,
+    /// which hear `heard` of them (a bit each), and updates what
+    /// [`Scope::has_listeners`](crate::element::Scope::has_listeners) reads.
     pub(super) fn set_event_handlers(
         &self,
         inst: &mut Instance,
         id: NodeId,
         listeners: Vec<Listener<dyn Any>>,
+        heard: u32,
         kept: bool,
     ) {
-        let (was_listened, listened) = if listeners.is_empty() {
-            (kept && inst.event_handlers.remove(id), false)
-        } else {
-            (inst.event_handlers.replace(id, listeners), true)
-        };
-        if listened != was_listened {
-            self.components.runtime.set_listened(id, listened);
+        if !listeners.is_empty() {
+            inst.event_handlers.replace(id, listeners);
+            self.components.runtime.set_listened(id, heard);
+        } else if kept && inst.event_handlers.remove(id) {
+            self.components.runtime.set_listened(id, 0);
         }
     }
 
@@ -11898,7 +11896,7 @@ impl<M: TextEngine> Core<M> {
     /// `id` had any.
     pub(super) fn remove_event_handlers(&self, inst: &mut Instance, id: NodeId) {
         if inst.event_handlers.remove(id) {
-            self.components.runtime.set_listened(id, false);
+            self.components.runtime.set_listened(id, 0);
         }
     }
 
@@ -11907,7 +11905,7 @@ impl<M: TextEngine> Core<M> {
     /// every previously listened nested host.
     pub(super) fn clear_event_handlers(&self, inst: &mut Instance) {
         for id in inst.event_handlers.drain_nodes() {
-            self.components.runtime.set_listened(id, false);
+            self.components.runtime.set_listened(id, 0);
         }
     }
 
