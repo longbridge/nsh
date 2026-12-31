@@ -813,6 +813,11 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   Tab of its own.
 - **Controlled inputs**: each native edit carries an edit count; a `value` from JS is applied only if it is based on the latest
   edit, so a slow JS round trip can never overwrite newer typing (React Native's eventCount).
+  A dropped value is not lost: the count also names the last value the platform took (`nsh-core/src/input_count.rs`), so
+  `Core::input_changed` knows when an edit was made on a text the app had replaced. It makes the edit on the app's text,
+  sends that, and gives it to `onChange`: a box emptied as it sends keeps only what was typed since. A platform must take
+  the `count` of a value it applies, also of one it shows already. A value that repeats a text typed a moment ago is an
+  echo, and one set while an input method composes is an answer to it; both are dropped as before.
   While an input method composes, a `value` is held natively and applied when the composition ends, if no edit came
   after it: setting a field's text ends its composition on every platform, so an app that uppercases or filters its
   value would otherwise commit the pinyin as typed (#170).

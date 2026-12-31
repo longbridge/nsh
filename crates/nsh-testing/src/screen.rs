@@ -1155,8 +1155,9 @@ impl Screen {
             MountItem::InputValue { id, text, count } => {
                 // A value based on fewer edits than the user made is stale.
                 if let Some(input) = self.input_mut(*id)
-                    && *count >= input.count
+                    && !nsh_core::input_count::is_stale(*count, input.count)
                 {
+                    input.count = *count;
                     // A new value puts the caret at its end.
                     if input.text != *text {
                         input.selection = None;

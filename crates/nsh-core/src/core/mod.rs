@@ -739,8 +739,13 @@ struct InputState {
     value: String,
     /// JS set `value` (or `defaultValue`) at least once.
     value_set: bool,
-    /// Edits reported by the platform.
+    /// The last count the platform reported ([`crate::input_count`]).
     count: u32,
+    /// The serial of the value the platform was last sent, or of the one
+    /// its last edit was made on.
+    serial: u32,
+    /// What the platform may still show in place of the app's value.
+    typed: Option<Box<input::Typed>>,
     /// What the input shows while an input method composes in it: its
     /// value with the composition at the caret, as the platform reports
     /// it ([`Core::input_composing`]). Measured in place of the value, so

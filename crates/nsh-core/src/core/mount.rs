@@ -428,6 +428,10 @@ impl<M: TextEngine> Core<M> {
         }
         if let Some(input) = node.input.as_mut() {
             input.content = None;
+            // The new view was sent no value yet.
+            input.serial = 0;
+            input.count &= crate::input_count::EDITS;
+            input.typed = None;
             flags |= dirty::INPUT;
             if !input.value.is_empty() {
                 flags |= dirty::INPUT_VALUE;
@@ -927,11 +931,13 @@ impl<M: TextEngine> Core<M> {
                     });
                 }
                 if flags & dirty::INPUT_VALUE != 0 {
-                    self.mount.push(MountItem::InputValue {
-                        id,
-                        text: input.value.clone(),
-                        count: input.count,
-                    });
+                    let (text, count) = (input.value.clone(), input.count);
+                    let serial = crate::input_count::next_serial(input.serial);
+                    let count = crate::input_count::with_serial(count, serial);
+                    self.mount.push(MountItem::InputValue { id, text, count });
+                    if let Some(input) = self.nodes[key as usize].input.as_mut() {
+                        input.serial = serial;
+                    }
                 }
             }
             if flags & dirty::TEXT_MOUNT != 0 {

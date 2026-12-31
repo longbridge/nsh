@@ -86,6 +86,7 @@ use nsh_core::{
     Bounds, Color, EventKind, EventPayload, InputConfig, NodeId, PayloadValue, Points,
     SubmitBehavior, TextAlign,
     geometry::{Point, Size},
+    input_count,
     platform::Os,
     tailwind::state,
     text_edit::{clip_chars, key_of, pasted},
@@ -4900,7 +4901,7 @@ pub(crate) fn value(view: &NshView, text: &str, count: u32) -> bool {
         input.pending.replace(Some((text.to_owned(), count)));
         return false;
     }
-    let stale = count < input.count.get();
+    let stale = input_count::is_stale(count, input.count.get());
     set_value(view, &input, text, count);
     stale
 }
@@ -4908,9 +4909,10 @@ pub(crate) fn value(view: &NshView, text: &str, count: u32) -> bool {
 /// Applies JS's `text` unless the user edited since JS saw `count`. The
 /// caret goes to the end of the new text.
 fn set_value(view: &NshView, input: &InputState, text: &str, count: u32) {
-    if count < input.count.get() {
+    if input_count::is_stale(count, input.count.get()) {
         return;
     }
+    input.count.set(count);
     if input.text() == text {
         input.reported_text.replace(text.to_owned());
         return;

@@ -16,6 +16,7 @@ use nsh_core::{
     ReturnKeyType, SubmitBehavior, TextAlign,
     element::PropEnum,
     geometry::{point, px, size},
+    input_count,
     platform::Os,
     text_edit::{clip_chars, next_cluster},
 };
@@ -2665,11 +2666,12 @@ impl Input {
             return None;
         }
         let (edits, current) = (self.count, self.text() == self.known);
-        if let Some((text, _)) = self
+        if let Some((text, count)) = self
             .pending
-            .take_if(|(_, count)| current && *count == edits)
+            .take_if(|(_, count)| current && input_count::same_edits(*count, edits))
         {
             self.composition = None;
+            self.count = count;
             self.set_text(&text);
             return Some((false, String::new()));
         }
@@ -3055,13 +3057,17 @@ impl Input {
             return false;
         }
         self.pending = None;
-        let stale = count != self.count;
+        let stale = !input_count::same_edits(count, self.count);
         self.apply_value(text, count);
         stale
     }
 
     fn apply_value(&mut self, text: &str, count: u32) {
-        if count != self.count || self.text() == text {
+        if !input_count::same_edits(count, self.count) {
+            return;
+        }
+        self.count = count;
+        if self.text() == text {
             return;
         }
         self.set_text(text);

@@ -1553,6 +1553,7 @@ mod controlled_input;
 mod data_table_reuse;
 mod drag;
 mod drag_escape;
+mod input_value;
 mod list_reclaim;
 mod pagination_children;
 mod region_twice;

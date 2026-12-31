@@ -91,11 +91,17 @@ impl Field {
                 _ => None,
             })
             .collect();
+        // The platform takes the values its inputs are made with.
+        let count = batch.items.iter().find_map(|i| match i {
+            MountItem::InputValue { id, count, .. } if *id == inputs[0] => Some(*count),
+            _ => None,
+        });
+        let count = count.unwrap_or_default();
         Self {
             core,
             input: inputs[0],
             inputs,
-            count: 0,
+            count,
         }
     }
 
@@ -118,7 +124,10 @@ impl Field {
         let batch = self.core.commit()?;
         batch.items.iter().find_map(|i| match i {
             MountItem::InputValue { id, text, count } => {
-                assert_eq!((*id, *count), (self.input, self.count));
+                let edits = *count & crate::input_count::EDITS;
+                let held = self.count & crate::input_count::EDITS;
+                assert_eq!((*id, edits), (self.input, held));
+                self.count = *count;
                 Some(text.clone())
             }
             _ => None,
@@ -518,4 +527,245 @@ fn an_input_without_a_value_keeps_its_own_text() {
     assert_eq!(field.edit("b").as_deref(), Some(""));
     (field.input, field.count) = (field.inputs[1], 0);
     assert_eq!(field.edit("ab"), None);
+}
+
+/// Keeps an edit whole.
+#[component]
+fn Kept() -> impl IntoElement {
+    let text = source();
+    input()
+        .value(move || text.get())
+        .on_change(move |value: &str| text.set(value.to_owned()))
+}
+
+/// The app and the platform apart: an input of node 2, and what its platform
+/// holds until a value reaches it.
+struct Apart {
+    core: Core<FakeEngine>,
+    count: u32,
+}
+
+impl Apart {
+    fn new() -> Self {
+        let mut core = core();
+        let (id, tag) = (2, Tag::Input);
+        let prop = Prop::Value(String::new());
+        let mut ops = vec![Op::Create { id, tag }, Op::SetProp { id, prop }];
+        ops.push(Op::Insert {
+            parent: ROOT_ID,
+            child: id,
+            before: None,
+        });
+        apply(&mut core, ops);
+        core.commit();
+        Self { core, count: 0 }
+    }
+
+    /// The user's edit leaves `text` in the platform; what the app hears.
+    fn edit(&mut self, text: &str) -> String {
+        self.count += 1;
+        let moved = self.core.input_changed(2, text, self.count);
+        moved.unwrap_or_else(|| text.to_owned())
+    }
+
+    /// The app sets `text`; the value sent, if any.
+    fn set(&mut self, text: &str) -> Option<(String, u32)> {
+        let prop = Prop::Value(text.into());
+        self.core.apply(Op::SetProp { id: 2, prop }).unwrap();
+        self.sent()
+    }
+
+    fn sent(&mut self) -> Option<(String, u32)> {
+        let batch = self.core.commit()?;
+        batch.items.iter().find_map(|i| match i {
+            MountItem::InputValue { text, count, .. } => Some((text.clone(), *count)),
+            _ => None,
+        })
+    }
+
+    /// The platform takes the value sent with `count`.
+    fn take(&mut self, count: u32) {
+        assert!(!crate::input_count::is_stale(count, self.count));
+        self.count = count;
+    }
+}
+
+#[test]
+fn a_key_typed_before_the_input_was_emptied_stays_alone() {
+    let mut app = Apart::new();
+    app.edit("one");
+    let (_, stale) = app.set("").unwrap();
+    assert_eq!(app.edit("onet"), "t");
+    assert!(crate::input_count::is_stale(stale, app.count));
+    // Typed on before the text sent again arrived.
+    assert_eq!(app.sent().unwrap().0, "t");
+    assert_eq!(app.edit("onetw"), "tw");
+    let (text, count) = app.sent().unwrap();
+    assert_eq!(text, "tw");
+    app.take(count);
+    assert_eq!(app.edit("two"), "two");
+    assert_eq!(app.sent(), None);
+}
+
+#[test]
+fn the_text_just_sent_typed_again_is_kept_whole() {
+    let mut app = Apart::new();
+    app.edit("one");
+    let (_, count) = app.set("").unwrap();
+    app.take(count);
+    assert_eq!(app.edit("onet"), "onet", "pasted into the emptied input");
+    assert_eq!(app.sent(), None);
+    // A value the input shows already is taken too.
+    let (_, count) = app.set("").unwrap();
+    app.take(count);
+    assert_eq!(app.set("a").unwrap().0, "a");
+}
+
+#[test]
+fn an_edit_goes_where_it_was_made_in_the_apps_text() {
+    // The app's text, what the user made of "hello", and what comes of both.
+    for (set, edited, both) in [
+        ("hello[ab]", "hellox", "hello[ab]x"),
+        ("hello[ab]", "hexllo", "hexllo[ab]"),
+        ("hello[ab]", "hell", "hell[ab]"),
+        ("hello[ab]", "all new", "all new[ab]"),
+        ("say hello", "hello!", "say hello!"),
+        ("say hello", "ello", "say ello"),
+        ("Dear Ada,", "hellox", "Dear Ada,x"),
+        ("Dear Ada,", "all new", "all new"),
+        ("", "hell", ""),
+        ("", "xhello", "x"),
+        ("\u{1f600}", "hello\u{1f601}", "\u{1f600}\u{1f601}"),
+    ] {
+        let mut app = Apart::new();
+        app.edit("hello");
+        app.set(set).unwrap();
+        assert_eq!(app.edit(edited), both, "{set:?} {edited:?}");
+        assert_eq!(
+            app.sent().map(|s| s.0).as_deref(),
+            (both != edited).then_some(both)
+        );
+    }
+}
+
+#[test]
+fn a_late_echo_takes_no_key_back() {
+    let mut app = Apart::new();
+    app.edit("a");
+    app.edit("ab");
+    app.set("a").unwrap();
+    assert_eq!(app.edit("abc"), "abc");
+    assert_eq!(app.sent(), None);
+}
+
+#[test]
+fn a_composition_begun_before_the_input_was_emptied_loses_the_old_text() {
+    let mut app = Apart::new();
+    app.edit("one");
+    app.set("").unwrap();
+    // As the platforms that keep what is composed in the text report it.
+    app.core.input_composing(2, Some("onen"));
+    assert_eq!(app.edit("onen"), "n");
+    app.core.input_composing(2, Some("oneni"));
+    assert_eq!(app.edit("oneni"), "ni");
+    assert_eq!(app.edit("one\u{4f60}"), "\u{4f60}");
+    app.core.input_composing(2, None);
+    assert_eq!(app.sent().unwrap().0, "\u{4f60}");
+}
+
+#[test]
+fn a_value_that_answers_a_composition_changes_nothing_composed() {
+    let mut app = Apart::new();
+    app.core.input_composing(2, Some("n"));
+    app.edit("n");
+    app.set("N").unwrap();
+    assert_eq!(app.edit("ni"), "ni");
+}
+
+#[test]
+fn return_before_the_apps_text_arrived_submits_the_apps_text() {
+    let mut app = Apart::new();
+    app.edit("one");
+    app.set("").unwrap();
+    app.edit("onetwo");
+    let submitted = app.core.input_submitted(2, "onetwo", app.count);
+    assert_eq!(submitted.as_deref(), Some("two"));
+    let (_, count) = app.sent().unwrap();
+    app.take(count);
+    app.edit("two!");
+    assert_eq!(app.core.input_submitted(2, "two!", app.count), None);
+}
+
+#[test]
+fn a_bound_value_hears_the_edit_on_what_the_app_wrote() {
+    let mut field = Field::of::<Kept>();
+    field.edit("one");
+    field.write("");
+    let held = field.count;
+    assert_eq!(field.told().as_deref(), Some(""));
+    // The key landed first: the platform did not take it.
+    field.count = held + 1;
+    let moved = field.core.input_changed(field.input, "onet", field.count);
+    let (text, count) = (moved.unwrap(), field.count);
+    let payload = EventPayload::Text { text, count };
+    field
+        .core
+        .component_event(field.input, EventKind::ChangeText, &payload);
+    assert_eq!(field.told().as_deref(), Some("t"));
+}
+
+#[test]
+fn values_set_one_after_another_are_told_apart() {
+    // The input took the first and not the second when the key landed.
+    let mut app = Apart::new();
+    app.edit("one");
+    let (_, first) = app.set("two").unwrap();
+    app.set("three").unwrap();
+    app.take(first);
+    assert_eq!(app.edit("two!"), "three!");
+    assert_eq!(app.sent().unwrap().0, "three!");
+    // Longer ago than is kept: the edit stays as typed.
+    let mut app = Apart::new();
+    app.edit("one");
+    for text in ["1", "2", "3", "4", "5"] {
+        app.set(text).unwrap();
+    }
+    assert_eq!(app.edit("onet"), "onet");
+}
+
+#[test]
+fn a_read_only_input_keeps_no_text_it_showed() {
+    let mut app = Apart::new();
+    let prop = Prop::Readonly(true);
+    app.core.apply(Op::SetProp { id: 2, prop }).unwrap();
+    app.set("log").unwrap();
+    app.set("log, more").unwrap();
+    let key = app.core.key(2).unwrap();
+    let input = app.core.nodes[key as usize].input.as_ref().unwrap();
+    assert!(input.typed.is_none());
+}
+
+#[test]
+fn a_field_that_hides_its_caret_reports_what_the_platform_holds() {
+    let mut app = Apart::new();
+    let prop = Prop::Caret(false);
+    app.core.apply(Op::SetProp { id: 2, prop }).unwrap();
+    app.edit("one");
+    app.set("").unwrap();
+    assert_eq!(app.edit("onet"), "onet");
+}
+
+#[test]
+fn a_text_not_kept_leaves_no_older_one_to_match() {
+    let mut app = Apart::new();
+    app.edit("one");
+    app.set("two").unwrap();
+    let long = "x".repeat(20_000);
+    app.set(&long).unwrap();
+    for i in 0..130 {
+        let (_, count) = app.set(&format!("{long}{i}")).unwrap();
+        app.take(count);
+    }
+    let typed = format!("{long}129!");
+    assert_eq!(app.edit(&typed), typed);
 }

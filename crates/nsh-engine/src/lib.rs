@@ -4540,6 +4540,7 @@ impl<M: TextEngine + 'static> Driver<M> {
             scroll_events: FxHashMap::default(),
             touch_move: None,
             mouse_moves: Vec::new(),
+            may_send: false,
             mouse_moved: None,
             key_path: Vec::new(),
             sets_seen: SetsSeen::default(),
@@ -5115,6 +5116,25 @@ impl<M: TextEngine + 'static> Driver<M> {
                     self.state.deliver_events(script);
                 }
                 true
+            }
+            Message::Event(
+                id,
+                event @ (EventKind::ChangeText | EventKind::SubmitEditing),
+                payload,
+                lifetime,
+            ) if self.state.may_send => {
+                // A Return or a press in the same turn may have sent a draft
+                // and emptied its input: the core has to know the app's text
+                // before it hears of an edit of the old one.
+                let script = self.script.as_ref();
+                self.state.deliver_queued_events(script);
+                self.state.dispatch_mouse_moves(script);
+                let batch = self.state.commit(script);
+                if !self.quitting {
+                    self.state.submit_mount(&*self.sink, batch);
+                }
+                let message = Message::Event(id, event, payload, lifetime);
+                handle(self.script.as_ref(), &mut self.state, message)
             }
             Message::Event(id, EventKind::AuxClick, payload, lifetime) => {
                 // Preceding `onMouseUp` (or inner `onAuxClick`) handlers in the
@@ -6042,6 +6062,9 @@ struct State<M: TextEngine> {
     /// latest per view, in the order they came; sent once per [`MOUSE_MOVE_INTERVAL`] at most, and before
     /// any other event.
     mouse_moves: Vec<(NodeId, EventKind, EventPayload)>,
+    /// A Return or a press was handled since the last commit: what apps send
+    /// a draft on.
+    may_send: bool,
     /// When `mouse_moves` were last delivered.
     mouse_moved: Option<Instant>,
     /// The views a key transition reaches: the core fills it, and the
@@ -6888,6 +6911,7 @@ impl<M: TextEngine> State<M> {
     }
 
     fn commit(&mut self, script: Option<&Script>) -> Option<MountBatch> {
+        self.may_send = false;
         // Timed for the performance monitor and the trace only. The paced
         // binds below keep their own clock: it bounds them.
         let start = (self.perf.is_some() || self.trace).then(Instant::now);
@@ -7796,10 +7820,22 @@ fn handle_in_app_points<M: TextEngine>(
             {
                 scroll.dispatch(script, &mut state.core, id, nsh_core::time::now());
             }
+            if matches!(event, EventKind::SubmitEditing | EventKind::Press) {
+                state.may_send = true;
+            }
             // The core tracks input text for layout and to recognize stale
             // values (from JS and from Rust components alike).
-            if let (EventKind::ChangeText, EventPayload::Text { text, count }) = (event, &payload) {
-                state.core.input_changed(id, text, *count);
+            // An edit of a text the app replaced meanwhile goes on as one of
+            // the app's text.
+            if let EventPayload::Text { text, count } = &mut payload {
+                let moved = match event {
+                    EventKind::ChangeText => state.core.input_changed(id, text, *count),
+                    EventKind::SubmitEditing => state.core.input_submitted(id, text, *count),
+                    _ => None,
+                };
+                if let Some(moved) = moved {
+                    *text = moved;
+                }
             }
             // The platform knows the caret in the input, the core where
             // the input is.

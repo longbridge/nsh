@@ -2887,9 +2887,11 @@ impl<M: TextEngine> Core<M> {
             }
             Prop::Value(value) => {
                 if let Some(input) = node.input.as_mut() {
-                    input.value_set = true;
+                    // Its first value takes no text's place.
+                    let shown = std::mem::replace(&mut input.value_set, true) && node.created;
                     if input.value != value {
-                        input.value = value;
+                        let unsent = node.dirty & dirty::INPUT_VALUE != 0;
+                        input.replace_value(value, shown, unsent);
                         flags |= dirty::INPUT_VALUE;
                         self.measure_input(key);
                     }

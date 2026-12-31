@@ -513,6 +513,28 @@ test("a field's maxlength lets in what fits by characters, an emoji counting onc
   assert.equal(field.maxLength, undefined);
 });
 
+test("a field takes the number of each value it applies, and drops one from before an edit", () => {
+  const { player } = fakePlayer();
+  const field = { _count: 2, value: "one", removeAttribute() {} };
+  player.view = () => ({ _field: field, _id: 1, _events: new Set() });
+  globalThis.document = { activeElement: null };
+  try {
+    const value = (serial, edits) => (serial << 24) | edits;
+    player.op_iv(["iv", 1, "", value(1, 2)]);
+    assert.deepEqual([field.value, field._count], ["", value(1, 2)]);
+    // One it shows already as well.
+    player.op_iv(["iv", 1, "", value(2, 2)]);
+    assert.equal(field._count, value(2, 2));
+    // The user typed: a value from before that is stale, whatever its number.
+    field.value = "t";
+    field._count++;
+    player.op_iv(["iv", 1, "x", value(3, 2)]);
+    assert.deepEqual([field.value, field._count], ["t", value(2, 3)]);
+  } finally {
+    delete globalThis.document;
+  }
+});
+
 test("an app replacing a field's text keeps the caret where the user types", () => {
   const { player, sent } = fakePlayer();
   const ranges = [];

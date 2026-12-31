@@ -69,7 +69,7 @@ use std::{
 use gpui::{Font, FontFeatures, FontStyle, FontWeight, SharedString, TextSystem, px};
 use nsh_core::{
     AutoCapitalize, Color, EventKind, EventPayload, InputConfig, NodeId, PayloadValue, Points,
-    ReturnKeyType, SubmitBehavior, TextAlign,
+    ReturnKeyType, SubmitBehavior, TextAlign, input_count,
     tailwind::state,
     text_edit::{self as model, Composition, Model, Unit, key_of, pasted, utf16_to_byte},
 };
@@ -1841,7 +1841,7 @@ pub(crate) fn value(view: &NshView, text: &str, count: u32) -> bool {
         input.pending.replace(Some((text.to_owned(), count)));
         return false;
     }
-    let stale = count < input.count.get();
+    let stale = input_count::is_stale(count, input.count.get());
     set_value(view, &input, text, count);
     stale
 }
@@ -1856,7 +1856,11 @@ pub(crate) fn pending_value(view: &NshView) -> Option<String> {
 
 /// Applies JS's `text` unless the user edited since JS saw `count`.
 fn set_value(view: &NshView, input: &InputState, text: &str, count: u32) {
-    if count < input.count.get() || input.model.borrow().text() == text {
+    if input_count::is_stale(count, input.count.get()) {
+        return;
+    }
+    input.count.set(count);
+    if input.model.borrow().text() == text {
         return;
     }
     input.model.borrow_mut().set_text(text);

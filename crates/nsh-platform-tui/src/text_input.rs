@@ -82,9 +82,10 @@ impl Field {
     /// JS's text, unless the user typed since JS saw `count`. True when it
     /// is dropped as stale: a selection JS set with it is stale too.
     pub(crate) fn set_value(&mut self, text: &str, count: u32) -> bool {
-        if count < self.count {
+        if nsh_core::input_count::is_stale(count, self.count) {
             return true;
         }
+        self.count = count;
         if text != self.model.text() {
             self.model.set_text(text);
             self.layout_key = None;

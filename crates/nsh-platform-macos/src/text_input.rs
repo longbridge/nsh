@@ -68,6 +68,7 @@ use nsh_core::{
     Bounds, Color, EventKind, EventPayload, FontSmoothing, InputConfig, Matrix, NodeId,
     PayloadValue, Points, SubmitBehavior, TabAfter, TextAlign, ViewKind,
     geometry::{Point, Size, px},
+    input_count,
     platform::Os,
     tailwind::state,
     text_edit::{char_len, clip_chars},
@@ -4683,7 +4684,11 @@ impl InputState {
 
     /// JS's text, unless the user typed since JS saw `count`.
     fn apply_value(&self, text: &str, count: u32) {
-        if count < self.count.get() || self.editor.borrow().text() == text {
+        if input_count::is_stale(count, self.count.get()) {
+            return;
+        }
+        self.count.set(count);
+        if self.editor.borrow().text() == text {
             return;
         }
         self.replace_text(text);
@@ -6761,7 +6766,7 @@ pub(crate) fn value(view: &NshView, text: &str, count: u32) -> bool {
         return false;
     }
     *input.pending_value.borrow_mut() = None;
-    let stale = count < input.count.get();
+    let stale = input_count::is_stale(count, input.count.get());
     input.apply_value(text, count);
     stale
 }
@@ -6804,7 +6809,7 @@ pub(crate) fn reveal_after_edit(view: &NshView, count: u32) {
         return;
     };
     let editor = input.editor.borrow();
-    if input.count.get() == count
+    if input_count::same_edits(input.count.get(), count)
         && let Editor::Area { scroller, view, .. } = &*editor
         && view.frame().size.height > scroller.contentSize().height
         && editor.focused()

@@ -49,6 +49,7 @@ use nsh_core::{
     AutoCapitalize, Bounds, EventKind, EventPayload, InputConfig, KeyboardType, PayloadValue,
     Points, ResolvedTextStyle, SubmitBehavior, TextAlign,
     geometry::{Point, Size, point, px, size},
+    input_count,
     tailwind::state,
     text_edit::clip_chars,
 };
@@ -2440,16 +2441,18 @@ pub(crate) fn value(view: &NshView, text: &str, count: u32) -> bool {
     let Some(input) = view.state().input.clone() else {
         return false;
     };
-    if count < input.count.get() {
+    if input_count::is_stale(count, input.count.get()) {
         return true;
     }
     if input.app_text() == text {
+        input.count.set(count);
         return false;
     }
     if input.composition.borrow().is_some() {
         *input.held.borrow_mut() = Some((text.to_owned(), count));
         return false;
     }
+    input.count.set(count);
     input.replace_text(text);
     false
 }
@@ -2852,15 +2855,16 @@ pub(crate) fn commit_composition(view: &NshView) {
             }
             let replaced = held
                 .as_ref()
-                .is_some_and(|(_, count)| *count >= input.count.get());
+                .is_some_and(|(_, count)| !input_count::is_stale(*count, input.count.get()));
             if let Some(composed) = composed.filter(|_| !replaced && editor.text() == text) {
                 insert_text(view, &composed);
             }
         }
     }
     if let Some((text, count)) = held
-        && count >= input.count.get()
+        && !input_count::is_stale(count, input.count.get())
     {
+        input.count.set(count);
         input.replace_text(&text);
     }
 }

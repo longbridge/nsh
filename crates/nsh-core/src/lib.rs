@@ -42,6 +42,8 @@ pub mod i18n;
 pub mod id_table;
 pub mod image;
 pub mod input;
+#[doc(hidden)]
+pub mod input_count;
 pub mod js;
 pub mod keyboard;
 pub mod keymap;
