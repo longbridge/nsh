@@ -1577,7 +1577,7 @@ export interface WebViewHostProps {
   zoomable?: boolean;
   onLoadStart?: (e: WebViewNavigation) => void;
   onLoad?: (e: WebViewNavigation) => void;
-  /** The page failed to load. `code` is `"ERR_ACCESS_DENIED"` when the app's capabilities (`webview`) or `allowNavigation` do not grant it (`url` is the address of a navigation that was refused), `"ERR_FEATURE_UNAVAILABLE_ON_PLATFORM"` where the platform shows no web view (`WebView.available()`), and `"ERR_NSH_WEBVIEW_TERMINATED"` when the page's process ended (it shows no page until `reload()`, `load()` or a new source). */
+  /** The page failed to load. `code` is `"ERR_ACCESS_DENIED"` when the app's capabilities (`webview`) or `allowNavigation` do not grant it, `"ERR_FEATURE_UNAVAILABLE_ON_PLATFORM"` where the platform shows no web view (`WebView.available()`), and `"ERR_NSH_WEBVIEW_TERMINATED"` when the page's process ended (it shows no page until `reload()`, `load()` or a new source). `url` is the address of a navigation that was refused; on Android also of a page that failed to load, without a `code`. */
   onError?: (e: { message: string; code?: string; url?: string }) => void;
   /** The page called `window.nsh.postMessage(data)`. */
   onMessage?: (e: { data: string }) => void;
