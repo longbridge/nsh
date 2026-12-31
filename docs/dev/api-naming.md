@@ -217,6 +217,9 @@ go elsewhere under these rules rather than into them.
 - **State styles**: `active`, `hover`, `focus`, `disabled`, `selected` as `<state>:` classes and `<state>Style`
   objects (GPUI `InteractiveElement::active` / `hover`, `ButtonStyles::selected` / `disabled`). Later states win, and
   `disabled` wins over all (`state_style.rs` `resolve_style`). No per-feedback props (`activeOpacity`).
+- **Overflow**: the style keeps CSS's and React Native's `overflow` and its `visible` / `hidden`
+  words; Rust's `.overflow_visible()` builder sits beside `.overflow_hidden()`. Only an explicit
+  `visible` differs from unset, and only Android's native component clip reads it.
 - **Roles, not looks**: a choice that means something says what (`role: "cancel" | "destructive"`, as SwiftUI's
   `ButtonRole`); a look is the app's (`gpui-component`'s `ok_variant` has no `nsh-base` counterpart). An element's
   accessibility role is `role` (GPUI `.role(Role::…)`, `Button::role`), its name `accessibilityLabel`
@@ -486,6 +489,7 @@ them yet (`compatibility.md`). The frozen RN-shaped modules keep their names. A 
 | **`nsh/mobile`: `BackHandler`** | | | |
 | `BackHandler.addEventListener("hardwareBackPress", l)` → `{ remove() }` | `BackHandler.on("press", l)` → `() => void` | Listening | Removed with the component it was added in; `l` returns `true` when it handled the press. As `NavPage`'s `onBackPress` |
 | AndroidX `OnBackPressedCallback.handleOnBackStarted` / `handleOnBackProgressed` / `handleOnBackCancelled`, `BackEventCompat` | `BackHandler.on("progress", l)` → `() => void`; Rust `on_back_progress(f)`, `BackProgressEvent { phase, progress, edge }`, `BackPhase` | Listening | The four callbacks are one event's `phase` (`start`, `move`, `end`, `cancel`), as `PinchPhase` and `TouchPhase` name them; `progress` keeps `BackEventCompat`'s name, `edge` is a `PanEdge` as `panActivation`'s `edge` |
+| UIKit `application(_:supportedInterfaceOrientationsFor:)`, Android `Activity.setRequestedOrientation` | `setSupportedOrientations(orientations)` of `nsh/mobile`; Rust `set_supported_orientations(..)` | `NavPage`'s `supportedOrientations`, `setColorScheme` | The page prop's word and values, set for the app: a page shown with its own decides over it (UIKit intersects the two). `[]` gives back the ones the app declares, as `undefined` on the page does; no second name to release it |
 | **`nsh`: `Clipboard`** | | | |
 | `getString`, `setString`, `hasString` | `readText()`, `writeText(text): Promise<void>`, `write({ text, html }): Promise<void>`, `hasText()` | Where names come from | The DOM's `navigator.clipboard`; GPUI's `read_from_clipboard` / `write_to_clipboard` |
 | `getImage`, `setImage`, `hasImage`, `getFiles` | `readImage()`, `writeImage(src)`, `hasImage()`, `readFiles()` | Where names come from | |
@@ -1257,5 +1261,5 @@ for now (`TestStep::PressButton` carries it to a real host; `Native::press_butto
 `PickedVideo` is `PickedImage`'s `{ file, size }` and `duration` in seconds, as `<Video>`'s `onLoad` gives it. `file` is
 a `File` whose bytes stay on disk, where Flutter's `XFile` and Expo's `ImagePicker` give a path or a URI: an app reads,
 plays and uploads a `File` without a grant for a path, and nobody has to delete it. Rust's `photos::pick_video()` gives
-`PickedVideo { file, duration }`, whose `file.size` is the size in pixels, as for a picked image. GPUI Kit has no
-counterpart.
+`PickedVideo { file, duration }`, whose `file.size` is the size in pixels, as for a picked image. `duration` is 0
+when the file does not say it, which some recordings on Android do not. GPUI Kit has no counterpart.

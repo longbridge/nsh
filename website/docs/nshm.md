@@ -327,7 +327,7 @@ crate, imported from `nsh-extra` in TSX and called as `nsh_extra::<module>` in R
 |---|---|---|
 | `camera` | `Camera` | Takes a photo with the system's camera on iOS and Android |
 | `location` | `Location` | Reads the device's position once the user allows it, on macOS, iOS, Android, Windows and the web |
-| `photos` | `Photos` | Reads the user's recent photos on iOS, once the user allows it, and lets the user pick a video |
+| `photos` | `Photos` | Reads the user's recent photos on iOS, once the user allows it, and lets the user pick a video on iOS and Android |
 | `push` | `Push` | Receives remote notifications from any push service on iOS, and on Android through the service's binding |
 | `share` | `Share` | Hands text, a link or local files to the system's share sheet on iOS, Android, macOS, Windows and the web |
 | `speech` | `Speech` | Turns what the user says into text as they speak, on macOS, iOS, Android, Windows and the web |
@@ -498,12 +498,15 @@ function Clip() {
   megabytes does not fill the app's memory, and the file goes once the app holds the `File` no longer. Revoke its object
   URL when it is not needed.
 - The video can hold the place it was filmed at, as its other metadata. Remove it before others get the video.
-- The promise resolves after the picker has closed, so show that the app is waiting. A video stored only in iCloud is
-  downloaded first. One in HEVC is converted to H.264, which takes a while for a long video.
+- `duration` is 0 when the file does not say how long it is, as some screen recordings on Android.
+- The promise resolves after the picker has closed, so show that the app is waiting. A video stored only in the cloud is
+  downloaded first. iOS converts one in HEVC to H.264, which takes a while for a long video. On Android the video comes
+  as it is, so another device may not play its format.
 - It rejects when the video cannot be read, with the code `ENOSPC` when the device has no room for it. A cancel is always
   `null`. One picker shows at a time.
-- It is available on iOS. Elsewhere it rejects with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`. Desktop apps choose a video
-  with `FileDialog.openFile`, web apps with `Picker.pickFiles`.
+- It is available on iOS and Android. An Android device without the system's photo picker shows its file picker with
+  videos. Elsewhere it rejects with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`. Desktop apps choose a video with
+  `FileDialog.openFile`, web apps with `Picker.pickFiles`.
 - It needs the `picker` capability, as the rest of `Photos` does.
 
 Rust code calls `nsh_extra::photos::pick_video`, whose `PickedVideo` has the `file`, with its bytes and its size in
@@ -993,7 +996,7 @@ pub fn Gauge(props: GaugeProps) -> impl IntoElement {
 }
 ```
 
-The NSH versions an nshm builds with are its own `nsh-core` requirement (`nsh-core = "0.6"`, or its workspace's with `nsh-core.workspace = true`), which `nsh add` checks against the running `nsh` before anything compiles. An nshm developed in a Cargo workspace takes its version and this requirement from the workspace as Cargo does, its own manifest's when it is the workspace's root package. Its TypeScript declarations are generated from its Rust types, so apps check their TSX against it as they do against their own crate.
+The NSH versions an nshm builds with are its own `nsh-core` requirement (`nsh-core = "0.6"`, or its workspace's with `nsh-core.workspace = true`), which `nsh` checks before anything compiles: one written for an earlier NSH builds with the running one, and one that needs a later NSH is refused. An nshm developed in a Cargo workspace takes its version and this requirement from the workspace as Cargo does, its own manifest's when it is the workspace's root package. Its TypeScript declarations are generated from its Rust types, so apps check their TSX against it as they do against their own crate.
 
 [nsh-omarchy's `src/lib.rs`](https://github.com/native-shell/nsh-omarchy/blob/main/src/lib.rs) is a complete one: its components, exported to TSX by `#[native_module("nsh-omarchy")]`, with the `Omarchy` theme module.
 
@@ -1172,7 +1175,7 @@ fn main() {
 
 ### A TSX nshm
 
-A TSX nshm is a folder, usually a whole Git repository, whose `nsh.json` describes it: its package name and version, the NSH versions it works with, and what it exports, each specifier with its TSX entry file:
+A TSX nshm is a folder, usually a whole Git repository, whose `nsh.json` describes it: its package name and version, the earliest NSH it works with (`"nsh"`; later releases accept it too), and what it exports, each specifier with its TSX entry file:
 
 ```json
 {

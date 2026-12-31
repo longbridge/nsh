@@ -60,7 +60,7 @@ use std::collections::hash_map::Entry;
 
 use rustc_hash::FxHashMap;
 
-use super::{Core, Kind, NO_KEY, components::Instance};
+use super::{Core, Key, Kind, NO_KEY, components::Instance};
 use crate::{
     EventKind, EventMask, NodeId, Op, Prop, TextEngine,
     element::{Attrs, ElNode, SharedString},
@@ -321,6 +321,7 @@ pub(super) fn merged(js: &Attrs, own: &Attrs) -> Attrs {
             current: own.state.current.or(js.state.current),
             has_popup: own.state.has_popup || js.state.has_popup,
             invalid: own.state.invalid || js.state.invalid,
+            required: own.state.required || js.state.required,
         },
         pointer_events: if own.pointer_events == PointerEvents::default() {
             js.pointer_events
@@ -403,6 +404,19 @@ impl<M: TextEngine> Core<M> {
         Some(self.nodes[parent as usize].id).filter(|&p| self.is_slot_holder(p))
     }
 
+    /// What slot holder `key` holds of the app's: its children but the hint
+    /// overlay of the `tooltip` its component gives it, which it shows
+    /// itself while it has no one element.
+    pub(super) fn slot_content(&self, key: Key) -> impl Iterator<Item = Key> + '_ {
+        let node = &self.nodes[key as usize];
+        let tooltip = self.overlay_state.tooltips.get(&node.id);
+        let hint = tooltip.and_then(|t| self.key(t.overlay).ok());
+        node.children
+            .iter()
+            .copied()
+            .filter(move |&c| Some(c) != hint)
+    }
+
     /// The node slot holder `holder`'s props go to: its one element (a
     /// component's host by the id its view makes the node under), through
     /// the holders of the slots it was passed on from, else itself (no
@@ -415,10 +429,11 @@ impl<M: TextEngine> Core<M> {
                 return holder;
             };
             self.flush_detached_node(k);
-            let node = &self.nodes[k as usize];
-            let [child] = node.children[..] else {
+            let mut content = self.slot_content(k);
+            let (Some(child), None) = (content.next(), content.next()) else {
                 return holder;
             };
+            let node = &self.nodes[k as usize];
             let child = &self.nodes[child as usize];
             if node.kind == Kind::List
                 || child.kind == Kind::RawText
@@ -829,10 +844,21 @@ impl<M: TextEngine> Core<M> {
             return;
         }
         self.leave_slot_target(holder);
+        self.follow_slot_target(holder, host, [old, new], inst);
+    }
+
+    /// The component's part of slot `holder`, which left node `old`, goes on
+    /// `new`, and its handlers with it.
+    fn follow_slot_target(
+        &mut self,
+        holder: NodeId,
+        host: NodeId,
+        [old, new]: [NodeId; 2],
+        inst: Option<&mut Instance>,
+    ) {
         if new != holder || !self.holder_waits(holder) {
             self.join_slot_target(holder, new);
         }
-        // Its handlers follow it.
         let handlers = match inst {
             Some(inst) => Some(inst),
             None => self.components.instances.get_mut(&host).map(|i| &mut **i),
@@ -970,21 +996,33 @@ impl<M: TextEngine> Core<M> {
     /// id ([`Core::base_of`]). A slot whose props the host took by its old
     /// id (its view was made after the slot was placed, as a fill's is)
     /// moves to the new one, so the component's handlers there are found
-    /// by it and its view's attributes combine with the slot's.
+    /// by it and its view's attributes combine with the slot's. Both ids are
+    /// of the one node: the parts of a slot passed on all leave it before any
+    /// is back, as one still there would be taken for the app's own.
     pub(super) fn follow_base(&mut self, host: NodeId, was: Option<NodeId>) {
         if self.components.adopted.is_empty() {
             return;
         }
-        let holders = [Some(host), was]
+        let adopted = [Some(host), was]
             .into_iter()
             .flatten()
-            .find_map(|id| self.components.adopted.get(&id))
-            .map(|on| (on.inner, on.outer.clone()));
-        let Some((inner, outer)) = holders else {
+            .find_map(|id| Some((id, self.components.adopted.get(&id)?)))
+            .map(|(id, on)| (id, on.inner, on.outer.clone()));
+        let Some((old, inner, outer)) = adopted else {
             return;
         };
-        for holder in std::iter::once(inner).chain(outer) {
-            self.retarget_one(holder, None);
+        let new = self.slot_target_of(inner);
+        if new == old {
+            return;
+        }
+        let holders = || std::iter::once(inner).chain(outer.iter().copied());
+        for holder in holders() {
+            self.leave_slot_target(holder);
+        }
+        for holder in holders() {
+            if let Some(slot_host) = self.slot_host(&holder) {
+                self.follow_slot_target(holder, slot_host, [old, new], None);
+            }
         }
     }
 

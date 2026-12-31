@@ -23,6 +23,7 @@ import java.util.Locale;
 public final class A11yChangesTest {
     private static final int API_26 = 26, API_29 = 29, API_30 = 30, API_36 = 36;
     private static final int INVALID = 1 << 14;
+    private static final int REQUIRED = 1 << 15;
     private static int checks;
 
     public static void main(String[] args) {
@@ -73,6 +74,10 @@ public final class A11yChangesTest {
         expect("mixed to checked on API 26", 40, 24, true, true, API_26, A11yChanges.CLICKED);
         expect("current page", 0, 2 << 11, true, true, API_36, A11yChanges.STATE_DESCRIPTION);
         expect("invalid", 0, INVALID, true, true, API_36, A11yChanges.STATE_DESCRIPTION);
+        expect("required on API 30", 0, REQUIRED, true, true, API_30, A11yChanges.STATE_DESCRIPTION);
+        expect("required on API 26", 0, REQUIRED, true, true, API_26, A11yChanges.STATE_DESCRIPTION);
+        expect("required on API 36 refreshes native fieldRequired", 0, REQUIRED, true, true, API_36,
+                A11yChanges.CONTENT);
         expect("no longer current", 2 << 11, 0, true, true, API_36, A11yChanges.STATE_DESCRIPTION);
 
         // A checked change of a node with a state description changes the description: TalkBack
@@ -132,6 +137,13 @@ public final class A11yChangesTest {
         description("an unknown current", 7 << 11, null, false, null);
         description("a value's text", 0, "Medium", false, "Medium");
         description("invalid", INVALID, null, false, "invalid data");
+        descriptionAt("required before API 36", REQUIRED, null, false, API_30, "required");
+        descriptionAt("required on API 36 uses setFieldRequired", REQUIRED, null, false, API_36, null);
+        descriptionAt("invalid and required before API 36", INVALID | REQUIRED, null, false, API_30,
+                "invalid data, required");
+        descriptionAt("invalid and required on API 36", INVALID | REQUIRED, null, false, API_36, "invalid data");
+        descriptionAt("checked beside required before API 36", 8 | REQUIRED, null, false, API_30,
+                "not checked, required");
         description("checked beside expanded", 24 | 192, null, false, "checked, expanded");
         description("not checked beside invalid", 8 | INVALID, null, false, "not checked, invalid data");
         description("a switch on beside invalid", 24 | INVALID, null, true, "on, invalid data");
@@ -150,6 +162,10 @@ public final class A11yChangesTest {
         // The words follow the language: Simplified and Traditional Chinese by script or region,
         // Japanese, Korean, anything else English.
         localized("Simplified Chinese", Locale.SIMPLIFIED_CHINESE, 24 | 64 | INVALID, null, false, "已选中, 已收起, 数据无效");
+        localizedAt("Simplified Chinese required", Locale.SIMPLIFIED_CHINESE, REQUIRED, null, false, API_30, "必填");
+        localizedAt("Traditional Chinese required", Locale.forLanguageTag("zh-TW"), REQUIRED, null, false, API_30, "必填");
+        localizedAt("Japanese required", Locale.JAPANESE, REQUIRED, null, false, API_30, "必須");
+        localizedAt("Korean required", Locale.KOREAN, REQUIRED, null, false, API_30, "필수");
         localized("Chinese by script", Locale.forLanguageTag("zh-Hant-CN"), 8 | 192, null, false, "未選取, 已展開");
         localized("Chinese in Hong Kong", Locale.forLanguageTag("zh-HK"), 768 | (2 << 11), null, true, "開啟, 目前頁面");
         localized("Japanese mixed", Locale.JAPANESE, 8 | 32, null, false, "一部選択");
@@ -163,26 +179,35 @@ public final class A11yChangesTest {
 
     private static void expect(String what, int before, int after, boolean focused, boolean clicked, int sdk,
                                int wanted) {
-        String from = A11yChanges.stateDescription(before, null, false, Locale.ENGLISH);
-        String to = A11yChanges.stateDescription(after, null, false, Locale.ENGLISH);
+        String from = A11yChanges.stateDescription(before, null, false, Locale.ENGLISH, sdk);
+        String to = A11yChanges.stateDescription(after, null, false, Locale.ENGLISH, sdk);
         int got = A11yChanges.event(before, after, from, to, false, false, focused, clicked, sdk);
         check(what + ": expected " + wanted + ", got " + got, got == wanted);
     }
 
     private static void expectValue(String what, String textBefore, String textAfter, boolean rangeChanged,
                                     boolean focused, int sdk, int wanted) {
-        int got = A11yChanges.event(0, 0, A11yChanges.stateDescription(0, textBefore, false, Locale.ENGLISH),
-                A11yChanges.stateDescription(0, textAfter, false, Locale.ENGLISH), rangeChanged, false, focused, true, sdk);
+        int got = A11yChanges.event(0, 0, A11yChanges.stateDescription(0, textBefore, false, Locale.ENGLISH, sdk),
+                A11yChanges.stateDescription(0, textAfter, false, Locale.ENGLISH, sdk), rangeChanged, false, focused, true, sdk);
         check(what + ": expected " + wanted + ", got " + got, got == wanted);
     }
 
     private static void description(String what, int state, String valueText, boolean onOff, String wanted) {
-        String got = A11yChanges.stateDescription(state, valueText, onOff, Locale.ENGLISH);
+        descriptionAt(what, state, valueText, onOff, API_36, wanted);
+    }
+
+    private static void descriptionAt(String what, int state, String valueText, boolean onOff, int sdk, String wanted) {
+        String got = A11yChanges.stateDescription(state, valueText, onOff, Locale.ENGLISH, sdk);
         check(what + ": expected " + wanted + ", got " + got, java.util.Objects.equals(got, wanted));
     }
 
     private static void localized(String what, Locale locale, int state, String valueText, boolean onOff, String wanted) {
-        String got = A11yChanges.stateDescription(state, valueText, onOff, locale);
+        localizedAt(what, locale, state, valueText, onOff, API_36, wanted);
+    }
+
+    private static void localizedAt(String what, Locale locale, int state, String valueText, boolean onOff, int sdk,
+                                    String wanted) {
+        String got = A11yChanges.stateDescription(state, valueText, onOff, locale, sdk);
         check(what + ": expected " + wanted + ", got " + got, java.util.Objects.equals(got, wanted));
     }
 

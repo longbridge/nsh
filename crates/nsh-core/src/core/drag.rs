@@ -39,7 +39,9 @@
 //!
 //! The destination's `onDragOver` and `onDrop` give the pointer in it
 //! ([`DragEvent::position`]): logical points from the top left corner of
-//! its border box as laid out, scrolling counted, its transforms not.
+//! its border box as laid out, scrolling counted, its transforms not. In a
+//! zoomed scroll view it takes a drag over the box it shows as
+//! ([`Core::shown`]), and hears of the pointer in its own points still.
 //!
 //! The drag ends on release (a drop when a destination is under the
 //! pointer: its `onDrop`), on Escape (a
@@ -81,7 +83,7 @@ use crate::{
         JsEvent,
         task::{Action, Task, act_after, spawn_raw},
     },
-    geometry::{Bounds, Point, Points, point},
+    geometry::{Bounds, Point, Points, Size, point},
     ops::OverlayProp,
     overlay::{Align, OverlayAnchor, Placement},
     props::PointerEvents,
@@ -156,6 +158,34 @@ struct MadePreview {
     overlay: NodeId,
     /// The element shown, inside it (JS's).
     content: NodeId,
+}
+
+/// A drop destination, from the last layout.
+struct Destination {
+    key: Key,
+    /// The box it shows as in its root view, whose coordinates the pointer
+    /// is in, and the scale the zooms around it show it at.
+    shown: Bounds<Points>,
+    scale: f32,
+    /// The size it is laid out at.
+    size: Size<Points>,
+}
+
+impl Destination {
+    /// Where `at`, in its root view, is in it: in its own points, as
+    /// `size`.
+    fn position(&self, at: Point<Points>) -> Point<Points> {
+        in_own_points(at, &self.shown, self.scale)
+    }
+}
+
+/// Where `at` is in a view that shows as `shown`, at `scale`, in the points
+/// the view is laid out in.
+fn in_own_points(at: Point<Points>, shown: &Bounds<Points>, scale: f32) -> Point<Points> {
+    point(
+        Points((at.x - shown.origin.x).0 / scale),
+        Points((at.y - shown.origin.y).0 / scale),
+    )
 }
 
 struct Pending {
@@ -352,13 +382,10 @@ impl<M: TextEngine> Core<M> {
         };
         let value = drag.value.clone();
         let over = drag.over.map(|(id, _)| id);
-        let hit = over.and_then(|id| Some((id, self.drop_bounds(id, drag.root)?)));
+        let hit = over.and_then(|id| Some((id, self.destination(id, drag.root)?)));
         match hit {
-            Some((target, bounds)) => {
-                let event = DragEvent::new(value).at(
-                    point(at.x - bounds.origin.x, at.y - bounds.origin.y),
-                    bounds.size,
-                );
+            Some((target, on)) => {
+                let event = DragEvent::new(value).at(on.position(at), on.size);
                 if let Some(drag) = self.drag.active.as_mut() {
                     drag.over = None;
                 }
@@ -437,35 +464,29 @@ impl<M: TextEngine> Core<M> {
         };
         let (at, root) = (drag.pointer, drag.root);
         let area = |b: &Bounds<Points>| b.size.width.0 * b.size.height.0;
-        let mut best: Option<(Key, NodeId, Bounds<Points>)> = None;
+        let mut best: Option<(NodeId, Destination)> = None;
         for (&id, &(_, takes)) in &drag.answers {
             if takes != Some(true) {
                 continue;
             }
-            let Some((key, bounds)) = self.drop_hit(id, root, at) else {
+            let Some(on) = self.drop_hit(id, root, at) else {
                 continue;
             };
-            let wins = match best {
+            let wins = match &best {
                 // The innermost wins: one inside the best so far, else the
                 // best so far when this one is around it.
-                Some(b) if self.is_ancestor(b.0, key) => true,
-                Some(b) if self.is_ancestor(key, b.0) => false,
-                Some(b) => (area(&bounds), id) < (area(&b.2), b.1),
+                Some((_, b)) if self.is_ancestor(b.key, on.key) => true,
+                Some((_, b)) if self.is_ancestor(on.key, b.key) => false,
+                Some((best_id, b)) => (area(&on.shown), id) < (area(&b.shown), *best_id),
                 None => true,
             };
             // Asked last, as it walks up the tree: the best so far always
             // shows, so one that loses to it need not be asked.
-            if wins && self.shows_at(key, at) {
-                best = Some((key, id, bounds));
+            if wins && self.shows_at(on.key, at) {
+                best = Some((id, on));
             }
         }
-        let now = best.map(|(_, id, bounds)| {
-            (
-                id,
-                point(at.x - bounds.origin.x, at.y - bounds.origin.y),
-                bounds,
-            )
-        });
+        let now = best.map(|(id, on)| (id, on.position(at), on.size));
         let value = drag.value.clone();
         let before = drag.over;
         if now.map(|n| n.0) != before.map(|b| b.0) {
@@ -484,13 +505,13 @@ impl<M: TextEngine> Core<M> {
         }
         // Where the pointer is in it, when that changed: a tick that moved
         // nothing tells nothing.
-        if let Some((id, position, bounds)) = now
+        if let Some((id, position, size)) = now
             && before != Some((id, position))
         {
             self.raise_drag(
                 id,
                 EventKind::DragOver,
-                DragEvent::new(value).at(position, bounds.size),
+                DragEvent::new(value).at(position, size),
             );
         }
         if let Some(drag) = self.drag.active.as_mut() {
@@ -498,35 +519,39 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
-    /// Destination `id`'s frame in root view `root`, when `at` is in it and
-    /// it still is a destination: it listens to `onDrop`, is enabled and
-    /// laid out in that root view. Whether it shows there is not looked at
+    /// [`Self::destination`] `id`, when `at` is in the box it shows as.
+    /// Whether the views around it show it there is not looked at
     /// ([`Self::shows_at`]).
-    fn drop_hit(&self, id: NodeId, root: Key, at: Point<Points>) -> Option<(Key, Bounds<Points>)> {
-        let key = self.enabled_view(id)?;
-        if !self.nodes[key as usize].events.contains(EventKind::Drop) {
-            return None;
-        }
-        let m = self.measure(id)?;
-        let bounds = Bounds {
-            origin: m.page,
-            size: m.frame.size,
-        };
-        (bounds.contains(&at) && self.root_view_of(key) == root).then_some((key, bounds))
+    fn drop_hit(&self, id: NodeId, root: Key, at: Point<Points>) -> Option<Destination> {
+        self.destination_where(id, root, |shown| shown.contains(&at))
     }
 
-    /// [`Self::drop_hit`]'s frame, wherever the pointer is.
-    fn drop_bounds(&self, id: NodeId, root: Key) -> Option<Bounds<Points>> {
+    /// Destination `id` of root view `root`, wherever the pointer is, while
+    /// it still is one: it listens to `onDrop`, is enabled and laid out in
+    /// that root view.
+    fn destination(&self, id: NodeId, root: Key) -> Option<Destination> {
+        self.destination_where(id, root, |_| true)
+    }
+
+    /// [`Self::destination`], when the box it shows as is `wanted`: asked
+    /// before its root view is, which takes a walk up the tree.
+    fn destination_where(
+        &self,
+        id: NodeId,
+        root: Key,
+        wanted: impl FnOnce(&Bounds<Points>) -> bool,
+    ) -> Option<Destination> {
         let key = self.enabled_view(id)?;
-        if !self.nodes[key as usize].events.contains(EventKind::Drop)
-            || self.root_view_of(key) != root
-        {
+        let node = &self.nodes[key as usize];
+        if !node.events.contains(EventKind::Drop) {
             return None;
         }
-        let m = self.measure(id)?;
-        Some(Bounds {
-            origin: m.page,
-            size: m.frame.size,
+        let (shown, scale) = self.shown(key)?;
+        (wanted(&shown) && self.root_view_of(key) == root).then_some(Destination {
+            key,
+            shown,
+            scale,
+            size: node.frame.size,
         })
     }
 
@@ -676,7 +701,9 @@ impl<M: TextEngine> Core<M> {
         let drag = self.drag.active.as_deref()?;
         let (at, root) = (drag.pointer, drag.root);
         let inside = |p: Points, start: Points, len: Points| p >= start && p <= start + len;
-        // The scroll views under the pointer, deepest first.
+        // The scroll views under the pointer, deepest first, each with where
+        // the pointer is in it: in its own points, as its viewport and its
+        // offsets are.
         // Sorting by tree depth gives a total order where every descendant
         // strictly precedes its ancestors (unlike comparing `is_ancestor`,
         // which is only a partial order when unrelated containers overlap).
@@ -689,16 +716,18 @@ impl<M: TextEngine> Core<M> {
                 if !valid(&n.frame) || n.list.as_ref().is_some_and(|l| l.inverted) {
                     return None;
                 }
-                let m = self.measure(id)?;
-                let size = n.frame.size;
-                (inside(at.x, m.page.x, size.width)
-                    && inside(at.y, m.page.y, size.height)
+                let (shown, scale) = self.shown(key)?;
+                (inside(at.x, shown.origin.x, shown.size.width)
+                    && inside(at.y, shown.origin.y, shown.size.height)
                     && self.root_view_of(key) == root)
-                    .then(|| (key, id, m.page, self.tree_depth(key)))
+                    .then(|| {
+                        let at = in_own_points(at, &shown, scale);
+                        (key, id, at, self.tree_depth(key))
+                    })
             })
             .collect();
         under.sort_unstable_by_key(|&(_, id, _, depth)| (std::cmp::Reverse(depth), id));
-        for (key, id, page, _) in under {
+        for (key, id, on, _) in under {
             let n = &self.nodes[key as usize];
             let Some(scroll) = n.scroll.as_deref() else {
                 continue;
@@ -723,9 +752,9 @@ impl<M: TextEngine> Core<M> {
             };
             let end = super::scroll_end_offset(n).unwrap_or((0.0, 0.0));
             let (along, length, now, most) = if scroll.horizontal {
-                (at.x - page.x, viewport.width, offset.0, end.0)
+                (on.x, viewport.width, offset.0, end.0)
             } else {
-                (at.y - page.y, viewport.height, offset.1, end.1)
+                (on.y, viewport.height, offset.1, end.1)
             };
             let step = edge_speed(along, length, AUTOSCROLL_INNER_ZONE).0;
             let to = (now + step).clamp(0.0, most.max(0.0));

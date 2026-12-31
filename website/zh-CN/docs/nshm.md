@@ -320,7 +320,7 @@ nshm（TSX nshm 在每个 target 上都是 bundle 的一部分），也只用于
 |---|---|---|
 | `camera` | `Camera` | 在 iOS 和 Android 上用系统相机拍一张照片 |
 | `location` | `Location` | 在用户允许后读取设备位置，支持 macOS、iOS、Android、Windows 和 Web |
-| `photos` | `Photos` | 在用户允许后读取 iOS 上用户最近的照片，并让用户选择一个视频 |
+| `photos` | `Photos` | 在用户允许后读取 iOS 上用户最近的照片，并在 iOS 和 Android 上让用户选择一个视频 |
 | `push` | `Push` | 在 iOS 上接收任意推送服务发来的远程通知，在 Android 上通过该服务的绑定接收 |
 | `share` | `Share` | 在 iOS、Android、macOS、Windows 和 Web 上把文本、链接或本地文件交给系统的分享面板 |
 | `speech` | `Speech` | 在 macOS、iOS、Android、Windows 和 Web 上把用户说的话随说随转成文字 |
@@ -441,9 +441,10 @@ function Clip() {
 
 - `file` 是一个 `File`，带视频的名称、类型和字节数。字节留在磁盘上，所以几百 MB 的视频不会占满应用的内存；应用不再持有这个 `File` 后，文件随之删除。不再需要时撤销它的 object URL。
 - 视频的元数据里可能有拍摄地点。把视频交给他人之前请将其去除。
-- 选择器关闭之后 promise 才 resolve：只存在 iCloud 上的视频会先下载，HEVC 视频会转换为 H.264，较长的视频需要一些时间。请在界面上显示应用正在等待。
+- 文件没有写明时长时 `duration` 为 0，例如 Android 上的某些录屏。
+- 选择器关闭之后 promise 才 resolve，请在界面上显示应用正在等待。只存在云端的视频会先下载。iOS 会把 HEVC 视频转换为 H.264，较长的视频需要一些时间。Android 上的视频保持原样，其他设备不一定能播放它的格式。
 - 视频读取失败时 reject；设备没有足够空间时错误码是 `ENOSPC`。取消始终是 `null`。同一时间只显示一个选择器。
-- 目前在 iOS 上可用。其他平台以 `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` 拒绝；桌面应用用 `FileDialog.openFile` 选择视频，Web 应用用 `Picker.pickFiles`。
+- 在 iOS 和 Android 上可用；没有系统照片选择器的 Android 设备会显示只列出视频的文件选择器。其他平台以 `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` 拒绝；桌面应用用 `FileDialog.openFile` 选择视频，Web 应用用 `Picker.pickFiles`。
 - 和 `Photos` 的其他函数一样需要 `picker` 能力。
 
 Rust 代码调用 `nsh_extra::photos::pick_video`，得到的 `PickedVideo` 包含 `file`（带字节和以像素计的尺寸）和 `duration`；`PhotosBackend` 用它的 `pick_video` 应答。
@@ -815,7 +816,7 @@ pub fn Gauge(props: GaugeProps) -> impl IntoElement {
 }
 ```
 
-nshm 兼容的 NSH 版本就是它自己对 `nsh-core` 的版本要求（`nsh-core = "0.6"`，或用 `nsh-core.workspace = true` 沿用工作区的要求），`nsh add` 在编译前会与当前 `nsh` 比对。在 Cargo 工作区里开发的 nshm 会像 Cargo 一样从工作区取得版本号和这项要求；它本身就是工作区的根 package 时，取自它自己的清单。它的 TypeScript 声明由 Rust 类型生成，应用检查 TSX 时会像检查自己的 crate 一样检查对它的使用。
+nshm 兼容的 NSH 版本就是它自己对 `nsh-core` 的版本要求（`nsh-core = "0.6"`，或用 `nsh-core.workspace = true` 沿用工作区的要求），`nsh` 在编译前检查：为较早的 NSH 写的，直接用当前 `nsh` 构建；需要更新的 NSH 的，则拒绝。在 Cargo 工作区里开发的 nshm 会像 Cargo 一样从工作区取得版本号和这项要求；它本身就是工作区的根 package 时，取自它自己的清单。它的 TypeScript 声明由 Rust 类型生成，应用检查 TSX 时会像检查自己的 crate 一样检查对它的使用。
 
 [nsh-omarchy 的 `src/lib.rs`](https://github.com/native-shell/nsh-omarchy/blob/main/src/lib.rs) 是一个完整的例子：它的组件由 `#[native_module("nsh-omarchy")]` 导出给 TSX，另有 `Omarchy` 主题模块。
 
@@ -971,7 +972,7 @@ fn main() {
 
 ### TSX nshm
 
-TSX nshm 是一个文件夹，通常就是整个 Git 仓库，由其中的 `nsh.json` 描述：包名和版本、适用的 NSH 版本，以及导出的内容，即每个标识对应的 TSX 入口文件：
+TSX nshm 是一个文件夹，通常就是整个 Git 仓库，由其中的 `nsh.json` 描述：包名和版本、最低适用的 NSH 版本（`"nsh"`，之后的版本同样可用），以及导出的内容，即每个标识对应的 TSX 入口文件：
 
 ```json
 {

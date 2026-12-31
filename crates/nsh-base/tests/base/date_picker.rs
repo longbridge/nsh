@@ -1728,3 +1728,48 @@ fn a_controlled_date_picker_keeps_its_selected_day_when_on_change_rejects_a_pick
     app.see("10-20");
     assert_eq!(app.heard().as_deref(), Some("2026/10/14 09:30"));
 }
+
+/// A picker under a trigger narrower than its calendar, which the popup
+/// fits, today (2026-10-28) marked wider than the other days.
+#[component]
+fn NarrowTrigger() -> impl IntoElement {
+    view().items_start().child(
+        date_picker()
+            .accessibility_label("Due")
+            .default_value(DateTime::Single(Some(
+                d(2026, 10, 9).and_hms_opt(0, 0, 0).unwrap(),
+            )))
+            .default_open(true)
+            .render_item(|e: &CalendarEntry| text(crate::calendar::marked(e)))
+            .trigger(view().w(px(40.0)).child(text("Due"))),
+    )
+}
+
+#[test]
+fn a_popup_wider_than_its_trigger_gives_every_column_the_widest_days_width() {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(800.0), px(844.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<NarrowTrigger>())
+    };
+    config.environment.os = Os::MacOs;
+    config.clock = Clock::manual(SystemTime::UNIX_EPOCH + Duration::from_secs(1_793_188_800));
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.first_render().unwrap();
+    app.wait_for("text:[28]").unwrap();
+    let screen = app.screen();
+    // The popup: the view the overlay holds, around the calendar.
+    let nodes = screen.layout_nodes();
+    let by_id: HashMap<NodeId, &nsh_testing::LayoutNode> =
+        nodes.iter().map(|n| (n.id, n)).collect();
+    let mut popup = screen.id("label:2026-10-28").unwrap();
+    while by_id[&by_id[&popup].parent].kind != ViewKind::Modal {
+        popup = by_id[&popup].parent;
+    }
+    // Today's column is as wide as `[28]`, and so is every other: no day
+    // breaks onto a second line, past the bottom of the popup.
+    crate::calendar::assert_columns_fit(
+        screen,
+        &crate::calendar::days_of(d(2026, 10, 1)),
+        by_id[&popup].bounds,
+    );
+}

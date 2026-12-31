@@ -929,8 +929,9 @@ pub(super) enum Part {
     Fill(&'static str),
     /// Where this view places what fills its slot (no node of its own).
     Filled(&'static str),
-    /// The tooltip this view gives a nested component's root (no node of
-    /// its own: its child is the element, which that root's node shows).
+    /// The tooltip this view gives a nested component's root or a slot's
+    /// element (no node of its own: its child is the element, which that
+    /// root's node, or the slot's target, shows).
     Tooltip,
 }
 
@@ -1169,6 +1170,13 @@ fn is_plain(el: &ElNode) -> bool {
         && el.responder.is_none()
         && el.children.is_empty()
         && el.text.is_none()
+}
+
+/// The `tooltip` prop that shows a given tooltip's element
+/// ([`Part::Tooltip`]).
+fn given_tooltip_prop(tooltip: &Expanded) -> Option<Prop> {
+    let e = tooltip.children.first().filter(|e| e.id != 0)?;
+    Some(Prop::Tooltip(crate::overlay::TooltipContent::Node(e.id)))
 }
 
 /// What a component's task waits for from the animation graph.
@@ -1766,6 +1774,9 @@ pub(super) struct Components {
     /// Pointers to pass on inside elements as the next commit starts
     /// ([`crate::element::ElementRef::hover_at`]); `None`: it left.
     pub(super) hovers: Vec<(NodeId, Option<crate::MouseEvent>, AnswerSlot<crate::Cursor>)>,
+    /// Pointers down to pass on inside elements as the next commit starts
+    /// ([`crate::element::ElementRef::press_down_at`]); `None`: up.
+    pub(super) presses_down: Vec<(NodeId, Option<crate::Point<crate::Points>>)>,
     /// The web views' downloads ([`crate::webview::downloads`]): the
     /// sessions, their files and the platform's replies.
     pub(super) downloads: crate::webview::downloads::Downloads,
@@ -1969,6 +1980,7 @@ impl Default for Components {
             text_contents: Vec::new(),
             presses: Vec::new(),
             hovers: Vec::new(),
+            presses_down: Vec::new(),
             downloads: crate::webview::downloads::Downloads::default(),
             #[cfg(not(all(target_arch = "wasm32", feature = "webview-no-downloads")))]
             next_webview_request: 1,
@@ -3012,7 +3024,7 @@ impl<M: TextEngine> Core<M> {
                 }
                 let empty = |core: &Self| {
                     core.key(parent)
-                        .map_or(true, |k| core.nodes[k as usize].children.is_empty())
+                        .map_or(true, |k| core.slot_content(k).next().is_none())
                 };
                 let before = empty(self);
                 self.apply_op(op)?;
@@ -4535,7 +4547,7 @@ impl<M: TextEngine> Core<M> {
                             *s == name
                                 && self
                                     .key(*node)
-                                    .is_ok_and(|k| !self.nodes[k as usize].children.is_empty())
+                                    .is_ok_and(|k| self.slot_content(k).next().is_some())
                         }) || inst
                             .fills
                             .iter()
@@ -5249,10 +5261,9 @@ impl<M: TextEngine> Core<M> {
         // An element's ref names its node by its own id.
         let node = self.native_id(id);
         let has_rare = new.rare.is_some() || old.rare.is_some();
+        let empty = std::cell::OnceCell::new();
         if has_rare {
-            let empty = crate::element::builder::RareAttrs::default();
-            let nr = new.rare.as_deref().unwrap_or(&empty);
-            let or = old.rare.as_deref().unwrap_or(&empty);
+            let (nr, or) = new.rare_pair(old, &empty);
             for (old, new) in [
                 (&or.element_ref, &nr.element_ref),
                 (&or.component_ref, &nr.component_ref),
@@ -5285,9 +5296,7 @@ impl<M: TextEngine> Core<M> {
             let _ = self.apply_op(inline_style(id, new.inline.as_deref(), new.animated(), app));
         }
         if has_rare {
-            let empty = crate::element::builder::RareAttrs::default();
-            let nr = new.rare.as_deref().unwrap_or(&empty);
-            let or = old.rare.as_deref().unwrap_or(&empty);
+            let (nr, or) = new.rare_pair(old, &empty);
             // The painter's drawing goes to the canvas as it is (no copy); a
             // new recording of the same drawing is compared once, there.
             if let Some(drawing) = &nr.drawing
@@ -6180,7 +6189,10 @@ impl<M: TextEngine> Core<M> {
                 el.kind = ElKind::Plain;
                 let mut filled = ElNode::new(Tag::View);
                 filled.kind = ElKind::Filled(name);
+                // Then the tooltip the view gives it, if any.
+                let tooltip = el.children.pop_if(|c| matches!(c.kind, ElKind::Tooltip));
                 el.children = vec![filled];
+                el.children.extend(tooltip);
                 el.key.get_or_insert_with(|| format!("slot:{name}").into());
                 wrapper = true;
             }
@@ -7180,13 +7192,24 @@ impl<M: TextEngine> Core<M> {
     /// ([`super::slots`]).
     fn reconcile_slot(
         &mut self,
-        prev: Option<Expanded>,
+        mut prev: Option<Expanded>,
         node: NodeId,
         mut el: ElNode,
         host: NodeId,
         inst: &mut Instance,
     ) -> Expanded {
         let bound = super::views::Bound::take(&mut el);
+        // The tooltip it gives: an element of this view, which the slot's
+        // target shows as it shows JS's.
+        let mut old_children = prev
+            .as_mut()
+            .map(|p| std::mem::take(&mut p.children))
+            .unwrap_or_default();
+        let tooltip =
+            self.reconcile_given_tooltip(node, &mut old_children, &mut el.children, host, inst);
+        if let Some(prop) = tooltip.as_ref().and_then(given_tooltip_prop) {
+            crate::element::host::set_in(&mut el.attrs.props, prop);
+        }
         // What its bindings applied since it was placed is what the node
         // has (an `Expanded` keeps what was applied with it).
         let applied = inst.bound.remove(&node);
@@ -7224,7 +7247,7 @@ impl<M: TextEngine> Core<M> {
             list: None,
             part: Part::Slot,
             filled_placement: 0,
-            children: Vec::new(),
+            children: tooltip.into_iter().collect(),
         }
     }
 
@@ -7256,8 +7279,14 @@ impl<M: TextEngine> Core<M> {
         host: NodeId,
         inst: &mut Instance,
     ) -> Expanded {
+        // Its tooltip, last, is `reconcile_slot`'s, as a slot's is.
         let (id, old_children) = match &mut prev {
-            Some(p) => (p.id, std::mem::take(&mut p.children)),
+            Some(p) => {
+                let tooltip = p.children.pop_if(|e| e.part == Part::Tooltip);
+                let content = std::mem::take(&mut p.children);
+                p.children.extend(tooltip);
+                (p.id, content)
+            }
             None => {
                 let id = self.components.alloc();
                 let _ = self.apply_op(Op::Create { id, tag: el.tag });
@@ -7267,8 +7296,10 @@ impl<M: TextEngine> Core<M> {
         };
         self.components.fill_holders.insert(id);
         // The fill first: its one element is where the rest goes.
+        let tooltip = el.children.pop_if(|c| matches!(c.kind, ElKind::Tooltip));
         let children = std::mem::take(&mut el.children);
-        let children = self.reconcile_children(id, old_children, children, host, inst);
+        el.children.extend(tooltip);
+        let mut children = self.reconcile_children(id, old_children, children, host, inst);
         let (tag, key) = (el.tag, el.key.clone());
         let mut e = self.reconcile_slot(prev, id, el, host, inst);
         if let Ok(k) = self.key(id) {
@@ -7277,6 +7308,8 @@ impl<M: TextEngine> Core<M> {
         e.tag = tag;
         e.key = key;
         e.part = Part::Node;
+        // (Only its tooltip, if any.)
+        children.append(&mut e.children);
         e.children = children;
         e
     }
@@ -7419,11 +7452,7 @@ impl<M: TextEngine> Core<M> {
             let mut old_children = old_children;
             let tooltip =
                 self.reconcile_given_tooltip(id, &mut old_children, &mut el.children, host, inst);
-            let tooltip_prop = tooltip
-                .as_ref()
-                .and_then(|t| t.children.first())
-                .filter(|e| e.id != 0)
-                .map(|e| Prop::Tooltip(crate::overlay::TooltipContent::Node(e.id)));
+            let tooltip_prop = tooltip.as_ref().and_then(given_tooltip_prop);
             // The rest goes on its root, after the root's own.
             if self.is_host(id) {
                 let given = match nested_attrs {
@@ -7554,10 +7583,11 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// The tooltip view `host` gives the root of the nested component on
-    /// `nested` ([`ElKind::Tooltip`], taken out of its element's `content`),
-    /// matched with the one it gave before (taken out of `old`, the
-    /// element's children as applied): its element is a node of this view,
-    /// out of the tree until the root's node shows it.
+    /// `nested`, or slot node `nested` it places ([`ElKind::Tooltip`],
+    /// taken out of its element's `content`), matched with the one it gave
+    /// before (taken out of `old`, the element's children as applied): its
+    /// element is a node of this view, out of the tree until the root's
+    /// node, or the slot's target, shows it.
     fn reconcile_given_tooltip(
         &mut self,
         nested: NodeId,
@@ -8296,6 +8326,10 @@ impl<M: TextEngine> Core<M> {
                     self.leave_released(e.id, deleted);
                     self.left_holder(outer);
                 }
+                // The tooltip it gave is this view's own element.
+                for c in e.children {
+                    self.release_expanded_in(c, deleted);
+                }
                 return;
             }
             // The JS children are placed (or detached) by the view, and
@@ -8695,8 +8729,8 @@ impl<M: TextEngine> Core<M> {
     /// mounted [`crate::KeyCapture`] rule (`captureKeys`). The platform
     /// decides before native defaults from the stroke its own shortcut
     /// vocabulary names, never from [`crate::KeyEvent`]'s `key` or `code`;
-    /// `None` (a key no shortcut names) is captured only by
-    /// [`crate::KeyCapture::All`]. A focused native text input keeps the
+    /// `None` (a key no shortcut names) is captured only by a rule
+    /// for every key ([`crate::KeyCapture::All`]). A focused native text input keeps the
     /// keys that edit it: nothing captures them.
     #[doc(hidden)]
     pub fn key_captured(&self, id: NodeId, keystroke: Option<&crate::keymap::Keystroke>) -> bool {
@@ -9938,6 +9972,7 @@ impl<M: TextEngine> Core<M> {
             Action::TextContent(id, answer) => self.components.text_contents.push((id, answer)),
             Action::PressAt(id, press, answer) => self.components.presses.push((id, press, answer)),
             Action::HoverAt(id, mouse, answer) => self.components.hovers.push((id, mouse, answer)),
+            Action::PressDownAt(id, page) => self.components.presses_down.push((id, page)),
             Action::ImageInfo(uri, answer) => {
                 let id = self.components.next_image_info;
                 self.components.next_image_info += 1;
@@ -10140,6 +10175,7 @@ impl<M: TextEngine> Core<M> {
             Action::MediaSession(request) => self.media_session_action(request),
             Action::LoginItem(enabled, answer) => self.login_item_action(enabled, answer),
             Action::SnapToWindowMargin(margin) => self.set_snap_to_window_margin(margin),
+            Action::Orientations(bits) => self.app_orientations = bits,
             Action::ChooseMenuItem(item) => {
                 // As the platform's menu bar reports a choice: a view's
                 // handler runs here, JS's in JS.
