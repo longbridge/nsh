@@ -1317,6 +1317,8 @@ interface TrayModule {
 }
 ```
 
+Check `Tray.supportsAvailability` before relying on these callbacks. Linux reports the initial state asynchronously and reports changes while the icon is set. Removing the icon cancels observation.
+
 `Tray.set` shows the app's icon in the system tray, or changes it; `null` removes it. There is one per app. The tray is the notification area on Windows, the right side of the menu bar on macOS, and a StatusNotifierItem on Linux, which Plasma, Waybar and most panels show (GNOME needs the AppIndicator extension).
 
 | Option | Description |
@@ -1326,6 +1328,8 @@ interface TrayModule {
 | `title` | Text beside the icon, as runs `{ text, color? }`, each in its own color (a CSS color; without one, the menu bar's text color): what the app keeps in sight, such as a price. macOS's menu bar shows it in the menu bar's font. Linux's panels that show AppIndicator labels (GNOME's AppIndicator extension, Unity, MATE, Budgie) show its text right of the icon, in the panel's color; Plasma, Waybar and Windows' notification area show the icon alone. |
 | `titlePlacement` | Which side of the icon the title shows on: `"right"` (the default) or `"left"`. macOS only; Linux's panels always draw the title right of the icon. |
 | `menu` | Its menu, made of the same items as `Menu`'s. A secondary click opens it, and so does a primary one when there is no `onClick`. |
+| `onAvailable` | Linux calls this when the watcher has registered the icon and reports a panel host. The panel decides whether to display the icon. |
+| `onUnavailable` | Linux calls this when registration fails or the watcher or host disappears. Bring a hidden window back here. |
 | `onMenuOpen` | Runs just before the menu opens. Call `Tray.set` synchronously to update this opening, including the handler again for future openings. Promises are not awaited. On Linux the panel must send `AboutToShow`. |
 | `onClick` | Called when the icon is clicked with the primary button (on Windows, Enter or Space on the icon too), with `{ bounds }`: where the icon is ([below](#a-window-at-the-icon)). |
 

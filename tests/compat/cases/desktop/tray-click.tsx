@@ -10,6 +10,8 @@ function App() {
   const clicks = signal<string[]>([]);
   Tray.set({
     tooltip: "API Desktop",
+    onAvailable: () => {},
+    onUnavailable: () => {},
     // macOS shows it beside the icon; the script checks the click.
     title: [{ text: "API " }, { text: "Desktop", color: "#d92d20" }],
     menu: [{ label: "Open" }],

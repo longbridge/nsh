@@ -2066,6 +2066,8 @@ pub fn set_tray(tray: impl Into<Option<Tray>>) {
         menu: items.into(),
         click: click.as_ref().map_or(0, |(id, _)| *id),
         menu_open,
+        available: 0,
+        unavailable: 0,
     };
     let generation = {
         let mut m = menus.borrow_mut();

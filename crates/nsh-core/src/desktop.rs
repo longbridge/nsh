@@ -1536,6 +1536,10 @@ pub struct Tray {
     pub click: u32,
     /// Menu event to send before showing the tray menu (0 for none).
     pub menu_open: u32,
+    /// Linux menu event when the watcher accepted the item and has a host.
+    pub available: u32,
+    /// Linux menu event when registration failed or the host disappeared.
+    pub unavailable: u32,
 }
 
 pub(crate) fn title_bar_height(height: Option<Points>) -> Option<Points> {

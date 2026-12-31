@@ -177,6 +177,11 @@ struct Shown {
     label: String,
     click: u32,
     menu_open: u32,
+    availability: [u32; 2],
+    available: Option<bool>,
+    registered: bool,
+    publication: u64,
+    request: u64,
     opening: Option<Opening>,
     /// `IconPixmap`'s value: empty until the icon has loaded.
     pixmaps: Vec<(i32, i32, Vec<u8>)>,
@@ -233,13 +238,27 @@ pub(crate) fn set(surface: &std::rc::Rc<Surface>, tray: Option<&Tray>) {
         }
         shown.surface = std::rc::Rc::downgrade(surface);
         shown.menu_open = tray.menu_open;
+        let refresh =
+            shown.availability == [0, 0] && (tray.available != 0 || tray.unavailable != 0);
+        shown.availability = [tray.unavailable, tray.available];
+        let probe = refresh.then(|| {
+            shown.available = None;
+            (shown.bus.clone(), shown.publication, shown.registered)
+        });
         shown.tooltip = tray.tooltip.clone();
         shown.label = label(tray);
         let revision = shown.set_menu(tray.menu.clone(), &surface.chrome.labels.borrow());
         shown.generation = generation;
-        Some((std::mem::replace(&mut shown.click, tray.click), revision))
+        Some((
+            std::mem::replace(&mut shown.click, tray.click),
+            revision,
+            probe,
+        ))
     });
-    if let Some((previous, revision)) = update {
+    if let Some((previous, revision, probe)) = update {
+        if let Some((bus, publication, true)) = probe {
+            query_host(&bus, publication);
+        }
         if let Some(args) = item_is_menu_changed(previous, tray.click) {
             emit(
                 ITEM_PATH,
@@ -267,17 +286,12 @@ pub(crate) fn set(surface: &std::rc::Rc<Surface>, tray: Option<&Tray>) {
             Ok(bus) => bus,
             Err(e) => {
                 log::warn!("nsh: no session bus for the tray icon: {e}");
+                notify(surface, tray.unavailable);
                 return;
             }
         };
-        let Some(shown) = publish(
-            &bus,
-            surface,
-            tray,
-            generation,
-            &app_id,
-            &app_name,
-        ) else {
+        let Some(shown) = publish(&bus, surface, tray, generation, &app_id, &app_name) else {
+            notify(surface, tray.unavailable);
             return;
         };
         TRAY.with(|t| *t.borrow_mut() = Some(shown));
@@ -393,13 +407,38 @@ fn publish(
         }
     };
     // Registers with every watcher that appears, the one there now first.
+    let signals = bus.subscribe_to_signal(
+        Some(WATCHER),
+        None,
+        None,
+        Some(WATCHER_PATH),
+        None,
+        gio::DBusSignalFlags::NONE,
+        move |signal| {
+            if matches!(
+                signal.signal_name,
+                "StatusNotifierHostRegistered" | "StatusNotifierHostUnregistered"
+            ) || (signal.signal_name == "PropertiesChanged"
+                && signal
+                    .parameters
+                    .try_child_value(0)
+                    .is_some_and(|v| v.str() == Some(WATCHER)))
+            {
+                query_host(signal.connection, generation);
+            }
+        },
+    );
     let watched = name.clone();
     let watcher = gio::bus_watch_name_on_connection(
         bus,
         WATCHER,
         gio::BusNameWatcherFlags::NONE,
-        move |bus, _, _| register(&bus, &watched),
-        |_, _| {},
+        move |bus, _, _| register(&bus, &watched, generation),
+        move |_, _| {
+            if let Some(ticket) = next_request(generation, Some(false)) {
+                availability(ticket, false);
+            }
+        },
     );
     let title = if app_name.is_empty() {
         app_id.to_owned()
@@ -411,13 +450,21 @@ fn publish(
         bus: bus.clone(),
         registrations,
         owner,
-        unwatch: Box::new(move || gio::bus_unwatch_name(watcher)),
+        unwatch: Box::new(move || {
+            drop(signals);
+            gio::bus_unwatch_name(watcher)
+        }),
         name,
         title,
         tooltip: tray.tooltip.clone(),
         label: label(tray),
         click: tray.click,
         menu_open: tray.menu_open,
+        availability: [tray.unavailable, tray.available],
+        available: None,
+        registered: false,
+        publication: generation,
+        request: 0,
         opening: None,
         pixmaps: Vec::new(),
         templates: Vec::new(),
@@ -433,8 +480,78 @@ fn label(tray: &Tray) -> String {
     tray.title.iter().map(|run| run.text.as_str()).collect()
 }
 
-/// Tells the watcher about the item called `name`.
-fn register(bus: &gio::DBusConnection, name: &str) {
+// A menu refresh changes generation but keeps the same D-Bus publication.
+// Ignore replies from a previous watcher, property read or removed icon.
+fn next_request(publication: u64, registered: Option<bool>) -> Option<(u64, u64)> {
+    TRAY.with(|t| {
+        let mut t = t.borrow_mut();
+        let shown = t.as_mut().filter(|s| s.publication == publication)?;
+        if let Some(value) = registered {
+            shown.registered = value;
+        } else if !shown.registered || shown.availability == [0, 0] {
+            return None;
+        }
+        shown.request += 1;
+        Some((publication, shown.request))
+    })
+}
+
+fn notify(surface: &Surface, id: u32) {
+    if id != 0 {
+        surface.event(
+            ROOT_ID,
+            EventKind::Menu,
+            EventPayload::Map(vec![("id", PayloadValue::Number(f64::from(id)))]),
+        );
+    }
+}
+
+fn availability(ticket: (u64, u64), value: bool) {
+    let target = TRAY.with(|t| {
+        let mut t = t.borrow_mut();
+        let s = t
+            .as_mut()
+            .filter(|s| (s.publication, s.request) == ticket)?;
+        if s.available.replace(value) == Some(value) {
+            return None;
+        }
+        Some((s.surface.upgrade()?, s.availability[usize::from(value)]))
+    });
+    if let Some((surface, id)) = target {
+        notify(&surface, id);
+    }
+}
+
+fn query_host(bus: &gio::DBusConnection, publication: u64) {
+    let Some(ticket) = next_request(publication, None) else {
+        return;
+    };
+    bus.call(
+        Some(WATCHER),
+        WATCHER_PATH,
+        "org.freedesktop.DBus.Properties",
+        "Get",
+        Some(&(WATCHER, "IsStatusNotifierHostRegistered").to_variant()),
+        None,
+        gio::DBusCallFlags::NO_AUTO_START,
+        2000,
+        gio::Cancellable::NONE,
+        move |reply| {
+            let active = reply
+                .ok()
+                .and_then(|v| v.get::<(glib::Variant,)>())
+                .and_then(|(v,)| v.get::<bool>())
+                .unwrap_or(false);
+            availability(ticket, active);
+        },
+    );
+}
+
+fn register(bus: &gio::DBusConnection, name: &str, publication: u64) {
+    let Some(ticket) = next_request(publication, Some(false)) else {
+        return;
+    };
+    let connection = bus.clone();
     bus.call(
         Some(WATCHER),
         WATCHER_PATH,
@@ -442,12 +559,25 @@ fn register(bus: &gio::DBusConnection, name: &str) {
         "RegisterStatusNotifierItem",
         Some(&(name,).to_variant()),
         None,
-        gio::DBusCallFlags::NONE,
+        gio::DBusCallFlags::NO_AUTO_START,
         5000,
         gio::Cancellable::NONE,
-        |result| {
+        move |result| {
             if let Err(e) = result {
                 log::warn!("nsh: the tray's watcher refused the icon: {e}");
+                availability(ticket, false);
+                return;
+            }
+            let current = TRAY.with(|t| {
+                let mut t = t.borrow_mut();
+                let Some(s) = t.as_mut().filter(|s| (s.publication, s.request) == ticket) else {
+                    return false;
+                };
+                s.registered = true;
+                true
+            });
+            if current {
+                query_host(&connection, publication);
             }
         },
     );

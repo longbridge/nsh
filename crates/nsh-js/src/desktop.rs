@@ -1246,6 +1246,8 @@ unsafe extern "C" fn set_tray(
     };
     let click = handler(c"onClick");
     let menu_open = handler(c"onMenuOpen");
+    let available = handler(c"onAvailable");
+    let unavailable = handler(c"onUnavailable");
     keep_tray(cx, functions, click);
     let mut tray = Tray::default();
     tray.icon = icon;
@@ -1255,6 +1257,8 @@ unsafe extern "C" fn set_tray(
     tray.menu = MenuItem::with_inline_expanded(&items).into();
     tray.click = click;
     tray.menu_open = menu_open;
+    tray.available = available;
+    tray.unavailable = unavailable;
     listen(cx)
         .and_then(|()| send(cx, DesktopCommand::SetTray(Some(tray))))
         .err()
@@ -1325,6 +1329,12 @@ fn tray(cx: *mut JsContext) -> JsValue {
         let o = qjs::JS_NewObject(cx);
         let set = reactive::new_function(cx, c"set", set_tray, 1);
         qjs::JS_SetPropertyStr(cx, o, c"set".as_ptr(), set);
+        let supported = if cfg!(target_os = "linux") {
+            qjs::JS_TRUE
+        } else {
+            qjs::JS_FALSE
+        };
+        qjs::JS_SetPropertyStr(cx, o, c"supportsAvailability".as_ptr(), supported);
         o
     }
 }
@@ -1947,6 +1957,10 @@ export interface TrayOptions {
   /** Called when the icon is clicked with the primary button (on Windows,
    * Enter or Space on the icon too), with where the icon is. */
   onClick?: (event: TrayClickEvent) => void;
+  /** Linux: registered with a watcher that has a panel host. */
+  onAvailable?: () => void;
+  /** Linux: registration failed or the watcher or panel host disappeared. */
+  onUnavailable?: () => void;
   /** Runs before the tray menu opens. Call `Tray.set` before returning to
    * update this opening. The platform does not wait for a promise. */
   onMenuOpen?: () => void;
@@ -1956,6 +1970,8 @@ export interface TrayOptions {
  * menu bar's right side on macOS, a StatusNotifierItem on Linux (Plasma,
  * Waybar and most panels; GNOME needs the AppIndicator extension). */
 export interface TrayModule {
+  /** Whether this platform reports tray availability. */
+  readonly supportsAvailability: boolean;
   /** Shows the icon, or changes it (in an `effect`, it follows the signals
    * it reads); `null` removes it. One per app. */
   set(options: TrayOptions | null): void;
