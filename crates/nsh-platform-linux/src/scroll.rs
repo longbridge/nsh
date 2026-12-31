@@ -175,7 +175,36 @@ impl ScrollHost for Host<'_> {
     }
 
     fn dark(&self) -> bool {
-        crate::system::dark(self.surface)
+        crate::window::view_dark(self.surface, self.view)
+    }
+}
+
+/// The window whose root view is `root` shows in another color scheme: the
+/// indicators shown in it take it now, as they do when they show.
+pub(crate) fn scheme_changed(surface: &Surface, root: &NshView) {
+    let dark = crate::window::view_dark(surface, root);
+    let mut stack: Vec<gtk::Widget> = vec![root.clone().upcast()];
+    while let Some(widget) = stack.pop() {
+        if let Some(view) = widget.downcast_ref::<NshView>() {
+            let shown = {
+                let mut state = view.state_mut();
+                match state.scroll.as_mut() {
+                    Some(s) if s.indicator && s.live.alpha > 0.0 && s.live.dark != dark => {
+                        s.live.dark = dark;
+                        true
+                    }
+                    _ => false,
+                }
+            };
+            if shown {
+                view.queue_draw();
+            }
+        }
+        let mut child = widget.first_child();
+        while let Some(c) = child {
+            child = c.next_sibling();
+            stack.push(c);
+        }
     }
 }
 
@@ -1149,7 +1178,7 @@ fn reveal(surface: &Rc<Surface>, root: &NshView, focus: &gtk::Widget) {
 }
 
 /// A key reached the window: whether it scrolled a view.
-fn key_pressed(
+pub(crate) fn key_pressed(
     surface: &Rc<Surface>,
     root: &NshView,
     key: gdk::Key,

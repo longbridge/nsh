@@ -339,7 +339,9 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   part projected focused (a tree's or a list's cursor) shows it too while the control's focus shows.
   On iOS a tap on a stop makes it the first responder, so a hardware keyboard's keys reach it, except while the
   software keyboard is up for an input: the input keeps it, as it does when a UIKit control is tapped, so the
-  keyboard stays and the layout does not move under the finger (`Mounter::press_changed`).
+  keyboard stays and the layout does not move under the finger (`Mounter::focus_node`). A stop that listens with
+  `onTextInput` takes the focus then too, as the keyboard stays up for it. In a scroll view
+  `keyboardShouldPersistTaps` comes first: a tap that hides the keyboard focuses nothing.
   Focus and presses are separate: `ViewProps::focus_stop` decides, from
   `focusable` (`Prop::Focusable`, `ViewProps::focusable`; Rust `.focusable(..)`) and whether the view takes presses,
   and every platform that moves the focus between views asks it (macOS `input::is_key_stop`, the web's
@@ -617,7 +619,8 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   Linux GTK's roles, `Pressed` on buttons, `Level`, `Invalid` (AT-SPI's invalid entry), `Required`; GPUI AccessKit's roles,
   `toggled`, `level`, `aria_current`, `invalid`, `required`; the web the ARIA attributes (`aria-invalid` on an input's field
   too; `aria-required` only on ARIA roles that support it and on an input's field; `selected` on a button as `aria-pressed`, ARIA having no `aria-selected` there: `false` once it has been
-  selected, an explicit `pressed` wins, and one with `current`, `has_popup` or `expanded` gets none).
+  selected, an explicit `pressed` wins, and one with `current`, `has_popup` or `expanded` gets none; on a radio `checked`
+  alone, `aria-selected` not being allowed there either).
   `accessibilityActiveDescendant` and `accessibilityControls` (`aria-activedescendant`, `aria-controls`) name
   another element by its ref: the item active inside a focused control, the element it controls. The core looks the
   refs up each round into the native ids of `Accessibility::active_descendant` / `controls` (`core/relations.rs`),
@@ -977,10 +980,10 @@ dialog around it (`Modal`). It is the one mechanism popups are built on (`nsh/ba
   while no dialog is shown above its root view, whose own close takes the key first (`Core::under_dialog`): the
   core binds Escape in the root's table, one binding in each window showing such an overlay, scoped to that window
   like a view's `on_key` (`KeyBinding::window`), its id derived from the window (`overlay::escape_binding`), so
-  Escape goes to the top overlay of the window it is pressed in; the back button, which only the main window sends,
-  goes to the top overlay of the root view in front, the newest dialog's or without one the surface's, before the
-  dialog and the views' and JS's listeners: that root view listens to `BackPress` meanwhile (`watch::BACK`), and the
-  platform asks it before it closes the dialog). Whether to close is the app's or `nsh/base`'s.
+  Escape goes to the top overlay of the window it is pressed in; so does the back button (on the desktops the mouse's
+  and the keys that go back), to that of the root view in front there, the newest dialog's or without one the window's,
+  before the dialog and the views' and JS's listeners: that root view listens to `BackPress` meanwhile
+  (`watch::BACK`), and the platform asks it first). Whether to close is the app's or `nsh/base`'s.
 - **Shown beyond the root view**: a platform that shows a root view's anchored overlays outside it gives the core
   the area they may take, in that root view's coordinates (`Core::set_overlay_area` for the surface's root view,
   `Core::set_root_overlay_area` for any; `None` takes it back, and a window root forgets its area as it goes). The
@@ -1140,6 +1143,12 @@ is reloaded or comes back from the history (the URL Android reports for it: `abo
 that URL is a page of its own). Every other document then gets it from `evaluateJavascript` in `onPageStarted`, which
 runs after the document's first scripts; run there for the `html` document, it landed in the blank document before it
 and never ran.
+
+In a page with `javaScriptEnabled={false}` WebKit treats only the page's own scripts as off. Chromium turns off everything
+the page would call: WebView2 still runs a script the host hands it, but no listener, timer or observer that script sets
+up. So what the document scripts leave to a listener (`injectedJavaScript` and the style of `scrollable={false}` wait for
+the document) runs again from the host on `DOMContentLoaded` (`WebItem::scripts_left`). Android's WebView runs no script
+of the host's either.
 
 A ref's `sendInput` (`Command::SendInput`, where `Environment::web_input` is set) gives the page trusted input. macOS
 sends the `WKWebView` AppKit events, Windows goes through the composition controller's mouse input and DevTools' key

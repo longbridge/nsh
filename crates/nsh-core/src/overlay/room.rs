@@ -22,7 +22,7 @@
 
 use std::cell::Cell;
 
-use crate::geometry::{Edges, Points};
+use crate::geometry::{Edges, Point, Points, Size};
 
 /// Where the edges of an area are, in a view's coordinates.
 pub type Area = Edges<Points>;
@@ -281,7 +281,7 @@ pub fn child_left<V: View>(parent: V, child: &V) -> bool {
 /// Only the origin of a view marked `mark` changes, to `at`, in the view
 /// marked `parent`. True if that one counts it for as much as before: it was
 /// noted here, and the change is no [`Mark::touch`].
-pub fn moved_inside(mark: &Mark, parent: &Mark, at: (f32, f32)) -> bool {
+pub fn moved_inside(mark: &Mark, parent: &Mark, at: Point<Points>) -> bool {
     counted_inside(mark, parent, at, |_| true)
 }
 
@@ -290,20 +290,20 @@ pub fn moved_inside(mark: &Mark, parent: &Mark, at: (f32, f32)) -> bool {
 pub fn resized_inside(
     mark: &Mark,
     parent: &Mark,
-    at: (f32, f32),
-    (old, new): ((f32, f32), (f32, f32)),
+    at: Point<Points>,
+    (old, new): (Size<Points>, Size<Points>),
     views: bool,
 ) -> bool {
-    let frame = |(w, h): (f32, f32)| Area {
+    let frame = |size: Size<Points>| Area {
         top: Points(0.0),
-        right: Points(w),
-        bottom: Points(h),
+        right: size.width,
+        bottom: size.height,
         left: Points(0.0),
     };
     counted_inside(mark, parent, at, |kept| {
         // It draws its frame, no more, and so it will.
         let drawn = Drawn::of(frame(old));
-        let grows = old.0 <= new.0 && old.1 <= new.1;
+        let grows = old.width.0 <= new.width.0 && old.height.0 <= new.height.0;
         if kept.look.own != drawn.rest
             || kept.drawn != Some(drawn)
             || (views && !kept.look.clips && !grows)
@@ -323,7 +323,7 @@ pub fn resized_inside(
 fn counted_inside(
     mark: &Mark,
     parent: &Mark,
-    at: (f32, f32),
+    at: Point<Points>,
     change: impl FnOnce(&mut Kept) -> bool,
 ) -> bool {
     let mut kept = mark.0.take();
@@ -343,10 +343,10 @@ fn counted_inside(
         }
         let new = kept.drawn?.rest;
         let to = Area {
-            top: Points(new.top.0 + at.1),
-            right: Points(new.right.0 + at.0),
-            bottom: Points(new.bottom.0 + at.1),
-            left: Points(new.left.0 + at.0),
+            top: Points(new.top.0 + at.y.0),
+            right: Points(new.right.0 + at.x.0),
+            bottom: Points(new.bottom.0 + at.y.0),
+            left: Points(new.left.0 + at.x.0),
         };
         let as_far = |all: Area| {
             holds(all, to)
@@ -568,6 +568,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::geometry::{point, size};
 
     fn area(left: f32, top: f32, right: f32, bottom: f32) -> Area {
         Area {
@@ -807,10 +808,12 @@ mod tests {
                             let (x, y) = node.at.get();
                             let to = (x + next(5) as f32 - 2.0, y);
                             let (old, new) = (node.size.get(), next(60) as f32);
-                            let sizes = ((old, old), (new, new));
+                            let square = |side| size(Points(side), Points(side));
+                            let sizes = (square(old), square(new));
                             let views = !node.children.borrow().is_empty();
                             let inside = node.scale.get().is_none()
                                 && view.parent().is_some_and(|parent| {
+                                    let to = point(Points(to.0), Points(to.1));
                                     resized_inside(&node.mark, &parent.0.mark, to, sizes, views)
                                 });
                             resized += usize::from(inside);
@@ -823,9 +826,10 @@ mod tests {
                         8 => {
                             let (x, y) = node.at.get();
                             let to = (x + next(5) as f32 - 2.0, y + next(5) as f32 - 2.0);
-                            let inside = view
-                                .parent()
-                                .is_some_and(|parent| moved_inside(&node.mark, &parent.0.mark, to));
+                            let inside = view.parent().is_some_and(|parent| {
+                                let to = point(Points(to.0), Points(to.1));
+                                moved_inside(&node.mark, &parent.0.mark, to)
+                            });
                             noted += usize::from(inside);
                             if !inside {
                                 state();

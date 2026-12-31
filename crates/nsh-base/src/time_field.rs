@@ -747,14 +747,20 @@ pub(crate) fn field(
             typing.replace(true);
             let (deleted, inserted) = held.with(|held| edit_of(held, text));
             held.replace(vec![text.to_owned()]);
+            // Also what changes no time: a step before it settles no more.
+            let count = || edits.replace(edits.get().wrapping_add(1));
             if inserted.is_empty() && deleted > 0 {
+                count();
                 edit(&SegmentEditor::clear_segment);
             }
             for c in inserted.chars() {
-                if let Some(d) = digit(c) {
+                let period = editor.get_untracked().segment == TimeSegment::Period;
+                if let Some(d) = digit(c).filter(|_| !period) {
+                    count();
                     let d = d as u32 - '0' as u32;
                     edit(&move |e: &mut SegmentEditor| e.input_digit(d));
-                } else if matches!(c, 'a' | 'A' | 'p' | 'P') {
+                } else if period && matches!(c, 'a' | 'A' | 'p' | 'P') {
+                    count();
                     let pm = matches!(c, 'p' | 'P');
                     edit(&move |e: &mut SegmentEditor| e.input_period(pm));
                 }

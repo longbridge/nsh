@@ -2186,10 +2186,7 @@ fn bytes_in_memory_decode_at_another_size_without_a_download_slot() {
     let (images, decodes) = images(&Budget::new(64 << 20), loader);
     let load = |side: f32| {
         let (tx, rx) = mpsc::channel();
-        let request = Request {
-            location: Location::File(path.clone()),
-            ..request(&Context::default(), "file:///unused.png", side)
-        };
+        let request = request(&Context::default(), path.to_str().unwrap(), side);
         images
             .load(request, Box::new(move |r| tx.send(r).unwrap()))
             .detach();

@@ -597,6 +597,18 @@ pub(crate) fn page_of(_widget: &gtk::Widget) -> Option<gtk::Widget> {
     None
 }
 
+/// Navigates a web view's own history (`forward`: Forward, else Back) when
+/// `widget` is inside one and the page can move that way.
+#[cfg(all(feature = "dev", feature = "webview"))]
+pub(crate) fn web_history(widget: &gtk::Widget, forward: bool) -> bool {
+    page_of(widget).is_some_and(|page| web::navigate_history(&page, forward))
+}
+
+#[cfg(all(feature = "dev", not(feature = "webview")))]
+pub(crate) fn web_history(_widget: &gtk::Widget, _forward: bool) -> bool {
+    false
+}
+
 /// The CSS class of a web view whose page does not scroll
 /// (`scrollable: false`): wheels over it go to the scroll views around
 /// it (`crate::input`).

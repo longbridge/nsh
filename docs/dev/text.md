@@ -214,8 +214,9 @@
   `SelectionColors.handle`): `selectionColor` made opaque, a transparent one kept (it hides the selection: OTP and time
   fields). UIKit draws an input's or a single text's handles, caret and highlight in one tint, so that tint is the
   opaque color and the highlight there is UIKit's own of it; a selectable view's handles, drawn by the area, take the
-  start text's color, as Android's. A touch elsewhere in the surface (`Mounter.touchDown`), new text or
-  detaching ends it; one selection at a time per surface. Copy gives attachments as their copy texts and leaves the
+  start text's color, as Android's. A tap elsewhere in the surface ends it (`Mounter.touchDown`), unless it is on a link
+  or a control outside the selection (`Mounter.keepsSelection`); so do new text, detaching, and a field or an `Editor` taking the
+  focus; one selection at a time per surface. Copy gives attachments as their copy texts and leaves the
   others' placeholders out on both. Text that is
   not selectable has no interaction, listener or extra drawing. `selectable` is `Option<bool>` (unset, or `false` from
   `userSelect: "none"` / `select-none`; a view's `userSelect` reaches the texts in it that set none) because the
@@ -257,9 +258,11 @@
   on by them, Shift+click extends; Ctrl / Cmd+A, Ctrl / Cmd+C, Escape; a press elsewhere clears, unless it is on a
   link or a control that selects no text itself (`nsh_core::input::keeps_selection`), whose action may be about the
   selected text, as native buttons leave it; an `Editor`, pressed or focused by the app, ends it; a dialog over the
-  selection has the keys; other text put where an end is clears it (`SelectionModel::texts_changed`); keys extend the
+  selection has the keys; other text put where an end is clears it (`SelectionModel::texts_changed`). When text
+  grows before a trailing inline view with no `copyText`, a drag through that view still selects only the original
+  words. Keys extend the
   selection's focus with `SelectionModel::extend` by a `Movement` (a character cluster, a word, a line at a kept x, a
-  line's or paragraph's edge, the document's) and the backend reveals `focus_caret`: macOS so far), touch screens with a
+  line's or paragraph's edge, the document's) and the backend reveals `focus_caret`: macOS and Windows so far), touch screens with a
   long press (a word) and then the platform's handles and edit menu (Copy, Select All). Texts with `userSelect: "none"`
   stay out; an area inside another is part of the outer one (only the outermost area keeps a model); texts outside
   areas select alone, as above. Views without the flag change nothing (no extra mount items). iOS
@@ -268,7 +271,9 @@
   is the first responder its Copy and Select All (and the hardware keyboard's ⌘C / ⌘A) go to. On the area: a long
   press (fingers, the Pencil) selects a word and its drag goes on by words; two handles (a stem and a round knob in
   the tint, subviews of the area kept in front, with enlarged touch targets; scroll views wait for their drag to
-  fail) move the ends and hide where a clipping scroll view cuts their caret off; a tap off the highlight clears, on
+  fail) move the ends and hide where a clipping scroll view cuts their caret off; a finger that drags an end, by a
+  handle or on from the long press, to the edge of a scroll view around it scrolls that while it rests there
+  (`autoscroll_step`, the desktops' step; Android's `SelectableView.autoscroll` alike); a tap off the highlight clears, on
   it toggles the edit menu (`UIEditMenuInteraction` from iOS 16, `UIMenuController` before: Copy, Select All).
   Touch selection plays a medium impact when the long press selects (the weight of a long press opening a menu) and a
   selection tick as a drag moves an end, as text views do. Pointers (Mac Catalyst's mouse, iPad trackpads) select as
@@ -343,6 +348,9 @@
   the link's index in `links`, `Core::collect_text`). It is metadata, as `test_ids`: a new one is mounted without
   typesetting again (`metadata_eq`), on a fitted text's drawn spans too (`set_metadata`). Platforms that make a
   link a hyperlink take it: the web draws the link's characters as an `a` (`docs/dev/web.md` "Links of text").
+  iOS finds the link a finger holds by it, for the menu of a `TextView`'s links (`linkMenus`): one interaction on the
+  root view opens the menu of a link that listens to `EventKind::Menu`, and `ContextMenu`'s native component, made while
+  the link is held, has the items.
 - **Span backgrounds**: `backgroundColor` / `borderRadius` on a nested `<Text>` (its view style, which spans otherwise
   ignore) become `ResolvedTextStyle::background` (`TextBackground`: color, radius and the span's node, so neighboring
   spans that look the same stay apart), inherited by the spans inside it; the block's own background stays its view's.
