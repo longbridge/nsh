@@ -589,11 +589,13 @@ fn font_has_char(font: &IDWriteFont, cp: u32) -> bool {
     unsafe { font.HasCharacter(cp).is_ok_and(|b| b.as_bool()) }
 }
 
-/// The fonts with Han characters among those an app names for a text:
-/// `primary`, then `others`, each a family and whether it is registered.
+/// The fonts with Han characters among those an app names for a text of a
+/// weight, italic or not: `primary`, then `others`, each a family and whether
+/// it is registered.
 fn han_fonts(
     primary: (&HSTRING, bool),
     others: &[(HSTRING, bool)],
+    (weight, italic): (u16, bool),
     system: Option<&IDWriteFontCollection>,
     custom: Option<&IDWriteFontCollection>,
 ) -> Box<[IDWriteFont]> {
@@ -601,7 +603,7 @@ fn han_fonts(
         .chain(others.iter().map(|(name, registered)| (name, *registered)))
         .filter_map(|(name, registered)| {
             let collection = if registered { custom } else { system };
-            find_matching_font(collection?, &name.to_string_lossy(), 400, false)
+            find_matching_font(collection?, &name.to_string_lossy(), weight, italic)
         })
         .filter(|font| font_has_char(font, u32::from('中')))
         .collect()
@@ -1175,7 +1177,9 @@ pub(crate) struct ResolvedFamily {
     pub(crate) fallback: Option<IDWriteFontFallback>,
     /// Those families, each with whether it is registered.
     fallback_families: Box<[(HSTRING, bool)]>,
-    /// The [`han_fonts`] of all of them.
+    /// The weight of the text, and whether it is italic.
+    face: (u16, bool),
+    /// The [`han_fonts`] of all its families.
     han: OnceCell<Box<[IDWriteFont]>>,
     presentation: OnceCell<PresentationStack>,
 }
@@ -1228,6 +1232,7 @@ impl ResolvedFamily {
             han_fonts(
                 (&self.name, self.collection.is_some()),
                 &self.fallback_families,
+                self.face,
                 system.as_ref(),
                 custom_collection().as_ref(),
             )
@@ -1368,6 +1373,7 @@ pub(crate) fn resolve_family(family: Option<&str>, weight: u16, italic: bool) ->
         collection: if is_custom { custom } else { None },
         fallback,
         fallback_families: others.into_boxed_slice(),
+        face: (weight, italic),
         han: OnceCell::new(),
         presentation: OnceCell::new(),
     }
@@ -1636,18 +1642,21 @@ struct Face {
 }
 
 impl Face {
-    /// Whether one of its families has the Han character `c`.
+    /// Whether one of its families has the Han character `c` for `style`,
+    /// the one it was resolved for.
     fn has_han(
         &self,
         c: char,
+        style: &ResolvedTextStyle,
         system: Option<&IDWriteFontCollection>,
         custom: Option<&IDWriteFontCollection>,
     ) -> bool {
-        let primary = (&self.name, self.custom);
-        self.han
-            .get_or_init(|| han_fonts(primary, &self.fallback_families, system, custom))
-            .iter()
-            .any(|font| font_has_char(font, u32::from(c)))
+        let fonts = self.han.get_or_init(|| {
+            let primary = (&self.name, self.custom);
+            let face = (style.font_weight, style.italic);
+            han_fonts(primary, &self.fallback_families, face, system, custom)
+        });
+        fonts.iter().any(|font| font_has_char(font, u32::from(c)))
     }
 }
 
@@ -3044,15 +3053,16 @@ impl DWriteTextEngine {
         t: &AttributedText,
         custom: Option<&IDWriteFontCollection>,
     ) -> impl FnMut(u32, char) -> bool {
-        // The last span's end and face: the next character is most often there.
-        let mut last: Option<(u32, Rc<Face>)> = None;
+        // The last span and its face: the next character is most often there.
+        let mut last: Option<(&TextSpan, Rc<Face>)> = None;
         move |at, c| {
-            if last.as_ref().is_none_or(|(end, _)| *end <= at) {
+            if last.as_ref().is_none_or(|(span, _)| span.end <= at) {
                 let span = t.spans.get(span_at(&t.spans, at));
-                last = span.map(|s| (s.end, self.face_in(&s.style, custom)));
+                last = span.map(|s| (s, self.face_in(&s.style, custom)));
             }
-            last.as_ref()
-                .is_some_and(|(_, face)| face.has_han(c, self.system.as_ref(), custom))
+            last.as_ref().is_some_and(|(span, face)| {
+                face.has_han(c, &span.style, self.system.as_ref(), custom)
+            })
         }
     }
 
@@ -8435,6 +8445,12 @@ mod tests {
         }
         assert!(!family.has_han('请'));
         assert!(!resolve_family(Some("Segoe UI"), 400, false).has_han('我'));
+        // A family can have fewer characters in bold.
+        let bold = resolve_family(Some("Yu Gothic UI"), 700, false);
+        assert!(bold.has_han('我'));
+        // SAFETY: a COM call on a live font.
+        let weight = unsafe { bold.han.get().unwrap()[0].GetWeight() };
+        assert_eq!(weight.0, 700);
         let mut named = plain(20.0);
         named.font_family = Some(FontFamily::new(gothic));
         let mut t = text(&[("我请", named), ("我请", plain(20.0))]);
