@@ -1688,7 +1688,12 @@ impl<C> LayoutTree<C> {
     /// Whether the view that the boxes of `node` show has percentages of the
     /// width around them ([`Self::fix_percentages`]).
     pub(crate) fn has_shares(&self, node: NodeId) -> bool {
-        has_shares(&self.nodes[key(self.laid_out(node))].style)
+        let n = &self.nodes[key(self.laid_out(node))];
+        // Most have none: what it reads of its parent says so, but for its
+        // inset.
+        n.reads_parent.width == ReadsWidth::Share && has_shares(&n.style)
+            || is_percent(n.style.inset.left.into_raw())
+            || is_percent(n.style.inset.right.into_raw())
     }
 
     /// Lays the box of `node` out with its percentages of a width being of
@@ -2844,31 +2849,41 @@ impl ReadsParent {
 /// reads its parent's size: what it holds is laid out in its own, and where
 /// it goes, its own inset included, its parent works out.
 fn reads_parent(style: &Style) -> ReadsParent {
-    let reads = reads_around;
-    let sides = |r: Rect<CompactLength>| [r.left, r.right, r.top, r.bottom].into_iter().any(reads);
     let max = style.max_size.width.into_raw();
-    let apart_from_maximum = reads(style.size.width.into_raw())
-        || reads(style.min_size.width.into_raw())
-        || sides(style.padding.map(|v| v.into_raw()))
-        || sides(style.border.map(|v| v.into_raw()))
-        || sides(style.margin.map(|v| v.into_raw()));
+    let sides = |r: Rect<CompactLength>| {
+        around_bits(r.left) | around_bits(r.right) | around_bits(r.top) | around_bits(r.bottom)
+    };
+    // All of them, with no branch for each: every style that is set comes here.
+    let apart_from_maximum = around_bits(style.size.width.into_raw())
+        | around_bits(style.min_size.width.into_raw())
+        | sides(style.padding.map(|v| v.into_raw()))
+        | sides(style.border.map(|v| v.into_raw()))
+        | sides(style.margin.map(|v| v.into_raw()));
+    let height = around_bits(style.size.height.into_raw())
+        | around_bits(style.min_size.height.into_raw())
+        | around_bits(style.max_size.height.into_raw());
     ReadsParent {
-        width: if apart_from_maximum || reads(max) && !(is_percent(max) && max.value() == 1.0) {
+        width: if apart_from_maximum != 0 {
             ReadsWidth::Share
-        } else if reads(max) {
+        } else if around_bits(max) == 0 {
+            ReadsWidth::No
+        } else if is_percent(max) && max.value() == 1.0 {
             ReadsWidth::AtMost
         } else {
-            ReadsWidth::No
+            ReadsWidth::Share
         },
-        height: reads(style.size.height.into_raw())
-            || reads(style.min_size.height.into_raw())
-            || reads(style.max_size.height.into_raw()),
+        height: height != 0,
     }
 }
 
-/// Whether `v` is of what is around the box.
-fn reads_around(v: CompactLength) -> bool {
-    !matches!(v.tag(), CompactLength::LENGTH_TAG | CompactLength::AUTO_TAG)
+/// 0 where `v` is not of what is around the box: a length or `auto`, whose
+/// tags differ in one bit.
+#[inline(always)]
+fn around_bits(v: CompactLength) -> usize {
+    const BOTH: usize = CompactLength::LENGTH_TAG & CompactLength::AUTO_TAG;
+    const EITHER: usize = CompactLength::LENGTH_TAG ^ CompactLength::AUTO_TAG;
+    const { assert!(EITHER.is_power_of_two()) };
+    (v.tag() & !EITHER) ^ BOTH
 }
 
 /// Whether a leaf that answered `was` to `input` and now answers `now`
