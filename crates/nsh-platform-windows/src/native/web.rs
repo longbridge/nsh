@@ -68,7 +68,7 @@
 //!   base URL's and relative URLs resolve against it, as with
 //!   `loadHTMLString:baseURL:`. Without a base URL the HTML is loaded with
 //!   `NavigateToString`, or, too long for that, from an address of NSH's own
-//!   (`long_html_url`).
+//!   (`long_html_url`), where NSH answers every request itself.
 //! - `url_scheme`: the URL schemes the app serves are registered on the
 //!   environment as it is made and answered per web view
 //!   (`super::web_scheme`).
@@ -993,6 +993,8 @@ pub(crate) struct WebItem {
     file: RefCell<Option<Vec<u8>>>,
     /// Active WebView2 filter and handler token for `html`.
     html_filter: RefCell<Option<HtmlFilter>>,
+    /// The requests to the addresses of [`long_html_url`] are answered here.
+    serves_long_html: Cell<bool>,
     /// Serves the URL schemes of its first props (`url_scheme`).
     schemes: RefCell<Option<super::web_scheme::SchemeServer>>,
     /// Those of its schemes WebView2 has registered: a page of any other
@@ -1075,6 +1077,7 @@ impl WebItem {
             inline_html: RefCell::new(None),
             file: RefCell::new(None),
             html_filter: RefCell::new(None),
+            serves_long_html: Cell::new(false),
             schemes: RefCell::new(None),
             page_schemes: RefCell::default(),
             app_page: RefCell::default(),
@@ -3305,7 +3308,10 @@ impl WebItem {
                 WebSource::Html {
                     html,
                     base_url: Some(base),
-                } if !base.is_empty() => self.navigate_html(webview, base, html),
+                } if !base.is_empty() => {
+                    self.serve_html(webview, base);
+                    self.navigate_html(webview, base, html)
+                }
                 WebSource::Html { .. } if !self.allows_webviews() => {
                     self.clear_html(Some(webview));
                     self.inline_html.borrow_mut().take();
@@ -3313,7 +3319,9 @@ impl WebItem {
                     Ok(())
                 }
                 WebSource::Html { html, .. } if html.len() > INLINE_HTML_MAX => {
-                    self.navigate_html(webview, &long_html_url(html), html)
+                    self.clear_html(Some(webview));
+                    self.serve_long_html(webview)
+                        .and_then(|()| self.navigate_html(webview, &long_html_url(html), html))
                 }
                 WebSource::Html { html, .. } => {
                     self.clear_html(Some(webview));
@@ -3337,7 +3345,7 @@ impl WebItem {
         self.emit_navigation_result(result);
     }
 
-    /// Loads `html` as the document of `base`.
+    /// Loads `html` as the document of `base`, whose requests are answered.
     fn navigate_html(
         &self,
         webview: &ICoreWebView2,
@@ -3346,7 +3354,6 @@ impl WebItem {
     ) -> windows::core::Result<()> {
         *self.html.borrow_mut() = Some(HtmlDocument::new(base.to_owned(), html.clone()));
         self.inline_html.borrow_mut().take();
-        self.serve_html(webview, base);
         // SAFETY: a WebView2 call on the live web view, on its thread.
         let navigated = unsafe { webview.Navigate(&HSTRING::from(base)) };
         if navigated.is_err() {
@@ -3448,6 +3455,39 @@ impl WebItem {
         }
     }
 
+    /// Answers every request to the addresses of [`long_html_url`], from the
+    /// first such page on: its document with the HTML, all else with nothing.
+    /// No host should be found there, but whoever runs the network can answer
+    /// all the same, and would run scripts in the app's page. This is not
+    /// taken back when the app shows another source, for this page stays until
+    /// the next one comes.
+    fn serve_long_html(&self, webview: &ICoreWebView2) -> windows::core::Result<()> {
+        if self.serves_long_html.get() {
+            return Ok(());
+        }
+        let (web, env) = (self.me.borrow().clone(), self.env.borrow().clone());
+        let handler = WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
+            let (Some(args), Some(env)) = (args, &env) else {
+                return Ok(());
+            };
+            if long_html_path(&requested_url(&args)).is_none()
+                || web
+                    .upgrade()
+                    .is_some_and(|web| web.is_active() && web.handle_html_request(&args))
+            {
+                return Ok(());
+            }
+            let nothing = super::web_scheme::response(env, None, 404, "Not Found", "")?;
+            // SAFETY: a WebView2 call on the live event.
+            unsafe { args.SetResponse(&nothing) }
+        }));
+        super::web_scheme::watch(webview, &HSTRING::from("http://nsh-*.invalid:1/*"))?;
+        // SAFETY: a WebView2 call on the live web view, on its thread.
+        unsafe { webview.add_WebResourceRequested(&handler, &mut 0)? };
+        self.serves_long_html.set(true);
+        Ok(())
+    }
+
     fn remove_html_filter(&self, webview: Option<&ICoreWebView2>) {
         self.remove_html_filter_with(webview);
     }
@@ -3514,16 +3554,11 @@ impl WebItem {
         let Some(env) = self.env.borrow().clone() else {
             return false;
         };
-        // SAFETY: WebView2 calls on the live environment and event objects;
-        // the response holds the HTML.
-        unsafe {
-            if let Ok(response) =
-                super::web_scheme::response(&env, Some(Arc::from(html)), 200, "OK", headers)
-            {
-                let _ = args.SetResponse(&response);
-            }
-        }
-        true
+        super::web_scheme::response(&env, Some(Arc::from(html)), 200, "OK", headers)
+            // SAFETY: a WebView2 call on the live event; the response holds
+            // the HTML.
+            .and_then(|response| unsafe { args.SetResponse(&response) })
+            .is_ok()
     }
 
     fn on_top_level_navigation_starting(&self, url: &str, navigation_id: Option<u64>) {
@@ -5237,8 +5272,11 @@ fn escape_webview_filter(uri: &str) -> String {
 }
 
 /// Where HTML without a base URL is loaded that is too long for
-/// `NavigateToString`: an address of NSH's own, which no host answers at
-/// (RFC 6761). The app hears of it as `about:blank`, where shorter HTML is.
+/// `NavigateToString`: an address of NSH's own, where only NSH answers
+/// ([`WebItem::serve_long_html`]). Its port is one browsers connect to on no
+/// host (a "bad port" of the Fetch standard), for WebView2 reports no
+/// WebSockets. The app hears of the address as `about:blank`, where shorter
+/// HTML is.
 ///
 /// Its page has an origin, unlike shorter HTML's: a `sandbox` header would
 /// take that away, but from the sites in the page's frames too. Each document
@@ -5246,13 +5284,25 @@ fn escape_webview_filter(uri: &str) -> String {
 fn long_html_url(html: &str) -> String {
     let mut hasher = DefaultHasher::new();
     html.hash(&mut hasher);
-    format!("http://nsh-{:016x}.invalid/", hasher.finish())
+    format!("http://nsh-{:016x}.invalid:1/", hasher.finish())
 }
 
 /// What follows the address in a `url` at one of [`long_html_url`].
 fn long_html_path(url: &str) -> Option<&str> {
     let (host, path) = url.strip_prefix("http://nsh-")?.split_once('/')?;
-    host.ends_with(".invalid").then_some(path)
+    host.ends_with(".invalid:1").then_some(path)
+}
+
+/// The URL a page asks for.
+fn requested_url(args: &ICoreWebView2WebResourceRequestedEventArgs) -> String {
+    let mut url = PWSTR::null();
+    // SAFETY: WebView2 getters on the live event; the string is taken over.
+    unsafe {
+        args.Request()
+            .and_then(|request| request.Uri(&mut url))
+            .map(|()| take_pwstr(url))
+            .unwrap_or_default()
+    }
 }
 
 fn html_filter_uri(base: &str) -> String {
@@ -6152,8 +6202,8 @@ mod tests {
         );
         for url in [
             "https://app.example/",
-            "https://nsh-1.invalid/",
-            "http://nsh-1.example/",
+            "https://nsh-1.invalid:1/",
+            "http://nsh-1.example:1/",
         ] {
             assert_eq!(page_address(url.into()), url);
         }

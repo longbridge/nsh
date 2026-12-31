@@ -5,11 +5,21 @@ import { Button } from "nsh/base";
 
 const PAGE = `<!doctype html><title>Long</title>
 <a href="next.html" style="position:absolute;left:0;top:0;width:180px;height:40px">Next</a>
+<script src="app.js"></script>
+<iframe src="frame.html"></iframe>
+<script>
+  onload = async () => {
+    const script = await fetch("app.js").then(({ status }) => status, () => "no answer");
+    const { contentDocument } = document.querySelector("iframe");
+    nsh.postMessage("script " + script + ", frame " + (contentDocument ? "blank" : "an error"));
+  };
+</script>
 <!--${"x".repeat(2 << 20)}-->`;
 
 mount(() => {
   let page!: WebViewRef;
   const shown = signal("nothing");
+  const beside = signal("nothing");
   const error = signal("none");
   const show = async (where: string) => {
     const { value } = await page.evaluate("document.title");
@@ -21,10 +31,12 @@ mount(() => {
         ref={page}
         html={PAGE}
         onLoad={({ url }) => show(url)}
+        onMessage={({ data }) => beside.set(data)}
         onError={({ message }) => error.set(message)}
         style={{ width: 200, height: 120 }}
       />
       <Text>{`Shown: ${shown()}`}</Text>
+      <Text>{`Beside it: ${beside()}`}</Text>
       <Text>{`Error: ${error()}`}</Text>
       <Button
         onPress={() => {

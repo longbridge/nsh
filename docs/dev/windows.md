@@ -747,7 +747,10 @@ measured and are not used: they bring back that latency (48 ms) for the same fra
   WebView2 lets the app answer. HTML without a base URL is loaded with `NavigateToString`, which takes at most
   1,572,834 bytes: WebView2 makes a base64 `data:` URL of it, which has to stay under 2 MiB. Longer HTML is served
   like HTML with a base URL, at an address of NSH's own (`long_html_url`). The app hears `about:blank` as its URL, but
-  the page's scripts see the address, and have an origin with storage where shorter HTML has none.
+  the page's scripts see the address, and have an origin with storage where shorter HTML has none. NSH answers every
+  other request to that address with an empty 404, so whoever runs the network cannot put a script or a frame in the
+  page. The address stays answered while the next source loads, and its port (1) is one browsers do not connect to, as
+  WebView2 reports no WebSockets.
   The URL schemes the app serves are registered once per browser process (WebView2
   requires every environment of a profile folder to have the same registrations): a scheme first asked for after the
   app's first web view was made is not registered (with a warning): pages still load its URLs as images, but `fetch`
