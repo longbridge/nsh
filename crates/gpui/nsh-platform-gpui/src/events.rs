@@ -122,6 +122,9 @@ pub(crate) fn cursor_style(c: Cursor) -> CursorStyle {
     match c {
         Cursor::Arrow => CursorStyle::Arrow,
         Cursor::Hand => CursorStyle::PointingHand,
+        Cursor::ContextMenu => CursorStyle::ContextualMenu,
+        Cursor::Alias => CursorStyle::DragLink,
+        Cursor::Copy => CursorStyle::DragCopy,
         Cursor::Text => CursorStyle::IBeam,
         Cursor::VerticalText => CursorStyle::IBeamCursorForVerticalLayout,
         Cursor::Crosshair => CursorStyle::Crosshair,

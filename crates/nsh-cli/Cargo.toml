@@ -18,7 +18,7 @@ path = "src/main.rs"
 
 [dependencies]
 # `--nshs`: apps on nshs in place of QuickJS, or checked by it for the web.
-nsh-nshs = { path = "../nsh-nshs" }
+nsh-nshs.workspace = true
 dunce.workspace = true
 semver.workspace = true
 nsh-bundler = { workspace = true, features = ["bundle"] }
