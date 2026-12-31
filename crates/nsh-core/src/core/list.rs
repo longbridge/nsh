@@ -3405,10 +3405,15 @@ impl ListState {
             return;
         }
         let (mut views, mut length, mut items) = (0u64, 0.0f64, 0u32);
+        let mut sizes = self.sizes.items.iter();
         for s in &self.slots {
             if let Some(i) = s.ready()
                 && s.views > 0
-                && let Some(&size) = self.sizes.items.get(&i)
+                && let Some(&size) = sizes
+                    .next()
+                    .filter(|&(&index, _)| index == i)
+                    .map(|(_, size)| size)
+                    .or_else(|| self.sizes.items.get(&i))
             {
                 views += u64::from(s.views);
                 length += f64::from(size);

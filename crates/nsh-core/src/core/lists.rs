@@ -432,12 +432,20 @@ impl<M: TextEngine> Core<M> {
         // Updating the window can reassign slots or append empty ones,
         // but cannot change a cell's layout. Keep its rounded size by
         // slot until placement, never across updates.
+        let ratio = self.frame_ratio();
         let geometry = |this: &Self, index, cell: Key| {
-            let layout = this.nodes.get(cell as usize)?.layout?;
+            let node = this.nodes.get(cell as usize)?;
+            let layout = node.layout?;
+            let size = if node.created && !node.relaid && !node.frame.size.width.0.is_nan() {
+                node.frame.size.into()
+            } else {
+                let layout = this.layout.unrounded_layout(layout);
+                rounded_size(layout.location, layout.size, ratio)
+            };
             Some(CellGeometry {
                 index,
                 cell,
-                size: this.rounded_layout(layout).size,
+                size,
                 main_at: 0.0,
             })
         };
@@ -815,7 +823,7 @@ impl<M: TextEngine> Core<M> {
         // New slots have no cell yet. Existing ones keep their rendered
         // item, but a different assignment can make them ready or not.
         for (i, entry) in ready.iter_mut().enumerate() {
-            let slot = self.nodes[key as usize].list.as_ref().expect("list").slots[i];
+            let slot = &self.nodes[key as usize].list.as_ref().expect("list").slots[i];
             let Some(index) = slot.ready() else {
                 *entry = None;
                 continue;

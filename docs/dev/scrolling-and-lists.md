@@ -252,7 +252,8 @@ origin, while an ordinary one translates by `clamp(offset + value - start, 0, en
   Those in the render window, and those past the end of content that got shorter, also move out of the way: even a
   hidden view keeps a browser's scroll range as long as it reaches, and the list would stay scrolled past its rows.
   If a spare cell still shows a previously measured row, the list measures it with the bound rows before
-  anchoring, resolving scroll commands and choosing the window.
+  anchoring, resolving scroll commands and choosing the window. A mounted cell keeps its rounded frame size
+  until it is laid out again. Each cell is a layout root: when measuring one, only its size needs rounding.
   A row coming back into the window takes back the spare cell that still shows it (the window shrank and grew back
   as a panel showed and went), so it is not made again; spare cells follow their rows through splices. A row shows
   in one cell at most, so its elements exist once: a cell whose row went shows the row now at its old index, unless
