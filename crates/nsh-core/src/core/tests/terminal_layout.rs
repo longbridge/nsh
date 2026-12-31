@@ -1638,6 +1638,145 @@ fn a_filled_box_draws_no_border_however_it_stands_out() {
     assert_eq!(widths(&batch, 2), Some(Edges::all(Points::ZERO)));
 }
 
+/// A table's cursor moves by its cells' colors alone: nothing is laid out
+/// again for a color that shows like the one before it (nsh#9383).
+#[test]
+fn a_color_that_moves_nothing_is_not_laid_out() {
+    let cell = |fill, line| {
+        [
+            ("flexGrow", V::Number(1.0)),
+            ("borderWidth", V::Number(1.0)),
+            ("borderColor", V::Str(line)),
+            ("backgroundColor", V::Str(fill)),
+        ]
+    };
+    let mut c = core();
+    terminal(&mut c, true);
+    let mut ops = node(2, Tag::Scroll, ROOT_ID, &[("flexGrow", V::Number(1.0))]);
+    for row in 0..10 {
+        let id = 100 + row * 100;
+        ops.extend(view(id, 2, &[("flexDirection", V::Str("row"))]));
+        for column in 1..6 {
+            let id = id + column * 10;
+            ops.extend(view(id, id / 100 * 100, &cell("#0f172a", "#1e293b")));
+            ops.extend(text(id + 1, id, "cell"));
+        }
+    }
+    apply(&mut c, ops);
+    c.commit().unwrap();
+    let recolor = |c: &mut Core<FakeEngine>, id, fill, line| {
+        let before = c.work_counts().layouts;
+        apply(c, vec![style_op(id, &cell(fill, line))]);
+        let batch = c.commit().expect("a new color");
+        assert!(frame_of(&batch, id).is_none(), "{fill} moved it");
+        c.work_counts().layouts - before
+    };
+    assert_eq!(recolor(&mut c, 320, "#1e3a5f", "#38bdf8"), 0);
+    assert_eq!(recolor(&mut c, 320, "#0f172a", "#1e293b"), 0);
+    // A border that shows no more is another box.
+    assert_ne!(recolor(&mut c, 320, "#0f172a", "transparent"), 0);
+}
+
+/// However the colors change, the boxes lie where they would had they been
+/// made in them: a fill is told apart from the opaque one behind it, which
+/// another view's color may change.
+#[test]
+fn recolored_boxes_lie_where_new_ones_would() {
+    const COLORS: [&str; 9] = [
+        "transparent",
+        "#ffffff05",
+        "#ffffff20",
+        "#2563eb40",
+        "#2563eb",
+        "#000000",
+        "#101010",
+        "#8a8a8a",
+        "#ffffff",
+    ];
+    // Three boxes in one another, twice, and a dot before the text in the
+    // innermost: all have a fill and a line.
+    let parents = [
+        (2, ROOT_ID),
+        (3, 2),
+        (4, 3),
+        (12, ROOT_ID),
+        (13, 12),
+        (14, 13),
+    ];
+    let dots = [(5, 4), (15, 14)];
+    let ids: Vec<NodeId> = parents.iter().chain(&dots).map(|p| p.0).collect();
+    let style_of = |id: NodeId, (fill, line): (usize, usize)| {
+        let dot = id % 10 == 5;
+        let mut style = vec![
+            ("backgroundColor", V::Str(COLORS[fill])),
+            ("borderColor", V::Str(COLORS[line])),
+        ];
+        if dot {
+            style.extend([
+                ("width", V::Number(8.0)),
+                ("height", V::Number(8.0)),
+                ("borderRadius", V::Number(4.0)),
+            ]);
+        } else {
+            style.extend([
+                ("alignSelf", V::Str("flex-start")),
+                ("padding", V::Number(12.0)),
+                ("borderWidth", V::Number(1.0)),
+            ]);
+            if id % 10 == 4 {
+                style.push(("flexDirection", V::Str("row")));
+            }
+        }
+        style
+    };
+    let make = |colors: &[(usize, usize)]| {
+        let mut c = core();
+        terminal(&mut c, true);
+        let mut ops = Vec::new();
+        for (&(id, parent), &(fill, line)) in parents.iter().chain(&dots).zip(colors) {
+            let style = style_of(id, (fill, line));
+            ops.extend(view(id, parent, &style));
+            if id % 10 == 5 {
+                ops.extend(text(id + 1, parent, "Memory"));
+                ops.extend(text(id + 3, parent - 1, "One\nTwo"));
+            }
+        }
+        apply(&mut c, ops);
+        c.commit().unwrap();
+        c
+    };
+    let frames = |c: &Core<FakeEngine>| -> Vec<_> {
+        (ids.iter().chain(&[6, 8, 16, 18]))
+            .map(|&id| (id, c.nodes[c.key(id).unwrap() as usize].frame))
+            .collect()
+    };
+    let mut seed = 7u32;
+    let mut next = |below: usize| {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (seed >> 16) as usize % below
+    };
+    let mut colors = vec![(0, 0); ids.len()];
+    let mut c = make(&colors);
+    let mut moved = 0;
+    for step in 0..600 {
+        let before = frames(&c);
+        for _ in 0..=next(2) {
+            let at = next(ids.len());
+            colors[at] = (next(COLORS.len()), next(COLORS.len()));
+            let style = style_of(ids[at], colors[at]);
+            apply(&mut c, vec![style_op(ids[at], &style)]);
+        }
+        c.commit();
+        assert_eq!(
+            frames(&c),
+            frames(&make(&colors)),
+            "step {step}: {colors:?}"
+        );
+        moved += usize::from(frames(&c) != before);
+    }
+    assert!(moved > 50, "the colors moved the boxes {moved} times only");
+}
+
 #[test]
 fn a_fill_of_its_parents_color_is_no_surface() {
     let mut ops = view(2, ROOT_ID, &[("backgroundColor", V::Str("#000000"))]);

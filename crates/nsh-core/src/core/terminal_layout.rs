@@ -47,7 +47,8 @@
 //!   3% alpha unlike the nearest opaque fill around it, or the page) is a
 //!   surface instead, at every color depth (the layout is the same whether
 //!   the terminal shows the fill as a band or not), by the fill it rests
-//!   with (a hover's or a press's fill moves nothing, `resting_fill`): a face is a line or a fill, never both, so it has no
+//!   with (a hover's or a press's fill moves nothing, `resting_fill`; nor
+//!   does any color that looks the same to the layout, [`Look`]): a face is a line or a fill, never both, so it has no
 //!   border; a row of padding above and below from 12pt, two columns each
 //!   side from 12pt and one from 4pt; a popup's panel (an anchored
 //!   overlay's first face, [`popup_panel`]) a column each side from 4pt
@@ -602,7 +603,7 @@ pub(crate) enum Splitter {
 fn icon_layer(tree: &impl Tree, node: NodeId) -> bool {
     let role = tree.role(node);
     let style = tree.style(node);
-    let filled = ((role.interactive && role.fill.0 & 0xff == 0xff)
+    let filled = ((role.interactive && opaque(role.fill))
         || role.animated_fill
         || (round(style, role, None) && outlined(role, style)))
         && !left_out(style, LeftOut::IfIcon);
@@ -812,31 +813,35 @@ fn decoration(tree: &impl Tree, node: NodeId) -> bool {
 /// a decoration ([`decoration`]).
 fn pin(tree: &impl Tree, node: NodeId) -> bool {
     let (role, style) = (tree.role(node), tree.style(node));
+    dot(role, style)
+        && (style.position.is_out_of_flow() || leads_text(tree, node))
+        && bare(tree, node)
+        && !role.control
+        && (hued(role.fill)
+            || (!style.position.is_out_of_flow()
+                && leads_first(tree, node)
+                && stands_out(
+                    role.fill,
+                    tree.backdrop(node).unwrap_or_else(|| tree.page()),
+                )))
+}
+
+/// Whether a box has the size and the corners of a dot ([`pin`]).
+fn dot(role: Role, style: &Style) -> bool {
     let side = |d: Dimension| {
         length(d.into_raw()).filter(|&v| (THIN_BAR - EPSILON..16.0 - EPSILON).contains(&v))
     };
     let (Some(w), Some(h)) = (side(style.size.width), side(style.size.height)) else {
         return false;
     };
-    (style.position.is_out_of_flow() || leads_text(tree, node))
-        && bare(tree, node)
-        && !role.control
-        && role.radius * 2.0 >= w.min(h) - EPSILON
-        && ((saturated(role.fill) && role.fill.0 & 0xff > 0x80)
-            || (!style.position.is_out_of_flow()
-                && leads_first(tree, node)
-                && stands_out(tree, node, role.fill)))
+    role.radius * 2.0 >= w.min(h) - EPSILON
 }
 
 /// Whether a neutral dot's fill reads apart from what is behind it (a
 /// gray series' key on a card): its L* over the backdrop, blended, at
 /// least [`DOT_CONTRAST`] from the backdrop's.
-fn stands_out(tree: &impl Tree, node: NodeId, fill: Color) -> bool {
-    if fill.0 & 0xff == 0 {
-        return false;
-    }
-    let back = tree.backdrop(node).unwrap_or_else(|| tree.page());
-    (lightness(blend(fill, back)) - lightness(back)).abs() >= DOT_CONTRAST
+fn stands_out(fill: Color, back: Color) -> bool {
+    !fill.is_transparent() && (lightness(blend(fill, back)) - lightness(back)).abs() >= DOT_CONTRAST
 }
 
 /// How far apart in L* a neutral dot's fill and its backdrop are for the
@@ -1186,7 +1191,7 @@ fn face(tree: &impl Tree, node: NodeId) -> bool {
     let lined = [b.left, b.right, b.top, b.bottom]
         .iter()
         .any(|&v| length(v.into_raw()).is_some_and(|v| v > 0.0));
-    lined || tree.role(node).fill.to_f64().3 as f32 > FILL_ALPHA
+    lined || shows(tree.role(node).fill)
 }
 
 /// Whether `node` lies against its parent's left and right lines with no
@@ -1509,10 +1514,58 @@ struct Surface;
 /// The alpha above which a fill counts (8 / 255).
 const FILL_ALPHA: f32 = 0.03;
 
+/// Whether a box shows its fill.
+fn shows(fill: Color) -> bool {
+    fill.to_f64().3 as f32 > FILL_ALPHA
+}
+
+/// Whether a fill hides what is behind it: it is the backdrop of the boxes
+/// in it ([`Tree::backdrop`]).
+pub(crate) fn opaque(fill: Color) -> bool {
+    fill.0 & 0xff == 0xff
+}
+
+/// Whether a fill's hue makes a dot one of its own ([`pin`]).
+fn hued(fill: Color) -> bool {
+    saturated(fill) && fill.0 & 0xff > 0x80
+}
+
+/// All that the layout reads of a box's colors: two with equal looks are
+/// laid out alike, and changing one for the other only paints
+/// (`LayoutTree::set_role`). What a layout reads of [`Role::fill`] or
+/// [`Role::border_color`] belongs here.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Look {
+    clear: bool,
+    shows: bool,
+    opaque: bool,
+    /// Of a dot only: no other box's hue is read, and most cells of a
+    /// table change theirs.
+    hued: bool,
+    stands_out: bool,
+    surface: bool,
+    line: bool,
+}
+
+/// How a box of role `role` styled `style` over `backdrop` looks to the
+/// layout.
+pub(crate) fn look(role: Role, style: &Style, backdrop: Color) -> Look {
+    let fill = role.fill;
+    let dot = dot(role, style);
+    Look {
+        clear: fill.is_transparent(),
+        shows: shows(fill),
+        opaque: opaque(fill),
+        hued: dot && hued(fill),
+        stands_out: dot && stands_out(fill, backdrop),
+        surface: surface(role, backdrop).is_some(),
+        line: !role.border_color.is_transparent(),
+    }
+}
+
 /// Whether a box of role `role` over `backdrop` is a surface.
 fn surface(role: Role, backdrop: Color) -> Option<Surface> {
-    let (.., a) = role.fill.to_f64();
-    if a as f32 <= FILL_ALPHA {
+    if !shows(role.fill) {
         return None;
     }
     let shown = blend(role.fill, backdrop);
@@ -3485,7 +3538,7 @@ fn blank_edges(
     // and no words three Cells or more wide, its mark in the middle) has
     // its own blank column each side, so slots side by side touch.
     let slot = role.control
-        && role.fill.0 & 0xff == 0
+        && role.fill.is_transparent()
         && !role.animated_fill
         && holds_glyphs(tree, node)
         && !holds_words(tree, node)

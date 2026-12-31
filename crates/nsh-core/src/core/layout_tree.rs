@@ -79,7 +79,7 @@ use super::{
     layout_cache::{LayoutCache, Widths},
     terminal_layout::{self, Grid, Role},
 };
-use crate::chunked_slab::Slab;
+use crate::{Color, chunked_slab::Slab};
 
 /// A node: its style, place in the tree, cache and layout, and what
 /// measures it when it is a leaf.
@@ -512,18 +512,88 @@ impl<C> LayoutTree<C> {
             return false;
         }
         let n = &mut self.nodes[key(node)];
-        if n.role() == role {
+        let old = n.role();
+        if old == role {
             return false;
         }
         n.role = role;
-        if self.grid().is_none() {
+        let laid_out = n.last.is_some();
+        let Some(grid) = self.grid() else {
             return false;
+        };
+        let behind = self.backdrop(node).unwrap_or(grid.page);
+        let recolored = Role {
+            fill: role.fill,
+            border_color: role.border_color,
+            ..old
+        };
+        let look = |role| terminal_layout::look(role, &self.nodes[key(node)].style, behind);
+        let mut changed = recolored != role || look(old) != look(role);
+        if changed {
+            self.role_changed(node);
         }
-        // A role decides its parent's borders too (a box of text).
+        // An opaque fill is what the boxes in it are told apart from.
+        let under = |fill| match terminal_layout::opaque(fill) {
+            true => fill,
+            false => behind,
+        };
+        let (was, now) = (under(old.fill), under(role.fill));
+        if laid_out && was != now {
+            changed |= self.backdrop_changed(node, was, now);
+        }
+        changed
+    }
+
+    /// `node` is to be laid out again for its role. A role decides its
+    /// parent's borders too (a box of text).
+    fn role_changed(&mut self, node: NodeId) {
         let parent = self.nodes[key(node)].parent.get();
         self.mark_dirty(parent.unwrap_or(node));
         self.mark_dirty(node);
-        true
+    }
+
+    /// The boxes in `node` lie over the color `now` instead of `was`, up to
+    /// those over another opaque fill: the ones that look otherwise there
+    /// are to be laid out again. Returns whether any is.
+    fn backdrop_changed(&mut self, node: NodeId, was: Color, now: Color) -> bool {
+        let mut changed = Vec::new();
+        let mut around = vec![node];
+        while let Some(parent) = around.pop() {
+            for &child in &self.nodes[key(parent)].children {
+                // One detached waits among them ([`Self::flush_detached`]).
+                let Some(n) = self.nodes.get(key(child)) else {
+                    continue;
+                };
+                if n.parent.get() != Some(parent) {
+                    continue;
+                }
+                let role = n.role();
+                let look = |behind| terminal_layout::look(role, &n.style, behind);
+                if !role.fill.is_transparent() && look(was) != look(now) {
+                    changed.push(child);
+                }
+                if !terminal_layout::opaque(role.fill) {
+                    around.push(child);
+                }
+            }
+        }
+        for &node in &changed {
+            self.role_changed(node);
+        }
+        !changed.is_empty()
+    }
+
+    /// The nearest opaque fill around `node`.
+    fn backdrop(&self, node: NodeId) -> Option<Color> {
+        let mut at = self.parent(node);
+        while let Some(n) = at {
+            let fill = self.nodes[key(n)].role().fill;
+            if terminal_layout::opaque(fill) {
+                return Some(fill);
+            }
+            at = self.parent(n);
+        }
+        None
     }
 
     /// Records that `node` lays out the core's node `tag`.
@@ -3560,15 +3630,7 @@ where
     }
 
     fn backdrop(&self, node: NodeId) -> Option<crate::Color> {
-        let mut at = self.tree.parent(node);
-        while let Some(n) = at {
-            let fill = self.tree.nodes[key(n)].role().fill;
-            if fill.0 & 0xff == 0xff {
-                return Some(fill);
-            }
-            at = self.tree.parent(n);
-        }
-        None
+        self.tree.backdrop(node)
     }
 
     fn placed(&self, node: NodeId) -> Layout {
