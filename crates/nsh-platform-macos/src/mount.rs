@@ -689,6 +689,19 @@ impl Mounter {
         false
     }
 
+    /// Whether `view` is here to stay: what the app took out may show on as
+    /// its removal animates, and what is in a modal as that one closes.
+    pub(crate) fn has(&self, view: &NshView) -> bool {
+        let mut at = Some(view.clone());
+        while let Some(view) = at {
+            if !self.alive(&view) || view.state().modal_exiting {
+                return false;
+            }
+            at = view.parent_view();
+        }
+        !crate::transition::animating_out(view)
+    }
+
     /// A batch is about to be applied: notes what it deletes, so a
     /// subtree leaves its window with its root alone.
     pub(crate) fn begin_batch(&mut self, items: &[MountItem]) {
@@ -853,6 +866,11 @@ impl Mounter {
             let gone = |view: &NshView| self.taken_out(view);
             crate::text::end_batch(surface, gone);
             crate::selectable_view::end_batch(surface, gone);
+        }
+        if !self.removed.is_empty() {
+            crate::system::end_removed(surface, |id| {
+                self.views.get(&id).is_some_and(|v| self.taken_out(v))
+            });
         }
         self.deleting.clear();
         self.removed.clear();

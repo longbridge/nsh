@@ -238,8 +238,9 @@
   font size before inheritance, so descendants inherit a computed length (`TextStyle::line_height_em`).
 - **`cursor`** keeps every CSS keyword in the core. The web and GTK use `Cursor::name` directly, except that
   `auto` inherits. Android uses its pointer icons for `context-menu`, `alias`, `copy` and `cell`. AppKit and GPUI
-  have the first three and show the arrow for `cell`. Windows shows the arrow for the first three and draws
-  a thick plus for `cell`, with its hot spot in the center. UIKit keeps the system pointer.
+  have the first three and show the arrow for `cell`. Windows adds a menu, shortcut or plus badge to the user's
+  arrow (`cursor.rs`), keeping its hot spot, and draws a thick plus for `cell`, with its hot spot in the center.
+  UIKit keeps the system pointer.
   Where the platform shares a shape, `all-scroll` uses `move`'s and `no-drop` uses `not-allowed`'s.
   For resizing, `col-resize` / `row-resize` are a divider's (arrows on both sides of a bar),
   `ew-resize` / `ns-resize` / `nwse-resize` / `nesw-resize` an edge's or corner's both ways (no bar),

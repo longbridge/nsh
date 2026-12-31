@@ -431,7 +431,8 @@ view()
 光标只改变指针外观。用 [`canDrop`](../elements/drag-and-drop.md#candrop) 指定目标能接收哪些拖动项。
 
 web、Linux 和 Android 用各自的系统光标表示这些操作。macOS 和 GPUI 有上下文菜单、复制和快捷方式光标。
-Windows 对 `context-menu`、`alias` 和 `copy` 显示箭头，对 `cell` 显示带黑色轮廓的白色粗十字，十字中心指向单元格。
+Windows 在你的鼠标指针旁加上小菜单（`context-menu`）、快捷方式箭头（`alias`）或加号（`copy`），
+对 `cell` 显示带黑色轮廓的白色粗十字，十字中心指向单元格。
 
 ### 系统控件
 

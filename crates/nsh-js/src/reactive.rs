@@ -437,14 +437,9 @@ pub(crate) fn live_owner(cx: *mut JsContext, (owner, generation): (u32, u32)) ->
     }
 }
 
-/// Hands the pending exception to the error boundary of owner `owner`
-/// (from [`owner_handle`]): whether one caught it (else it stays pending).
-/// A listener's failure goes there, as one of a computation does; an
-/// interrupt ([`is_interrupt`]) stays pending.
-pub(crate) fn catch_pending(cx: *mut JsContext, owner: (u32, u32)) -> bool {
-    let Some(boundary) = boundary_of(cx, owner) else {
-        return false;
-    };
+/// Hands the pending exception to the error boundary `boundary` (owned, from
+/// [`boundary_of`] captured before disposing the failing owner).
+pub(crate) fn catch_pending_in(cx: *mut JsContext, boundary: JsValue) -> bool {
     // SAFETY: an exception is pending.
     let exception = unsafe { qjs::JS_GetException(cx) };
     if is_interrupt(exception) {
@@ -459,6 +454,17 @@ pub(crate) fn catch_pending(cx: *mut JsContext, owner: (u32, u32)) -> bool {
     let r = finish(cx, UNDEFINED);
     // SAFETY: inline tag check; what the delivery threw stays pending.
     !unsafe { qjs::JS_IsException(r) }
+}
+
+/// Hands the pending exception to the error boundary of owner `owner`
+/// (from [`owner_handle`]): whether one caught it (else it stays pending).
+/// A listener's failure goes there, as one of a computation does; an
+/// interrupt ([`is_interrupt`]) stays pending.
+pub(crate) fn catch_pending(cx: *mut JsContext, owner: (u32, u32)) -> bool {
+    let Some(boundary) = boundary_of(cx, owner) else {
+        return false;
+    };
+    catch_pending_in(cx, boundary)
 }
 
 /// Hands the pending exception of the computation `owner` (from

@@ -31,6 +31,7 @@ on:
       - "crates/nsh-ios-host/**"
       - "crates/nsh-js/**"
       - "crates/nsh-macros/**"
+      - "crates/nsh-nshs/**"
       - "crates/nsh-package/**"
       - "crates/nsh-platform-apple/**"
       - "crates/nsh-platform-ios/**"
