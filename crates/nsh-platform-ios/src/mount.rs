@@ -4855,7 +4855,13 @@ impl Mounter {
         s.image_can_sharpen = false;
         s.image = source;
         let wants = s.image.is_some() || s.image_options.placeholder.is_some();
-        for key in old.into_iter().flatten() {
+        // The same buffer set again shares its load.
+        let earlier = s.image_earlier.as_ref().map(|e| e.0.clone());
+        for key in old
+            .into_iter()
+            .flatten()
+            .filter(|k| Some(k) != earlier.as_ref())
+        {
             self.images.cancel(id, &key);
         }
         if wants {
@@ -5269,7 +5275,9 @@ impl Mounter {
                 }
                 continue;
             }
-            if let Some(earlier) = s.image_earlier.take_if(|e| e.0 == key) {
+            // The source's too, when the app went back to that buffer.
+            let current = s.image_key.as_deref() == Some(key);
+            if let Some(earlier) = s.image_earlier.take_if(|e| !current && e.0 == key) {
                 // It shows until the source's is ready.
                 if let Ok(decoded) = &result {
                     let natural = decoded.natural_points(Some(&earlier.1));
@@ -5281,11 +5289,11 @@ impl Mounter {
                 }
                 continue;
             }
-            if s.image_key.as_deref() != Some(key) {
+            if !current {
                 continue;
             }
             s.image_key = None;
-            let earlier = s.image_earlier.take();
+            let mut earlier = s.image_earlier.take();
             // A buffer replaces the one on screen at once, with no fade.
             let replaces = s.pictured == Pictured::Earlier;
             let first_load = !s.image_shown;
@@ -5324,6 +5332,10 @@ impl Mounter {
                     if replaces {
                         s.pictured = Pictured::Other;
                         s.decor.set_image(None, 0.0);
+                        // First: the placeholder may be that buffer.
+                        if let Some(earlier) = earlier.take() {
+                            self.images.cancel(id, &earlier.0);
+                        }
                         let scale = self.image_scale;
                         self.start_placeholder(id, scale, previews.as_ref());
                     }
@@ -12597,7 +12609,8 @@ mod tests {
 
         // Loads run, but what they call on the main queue never does here:
         // the test ends them itself.
-        let buffers = std::array::from_fn::<_, 6, _>(|i| crate::image::tests::pixel(i as u8));
+        let buffers =
+            std::array::from_fn::<_, 6, _>(|i| crate::image::tests::pixel_buffer(i as u8));
         // Sets a source; the load it started.
         let show = |m: &mut Mounter, source: Option<&ImageSource>, options: &ImageOptions| {
             m.apply(MountBatch {
@@ -12657,6 +12670,24 @@ mod tests {
         assert!(shows(m, 1));
         end(m, &first, 2);
         assert!(shows(m, 2));
+        end(m, &last, 4);
+        assert!(shows(m, 4));
+
+        // Back to a buffer that still loads: it is the source's again, and
+        // still gets to show if another one comes.
+        let first = show(m, source(2), &plain);
+        show(m, source(3), &plain);
+        assert_eq!(show(m, source(2), &plain), first);
+        end(m, &first, 2);
+        assert!(shows(m, 2));
+        let s = m.slot(id).unwrap();
+        assert!(s.image_shown && s.image_key.is_none() && s.image_earlier.is_none());
+        let first = show(m, source(3), &plain);
+        show(m, source(5), &plain);
+        show(m, source(3), &plain);
+        let last = show(m, source(4), &plain);
+        end(m, &first, 3);
+        assert!(shows(m, 3) && !m.slot(id).unwrap().image_shown);
         end(m, &last, 4);
         assert!(shows(m, 4));
 

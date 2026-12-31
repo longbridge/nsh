@@ -826,7 +826,7 @@ struct Spares {
 const MAX_SPARES: usize = 4;
 
 /// How long a surface may still be on screen after its layer has the next
-/// one: a frame at 60 Hz.
+/// one: a frame at 60 Hz. The window server may hold it for a few.
 const LEAVES_SCREEN: Duration = Duration::from_millis(17);
 
 /// How long a spare waits for a next buffer.
@@ -877,24 +877,32 @@ fn keep_spare(surface: SurfacePicture) {
         (number, full.then(|| spares.surfaces.remove(0)))
     };
     drop(oldest);
+    rest_spare(number, SPARE_WAITS);
+}
+
+/// Makes spare `number` volatile once nothing shows it, and frees it after
+/// `left`.
+fn rest_spare(number: u64, left: Duration) {
     let forget = move || {
         // Not freed under the lock.
         let spare = spares().take(|n, _| n == number);
         drop(spare);
     };
-    let rest = move || {
+    let look = move || {
         let volatile = IOSurfacePurgeabilityState::PurgeableVolatile;
         let rests = match spares().surfaces.iter().find(|(n, _)| *n == number) {
             Some((_, s)) => s.free() && s.purgeable(volatile).is_some(),
             // A next buffer has it.
             None => return,
         };
-        // One that is held after all is not waited for.
-        if !rests || after(SPARE_WAITS, forget).is_err() {
+        let left = left.saturating_sub(LEAVES_SCREEN);
+        if !rests && !left.is_zero() {
+            rest_spare(number, left);
+        } else if after(left, forget).is_err() {
             forget();
         }
     };
-    if after(LEAVES_SCREEN, rest).is_err() {
+    if after(LEAVES_SCREEN, look).is_err() {
         forget();
     }
 }
@@ -2973,7 +2981,9 @@ mod tests {
 
     #[test]
     fn a_pixel_buffer_goes_into_the_surface_of_one_nothing_shows() {
-        // Sizes no other test uses: the spares are the process's.
+        // The spares are the process's: no image view retires one meanwhile,
+        // and no other test uses these sizes.
+        let _appkit = crate::test_appkit::lock();
         let buffer = |red: u8, width: u32| {
             let pixels = [red, 0, 0, 255].repeat(width as usize * 3);
             from_rgba(&pixel_source(width, 3, pixels.into())).unwrap()
@@ -3064,6 +3074,8 @@ mod tests {
         });
         let show = |source: Option<&ImageSource>, options: &ImageOptions| {
             set(&surface, &view, source, ResizeMode::Stretch, options);
+            // An app's surface is found by its key, and starts it in `set`.
+            start(&surface, &view);
             view.state().image.as_ref().unwrap().generation
         };
         let plain = ImageOptions::default();
