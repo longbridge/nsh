@@ -1929,8 +1929,16 @@ pub(crate) fn in_focus_scope(surface: &Surface, view: &NshView) -> bool {
 /// Whether `view` is attached, belongs to the window receiving input, and is
 /// within that window's active modal focus scope.
 pub(crate) fn in_input_scope(surface: &Surface, view: &NshView) -> bool {
-    view.attached()
-        && crate::app_window::window_of(surface, view) == surface.input_root().id()
+    view.attached() && in_active_window(surface, view)
+}
+
+/// A page kept mounted keeps its selection, but not the keyboard.
+pub(crate) fn receives_selection_keys(surface: &Surface, view: &NshView) -> bool {
+    is_shown(view) && in_active_window(surface, view)
+}
+
+fn in_active_window(surface: &Surface, view: &NshView) -> bool {
+    crate::app_window::window_of(surface, view) == surface.input_root().id()
         && in_focus_scope(surface, view)
 }
 

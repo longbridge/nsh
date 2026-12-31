@@ -7557,7 +7557,7 @@ fn selected_text(view: &NshView) -> Option<String> {
 pub(crate) fn has_selection(surface: &crate::surface::Surface) -> bool {
     SELECTED.with_borrow(|s| {
         s.as_ref().is_some_and(|(key, v)| {
-            *key == surface.key() && crate::navigation::in_input_scope(surface, v)
+            *key == surface.key() && crate::navigation::receives_selection_keys(surface, v)
         })
     })
 }
@@ -7578,7 +7578,7 @@ pub(crate) fn key(
     let Some(view) = SELECTED.with_borrow(|s| {
         s.as_ref()
             .filter(|(key, v)| {
-                *key == surface.key() && crate::navigation::in_input_scope(surface, v)
+                *key == surface.key() && crate::navigation::receives_selection_keys(surface, v)
             })
             .map(|(_, v)| v.clone())
     }) else {

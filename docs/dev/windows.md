@@ -311,7 +311,8 @@ when the pixel scale changes.
   Typing, editing keys, IME messages, edit-menu `Menu` / `Shift+F10`, keymap editing / composing checks, keyboard
   scroll suppression and caret activation all apply only to a focused field in the window receiving the input
   (`Surface::input_root`, or the IME message's window).
-- **Selectable text** (`text.rs`) with a selection: Ctrl+A, Ctrl+C / Ctrl+Insert, Escape.
+- **Selectable text** (`text.rs`, `selectable_view.rs`): Ctrl+A, Ctrl+C / Ctrl+Insert, Escape. A hidden text or
+  selectable view, including one under a hidden parent, keeps its selection but does not take these keys.
 - **Navigation** (`navigation::key_pressed`): Escape (which leaves a focused field outside the newest dialog instead;
   in a dialog's field it goes back in that dialog), Alt+Left and the Browser Back key (also from a field) go back.
 - **Scrolling** (`scroll.rs`), then **Tab / Shift+Tab** (`input::tab`): the next focus stop in tree order — a text

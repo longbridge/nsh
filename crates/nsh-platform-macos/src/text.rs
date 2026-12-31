@@ -4534,10 +4534,7 @@ pub(crate) fn selection_key(
         Some('c') if command => copy(surface),
         Some('a') if command => select_all(surface),
         // Escape.
-        _ if event.keyCode() == 53
-            && (surface.selection.with_range().is_some()
-                || surface.selection.area.has_selection()) =>
-        {
+        _ if event.keyCode() == 53 && has_selection(surface) => {
             clear(surface);
             true
         }
@@ -4548,12 +4545,31 @@ pub(crate) fn selection_key(
 /// Whether what was last pressed to select is in the window the key is in,
 /// with no dialog over it ([`crate::navigation::focus_scope`]).
 fn selection_in_scope(surface: &crate::surface::Surface) -> bool {
+    visible_target(surface)
+        .is_some_and(|view| view.is_within(&crate::navigation::focus_scope(surface)))
+}
+
+fn visible_target(surface: &crate::surface::Surface) -> Option<crate::view::NshView> {
     surface
         .selection
         .area
         .view()
         .or_else(|| surface.selection.get())
-        .is_some_and(|view| view.is_within(&crate::navigation::focus_scope(surface)))
+        .filter(selection_shown)
+}
+
+/// Follow logical parents too: a text may be a layer, or in a popup panel.
+fn selection_shown(view: &crate::view::NshView) -> bool {
+    let mut at = view.clone();
+    loop {
+        if at.sight_hidden() {
+            return false;
+        }
+        let Some(parent) = at.parent_view() else {
+            return !at.ns().isHiddenOrHasHiddenAncestor();
+        };
+        at = parent;
+    }
 }
 
 /// How a key extends a selection, as `NSTextView`'s standard key bindings
@@ -4618,6 +4634,7 @@ pub(crate) fn copy(surface: &crate::surface::Surface) -> bool {
 }
 
 fn selection_content(surface: &crate::surface::Surface) -> Option<(String, Option<String>)> {
+    visible_target(surface)?;
     // A selectable view's selection also goes as HTML, keeping its bold,
     // italic and links in a rich text editor.
     surface.selection.area.copy(surface).or_else(|| {
@@ -4655,12 +4672,7 @@ pub(crate) fn write_selection(
 
 /// The selected text of the surface, if any.
 pub(crate) fn selection_text(surface: &crate::surface::Surface) -> Option<String> {
-    surface.selection.area.text(surface).or_else(|| {
-        surface
-            .selection
-            .with_range()
-            .and_then(|v| selected_text(&v))
-    })
+    selection_content(surface).map(|(text, _)| text)
 }
 
 /// Tells AppKit the Services may ask for the selection as plain text
@@ -4859,7 +4871,7 @@ fn run_selection_role(
     role: Option<nsh_core::desktop::MenuRole>,
 ) {
     use nsh_core::desktop::MenuRole;
-    if target.try_state().is_none() || !target.in_window() {
+    if target.try_state().is_none() || !target.in_window() || !selection_shown(target) {
         return;
     }
     match role {
@@ -5077,18 +5089,22 @@ pub(crate) fn appkit_title(key: &str, english: &str) -> String {
 
 /// Whether [`copy`] has a selection to copy.
 pub(crate) fn can_copy(surface: &crate::surface::Surface) -> bool {
+    has_selection(surface) && visible_target(surface).is_some()
+}
+
+pub(crate) fn has_selection(surface: &crate::surface::Surface) -> bool {
     surface.selection.area.has_selection() || surface.selection.with_range().is_some()
 }
 
 /// Selects all of the last pressed selectable text or selectable view (the
 /// Edit menu's Select All). False if there is none.
 pub(crate) fn select_all(surface: &crate::surface::Surface) -> bool {
+    let Some(view) = visible_target(surface) else {
+        return false;
+    };
     if surface.selection.area.select_all(surface) {
         return true;
     }
-    let Some(view) = surface.selection.get() else {
-        return false;
-    };
     let Some(len) = view.state().text.as_ref().map(|t| t.text.len_utf16()) else {
         return false;
     };

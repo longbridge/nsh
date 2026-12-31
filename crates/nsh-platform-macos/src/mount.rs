@@ -1155,7 +1155,7 @@ impl Mounter {
                 // Fast path: transform / opacity only on a view with no active
                 // transitions or keyframe animations (e.g. animated cards).
                 if !has_live && transform_or_opacity_only(old, style) {
-                    if old.transform != style.transform && crate::text::can_copy(surface) {
+                    if old.transform != style.transform && crate::text::has_selection(surface) {
                         self.selection_dirty.set(true);
                     }
                     view.apply_transform_opacity();
@@ -1184,7 +1184,7 @@ impl Mounter {
                     }
                     view.sync_hidden();
                 }
-                if old.transform != style.transform && crate::text::can_copy(surface) {
+                if old.transform != style.transform && crate::text::has_selection(surface) {
                     self.selection_dirty.set(true);
                 }
                 crate::input::style_changed(surface, view, old);
