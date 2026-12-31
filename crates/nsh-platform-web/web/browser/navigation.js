@@ -141,7 +141,7 @@ export function createNavigation(reactive, dom, environment, animation) {
       if (closedByUser) return null;
       return untracked(() => {
         const node = rt.element("modal");
-        rt.spread(node, except(props, ["children", "style", "class", "role", "backdropStyle", "backdropClass", "backdropTestID", "open", "animation", "onOpen", "onClose", "onCancel", "onOpenChange"]));
+        rt.spread(node, except(props, ["children", "style", "class", "role", "backdropStyle", "backdropClass", "backdropTestID", "backdropMacos", "open", "animation", "onOpen", "onClose", "onCancel", "onOpenChange"]));
         // A dialog for assistive technologies unless the app says otherwise
         // (`"alertdialog"`), as nsh-js's `dialog_role`.
         rt.bindProp(node, "role", () => props.role ?? "dialog");

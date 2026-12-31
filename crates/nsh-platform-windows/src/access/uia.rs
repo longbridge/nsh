@@ -699,11 +699,18 @@ fn diff_properties(old: &Exposed, new: &Exposed, mut emit: impl FnMut(UIA_PROPER
             Var::bool(!new.invalid),
         );
     }
-    if old.current != new.current || old.invalid != new.invalid {
+    if old.required != new.required {
+        emit(
+            UIA_IsRequiredForFormPropertyId,
+            Var::bool(old.required),
+            Var::bool(new.required),
+        );
+    }
+    if old.current != new.current || old.invalid != new.invalid || old.required != new.required {
         emit(
             UIA_AriaPropertiesPropertyId,
-            Var::opt_str(aria_properties_from(old.current, old.invalid).as_deref()),
-            Var::opt_str(aria_properties_from(new.current, new.invalid).as_deref()),
+            Var::opt_str(aria_properties_from(old.current, old.invalid, old.required).as_deref()),
+            Var::opt_str(aria_properties_from(new.current, new.invalid, new.required).as_deref()),
         );
     }
     if old.level != new.level && old.control == new.control {
@@ -827,10 +834,14 @@ fn tree_level_var(level: Option<u32>) -> Var {
     }
 }
 
-/// ARIA's `aria-current` and `aria-invalid` as browsers expose them
-/// (`AriaProperties`: `name=value` pairs split by `;`); `None` without
-/// either.
-fn aria_properties_from(current: Option<AccessibilityCurrent>, invalid: bool) -> Option<String> {
+/// ARIA's `aria-current`, `aria-invalid` and `aria-required` as browsers
+/// expose them (`AriaProperties`: `name=value` pairs split by `;`); `None`
+/// without any of them.
+fn aria_properties_from(
+    current: Option<AccessibilityCurrent>,
+    invalid: bool,
+    required: bool,
+) -> Option<String> {
     let current = current.map(|current| match current {
         AccessibilityCurrent::True => "current=true",
         AccessibilityCurrent::Page => "current=page",
@@ -842,12 +853,13 @@ fn aria_properties_from(current: Option<AccessibilityCurrent>, invalid: bool) ->
     let parts: Vec<&str> = current
         .into_iter()
         .chain(invalid.then_some("invalid=true"))
+        .chain(required.then_some("required=true"))
         .collect();
     (!parts.is_empty()).then(|| parts.join(";"))
 }
 
 fn aria_properties(s: &nsh_core::AccessibilityState) -> Option<String> {
-    aria_properties_from(s.current, s.invalid)
+    aria_properties_from(s.current, s.invalid, s.required)
 }
 
 /// The name of `view` (an element that groups its content) changed with
@@ -1595,6 +1607,11 @@ impl IRawElementProviderSimple_Impl for Element_Impl {
             // default.
             UIA_IsDataValidForFormPropertyId if view.state().props.accessibility.state.invalid => {
                 Var::bool(false)
+            }
+            // ARIA's `aria-required`, as browsers expose it; false is UIA's
+            // default.
+            UIA_IsRequiredForFormPropertyId if view.state().props.accessibility.state.required => {
+                Var::bool(true)
             }
             UIA_FrameworkIdPropertyId | UIA_ProviderDescriptionPropertyId => Var::str("nsh"),
             UIA_IsControlElementPropertyId | UIA_IsContentElementPropertyId => Var::bool(true),
@@ -3586,6 +3603,19 @@ mod tests {
             aria_properties(&both).as_deref(),
             Some("current=page;invalid=true")
         );
+        let required = AccessibilityState {
+            required: true,
+            ..Default::default()
+        };
+        assert_eq!(aria_properties(&required).as_deref(), Some("required=true"));
+        let all = AccessibilityState {
+            required: true,
+            ..both
+        };
+        assert_eq!(
+            aria_properties(&all).as_deref(),
+            Some("current=page;invalid=true;required=true")
+        );
     }
 
     #[test]
@@ -4884,6 +4914,7 @@ mod tests {
             expanded: None,
             busy: false,
             invalid: false,
+            required: false,
             current: None,
             level: None,
             range: None,
@@ -4957,6 +4988,43 @@ mod tests {
                     UIA_AriaPropertiesPropertyId,
                     VarVal::Str("current=step".to_owned()),
                     VarVal::Str("current=step;invalid=true".to_owned()),
+                ),
+            ]
+        );
+
+        // required updates both IsRequiredForForm and AriaProperties.
+        let mut req_old = base_exposed(Control::Edit);
+        let mut req_new = req_old.clone();
+        req_new.required = true;
+        assert_eq!(
+            collect_diff(&req_old, &req_new),
+            vec![
+                (
+                    UIA_IsRequiredForFormPropertyId,
+                    VarVal::Bool(false),
+                    VarVal::Bool(true),
+                ),
+                (
+                    UIA_AriaPropertiesPropertyId,
+                    VarVal::Empty,
+                    VarVal::Str("required=true".to_owned()),
+                ),
+            ]
+        );
+        req_old.required = true;
+        req_new.required = false;
+        assert_eq!(
+            collect_diff(&req_old, &req_new),
+            vec![
+                (
+                    UIA_IsRequiredForFormPropertyId,
+                    VarVal::Bool(true),
+                    VarVal::Bool(false),
+                ),
+                (
+                    UIA_AriaPropertiesPropertyId,
+                    VarVal::Str("required=true".to_owned()),
+                    VarVal::Empty,
                 ),
             ]
         );

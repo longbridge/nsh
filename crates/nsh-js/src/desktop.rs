@@ -430,6 +430,7 @@ impl Decoder {
                 items: items?,
                 icon,
                 symbol,
+                subtitle: None,
                 inline: flag(cx, v, c"inline").unwrap_or(false),
             }));
         }

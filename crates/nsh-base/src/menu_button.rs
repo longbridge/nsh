@@ -39,19 +39,18 @@ pub struct MenuButtonItem {
     /// A second line under an action's label, in the system's secondary
     /// text (a setting's current value, what a command acts on): on iOS
     /// `UIMenuElement.subtitle`, on macOS 14.4 and later
-    /// `NSMenuItem.subtitle`. Android, Windows, Linux, the web and earlier
-    /// macOS show the label alone, as do a submenu's and a section's
-    /// titles.
+    /// `NSMenuItem.subtitle`. A submenu shows it under its label too (the
+    /// value chosen in it); a section's title has none. Android, Windows,
+    /// Linux, the web and earlier macOS show the label alone.
     #[prop(skip_none)]
     pub subtitle: Option<SharedString>,
     /// Its icon, an SF Symbol's name (`"gearshape"`), on iOS; the desktops
     /// show none.
     #[prop(skip_none)]
     pub icon: Option<SharedString>,
-    /// Its icon as an SVG document, on Android, which has no symbol set of
-    /// its own: drawn as a template (only its alpha counts) in the item's
-    /// text color, before the label. iOS draws `icon` and ignores it; the
-    /// desktops show neither.
+    /// Its icon as an SVG document, on Android, and on iOS for an item
+    /// without an `icon`: drawn as a template (only its alpha counts) in the
+    /// item's text color. The desktops show neither.
     #[prop(skip_none)]
     pub svg: Option<SharedString>,
     /// A check mark: `Some` makes it a checkable item, checked or not; the
@@ -404,9 +403,12 @@ fn desktop_entries(
             entries.push(Entry::Separator);
         } else {
             let submenu = desktop_items(&item.items, select.clone());
-            entries.push(Entry::Item(
-                DesktopMenuItem::submenu(item.label.to_string(), submenu).disabled(item.disabled),
-            ));
+            let mut submenu =
+                DesktopMenuItem::submenu(item.label.to_string(), submenu).disabled(item.disabled);
+            if let Some(subtitle) = &item.subtitle {
+                submenu = submenu.subtitle(subtitle.to_string());
+            }
+            entries.push(Entry::Item(submenu));
         }
     }
     let mut trimmed: Vec<Entry> = Vec::with_capacity(entries.len());
@@ -427,7 +429,7 @@ fn desktop_entries(
 mod tests {
     use serde_json::json;
 
-    use super::{Entry, MenuButtonItem, desktop_entries, menu_json};
+    use super::{Entry, MenuButtonItem, desktop_entries, desktop_items, menu_json};
 
     #[test]
     fn items_reach_ios_with_sections_submenus_and_states() {
@@ -490,6 +492,15 @@ mod tests {
                 { "id": "new", "label": "New chat" },
             ])
         );
+    }
+
+    /// The desktops' menu has a submenu's subtitle as it has an action's.
+    #[test]
+    fn a_submenus_subtitle_reaches_the_desktops() {
+        let one = || [MenuButtonItem::new("one", "One")];
+        let made = |item| format!("{:?}", desktop_items(&[item], |_| {}));
+        assert!(made(MenuButtonItem::submenu("Model", one()).subtitle("Fast")).contains("Fast"));
+        assert!(!made(MenuButtonItem::section("Model", one()).subtitle("Fast")).contains("Fast"));
     }
 
     /// An action that keeps the menu open says so; one that closes it, and a

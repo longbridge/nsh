@@ -764,7 +764,9 @@ Things that were found the hard way. Read the section of the area you change bef
   clips at the last line shown, reported and hit (`TextLayouts.shownLines`), not at its box, which may be taller;
   build layouts from `PrecomputedText` with the same break strategy / hyphenation / text direction as its params, or it
   measures again. A layout of precomputed text does not draw `UnderlineSpan` / `StrikethroughSpan` (even ones set after
-  `create`): runs carry a `TextLayouts.Decoration` marker and `TextBox` draws the lines. Text
+  `create`): runs carry a `TextLayouts.Decoration` marker and `TextBox` draws the lines.
+  `PrecomputedText.getWidth` sums advances and knows neither tab stops nor margins: a text with tabs takes its natural width from
+  `Layout.getDesiredWidth`, which counts both, or its last word wraps (`TextLayouts.Prepared.desired`). Text
   that ends in an ellipsis after a hard break is neither measured nor laid out at its natural width: that is the line's own, with
   no room for the ellipsis, and characters go. `Layout.Alignment` is relative to each
   paragraph's direction: absolute left / right alignment sets an `AlignmentSpan` per paragraph from its resolved direction.
@@ -1002,6 +1004,13 @@ Things that were found the hard way. Read the section of the area you change bef
   push) would otherwise cover the revealed one. A push or replace keeps the new top in front. The views' order does
   not matter to a `transitionShader`, which draws both pages itself. `tests/stack-pop-order/run.py` checks push, pop,
   a `setRoutes` two pages shorter, a pop during a push and the back button on a device or emulator.
+- **Android, a page the app pops is deleted before it has slid away**: a Rust app's in the batch that takes it out,
+  what is in it first; a TSX app's in the next collection (`collect_if_idle`), which comes at once after 5 s without
+  one, as when someone has read the page for a while. The stack changes only once the batch is applied, so the page
+  vanished. `Flattener` puts the `Remove` of a page ahead of the batch, and what is deleted in a page that shows
+  without being one of the app's (`StackBox.keeps`), its header items and the page itself included, stays until its
+  motion ends (`StackBox.over`). Its node and event mask are gone by then: it is told the end without asking `wants`.
+  `tests/hero-flight/run.py` checks the views, `tests/nav-transition.test.tsx` the events.
 - **Android, a view removed under a layout animation**: JS releases what it removes at once, so the batch that starts
   the `delete` phase's animation also deletes the view and everything in it. Deleting took each view down, which ended
   the animation as it started: the view vanished in one frame. `Mounter.leaving` keeps the views deleted in one that
@@ -1133,13 +1142,18 @@ Things that were found the hard way. Read the section of the area you change bef
   device or emulator.
 - **Android, the bars over a dialog**: the system bars follow the window with the focus, so a modal's dialog window
   brought back the ones a host had hidden. The dialog hides the navigation bar where the app's window does
-  (`SystemUi.matchNavigationBar`), and the status bar too until the app sets its own (`Mounter.dialogBarHidden`).
-  `tests/dialog-bars/run.py` checks both on a device or emulator.
+  (`SystemUi.matchNavigationBar`), and the status bar too until the app sets its own (`Mounter.dialogBarHidden`). A
+  window tells what it hides a moment after it changed: a dialog the app opens as it shows the navigation bar again
+  would read it hidden, so it takes the bar from what the apps and the host want (`HostStatusBar.navigationBarHidden`)
+  instead. `tests/dialog-bars/run.py` checks these on a device or emulator.
 - **Android, the status bar an app leaves**: it is set on the host activity's window, so an app that stopped left it
   there. `HostStatusBar` keeps the host's own from before the first app that sets one, by window, and gives it back with
   the last. An app that replaces another keeps the old one until its first batch (`Mounter.settleLeft`): given back as
-  the old app stops, it would flash on every reload. `tests/host-status-bar/run.py` checks this on a device or emulator,
-  above and below API 30.
+  the old app stops, it would flash on every reload. The navigation bar an app hides (`systemBarsHidden`) is kept there
+  too (`NavigationBars`): hidden while any app of the window hides it, and the host's own, read before the first app hid
+  it and forgotten once the last gave it back, as the host may change its own meanwhile. What a swipe does is read with
+  the rest before an app changes either bar, as hiding one sets it. `tests/host-status-bar/run.py` checks this on a
+  device or emulator, above and below API 30, and `NavigationBarTest` on a plain JDK.
 - **Android, inputs**: `EditText` reconfiguration (input type, filters, single line) sets the same text again and fires
   `afterTextChanged`: only text that differs from the last known one counts as an edit, or JS values are rejected as stale.
   Soft keyboards edit through the input connection (`KeyConnection`: composing text, commits, deletes), hardware keys arrive
@@ -1481,6 +1495,19 @@ Things that were found the hard way. Read the section of the area you change bef
 - **GTK delivers pointer events by allocation**, ignoring NSH's clipping (`overflow: hidden` in `snapshot`), `hidden`
   and `pointerEvents`: a hosted widget (a web view's page) gets clicks and wheels outside what is drawn of it unless
   the root's capture controller stops them (`input.rs`'s `shields_page`).
+- **A popup is placed after every batch** (`popup::sync`, on Linux and macOS), whatever changed: what it measures there,
+  an open menu costs every update of the window. The room round its frame takes in what each view of the overlay draws
+  and where its transforms put it, so each view keeps what it was measured to draw (`nsh_core::overlay::room`). One
+  whose state changes is noted (`Mark::touch`, from `state_mut`) and compared after the batch (`room::settle`): a color
+  ends there, a larger area goes into those of the views above it. The room never shrinks while the popup is open, so a
+  smaller one asks no sibling how far it reaches: what is above it stays, noted as holding maybe more than is drawn
+  (`loose`), and is measured again only where that would ask for more room (`room::outgrown`). On Linux a view that
+  comes in is settled as one that was hidden and shows (`room::child_added`), and one that goes as one that hides
+  (`room::child_left`), so no sibling is read again; on macOS, which walks the popup after each batch anyway, its parent
+  is measured again (`room::children_changed`). State written around `state_mut` would be missed. On Linux the room
+  grows in steps of 16 points, as each new one resizes the popup's surface and adds a rule to the popups' one style
+  sheet (`popup::shadow_class`), which restyles the display. It ends at the longer side of the display (on macOS at the
+  screen's, side by side), past which nothing of it shows.
 - **GTK sizes a window only as it shows it, and drops the size while it is hidden**: a window maps, and may take the
   focus, a frame before it has a size (its width reads 0 until then), and showing it again need not allocate the
   root again when its size is the one it had. The main window's state reads it shown once it is sized

@@ -19,16 +19,16 @@ use objc2::{
 };
 use objc2_core_foundation::{CFRetained, CGFloat};
 use objc2_core_graphics::CGPath;
-use objc2_foundation::{NSArray, NSNumber, NSRunLoop, NSRunLoopCommonModes, NSString, ns_string};
+use objc2_foundation::{NSArray, NSNumber, NSString, ns_string};
 use objc2_quartz_core::{
-    CABasicAnimation, CADisplayLink, CAKeyframeAnimation, CALayer, CAMediaTiming,
-    CAMediaTimingFunction, CASpringAnimation, CATransaction, kCAFillModeBackwards,
+    CABasicAnimation, CAKeyframeAnimation, CALayer, CAMediaTiming, CAMediaTimingFunction,
+    CASpringAnimation, CATransaction, kCAFillModeBackwards,
 };
 use objc2_ui_kit::{
     UIAxis, UIPointerEffect, UIPointerShape, UIPointerStyle, UITargetedPreview, UIView,
 };
 
-use crate::{target::EventTarget, text_view::TextView};
+use crate::{animation::Link, target::EventTarget, text_view::TextView};
 
 /// An `NSArray` of numbers, as the untyped arrays keyframe values are.
 fn numbers(values: &[f64]) -> Retained<NSArray> {
@@ -325,21 +325,14 @@ pub(crate) fn coverage_animation(layer: &CALayer) -> Option<CoverageAnimation> {
 /// The texts whose color transitions (`transition-colors`), stepped on a
 /// display link that runs only while one does.
 pub(crate) struct TextColors {
-    link: Retained<CADisplayLink>,
+    link: Link,
     texts: Vec<Retained<TextView>>,
 }
 
 impl TextColors {
     pub(crate) fn new(target: &EventTarget) -> Self {
-        // SAFETY: `textColorFrame:` is implemented by `EventTarget`, which
-        // outlives the link (it is invalidated in `Drop`).
-        let link =
-            unsafe { CADisplayLink::displayLinkWithTarget_selector(target, sel!(textColorFrame:)) };
-        crate::animation::full_rate(&link);
-        link.setPaused(true);
-        // SAFETY: the main run loop and standard modes. Common modes keep
-        // the colors moving while a scroll view is tracking.
-        unsafe { link.addToRunLoop_forMode(&NSRunLoop::mainRunLoop(), NSRunLoopCommonModes) };
+        // SAFETY: `textColorFrame:` is implemented by `EventTarget`.
+        let link = unsafe { Link::new(target, sel!(textColorFrame:)) };
         Self {
             link,
             texts: Vec::new(),
@@ -369,14 +362,14 @@ impl TextColors {
         };
         if view.recolor(recolor) && !self.texts.iter().any(|t| std::ptr::eq(&**t, view)) {
             self.texts.push(view.retain());
-            self.link.setPaused(false);
+            self.link.set_running(true);
         }
     }
 
     /// A tick of the display link: the next color of every text that
     /// transitions; the link pauses once none does.
     pub(crate) fn frame(&mut self) {
-        let now = self.link.targetTimestamp() * 1000.0;
+        let now = self.link.target_timestamp() * 1000.0;
         let previews = crate::system_context_menu::active_previews();
         self.texts.retain(|t| {
             let running = t.step_color(now);
@@ -389,15 +382,14 @@ impl TextColors {
             previews.flush();
         }
         if self.texts.is_empty() {
-            self.link.setPaused(true);
+            self.link.set_running(false);
         }
     }
-}
 
-impl Drop for TextColors {
-    fn drop(&mut self) {
-        // The link retains its target; invalidating breaks the cycle.
-        self.link.invalidate();
+    /// Its link rests while the scene is in the background
+    /// ([`Link::suspend`]).
+    pub(crate) fn suspend(&self, suspended: bool) {
+        self.link.suspend(suspended);
     }
 }
 

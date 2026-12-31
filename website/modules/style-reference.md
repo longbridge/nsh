@@ -370,6 +370,7 @@ const angle = createAnimatedValue(0);
 > Platform limits:
 > - iOS applies only `opacity()`, `brightness()` up to 1 and `drop-shadow()` to views. `<Image>` takes every color filter and `blur()`, applied while the image is decoded.
 > - iOS `backdropFilter` blur uses a system material at a fraction, an approximation of the exact radius.
+> - `backdropFilter` applies color filters, such as `saturate()` and `grayscale()`, on Android, Windows and the web; iOS and macOS apply its `blur()`.
 > - Android needs API 31 for `blur()`, `drop-shadow()` and `backdropFilter`; below that only color filters apply. Blend modes need API 29.
 
 ### Transitions

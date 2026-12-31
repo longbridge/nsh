@@ -10,7 +10,7 @@ use std::{
 
 use nsh_core::{
     Command, EventKind, EventPayload, LayoutAnimation, MountItem, NodeId, ROOT_ID, ViewKind,
-    canvas::Damage,
+    canvas::Damage, overlay::room,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -1038,6 +1038,9 @@ impl Mounter {
                 crate::file_drop::deleted(surface, *id);
                 crate::input::deleted(surface, *id);
                 if let Some(view) = self.views.remove(id) {
+                    // First: what follows changes its state, which a popup
+                    // that measured it would look at again.
+                    let measured = view.measured().is_kept() && view.measured().clear();
                     // The next pass lets go of it.
                     if view.has_waiting() {
                         crate::sight::moved();
@@ -1059,13 +1062,23 @@ impl Mounter {
                     // elsewhere and its detach takes it down. One in a view
                     // that animates out stays in it too, whatever the batch
                     // deletes with it.
-                    let parent = (!matches!(view.kind(), ViewKind::Modal | ViewKind::HeaderItem))
-                        .then(|| view.parent_view())
-                        .flatten();
-                    let inside = (parent.as_ref()).is_some_and(|p| self.deleting.contains(&p.id()))
-                        || crate::transition::leaves_with_ancestor(surface, &view, parent, |p| {
+                    let elsewhere = matches!(view.kind(), ViewKind::Modal | ViewKind::HeaderItem);
+                    let with_parent = !elsewhere
+                        && (view.parent_id()).is_some_and(|id| self.deleting.contains(&id));
+                    // A parent that stays, or animates out, is measured
+                    // again without it.
+                    if measured
+                        && !with_parent
+                        && let Some(parent) = view.parent_view()
+                    {
+                        room::children_changed(parent);
+                    }
+                    let inside = with_parent || {
+                        let parent = (!elsewhere).then(|| view.parent_view()).flatten();
+                        crate::transition::leaves_with_ancestor(surface, &view, parent, |p| {
                             self.views.get(&p.id()) == Some(p)
-                        });
+                        })
+                    };
                     // Inside, it leaves with its root.
                     if !inside && let Some((focused, node)) = crate::input::removed(surface, &view)
                     {
