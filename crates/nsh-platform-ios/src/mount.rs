@@ -5336,6 +5336,11 @@ impl Mounter {
         if let Native::Web(web) = &slot.native {
             web.set_events(events);
         }
+        if let Native::Modal(modal) = &slot.native {
+            modal
+                .controller
+                .set_hears_back(events.contains(EventKind::BackPress));
+        }
         if let Native::Input(input) = &mut slot.native {
             input.set_paste_listens(events.contains(EventKind::Paste));
             input.set_floating_listens(events.contains(EventKind::FloatingCursor));

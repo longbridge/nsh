@@ -626,8 +626,8 @@ own background, so what its children filled stays, and it is at least one step a
   (the chosen swatch) keeps its fill, and one with no glyph shows a `✓` in its middle, black on a light fill and
   white on a dark one (`palette::mark_on`), focused or not;
 - a trigger whose popup or menu is open (`expanded`) stands on a raised band;
-- an `adjustable` view (a slider's track, a resize handle's line) shows focus its own way and takes no focus
-  marks; a slider's thumb `●` and a color area's picked Cell `◆` are reversed while it has the focus;
+- an `adjustable` or `splitter` view (a slider's track, a resize handle's line) shows focus its own way and takes no
+  focus marks; a slider's thumb `●` and a color area's picked Cell `◆` are reversed while it has the focus;
 - a divider (a row of `─` alone, as a menu's separator draws, or a resize handle's column of `│`) is a line of
   the box it splits: in the frame's color (a popup's line color in a popup), lit only in its accent, its box's
   fill (the app's line color on a hairline) no band; where it ends on another line (a frame's side, another
@@ -777,15 +777,16 @@ Before drawing, attached, visible screens report their stack's point size and ze
 also sends the core's Insets event. A hidden screen, including one inside a concealed outer screen, is not
 reported until it becomes visible.
 
-`Esc` and `C-g` use `navigation::back_target`. Without a modal, the app's `onBackPress` hears the request first;
-a declined request returns as `Command::Back`, which proceeds directly to navigation. Otherwise the innermost
-stack takes it: its top screen receives BackRequest when listened for, `prevent_back` keeps it in place, and a
-native pop sends Dismiss immediately. The shared Stack remembers native pops until the app removes those screens.
-Each screen remembers its last focused control when another screen covers it. On back or an app-driven pop,
-that control regains focus if it still exists, is focusable and shows; otherwise the screen's first focusable
-control is selected and revealed. Covered screens stay mounted, including their Scroll states, so returning to
-a valid saved control keeps both focus and scroll offsets. Only a fallback that needs revealing moves a Scroll.
-Modal focus restoration takes precedence over page history and retains its separate invalid-opener policy.
+`Esc` and `C-g` go to the root view in front first while it listens to `onBackPress`: the newest modal's, for an
+overlay open in it, or without a modal the app's. A declined request returns as `Command::Back`, which proceeds
+directly to navigation. Otherwise `navigation::back_target` decides, and the innermost stack takes it: its top
+screen receives BackRequest when listened for, `prevent_back` keeps it in place, and a native pop sends Dismiss
+immediately. The shared Stack remembers native pops until the app removes those screens. Each screen remembers
+its last focused control when another screen covers it. On back or an app-driven pop, that control regains focus
+if it still exists, is focusable and shows; otherwise the screen's first focusable control is selected and
+revealed. Covered screens stay mounted, including their Scroll states, so returning to a valid saved control
+keeps both focus and scroll offsets. Only a fallback that needs revealing moves a Scroll. Modal focus
+restoration takes precedence over page history and retains its separate invalid-opener policy.
 
 Modals cover the surface and paint above the page. A batch's new modals follow the completed tree's order (core
 sibling insertions may arrive in reverse); a modal presented in a later batch goes above the existing ones.
