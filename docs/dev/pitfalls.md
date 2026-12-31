@@ -120,6 +120,8 @@ Things that were found the hard way. Read the section of the area you change bef
   its maximum for all of its base, so a container could be measured at one size and laid out at another: a wrapping row was as tall as
   its items had been measured, and they were laid out past it. `compute_flex_layout` works out the max-content size where an item
   grows or has a maximum. Changing it, check the layout counts and `a_container_sized_by_its_items_holds_them_to_their_maximum`.
+  A size worked out so is not one percentages are of, so a container whose own style gives its size (a dialog, a page)
+  must not take that step for an item's maximum: `a_percentage_maximum_in_a_layout_root_is_of_its_height`.
 - **An image's height gives a box its width back.** A column sized by its content asks a stretched item for its height in all of the
   space offered; for an image that height is as large as the space, and so was the box. `View::fit_image` asks an item with an image in
   it at the width its content gives it, and `compute_flex_layout` lays such a column out again at its final width. That width is worked
