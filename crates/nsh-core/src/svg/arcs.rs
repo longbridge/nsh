@@ -135,22 +135,25 @@ pub(super) struct Arcs {
 }
 
 impl Arcs {
-    /// Takes the next attribute of an element that has `curves`.
+    /// Takes the next attribute of an element that has `curves`. Returns whether it is an
+    /// `id`, which the caller looks for.
     #[inline(always)]
-    pub(super) fn add(&mut self, curves: Curves, attribute: &Attribute<'_, '_>) {
-        match (curves, attribute.name()) {
-            (Curves::Path, "d" | "path") => {
+    pub(super) fn add(&mut self, curves: Curves, attribute: &Attribute<'_, '_>) -> bool {
+        match (attribute.name(), curves) {
+            ("id", _) => return true,
+            ("d" | "path", Curves::Path) => {
                 let data = attribute.value();
                 // Many icons have paths of a few lines. Here it takes no call.
                 if data.len() >= SHORTEST {
                     self.are_large = self.are_large || (may_be_large(data) && has_large_arc(data));
                 }
             }
-            (Curves::Shape, "r" | "rx" | "ry") if !is_plain_radius(attribute.value()) => {
+            ("r" | "rx" | "ry", Curves::Shape) if !is_plain_radius(attribute.value()) => {
                 self.radii.add(attribute.value());
             }
             _ => {}
         }
+        false
     }
 
     /// Refuses `doc`, all attributes of which were added, with a large radius.

@@ -344,16 +344,16 @@ impl<'a, 'input> References<'a, 'input> {
                 sheets.add_other();
             } else {
                 sheets.add(node);
-                if this.resources.len() < 2 {
-                    this.expands |= matches!(tag, "use" | "text" | "tref" | "feImage");
+                if !this.expands && this.resources.len() < 2 {
+                    this.expands = matches!(tag, "use" | "text" | "tref" | "feImage");
                 }
             }
             let is_id = |attribute: Attribute<'_, '_>| attribute.name() == "id";
             // Few other elements have as many attributes as a path.
             let has_id = match (&mut arcs, curves) {
                 (Some(arcs), Some(curves)) => node.attributes().fold(false, |has_id, attribute| {
-                    arcs.add(curves, &attribute);
-                    has_id | is_id(attribute)
+                    // Not `||`: it has to be called for each.
+                    arcs.add(curves, &attribute) | has_id
                 }),
                 _ => node.attributes().any(is_id),
             };
