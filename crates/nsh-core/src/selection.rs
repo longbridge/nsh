@@ -2630,11 +2630,33 @@ fn is_combining_mark(c: char) -> bool {
     )
 }
 
+/// The character of `text` that UTF-16 offset `offset` is at or inside, if
+/// it is a CJK ideograph or kana: its byte index and UTF-16 start.
+fn spaceless_at(text: &str, offset: u32) -> Option<(usize, u32)> {
+    let mut start = 0;
+    for (at, c) in text.char_indices() {
+        let next = start + c.len_utf16() as u32;
+        if next > offset {
+            return is_spaceless_script(c).then_some((at, start));
+        }
+        start = next;
+    }
+    None
+}
+
 /// The UTF-16 range of the word at UTF-16 offset `offset` of `text`: the
 /// word of the character after the offset, or of the one before at a line's
 /// or the text's end; with `tokens`, the token (`token_at`) there, if any.
 /// Empty on an empty line or text.
 fn word_range(text: &str, offset: u32, tokens: bool) -> Range<u32> {
+    // Chinese or Japanese: the platform's dictionary word there, if any,
+    // before the text's characters are listed. No token has such a character.
+    if let Some((at, start)) = spaceless_at(text, offset)
+        && let Some(word) = crate::words::spaceless_word_at(text, at)
+    {
+        let start = start - utf16_len(&text[word.start..at]);
+        return start..start + utf16_len(&text[word]);
+    }
     // UTF-16 starts of each character, with the characters.
     let chars: Vec<(u32, char)> = text
         .chars()
@@ -2662,8 +2684,8 @@ fn word_range(text: &str, offset: u32, tokens: bool) -> Range<u32> {
         let end = chars[last].0 + chars[last].1.len_utf16() as u32;
         return chars[first].0..end;
     }
-    // Chinese or Japanese: the platform's dictionary word there, if any.
-    if is_spaceless_script(chars[index].1) {
+    // The same for the character before a line's or the text's end.
+    if index != after && is_spaceless_script(chars[index].1) {
         let at = text.char_indices().nth(index).map_or(0, |(i, _)| i);
         if let Some(word) = crate::words::spaceless_word_at(text, at) {
             let start = utf16_len(&text[..word.start]);
@@ -3677,6 +3699,34 @@ mod tests {
         assert_eq!(word(20), "");
         assert_eq!(word(24), "end");
         assert_eq!(word_range("", 0, false), 0..0);
+    }
+
+    #[test]
+    fn a_spaceless_character_is_found_before_the_text_is_listed() {
+        // Without a segmenter, `word_range` gives the character it settled on.
+        for text in [
+            "中文abc 测试, café_1  x\n\n終",
+            "https://例え.jp/パス?q=東京#部 ~/文書/a.txt user@例.com",
+            "a😀择𠀀b 葛\u{E0100}城 か\u{3099}ｶﾞ ’字’",
+            "",
+        ] {
+            let mut found = Vec::new();
+            for (at, c) in text.char_indices() {
+                let start = utf16_len(&text[..at]);
+                let spaceless = is_spaceless_script(c).then_some((at, start));
+                found.extend(std::iter::repeat_n(spaceless, c.len_utf16()));
+            }
+            found.extend([None, None]);
+            for (offset, expected) in (0..).zip(found) {
+                assert_eq!(spaceless_at(text, offset), expected, "{text} at {offset}");
+                if let Some((_, start)) = expected {
+                    for tokens in [false, true] {
+                        let range = word_range(text, offset, tokens);
+                        assert_eq!(range.start, start, "{text} at {offset}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

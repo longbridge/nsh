@@ -8,11 +8,12 @@
 //! without ICU, there is no word here and each caller keeps its own rule.
 
 use std::{
-    cell::RefCell,
+    cell::{OnceCell, RefCell},
     ffi::{CString, c_char, c_int, c_void},
     ops::Range,
     ptr::NonNull,
     sync::{Arc, Mutex, Once, OnceLock, Weak},
+    time::Duration,
 };
 
 use gtk4::glib;
@@ -150,9 +151,10 @@ const SHORT: usize = 256;
 
 thread_local! {
     static ITERATOR: RefCell<Option<WordIterator>> = const { RefCell::new(None) };
-    /// The last long text [`prepare`] queued. A `Weak` keeps the address
+    /// The last text [`prepare`] queued. A `Weak` keeps the address
     /// from being given to another text.
-    static CHECKED: RefCell<Weak<nsh_core::AttributedText>> = const { RefCell::new(Weak::new()) };
+    static QUEUED: RefCell<Weak<nsh_core::AttributedText>> = const { RefCell::new(Weak::new()) };
+    static CHECK: OnceCell<glib::Source> = const { OnceCell::new() };
 }
 
 /// A press in `text`, which a double click may follow: loads the dictionary
@@ -170,17 +172,40 @@ pub(crate) fn prepare(text: &Arc<nsh_core::AttributedText>) {
         if !contains_spaceless(&text.text) {
             return;
         }
-    } else if CHECKED.with_borrow(|checked| std::ptr::eq(checked.as_ptr(), Arc::as_ptr(text))) {
+    } else if QUEUED.with_borrow(|queued| std::ptr::eq(queued.as_ptr(), Arc::as_ptr(text))) {
         return;
-    } else {
-        CHECKED.set(Arc::downgrade(text));
     }
-    let text = text.clone();
-    glib::idle_add_local_once(move || {
-        if !START.is_completed() && contains_spaceless(&text.text) {
-            start();
-        }
+    QUEUED.set(Arc::downgrade(text));
+    CHECK.with(|check| {
+        let source = check.get_or_init(check_source);
+        // SAFETY: a source this thread keeps.
+        unsafe { glib::ffi::g_source_set_ready_time(source.as_ptr(), 0) };
     });
+}
+
+/// The source that checks the text of `QUEUED` once the main loop is idle.
+/// Kept, as waking one costs a press less than adding one. It is a timeout
+/// because an idle source is always ready.
+fn check_source() -> glib::Source {
+    let never = Duration::from_millis(u32::MAX.into());
+    let source = glib::timeout_source_new(
+        never,
+        Some("nsh-words"),
+        glib::Priority::DEFAULT_IDLE,
+        || {
+            if START.is_completed() {
+                return glib::ControlFlow::Break;
+            }
+            if let Some(text) = QUEUED.with_borrow(Weak::upgrade)
+                && contains_spaceless(&text.text)
+            {
+                start_for(Some(text));
+            }
+            glib::ControlFlow::Continue
+        },
+    );
+    source.attach(None);
+    source
 }
 
 /// Whether `text` has a character of `nsh_core::words::is_spaceless`. Looks
@@ -212,10 +237,16 @@ fn contains_spaceless(text: &str) -> bool {
 }
 
 pub(crate) fn start() {
+    start_for(None);
+}
+
+/// Loads the dictionary, then looks up a word of `pressed` while the main
+/// thread is idle, so that a double click there finds everything ready.
+fn start_for(pressed: Option<Arc<nsh_core::AttributedText>>) {
     START.call_once(|| {
         let worker = std::thread::Builder::new()
             .name("nsh-words".into())
-            .spawn(|| {
+            .spawn(move || {
                 // Never dropped, as the library is never closed.
                 let icu: Option<&'static Icu> = Icu::load().map(|icu| &*Box::leak(Box::new(icu)));
                 match icu {
@@ -231,6 +262,15 @@ pub(crate) fn start() {
                     None => log::debug!("no system ICU: no dictionary words in Chinese, Japanese"),
                 }
                 let _ = ICU.set(icu);
+                if let (Some(_), Some(text)) = (icu, pressed) {
+                    glib::idle_add_once(move || {
+                        let mut chars = text.text.char_indices();
+                        let first = chars.find(|&(_, c)| nsh_core::words::is_spaceless(c));
+                        if let Some((at, _)) = first {
+                            nsh_core::words::spaceless_word_at(&text.text, at);
+                        }
+                    });
+                }
             });
         if let Err(e) = worker {
             log::warn!("cannot load the word dictionary: {e}");
