@@ -726,9 +726,28 @@ pub fn Terminal(props: TerminalProps, cx: Scope<TerminalEvent>) -> impl IntoElem
             emu.line_count()
         }
     };
+    let (focused, program_blink) = (term.focused, term.program_blink);
+    // The program's word goes before the app's default, not before the
+    // user's reduced motion. Made once here, as the cursor's view is made
+    // again on every line the cursor moves to.
+    let wants_blink = computed(move || {
+        focused.get()
+            && program_blink
+                .get()
+                .unwrap_or_else(|| props.cursor_blink.get())
+            && !reduce_motion()
+    });
     let row_term = term.clone();
     let rows = list(count, move |at| {
-        row(row_term.clone(), props, font, cell_width, lh, at)
+        row(
+            row_term.clone(),
+            props,
+            font,
+            cell_width,
+            lh,
+            wants_blink,
+            at,
+        )
     })
     .element_ref(&term.list)
     .alignment(ListAlignment::Bottom)
@@ -788,6 +807,7 @@ fn row(
     font: Memo<String>,
     cell_width: Memo<Points>,
     lh: Memo<Points>,
+    wants_blink: Memo<bool>,
     at: Position,
 ) -> impl IntoElement {
     let line = {
@@ -818,7 +838,7 @@ fn row(
         caret.get()?;
         composition.get().filter(|text| !text.is_empty())
     });
-    let (focused, input_rev, program_blink) = (term.focused, term.input_rev, term.program_blink);
+    let (focused, input_rev) = (term.focused, term.input_rev);
     let cursor = computed(move || {
         // Hidden while an input method composes: a composition carries no
         // caret of its own, so no column would be where its caret is.
@@ -900,7 +920,7 @@ fn row(
         ))
         .child(when(
             move || cursor.get().is_some(),
-            move || cursor_view(props, cursor, cell_width, focused, input_rev, program_blink),
+            move || cursor_view(props, cursor, cell_width, focused, input_rev, wants_blink),
         ))
 }
 
@@ -913,18 +933,9 @@ fn cursor_view(
     cell_width: Memo<Points>,
     focused: Signal<bool>,
     input_rev: Signal<u64>,
-    program_blink: Signal<Option<bool>>,
+    wants_blink: Memo<bool>,
 ) -> impl IntoElement {
     let blink_on = signal(true);
-    // The program's word goes before the app's default, not before the
-    // user's reduced motion.
-    let wants_blink = computed(move || {
-        focused.get()
-            && program_blink
-                .get()
-                .unwrap_or_else(|| props.cursor_blink.get())
-            && !reduce_motion()
-    });
     effect(move || {
         untracked(|| blink_on.set(true));
         if !wants_blink.get() || cursor.get().is_none() {
