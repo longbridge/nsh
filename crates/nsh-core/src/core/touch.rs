@@ -135,6 +135,8 @@ impl<M: TextEngine> Core<M> {
             return;
         }
         for &(id, host) in &path {
+            // Touches come on the root: each node's listeners read its window.
+            let _window = self.event_window(id);
             let mut from = 0;
             while let Some((at, listener)) = self.next_handler(host, id, EventKind::Touch, from) {
                 from = at + 1;
@@ -343,6 +345,7 @@ impl<M: TextEngine> Core<M> {
                 None => return Some(claim.block_native),
                 Some(ask) => {
                     let request = ClaimRequest::new(event);
+                    let _window = self.event_window(id);
                     self.run_listener(host, ask, &request);
                     if request.claimed() {
                         return Some(claim.block_native);
@@ -388,6 +391,7 @@ impl<M: TextEngine> Core<M> {
             return;
         };
         if let Some(listener) = pick(&el) {
+            let _window = self.event_window(id);
             self.run_listener(host, listener, &event);
         }
     }

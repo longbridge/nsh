@@ -4129,6 +4129,8 @@ mod drawn_items;
 
 mod ui_scale;
 
+mod window_scheme;
+
 // Structural variants share positions without changing immediate restyling.
 mod positional_regressions;
 

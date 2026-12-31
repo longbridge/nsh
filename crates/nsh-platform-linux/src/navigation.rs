@@ -618,7 +618,7 @@ impl Nav {
         self.screens.entry(view.id()).or_insert_with(|| {
             ScreenNav::new(
                 view,
-                window_color(self.background, crate::window::main_dark(surface)),
+                window_color(self.background, crate::window::view_dark(surface, view)),
             )
         })
     }
@@ -631,11 +631,14 @@ impl Nav {
         }
     }
 
-    /// A color scheme change can leave the tree unchanged, with no mount batch.
+    /// A color scheme change can leave the tree unchanged, with no mount
+    /// batch. Each page takes its window's.
     pub(crate) fn refresh_background(&self, surface: &Surface) {
-        let color = window_color(self.background, crate::window::main_dark(surface));
         for screen in self.screens.values() {
-            screen.backdrop.set_fill(Some(color));
+            let dark = crate::window::view_dark(surface, &screen.view);
+            screen
+                .backdrop
+                .set_fill(Some(window_color(self.background, dark)));
         }
     }
 
@@ -1893,6 +1896,11 @@ pub(crate) fn end_batch(surface: &Rc<Surface>) {
     for s in nav.screens.values_mut() {
         s.layout();
         s.raise_header();
+    }
+    // A page made before it was in its window took the main window's
+    // background.
+    if crate::window::own_schemes(surface) {
+        nav.refresh_background(surface);
     }
     if !nav.order.is_empty() || !nav.transitions.is_empty() {
         nav.raise_modals(surface);

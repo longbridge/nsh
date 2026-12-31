@@ -535,6 +535,12 @@ attributes! {
     smooth_wheel: bool = "smoothWheel", plain;
     /// Progress on its taskbar button or the Dock's icon.
     progress: Option<WindowProgress> = "progress", nullable;
+    /// Its own color scheme: its title bar and frame, its backdrop, the
+    /// menus and popovers opened from it, and inside it `colorScheme()`,
+    /// `dark()`, `dark:` classes and the theme's colors. `null` (the
+    /// default) follows the app's (`setColorScheme`, `nsh.json`
+    /// `"appearance"`, else the system's), which it never changes.
+    color_scheme: Option<crate::platform::ColorScheme> = "colorScheme", nullable;
 }
 
 // `window().attributes(WindowAttributes { .. })`: a static value.
@@ -572,6 +578,7 @@ impl WindowAttributes {
             capture: Some(true),
             smooth_wheel: Some(false),
             progress: Some(None),
+            color_scheme: Some(None),
         };
         match kind {
             WindowKind::Normal => normal,
