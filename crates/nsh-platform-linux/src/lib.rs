@@ -85,7 +85,7 @@ pub use nsh_engine::{
     App, Bundle, ByteSize, CacheLocation, CacheOptions, CachePolicy, Limits, Root,
 };
 
-#[cfg(feature = "js")]
+#[cfg(any(feature = "js", feature = "nshs"))]
 pub use crate::app::host_profile;
 #[cfg(feature = "dev")]
 pub use crate::app::set_root;

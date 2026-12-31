@@ -200,6 +200,7 @@ impl<M: TextEngine> Core<M> {
             // right to left one at its right end). A new size from the
             // layout below replaces it ([`Self::set_scroll_content`]).
             let id = node.id;
+            let scrolls = node.scroll.is_some();
             if let Some(scroll) = node.scroll.as_mut()
                 && let Some(size) = scroll.content
             {
@@ -209,6 +210,9 @@ impl<M: TextEngine> Core<M> {
             if let Some(layout) = node.layout {
                 // Every frame is sent again.
                 self.layout.mark_dirty(layout);
+            }
+            if !scrolls {
+                continue;
             }
             // Replay pixel-based sticky state without clearing the lists'
             // bookkeeping (which would restack their existing cells).

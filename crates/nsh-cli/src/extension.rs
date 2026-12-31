@@ -186,7 +186,14 @@ pub(crate) fn compile_dev(entry: &Path, api: ApiVersion) -> Result<DevBuilt, Bui
         options.extension = Some(id.clone());
         options
     };
-    let bundle = nsh_bundler::bundle(&options)?;
+    let mut bundle = nsh_bundler::bundle(&options)?;
+    // For hosts on nshs, its TypeScript; what it ships is the bundle's.
+    if crate::nshs::packages_apps() {
+        let (code, _, files) = crate::nshs::extension(entry, &id).map_err(BuildError::other)?;
+        bundle.code = String::from_utf8(code).map_err(|e| BuildError::other(e.into()))?;
+        bundle.source_map = None;
+        bundle.watch_files.extend(files);
+    }
     let mut extension = nsh_dev::protocol::DevExtension::new(
         id.clone(),
         config.version.clone().unwrap_or_else(|| "1.0.0".to_owned()),
@@ -251,14 +258,22 @@ pub(crate) fn contents(
         let bytes = fs::read(source).with_context(|| format!("read {path}"))?;
         assets.push((path.clone(), bytes));
     }
+    // For apps on nshs, its TypeScript in place of the bytecode: apps on
+    // QuickJS run the script.
+    let (code, version, what) = if crate::nshs::packages_apps() {
+        let (code, version, _) = crate::nshs::extension(entry, &app.id)?;
+        (code, version, "TypeScript")
+    } else {
+        (built.bytecode, nsh_js::BYTECODE_VERSION, "bytecode")
+    };
     let summary = format!(
-        "{} of JS, {} of bytecode, {} assets",
+        "{} of JS, {} of {what}, {} assets",
         crate::ui::bytes(built.code.len()),
-        crate::ui::bytes(built.bytecode.len()),
+        crate::ui::bytes(code.len()),
         assets.len()
     );
     let mut contents = nsh_package::Contents::new(app, built.code)
-        .bytecode(built.bytecode, nsh_js::BYTECODE_VERSION)
+        .bytecode(code, version)
         .extension(host);
     if let Some(capabilities) = &built.capabilities {
         contents = contents.capabilities(capabilities.to_json());

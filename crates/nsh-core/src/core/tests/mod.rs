@@ -4125,6 +4125,7 @@ mod canvas_draw;
 mod drag;
 
 mod drag_escape;
+mod drawn_items;
 
 mod ui_scale;
 

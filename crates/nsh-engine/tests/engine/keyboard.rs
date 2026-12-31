@@ -12,7 +12,7 @@ use nsh_core::{
     keymap::{Keystroke, Modifiers},
     platform::Os,
 };
-use nsh_engine::{Bundle, Engine, EngineConfig};
+use nsh_engine::{Engine, EngineConfig};
 
 use crate::ChannelSink;
 
@@ -55,7 +55,7 @@ fn start(name: &str, app: &str) -> (Engine, Receiver<MountBatch>) {
     std::fs::create_dir_all(&dir).unwrap();
     let entry = dir.join("App.tsx");
     std::fs::write(&entry, app).unwrap();
-    let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+    let bundle = crate::vm::bundle(&nsh_bundler::BundleOptions {
         entry,
         minify: false,
         split: false,
@@ -64,7 +64,9 @@ fn start(name: &str, app: &str) -> (Engine, Receiver<MountBatch>) {
     })
     .unwrap();
     let bytecode = nsh_js::compile_bytecode(&bundle.code, false).unwrap();
-    let mut config = EngineConfig::new(nsh_engine::App::Js(unsafe { Bundle::bytecode(bytecode) }));
+    let mut config = EngineConfig::new(nsh_engine::App::Js(unsafe {
+        crate::vm::bytecode(bytecode)
+    }));
     config.environment.os = Os::MacOs;
     let (tx, rx) = crossbeam_channel::unbounded();
     (

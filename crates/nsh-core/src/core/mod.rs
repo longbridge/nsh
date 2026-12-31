@@ -247,13 +247,23 @@ mod prop_bit {
     /// The platform was told which way it is laid out
     /// ([`crate::MountItem::Directions`]).
     pub(super) const TOLD_DIRECTION: u8 = 4;
+    /// The core asks whether it is pressed, whatever its classes do
+    /// ([`super::Core::item_held`]).
+    pub(super) const TRACKS_PRESS: u8 = 8;
+    /// The platform has its `transition` with no time
+    /// ([`super::Core::show_new_items`]).
+    pub(super) const STILL: u8 = 16;
+    /// A native component, a GPU view, a web view or a video that was sent
+    /// a command, or the first two that reported an event: it may show
+    /// more than its props ([`super::Core::item_held`]).
+    pub(super) const BEYOND_PROPS: u8 = 32;
     /// A text whose attachments are cut by a maximum width that is a share of
     /// the box around it ([`super::Cut::Own`]): that box, laid out anew, can
     /// leave them more room though the text comes out as it was.
-    pub(super) const CUT_BY_SHARE: u8 = 8;
+    pub(super) const CUT_BY_SHARE: u8 = 128;
     /// A text whose attachments were fitted to its width in this commit
     /// ([`super::Core::was_fitted`]).
-    pub(super) const FITTED: u8 = 16;
+    pub(super) const FITTED: u8 = 64;
 }
 
 /// What a node's `pointer-events-*` classes and style say in a bit each
@@ -681,6 +691,19 @@ fn scroll_axis_range(
     let min = -lead.0;
     let most = content.map_or(f32::INFINITY, |c| (c * zoom + trail - viewport).0);
     (min, most.max(min))
+}
+
+/// Where `ScrollTo` puts a scroll view asked to go to `(x, y)`: content that
+/// zooms goes to both, any other along its axis, keeping its cross-axis
+/// offset.
+fn scroll_to_offset(scroll: &ScrollState, (x, y): (f32, f32)) -> (f32, f32) {
+    if scroll.behavior.zooms() {
+        (x, y)
+    } else if scroll.horizontal {
+        (x, scroll.offset.1)
+    } else {
+        (scroll.offset.0, y)
+    }
 }
 
 /// Where `ScrollToEnd` scrolls `node`, keeping its cross-axis offset: the
