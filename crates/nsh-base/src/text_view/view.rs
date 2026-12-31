@@ -3802,7 +3802,8 @@ fn grid_tracks(floors: &[f32], widths: &[f32]) -> SharedString {
     // content box is 1 pt narrower than its `min_w` (`rems(floors.sum())`).
     // Reserve that 1 pt out of the track floors (and floor to 0.01 pt
     // instead of rounding up) so the tracks never push the grid 1 pt past
-    // its own `min_w` and spuriously overflow `Part::TableScroll`.
+    // its own `min_w` and spuriously overflow `Part::TableScroll`. (In rem as
+    // the floors are: a fraction of a point less at a smaller base font size.)
     let share = 1.0 / floors.len() as f32;
     floors
         .iter()

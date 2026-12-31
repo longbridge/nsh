@@ -3253,7 +3253,6 @@ impl PropertyValue {
         if ends.is_some_and(|unit| unit.eq_ignore_ascii_case(b"rem")) {
             let rems = |points: f32| crate::geometry::rems(points / REM_SIZE.0);
             if let Some(points) = self.one_length() {
-                debug_assert_eq!(css::length(s), Some(points));
                 *self = PropertyValue::Rems(rems(points));
                 return;
             }

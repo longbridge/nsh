@@ -235,6 +235,7 @@ fn one_inline_length_in_rem_is_the_points_it_stands_for() {
         ("lineHeight", "1.5rem", "24px", "30px"),
         ("letterSpacing", "0.125rem", "2px", "2.5px"),
         ("verticalAlign", "0.5rem", "8px", "10px"),
+        ("textDecorationThickness", "0.125rem", "2px", "2.5px"),
         ("flex", "0 0 1.5rem", "0 0 24px", "0 0 30px"),
         ("flex", "2 1.5REM ", "2 24px", "2 30px"),
         ("flex", "1.5rem", "24px", "30px"),
@@ -258,6 +259,21 @@ fn one_inline_length_in_rem_is_the_points_it_stands_for() {
             assert_eq!(style(rem, scale), style(points, 1.0), "{key} at {scale}");
         }
         assert_ne!(style(rem, 1.0), style(rem, 1.25), "{key}");
+    }
+    // Below the least one it takes: that one, at every size.
+    let mut patch = crate::StylePatch::default();
+    patch
+        .set(
+            &mut Default::default(),
+            "textDecorationThickness",
+            Str("-1rem"),
+        )
+        .unwrap();
+    for scale in [1.0, 1.25] {
+        let (mut style, mut zero) = <(crate::Style, crate::Style)>::default();
+        patch.apply_at(&mut style, scale);
+        zero.set("textDecorationThickness", Str("0")).unwrap();
+        assert_eq!(format!("{style:?}"), format!("{zero:?}"), "at {scale}");
     }
 }
 
