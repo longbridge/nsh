@@ -1242,6 +1242,28 @@ fn search_filters_the_items_and_their_sections() {
 }
 
 #[test]
+fn search_ignores_the_spaces_around_the_query() {
+    let mut app = desktop(HarnessProps {
+        searchable: true,
+        ..props(fruits())
+    });
+    app.open_list();
+    // Spaces alone filter nothing.
+    app.type_text("Search", "  ").unwrap();
+    app.see("Apple");
+    app.see("Rice");
+    // As a phone's keyboard leaves a completed word, or a paste does.
+    app.type_text("text:  ", "rice ").unwrap();
+    app.see_row(">Rice");
+    assert!(!app.shows("Apple"));
+    // The field and the app keep what was typed.
+    app.see("Query:   rice ");
+    app.key("enter");
+    app.gone("role:listbox");
+    app.see("Value: rice");
+}
+
+#[test]
 fn search_matches_item_keywords_and_drops_empty_sections() {
     let items = vec![
         SelectItem::new("apple", "Apple")
