@@ -863,6 +863,8 @@ fn a_rust_app_s_own_names_keep_no_features() {
         "struct Markdown; fn markdown() -> Markdown { Markdown } fn f() { markdown() }",
         "#[cfg(test)]\nmod tests { use nsh_base::{Terminal, text_view}; fn f() { text_view() } }",
         "use nsh_base::{button, ButtonProps}; fn f<'a>(editor: &'a str) { button() }",
+        "use nsh_base::data_table::*; fn f(editor: Rect, diff: f32) { let term = diff; }",
+        "mod markdown; fn f() { markdown::lines(); crate::markdown::lines() } fn g(m: M) { m != markdown }",
     ] {
         assert!(code_features(&[code]).is_empty(), "{code}");
     }
@@ -961,6 +963,29 @@ fn rust_code_keeps_the_features_it_uses() {
         ("use nsh_updater::Client;", &["updater"]),
         ("use nsh_core::{color, websocket};", &["websocket"]),
         ("fn f() { install_native_websocket() }", &["websocket"]),
+        ("use nsh_base::*; fn f(t: *const Terminal) {}", &["term"]),
+        (
+            "use nsh_base::*; fn f() { for y in 0..terminal().rows {} }",
+            &["term"],
+        ),
+        // Another crate's, where a module of the app has that name.
+        (
+            "mod markdown; use acme_ui::prelude::*; fn f(s: &str) { markdown(s) }",
+            text,
+        ),
+        (
+            "use acme_ui::prelude::*; fn f() { markdown!(\"# Hi\") }",
+            text,
+        ),
+        // A field after a test's.
+        (
+            "struct App { #[cfg(test)] pub(crate) probe: fn(u32), body: nsh_base::TerminalApi }",
+            &["term"],
+        ),
+        (
+            "fn f() { App { #[cfg(test)] raw: p as *const u8, body: nsh_base::terminal() } }",
+            &["term"],
+        ),
         // An item after a test's.
         (
             "#[cfg(test)] mod tests; #[cfg(test)] fn t<A, B>() { nsh_base::plot::line(); } \
@@ -982,6 +1007,13 @@ fn rust_code_keeps_the_features_it_uses() {
     assert_eq!(
         code_features(&[
             "macro_rules! make { ($n:ident) => { nsh_base::$n() } }",
+            "fn f() { make!(terminal) }"
+        ]),
+        ["term"]
+    );
+    assert_eq!(
+        code_features(&[
+            "macro_rules! make { ($n:ident) => {{ use nsh_base::{$n}; $n() }} }",
             "fn f() { make!(terminal) }"
         ]),
         ["term"]
@@ -1012,6 +1044,10 @@ fn rust_code_features_read_the_app_s_crates() {
         (
             native.join("Cargo.toml"),
             "[dependencies]\nacme-base = { package = \"nsh-base\", version = \"0.12\" }\n",
+        ),
+        (
+            native.join("Cargo.toml"),
+            "[dependencies]\nacme-base.version = \"0.12\"\nacme-base.package = \"nsh-base\"\n",
         ),
         (
             dir.join("Cargo.toml"),

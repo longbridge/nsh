@@ -64,7 +64,10 @@ fn renamed_dependencies(dir: &Path, roots: &mut HashSet<String>) {
             continue;
         };
         for (table, line) in toml_tables(&manifest) {
-            if toml_string(line, "package").as_deref() != Some("nsh-base") {
+            // `ui = { package = "nsh-base" }`, or `ui.package = "nsh-base"`.
+            let package = toml_string(line, "package")
+                .or_else(|| toml_string(line.split_once('.')?.1, "package"));
+            if package.as_deref() != Some("nsh-base") {
                 continue;
             }
             roots.insert(dependency_key(table, line).replace('-', "_"));
@@ -98,12 +101,19 @@ pub(super) fn code_features(sources: &[String], mut roots: HashSet<String>) -> V
         }
     }
     let in_base = |name: &Name| name.path.iter().any(|part| roots.contains(*part));
-    let base_glob = names.iter().any(|name| name.word == "*" && in_base(name));
-    let own: HashSet<&str> = names
+    // Of the crate itself or its `parts`: `nsh_base::plot::*` gives no other
+    // part's names.
+    let base_glob = names
         .iter()
-        .filter(|name| name.declared)
-        .map(|name| name.word)
-        .collect();
+        .any(|name| name.word == "*" && name.parent().is_some_and(|p| roots.contains(p)));
+    let declared = |module: bool| -> HashSet<&str> {
+        names
+            .iter()
+            .filter(|name| name.declared && name.module == module)
+            .map(|name| name.word)
+            .collect()
+    };
+    let (own_modules, own_items) = (declared(true), declared(false));
 
     let mut found = Vec::new();
     let mut keep = |features: &[&'static str]| {
@@ -123,12 +133,19 @@ pub(super) fn code_features(sources: &[String], mut roots: HashSet<String>) -> V
         }
         // A function's name alone may be a variable's or a field's.
         let used = !name.declared
-            && (name.called || !name.path.is_empty() || name.word.starts_with(char::is_uppercase));
+            && (name.invoked
+                || name.continued
+                || !name.path.is_empty()
+                || name.word.starts_with(char::is_uppercase));
         // The app's own item, unless the path is another crate's: a wrapper
-        // may have the name of what it wraps.
-        let owned = own.contains(name.word)
+        // may have the name of what it wraps. A module is not what a call
+        // calls.
+        let owned = (own_items.contains(name.word)
+            || own_modules.contains(name.word) && !name.invoked)
             && name.path.first().is_none_or(|root| {
-                matches!(*root, "crate" | "self" | "super" | "Self") || own.contains(root)
+                matches!(*root, "crate" | "self" | "super" | "Self")
+                    || own_items.contains(root)
+                    || own_modules.contains(root)
             });
         if used && !owned && shows_text(name.word) {
             keep(&["highlight", "math"]);
@@ -218,10 +235,14 @@ struct Name<'a> {
     alias: Option<&'a str>,
     /// The code declares an item by it: `fn editor`, `struct Editor`.
     declared: bool,
+    /// That item is a module.
+    module: bool,
     /// It follows a `.`: a method or a field.
     method: bool,
-    /// It is called, or a path goes on from it.
-    called: bool,
+    /// It is called: `markdown(…)`, `markdown!(…)`.
+    invoked: bool,
+    /// A path goes on from it.
+    continued: bool,
 }
 
 impl<'a> Name<'a> {
@@ -258,7 +279,8 @@ fn path_names<'a>(
     out: &mut Vec<Name<'a>>,
 ) -> usize {
     let token = |at: usize| tokens.get(at).copied().unwrap_or_default();
-    let before = if at == 0 { "" } else { token(at - 1) };
+    let back = |by: usize| at.checked_sub(by).map(token).unwrap_or_default();
+    let (before, two_before) = (back(1), back(2));
     let mut path = prefix.to_vec();
     loop {
         let word = token(at);
@@ -268,9 +290,13 @@ fn path_names<'a>(
             path: path.clone(),
             word,
             alias: (next == "as" && is_word(token(at + 2))).then(|| token(at + 2)),
-            declared: first && ITEMS.contains(&before),
-            method: first && before == ".",
-            called: matches!(next, "(" | "::"),
+            // Not the type of a pointer, `*const T`.
+            declared: first && ITEMS.contains(&before) && two_before != "*",
+            module: before == "mod",
+            // Not the end of a range, `0..rows`.
+            method: first && before == "." && two_before != ".",
+            invoked: next == "(" || next == "!" && token(at + 2) != "=",
+            continued: next == "::",
         });
         at += 1;
         if next != "::" {
@@ -285,7 +311,7 @@ fn path_names<'a>(
                     if is_word(token(at)) {
                         at = path_names(tokens, at, &path, out);
                     } else {
-                        if token(at) == "*" {
+                        if matches!(token(at), "*" | "$") {
                             out.push(glob(path.clone()));
                         }
                         at += 1;
@@ -310,8 +336,10 @@ fn glob(path: Vec<&str>) -> Name<'_> {
         word: "*",
         alias: None,
         declared: false,
+        module: false,
         method: false,
-        called: false,
+        invoked: false,
+        continued: false,
     }
 }
 
@@ -333,14 +361,14 @@ fn without_tests(tokens: Vec<&str>) -> Vec<&str> {
         at += TEST.len();
         // An item ends with its `;` or its block; a field or a match arm,
         // with its `,` or the end of what it is in.
-        let mut item = false;
+        let item = starts_item(&tokens[at..]);
         let mut depth = 0usize;
         while let Some(token) = tokens.get(at) {
             match *token {
                 "(" | "[" | "{" => depth += 1,
                 ")" | "]" | "}" if depth == 0 => break,
                 ")" | "]" | "}" => depth -= 1,
-                token => item |= token == "impl" || token == "use" || ITEMS.contains(&token),
+                _ => {}
             }
             at += 1;
             if depth == 0 && (matches!(*token, ";" | "}") || *token == "," && !item) {
@@ -349,6 +377,45 @@ fn without_tests(tokens: Vec<&str>) -> Vec<&str> {
         }
     }
     out
+}
+
+/// Whether `tokens`, after an attribute, start an item or a `let`, rather
+/// than a field, a variant or a match arm.
+fn starts_item(tokens: &[&str]) -> bool {
+    let mut at = 0;
+    // Its other attributes and its visibility (`pub(in a::b)`).
+    loop {
+        let open = match tokens.get(at) {
+            Some(&"#") => at + 1,
+            Some(&"pub") if tokens.get(at + 1) == Some(&"(") => at + 1,
+            Some(&"pub") => {
+                at += 1;
+                continue;
+            }
+            _ => break,
+        };
+        let mut depth = 0usize;
+        at = open;
+        while let Some(token) = tokens.get(at) {
+            at += 1;
+            match *token {
+                "(" | "[" => depth += 1,
+                ")" | "]" => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            if depth == 0 {
+                break;
+            }
+        }
+    }
+    let first = tokens.get(at).copied().unwrap_or_default();
+    // `r#type: T` is a field.
+    tokens.get(at + 1) != Some(&":")
+        && (ITEMS.contains(&first)
+            || matches!(
+                first,
+                "use" | "impl" | "let" | "unsafe" | "async" | "extern"
+            ))
 }
 
 /// The tokens of the Rust code `source`: its words (raw identifiers without
