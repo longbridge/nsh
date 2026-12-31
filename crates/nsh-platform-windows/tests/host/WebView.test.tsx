@@ -28,3 +28,11 @@ test("sendInput clicks and types as the user", async () => {
   await app.press("Read");
   await app.waitFor('Result: "a B|true"', { timeout: 10_000 });
 });
+
+test("a page the user cannot scroll keeps its size", async () => {
+  const app = await open("./Unscrollable.tsx");
+  await app.waitFor("plain, 800 × 900", { timeout: 10_000 });
+  await app.waitFor("body scrolls, 800 × 900", { timeout: 10_000 });
+  await app.waitFor("both scroll, 200 × 80", { timeout: 10_000 });
+  await app.waitFor("html scrolls, 800 × 900", { timeout: 10_000 });
+});

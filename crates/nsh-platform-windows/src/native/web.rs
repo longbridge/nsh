@@ -73,10 +73,8 @@
 //!   (`super::web_scheme`).
 //! - `scrollable={false}`: the wheel goes to the scroll views around the
 //!   web view instead of the page, and a style keeps the page's viewport
-//!   from scrolling while scripts still may, as a `UIScrollView` with
-//!   scrolling disabled. The viewport takes the `overflow: hidden` of `html`,
-//!   so the body's own would make the body a box that scrolls or cuts the
-//!   page off: it is `visible`.
+//!   from scrolling ([`webview::scroll_script`]) while scripts still may, as
+//!   a `UIScrollView` with scrolling disabled.
 //! - `desktop={{ allowsBackForwardNavigationGestures }}`: WebView2's swipe navigation
 //!   (`IsSwipeNavigationEnabled`, touch swipes).
 //! - Color scheme: pages follow the surface's color scheme (`prefers-color-scheme`,
@@ -3365,7 +3363,7 @@ impl WebItem {
             // SAFETY: WebView2 call on the live web view, on its thread.
             if unsafe {
                 webview.AddScriptToExecuteOnDocumentCreated(
-                    &HSTRING::from(scroll_style(false)),
+                    &HSTRING::from(before_content(&webview::scroll_script(false))),
                     &handler,
                 )
             }
@@ -3376,7 +3374,9 @@ impl WebItem {
         }
         if self.scripts_active() {
             // SAFETY: WebView2 call on the live web view, on its thread.
-            let _ = unsafe { webview.ExecuteScript(&HSTRING::from(scroll_style(enabled)), none) };
+            let _ = unsafe {
+                webview.ExecuteScript(&HSTRING::from(webview::scroll_script(enabled)), none)
+            };
         }
     }
 
@@ -5213,20 +5213,6 @@ fn html_filter_uri(base: &str) -> String {
     "*".to_owned()
 }
 
-/// The script that lets the page's viewport scroll, or keeps it from
-/// scrolling (a style on `html` and `body`; scripts still scroll it).
-fn scroll_style(enabled: bool) -> String {
-    format!(
-        "if (window === window.top) {{ (function () {{ var on = {enabled}; var id = 'nsh-no-scroll'; \
-         function apply() {{ var s = document.getElementById(id); \
-         if (on) {{ if (s) s.remove(); return; }} \
-         if (!s && document.documentElement) {{ s = document.createElement('style'); s.id = id; \
-         s.textContent = 'html {{ overflow: hidden !important; }} body {{ overflow: visible !important; }}'; \
-         document.documentElement.appendChild(s); }} }} \
-         if (document.documentElement) apply(); else document.addEventListener('readystatechange', apply, {{ once: true }}); }})(); }}"
-    )
-}
-
 /// A navigation under way.
 #[derive(Debug)]
 struct Loading {
@@ -5787,7 +5773,6 @@ mod tests {
             BRIDGE.to_owned(),
             before_content("x()"),
             after_content("x()"),
-            scroll_style(false),
         ] {
             assert!(
                 script.starts_with("if (window === window.top) {"),
@@ -6457,31 +6442,6 @@ mod tests {
             button_event(4, true, 1),
             (COREWEBVIEW2_MOUSE_EVENT_KIND_X_BUTTON_DOWN, 2)
         );
-    }
-
-    #[test]
-    fn styles_scrolling() {
-        assert!(scroll_style(false).contains("var on = false"));
-        assert!(scroll_style(true).contains("var on = true"));
-        assert!(scroll_style(false).contains("overflow: hidden !important"));
-    }
-
-    #[test]
-    fn scroll_style_disabled_locks_the_viewport_alone() {
-        let script = scroll_style(false);
-        assert!(script.contains("var on = false;"));
-        assert!(script.contains("var id = 'nsh-no-scroll';"));
-        assert!(script.contains("html { overflow: hidden !important; }"));
-        assert!(script.contains("body { overflow: visible !important; }"));
-    }
-
-    #[test]
-    fn scroll_style_enabled_removes_no_scroll_style_element() {
-        let script = scroll_style(true);
-        assert!(script.contains("var on = true;"));
-        assert!(script.contains("var id = 'nsh-no-scroll';"));
-        assert!(script.contains("var s = document.getElementById(id);"));
-        assert!(script.contains("if (on) { if (s) s.remove(); return; }"));
     }
 
     #[test]

@@ -109,3 +109,42 @@ pub fn reply(id: u64, result: Result<JsonValue, String>) -> EventPayload {
     };
     EventPayload::Json(value)
 }
+
+/// The script that keeps the user from scrolling the page it runs in, or lets
+/// them scroll it again (`scrollable`), in an engine without a setting for it.
+/// The page's own scripts still scroll it.
+///
+/// It leaves the page the sizes it has in a browser. The viewport takes the
+/// `overflow` of the root element, and the body's when the root has none: then
+/// the body is no box of its own, and must not become one by a rule for the
+/// root. When the root has one, the body is a box already. No style can tell
+/// these pages apart, so the script looks at them as they are, once the
+/// document is parsed and again when its style sheets have loaded.
+///
+/// The sheet is a constructed one, as a page's content security policy can
+/// refuse a `<style>` element. It goes back each time, for the page may have
+/// set the list anew, and in a layer its `!important` comes before the page's.
+#[doc(hidden)]
+pub fn scroll_script(scrolls: bool) -> String {
+    format!("({SCROLL_SCRIPT})({scrolls});")
+}
+
+const SCROLL_SCRIPT: &str = r"function (scrolls) {
+  const sheet = (document.nshNoScroll ??= new CSSStyleSheet());
+  sheet.scrolls = scrolls;
+  const look = () => {
+    const others = document.adoptedStyleSheets.filter((other) => other !== sheet);
+    document.adoptedStyleSheets = others;
+    if (sheet.scrolls || document.readyState === 'loading') return;
+    const [root, own] = [document.documentElement, document.body].map((element) =>
+      element ? getComputedStyle(element).overflow : 'visible');
+    const body = root === 'visible' ? 'visible' : own.replace(/auto|scroll/g, 'hidden');
+    sheet.replaceSync(`@layer {
+      html { overflow: hidden !important; }
+      body { overflow: ${body} !important; }
+    }`);
+    document.adoptedStyleSheets = [...others, sheet];
+  };
+  look();
+  document.addEventListener('readystatechange', look);
+}";

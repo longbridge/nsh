@@ -28,7 +28,6 @@ Web 视图和视频播放器把平台自己的网页引擎和媒体播放器作�
 
 在 [Linux](./linux.md) 上，Web 视图是绘制在它的视图之内的 WebKitGTK 页面：绘制在它上方的 NSH 内容（对话框、sheet）会遮住它，父视图会裁剪它。
 那里的 `webview` 权限同样作用于框架的导航（未获授权的主机的 `iframe` 保持空白），`scrollable: false` 让页面本身不滚动（页面中的元素仍可滚动）。
-这时页面脚本要用 `window.scrollTo()` 滚动页面，平时滚动 `body` 的页面也一样；Windows 上也是如此。
 应用需要装有 WebKitGTK 6.0；没有它时，Web 视图显示中性的占位视图。视频能播放哪些格式取决于已安装的
 GStreamer 插件；不支持 `rate`（始终以 1× 播放），`onEnd` 只对不循环的视频触发。
 

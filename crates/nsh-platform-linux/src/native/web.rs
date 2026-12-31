@@ -38,10 +38,10 @@
 //! are user scripts of the top frame (at the document's start and end);
 //! `javaScriptEnabled` is WebKit's `enable-javascript-markup` (the page's
 //! own scripts; injected ones still run, as with WebKit on Apple
-//! platforms); `scrollable: false` is a user style sheet hiding the
-//! top document's overflow (inner scrollable elements still scroll, as
-//! with iOS's scroll view), and wheels over such a page go to the scroll
-//! views around it; `allowsBackForwardNavigationGestures` is
+//! platforms); `scrollable: false` is a script that hides the top
+//! document's overflow ([`webview::scroll_script`]; inner scrollable
+//! elements still scroll, as with iOS's scroll view), and wheels over such
+//! a page go to the scroll views around it; `allowsBackForwardNavigationGestures` is
 //! `enable-back-forward-navigation-gestures` (touchpad swipes); the user
 //! agent is WebKit's `user-agent` setting. Pages follow the app's color
 //! scheme (`prefers-color-scheme`) through GTK's settings, which the
@@ -135,12 +135,6 @@ fn handler_name() -> Result<&'static str, String> {
     });
     name.as_deref().map_err(Clone::clone)
 }
-
-/// `scrollable: false`: the top document does not scroll for the user. The
-/// viewport takes the root's `overflow`, so the body's own would make the
-/// body a box that scrolls or cuts the page off.
-const NO_SCROLL: &str =
-    "html { overflow: hidden !important; } body { overflow: visible !important; }";
 
 /// What loads a page into its web view.
 type PendingLoad = Box<dyn FnOnce(&WebView)>;
@@ -460,12 +454,19 @@ impl WebHost {
         let scripts_changed = first
             || p.injected_js != old.injected_js
             || p.injected_js_before != old.injected_js_before;
-        if scripts_changed {
+        let scrolls_changed = first || p.scrollable != old.scrollable;
+        if scripts_changed || scrolls_changed {
             self.content.remove_all_scripts();
             let add = |source: &str, time| self.content.add_script(source, time);
             // It has a name: the host was made with it.
             if let Ok(handler) = handler_name() {
                 add(&bridge(handler), UserScriptInjectionTime::Start);
+            }
+            if !p.scrollable {
+                add(
+                    &webview::scroll_script(false),
+                    UserScriptInjectionTime::Start,
+                );
             }
             if let Some(js) = &p.injected_js_before {
                 add(js, UserScriptInjectionTime::Start);
@@ -474,13 +475,16 @@ impl WebHost {
                 add(js, UserScriptInjectionTime::End);
             }
         }
-        if first || p.scrollable != old.scrollable {
-            self.content.remove_all_style_sheets();
+        if scrolls_changed {
             if p.scrollable {
                 web.remove_css_class(UNSCROLLABLE);
             } else {
-                self.content.add_style_sheet(NO_SCROLL);
                 web.add_css_class(UNSCROLLABLE);
+            }
+            // The page that is there; before the first one a script would
+            // start the web process too early ([`WebHost::load`]).
+            if web.uri().is_some() {
+                web.evaluate_javascript(&webview::scroll_script(p.scrollable), |_| {});
             }
         }
         if let Some(settings) = web.settings() {
@@ -1510,49 +1514,76 @@ mod tests {
         });
     }
 
-    /// `scrollable: false` keeps only the user from scrolling the page: a body
-    /// that scrolls does not, and scripts read the page's size and scroll it.
+    /// `scrollable: false` keeps only the user from scrolling a page: its
+    /// scripts read the sizes and scroll what they do without it.
     #[test]
     fn a_page_the_user_cannot_scroll_keeps_its_size() {
+        const READ: &str = "(() => {\
+             const { documentElement: root, body } = document;\
+             const told = [];\
+             for (const scroller of [window, body]) {\
+             scroller.scrollTo(30, 40);\
+             told.push(scrollX, scrollY, body.scrollLeft, body.scrollTop);\
+             scroller.scrollTo(0, 0); }\
+             return [root.scrollWidth, root.scrollHeight, body.scrollWidth, ...told].join(' '); })()";
+        const STYLES: &str = "[document.documentElement, document.body]\
+             .map((element) => getComputedStyle(element).overflow).join(', ')";
         crate::gtk_test::run(|| {
-            let content = match UserContentManager::new() {
-                Ok(content) => content,
-                Err(err) => {
-                    eprintln!("{err}: skipped");
-                    return;
-                }
-            };
-            content.add_style_sheet(NO_SCROLL);
+            if let Err(err) = UserContentManager::new() {
+                eprintln!("{err}: skipped");
+                return;
+            }
             let session = NetworkSession::new_ephemeral().unwrap();
-            let web = WebView::new(&session, &content).unwrap();
-            let told = Rc::new(RefCell::new(None));
-            web.connect_load_changed({
-                let told = told.clone();
-                move |web, event| {
-                    if event != LoadEvent::Finished {
-                        return;
-                    }
-                    let told = told.clone();
-                    web.evaluate_javascript(
-                        "scrollTo(30, 40);\
-                         const { documentElement: root, body } = document;\
-                         const style = [root, body].map((e) => getComputedStyle(e).overflow);\
-                         [...style, root.scrollWidth, root.scrollHeight, scrollX, scrollY].join(' ')",
-                        move |result| *told.borrow_mut() = result.unwrap(),
+            let open = |scrolls, style: &str| {
+                let content = UserContentManager::new().unwrap();
+                if !scrolls {
+                    content.add_script(
+                        &webview::scroll_script(false),
+                        UserScriptInjectionTime::Start,
                     );
                 }
-            });
-            web.load_html(
-                "<!doctype html><style>html, body { height: 100%; margin: 0 }\
-                 body { overflow: auto }</style>\
-                 <div style='width: 3000px; height: 4000px'></div>",
-                None,
-            );
-            assert!(crate::gtk_test::wait_until(|| told.borrow().is_some()));
-            assert_eq!(
-                told.borrow().as_deref(),
-                Some("hidden visible 3000 4000 30 40")
-            );
+                let web = WebView::new(&session, &content).unwrap();
+                // The page's own scripts have no part in it.
+                web.settings().unwrap().set_enable_javascript_markup(false);
+                let loaded = Rc::new(Cell::new(false));
+                web.connect_load_changed({
+                    let loaded = loaded.clone();
+                    move |_, event| loaded.set(event == LoadEvent::Finished)
+                });
+                web.load_html(
+                    &format!(
+                        "<!doctype html><style>html, body {{ height: 100%; margin: 0 }} {style}</style>\
+                         <div style='width: 3000px; height: 4000px'></div>"
+                    ),
+                    None,
+                );
+                assert!(crate::gtk_test::wait_until(|| loaded.get()));
+                web
+            };
+            let ask = |web: &WebView, script: &str| {
+                let told = Rc::new(RefCell::new(None));
+                let answer = told.clone();
+                web.evaluate_javascript(script, move |result| {
+                    *answer.borrow_mut() = Some(result.unwrap());
+                });
+                assert!(crate::gtk_test::wait_until(|| told.borrow().is_some()));
+                told.take().flatten()
+            };
+            for (style, held) in [
+                ("", "hidden, visible"),
+                ("body { overflow: auto }", "hidden, visible"),
+                ("html body { overflow: auto !important }", "hidden, visible"),
+                ("html { overflow-y: scroll }", "hidden, visible"),
+                ("html, body { overflow: auto }", "hidden, hidden"),
+                ("html, body { overflow-x: hidden }", "hidden, hidden"),
+            ] {
+                let (free, fixed) = (open(true, style), open(false, style));
+                assert_eq!(ask(&fixed, STYLES).as_deref(), Some(held), "{style}");
+                assert_eq!(ask(&fixed, READ), ask(&free, READ), "{style}");
+                // Turned back on, the page has its own styles again.
+                fixed.evaluate_javascript(&webview::scroll_script(true), |_| {});
+                assert_eq!(ask(&fixed, STYLES), ask(&free, STYLES), "{style}");
+            }
         });
     }
 

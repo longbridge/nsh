@@ -1148,16 +1148,18 @@ for an event without one. What no US key types is committed through the focused 
 
 `scrollable={false}` stops only the user scrolling the page's viewport: the page still
 gets every touch (its own drag handlers, sliders and sortable lists work) and its scripts
-still scroll it, as a `UIScrollView` with `scrollEnabled` off on iOS. Android, Windows and
-Linux put `html { overflow: hidden !important; }` in each document (Android from
-`WebBox.java` as the document starts and when the prop changes, never by keeping moves from
-the WebView; Linux as a user style sheet). The viewport takes that, and no longer the body's
-overflow: a body with one becomes a box, which the user could still scroll. So Windows and
-Linux add `body { overflow: visible !important; }`; `hidden` would cut the page off at the
-body's edges and hide its size from its scripts. In a page that gives `html` an overflow too,
-the body is a box from the start. It stops being one there, so scripts scroll the window
-instead: a style cannot tell these pages from the others. macOS keeps wheel and trackpad
-scrolls from the page.
+still scroll it, as a `UIScrollView` with `scrollEnabled` off on iOS. macOS keeps wheel and
+trackpad scrolls from the page. Android puts `html { overflow: hidden !important; }` in each
+document (from `WebBox.java` as the document starts and when the prop changes, never by keeping
+moves from the WebView). Windows and Linux run `nsh_core::webview::scroll_script` in it, which
+adds that rule and one for the body. The viewport takes the `overflow` of `html`, or the body's
+when `html` has none. With `html` hidden, a body whose `overflow` was the viewport's would keep it
+for itself: a box that the user can scroll, or that cuts the page off and hides its size from the
+page's scripts. So it gets `visible`. In a page that gives `html` an `overflow`, the body's makes
+it a box in a browser too, and stays, with `hidden` for what the user could scroll. The script
+looks at the page's own styles once the document is parsed, and again when its style sheets have
+loaded. It adds a constructed style sheet: a page's content security policy can refuse a `<style>`
+element.
 
 Inside an app scroll view, a drag the page does not use is that scroll view's, as WebKit
 leaves it to an enclosing `UIScrollView` on iOS. Android's `WebBox` keeps enclosing scroll
