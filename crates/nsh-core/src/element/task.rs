@@ -77,6 +77,18 @@ pub(crate) enum Action {
     /// resize drags (panels, dock edges) so offscreen wrapping text defers
     /// re-measurement until the drag ends.
     LiveResize(bool),
+    /// The updater restarts the app into what it installed or downloaded:
+    /// `Application.restart()`'s command, but NSH's own, so it needs no
+    /// `application` capability (`Core::updater_restart`).
+    #[cfg(all(
+        feature = "updater",
+        any(
+            all(target_os = "linux", not(target_env = "ohos")),
+            target_os = "macos",
+            windows
+        )
+    ))]
+    UpdaterRestart,
     /// A listener a ref adds to its element's node, or takes off it
     /// ([`super::ElementRef::listen_mouse_move`]).
     Listen {

@@ -1323,8 +1323,11 @@ impl<M: TextEngine> Core<M> {
         if node.kind == Kind::Text {
             self.attachment_blocks.retain(|&k| k != key);
         }
-        if let Some(slot) = node.root.as_ref().and_then(|r| r.root_slot) {
-            self.remove_root_slot(slot, node.kind == Kind::Modal);
+        if let Some(root) = node.root.as_ref() {
+            self.resized_roots.retain(|&k| k != key);
+            if let Some(slot) = root.root_slot {
+                self.remove_root_slot(slot, node.kind == Kind::Modal);
+            }
         }
         if let Some(state) = node.root.as_ref().and_then(|r| r.overlay.as_deref()) {
             self.overlay_released(key, state);

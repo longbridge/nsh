@@ -1293,8 +1293,8 @@ type MediaActionSlot = (u64, Rc<dyn Fn()>);
 struct MediaSessionState {
     /// Shared snapshot read synchronously by JS and Rust.
     cell: crate::media_session::MediaSessionCell,
-    /// Registered handlers for `Play`, `Pause` and `Stop`.
-    handlers: [Option<MediaActionSlot>; 3],
+    /// Registered handlers in action index order.
+    handlers: [Option<MediaActionSlot>; crate::media_session::MediaSessionAction::ALL.len()],
     /// What was last sent to the platform backend.
     sent_metadata: Option<crate::media_session::MediaMetadata>,
     sent_state: crate::media_session::MediaSessionPlaybackState,
@@ -1303,11 +1303,11 @@ struct MediaSessionState {
 
 impl MediaSessionState {
     fn actions(&self) -> crate::media_session::MediaSessionActions {
-        crate::media_session::MediaSessionActions::new(
-            self.handlers[0].is_some(),
-            self.handlers[1].is_some(),
-            self.handlers[2].is_some(),
-        )
+        let mut actions = crate::media_session::MediaSessionActions::default();
+        for &action in crate::media_session::MediaSessionAction::ALL {
+            actions.set(action, self.handlers[action.index()].is_some());
+        }
+        actions
     }
 }
 
@@ -8544,8 +8544,11 @@ impl<M: TextEngine> Core<M> {
             // the host before (detached then): JS may have put it in a
             // view of its own since (#5306).
             Part::JsChild => {
+                // The entry stays until the commit ends: when the row is a
+                // component that places its children one by one too, both
+                // views have an element for the child.
                 if self.components.left_each.is_empty()
-                    || self.components.left_each.remove(&e.id).is_none()
+                    || !self.components.left_each.contains_key(&e.id)
                 {
                     self.leave_released(e.id, deleted);
                 }
@@ -10118,6 +10121,22 @@ impl<M: TextEngine> Core<M> {
                     self.drag_resizes = self.drag_resizes.saturating_sub(1);
                 }
                 self.sync_resizing();
+            }
+            #[cfg(all(
+                feature = "updater",
+                any(
+                    all(target_os = "linux", not(target_env = "ohos")),
+                    target_os = "macos",
+                    windows
+                )
+            ))]
+            Action::UpdaterRestart => {
+                // Only where the check would take it.
+                self.updater_restart = !self.access.allows_application();
+                let _ = self.apply_op(Op::Command {
+                    id: crate::ROOT_ID,
+                    command: Command::Desktop(Box::new(crate::desktop::DesktopCommand::Restart)),
+                });
             }
             Action::Listen {
                 id,

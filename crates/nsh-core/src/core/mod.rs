@@ -257,9 +257,12 @@ mod prop_bit {
     /// a command, or the first two that reported an event: it may show
     /// more than its props ([`super::Core::item_held`]).
     pub(super) const BEYOND_PROPS: u8 = 32;
+    /// Views in it wait to be made while it is out of the tree
+    /// ([`super::Core::wait_apart`]): they wait again once it is put back.
+    pub(super) const WAITS_APART: u8 = 64;
     /// Children stay frozen while a live resize drag is active
     /// (`Prop::FreezeOnLiveResize`).
-    pub(super) const CHILDREN_FROZEN: u8 = 64;
+    pub(super) const CHILDREN_FROZEN: u8 = 128;
 }
 
 /// What a node's `pointer-events-*` classes and style say in a bit each
@@ -2372,6 +2375,11 @@ pub struct Core<M: TextEngine> {
     /// waited through a burst of resizes: scroll views keep their place
     /// through it (`resize_anchor`).
     resize_settling: bool,
+    /// Windows and modals whose reported size changed, until the commit that
+    /// lays them out ends.
+    resized_roots: Vec<Key>,
+    /// What their scroll views showed before that (`resize_anchor`).
+    resized_anchors: Vec<resize_anchor::ResizeAnchor>,
     /// Ops applied, commits and their mount items ([`Core::work_counts`]).
     work: WorkCounts,
     /// The time of the commit under way by phase ([`Core::set_phase_timing`]).
@@ -2966,6 +2974,10 @@ pub struct Core<M: TextEngine> {
     /// [`crate::desktop::QuitMode::Explicit`] in a bare core,
     /// [`crate::desktop::QuitMode::Platform`] in an engine host.
     default_quit_mode: crate::desktop::QuitMode,
+    /// The updater asked for the next restart command
+    /// (`Action::UpdaterRestart`), which then leaves without the
+    /// `application` capability; the app's own restarts need it.
+    updater_restart: bool,
     /// nsh.json's `"window"` launch defaults ([`Core::set_main_window`]):
     /// the first app window inherits them, since the host has no visible
     /// window of its own.

@@ -2900,6 +2900,202 @@ fn a_resize_does_not_anchor_virtual_spacers_or_offscreen_rows() {
     );
 }
 
+#[test]
+fn sizing_a_modal_does_not_scroll_the_page_behind_it() {
+    use StyleValue::Number;
+    let mut c = core();
+    add(
+        &mut c,
+        2,
+        Tag::Scroll,
+        ROOT_ID,
+        &[("height", Number(100.0))],
+    );
+    apply(&mut c, child_view(4, 2, 20.0, &[]));
+    apply(&mut c, child_view(5, 2, 300.0, &[]));
+    c.commit().unwrap();
+    c.set_scroll_offset(2, point(px(0.0), px(100.0)), 0);
+
+    add(&mut c, 3, Tag::Modal, ROOT_ID, &[]);
+    for (width, height) in [(100.0, 60.0), (140.0, 20.0)] {
+        c.apply(style_op(4, &[("height", Number(height))])).unwrap();
+        c.set_root_size(3, size_pt(width, 100.0), Default::default());
+        assert_eq!(scrolled_from(&c.commit().unwrap(), 100.0), 100.0);
+    }
+}
+
+#[test]
+fn resizing_a_modal_does_not_scroll_a_dialog_inside_it() {
+    use StyleValue::Number;
+    let mut c = core();
+    add(&mut c, 3, Tag::Modal, ROOT_ID, &[]);
+    add(&mut c, 6, Tag::Modal, 3, &[]);
+    add(&mut c, 2, Tag::Scroll, 6, &[("height", Number(100.0))]);
+    apply(&mut c, child_view(4, 2, 20.0, &[]));
+    apply(&mut c, child_view(5, 2, 300.0, &[]));
+    c.set_root_size(3, size_pt(100.0, 100.0), Default::default());
+    c.set_root_size(6, size_pt(100.0, 100.0), Default::default());
+    c.commit().unwrap();
+    c.set_scroll_offset(2, point(px(0.0), px(100.0)), 0);
+
+    c.apply(style_op(4, &[("height", Number(60.0))])).unwrap();
+    c.set_root_size(3, size_pt(140.0, 100.0), Default::default());
+    assert_eq!(scrolled_from(&c.commit().unwrap(), 100.0), 100.0);
+}
+
+#[test]
+fn a_resized_modal_can_be_released_before_the_commit() {
+    let mut c = core();
+    add(&mut c, 3, Tag::Modal, ROOT_ID, &[]);
+    c.set_root_size(3, size_pt(100.0, 100.0), Default::default());
+    c.commit().unwrap();
+
+    c.set_root_size(3, size_pt(140.0, 100.0), Default::default());
+    c.apply(Op::Remove {
+        parent: ROOT_ID,
+        child: 3,
+    })
+    .unwrap();
+    c.apply(Op::Release { id: 3 }).unwrap();
+    let batch = c.commit().unwrap();
+    assert!(
+        batch
+            .items
+            .iter()
+            .any(|item| matches!(item, MountItem::Delete { id: 3 }))
+    );
+}
+
+#[test]
+fn a_modal_can_resize_after_a_scrolled_view_is_released() {
+    let mut c = core();
+    add(&mut c, 3, Tag::Modal, ROOT_ID, &[]);
+    add(
+        &mut c,
+        2,
+        Tag::Scroll,
+        3,
+        &[("height", StyleValue::Number(100.0))],
+    );
+    apply(&mut c, child_view(4, 2, 300.0, &[]));
+    c.set_root_size(3, size_pt(100.0, 100.0), Default::default());
+    c.commit().unwrap();
+    c.set_scroll_offset(2, point(px(0.0), px(100.0)), 0);
+
+    c.apply(Op::Remove {
+        parent: 3,
+        child: 2,
+    })
+    .unwrap();
+    c.apply(Op::Release { id: 2 }).unwrap();
+    c.apply(Op::Release { id: 4 }).unwrap();
+    c.set_root_size(3, size_pt(140.0, 100.0), Default::default());
+    let batch = c.commit().unwrap();
+    assert!(
+        batch
+            .items
+            .iter()
+            .any(|item| matches!(item, MountItem::Delete { id: 2 }))
+    );
+}
+
+#[test]
+fn a_scroll_view_keeps_its_place_when_the_modal_resizes() {
+    use StyleValue::{Number, Str};
+    let mut c = core();
+    add(&mut c, 3, Tag::Modal, ROOT_ID, &[]);
+    add(&mut c, 2, Tag::Scroll, 3, &[("flex", Number(1.0))]);
+    add(
+        &mut c,
+        4,
+        Tag::View,
+        2,
+        &[("width", Str("100%")), ("aspectRatio", Number(1.0))],
+    );
+    apply(&mut c, child_view(5, 2, 150.0, &[]));
+    c.set_root_size(3, size_pt(100.0, 100.0), Default::default());
+    c.commit().unwrap();
+    c.set_scroll_offset(2, point(px(0.0), px(100.0)), 0);
+
+    c.set_root_size(3, size_pt(140.0, 100.0), Default::default());
+    assert_eq!(scrolled_from(&c.commit().unwrap(), 100.0), 140.0);
+    c.set_root_size(3, size_pt(140.0, 300.0), Default::default());
+    assert_eq!(scrolled_from(&c.commit().unwrap(), 140.0), 0.0);
+}
+
+/// A container query answers after the first layout round: the scroll view of
+/// a fixed size is laid out again only in the next one.
+#[test]
+fn a_scroll_view_keeps_its_place_when_a_container_query_answers_the_modal() {
+    let mut c = core();
+    add(&mut c, 3, Tag::Modal, ROOT_ID, &[]);
+    add(&mut c, 7, Tag::View, 3, &[]);
+    add(&mut c, 2, Tag::Scroll, 7, &[]);
+    add(&mut c, 4, Tag::View, 2, &[]);
+    apply(&mut c, child_view(5, 2, 300.0, &[]));
+    for (id, class) in [
+        (7, "@container w-full"),
+        (2, "w-[100px] h-[100px]"),
+        (4, "h-[20px] @md:h-[60px]"),
+    ] {
+        apply(&mut c, vec![class_op(id, class)]);
+    }
+    c.set_root_size(3, size_pt(300.0, 400.0), Default::default());
+    c.commit().unwrap();
+    c.set_scroll_offset(2, point(px(0.0), px(100.0)), 0);
+
+    c.set_root_size(3, size_pt(500.0, 400.0), Default::default());
+    assert_eq!(scrolled_from(&c.commit().unwrap(), 100.0), 140.0);
+
+    // The app's own scroll in the same commit wins.
+    c.set_scroll_offset(2, point(px(0.0), px(140.0)), u32::MAX);
+    c.apply(Op::Command {
+        id: 2,
+        command: Command::ScrollTo {
+            x: px(0.0),
+            y: px(80.0),
+            animated: false,
+        },
+    })
+    .unwrap();
+    c.set_root_size(3, size_pt(300.0, 400.0), Default::default());
+    assert_eq!(scrolled_from(&c.commit().unwrap(), 140.0), 80.0);
+}
+
+/// Right to left, a boundary is walked again after its modal: what it keeps
+/// is noted once, or a later round would move it twice.
+#[test]
+fn a_right_to_left_modal_moves_its_scroll_view_once() {
+    let mut c = core();
+    add(&mut c, 3, Tag::Modal, ROOT_ID, &[]);
+    add(
+        &mut c,
+        7,
+        Tag::View,
+        3,
+        &[("direction", StyleValue::Str("rtl"))],
+    );
+    add(&mut c, 2, Tag::Scroll, 7, &[]);
+    add(&mut c, 6, Tag::View, 2, &[]);
+    add(&mut c, 4, Tag::View, 2, &[]);
+    apply(&mut c, child_view(5, 2, 300.0, &[]));
+    for (id, class) in [
+        (7, "@container w-full"),
+        (2, "w-[100px] h-[100px]"),
+        (6, "h-[10px]"),
+        (4, "h-[20px] @md:h-[60px]"),
+    ] {
+        apply(&mut c, vec![class_op(id, class)]);
+    }
+    c.set_root_size(3, size_pt(300.0, 400.0), Default::default());
+    c.commit().unwrap();
+    c.set_scroll_offset(2, point(px(0.0), px(100.0)), 0);
+
+    apply(&mut c, vec![class_op(6, "h-[30px]")]);
+    c.set_root_size(3, size_pt(500.0, 400.0), Default::default());
+    assert_eq!(scrolled_from(&c.commit().unwrap(), 100.0), 160.0);
+}
+
 /// Text above the viewport wrapping onto more lines moves what shows: the
 /// scroll view keeps it in place through the drag and the commit after it.
 #[test]
