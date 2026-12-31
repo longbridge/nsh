@@ -28,3 +28,8 @@ test("sendInput clicks and types as the user", async () => {
   await app.press("Read");
   await app.waitFor('Result: "a B|true"', { timeout: 10_000 });
 });
+
+test("a page without scripts runs the app's, and does not scroll", async () => {
+  const app = await open("./ScriptsOff.tsx");
+  await app.waitFor("Heard: before, after, hidden", { timeout: 10_000 });
+});

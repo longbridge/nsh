@@ -202,8 +202,11 @@ origin, while an ordinary one translates by `clamp(offset + value - start, 0, en
   `scrollTo` / `scrollToIndex` only end a settling release (`ListState::command_scrolled`). A `ScrollEnd` that
   arrives under a new drag (a late `didEndDecelerating`, a programmatic scroll ending with a finger down) is not
   the new drag's end, and discrete wheel notches and key scrolls are not drags: their short animations simply
-  settle, and the next growth within the threshold follows. Above-viewport anchoring (`kept`) and `inverted`
-  lists are untouched, and `viewport="parent"` lists never watch — the view around them owns the drag.
+  settle, and the next growth within the threshold follows. When a log drops its oldest row and appends
+  another, the end can stay put while the offset falls short of it. `anchor_end` accounts for the move
+  that kept the visible rows in place (`kept`), allowing `PIN_SLACK` for rounding so a shrink above alone
+  does not pull the reader to the end. `inverted` lists are untouched, and `viewport="parent"` lists never
+  watch — the view around them owns the drag.
 - **Loading at either end** (`ListState::update_window`, which returns the `Edges` to raise; both raised by the core):
   `onLoadMore` fires once per item count when the viewport comes within `loadMoreThreshold` viewports of the end (also
   where the list opens: a first page shorter than that asks for the next). `onLoadMoreAtStart` is its counterpart at
@@ -215,7 +218,8 @@ origin, while an ordinary one translates by `clamp(offset + value - start, 0, en
   `ListDiff::first_row_is_new`, asked only for a list with the listener that is long enough to leave the zone; keys
   are searched only for a page's shape, the old first rows moved down together and as many gone at the end). Never where the list
   opens: only once the user scrolled it (an offset report that is not a pending scroll's, beyond a point of
-  rounding) or a scroll command moved it (`initialScrollIndex`, `scrollToIndex`, ...; `ListState::pin`), so a list
+  rounding, and away from the start of the range: a platform tells that a list with a `contentInset` opens at minus the
+  inset) or a scroll command moved it (`initialScrollIndex`, `scrollToIndex`, ...; `ListState::pin`), so a list
   opening at its newest item asks for nothing, and one opening at item 2 with `initialScrollIndex` does. The page
   the app prepends keeps the visible rows in place (`splice`, at the start too), so the list leaves the zone and the
   next approach fires again. The `onLoadMoreAtStart` listener also opts an inverted list
@@ -288,7 +292,9 @@ origin, while an ordinary one translates by `clamp(offset + value - start, 0, en
 - **List scroll commands**: the core resolves a list's `scrollToEnd` / `scrollToIndex` to a `ScrollTo` with the sizes it
   knows, which are estimates for rows never rendered; the target stays pinned (`ListState::follow_pin`), and as the rows
   around it are measured the list follows it (a `ScrollBy`, or a retargeted `ScrollTo` while an animated scroll is in
-  flight) until the rows in the viewport are all measured, the user scrolls away or the items change; an animated scroll
+  flight) until the rows in the viewport and the row `scrollToIndex` went to are all measured, the user scrolls away or
+  the items change. That row is bound until then even out of the window (`ListState::unmeasured_target`): a `viewOffset`
+  far into a tall row puts its estimated box above everything the list renders. An animated scroll
   that moves away from its target (farther than anchoring moved the target) once every scroll the core issued is applied
   was taken over by the user (a wheel, a drag, the scroll bar). On native desktops a vertical Home or End key reaches
   the core through `EngineControl::key_scrolled` before the native offset changes. A distant jump (more than three viewports) mounts

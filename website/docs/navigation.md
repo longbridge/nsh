@@ -639,7 +639,7 @@ Escape, Android's back button, a press on the backdrop (TSX's backdrop, a native
 
 See [Dialog](../elements/dialog.md) for every prop. Inside a dialog, the `env(safe-area-inset-*)` variables and the insets are the dialog's own. For system dialogs (an alert with actions, an action sheet) use [`AlertDialog`](../modules/nsh-base.md#alertdialog) from `nsh_base` (TSX: `nsh/base`). A press can close a dialog or a sheet and show system UI (an alert, a picker, the share sheet) together, in either order: that UI stays, and on iOS the dialog goes once it closes, its close reported then.
 
-To ask for a short text, such as a new name, give the alert an `input`: iOS, Android, macOS, Windows and the web show a text field in it, focused, and the result's `value` is its text. Return chooses the last `"default"` action, and `required` keeps every action but the cancel ones disabled while the field is empty. On Linux and in the terminal the alert shows without a field and `value` is `null`, so draw your own `Dialog` there.
+To ask for a short text, such as a new name, give the alert an `input`: iOS, Android, macOS, Windows, Linux and the web show a text field in it, focused, and the result's `value` is its text. Return chooses the last `"default"` action, and `required` keeps every action but the cancel ones disabled while the field is empty. In the terminal and GPUI, the alert shows without a field and `value` is `null`, so draw your own `Dialog` there.
 
 ```tsx
 const { action, value } = await AlertDialog.show({
@@ -657,10 +657,11 @@ if (action === "rename" && value !== null) name.set(value);
 
 On Android, the back button (or gesture) is handled in this order:
 
-1. The top dialog: it reports the cancel (`on_cancel`, `onCancel`), and closes while `close_on_escape` / `closeOnEscape` is true (the default).
-2. Your back listeners (`on_back_press` in Rust, `BackHandler` from `nsh/mobile` in TSX), most recently added first.
-3. The top stack: its top page reports the back press, and pops while `pop_on_back` / `popOnBack` is true.
-4. Nothing handled it: the app exits.
+1. The menu, popover or other [overlay](../elements/overlay.md) listening to `on_cancel` / `onCancel` that is open in the top dialog, or on the page when no dialog is open.
+2. The top dialog: it reports the cancel (`on_cancel`, `onCancel`), and closes while `close_on_escape` / `closeOnEscape` is true (the default).
+3. Your back listeners (`on_back_press` in Rust, `BackHandler` from `nsh/mobile` in TSX), most recently added first.
+4. The top stack: its top page reports the back press, and pops while `pop_on_back` / `popOnBack` is true.
+5. Nothing handled it: the app exits.
 
 A listener returns `true` when it handled the press, which keeps the stack from popping. While a listener is registered,
 Android's back gesture does not preview the pop (the app answers only once the gesture ends), so add listeners only

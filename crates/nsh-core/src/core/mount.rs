@@ -143,6 +143,7 @@ impl<M: TextEngine> Core<M> {
             scroll.target = None;
             scroll.landing = None;
             scroll.pending.clear();
+            scroll.ahead = 0.0;
         }
         // A list in its parent's viewport is a plain view clipping its
         // cells.

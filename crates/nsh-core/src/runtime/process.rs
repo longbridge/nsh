@@ -1958,7 +1958,7 @@ mod tests {
 
         // The app's own files need no `@<package>`, and an argument names
         // one the same way: a script for the interpreter that runs it.
-        let own = assets.join("daemon/main.mjs");
+        let own = assets.join("daemon").join("main.mjs");
         std::fs::create_dir_all(own.parent().unwrap()).unwrap();
         std::fs::write(&own, "").unwrap();
         let launch = Launch::new(
@@ -2007,7 +2007,7 @@ mod tests {
         let launch = run(Some(&assets), script, script).unwrap();
         assert_eq!(
             launch.command,
-            package.join("daemon/main.mjs").to_string_lossy()
+            package.join("daemon").join("main.mjs").to_string_lossy()
         );
         for (installed, name) in [
             (None, script),

@@ -219,6 +219,9 @@ struct Drag {
     /// had when they were listed.
     scrollers: Vec<NodeId>,
     listed_at: usize,
+    /// Room for the scroll views the pointer is near an edge of: key, id,
+    /// step and depth. Empty between ticks.
+    near: std::cell::Cell<Vec<(Key, NodeId, f32, u32)>>,
     /// The next tick.
     ticker: Option<Task<()>>,
 }
@@ -348,6 +351,7 @@ impl<M: TextEngine> Core<M> {
             asked: 0,
             scrollers: Vec::new(),
             listed_at: usize::MAX,
+            near: Default::default(),
             ticker: None,
         }));
         self.set_drag_flag(key, DRAGGING, true);
@@ -683,7 +687,7 @@ impl<M: TextEngine> Core<M> {
     /// near: a `ScrollTo` from where it is headed. None away from the
     /// edges.
     pub(super) fn auto_scroll(&mut self) -> Option<(NodeId, Command)> {
-        use crate::scroll::{AUTOSCROLL_INNER_ZONE, edge_speed};
+        use crate::platform::Os;
         let count = self.nodes.len();
         let drag = self.drag.active.as_deref()?;
         // Listed again only when nodes came or went.
@@ -701,38 +705,46 @@ impl<M: TextEngine> Core<M> {
         let drag = self.drag.active.as_deref()?;
         let (at, root) = (drag.pointer, drag.root);
         let inside = |p: Points, start: Points, len: Points| p >= start && p <= start + len;
-        // The scroll views under the pointer, deepest first, each with where
-        // the pointer is in it: in its own points, as its viewport and its
-        // offsets are.
+        // The scroll views under the pointer that it is near an edge of. Most
+        // ticks find none.
+        let mut near = Vec::new();
+        for &id in &drag.scrollers {
+            let Ok(key) = self.key(id) else {
+                continue;
+            };
+            let n = &self.nodes[key as usize];
+            if !valid(&n.frame) || n.list.as_ref().is_some_and(|l| l.inverted) {
+                continue;
+            }
+            let Some((shown, scale)) = self.shown(key) else {
+                continue;
+            };
+            if !(inside(at.x, shown.origin.x, shown.size.width)
+                && inside(at.y, shown.origin.y, shown.size.height)
+                && self.root_view_of(key) == root)
+            {
+                continue;
+            }
+            let step = self.edge_step(key, in_own_points(at, &shown, scale));
+            if step == 0.0 {
+                continue;
+            }
+            if near.capacity() == 0 {
+                near = drag.near.take();
+            }
+            near.push((key, id, step, self.tree_depth(key)));
+        }
+        if near.is_empty() {
+            return None;
+        }
+        // The deepest first.
         // Sorting by tree depth gives a total order where every descendant
         // strictly precedes its ancestors (unlike comparing `is_ancestor`,
         // which is only a partial order when unrelated containers overlap).
-        let mut under: Vec<(Key, NodeId, Point<Points>, u32)> = drag
-            .scrollers
-            .iter()
-            .filter_map(|&id| {
-                let key = self.key(id).ok()?;
-                let n = &self.nodes[key as usize];
-                if !valid(&n.frame) || n.list.as_ref().is_some_and(|l| l.inverted) {
-                    return None;
-                }
-                let (shown, scale) = self.shown(key)?;
-                (inside(at.x, shown.origin.x, shown.size.width)
-                    && inside(at.y, shown.origin.y, shown.size.height)
-                    && self.root_view_of(key) == root)
-                    .then(|| {
-                        let at = in_own_points(at, &shown, scale);
-                        (key, id, at, self.tree_depth(key))
-                    })
-            })
-            .collect();
-        under.sort_unstable_by_key(|&(_, id, _, depth)| (std::cmp::Reverse(depth), id));
-        for (key, id, on, _) in under {
+        near.sort_unstable_by_key(|&(_, id, _, depth)| (std::cmp::Reverse(depth), id));
+        let found = near.iter().find_map(|&(key, id, step, _)| {
             let n = &self.nodes[key as usize];
-            let Some(scroll) = n.scroll.as_deref() else {
-                continue;
-            };
-            let viewport = n.frame.size;
+            let scroll = n.scroll.as_deref()?;
             // Where it is headed: the last `ScrollTo` not applied yet.
             let offset = match &n.list {
                 Some(list) => {
@@ -750,32 +762,78 @@ impl<M: TextEngine> Core<M> {
                 }
                 None => scroll.target.map_or(scroll.offset, |(_, to)| to),
             };
-            let end = super::scroll_end_offset(n).unwrap_or((0.0, 0.0));
-            let (along, length, now, most) = if scroll.horizontal {
-                (on.x, viewport.width, offset.0, end.0)
-            } else {
-                (on.y, viewport.height, offset.1, end.1)
+            // The room before the content, which offsets before 0 show. The
+            // browser host keeps none.
+            let lead = match self.components.environment.os {
+                Os::Web => Default::default(),
+                _ => scroll.behavior.content_inset,
             };
-            let step = edge_speed(along, length, AUTOSCROLL_INNER_ZONE).0;
-            let to = (now + step).clamp(0.0, most.max(0.0));
-            if step == 0.0 || (to - now).abs() < 0.5 || !self.shows_at(key, at) {
-                continue;
+            let (now, least) = if scroll.horizontal {
+                (offset.0, -lead.left.0)
+            } else {
+                (offset.1, -lead.top.0)
+            };
+            // At its start already: its end need not be looked up.
+            if step < 0.0 && now - least < 0.5 {
+                return None;
+            }
+            let end = super::scroll_end_offset(n).unwrap_or((0.0, 0.0));
+            let most = if scroll.horizontal { end.0 } else { end.1 };
+            let to = (now + step).clamp(least, most.max(least));
+            // Only the way of the edge: a view past the range the core knows
+            // (under a navigation bar on iOS) is not taken back into it.
+            let moves = (to - now) * step.signum() >= 0.5;
+            if !moves || !self.shows_at(key, at) {
+                return None;
             }
             let (x, y) = if scroll.horizontal {
                 (to, offset.1)
             } else {
                 (offset.0, to)
             };
-            return Some((
+            Some((
                 id,
                 Command::ScrollTo {
                     x: Points(x),
                     y: Points(y),
                     animated: false,
                 },
-            ));
+            ))
+        });
+        near.clear();
+        drag.near.set(near);
+        found
+    }
+
+    /// How far a drag held `at` a point of the scroll view or list `key`, in
+    /// its own points, moves its offset in a tick: 0 away from its edges.
+    #[inline(never)]
+    fn edge_step(&self, key: Key, at: Point<Points>) -> f32 {
+        use crate::scroll::{AUTOSCROLL_INNER_ZONE, edge_speed};
+        let n = &self.nodes[key as usize];
+        let Some(scroll) = n.scroll.as_deref() else {
+            return 0.0;
+        };
+        let (along, length) = if scroll.horizontal {
+            (at.x, n.frame.size.width)
+        } else {
+            (at.y, n.frame.size.height)
+        };
+        let step = edge_speed(along, length, AUTOSCROLL_INNER_ZONE).0;
+        match n.list.as_deref() {
+            // It is scrolled by the view around it.
+            Some(list) if list.parent => 0.0,
+            // A mirrored list's offset counts from its right. A terminal
+            // draws it from the left.
+            Some(list)
+                if list.horizontal
+                    && list.mirrored
+                    && self.components.environment.idiom != crate::platform::Idiom::Terminal =>
+            {
+                -step
+            }
+            _ => step,
         }
-        None
     }
 
     /// Number of ancestors of `key` along its `parent` chain (0 at a root).

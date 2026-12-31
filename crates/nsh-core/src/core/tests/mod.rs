@@ -4116,6 +4116,8 @@ mod component_host;
 
 mod host_children;
 
+mod children_order;
+
 mod each_placeholder;
 
 mod canvas_draw;
@@ -4125,6 +4127,8 @@ mod drag;
 mod drag_escape;
 
 mod ui_scale;
+
+mod window_scheme;
 
 // Structural variants share positions without changing immediate restyling.
 mod positional_regressions;

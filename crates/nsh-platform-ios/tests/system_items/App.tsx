@@ -11,6 +11,7 @@ function App() {
   const presses = signal(0);
   const last = signal("none");
   const sheet = signal(false);
+  const dialog = signal(false);
   const on = signal<string[]>([]);
   const filter = (id: string) => ({
     id,
@@ -127,6 +128,14 @@ function App() {
                   </NavPage>
                 )}
               </NavStack>
+            </Dialog>
+            <View role="button" testID="open-dialog" onPress={() => dialog.set(true)} style={{ padding: 12 }}>
+              <Text>Open dialog</Text>
+            </View>
+            <Dialog open={dialog()} onOpenChange={({ open }) => dialog.set(open)}>
+              <View style={{ padding: 24, backgroundColor: "#ffffff" }}>
+                <Text>In the dialog</Text>
+              </View>
             </Dialog>
           </View>
         </NavPage>

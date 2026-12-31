@@ -631,7 +631,7 @@ pub(crate) fn request_quit(surface: &Surface) -> bool {
 
 /// Closes `app`'s windows (closing the main one stops its engine), then
 /// ends its run.
-fn quit_application(app: &gtk::Application) {
+pub(crate) fn quit_application(app: &gtk::Application) {
     // Closed without asking the app (`closeOnPress`).
     crate::window::set_quitting();
     for window in app.windows() {
@@ -641,6 +641,21 @@ fn quit_application(app: &gtk::Application) {
 }
 
 /// Runs `source` in a window until it is closed.
+///
+/// Returns GTK's `glib::ExitCode`. To return [`std::process::ExitCode`]
+/// uniformly across Linux, macOS, and Windows (where `run_app` returns
+/// [`std::process::ExitCode`]) without `#[cfg]` branches or redundant
+/// `.into()` conversions, call [`std::process::Termination::report`]:
+///
+/// ```no_run
+/// use nsh_platform_linux as platform;
+///
+/// fn main() -> std::process::ExitCode {
+///     let source = platform::AppSource::Bundle(platform::Bundle::source(String::new()));
+///     let options = platform::AppOptions::default();
+///     std::process::Termination::report(platform::run_app(source, options))
+/// }
+/// ```
 pub fn run_app(source: AppSource, mut options: AppOptions) -> glib::ExitCode {
     let dev_host = source.is_dev_server();
     options.notifications = true;
@@ -1312,6 +1327,66 @@ mount(() => {
             assert!(standalone.login_item(&AppOptions::default()).is_none());
             STANDALONE.with(|s| s.borrow_mut().take());
         });
+    }
+
+    /// Runs an application whose window holds a view and never shows, as
+    /// the main window of an app that opens its own, and has the test agent
+    /// quit it: whether the run ended by itself.
+    #[cfg(feature = "dev")]
+    fn ends_on_the_agents_quit(standalone: bool) -> Option<bool> {
+        use std::{cell::Cell, time::Duration};
+
+        use nsh_testing::agent::Native as _;
+
+        crate::gtk_test::run(move || {
+            let app = gtk::Application::builder()
+                .application_id("com.example.quittest")
+                .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
+                .build();
+            STANDALONE.with(|s| *s.borrow_mut() = Some(app.downgrade()));
+            let view = AppView::new(AppOptions::default());
+            view.surface.standalone.set(standalone);
+            let key = view.surface.key();
+            let gave_up = Rc::new(Cell::new(false));
+            app.connect_activate({
+                let gave_up = gave_up.clone();
+                move |app| {
+                    let window = gtk::ApplicationWindow::new(app);
+                    window.set_child(Some(&view.widget()));
+                    unsafe_keep(&window, view.clone());
+                    std::thread::spawn(move || crate::agent::LinuxNative::new(key).quit());
+                    // From here: GTK may take seconds to start.
+                    let (app, gave_up) = (app.downgrade(), gave_up.clone());
+                    glib::timeout_add_local_once(Duration::from_secs(1), move || {
+                        if let Some(app) = app.upgrade() {
+                            gave_up.set(true);
+                            app.quit();
+                        }
+                    });
+                }
+            });
+            app.run_with_args::<&str>(&[]);
+            let ended = !gave_up.get();
+            for window in app.windows() {
+                window.destroy();
+            }
+            STANDALONE.with(|s| s.borrow_mut().take());
+            crate::window::reset_quitting();
+            ended
+        })
+    }
+
+    #[cfg(feature = "dev")]
+    #[test]
+    fn a_tests_quit_ends_an_app_whose_main_window_never_showed() {
+        assert_ne!(ends_on_the_agents_quit(true), Some(false));
+    }
+
+    /// Also while the standalone app runs on this thread.
+    #[cfg(feature = "dev")]
+    #[test]
+    fn a_tests_quit_of_an_embedded_view_leaves_the_app_running() {
+        assert_ne!(ends_on_the_agents_quit(false), Some(true));
     }
 
     #[test]

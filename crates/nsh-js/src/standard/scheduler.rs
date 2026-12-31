@@ -26,35 +26,58 @@ impl Wake for EngineWake {
     }
 }
 
-pub(crate) struct Scheduler {
-    wake: Arc<EngineWake>,
+nsh_core::__if_websocket!({
     /// The tokio runtime JS's own futures do I/O on (the global
     /// `WebSocket`'s), made when the first such API is: a VM that uses none
     /// starts no I/O thread. (The runtime's Rust modules run on the core's
     /// executor and the engine's tokio runtime instead.)
-    #[cfg(all(not(target_arch = "wasm32"), feature = "websocket"))]
-    io: std::cell::OnceCell<tokio::runtime::Runtime>,
+    #[derive(Default)]
+    struct Io(std::cell::OnceCell<tokio::runtime::Runtime>);
+    impl Io {
+        fn enter(&self) -> Option<tokio::runtime::EnterGuard<'_>> {
+            self.0.get().map(tokio::runtime::Runtime::enter)
+        }
+    }
+    impl Drop for Io {
+        fn drop(&mut self) {
+            if let Some(io) = self.0.take() {
+                io.shutdown_background();
+            }
+        }
+    }
+    impl Scheduler {
+        /// Starts the I/O runtime (once); JS entered after this runs inside it.
+        pub(crate) fn start_io(&self) -> std::io::Result<()> {
+            if self.io.0.get().is_none() {
+                let io = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(1)
+                    .thread_name("nsh-js-io")
+                    .enable_all()
+                    .build()?;
+                let _ = self.io.0.set(io);
+            }
+            Ok(())
+        }
+    }
+} else {
+    /// No API of JS's own does I/O in this build.
+    #[derive(Default)]
+    struct Io;
+    impl Io {
+        fn enter(&self) {}
+    }
+});
+
+pub(crate) struct Scheduler {
+    wake: Arc<EngineWake>,
+    io: Io,
 }
 impl Scheduler {
     pub(crate) fn new() -> Rc<Self> {
         Rc::new(Self {
             wake: Arc::new(EngineWake::default()),
-            #[cfg(all(not(target_arch = "wasm32"), feature = "websocket"))]
-            io: std::cell::OnceCell::new(),
+            io: Default::default(),
         })
-    }
-    /// Starts the I/O runtime (once); JS entered after this runs inside it.
-    #[cfg(all(not(target_arch = "wasm32"), feature = "websocket"))]
-    pub(crate) fn start_io(&self) -> std::io::Result<()> {
-        if self.io.get().is_none() {
-            let io = tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(1)
-                .thread_name("nsh-js-io")
-                .enable_all()
-                .build()?;
-            let _ = self.io.set(io);
-        }
-        Ok(())
     }
     pub(crate) fn set_wake(&self, callback: WakeCallback) {
         *self.wake.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(callback);
@@ -63,8 +86,8 @@ impl Scheduler {
         *self.wake.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
     pub(crate) fn enter<R>(&self, f: impl FnOnce() -> R) -> R {
-        #[cfg(all(not(target_arch = "wasm32"), feature = "websocket"))]
-        let _guard = self.io.get().map(tokio::runtime::Runtime::enter);
+        #[allow(clippy::let_unit_value)] // no runtime in a build without one
+        let _guard = self.io.enter();
         f()
     }
     /// Runtime configuration and context closures never await user code. A pending
@@ -91,10 +114,6 @@ impl Scheduler {
 impl Drop for Scheduler {
     fn drop(&mut self) {
         self.disable();
-        #[cfg(all(not(target_arch = "wasm32"), feature = "websocket"))]
-        if let Some(io) = self.io.take() {
-            io.shutdown_background();
-        }
     }
 }
 

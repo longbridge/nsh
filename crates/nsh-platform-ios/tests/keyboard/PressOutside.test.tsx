@@ -57,6 +57,12 @@ test("a tap on a focusable view gives it the focus", async () => {
   expect(app.shows(up ? "text:focus:none" : "text:focus:stop")).toBe(true);
 });
 
+test("a tap on a view that takes text moves the focus there", async () => {
+  const { app } = await editing();
+  await tap(app, "id:pad");
+  await app.waitFor("text:focus:pad");
+});
+
 test("a drag keeps the editing", async () => {
   const { app } = await editing();
   await app.drag("id:never-blank", { x: 0, y: -60 });
