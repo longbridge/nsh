@@ -2226,9 +2226,11 @@ mod tests {
             std::fs::create_dir_all(file.parent().unwrap()).unwrap();
             std::fs::write(file, "").unwrap();
         }
-        let mut declared = Capabilities::default();
-        declared.process = ProcessGrants {
-            execute: vec!["node".into(), "asset:/a.mjs".into(), "asset:/b.mjs".into()],
+        let declared = Capabilities {
+            process: ProcessGrants {
+                execute: vec!["node".into(), "asset:/a.mjs".into(), "asset:/b.mjs".into()],
+                ..Default::default()
+            },
             ..Default::default()
         };
         let sys = System {

@@ -3960,6 +3960,7 @@ mod tests {
         let assets = launch();
         let old = dir.join(PACKAGES).join(ID).join("old");
         for (change, found) in [(false, false), (true, true), (false, false)] {
+            std::fs::create_dir_all(old.join("assets")).unwrap();
             put(&old, "assets/a.txt", b"old");
             put(&old, crate::COMPLETE, b"");
             if change {
@@ -3981,6 +3982,7 @@ mod tests {
         let package = trust.verify(&bytes, crate::BYTECODE_VERSION).unwrap();
         let unpacked = dir.join(ID).join(&package.sha256);
         // Written by another process.
+        std::fs::create_dir_all(unpacked.join("assets")).unwrap();
         put(&unpacked, "assets/b.txt", b"b");
         assert!(crate::verify_package(&trust, &bytes, &dir, &any_host()).is_err());
         assert!(unpacked.join("assets/b.txt").exists());
