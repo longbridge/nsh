@@ -193,6 +193,8 @@ final class EmbedController: UIViewController, NshScrollWatcher {
     override var preferredStatusBarUpdateAnimation: UIStatusBarAnimation {
         NshAppView.preferredStatusBarUpdateAnimation
     }
+    // A page or dialog with `systemBarsHidden` hides the home indicator too.
+    override var prefersHomeIndicatorAutoHidden: Bool { NshAppView.prefersHomeIndicatorAutoHidden }
 
     // Let the page shown decide the orientations (`supportedOrientations`).
     override var supportedInterfaceOrientations: UIInterfaceOrientationMask {

@@ -190,6 +190,33 @@ button.nsh-dialog-button.destructive:hover { background-color: #dc2626; }
 .nsh-dialog-card.sheet button.nsh-dialog-button.destructive { color: #ef4444; }
 .nsh-dark .nsh-dialog-card.sheet button.nsh-dialog-button.destructive { color: #f87171; }
 .nsh-dialog-card.sheet button.nsh-dialog-button.cancel { font-weight: 600; }
+.nsh-dialog-card entry.nsh-dialog-input {
+  min-height: 32px; margin-top: 6px; padding: 4px 10px;
+  border-radius: 8px; border: 1px solid #d4d4d4;
+  background-image: none; background-color: #ffffff; color: #0a0a0a;
+  box-shadow: none; outline: none; font-size: 14px;
+}
+.nsh-dialog-card entry.nsh-dialog-input:focus-within {
+  border-color: #171717;
+  box-shadow: 0 0 0 2px alpha(#171717, 0.15);
+}
+.nsh-dialog-card entry.nsh-dialog-input placeholder { color: #737373; opacity: 1; }
+.nsh-dialog-card entry.nsh-dialog-input > text > selection,
+.nsh-dialog-card entry.nsh-dialog-input > text > selection:backdrop {
+  background-color: alpha(#007aff, 0.3); color: #0a0a0a;
+}
+.nsh-dark .nsh-dialog-card entry.nsh-dialog-input > text > selection,
+.nsh-dark .nsh-dialog-card entry.nsh-dialog-input > text > selection:backdrop { color: #fafafa; }
+.nsh-dark .nsh-dialog-card entry.nsh-dialog-input {
+  border-color: #404040; background-color: #0a0a0a; color: #fafafa;
+}
+.nsh-dark .nsh-dialog-card entry.nsh-dialog-input:focus-within {
+  border-color: #fafafa;
+  box-shadow: 0 0 0 2px alpha(#fafafa, 0.2);
+}
+.nsh-dark .nsh-dialog-card entry.nsh-dialog-input placeholder { color: #a3a3a3; }
+button.nsh-dialog-button:disabled { opacity: 0.45; }
+.nsh-dark button.nsh-dialog-button:disabled { opacity: 0.45; }
 ";
 
 /// Supplemental rules applied only while the display has no compositor (such as
@@ -235,11 +262,33 @@ struct Appearance {
 
 /// A dialog over a surface.
 struct Overlay {
+    surface: Weak<Surface>,
     /// The root view that hosts it: the surface's, or that of the app's
     /// window of its own the user was in.
     root: NshView,
     widget: gtk::Widget,
     kind: OverlayKind,
+    closing: bool,
+    fade: Option<Rc<Fade>>,
+}
+
+struct Fade {
+    widget: glib::WeakRef<gtk::Widget>,
+    tick: Cell<Option<gtk::TickCallbackId>>,
+    unmap: Cell<Option<glib::SignalHandlerId>>,
+}
+
+impl Fade {
+    fn cancel(&self) {
+        if let Some(id) = self.tick.take() {
+            id.remove();
+        }
+        if let Some(handler) = self.unmap.take()
+            && let Some(widget) = self.widget.upgrade()
+        {
+            widget.disconnect(handler);
+        }
+    }
 }
 
 enum OverlayKind {
@@ -1284,24 +1333,42 @@ fn set_menu_tokens(tokens: &nsh_core::element::Tokens) {
     });
 }
 
-/// The batch is applied: overlays stay over views mounted on the root.
+/// The batch is applied: overlays stay over views mounted on every root.
 pub(crate) fn end_batch(surface: &Surface) {
-    let root = &surface.root;
-    SYSTEM.with(|s| {
-        let s = s.borrow();
-        if s.overlays.is_empty() {
-            return;
+    if SYSTEM.with(|s| s.borrow().overlays.is_empty()) {
+        return;
+    }
+    raise_overlays(surface);
+}
+
+/// Puts the overlays of `surface` back on top of their roots, oldest first,
+/// when a view came over one of them.
+#[inline(never)]
+fn raise_overlays(surface: &Surface) {
+    let raise: Vec<(NshView, gtk::Widget)> = SYSTEM.with(|s| {
+        let overlays = &s.borrow().overlays;
+        let ours = |o: &Overlay| std::ptr::eq(o.surface.as_ptr(), surface);
+        // Each is followed by the next one of its root, the newest by nothing.
+        let in_order = overlays.iter().enumerate().all(|(i, overlay)| {
+            !ours(overlay) || {
+                let above = overlays[i + 1..].iter().find(|o| o.root == overlay.root);
+                let above = above.map_or(std::ptr::null_mut(), |o| o.widget.as_ptr());
+                // SAFETY: the overlay is alive; the pointer is only compared.
+                unsafe { gtk::ffi::gtk_widget_get_next_sibling(overlay.widget.as_ptr()) == above }
+            }
+        });
+        if in_order {
+            return Vec::new();
         }
-        let Some(last) = root.last_child() else {
-            return;
-        };
-        if s.overlays.iter().any(|o| o.widget == last) {
-            return;
-        }
-        for overlay in s.overlays.iter().filter(|o| &o.root == root) {
-            overlay.widget.insert_before(root, gtk::Widget::NONE);
-        }
+        overlays
+            .iter()
+            .filter(|o| ours(o) && o.widget.parent().as_ref() == Some(o.root.upcast_ref()))
+            .map(|o| (o.root.clone(), o.widget.clone()))
+            .collect()
     });
+    for (root, widget) in raise {
+        widget.insert_before(&root, gtk::Widget::NONE);
+    }
 }
 
 /// The surface is `width` × `height`: overlays follow.
@@ -1321,6 +1388,11 @@ pub(crate) fn root_resized(root: &NshView, width: f32, height: f32) {
 
 /// The app stopped: its dialogs go too.
 pub(crate) fn clear(surface: &Surface) {
+    DIALOGS.with(|dialogs| {
+        dialogs
+            .borrow_mut()
+            .retain(|d| !std::ptr::eq(d.surface.as_ptr(), surface as *const Surface));
+    });
     // Those in its windows of its own too (still open: they close after).
     let mut roots = vec![surface.root.clone()];
     roots.extend(crate::window::roots(surface).into_iter().map(|(_, r)| r));
@@ -1333,6 +1405,9 @@ pub(crate) fn clear(surface: &Surface) {
         removed
     });
     for overlay in removed {
+        if let Some(fade) = overlay.fade {
+            fade.cancel();
+        }
         overlay.root.remove_native(&overlay.widget);
     }
 }
@@ -1361,96 +1436,219 @@ fn place(overlay: &Overlay, width: f32, height: f32) {
 }
 
 /// Hosts `widget` over the views of root view `root` (a window's) and
-/// fades it in (at once with `reduce_motion`).
-fn add_overlay(root: &NshView, widget: gtk::Widget, kind: OverlayKind, reduce_motion: bool) {
+/// fades it in (at once when `reduce_motion` is on).
+fn add_overlay(surface: &Rc<Surface>, root: &NshView, widget: gtk::Widget, kind: OverlayKind) {
     widget.add_css_class("nsh-overlay");
+    let size = root.state().frame.size;
     let overlay = Overlay {
+        surface: Rc::downgrade(surface),
         root: root.clone(),
         widget: widget.clone(),
         kind,
+        closing: false,
+        fade: None,
     };
-    let size = root.state().frame.size;
     place(&overlay, size.width.0, size.height.0);
-    SYSTEM.with(|s| s.borrow_mut().overlays.push(overlay));
     widget.set_opacity(0.0);
-    fade(
+    let fade_in = fade(
         &widget,
         1.0,
-        if reduce_motion { 0.0 } else { FADE_IN },
+        if surface.environment.get().reduce_motion {
+            0.0
+        } else {
+            FADE_IN
+        },
         || {},
     );
+    let mut overlay = overlay;
+    overlay.fade = fade_in;
+    SYSTEM.with(|s| s.borrow_mut().overlays.push(overlay));
 }
 
-/// Fades `widget` out and removes it.
+/// Fades `widget` out and removes it (at once when `reduce_motion` is on).
 fn remove_overlay(widget: &gtk::Widget) {
-    let found = SYSTEM.with(|s| {
+    enum Plan {
+        None,
+        Immediate(Overlay),
+        Fade {
+            root: NshView,
+            prev_fade: Option<Rc<Fade>>,
+        },
+    }
+
+    let plan = SYSTEM.with(|s| {
         let mut s = s.borrow_mut();
-        let i = s.overlays.iter().position(|o| &o.widget == widget)?;
-        Some(s.overlays.remove(i))
+        let Some(i) = s.overlays.iter().position(|o| &o.widget == widget) else {
+            return Plan::None;
+        };
+        if s.overlays[i].closing {
+            return Plan::None;
+        }
+        let reduce = s.overlays[i]
+            .surface
+            .upgrade()
+            .is_none_or(|surface| surface.environment.get().reduce_motion);
+        if reduce {
+            Plan::Immediate(s.overlays.remove(i))
+        } else {
+            s.overlays[i].closing = true;
+            let prev_fade = s.overlays[i].fade.take();
+            let root = s.overlays[i].root.clone();
+            Plan::Fade { root, prev_fade }
+        }
     });
-    let Some(overlay) = found else { return };
-    // No more input while it fades.
-    widget.set_can_target(false);
-    let root = overlay.root;
-    let w = widget.clone();
-    fade(widget, 0.0, FADE_OUT, move || root.remove_native(&w));
+
+    match plan {
+        Plan::None => {}
+        Plan::Immediate(overlay) => {
+            if let Some(fade) = overlay.fade {
+                fade.cancel();
+            }
+            widget.set_can_target(false);
+            widget.set_sensitive(false);
+            widget.set_focusable(false);
+            widget.set_opacity(0.0);
+            overlay.root.remove_native(widget);
+        }
+        Plan::Fade { root, prev_fade } => {
+            if let Some(fade) = prev_fade {
+                fade.cancel();
+            }
+            // No more input while it fades. Still sensitive: its buttons must
+            // not change to their disabled look on the way out.
+            widget.set_can_target(false);
+            widget.set_can_focus(false);
+            let w = widget.clone();
+            let fade_out = fade(widget, 0.0, FADE_OUT, move || {
+                let removed = SYSTEM.with(|s| {
+                    let mut s = s.borrow_mut();
+                    let i = s.overlays.iter().position(|o| o.widget == w)?;
+                    Some(s.overlays.remove(i))
+                });
+                if let Some(overlay) = removed {
+                    overlay.root.remove_native(&overlay.widget);
+                } else {
+                    root.remove_native(&w);
+                }
+            });
+            if let Some(fade_out) = fade_out {
+                SYSTEM.with(|s| {
+                    let mut s = s.borrow_mut();
+                    if let Some(overlay) = s.overlays.iter_mut().find(|o| &o.widget == widget) {
+                        overlay.fade = Some(fade_out);
+                    } else {
+                        fade_out.cancel();
+                    }
+                });
+            }
+        }
+    }
 }
 
 /// Animates `widget`'s opacity to `to` over `ms` on its frame clock, then
 /// calls `done`.
-fn fade(widget: &gtk::Widget, to: f64, ms: f64, done: impl FnOnce() + 'static) {
+fn fade(widget: &gtk::Widget, to: f64, ms: f64, done: impl FnOnce() + 'static) -> Option<Rc<Fade>> {
     if ms <= 0.0 || !widget.is_mapped() {
         widget.set_opacity(to);
-        return done();
+        done();
+        return None;
     }
     let from = widget.opacity();
     let start = Cell::new(None::<i64>);
-    let done = Cell::new(Some(done));
-    widget.add_tick_callback(move |widget, clock| {
-        let now = clock.frame_time();
-        let t0 = start.get().unwrap_or(now);
-        start.set(Some(t0));
-        let t = ((now - t0) as f64 / 1000.0 / ms).min(1.0);
-        // Ease out.
-        let eased = 1.0 - (1.0 - t) * (1.0 - t);
-        widget.set_opacity(from + (to - from) * eased);
-        if t < 1.0 {
-            return glib::ControlFlow::Continue;
-        }
-        if let Some(done) = done.take() {
-            done();
-        }
-        glib::ControlFlow::Break
+    let done = Rc::new(Cell::new(Some(done)));
+    let handle = Rc::new(Fade {
+        widget: widget.downgrade(),
+        tick: Cell::new(None),
+        unmap: Cell::new(None),
     });
+    let id = widget.add_tick_callback({
+        let handle = handle.clone();
+        let done = done.clone();
+        move |widget, clock| {
+            if widget.parent().is_none() {
+                handle.tick.set(None);
+                if let Some(handler) = handle.unmap.take() {
+                    widget.disconnect(handler);
+                }
+                if let Some(done) = done.take() {
+                    done();
+                }
+                return glib::ControlFlow::Break;
+            }
+            let now = clock.frame_time();
+            let t0 = start.get().unwrap_or(now);
+            start.set(Some(t0));
+            let t = ((now - t0) as f64 / 1000.0 / ms).min(1.0);
+            // Ease out.
+            let eased = 1.0 - (1.0 - t) * (1.0 - t);
+            widget.set_opacity(from + (to - from) * eased);
+            if t < 1.0 {
+                return glib::ControlFlow::Continue;
+            }
+            handle.tick.set(None);
+            if let Some(handler) = handle.unmap.take() {
+                widget.disconnect(handler);
+            }
+            if let Some(done) = done.take() {
+                done();
+            }
+            glib::ControlFlow::Break
+        }
+    });
+    handle.tick.set(Some(id));
+    let handler = widget.connect_unmap({
+        let handle = handle.clone();
+        move |widget| {
+            handle.cancel();
+            if widget.parent().is_some() {
+                widget.set_opacity(to);
+            }
+            if let Some(done) = done.take() {
+                // Defer past `gtk_widget_unparent`, which emits `unmap`
+                // before clearing `parent`.
+                glib::idle_add_local_once(done);
+            }
+        }
+    });
+    handle.unmap.set(Some(handler));
+    Some(handle)
 }
 
 /// Reports one dialog's answer, once, and closes it.
 struct DialogAnswer {
     id: u32,
     surface: Weak<Surface>,
-    backdrop: gtk::Widget,
+    backdrop: glib::WeakRef<gtk::Widget>,
     answered: Cell<bool>,
     /// What had the keyboard focus before the dialog took it.
     previous_focus: glib::WeakRef<gtk::Widget>,
+    /// Text field for alert input (`DialogInput`), absent on action sheets or
+    /// alerts without `input`.
+    entry: Option<glib::WeakRef<gtk::Entry>>,
 }
 
 impl DialogAnswer {
+    fn payload(&self, index: i32) -> EventPayload {
+        let mut fields = vec![
+            ("id", PayloadValue::Number(self.id as f64)),
+            ("index", PayloadValue::Number(index as f64)),
+        ];
+        if let Some(entry) = self.entry.as_ref().and_then(glib::WeakRef::upgrade) {
+            fields.push(("value", PayloadValue::Str(entry.text().into())));
+        }
+        EventPayload::Map(fields)
+    }
+
     fn answer(&self, index: i32) {
         if self.answered.replace(true) {
             return;
         }
+        let payload = self.payload(index);
         self.take_down();
         let Some(surface) = self.surface.upgrade() else {
             return;
         };
-        surface.event(
-            ROOT_ID,
-            EventKind::Dialog,
-            EventPayload::Map(vec![
-                ("id", PayloadValue::Number(self.id as f64)),
-                ("index", PayloadValue::Number(index as f64)),
-            ]),
-        );
+        surface.event(ROOT_ID, EventKind::Dialog, payload);
     }
 
     /// Takes the dialog off the window.
@@ -1460,10 +1658,12 @@ impl DialogAnswer {
                 dialogs.retain(|d| !std::ptr::eq(&**d, self));
             }
         });
-        // The focus goes back where it was (as desktop dialogs do), not to
-        // whatever GTK picks once the focused button goes.
-        crate::key_focus::give_back(&self.backdrop, self.previous_focus.upgrade());
-        remove_overlay(&self.backdrop);
+        if let Some(backdrop) = self.backdrop.upgrade() {
+            // The focus goes back where it was (as desktop dialogs do), not to
+            // whatever GTK picks once the focused button goes.
+            crate::key_focus::give_back(&backdrop, self.previous_focus.upgrade());
+            remove_overlay(&backdrop);
+        }
     }
 }
 
@@ -1471,9 +1671,13 @@ impl DialogAnswer {
 /// back as it closes.
 pub(crate) fn in_dialog(widget: &gtk::Widget) -> bool {
     DIALOGS.with(|dialogs| {
-        dialogs
-            .try_borrow()
-            .is_ok_and(|dialogs| dialogs.iter().any(|d| widget.is_ancestor(&d.backdrop)))
+        dialogs.try_borrow().is_ok_and(|dialogs| {
+            dialogs.iter().any(|d| {
+                d.backdrop
+                    .upgrade()
+                    .is_some_and(|backdrop| widget.is_ancestor(&backdrop))
+            })
+        })
     })
 }
 
@@ -1553,7 +1757,8 @@ pub(crate) fn blocks_activation(view: &NshView) -> bool {
     SYSTEM.with(|system| {
         system.try_borrow().map_or(true, |system| {
             system.overlays.iter().any(|overlay| {
-                matches!(overlay.kind, OverlayKind::Dialog { .. })
+                !overlay.closing
+                    && matches!(overlay.kind, OverlayKind::Dialog { .. })
                     && (view == &overlay.root || view.is_ancestor(&overlay.root))
             })
         })
@@ -1577,12 +1782,41 @@ fn show_dialog(surface: &Rc<Surface>, dialog: &AlertDialogRequest) {
     // Shown in the window the user is in.
     let host = crate::window::key_root(surface);
     previous_focus.set(host.root().and_then(|r| r.focus()).as_ref());
+    let input = dialog.input.as_ref().filter(|_| !dialog.sheet);
+    let entry = input.map(|input| {
+        let initial = nsh_core::text_edit::pasted(&input.text, false);
+        let initial = crate::text::sanitize_nul(&initial);
+        let entry = gtk::Entry::builder()
+            .css_classes(["nsh-dialog-input"])
+            .build();
+        entry.set_activates_default(false);
+        entry.set_text(initial.as_ref());
+        let placeholder = input.placeholder.as_deref().map(crate::text::sanitize_nul);
+        if let Some(placeholder) = &placeholder {
+            entry.set_placeholder_text(Some(placeholder.as_ref()));
+        }
+        let accessible_label = placeholder
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(std::borrow::Cow::Borrowed)
+            .or_else(|| {
+                dialog
+                    .title
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(crate::text::sanitize_nul)
+            })
+            .unwrap_or(std::borrow::Cow::Borrowed("Dialog input"));
+        entry.update_property(&[gtk::accessible::Property::Label(accessible_label.as_ref())]);
+        entry
+    });
     let answer = Rc::new(DialogAnswer {
         id: dialog.id,
         surface: Rc::downgrade(surface),
-        backdrop: backdrop.clone().upcast(),
+        backdrop: backdrop.upcast_ref::<gtk::Widget>().downgrade(),
         answered: Cell::new(false),
         previous_focus,
+        entry: entry.as_ref().map(ObjectExt::downgrade),
     });
     DIALOGS.with(|dialogs| dialogs.borrow_mut().push(answer.clone()));
     // `AlertDialog` always brings the app's actions (it rejects none): no
@@ -1660,6 +1894,9 @@ fn show_dialog(surface: &Rc<Surface>, dialog: &AlertDialogRequest) {
         if let Some(message) = &dialog.message {
             card.append(&dialog_label(message, "nsh-dialog-message", false));
         }
+        if let Some(entry) = &entry {
+            card.append(entry);
+        }
         // Up to three buttons in a row at the end, more in a column.
         let row = buttons.len() <= 3;
         let actions = gtk::Box::builder()
@@ -1677,17 +1914,53 @@ fn show_dialog(surface: &Rc<Surface>, dialog: &AlertDialogRequest) {
             .margin_top(14)
             .build();
         // The last regular button is the default action (Enter).
-        let default = (0..buttons.len())
-            .rev()
-            .find(|i| buttons[*i].style == DialogButtonStyle::Default);
+        let default = nsh_core::dialog_default_button(buttons);
+        let mut default_button = None;
         let mut focused = None;
         for index in 0..buttons.len() {
             let button = make_button(index);
             if Some(index) == default {
                 button.add_css_class("default");
+                default_button = Some(button.clone());
                 focused = Some(button.clone());
             }
             actions.append(&button);
+        }
+        if let Some(input) = input
+            && let Some(entry) = &entry
+        {
+            let update_sensitivity = {
+                let input = input.clone();
+                let specs = buttons.to_vec();
+                let order = order.clone();
+                move |entry: &gtk::Entry| {
+                    let text = entry.text();
+                    let mut move_to_entry = false;
+                    for (button, spec) in order.borrow().iter().zip(&specs) {
+                        let had_focus = button.has_focus();
+                        let enabled = input.enables(spec, &text);
+                        button.set_sensitive(enabled);
+                        if had_focus && !enabled {
+                            move_to_entry = true;
+                        }
+                    }
+                    if move_to_entry {
+                        entry.grab_focus();
+                    }
+                }
+            };
+            update_sensitivity(entry);
+            entry.connect_changed(update_sensitivity);
+            if let Some(default_idx) = default
+                && let Some(default_btn) = default_button
+            {
+                let answer = answer.clone();
+                entry.connect_activate(move |_| {
+                    if default_btn.is_sensitive() {
+                        answer.answer(default_idx as i32);
+                    }
+                });
+            }
         }
         let focused = focused.or_else(|| actions.first_child().and_downcast());
         card.append(&actions);
@@ -1716,50 +1989,116 @@ fn show_dialog(surface: &Rc<Surface>, dialog: &AlertDialogRequest) {
     let keys = gtk::EventControllerKey::new();
     {
         let answer = answer.clone();
-        keys.connect_key_pressed(move |_, key, _, modifiers| {
-            // The dialog is modal: Tab and the arrows move between its
-            // buttons, wrapping around, never to the views behind it.
-            let step = match key {
+        let entry = entry.clone();
+        let order = order.clone();
+        keys.connect_key_pressed(move |controller, key, _, modifiers| {
+            if key == gdk::Key::Escape {
+                match cancel {
+                    Some(cancel) => answer.answer(cancel as i32),
+                    None if cancelable => answer.answer(-1),
+                    None => {}
+                }
+                return glib::Propagation::Stop;
+            }
+            let focus = controller
+                .widget()
+                .and_then(|w| w.root())
+                .and_then(|r| r.focus());
+            let entry_focused = entry.as_ref().is_some_and(|e| {
+                e.has_focus()
+                    || e.delegate().is_some_and(|d| d.has_focus())
+                    || focus
+                        .as_ref()
+                        .is_some_and(|f| f == e.upcast_ref::<gtk::Widget>() || f.is_ancestor(e))
+            });
+            let tab_step = match key {
                 gdk::Key::Tab | gdk::Key::KP_Tab
                     if modifiers.contains(gdk::ModifierType::SHIFT_MASK) =>
                 {
                     Some(-1)
                 }
-                gdk::Key::Tab | gdk::Key::KP_Tab | gdk::Key::Right | gdk::Key::Down => Some(1),
-                gdk::Key::ISO_Left_Tab | gdk::Key::Left | gdk::Key::Up => Some(-1),
+                gdk::Key::Tab | gdk::Key::KP_Tab => Some(1),
+                gdk::Key::ISO_Left_Tab => Some(-1),
                 _ => None,
             };
-            if let Some(step) = step {
-                let order = order.borrow();
-                let n = order.len() as isize;
-                if n > 0 {
-                    let at = order
+            let arrow_step = match key {
+                gdk::Key::Right | gdk::Key::Down => Some(1),
+                gdk::Key::Left | gdk::Key::Up => Some(-1),
+                _ => None,
+            };
+            // The field moves its caret with Left and Right. It has no use for
+            // Up and Down, which GTK's window would take to move the focus,
+            // to a view behind the dialog too.
+            if entry_focused && arrow_step.is_some() {
+                return match key {
+                    gdk::Key::Up | gdk::Key::Down => glib::Propagation::Stop,
+                    _ => glib::Propagation::Proceed,
+                };
+            }
+            // The dialog is modal: Tab cycles `[entry, sensitive_buttons...]`
+            // and arrows cycle sensitive buttons, wrapping around, never to
+            // views behind it.
+            if let Some(step) = tab_step {
+                let mut targets: Vec<gtk::Widget> = Vec::new();
+                if let Some(e) = &entry {
+                    targets.push(e.clone().upcast());
+                }
+                targets.extend(
+                    order
+                        .borrow()
                         .iter()
-                        .position(|b| b.has_focus())
-                        .map_or(-1, |i| i as isize);
-                    let next = if at < 0 && step < 0 {
-                        n - 1
+                        .filter(|b| b.is_sensitive())
+                        .cloned()
+                        .map(gtk::Button::upcast),
+                );
+                let n = targets.len() as isize;
+                if n > 0 {
+                    let at = if entry_focused && entry.is_some() {
+                        Some(0)
                     } else {
-                        (at + step).rem_euclid(n)
+                        targets
+                            .iter()
+                            .position(|w| w.has_focus() || focus.as_ref() == Some(w))
                     };
-                    order[next as usize].grab_focus();
+                    let next = match at {
+                        Some(i) => (i as isize + step).rem_euclid(n) as usize,
+                        None if step < 0 => (n - 1) as usize,
+                        None => 0,
+                    };
+                    if at != Some(next) {
+                        targets[next].grab_focus();
+                    }
                 }
                 return glib::Propagation::Stop;
             }
-            if key != gdk::Key::Escape {
-                return glib::Propagation::Proceed;
+            if let Some(step) = arrow_step {
+                let buttons: Vec<gtk::Button> = order
+                    .borrow()
+                    .iter()
+                    .filter(|b| b.is_sensitive())
+                    .cloned()
+                    .collect();
+                let n = buttons.len() as isize;
+                if n > 0 {
+                    let at = buttons
+                        .iter()
+                        .position(|b| b.has_focus() || focus.as_ref() == Some(b.upcast_ref()));
+                    let next = match at {
+                        Some(i) => (i as isize + step).rem_euclid(n) as usize,
+                        None if step < 0 => (n - 1) as usize,
+                        None => 0,
+                    };
+                    buttons[next].grab_focus();
+                }
+                return glib::Propagation::Stop;
             }
-            match cancel {
-                Some(cancel) => answer.answer(cancel as i32),
-                None if cancelable => answer.answer(-1),
-                None => {}
-            }
-            glib::Propagation::Stop
+            glib::Propagation::Proceed
         });
     }
     backdrop.add_controller(keys);
 
     add_overlay(
+        surface,
         &host,
         backdrop.upcast(),
         OverlayKind::Dialog {
@@ -1768,9 +2107,20 @@ fn show_dialog(surface: &Rc<Surface>, dialog: &AlertDialogRequest) {
             gutter,
             dismiss: cancelable.then(|| answer.clone()),
         },
-        surface.environment.get().reduce_motion,
     );
-    if let Some(focus) = focus {
+    if let Some(entry) = &entry {
+        if input.is_some_and(|i| i.select_all) {
+            entry.grab_focus();
+            entry.select_region(0, -1);
+        } else {
+            if let Some(text) = entry.delegate().and_downcast::<gtk::Text>() {
+                text.grab_focus_without_selecting();
+            } else {
+                entry.grab_focus();
+            }
+            entry.set_position(-1);
+        }
+    } else if let Some(focus) = focus {
         focus.grab_focus();
     }
 }
@@ -1793,7 +2143,7 @@ pub(crate) fn answer_dialog(surface: &Surface, button: Option<&str>) -> Result<(
                 .rev()
                 .find_map(|o| match &o.kind {
                     OverlayKind::Dialog { dismiss, .. }
-                        if roots.contains(&o.root) && o.widget.can_target() =>
+                        if !o.closing && roots.contains(&o.root) && o.widget.can_target() =>
                     {
                         Some((o.widget.clone(), dismiss.clone()))
                     }
@@ -1811,12 +2161,15 @@ pub(crate) fn answer_dialog(surface: &Surface, button: Option<&str>) -> Result<(
         (button.label().as_deref() == Some(text)).then_some(button)
     });
     let button = found.ok_or_else(|| format!("the dialog has no button {text:?}"))?;
+    if !button.is_sensitive() {
+        return Err(format!("the dialog button {text:?} is disabled"));
+    }
     button.emit_clicked();
     Ok(())
 }
 
 /// `widget` and every widget inside it, depth first.
-#[cfg(feature = "dev")]
+#[cfg(any(feature = "dev", test))]
 fn descendants(widget: &gtk::Widget) -> impl Iterator<Item = gtk::Widget> {
     let mut stack = vec![widget.clone()];
     std::iter::from_fn(move || {
@@ -2556,5 +2909,1086 @@ mod tests {
         );
         // Not a color.
         assert_eq!(accent_color(&1_u32.to_variant()), None);
+    }
+
+    #[test]
+    fn end_batch_keeps_overlays_above_new_views_on_all_roots_in_order() {
+        use nsh_core::{MountItem, ViewKind, desktop::DesktopCommand};
+
+        crate::gtk_test::run(|| {
+            let surface = crate::gtk_test::surface();
+            let create = |id, kind| MountItem::Create { id, kind };
+            let insert = |parent, child| MountItem::Insert {
+                parent,
+                child,
+                before: None,
+            };
+            let open = Command::Desktop(Box::new(DesktopCommand::OpenWindow(Box::default())));
+            {
+                let mut mounter = surface.mounter.borrow_mut();
+                for item in [
+                    create(7, ViewKind::Modal),
+                    insert(ROOT_ID, 7),
+                    MountItem::Command {
+                        id: 7,
+                        command: open,
+                    },
+                ] {
+                    mounter.apply(&surface, &item);
+                }
+                mounter.end_batch(&surface);
+            }
+            let secondary = crate::gtk_test::view(&surface, 7);
+            let secondary_window = secondary
+                .root()
+                .and_downcast::<gtk::Window>()
+                .expect("secondary window");
+
+            let make_overlay = |root: &NshView| {
+                let widget: gtk::Widget = gtk::Box::new(gtk::Orientation::Vertical, 0).upcast();
+                add_overlay(
+                    &surface,
+                    root,
+                    widget.clone(),
+                    OverlayKind::Dialog {
+                        sized: widget.clone(),
+                        max: 340.0,
+                        gutter: 32.0,
+                        dismiss: None,
+                    },
+                );
+                widget
+            };
+            let children = |root: &NshView| -> Vec<gtk::Widget> {
+                let mut out = Vec::new();
+                let mut child = root.first_child();
+                while let Some(c) = child {
+                    child = c.next_sibling();
+                    out.push(c);
+                }
+                out
+            };
+
+            let main_first = make_overlay(&surface.root);
+            let main_second = make_overlay(&surface.root);
+            let sec_first = make_overlay(&secondary);
+            let sec_second = make_overlay(&secondary);
+
+            // Newly mounted views append to each root's children after the overlays.
+            crate::gtk_test::apply(
+                &surface,
+                &[
+                    create(10, ViewKind::View),
+                    insert(ROOT_ID, 10),
+                    create(11, ViewKind::View),
+                    insert(7, 11),
+                ],
+            );
+            surface.mounter.borrow_mut().end_batch(&surface);
+
+            let main_view: gtk::Widget = crate::gtk_test::view(&surface, 10).upcast();
+            let sec_view: gtk::Widget = crate::gtk_test::view(&surface, 11).upcast();
+            assert_eq!(
+                children(&surface.root),
+                vec![main_view, main_first.clone(), main_second.clone()]
+            );
+            assert_eq!(
+                children(&secondary),
+                vec![sec_view.clone(), sec_first.clone(), sec_second.clone()]
+            );
+
+            // A view inserted between two overlays (leaving the newest overlay last)
+            // still raises the buried overlay while keeping their relative order.
+            crate::gtk_test::apply(&surface, &[create(12, ViewKind::View)]);
+            let between_view: gtk::Widget = crate::gtk_test::view(&surface, 12).upcast();
+            between_view.insert_before(&secondary, Some(&sec_second));
+            assert_eq!(secondary.last_child(), Some(sec_second.clone()));
+
+            end_batch(&surface);
+            assert_eq!(
+                children(&secondary),
+                vec![sec_view, between_view, sec_first, sec_second]
+            );
+
+            clear(&surface);
+            secondary_window.destroy();
+        });
+    }
+
+    #[test]
+    fn remove_overlay_respects_live_reduce_motion_on_mapped_window() {
+        crate::gtk_test::run(|| {
+            let surface = crate::gtk_test::surface();
+            let window = crate::gtk_test::show(&surface);
+            assert!(crate::gtk_test::wait_until(|| surface.root.is_mapped()));
+
+            let set_reduce_motion = |on: bool| {
+                let mut env = surface.environment.get();
+                env.reduce_motion = on;
+                surface.environment.set(env);
+            };
+            let add_test_overlay_on = |root: &NshView| {
+                let widget: gtk::Widget = gtk::Box::new(gtk::Orientation::Vertical, 0).upcast();
+                add_overlay(
+                    &surface,
+                    root,
+                    widget.clone(),
+                    OverlayKind::Dialog {
+                        sized: widget.clone(),
+                        max: 340.0,
+                        gutter: 32.0,
+                        dismiss: None,
+                    },
+                );
+                assert!(crate::gtk_test::wait_until(|| widget.is_mapped()));
+                widget
+            };
+            let add_test_overlay = || add_test_overlay_on(&surface.root);
+
+            // 1. reduce_motion: true removes synchronously.
+            set_reduce_motion(true);
+            let immediate = add_test_overlay();
+            remove_overlay(&immediate);
+            assert_eq!(immediate.parent(), None);
+
+            // 2. Dynamic transition false -> true removes synchronously and stops fade-in.
+            set_reduce_motion(false);
+            let dynamic = add_test_overlay();
+            set_reduce_motion(true);
+            remove_overlay(&dynamic);
+            assert_eq!(dynamic.parent(), None);
+            let settle = std::time::Instant::now() + Duration::from_millis(40);
+            assert!(crate::gtk_test::wait_until(
+                || std::time::Instant::now() >= settle
+            ));
+            assert_eq!(dynamic.parent(), None);
+
+            // 3. reduce_motion: false keeps overlay attached while fading out, then detaches.
+            set_reduce_motion(false);
+            let animated = add_test_overlay();
+            remove_overlay(&animated);
+            assert!(animated.parent().is_some());
+            assert!(!animated.can_target());
+            assert!(crate::gtk_test::wait_until(|| animated.parent().is_none()));
+
+            // 4. Unparenting mid-fade stops the tick callback cleanly.
+            let unparented = add_test_overlay();
+            remove_overlay(&unparented);
+            assert!(unparented.parent().is_some());
+            surface.root.remove_native(&unparented);
+            assert_eq!(unparented.parent(), None);
+            let settle = std::time::Instant::now() + Duration::from_millis(160);
+            assert!(crate::gtk_test::wait_until(
+                || std::time::Instant::now() >= settle
+            ));
+            assert_eq!(unparented.parent(), None);
+
+            // 5. Unmapping and closing a secondary `<Window>` mid-fade detaches
+            //    and drops the overlay cleanly without leaking.
+            {
+                let create = |id, kind| nsh_core::MountItem::Create { id, kind };
+                let insert = |parent, child| nsh_core::MountItem::Insert {
+                    parent,
+                    child,
+                    before: None,
+                };
+                let open = Command::Desktop(Box::new(
+                    nsh_core::desktop::DesktopCommand::OpenWindow(Box::default()),
+                ));
+                let mut mounter = surface.mounter.borrow_mut();
+                for item in [
+                    create(7, nsh_core::ViewKind::Modal),
+                    insert(ROOT_ID, 7),
+                    nsh_core::MountItem::Command {
+                        id: 7,
+                        command: open,
+                    },
+                ] {
+                    mounter.apply(&surface, &item);
+                }
+                mounter.end_batch(&surface);
+            }
+            let secondary = crate::gtk_test::view(&surface, 7);
+            let secondary_window = secondary
+                .root()
+                .and_downcast::<gtk::Window>()
+                .expect("secondary window");
+            secondary_window.present();
+            assert!(crate::gtk_test::wait_until(|| secondary.is_mapped()));
+
+            let hidden_mid_fade = add_test_overlay_on(&secondary);
+            remove_overlay(&hidden_mid_fade);
+            assert!(hidden_mid_fade.parent().is_some());
+            secondary_window.set_visible(false);
+            assert!(crate::gtk_test::wait_until(|| hidden_mid_fade
+                .parent()
+                .is_none()));
+
+            secondary_window.present();
+            assert!(crate::gtk_test::wait_until(|| secondary.is_mapped()));
+            let weak_overlay = {
+                let closed_mid_fade = add_test_overlay_on(&secondary);
+                let weak_overlay = closed_mid_fade.downgrade();
+                remove_overlay(&closed_mid_fade);
+                assert!(closed_mid_fade.parent().is_some());
+                weak_overlay
+            };
+            drop(secondary);
+            drop(secondary_window);
+            crate::gtk_test::apply(&surface, &[nsh_core::MountItem::Remove { id: 7 }]);
+            surface.mounter.borrow_mut().end_batch(&surface);
+            assert!(crate::gtk_test::wait_until(|| weak_overlay
+                .upgrade()
+                .is_none()));
+
+            window.destroy();
+        });
+    }
+
+    #[test]
+    fn closing_animated_overlay_stays_above_new_views_until_fade_completes() {
+        use nsh_core::{MountItem, ViewKind};
+
+        crate::gtk_test::run(|| {
+            let surface = crate::gtk_test::surface();
+            let window = crate::gtk_test::show(&surface);
+            assert!(crate::gtk_test::wait_until(|| surface.root.is_mapped()));
+
+            let overlay: gtk::Widget = gtk::Box::new(gtk::Orientation::Vertical, 0).upcast();
+            overlay.set_focusable(true);
+            add_overlay(
+                &surface,
+                &surface.root,
+                overlay.clone(),
+                OverlayKind::Dialog {
+                    sized: overlay.clone(),
+                    max: 340.0,
+                    gutter: 32.0,
+                    dismiss: None,
+                },
+            );
+            assert!(crate::gtk_test::wait_until(|| overlay.is_mapped()));
+
+            remove_overlay(&overlay);
+            // Duplicate close while already fading out is a no-op.
+            remove_overlay(&overlay);
+
+            assert!(overlay.parent().is_some());
+            assert!(!overlay.can_target());
+            assert!(!overlay.can_focus());
+            assert!(overlay.is_sensitive());
+            assert!(!blocks_activation(&surface.root));
+
+            // Mount a new view in the same batch while fade-out is in flight.
+            crate::gtk_test::apply(
+                &surface,
+                &[
+                    MountItem::Create {
+                        id: 10,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: 10,
+                        before: None,
+                    },
+                ],
+            );
+            surface.mounter.borrow_mut().end_batch(&surface);
+
+            let new_view: gtk::Widget = crate::gtk_test::view(&surface, 10).upcast();
+            assert_eq!(surface.root.last_child(), Some(overlay.clone()));
+            assert_eq!(overlay.prev_sibling(), Some(new_view.clone()));
+
+            // Once fade-out finishes, the overlay detaches cleanly leaving the new view.
+            assert!(crate::gtk_test::wait_until(|| overlay.parent().is_none()));
+            assert_eq!(surface.root.last_child(), Some(new_view));
+
+            window.destroy();
+        });
+    }
+
+    #[test]
+    fn clear_drops_dialog_entries_so_reloaded_app_can_close_reused_id() {
+        use nsh_core::{AlertDialogRequest, DialogButton, DialogButtonStyle};
+
+        crate::gtk_test::run(|| {
+            let surface = crate::gtk_test::surface();
+            let other = crate::gtk_test::surface();
+            let dialog = |id| AlertDialogRequest {
+                id,
+                title: Some("Alert".into()),
+                message: None,
+                buttons: vec![DialogButton {
+                    text: "OK".into(),
+                    style: DialogButtonStyle::Default,
+                }],
+                cancelable: true,
+                sheet: false,
+                input: None,
+            };
+
+            show_dialog(&surface, &dialog(1));
+            show_dialog(&other, &dialog(1));
+            assert!(surface.root.last_child().is_some());
+            assert!(other.root.last_child().is_some());
+
+            // Reloading the app on `surface` clears its unanswered dialogs
+            // without touching other surfaces.
+            clear(&surface);
+            assert_eq!(surface.root.last_child(), None);
+            assert!(other.root.last_child().is_some());
+
+            // A restarted engine starts dialog IDs at 1 again: closing ID 1
+            // must close the new dialog rather than matching the stale entry.
+            show_dialog(&surface, &dialog(1));
+            assert!(surface.root.last_child().is_some());
+            close_dialog(&surface, 1);
+            assert_eq!(surface.root.last_child(), None);
+
+            close_dialog(&other, 1);
+            assert_eq!(other.root.last_child(), None);
+        });
+    }
+
+    #[test]
+    fn dialog_stylesheet_parses_without_errors() {
+        assert!(CSS.contains(".nsh-dialog-card entry.nsh-dialog-input"));
+        assert!(CSS.contains(".nsh-dark .nsh-dialog-card entry.nsh-dialog-input"));
+        assert!(CSS.contains("button.nsh-dialog-button:disabled"));
+        assert!(CSS.contains(".nsh-dark button.nsh-dialog-button:disabled"));
+        crate::gtk_test::run(|| {
+            let provider = gtk::CssProvider::new();
+            let errors = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let seen = errors.clone();
+            provider.connect_parsing_error(move |_, section, error| {
+                seen.borrow_mut()
+                    .push(format!("{}: {error}", section.to_str()));
+            });
+            provider.load_from_string(CSS);
+            assert!(errors.borrow().is_empty(), "{:?}", errors.borrow());
+        });
+    }
+
+    #[derive(Clone)]
+    struct DialogTest {
+        request: AlertDialogRequest,
+        reply: std::sync::Arc<std::sync::Mutex<Option<nsh_core::prelude::DialogReply>>>,
+    }
+
+    #[nsh_core::element::component]
+    fn DialogHost() -> impl nsh_core::element::IntoElement {
+        use nsh_core::prelude::*;
+
+        let test = engine_context::<DialogTest>().unwrap();
+        let request = test.request.clone();
+        let reply_slot = test.reply.clone();
+        spawn(async move {
+            let reply = nsh_core::element::dialog(request).await;
+            *reply_slot.lock().unwrap() = Some(reply);
+        });
+        view().size_full()
+    }
+
+    fn show_test_dialog(
+        request: AlertDialogRequest,
+    ) -> (
+        Rc<Surface>,
+        gtk::Window,
+        gtk::Widget,
+        std::sync::Arc<std::sync::Mutex<Option<nsh_core::prelude::DialogReply>>>,
+    ) {
+        install();
+        let surface = crate::gtk_test::surface();
+        let window = gtk::Window::new();
+        window.set_default_size(500, 400);
+        window.set_child(Some(&surface.root));
+        window.present();
+        assert!(
+            crate::gtk_test::wait_until(|| {
+                surface.root.is_mapped()
+                    && surface.root.state().frame.size.width.0 >= 500.0
+                    && surface.root.state().frame.size.height.0 >= 400.0
+            }),
+            "surface root never laid out at default size"
+        );
+        let reply = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let mut config = nsh_engine::EngineConfig::new(nsh_engine::Root::of::<DialogHost>());
+        config.context = config.context.with(DialogTest {
+            request,
+            reply: reply.clone(),
+        });
+        surface.start(config);
+        let find_backdrop = || {
+            let mut child = surface.root.last_child();
+            while let Some(w) = child {
+                if w.has_css_class("nsh-dialog-backdrop") {
+                    return Some(w);
+                }
+                child = w.prev_sibling();
+            }
+            None
+        };
+        assert!(
+            crate::gtk_test::wait_until(|| {
+                find_backdrop()
+                    .is_some_and(|b| b.is_mapped() && b.width() >= 500 && b.height() >= 400)
+            }),
+            "dialog backdrop never mapped and allocated"
+        );
+        let backdrop = find_backdrop().unwrap();
+        (surface, window, backdrop, reply)
+    }
+
+    fn dialog_entry(backdrop: &gtk::Widget) -> Option<gtk::Entry> {
+        descendants(backdrop).find_map(|w| w.downcast::<gtk::Entry>().ok())
+    }
+
+    fn dialog_button(backdrop: &gtk::Widget, label: &str) -> gtk::Button {
+        descendants(backdrop)
+            .find_map(|w| {
+                let button = w.downcast::<gtk::Button>().ok()?;
+                (button.label().as_deref() == Some(label)).then_some(button)
+            })
+            .unwrap_or_else(|| panic!("missing dialog button {label:?}"))
+    }
+
+    fn dialog_key_controller(backdrop: &gtk::Widget) -> gtk::EventControllerKey {
+        let controllers = backdrop.observe_controllers();
+        (0..controllers.n_items())
+            .find_map(|i| {
+                controllers
+                    .item(i)
+                    .and_downcast::<gtk::EventControllerKey>()
+            })
+            .expect("dialog backdrop key controller")
+    }
+
+    fn emit_dialog_key(
+        keys: &gtk::EventControllerKey,
+        key: gdk::Key,
+        modifiers: gdk::ModifierType,
+    ) -> bool {
+        keys.emit_by_name::<bool>("key-pressed", &[&key, &0_u32, &modifiers])
+    }
+
+    fn entry_has_window_focus(window: &gtk::Window, entry: &gtk::Entry) -> bool {
+        GtkWindowExt::focus(window)
+            .is_some_and(|f| f == *entry.upcast_ref::<gtk::Widget>() || f.is_ancestor(entry))
+    }
+
+    fn button_has_window_focus(window: &gtk::Window, button: &gtk::Button) -> bool {
+        GtkWindowExt::focus(window).as_ref() == Some(button.upcast_ref())
+    }
+
+    #[test]
+    fn alert_dialog_input_normalizes_selects_validates_required_and_submits_value() {
+        crate::gtk_test::run(|| {
+            let request = AlertDialogRequest {
+                id: 1,
+                title: Some("Rename".into()),
+                message: Some("Enter a name".into()),
+                buttons: vec![
+                    nsh_core::DialogButton {
+                        text: "Cancel".into(),
+                        style: DialogButtonStyle::Cancel,
+                    },
+                    nsh_core::DialogButton {
+                        text: "OK".into(),
+                        style: DialogButtonStyle::Default,
+                    },
+                ],
+                cancelable: true,
+                sheet: false,
+                input: Some(
+                    nsh_core::DialogInput::new("abc\ndef")
+                        .placeholder("Name")
+                        .select_all(true)
+                        .required(true),
+                ),
+            };
+            let (surface, window, backdrop, reply) = show_test_dialog(request);
+            let entry = dialog_entry(&backdrop).expect("alert dialog should create an Entry");
+            let cancel = dialog_button(&backdrop, "Cancel");
+            let ok = dialog_button(&backdrop, "OK");
+
+            assert_eq!(entry.text().as_str(), "abc def");
+            assert_eq!(entry.placeholder_text().as_deref(), Some("Name"));
+            assert!(entry.has_css_class("nsh-dialog-input"));
+            assert!(!entry.activates_default());
+            assert!(entry_has_window_focus(&window, &entry));
+            assert_eq!(entry.selection_bounds(), Some((0, 7)));
+            assert!(cancel.is_sensitive());
+            assert!(ok.is_sensitive());
+
+            // Clearing text disables non-Cancel buttons while keeping Cancel enabled.
+            entry.set_text("");
+            assert!(cancel.is_sensitive());
+            assert!(!ok.is_sensitive());
+            #[cfg(feature = "dev")]
+            assert!(answer_dialog(&surface, Some("OK")).is_err());
+
+            // Enter does not submit while the default button is disabled.
+            entry.emit_by_name::<()>("activate", &[]);
+            assert!(reply.lock().unwrap().is_none());
+            assert!(backdrop.parent().is_some());
+
+            // Entering text re-enables OK and includes "value" in EventKind::Dialog.
+            entry.set_text("xyz");
+            assert!(ok.is_sensitive());
+            let payload = DIALOGS.with(|dialogs| {
+                dialogs
+                    .borrow()
+                    .iter()
+                    .rev()
+                    .find(|d| std::ptr::eq(d.surface.as_ptr(), Rc::as_ptr(&surface)))
+                    .unwrap()
+                    .payload(1)
+            });
+            match payload {
+                EventPayload::Map(fields) => {
+                    assert!(fields.iter().any(|(k, _)| *k == "id"));
+                    assert!(matches!(
+                        fields.iter().find(|(k, _)| *k == "index"),
+                        Some((_, PayloadValue::Number(v))) if *v == 1.0
+                    ));
+                    assert!(matches!(
+                        fields.iter().find(|(k, _)| *k == "value"),
+                        Some((_, PayloadValue::Str(s))) if s == "xyz"
+                    ));
+                }
+                other => panic!("unexpected dialog payload: {other:?}"),
+            }
+
+            entry.emit_by_name::<()>("activate", &[]);
+            assert!(crate::gtk_test::wait_until(|| reply
+                .lock()
+                .unwrap()
+                .is_some()));
+            let received = reply.lock().unwrap().take().unwrap();
+            assert_eq!(received.index, 1);
+            assert_eq!(received.value.as_deref(), Some("xyz"));
+
+            surface.stop();
+            window.destroy();
+        });
+    }
+
+    #[test]
+    fn alert_dialog_input_without_select_all_and_nul_sanitization() {
+        crate::gtk_test::run(|| {
+            let request = AlertDialogRequest {
+                id: 2,
+                title: None,
+                message: None,
+                buttons: vec![
+                    nsh_core::DialogButton {
+                        text: "Cancel".into(),
+                        style: DialogButtonStyle::Cancel,
+                    },
+                    nsh_core::DialogButton {
+                        text: "Delete".into(),
+                        style: DialogButtonStyle::Destructive,
+                    },
+                ],
+                cancelable: true,
+                sheet: false,
+                input: Some(
+                    nsh_core::DialogInput::new("hello\0world")
+                        .placeholder("Enter\0name")
+                        .select_all(false)
+                        .required(false),
+                ),
+            };
+            let (surface, window, backdrop, reply) = show_test_dialog(request);
+            let entry = dialog_entry(&backdrop).expect("alert dialog should create an Entry");
+            let delete = dialog_button(&backdrop, "Delete");
+
+            assert_eq!(entry.text().as_str(), "hello\u{fffd}world");
+            assert_eq!(
+                entry.placeholder_text().as_deref(),
+                Some("Enter\u{fffd}name")
+            );
+            assert!(entry_has_window_focus(&window, &entry));
+            assert_eq!(entry.selection_bounds(), None);
+            assert_eq!(entry.position(), 11);
+
+            entry.set_text("");
+            assert!(delete.is_sensitive());
+            // Without a Default button, Enter does not submit.
+            entry.emit_by_name::<()>("activate", &[]);
+            assert!(reply.lock().unwrap().is_none());
+
+            dialog_button(&backdrop, "Cancel").emit_clicked();
+            assert!(crate::gtk_test::wait_until(|| reply
+                .lock()
+                .unwrap()
+                .is_some()));
+            assert!(crate::gtk_test::wait_until(|| backdrop.parent().is_none()));
+
+            surface.stop();
+            window.destroy();
+        });
+    }
+
+    #[test]
+    fn action_sheet_ignores_dialog_input_and_omits_value() {
+        crate::gtk_test::run(|| {
+            let request = AlertDialogRequest {
+                id: 3,
+                title: Some("Actions".into()),
+                message: None,
+                buttons: vec![
+                    nsh_core::DialogButton {
+                        text: "Option".into(),
+                        style: DialogButtonStyle::Default,
+                    },
+                    nsh_core::DialogButton {
+                        text: "Cancel".into(),
+                        style: DialogButtonStyle::Cancel,
+                    },
+                ],
+                cancelable: true,
+                sheet: true,
+                input: Some(
+                    nsh_core::DialogInput::new("ignored")
+                        .placeholder("Name")
+                        .select_all(true)
+                        .required(true),
+                ),
+            };
+            let (surface, window, backdrop, reply) = show_test_dialog(request);
+            assert!(dialog_entry(&backdrop).is_none());
+            let option = dialog_button(&backdrop, "Option");
+            assert!(option.is_sensitive());
+
+            let payload = DIALOGS.with(|dialogs| {
+                dialogs
+                    .borrow()
+                    .iter()
+                    .rev()
+                    .find(|d| std::ptr::eq(d.surface.as_ptr(), Rc::as_ptr(&surface)))
+                    .unwrap()
+                    .payload(0)
+            });
+            match payload {
+                EventPayload::Map(fields) => {
+                    assert!(fields.iter().any(|(k, _)| *k == "id"));
+                    assert!(fields.iter().any(|(k, _)| *k == "index"));
+                    assert!(!fields.iter().any(|(k, _)| *k == "value"));
+                }
+                other => panic!("unexpected sheet payload: {other:?}"),
+            }
+
+            option.emit_clicked();
+            assert!(crate::gtk_test::wait_until(|| reply
+                .lock()
+                .unwrap()
+                .is_some()));
+            let received = reply.lock().unwrap().take().unwrap();
+            assert_eq!(received.index, 0);
+            assert_eq!(received.value, None);
+
+            surface.stop();
+            window.destroy();
+        });
+    }
+
+    #[test]
+    fn alert_dialog_input_keyboard_traversal_and_arrows() {
+        crate::gtk_test::run(|| {
+            let request = AlertDialogRequest {
+                id: 4,
+                title: Some("Prompt".into()),
+                message: None,
+                buttons: vec![
+                    nsh_core::DialogButton {
+                        text: "Cancel".into(),
+                        style: DialogButtonStyle::Cancel,
+                    },
+                    nsh_core::DialogButton {
+                        text: "Delete".into(),
+                        style: DialogButtonStyle::Destructive,
+                    },
+                    nsh_core::DialogButton {
+                        text: "OK".into(),
+                        style: DialogButtonStyle::Default,
+                    },
+                ],
+                cancelable: true,
+                sheet: false,
+                input: Some(
+                    nsh_core::DialogInput::new("abc")
+                        .placeholder("Name")
+                        .select_all(false)
+                        .required(true),
+                ),
+            };
+            let (surface, window, backdrop, reply) = show_test_dialog(request);
+            let entry = dialog_entry(&backdrop).expect("alert dialog should create an Entry");
+            let cancel = dialog_button(&backdrop, "Cancel");
+            let delete = dialog_button(&backdrop, "Delete");
+            let ok = dialog_button(&backdrop, "OK");
+            let keys = dialog_key_controller(&backdrop);
+
+            assert!(entry_has_window_focus(&window, &entry));
+            assert_eq!(entry.position(), 3);
+
+            // Arrow keys on a focused Entry must proceed to the Entry rather than jumping to buttons.
+            for (arrow, stopped) in [
+                (gdk::Key::Left, false),
+                (gdk::Key::Right, false),
+                // Not on to GTK's window, which moves the focus with them.
+                (gdk::Key::Up, true),
+                (gdk::Key::Down, true),
+            ] {
+                assert_eq!(
+                    emit_dialog_key(&keys, arrow, gdk::ModifierType::empty()),
+                    stopped,
+                    "{arrow:?}"
+                );
+                assert!(entry_has_window_focus(&window, &entry));
+            }
+            #[cfg(feature = "dev")]
+            if gtk::gdk::Display::default().is_some_and(|d| d.type_().name() == "GdkX11Display") {
+                crate::xtest::Xtest::with(|x| {
+                    x.focus(&window);
+                    assert!(crate::gtk_test::wait_until(|| window.is_active()));
+                    assert!(x.stroke(&[], crate::xtest::key_keysym(nsh_core::keymap::Key::Left)));
+                    assert!(crate::gtk_test::wait_until(|| entry.position() == 2));
+                    assert!(entry_has_window_focus(&window, &entry));
+                    // Left arrives after them, so they were handled by then.
+                    for key in [
+                        nsh_core::keymap::Key::Up,
+                        nsh_core::keymap::Key::Down,
+                        nsh_core::keymap::Key::Left,
+                    ] {
+                        assert!(x.stroke(&[], crate::xtest::key_keysym(key)));
+                    }
+                    assert!(crate::gtk_test::wait_until(|| entry.position() == 1));
+                    assert!(entry_has_window_focus(&window, &entry));
+                });
+            }
+
+            // Clearing text disables Delete and OK; Tab skips disabled buttons and wraps back to Entry.
+            entry.set_text("");
+            assert!(cancel.is_sensitive());
+            assert!(!delete.is_sensitive());
+            assert!(!ok.is_sensitive());
+            assert!(emit_dialog_key(
+                &keys,
+                gdk::Key::Tab,
+                gdk::ModifierType::empty()
+            ));
+            assert!(button_has_window_focus(&window, &cancel));
+            assert!(emit_dialog_key(
+                &keys,
+                gdk::Key::Tab,
+                gdk::ModifierType::empty()
+            ));
+            assert!(entry_has_window_focus(&window, &entry));
+
+            // Re-enabling all buttons: Tab cycles [Entry, Cancel, Delete, OK], arrows cycle buttons only.
+            entry.set_text("abc");
+            assert!(delete.is_sensitive());
+            assert!(ok.is_sensitive());
+            assert!(emit_dialog_key(
+                &keys,
+                gdk::Key::Tab,
+                gdk::ModifierType::empty()
+            ));
+            assert!(button_has_window_focus(&window, &cancel));
+            assert!(emit_dialog_key(
+                &keys,
+                gdk::Key::Right,
+                gdk::ModifierType::empty()
+            ));
+            assert!(button_has_window_focus(&window, &delete));
+            assert!(emit_dialog_key(
+                &keys,
+                gdk::Key::Right,
+                gdk::ModifierType::empty()
+            ));
+            assert!(button_has_window_focus(&window, &ok));
+            assert!(emit_dialog_key(
+                &keys,
+                gdk::Key::Right,
+                gdk::ModifierType::empty()
+            ));
+            assert!(button_has_window_focus(&window, &cancel));
+            assert!(emit_dialog_key(
+                &keys,
+                gdk::Key::Left,
+                gdk::ModifierType::empty()
+            ));
+            assert!(button_has_window_focus(&window, &ok));
+            assert!(emit_dialog_key(
+                &keys,
+                gdk::Key::Tab,
+                gdk::ModifierType::empty()
+            ));
+            assert!(entry_has_window_focus(&window, &entry));
+            assert!(emit_dialog_key(
+                &keys,
+                gdk::Key::ISO_Left_Tab,
+                gdk::ModifierType::SHIFT_MASK
+            ));
+            assert!(button_has_window_focus(&window, &ok));
+
+            // Escape works anywhere in the dialog.
+            assert!(emit_dialog_key(
+                &keys,
+                gdk::Key::Tab,
+                gdk::ModifierType::empty()
+            ));
+            assert!(entry_has_window_focus(&window, &entry));
+            assert!(emit_dialog_key(
+                &keys,
+                gdk::Key::Escape,
+                gdk::ModifierType::empty()
+            ));
+            assert!(crate::gtk_test::wait_until(|| reply
+                .lock()
+                .unwrap()
+                .is_some()));
+            let received = reply.lock().unwrap().take().unwrap();
+            assert_eq!(received.index, 0);
+            assert_eq!(received.value.as_deref(), Some("abc"));
+
+            surface.stop();
+            window.destroy();
+        });
+    }
+
+    #[test]
+    fn alert_dialog_input_select_all_on_empty_text_keeps_focus() {
+        crate::gtk_test::run(|| {
+            let request = AlertDialogRequest {
+                id: 5,
+                title: Some("Empty".into()),
+                message: None,
+                buttons: vec![
+                    nsh_core::DialogButton {
+                        text: "Cancel".into(),
+                        style: DialogButtonStyle::Cancel,
+                    },
+                    nsh_core::DialogButton {
+                        text: "OK".into(),
+                        style: DialogButtonStyle::Default,
+                    },
+                ],
+                cancelable: true,
+                sheet: false,
+                input: Some(
+                    nsh_core::DialogInput::new("")
+                        .placeholder("Type here")
+                        .select_all(true)
+                        .required(false),
+                ),
+            };
+            let (surface, window, backdrop, reply) = show_test_dialog(request);
+            let entry = dialog_entry(&backdrop).expect("alert dialog should create an Entry");
+
+            assert_eq!(entry.text().as_str(), "");
+            assert_eq!(entry.selection_bounds(), None);
+            assert!(entry_has_window_focus(&window, &entry));
+
+            dialog_button(&backdrop, "Cancel").emit_clicked();
+            assert!(crate::gtk_test::wait_until(|| reply
+                .lock()
+                .unwrap()
+                .is_some()));
+            assert!(crate::gtk_test::wait_until(|| backdrop.parent().is_none()));
+
+            surface.stop();
+            window.destroy();
+        });
+    }
+
+    #[nsh_core::element::component]
+    fn DialogFocusRestoreHost() -> impl nsh_core::element::IntoElement {
+        use nsh_core::prelude::*;
+
+        let test = engine_context::<DialogTest>().unwrap();
+        let request = test.request.clone();
+        let reply_slot = test.reply.clone();
+        let opened = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        view()
+            .size_full()
+            .child(
+                view()
+                    .w(px(100.0))
+                    .h(px(40.0))
+                    .focusable(true)
+                    .on_focus(move || {
+                        if !opened.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                            let request = request.clone();
+                            let reply_slot = reply_slot.clone();
+                            spawn(async move {
+                                let reply = nsh_core::element::dialog(request).await;
+                                *reply_slot.lock().unwrap() = Some(reply);
+                            });
+                        }
+                    }),
+            )
+    }
+
+    #[test]
+    fn close_dialog_with_focused_entry_restores_previous_focus_without_emitting() {
+        crate::gtk_test::run(|| {
+            install();
+            let surface = crate::gtk_test::surface();
+            let window = gtk::Window::new();
+            window.set_default_size(500, 400);
+            window.set_child(Some(&surface.root));
+            window.present();
+            assert!(crate::gtk_test::wait_until(|| {
+                surface.root.is_mapped()
+                    && surface.root.state().frame.size.width.0 >= 500.0
+                    && surface.root.state().frame.size.height.0 >= 400.0
+            }));
+
+            let reply = std::sync::Arc::new(std::sync::Mutex::new(None));
+            let request = AlertDialogRequest {
+                id: 6,
+                title: Some("Close me".into()),
+                message: None,
+                buttons: vec![nsh_core::DialogButton {
+                    text: "OK".into(),
+                    style: DialogButtonStyle::Default,
+                }],
+                cancelable: true,
+                sheet: false,
+                input: Some(nsh_core::DialogInput::new("initial").select_all(false)),
+            };
+            let mut config =
+                nsh_engine::EngineConfig::new(nsh_engine::Root::of::<DialogFocusRestoreHost>());
+            config.context = config.context.with(DialogTest {
+                request,
+                reply: reply.clone(),
+            });
+            surface.start(config);
+
+            let find_stop = || {
+                surface
+                    .mounter
+                    .borrow()
+                    .views
+                    .values()
+                    .find(|v| v.state().props.focusable == Some(true))
+                    .cloned()
+            };
+            assert!(crate::gtk_test::wait_until(
+                || find_stop().is_some_and(|v| v.is_mapped())
+            ));
+            let stop = find_stop().unwrap();
+            crate::key_focus::focus(&stop);
+            assert_eq!(
+                GtkWindowExt::focus(&window).as_ref(),
+                Some(stop.upcast_ref())
+            );
+
+            let find_backdrop = || {
+                let mut child = surface.root.last_child();
+                while let Some(w) = child {
+                    if w.has_css_class("nsh-dialog-backdrop") {
+                        return Some(w);
+                    }
+                    child = w.prev_sibling();
+                }
+                None
+            };
+            assert!(crate::gtk_test::wait_until(|| {
+                find_backdrop()
+                    .is_some_and(|b| b.is_mapped() && b.width() >= 500 && b.height() >= 400)
+            }));
+            let backdrop = find_backdrop().unwrap();
+            let entry = dialog_entry(&backdrop).expect("alert dialog should create an Entry");
+            assert!(entry_has_window_focus(&window, &entry));
+            let dialog_id = DIALOGS.with(|dialogs| {
+                dialogs
+                    .borrow()
+                    .iter()
+                    .rev()
+                    .find(|d| std::ptr::eq(d.surface.as_ptr(), Rc::as_ptr(&surface)))
+                    .unwrap()
+                    .id
+            });
+
+            command(&surface, ROOT_ID, &Command::CloseDialog(dialog_id));
+
+            assert_eq!(
+                GtkWindowExt::focus(&window).as_ref(),
+                Some(stop.upcast_ref()),
+                "CloseDialog should restore previous_focus cleanly"
+            );
+            assert!(!DIALOGS.with(|dialogs| {
+                dialogs.borrow().iter().any(|d| {
+                    d.id == dialog_id && std::ptr::eq(d.surface.as_ptr(), Rc::as_ptr(&surface))
+                })
+            }));
+            crate::gtk_test::flush(&surface);
+            assert!(reply.lock().unwrap().is_none());
+            assert!(crate::gtk_test::wait_until(|| backdrop.parent().is_none()));
+
+            surface.stop();
+            window.destroy();
+        });
+    }
+
+    #[test]
+    fn closing_input_dialog_drops_entry_without_reference_cycle() {
+        crate::gtk_test::run(|| {
+            let request = AlertDialogRequest {
+                id: 7,
+                title: Some("Leak check".into()),
+                message: None,
+                buttons: vec![
+                    nsh_core::DialogButton {
+                        text: "Cancel".into(),
+                        style: DialogButtonStyle::Cancel,
+                    },
+                    nsh_core::DialogButton {
+                        text: "OK".into(),
+                        style: DialogButtonStyle::Default,
+                    },
+                ],
+                cancelable: true,
+                sheet: false,
+                input: Some(
+                    nsh_core::DialogInput::new("hello")
+                        .placeholder("Name")
+                        .select_all(false)
+                        .required(true),
+                ),
+            };
+            let (surface, window, backdrop, reply) = show_test_dialog(request);
+            let entry = dialog_entry(&backdrop).expect("alert dialog should create an Entry");
+            let entry_weak = entry.downgrade();
+            let backdrop_weak = backdrop.downgrade();
+            drop(entry);
+            drop(backdrop);
+
+            let entry = entry_weak
+                .upgrade()
+                .expect("entry is alive while dialog is open");
+            entry.set_text("world");
+            entry.emit_by_name::<()>("activate", &[]);
+            drop(entry);
+
+            assert!(crate::gtk_test::wait_until(|| reply
+                .lock()
+                .unwrap()
+                .is_some()));
+            assert!(
+                crate::gtk_test::wait_until(|| {
+                    backdrop_weak.upgrade().is_none() && entry_weak.upgrade().is_none()
+                }),
+                "closed dialog backdrop and Entry should be dropped without a reference cycle"
+            );
+
+            surface.stop();
+            window.destroy();
+        });
     }
 }

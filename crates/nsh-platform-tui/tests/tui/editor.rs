@@ -750,3 +750,51 @@ fn the_first_key_after_a_line_reaches_the_terminals_program() {
         .collect();
     assert!(row.trim_end().ends_with("sent ls|ls|s|p"), "{row:?}");
 }
+
+/// A read-only editor reporting its focus and its caret's column.
+#[component]
+fn ReadonlyCaret() -> impl IntoElement {
+    let focused = signal("no");
+    let column = signal(0);
+    view()
+        .flex_1()
+        .child(text(move || {
+            format!("focus {} column {}", focused.get(), column.get())
+        }))
+        .child(
+            editor()
+                .default_value(SharedString::from(TEXT))
+                .read_only(true)
+                .on_focus(move |_: &()| focused.set("yes"))
+                .on_selection_change(move |s: &Vec<nsh_base::editor::EditorSelection>| {
+                    column.set(s[0].head.column);
+                })
+                .flex_1(),
+        )
+}
+
+#[test]
+fn ctrl_f_and_ctrl_b_move_the_caret_of_a_read_only_editor() {
+    let ctrl = |name: &str| Input::Key {
+        key: name.into(),
+        modifiers: Modifiers {
+            ctrl: true,
+            ..Default::default()
+        },
+        release: false,
+    };
+    let (mut view, rx) = surface();
+    let mut terminal = Terminal::new(TestBackend::new(48, 12)).unwrap();
+    view.load(App::Rust(Root::new::<ReadonlyCaret>(|| ())))
+        .unwrap();
+    draw_until(&mut view, &mut terminal, &rx, "let total = 42;");
+    tab_until(&mut view, &mut terminal, &rx, "focus yes column 0");
+    // The editor binds them on macOS; elsewhere they reach it as the arrows
+    // they stand for, which its sink must not take for itself.
+    assert_eq!(view.handle(ctrl("f")), Handled::Yes);
+    assert_eq!(view.handle(ctrl("f")), Handled::Yes);
+    draw_until(&mut view, &mut terminal, &rx, "column 2");
+    assert_eq!(view.handle(ctrl("b")), Handled::Yes);
+    draw_until(&mut view, &mut terminal, &rx, "column 1");
+    assert_eq!(view.handle(key("Q")), Handled::Ignored);
+}

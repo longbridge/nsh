@@ -14,6 +14,7 @@
 
 use std::{
     cell::{Cell, RefCell},
+    collections::HashMap,
     ptr::NonNull,
     rc::Rc,
     sync::atomic::{AtomicU64, Ordering},
@@ -34,7 +35,7 @@ use objc2_ui_kit::{
     UIContextMenuConfigurationElementOrder, UIContextMenuInteraction,
     UIContextMenuInteractionAnimating, UIControl, UIImage, UIInteraction, UIMenu, UIMenuElement,
     UIMenuElementAttributes, UIMenuElementState, UIMenuOptions, UIPreviewParameters, UIResponder,
-    UIScrollView, UITargetedPreview, UIView, UIWindow,
+    UIScreen, UIScrollView, UITargetedPreview, UIView, UIWindow,
 };
 
 use crate::component::{ComponentContext, ComponentFactory, NativeComponent};
@@ -45,9 +46,11 @@ use crate::component::{ComponentContext, ComponentFactory, NativeComponent};
 pub(crate) struct Entry {
     id: String,
     label: String,
-    /// An action's second line (`UIMenuElement.subtitle`); empty: none.
+    /// An action's or a submenu's second line (`UIMenuElement.subtitle`); empty: none.
     subtitle: String,
     icon: String,
+    /// An SVG document, its icon without an SF Symbol; empty: none.
+    svg: String,
     checked: Option<bool>,
     disabled: bool,
     destructive: bool,
@@ -86,6 +89,7 @@ fn parse_level(items: &[JsonValue], depth: usize) -> Vec<Entry> {
                 label: text("label"),
                 subtitle: text("subtitle"),
                 icon: text("icon"),
+                svg: text("svg"),
                 checked: item.get("checked").and_then(JsonValue::as_bool),
                 disabled: flag("disabled"),
                 destructive: flag("destructive"),
@@ -140,6 +144,47 @@ fn options(entry: &Entry) -> UIMenuOptions {
         options |= UIMenuOptions::SingleSelection;
     }
     options
+}
+
+/// The longest side of an item's SVG icon, in points: about a symbol's in a
+/// menu, and what Android's menus give theirs.
+const ICON: f64 = 20.0;
+
+/// How many drawn icons are kept ([`drawn`]).
+const DRAWN: usize = 64;
+
+/// Drawn icons by document and scale (its bits); `None` for one that does
+/// not draw.
+type Icons = HashMap<(String, u64), Option<Retained<UIImage>>>;
+
+/// The image of an SVG document, in the color of the item's text; `None` for
+/// an empty one or one that does not draw.
+fn drawn(svg: &str, mtm: MainThreadMarker) -> Option<Retained<UIImage>> {
+    thread_local! {
+        /// The icons drawn: a menu is made again whenever its items
+        /// change (a check, a subtitle).
+        static ICONS: RefCell<Icons> = RefCell::default();
+    }
+    if svg.is_empty() {
+        return None;
+    }
+    #[allow(deprecated)]
+    let scale = UIScreen::mainScreen(mtm).scale();
+    ICONS.with_borrow_mut(|icons| {
+        let key = (svg.to_owned(), scale.to_bits());
+        if let Some(image) = icons.get(&key) {
+            return image.clone();
+        }
+        let image = crate::system_tab_bar::svg_icon(svg, ICON, scale);
+        if image.is_none() {
+            log::warn!(target: "js", "menu: an item's `svg` does not draw");
+        }
+        if icons.len() >= DRAWN {
+            icons.clear();
+        }
+        icons.insert(key, image.clone());
+        image
+    })
 }
 
 fn symbol(name: &str) -> Option<Retained<UIImage>> {
@@ -392,7 +437,7 @@ fn level(
         .iter()
         .zip(identifiers(under, entries))
         .map(|(entry, identifier)| {
-            let image = symbol(&entry.icon);
+            let image = symbol(&entry.icon).or_else(|| drawn(&entry.svg, mtm));
             if entry.items.is_empty() {
                 let id = entry.id.clone();
                 let choose = choose.clone();
@@ -450,6 +495,9 @@ fn level(
                     &children,
                     mtm,
                 );
+                if !entry.inline && !entry.subtitle.is_empty() {
+                    menu.setSubtitle(Some(&NSString::from_str(&entry.subtitle)));
+                }
                 Retained::into_super(menu)
             }
         })
@@ -808,10 +856,47 @@ pub(crate) fn factory() -> ComponentFactory {
 
 #[cfg(test)]
 mod tests {
-    use objc2_ui_kit::UIMenuOptions;
+    use std::rc::Rc;
+
+    use objc2::{MainThreadMarker, rc::Retained};
+    use objc2_ui_kit::{UIMenu, UIMenuElement, UIMenuOptions};
     use serde_json::json;
 
-    use super::{Entry, MAX_DEPTH, identifiers, lists_only, options, parse_items};
+    use super::{
+        Entry, MAX_DEPTH, identifiers, lists_only, options, parse_items, renewed, whole_menu,
+    };
+
+    /// A submenu shows its second line as an action does, also once an open
+    /// menu is updated; a section's title has none.
+    #[test]
+    fn a_submenu_shows_its_subtitle() {
+        // SAFETY: the menus are made, read and dropped on this test thread.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let menu = |model: &str| {
+            let entries = parse_items(&[
+                json!({ "id": "plain", "label": "Plain", "subtitle": "An action's" }),
+                json!({ "id": "", "label": "Model", "subtitle": model,
+                    "items": [{ "id": "one", "label": "One" }] }),
+                json!({ "id": "", "label": "Section", "subtitle": "Not shown", "inline": true,
+                    "items": [{ "id": "two", "label": "Two" }] }),
+            ]);
+            whole_menu("", &entries, &(Rc::new(|_| {}) as _), mtm)
+        };
+        let subtitles = |menu: &Retained<UIMenu>| -> Vec<Option<String>> {
+            let subtitle = |child: Retained<UIMenuElement>| Some(child.subtitle()?.to_string());
+            menu.children().iter().map(subtitle).collect()
+        };
+        let shown = menu("Fast");
+        let action = Some("An action's".to_owned());
+        assert_eq!(
+            subtitles(&shown),
+            [action.clone(), Some("Fast".into()), None]
+        );
+        assert_eq!(
+            subtitles(&renewed(&shown, &menu("Slow"))),
+            [action, Some("Slow".into()), None]
+        );
+    }
 
     #[test]
     fn only_the_buttons_own_list_is_cleared_on_removal() {
@@ -916,5 +1001,38 @@ mod tests {
         );
         assert_eq!(options(&entries[1]), UIMenuOptions::SingleSelection);
         assert_eq!(options(&entries[2]), UIMenuOptions::empty());
+    }
+
+    /// An item's SVG is its icon, tinted as a symbol is; its SF Symbol goes
+    /// first, and a document that does not draw leaves the label alone.
+    #[test]
+    fn an_item_without_a_symbol_shows_its_svg() {
+        use objc2::MainThreadMarker;
+        use objc2_ui_kit::UIImageRenderingMode;
+
+        use super::{ICON, whole_menu};
+
+        // SAFETY: the menu is made, read and dropped on this test thread.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="48" height="24"><rect width="48" height="24"/></svg>"#;
+        let entries = parse_items(&[
+            json!({ "id": "svg", "label": "SVG", "svg": svg }),
+            json!({ "id": "both", "label": "Both", "icon": "gearshape", "svg": svg }),
+            json!({ "id": "", "label": "More", "svg": svg, "items": [{ "id": "a", "label": "A" }] }),
+            json!({ "id": "bad", "label": "Bad", "svg": "<svg" }),
+        ]);
+        let menu = whole_menu("", &entries, &(std::rc::Rc::new(|_| {}) as _), mtm);
+        let images: Vec<_> = menu.children().iter().map(|child| child.image()).collect();
+        for image in [&images[0], &images[2]] {
+            let image = image.as_ref().expect("an icon");
+            // SAFETY: plain getters of an image this test holds.
+            let (size, mode) = unsafe { (image.size(), image.renderingMode()) };
+            assert_eq!((size.width, size.height), (ICON, ICON / 2.0));
+            assert_eq!(mode, UIImageRenderingMode::AlwaysTemplate);
+        }
+        let symbol = images[1].as_ref().expect("the symbol");
+        // SAFETY: as above.
+        assert!(unsafe { symbol.isSymbolImage() });
+        assert!(images[3].is_none());
     }
 }

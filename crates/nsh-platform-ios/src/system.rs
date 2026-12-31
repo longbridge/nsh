@@ -47,7 +47,10 @@ use objc2_ui_kit::{
     UIWindowSceneGeometryPreferencesIOS,
 };
 
-use crate::image::{ImageCaches, Trim};
+use crate::{
+    image::{ImageCaches, Trim},
+    mount::Mounter,
+};
 
 /// A surface's image caches while its app runs, which the process's memory
 /// observer trims ([`observe_memory`]).
@@ -58,7 +61,8 @@ thread_local! {
     /// thread's), as [`observe_memory`] registered them.
     static SURFACE_IMAGES: RefCell<Vec<Weak<RefCell<Option<ImageCaches>>>>> = const { RefCell::new(Vec::new()) };
     /// The mounters of the apps running on this thread, whose shaders the
-    /// background trims ([`observe_shaders`]).
+    /// background trims and whose spare web views it and memory pressure
+    /// end ([`observe_mounter`]).
     static SURFACE_MOUNTERS: RefCell<Vec<std::sync::Weak<crate::mount::MounterCell>>> = const { RefCell::new(Vec::new()) };
     /// The status bar the app in each view asked for. Per process, like the
     /// bar: UIKit asks controllers, which may be the host's.
@@ -129,16 +133,17 @@ pub(crate) fn observe_memory(images: &SurfaceImages) {
     });
 }
 
-/// Lets go of what is kept only to draw faster once the app is in the
-/// background: each surface's decoded images and shader picture canvases,
-/// cached canvas shadows, then the decoded images and drawings no view
-/// holds (L4). Clearing the budget
+/// Lets go of what is kept only to be faster once the app is in the
+/// background: each surface's decoded images, shader picture canvases and
+/// spare web view, cached canvas shadows, then the decoded images and
+/// drawings no view holds (L4). Clearing the budget
 /// last hands the freed memory back to the system (`Budget::clear`) with
 /// the surfaces' included.
 fn trim_background_caches() {
     trim_surface_images(Trim::Background);
     if let Some(mtm) = MainThreadMarker::new() {
         trim_shaders(mtm);
+        each_mounter(mtm, Mounter::clear_spare_web);
     }
     nsh_platform_apple::canvas_shadow::trim();
     nsh_core::image::budget().clear();
@@ -149,8 +154,12 @@ fn trim_background_caches() {
 /// remembered failures (L3), cached canvas shadows, then the decoded
 /// images and drawings no view holds (L4). The budget clears last, as in
 /// the background, so the memory it hands back includes everything freed
-/// before it.
+/// before it. The spare web views go too, as the processes WebKit itself
+/// keeps ready do.
 fn trim_on_memory_pressure() {
+    if let Some(mtm) = MainThreadMarker::new() {
+        each_mounter(mtm, Mounter::clear_spare_web);
+    }
     trim_surface_images(Trim::Pressure);
     nsh_core::image::loader::loader().clear();
     nsh_platform_apple::canvas_shadow::trim();
@@ -159,8 +168,9 @@ fn trim_on_memory_pressure() {
 
 /// Registers the mounter of an app that starts, whose shaders let go of
 /// their picture canvases when the app goes to the background
-/// ([`trim_background_caches`]).
-pub(crate) fn observe_shaders(mounter: &crate::mount::SharedMounter) {
+/// ([`trim_background_caches`]), and whose spare web view goes then and
+/// under memory pressure ([`trim_on_memory_pressure`]).
+pub(crate) fn observe_mounter(mounter: &crate::mount::SharedMounter) {
     SURFACE_MOUNTERS.with(|mounters| {
         let mut mounters = mounters.borrow_mut();
         mounters.retain(|m| m.strong_count() > 0);
@@ -168,10 +178,14 @@ pub(crate) fn observe_shaders(mounter: &crate::mount::SharedMounter) {
     });
 }
 
-/// Lets the shaders of this thread's apps go of their picture canvases. A
-/// mounter that is borrowed (mounting while UIKit posts) keeps them this
-/// time.
+/// Lets the shaders of this thread's apps go of their picture canvases.
 pub(crate) fn trim_shaders(mtm: MainThreadMarker) {
+    each_mounter(mtm, Mounter::trim_shaders);
+}
+
+/// Runs `trim` on the mounter of each of this thread's apps. One that is
+/// borrowed (mounting while UIKit posts) keeps what it has this time.
+fn each_mounter(mtm: MainThreadMarker, trim: impl Fn(&mut Mounter)) {
     let mounters: Vec<_> = SURFACE_MOUNTERS.with(|mounters| {
         let mut mounters = mounters.borrow_mut();
         mounters.retain(|m| m.strong_count() > 0);
@@ -184,7 +198,7 @@ pub(crate) fn trim_shaders(mtm: MainThreadMarker) {
         if let Ok(mut mounter) = mounter.get(mtm).try_borrow_mut()
             && let Some(mounter) = mounter.as_mut()
         {
-            mounter.trim_shaders();
+            trim(mounter);
         }
     }
 }
@@ -342,6 +356,12 @@ pub fn prefers_status_bar_hidden() -> bool {
     asked_status_bar().hidden
 }
 
+/// Whether the page or dialog shown hides the system's bars (`systemBarsHidden`),
+/// for `prefersHomeIndicatorAutoHidden`.
+pub fn prefers_home_indicator_auto_hidden() -> bool {
+    asked_status_bar().full_screen
+}
+
 /// How status bar changes animate, for `preferredStatusBarUpdateAnimation`.
 pub fn status_bar_animation() -> UIStatusBarAnimation {
     if asked_status_bar().animated {
@@ -351,11 +371,12 @@ pub fn status_bar_animation() -> UIStatusBarAnimation {
     }
 }
 
-/// Has UIKit ask `window`'s controllers for the status bar again.
+/// Has UIKit ask `window`'s controllers for the status bar and the home indicator again.
 fn update_status_bar(window: &UIWindow) {
     let mut controller = window.rootViewController();
     while let Some(c) = controller {
         c.setNeedsStatusBarAppearanceUpdate();
+        c.setNeedsUpdateOfHomeIndicatorAutoHidden();
         controller = c.presentedViewController();
     }
 }
@@ -1760,7 +1781,7 @@ mod tests {
 
     use super::{
         Asked, alert_tint, alert_tint_color, observe_memory, page_orientations,
-        preferred_status_bar_style, prefers_status_bar_hidden,
+        preferred_status_bar_style, prefers_home_indicator_auto_hidden, prefers_status_bar_hidden,
     };
 
     /// The files a pasteboard held as data are copied in their order, each
@@ -1849,11 +1870,19 @@ mod tests {
         // SAFETY: a test's view, in no window, which no other thread sees.
         let mtm = unsafe { MainThreadMarker::new_unchecked() };
         let view = UIView::new(mtm);
-        let shown = || (preferred_status_bar_style(), prefers_status_bar_hidden());
+        let shown = || {
+            // The home indicator goes with the bars the app hid.
+            assert_eq!(
+                prefers_home_indicator_auto_hidden(),
+                prefers_status_bar_hidden()
+            );
+            (preferred_status_bar_style(), prefers_status_bar_hidden())
+        };
         let bar = |style, hidden| StatusBarConfig {
             style,
             hidden,
             animated: false,
+            full_screen: hidden,
         };
         let (first, second) = (Asked::default(), Asked::default());
         assert_eq!(first.app_started(), Default::default());

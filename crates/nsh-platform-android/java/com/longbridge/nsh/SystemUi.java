@@ -133,6 +133,12 @@ final class SystemUi {
         return LegacySystemBars.statusBarHidden(view);
     }
 
+    /** Whether the navigation bar is hidden over the window {@code view} is in. */
+    static boolean navigationBarHidden(View view) {
+        if (Build.VERSION.SDK_INT >= 30) return hides(view, WindowInsets.Type.navigationBars());
+        return LegacySystemBars.navigationBarHidden(view);
+    }
+
     /**
      * Whether {@code view}'s window hides the bar of {@code type} (API 30+): one the device does not have is not
      * visible either.
@@ -157,6 +163,23 @@ final class SystemUi {
         if (from == null || to == null || !hides(under, WindowInsets.Type.navigationBars())) return;
         to.setSystemBarsBehavior(from.getSystemBarsBehavior());
         to.hide(WindowInsets.Type.navigationBars());
+    }
+
+    /** The navigation bar while {@code window} is on top; hidden, a swipe from the edge shows it for a moment. */
+    static void navigationBar(Window window, boolean hidden) {
+        if (window == null) return;
+        if (Build.VERSION.SDK_INT >= 30) {
+            WindowInsetsController c = window.getInsetsController();
+            if (c == null) return;
+            if (hidden) {
+                c.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+                c.hide(WindowInsets.Type.navigationBars());
+            } else {
+                c.show(WindowInsets.Type.navigationBars());
+            }
+        } else {
+            LegacySystemBars.navigationBar(window.getDecorView(), hidden);
+        }
     }
 
     /**

@@ -666,6 +666,30 @@ impl Field {
     }
 }
 
+pub(crate) fn mutates_field(action: EditAction) -> bool {
+    match action {
+        EditAction::Move(_, _)
+        | EditAction::ReadlineWord(_)
+        | EditAction::Boundary(_)
+        | EditAction::Document(_)
+        | EditAction::Vertical(_)
+        | EditAction::SelectAll
+        | EditAction::Copy
+        | EditAction::Leave => false,
+        EditAction::Delete(_, _)
+        | EditAction::KillLine(_)
+        | EditAction::KillWord(_)
+        | EditAction::KillWhitespaceWord
+        | EditAction::Yank
+        | EditAction::Transpose
+        | EditAction::Cut
+        | EditAction::Paste
+        | EditAction::Undo
+        | EditAction::Redo
+        | EditAction::Enter(_) => true,
+    }
+}
+
 fn key_press(id: NodeId, control: &EngineControl, key: &str) {
     control.dispatch_event(
         id,
