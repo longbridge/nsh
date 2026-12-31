@@ -93,6 +93,7 @@ final class KeyDispatch {
         int action = e.getAction();
         if (action == KeyEvent.ACTION_DOWN) {
             if (e.getRepeatCount() == 0) {
+                mounter.landPops();
                 // A fresh press: any lost release state of this code is stale.
                 nativeDown.remove(e.getKeyCode());
                 nativeCancelled.remove(e.getKeyCode());
@@ -228,6 +229,7 @@ final class KeyDispatch {
 
     boolean dispatchKeyShortcutEvent(KeyEvent e) {
         if (mounter.handle() == 0 || e.getAction() != KeyEvent.ACTION_DOWN) return false;
+        if (e.getRepeatCount() == 0) mounter.landPops();
         View focus = focus();
         int node = mounter.keyNode(focus, fallback);
         boolean editing = node == 0 || (focus instanceof Box && ((Box) focus).wantsTextInput());
@@ -281,7 +283,7 @@ final class KeyDispatch {
      */
     private ScrollBox scrollable(boolean across, int sign) {
         ScrollBox other = null;
-        View v = TouchTracker.deepest(root, root.getWidth() / 2f, root.getHeight() / 2f);
+        View v = TouchTracker.target(root, root.getWidth() / 2f, root.getHeight() / 2f);
         while (v != null) {
             if (v instanceof ScrollBox) {
                 ScrollBox box = (ScrollBox) v;
@@ -367,6 +369,7 @@ final class KeyDispatch {
         if (textBox != null && textBox.isCustomComposing()) {
             return false;
         }
+        if (textBox != null && e.getAction() == KeyEvent.ACTION_DOWN) textBox.customKeyDown(e);
         int node = mounter.keyNode(focus, fallback);
         // An input, hosted native view, or listening custom view is in text:
         // non-in_text shortcuts stay out of its way.

@@ -85,7 +85,7 @@ use std::cell::{Cell, RefCell};
 use nsh_core::{
     EventKind, EventPayload, KeyEvent,
     element::SharedString,
-    keymap::{Key, Keystroke},
+    keymap::{Key, Keystroke, Modifiers},
 };
 use objc2::{
     MainThreadMarker, MainThreadOnly, Message, rc::Retained, runtime::ProtocolObject, sel,
@@ -292,7 +292,11 @@ pub(crate) fn custom_ime_began(view: &NshView, presses: &NSSet<UIPress>) -> bool
                 return false;
             }
             let chars = key.characters().to_string();
-            !chars.is_empty() && !chars.chars().all(char::is_control)
+            // UIKit has names for the keys that type nothing
+            // (`UIKeyInputLeftArrow`).
+            !chars.is_empty()
+                && !chars.starts_with("UIKeyInput")
+                && !chars.chars().all(char::is_control)
         })
     });
     if typing {
@@ -487,7 +491,7 @@ fn event_from(
     state: &Keyboard,
     down: bool,
 ) -> KeyEvent {
-    let key = match named_key(usage) {
+    let key = match named_key(crate::keymap::meant_usage(usage, characters)) {
         Some(name) => SharedString::new_static(name),
         None => reported_key(characters, ignoring_modifiers),
     };
@@ -905,6 +909,22 @@ pub(crate) fn root_tab(view: &UIView, target: &EventTarget, presses: &NSSet<UIPr
         }
     }
     backward.is_some_and(|backward| tab_from(view, target, backward))
+}
+
+/// `pressesBegan:` of the surface root for an Escape that nothing took: it
+/// closes the dialog over the surface. The dialog's own command for the key
+/// (`nshEscape:`) is found only from a focus inside the dialog.
+pub(crate) fn root_escape(view: &UIView, presses: &NSSet<UIPress>) -> bool {
+    let escape = Keystroke {
+        modifiers: Modifiers::default(),
+        key: Key::Escape,
+    };
+    let mtm = MainThreadMarker::from(view);
+    presses
+        .iter()
+        .filter_map(|press| press.key(mtm))
+        .any(|key| crate::keymap::keystroke(&key) == Some(escape))
+        && crate::navigation::escape_modal(view)
 }
 
 /// Moves the focus from `view` (a focused view, or the root with no view

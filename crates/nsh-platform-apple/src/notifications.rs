@@ -834,7 +834,7 @@ fn report_permission(center: &AnyObject, control: EngineControl, id: u32) {
 struct Show {
     control: EngineControl,
     request: u32,
-    notification: Notification,
+    notification: Box<Notification>,
 }
 
 /// A notification's icon written for the framework.

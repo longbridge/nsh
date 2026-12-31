@@ -64,7 +64,7 @@ A web view takes the props of a [view](./view.md) (it has no children) plus:
 | `injectedJavaScript` | `.injected_java_script(..)` | `string` | | Runs after each page loads. |
 | `injectedJavaScriptBeforeContentLoaded` | `.injected_java_script_before_content(..)` | `string` | | Runs before each page's own scripts. |
 | `userAgent` | `.user_agent(..)` | `string` | | The browser's user agent string. |
-| `javaScriptEnabled` | `.java_script_enabled(..)` | `boolean` | `true` | Pages run scripts. |
+| `javaScriptEnabled` | `.java_script_enabled(..)` | `boolean` | `true` | Pages run scripts. Off, a page's own scripts do not run; the app's (`injectedJavaScript`, `injectJavaScript`) still do on iOS, macOS, Linux and Windows, and do not on Android and the web ([running only the app's scripts](../docs/web-view-and-video.md#running-only-the-apps-scripts)). |
 | `scrollable` | `.scrollable(..)` | `boolean` | `true` | The user can scroll the page. Off, the page still receives its touches, so its own drag handlers (sliders, sortable lists) work, and its scripts still scroll it. Inside a `Scroll`, a drag the page does not use (for its own scroll areas, or claimed with `preventDefault` or `touch-action: none`) scrolls the `Scroll`, as on iOS. |
 | `incognito` | `.incognito(bool)` | `boolean` | `false` | The pages' website data (cookies, storage, the cache) lives only as long as the web view, apart from the app's; on Windows the incognito web views open at the same time share theirs; on Android cookies and storage stay the app's, and the web view only loads without the HTTP cache and saves no form data ([website data](../docs/web-view-and-video.md#website-data)). Read when the web view is made. |
 | `zoomable` | `.zoomable(bool)` | `boolean` | `false` | The person can pinch to zoom the page, also past its viewport's scale limits: built-in zoom without on-screen buttons on Android, the viewport's limits ignored on iOS, magnification on macOS. Off keeps each platform's own behavior (Android and macOS do not zoom, iOS zooms as far as the viewport allows, Windows zooms). Read when the web view is made. |
@@ -253,7 +253,10 @@ download of the page's own content (`data:` and `blob:` URLs) comes from no host
 
 ## Platform notes
 
-- iOS loads WebKit the first time a web view is created, so it costs an app something only once it shows one.
+- iOS loads WebKit the first time a web view is created, so it costs an app something only once it shows one. When the
+  last web view closes, the next one is made ahead, so a page opened soon after shows sooner. It keeps WebKit's
+  processes and their memory, and goes after 10 seconds without a new page, when the app goes to the background or
+  when memory runs low.
 - On macOS `onDownload` saves downloads with WebKit's `WKDownload`.
 - On Android the page's `postMessage` calls arrive on a background thread and are forwarded to the app in order.
 - On Android the page's `prefers-color-scheme` is the appearance the app shows: the system's, or the one

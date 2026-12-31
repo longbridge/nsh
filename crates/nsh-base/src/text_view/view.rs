@@ -1515,6 +1515,14 @@ impl Cx {
         ) -> E {
             marker.when_some(press, |m, (label, press)| m.label(label).on_press(press))
         }
+        // A bullet or a number takes no room, so an item with nothing else in
+        // it would be 0 tall, the next item's marker over its own (#9171).
+        // The marker is in the flow there and its line is the item's; with
+        // the streaming caret, the line is the caret's.
+        let empty = item.children.is_empty() && item.checked.is_none() && !terminal;
+        let caret_line = (empty && tail && self.caret.is_some())
+            .then(|| self.caret_after(self.chrome(text("\u{200b}")), true));
+        let holds_line = empty && caret_line.is_none();
         let marker = match item.checked {
             // A ballot box and a space before the content.
             Some(checked) if terminal => {
@@ -1610,8 +1618,13 @@ impl Cx {
                 let marker_box = MARKER_BOX.max(list_indent(ordered, start, i + 1));
                 let marker = self
                     .chrome(text(marker))
-                    .absolute()
-                    .top(px(0.0))
+                    .map(|marker| {
+                        if holds_line {
+                            marker.self_end()
+                        } else {
+                            marker.absolute().top(px(0.0))
+                        }
+                    })
                     .end(relative(1.0))
                     .w(px(marker_box))
                     .pe(px(MARKER_GAP))
@@ -1662,7 +1675,7 @@ impl Cx {
         // Inside, it is the content's first child: a selection takes
         // the texts in tree order, and a marker comes before the
         // item's text and its nested lists, as it reads.
-        let content = content.child(inside);
+        let content = content.child(inside).child(caret_line);
         let in_done = self.in_done.replace(done);
         let content = self.blocks(content, &item.children, key, tail);
         self.in_done.set(in_done);
