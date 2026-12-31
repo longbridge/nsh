@@ -279,7 +279,17 @@ impl<M: TextEngine> Core<M> {
         };
 
         // Tear down the replaced placeholder without deferring a detach pass.
-        let old_row_asked = self.nodes[old_key as usize].row_asked;
+        let (old_row_asked, old_watched, old_u, old_n, old_is_element) = {
+            let old = &self.nodes[old_key as usize];
+            debug_assert_eq!(old.subtree_overlays, 0);
+            (
+                old.row_asked,
+                old.overlay_watched,
+                old.unreclaimable_count as i32,
+                old.reclaim_nodes as i32,
+                self.is_element_child(old_key),
+            )
+        };
         if old_row_asked && self.take_placeholder_from_earlier_commit(old_id) {
             self.resize_settling = true;
         }
@@ -314,7 +324,14 @@ impl<M: TextEngine> Core<M> {
         {
             self.shared_passes = None;
         }
-        self.dirty_overlay_listeners();
+        if old_watched & (overlay::watch::PRESS | overlay::watch::HOST | overlay::watch::BACK) != 0
+        {
+            self.dirty_overlay_watch();
+        }
+        if old_watched & overlay::watch::HINT != 0 {
+            self.dirty_overlay_hints();
+        }
+        self.note_explicit_anchor_id(old_id, false);
         self.rust_rows.remove(&old_id);
         self.group_readers_linked(old_key, false);
         self.anchor_path_changed(old_key);
@@ -349,7 +366,23 @@ impl<M: TextEngine> Core<M> {
         if let Some(retags) = self.retags.as_deref_mut() {
             retags.invalidate_parent(parent);
         }
-        self.dirty_overlays();
+        let child_overlays = self.nodes[new_key as usize].subtree_overlays;
+        if child_overlays > 0 {
+            self.adjust_subtree_overlays(parent, child_overlays as i32);
+            self.queue_subtree_overlays(new_key);
+        }
+        let (new_u, new_n) = {
+            let c = &self.nodes[new_key as usize];
+            (c.unreclaimable_count as i32, c.reclaim_nodes as i32)
+        };
+        self.adjust_reclaim_ancestors(parent, new_u - old_u, new_n - old_n);
+        if self.modal_count > 0 {
+            self.modals_dirty = true;
+            if !self.overlay_state.shown_overlays.is_empty() {
+                self.dirty_overlay_watch();
+            }
+        }
+        self.note_explicit_anchor_id(new_id, false);
         self.raise_heights(new_key);
         self.key_content_changed(parent);
         self.sync_rank(new_key, Some(pos));
@@ -377,23 +410,26 @@ impl<M: TextEngine> Core<M> {
         if !self.containers.is_empty() || self.left_containers > 0 {
             self.container_moved(new_key, NO_KEY);
         }
+        let new_is_element = self.is_element_child(new_key);
         let child_node = &self.nodes[new_key as usize];
-        if child_node
+        let reads_pos = child_node
             .classes
             .as_ref()
             .is_some_and(|c| c.deps() & crate::tailwind::deps::POSITION != 0)
             || (child_node.positional.has(Positional::PASS)
-                && child_node.positional.has(Positional::CHILDREN))
-        {
-            self.reads_positions(parent);
-        }
-        if self.nodes[parent as usize]
-            .positional
-            .has(Positional::CHILDREN)
-        {
-            self.queue_positions(parent);
-        }
-        self.spacing_changed(parent, new_key);
+                && child_node.positional.has(Positional::CHILDREN));
+        // Queue spacing before updating the replacement's position so
+        // `queue_spacing` reads the pre-replacement `spaced()` bit and
+        // `flush_positions` does not restyle a row `position_moved` already styled.
+        self.queue_spacing(parent, new_key, None);
+        self.position_replaced_in_place(
+            parent,
+            pos,
+            new_key,
+            old_is_element,
+            new_is_element,
+            reads_pos,
+        );
         if self.pointer_none_classes > 0 {
             self.pointer_events_moved(parent);
         }

@@ -2290,6 +2290,86 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
+    /// Updates `new_key` in place after it took slot `pos` in `parent`
+    /// ([`Core::replace_placeholder_node_in_place`]).
+    ///
+    /// When `parent` already has settled positional state where every settled
+    /// slot is an element child (`settled_len == element_count`), slot `pos`
+    /// already is the child's element index, so `new_key` can be updated in
+    /// O(1) while keeping `parent`'s settled state instead of dropping it and
+    /// scanning every sibling on flush.
+    pub(super) fn position_replaced_in_place(
+        &mut self,
+        parent: Key,
+        pos: usize,
+        new_key: Key,
+        old_is_element: bool,
+        new_is_element: bool,
+        reads_pos: bool,
+    ) {
+        if reads_pos {
+            self.reads_positions(parent);
+        }
+        if !old_is_element || !new_is_element {
+            self.positional_parents.remove(&parent);
+            if self.nodes[parent as usize]
+                .positional
+                .has(Positional::CHILDREN)
+            {
+                self.queue_positions(parent);
+            }
+            return;
+        }
+        if !reads_pos {
+            // A `PassPosition` wrapper without positional children yet has no
+            // `reads_pos`, so drop any stale `position_used` from a prior parent.
+            let node = &mut self.nodes[new_key as usize];
+            if node.positional.has(Positional::PASS) {
+                node.position_used = 0;
+            }
+        }
+        if !self.nodes[parent as usize]
+            .positional
+            .has(Positional::CHILDREN)
+        {
+            return;
+        }
+        if self.passes_position(parent) {
+            self.positional_parents.remove(&parent);
+            self.queue_positions(parent);
+            return;
+        }
+        let children_len = self.nodes[parent as usize].children.len();
+        if let Some(state) = self.positional_parents.get(&parent).copied()
+            && state.settled_len <= children_len
+        {
+            if !reads_pos {
+                if state.settled_len < children_len {
+                    self.queue_positions(parent);
+                }
+                return;
+            }
+            if state.settled_len == state.element_count {
+                if pos < state.settled_len {
+                    let bits = Self::position_at(pos, state.element_count);
+                    if self.needs_position_update(new_key, bits) {
+                        self.position_moved(new_key, bits);
+                    }
+                }
+                if state.settled_len < children_len {
+                    self.queue_positions(parent);
+                }
+                return;
+            }
+            if pos >= state.settled_len {
+                self.queue_positions(parent);
+                return;
+            }
+        }
+        self.positional_parents.remove(&parent);
+        self.queue_positions(parent);
+    }
+
     /// Restyles the children of `parent` that depend on their position.
     pub(super) fn positions_changed(&mut self, parent: Key) {
         if self.passes_position(parent) {
