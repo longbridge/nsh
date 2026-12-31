@@ -789,7 +789,7 @@ fn a_removed_item_whose_ref_the_app_keeps_leaves_its_group_and_menu() {
     let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
     let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
     assert!(failed.is_empty(), "{failed:#?}");
-    assert_eq!(results.len(), 4);
+    assert_eq!(results.len(), 11);
 }
 
 #[test]
@@ -1252,10 +1252,15 @@ fn the_app_hears_reopens_and_its_last_window_closing() {
 #[test]
 fn menu_shortcuts_choose_the_application_menu_s_items() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/menus");
-    let results = run_file(&test_run(None), &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
+    let run = TestRun {
+        ui_sets: vec![nsh_base::registry()],
+        compile: compiler(vec![nsh_base::registry()]),
+        ..test_run(None)
+    };
+    let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
     let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
     assert!(failed.is_empty(), "{failed:#?}");
-    assert_eq!(results.len(), 3);
+    assert_eq!(results.len(), 4);
 }
 
 #[test]
@@ -2021,7 +2026,7 @@ fn desktop_back_dismisses_overlays_before_stacks_and_dialogs() {
     let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
     let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
     assert!(failed.is_empty(), "{failed:#?}");
-    assert_eq!(results.len(), 27);
+    assert_eq!(results.len(), 29);
 }
 
 #[test]

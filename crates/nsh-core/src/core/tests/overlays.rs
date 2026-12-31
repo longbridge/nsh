@@ -1741,11 +1741,20 @@ fn a_dialog_above_takes_escape_and_back_from_the_overlays_under_it() {
     assert!(!c.overlay_cancel(ROOT_ID, true));
     assert!(js_events(&mut c).is_empty());
 
-    // An overlay of the dialog's takes them.
+    // An overlay of the dialog's takes them, back from the dialog, which
+    // listens to it for that overlay alone.
+    let hears_back = |c: &Core<FakeEngine>, id| {
+        let key = c.key(id).unwrap();
+        c.nodes[key as usize]
+            .mounted_events()
+            .contains(EventKind::BackPress)
+    };
+    assert!(!hears_back(&c, 10));
     add(&mut c, 14, Tag::Overlay, 12, &[]);
     apply(&mut c, vec![listen(14)]);
     assert_eq!(escape_bound(&mut c), Some(true));
-    assert!(c.component_event(ROOT_ID, EventKind::BackPress, &EventPayload::None));
+    assert!(hears_back(&c, 10) && !hears_back(&c, ROOT_ID));
+    assert!(c.component_event(10, EventKind::BackPress, &EventPayload::None));
     c.commit();
     let events = js_events(&mut c);
     assert!(
@@ -1757,19 +1766,21 @@ fn a_dialog_above_takes_escape_and_back_from_the_overlays_under_it() {
     // A dialog opened inside that one is on top of it.
     add(&mut c, 16, Tag::Modal, 12, &[]);
     assert_eq!(escape_bound(&mut c), Some(false));
+    assert!(!hears_back(&c, 10) && !hears_back(&c, 16));
     // Its own overlay takes them: the dialogs around it are under it.
     add(&mut c, 18, Tag::Overlay, 16, &[]);
     apply(&mut c, vec![listen(18)]);
     assert_eq!(escape_bound(&mut c), Some(true));
+    assert!(!hears_back(&c, 10) && hears_back(&c, 16));
     js_events(&mut c);
-    assert!(c.overlay_cancel(ROOT_ID, true));
+    assert!(c.overlay_cancel(16, true));
     let events = js_events(&mut c);
     assert!(
         events.contains(&(18, EventKind::Cancel, EventPayload::None)),
         "{events:?}"
     );
 
-    // Both closed: the overlay under them hears Escape again.
+    // Both closed: the overlay under them hears Escape and back again.
     apply(
         &mut c,
         vec![Op::Remove {
@@ -1779,6 +1790,7 @@ fn a_dialog_above_takes_escape_and_back_from_the_overlays_under_it() {
     );
     // Bound all along: no new table.
     assert_ne!(escape_bound(&mut c), Some(false));
+    assert!(hears_back(&c, ROOT_ID));
     c.component_event(
         ROOT_ID,
         EventKind::KeyCommand,
@@ -2356,6 +2368,47 @@ fn an_open_overlay_stays_beside_its_anchor_as_a_sticky_view_holds_it() {
         assert_eq!(shown_at(&c, 90).origin, point(px(x), px(30.0 + below)));
         // `ref.measure()` tells where it is laid out, as before.
         assert_eq!(c.measure(8).unwrap().page, point(px(20.0), px(-170.0)));
+    }
+}
+
+/// A scroll view kept at its end moves its content as that grows or shrinks, and
+/// the popup goes with it in the same commit: by a plain view, and by one a
+/// sticky view holds, which starts to stick 460 down.
+#[test]
+fn an_overlay_stays_by_its_anchor_as_a_view_kept_at_its_end_changes() {
+    use StyleValue::{Number, Str};
+    let sticky = [("position", Str("sticky")), ("top", Number(0.0))];
+    for style in [&[][..], &sticky] {
+        let mut c = core();
+        add(
+            &mut c,
+            2,
+            Tag::Scroll,
+            ROOT_ID,
+            &[("height", Number(200.0))],
+        );
+        add(&mut c, 4, Tag::View, 2, &[("height", Number(460.0))]);
+        let trigger = [style, &[("height", Number(40.0))]].concat();
+        add(&mut c, 10, Tag::View, 2, &trigger);
+        add(&mut c, 6, Tag::View, 2, &[("height", Number(120.0))]);
+        c.commit();
+        popup_below(&mut c, crate::overlay::OverlayAnchor::Node(10));
+        assert_eq!(popup_after_scroll(&mut c, 2, 0.0, 420.0).1, 80.0);
+        let held = !style.is_empty();
+        for (last, y) in [
+            (150.0, 10.0),
+            (155.0, 5.0),
+            (190.0, if held { 0.0 } else { -30.0 }),
+            (130.0, 30.0),
+        ] {
+            apply(&mut c, vec![style_op(6, &[("height", Number(last))])]);
+            for commit in ["that changes it", "after it"] {
+                c.commit();
+                let state = c.overlay(c.key(90).unwrap()).unwrap();
+                let anchor = state.native_anchor.unwrap().bounds.origin.y.0;
+                assert_eq!(anchor, y, "{last} tall, held: {held}, the commit {commit}");
+            }
+        }
     }
 }
 
@@ -4292,6 +4345,142 @@ fn a_tooltip_shows_at_once_after_the_pointer_left_one_it_showed() {
     assert!(!tooltip_shown(&c, 2), "the innermost alone shows");
 }
 
+/// A popup opened against a tool with no press on it (a shortcut, hover or
+/// the app opens it) and the tool's tooltip: the tooltip would cover it.
+#[test]
+fn a_popup_and_its_views_tooltip_do_not_show_together() {
+    use crate::overlay::OverlayAnchor;
+
+    const TOOL: NodeId = 2;
+    const POPUP: NodeId = 30;
+    let mouse = EventPayload::Mouse(crate::MouseEvent::default());
+    let popup_shown = |c: &Core<FakeEngine>| {
+        let key = c.key(POPUP).ok();
+        key.and_then(|k| c.overlay(k))
+            .is_some_and(|s| s.host.is_some())
+    };
+    // How the popup names the tool: its anchor, or the trigger of one placed
+    // against something else.
+    for prop in [
+        crate::OverlayProp::Anchor(OverlayAnchor::Node(TOOL)),
+        crate::OverlayProp::Trigger(Some(Some(TOOL))),
+    ] {
+        let clock = crate::time::Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+        let _clock = clock.enter();
+        let mut c = toolbar_core(&[TOOL, 8]);
+        // The keyboard's focus shows a tooltip there, not on macOS.
+        c.set_environment(crate::element::Environment {
+            os: crate::platform::Os::Windows,
+            idiom: crate::platform::Idiom::Desktop,
+            ..crate::element::Environment::default()
+        });
+        give_tooltip(&mut c, TOOL, 4, "Move");
+        give_tooltip(&mut c, 8, 10, "Pen");
+        c.commit();
+        let wait = |c: &mut Core<FakeEngine>, ms: u64| {
+            clock.advance_to(crate::time::now() + std::time::Duration::from_millis(ms));
+            c.run_component_tasks();
+            c.commit();
+        };
+        let open = |c: &mut Core<FakeEngine>| {
+            apply(
+                c,
+                vec![
+                    Op::Create {
+                        id: POPUP,
+                        tag: Tag::Overlay,
+                    },
+                    overlay_prop(POPUP, prop),
+                    Op::Insert {
+                        parent: ROOT_ID,
+                        child: POPUP,
+                        before: None,
+                    },
+                ],
+            );
+            c.commit();
+            assert!(popup_shown(c), "{prop:?}");
+        };
+        let close = |c: &mut Core<FakeEngine>| {
+            apply(
+                c,
+                vec![
+                    Op::Remove {
+                        parent: ROOT_ID,
+                        child: POPUP,
+                    },
+                    Op::Release { id: POPUP },
+                ],
+            );
+            c.commit();
+        };
+
+        // It opens while the tooltip waits: the tooltip never shows.
+        c.component_event(TOOL, EventKind::MouseEnter, &mouse);
+        wait(&mut c, 300);
+        open(&mut c);
+        wait(&mut c, 1000);
+        assert!(!tooltip_shown(&c, TOOL), "{prop:?}: the delay ran out");
+        // Nor once it closed, with the pointer still there.
+        close(&mut c);
+        wait(&mut c, 1000);
+        assert!(!tooltip_shown(&c, TOOL), "{prop:?}: closed");
+
+        // It opens with the tooltip up: the tooltip hides in that commit.
+        c.component_event(TOOL, EventKind::MouseLeave, &mouse);
+        wait(&mut c, 1000);
+        c.component_event(TOOL, EventKind::MouseEnter, &mouse);
+        wait(&mut c, 500);
+        assert!(tooltip_shown(&c, TOOL), "{prop:?}: the pointer came anew");
+        open(&mut c);
+        assert!(!tooltip_shown(&c, TOOL), "{prop:?}: up as it opened");
+
+        // Another tool's tooltip is not in its way.
+        c.component_event(TOOL, EventKind::MouseLeave, &mouse);
+        c.component_event(8, EventKind::MouseEnter, &mouse);
+        wait(&mut c, 500);
+        assert!(tooltip_shown(&c, 8), "{prop:?}: another tool's");
+        close(&mut c);
+
+        c.component_event(8, EventKind::MouseLeave, &mouse);
+        wait(&mut c, 1000);
+
+        // One open elsewhere comes to the tool as its tooltip waits.
+        apply(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: POPUP,
+                    tag: Tag::Overlay,
+                },
+                overlay_prop(POPUP, crate::OverlayProp::Anchor(OverlayAnchor::Node(8))),
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: POPUP,
+                    before: None,
+                },
+            ],
+        );
+        c.commit();
+        c.component_event(TOOL, EventKind::MouseEnter, &mouse);
+        wait(&mut c, 300);
+        apply(&mut c, vec![overlay_prop(POPUP, prop)]);
+        c.commit();
+        wait(&mut c, 1000);
+        assert!(!tooltip_shown(&c, TOOL), "{prop:?}: it moved there");
+        close(&mut c);
+        c.component_event(TOOL, EventKind::MouseLeave, &mouse);
+
+        // The keyboard's focus shows one too, until the popup it opens.
+        c.set_input_modality(crate::platform::InputModality::Keyboard);
+        c.set_states(TOOL, crate::tailwind::state::FOCUSED);
+        c.commit();
+        assert!(tooltip_shown(&c, TOOL), "{prop:?}: the focus shows it");
+        open(&mut c);
+        assert!(!tooltip_shown(&c, TOOL), "{prop:?}: the focus stays");
+    }
+}
+
 /// A row with a tooltip and an item in it with its own: only the innermost
 /// shows. The row's waits while the pointer is on the item, and comes back
 /// when the pointer returns to the row.
@@ -4916,7 +5105,9 @@ fn an_escape_only_overlay_hears_escape_and_leaves_back_to_what_is_under_it() {
     };
     let root_hears_back = |c: &Core<FakeEngine>| {
         let root = c.key(ROOT_ID).unwrap();
-        c.nodes[root as usize].events.contains(EventKind::BackPress)
+        c.nodes[root as usize]
+            .mounted_events()
+            .contains(EventKind::BackPress)
     };
     assert_eq!(escape_bound(&mut c), Some(true));
     assert!(root_hears_back(&c), "the popover hears back");

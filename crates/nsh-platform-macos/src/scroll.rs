@@ -1582,6 +1582,8 @@ fn shown_at_with(surface: &Rc<Surface>, view: &NshView, to: Offset, wake: bool) 
         .as_ref()
         .is_some_and(|s| s.indicator)
         .then(|| view.visible_bounds());
+    // Its window's, read before its state is borrowed.
+    let dark = visible.is_some() && crate::window::view_dark(surface, view);
     let (id, x, y, pulled) = {
         let mut state = view.state_mut();
         let (w, h) = (state.frame.size.width.0, state.frame.size.height.0);
@@ -1601,7 +1603,7 @@ fn shown_at_with(surface: &Rc<Surface>, view: &NshView, to: Offset, wake: bool) 
         if s.indicator && visible.and_then(|v| thumb(s, w, h, v)).is_some() {
             s.live.shown = now(surface);
             s.live.alpha = 1.0;
-            s.live.dark = crate::system::dark(surface);
+            s.live.dark = dark;
         } else {
             s.live.alpha = 0.0;
         }
@@ -4342,6 +4344,7 @@ pub(crate) fn hovered(surface: &Rc<Surface>, view: &NshView) {
         return;
     }
     let visible = view.visible_bounds();
+    let dark = crate::window::view_dark(surface, view);
     {
         let mut state = view.state_mut();
         let (w, h) = (state.frame.size.width.0, state.frame.size.height.0);
@@ -4356,16 +4359,40 @@ pub(crate) fn hovered(surface: &Rc<Surface>, view: &NshView) {
             return;
         }
         s.live.alpha = 1.0;
-        s.live.dark = crate::system::dark(surface);
+        s.live.dark = dark;
     }
     update_overlays_with(view, Some(visible));
     ensure_ticking(surface, view);
+}
+
+/// The window whose root view is `root` shows in another color scheme: the
+/// indicators shown in it take it now, as they do when they show.
+pub(crate) fn scheme_changed(surface: &Surface, root: &NshView) {
+    let dark = crate::window::view_dark(surface, root);
+    let mut stack = vec![root.clone()];
+    while let Some(view) = stack.pop() {
+        let shown = {
+            let mut state = view.state_mut();
+            match state.scroll.as_mut() {
+                Some(s) if s.indicator && s.live.alpha > 0.0 && s.live.dark != dark => {
+                    s.live.dark = dark;
+                    true
+                }
+                _ => false,
+            }
+        };
+        if shown {
+            update_overlays_with(&view, None);
+        }
+        stack.extend(view.child_views());
+    }
 }
 
 /// The mouse grabbed `view`'s indicator ([`grabs_thumb`]).
 pub(crate) fn thumb_begin(surface: &Rc<Surface>, view: &NshView) {
     interrupt(surface, view);
     let visible = view.visible_bounds();
+    let dark = crate::window::view_dark(surface, view);
     {
         let mut state = view.state_mut();
         let Some(s) = state.scroll.as_ref() else {
@@ -4381,7 +4408,7 @@ pub(crate) fn thumb_begin(surface: &Rc<Surface>, view: &NshView) {
         s.live.phase = Phase::Thumb { start };
         s.live.shown = now(surface);
         s.live.alpha = 1.0;
-        s.live.dark = crate::system::dark(surface);
+        s.live.dark = dark;
     }
     update_overlays_with(view, Some(visible));
     emit(surface, view, EventKind::ScrollDragStart);

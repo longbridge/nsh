@@ -42,6 +42,8 @@ of `nsh-platform-android` (`link-gates`), without `nsh-extra`'s modules, and `pa
 links each ABI the package takes with this machine's `rust-lld`, once stripped for the package and once whole for
 `.nsh/android/symbols/<abi>/`, both with one build ID. rustc exports every `#[no_mangle]` function of a `cdylib`, and
 the linker keeps what is exported, so `script/link-kit.js` takes the gates' parts out of the kit's version script.
+On Linux and Android the kit's script also ties each function's exception table to the function (`link-order.js`), or
+the linker keeps the tables of every function it drops.
 `nsh package`
 (Linux, macOS, Windows, Android, iOS) builds a release runner with only the Cargo
 features the app can reach (`crates/nsh-cli/src/native_features.rs`, on the gates of `linked_gates`) for apps with Rust

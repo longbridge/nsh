@@ -152,6 +152,12 @@ function App() {
       format: "markdown",
     });
     step("Markdown", () => `${shapeOf(md.getJSON() as NodeJSON)} ${md.getMarkdown().trim().split("\n").length}`);
+    step("CodeCell", () => {
+      const table = (content: string) =>
+        createRichEditor({ extensions: [StarterKit, TableKit], content, format: "markdown" });
+      const source = table("<table><tr><td><pre><code>one&#10;&#10;  two</code></pre></td></tr></table>");
+      return shapeOf(table(source.getMarkdown()).getJSON() as NodeJSON).replace(/\n/g, "|");
+    });
     step("Text", () => JSON.stringify(md.getText()));
     step("Configure", () => {
       const without = createRichEditor({

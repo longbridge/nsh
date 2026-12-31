@@ -344,6 +344,20 @@ impl Fragment {
         self.nodes_between(0, self.size, f)
     }
 
+    /// How many children it shares with `old` at its start, and after those
+    /// at its end.
+    pub(crate) fn shared_ends<'a>(
+        &self,
+        old: impl ExactSizeIterator<Item = &'a Node> + DoubleEndedIterator + Clone,
+    ) -> (usize, usize) {
+        let new = self.nodes();
+        let shared = |(a, b): &(&Node, &Node)| a.ptr_eq(b);
+        let head = new.iter().zip(old.clone()).take_while(shared).count();
+        let most = new.len().min(old.len()) - head;
+        let ends = new.iter().rev().zip(old.rev()).take(most);
+        (head, ends.take_while(shared).count())
+    }
+
     /// The text between `from` and `to`, `block_separator` between blocks
     /// and `leaf_text` for leaves that are not text.
     pub fn text_between(
@@ -526,8 +540,25 @@ impl Fragment {
             return self.clone();
         }
         let mut copy = self.nodes().to_vec();
+        let Storage::Indexed(indexed) = &self.storage else {
+            copy[index] = node;
+            return Fragment::from_joined(copy);
+        };
+        // The others' sizes are known: the ends after it move by what it
+        // grew by, and no other node is read.
+        let (was, now) = (current.node_size(), node.node_size());
         copy[index] = node;
-        Fragment::from_joined(copy)
+        let mut ends = indexed.ends.clone();
+        for end in &mut ends[index..] {
+            *end = *end - was + now;
+        }
+        Fragment {
+            storage: Storage::Indexed(Arc::new(IndexedFragment {
+                nodes: copy.into_boxed_slice(),
+                ends,
+            })),
+            size: self.size - was + now,
+        }
     }
 
     /// This fragment with `node` added first.

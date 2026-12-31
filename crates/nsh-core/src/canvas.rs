@@ -556,7 +556,21 @@ pub fn measure_line(
     if text.is_empty() {
         return Points::ZERO;
     }
-    advance(engine, font, text)
+    advance(engine, font, text, None)
+}
+
+/// The width of `text` on one line in `font`, shaped in `locale` (the same
+/// locale `Text` elements use).
+pub(crate) fn measure_line_in_locale(
+    engine: &impl crate::text::TextEngine,
+    font: &CanvasFont,
+    text: &str,
+    locale: crate::platform::Locale,
+) -> Points {
+    if text.is_empty() {
+        return Points::ZERO;
+    }
+    advance(engine, font, text, Some(locale))
 }
 
 /// What closes a text ending in white space while it is measured.
@@ -567,8 +581,13 @@ const MARK: &str = "x";
 /// out without the white space at its end (it hangs past the line, as in
 /// CSS), so a run of spaces measures 0 and `"a "` as `"a"`: such a text is
 /// measured with a mark after it, less the mark.
-fn advance(engine: &impl crate::text::TextEngine, font: &CanvasFont, text: &str) -> Points {
-    styled_advance(engine, font.text_style(), text)
+fn advance(
+    engine: &impl crate::text::TextEngine,
+    font: &CanvasFont,
+    text: &str,
+    locale: Option<crate::platform::Locale>,
+) -> Points {
+    styled_advance(engine, font.text_style(), text, locale)
 }
 
 /// [`advance`] in a text style, which can say more than a canvas font (a
@@ -577,11 +596,13 @@ pub(crate) fn styled_advance(
     engine: &impl crate::text::TextEngine,
     style: crate::text::ResolvedTextStyle,
     text: &str,
+    locale: Option<crate::platform::Locale>,
 ) -> Points {
     let width = |text: &str| {
         let mut attributed = crate::text::AttributedText {
             no_wrap: true,
             max_lines: 1,
+            locale,
             ..Default::default()
         };
         attributed.push(text, style);
@@ -628,7 +649,7 @@ pub fn line_metrics(
     let width = if text.is_empty() {
         Points::ZERO
     } else {
-        advance(engine, font, text)
+        advance(engine, font, text, None)
     };
     TextMetrics {
         width,

@@ -80,7 +80,7 @@ default).
 | `lineHeight` | `number` | `18` | The height of a row, in points. |
 | `accessibilityLabel` | `string` | none | What screen readers say the terminal is. |
 | `cursorClass`, `cursorStyle` | `string`, `StyleProp<ViewStyle>` | none | Override the default cursor: a translucent foreground block when focused, an outline when blurred, hidden when read-only. |
-| `cursorBlink` | `boolean` | `true` | Toggle the focused cursor every 530 ms. Input and cursor movement restart the visible phase. The cursor stays steady with reduced motion or after 10 idle seconds on Linux. |
+| `cursorBlink` | `boolean` | `true` | Toggle the focused cursor every 530 ms. Input and cursor movement restart the visible phase. The cursor stays steady with reduced motion or after 10 idle seconds on Linux. A program that asks for a blinking or a steady cursor (`CSI Ps SP q`) goes before this. |
 | `readOnly` | `boolean` | `false` | Stop sending user input, release keyboard focus and cancel pending focus. You can still scroll, select and copy text. The emulator still answers program queries. |
 | `palette` | `TerminalPalette` | none | Optional `foreground`, `background` and `ansi` (16 CSS colors, normal then bright). |
 | `sendComposing` | `boolean` | `false` | Send what a keyboard composes as it changes, not only what it commits: each letter of a word a phone's keyboard is still composing reaches the program at once (another screen on the same session shows it), and a change to letters sent already (autocorrect, a suggestion) sends backspaces and the new text. The composition is then not drawn at the cursor; the program echoes it. An input method that composes characters from letters (pinyin, kana) would send those letters and erase them. |

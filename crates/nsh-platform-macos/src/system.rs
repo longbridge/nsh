@@ -323,7 +323,7 @@ fn appearance_changed(surface: &Rc<Surface>) {
     });
     if watched {
         if appearance(surface) == nsh_core::platform::Appearance::System {
-            crate::popup::set_appearance(surface, None);
+            crate::popup::set_appearance(surface);
         }
         update(surface);
     }
@@ -868,11 +868,13 @@ pub(crate) fn environment_applied(surface: &Surface) {
     follow_background(surface);
 }
 
-/// Sets the surface's background (see the module doc), if it changed. A
-/// see-through window ([`crate::AppOptions::transparent`]) has none: what
-/// the app leaves unpainted shows what is behind the window.
-fn follow_background(surface: &Surface) {
+/// Sets the surface's background (see the module doc), and the main
+/// window's, if they changed. A see-through window
+/// ([`crate::AppOptions::transparent`]) has none: what the app leaves
+/// unpainted shows what is behind the window.
+pub(crate) fn follow_background(surface: &Surface) {
     if surface.transparent.get() {
+        surface.main_background.set(None);
         if surface.background.replace(None).is_some()
             && let Some(layer) = crate::view::superview(surface.root.ns()).and_then(|v| v.layer())
         {
@@ -903,20 +905,42 @@ fn follow_background(surface: &Surface) {
     } else {
         nsh_core::Color::rgba(255, 255, 255, 255)
     });
-    if surface.background.replace(Some(color)) == Some(color) {
+    // The main window's: the app's fill, else its own color scheme's.
+    let own = surface.window_schemes.borrow().get(&ROOT_ID).copied();
+    let main = match (app, own) {
+        (None, Some(scheme)) => scheme_background(surface, scheme),
+        _ => color,
+    };
+    if surface.background.replace(Some(color)) != Some(color) {
+        crate::window::set_background(surface, color);
+    }
+    if surface.main_background.replace(Some(main)) == Some(main) {
         return;
     }
-    crate::window::set_background(surface, color);
     // The root's own layer is the app's (its style); the view holding it
     // is the surface's. A main window that shows through keeps it clear.
     let Some(layer) = crate::view::superview(surface.root.ns()).and_then(|v| v.layer()) else {
         surface.background.set(None);
+        surface.main_background.set(None);
         return;
     };
     if surface.main_window.shows_through() {
         return;
     }
-    crate::surface::quiet(|| layer.setBackgroundColor(Some(&crate::text::cg_color(color))));
+    crate::surface::quiet(|| layer.setBackgroundColor(Some(&crate::text::cg_color(main))));
+}
+
+/// The background window `id` (its root node) shows behind its root: the
+/// main window's ([`Surface::main_background`]); for another, its own
+/// color scheme's where it has one, else the surface's.
+pub(crate) fn background_of(surface: &Surface, id: NodeId) -> Option<nsh_core::Color> {
+    if id == ROOT_ID {
+        return surface.main_background.get();
+    }
+    match surface.window_schemes.borrow().get(&id) {
+        Some(&scheme) => Some(scheme_background(surface, scheme)),
+        None => surface.background.get(),
+    }
 }
 
 /// Device pixels per point of the surface's window (or the main screen's).
@@ -1269,18 +1293,41 @@ pub(crate) fn set_appearance(surface: &Rc<Surface>, appearance: nsh_core::platfo
 /// app's alone. `System` clears them all: they follow the host window's or
 /// the system's again.
 pub(crate) fn apply_appearance(surface: &Surface) {
+    let appearance = app_ns_appearance(surface);
+    // The main window's own color scheme, if it has one, over the app's.
+    let root = crate::window::window_appearance(surface, nsh_core::ROOT_ID);
+    surface.root.ns().setAppearance(root.as_deref());
+    crate::window::set_appearance(surface);
+    crate::popup::set_appearance(surface);
+    if surface.standalone.get() {
+        NSApplication::sharedApplication(surface.mtm).setAppearance(appearance.as_deref());
+    }
+}
+
+/// The AppKit appearance of the app's appearance (`None`: the system's or
+/// the host window's).
+pub(crate) fn app_ns_appearance(surface: &Surface) -> Option<Retained<NSAppearance>> {
     use nsh_core::platform::Appearance;
     let appearance = match (appearance(surface), simulated_dark()) {
         (Appearance::System, Some(true)) => Appearance::Dark,
         (Appearance::System, Some(false)) => Appearance::Light,
         (appearance, _) => appearance,
     };
-    let appearance = ns_appearance(appearance);
-    surface.root.ns().setAppearance(appearance.as_deref());
-    crate::window::set_appearance(surface, appearance.as_deref());
-    crate::popup::set_appearance(surface, appearance.as_deref());
-    if surface.standalone.get() {
-        NSApplication::sharedApplication(surface.mtm).setAppearance(appearance.as_deref());
+    ns_appearance(appearance)
+}
+
+/// The background a window with a color scheme of its own shows behind its
+/// root: the scheme's, as the surface's default is the app's.
+pub(crate) fn scheme_background(
+    surface: &Surface,
+    scheme: nsh_core::platform::ColorScheme,
+) -> nsh_core::Color {
+    if !surface.standalone.get() {
+        nsh_core::Color::rgba(0, 0, 0, 0)
+    } else if scheme == nsh_core::platform::ColorScheme::Dark {
+        nsh_core::Color::rgba(10, 10, 10, 255)
+    } else {
+        nsh_core::Color::rgba(255, 255, 255, 255)
     }
 }
 
@@ -1497,13 +1544,19 @@ fn show_dialog(surface: &Rc<Surface>, dialog: &AlertDialogRequest) {
         }
     }
     follow_text_field(&alert, dialog, &order, &answer);
-    // The alert takes the surface's appearance, which the app may force.
-    alert
-        .window()
-        .setAppearance(Some(&surface.root.ns().effectiveAppearance()));
     // The window the user is in (a window of the app's own when it has the
     // keyboard) while they see it; `None`: on its own, the app activated.
     let window = crate::window::panel_window(surface);
+    // The alert takes the appearance of the window it slides down from (its
+    // own color scheme's, else the app's, which the app may force), or of
+    // the main window when it shows alone.
+    let root = window.as_deref().map_or_else(
+        || surface.root.clone(),
+        |window| crate::window::root_of_window(surface, window),
+    );
+    alert
+        .window()
+        .setAppearance(Some(&root.ns().effectiveAppearance()));
     let id = dialog.id;
     SYSTEM.with(|s| {
         s.borrow_mut().dialogs.push(Shown {
