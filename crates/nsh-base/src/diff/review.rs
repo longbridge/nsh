@@ -11,7 +11,7 @@ use nsh_core::prelude::*;
 use super::{
     DiffHunkBounds, DiffLine, DiffLineRange, DiffSide, DiffViewEvent, DiffVisibleRange,
     controller::{Dv, State, line_at, wrap_columns},
-    files,
+    files::{self, Files},
     geometry::Geometry,
     layout::{self, Row},
 };
@@ -235,6 +235,22 @@ fn row_hunk(row: &Row) -> Option<usize> {
     }
 }
 
+/// The change of the first of `rows` that has one.
+fn first_hunk(rows: &[Row]) -> Option<usize> {
+    let i = rows.iter().position(|row| row_hunk(row).is_some())?;
+    row_hunk(&rows[i])
+}
+
+/// The change of the last of `rows` that has one. Reads the rows forwards, a
+/// block at a time: memory is slower to read backwards.
+fn last_hunk(rows: &[Row]) -> Option<usize> {
+    rows.rchunks(512)
+        .find(|rows| rows.iter().any(|row| row_hunk(row).is_some()))?
+        .iter()
+        .rev()
+        .find_map(row_hunk)
+}
+
 /// Split the rows after the last top at or above `y`. The height tree
 /// accumulates in f64 but `top` rounds to points, so a top just past
 /// `y` can still compare equal to it.
@@ -254,12 +270,12 @@ fn next_of(rows: &[Row], geometry: &Geometry, y: Points) -> Option<usize> {
     let (before, after) = rows.split_at(past_top(geometry, y + px(1.0)));
     // A change can have rows on both sides of the cut, even with a
     // header in between. Only the first row of a change counts.
-    let last = before.iter().rev().find_map(row_hunk);
+    let last = last_hunk(before);
     after
         .iter()
         .filter_map(row_hunk)
         .find(|&h| Some(h) != last)
-        .or_else(|| rows.iter().find_map(row_hunk))
+        .or_else(|| last.and_then(|_| first_hunk(before)))
 }
 
 /// The last change starting more than a point above `y`, else the last.
@@ -269,11 +285,45 @@ fn previous_of(rows: &[Row], geometry: &Geometry, y: Points) -> Option<usize> {
     while end > 0 && geometry.top(end - 1) >= limit {
         end -= 1;
     }
-    rows[..end]
-        .iter()
-        .rev()
-        .find_map(row_hunk)
-        .or_else(|| rows.iter().rev().find_map(row_hunk))
+    let (before, after) = rows.split_at(end);
+    last_hunk(before).or_else(|| last_hunk(after))
+}
+
+/// The change after (`by` 1) or before (`by` -1) change `at` of `count`, or
+/// `at` itself (`by` 0), among those that show; `None` when `at` does not.
+pub(super) fn step_hunk(
+    rows: &[Row],
+    files: &Files,
+    at: usize,
+    by: isize,
+    count: usize,
+) -> Option<usize> {
+    if at >= count {
+        return None;
+    }
+    if !files.any_collapsed() {
+        return Some((at as isize + by).rem_euclid(count as isize) as usize);
+    }
+    // One walk over the rows, which only the changes that show have, costs
+    // less than looking up each collapsed file.
+    let (mut first, mut last, mut found) = (None, None, false);
+    for row in rows {
+        let Some(h) = row_hunk(row) else { continue };
+        if h == at && !found {
+            found = true;
+            if by == 0 {
+                return Some(at);
+            }
+            if by < 0 && last.is_some() {
+                return last;
+            }
+        } else if h > at && found && by > 0 {
+            return Some(h);
+        }
+        first = first.or(Some(h));
+        last = Some(h);
+    }
+    if by > 0 { first } else { last }.filter(|_| found)
 }
 
 /// The change at `y`, else the first one starting in the view.
@@ -285,11 +335,8 @@ fn current_of(rows: &[Row], geometry: &Geometry, y: Points, height: Points) -> O
     {
         return Some(h);
     }
-    let (i, h) = rows
-        .iter()
-        .enumerate()
-        .skip(end)
-        .find_map(|(i, row)| Some((i, row_hunk(row)?)))?;
+    let i = end + rows[end..].iter().position(|row| row_hunk(row).is_some())?;
+    let h = row_hunk(&rows[i])?;
     // A row between two parts of the same change is within its span.
     (geometry.top(i) < y + height || rows[..end].iter().rev().find_map(row_hunk) == Some(h))
         .then_some(h)
@@ -1148,7 +1195,7 @@ impl Dv {
         }
         let at = nav.hunk()?;
         let st = self.st.borrow();
-        st.files.step_hunk(at, by, st.model.hunks.len())
+        step_hunk(&st.rows, &st.files, at, by, st.model.hunks.len())
     }
 
     pub(crate) fn next_hunk(&self) -> Option<usize> {

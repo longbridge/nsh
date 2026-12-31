@@ -713,27 +713,9 @@ impl Files {
         Some((self.id(index)?, gap - self.sections[index].header_at))
     }
 
-    /// One change either way (or the same one with `by` zero), skipping
-    /// collapsed files. A hidden starting point no longer anchors navigation.
-    pub(super) fn step_hunk(&self, at: usize, by: isize, count: usize) -> Option<usize> {
-        let hidden = |h| {
-            self.section_of_hunk(h as u32)
-                .filter(|f| self.collapsed.contains(f.file.path.as_str()))
-        };
-        if at >= count || hidden(at).is_some() {
-            return None;
-        }
-        let step = |i: usize| (i as isize + by).rem_euclid(count as isize) as usize;
-        let mut next = step(at);
-        while let Some(f) = hidden(next) {
-            let first = f.file.first_hunk as usize;
-            next = if by < 0 {
-                step(first)
-            } else {
-                step(first + f.file.hunks as usize - 1)
-            };
-        }
-        Some(next)
+    /// Whether a file may be collapsed, so that its changes have no rows.
+    pub(super) fn any_collapsed(&self) -> bool {
+        !self.collapsed.is_empty()
     }
 
     /// The path of the collapsed file hunk `index` belongs to.
@@ -1206,14 +1188,22 @@ rename to e
         assert!(a.collapsed);
         assert_eq!(files.set_collapsed("a.rs", Some(true)), None);
         assert_eq!(files.collapsed_file_of_hunk(1).as_deref(), Some("a.rs"));
-        assert_eq!(files.step_hunk(1, 0, 3), None);
-        assert_eq!(files.step_hunk(2, 1, 3), Some(2));
-        assert_eq!(files.step_hunk(2, -1, 3), Some(2));
         assert_eq!(files.collapsed_file_of_hunk(2), None);
         let rows = files.rows(&joined.old, &joined.new, Layout::Unified, false);
         assert_eq!(&rows[..2], &[Row::File { file: 0 }, Row::File { file: 1 }]);
         assert_eq!(rows.len(), 7);
+        // Changes 0 and 1 are hidden: they anchor nothing and are skipped.
+        let step = |at, by| crate::diff::review::step_hunk(&rows, &files, at, by, 3);
+        assert_eq!([step(1, 0), step(1, 1)], [None, None]);
+        assert_eq!([step(2, -1), step(2, 0), step(2, 1)], [Some(2); 3]);
         assert_eq!(files.set_collapsed("missing", None), None);
+        files.set_collapsed("a.rs", Some(false));
+        files.set_collapsed("c.txt", Some(true));
+        let rows = files.rows(&joined.old, &joined.new, Layout::Unified, false);
+        let step = |at, by| crate::diff::review::step_hunk(&rows, &files, at, by, 3);
+        assert_eq!([step(0, -1), step(0, 1)], [Some(1); 2]);
+        assert_eq!([step(1, -1), step(1, 1)], [Some(0); 2]);
+        assert_eq!(step(2, 1), None);
     }
 
     #[test]
