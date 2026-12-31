@@ -592,6 +592,13 @@ impl Drop for Latency {
 }
 
 impl SwapChain {
+    /// How many frames it presented.
+    #[cfg(test)]
+    pub(crate) fn presents(&self) -> u32 {
+        // SAFETY: a plain call on the live swap chain.
+        unsafe { self.swap.GetLastPresentCount() }.unwrap()
+    }
+
     /// A swap chain for `hwnd` of `size` pixels. A composed window uses a
     /// premultiplied one shown by its `composition`.
     pub(crate) fn new(

@@ -722,15 +722,13 @@ mod native {
     use super::*;
 
     /// What the VM's last check found and its download left, the
-    /// operation in progress, the package the last package check
-    /// found, and the end of a cancelled download's transfer still
-    /// winding down.
+    /// operation in progress, and the package the last package check
+    /// found.
     #[derive(Default)]
     struct Found(
         RefCell<Option<Rc<Pending>>>,
         Cell<Option<Kind>>,
         RefCell<Option<Arc<PendingPackage>>>,
-        RefCell<Option<tokio::sync::oneshot::Receiver<()>>>,
         /// What the last `checkForExtension` of each extension found.
         RefCell<BTreeMap<String, Arc<PendingExtension>>>,
         /// Tells the calls that wait for a check that it ended.
@@ -774,7 +772,7 @@ mod native {
     impl Drop for Operation<'_> {
         fn drop(&mut self) {
             self.0.1.set(None);
-            self.0.5.notify_waiters();
+            self.0.4.notify_waiters();
         }
     }
 
@@ -789,7 +787,7 @@ mod native {
                     found.1.set(Some(kind));
                     return Ok(Operation(found));
                 }
-                Some(Kind::Check) => found.5.notified().await,
+                Some(Kind::Check) => found.4.notified().await,
                 Some(Kind::Update) => {
                     return Err(JsError::Error(
                         "an update operation is already in progress".into(),
@@ -809,18 +807,154 @@ mod native {
         sys.locals.get::<Found>().1.get() == Some(Kind::Update)
     }
 
-    /// Waits for the transfer of a download its signal cancelled to end:
-    /// until then it may still write or delete the files an install reads.
+    /// Completion barrier for a blocking transfer that is still winding down
+    /// after its awaiting future was aborted or dropped.
+    struct WindingDown {
+        done: std::sync::atomic::AtomicBool,
+        ended: AbortSignal,
+    }
+
+    impl WindingDown {
+        fn new() -> Self {
+            Self {
+                done: std::sync::atomic::AtomicBool::new(false),
+                ended: AbortSignal::default(),
+            }
+        }
+
+        async fn wait(&self) {
+            self.ended.wait().await;
+        }
+    }
+
+    /// Process-wide winding-down transfers keyed by their normalized updates
+    /// directory, so separate [`System`] instances (such as consecutive Rust
+    /// [`prompt_for_update`] calls) wait on the same partial files.
+    static WINDING_DOWN: std::sync::Mutex<BTreeMap<PathBuf, Vec<Arc<WindingDown>>>> =
+        std::sync::Mutex::new(BTreeMap::new());
+
+    fn normalize_dir(dir: &std::path::Path) -> PathBuf {
+        dir.components().collect()
+    }
+
+    /// Marks a blocking transfer complete, removes it from [`WINDING_DOWN`]
+    /// (pruning empty entries), and wakes any waiting callers.
+    struct FinishTransfer {
+        dir: PathBuf,
+        handle: Arc<WindingDown>,
+    }
+
+    impl Drop for FinishTransfer {
+        fn drop(&mut self) {
+            {
+                let mut map = WINDING_DOWN.lock().unwrap_or_else(|e| e.into_inner());
+                self.handle
+                    .done
+                    .store(true, std::sync::atomic::Ordering::Release);
+                if let Some(list) = map.get_mut(&self.dir) {
+                    list.retain(|entry| !Arc::ptr_eq(entry, &self.handle));
+                    if list.is_empty() {
+                        map.remove(&self.dir);
+                    }
+                }
+            }
+            self.handle.ended.abort();
+        }
+    }
+
+    /// Waits for any winding-down transfer in `dir` to end, aborting early if
+    /// `signal` aborts. Never holds [`WINDING_DOWN`] across `.await`.
+    async fn wound_down_signal(dir: &std::path::Path, signal: &AbortSignal) -> Result<(), JsError> {
+        if signal.aborted() {
+            return Err(aborted());
+        }
+        let key = normalize_dir(dir);
+        loop {
+            let pending = {
+                let map = WINDING_DOWN.lock().unwrap_or_else(|e| e.into_inner());
+                map.get(&key).cloned().unwrap_or_default()
+            };
+            if pending.is_empty() {
+                return Ok(());
+            }
+            for handle in pending {
+                tokio::select! {
+                    biased;
+                    () = handle.wait() => {}
+                    () = signal.wait() => return Err(aborted()),
+                }
+            }
+        }
+    }
+
+    /// Waits for any winding-down transfer in `dir` to end: until then it may
+    /// still write or delete the files an install reads.
     #[cfg(any(
         all(target_os = "linux", not(target_env = "ohos")),
         target_os = "macos",
         windows,
         target_os = "android"
     ))]
-    async fn wound_down(found: &Found) {
-        let winding_down = found.3.borrow_mut().take();
-        if let Some(winding_down) = winding_down {
-            let _ = winding_down.await;
+    async fn wound_down(dir: &std::path::Path) {
+        let key = normalize_dir(dir);
+        loop {
+            let pending = {
+                let map = WINDING_DOWN.lock().unwrap_or_else(|e| e.into_inner());
+                map.get(&key).cloned().unwrap_or_default()
+            };
+            if pending.is_empty() {
+                return;
+            }
+            for handle in pending {
+                handle.wait().await;
+            }
+        }
+    }
+
+    /// Resolves the updates directory key matching [`Pending::dir`] for
+    /// `prepare_install`, `install`, and `install_on_quit`.
+    #[cfg(any(
+        all(target_os = "linux", not(target_env = "ohos")),
+        target_os = "macos",
+        windows,
+        target_os = "android"
+    ))]
+    fn updates_dir(sys: &System, update: Option<&Rc<Pending>>) -> Option<PathBuf> {
+        update
+            .map(|pending| pending.dir.clone())
+            .or_else(|| found(sys).map(|pending| pending.dir.clone()))
+            .or_else(|| sys.data_dir.as_ref().map(|dir| dir.join(UPDATES)))
+    }
+
+    /// Whether a blocking transfer should stop (either because the caller's
+    /// [`AbortSignal`] aborted or because the awaiting future dropped).
+    trait StopSignal {
+        fn stopped(&self) -> bool;
+    }
+
+    impl StopSignal for AbortSignal {
+        fn stopped(&self) -> bool {
+            self.aborted()
+        }
+    }
+
+    /// Separates stopping a blocking transfer on future drop (`stop`) from an
+    /// explicit caller `AbortSignal` (`signal`), which also deletes partial
+    /// files on disk.
+    struct TransferStop<'a> {
+        stop: &'a AbortSignal,
+        signal: &'a AbortSignal,
+    }
+
+    impl TransferStop<'_> {
+        fn caller_aborted(&self) -> bool {
+            self.signal.aborted()
+        }
+    }
+
+    impl StopSignal for TransferStop<'_> {
+        fn stopped(&self) -> bool {
+            self.stop.aborted() || self.signal.aborted()
         }
     }
 
@@ -831,13 +965,34 @@ mod native {
         host: Arc<dyn UpdaterHost>,
         available: Available,
         dir: PathBuf,
-        archive: RefCell<Option<PathBuf>>,
+        archive: RefCell<Option<Archive>>,
         #[cfg(any(
             all(target_os = "linux", not(target_env = "ohos")),
             target_os = "macos",
             windows
         ))]
         installation: nsh_updater::install::Installation,
+    }
+
+    /// A downloaded archive and what the manifest says of it. Its install
+    /// checks it again: the file may wait on disk for long.
+    #[derive(Debug, Clone)]
+    #[cfg_attr(
+        not(any(
+            all(target_os = "linux", not(target_env = "ohos")),
+            target_os = "macos",
+            windows,
+            target_os = "android"
+        )),
+        allow(dead_code)
+    )]
+    struct Archive {
+        path: PathBuf,
+        /// Its SHA-256: the release's, or the one a patch makes. Without one
+        /// it does not install.
+        sha256: Option<String>,
+        /// Its size, when the manifest says it (not for what a patch makes).
+        size: Option<u64>,
     }
 
     /// Runs `work` off the engine thread.
@@ -1116,7 +1271,7 @@ mod native {
             downloaded.retain(|update| update.strong_count() > 0);
             let updates = downloaded.iter().filter_map(Weak::upgrade);
             updates
-                .filter_map(|update| update.archive.borrow().clone())
+                .filter_map(|update| Some(update.archive.borrow().as_ref()?.path.clone()))
                 .collect()
         })
     }
@@ -1571,13 +1726,16 @@ mod native {
     fn download_with_retry(
         target: &DownloadTarget<'_>,
         policy: RetryPolicy,
-        cancel: &AbortSignal,
+        cancel: &impl StopSignal,
         mut progress: impl FnMut(u64, Option<u64>) -> bool,
         verify: impl Fn(&std::path::Path) -> Result<(), String>,
     ) -> Result<(), String> {
         let mut failures = 0u32;
         let mut furthest = 0u64;
         loop {
+            if cancel.stopped() {
+                return Err("download cancelled".to_owned());
+            }
             let mut reached = 0u64;
             let result = download_once(
                 target,
@@ -1604,13 +1762,13 @@ mod native {
             let until = std::time::Instant::now() + wait;
             loop {
                 let left = until.saturating_duration_since(std::time::Instant::now());
-                if left.is_zero() || cancel.aborted() {
+                if left.is_zero() || cancel.stopped() {
                     break;
                 }
                 std::thread::sleep(left.min(std::time::Duration::from_millis(50)));
             }
             // Let a cancellation made during the wait stop the retry.
-            if cancel.aborted() || !progress(furthest, target.size) {
+            if cancel.stopped() || !progress(furthest, target.size) {
                 return Err("download cancelled".to_owned());
             }
         }
@@ -1751,7 +1909,7 @@ mod native {
         {
             return Err(changed());
         }
-        transfer(&found, pending(&sys)?, on_progress, signal).await
+        transfer(pending(&sys)?, on_progress, signal).await
     }
 
     /// Downloads `update`, whatever later checks found.
@@ -1762,33 +1920,28 @@ mod native {
     ) -> Result<(), JsError> {
         let found = sys.locals.get::<Found>();
         let _operation = begin(&found, Kind::Update).await?;
-        transfer(&found, update, on_progress, AbortSignal::default()).await
+        transfer(update, on_progress, AbortSignal::default()).await
     }
 
     /// The download of `pending`, in an operation its caller began.
     async fn transfer(
-        found: &Found,
         pending: Rc<Pending>,
         on_progress: Option<Box<dyn Fn(UpdateProgress)>>,
         signal: AbortSignal,
     ) -> Result<(), JsError> {
-        // A cancelled download whose transfer is still winding down (a
-        // stalled body notices only at the host's timeout) holds the
+        let dir_key = normalize_dir(&pending.dir);
+        // A stopped or aborted download whose transfer is still winding down
+        // (a stalled body notices only at the host's timeout) holds the
         // partial file's lock: wait for it before starting again.
-        let winding_down = found.3.borrow_mut().take();
-        if let Some(mut winding_down) = winding_down {
-            tokio::select! {
-                _ = &mut winding_down => {}
-                () = signal.wait() => {
-                    *found.3.borrow_mut() = Some(winding_down);
-                    return Err(aborted());
-                }
-            }
+        wound_down_signal(&dir_key, &signal).await?;
+        if signal.aborted() {
+            return Err(aborted());
         }
         let host = pending.host.clone();
         let dir = pending.dir.clone();
         let url = pending.available.url.clone();
-        let sha256 = pending.available.sha256.clone().unwrap_or_default();
+        let expected = pending.available.sha256.clone();
+        let sha256 = expected.clone().unwrap_or_default();
         let size = pending.available.size;
         #[cfg(any(
             all(target_os = "linux", not(target_env = "ohos")),
@@ -1801,20 +1954,34 @@ mod native {
             .clone()
             .map(|delta| (delta, pending.installation.clone()));
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        // Closed when the transfer ends, also one this call stopped waiting for.
-        let (ended, ended_rx) = tokio::sync::oneshot::channel::<()>();
-        let cancel = signal.clone();
+        // Separate stop signal for future drops so partial files stay on disk
+        // for resume unless the caller's own `signal` aborted.
+        let stop = AbortSignal::default();
+        let handle = Arc::new(WindingDown::new());
+        let finish = FinishTransfer {
+            dir: dir_key.clone(),
+            handle: handle.clone(),
+        };
+        let worker_stop = stop.clone();
+        let worker_signal = signal.clone();
         let in_use = archives_in_use();
         let mut work = std::pin::pin!(blocking(move || {
-            let _ended = ended;
+            let _finish = finish;
             std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
             let key = part_key(&sha256);
             let part_name = format!("download-{key}.part");
             let dest_name = format!("download-{key}");
             let part = dir.join(&part_name);
+            let cancel = TransferStop {
+                stop: &worker_stop,
+                signal: &worker_signal,
+            };
             let progress =
-                |received, total| !cancel.aborted() && tx.send((received, total)).is_ok();
+                |received, total| !cancel.stopped() && tx.send((received, total)).is_ok();
             let result = (|| {
+                if cancel.stopped() {
+                    return Err("download cancelled".to_owned());
+                }
                 cleanup_stale_downloads(&dir, &part_name, &dest_name, &in_use);
                 // The patch from the running version first, the archive when
                 // it cannot make the new app.
@@ -1833,8 +2000,14 @@ mod native {
                         &cancel,
                         progress,
                     ) {
-                        Ok(path) => return Ok(path),
-                        Err(e) if cancel.aborted() => return Err(e),
+                        Ok(path) => {
+                            return Ok(Archive {
+                                path,
+                                sha256: Some(delta.result.clone()),
+                                size: None,
+                            });
+                        }
+                        Err(e) if cancel.stopped() => return Err(e),
                         Err(e) => {
                             log::warn!("updater: downloading the whole app, the patch failed: {e}")
                         }
@@ -1861,15 +2034,47 @@ mod native {
                         Ok(())
                     }
                 })?;
-                Ok(dest)
+                Ok(Archive {
+                    path: dest,
+                    sha256: expected,
+                    size,
+                })
             })();
-            if result.is_err() && cancel.aborted() {
-                // Cancelled by the app: start over next time.
+            if result.is_err() && cancel.caller_aborted() {
+                // Cancelled by the app's AbortSignal: start over next time.
                 let _ = std::fs::remove_file(&part);
                 remove_delta_parts(&dir);
             }
             result
         }));
+        // Stops the blocking transfer (without aborting the caller's `signal`)
+        // and records `handle` in `WINDING_DOWN` if this future is aborted or
+        // dropped before `work` finishes.
+        // Declared after `work` and `rx` so `stop.abort()` runs before `rx`
+        // drops and `tx.send()` fails on the blocking thread.
+        struct InFlight {
+            dir: PathBuf,
+            stop: AbortSignal,
+            handle: Option<Arc<WindingDown>>,
+        }
+
+        impl Drop for InFlight {
+            fn drop(&mut self) {
+                if let Some(handle) = self.handle.take() {
+                    self.stop.abort();
+                    let mut map = WINDING_DOWN.lock().unwrap_or_else(|e| e.into_inner());
+                    if !handle.done.load(std::sync::atomic::Ordering::Acquire) {
+                        map.entry(self.dir.clone()).or_default().push(handle);
+                    }
+                }
+            }
+        }
+
+        let mut in_flight = InFlight {
+            dir: dir_key,
+            stop,
+            handle: Some(handle),
+        };
         let post = |received: u64, total: Option<u64>| {
             if let Some(on_progress) = &on_progress {
                 on_progress(UpdateProgress {
@@ -1883,11 +2088,13 @@ mod native {
                 // A transfer that ended wins over a signal aborting
                 // meanwhile; an abort over progress still queued.
                 biased;
-                result = &mut work => break result,
+                result = &mut work => {
+                    in_flight.handle = None;
+                    break result;
+                }
                 () = signal.wait() => {
                     // The transfer stops at its next piece, retry or the
                     // host's stall timeout, and deletes its partial file.
-                    *found.3.borrow_mut() = Some(ended_rx);
                     return Err(aborted());
                 }
                 Some((received, total)) = rx.recv() => post(received, total),
@@ -1900,11 +2107,12 @@ mod native {
         while let Ok((received, total)) = rx.try_recv() {
             post(received, total);
         }
-        let path = result?;
-        if let Some(previous) = pending.archive.borrow_mut().replace(path.clone())
-            && previous != path
+        let archive = result?;
+        let path = archive.path.clone();
+        if let Some(previous) = pending.archive.borrow_mut().replace(archive)
+            && previous.path != path
         {
-            let _ = std::fs::remove_file(previous);
+            let _ = std::fs::remove_file(previous.path);
         }
         DOWNLOADED.with_borrow_mut(|downloaded| downloaded.push(Rc::downgrade(&pending)));
         Ok(())
@@ -1953,7 +2161,7 @@ mod native {
         dir: &std::path::Path,
         delta: &nsh_updater::Delta,
         in_use: &[PathBuf],
-        cancel: &AbortSignal,
+        cancel: &TransferStop<'_>,
         progress: impl FnMut(u64, Option<u64>) -> bool,
     ) -> Result<PathBuf, String> {
         use std::{fs, io::BufWriter};
@@ -1995,6 +2203,12 @@ mod native {
                 size: Some(delta.size),
             };
             download_with_retry(&target, RetryPolicy::DEFAULT, cancel, progress, |_| Ok(()))?;
+            if cancel.stopped() {
+                if cancel.caller_aborted() {
+                    let _ = fs::remove_file(&patch);
+                }
+                return Err("download cancelled".to_owned());
+            }
             let base = fs::read(&base_path).map_err(|e| e.to_string())?;
             let out_path = dir.join(format!("delta-{key}.tar"));
             let applied = (|| {
@@ -2449,7 +2663,7 @@ mod native {
         let found = sys.locals.get::<Found>();
         let _operation = begin(&found, Kind::Check).await?;
         let (Some(host), Some(data_dir)) = (sys.updater.clone(), sys.data_dir.clone()) else {
-            found.4.borrow_mut().remove(&id);
+            found.3.borrow_mut().remove(&id);
             return Ok(None);
         };
         let worker = host.clone();
@@ -2500,7 +2714,7 @@ mod native {
         })
         .await?;
         let Some((config, available, installed_build)) = checked else {
-            found.4.borrow_mut().remove(&id);
+            found.3.borrow_mut().remove(&id);
             return Ok(None);
         };
         let update = ExtensionUpdate {
@@ -2511,7 +2725,7 @@ mod native {
             size: available.size.map(|size| size as f64),
         };
         let updates = data_dir.join(UPDATES);
-        found.4.borrow_mut().insert(
+        found.3.borrow_mut().insert(
             id.clone(),
             Arc::new(PendingExtension {
                 host,
@@ -2533,7 +2747,7 @@ mod native {
         let found = sys.locals.get::<Found>();
         let _operation = begin(&found, Kind::Update).await?;
         let pending = found
-            .4
+            .3
             .borrow()
             .get(&wanted.id)
             .filter(|pending| pending.available.build as f64 == wanted.build)
@@ -2645,14 +2859,15 @@ mod native {
         Ok(())
     }
 
-    /// As `Application.restart()`.
+    /// As `Application.restart()`, without the `application` capability
+    /// that the app's own restarts need.
     #[cfg(any(
         all(target_os = "linux", not(target_env = "ohos")),
         target_os = "macos",
         windows
     ))]
     async fn restart_app() -> Result<(), JsError> {
-        crate::element::desktop::restart();
+        crate::element::desktop::restart_for_updater();
         std::future::pending().await
     }
 
@@ -2678,7 +2893,7 @@ mod native {
     fn downloaded_app(
         sys: &System,
         update: Option<Rc<Pending>>,
-    ) -> Result<(Rc<Pending>, PathBuf), JsError> {
+    ) -> Result<(Rc<Pending>, Archive), JsError> {
         let pending = update.map_or_else(|| pending(sys), Ok)?;
         let archive = pending
             .archive
@@ -2742,6 +2957,25 @@ mod native {
             }
             Err(message) => Err(JsError::Error(message)),
         }
+    }
+
+    /// Unpacks and checks `archive` beside the app, if it still is what the
+    /// manifest says.
+    #[cfg(any(
+        all(target_os = "linux", not(target_env = "ohos")),
+        target_os = "macos",
+        windows
+    ))]
+    fn stage(
+        installation: &nsh_updater::install::Installation,
+        archive: &Archive,
+    ) -> Result<nsh_updater::install::Staged, String> {
+        let Some(sha256) = &archive.sha256 else {
+            return Err("downloaded update has no SHA-256 digest".into());
+        };
+        installation
+            .stage_verified(&archive.path, sha256, archive.size)
+            .map_err(|e| e.to_string())
     }
 
     /// Whether `err` is a cleanly rolled-back Windows lock held solely by this
@@ -2819,14 +3053,17 @@ mod native {
 
         let found = sys.locals.get::<Found>();
         let _operation = begin(&found, Kind::Update).await?;
-        wound_down(&found).await;
+        if let Some(dir) = updates_dir(&sys, update.as_ref()) {
+            wound_down(&dir).await;
+        }
         let (pending, archive) = downloaded_app(&sys, update)?;
         let installation = pending.installation.clone();
         let version = pending.available.version.clone();
         let outcome = blocking({
             let version = version.clone();
             move || {
-                let staged = installation.stage(&archive).map_err(|e| e.to_string())?;
+                let staged = stage(&installation, &archive)?;
+                let archive = archive.path;
                 // The restart starts the app at the path the user knows: once
                 // the directory or `.app` is swapped, this process' executable
                 // is the old one, moved aside and deleted.
@@ -2873,25 +3110,26 @@ mod native {
         // As `Application.restart()`: the app quits as the user's quit does
         // (storage written, windows closed), and the new version starts
         // once this process has exited (`crate::restart`).
-        crate::element::desktop::restart();
-        std::future::pending().await
+        restart_app().await
     }
 
     #[cfg(target_os = "android")]
     pub(super) async fn install(sys: System, update: Option<Rc<Pending>>) -> Result<(), JsError> {
         let found = sys.locals.get::<Found>();
         let _operation = begin(&found, Kind::Update).await?;
-        wound_down(&found).await;
-        let (pending, archive) = downloaded_app(&sys, update)?;
+        if let Some(dir) = updates_dir(&sys, update.as_ref()) {
+            wound_down(&dir).await;
+        }
+        let (_, archive) = downloaded_app(&sys, update)?;
         let Some(android) = android_updater() else {
             return Err(unavailable());
         };
-        let Some(expected_sha256) = pending.available.sha256.clone() else {
+        let Some(expected_sha256) = archive.sha256 else {
             return Err(JsError::Error(
                 "downloaded Android update has no SHA-256 digest".into(),
             ));
         };
-        run_android_install(android, archive, expected_sha256, pending.available.size).await
+        run_android_install(android, archive.path, expected_sha256, archive.size).await
     }
 
     #[cfg(not(any(
@@ -2915,18 +3153,20 @@ mod native {
     ) -> Result<(), JsError> {
         let found = sys.locals.get::<Found>();
         let _operation = begin(&found, Kind::Update).await?;
-        wound_down(&found).await;
+        if let Some(dir) = updates_dir(&sys, update.as_ref()) {
+            wound_down(&dir).await;
+        }
         let (pending, archive) = downloaded_app(&sys, update)?;
         let installation = pending.installation.clone();
         // Keep any previously staged exit hook intact until the new stage
         // succeeds; set_at_exit below replaces and drops the superseded Staged.
         let staged = blocking({
             let archive = archive.clone();
-            move || installation.stage(&archive).map_err(|e| e.to_string())
+            move || stage(&installation, &archive)
         })
         .await?;
         let version = pending.available.version.clone();
-        register_exit_install(staged, version, archive);
+        register_exit_install(staged, version, archive.path);
         Ok(())
     }
 
@@ -3297,7 +3537,7 @@ mod native {
                     host: Arc::new(Channels(Default::default())),
                     available,
                     dir: dir.0.clone(),
-                    archive: RefCell::new(Some(archive)),
+                    archive: RefCell::new(Some(named(archive))),
                     installation: installation.clone(),
                 })
             };
@@ -3319,6 +3559,168 @@ mod native {
 
             crate::restart::run_at_exit();
             assert_eq!(std::fs::read(&exe).unwrap(), b"2.0.0");
+        }
+
+        /// The archive at `path` as a source names it that knows its hash.
+        #[cfg(any(
+            all(target_os = "linux", not(target_env = "ohos")),
+            target_os = "macos",
+            windows
+        ))]
+        fn named(path: PathBuf) -> Archive {
+            let sha256 = nsh_updater::sha256(&std::fs::read(&path).unwrap());
+            Archive {
+                path,
+                sha256: Some(sha256),
+                size: None,
+            }
+        }
+
+        #[cfg(any(
+            all(target_os = "linux", not(target_env = "ohos")),
+            target_os = "macos",
+            windows
+        ))]
+        #[test]
+        fn an_archive_without_a_hash_does_not_install() {
+            let dir = TempDir::new("no-hash");
+            let root = dir.0.join("Pal");
+            let exe = root.join("Pal.exe");
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::write(&exe, b"1.0.0").unwrap();
+            let path = dir.0.join("v2.zip");
+            write_stored_zip(&path, &[("Pal/Pal.exe", b"2.0.0", 0o100755)]);
+            let installation = nsh_updater::install::Installation::directory(&root, &exe).unwrap();
+
+            let mut archive = named(path);
+            assert!(stage(&installation, &archive).is_ok());
+            archive.sha256 = None;
+            let err = stage(&installation, &archive).unwrap_err();
+            assert!(err.contains("SHA-256"), "{err}");
+            assert_eq!(std::fs::read(&exe).unwrap(), b"1.0.0");
+        }
+
+        /// Serves the files of a release by their URLs.
+        #[cfg(any(
+            all(target_os = "linux", not(target_env = "ohos")),
+            target_os = "macos",
+            windows
+        ))]
+        struct Release(BTreeMap<&'static str, Vec<u8>>);
+
+        #[cfg(any(
+            all(target_os = "linux", not(target_env = "ohos")),
+            target_os = "macos",
+            windows
+        ))]
+        impl UpdaterHost for Release {
+            fn config(&self) -> Option<Vec<u8>> {
+                None
+            }
+
+            fn get(&self, url: &str, from: u64, sink: UpdaterSink<'_>) -> Result<(), String> {
+                let body = self.0.get(url).ok_or("not found")?;
+                sink(from, &body[from as usize..], Some(body.len() as u64))
+            }
+        }
+
+        /// The archive installed is the one the manifest names, also when the
+        /// file changed after its download, and so is what a patch made.
+        #[cfg(any(
+            all(target_os = "linux", not(target_env = "ohos")),
+            target_os = "macos",
+            windows
+        ))]
+        #[test]
+        fn a_download_changed_since_is_not_installed() {
+            const ARCHIVE: &str = "https://x.dev/app.zip";
+            const PATCH: &str = "https://x.dev/app.patch";
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap();
+            let exe_name = if cfg!(windows) { "App.exe" } else { "App" };
+            let write_app = |root: &std::path::Path, version: &str| {
+                std::fs::create_dir_all(root).unwrap();
+                let exe = root.join(exe_name);
+                std::fs::write(&exe, version).unwrap();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+                }
+                exe
+            };
+            for patched in [false, true] {
+                let dir = TempDir::new(if patched { "changed-patch" } else { "changed" });
+                let root = dir.path().join("app");
+                let exe = write_app(&root, "1.0.0");
+                let zip_of = |name: &str, version: &[u8]| {
+                    let path = dir.path().join(name);
+                    write_stored_zip(&path, &[(&format!("app/{exe_name}"), version, 0o100755)]);
+                    std::fs::read(&path).unwrap()
+                };
+                let archive = zip_of("new.zip", b"2.0.0");
+                // As valid and as large as the one released.
+                let other = zip_of("other.zip", b"6.6.6");
+                assert_eq!(archive.len(), other.len());
+
+                let installation =
+                    nsh_updater::install::Installation::directory(&root, &exe).unwrap();
+                let updates = dir.path().join("updates");
+                let sha256 = nsh_updater::sha256(&archive);
+                let mut available = Available::default();
+                available.version = "2.0.0".into();
+                available.url = ARCHIVE.into();
+                available.size = Some(archive.len() as u64);
+                let mut downloaded = updates.join(format!("download-{sha256}"));
+                available.sha256 = Some(sha256);
+                let mut files = BTreeMap::from([(ARCHIVE, archive)]);
+                if patched {
+                    let new = dir.path().join("build/app");
+                    write_app(&new, "2.0.0");
+                    let (mut base, mut tar, mut patch) = (Vec::new(), Vec::new(), Vec::new());
+                    let mut delta = nsh_updater::Delta::default();
+                    delta.from = "1.0.0".into();
+                    delta.base = installation.delta_base(&mut base).unwrap();
+                    delta.result = nsh_updater::delta::tree(&new, &mut tar).unwrap();
+                    nsh_updater::delta::make(&base, &tar, &mut patch).unwrap();
+                    delta.url = PATCH.into();
+                    delta.sha256 = nsh_updater::sha256(&patch);
+                    delta.size = patch.len() as u64;
+                    downloaded = updates.join(format!("delta-{}.tar", delta.result));
+                    available.delta = Some(delta);
+                    files.insert(PATCH, patch);
+                }
+                let sys = System::default();
+                let found = sys.locals.get::<Found>();
+                *found.0.borrow_mut() = Some(Rc::new(Pending {
+                    host: Arc::new(Release(files)),
+                    available,
+                    dir: updates,
+                    archive: RefCell::new(None),
+                    installation: installation.clone(),
+                }));
+                rt.block_on(download(sys.clone(), None, None)).unwrap();
+                let genuine = std::fs::read(&downloaded).unwrap();
+
+                std::fs::write(&downloaded, &other).unwrap();
+                for error in [
+                    rt.block_on(install_on_quit(sys.clone(), None)).unwrap_err(),
+                    rt.block_on(prepare_install(sys.clone(), None)).unwrap_err(),
+                ] {
+                    assert!(error.message().contains("the manifest says"), "{error:?}");
+                }
+                assert_eq!(std::fs::read(&exe).unwrap(), b"1.0.0");
+
+                std::fs::write(&downloaded, genuine).unwrap();
+                let archive = found.0.borrow().as_ref().unwrap().archive.borrow().clone();
+                stage(&installation, &archive.unwrap())
+                    .unwrap()
+                    .finish()
+                    .unwrap();
+                assert_eq!(std::fs::read(&exe).unwrap(), b"2.0.0");
+            }
         }
 
         #[cfg(windows)]
@@ -3386,7 +3788,7 @@ mod native {
                 host: Arc::new(Channels(Default::default())),
                 available,
                 dir: dir.0.clone(),
-                archive: RefCell::new(Some(archive_v2.clone())),
+                archive: RefCell::new(Some(named(archive_v2.clone()))),
                 installation,
             }));
 
@@ -3502,7 +3904,7 @@ mod native {
                     host: Arc::new(Channels(Default::default())),
                     available,
                     dir: dir.0.clone(),
-                    archive: RefCell::new(Some(archive)),
+                    archive: RefCell::new(Some(named(archive))),
                     installation: installation.clone(),
                 })
             };
@@ -4537,9 +4939,382 @@ mod native {
                     .unwrap()
                     .archive
                     .borrow()
-                    .as_deref(),
+                    .as_ref()
+                    .map(|archive| &*archive.path),
                 Some(&*dest)
             );
+        }
+
+        /// Sends the first 4 bytes, signals `stalled` once, and blocks until
+        /// `release` fires; every subsequent request delivers the requested
+        /// slice cleanly. Records `(url, from)` for every request.
+        struct BlockingStallHost {
+            payload: Vec<u8>,
+            stalled: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+            release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+            requests: std::sync::Mutex<Vec<(String, u64)>>,
+        }
+
+        impl UpdaterHost for BlockingStallHost {
+            fn config(&self) -> Option<Vec<u8>> {
+                None
+            }
+
+            fn get(&self, url: &str, from: u64, sink: UpdaterSink<'_>) -> Result<(), String> {
+                self.requests.lock().unwrap().push((url.to_owned(), from));
+                let total = Some(self.payload.len() as u64);
+                if let Some(stalled) = self.stalled.lock().unwrap().take() {
+                    sink(0, &self.payload[..4], total)?;
+                    let _ = stalled.send(());
+                    let _ = self.release.lock().unwrap().recv();
+                    return Err("download stalled".into());
+                }
+                sink(from, &self.payload[from as usize..], total)
+            }
+        }
+
+        #[cfg(any(
+            all(target_os = "linux", not(target_env = "ohos")),
+            target_os = "macos",
+            windows
+        ))]
+        fn has_winding_down(dir: &std::path::Path) -> bool {
+            let key = normalize_dir(dir);
+            WINDING_DOWN
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&key)
+        }
+
+        #[cfg(any(
+            all(target_os = "linux", not(target_env = "ohos")),
+            target_os = "macos",
+            windows
+        ))]
+        #[test]
+        fn dropping_a_held_download_stops_waits_across_systems_and_resumes() {
+            use std::{
+                future::Future,
+                task::{Context, Poll, Waker},
+            };
+
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap();
+
+            let dir = TempDir::new("drop-held-resume");
+            let payload = b"0123456789abcdef";
+            let sha256 = nsh_updater::sha256(payload);
+            let root = dir.path().join("app");
+            let exe = root.join("App");
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::write(&exe, b"1.0.0").unwrap();
+
+            let (stalled_tx, stalled_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let host = Arc::new(BlockingStallHost {
+                payload: payload.to_vec(),
+                stalled: std::sync::Mutex::new(Some(stalled_tx)),
+                release: std::sync::Mutex::new(release_rx),
+                requests: Default::default(),
+            });
+
+            let mut available = Available::default();
+            available.version = "2.0.0".into();
+            available.url = "https://x.dev/app.tar.gz".into();
+            available.sha256 = Some(sha256.clone());
+            available.size = Some(payload.len() as u64);
+
+            let updates = dir.path().join("updates");
+            let make_prompt_state = || {
+                let sys = System {
+                    data_dir: Some(dir.path().to_path_buf()),
+                    ..System::default()
+                };
+                let pending = Rc::new(Pending {
+                    host: host.clone(),
+                    available: available.clone(),
+                    dir: updates.clone(),
+                    archive: RefCell::new(None),
+                    installation: nsh_updater::install::Installation::directory(&root, &exe)
+                        .unwrap(),
+                });
+                (sys, pending)
+            };
+
+            let (sys1, pending1) = make_prompt_state();
+
+            // 1. Dropping `download_held` on `sys1` while stalled (window close,
+            //    Cancel, or app quit) stops the transfer, keeps `.part` on disk,
+            //    and records the winding-down barrier under `updates`.
+            rt.block_on(async {
+                tokio::select! {
+                    _ = download_held(sys1.clone(), pending1.clone(), None) => {
+                        panic!("stalled download finished unexpectedly");
+                    }
+                    _ = stalled_rx => {}
+                }
+            });
+            assert!(!updating(&sys1));
+            assert!(
+                has_winding_down(&updates),
+                "dropping download_held must record a winding-down barrier for the updates dir"
+            );
+            let part = updates.join(format!("download-{sha256}.part"));
+            assert_eq!(std::fs::read(&part).unwrap(), &payload[..4]);
+
+            // 2. A brand-new `System` (as Rust `prompt_for_update` creates on
+            //    every call) waits on the same directory barrier instead of
+            //    racing on `.part.lock`, and dropping it mid-wait keeps the
+            //    barrier intact.
+            let (sys2, pending2) = make_prompt_state();
+            {
+                let mut cx = Context::from_waker(Waker::noop());
+                let mut second = std::pin::pin!(download_held(sys2, pending2, None));
+                assert!(matches!(second.as_mut().poll(&mut cx), Poll::Pending));
+            }
+            assert!(
+                has_winding_down(&updates),
+                "dropping a second download mid-wait must keep the barrier"
+            );
+            assert_eq!(host.requests.lock().unwrap().len(), 1);
+
+            // 3. Dropping `wound_down` mid-wait likewise keeps the barrier.
+            {
+                let mut cx = Context::from_waker(Waker::noop());
+                let mut waiting = std::pin::pin!(wound_down(&updates));
+                assert!(matches!(waiting.as_mut().poll(&mut cx), Poll::Pending));
+            }
+            assert!(
+                has_winding_down(&updates),
+                "dropping wound_down mid-wait must keep the barrier"
+            );
+
+            // 4. A third brand-new `System` waits until `sys1`'s transfer exits,
+            //    then resumes from byte 4 via HTTP Range and completes cleanly.
+            let (sys3, pending3) = make_prompt_state();
+            rt.block_on(async {
+                let mut third = std::pin::pin!(download_held(sys3, pending3, None));
+                {
+                    let mut cx = Context::from_waker(Waker::noop());
+                    assert!(matches!(third.as_mut().poll(&mut cx), Poll::Pending));
+                }
+                assert_eq!(host.requests.lock().unwrap().len(), 1);
+                release_tx.send(()).unwrap();
+                third.await.unwrap();
+            });
+
+            assert_eq!(
+                *host.requests.lock().unwrap(),
+                [
+                    ("https://x.dev/app.tar.gz".to_owned(), 0),
+                    ("https://x.dev/app.tar.gz".to_owned(), 4),
+                ]
+            );
+            assert!(!part.exists());
+            assert!(
+                !has_winding_down(&updates),
+                "winding-down map entry must be removed once the transfer finishes"
+            );
+            let dest = updates.join(format!("download-{sha256}"));
+            assert_eq!(std::fs::read(&dest).unwrap(), payload);
+        }
+
+        #[cfg(any(
+            all(target_os = "linux", not(target_env = "ohos")),
+            target_os = "macos",
+            windows
+        ))]
+        #[test]
+        fn dropping_a_held_delta_download_stops_without_full_fallback_and_keeps_part() {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap();
+
+            let dir = TempDir::new("drop-held-delta");
+            let payload = b"0123456789abcdef";
+            let sha256 = nsh_updater::sha256(payload);
+            let root = dir.path().join("app");
+            let exe = root.join("App");
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::write(&exe, b"1.0.0").unwrap();
+
+            let installation = nsh_updater::install::Installation::directory(&root, &exe).unwrap();
+            let base = installation.delta_base(Vec::new()).unwrap();
+
+            let (stalled_tx, stalled_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let host = Arc::new(BlockingStallHost {
+                payload: payload.to_vec(),
+                stalled: std::sync::Mutex::new(Some(stalled_tx)),
+                release: std::sync::Mutex::new(release_rx),
+                requests: Default::default(),
+            });
+
+            let mut available = Available::default();
+            available.version = "2.0.0".into();
+            available.url = "https://x.dev/app.tar.gz".into();
+            available.sha256 = Some(sha256.clone());
+            available.size = Some(payload.len() as u64);
+            let delta: nsh_updater::Delta = serde_json::from_value(serde_json::json!({
+                "from": "1.0.0",
+                "base": base,
+                "url": "https://x.dev/app.patch",
+                "sha256": sha256,
+                "size": payload.len() as u64,
+                "result": sha256,
+            }))
+            .unwrap();
+            available.delta = Some(delta);
+
+            let updates = dir.path().join("updates");
+            let sys = System {
+                data_dir: Some(dir.path().to_path_buf()),
+                ..System::default()
+            };
+            let pending = Rc::new(Pending {
+                host: host.clone(),
+                available,
+                dir: updates.clone(),
+                archive: RefCell::new(None),
+                installation,
+            });
+
+            rt.block_on(async {
+                tokio::select! {
+                    _ = download_held(sys.clone(), pending.clone(), None) => {
+                        panic!("stalled delta download finished unexpectedly");
+                    }
+                    _ = stalled_rx => {}
+                }
+            });
+            assert!(has_winding_down(&updates));
+
+            release_tx.send(()).unwrap();
+            rt.block_on(wound_down(&updates));
+
+            // Must stop after the delta transfer stops: no fallback request to
+            // the full archive URL, keeps `delta-{key}.patch.part` on disk for
+            // resume, cleans transient `delta-{key}.base`, and clears the map.
+            assert_eq!(
+                *host.requests.lock().unwrap(),
+                [("https://x.dev/app.patch".to_owned(), 0)]
+            );
+            let key = part_key(&sha256);
+            let delta_part = updates.join(format!("delta-{key}.patch.part"));
+            assert_eq!(std::fs::read(&delta_part).unwrap(), &payload[..4]);
+            assert!(!updates.join(format!("delta-{key}.base")).exists());
+            assert!(!has_winding_down(&updates));
+        }
+
+        #[cfg(any(
+            all(target_os = "linux", not(target_env = "ohos")),
+            target_os = "macos",
+            windows
+        ))]
+        #[test]
+        fn abort_signal_deletes_partial_file_and_waits_across_systems() {
+            use std::{
+                future::Future,
+                task::{Context, Poll, Waker},
+            };
+
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap();
+
+            let dir = TempDir::new("abort-cross-system");
+            let payload = b"0123456789abcdef";
+            let sha256 = nsh_updater::sha256(payload);
+            let root = dir.path().join("app");
+            let exe = root.join("App");
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::write(&exe, b"1.0.0").unwrap();
+
+            let (stalled_tx, stalled_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let host = Arc::new(BlockingStallHost {
+                payload: payload.to_vec(),
+                stalled: std::sync::Mutex::new(Some(stalled_tx)),
+                release: std::sync::Mutex::new(release_rx),
+                requests: Default::default(),
+            });
+
+            let mut available = Available::default();
+            available.version = "2.0.0".into();
+            available.url = "https://x.dev/app.tar.gz".into();
+            available.sha256 = Some(sha256.clone());
+            available.size = Some(payload.len() as u64);
+
+            let updates = dir.path().join("updates");
+            std::fs::create_dir_all(&updates).unwrap();
+            let delta_part = updates.join("delta-stale.patch.part");
+            std::fs::write(&delta_part, b"stale-patch").unwrap();
+
+            let make_sys = || {
+                let sys = System {
+                    data_dir: Some(dir.path().to_path_buf()),
+                    ..System::default()
+                };
+                *sys.locals.get::<Found>().0.borrow_mut() = Some(Rc::new(Pending {
+                    host: host.clone(),
+                    available: available.clone(),
+                    dir: updates.clone(),
+                    archive: RefCell::new(None),
+                    installation: nsh_updater::install::Installation::directory(&root, &exe)
+                        .unwrap(),
+                }));
+                sys
+            };
+
+            let sys1 = make_sys();
+            let signal = AbortSignal::default();
+            let err = rt
+                .block_on(async {
+                    let abort = async {
+                        let _ = stalled_rx.await;
+                        signal.abort();
+                        std::future::pending::<()>().await
+                    };
+                    tokio::select! {
+                        result = download(sys1, None, Some(signal.clone())) => result,
+                        () = abort => unreachable!(),
+                    }
+                })
+                .unwrap_err();
+            assert_eq!(err.code(), Some("ABORT_ERR"));
+            assert!(has_winding_down(&updates));
+
+            // A second `System` waits until the aborted transfer deletes its
+            // partial files and exits, then starts fresh from byte 0.
+            let sys2 = make_sys();
+            rt.block_on(async {
+                let mut next = std::pin::pin!(download(sys2, None, None));
+                {
+                    let mut cx = Context::from_waker(Waker::noop());
+                    assert!(matches!(next.as_mut().poll(&mut cx), Poll::Pending));
+                }
+                assert_eq!(host.requests.lock().unwrap().len(), 1);
+                release_tx.send(()).unwrap();
+                next.await.unwrap();
+            });
+
+            assert_eq!(
+                *host.requests.lock().unwrap(),
+                [
+                    ("https://x.dev/app.tar.gz".to_owned(), 0),
+                    ("https://x.dev/app.tar.gz".to_owned(), 0),
+                ]
+            );
+            let part = updates.join(format!("download-{sha256}.part"));
+            assert!(!part.exists());
+            assert!(!delta_part.exists());
+            assert!(!has_winding_down(&updates));
+            let dest = updates.join(format!("download-{sha256}"));
+            assert_eq!(std::fs::read(&dest).unwrap(), payload);
         }
 
         #[test]

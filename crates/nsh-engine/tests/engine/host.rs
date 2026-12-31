@@ -30,8 +30,8 @@ fn calls(names: &[&str]) -> String {
 import {{ host }} from "nsh";
 
 const shown = signal("waiting");
-const settled = async (p) => {{
-  try {{ return JSON.stringify(await p); }} catch (e) {{
+const settled = async (p: any) => {{
+  try {{ return JSON.stringify(await p); }} catch (e: any) {{
     const host = e.code === "ERR_NSH_HOST_ERROR" ? e.message : "";
     return `rejected ${{[e.name, e.code, e.permission, e.resource, host].filter(Boolean).join(" ")}}`;
   }}
@@ -191,8 +191,8 @@ const POSTS: &str = r#"import { mount, signal, Text } from "nsh";
 import { host } from "nsh";
 
 const shown = signal("waiting");
-const post = (name) => {
-  try { host.post(name, { a: 1 }); return "posted"; } catch (e) { return e.code; }
+const post = (name: string) => {
+  try { host.post(name, { a: 1 }); return "posted"; } catch (e: any) { return e.code; }
 };
 setTimeout(() => shown.set(`done ${post("echo")} ${post("other")}`), 0);
 

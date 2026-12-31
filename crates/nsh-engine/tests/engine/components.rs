@@ -13,7 +13,7 @@ use nsh_core::{
     geometry::px,
     keymap::{KeyMatch, Keymap, Keystroke},
 };
-use nsh_engine::{Bundle, Edges, Engine, EngineConfig, Environment};
+use nsh_engine::{Edges, Engine, EngineConfig, Environment};
 
 use crate::ChannelSink;
 
@@ -71,7 +71,7 @@ pub(crate) fn app_config(
         .flat_map(nsh_core::element::Registry::sets)
         .map(Into::into)
         .collect();
-    let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+    let bundle = crate::vm::bundle(&nsh_bundler::BundleOptions {
         entry,
         minify: false,
         split: false,
@@ -83,7 +83,7 @@ pub(crate) fn app_config(
     EngineConfig {
         // SAFETY: compiled just now by this runtime.
         app: nsh_engine::App::Js({
-            let app = unsafe { Bundle::bytecode(bytecode) }
+            let app = unsafe { crate::vm::bytecode(bytecode) }
                 .with_capabilities_json(capabilities)
                 .unwrap();
             // Stacks and warnings name the app's lines, as in `nsh dev`.
@@ -309,7 +309,7 @@ import { Editor, type EditorRef } from "nsh/base";
 const shown = signal("waiting");
 const value = signal("old");
 let editor!: EditorRef;
-const describe = (ranges) => ranges.map(({ startLine, endLine }) => startLine + "-" + endLine).join(" ");
+const describe = (ranges: any[]) => ranges.map(({ startLine, endLine }) => startLine + "-" + endLine).join(" ");
 mount(() => (
   <View>
     <Editor ref={editor} value={value()} />
@@ -1264,14 +1264,13 @@ fn calls_of_a_components_methods() {
         }
     }
     assert!(shown.contains(&"42".to_owned()), "{shown:?}");
-    // A wrong argument's error names the component.
-    assert!(
-        shown.contains(
-            &"got 42 | TypeError: Stepper.setValue: `value`: expected a number, got \"x\""
-                .to_owned()
-        ),
-        "{shown:?}"
-    );
+    // A wrong argument's error names the component (nshs's the types, as
+    // the call is checked before it).
+    let wrong = match crate::vm::nshs() {
+        true => "got 42 | TypeError: cannot convert a string to `number`",
+        false => "got 42 | TypeError: Stepper.setValue: `value`: expected a number, got \"x\"",
+    };
+    assert!(shown.iter().any(|s| s == wrong), "{shown:?}");
 }
 
 const ALERT: &str = r#"import { mount, signal, Text } from "nsh";
@@ -1429,7 +1428,7 @@ import { platform } from "nsh";
 import { Image } from "nsh";
 
 const shown = signal("waiting");
-let note: unknown;
+let note: any;
 setTimeout(async () => {
   setAccessibilityFocus(note);
   const size = await Image.getSize("https://example.com/a.png");
@@ -2304,7 +2303,7 @@ setTimeout(async () => {
     limit: 2,
     filters: [{ name: "Documents", extensions: [".PDF", "*.md"] }],
   });
-  const [{ file }] = files;
+  const file = files[0].file!;
   const text = await file.text();
   const url = URL.createObjectURL(file);
   shown.set(
@@ -2414,7 +2413,7 @@ import { readdir, readFile, writeFile } from "fs/promises";
 const shown = signal("");
 setTimeout(async () => {
   const out: string[] = [];
-  const before = await readdir(globalThis.FOLDER).then(() => "read", (e) => e.code);
+  const before = await readdir(FOLDER).then(() => "read", (e) => e.code);
   out.push(`before:${before}`);
   const cancelled = await FileDialog.openFolder();
   out.push(`cancelled:${cancelled}`);
@@ -2473,10 +2472,7 @@ fn file_dialog_grants_picked_and_saved_paths() {
     std::fs::write(&note_a, "alpha").unwrap();
     std::fs::write(&note_b, "beta").unwrap();
     let save_target = save_dir.join("Export.md");
-    let app = FILE_DIALOG_APP.replace(
-        "globalThis.FOLDER",
-        &format!("{:?}", big.display().to_string()),
-    );
+    let app = FILE_DIALOG_APP.replace("FOLDER", &format!("{:?}", big.display().to_string()));
     let (engine, rx) = start_with(
         &app,
         Environment {
@@ -2811,7 +2807,7 @@ mount(() => (
       </Group>
     )}
   >
-    {(row) => <Text>{row().label}</Text>}
+    {(row: () => any) => <Text>{row().label}</Text>}
   </ListView>
 ));
 "#;
@@ -3137,6 +3133,110 @@ fn the_app_decides_the_orientations_under_the_pages() {
             .filter_map(orientation)
             .collect();
         assert_eq!(sent, [expected]);
+    }
+}
+
+const SYSTEM_BARS: &str = r##"import { mount, signal, View } from "nsh";
+import { Dialog, NavPage, NavStack, createNavStack } from "nsh/base";
+
+type Route = { name: string };
+const nav = createNavStack<Route>([{ name: "home" }]);
+const playing = signal(true);
+const dialog = signal<"closed" | "plain" | "bars">("closed");
+const steps = [
+  () => nav.push({ name: "player" }),
+  () => dialog.set("plain"),
+  () => dialog.set("bars"),
+  () => dialog.set("closed"),
+  // As a player does at the end: the bars back and a dialog, in one turn.
+  () => {
+    playing.set(false);
+    dialog.set("plain");
+  },
+  () => {
+    dialog.set("closed");
+    playing.set(true);
+  },
+  () => nav.pop(),
+];
+let step = 0;
+
+mount(() => (
+  <View style={{ flex: 1 }}>
+    <View onPress={() => steps[step++]()} />
+    <NavStack state={nav} style={{ flex: 1 }}>
+      {(route) => (
+        <NavPage title={route.name} systemBarsHidden={route.name === "player" ? playing() : undefined}>
+          <View />
+        </NavPage>
+      )}
+    </NavStack>
+    <Dialog open={dialog() !== "closed"} systemBarsHidden={dialog() === "bars" ? false : undefined}>
+      <View />
+    </Dialog>
+  </View>
+));
+"##;
+
+/// `systemBarsHidden` hides every bar while its page or dialog is up: a
+/// dialog that does not set it keeps them hidden, one that sets `false`
+/// shows them, and they come back with the page that hid them.
+#[test]
+fn a_page_that_fills_the_screen_hides_the_system_bars() {
+    let (engine, rx) = start(SYSTEM_BARS);
+    let bars = |item: &MountItem| match item {
+        MountItem::Command {
+            id: ROOT_ID,
+            command: Command::StatusBar(config),
+        } => Some((config.hidden, config.full_screen)),
+        _ => None,
+    };
+    let first = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("first frame");
+    let trigger = first
+        .items
+        .iter()
+        .find_map(|item| match item {
+            MountItem::Events { id, events } if events.contains(EventKind::Press) => Some(*id),
+            _ => None,
+        })
+        .expect("the trigger");
+    for (what, expected) in [
+        ("the player page", Some((true, true))),
+        ("a dialog that does not say", None),
+        ("a dialog that shows them", Some((false, false))),
+        ("that dialog closed", Some((true, true))),
+        (
+            "the page shows them as a dialog opens",
+            Some((false, false)),
+        ),
+        ("the page hides them again", Some((true, true))),
+        ("the page popped", Some((false, false))),
+    ] {
+        engine
+            .control()
+            .dispatch_event(trigger, EventKind::Press, EventPayload::None);
+        let sent: Vec<_> = match expected {
+            Some(_) => until(&rx, |batch| {
+                batch.items.iter().any(|item| bars(item).is_some())
+            })
+            .iter()
+            .flat_map(|batch| &batch.items)
+            .filter_map(bars)
+            .collect(),
+            None => {
+                let end = std::time::Instant::now() + Duration::from_millis(300);
+                let mut sent = Vec::new();
+                while let Some(left) = end.checked_duration_since(std::time::Instant::now()) {
+                    if let Ok(batch) = rx.recv_timeout(left) {
+                        sent.extend(batch.items.iter().filter_map(bars));
+                    }
+                }
+                sent
+            }
+        };
+        assert_eq!(sent, expected.into_iter().collect::<Vec<_>>(), "{what}");
     }
 }
 
@@ -3475,7 +3575,7 @@ Menu.setApplicationMenu([
 
 let wrong = "accepted";
 try {
-  Menu.setApplicationMenu([{ label: "File", submenu: [{ label: "Bad", icon: 12 }] }]);
+  Menu.setApplicationMenu([{ label: "File", submenu: [{ label: "Bad", icon: 12 as never }] }]);
 } catch (e) {
   wrong = e.message;
 }
@@ -3486,7 +3586,7 @@ mount(() => <Window id="main"><Text>{wrong}</Text></Window>);
 const MENU_CYCLES: &str = r#"import { mount, Text } from "nsh";
 import { Menu, Tray, Window } from "nsh/desktop";
 
-function attempt(items: unknown, set = (items: unknown) => Menu.setApplicationMenu(items as never)) {
+function attempt(items: unknown, set: (items: unknown) => void = (items: unknown) => Menu.setApplicationMenu(items as never)) {
   try {
     set(items);
     return "accepted";
@@ -3508,7 +3608,7 @@ const results = [
   `own:${attempt(own)}`,
   `wide:${attempt(wide)}`,
   `fine:${attempt([{ label: "File", submenu: [{ label: "Open", submenu: [{ label: "Recent" }] }] }])}`,
-  `tray:${attempt(new Array(2 ** 20 + 1).fill({ text: "a" }), (title) => Tray.set({ title } as never))}`,
+  `tray:${attempt(new Array(2 ** 20 + 1).fill({ text: "a" }), (title: unknown) => Tray.set({ title } as never))}`,
 ];
 mount(() => <Window id="main"><Text>{results.join(" ")}</Text></Window>);
 "#;
@@ -3521,8 +3621,13 @@ mount(() => <Window id="main"><Text>{results.join(" ")}</Text></Window>);
 /// tray's title read: one of more than 2^20 runs is refused.
 #[test]
 fn menus_too_long_or_nested_in_themselves_are_refused() {
+    // (An array of nshs's has every element it is long.)
+    let app = match crate::vm::nshs() {
+        true => MENU_CYCLES.replace("2 ** 32 - 1", "2 ** 21"),
+        false => MENU_CYCLES.to_owned(),
+    };
     let (_engine, rx) = start_in(
-        MENU_CYCLES,
+        &app,
         Environment {
             os: nsh_engine::Os::MacOs,
             ..Environment::default()
@@ -3556,6 +3661,11 @@ fn menu_icons_reach_the_platform_as_image_sources() {
             ..Environment::default()
         },
     );
+    // (nshs checks the value where the app says it is a string.)
+    let wrong = match crate::vm::nshs() {
+        true => "cannot convert a number to `string | undefined | ImageAsset`",
+        false => "nsh/desktop: an item's `icon` is a URL or an imported image",
+    };
     let mut menu = None;
     let batches = until(&rx, |batch| {
         for item in &batch.items {
@@ -3573,13 +3683,7 @@ fn menu_icons_reach_the_platform_as_image_sources() {
             "nsh/desktop: an item's `icon` is a URL or an imported image",
         )
     });
-    assert!(
-        batches.iter().any(|b| shows(
-            b,
-            "nsh/desktop: an item's `icon` is a URL or an imported image"
-        )),
-        "{batches:?}"
-    );
+    assert!(batches.iter().any(|b| shows(b, wrong)), "{batches:?}");
     let menu = menu.expect("the menu");
     let [MenuItem::Submenu { icon, items, .. }] = &*menu else {
         panic!("a submenu: {menu:?}");
@@ -3702,6 +3806,7 @@ fn menus_reach_the_platform_and_call_back() {
             ],
             icon: None,
             symbol: None,
+            subtitle: None,
             inline: false,
         }]
     );
@@ -3855,21 +3960,21 @@ fn dock_menu_reaches_macos_and_calls_back() {
 const TRAY: &str = r#"import { mount, signal, Text } from "nsh";
 import { Tray, Window } from "nsh/desktop";
 
-const log = signal([]);
-const add = (entry) => log.set([...log(), entry]);
-const where = ({ bounds }) =>
+const log = signal<string[]>([]);
+const add = (entry: string) => log.set([...log(), entry]);
+const where = ({ bounds }: { bounds?: any }) =>
   bounds === null ? "null" : `${bounds.origin.x},${bounds.origin.y} ${bounds.size.width}x${bounds.size.height}`;
 Tray.set({
   menu: [{ label: "Loading" }],
-  onMenuOpen: (...args) => {
+  onMenuOpen: (...args: any[]) => {
     if (args.length !== 0) throw new Error("expected no arguments");
     Tray.set(mail);
   },
 });
 const mail = {
   tooltip: "Mail",
-  menu: [{ label: "Open", onSelect: (...args) => add(`open ${args.length}`) }],
-  onClick: (event) => {
+  menu: [{ label: "Open", onSelect: (...args: any[]) => add(`open ${args.length}`) }],
+  onClick: (event: any) => {
     add(where(event));
     // Set again from its own click, with a click that takes no event.
     if (event.bounds === null) {
@@ -3991,11 +4096,11 @@ fn tray_clicks_report_the_icons_bounds() {
 const TRAY_TITLE: &str = r##"import { mount, signal, Text } from "nsh";
 import { Tray, Window } from "nsh/desktop";
 
-const log = signal([]);
+const log = signal<string[]>([]);
 Tray.set({ tooltip: "Quotes", title: [{ text: "AAPL " }, { text: "228.00 +1.33%", color: "#d92d20" }], titlePlacement: "left", onClick: () => log.set([...log(), "click"]) });
 
-const errors = [];
-for (const title of ["AAPL", [{ color: "#d92d20" }], [{ text: 228 }], [{ text: "AAPL", color: "not a color" }]]) {
+const errors: boolean[] = [];
+for (const title of ["AAPL", [{ color: "#d92d20" }], [{ text: 228 }], [{ text: "AAPL", color: "not a color" }]] as any[]) {
   try {
     Tray.set({ title, onClick: () => log.set([...log(), "wrong click"]) });
   } catch (e) {
@@ -4003,7 +4108,7 @@ for (const title of ["AAPL", [{ color: "#d92d20" }], [{ text: 228 }], [{ text: "
   }
 }
 try {
-  Tray.set({ title: [{ text: "AAPL" }], titlePlacement: "top", onClick: () => log.set([...log(), "wrong click"]) });
+  Tray.set({ title: [{ text: "AAPL" }], titlePlacement: "top" as any, onClick: () => log.set([...log(), "wrong click"]) });
 } catch (e) {
   errors.push(e instanceof TypeError);
 }
@@ -4833,6 +4938,11 @@ function App() { const steps = ["mixed", "partial", "empty"] as const; const idx
   return <View><View role="button" testID="projects" onPress={() => idx.set(idx() + 1)} accessibilityControls={controls() as readonly ViewRef[]}><Text>{steps[idx()]}</Text></View><View testID="design" ref={design}/><View testID="docs" ref={docs}/></View>; }
 mount(App);"#.into(), vec![("partial", &["docs"][..]), ("empty", &[])]),
     ];
+    // (nshs checks the app's claim that the last one's are view refs, and
+    // throws there.)
+    let cases = cases
+        .into_iter()
+        .take(if crate::vm::nshs() { 2 } else { 3 });
     for (src, steps) in cases {
         let (engine, rx) = start(&src);
         let mut batches = vec![
@@ -4867,7 +4977,7 @@ function App() {
       <View
         role="button"
         testID="ctrl"
-        accessibilityControls={[panel]}
+        accessibilityControls={[panel as any]}
         onPress={() => pinned.set(false)}
       >
         <Text>{pinned() ? "Pinned" : "Moved"}</Text>
@@ -8018,7 +8128,7 @@ const items = [
 
 function App() {
   const value = signal<string | null>(null);
-  const changes = signal<string[]>([]);
+  const changes = signal<(string | null)[]>([]);
   return (
     <View>
       <Select
@@ -8037,7 +8147,7 @@ function App() {
         items={items}
         defaultValue="rice"
         accessibilityLabel="Own"
-        trigger={<View accessibilityState={{ invalid: true }}><Text>Own</Text></View>}
+        trigger={<View accessibilityState={{ invalid: true, required: true }}><Text>Own</Text></View>}
       />
       <Text>{`Changes: ${changes().join(",")}`}</Text>
     </View>
@@ -8097,11 +8207,13 @@ fn a_base_select_reads_null_as_nothing_chosen_and_renders_the_apps_rows() {
     );
     let state = own.accessibility.state;
     assert!(state.invalid, "the app's invalid state");
+    assert!(state.required, "the app's required state");
     assert!(
         state.has_popup && state.expanded == Some(false),
         "{state:?}"
     );
     assert!(!trigger.accessibility.state.invalid);
+    assert!(!trigger.accessibility.state.required);
 
     // The list, its rows drawn by the app.
     engine
@@ -8664,6 +8776,9 @@ mount(() => (
             true => "[null, null]",
             false => r#""2026-12-31""#,
         };
+        // Without a value the calendar would open on the month of the day the
+        // test runs on.
+        let props = &format!(r#"defaultMonth="2026-12-01" {props}"#);
         let source = source
             .replace("DISABLED", disabled)
             .replace("PROPS", props)
@@ -10339,6 +10454,7 @@ fn a_base_plot_draws_its_marks_from_the_rows() {
         canvas::{CanvasOp, Num, Paint, PathOp},
     };
     let (engine, rx) = start(BASE_PLOT);
+    crate::wait_until(|| !rx.is_empty());
     // The marks draw once the plot has its size.
     let drawings = |batches: &[MountBatch]| {
         batches
@@ -15569,7 +15685,7 @@ function App() {
           note("hold");
         }}
       />
-      <Button title="Press" onPress={() => note("button")} />
+      <Button accessibilityLabel="Press" onPress={() => note("button")} />
       <View testID="after" style={{ height: 20 }} onPress={() => note("after")} />
       <Text>{"log " + log().join("|")}</Text>
     </View>

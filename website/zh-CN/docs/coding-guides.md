@@ -843,6 +843,254 @@ list(move || posts.with(Vec::len), move |at| {
 .estimated_item_size(px(64.0))
 ```
 
+### 可平移缩放的大型场景
+
+天赋树、地图、节点图、白板这类有成千上万个元素、用户会连续平移和缩放的场景，使用
+[`gpuView`](../modules/nsh.md#gpuview)：场景常驻显存，移动时只改变视图。图表、仪表、小型示意图和基本静止的绘制，使用
+[`Canvas`](./canvas.md)。
+
+`Canvas` 是一份录制好的 2D 绘制，它的像素只对应一个缩放级别：
+
+- **Windows 与 macOS**：一幅绘制达到 512 个操作，并由动画值整体平移缩放时，会保存为图块。缩放进行中，NSH 只拉伸已有的图块；
+  缩放停下 150 ms 后才按新的级别重画，所以用户会先看到模糊，再变清晰。
+- **Windows** 在窗口线程上绘制这些图块，每帧最多约 4 ms，会与输入争用时间。macOS 在其他线程上绘制。
+- **所有平台**：绘制读取的 signal 一变化，整幅绘制就重新录制。
+
+大型场景按以下结构编写：
+
+1. **只录制一次。** 把内容转成一个扁平的数字列表，每个元素占固定长度的一组，使用场景自己的坐标。在只读取内容的 `computed`
+   中生成它，作为一个 prop 传入，只有内容变化时才会发送给渲染器。
+2. **用 uniform 移动。** 把平移和缩放绑定到动画值。它们不经过 JS 就到达 `set_animated_number`，由渲染器写入 uniform。
+   平移和缩放因此不录制任何内容，画面始终清晰。
+3. **标记单独传。** 悬停、选中和搜索结果放在第二个小的 prop 中，指向一个元素时不会重新发送整个场景。
+4. **输入与无障碍留在视图中。** 渲染器收不到指针事件。在它外层的视图上处理输入，用同一套坐标找出指针下的元素，并为视图提供
+   标签和键盘操作。
+5. **保留后备方案。** GPU 无法启动时 `onError` 会通知应用，此时改用 `Canvas` 绘制场景。
+
+```tsx
+import { Canvas, type CanvasRenderingContext2D, createAnimatedValue, gpuView, signal, View } from "nsh";
+
+type Scene = { items: number[] };
+
+const GpuScene = gpuView<{ scene: Scene; marks: Scene; x: number; y: number; scale: number }>("app/scene", {
+  props: ["scene", "marks", "x", "y", "scale"],
+});
+
+/** `scene` and `marks`: ten numbers a line, `x1, y1, x2, y2, r, g, b, a, screenWidth, worldWidth`. */
+export function Board(props: { scene: Scene; marks: Scene }) {
+  const x = createAnimatedValue(0);
+  const y = createAnimatedValue(0);
+  const scale = createAnimatedValue(1);
+  const view = { x: 0, y: 0, s: 1 };
+  const failed = signal(false);
+  const zoomAbout = (px: number, py: number, by: number) => {
+    const s = Math.min(8, Math.max(0.05, view.s * by));
+    view.x = px - ((px - view.x) * s) / view.s;
+    view.y = py - ((py - view.y) * s) / view.s;
+    view.s = s;
+    x.set(view.x);
+    y.set(view.y);
+    scale.set(s);
+  };
+  const drawLines = (cx: CanvasRenderingContext2D) => {
+    cx.translate(x, y);
+    cx.scale(scale, scale);
+    /* draw props.scene, then props.marks */
+  };
+  return (
+    <View
+      class="flex-1 overflow-hidden"
+      accessibilityLabel="Board"
+      pan={{ x, y }}
+      onPanEnd={(e) => {
+        view.x = e.value?.x ?? view.x;
+        view.y = e.value?.y ?? view.y;
+      }}
+      onWheel={(e) => zoomAbout(e.position.x, e.position.y, Math.exp(-e.delta.y / 400))}
+      onPinch={(e) => zoomAbout(e.position.x, e.position.y, 1 + e.delta)}
+    >
+      <If when={!failed()} else={<Canvas class="absolute inset-0" draw={drawLines} />}>
+        <GpuScene
+          class="absolute inset-0"
+          scene={props.scene}
+          marks={props.marks}
+          x={x}
+          y={y}
+          scale={scale}
+          onError={() => failed.set(true)}
+        />
+      </If>
+    </View>
+  );
+}
+```
+
+渲染器把每个 prop 保存为一个实例缓冲区。`view_uniform` 与 `scene_pipeline` 代表常规的 wgpu 初始化：前者创建 32 字节的
+uniform 缓冲区和它的 bind group，后者创建使用 `BlendState::PREMULTIPLIED_ALPHA_BLENDING` 的实例化三角形带管线。
+
+```rust
+use nsh_core::{JsonValue, prelude::*};
+use nsh_gpu::{GpuContext, GpuFrame, GpuRegistry, GpuRenderer, wgpu};
+
+/// The instances of a prop, on the GPU until the prop changes.
+#[derive(Default)]
+struct Layer {
+    bytes: Vec<u8>,
+    buffer: Option<wgpu::Buffer>,
+}
+
+/// The bytes of an instance: ten `f32`.
+const STRIDE: usize = 40;
+
+#[derive(Default)]
+struct Scene {
+    layers: [Layer; 2],
+    /// `x`, `y` and `scale`, in points.
+    view: [f32; 3],
+    uniform: Option<wgpu::Buffer>,
+    group: Option<wgpu::BindGroup>,
+    pipeline: Option<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
+}
+
+impl GpuRenderer for Scene {
+    fn prepare(&mut self, cx: &GpuContext<'_>) {
+        // What an earlier device made is not this one's.
+        self.layers.iter_mut().for_each(|layer| layer.buffer = None);
+        self.pipeline = None;
+        let (uniform, group) = view_uniform(cx.device());
+        (self.uniform, self.group) = (Some(uniform), Some(group));
+    }
+
+    fn set_prop(&mut self, name: &str, value: Option<&JsonValue>) {
+        let layer = match name {
+            "scene" => 0,
+            "marks" => 1,
+            _ => return self.set_animated_number(name, value.and_then(JsonValue::as_f64).unwrap_or(0.0)),
+        };
+        let items = value.and_then(|v| v["items"].as_array()).into_iter().flatten();
+        let bytes = items.flat_map(|n| (n.as_f64().unwrap_or(0.0) as f32).to_le_bytes()).collect();
+        self.layers[layer] = Layer { bytes, buffer: None };
+    }
+
+    // A pan or a zoom arrives here, without JS, and changes three numbers.
+    fn set_animated_number(&mut self, name: &str, value: f64) {
+        if let Some(at) = ["x", "y", "scale"].iter().position(|n| *n == name) {
+            self.view[at] = value as f32;
+        }
+    }
+
+    fn render(&mut self, frame: &mut GpuFrame<'_>) {
+        let (device, queue, format) = (frame.device().clone(), frame.queue().clone(), frame.format());
+        let (Some(uniform), Some(group)) = (&self.uniform, &self.group) else { return };
+        if self.pipeline.as_ref().is_none_or(|(made_for, _)| *made_for != format) {
+            self.pipeline = Some((format, scene_pipeline(&device, format)));
+        }
+        let Some((_, pipeline)) = &self.pipeline else { return };
+        let ratio = frame.scale();
+        let [x, y, scale] = self.view.map(|n| n * ratio);
+        let numbers = [x, y, scale, ratio, frame.width() as f32, frame.height() as f32, 0.0, 0.0];
+        queue.write_buffer(uniform, 0, &numbers.map(f32::to_le_bytes).concat());
+        for layer in &mut self.layers {
+            if layer.buffer.is_none() && !layer.bytes.is_empty() {
+                let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("scene"),
+                    size: layer.bytes.len() as u64,
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                queue.write_buffer(&buffer, 0, &layer.bytes);
+                layer.buffer = Some(buffer);
+            }
+        }
+        let target = frame.target().clone();
+        let mut pass = frame.encoder().begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("scene"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &target,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        });
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, group, &[]);
+        for layer in &self.layers {
+            if let Some(buffer) = &layer.buffer {
+                pass.set_vertex_buffer(0, buffer.slice(..));
+                pass.draw(0..4, 0..(layer.bytes.len() / STRIDE) as u32);
+            }
+        }
+    }
+}
+
+#[native_module("app/scenes")]
+fn scenes(registry: &mut Registry) {
+    registry.gpu_renderer("app/scene", Scene::default);
+}
+```
+
+描边根据像素到线的距离绘制，不必生成三角形。这样每个元素可以带两个宽度，一个以屏幕的点为单位，一个以场景单位计，在任何缩放
+级别都清晰：
+
+```wgsl
+struct View { pan: vec2f, scale: f32, ratio: f32, size: vec2f, pad: vec2f }
+@group(0) @binding(0) var<uniform> view: View;
+
+struct Line {
+    @location(0) ends: vec4f,
+    @location(1) color: vec4f,
+    @location(2) width: vec2f, // points of the screen, units of the scene
+}
+struct Out {
+    @builtin(position) at: vec4f,
+    @location(0) local: vec2f, // pixels along and across the line
+    @location(1) @interpolate(flat) color: vec4f,
+    @location(2) @interpolate(flat) size: vec2f, // its length and half its width, in pixels
+}
+
+@vertex
+fn vertex(@builtin(vertex_index) i: u32, line: Line) -> Out {
+    let from_px = view.pan + line.ends.xy * view.scale;
+    let span = line.ends.zw - line.ends.xy;
+    let len = length(span) * view.scale;
+    let dir = select(vec2f(1.0, 0.0), span * view.scale / max(len, 1e-6), len > 0.0);
+    let half_width = 0.5 * (line.width.x * view.ratio + line.width.y * view.scale);
+    let grow = half_width + 1.0;
+    var out: Out;
+    out.local = vec2f(mix(-grow, len + grow, f32(i & 1u)), mix(-grow, grow, f32(i >> 1u)));
+    let px = from_px + dir * out.local.x + vec2f(-dir.y, dir.x) * out.local.y;
+    out.at = vec4f(px.x / view.size.x * 2.0 - 1.0, 1.0 - px.y / view.size.y * 2.0, 0.0, 1.0);
+    out.color = line.color;
+    out.size = vec2f(len, half_width);
+    return out;
+}
+
+@fragment
+fn fragment(in: Out) -> @location(0) vec4f {
+    let past = max(max(-in.local.x, in.local.x - in.size.x), 0.0);
+    let shown = max(in.size.y, 0.5); // a line thinner than a pixel is a fainter one
+    let cover = clamp(shown - length(vec2f(past, in.local.y)) + 0.5, 0.0, 1.0) * in.size.y / shown;
+    let alpha = in.color.a * cover;
+    return vec4f(in.color.rgb * alpha, alpha);
+}
+```
+
+`cargo check` 不检查 WGSL，错误要到视图启动时才出现。用 `naga scene.wgsl` 校验文件（`cargo install naga-cli`），或在测试中用
+`naga` crate 解析并校验。
+
+场景包含图片时：
+
+- **按纹理分批，保持绘制顺序。** 只有在此后绘制的内容都不与某个元素重叠时，才把它并入同一纹理更早的批次。
+- **在渲染线程之外解码和上传。** 在 `prepare` 中克隆 device 和 queue，交给加载线程。预乘 alpha，生成 mip 级别，大图分段上传。
+  纹理就绪后，由加载线程调用从 `cx.waker()` 得到的 `wake()`。
+- **先加载粗略的副本。** 立即显示最小的一份，在内存预算内赶在放大之前加载更清晰的副本，并释放视图离开最久的那些。
+- **隔开图集中的单元。** 只生成相邻单元不会混色的 mip 级别，并把纹理坐标限制在单元内。
+- **复用 bind group**，每个纹理一个。在 Windows 上，所有存活的 bind group 共用一个大小有限的堆。
+
 ## 公共 API 设计
 
 可复用组件应遵守：
@@ -1036,6 +1284,7 @@ fn a_tap_counts() {
 - 不要在绑定或行函数中创建 signal、effect、按键绑定和昂贵的数据结构；
 - 在绑定中读取 signal，让一次一致的修改只更新树中最窄的部分；
 - 长集合使用 `List`，只渲染可见范围；
+- [可平移缩放的大型场景](#可平移缩放的大型场景)使用 `gpuView`，不要用一个大的 `Canvas`；
 - 不为满足闭包而 clone 大的字符串或集合，捕获 `Copy` 的 handle 或共享数据（`SharedString`、`Rc`）；
 - 保持 TSX 的处理函数和 computed 值轻量；把重活移出交互路径或改用 Rust；
 - 加缓存前先用 `nsh test --trace` 测量，缓存必须有明确的失效归属者；

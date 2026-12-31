@@ -474,7 +474,7 @@ impl Headless {
                 if stroke.key == keymap::Key::Escape
                     && plain
                     && !m.shift
-                    && self.screen.back_target() != crate::screen::Back::Nothing
+                    && self.back_target() != crate::screen::Back::Nothing
                 {
                     go_back = true;
                 }
@@ -1331,6 +1331,7 @@ fn with_role_shortcuts(items: Vec<MenuItem>, mac: bool) -> Vec<MenuItem> {
                 items,
                 icon,
                 symbol,
+                subtitle,
                 inline,
             } => MenuItem::Submenu {
                 label,
@@ -1338,6 +1339,7 @@ fn with_role_shortcuts(items: Vec<MenuItem>, mac: bool) -> Vec<MenuItem> {
                 items: with_role_shortcuts(items, mac),
                 icon,
                 symbol,
+                subtitle,
                 inline,
             },
             other => other,

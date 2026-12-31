@@ -61,6 +61,11 @@ final class LegacySystemBars {
         return (view.getWindowSystemUiVisibility() & View.SYSTEM_UI_FLAG_FULLSCREEN) != 0;
     }
 
+    /** Whether {@code view}'s window hides the navigation bar (below API 30). */
+    static boolean navigationBarHidden(View view) {
+        return (view.getWindowSystemUiVisibility() & View.SYSTEM_UI_FLAG_HIDE_NAVIGATION) != 0;
+    }
+
     /** Hides the navigation bar over {@code decor}'s window as {@code under}'s does (below API 30). */
     static void matchNavigationBar(View under, View decor) {
         int mask = View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_IMMERSIVE
@@ -68,6 +73,13 @@ final class LegacySystemBars {
         int flags = under.getWindowSystemUiVisibility();
         if ((flags & View.SYSTEM_UI_FLAG_HIDE_NAVIGATION) == 0) return;
         decor.setSystemUiVisibility(decor.getSystemUiVisibility() | flags & mask);
+    }
+
+    /** The navigation bar of {@code decor}'s window, hidden or shown (below API 30). */
+    static void navigationBar(View decor, boolean hidden) {
+        int bar = View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY;
+        int flags = decor.getSystemUiVisibility();
+        decor.setSystemUiVisibility(hidden ? flags | bar : flags & ~bar);
     }
 
     /**

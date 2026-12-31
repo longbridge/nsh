@@ -675,7 +675,7 @@ impl MountSink for Sink {
         });
     }
 
-    #[cfg(feature = "js")]
+    #[cfg(any(feature = "js", feature = "nshs"))]
     fn installed_extension_assets(&self, dirs: &[std::path::PathBuf]) {
         with_env(|env| {
             let dirs: Vec<_> = dirs.iter().map(|dir| dir.as_path()).collect();
@@ -1622,7 +1622,10 @@ extern "system" fn Java_com_longbridge_nsh_Native_load(
     let mut bundle = if bytecode != 0 {
         // SAFETY: Java passes bytecode only from the APK's own (signed)
         // assets (`NshView.loadAssetBundle`).
-        unsafe { Bundle::bytecode(code) }
+        match unsafe { Bundle::compiled(code) } {
+            Ok(bundle) => bundle,
+            Err(err) => return log::error!("cannot load the bundle: {err}"),
+        }
     } else {
         // A file from outside the APK (`NshView.loadBundleFile`): it has no
         // updater configuration, whatever its assets hold.
@@ -1646,14 +1649,14 @@ extern "system" fn Java_com_longbridge_nsh_Native_load(
     {
         bundle = with_app_json(bundle, &String::from(app));
     }
-    #[cfg_attr(not(feature = "js"), allow(unused_mut))]
+    #[cfg_attr(not(any(feature = "js", feature = "nshs")), allow(unused_mut))]
     let mut bundle = match bundle.with_capabilities_json(declared.as_deref()) {
         Ok(bundle) => bundle,
         Err(err) => return log::error!("cannot load the bundle: {err}"),
     };
     // A packaged app (`AppActivity`) runs a newer signed package of its code
     // it downloaded instead, and its extensions beside either.
-    #[cfg(feature = "js")]
+    #[cfg(any(feature = "js", feature = "nshs"))]
     if bytecode != 0 && !updater.is_null() {
         // The updates are the running app's until its engine stops: its
         // trial ends with it, and its package's files may go.
@@ -1673,7 +1676,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_load(
             });
         }
     }
-    #[cfg(not(feature = "js"))]
+    #[cfg(not(any(feature = "js", feature = "nshs")))]
     let _ = (updater, extensions, dir);
     host.load(bundle);
 }
@@ -3272,6 +3275,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_tick(
     let host = unsafe { host(handle) };
     let mut anim_updates = Vec::new();
     let mut refusals = Vec::new();
+    let mut ended = Vec::new();
     let mut gpu_events = Vec::new();
     let out = {
         let mut ui = host.ui.lock().expect("ui");
@@ -3300,7 +3304,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_tick(
             } else {
                 vec![0.0]
             };
-            let shading = ui.shaders.render(host.view.as_obj(), &mut refusals);
+            let shading = (ui.shaders).render(host.view.as_obj(), &mut refusals, &mut ended);
             out[0] = if ui.animating() || shading { 1.0 } else { 0.0 };
             out
         };
@@ -3311,6 +3315,9 @@ extern "system" fn Java_com_longbridge_nsh_Native_tick(
         }
         out
     };
+    for key in ended {
+        crate::shader::tell_ended(host.view.as_obj(), key);
+    }
     if !gpu_events.is_empty()
         && let Some(control) = host.control()
     {
@@ -3565,6 +3572,28 @@ extern "system" fn Java_com_longbridge_nsh_Native_navTransition(
         reduce_motion,
     );
     runs.into()
+}
+
+/// Java let go of these pages and dialogs, which may have gone through their
+/// `transitionShader`s after the app deleted them: nothing asks for them any
+/// more.
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_longbridge_nsh_Native_navShadersGone(
+    env: JNIEnv<'_>,
+    _: JClass<'_>,
+    handle: jlong,
+    pages: JIntArray<'_>,
+) {
+    // SAFETY: Java passes its live handle.
+    let host = unsafe { host(handle) };
+    let mut ids = vec![0; env.get_array_length(&pages).unwrap_or(0) as usize];
+    if env.get_int_array_region(&pages, 0, &mut ids).is_err() {
+        return;
+    }
+    let mut ui = host.ui.lock().expect("ui");
+    for id in ids {
+        ui.shaders.set_nav(id as u32, None);
+    }
 }
 
 /// The page or dialog transition over view `key` ends at once (a change

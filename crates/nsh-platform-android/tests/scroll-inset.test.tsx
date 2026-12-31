@@ -62,11 +62,11 @@ test("a title hidden by scrolling is not left halfway when the room before the c
 test("a title comes back with a list that a finger holds, and hides once the finger lifts", async () => {
   const app = await open("./ScrollInset.tsx");
   await app.press("id:titled");
-  await app.press("id:bar in a drag");
   await app.dragAndHold("id:list", { x: 0, y: -250 });
   expect(from(app, "list", "row 0", "y")).toBe(0);
-  // A second later the rows move down by 56 under the finger, and the title with them.
-  await app.wait(1500);
+  // The rows move down by 56 under the finger, and the title with them.
+  await app.host.send("bar");
+  await app.wait(400);
   expect(from(app, "list", "row 0", "y")).toBe(56);
   await app.drop();
   await app.wait(400);

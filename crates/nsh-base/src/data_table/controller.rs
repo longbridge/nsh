@@ -11,7 +11,7 @@ use std::{
 
 use nsh_core::{
     PressEvent, TextLineBreak, TouchEvent, TouchPhase,
-    element::{ElementRef, Os},
+    element::{ElementRef, Os, class_text_measurer},
     keymap::{Modifiers, When},
     prelude::*,
 };
@@ -19,9 +19,9 @@ use rustc_hash::FxHashMap;
 
 use super::{
     DataTableCellClass, DataTableCellPosition, DataTableCellRange, DataTableColumn,
-    DataTableColumnPress, DataTableContextMenu, DataTableDump, DataTableEvent, DataTablePress,
-    DataTableProps, DataTableRange, DataTableSelection, DataTableSort, DataTableSortDirection,
-    DataTableTarget,
+    DataTableColumnPress, DataTableContextMenu, DataTableDump, DataTableEvent, DataTablePart,
+    DataTablePress, DataTableProps, DataTableRange, DataTableSelection, DataTableSort,
+    DataTableSortDirection, DataTableTarget,
     axis::{Anchor, Axis},
     columns::{Columns, Spec},
     selection::{self, Move, Nav, Selectable, Selection},
@@ -1040,8 +1040,11 @@ impl Dt {
 
     /// The rows to make (tracked): those in view and a reach around them.
     pub(crate) fn row_window(&self) -> Vec<usize> {
-        let rows = self.row_count();
-        self.rows_window.rows(self.visible_rows(), rows).collect()
+        let (g, rows) = (self.geo(), self.row_count());
+        let fit = (g.y.viewport / g.row_height as f64).ceil().max(0.0) as usize;
+        self.rows_window
+            .rows_fitting(Self::rows_in(&g, rows), fit, rows)
+            .collect()
     }
 
     /// The scrolling columns to make, as definition indexes (tracked).
@@ -2521,6 +2524,7 @@ impl Dt {
     /// An explicit fit can use the title alone. Auto-fit waits for a nonempty cell.
     fn measure(&self, def: usize, rows: Range<usize>, auto: bool) -> Option<f32> {
         let mut css = None;
+        let mut fonts = self.cell_fonts(def);
         let mut widest = 0.0_f32;
         let mut text = String::new();
         let mut flat = String::new();
@@ -2536,7 +2540,11 @@ impl Dt {
                     text.as_str()
                 };
                 let font = css.get_or_insert_with(|| self.font_css());
-                widest = widest.max(measure_text(font, measured).0);
+                let width = match &mut fonts {
+                    Some(fonts) => fonts.measure(self, font, row, measured),
+                    None => measure_text(font, measured),
+                };
+                widest = widest.max(width.0);
             }
         }
         if auto && css.is_none() {
@@ -2551,6 +2559,35 @@ impl Dt {
         }
         let padding = column.fit_padding.map_or(0.0, |p| p.0.max(0.0));
         Some((widest.max(title) + padding).ceil())
+    }
+
+    /// The fonts of column `def`'s cells, `None` while no class of its own
+    /// or of its cells can change the table's.
+    fn cell_fonts(&self, def: usize) -> Option<CellFonts> {
+        let given = |class: &Option<SharedString>| class.clone().filter(|c| !c.trim().is_empty());
+        let st = self.st.borrow();
+        let column = st.defs.get(def)?;
+        let own = given(&column.cell_class);
+        let positive = given(&column.positive_class);
+        let negative = given(&column.negative_class);
+        let marked = self
+            .cell_classes
+            .with_untracked(|map| map.keys().any(|&(_, c)| c as usize == def));
+        if own.is_none() && positive.is_none() && negative.is_none() && !marked {
+            return None;
+        }
+        let part = self
+            .props
+            .classes
+            .with_untracked(|c| c.get(DataTablePart::Cell).cloned());
+        Some(CellFonts {
+            def,
+            base: [part, own].into_iter().flatten().collect(),
+            positive,
+            negative,
+            marked,
+            measurers: FxHashMap::default(),
+        })
     }
 
     /// Scroll while a title is held at an edge, even between pointer moves.
@@ -2908,6 +2945,58 @@ fn from_public(selection: DataTableSelection) -> Selection {
 /// reaches its content's end, past [`super::axis::MAX_EXTENT`].
 fn auto_scroll_offset(axis: &Axis, at: f64, delta: f64) -> f64 {
     (at + delta).clamp(0.0, (axis.total - axis.viewport).max(0.0))
+}
+
+/// How a fit measures the cells of a column with classes: each set of
+/// classes they are drawn with (`column_parts`) resolves once.
+struct CellFonts {
+    def: usize,
+    /// The `cell` part's classes, then the column's `cellClass`.
+    base: Vec<SharedString>,
+    positive: Option<SharedString>,
+    negative: Option<SharedString>,
+    /// `cellClasses` names cells of the column.
+    marked: bool,
+    /// By rise or fall and the cell's `cellClasses` entry.
+    measurers: FxHashMap<(Option<bool>, Option<SharedString>), TextMeasurer>,
+}
+
+type TextMeasurer = Box<dyn Fn(&str) -> Points>;
+
+impl CellFonts {
+    fn measure(&mut self, dt: &Dt, font: &str, row: usize, text: &str) -> Points {
+        let sign = (self.positive.is_some() || self.negative.is_some())
+            .then(|| untracked(|| dt.cell_sign(row, self.def)))
+            .flatten();
+        let mark = self
+            .marked
+            .then(|| untracked(|| dt.cell_class(row, self.def)))
+            .flatten();
+        let Self {
+            base,
+            positive,
+            negative,
+            measurers,
+            ..
+        } = self;
+        let measure = measurers
+            .entry((sign, mark))
+            .or_insert_with_key(|(sign, mark)| {
+                let tone = match sign {
+                    Some(true) => positive.as_ref(),
+                    Some(false) => negative.as_ref(),
+                    None => None,
+                };
+                let classes: Vec<&str> = base
+                    .iter()
+                    .chain(tone)
+                    .chain(mark)
+                    .map(SharedString::as_str)
+                    .collect();
+                Box::new(class_text_measurer(font, &classes.join(" ")))
+            });
+        measure(text)
+    }
 }
 
 /// The `cellClasses` of each cell, the first with a class for a cell.

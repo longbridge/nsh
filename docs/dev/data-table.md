@@ -27,8 +27,11 @@ follows the recycled slot's current column (`layout_rev`) with one boolean memo 
 custom or native path; tables with no renderer anywhere skip it. Native cells get no renderer holder, render key or
 `CustomCells` registration, and never call JavaScript. A column's renderer comes from column data
 (`Renderer`'s `JsValue`, nsh-core's `Kind::JsData`): JS calls it again for each value, as a prop's function. A
-`columns` value decoded again holds new renderers, so its custom cells render again.
-`tests/base/data_table.rs` and `tests/compat/cases/base/base-data-table-render.tsx` cover it.
+`columns` value decoded again holds new renderers, so its custom cells render again. A slot goes straight from the row
+or column that leaves to the one that comes in, and JS writes the new content into the plain views the slot has
+(`components.md`, `$render`), so a scroll makes no views for such cells.
+`tests/base/data_table.rs`, `crates/nsh-testing/tests/testing/data_table_reuse.rs` and
+`tests/compat/cases/base/base-data-table-render.tsx` cover it.
 
 For `renderCell`, a row hash covers fields the app may read even if no column shows them. A sparse table
 indexes its field names and dense columns on the first hash. Later hashes visit those columns and only the
@@ -75,6 +78,10 @@ layer's `onMouseLeave`, gets `hover_at(None)`. The hovered row's views in every 
 press and hover a view that takes no pointer (the body's) where it is, through the hit layer, as a pointer would
 (`Screen::routed_press`, `Screen::hit_pointer`).
 
+`Core::pointer_in_view` converts the page point to the cell's own points using the scroll offsets and zoom around
+the cell. `Core::pointer_hit` handles scroll views inside the cell. A mouse leaving a child gets its position in
+that child's points.
+
 The platforms count a press as the next of a row of presses by the place it lands on, a few points from the last press,
 and the headless driver by the view: one for the whole body, the hit layer's box. So the table counts its presses itself
 (`Dt::clicks_on`): a press is the next of a row only where the press before it landed, on the same cell, row number or
@@ -98,7 +105,24 @@ A changed key sequence ends it, since `resizing` holds a definition index.
 Rows come from `RowWindow::following` (`window.rs`): the rows and columns in view and a few past each edge. The rows'
 and the scrolling columns' origins move by whole device pixels (`region`, `on_pixel`, `view.rs`). The rows and the
 scrolling columns are *slots* (`Slots`, `view.rs`): views made once and reused for the items the window brings into
-reach, so no view is made or dropped while scrolling, however far, and the cost of a scroll is the cells that change.
+reach, so no slot is made or dropped while scrolling, however far, and the cost of a scroll is the cells that change.
+Away from the ends of the rows the window of rows is as long at every offset (`RowWindow::rows_fitting`), though one
+row more is in view between two rows. So a row leaves and the next one comes in one commit, and what `renderCell` drew
+for the one is replaced by what it draws for the other, in the same holder. The reach is a row shorter there: behind,
+when the scroll moved several rows at once, so that no row comes in nearer the viewport. The window is never a row
+longer: the slots are as many as it ever held, and one more of them gives every row in view another slot, so another
+view. In a table that was taller, which has slots to spare, a scroll of several rows at once has the row more.
+
+What a drawn cell holds is its row's (by its index in the data): signals, an input's draft, the focus. In JS the
+content is made for each row. A Rust closure's content is matched with the last row's (`Renderer::render_into`,
+`Region::Item`), so its views are updated in place. They are made anew only while they hold something of the row that
+left (`Core::item_held`, `touch.rs`): the focus, a press, a gesture, a drag, a finger, an end of the selected text, an
+edited input, or a scroll offset. A web view, a video, a native component or a GPU view is taken to show its props
+alone until it is sent a command (`ElementRef::command`, `seek`) or, the last two, reports an event (`onNativeEvent`):
+made anew for each row it would cost the platform's view each time, so what one changed by itself without either (a
+web page's history, a paused video) can show in the next row.
+A listener or a transition alone holds nothing. A view with a `transition` takes the new row's look at once: its style
+goes out with no time for the transition, until the row's own look changes (`Core::show_new_items`).
 
 `onScroll` and `scrollOffset()` use the body's logical offsets (`Geo.cx`, `Geo.cy`).
 `Dt::report` reads the same geometry for visible ranges, content and viewport sizes,
@@ -158,6 +182,10 @@ the full sample, so a short value at the far edge of the sample cannot set the w
 Settled columns never auto-fit.
 Native cells and column fits fold runs of mandatory line breaks (`TextLineBreak::is_mandatory`) into spaces.
 `copy`, `dump` and `renderCell` read the original text.
+A fit measures a cell in the font its classes give it (`CellFonts`): the `cell` part's, then the column's `cellClass`,
+rise or fall class and the cell's `cellClasses` entry, each set resolved once per fit by the core's
+`class_text_measurer`. A column with none of its own keeps the plain `measure_text`, so a font class on the `cell`
+part alone does not count, nor do a title's classes.
 
 ## Updating columns
 

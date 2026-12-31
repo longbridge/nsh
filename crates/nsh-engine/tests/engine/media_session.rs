@@ -1,5 +1,5 @@
 //! `MediaSession` of `nsh` from JS and Rust: metadata, playback state and
-//! transport action handlers (`play`, `pause`, `stop`) reach the platform,
+//! transport action handlers including next and previous reach the platform,
 //! incoming `EventKind::MediaSession` events drive the active handlers,
 //! platforms enabling `Environment::media_session` after startup receive the
 //! held state, and a refused `mediaSession` capability throws
@@ -97,6 +97,7 @@ function App() {
     () => { MediaSession.metadata = { title: "Blocked" }; },
     () => { MediaSession.playbackState = "playing"; },
     () => { MediaSession.setActionHandler("play", () => {}); },
+    () => { MediaSession.setActionHandler("nexttrack", () => {}); },
   ]) {
     try {
       fn();
@@ -117,7 +118,7 @@ fn bundle(app: &str, name: &str) -> Bundle {
     let entry = dir.join("App.tsx");
     std::fs::write(&entry, app).unwrap();
     let ui_sets = [nsh_base::registry()];
-    let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+    let bundle = crate::vm::bundle(&nsh_bundler::BundleOptions {
         entry,
         minify: false,
         split: false,
@@ -132,7 +133,7 @@ fn bundle(app: &str, name: &str) -> Bundle {
     )
     .unwrap();
     // SAFETY: compiled just now by this runtime.
-    unsafe { Bundle::bytecode(bytecode) }
+    unsafe { crate::vm::bytecode(bytecode) }
 }
 
 fn config(bundle: Bundle) -> EngineConfig {
@@ -303,6 +304,61 @@ fn the_platform_receives_state_and_drives_handlers() {
 }
 
 #[test]
+fn track_handlers_replace_and_clear_independently_at_queue_boundaries() {
+    let mut cfg = config(bundle(
+        r#"
+import { MediaSession, mount, signal, Text } from "nsh";
+function App() {
+  const log = signal("ready");
+  MediaSession.setActionHandler("nexttrack", () => log.set("stale"));
+  MediaSession.setActionHandler("nexttrack", () => {
+    log.set(log() + "/next");
+    MediaSession.setActionHandler("nexttrack", null);
+  });
+  MediaSession.setActionHandler("previoustrack", () => {
+    log.set(log() + "/previous");
+    MediaSession.setActionHandler("previoustrack", null);
+  });
+  return <Text>{log()}</Text>;
+}
+mount(App);
+"#,
+        "tracks",
+    ));
+    cfg.environment.media_session = true;
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let engine = Engine::start(cfg, || ApproxTextEngine, ChannelSink(tx)).unwrap();
+    let control = engine.control();
+    let mut text = String::new();
+    let mut commands = Vec::new();
+    let mut mask = MediaSessionActions::default();
+    mask.set(MediaSessionAction::NextTrack, true);
+    mask.set(MediaSessionAction::PreviousTrack, true);
+    let mut expect = |mask, expected| {
+        commands.clear();
+        wait_until(
+            &rx,
+            &mut text,
+            &mut commands,
+            &mut None,
+            |t, cmds| t == expected && cmds.contains(&M::SetActions(mask)),
+            expected,
+        );
+    };
+    expect(mask, "ready");
+    let send = |action: MediaSessionAction| {
+        control.dispatch_event(ROOT_ID, EventKind::MediaSession, action.payload());
+    };
+    send(MediaSessionAction::NextTrack);
+    mask.set(MediaSessionAction::NextTrack, false);
+    expect(mask, "ready/next");
+    // A late event for the cleared action must not reach either handler.
+    send(MediaSessionAction::NextTrack);
+    send(MediaSessionAction::PreviousTrack);
+    expect(MediaSessionActions::default(), "ready/next/previous");
+}
+
+#[test]
 fn enabling_environment_later_flushes_held_media_session_state() {
     let cfg = config(bundle(APP, "deferred"));
     // Starts with `environment.media_session == false` (embedded default).
@@ -449,7 +505,7 @@ fn the_capability_refuses() {
         &mut button,
         |t, _| {
             t.contains(
-                "read:true/none ERR_ACCESS_DENIED/mediaSession ERR_ACCESS_DENIED/mediaSession ERR_ACCESS_DENIED/mediaSession",
+                "read:true/none ERR_ACCESS_DENIED/mediaSession ERR_ACCESS_DENIED/mediaSession ERR_ACCESS_DENIED/mediaSession ERR_ACCESS_DENIED/mediaSession",
             )
         },
         "denied errors",

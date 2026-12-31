@@ -254,6 +254,70 @@ pub(crate) fn wrap_spans(spans: Vec<Span>, starts: &[usize]) -> Vec<Vec<Span>> {
     lines
 }
 
+/// A long row keeps its original spans. A scroll cuts only the wraps
+/// entering the window, including runs that straddle either boundary.
+pub(crate) struct Wraps {
+    starts: Vec<usize>,
+    ids: Vec<u32>,
+    spans: Vec<Span>,
+    ends: Vec<usize>,
+}
+
+impl Wraps {
+    pub(crate) fn new(text: &str, starts: Vec<usize>, spans: Vec<Span>, first: u32) -> Self {
+        // Wrap boundaries are bytes, document positions are UTF-16 units.
+        // Convert once, never rescan a prefix when the viewport moves.
+        let mut from = 0;
+        let mut id = first;
+        let ids = starts
+            .iter()
+            .map(|&at| {
+                id += text[from..at].encode_utf16().count() as u32;
+                from = at;
+                id
+            })
+            .collect();
+        let mut end = 0;
+        let ends = spans
+            .iter()
+            .map(|span| {
+                end += span.text.len();
+                end
+            })
+            .collect();
+        Self {
+            starts,
+            ids,
+            spans,
+            ends,
+        }
+    }
+
+    pub(crate) fn part(&self, index: usize) -> (u32, Vec<Span>) {
+        let start = self.starts[index];
+        let end = self.starts.get(index + 1).copied().unwrap_or(usize::MAX);
+        let first = self.ends.partition_point(|&at| at <= start);
+        let mut spans = Vec::new();
+        for i in first..self.spans.len() {
+            let span = &self.spans[i];
+            let at = self.ends[i] - span.text.len();
+            if at >= end {
+                break;
+            }
+            let range = start.saturating_sub(at)..end.min(self.ends[i]) - at;
+            if !range.is_empty() {
+                spans.push(Span {
+                    text: span.text[range].to_string(),
+                    token: span.token,
+                    changed: span.changed,
+                    look: span.look.clone(),
+                });
+            }
+        }
+        (self.ids[index], spans)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use unicode_segmentation::UnicodeSegmentation;
@@ -415,7 +479,10 @@ mod tests {
         // "abcd ef" at 5: "abcd ", "ef".
         let starts = wrap_starts("abcd ef", 5);
         assert_eq!(starts, vec![0, 5]);
+        let parts = Wraps::new("abcd ef", starts.clone(), spans.clone(), 12);
         let lines = wrap_spans(spans, &starts);
+        assert_eq!(parts.part(0), (12, lines[0].clone()));
+        assert_eq!(parts.part(1), (17, lines[1].clone()));
         let texts: Vec<Vec<(&str, bool)>> = lines
             .iter()
             .map(|l| l.iter().map(|s| (s.text.as_str(), s.changed)).collect())
@@ -427,6 +494,28 @@ mod tests {
                 vec![("e", true), ("f", false)]
             ]
         );
+    }
+
+    #[test]
+    fn a_window_cuts_the_same_styled_spans_at_utf16_offsets() {
+        let spans: Vec<_> = ["😀a ", "字e\u{301} b", "", "c  d \t", "ef😀"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, s)| Span {
+                text: s.into(),
+                changed: i % 2 == 0,
+                ..Default::default()
+            })
+            .collect();
+        let text: String = spans.iter().map(|s| s.text.as_str()).collect();
+        for width in 1..=14 {
+            let starts = wrap_starts(&text, width);
+            let parts = Wraps::new(&text, starts.clone(), spans.clone(), 100);
+            for (i, line) in wrap_spans(spans.clone(), &starts).into_iter().enumerate() {
+                let id = 100 + text[..starts[i]].encode_utf16().count() as u32;
+                assert_eq!(parts.part(i), (id, line));
+            }
+        }
     }
 
     #[test]
