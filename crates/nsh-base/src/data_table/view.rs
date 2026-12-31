@@ -1865,7 +1865,10 @@ fn cell_content(
                     text: render_dt.cell_text(row, def),
                     selected,
                 };
-                return Some(Some((render, key.clone(), value, row_hash.get())));
+                // Which cell it is: what a view of one holds never goes to
+                // another's.
+                let cell = u64::from(value.row) << 32 | u64::from(value.column);
+                return Some(Some((render, key.clone(), cell, value, row_hash.get())));
             }
             // Keep at most the single spare row and column slot hidden between
             // partial-item boundaries; drop it as soon as the scroll ends, the
@@ -1876,7 +1879,7 @@ fn cell_content(
             }
             let (row_start, row_end) = row_slots.window.get();
             let (col_start, col_end) = col_slots.window.get();
-            let Some((prev_render, _, prev_cell, _)) = prev else {
+            let Some((prev_render, _, _, prev_cell, _)) = prev else {
                 return Some(None);
             };
             let prev_row = prev_cell.row as usize;

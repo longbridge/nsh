@@ -259,7 +259,29 @@ fn keys_holding_a_nul_render_and_go_as_others() {
 /// its old one, and nothing of them is left.
 fn renders_each_key_and_lets_it_go(app: &str) {
     let (_engine, rx) = crate::rust_classes::start(app, vec![registry()]);
-    let batches = until_text(&rx, "end");
+    let mut batches = until_text(&rx, "end");
+    // (nshs lets the views go when it collects them, a moment later.)
+    let live = |batches: &[MountBatch]| {
+        let mut live = HashSet::new();
+        for item in batches.iter().flat_map(|b| &b.items) {
+            match item {
+                MountItem::Text { id, .. } => {
+                    live.insert(*id);
+                }
+                MountItem::Delete { id } => {
+                    live.remove(id);
+                }
+                _ => {}
+            }
+        }
+        live.len()
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while live(&batches) > 1
+        && let Ok(batch) = rx.recv_deadline(deadline)
+    {
+        batches.push(batch);
+    }
     let items = || batches.iter().flat_map(|b| &b.items);
     let texts: Vec<&str> = items()
         .filter_map(|i| match i {

@@ -284,6 +284,8 @@ struct Classes {
     signal: qjs::JSClassID,
     setter: qjs::JSClassID,
     memo: qjs::JSClassID,
+    /// [`window_accessor`]'s.
+    window_accessor: qjs::JSClassID,
     resource: qjs::JSClassID,
 }
 
@@ -563,6 +565,28 @@ unsafe extern "C" fn signal_call(
     }
 }
 
+/// Calling an accessor of [`window_accessor`]: until a window has a color
+/// scheme of its own, what calling the app's accessor gives, as directly;
+/// then its window's ([`crate::env::part_in_window`]).
+unsafe extern "C" fn window_accessor_call(
+    cx: *mut JsContext,
+    func: JsValue,
+    _this: JsValue,
+    _argc: c_int,
+    _argv: *mut JsValue,
+    _flags: c_int,
+) -> JsValue {
+    let class = unsafe { graph(cx) }.data.classes.window_accessor;
+    let Some(id) = (unsafe { node_of(cx, func, class) }) else {
+        return UNDEFINED;
+    };
+    if crate::window::schemes_used(cx) {
+        return crate::env::part_in_window(cx, id);
+    }
+    let value = r::read(Js::new(cx), id);
+    finish(cx, value)
+}
+
 unsafe extern "C" fn setter_call(
     cx: *mut JsContext,
     func: JsValue,
@@ -633,7 +657,8 @@ unsafe extern "C" fn finalize(rt: *mut qjs::JSRuntime, obj: JsValue) {
         return;
     };
     let class = unsafe { qjs::JS_GetClassID(obj) };
-    if class == g.data.classes.setter {
+    // They name a node another object holds.
+    if class == g.data.classes.setter || class == g.data.classes.window_accessor {
         return;
     }
     let p = unsafe { qjs::JS_GetOpaque(obj, class) };
@@ -1103,6 +1128,12 @@ pub(crate) fn new_graph(raw: *mut JsContext) -> rquickjs::Result<Graph> {
                     c"Memo",
                     Some(signal_call),
                     true,
+                    qjs::JS_DupValue(raw, function_proto),
+                )?,
+                window_accessor: class(
+                    c"Accessor",
+                    Some(window_accessor_call),
+                    false,
                     qjs::JS_DupValue(raw, function_proto),
                 )?,
                 resource: crate::resource::register(raw)?,
@@ -1733,6 +1764,71 @@ pub(crate) fn peek_number(cx: *mut JsContext, obj: JsValue) -> Option<f64> {
         let mut n = 0f64;
         qjs::JS_ToFloat64(cx, &mut n, v);
         Some(n)
+    }
+}
+
+/// A function (owned) that reads memo object `memo` (borrowed, which the
+/// caller keeps alive as long) as calling it does, but in a desktop window
+/// with a color scheme of its own answers for that window
+/// (`colorScheme`, `accentColor`: [`crate::env::part_in_window`]). It is
+/// called as the memo is, without a native function's frame. `memo` itself
+/// (a dup) when it is not a live memo.
+pub(crate) fn window_accessor(cx: *mut JsContext, memo: JsValue) -> JsValue {
+    let classes = unsafe { graph(cx) }.data.classes;
+    // SAFETY: a lookup of a live value's handle.
+    let Some(id) = (unsafe { node_of(cx, memo, classes.memo) }) else {
+        // SAFETY: a dup of a borrowed value.
+        return unsafe { qjs::JS_DupValue(cx, memo) };
+    };
+    let generation = unsafe { graph(cx) }.generation(id);
+    // SAFETY: a registered class; the opaque is a packed handle, which its
+    // finalizer leaves to the memo's object.
+    unsafe {
+        let obj = qjs::JS_NewObjectClass(cx, classes.window_accessor);
+        if !qjs::JS_IsException(obj) {
+            qjs::JS_SetOpaque(obj, pack(id, generation));
+        }
+        obj
+    }
+}
+
+/// Whether signal or memo object `obj` (borrowed) names node `id`.
+pub(crate) fn names(cx: *mut JsContext, obj: JsValue, id: u32) -> bool {
+    let classes = unsafe { graph(cx) }.data.classes;
+    // SAFETY: lookups of a live value's handle.
+    let named =
+        unsafe { node_of(cx, obj, classes.memo).or_else(|| node_of(cx, obj, classes.signal)) };
+    named == Some(id)
+}
+
+/// Runs `f` as one batch in which memo objects `memos` (borrowed) pass on
+/// what they give when they run again, also when it is what they gave.
+pub(crate) fn batch_notifying(cx: *mut JsContext, memos: &[JsValue], f: impl FnOnce()) {
+    let class = unsafe { graph(cx) }.data.classes.memo;
+    let kept: Vec<(u32, Equals<JsValue>)> = memos
+        .iter()
+        // SAFETY: a lookup of a live value's handle.
+        .filter_map(|&memo| unsafe { node_of(cx, memo, class) })
+        .map(|id| (id, unsafe { graph(cx) }.set_equals(id, Equals::Never)))
+        .collect();
+    batch_with(cx, f);
+    for (id, equals) in kept {
+        unsafe { graph(cx) }.set_equals(id, equals);
+    }
+}
+
+/// What calling signal or memo object `obj` returns (owned), tracked, without
+/// a call through JS.
+pub(crate) fn read(cx: *mut JsContext, obj: JsValue) -> JsValue {
+    let classes = unsafe { graph(cx) }.data.classes;
+    // SAFETY: lookups of a live value's handle.
+    let id = unsafe { node_of(cx, obj, classes.signal).or_else(|| node_of(cx, obj, classes.memo)) };
+    match id {
+        Some(id) => {
+            let value = r::read(Js::new(cx), id);
+            finish(cx, value)
+        }
+        None => UNDEFINED,
     }
 }
 

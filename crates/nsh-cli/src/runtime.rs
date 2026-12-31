@@ -257,6 +257,10 @@ pub(crate) fn test_android(abis: &[String]) -> anyhow::Result<PathBuf> {
 /// else only `abis` (none named: xtask's defaults, every ABI).
 fn android_xtask_args(release: bool, dev: bool, abis: &[String], dex_only: bool) -> Vec<&str> {
     let mut args = vec!["android"];
+    // (The development runtime runs apps on either VM.)
+    if crate::nshs::packages_apps() && !dev {
+        args.push("--nshs");
+    }
     if release {
         args.push("--release");
     }
@@ -284,10 +288,15 @@ fn prebuilt_android(dev: bool, abis: &[String], dex_only: bool) -> anyhow::Resul
     let exe = cli_exe()?;
     let bin = exe.parent().context("cli has no parent directory")?;
     let dist = bin.join("../runtime/android").join(variant);
-    if dist.join("classes.dex").exists() && distribution_current("android") {
+    // (No distribution has a library of nshs: [`locate`].)
+    let nshs = crate::nshs::packages_apps() && !dev && !dex_only;
+    if nshs && cli_build().is_none() {
+        bail!("--nshs packages with a runner built from an nsh checkout (or NSH_RUNTIME)");
+    }
+    if !nshs && dist.join("classes.dex").exists() && distribution_current("android") {
         return Ok(dist);
     }
-    if add_component("android", &dist.join("classes.dex"))? {
+    if !nshs && add_component("android", &dist.join("classes.dex"))? {
         return Ok(dist);
     }
     // Cargo checkout: `cargo xtask android [--release] [--dev]` output.
@@ -312,11 +321,14 @@ fn prebuilt_android(dev: bool, abis: &[String], dex_only: bool) -> anyhow::Resul
         };
         cargo(root, &args, what)?;
     }
-    let name = if dev {
+    let mut name = if dev {
         format!("{profile}-dev")
     } else {
         profile.into_owned()
     };
+    if crate::nshs::packages_apps() && !dev {
+        name.push_str("-nshs");
+    }
     let built = bin
         .parent()
         .context("cli is not in a target directory")?
@@ -706,12 +718,19 @@ pub(crate) fn locate(
     }
     let exe = cli_exe()?;
     let bin = exe.parent().context("cli has no parent directory")?;
+    // A development host runs apps on either VM; a release runner has the
+    // app's only, and no distribution ships nshs's: a checkout builds it.
+    let nshs = runner && crate::nshs::packages_apps();
+    if nshs && cli_build().is_none() {
+        bail!("--nshs packages with a runner built from an nsh checkout (or NSH_RUNTIME)");
+    }
     // Distribution: bin/nsh + runtime/.
     let dist = bin.join("../runtime").join(platform.dir()).join(&file_name);
-    if dist.exists() && platform.component().is_none_or(distribution_current) {
+    if !nshs && dist.exists() && platform.component().is_none_or(distribution_current) {
         return Ok(prebuilt(dist));
     }
-    if let Some(component) = platform.component()
+    if !nshs
+        && let Some(component) = platform.component()
         && add_component(component, &dist)?
     {
         return Ok(prebuilt(dist));
@@ -727,8 +746,11 @@ pub(crate) fn locate(
         let mut args = vec!["build", "-p", name];
         // Web views need WebKitGTK 6.0 to build: without it, the host shows
         // a placeholder instead (#2377).
-        if matches!(platform, Platform::Linux) && !runner && !linux_web_views() {
-            args.push("--no-default-features");
+        let web_views = !matches!(platform, Platform::Linux) || runner || linux_web_views();
+        if nshs {
+            args.extend(["--no-default-features", "--features", "nshs"]);
+        } else if !web_views {
+            args.extend(["--no-default-features", "--features", "js,nshs"]);
         }
         // GPUI has its own workspace. Run there so Cargo reads its config,
         // and ask Cargo where it builds rather than imposing the CLI's target.
@@ -778,7 +800,11 @@ pub(crate) fn locate(
     let path = match &root {
         Some(root) if cfg!(target_os = "macos") && triple.is_none() => stable_copy(
             &path,
-            &root.join(".nsh/hosts").join(profile).join(&file_name),
+            &root.join(".nsh/hosts").join(profile).join(if nshs {
+                format!("{file_name}-nshs")
+            } else {
+                file_name
+            }),
         )?,
         _ => path,
     };

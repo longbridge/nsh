@@ -130,6 +130,27 @@ fn held_inside(e: &TouchEvent, me: Option<nsh_core::NodeId>) -> bool {
             .zip(point.path.iter().position(|&n| n == me))
             .is_some_and(|(inner, outer)| inner < outer)
 }
+
+/// Marker provided by [`ContextMenu`] around its trigger on touch platforms
+/// so `TextView` links only attach touch-hold claiming inside a `ContextMenu`.
+#[derive(Clone, Copy)]
+pub(crate) struct InContextMenu;
+
+/// Claims the starting finger `e` for `me` so an enclosing `ContextMenu`
+/// does not also arm its touch-hold timer on the same finger.
+pub(crate) fn claim_touch_hold(e: &TouchEvent, me: Option<nsh_core::NodeId>) {
+    if e.phase != TouchPhase::Start {
+        return;
+    }
+    let takes = e.points.len() == 1
+        && e.points[0].pointer_type != PointerType::Mouse
+        && !held_inside(e, me);
+    match (takes, me, e.points.first()) {
+        (true, Some(me), Some(p)) => HELD.set(Some((p.id, me))),
+        _ if HELD.get().is_some_and(|(_, by)| Some(by) == me) => HELD.set(None),
+        _ => {}
+    }
+}
 const SLOP: f32 = 10.0;
 /// iOS's system menu: how long a `ContextMenu`'s preview stays made after
 /// the finger lifted or was taken over without the menu coming up (a tap,
@@ -3255,6 +3276,9 @@ pub fn ContextMenu(props: ContextMenuProps, cx: Scope<ContextMenuEvents>) -> imp
     // The armed hold: its timer, where the finger went down, and the
     // Start's timestamp (ms on the touch's own clock).
     let hold = stored(None::<(Spawned<()>, Point<Points>, f64)>);
+    if matches!(os(), Os::Ios | Os::Android) {
+        provide_context(InContextMenu);
+    }
     let opener = change.clone();
     let disabled = props.disabled;
     view()
@@ -3657,6 +3681,61 @@ fn system_menu(
         .child(component)
         .child(preview.holder())
         .into_element()
+}
+
+/// The menu of a `TextView`'s link held on iOS or Android (`linkMenus`): the
+/// system menu of a [`ContextMenu`] with `items`, for the link to `url`.
+/// Android shows it at once, at `at`; on iOS it is what the menu the window
+/// opened on the link shows. `choose` hears a choice's id and the link's URL,
+/// `closed` that the menu went.
+pub(crate) fn link_menu(
+    items: Prop<Option<Vec<MenuButtonItem>>>,
+    url: SharedString,
+    at: Point<Points>,
+    choose: impl Fn(SharedString, SharedString) + 'static,
+    closed: impl Fn() + 'static,
+) -> impl Element {
+    let origin = link_origin(&url).map_or(JsonValue::Null, JsonValue::from);
+    native(CONTEXT_MENU_COMPONENT)
+        .absolute()
+        // Over the view, not at a corner: a scroll view makes only what is
+        // near the part it shows.
+        .inset_0()
+        .pointer_events(PointerEvents::None)
+        .prop("links", JsonValue::Bool(true))
+        .prop("items", move || {
+            items.with(|items| match items {
+                Some(items) => menu_json(items),
+                None => menu_json(&[
+                    MenuButtonItem::new("openLink", "Open Link"),
+                    MenuButtonItem::new("copyLink", "Copy Link"),
+                ]),
+            })
+        })
+        .prop("title", origin)
+        .prop("at", serde_json::json!({ "x": at.x.0, "y": at.y.0 }))
+        .prop("open", JsonValue::Bool(true))
+        .on_native_event(move |event: &NativeEvent| match &*event.name {
+            "select" | "selectOpen" => {
+                if let Some(id) = event.data.as_str() {
+                    choose(id.to_owned().into(), url.clone());
+                }
+            }
+            "close" => closed(),
+            _ => {}
+        })
+}
+
+/// Where a link's menu says it goes: `url`'s scheme, host and port, without
+/// `user:password@`. None for a URL without a
+/// host.
+fn link_origin(url: &str) -> Option<String> {
+    let (head, _) = nsh_core::open_url::hint_url(url, 128)?;
+    let (scheme, authority) = head.split_once("//")?;
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    (!host.is_empty()).then(|| format!("{scheme}//{host}"))
 }
 
 /// The props of [`MenuItem`].

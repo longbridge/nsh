@@ -67,6 +67,8 @@ release APK 中的 `libnsh.so` 不带符号表和调试信息。要还原原生�
 | 带 Rust crate 的 TSX | `.nsh/rust/android-release/symbols/<abi>/libnsh.so` |
 | Rust | `.nsh/rust/android-rust-release/symbols/<abi>/libnsh.so` |
 
+带 Rust crate 的应用中，机器码相同的函数只保留一份，因此某一帧可能显示为另一个代码相同的函数的名字。
+
 ## 上传到 Google Play
 
 `nsh publish android` 把 Android App Bundle（`.aab`）上传到 Google Play 的某个轨道，未用 `--track` 指定时为内部测试（[CLI](./cli.md#nsh-publish-android)）：
