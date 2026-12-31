@@ -382,16 +382,18 @@ impl<M: TextEngine> Core<M> {
                     unrounded.size,
                     ratio,
                 );
+                let mut made = false;
                 for &child in &children {
                     let c = &self.nodes[child as usize];
-                    if !c.is_layout_root() {
-                        if c.created {
-                            self.made_frames_in(child, hidden, inner);
-                        } else {
-                            self.cull_frames_in(child, hidden, inner);
-                        }
+                    if c.created {
+                        made = true;
+                    } else if !c.is_layout_root() {
+                        self.cull_frames_in(child, hidden, inner);
                         escapes |= self.nodes[child as usize].escapes;
                     }
+                }
+                if made {
+                    escapes |= self.made_frames_in(&children, hidden, inner);
                 }
                 self.nodes[key as usize].children = children;
             }
@@ -410,8 +412,16 @@ impl<M: TextEngine> Core<M> {
     /// and [`Core::cull_frames_in`] runs for every culled one.
     #[cold]
     #[inline(never)]
-    fn made_frames_in(&mut self, key: Key, hidden: bool, origin: Origin) {
-        self.emit_frames_in(key, hidden, origin);
+    fn made_frames_in(&mut self, children: &[Key], hidden: bool, origin: Origin) -> bool {
+        let mut escapes = false;
+        for &child in children {
+            let c = &self.nodes[child as usize];
+            if c.created && !c.is_layout_root() {
+                self.emit_frames_in(child, hidden, origin);
+                escapes |= self.nodes[child as usize].escapes;
+            }
+        }
+        escapes
     }
 
     /// Scroll view `key` scrolled or was laid out again: what it culls is
