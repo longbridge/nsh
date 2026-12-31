@@ -1853,6 +1853,7 @@ pub(crate) fn simulate(surface: &Rc<Surface>, action: Simulated) {
                 .input
                 .last_state
                 .set(Some(held | button_mask(button)));
+            mouse_down(surface, x, y, held, button);
             match button {
                 MouseButton::Left => down(surface, Key::Mouse, x, y, time, held),
                 MouseButton::Right => {
@@ -4790,6 +4791,16 @@ mod tests {
             assert_eq!(heard(), ["a down Right Some(Right) 5", "a up Right None 8"]);
             mouse_up(&surface, 8.0, 5.0, none, Right);
             assert!(heard().is_empty(), "told twice");
+            // The buttons `nsh test` presses.
+            #[cfg(feature = "dev")]
+            {
+                simulate(&surface, Simulated::ButtonDown(5.0, 5.0, Middle));
+                simulate(&surface, Simulated::ButtonUp(6.0, 5.0, Middle));
+                assert_eq!(
+                    heard(),
+                    ["a down Middle Some(Middle) 5", "a up Middle None 6"]
+                );
+            }
             // A removed view hears nothing.
             mouse_down(&surface, 5.0, 5.0, none, Left);
             heard();
