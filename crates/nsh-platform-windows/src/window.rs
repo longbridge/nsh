@@ -1958,6 +1958,12 @@ fn handle(
         }
         // `WM_UAHDRAWMENU`, `WM_UAHDRAWMENUITEM`: the menu bar.
         0x0091 | 0x0092 => return crate::chrome::draw_menu_bar(surface, hwnd, msg, lparam),
+        // The bar's menus (`wparam` is 0; a context menu's is 1).
+        WM_ENTERMENULOOP | WM_EXITMENULOOP
+            if wparam.0 == 0 && (data.top_level || data.window.is_some()) =>
+        {
+            crate::chrome::menu_loop(surface, hwnd, msg == WM_ENTERMENULOOP);
+        }
         WM_COMMAND if (wparam.0 >> 16) & 0xFFFF == 0 && lparam.0 == 0 => {
             crate::chrome::menu_command(surface, hwnd, (wparam.0 & 0xFFFF) as u16);
             return Some(LRESULT(0));
@@ -3813,11 +3819,13 @@ pub(crate) fn set_cursor(hwnd: HWND, cursor: crate::input::Cursor) {
         Cursor::ZoomIn if crate::cursor::set(Made::ZoomIn, dpi(hwnd)) => return,
         Cursor::ZoomOut if crate::cursor::set(Made::ZoomOut, dpi(hwnd)) => return,
         Cursor::Arrow | Cursor::ZoomIn | Cursor::ZoomOut => IDC_ARROW,
-        Cursor::Hand => IDC_HAND,
+        Cursor::Grab if crate::cursor::set(Made::Grab, dpi(hwnd)) => return,
+        Cursor::Grabbing if crate::cursor::set(Made::Grabbing, dpi(hwnd)) => return,
+        Cursor::Hand | Cursor::Grab => IDC_HAND,
         Cursor::VerticalText if crate::cursor::set(Made::VerticalText, dpi(hwnd)) => return,
         Cursor::Text | Cursor::VerticalText => IDC_IBEAM,
         Cursor::Crosshair => IDC_CROSS,
-        Cursor::Move => IDC_SIZEALL,
+        Cursor::Move | Cursor::Grabbing => IDC_SIZEALL,
         Cursor::NotAllowed => IDC_NO,
         Cursor::ResizeEw => IDC_SIZEWE,
         Cursor::ResizeNs => IDC_SIZENS,

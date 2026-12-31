@@ -145,6 +145,19 @@ impl ViewMenus {
             })
     }
 
+    /// Whether item `id` is of the app's menus, which belong to no window:
+    /// the application menu's, the Dock's, the tray's or a global
+    /// shortcut (not a context menu's).
+    pub(crate) fn app_level(&self, id: u32) -> bool {
+        self.app
+            .iter()
+            .chain(&self.dock)
+            .chain(&self.tray)
+            .any(|(i, _)| *i == id)
+            || self.globals.iter().any(|g| g.id == id)
+            || self.tray_click.as_ref().is_some_and(|(i, _)| *i == id)
+    }
+
     /// The tray click's handler, when `id` is its.
     pub(crate) fn tray_click(&self, id: u32) -> Option<TrayClickHandler> {
         self.tray_click

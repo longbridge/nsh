@@ -6,6 +6,8 @@
 //! ([`set_update_presenter`]) on the desktops; elsewhere the system's alert
 //! asks.
 
+use std::{cell::Cell, future::Future, rc::Rc};
+
 use nsh_core::{
     desktop::{SizeToContent, TitleBarOptions, TitleBarStyle, WindowAttributes},
     element::desktop::{current_window, open_window, window},
@@ -134,6 +136,63 @@ fn notes_classes() -> TextViewClasses {
     }
 }
 
+/// Tracks the prompt's active download task under the prompt's [`Owner`] so
+/// repeated Install presses are ignored and Cancel aborts the spawned task
+/// before closing the window.
+#[derive(Clone)]
+struct PromptDownload {
+    owner: Owner,
+    stage: Signal<Stage>,
+    task: Rc<Cell<Option<Spawned<()>>>>,
+}
+
+impl PromptDownload {
+    fn new(owner: Owner, stage: Signal<Stage>) -> Self {
+        Self {
+            owner,
+            stage,
+            task: Rc::new(Cell::new(None)),
+        }
+    }
+
+    /// Starts a download when the prompt is in [`Stage::Ask`]; ignores presses
+    /// in any later stage. Returns `true` when a download starts.
+    fn start<F>(&self, download: impl FnOnce(Box<dyn Fn(u64, Option<u64>)>) -> F) -> bool
+    where
+        F: Future<Output = Result<(), String>> + 'static,
+    {
+        if self.stage.get_untracked() != Stage::Ask {
+            return false;
+        }
+        let stage = self.stage;
+        stage.set(Stage::Downloading(0, None));
+        let downloaded = download(Box::new(move |received, total| {
+            stage.set(Stage::Downloading(received, total));
+        }));
+        let active = self.task.clone();
+        let task = self.owner.run(|| {
+            spawn(async move {
+                let result = downloaded.await;
+                active.set(None);
+                match result {
+                    Ok(()) => stage.set(Stage::Ready),
+                    Err(e) => stage.set(Stage::Failed(e)),
+                }
+            })
+        });
+        self.task.set(Some(task));
+        true
+    }
+
+    /// Cancels any active download task synchronously and invokes `close`.
+    fn cancel(&self, close: impl FnOnce()) {
+        if let Some(task) = self.task.take() {
+            task.cancel();
+        }
+        close();
+    }
+}
+
 fn prompt_view(prompt: UpdatePrompt) -> impl IntoElement {
     let window = current_window();
     // The footer's branches go as the stage changes, and a task spawned
@@ -142,6 +201,7 @@ fn prompt_view(prompt: UpdatePrompt) -> impl IntoElement {
     let owner = Owner::current();
     let stage = signal(Stage::Ask);
     let automatic = signal(prompt.automatic);
+    let downloads = PromptDownload::new(owner, stage);
     let close = {
         let window = window.clone();
         move || window.close()
@@ -162,6 +222,7 @@ fn prompt_view(prompt: UpdatePrompt) -> impl IntoElement {
     let install = {
         let prompt = prompt.clone();
         let close = close.clone();
+        let downloads = downloads.clone();
         move || {
             if !prompt.can_install {
                 let opened = prompt.open_url();
@@ -172,18 +233,13 @@ fn prompt_view(prompt: UpdatePrompt) -> impl IntoElement {
                 });
                 return;
             }
-            stage.set(Stage::Downloading(0, None));
-            let downloaded = prompt
-                .download(move |received, total| stage.set(Stage::Downloading(received, total)));
-            owner.run(|| {
-                spawn(async move {
-                    match downloaded.await {
-                        Ok(()) => stage.set(Stage::Ready),
-                        Err(e) => stage.set(Stage::Failed(e)),
-                    }
-                });
-            });
+            downloads.start(|on_progress| prompt.download(on_progress));
         }
+    };
+    let cancel_download = {
+        let downloads = downloads.clone();
+        let close = close.clone();
+        move || downloads.cancel(&close)
     };
     let skip = {
         let prompt = prompt.clone();
@@ -247,7 +303,7 @@ fn prompt_view(prompt: UpdatePrompt) -> impl IntoElement {
                                     .text_xs()
                                     .text_color(move || theme().muted_foreground),
                             )
-                            .child(action("Cancel", false, close.clone())),
+                            .child(action("Cancel", false, cancel_download.clone())),
                     )
                     .into_element()
             }
@@ -441,6 +497,10 @@ fn prompt_view(prompt: UpdatePrompt) -> impl IntoElement {
 
 #[cfg(test)]
 mod tests {
+    use nsh_core::{Size, element::Root};
+    use nsh_engine::EngineConfig;
+    use nsh_testing::Headless;
+
     use super::*;
 
     #[test]
@@ -450,5 +510,116 @@ mod tests {
             "3.2 MB of 18.4 MB"
         );
         assert_eq!(progress_label(512_000, None), "0.5 MB");
+    }
+
+    struct DropFlag(Rc<Cell<bool>>);
+
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.set(true);
+        }
+    }
+
+    #[component]
+    fn PromptHarness() -> impl IntoElement {
+        let stage = signal(Stage::Ask);
+        let starts = signal(0usize);
+        let closes = signal(0usize);
+        let dropped_before_close = signal(false);
+        let dropped = Rc::new(Cell::new(false));
+        let downloads = PromptDownload::new(Owner::current(), stage);
+
+        let install = {
+            let downloads = downloads.clone();
+            let dropped = dropped.clone();
+            move || {
+                downloads.start(|on_progress| {
+                    starts.set(starts.get_untracked() + 1);
+                    on_progress(512_000, Some(1_000_000));
+                    let flag = DropFlag(dropped.clone());
+                    async move {
+                        let _flag = flag;
+                        std::future::pending::<Result<(), String>>().await
+                    }
+                });
+            }
+        };
+        let cancel = {
+            let downloads = downloads.clone();
+            let dropped = dropped.clone();
+            move || {
+                downloads.cancel(|| {
+                    dropped_before_close.set(dropped.get());
+                    closes.set(closes.get_untracked() + 1);
+                });
+            }
+        };
+        let status = move || {
+            let label = match stage.get() {
+                Stage::Ask => "ask".to_owned(),
+                Stage::Downloading(r, t) => format!("downloading:{r}:{t:?}"),
+                Stage::Ready => "ready".to_owned(),
+                Stage::Installing => "installing".to_owned(),
+                Stage::Failed(e) => format!("failed:{e}"),
+            };
+            format!(
+                "{label}|starts={}|dropped_before_close={}|closes={}",
+                starts.get(),
+                dropped_before_close.get(),
+                closes.get()
+            )
+        };
+
+        view()
+            .flex_col()
+            .gap_2()
+            .child(
+                button()
+                    .test_id("install")
+                    .child(text("Install Update"))
+                    .on_press(install),
+            )
+            .child(
+                button()
+                    .test_id("cancel")
+                    .child(text("Cancel"))
+                    .on_press(cancel),
+            )
+            .child(text(status).test_id("status"))
+    }
+
+    #[test]
+    fn install_ignores_duplicate_presses_and_cancel_aborts_download_before_close() {
+        let config = EngineConfig {
+            viewport: Size::new(px(400.0), px(300.0)),
+            ..EngineConfig::new(Root::of::<PromptHarness>())
+        };
+        let mut app = Headless::start(config).unwrap();
+        app.first_render().unwrap();
+        assert!(
+            app.screen()
+                .shows("ask|starts=0|dropped_before_close=false|closes=0")
+        );
+
+        // First press starts the download and updates progress.
+        app.press("id:install").unwrap();
+        assert!(app.screen().shows(
+            "downloading:512000:Some(1000000)|starts=1|dropped_before_close=false|closes=0"
+        ));
+
+        // Second press while not in `Stage::Ask` is ignored.
+        app.press("id:install").unwrap();
+        assert!(app.screen().shows(
+            "downloading:512000:Some(1000000)|starts=1|dropped_before_close=false|closes=0"
+        ));
+
+        // Pressing Cancel cancels the spawned download synchronously (dropping
+        // the download future) before invoking `close()`.
+        app.press("id:cancel").unwrap();
+        assert!(
+            app.screen().shows(
+                "downloading:512000:Some(1000000)|starts=1|dropped_before_close=true|closes=1"
+            )
+        );
     }
 }

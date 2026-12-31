@@ -1134,7 +1134,9 @@ define_class!(
             // Where the next paint happens (`canvas.rs`): Core Animation's
             // threads for a canvas painting often, at once for the rest.
             if let Some(canvas) = &state.canvas {
-                let desired = part != crate::canvas::LayerPart::Suffix && canvas.draws_asynchronously();
+                let desired = part != crate::canvas::LayerPart::Suffix
+                    && canvas.draws_asynchronously()
+                    && (asynchronous || crate::canvas::warm::ready(layer));
                 if desired != asynchronous {
                     layer.setDrawsAsynchronously(desired);
                 }
@@ -4876,7 +4878,8 @@ impl NshView {
                 .state()
                 .canvas
                 .as_ref()
-                .is_some_and(|c| c.draws_asynchronously());
+                .is_some_and(|c| c.draws_asynchronously())
+                && (layer.drawsAsynchronously() || crate::canvas::warm::ready(layer));
             if !self.ivars().has_overlay() && layer.drawsAsynchronously() != asynchronous {
                 layer.setDrawsAsynchronously(asynchronous);
             }
