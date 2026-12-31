@@ -488,12 +488,14 @@ export function rustComponent(name: string, props: any, makeRef?: (node: ViewNod
     if (anchor === undefined) anchor = holder;
   }
   const events = spec.events;
-  let handles = false;
-  for (const e of events) {
-    if (given.has(handlerName(e))) handles = true;
+  // The events the app handles, a bit each (`event_bit`).
+  let heard = 0;
+  for (let i = 0; i < events.length; i++) {
+    if (given.has(handlerName(events[i]))) heard |= 1 << Math.min(i, 31);
   }
-  // (The core tells other Rust components too that the app listens.)
-  if (handles) setListened(node.id, true);
+  const handles = heard !== 0;
+  // (The core tells other Rust components too what the app listens to.)
+  if (handles) setListened(node.id, heard >>> 0);
   const takesChildren: boolean = spec.children && given.has("children");
   const lazy: boolean = spec.lazy && takesChildren;
   // (Any may be asked to render: with a function in a prop's data, a table
@@ -506,7 +508,7 @@ export function rustComponent(name: string, props: any, makeRef?: (node: ViewNod
   onCleanup((): void => {
     componentHosts.delete(node);
     host.dispose();
-    if (handles) setListened(node.id, false);
+    if (handles) setListened(node.id, 0);
   });
   // One effect reads every prop and sends those that changed.
   const keys = spec.keys;
