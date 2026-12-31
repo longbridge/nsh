@@ -5070,6 +5070,10 @@ impl Template {
     }
 }
 
+// A mount queues one op per change, thousands at once, and each takes the
+// size of the largest variant: box what would make it grow.
+const _: () = assert!(size_of::<Op>() <= 128);
+
 /// A mutation produced by the JS renderer.
 #[derive(Debug)]
 pub enum Op {

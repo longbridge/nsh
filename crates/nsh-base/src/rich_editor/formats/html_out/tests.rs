@@ -357,3 +357,18 @@ fn callbacks_returning_callbacks_stop() {
     // The default form stands in.
     assert_eq!(doc_to_html(&doc), r#"<div data-type="loop">t</div>"#);
 }
+
+#[test]
+fn escaping_copies_the_text_between_references() {
+    let escaped = |text: &str, attr: bool| {
+        let mut out = String::new();
+        super::escape(text, attr, &mut out);
+        out
+    };
+    // `\u{c2}` and `\u{e0}` hold the bytes of a no-break space apart.
+    let text = "&a<\u{a0}\u{a0}é\u{c2}\u{e0}界>\"";
+    let kept = "&amp;a&lt;&nbsp;&nbsp;é\u{c2}\u{e0}界&gt;";
+    assert_eq!(escaped(text, false), format!("{kept}\""));
+    assert_eq!(escaped(text, true), format!("{kept}&quot;"));
+    assert_eq!(escaped("", true), "");
+}

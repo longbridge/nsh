@@ -1126,7 +1126,7 @@ offscreen (`docs/dev/linux.md`). Windows (`nsh-platform-windows`, feature `dev`)
 points as on GPUI, screenshots captured with `PrintWindow` (`docs/dev/windows.md`). iOS (`nsh-platform-ios`,
 feature `dev`; `nsh-cli/src/test_ios.rs`): the CLI installs the host in a simulator (the one `--device` names, else a
 booted one, else the newest iPhone; the Simulator app opened behind the app in use, where `nsh run` without
-`--background` brings it to the front: `run::SimulatorWindow`) and launches it per `open` with `--dev-server` and a fresh `--data-dir` (the
+`--silent` brings it to the front: `run::SimulatorWindow`) and launches it per `open` with `--dev-server` and a fresh `--data-dir` (the
 simulator shares the Mac's network and files). As `nsh run --target ios` and
 `nsh package --target ios-simulator --run` do, it passes the app the variables of its environment that the app's
 `capabilities.process.env` declares (`run::simctl_app_env`), so `process.env` reads them as on the desktops, whose
@@ -1580,7 +1580,9 @@ Builds that link nothing of the app's own (`rust_app.rs`):
   its binaries anew each time makes macOS check the signature again on launch.
 - For native host builds (`triple.is_none()`), `apply_fast_linker` automatically passes a faster linker when the user
   has not configured `RUSTFLAGS` / `CARGO_TARGET_*_LINKER` or set `NSH_FAST_LINKER=0`: `wild` → `mold` → `ld.lld` →
-  NSH's bundled `ld.lld` on Linux, and `lld-link.exe` on Windows (macOS leaves Xcode's `ld` untouched).
+  NSH's bundled `ld.lld` on Linux, and `lld-link.exe` on Windows (macOS leaves Xcode's `ld` untouched). The bundled one
+  is passed as `-B<its directory> -fuse-ld=lld`, as GCC takes no path in `-fuse-ld`. Where rustc adds its own `ld.lld`
+  (x86_64), that one is found first.
 - For generated workspace Cargo builds, `apply_rustc_cache` (`crates/nsh-cli/src/rustc_cache.rs`) wires `nsh` itself as
   Cargo's `RUSTC_WRAPPER` (with `NSH_RUSTC_CACHE_ACTIVE=~/.nsh/cache/rustc`) when the user has not set `RUSTC_WRAPPER`
   or `NSH_RUSTC_CACHE=0`. It caches non-primary library and proc-macro `rustc` outputs (`.rlib`, `.rmeta`, `.d`,

@@ -1404,6 +1404,8 @@ diff --git a/b.rs b/b.rs
     assert!(first.2 > 20.0 && first.2 % 20.0 == 0.0, "{both:?}");
     assert_eq!((second.2, first.3, second.3), (20.0, 800.0, 800.0));
     assert!(second.1 >= first.1 + first.2, "{both:?}");
+    app.press("id:next").unwrap();
+    see(&mut app, "Hunk Some(0)");
     // File a collapsed: its change has no rows, the other moves up by
     // them.
     app.press("id:toggle-a").unwrap();
@@ -1414,6 +1416,10 @@ diff --git a/b.rs b/b.rs
     assert_eq!(one.len(), 1, "{one:?}");
     assert_eq!(one[0].0, 1);
     assert!(one[0].1 <= second.1 - first.2, "{one:?} after {both:?}");
+    app.press("id:current").unwrap();
+    see(&mut app, "Hunk Some(1) now");
+    app.press("id:next").unwrap();
+    see(&mut app, "Hunk Some(1)");
 }
 
 /// How many times the view reported where its changes are.

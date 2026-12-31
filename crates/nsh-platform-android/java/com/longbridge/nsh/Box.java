@@ -109,6 +109,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         if (!gainFocus) cancelCustomComposition();
         super.onFocusChanged(gainFocus, direction, previouslyFocusedRect);
         if (gainFocus && wantsTextInput()) {
+            if (!mounter.moving) mounter.endSelection();
             InputMethodManager imm = (InputMethodManager)
                     getContext().getSystemService(Context.INPUT_METHOD_SERVICE);
             if (imm != null) {
@@ -2513,7 +2514,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
      * over the views that take none there (pointerEvents none, a backdrop or a ring drawn over the stage) on to
      * the view whose slop holds it.
      */
-    private View slopTarget(float x, float y) {
+    View slopTarget(float x, float y) {
         ViewGroup group = container();
         float ox = group == this ? 0 : group.getLeft(), oy = group == this ? 0 : group.getTop();
         for (int i = group.getChildCount() - 1; i >= 0; i--) {

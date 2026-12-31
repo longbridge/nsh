@@ -5411,6 +5411,7 @@ expect line TWENTY-FIVE
 tap id:whitespace
 expect Whitespace: 0 0 0
 expect Renamed (100%)  old.ts → new.ts
+expect Mode 100644 → 100755  docs/start here.sh
 covers [props] DiffView.softWrap
 covers [props] DiffView.annotations
 covers [props] DiffView.renderAnnotation
@@ -5825,6 +5826,7 @@ expect Navigate: true true
 expect Fix: false
 expect DeleteTable: true none
 expect Markdown: *a|*b/c|d 3
+expect CodeCell: one||  two
 expect Text: "a\tb\nc\td"
 expect Configure: true
 covers [nsh/base] TableKit
