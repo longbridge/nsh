@@ -2616,19 +2616,20 @@ impl Headless {
     }
 
     /// Goes back as a platform does, where [`Self::back_target`] says;
-    /// false when nothing could. The root's back listener hears it first,
-    /// outside dialogs (the overlays' `onCancel`, `BackHandler`; what none
-    /// takes comes back as the app's `Command::Back`, which goes back
-    /// without asking, in the same window).
+    /// false when nothing could. The root view in front hears it first
+    /// when it listens: the newest dialog's for the overlays in it
+    /// (`onCancel`), else the app's, for its overlays and `BackHandler`.
+    /// What none takes comes back as the app's `Command::Back`, which goes
+    /// back without asking, in the same window.
     fn go_back(&mut self) -> bool {
-        let control = self.engine.control();
-        let target = self.back_target();
-        if !matches!(target, Back::Close { .. }) && self.screen.hears(ROOT_ID, EventKind::BackPress)
-        {
-            control.dispatch_event(ROOT_ID, EventKind::BackPress, EventPayload::None);
+        let front = self.screen.newest_modal().unwrap_or(ROOT_ID);
+        if self.screen.hears(front, EventKind::BackPress) {
+            self.engine
+                .control()
+                .dispatch_event(front, EventKind::BackPress, EventPayload::None);
             return true;
         }
-        self.go_back_to(target)
+        self.go_back_to(self.back_target())
     }
 
     /// What going back acts on now: on a desktop in the window the keys go

@@ -3789,6 +3789,7 @@ mod tests {
                 items: vec![tray_action(2, "Settings", None)],
                 icon: None,
                 symbol: None,
+                subtitle: None,
                 inline: false,
             },
         ];
@@ -3854,11 +3855,13 @@ mod tests {
                         items: vec![tray_action(1, "Save & Close", None)],
                         icon: None,
                         symbol: None,
+                        subtitle: None,
                         inline: false,
                     },
                     tray_action(2, "Cut & Paste", None),
                 ],
                 icon: None,
+                subtitle: None,
                 symbol: None,
                 inline: false,
             },
@@ -3904,6 +3907,7 @@ mod tests {
             items: vec![tray_action(4, "Open & Edit", None)],
             icon: None,
             symbol: None,
+            subtitle: None,
             inline: false,
         }];
         let mut bar_entries = Vec::new();

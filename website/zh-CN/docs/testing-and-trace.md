@@ -477,7 +477,7 @@ Tab 和键盘焦点仍按布局判断：即使把抽屉平移到窗口外，Tab 
 | `app.nativeCommands(selector)` | 返回匹配的原生组件自挂载以来收到的命令（`ref.command`），按顺序排列：每条命令含 `name` 和 `args`（任意 JSON 值）。读取不会清除记录，视图移除时记录一并丢弃。没有匹配时返回 `null`，一条都没收到时返回 `[]`；视图不承载原生组件或选择器匹配不唯一时报错。仅无界面运行支持，加 `--target` 时报 `ERR_NSH_TEST_UNSUPPORTED`。 |
 | `app.accessibility(selector?)` | 返回无障碍树：屏幕上带 `role` 或 `accessibilityLabel` 的视图，每个节点含 `role`、`label`、`name`（`role:<role>[<name>]` 匹配的无障碍名称：有 `accessibilityLabel` 时取它，否则把视图内的文字拼起来；根节点为空字符串）、`disabled`、`selected`、`checked`（`"true"`、`"false"` 或 `"mixed"`）、`expanded`、`pressed`（切换按钮的切换状态：`"true"`、`"false"` 或 `"mixed"`；未设置 `accessibilityState.pressed` 时省略）、`current`（ARIA 标记，如 `"page"` 或 `"true"`，未设置时省略）、`busy`（`accessibilityState.busy`）、`value`（`accessibilityValue.text`；未设置时省略）、`level`、`description` 和 `children`。传 selector 时从匹配视图开始（屏幕上没有匹配时返回 `null`）；不传时从没有 role 的根节点开始。 |
 | `app.storage()` | 应用存储当前保存的内容。 |
-| `await app.back()` | 像用户那样返回（导航栏的返回按钮、下滑关闭弹出页；弹出页里推入了页面时按它标题栏的返回按钮；桌面上在有键盘焦点的窗口里）：最新的模态窗口里（没有模态窗口时就在整个屏幕上）最内层、布局尺寸不为零（不在尺寸为零的标签页里）的导航栈弹出栈顶页面（`onDismiss`），栈顶页面设置了 `preventBack` 时改为询问它（`onBackRequest`）；没有可返回的栈时，最新的模态窗口请求关闭（`onRequestClose`）。没有可返回的内容时 reject。 |
+| `await app.back()` | 像用户那样返回（导航栏的返回按钮、下滑关闭弹出页；弹出页里推入了页面时按它标题栏的返回按钮；桌面上在有键盘焦点的窗口里）。最前面打开着菜单、弹出框或其他监听 `onCancel` 的浮层时，由它处理。否则，最新的模态窗口里（没有模态窗口时就在整个屏幕上）最内层、布局尺寸不为零（不在尺寸为零的标签页里）的导航栈弹出栈顶页面（`onDismiss`），栈顶页面设置了 `preventBack` 时改为询问它（`onBackRequest`）；没有可返回的栈时，最新的模态窗口请求关闭（`onRequestClose`）。没有可返回的内容时 reject。 |
 | `await app.forward()` | 像浏览器的前进按钮那样在浏览器历史中前进。仅限 `--target web`；其他情况下以 `ERR_NSH_TEST_UNSUPPORTED` reject。 |
 | `app.onDialog(handler)` | 回答应用之后弹出的对话框（`Alert.alert`、操作表）：`handler` 接收对话框（`title`、`message`、`buttons`、`cancelable`、`sheet`），返回要按的按钮文字，返回 `null` 则不按按钮直接关闭；也可以返回其中之一的 promise（等别的事发生后再回答）。 |
 | `app.dialogs()` | 应用弹出过的对话框，按顺序排列。 |
@@ -678,6 +678,9 @@ test("calls reach the page's host", async () => {
 - 对话框是平台自己的：`app.dialogs()` 读取它们，回答对话框（`onDialog`，或测试没有回答时按它的取消按钮）会按下对应的按钮；
 - `Picker.pickImages` 和 `Picker.pickFiles` 交给测试自己的选取器，不会弹出系统选取框：`app.onPick` 回答选取（没有 handler 时取消），`app.picks()` 按顺序记录，与无界面运行一致；
 - `app.screenshot(path)` 截取应用显示的窗口（测试指定的窗口，否则最前面的那个），`app.window(id).screenshot(path)` 截取应用的其他窗口。两者都会像普通步骤一样，先等应用静止、没有会自行结束的原生动画在运行（最多 2 秒），所以画面出现时开始的过渡会以结束状态被截下。在 macOS 上，两者随后还会等窗口里显示的图片（看不见的图片视图和画布除外）读取、解码、绘制并淡入完成，最多 5 秒：超时照常截图，并在日志里列出缺了哪些图片；加载失败的图片按应用当时的样子截下。
+
+在桌面平台和终端里，测试打开的每个应用都是一个独立进程，直到该测试结束（`beforeAll` 打开的，直到所在的块结束）。一次运行最多同时打开 32 个，超出时 `open` 会
+reject。需要打开很多应用时，请分到多个测试里，不要在一个测试里循环打开。上限按每次运行计算，同时运行多个 `nsh test` 时数量会叠加。
 
 ```sh
 nsh test --target macos                       # 在 macOS 窗口里运行应用的测试

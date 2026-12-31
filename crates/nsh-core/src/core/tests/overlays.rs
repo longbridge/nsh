@@ -288,6 +288,7 @@ fn menu_and_tray_icons_load_what_the_check_granted() {
                 items: vec![action("https://evil.example/b.png")],
                 icon: icon("https://evil.example/c.png"),
                 symbol: None,
+                subtitle: None,
                 inline: false,
             },
         ]
@@ -1740,11 +1741,20 @@ fn a_dialog_above_takes_escape_and_back_from_the_overlays_under_it() {
     assert!(!c.overlay_cancel(ROOT_ID, true));
     assert!(js_events(&mut c).is_empty());
 
-    // An overlay of the dialog's takes them.
+    // An overlay of the dialog's takes them, back from the dialog, which
+    // listens to it for that overlay alone.
+    let hears_back = |c: &Core<FakeEngine>, id| {
+        let key = c.key(id).unwrap();
+        c.nodes[key as usize]
+            .mounted_events()
+            .contains(EventKind::BackPress)
+    };
+    assert!(!hears_back(&c, 10));
     add(&mut c, 14, Tag::Overlay, 12, &[]);
     apply(&mut c, vec![listen(14)]);
     assert_eq!(escape_bound(&mut c), Some(true));
-    assert!(c.component_event(ROOT_ID, EventKind::BackPress, &EventPayload::None));
+    assert!(hears_back(&c, 10) && !hears_back(&c, ROOT_ID));
+    assert!(c.component_event(10, EventKind::BackPress, &EventPayload::None));
     c.commit();
     let events = js_events(&mut c);
     assert!(
@@ -1756,19 +1766,21 @@ fn a_dialog_above_takes_escape_and_back_from_the_overlays_under_it() {
     // A dialog opened inside that one is on top of it.
     add(&mut c, 16, Tag::Modal, 12, &[]);
     assert_eq!(escape_bound(&mut c), Some(false));
+    assert!(!hears_back(&c, 10) && !hears_back(&c, 16));
     // Its own overlay takes them: the dialogs around it are under it.
     add(&mut c, 18, Tag::Overlay, 16, &[]);
     apply(&mut c, vec![listen(18)]);
     assert_eq!(escape_bound(&mut c), Some(true));
+    assert!(!hears_back(&c, 10) && hears_back(&c, 16));
     js_events(&mut c);
-    assert!(c.overlay_cancel(ROOT_ID, true));
+    assert!(c.overlay_cancel(16, true));
     let events = js_events(&mut c);
     assert!(
         events.contains(&(18, EventKind::Cancel, EventPayload::None)),
         "{events:?}"
     );
 
-    // Both closed: the overlay under them hears Escape again.
+    // Both closed: the overlay under them hears Escape and back again.
     apply(
         &mut c,
         vec![Op::Remove {
@@ -1778,6 +1790,7 @@ fn a_dialog_above_takes_escape_and_back_from_the_overlays_under_it() {
     );
     // Bound all along: no new table.
     assert_ne!(escape_bound(&mut c), Some(false));
+    assert!(hears_back(&c, ROOT_ID));
     c.component_event(
         ROOT_ID,
         EventKind::KeyCommand,
@@ -4915,7 +4928,9 @@ fn an_escape_only_overlay_hears_escape_and_leaves_back_to_what_is_under_it() {
     };
     let root_hears_back = |c: &Core<FakeEngine>| {
         let root = c.key(ROOT_ID).unwrap();
-        c.nodes[root as usize].events.contains(EventKind::BackPress)
+        c.nodes[root as usize]
+            .mounted_events()
+            .contains(EventKind::BackPress)
     };
     assert_eq!(escape_bound(&mut c), Some(true));
     assert!(root_hears_back(&c), "the popover hears back");

@@ -465,11 +465,21 @@ final class ModalHost {
         if (closing) return;
         // A page in full screen (in this dialog's window, as a rule) leaves it first, as in the activity.
         if (mounter.leaveWebFullScreen()) return;
+        // So does an overlay open in this dialog, such as a menu.
+        if (overlayTakesBack()) {
+            mounter.event(id, Native.BACK_PRESS);
+            return;
+        }
         mounter.requestClose(id, "cancel");
         if (closeOnEscape) {
             dismiss();
             mounter.modalClosed(this);
         }
+    }
+
+    /** Whether going back is for an overlay in this dialog: the core listens to it here while one takes it. */
+    private boolean overlayTakesBack() {
+        return mounter.wants(id, Native.BACK_PRESS);
     }
 
     /**
@@ -513,9 +523,10 @@ final class ModalHost {
         }
     }
 
-    /** The running gesture at `progress`: the content follows it. */
+    /** The running gesture at `progress`: the content follows it, unless an overlay in it goes instead. */
     private void applyBackPreview(float progress) {
         if (dialog == null || closing || backPreview.leaving() || !ValueAnimator.areAnimatorsEnabled()) return;
+        if (overlayTakesBack()) return;
         backPreview.follow(progress);
         applyBackTransform();
     }

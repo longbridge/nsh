@@ -981,7 +981,8 @@ driven by `Animated`. With `--target` the platform runs the animations and the m
 it uses layout for those entries and still applies the other transforms. The `Agent` takes each step on a thread of its own: it resolves the
 selector on the model, scrolls the view into view when it is not (the innermost scroll view around it, inside the modal it is in, that
 hides it and can still move it, a gesture at a time: one already at the end a gesture would move it towards,
-`Native::scroll_room`, is not dragged past it, where a pull to refresh starts or a page sheet closes; on a page or
+`Native::scroll_room`, is not dragged past it, where a pull to refresh starts or a page sheet closes, and where the
+browser's wheel would only take the mouse off the view it hovers; on a page or
 a view with snap points (`Scene::scroll_snaps`), a point already in sight can be pressed right up to the edge,
 since scrolling to center it can turn the page; a view under
 what draws over a scroll view's edges, `Native::scroll_insets` (on iOS a system bar over it, a transparent header or a
@@ -1188,8 +1189,8 @@ context of its own (storage apart) on a dev server of its own that also serves t
 (`DevServer::serve_web`). The development runtime (`nsh-dev.wasm`, feature `dev` of `nsh-platform-web`, the app on the
 browser's JavaScript engine, its timers, clock and `fetch` through the engine while the test runs) keeps the
 `Model` once the server's hello says `test`, and answers the steps' questions about it (`TestStep::Scene` with a
-`SceneQuery`: `nsh_testing::agent::answer`; where views are, the viewport, inputs' text and dialogs' buttons from the
-DOM, in `nsh.js`'s `testPage`). The CLI's agent sees the app through `RemoteScene`, which asks those questions
+`SceneQuery`: `nsh_testing::agent::answer`; where views are, how far scroll views can still scroll, the viewport,
+inputs' text and dialogs' buttons from the DOM, in `nsh.js`'s `testPage`). The CLI's agent sees the app through `RemoteScene`, which asks those questions
 through `DevServer::step`, and acts with the browser's trusted input over the DevTools protocol (`Input.dispatch*`:
 mouse presses, wheel events of 20 px a frame apart, key events with macOS's editing commands, as Playwright sends
 them), `history.back()` for back and `history.forward()` for forward (`app.forward()`), `Emulation.*` for the viewport and the color scheme and `Page.captureScreenshot`.
@@ -1494,7 +1495,8 @@ fetched through `nshm::fetch::Fetch`, compared by `nsh_js::surface`); its tests 
   repositories two directories: `<host>/<path>` for an `https` address whose host and path are plain names,
   `<name>+<hash of the address>` for any other. A clone whose `origin` is another repository (`is_clone_of`) is made
   again. Every Git command of the CLI starts from `git::command`, without the variables Git sets in a hook: they name
-  the user's repository and come before the directory.
+  the user's repository and come before the directory. Those on a clone go through `fetch::git_in_clone`, which
+  names it with `--git-dir`: Git refuses to find a bare repository by itself where `safe.bareRepository` is `explicit`.
 - `resolve.rs`: a depth-first search over the app's dependencies and each chosen nshm's, one version per package,
   trying the locked version first (unless the command upgrades that package), then the others newest first, and
   backtracking out of dead ends. A locked Git nshm installs by its commit, whatever named it then; the lock's `dir` counts
@@ -1690,13 +1692,30 @@ The release builds them with thin LTO over 16 codegen units (`CARGO_PROFILE_RELE
 the profile's fat LTO over one, which linked each executable single-threaded for up to 25 minutes; `web` and Android's release library, whose link kit needs the one object it leaves
 (`cargo_lib_with_kit`), keep fat LTO.
 `xtask dist` strips the executables it copies (`copy_executable`: about a sixth of each), after the build rather
-than with the profile's `strip`, so the release builds a checkout keeps for profiling stay as they are. Asset
+than with the profile's `strip`, so the release builds a checkout keeps for profiling stay as they are.
+
+Each platform is built in parts, on machines of their own, as its executables are linked one after the other:
+`cargo xtask dist --part <part>` (repeatable) builds only the CLI (`cli`), this system's host and runner (`desktop`),
+`gpui`, `tui`, `ios`, `ios-embed`, `web` or `android` into `dist/nsh`. No file is in two parts, so the workflow's
+`package` job joins the parts' trees and packs them as it does a whole distribution. A part named on a machine that
+cannot build it fails, where a plain `cargo xtask dist` leaves it out.
+
+Asset
 names carry no version, so `releases/latest/download/<asset>` always resolves; the installers and package managers
 rely on that. To release, set `version` in the root `Cargo.toml` and commit both lock files refreshed (`Cargo.lock`,
 `crates/gpui/Cargo.lock`: the release builds `--locked`), push the tag `v<version>` (a tag that does not match fails
 the run) and publish the draft release the run creates once every platform has built. Running the workflow by hand
 without a tag builds the archives only (the run's artifacts): a dry run before tagging, and how to check a change to
-the workflow or to how xtask builds the distribution (`dist.rs`, `android.rs`, `ios.rs`, `cargo.rs`).
+the workflow or to how xtask builds the distribution (`dist.rs`, `android.rs`, `ios.rs`, `cargo.rs`), from any branch
+or commit of this repository:
+
+```sh
+gh workflow run nsh.yml -R native-shell/publisher -f ref=<branch>
+```
+
+The nightly rehearses the steps only a stable release has too: the release notes, the web player and the crates'
+packages. Look at the last nightly before tagging; pull requests check the release runners' `link-gates` build
+(`rust-app.yml` for the desktops, `ios.yml` for iOS).
 
 At 18:30 UTC (except Wednesday release day in Singapore) the same workflow builds the latest `main` and publishes it as the release `nightly`, a
 prerelease never marked latest, so `releases/latest` and the package managers keep the stable release. A night

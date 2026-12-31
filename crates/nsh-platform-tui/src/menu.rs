@@ -329,6 +329,7 @@ fn kept(items: &[MenuItem]) -> Vec<MenuItem> {
                         // A terminal draws no images.
                         icon: None,
                         symbol: None,
+                        subtitle: None,
                         inline: false,
                     });
                 }
@@ -1096,6 +1097,7 @@ mod tests {
                 items: vec![action(3, "Mail", true)],
                 icon: None,
                 symbol: None,
+                subtitle: None,
                 inline: false,
             },
         ]
@@ -1217,6 +1219,7 @@ mod tests {
                 items: vec![action(5, "Mail", true)],
                 icon: None,
                 symbol: None,
+                subtitle: None,
                 inline: false,
             },
         ];
