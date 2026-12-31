@@ -101,7 +101,8 @@ pub trait Host {
         nsh_core::selection::ListItemKey::NotMine
     }
     /// What recycling pool type id row `index` of virtual list `list` belongs
-    /// to (`getItemType`), or `0` when untyped.
+    /// to (`itemType`), or `0` when untyped.
+    #[doc(hidden)]
     fn list_item_type(&self, list: NodeId, index: u32) -> u32 {
         let _ = (list, index);
         0

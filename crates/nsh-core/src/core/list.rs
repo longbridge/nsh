@@ -477,7 +477,7 @@ pub(super) struct Edges {
 }
 
 /// Maximum idle free slots retained across distinct item types when a list
-/// classifies its items (`getItemType`). Allows heterogeneous lists (e.g.
+/// classifies its items (`itemType` / `List::item_type`). Allows heterogeneous lists (e.g.
 /// chat transcripts alternating 3–5 row kinds) to keep warm spare cells per
 /// type instead of cannibalizing each other, while bounding total pool growth
 /// when a list has many distinct or unique types.
@@ -1020,8 +1020,8 @@ pub(super) struct ListState {
     /// Ignored props set ([`ignored`] bits), and those already warned of.
     pub(super) ignored: u16,
     pub(super) warned: u16,
-    /// Whether the list classifies items by type (`getItemType`) for typed
-    /// cell pooling. When `false`, item types are never queried.
+    /// Whether the list classifies items by type (`itemType` / `List::item_type`)
+    /// for typed cell pooling. When `false`, item types are never queried.
     pub(super) typed: bool,
     /// Last laid-out content size computed for `onContentSizeChange`.
     pub(super) content_size: Option<Size<Points>>,
@@ -1119,7 +1119,7 @@ impl ListState {
         }
     }
 
-    /// Enables or disables typed cell pooling (`getItemType`).
+    /// Enables or disables typed cell pooling (`itemType` / `List::item_type`).
     pub(super) fn set_typed(&mut self, typed: bool) {
         if typed != self.typed {
             self.typed = typed;
@@ -1130,6 +1130,21 @@ impl ListState {
                 }
             }
             self.dirty = true;
+        }
+    }
+
+    /// Asks the types of the cells again, after a render that may classify
+    /// the items otherwise: of what each shows, and of the item it waits
+    /// to show.
+    pub(super) fn retype(&mut self, mut item_type: impl FnMut(u32) -> u32) {
+        for s in &mut self.slots {
+            let shows = s.requested.filter(|&r| !s.stale && r < self.count);
+            s.item_type = shows.map(&mut item_type);
+            s.pending_type = if s.index == shows {
+                s.item_type
+            } else {
+                s.index.map(&mut item_type)
+            };
         }
     }
 
@@ -2520,6 +2535,7 @@ impl ListState {
                 s.requested = None;
                 s.rendered = None;
                 s.item_type = None;
+                s.pending_type = None;
                 s.stale = true;
             }
             if s.placed.is_some_and(|p| p >= count) {

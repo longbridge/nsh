@@ -94,7 +94,7 @@ const OWN: &[&str] = &[
     "children",
     "ref",
     "keyExtractor",
-    "getItemType",
+    "itemType",
     "estimatedItemSize",
     "loadMoreThreshold",
     "loadMoreAtStartThreshold",
@@ -113,7 +113,7 @@ pub(crate) const ITEMS_PROPS: &[&str] = &[
     "each",
     "children",
     "keyExtractor",
-    "getItemType",
+    "itemType",
     "estimatedItemSize",
     "stickyHeaderIndices",
     "initialScrollIndex",
@@ -164,19 +164,19 @@ struct ListData {
     latest: (i64, i64),
     /// A pending `minimumViewTime` timer's id.
     timer: Option<f64>,
-    /// Whether the list currently has a function `getItemType` prop reported
+    /// Whether the list currently has a function `itemType` prop reported
     /// to the core (`Prop::ListTyped`).
     typed: bool,
-    /// Dense type ids (`1..`) assigned to strings returned by `getItemType`,
+    /// Dense type ids (`1..`) assigned to strings returned by `itemType`,
     /// bounded by [`MAX_TYPE_TABLE`] so high-cardinality callbacks stay O(1)
     /// in memory.
     type_strings: FxHashMap<Box<str>, u32>,
-    /// Dense type ids (`1..`) assigned to numbers returned by `getItemType`.
+    /// Dense type ids (`1..`) assigned to numbers returned by `itemType`.
     type_numbers: FxHashMap<u64, u32>,
     next_type_id: u32,
 }
 
-/// Cap on interned distinct type keys per list (`getItemType`), protecting
+/// Cap on interned distinct type keys per list (`itemType`), protecting
 /// against callbacks that accidentally return per-item unique ids.
 const MAX_TYPE_TABLE: usize = 256;
 
@@ -226,7 +226,7 @@ list_atoms! {
     ref_ => "ref",
     each => "each",
     key_extractor => "keyExtractor",
-    get_item_type => "getItemType",
+    item_type => "itemType",
     children => "children",
     separator => "separator",
     inverted => "inverted",
@@ -1247,9 +1247,9 @@ unsafe extern "C" fn forward_run(
             }
             at += 1;
         }
-        // Tell core whether `getItemType` is active so untyped lists pay zero
+        // Tell core whether `itemType` is active so untyped lists pay zero
         // overhead during `Core::commit`.
-        let get_type = get_atom(cx, props, list_atoms(cx).get_item_type);
+        let get_type = get_atom(cx, props, list_atoms(cx).item_type);
         if qjs::JS_IsException(get_type) {
             return get_type;
         }
@@ -2400,9 +2400,9 @@ pub(crate) fn row_key(cx: *mut JsContext, list: NodeId, index: u32) -> Result<Li
 }
 
 /// What recycling pool type id row `index` of list `list` belongs to
-/// (`getItemType`): `0` for lists without `getItemType`, out-of-range rows, or
+/// (`itemType`): `0` for lists without `itemType`, out-of-range rows, or
 /// `undefined`/`null` results; `1..` for distinct string/number type keys.
-/// `Err` when reading the items or `getItemType` threw: the exception is
+/// `Err` when reading the items or `itemType` threw: the exception is
 /// pending, for the caller to report.
 pub(crate) fn row_type(cx: *mut JsContext, list: NodeId, index: u32) -> Result<u32, ()> {
     let Some((props, items)) = lists(cx)
@@ -2420,7 +2420,7 @@ pub(crate) fn row_type(cx: *mut JsContext, list: NodeId, index: u32) -> Result<u
     unsafe {
         let props = qjs::JS_DupValue(cx, props);
         let items = qjs::JS_DupValue(cx, items);
-        let get_type = get_atom(cx, props, list_atoms(cx).get_item_type);
+        let get_type = get_atom(cx, props, list_atoms(cx).item_type);
         if qjs::JS_IsException(get_type) {
             for v in [items, props] {
                 qjs::JS_FreeValue(cx, v);
@@ -2606,7 +2606,7 @@ export interface ListProps<T> extends Omit<ViewProps, "children" | "ref">, Scrol
   /** Classifies each item into a recycling pool so heterogeneous lists reuse same-type cells instead
    * of tearing down and rebuilding different row subtrees on scroll. Called lazily for items entering
    * the render window. */
-  getItemType?: (item: T, index: number) => string | number | undefined;
+  itemType?: (item: T, index: number) => string | number | undefined;
   onViewableItemsChange?: (info: { viewableItems: ViewToken<T>[]; changed: ViewToken<T>[] }) => void;
   style?: StyleProp<ViewStyle>;
   /** Padding and gaps of the content as classes (`p-*`, `gap-*`);
@@ -2637,7 +2637,7 @@ export interface ListProps<T> extends Omit<ViewProps, "children" | "ref">, Scrol
 /** What an app passes to a Rust component that lays out a list of rows
  * (an `Items` prop): the data and the rows; the component decides the
  * layout. */
-export type ListItemsProps<T> = Pick<ListProps<T>, "each" | "children" | "keyExtractor" | "getItemType" | "estimatedItemSize" | "stickyHeaderIndices" | "initialScrollIndex" | "initialScrollAtEnd" | "onViewableItemsChange" | "viewabilityConfig" | "refreshing" | "onRefresh" | "onLoadMore" | "loadMoreThreshold" | "onLoadMoreAtStart" | "loadMoreAtStartThreshold" | "header" | "footer" | "empty">;
+export type ListItemsProps<T> = Pick<ListProps<T>, "each" | "children" | "keyExtractor" | "itemType" | "estimatedItemSize" | "stickyHeaderIndices" | "initialScrollIndex" | "initialScrollAtEnd" | "onViewableItemsChange" | "viewabilityConfig" | "refreshing" | "onRefresh" | "onLoadMore" | "loadMoreThreshold" | "onLoadMoreAtStart" | "loadMoreAtStartThreshold" | "header" | "footer" | "empty">;
 "#;
 
 #[cfg(test)]
@@ -5073,7 +5073,7 @@ mod tests {
     }
 
     #[test]
-    fn get_item_type_emits_list_typed_and_interns_values_lazily() {
+    fn item_type_emits_list_typed_and_interns_values_lazily() {
         let mut host = Host::with_options(HostOptions::default()).unwrap();
         let errors: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let sink = errors.clone();
@@ -5105,7 +5105,7 @@ mod tests {
             mount(() => View({}, [
                 List({
                     each: source,
-                    get getItemType() {
+                    get itemType() {
                         return useTyped() ? (item) => item.kind : undefined;
                     },
                     children: (item) => Text({ get children() { return String(item().kind); } }),
@@ -5177,7 +5177,7 @@ mod tests {
         assert_eq!(host.list_item_type(typed_list, 8), 0);
         assert!(
             errors.lock().unwrap().iter().any(|m| m.contains("boom")),
-            "expected exception from getItemType to be reported"
+            "expected exception from itemType to be reported"
         );
 
         // Only the 9 queried indices were read from the 1M-row source.
@@ -5186,7 +5186,7 @@ mod tests {
                 .unwrap()
         );
 
-        // Turning getItemType off reactively emits Prop::ListTyped(false).
+        // Turning itemType off reactively emits Prop::ListTyped(false).
         assert!(
             host.eval_script("disable", "typedTest.useTyped.set(false); true")
                 .unwrap()

@@ -1001,8 +1001,9 @@ impl Host {
     }
 
     /// What recycling pool type id row `index` of virtual list `list` belongs
-    /// to (`getItemType`), or `0` when untyped, out of range, or the callback
+    /// to (`itemType`), or `0` when untyped, out of range, or the callback
     /// threw (reported as an uncaught exception).
+    #[doc(hidden)]
     pub fn list_item_type(&self, list: NodeId, index: u32) -> u32 {
         self.guarded(Phase::Call, || {
             self.cx.with(|cx| {

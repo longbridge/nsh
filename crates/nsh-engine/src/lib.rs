@@ -9889,13 +9889,13 @@ mount(App);
         }
     }
 
-    /// Heterogeneous JS `<List>` with `getItemType` reuses same-type cells on
+    /// Heterogeneous JS `<List>` with `itemType` reuses same-type cells on
     /// scroll instead of tearing down and rebuilding subtrees across types.
     #[test]
     fn typed_js_list_reuses_same_type_cells_without_cross_type_teardown() {
         let run = |typed: bool| -> usize {
-            let get_item_type = if typed {
-                "getItemType={(row) => row.kind}"
+            let item_type = if typed {
+                "itemType={(row) => row.kind}"
             } else {
                 ""
             };
@@ -9907,7 +9907,7 @@ const rows = Array.from({{ length: 200 }}, (_, i) => ({{ id: `r${{i}}`, kind: ki
 function App() {{
   return (
     <View style={{{{ flex: 1 }}}}>
-      <List each={{rows}} {get_item_type} estimatedItemSize={{40}} style={{{{ flex: 1 }}}}>
+      <List each={{rows}} {item_type} estimatedItemSize={{40}} style={{{{ flex: 1 }}}}>
         {{(row) => (
           <View style={{{{ height: 40 }}}}>
             <If when={{row().kind === "user"}}>

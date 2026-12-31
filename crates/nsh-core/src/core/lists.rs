@@ -718,14 +718,22 @@ impl<M: TextEngine> Core<M> {
         // The components' own lists bind in the core, at once (their first
         // window's overscan a round of this commit later, within the cap
         // their viewport's rows set); the runtime's pace their overscan.
-        let paced = !self.components.is_virtual_list(id);
+        let is_virtual = self.components.is_virtual_list(id);
+        let paced = !is_virtual;
+        let components = &mut self.components;
         let list = self.nodes[key as usize].list.as_mut().expect("list");
         list.paced = paced;
         list.cost_first = !paced;
         let mut binds = Vec::new();
         let turn = self.pace.turn;
         let scrolled = list.has_turn_scroll();
-        let edges = list.update_window_for_turn(&mut binds, turn, |index| item_type(id, index));
+        let edges = list.update_window_for_turn(&mut binds, turn, |index| {
+            if is_virtual {
+                components.virtual_list_item_type(id, index)
+            } else {
+                item_type(id, index)
+            }
+        });
         if !self.pace.in_turn && scrolled && !binds.is_empty() && list.sight_until == turn {
             // Standalone commits without `begin_mount_turn` cover both this
             // scroll commit (`turn`) and the immediate follow-up commit

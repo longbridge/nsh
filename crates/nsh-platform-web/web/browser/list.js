@@ -1,6 +1,6 @@
 // The core chooses the visible indices and recycles slots. This facade owns
 // only app render closures and their reactive owners, as the QuickJS host does.
-export const itemsProps = ["each", "children", "keyExtractor", "getItemType", "estimatedItemSize", "stickyHeaderIndices", "initialScrollIndex", "initialScrollAtEnd", "onViewableItemsChange", "viewabilityConfig", "refreshing", "onRefresh", "onLoadMore", "loadMoreThreshold", "onLoadMoreAtStart", "loadMoreAtStartThreshold", "header", "footer", "empty"];
+export const itemsProps = ["each", "children", "keyExtractor", "itemType", "estimatedItemSize", "stickyHeaderIndices", "initialScrollIndex", "initialScrollAtEnd", "onViewableItemsChange", "viewabilityConfig", "refreshing", "onRefresh", "onLoadMore", "loadMoreThreshold", "onLoadMoreAtStart", "loadMoreAtStartThreshold", "header", "footer", "empty"];
 const own = new Set([...itemsProps.filter(k => !["stickyHeaderIndices", "viewabilityConfig", "refreshing", "onRefresh", "onLoadMore", "onLoadMoreAtStart"].includes(k)), "ref", "separator"]);
 // Cap indexed snapshots at 2^22 (~4.19M rows, ~50 MiB of dense per-row geometry
 // in nsh-core) so a constant-sized JS snapshot cannot trigger multi-GiB native allocations.

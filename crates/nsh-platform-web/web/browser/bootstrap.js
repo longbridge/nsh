@@ -2310,7 +2310,7 @@
 		"each",
 		"children",
 		"keyExtractor",
-		"getItemType",
+		"itemType",
 		"estimatedItemSize",
 		"stickyHeaderIndices",
 		"initialScrollIndex",

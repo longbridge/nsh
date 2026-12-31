@@ -125,6 +125,11 @@ const INDEXED_FULL_LIMIT: u32 = 4096;
 /// [`crate::element::List::key_at`] list.
 const INDEXED_WINDOW_PAD: u32 = 256;
 
+/// Cap on interned distinct type keys per virtual list
+/// ([`crate::element::List::item_type`]), protecting against callbacks that
+/// return per-item unique ids. Overflow falls back to the common kind (`0`).
+const MAX_TYPE_TABLE: usize = 256;
+
 /// A component's own list.
 struct VirtualListState {
     /// The component whose view it is in (its rows' handlers are its).
@@ -140,6 +145,12 @@ struct VirtualListState {
     /// Per-index key hasher for [`crate::element::List::key_at`], kept so
     /// newly bound cells record their current row's key on demand.
     key_at: Option<virtual_list::KeyAtFn>,
+    /// Per-index recycling pool kind hasher for
+    /// [`crate::element::List::item_type`], queried lazily for incoming rows.
+    item_type: Option<virtual_list::ItemTypeFn>,
+    /// Dense type ids (`1..`) assigned to hashed kinds returned by
+    /// `item_type`, bounded by [`MAX_TYPE_TABLE`]; `0` is the common kind.
+    type_table: FxHashMap<u64, u32>,
     separator: Option<SeparatorFn>,
     /// The cells, by recycling slot.
     cells: Vec<NodeId>,
@@ -2021,6 +2032,36 @@ impl Components {
     /// core).
     pub(super) fn is_virtual_list(&self, list: NodeId) -> bool {
         self.virtual_lists.contains_key(&list)
+    }
+
+    /// What recycling pool type id row `index` of component virtual list
+    /// `list` belongs to ([`crate::element::List::item_type`]): `0` when
+    /// untyped, out of range, or past [`MAX_TYPE_TABLE`]; `1..` for distinct
+    /// hashed kinds.
+    pub(super) fn virtual_list_item_type(&mut self, list: NodeId, index: u32) -> u32 {
+        let Some(f) = self.virtual_lists.get(&list).and_then(|state| {
+            ((index as usize) < state.count as usize)
+                .then(|| state.item_type.clone())
+                .flatten()
+        }) else {
+            return 0;
+        };
+        // The window is picked outside of any component's run, and the
+        // callback reads the app's signals.
+        let _entered = self.runtime.enter();
+        let hash = crate::element::untracked(|| f(index as usize));
+        let Some(state) = self.virtual_lists.get_mut(&list) else {
+            return 0;
+        };
+        if let Some(&id) = state.type_table.get(&hash) {
+            return id;
+        }
+        if state.type_table.len() >= MAX_TYPE_TABLE {
+            return 0;
+        }
+        let id = state.type_table.len() as u32 + 1;
+        state.type_table.insert(hash, id);
+        id
     }
 
     pub(super) fn for_viewport(viewport: crate::Size<crate::Points>) -> Self {
@@ -7703,6 +7744,8 @@ impl<M: TextEngine> Core<M> {
                 count: 0,
                 keys: None,
                 key_at: None,
+                item_type: None,
+                type_table: FxHashMap::default(),
                 separator: None,
                 cells: Vec::new(),
                 rows: CellRows::default(),
@@ -7873,14 +7916,35 @@ impl<M: TextEngine> Core<M> {
         {
             let _ = self.apply_op(Op::Command { id, command });
         }
+        let is_typed = list.item_type.is_some();
         let state = self.components.virtual_lists.get_mut(&id).expect("list");
+        let was_typed = state.item_type.is_some();
         state.row = list.row;
         state.count = count;
         state.keys = keys;
         state.key_at = key_at_state;
+        state.item_type = list.item_type;
+        if !is_typed || before.is_some() {
+            state.type_table.clear();
+        }
         state.moves = moves;
         state.separator = list.separator;
         state.min_view = list.min_view_time;
+        if is_typed != was_typed {
+            let _ = self.apply_op(Op::SetProp {
+                id,
+                prop: Prop::ListTyped(is_typed),
+            });
+        }
+        // The new callback may name the kinds otherwise, and its ids start
+        // over: the cells there are take theirs from it.
+        if is_typed && before.is_some() {
+            let key = self.key(id).expect("virtual list node");
+            let components = &mut self.components;
+            if let Some(list_state) = self.nodes[key as usize].list.as_mut() {
+                list_state.retype(|index| components.virtual_list_item_type(id, index));
+            }
+        }
         self.sync_virtual_cells(id, true);
     }
 

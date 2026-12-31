@@ -4210,8 +4210,8 @@ pub enum Prop {
     /// `Count`). Set by the runtime's lists.
     ListDiff(std::rc::Rc<crate::list_diff::ListDiff>),
     /// Whether a list classifies its items by type for cell pooling
-    /// (`getItemType`), so the core queries item types only for lists that
-    /// use them. Set by the runtime's lists.
+    /// (`itemType` / `List::item_type`), so the core queries item types only
+    /// for lists that use them. Set by the runtime's and components' lists.
     ListTyped(bool),
     /// `inverted`: laid out from the end, item 0 last (chat style); starts scrolled
     /// to the end and keeps its distance from the end as content changes.

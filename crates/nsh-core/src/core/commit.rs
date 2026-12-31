@@ -10,8 +10,9 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// [`Core::commit`], consulting `item_type(list, index)` for lists with
-    /// typed cell pooling enabled (`getItemType`) so recycled cells match
+    /// typed cell pooling enabled (`itemType`) so recycled cells match
     /// incoming item types lazily without scanning the full data set.
+    #[doc(hidden)]
     pub fn commit_with_item_types(
         &mut self,
         mut item_type: impl FnMut(NodeId, u32) -> u32,
