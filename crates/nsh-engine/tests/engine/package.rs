@@ -104,6 +104,12 @@ fn first_texts_on(bundle: nsh_engine::Bundle, ui_sets: Vec<Registry>) -> Vec<Str
         .collect()
 }
 
+/// Until files just written are marked by the next opening: a disk may give a
+/// change right after them the same time.
+fn settle() {
+    std::thread::sleep(Duration::from_millis(100));
+}
+
 #[test]
 fn a_verified_package_runs_and_older_builds_are_refused() {
     let dir = std::env::temp_dir().join(format!("nsh-package-test-{}", std::process::id()));
@@ -303,6 +309,8 @@ fn changes_among_very_many_assets_are_found() {
     let assets = open().assets;
     let mark = assets.with_file_name(".complete");
     let marked = || std::fs::metadata(&mark).unwrap().modified().unwrap();
+    settle();
+    open();
     let written = marked();
     open();
     assert_eq!(marked(), written, "read again");
@@ -395,6 +403,37 @@ fn assets_whose_paths_differ_only_in_case_stay() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A change of the same length right after the files were extracted, or written
+/// again, for which a disk may tell the same time as for them.
+#[test]
+fn a_change_at_once_is_found() {
+    let dir = std::env::temp_dir().join(format!("nsh-package-at-once-{}", std::process::id()));
+    let root = SecretKey::generate().unwrap();
+    let release = SecretKey::generate().unwrap();
+    let cert = certify(&root, &release.public(), &["*".into()], 0, u64::MAX);
+    let mut trust = TrustStore::new();
+    trust.add_root(root.public());
+    let app = App {
+        id: "com.example.counter".into(),
+        name: "Counter".into(),
+        version: "1.0.0".into(),
+        build: 1,
+    };
+    let contents = Contents::new(app, "0;").asset("a.txt", b"abc".to_vec());
+    let bytes = build(&contents, &release, &cert).unwrap();
+    for _ in 0..20 {
+        let _ = std::fs::remove_dir_all(&dir);
+        let open = || nsh_engine::verify_package(&trust, &bytes, &dir, &host()).unwrap();
+        let file = open().assets.join("a.txt");
+        for _ in 0..3 {
+            std::fs::write(&file, b"cba").unwrap();
+            open();
+            assert_eq!(std::fs::read(&file).unwrap(), b"abc");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// What is in a package's assets directory is what its package holds each
 /// time it is opened, whatever was written there since it was extracted.
 #[test]
@@ -453,6 +492,8 @@ fn extracted_assets_are_checked_against_their_package() {
     // Nor read again, which the mark is written after.
     let mark = assets.with_file_name(".complete");
     let marked = || std::fs::metadata(&mark).unwrap().modified().unwrap();
+    settle();
+    intact("read again before it is marked");
     let before = marked();
     intact("read before");
     assert_eq!(marked(), before);
@@ -461,6 +502,7 @@ fn extracted_assets_are_checked_against_their_package() {
     std::fs::write(assets.join("img/dot.png"), [3, 2, 1]).unwrap();
     intact("changed under a mark that says nothing");
     std::fs::write(&mark, b"").unwrap();
+    settle();
     intact("the same under a mark that says nothing");
     assert_ne!(std::fs::read(&mark).unwrap(), b"");
 

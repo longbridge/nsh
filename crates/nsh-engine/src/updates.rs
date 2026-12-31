@@ -2066,8 +2066,9 @@ fn unpack_extension(
             .open(stage.join(crate::COMPLETE))
             .map_err(|e| Refused::Unavailable(format!("{}: {e}", stage.display())))?;
         let extracted = stage.join(EXTENSIONS_URL).join(&package.app.id);
-        let stamp = crate::package_assets::stamp(&extracted, package).unwrap_or_default();
-        std::io::Write::write_all(&mut marker, stamp.as_bytes())
+        let mark = crate::package_assets::stamp(&extracted, package)
+            .map_or_else(String::new, crate::package_assets::Stamp::mark);
+        std::io::Write::write_all(&mut marker, mark.as_bytes())
             .map_err(|e| Refused::Unavailable(e.to_string()))?;
         Ok(())
     })();

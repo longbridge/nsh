@@ -2592,8 +2592,7 @@ pub(super) fn android_lib_profile(dev: bool, development: bool) -> Option<&'stat
 }
 /// The crates whose code runs on loads and one-off events, not every
 /// frame (highlighting a code block, drawing an SVG, decoding an image,
-/// checking a signature, a TLS handshake, parsing HTML, translating a
-/// shader), which nsh's `Cargo.toml` builds for size in its own release
+/// a TLS handshake, parsing HTML, translating a shader), which nsh's `Cargo.toml` builds for size in its own release
 /// runners: an app's own runner ([`RUNNER_PROFILE`]) builds them the
 /// same, or it is larger than the prebuilt one for no speed (#3831).
 pub(super) const SIZE_OPTIMIZED_CRATES: &[&str] = &[
@@ -2623,8 +2622,6 @@ pub(super) const SIZE_OPTIMIZED_CRATES: &[&str] = &[
     "imagesize",
     "wuff",
     "brotli-decompressor",
-    "ed25519-dalek",
-    "curve25519-dalek",
     "sha2",
     "rustls",
     "ring",

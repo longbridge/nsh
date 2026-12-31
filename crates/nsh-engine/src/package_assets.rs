@@ -38,11 +38,14 @@ pub(crate) fn intact(dir: &Path, at: &[&str], package: &VerifiedPackage) -> bool
     let Some(stamp) = stamp(&root, package) else {
         return false;
     };
-    if mark == stamp.as_bytes() {
+    if mark == stamp.says.as_bytes() {
         return true;
     }
     let intact = placed(&root, package).is_some_and(|files| all_hold(&files));
-    if intact && let Err(err) = replace(dir, &done, stamp.as_bytes()) {
+    if intact
+        && !stamp.recent
+        && let Err(err) = replace(dir, &done, stamp.says.as_bytes())
+    {
         // They are read again next time.
         log::warn!("package assets: {err}");
     }
@@ -69,16 +72,68 @@ fn marked(done: &Path) -> Option<Vec<u8>> {
     Some(mark)
 }
 
+/// How long after a change a disk may give another the same time: it takes the
+/// time from a clock that goes on in steps, of up to 10 ms on Linux and 16 on
+/// Windows, and later when the machine is busy. Apple's has none. Disks that
+/// tell whole seconds only are [`is_recent`]'s.
+const STEP: Duration = if cfg!(target_vendor = "apple") {
+    Duration::ZERO
+} else {
+    Duration::from_millis(50)
+};
+
+/// Whether a change soon after `now` may be told by the same time as one at
+/// `changed`. Not for a time further ahead, which the clock had before it was
+/// set back: a change now gets another, and files would be read again at each
+/// use until the clock is there.
+fn is_recent(changed: Duration, now: Duration, step: Duration) -> bool {
+    // A disk that keeps no more than seconds, or two of them.
+    let whole = changed.subsec_nanos() == 0;
+    changed.abs_diff(now) < if whole { Duration::from_secs(3) } else { step }
+}
+
+/// [`is_recent`] for a file of this disk that was just asked about, by the time
+/// when the asking `started`.
+fn was_recent(changed: Duration, started: Duration) -> bool {
+    is_recent(changed, started, STEP)
+        // Changed meanwhile, unless the clock was set back.
+        || (changed > started && is_recent(changed, now(), STEP))
+}
+
+fn now() -> Duration {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+}
+
+/// See [`stamp`].
+pub(crate) struct Stamp {
+    /// The hash of all that is said.
+    says: String,
+    /// How long all files are together.
+    length: u64,
+    /// Whether something was changed less than a [`STEP`] ago: a change after
+    /// this one may leave the same stamp.
+    recent: bool,
+}
+
+impl Stamp {
+    /// What to mark the files with: nothing when they are to be read again
+    /// before the stamp can stand for them.
+    pub(crate) fn mark(self) -> String {
+        if self.recent {
+            String::new()
+        } else {
+            self.says
+        }
+    }
+}
+
 /// What the disk says of `package`'s files under `root` and of the directories
 /// they are in: another once a file is written or replaced, or anything is
 /// added to a directory or removed. Only for a `root` with no directory more,
 /// which nothing would be said of. `None` when one is missing or a link.
-pub(crate) fn stamp(root: &Path, package: &VerifiedPackage) -> Option<String> {
-    stamp_and_length(root, package).map(|(stamp, _)| stamp)
-}
-
-/// The [`stamp`], and how long all files are together.
-fn stamp_and_length(root: &Path, package: &VerifiedPackage) -> Option<(String, u64)> {
+pub(crate) fn stamp(root: &Path, package: &VerifiedPackage) -> Option<Stamp> {
     /// Fewer are asked about faster than threads start.
     const PER_THREAD: usize = 64;
     const THREADS: usize = 4;
@@ -99,23 +154,28 @@ fn stamp_and_length(root: &Path, package: &VerifiedPackage) -> Option<(String, u
     }
     dirs.sort_unstable();
     dirs.dedup();
+    let started = now();
     // Apple's say it of a whole directory at once, which is worth opening one
     // with many files.
     #[cfg(target_vendor = "apple")]
     if package.assets.len() / dirs.len() >= 64
-        && let Some((said, length)) = listing::of(root)
+        && let Some((said, length, recent)) = listing::of(root, started)
     {
-        return Some((sealed(package, &said), length));
+        return Some(Stamp {
+            says: sealed(package, &said),
+            length,
+            recent,
+        });
     }
     let files = package.assets.iter().map(|(path, _)| path.as_str());
     let count = dirs.len();
     let paths: Vec<_> = dirs.into_iter().chain(files).collect();
     // In the order of the package, which its hash is of: names add nothing.
     let disk = Disk::of(root);
-    let facts = |from: usize, paths: &[&str]| -> Option<(Vec<u8>, u64)> {
+    let facts = |from: usize, paths: &[&str]| -> Option<(Vec<u8>, u64, bool)> {
         let mut disk = disk.clone();
         let mut said = Vec::with_capacity(paths.len() * 48);
-        let mut length = 0;
+        let (mut length, mut recent) = (0, false);
         for (at, path) in paths.iter().enumerate() {
             let meta = disk.ask(path)?;
             let kind = if from + at < count {
@@ -129,14 +189,15 @@ fn stamp_and_length(root: &Path, package: &VerifiedPackage) -> Option<(String, u
             if meta.file {
                 length += meta.facts[0];
             }
+            recent |= was_recent(meta.changed, started);
             for fact in meta.facts {
                 said.extend(fact.to_le_bytes());
             }
         }
-        Some((said, length))
+        Some((said, length, recent))
     };
     let part = paths.len().div_ceil(THREADS).max(PER_THREAD);
-    let (said, length) = std::thread::scope(|scope| {
+    let (said, length, recent) = std::thread::scope(|scope| {
         let facts = &facts;
         let mut parts = paths.chunks(part).enumerate();
         let first = parts.next();
@@ -146,19 +207,24 @@ fn stamp_and_length(root: &Path, package: &VerifiedPackage) -> Option<(String, u
                 (work, std::thread::Builder::new().spawn_scoped(scope, work))
             })
             .collect();
-        let (mut said, mut length) =
-            first.map_or(Some((Vec::new(), 0)), |(_, paths)| facts(0, paths))?;
+        let (mut said, mut length, mut recent) =
+            first.map_or(Some((Vec::new(), 0, false)), |(_, paths)| facts(0, paths))?;
         for (work, thread) in others {
-            let (more, longer) = match thread {
+            let (more, longer, later) = match thread {
                 Ok(thread) => thread.join().ok()??,
                 Err(_) => work()?,
             };
             said.extend(more);
             length += longer;
+            recent |= later;
         }
-        Some((said, length))
+        Some((said, length, recent))
     })?;
-    Some((sealed(package, &said), length))
+    Some(Stamp {
+        says: sealed(package, &said),
+        length,
+        recent,
+    })
 }
 
 /// The hash of what is `said` of `package`'s files.
@@ -184,6 +250,7 @@ mod listing {
             unix::{ffi::OsStrExt as _, fs::OpenOptionsExt as _},
         },
         path::Path,
+        time::Duration,
     };
 
     /// An entry is its length, the attributes it has, then each as asked for:
@@ -203,11 +270,11 @@ mod listing {
     const DIRECTORY: u32 = 2;
 
     /// The name and facts of everything under `root`, in an order of its own,
-    /// and how long all files are together.
+    /// how long all files are together, and whether one [`was_recent`].
     /// `None` when there is a link or the disk cannot say.
-    pub(super) fn of(root: &Path) -> Option<(Vec<u8>, u64)> {
+    pub(super) fn of(root: &Path, started: Duration) -> Option<(Vec<u8>, u64, bool)> {
         let mut said = Vec::new();
-        let mut length = 0;
+        let (mut length, mut recent) = (0, false);
         let mut buffer = vec![0u64; 16 * 1024];
         let mut pending = vec![root.to_owned()];
         while let Some(dir) = pending.pop() {
@@ -221,6 +288,16 @@ mod listing {
                 match kind {
                     FILE => {
                         length += u64::from_ne_bytes(*facts.last_chunk()?);
+                        // The seconds and nanoseconds after those it was written at.
+                        let time = |at: usize| {
+                            let time = facts.get(at..)?.first_chunk()?;
+                            Some(i64::from_ne_bytes(*time))
+                        };
+                        let changed = Duration::new(
+                            time(16)?.try_into().unwrap_or_default(),
+                            time(24)?.try_into().unwrap_or_default(),
+                        );
+                        recent |= super::was_recent(changed, started);
                         said.extend(facts);
                     }
                     DIRECTORY => pending.push(dir.join(OsStr::from_bytes(&name))),
@@ -228,7 +305,7 @@ mod listing {
                 }
             }
         }
-        Some((said, length))
+        Some((said, length, recent))
     }
 
     /// The name, type and facts of an entry.
@@ -310,6 +387,8 @@ struct Said {
     facts: [u64; 6],
     #[cfg(not(unix))]
     facts: [u64; 3],
+    /// The time of the last change, as the disk tells it.
+    changed: Duration,
 }
 
 /// Asks the disk about what is under a directory, never following a link in
@@ -353,6 +432,10 @@ impl Disk {
                 meta.ctime() as u64,
                 meta.ctime_nsec() as u64,
             ],
+            changed: Duration::new(
+                meta.ctime().try_into().unwrap_or_default(),
+                meta.ctime_nsec().try_into().unwrap_or_default(),
+            ),
         })
     }
 }
@@ -380,12 +463,18 @@ impl Disk {
         let time = |time: io::Result<std::time::SystemTime>| {
             time.ok()
                 .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-                .map_or(0, |time| time.as_nanos() as u64)
+                .unwrap_or_default()
         };
+        let (written, created) = (time(meta.modified()), time(meta.created()));
         Some(Said {
             dir: meta.is_dir(),
             file: meta.is_file(),
-            facts: [meta.len(), time(meta.modified()), time(meta.created())],
+            facts: [
+                meta.len(),
+                written.as_nanos() as u64,
+                created.as_nanos() as u64,
+            ],
+            changed: written,
         })
     }
 }
@@ -516,22 +605,22 @@ fn write_once(dir: &Path, package: &VerifiedPackage) -> Result<(), String> {
     unlink(&assets)?;
     // Without a stamp the files are read at the next use.
     if write_new(dir, &assets, package) {
-        let stamp = whole_stamp(&assets, package).unwrap_or_default();
+        let mark_as = whole_stamp(&assets, package).map_or_else(String::new, Stamp::mark);
         // Half a mark says nothing of the files either.
         let mut options = fs::OpenOptions::new();
         let mark = options.write(true).create_new(true).open(&done);
         if mark
-            .and_then(|mut mark| mark.write_all(stamp.as_bytes()))
+            .and_then(|mut mark| mark.write_all(mark_as.as_bytes()))
             .is_err()
         {
-            replace(dir, &done, stamp.as_bytes())?;
+            replace(dir, &done, mark_as.as_bytes())?;
         }
     } else {
         write_each(dir, &assets, package)?;
-        let stamp = files(&assets)
+        let mark = files(&assets)
             .and_then(|_| stamp(&assets, package))
-            .unwrap_or_default();
-        replace(dir, &done, stamp.as_bytes())?;
+            .map_or_else(String::new, Stamp::mark);
+        replace(dir, &done, mark.as_bytes())?;
     }
     let _ = remove(&old);
     Ok(())
@@ -540,14 +629,13 @@ fn write_once(dir: &Path, package: &VerifiedPackage) -> Result<(), String> {
 /// The [`stamp`] of files that were written in place, unless one is not
 /// written to its end. Another process may have moved `assets` away meanwhile
 /// and be writing its own there.
-fn whole_stamp(assets: &Path, package: &VerifiedPackage) -> Option<String> {
+fn whole_stamp(assets: &Path, package: &VerifiedPackage) -> Option<Stamp> {
     let whole: u64 = package
         .assets
         .iter()
         .map(|(_, data)| data.len() as u64)
         .sum();
-    let (stamp, length) = stamp_and_length(assets, package)?;
-    (length == whole).then_some(stamp)
+    stamp(assets, package).filter(|stamp| stamp.length == whole)
 }
 
 /// Writes the assets of `package` straight to `assets` when nothing is there:
@@ -811,6 +899,21 @@ mod tests {
             whole(&dir, &package);
             fs::remove_dir_all(&dir).unwrap();
         }
+    }
+
+    #[test]
+    fn a_change_is_recent_for_a_step_of_the_clock() {
+        let at = |ms: u64| Duration::from_millis(1_000_100 + ms);
+        let recent = |changed, now| is_recent(changed, now, Duration::from_millis(50));
+        assert!(recent(at(0), at(0)) && recent(at(0), at(49)));
+        assert!(!recent(at(0), at(50)));
+        // The clock was set back: by little, and by much.
+        assert!(recent(at(49), at(0)));
+        assert!(!recent(at(50), at(0)) && !recent(at(3_600_000), at(0)));
+        // Whole seconds, as some disks tell.
+        let second = Duration::from_secs(1000);
+        assert!(recent(second, second + Duration::from_millis(1900)));
+        assert!(!recent(second, second + Duration::from_secs(3)));
     }
 
     /// Neither by asking about each file nor by listing directories.
