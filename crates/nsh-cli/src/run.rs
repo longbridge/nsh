@@ -144,7 +144,7 @@ pub(crate) struct HostWindow<'a> {
     pub(crate) size: Option<&'a str>,
     /// The display the window opens on, from 1 (the primary display).
     pub(crate) display: Option<usize>,
-    /// Never the active app (`--background`): the window shows, the
+    /// Never the active app (`--silent`): the window shows, the
     /// keyboard stays with the app the user types in, as `nsh test` runs
     /// its apps.
     pub(crate) background: bool,
@@ -189,7 +189,7 @@ impl HostWindow<'_> {
             && (!crate::test_host::runs_in_background(target) || rust_root)
         {
             bail!(
-                "--background needs --target ios, or a desktop host (--target macos, linux, windows or gpui) and a TSX entry"
+                "--silent needs --target ios, or a desktop host (--target macos, linux, windows or gpui) and a TSX entry"
             );
         }
         if self.headless
@@ -372,7 +372,7 @@ pub(crate) fn run(
                 if window.headless {
                     "headless"
                 } else {
-                    "background"
+                    "silent"
                 },
                 device.name
             );
@@ -981,12 +981,14 @@ fn run_rust_local(app: &crate::rust_app::RustApp, command: &mut Command) -> anyh
         use std::os::windows::process::CommandExt as _;
         command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP);
     }
-    let mut child = command
-        .stdin(Stdio::null())
-        .spawn()
-        .with_context(|| format!("launch {}", command.get_program().to_string_lossy()))?;
+    command.stdin(Stdio::null());
+    let launching = format!("launch {}", command.get_program().to_string_lossy());
     #[cfg(windows)]
-    let _job = KillOnClose::assign(&child);
+    let (mut child, output) = ui::forward(command).with_context(|| launching)?;
+    #[cfg(not(windows))]
+    let mut child = command.spawn().with_context(|| launching)?;
+    #[cfg(windows)]
+    let job = KillOnClose::assign(&child);
     let stoppable = ui::Stoppable::new();
     let result = app.watch(|| match child.try_wait()? {
         Some(status) if status.success() => Ok(true),
@@ -995,6 +997,12 @@ fn run_rust_local(app: &crate::rust_app::RustApp, command: &mut Command) -> anyh
     });
     let _ = child.kill();
     let _ = child.wait();
+    #[cfg(windows)]
+    {
+        // The processes the app started hold its pipes too: they end first.
+        drop(job);
+        output.finish();
+    }
     drop(stoppable);
     result
 }
@@ -2635,7 +2643,7 @@ pub(crate) enum SimulatorWindow {
     Front,
     /// Opened, or left where it is, without becoming the active app, so the
     /// keyboard stays with the app the user types in: `nsh run
-    /// --background`, and `nsh test`, whose input goes to the app in the
+    /// --silent`, and `nsh test`, whose input goes to the app in the
     /// simulator directly.
     Behind,
 }
@@ -3309,7 +3317,7 @@ mod tests {
     use crate::android::DevRoute;
 
     /// `nsh run` brings the simulators' window to the front; `nsh run
-    /// --background` and `nsh test` open it without activating it (`open
+    /// --silent` and `nsh test` open it without activating it (`open
     /// -g`), so the keyboard stays with the app the user types in.
     #[test]
     fn only_a_run_brings_the_simulator_to_the_front() {
@@ -3570,7 +3578,7 @@ mod tests {
         assert_eq!(placed.args(), ["--display", "2"]);
     }
 
-    /// `--background` reaches the desktop hosts that run tests in the
+    /// `--silent` reaches the desktop hosts that run tests in the
     /// background, for a TSX entry, and the simulators' window, for any app.
     #[test]
     fn the_desktop_hosts_and_the_simulators_run_in_the_background() {

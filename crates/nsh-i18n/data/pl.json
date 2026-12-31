@@ -56,6 +56,7 @@
         "lis",
         "gru"
       ],
+      "monthsStanding": "styczeń luty marzec kwiecień maj czerwiec lipiec sierpień wrzesień październik listopad grudzień",
       "weekdays": ["niedziela", "poniedziałek", "wtorek", "środa", "czwartek", "piątek", "sobota"],
       "weekdaysShort": ["niedz.", "pon.", "wt.", "śr.", "czw.", "pt.", "sob."]
     },
