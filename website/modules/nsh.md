@@ -2873,7 +2873,11 @@ and `play()` fail with `"unavailable"`. Rust code calls `load_sound` and `audio_
 imports `Sound` and `AudioPlayer` from `nsh`.
 
 On Android a player pauses when the headphones are unplugged or a Bluetooth headset disconnects: its `state` becomes
-`"paused"`, and `play()` goes on.
+`"paused"`, and `play()` goes on. It holds the audio focus while it plays: when another app takes it for a while (a
+call, a navigation prompt) the player pauses, and plays on once the focus comes back. Where Android refuses it the
+focus, as during a call, `play()` leaves it `"paused"`, and its promise waits until the player plays. In the
+background, where Android 15 refuses the focus to every app without a foreground service, `play()` still plays, so a
+playlist goes on to its next track.
 
 ```tsx tabs
 import { AudioPlayer, Sound } from "nsh";
