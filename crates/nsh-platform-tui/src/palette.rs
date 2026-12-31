@@ -204,6 +204,15 @@ pub(crate) fn tone(color: nsh_core::Color, ground: Ground) -> Tone {
     }
 }
 
+/// Whether `fg`, a color [`ink`] draws with, is an accent: fades and a
+/// swatch's text are no named colors where the terminal has surfaces.
+pub(crate) fn is_accent(fg: Color) -> bool {
+    matches!(
+        fg,
+        Color::Red | Color::Yellow | Color::Green | Color::Cyan | Color::Blue | Color::Magenta
+    )
+}
+
 /// The terminal style `color` draws text or lines with on `ground`: a
 /// foreground meaning and the dim (or hidden) attribute, which replace the
 /// Cell's. With surfaces, secondary colors are fades of the terminal's
