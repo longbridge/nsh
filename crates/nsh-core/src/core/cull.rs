@@ -46,7 +46,7 @@
 use taffy::Position;
 
 use super::{
-    Core, FrameGeometry, Key, Kind, NO_KEY, Origin, centers_content, prop_bit, scroll_extent,
+    Core, FrameGeometry, Key, Kind, NO_KEY, Node, Origin, centers_content, prop_bit, scroll_extent,
 };
 use crate::{geometry::Bounds, mount::MountItem, ops::EventKind, text::TextEngine};
 
@@ -219,9 +219,7 @@ impl<M: TextEngine> Core<M> {
             || node.decoration
             || node.is_overlay()
             || node.is_layout_root()
-            // Most views are not moved: told here, without a call.
-            || ((node.rare().sticky.is_some() || !node.view_style.transform.ops().is_empty())
-                && self.reach_of(key).is_none())
+            || self.reach_of(key).is_none()
     }
 
     /// How far `key`'s transform may move it from its frame, in points
@@ -231,16 +229,26 @@ impl<M: TextEngine> Core<M> {
     /// gesture's, a scroll view's: `animation/reach.rs`), and for a sticky
     /// view, which its scroll view pins. Animated opacity and colors move
     /// nothing.
+    ///
+    /// Most views have neither: told here, without a call, as culling asks
+    /// for each view it looks at.
+    #[inline]
     pub(super) fn reach_of(&self, key: Key) -> Option<(f32, f32)> {
-        use crate::{animation::AnimationProp, transform::TransformKind};
         let node = &self.nodes[key as usize];
-        if node.rare().sticky.is_some() {
+        if node.rare.as_ref().is_some_and(|r| r.sticky.is_some()) {
             return None;
         }
-        let ops = node.view_style.transform.ops();
-        if ops.is_empty() {
+        if node.view_style.transform.ops().is_empty() {
             return Some((0.0, 0.0));
         }
+        self.reach_of_moved(node)
+    }
+
+    /// [`Core::reach_of`] for a view with a transform.
+    #[inline(never)]
+    fn reach_of_moved(&self, node: &Node) -> Option<(f32, f32)> {
+        use crate::{animation::AnimationProp, transform::TransformKind};
+        let ops = node.view_style.transform.ops();
         let (mut x, mut y) = (0.0f32, 0.0f32);
         for (i, op) in ops.iter().enumerate() {
             let animated = node
@@ -297,6 +305,19 @@ impl<M: TextEngine> Core<M> {
         true
     }
 
+    /// [`Core::hold_back`] for `child`, put in made `parent`. A made view
+    /// stays made, so what culls there is looked for only when it holds
+    /// culled ones ([`Core::culled_moved`]).
+    #[inline]
+    pub(super) fn hold_back_in(&mut self, parent: Key, child: Key) -> bool {
+        let node = &self.nodes[child as usize];
+        if node.created && !node.placeholder {
+            return false;
+        }
+        let scope = self.cull_scope(parent);
+        self.hold_back(scope, child)
+    }
+
     /// A child of `parent` is culled: marks it and the views around it, up
     /// to the scroll view that culls, which is looked at from now on, so
     /// that whichever of them is moved takes the child to what is around its
@@ -320,6 +341,22 @@ impl<M: TextEngine> Core<M> {
             }
             node.prop_bits |= prop_bit::HOLDS_CULLED;
             key = node.parent;
+        }
+    }
+
+    /// `parents`, those around others first, may hold no culled views any
+    /// more: the ones that do not lose their mark, so that moving them is
+    /// moving any made view.
+    #[inline(never)]
+    fn hold_none(&mut self, parents: &[Key]) {
+        for &parent in parents.iter().rev() {
+            let holds = self.nodes[parent as usize].children.iter().any(|&child| {
+                let child = &self.nodes[child as usize];
+                child.culled || child.prop_bits & prop_bit::HOLDS_CULLED != 0
+            });
+            if !holds {
+                self.nodes[parent as usize].prop_bits &= !prop_bit::HOLDS_CULLED;
+            }
         }
     }
 
@@ -531,6 +568,7 @@ impl<M: TextEngine> Core<M> {
     /// [`Core::sync_culled`] in scroll view `scope`: whether it made views,
     /// and whether it is still to be looked at (some of its content is
     /// culled, or may be given up as it scrolls).
+    #[inline(always)]
     fn sync_culled_in(&mut self, scope: Key) -> (bool, bool) {
         let Some(node) = self.nodes.get(scope as usize) else {
             return (false, false);
@@ -544,6 +582,10 @@ impl<M: TextEngine> Core<M> {
         }
         // Not made or not placed yet: looked at once it is.
         if !node.created || node.frame.origin.x.0.is_nan() || !self.in_tree(scope) {
+            return (false, true);
+        }
+        // Its content was taken out.
+        if node.children.is_empty() {
             return (false, true);
         }
         let (w, h) = (node.frame.size.width.0, node.frame.size.height.0);
@@ -573,7 +615,12 @@ impl<M: TextEngine> Core<M> {
             y + h * (1.0 + RECLAIM),
         ));
         let sight = scroll.lead(w, h, SIGHT_STEPS).widen((x, y, x + w, y + h));
-        let holders = self.view_holders();
+        // Mostly there are none.
+        let holders = if self.holds_views() {
+            self.view_holders()
+        } else {
+            Vec::new()
+        };
         if self.cull_settled_epoch != self.cull_epoch
             || self.cull_settled_reclaim_epoch != self.reclaim_epoch
             || self.cull_settled_holders != holders
@@ -592,13 +639,18 @@ impl<M: TextEngine> Core<M> {
                 }
             }
         }
-        let holder_ancestors = self.holder_ancestors(&holders);
+        let holder_ancestors = if holders.is_empty() {
+            Default::default()
+        } else {
+            self.holder_ancestors(&holders)
+        };
         let mut made = false;
         let mut stack = std::mem::take(&mut self.cull_scratch);
         stack.clear();
         stack.push((scope, 0.0f32, 0.0f32, 0.0f32, 0.0f32, None));
         let mut settle_candidates: rustc_hash::FxHashMap<Key, bool> = Default::default();
         let mut walked_columns: Vec<WalkedColumn> = Vec::new();
+        let mut all_made: Vec<Key> = Vec::new();
         // `ex`, `ey`: how far the transforms between the scroll view and
         // `parent` may move what it holds; each child's rectangle is
         // widened by them and its own (`Core::reach_of`).
@@ -778,9 +830,20 @@ impl<M: TextEngine> Core<M> {
                     }
                 }
             }
+            let node = &mut self.nodes[parent as usize];
             if full_walk {
-                self.nodes[parent as usize].created_end = last_created_rank0;
+                node.created_end = last_created_rank0;
             }
+            // Told by its ends, mostly: content is made around the viewport.
+            if node.prop_bits & prop_bit::HOLDS_CULLED != 0 {
+                let ends = [node.children.first(), node.children.last()].map(|c| c.copied());
+                if !(ends.into_iter().flatten()).any(|c| self.nodes[c as usize].culled) {
+                    all_made.push(parent);
+                }
+            }
+        }
+        if !all_made.is_empty() {
+            self.hold_none(&all_made);
         }
         for (candidate, ok) in settle_candidates {
             if ok
@@ -1177,6 +1240,15 @@ impl<M: TextEngine> Core<M> {
                 self.resize_settling = true;
             }
         }
+    }
+
+    /// Whether [`Core::view_holders`] may name any.
+    #[inline]
+    fn holds_views(&self) -> bool {
+        self.focus.is_some()
+            || !self.selection_kept.is_empty()
+            || !self.commands.is_empty()
+            || !self.overlay_state.shown_overlays.is_empty()
     }
 
     /// The nodes whose views must outlive scrolling away: the focus, the

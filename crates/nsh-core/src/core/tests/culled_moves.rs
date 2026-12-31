@@ -190,14 +190,72 @@ fn placeholders_in_a_part_moved_out_ask_for_their_rows() {
 }
 
 #[test]
-fn a_part_of_which_nothing_is_culled_is_looked_through_once() {
-    // Every row is made by now: moved out, the part forgets that it held
-    // culled ones.
-    let mut c = culled_rows(4, 50.0);
-    let wrapper = c.key(4).unwrap() as usize;
+fn only_a_part_that_holds_culled_views_is_looked_through_when_moved() {
+    let marked = |c: &Core<FakeEngine>, id: NodeId| {
+        c.nodes[c.key(id).unwrap() as usize].prop_bits & prop_bit::HOLDS_CULLED != 0
+    };
+    // Rows are culled as they are put in and made by the same commit. The
+    // long column is walked by ranges.
+    for (rows, height) in [(4, 50.0), (80, 2.0)] {
+        let mut c = culled_rows(rows, height);
+        settle(&mut c);
+        assert!((0..rows).all(|i| is_made(&c, 10 + 2 * i)));
+        assert!(!marked(&c, 4), "{rows} rows");
+        // One that is culled marks it again, and it holds none once made.
+        let far = [("marginTop", StyleValue::Number(1000.0))];
+        apply(&mut c, child_view(7, 4, 10.0, &far));
+        settle(&mut c);
+        assert!(!is_made(&c, 7) && marked(&c, 4), "{rows} rows");
+        apply(&mut c, vec![style_op(7, &[])]);
+        settle(&mut c);
+        assert!(is_made(&c, 7) && !marked(&c, 4), "{rows} rows");
+    }
+}
+
+#[test]
+fn a_part_around_one_that_holds_culled_views_stays_marked() {
+    // 4 holds none itself: what is culled is in 5, first and last of its
+    // children are made.
+    let mut c = core();
+    let mut ops = scroll_view(2, ROOT_ID);
+    ops.extend(child_view(4, 2, 2000.0, &[]));
+    ops.extend(child_view(5, 4, 2000.0, &[]));
+    for i in 0..40 {
+        ops.extend(child_view(10 + 2 * i, 5, 50.0, &[]));
+    }
+    ops.extend(child_view(
+        6,
+        4,
+        10.0,
+        &[("marginTop", StyleValue::Number(-1990.0))],
+    ));
+    apply(&mut c, ops);
+    settle(&mut c);
+    assert!(is_made(&c, 6) && rows_made(&c) < 20);
     apply(&mut c, vec![insert(ROOT_ID, 4)]);
     settle(&mut c);
-    assert_eq!(c.nodes[wrapper].prop_bits & prop_bit::HOLDS_CULLED, 0);
+    assert_eq!(rows_made(&c), 40);
+}
+
+#[test]
+fn a_part_of_which_only_the_ends_are_made_stays_marked() {
+    // A pinned first row is made wherever the scroll view is; the longer
+    // column is walked by ranges.
+    for rows in [40, 100] {
+        let mut c = culled_rows(rows, 50.0);
+        let pinned = [
+            ("height", StyleValue::Number(50.0)),
+            ("position", StyleValue::Str("sticky")),
+            ("top", StyleValue::Number(0.0)),
+        ];
+        apply(&mut c, vec![style_op(10, &pinned)]);
+        scroll_to(&mut c, 2, rows as f32 * 50.0 - 100.0);
+        assert!(is_made(&c, 10) && is_made(&c, 10 + 2 * (rows - 1)));
+        assert!(!is_made(&c, 30));
+        apply(&mut c, vec![insert(ROOT_ID, 4)]);
+        settle(&mut c);
+        assert!((0..rows).all(|i| is_made(&c, 10 + 2 * i)), "{rows} rows");
+    }
 }
 
 #[test]
