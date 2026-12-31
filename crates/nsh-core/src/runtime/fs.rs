@@ -650,6 +650,14 @@ impl Updates {
 /// resolving a path leaves both.
 #[cfg(not(target_arch = "wasm32"))]
 fn from_root(path: &Path) -> &Path {
+    // The letter after the first `/` tells that most paths are plain.
+    #[cfg(target_vendor = "apple")]
+    if !matches!(
+        path.as_os_str().as_encoded_bytes(),
+        [_, b'.' | b'S' | b's', ..]
+    ) {
+        return path;
+    }
     #[cfg(target_vendor = "apple")]
     let path = ["/.nofollow", "/System/Volumes/Data"]
         .iter()
@@ -698,9 +706,14 @@ fn links_on(path: &Path) -> Vec<PathBuf> {
                         hops += 1;
                         rest.extend(reversed(&target));
                         let folder = resolved(&current).unwrap_or(current.clone());
-                        let leads = lexical(&folder.join(target));
+                        let leads = folder.join(target);
                         let link = folder.join(part);
-                        if !from_root(&leads).starts_with(from_root(&link)) {
+                        let same = |at: &Path| from_root(at).starts_with(from_root(&link));
+                        // Its text may only seem to: a `..` in it goes up from where
+                        // the link before leads. It saves asking the disk of others.
+                        let own = same(&lexical(&leads))
+                            && crate::access::canonicalize(&leads).is_ok_and(|at| same(&at));
+                        if !own {
                             links.push(link);
                         }
                     }
@@ -2693,6 +2706,59 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(&data).unwrap();
         assert!(super::is_kept(&data, &data, true));
         assert!(!super::is_kept(&data, &temp.join("other"), true));
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    /// A link goes up from where the link before it leads, not from where its
+    /// text says: `s/../data` is not the `data` beside `s`.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_through_another_and_up_is_kept() {
+        let temp = std::env::temp_dir().join(format!("nsh-kept-up-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp);
+        std::fs::create_dir_all(temp.join("a")).unwrap();
+        std::fs::create_dir_all(temp.join("real/sub")).unwrap();
+        let temp = std::fs::canonicalize(&temp).unwrap();
+        let data = temp.join("a/data");
+        std::os::unix::fs::symlink(temp.join("real/sub"), temp.join("a/s")).unwrap();
+        std::os::unix::fs::symlink("s/../data", &data).unwrap();
+        // Before there is a directory it leads to, too.
+        for there in [false, true] {
+            if there {
+                std::fs::create_dir_all(temp.join("real/data/updates")).unwrap();
+                std::fs::write(data.join("updates/a.txt"), "a").unwrap();
+            }
+            for link in ["a/data", "a/s"] {
+                for moved in [false, true] {
+                    assert!(super::is_kept(&data, &temp.join(link), moved), "{link}");
+                }
+            }
+            assert_eq!(super::is_kept(&data, &temp.join("real/data"), true), there);
+            assert!(!super::is_kept(&data, &temp.join("a/mine"), true));
+            assert!(!super::is_kept(&data, &temp.join("real/data/mine"), true));
+        }
+        // One that leads nowhere but to itself.
+        let odd = temp.join("a/loop");
+        std::os::unix::fs::symlink("loop", &odd).unwrap();
+        assert!(super::is_kept(&odd, &odd, false));
+
+        let mut sys = writable_system(&temp);
+        sys.data_dir = Some(data.clone());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let grant = |path: &str| super::grant(&sys, temp.join(path).to_str().unwrap(), true);
+        for link in ["a/data", "a/s"] {
+            let rename = grant(link).unwrap().rename(grant("a/gone").unwrap());
+            let error = runtime.block_on(rename).unwrap_err();
+            assert_eq!(error.code(), Some("ERR_ACCESS_DENIED"), "{link}: {error:?}");
+            let error = runtime.block_on(grant(link).unwrap().unlink()).unwrap_err();
+            assert_eq!(error.code(), Some("ERR_ACCESS_DENIED"), "{link}: {error:?}");
+        }
+        runtime
+            .block_on(write_file(&sys, &data.join("mine"), b"b"))
+            .unwrap();
+        assert_eq!(std::fs::read(data.join("updates/a.txt")).unwrap(), b"a");
         let _ = std::fs::remove_dir_all(&temp);
     }
 
