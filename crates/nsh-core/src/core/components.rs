@@ -200,6 +200,11 @@ pub(super) struct LeftEach {
 }
 
 impl LeftEach {
+    /// Not back in its host.
+    pub(super) fn is_away(&self) -> bool {
+        self.away
+    }
+
     /// Back in its host, whose region of the rows puts it in as it runs.
     pub(super) fn waits_for_region(&self) -> bool {
         self.bare && !self.away

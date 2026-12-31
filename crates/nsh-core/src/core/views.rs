@@ -1476,11 +1476,13 @@ impl<M: TextEngine> Core<M> {
                 let kids = inst.js_children.to_vec();
                 let mut before = self.anchor_node(anchor);
                 for child in kids.into_iter().rev() {
-                    if self.is_detached(child) {
-                        // Another one that left in this commit.
-                        if !children.contains(&child) {
+                    if !children.contains(&child) {
+                        // Another one that left in this commit, for a view
+                        // of the app's or for none: not in the parent.
+                        if self.has_left(child) {
                             continue;
                         }
+                    } else if self.is_detached(child) {
                         let _ = self.apply_op(Op::Insert {
                             parent,
                             child,
@@ -1582,6 +1584,17 @@ impl<M: TextEngine> Core<M> {
                 _ => out.push(e),
             }
         }
+    }
+
+    /// Whether JS child `id` left in this commit a host placing its children
+    /// one by one, and is not back.
+    fn has_left(&self, id: NodeId) -> bool {
+        self.is_detached(id)
+            || self
+                .components
+                .left_each
+                .get(&id)
+                .is_some_and(|left| left.is_away())
     }
 
     /// Whether node `id` is in no parent.

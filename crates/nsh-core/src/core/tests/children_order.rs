@@ -450,7 +450,7 @@ fn stays_when_put_back<C: Component>(wrong: &mut Wrong) {
         before,
     };
     // (What JS does, the children after.)
-    let steps: [(&str, Vec<Op>, &[NodeId]); 9] = [
+    let steps: [(&str, Vec<Op>, &[NodeId]); 10] = [
         (
             "the first",
             vec![js_removes(4), insert(4, Some(6))],
@@ -509,6 +509,29 @@ fn stays_when_put_back<C: Component>(wrong: &mut Wrong) {
                 js_removes(4),
             ],
             &[8, 6],
+        ),
+        (
+            "with the one after it gone to a view of the app's",
+            vec![
+                Op::Create {
+                    id: 50,
+                    tag: Tag::View,
+                },
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: 50,
+                    before: None,
+                },
+                js_removes(6),
+                Op::Insert {
+                    parent: 50,
+                    child: 6,
+                    before: None,
+                },
+                js_removes(4),
+                insert(4, Some(8)),
+            ],
+            &[4, 8],
         ),
         (
             "twice, through a view of the app's",
