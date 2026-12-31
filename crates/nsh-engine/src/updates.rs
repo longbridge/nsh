@@ -2094,15 +2094,11 @@ fn unpack_extension(
             std::io::Write::write_all(&mut file, data)
                 .map_err(|e| Refused::Unavailable(format!("{}: {e}", dest.display())))?;
         }
-        let mut marker = std::fs::OpenOptions::new()
+        std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(stage.join(crate::COMPLETE))
             .map_err(|e| Refused::Unavailable(format!("{}: {e}", stage.display())))?;
-        let mark = crate::package_assets::stamp(&into, &package)
-            .map_or_else(String::new, crate::package_assets::Stamp::mark);
-        std::io::Write::write_all(&mut marker, mark.as_bytes())
-            .map_err(|e| Refused::Unavailable(e.to_string()))?;
         Ok(())
     })();
 

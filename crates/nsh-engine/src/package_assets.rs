@@ -191,11 +191,9 @@ fn now() -> Duration {
 }
 
 /// See [`stamp`].
-pub(crate) struct Stamp {
+struct Stamp {
     /// The hash of all that is said.
     says: String,
-    /// How long all files are together.
-    length: u64,
     /// Whether something was changed less than a [`STEP`] ago: a change after
     /// this one may leave the same stamp.
     recent: bool,
@@ -204,7 +202,7 @@ pub(crate) struct Stamp {
 impl Stamp {
     /// What to mark the files with: nothing when they are to be read again
     /// before the stamp can stand for them.
-    pub(crate) fn mark(self) -> String {
+    fn mark(self) -> String {
         if self.recent {
             String::new()
         } else {
@@ -217,11 +215,7 @@ impl Stamp {
 /// they are in: another once a file is written or replaced, or anything is
 /// added to a directory or removed. Only for a `root` with no directory more,
 /// which nothing would be said of. `None` when one is missing or a link.
-pub(crate) fn stamp(root: &Path, package: &Package) -> Option<Stamp> {
-    /// Fewer are asked about faster than threads start.
-    const PER_THREAD: usize = 64;
-    const THREADS: usize = 4;
-
+fn stamp(root: &Path, package: &Package) -> Option<Stamp> {
     let mut dirs = vec![""];
     let mut last = "";
     for (path, _) in &package.assets {
@@ -239,74 +233,26 @@ pub(crate) fn stamp(root: &Path, package: &Package) -> Option<Stamp> {
     dirs.sort_unstable();
     dirs.dedup();
     let started = now();
-    // Apple's say it of a whole directory at once, which is worth opening one
-    // with many files.
-    #[cfg(target_vendor = "apple")]
-    if package.assets.len() / dirs.len() >= 64
-        && let Some((said, length, recent)) = listing::of(root, started)
-    {
-        return Some(Stamp {
-            says: sealed(package, &said),
-            length,
-            recent,
-        });
-    }
     let files = package.assets.iter().map(|(path, _)| path.as_str());
     let count = dirs.len();
-    let paths: Vec<_> = dirs.into_iter().chain(files).collect();
+    let paths = dirs.into_iter().chain(files);
     // In the order of the package, which its hash is of: names add nothing.
-    let disk = Disk::of(root);
-    let facts = |from: usize, paths: &[&str]| -> Option<(Vec<u8>, u64, bool)> {
-        let mut disk = disk.clone();
-        let mut said = Vec::with_capacity(paths.len() * 48);
-        let (mut length, mut recent) = (0, false);
-        for (at, path) in paths.iter().enumerate() {
-            let meta = disk.ask(path)?;
-            let kind = if from + at < count {
-                meta.dir
-            } else {
-                meta.file
-            };
-            if !kind {
-                return None;
-            }
-            if meta.file {
-                length += meta.facts[0];
-            }
-            recent |= was_recent(meta.changed, started);
-            for fact in meta.facts {
-                said.extend(fact.to_le_bytes());
-            }
+    let mut disk = Disk::of(root);
+    let mut said = Vec::with_capacity((count + package.assets.len()) * 48);
+    let mut recent = false;
+    for (at, path) in paths.enumerate() {
+        let meta = disk.ask(path)?;
+        let kind = if at < count { meta.dir } else { meta.file };
+        if !kind {
+            return None;
         }
-        Some((said, length, recent))
-    };
-    let part = paths.len().div_ceil(THREADS).max(PER_THREAD);
-    let (said, length, recent) = std::thread::scope(|scope| {
-        let facts = &facts;
-        let mut parts = paths.chunks(part).enumerate();
-        let first = parts.next();
-        let others: Vec<_> = parts
-            .map(|(at, paths)| {
-                let work = move || facts(at * part, paths);
-                (work, std::thread::Builder::new().spawn_scoped(scope, work))
-            })
-            .collect();
-        let (mut said, mut length, mut recent) =
-            first.map_or(Some((Vec::new(), 0, false)), |(_, paths)| facts(0, paths))?;
-        for (work, thread) in others {
-            let (more, longer, later) = match thread {
-                Ok(thread) => thread.join().ok()??,
-                Err(_) => work()?,
-            };
-            said.extend(more);
-            length += longer;
-            recent |= later;
+        recent |= was_recent(meta.changed, started);
+        for fact in meta.facts {
+            said.extend(fact.to_le_bytes());
         }
-        Some((said, length, recent))
-    })?;
+    }
     Some(Stamp {
         says: sealed(package, &said),
-        length,
         recent,
     })
 }
@@ -321,144 +267,6 @@ fn sealed(package: &Package, said: &[u8]) -> String {
         .iter()
         .flat_map(|byte| [digit(byte >> 4), digit(byte & 15)])
         .collect()
-}
-
-/// What the disk says of a whole directory, in one call for many entries.
-#[cfg(target_vendor = "apple")]
-mod listing {
-    use std::{
-        ffi::OsStr,
-        fs::File,
-        os::{
-            fd::AsRawFd as _,
-            unix::{ffi::OsStrExt as _, fs::OpenOptionsExt as _},
-        },
-        path::Path,
-        time::Duration,
-    };
-
-    /// An entry is its length, the attributes it has, then each as asked for:
-    /// where its name is, its type, the times it was written and changed, its
-    /// number, and for a file its length.
-    const NAME: usize = 24;
-    const TYPE: usize = NAME + 8;
-    const FACTS: usize = TYPE + 4;
-    const END: usize = FACTS + 16 + 16 + 8;
-    const COMMON: u32 = libc::ATTR_CMN_NAME
-        | libc::ATTR_CMN_OBJTYPE
-        | libc::ATTR_CMN_MODTIME
-        | libc::ATTR_CMN_CHGTIME
-        | libc::ATTR_CMN_FILEID;
-    /// `VREG` and `VDIR` of `sys/vnode.h`.
-    const FILE: u32 = 1;
-    const DIRECTORY: u32 = 2;
-
-    /// The name and facts of everything under `root`, in an order of its own,
-    /// how long all files are together, and whether one [`was_recent`].
-    /// `None` when there is a link or the disk cannot say.
-    pub(super) fn of(root: &Path, started: Duration) -> Option<(Vec<u8>, u64, bool)> {
-        let mut said = Vec::new();
-        let (mut length, mut recent) = (0, false);
-        let mut buffer = vec![0u64; 16 * 1024];
-        let mut pending = vec![root.to_owned()];
-        while let Some(dir) = pending.pop() {
-            let mut entries = read(&dir, &mut buffer)?;
-            entries.sort_unstable();
-            said.extend((entries.len() as u64).to_le_bytes());
-            for (name, kind, facts) in entries {
-                said.extend((name.len() as u64).to_le_bytes());
-                said.extend(&name);
-                said.push(kind as u8);
-                match kind {
-                    FILE => {
-                        length += u64::from_ne_bytes(*facts.last_chunk()?);
-                        // The seconds and nanoseconds after those it was written at.
-                        let time = |at: usize| {
-                            let time = facts.get(at..)?.first_chunk()?;
-                            Some(i64::from_ne_bytes(*time))
-                        };
-                        let changed = Duration::new(
-                            time(16)?.try_into().unwrap_or_default(),
-                            time(24)?.try_into().unwrap_or_default(),
-                        );
-                        recent |= super::was_recent(changed, started);
-                        said.extend(facts);
-                    }
-                    DIRECTORY => pending.push(dir.join(OsStr::from_bytes(&name))),
-                    _ => return None,
-                }
-            }
-        }
-        Some((said, length, recent))
-    }
-
-    /// The name, type and facts of an entry.
-    type Entry = (Vec<u8>, u32, Vec<u8>);
-
-    /// Each entry of `dir`.
-    fn read(dir: &Path, buffer: &mut [u64]) -> Option<Vec<Entry>> {
-        let dir = File::options()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-            .open(dir)
-            .ok()?;
-        let mut asked = libc::attrlist {
-            bitmapcount: libc::ATTR_BIT_MAP_COUNT,
-            reserved: 0,
-            commonattr: libc::ATTR_CMN_RETURNED_ATTRS | COMMON,
-            volattr: 0,
-            dirattr: 0,
-            fileattr: libc::ATTR_FILE_DATALENGTH,
-            forkattr: 0,
-        };
-        let mut entries = Vec::new();
-        loop {
-            // SAFETY: `buffer` is as long as said and aligned for its fields,
-            // and `asked` outlives the call.
-            let count = unsafe {
-                libc::getattrlistbulk(
-                    dir.as_raw_fd(),
-                    (&raw mut asked).cast(),
-                    buffer.as_mut_ptr().cast(),
-                    size_of_val(buffer),
-                    0,
-                )
-            };
-            if count == 0 {
-                return Some(entries);
-            }
-            // SAFETY: any bytes of a `u64` slice are bytes.
-            let mut rest: &[u8] =
-                unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast(), size_of_val(buffer)) };
-            for _ in 0..usize::try_from(count).ok()? {
-                let (entry, next) = rest.split_at_checked(number(rest, 0)? as usize)?;
-                entries.push(parse(entry)?);
-                rest = next;
-            }
-        }
-    }
-
-    fn parse(entry: &[u8]) -> Option<Entry> {
-        // An error is said in the place of what is missing.
-        if number(entry, 4)? & COMMON != COMMON {
-            return None;
-        }
-        let kind = number(entry, TYPE)?;
-        let file = kind == FILE;
-        if file && number(entry, 16)? & libc::ATTR_FILE_DATALENGTH == 0 {
-            return None;
-        }
-        let at = NAME.checked_add(number(entry, NAME)? as usize)?;
-        let name = entry.get(at..)?.get(..number(entry, NAME + 4)? as usize)?;
-        let name = name.strip_suffix(&[0]).unwrap_or(name);
-        let facts = entry.get(FACTS..if file { END + 8 } else { END })?;
-        Some((name.to_vec(), kind, facts.to_vec()))
-    }
-
-    fn number(bytes: &[u8], at: usize) -> Option<u32> {
-        let bytes = bytes.get(at..)?.first_chunk()?;
-        Some(u32::from_ne_bytes(*bytes))
-    }
 }
 
 /// What a write to a file changes, and what tells it from another in its
@@ -478,7 +286,6 @@ struct Said {
 /// Asks the disk about what is under a directory, never following a link in
 /// the last place. One name is used for all.
 #[cfg(unix)]
-#[derive(Clone)]
 struct Disk {
     name: Vec<u8>,
     root: usize,
@@ -527,7 +334,6 @@ impl Disk {
 /// Asks the disk about what is under a directory, never following a link in
 /// the last place.
 #[cfg(not(unix))]
-#[derive(Clone)]
 struct Disk(PathBuf);
 
 #[cfg(not(unix))]
@@ -672,37 +478,14 @@ fn write_once(dir: &Path, package: &Package) -> Result<(), String> {
         remove(&done)?;
     }
     unlink(&assets)?;
-    // Without a stamp the files are read at the next use.
-    if write_new(dir, &assets, package) {
-        let mark_as = whole_stamp(&assets, package).map_or_else(String::new, Stamp::mark);
-        // Half a mark says nothing of the files either.
-        let mut options = fs::OpenOptions::new();
-        let mark = options.write(true).create_new(true).open(&done);
-        if mark
-            .and_then(|mut mark| mark.write_all(mark_as.as_bytes()))
-            .is_err()
-        {
-            replace(dir, &done, mark_as.as_bytes())?;
-        }
-    } else {
+    // The mark says nothing of the files yet: the check behind the next start
+    // reads them, and marks them once they are no longer new.
+    if !write_new(dir, &assets, package) {
         write_each(dir, &assets, package)?;
-        let mark = files(&assets)
-            .and_then(|_| stamp(&assets, package))
-            .map_or_else(String::new, Stamp::mark);
-        replace(dir, &done, mark.as_bytes())?;
+    } else if fs::File::create_new(&done).is_ok() {
+        return Ok(());
     }
-    Ok(())
-}
-
-/// The [`stamp`] of files that were written in place, unless one is not
-/// written to its end: another process may be writing it there meanwhile.
-fn whole_stamp(assets: &Path, package: &Package) -> Option<Stamp> {
-    let whole: u64 = package
-        .assets
-        .iter()
-        .map(|(_, data)| data.len() as u64)
-        .sum();
-    stamp(assets, package).filter(|stamp| stamp.length == whole)
+    replace(dir, &done, b"")
 }
 
 /// Writes the assets of `package` straight to `assets` when nothing is there:
@@ -936,10 +719,6 @@ mod tests {
     use super::*;
 
     fn package() -> Package {
-        package_of(40)
-    }
-
-    fn package_of(files: usize) -> Package {
         let root = SecretKey::generate().unwrap();
         let release = SecretKey::generate().unwrap();
         let cert = certify(&root, &release.public(), &["*".into()], 0, u64::MAX);
@@ -951,7 +730,7 @@ mod tests {
             version: "1.0.0".into(),
             build: 1,
         };
-        let contents = (0..files).fold(Contents::new(app, "0;"), |contents, i| {
+        let contents = (0..40).fold(Contents::new(app, "0;"), |contents, i| {
             contents.asset(format!("d{}/f{i}", i % 4), vec![i as u8; 100])
         });
         let bytes = build(&contents, &release, &cert).unwrap();
@@ -1013,21 +792,6 @@ mod tests {
         let second = Duration::from_secs(1000);
         assert!(recent(second, second + Duration::from_millis(1900)));
         assert!(!recent(second, second + Duration::from_secs(3)));
-    }
-
-    /// Neither by asking about each file nor by listing directories.
-    #[test]
-    fn a_file_not_written_to_its_end_is_not_stamped() {
-        for package in [package(), package_of(400)] {
-            let dir = directory("cut");
-            write(&dir, &package).unwrap();
-            let assets = dir.join("assets");
-            assert!(whole_stamp(&assets, &package).is_some());
-            let (path, data) = package.assets.last().unwrap();
-            fs::write(assets.join(path), &data[..data.len() - 1]).unwrap();
-            assert!(whole_stamp(&assets, &package).is_none());
-            fs::remove_dir_all(&dir).unwrap();
-        }
     }
 
     #[test]

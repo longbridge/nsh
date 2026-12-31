@@ -298,8 +298,8 @@ fn a_change_in_any_of_many_assets_is_found() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// So many files in a directory that a disk may be asked of them at once: what
-/// is changed, added or taken away is found.
+/// What is changed, added or taken away among many files is found, and they are
+/// not read again while the disk says the same of them.
 #[test]
 fn changes_among_very_many_assets_are_found() {
     let dir = std::env::temp_dir().join(format!("nsh-package-very-many-{}", std::process::id()));
