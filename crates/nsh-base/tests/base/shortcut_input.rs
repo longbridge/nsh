@@ -7,7 +7,7 @@ use std::sync::{
     atomic::{AtomicU32, Ordering},
 };
 
-use nsh_base::shortcut_input;
+use nsh_base::{input, shortcut_input};
 use nsh_core::{
     Command, EventKind, EventPayload, Size,
     platform::{Idiom, Os},
@@ -194,4 +194,60 @@ fn disabling_while_focused_blurs_emits_blur_and_restores_shortcuts_after_reenabl
     app.wait_for("text:Changes [ctrl+k, ctrl+shift+t, ctrl+k]")
         .unwrap();
     assert!(app.shows("Fired 3"));
+}
+
+#[component]
+fn BetweenFields() -> impl IntoElement {
+    let at = signal("none");
+    let changes = signal(Vec::<String>::new());
+    let field = move |name: &'static str| input().h(px(30.0)).on_focus(move || at.set(name));
+    view()
+        .child(field("before"))
+        .child(
+            shortcut_input()
+                .h(px(30.0))
+                .on_focus(move || at.set("shortcut"))
+                .on_change(move |v: &SharedString| changes.update(|c| c.push(v.to_string()))),
+        )
+        .child(field("after"))
+        .child(text(move || format!("At {}", at.get())))
+        .child(text(move || {
+            format!("Changes {}", changes.get().join(", "))
+        }))
+}
+
+/// Tab and Shift+Tab move the focus on from the input, as from any control,
+/// before and after it recorded something; with another modifier Tab is a
+/// shortcut like any other.
+#[test]
+fn tab_alone_moves_the_focus_out() {
+    for os in [Os::MacOs, Os::Windows, Os::Linux, Os::Web] {
+        let mut config = EngineConfig {
+            viewport: Size::new(px(800.0), px(600.0)),
+            ..EngineConfig::new(nsh_testing::windowed_root::<BetweenFields>())
+        };
+        config.environment.os = os;
+        config.environment.idiom = Idiom::Desktop;
+        let mut app = Headless::start(config).unwrap();
+        app.first_render().unwrap();
+        for (key, at) in [
+            ("tab", "before"),
+            ("tab", "shortcut"),
+            ("tab", "after"),
+            ("shift+tab", "shortcut"),
+            ("shift+tab", "before"),
+            ("tab", "shortcut"),
+            ("ctrl+j", "shortcut"),
+            ("ctrl+tab", "shortcut"),
+            ("tab", "after"),
+        ] {
+            app.press_key(key).unwrap();
+            assert!(
+                app.shows(&format!("At {at}")),
+                "{os:?}, {key} to {at}: {:?}",
+                app.screen().texts()
+            );
+        }
+        assert!(app.shows("Changes ctrl+j, ctrl+tab"), "{os:?}");
+    }
 }

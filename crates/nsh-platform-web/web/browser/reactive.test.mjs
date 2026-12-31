@@ -190,7 +190,7 @@ async function fixture() {
     const dom = createDom(invoke, values, api, () => live, () => {});
     const components = createComponents(invoke, values, api, dom, () => {});
     const close = () => { if (live) { wasm.nsh_browser_dispose(); live = false; values.dispose(); } };
-    return { api, values, invoke, dom, components, get valueCalls() { return valueCalls; }, resetValueCalls() { valueCalls = 0; }, takeOps: () => values.result(wasm.nsh_browser_test_take_ops()), takePumps: () => { const asked = pumps; pumps = 0; return asked; }, hasPendingOps: () => wasm.nsh_browser_test_has_pending_ops() !== 0, edit: (id, text) => values.with([text], ([text]) => wasm.nsh_browser_test_edit(id, text)), typed: host => wasm.nsh_browser_test_typed(host), mouseEvents: () => values.result(wasm.nsh_browser_test_mouse_events()), newSignal: () => values.result(wasm.nsh_browser_test_new_signal()), runPosted: () => wasm.nsh_browser_test_run_posted(), fileDropEvents: () => values.result(wasm.nsh_browser_test_file_drop_events()), touchEvents: () => values.result(wasm.nsh_browser_test_touch_events()), keyEvent: () => values.result(wasm.nsh_browser_test_key_event()), videoLoadEvent: () => values.result(wasm.nsh_browser_test_video_load_event()), live: () => live, modules: () => createModules(invoke, values, () => live, () => {}, components.make), close,
+    return { api, values, invoke, dom, components, get valueCalls() { return valueCalls; }, resetValueCalls() { valueCalls = 0; }, takeOps: () => values.result(wasm.nsh_browser_test_take_ops()), takePumps: () => { const asked = pumps; pumps = 0; return asked; }, hasPendingOps: () => wasm.nsh_browser_test_has_pending_ops() !== 0, edit: (id, text) => values.with([text], ([text]) => wasm.nsh_browser_test_edit(id, text)), typed: host => wasm.nsh_browser_test_typed(host), mouseEvents: () => values.result(wasm.nsh_browser_test_mouse_events()), newSignal: () => values.result(wasm.nsh_browser_test_new_signal()), runPosted: () => wasm.nsh_browser_test_run_posted(), fileDropEvents: () => values.result(wasm.nsh_browser_test_file_drop_events()), touchEvents: () => values.result(wasm.nsh_browser_test_touch_events()), keyEvent: () => values.result(wasm.nsh_browser_test_key_event()), videoLoadEvent: () => values.result(wasm.nsh_browser_test_video_load_event()), memory: () => raw.memory.buffer.byteLength, live: () => live, modules: () => createModules(invoke, values, () => live, () => {}, components.make), close,
       restart() { close(); return start(); } };
   };
   return start();
@@ -2771,6 +2771,46 @@ test("call arguments keep their values, missing ones are undefined and text of a
     assert.equal(echo("\ud800"), "\ufffd");
     assert.throws(() => f.invoke(301, [1]), /expected text/);
     assert.throws(() => f.invoke(301, []), /expected text/);
+  } finally { f.close(); }
+});
+
+test("arrays Rust makes hold every item, and none of the handles they were made of stays", { skip: !path }, async () => {
+  const f = await fixture();
+  try {
+    const { countTo } = f.modules().exports.get("test/browser").CallbackBox;
+    const retained = f.values.retained;
+    // Around the sizes Rust hands the items over in.
+    for (const n of [0, 1, 2, 3, 4, 15, 16, 17, 32, 33, 100, 1000]) {
+      assert.deepEqual(countTo(n), Array.from({ length: n }, (_, i) => i));
+      assert.equal(f.values.retained, retained, `${n} items`);
+    }
+  } finally { f.close(); }
+});
+
+test("numbers that read as a missing one or a failure cross as they are", { skip: !path }, async () => {
+  const f = await fixture();
+  try {
+    const { echoNumber } = f.modules().exports.get("test/browser").CallbackBox;
+    for (const n of [0, -0, 1.5, NaN, Infinity, 4294967295]) assert.ok(Object.is(echoNumber(n), n), String(n));
+    for (const value of ["1", {}, null, true]) assert.throws(() => echoNumber(value), TypeError);
+  } finally { f.close(); }
+});
+
+test("a long text prop is in Rust's memory once, while it is read and after", { skip: !path }, async () => {
+  const f = await fixture();
+  try {
+    f.api.root(() => {
+      const grown = (count, text) => {
+        const before = f.memory();
+        for (let i = 0; i < count; i++) f.dom.rt.prop(f.dom.rt.element("input"), "value", text);
+        return (f.memory() - before) / (1 << 20);
+      };
+      const read = grown(1, "a".repeat(8 << 20));
+      assert.ok(read < 12, `8 MiB of text took ${read} MiB`);
+      // One letter outside ASCII makes the buffer three bytes a unit.
+      const kept = grown(8, "a".repeat(4 << 20) + "é");
+      assert.ok(kept < 64, `8 times 4 MiB of text took ${kept} MiB`);
+    });
   } finally { f.close(); }
 });
 

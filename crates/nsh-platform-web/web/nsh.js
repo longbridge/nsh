@@ -153,6 +153,14 @@ const ARIA_ROLES = {
  * and `aria-valuemax` on (ARIA 1.2, range widgets). */
 const RANGE_ROLES = new Set(["slider", "scrollbar", "spinbutton", "progressbar", "meter", "separator"]);
 
+/** The roles ARIA allows `aria-required` on (ARIA 1.2): a button or generic
+ * container does not take it. */
+const REQUIRED_ROLES = new Set([
+  "checkbox", "columnheader", "combobox", "gridcell", "listbox",
+  "radiogroup", "rowheader", "searchbox", "spinbutton", "switch",
+  "textbox", "tree", "treegrid",
+]);
+
 /** Reconcile accessibility props with the element's current attributes. */
 function setAriaAttribute(el, name, value) {
   const next = value == null || value === false ? null : String(value);
@@ -3610,6 +3618,10 @@ class Player {
         }
         return null;
       }
+      case "scroll_room": {
+        const el = this.views.get(query.id);
+        return el?.isConnected && el._kind === "scroll" ? this.scrollRoom(el, query.horizontal) : null;
+      }
       case "input_text": {
         const field = this.views.get(query.id)?._field;
         return field ? field.value : null;
@@ -6678,6 +6690,12 @@ class Player {
     set("aria-pressed", p.pressed ?? toggled);
     set("aria-current", p.current);
     set("aria-invalid", p.invalid && "true");
+    // Asked of the DOM only for a view that is required or has been: most
+    // never are, and this runs for each at every change.
+    if (!el._field && (p.required || el._required)) {
+      el._required = p.required;
+      set("aria-required", p.required && REQUIRED_ROLES.has(role) && "true");
+    }
     if (el._field) this.fieldAria(el, el._field);
     set("aria-level", p.level);
     const [min, max, now, text] = p.value ?? [];
@@ -6843,6 +6861,13 @@ class Player {
     setAriaAttribute(el, "aria-label", null);
     setAriaAttribute(el, "aria-description", null);
     set("aria-invalid", p.invalid && "true");
+    // As in `updateAria`; the wrapper may hold it from before the field.
+    if (p.required || el._required) {
+      el._required = p.required;
+      const takes = !p.role || p.role === "none" || REQUIRED_ROLES.has(ARIA_ROLES[p.role] ?? p.role);
+      set("aria-required", p.required && takes && "true");
+      setAriaAttribute(el, "aria-required", null);
+    }
     // A combo box's field is the combo box: the focus stays in it while
     // its list is open, and its active descendant is the highlighted row.
     const combobox = p.role === "combobox";
@@ -9848,6 +9873,20 @@ class Player {
     el.classList.toggle("nsh-fits", fits);
   }
 
+  /** How far scroll view `el` can still scroll along an axis (`testPage`):
+   * towards its left or top, and towards its right or bottom, in the
+   * viewport's CSS pixels. A mirrored list's offset counts from the left as
+   * well. The boxes of the view and its content keep the fractions that
+   * `scrollHeight` and `clientHeight` round away: at the end of a list whose
+   * length has a fraction, those can leave a whole pixel to scroll. */
+  scrollRoom(el, horizontal) {
+    if (el._behavior?.enabled === false || !(this.zooms(el) || !!el._horizontal === horizontal)) return [0, 0];
+    const view = el.getBoundingClientRect();
+    const content = el._spacer.getBoundingClientRect();
+    const [start, end] = horizontal ? ["left", "right"] : ["top", "bottom"];
+    return [Math.max(0, view[start] - content[start]), Math.max(0, content[end] - view[end])];
+  }
+
   snapMarkers(el) {
     const b = el._behavior;
     for (const m of el._markers ?? []) m.remove();
@@ -10697,7 +10736,8 @@ class Player {
     const [x0, x1] = [-fw, cw];
     const [y0, y1] = [-fh, ch];
     const box = `${x0} ${x1} ${y0} ${y1}`;
-    if (el._fadeBox !== box) {
+    const newBox = el._fadeBox !== box;
+    if (newBox) {
       el._fadeBox = box;
       s.boxSizing = "border-box";
       s.left = `${x0}px`;
@@ -10717,14 +10757,18 @@ class Player {
     const across = (el._content[1 - axis] * z + el._frame[3 - axis]) / z;
     const image = `linear-gradient(${h ? "to right" : "to bottom"}, rgba(0,0,0,${1 - s0}) ${pad}px, #000 ${pad + l0 / z}px, `
       + `#000 ${pad + len - l1 / z}px, rgba(0,0,0,${1 - s1}) ${pad + len}px)`;
-    if (el._fadeImage !== image) {
+    const newImage = el._fadeImage !== image;
+    if (newImage) {
       el._fadeImage = image;
       s[`${p}Image`] = image;
-      s[`${p}Size`] = h ? `${len + 2 * pad}px ${2 * across}px` : `${2 * across}px ${len + 2 * pad}px`;
       s[`${p}Repeat`] = "no-repeat";
       // Placed from the content's origin, over the whole box.
       s[`${p}Origin`] = "padding-box";
       s[`${p}Clip`] = "border-box";
+    }
+    // A change across the axis leaves the image the same, not the box.
+    if (newImage || newBox) {
+      s[`${p}Size`] = h ? `${len + 2 * pad}px ${2 * across}px` : `${2 * across}px ${len + 2 * pad}px`;
     }
     const position = h ? `${start - pad}px ${-across}px` : `${-across}px ${start - pad}px`;
     if (el._fadePosition !== position) {

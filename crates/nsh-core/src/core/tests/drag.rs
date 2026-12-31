@@ -429,6 +429,174 @@ fn a_held_drag_steps_the_scroll_view_near_whose_edge_it_is() {
     assert!(step(&mut c, 4.0).unwrap() < 700.0);
 }
 
+/// A list of 12 rows of 100 in 300, along the page and laid out in
+/// `direction`, or down it (`None`), with `inset` before its rows, at
+/// `offset`: how far a drag held at `at` along it steps it on `os`.
+fn list_step(
+    (os, idiom): (crate::platform::Os, crate::platform::Idiom),
+    direction: Option<&'static str>,
+    inset: f32,
+    offset: f32,
+    at: f32,
+) -> Option<f32> {
+    use StyleValue::{Number, Str};
+    let mut c = core();
+    c.set_environment(crate::element::Environment {
+        os,
+        idiom,
+        ..crate::element::Environment::default()
+    });
+    add(&mut c, 2, Tag::View, ROOT_ID, &[("height", Number(40.0))]);
+    let style = [
+        ("height", Number(300.0)),
+        ("width", Number(300.0)),
+        ("direction", Str(direction.unwrap_or("ltr"))),
+    ];
+    add(&mut c, 4, Tag::List, ROOT_ID, &style);
+    let along = |v: f32| match direction {
+        Some(_) => (v, 0.0),
+        None => (0.0, v),
+    };
+    let (left, top) = along(inset);
+    let inset = crate::EdgeInsets {
+        left: px(left),
+        top: px(top),
+        ..Default::default()
+    };
+    let set = |id, prop| Op::SetProp { id, prop };
+    apply(
+        &mut c,
+        vec![
+            set(2, Prop::DragValue(Some(DragValue::default()))),
+            set(4, Prop::Horizontal(direction.is_some())),
+            set(4, Prop::Count(12)),
+            set(4, Prop::EstimatedItemSize(px(100.0))),
+            set(4, Prop::Scroll(crate::ops::ScrollProp::ContentInset(inset))),
+        ],
+    );
+    c.commit();
+    let (x, y) = along(offset);
+    c.set_scroll_offset(4, point(px(x), px(y)), u32::MAX);
+    c.commit();
+    let (x, y) = match direction {
+        Some(_) => (at, 190.0),
+        None => (150.0, 40.0 + at),
+    };
+    for (phase, x, y) in [(TouchPhase::Start, 10.0, 10.0), (TouchPhase::Move, x, y)] {
+        let e = touch(phase, PointerType::Mouse, x, y, &[2, ROOT_ID]);
+        c.component_event(ROOT_ID, EventKind::Touch, &e);
+    }
+    let session = c.drag.session().unwrap();
+    c.drag_tick(session);
+    let batch = c.commit()?;
+    batch.items.iter().find_map(|item| match item {
+        MountItem::Command {
+            id: 4,
+            command: Command::ScrollTo { x, y, .. },
+        } => Some(if direction.is_some() { x.0 } else { y.0 } - offset),
+        _ => None,
+    })
+}
+
+/// A right-to-left list starts at its right: a drag held near its left edge
+/// scrolls it onward, one near its right edge back. A terminal draws it from
+/// the left.
+#[test]
+fn a_held_drag_steps_a_right_to_left_list_towards_the_edge_it_is_near() {
+    use crate::platform::{Idiom, Os};
+    let window = (Os::MacOs, Idiom::Desktop);
+    let terminal = (Os::MacOs, Idiom::Terminal);
+    for (on, direction, onward, back) in [
+        (window, None, 296.0, 4.0),
+        (window, Some("ltr"), 296.0, 4.0),
+        (window, Some("rtl"), 4.0, 296.0),
+        (terminal, Some("ltr"), 296.0, 4.0),
+        (terminal, Some("rtl"), 296.0, 4.0),
+    ] {
+        let step = |offset, at| list_step(on, direction, 0.0, offset, at);
+        let what = format!("{on:?} {direction:?}");
+        let (there, here) = (step(400.0, onward).unwrap(), step(400.0, back).unwrap());
+        assert!(there > 0.0 && here == -there, "{what}: {there} {here}");
+        assert_eq!(step(400.0, 150.0), None, "{what}");
+        // At its start only onward, at its end only back.
+        assert!(step(0.0, onward).unwrap() > 0.0, "{what}");
+        assert_eq!(step(0.0, back), None, "{what}");
+        assert_eq!(step(900.0, onward), None, "{what}");
+        assert!(step(900.0, back).unwrap() < 0.0, "{what}");
+    }
+}
+
+/// `contentInset` keeps room before the first row, which offsets before 0
+/// show: a drag held near that edge scrolls back over it and stays there. In a
+/// browser offsets start at 0.
+#[test]
+fn a_held_drag_steps_a_list_back_over_the_room_before_it() {
+    use crate::platform::{Idiom, Os};
+    for (direction, back) in [(None, 4.0), (Some("ltr"), 4.0), (Some("rtl"), 296.0)] {
+        let step = |offset| {
+            let on = (Os::MacOs, Idiom::Desktop);
+            list_step(on, direction, 40.0, offset, back)
+        };
+        let on = (Os::Android, Idiom::Phone);
+        assert_eq!(list_step(on, direction, 40.0, -35.0, back), Some(-5.0));
+        assert_eq!(step(-40.0), None, "{direction:?}");
+        assert_eq!(step(-35.0), Some(-5.0), "{direction:?}");
+        assert!(step(0.0).unwrap() < 0.0, "{direction:?}");
+        // Past the range at either end, as under a navigation bar on iOS: not
+        // back into it, away from the edge.
+        assert_eq!(step(-100.0), None, "{direction:?}");
+        let ahead = list_step(
+            (Os::Ios, Idiom::Phone),
+            direction,
+            40.0,
+            950.0,
+            300.0 - back,
+        );
+        assert_eq!(ahead, None, "{direction:?}");
+        let on = (Os::Web, Idiom::Desktop);
+        assert_eq!(list_step(on, direction, 40.0, 0.0, back), None);
+    }
+}
+
+/// A list in its parent's viewport has no offset of its own, so no room of a
+/// `contentInset` to go back over: the view around it scrolls.
+#[test]
+fn a_held_drag_steps_the_view_around_a_list_in_its_viewport() {
+    use StyleValue::Number;
+    let mut c = core();
+    add(&mut c, 2, Tag::View, ROOT_ID, &[("height", Number(40.0))]);
+    add(
+        &mut c,
+        4,
+        Tag::Scroll,
+        ROOT_ID,
+        &at(0.0, 40.0, 300.0, 300.0),
+    );
+    add(&mut c, 6, Tag::List, 4, &[]);
+    let set = |id, prop| Op::SetProp { id, prop };
+    let inset = crate::EdgeInsets {
+        top: px(40.0),
+        ..Default::default()
+    };
+    apply(
+        &mut c,
+        vec![
+            set(2, Prop::DragValue(Some(DragValue::default()))),
+            set(6, Prop::ListViewport(crate::ListViewport::Parent)),
+            set(6, Prop::Count(12)),
+            set(6, Prop::EstimatedItemSize(px(100.0))),
+            set(6, Prop::Scroll(crate::ops::ScrollProp::ContentInset(inset))),
+        ],
+    );
+    c.commit();
+    c.commit();
+    hold(&mut c, 2, (10.0, 44.0));
+    // At the start of both: nothing to go back to.
+    assert!(c.auto_scroll().is_none());
+    hold(&mut c, 2, (10.0, 336.0));
+    assert_eq!(c.auto_scroll().map(|(id, _)| id), Some(4));
+}
+
 #[test]
 fn auto_scroll_picks_inner_scroll_view_even_when_an_unrelated_scroll_overlaps() {
     use StyleValue::{Number, Str};
