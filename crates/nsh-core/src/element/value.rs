@@ -163,9 +163,61 @@ impl std::error::Error for PropError {}
 #[derive(Debug, Clone, Default)]
 pub struct TsTypes {
     types: std::collections::BTreeMap<&'static str, String>,
+    left_out: bool,
 }
 
 impl TsTypes {
+    /// For specs without their TypeScript: what an app runs with. (Its text
+    /// would take megabytes that only the declarations are made of:
+    /// [`super::Registry::described`].)
+    pub(crate) fn left_out() -> Self {
+        Self {
+            left_out: true,
+            ..Self::default()
+        }
+    }
+
+    /// Whether the specs being made have their TypeScript: never in builds
+    /// without declarations ([`super::DECLARATIONS`]).
+    #[doc(hidden)]
+    #[inline(always)]
+    pub fn wanted(&self) -> bool {
+        super::DECLARATIONS && !self.left_out
+    }
+
+    /// What `ts` gives, or nothing where it is not [`Self::wanted`].
+    #[doc(hidden)]
+    pub fn text(&mut self, ts: TsType) -> String {
+        if self.wanted() {
+            ts(self)
+        } else {
+            String::new()
+        }
+    }
+
+    /// Parameters `params` with their types, as [`Self::text`] gives them.
+    pub(crate) fn params(
+        &mut self,
+        params: &[(&'static str, TsType, bool)],
+    ) -> Vec<(&'static str, String, bool)> {
+        params
+            .iter()
+            .map(|&(name, ts, optional)| (name, self.text(ts), optional))
+            .collect()
+    }
+
+    /// The signatures `overloads` give a function, where they are
+    /// [`Self::wanted`].
+    pub(crate) fn overloads(&mut self, overloads: &[super::Overload]) -> Vec<super::OverloadSpec> {
+        if !self.wanted() {
+            return Vec::new();
+        }
+        overloads
+            .iter()
+            .map(|o| (self.params(o.params), o.returns.map(|ts| self.text(ts))))
+            .collect()
+    }
+
     /// Type `name`, declared by `declaration` (`interface ... {}` or
     /// `type ... = ...;`, with its doc comment) the first time.
     pub fn declare(

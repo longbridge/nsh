@@ -522,6 +522,8 @@ pub(crate) fn serve_on(
         .as_ref()
         .and_then(|built| built.asset_root.clone())
         .unwrap_or_else(|| nsh_bundler::app_dir::app_dir_of(entry));
+    // (The web's page takes the script.)
+    let nshs = crate::nshs::packages_apps() && !root;
     let trace = options.trace.clone();
     let on_event = move |event| match event {
         // The app's log lines, as `nsh run` shows them (a traced app's
@@ -544,7 +546,7 @@ pub(crate) fn serve_on(
         }
         _ => {}
     };
-    let bytecode = nsh_js::BYTECODE_VERSION;
+    let bytecode = crate::nshs::code_version();
     let server = match token {
         Some(token) => DevServer::start_with_host_token(addr, bytecode, Some(dir), token, on_event),
         None => DevServer::start(addr, bytecode, Some(dir), on_event),
@@ -570,8 +572,12 @@ pub(crate) fn serve_on(
             .map(|a| (a.path.clone(), a.source.clone())),
     );
     let capabilities = built.capabilities_json();
+    let bytecode = match nshs {
+        true => crate::nshs::package(entry, None).map_err(|e| format!("{e:#}"))?,
+        false => built.bytecode,
+    };
     server.publish(
-        built.bytecode,
+        bytecode,
         built.code,
         built.source_map,
         AppInfo {

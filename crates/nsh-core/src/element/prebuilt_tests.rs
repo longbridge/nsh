@@ -35,24 +35,24 @@ impl Drop for Dropped {
 #[module]
 impl Format {
     /// The most.
-    pub const MOST: f64 = 3.0;
+    pub(crate) const MOST: f64 = 3.0;
 
     /// "3 times".
-    fn times(count: u32) -> String {
+    pub(crate) fn times(count: u32) -> String {
         format!("{count} times")
     }
 
     /// Nothing.
-    fn nothing() {}
+    pub(crate) fn nothing() {}
 
     /// Backwards.
-    fn reverse(mut bytes: Vec<u8>) -> Vec<u8> {
+    pub(crate) fn reverse(mut bytes: Vec<u8>) -> Vec<u8> {
         bytes.reverse();
         bytes
     }
 
     /// The rows with one more each.
-    fn more(rows: Vec<Row>, by: Option<u32>) -> Vec<Row> {
+    pub(crate) fn more(rows: Vec<Row>, by: Option<u32>) -> Vec<Row> {
         rows.into_iter()
             .map(|row| Row {
                 count: row.count.map(|n| n + by.unwrap_or(1)),
@@ -62,64 +62,64 @@ impl Format {
     }
 
     /// A day later.
-    fn tomorrow(day: SystemTime) -> SystemTime {
+    pub(crate) fn tomorrow(day: SystemTime) -> SystemTime {
         day + Duration::from_secs(86_400)
     }
 
     /// As it came.
-    fn echo(value: JsonValue) -> JsonValue {
+    pub(crate) fn echo(value: JsonValue) -> JsonValue {
         value
     }
 
     /// Fails.
-    fn refuse(path: String) -> Result<String, JsError> {
+    pub(crate) fn refuse(path: String) -> Result<String, JsError> {
         Err(JsError::Range("too far".to_owned())
             .with_code("EFAR")
             .with("path", path))
     }
 
     /// Panics.
-    fn boom() -> String {
+    pub(crate) fn boom() -> String {
         panic!("boom")
     }
 
     /// Asks the app.
-    fn asks() -> bool {
+    pub(crate) fn asks() -> bool {
         crate::element::signal(1).get() == 1
     }
 
     /// What a module guards itself with: "no app" must not read as "no limit".
-    fn allowed() -> bool {
+    pub(crate) fn allowed() -> bool {
         !crate::element::access().is_some_and(|access| !access.allows_speech())
     }
 
     /// The same, asking the VM it is called from.
-    fn granted(sys: System) -> bool {
+    pub(crate) fn granted(sys: System) -> bool {
         sys.access.allows_speech()
     }
 
     /// Goes on after the call.
-    fn starts(cx: CallCx) {
+    pub(crate) fn starts(cx: CallCx) {
         cx.start(async {});
     }
 
     /// Waits for its owner to go.
-    fn cleans(cx: CallCx) {
+    pub(crate) fn cleans(cx: CallCx) {
         cx.on_cleanup(|| {});
     }
 
     /// A map of many keys.
-    fn swapped(map: BTreeMap<String, u32>) -> BTreeMap<String, u32> {
+    pub(crate) fn swapped(map: BTreeMap<String, u32>) -> BTreeMap<String, u32> {
         map.into_iter().map(|(k, n)| (k, n + 1)).collect()
     }
 
     /// Which engine calls.
-    fn engine() -> bool {
+    pub(crate) fn engine() -> bool {
         crate::element::engine_id().is_some()
     }
 
     /// After another thread answers.
-    async fn later(text: String) -> Result<String, String> {
+    pub(crate) async fn later(text: String) -> Result<String, String> {
         let (sender, receiver) = tokio::sync::oneshot::channel();
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(20));
@@ -133,13 +133,13 @@ impl Format {
     }
 
     /// Panics in the task.
-    async fn boom_later() -> u32 {
+    pub(crate) async fn boom_later() -> u32 {
         tokio::task::yield_now().await;
         panic!("boom later")
     }
 
     /// Never answers.
-    async fn never() {
+    pub(crate) async fn never() {
         let _held = Dropped;
         std::future::pending::<()>().await;
     }
@@ -406,22 +406,22 @@ struct Needs;
 #[module]
 impl Needs {
     /// Data.
-    fn data(row: Row, by: std::collections::BTreeMap<String, Vec<Row>>) -> Option<Row> {
+    pub(crate) fn data(row: Row, by: std::collections::BTreeMap<String, Vec<Row>>) -> Option<Row> {
         by.is_empty().then_some(row)
     }
 
     /// A context.
-    fn context(cx: &mut crate::element::ModuleCx) {
+    pub(crate) fn context(cx: &mut crate::element::ModuleCx) {
         cx.dismiss_keyboard();
     }
 
     /// A callback.
-    fn callback(done: crate::element::Callback<(u32,)>) {
+    pub(crate) fn callback(done: crate::element::Callback<String>) {
         drop(done);
     }
 
     /// A node.
-    fn node(at: crate::element::NodeRef) {
+    pub(crate) fn node(at: crate::element::NodeRef) {
         let _ = at;
     }
 }

@@ -1322,6 +1322,7 @@ fn module_of(library: &'static Library, module: &Node, index: &mut u32) -> Modul
 /// TypeScript types of the functions, so it runs where nsh-core has
 /// `declarations`.
 pub fn source_only(set: &Registry) -> Vec<String> {
+    let set = &set.described();
     let mut found: Vec<String> = Vec::new();
     for spec in set.specs() {
         found.push(format!("component `{}`", spec.export));

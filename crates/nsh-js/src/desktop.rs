@@ -102,6 +102,9 @@ pub(crate) struct Menus {
     retired: RefCell<Vec<(u32, JsValue)>>,
     /// The last context menu's functions.
     popup: RefCell<Vec<(u32, JsValue)>>,
+    /// The window whose color scheme its functions read: the one the code
+    /// that showed it read ([`crate::window::scheme_window`]).
+    popup_window: Cell<Option<NodeId>>,
     /// iOS header bar button functions, by screen node id and side, and a
     /// selection menu's, by its view's id.
     header: RefCell<std::collections::HashMap<(u32, Handlers), Vec<HeaderBinding>>>,
@@ -135,6 +138,7 @@ impl Default for Menus {
             app: RefCell::default(),
             retired: RefCell::default(),
             popup: RefCell::default(),
+            popup_window: Cell::new(None),
             header: RefCell::default(),
             dock: RefCell::default(),
             dock_retired: RefCell::default(),
@@ -672,6 +676,9 @@ unsafe fn popup_menu(
         }
     };
     keep(cx, &menus(cx).popup, functions);
+    // Its items read the color scheme the code that shows it reads: its
+    // component's window's, or in a handler its view's window's.
+    menus(cx).popup_window.set(crate::window::scheme_window(cx));
     let items = MenuItem::with_inline_expanded(&items).into();
     // One context menu at a time: one shown before is closed by now.
     resolve_closed(cx);
@@ -750,39 +757,39 @@ unsafe extern "C" fn on_menu(
         return UNDEFINED;
     }
     let m = menus(cx);
+    // Each with the node whose window's color scheme it reads: a context
+    // menu's its view's, a menu shown by code that code's window; `None`
+    // for the app's menus (the focused window's).
     let f = [
-        &m.app,
-        &m.retired,
-        &m.popup,
-        &m.dock,
-        &m.dock_retired,
-        &m.tray,
-        &m.tray_retired,
+        (&m.app, None),
+        (&m.retired, None),
+        (&m.popup, m.popup_window.get()),
+        (&m.dock, None),
+        (&m.dock_retired, None),
+        (&m.tray, None),
+        (&m.tray_retired, None),
     ]
     .into_iter()
-    .find_map(|slot| {
+    .find_map(|(slot, window)| {
         slot.borrow()
             .iter()
             .find(|(i, _)| *i == id)
             // SAFETY: a dup for the call.
-            .map(|&(_, f)| unsafe { qjs::JS_DupValue(cx, f) })
+            .map(|&(_, f)| (unsafe { qjs::JS_DupValue(cx, f) }, window))
     })
     .or_else(|| {
-        m.header
-            .borrow()
-            .values()
-            .flatten()
-            .filter(|b| b.live())
-            .find_map(|binding| {
+        m.header.borrow().iter().find_map(|(&(node, _), bindings)| {
+            bindings.iter().filter(|b| b.live()).find_map(|binding| {
                 binding
                     .functions
                     .iter()
                     .find(|(i, _)| *i == id)
                     .map(|&(_, f)| {
                         // SAFETY: a dup for the call.
-                        unsafe { qjs::JS_DupValue(cx, f) }
+                        (unsafe { qjs::JS_DupValue(cx, f) }, Some(node))
                     })
             })
+        })
     })
     .or_else(|| {
         m.globals
@@ -790,9 +797,11 @@ unsafe extern "C" fn on_menu(
             .iter()
             .find(|g| g.id == id)
             // SAFETY: a dup for the call.
-            .map(|g| unsafe { qjs::JS_DupValue(cx, g.on_press) })
+            .map(|g| (unsafe { qjs::JS_DupValue(cx, g.on_press) }, None))
     });
-    let Some(f) = f else { return UNDEFINED };
+    let Some((f, window)) = f else {
+        return UNDEFINED;
+    };
     // The tray's click gets `{ bounds }`: the icon's frame, `null` where
     // the platform does not report one.
     let clicked = id == m.tray_click.get() || id == m.tray_retired_click.get();
@@ -804,7 +813,8 @@ unsafe extern "C" fn on_menu(
     // SAFETY: a call of an owned function, freed after it, with its owned
     // argument.
     unsafe {
-        let r = qjs::JS_Call(cx, f, UNDEFINED, argc, argv);
+        let r =
+            crate::keymap::in_window_of(cx, window, || qjs::JS_Call(cx, f, UNDEFINED, argc, argv));
         qjs::JS_FreeValue(cx, f);
         if let Some(event) = event {
             qjs::JS_FreeValue(cx, event);
@@ -1820,7 +1830,9 @@ export type MenuItem =
       disabled?: boolean;
       /** A check mark: set (true or false) for a checkable item. */
       checked?: boolean;
-      /** Called when it is chosen (by a click or its shortcut). */
+      /** Called when it is chosen (by a click or its shortcut). An item
+       * with a `role` runs the role first; on macOS it runs only the
+       * role. */
       onSelect?: () => void;
       /** The image beside its label, as `<Image>`'s `src` takes it (an
        * imported file, or a URL such as a `data:` one), so that an app's menus
@@ -1883,8 +1895,9 @@ export interface MenuModule {
    * `"copy"`, `"paste"` and the other edit roles act on the focused view,
    * window roles on the focused window, `"quit"` asks as the Quit item does.
    * For menus the app draws itself, such as `MenuBar` from `nsh/base`.
-   * Standalone apps on macOS, Windows and Linux; elsewhere it does
-   * nothing. A `TypeError` for an unknown role. */
+   * Standalone apps on macOS, Windows and Linux; in a terminal only
+   * `"quit"` and `"close"`, which end the app. Elsewhere it does nothing.
+   * A `TypeError` for an unknown role. */
   perform(role: MenuRole): void;
   /** When the window's menu bar shows on Windows and Linux where the app's
    * window draws the application menu as a bar (the GPUI backend):

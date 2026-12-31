@@ -681,11 +681,12 @@ fn examine(
         baseline: None,
         findings,
     };
+    let newer =
+        |v: &Version| anyhow::anyhow!("--baseline {v} is newer than {} {version}", package.name);
     let base = match wanted {
         Wanted::Path(path) => package_version(path).map(|v| Some((v, path.join(DIR)))),
-        Wanted::Version(v) if *v > version => {
-            bail!("--baseline {v} is newer than {} {version}", package.name)
-        }
+        // Reject an explicit version before looking it up in the registry.
+        Wanted::Version(v) if *v > version => return Err(newer(v)),
         _ => origin(dir, package).and_then(|(origin, sub)| {
             let wanted = match wanted {
                 Wanted::Version(v) => Some(v),
@@ -696,6 +697,8 @@ fn examine(
         }),
     };
     let (base, at) = match base {
+        // A directory's version is known only after reading its manifest.
+        Ok(Some((v, _))) if v > version => return Err(newer(&v)),
         Ok(Some(found)) => found,
         Ok(None) => {
             report.findings.push(Finding::note(
@@ -1805,16 +1808,29 @@ mod tests {
         .unwrap();
         assert_eq!(report.findings, []);
         assert_eq!(report.baseline, Version::parse("0.3.0").ok());
-        let error = examine(
-            &dir,
-            &package_at("0.3.1"),
-            &gauge(),
-            &Wanted::Version(Version::parse("0.4.0").unwrap()),
-            &mut registry(None),
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(error.contains("newer than my-gauge 0.3.1"), "{error}");
+        // A local checkout must obey the same upper bound, even across
+        // version lines where differences would otherwise become notes.
+        for newer in ["0.3.2", "0.4.0"] {
+            let path = nshm(&root.join("newer"), newer, "", &gauge());
+            for wanted in [
+                Wanted::Version(Version::parse(newer).unwrap()),
+                Wanted::Path(path),
+            ] {
+                let error = examine(
+                    &dir,
+                    &package_at("0.3.1"),
+                    &gauge(),
+                    &wanted,
+                    &mut registry(Some(|| unreachable!("a newer baseline is not fetched"))),
+                )
+                .unwrap_err()
+                .to_string();
+                assert_eq!(
+                    error,
+                    format!("--baseline {newer} is newer than my-gauge 0.3.1")
+                );
+            }
+        }
 
         fs::remove_dir_all(&root).unwrap();
     }
