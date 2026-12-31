@@ -25,6 +25,11 @@ fn test_run(filter: Option<&str>) -> TestRun {
     }
 }
 
+/// Whether test files and apps run on nshs (`nsh_testing::compiler`).
+fn nshs() -> bool {
+    cfg!(feature = "nshs") && std::env::var_os("NSH_TEST_VM").is_some_and(|vm| vm == "nshs")
+}
+
 #[test]
 fn a_test_file_runs_its_tests_in_order_with_what_they_set_up() {
     let mut reported = Vec::new();
@@ -52,7 +57,9 @@ fn a_test_file_runs_its_tests_in_order_with_what_they_set_up() {
     // Where it failed, in the test file.
     let stack = failure.stack.as_deref().unwrap();
     assert!(
-        stack.contains("(tests/testing/todo/App.test.tsx:30:23)"),
+        // (nshs: where the call begins, not its method's name.)
+        stack.contains("(tests/testing/todo/App.test.tsx:30:23)")
+            || stack.contains("(tests/testing/todo/App.test.tsx:30:3)"),
         "{stack}"
     );
     assert_eq!(
@@ -217,6 +224,11 @@ fn selectors_find_one_view_and_steps_act_on_it() {
     let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
     assert!(failed.is_empty(), "{failed:#?}");
     assert_eq!(results.len(), 11);
+    if !nshs() {
+        let results = run_file(&run, &dir.join("Thrown.test.tsx"), &mut |_| {}).unwrap();
+        assert_eq!(results.len(), 2);
+        assert!(results.iter().all(|r| r.failure.is_none()), "{results:#?}");
+    }
 }
 
 #[test]
@@ -1010,6 +1022,9 @@ fn the_page_s_host_answers_the_apps_tests_open() {
     };
     assert_eq!(run(Some("host.js"), "Host.test.tsx"), 13);
     assert_eq!(run(None, "NoHost.test.tsx"), 5);
+    if !nshs() {
+        assert_eq!(run(None, "Thrown.test.tsx"), 1);
+    }
     assert_eq!(run(Some("none.js"), "Broken.test.tsx"), 1);
 }
 

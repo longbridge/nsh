@@ -78,11 +78,13 @@ each run of pages left out:
 
 | `page` of 20, `visiblePages={7}` | Shown |
 |---|---|
-| 1 | `1 2 3 4 5 … 20` |
+| 1 | `1 2 3 4 5 6 7 … 20` |
 | 6 | `1 … 4 5 6 7 8 … 20` |
-| 20 | `1 … 16 17 18 19 20` |
+| 20 | `1 … 14 15 16 17 18 19 20` |
 
-Ten thousand pages show the same seven items. An odd `visiblePages` centers the current page.
+An odd `visiblePages` centers the current page. Near the first or the last page only one ellipsis shows, and one more
+page takes the place of the other: the row there has up to `visiblePages` + 1 pages and is as long as in the middle.
+Give each item the same width and Previous and Next stay in place from page to page.
 
 ## Items
 
@@ -139,7 +141,7 @@ The children sit after the pages and before Next in either form: a page count, a
 |---|---|---|---|---|
 | `page` | `.page(..)` | `number` | required | The current page, from 1; the app sets it in `onChange`. |
 | `totalPages` | `.total_pages(..)` | `number` | required | How many pages there are, at least 1. |
-| `visiblePages` | `.visible_pages(..)` | `number` | `5` | The most pages shown at once, the first and the last included; at least 5. |
+| `visiblePages` | `.visible_pages(..)` | `number` | `5` | How many pages show at once, the first and the last included; at least 5. Near either end up to one more shows. |
 | `compact` | `.compact(..)` | `boolean` | `false` | Previous, the children and Next only. |
 | `disabled` | `.disabled(..)` | `boolean` | `false` | No item takes a press or the keyboard focus; `disabled:` styles apply, and screen readers say they are dimmed. |
 | `accessibilityLabel` | `.accessibility_label(..)` | `string` | none | What screen readers call the navigation: what it pages through. |

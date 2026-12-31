@@ -170,6 +170,8 @@ pub(crate) struct NshPlugin {
     pub(crate) theme_gen: u64,
     /// Optional per-module dependency tracker for incremental Rolldown builds.
     pub(crate) incremental_deps: Option<Arc<Mutex<IncrementalDeps>>>,
+    /// The sources a checker gave in place of files.
+    pub(crate) checked: crate::checked::Shared,
 }
 
 /// The `"tailwind"`, `"theme"`, `"appearance"` and `"statusBar"` of the
@@ -685,6 +687,35 @@ impl NshPlugin {
         })
     }
 
+    /// What a checker gave for module `id`, if anything.
+    fn load_checked(&self, id: &str) -> anyhow::Result<Option<HookLoadOutput>> {
+        let checked = self.checked.lock().expect("checked lock");
+        if let Some(code) = id.strip_prefix('\0').and_then(|s| checked.modules.get(s)) {
+            return Ok(Some(HookLoadOutput {
+                code: code.as_str().into(),
+                module_type: Some(ModuleType::Js),
+                ..Default::default()
+            }));
+        }
+        if checked.sources.is_empty() {
+            return Ok(None);
+        }
+        let path = Path::new(id);
+        let file = dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let Some(source) = checked.sources.get(&file).cloned() else {
+            return Ok(None);
+        };
+        let map = serde_json::from_str(&source.map)
+            .map_err(anyhow::Error::from)
+            .and_then(|map| Ok(rolldown_sourcemap::SourceMap::from_json(map)?))
+            .map_err(|e| self.fail(path, &e.to_string()))?;
+        Ok(Some(HookLoadOutput {
+            code: source.code.as_str().into(),
+            map: Some(map),
+            ..Default::default()
+        }))
+    }
+
     fn fail(&self, path: &Path, detail: &str) -> anyhow::Error {
         let message = format!("{}\n{detail}", self.rel(path));
         self.error
@@ -745,6 +776,15 @@ impl Plugin for NshPlugin {
         }
         if spec == APP_MODULE && !self.tailwind.app.is_empty() {
             return Ok(Some(HookResolveIdOutput::from_id(APP_ID)));
+        }
+        if self
+            .checked
+            .lock()
+            .expect("checked lock")
+            .modules
+            .contains_key(spec)
+        {
+            return Ok(Some(HookResolveIdOutput::from_id(format!("\0{spec}"))));
         }
         if spec.starts_with(coverage::PREFIX)
             && self
@@ -860,6 +900,9 @@ impl Plugin for NshPlugin {
     }
 
     async fn load(&self, _cx: SharedLoadPluginContext, args: &HookLoadArgs<'_>) -> HookLoadReturn {
+        if let Some(output) = self.load_checked(args.id)? {
+            return Ok(Some(output));
+        }
         if let Some(coverage) = &self.coverage
             && let Some(spec) = args.id.strip_prefix('\0')
             && let Some(code) = coverage.sources.lock().unwrap().get(spec).cloned()

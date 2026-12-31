@@ -1055,6 +1055,10 @@ pub(crate) struct Mounter {
     asset_base: Option<AssetBase>,
     /// Report touches to JS: on the root and on each modal's root.
     touch_trackers: Vec<(NodeId, Retained<crate::touch::TouchTracker>)>,
+    /// The menus of links: one for the root view and one for each modal,
+    /// once a link had one (`links_have_menus`).
+    link_menus: Vec<(NodeId, Retained<crate::system_context_menu::LinkMenus>)>,
+    links_have_menus: bool,
     /// Views listening to touches (the trackers run while there are any).
     touch_listeners: usize,
     /// The native gestures a JS responder keeps from taking its touches:
@@ -1261,6 +1265,8 @@ impl Mounter {
             sticky: Default::default(),
             dirty_sticky: Default::default(),
             touch_trackers: Vec::new(),
+            link_menus: Vec::new(),
+            links_have_menus: false,
             touch_listeners: 0,
             blocked_gestures: Vec::new(),
             content_sizes: Default::default(),
@@ -1977,6 +1983,9 @@ impl Mounter {
                     if self.touch_listeners > 0 {
                         self.add_touch_tracker(id);
                     }
+                    if self.links_have_menus {
+                        self.add_link_menus(id);
+                    }
                 }
                 if self.layout_animation.is_some() {
                     self.created.push(id);
@@ -2148,6 +2157,7 @@ impl Mounter {
                         self.touch_listener_changed(false);
                     }
                     self.touch_trackers.retain(|(root, _)| *root != id);
+                    self.link_menus.retain(|(root, _)| *root != id);
                     for key in [&s.image_key, &s.placeholder_key].into_iter().flatten() {
                         self.images.cancel(id, key);
                     }
@@ -2414,6 +2424,11 @@ impl Mounter {
                 }) = self.views.get(id as usize).map(Box::as_ref)
                 {
                     let links = !text.links.is_empty() || view.has_links();
+                    let menus = !self.links_have_menus
+                        && text
+                            .links
+                            .iter()
+                            .any(|link| link.events.contains(EventKind::Menu));
                     let events = *events;
                     if let Some(old) = view.text() {
                         // Its color moves to the new one over the
@@ -2425,6 +2440,9 @@ impl Mounter {
                     // Pressable spans need the block's press recognizer.
                     if links {
                         self.set_events(id, events);
+                    }
+                    if menus {
+                        self.give_links_menus();
                     }
                 }
             }
@@ -3993,6 +4011,26 @@ impl Mounter {
         self.touch_trackers.push((root, tracker));
     }
 
+    /// A link has a menu: from now on the root view and every modal open
+    /// those of the links in them.
+    fn give_links_menus(&mut self) {
+        self.links_have_menus = true;
+        self.add_link_menus(nsh_core::ROOT_ID);
+        let modals: Vec<NodeId> = self.modal_attached.iter().map(|&(id, _)| id).collect();
+        for modal in modals {
+            self.add_link_menus(modal);
+        }
+    }
+
+    fn add_link_menus(&mut self, root: NodeId) {
+        let Some(view) = self.slot(root).map(|s| s.native.view().retain()) else {
+            return;
+        };
+        let control = self.control.clone();
+        let menus = crate::system_context_menu::LinkMenus::attach(&view, control, self.mtm);
+        self.link_menus.push((root, menus));
+    }
+
     /// The node under a touch at `point` of `view` (the view UIKit hit,
     /// which skips views without interaction such as text) and the nodes
     /// around it listening to touches, innermost first.
@@ -4014,6 +4052,14 @@ impl Mounter {
                 Some(s) => {
                     if target.is_none() {
                         target = Some((id, v.retain()));
+                        if let Native::Text(tv) = &s.native {
+                            let local = v.convertPoint_fromView(point, Some(view));
+                            if let Some(link) = tv.link_at(local)
+                                && link.events.contains(EventKind::Touch)
+                            {
+                                path.push(link.node);
+                            }
+                        }
                     }
                     if s.events.contains(EventKind::Touch) {
                         path.push(id);
@@ -5321,6 +5367,9 @@ impl Mounter {
             .is_some_and(|s| s.events.contains(EventKind::Touch));
         if listened != listens {
             self.touch_listener_changed(listens);
+        }
+        if events.contains(EventKind::Menu) && !self.links_have_menus {
+            self.give_links_menus();
         }
     }
 

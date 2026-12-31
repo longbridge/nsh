@@ -294,13 +294,21 @@ pub(crate) fn whole_menu(
     choose: &Choose,
     mtm: MainThreadMarker,
 ) -> Retained<UIMenu> {
-    let children = level(ROOT, entries, false, false, choose, mtm);
+    menu_of(title, &level(ROOT, entries, false, false, choose, mtm), mtm)
+}
+
+/// A whole menu of `children`.
+pub(crate) fn menu_of(
+    title: &str,
+    children: &NSArray<UIMenuElement>,
+    mtm: MainThreadMarker,
+) -> Retained<UIMenu> {
     UIMenu::menuWithTitle_image_identifier_options_children(
         &NSString::from_str(title),
         None,
         Some(&NSString::from_str(ROOT)),
         UIMenuOptions::empty(),
-        &children,
+        children,
         mtm,
     )
 }

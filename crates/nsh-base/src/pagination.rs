@@ -5,7 +5,9 @@
 //! - **The pages shown** (`visiblePages`, at least 5): every page while
 //!   they fit, else the first and the last, the current one with as many
 //!   pages on each side as fit, and an ellipsis for each run of pages left
-//!   out ([`pagination_items`], `gpui-base`'s `calculate_items`).
+//!   out ([`pagination_items`], `gpui-base`'s `calculate_items`). Near the
+//!   first or the last page one more page takes the place of the second
+//!   ellipsis, so with items of one size Previous and Next stay put.
 //! - **Items**: Previous, the pages and ellipses, then the app's children
 //!   and Next, each an item the app draws (`renderItem`,
 //!   [`PaginationItemState`]) or styles (`itemClass`: `selected:` on the
@@ -51,14 +53,15 @@ pub enum PaginationItem {
     Ellipsis(Range<u32>),
 }
 
-/// The items a pagination shows on `page` of `total_pages`, showing at
-/// most `visible_pages` pages (at least 5) besides its ellipses
-/// (`gpui-base`'s `calculate_items`): none for a single page, every page
+/// The items a pagination shows on `page` of `total_pages`, with room for
+/// `visible_pages` pages (at least 5) and two ellipses (after `gpui-base`'s
+/// `calculate_items`): none for a single page, every page
 /// while they fit, else the first and the last pages around the current
 /// one and its neighbours, `(visible_pages - 3) / 2` on each side, with an
 /// ellipsis for each run of pages left out. Near the first or the last page
-/// the neighbours the other side would show move to this side, so as many
-/// pages show there as in the middle.
+/// the neighbours the other side would show move to this side, and one more
+/// page takes the place of the ellipsis missing there: the row is as long as
+/// in the middle, with up to `visible_pages` + 1 pages.
 pub fn pagination_items(page: u32, total_pages: u32, visible_pages: u32) -> Vec<PaginationItem> {
     let total = total_pages.max(1);
     let current = page.clamp(1, total);
@@ -86,6 +89,13 @@ pub fn pagination_items(page: u32, total_pages: u32, visible_pages: u32) -> Vec<
         2 + run
     } else {
         current + side
+    };
+    // With one run left out the place of the second ellipsis shows one more
+    // page, so the row is as long at either end as in the middle.
+    let (start, end) = match (start > 2, end < total - 1) {
+        (false, true) if end + 2 < total => (start, end + 1),
+        (true, false) if start > 3 => (start - 1, end),
+        _ => (start, end),
     };
     let mut items = vec![PaginationItem::Page(1)];
     if start > 2 {
@@ -152,9 +162,10 @@ pub struct PaginationProps {
     pub page: Prop<u32>,
     /// How many pages there are, at least 1 (`gpui-base`'s `total_pages`).
     pub total_pages: Prop<u32>,
-    /// The most pages shown at once, the first and the last included, at
-    /// least 5 (the default; `gpui-base`'s `visible_pages`): odd numbers
-    /// center the current page.
+    /// How many pages show at once around the current one, the first and
+    /// the last included, at least 5 (the default; `gpui-base`'s
+    /// `visible_pages`): odd numbers center the current page. Near the first
+    /// or the last page one more shows, in the place of the second ellipsis.
     #[prop(default = 5)]
     pub visible_pages: Prop<u32>,
     /// Only Previous, the children and Next (`gpui-component`'s
