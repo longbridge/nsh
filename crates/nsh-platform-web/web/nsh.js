@@ -10522,6 +10522,9 @@ class Player {
       if (!this.barHit(el, e)) continue;
       const h = !!el._horizontal;
       e.preventDefault();
+      // The press also began a drag that selects in the text under the bar
+      // (`textDragPointer`, in the capture phase).
+      this.clearTextDrag();
       el._barHeld = true;
       // Snapping would move the content under the thumb: back once it ends.
       el.style.scrollSnapType = "none";
