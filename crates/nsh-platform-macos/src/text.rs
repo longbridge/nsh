@@ -21,13 +21,13 @@ use nsh_platform_apple::{
     core_text::{
         CutLine, DeviceScale, LINE_HEIGHT_SLACK, LineExtent, TruncationGrowthCache, background_key,
         clamped_last_line, decoration_key, ellipsis_key, ellipsis_reaching_past, ellipsis_token,
-        ends_paragraph, fallback_system_font, fallback_ui_font, fixed_line_tops, flush_factor,
-        is_near_natural_line_height, left_to_right_extent, line_ends_at_break, line_ends_paragraph,
-        line_metrics, line_underlines, measure_last_line_deficit, placed_line_ascent, reaches_past,
-        run_visual_span, segment_content_end, slant_fallbacks, space_after, space_before_run,
-        starts_rtl, strikethrough_key, stroke_decoration, stroke_underline, strut_baseline,
-        styled_face, trailing_whitespace, trimmed_line_width, truncated_line_growth,
-        truncated_rest, underline_key, whole_run_span,
+        ends_paragraph, fallback_system_font, fallback_ui_font, first_position, fixed_line_tops,
+        flush_factor, is_near_natural_line_height, left_to_right_extent, line_ends_at_break,
+        line_ends_paragraph, line_metrics, line_underlines, measure_last_line_deficit,
+        placed_line_ascent, reaches_past, run_visual_span, segment_content_end, slant_fallbacks,
+        space_after, space_before_run, starts_rtl, strikethrough_key, stroke_decoration,
+        stroke_underline, strut_baseline, styled_face, trailing_whitespace, trimmed_line_width,
+        truncated_line_growth, truncated_rest, underline_key, whole_run_span,
     },
     generations::Generations,
 };
@@ -3666,10 +3666,13 @@ fn draw_backgrounds(
     let c = Some(cx);
     let bottom = (content.origin.y.0 + content.size.height.0) as CGFloat;
     let mut pieces = Vec::new();
+    // The color the context fills with, once a box has set it. It holds from
+    // line to line: nothing else in here sets one, or restores the context.
+    let mut filled = None;
     for line in &layout.lines {
         pieces.clear();
         // SAFETY: the line's own run array (of CTRuns), valid out pointers
-        // and a one-glyph range inside each non-empty run.
+        // and, past the check, runs that have a glyph.
         let (width, trailing) = unsafe {
             let runs = line.line.glyph_runs();
             // The last run with a glyph, and where it ends.
@@ -3679,14 +3682,7 @@ fn draw_backgrounds(
                 if run.glyph_count() == 0 {
                     continue;
                 }
-                let mut first = CGPoint::new(0.0, 0.0);
-                run.positions(
-                    CFRange {
-                        location: 0,
-                        length: 1,
-                    },
-                    NonNull::from(&mut first),
-                );
+                let first = first_position(run);
                 let (mut ascent, mut descent) = (0.0, 0.0);
                 let width =
                     run.typographic_bounds(WHOLE, &mut ascent, &mut descent, std::ptr::null_mut());
@@ -3743,14 +3739,15 @@ fn draw_backgrounds(
                 ),
                 CGSize::new(b.width.0 as CGFloat, (b.ascent + b.descent).0 as CGFloat),
             );
-            CGContext::set_fill_color_with_color(c, Some(&cg_color(b.background.color)));
+            if filled.replace(b.background.color) != Some(b.background.color) {
+                CGContext::set_fill_color_with_color(c, Some(&cg_color(b.background.color)));
+            }
             // A path costs more to make than a rectangle to fill.
             if b.radius() <= Points::ZERO {
                 CGContext::fill_rect(c, rect);
                 return;
             }
-            let path = crate::decor::rounded(rect, nsh_core::CornerRadii::all(b.radius()));
-            CGContext::add_path(c, Some(&path));
+            crate::decor::add_rounded_to(cx, rect, nsh_core::CornerRadii::all(b.radius()));
             CGContext::fill_path(c);
         });
     }
@@ -6942,6 +6939,42 @@ mod tests {
                 [corner; 4],
                 "a radius of {radius}"
             );
+        }
+    }
+
+    /// Each background has its own color, also after one of another color, and
+    /// on a line that begins with the color the line before ended with.
+    #[test]
+    fn a_background_has_its_own_color_whatever_was_filled_before() {
+        const LINES: [[u8; 4]; 2] = [[255, 255, 128, 255], [255, 64, 64, 128]];
+        for radius in [0.0, 6.0] {
+            let mut text = AttributedText::default();
+            let mut node = 0;
+            for (i, line) in LINES.iter().enumerate() {
+                for (k, &alpha) in line.iter().enumerate() {
+                    node += 1;
+                    let style = ResolvedTextStyle {
+                        font_size: Points(32.0),
+                        color: nsh_core::Color(0),
+                        background: Some(nsh_core::TextBackground {
+                            color: nsh_core::Color(0x3366_9900 | u32::from(alpha)),
+                            radius: Points(radius),
+                            node,
+                            top: Points(0.0),
+                            bottom: Points(0.0),
+                        }),
+                        ..Default::default()
+                    };
+                    text.push(if i == 0 && k == 3 { "nn\n" } else { "nn" }, style);
+                }
+            }
+            let (rows, _) = painted(&text);
+            let found = [0, 1].map(|line| {
+                // In the room above the letters.
+                let row = &rows[rows.len() / 2 * line + 8];
+                [0, 1, 2, 3].map(|word| row[row.len() * (2 * word + 1) / 8])
+            });
+            assert_eq!(found, LINES, "a radius of {radius}");
         }
     }
 

@@ -506,6 +506,42 @@ fn run_place(run: &CTRun) -> (CGFloat, CGFloat) {
     }
 }
 
+/// Where the first glyph of `run` stands.
+///
+/// # Safety
+///
+/// The run must have a glyph.
+pub unsafe fn first_position(run: &CTRun) -> CGPoint {
+    // SAFETY: a valid run, its own positions, and a glyph by this function's
+    // contract.
+    unsafe { first_of(run, run.positions_ptr()) }
+}
+
+/// [`first_position`] with CoreText's own array of the run's positions, which
+/// costs less to read than a copy. CoreText may have none to give (null).
+///
+/// # Safety
+///
+/// The run must have a glyph, and `positions` be null or what
+/// `CTRunGetPositionsPtr` returned for it.
+unsafe fn first_of(run: &CTRun, positions: *const CGPoint) -> CGPoint {
+    // SAFETY: not null, it is an array with a position for each glyph, of
+    // which there is one at least. It belongs to the run, which `run` keeps
+    // alive and nothing changes, and the position is copied out of it here.
+    if let Some(&first) = unsafe { positions.as_ref() } {
+        return first;
+    }
+    let mut first = CGPoint::ZERO;
+    let one = CFRange {
+        location: 0,
+        length: 1,
+    };
+    // SAFETY: a valid run with a glyph, whose position goes to a buffer of
+    // one.
+    unsafe { run.positions(one, NonNull::from(&mut first)) };
+    first
+}
+
 /// CoreText's range for the last glyph of `run`, which has one.
 fn last_of(run: &CTRun) -> CFRange {
     CFRange {
@@ -5840,6 +5876,39 @@ mod cjk_latin_kern_tests {
             }
             assert_eq!(space > 1.0, spaced, "{text:?}: {space}");
         }
+    }
+
+    /// The first position is that of the first glyph, also where CoreText has
+    /// no array of the run's positions to give.
+    #[test]
+    fn the_first_position_is_that_of_the_first_glyph() {
+        let mut arrays = 0;
+        for text in [
+            "你可以复测120hz的 AVATAR效果",
+            "中文，“排版” hz（a）",
+            "افتح App وشاهد 设定",
+        ] {
+            let whole = 0..text.encode_utf16().count();
+            let string = in_system_font(text, "zh-Hans", std::slice::from_ref(&whole), None);
+            // SAFETY: a valid attributed string.
+            let line = unsafe { CTLine::with_attributed_string(&string) };
+            let (all, places) = runs(&line);
+            assert!(places.len() > 1, "{text:?}");
+            for i in 0..places.len() {
+                // SAFETY: a run of the line, a buffer of one position per
+                // glyph, and null or the run's own array.
+                let (positions, copied, own) = unsafe {
+                    let run = &*all.value_at_index(i as CFIndex).cast::<CTRun>();
+                    let mut positions = vec![CGPoint::ZERO; run.glyph_count() as usize];
+                    run.positions(WHOLE_RUN, NonNull::from(&mut positions[0]));
+                    arrays += usize::from(!run.positions_ptr().is_null());
+                    let copied = first_of(run, std::ptr::null());
+                    (positions, copied, first_position(run))
+                };
+                assert_eq!((copied, own), (positions[0], positions[0]), "{text:?}, {i}");
+            }
+        }
+        assert!(arrays > 0, "no run had an array of its own");
     }
 
     /// Measuring only the runs a stretch starts and ends in gives what all of
