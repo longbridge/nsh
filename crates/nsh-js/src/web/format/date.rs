@@ -8,7 +8,7 @@
 
 use super::{
     Part,
-    locale::{Calendar, Dates, Field, Locale, Numbers, english_names},
+    locale::{Calendar, Dates, Field, Locale, Months, Names, Numbers, english_names},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -236,13 +236,10 @@ pub(crate) fn format(
 ) -> Vec<Part> {
     let (dates, numbers) = (&locale.dates, &locale.numbers);
     let c = civil(ms + f64::from(offset) * 60_000.0);
-    let mut parts = Vec::new();
     let calendar = Calendar::resolve(f.calendar.or(locale.calendar), dates);
-    let date = date_parts(&c, f, calendar, dates, numbers);
+    let mut parts = date_parts(&c, f, calendar, dates, numbers);
     let time = time_parts(&c, f, locale, zone, offset, abbr, long);
-    let has_date = !date.is_empty();
-    parts.extend(date);
-    if has_date && !time.is_empty() {
+    if !parts.is_empty() && !time.is_empty() {
         literal(&mut parts, &dates.date_time_sep);
     }
     parts.extend(time);
@@ -279,6 +276,34 @@ fn narrow(name: &str) -> String {
         .trim_start_matches('週')
         .trim_matches(['(', ')']);
     name.chars().next().map(String::from).unwrap_or_default()
+}
+
+/// A month that is not written by its name in a date.
+#[cold]
+#[inline(never)]
+fn undated_month(
+    c: &Civil,
+    f: &Format,
+    text: Text,
+    dates: &Dates,
+    names: &Names,
+    numbers: &Numbers,
+) -> String {
+    let month = c.month as usize - 1;
+    if dates.months[usize::from(f.day.is_none())] == Months::Numbered {
+        return numbers.in_digits(c.month.to_string());
+    }
+    let name = match text {
+        Text::Long => dates
+            .standing_month(month, false)
+            .unwrap_or(&names.months[month]),
+        Text::Short => dates
+            .standing_month(month, true)
+            .unwrap_or(&names.months_short[month]),
+        // No language with stand-alone names has narrow ones of its own.
+        Text::Narrow => return narrow(&names.months_short[month]).to_uppercase(),
+    };
+    name.to_owned()
 }
 
 fn date_parts(
@@ -345,16 +370,11 @@ fn date_parts(
                 // Only a number takes the numbering system's digits: a
                 // name keeps its own (`1월`).
                 let value = match f.month {
-                    // Chinese and Japanese: a month with a name is its
-                    // number and the unit after it.
-                    Some(Month::Text(_))
-                        if dates.cjk && names.months[c.month as usize - 1].is_empty() =>
+                    // Its number, or its name without a day.
+                    Some(Month::Text(text))
+                        if dates.months[usize::from(f.day.is_none())] != Months::Dated =>
                     {
-                        numbers.in_digits(c.month.to_string())
-                    }
-                    // Without names: written as a number.
-                    Some(Month::Text(_)) if dates.text.is_none() => {
-                        numbers.in_digits(c.month.to_string())
+                        undated_month(c, f, text, dates, names, numbers)
                     }
                     Some(Month::Text(Text::Long)) => names.months[c.month as usize - 1].to_owned(),
                     Some(Month::Text(Text::Short)) => {
@@ -696,8 +716,7 @@ mod tests {
                 day: day.then_some(Num::Numeric),
                 ..Format::default()
             };
-            let mut locale = resolve(&[tag.to_owned()], "en-US");
-            locale.stand_alone(&f);
+            let locale = resolve(&[tag.to_owned()], "en-US");
             format(ms, 0, Zone::Utc, None, None, &f, &locale)
                 .into_iter()
                 .map(|p| p.value)

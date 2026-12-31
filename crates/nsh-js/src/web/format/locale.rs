@@ -15,7 +15,7 @@
 //! may leave out when they are what English writes: `+`, `NaN`, `E`, no
 //! mark and Latin digits; and in `dates` the `calendar` (Gregorian),
 //! `buddhistEra`, `short`, `shortMinute` and the names' `monthsNarrow`,
-//! `monthsAlone` and `monthsShortAlone`, which only some languages have,
+//! `monthsAlone` and `monthsStanding`, which only some languages have,
 //! as is `compactLongOne` in `numbers`.
 //!
 //! `units` holds a language's unit patterns by display, unit and plural
@@ -310,32 +310,60 @@ pub(crate) struct Dates {
     /// that number and `월` (`1월`), a name that keeps its digits under
     /// another numbering system.
     pub(crate) cjk: bool,
-    /// These dates with the months' stand-alone names, for a format without
-    /// a day ([`Locale::stand_alone`]); `None` where no name differs there.
+    /// How a month with a name is written beside a day, and without one:
+    /// chosen once ([`Self::choose_months`]), as every date with a name asks.
     #[serde(skip)]
-    standing: Option<Rc<Dates>>,
+    pub(crate) months: [Months; 2],
+    /// Where each name in [`Names::months_standing`] ends.
+    #[serde(skip)]
+    standing: Vec<usize>,
+}
+
+/// How a date writes a month with a name.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Months {
+    /// By its name in a date (`16 января`).
+    #[default]
+    Dated,
+    /// By its name in a date without a day ([`Names::months_standing`]).
+    Standing,
+    /// By its number, for a language that has no names in a date: Chinese
+    /// and Japanese (`10月`), and one without a pattern for them.
+    Numbered,
 }
 
 impl Dates {
-    /// [`Self::standing`] for these dates. Chinese's stand-alone names are
-    /// for a month alone only, which the formatter writes by itself.
-    fn with_standing(mut self) -> Self {
-        if !self.cjk
-            && let Some(names) = &self.names
-            && (names.months_alone.is_some() || names.months_short_alone.is_some())
-        {
-            let mut standing = self.clone();
-            if let Some(names) = &mut standing.names {
-                if let Some(alone) = &names.months_alone {
-                    names.months = alone.clone();
-                }
-                if let Some(alone) = &names.months_short_alone {
-                    names.months_short = alone.clone();
-                }
-            }
-            self.standing = Some(Rc::new(standing));
-        }
+    /// Fills [`Self::months`] and [`Self::standing`] from the data.
+    fn choose_months(mut self) -> Self {
+        let names = self.names.as_ref();
+        let unnamed = self.cjk && names.is_some_and(|n| n.months[0].is_empty());
+        self.months = if unnamed || self.text.is_none() {
+            [Months::Numbered; 2]
+        } else if let Some(text) = names.and_then(|n| n.months_standing.as_deref()) {
+            let spaces = text.bytes().enumerate().filter(|(_, b)| *b == b' ');
+            self.standing = Vec::with_capacity(24);
+            self.standing.extend(spaces.map(|(at, _)| at));
+            self.standing.push(text.len());
+            [Months::Dated, Months::Standing]
+        } else {
+            [Months::Dated; 2]
+        };
         self
+    }
+
+    /// A month's stand-alone name (from 0), `None` where it is the one
+    /// after a day.
+    pub(crate) fn standing_month(&self, month: usize, short: bool) -> Option<&str> {
+        let at = if short { month + 12 } else { month };
+        let end = *self.standing.get(at)?;
+        let start = at
+            .checked_sub(1)
+            .map_or(0, |before| self.standing[before] + 1);
+        self.names
+            .as_ref()?
+            .months_standing
+            .as_deref()?
+            .get(start..end)
     }
 }
 
@@ -404,14 +432,15 @@ pub(crate) struct Names {
     #[serde(default)]
     pub(crate) months_narrow: Option<[String; 12]>,
     /// Long month names standing alone, where they differ from a date's
-    /// (Chinese `十月` beside `2026年10月16日`, Russian `январь` beside
-    /// `16 января`).
+    /// (Chinese `十月` beside `2026年10月16日`).
     #[serde(default)]
     pub(crate) months_alone: Option<[String; 12]>,
-    /// The short names standing alone, where they differ too (Russian
-    /// `март` beside `16 мар.`).
+    /// The names in a date without a day, where they differ from those
+    /// after one (Russian `январь 2026` beside `16 января`): the long ones,
+    /// then the short ones if they differ too, between spaces. One text, as
+    /// each start of an app with the language reads it.
     #[serde(default)]
-    pub(crate) months_short_alone: Option<[String; 12]>,
+    pub(crate) months_standing: Option<Box<str>>,
 }
 
 /// The patterns `Intl.ListFormat` joins a list with (CLDR's
@@ -456,20 +485,6 @@ pub(crate) struct Locale {
     pub(crate) dates: Rc<Dates>,
     pub(crate) lists: Rc<Lists>,
     pub(crate) relative: Rc<Relative>,
-}
-
-impl Locale {
-    /// Has a `format` with no day beside its month write the month's
-    /// stand-alone name, where the language has one (Russian `январь 2026`,
-    /// `января` after a day). Chosen once for a formatter, so that writing a
-    /// date costs what it did.
-    pub(crate) fn stand_alone(&mut self, format: &super::date::Format) {
-        if format.day.is_none()
-            && let Some(standing) = &self.dates.standing
-        {
-            self.dates = standing.clone();
-        }
-    }
 }
 
 /// English's data, built into the runtime.
@@ -606,7 +621,7 @@ impl Languages {
             name,
             calendar,
             numbers: Rc::new(numbers),
-            dates: Rc::new(dates.with_standing()),
+            dates: Rc::new(dates.choose_months()),
             lists: Rc::new(lists),
             relative: Rc::new(relative),
         };

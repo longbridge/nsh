@@ -1444,14 +1444,13 @@ fn format_with(cx: Ctx, this: Raw, value: Raw) -> R<Vec<Part>> {
 
 native!(
     fn date_time_format_constructor(cx, this, args) {
-        let mut locale = resolve(cx, args.get(0))?;
+        let locale = resolve(cx, args.get(0))?;
         let (mut format, zone, styles) =
             date_format(cx, args.get(1), Required::Any, Defaults::Date)?;
         if let Some(styles) = styles {
             styled(&mut format, styles, &locale);
         }
         calendar(&mut format, &locale);
-        locale.stand_alone(&format);
         instance(cx, this, Class::DateTimeFormat, DateTimeFormat { locale, format, zone, styles, bound: None })
     }
 );
@@ -1754,13 +1753,12 @@ fn date_to_locale(
     if !ms.is_finite() {
         return js::string(cx, "Invalid Date");
     }
-    let mut locale = resolve(cx, args.get(0))?;
+    let locale = resolve(cx, args.get(0))?;
     let (mut format, zone, styles) = date_format(cx, args.get(1), required, defaults)?;
     if let Some(styles) = styles {
         styled(&mut format, styles, &locale);
     }
     calendar(&mut format, &locale);
-    locale.stand_alone(&format);
     let parts = format_date(cx, &locale, &format, zone, ms)?;
     js::string(cx, &join(&parts))
 }
