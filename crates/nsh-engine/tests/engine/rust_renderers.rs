@@ -372,8 +372,11 @@ const items = signal(["a:First"]);
 let cleaned = 0;
 let nextLocal = 0;
 
-setTimeout(() => items.set(["a:Second"]), 120);
-setTimeout(() => items.set(["a:Third"]), 240);
+// One after the other: both would be due at once after a slow start.
+setTimeout(() => {
+  items.set(["a:Second"]);
+  setTimeout(() => items.set(["a:Third"]), 120);
+}, 120);
 
 mount(() => (
   <Shelf
