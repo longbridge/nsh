@@ -4231,8 +4231,18 @@ fn word_class(c: char) -> u8 {
 
 /// The word or paragraph (`unit`) holding the character at `index`
 /// (UTF-16): a run of letters and digits (apostrophes inside them too),
-/// of CJK characters or of spaces, or one other character.
+/// of CJK characters (a dictionary word where available) or of spaces,
+/// or one other character.
 fn unit_at(text: &str, index: u32, unit: Unit) -> (u32, u32) {
+    unit_with(text, index, unit, nsh_core::words::spaceless_word_at)
+}
+
+fn unit_with(
+    text: &str,
+    index: u32,
+    unit: Unit,
+    segment: nsh_core::words::Segmenter,
+) -> (u32, u32) {
     let chars: Vec<(u32, char)> = text
         .chars()
         .scan(0u32, |at, c| {
@@ -4261,6 +4271,14 @@ fn unit_at(text: &str, index: u32, unit: Unit) -> (u32, u32) {
             (end_of(start), end_of(end))
         }
         Unit::Word => {
+            if nsh_core::words::is_spaceless(chars[k].1)
+                && let Some((at, _)) = text.char_indices().nth(k)
+                && let Some(word) = segment(text, at)
+            {
+                use nsh_core::text_edit::utf16_len;
+                let start = chars[k].0 - utf16_len(&text[word.start..at]) as u32;
+                return (start, start + utf16_len(&text[word]) as u32);
+            }
             let class = |j: usize| {
                 let c = chars[j].1;
                 let word = |j: Option<usize>| {
@@ -6481,7 +6499,7 @@ mod tests {
 
     #[test]
     fn word_and_paragraph_units() {
-        let s = "Hello, don't stop\n中文字 next  end";
+        let s = "Hello, don't stop\n한글날 next  end";
         assert_eq!(unit_at(s, 1, Unit::Word), (0, 5));
         assert_eq!(unit_at(s, 5, Unit::Word), (5, 6));
         // Apostrophes inside a word belong to it.
@@ -6495,6 +6513,22 @@ mod tests {
         assert_eq!(unit_at("", 0, Unit::Word), (0, 0));
         // Surrogate pairs count two units.
         assert_eq!(unit_at("a😀b c", 3, Unit::Word), (3, 4));
+        // A missing or still loading dictionary leaves the run intact.
+        assert_eq!(unit_with("中文字", 1, Unit::Word, |_, _| None), (0, 3));
+    }
+
+    #[test]
+    fn double_click_and_drag_select_dictionary_words() {
+        nsh_core::words::install(crate::words::word_at);
+        let s = "𠀀选择这一句话";
+        crate::words::prepare(&text(&[(s, Default::default())]));
+        crate::words::wait_for_dictionary();
+        assert_eq!(unit_at(s, 3, Unit::Word), (2, 4));
+        // On by words, and back.
+        assert_eq!(extend(s, (2, 4), 6, Unit::Word), (2, 7));
+        assert_eq!(extend(s, (5, 7), 3, Unit::Word), (2, 7));
+        assert_eq!(unit_at("今日は良い天気ですね", 3, Unit::Word), (3, 5));
+        assert_eq!(unit_at("say 选择 now", 1, Unit::Word), (0, 3));
     }
 
     #[test]
@@ -7294,5 +7328,169 @@ mod font_rendering_tests {
                 .expect("DejaVu Sans loaded");
             assert_eq!(hint_style_of(&loaded), HintStyle::Slight);
         }
+    }
+}
+
+#[cfg(all(test, feature = "dev", feature = "rich-editor"))]
+mod word_selection_tests {
+    use super::*;
+
+    /// The first press in RichEditor starts the dictionary lookup. Double
+    /// clicks and drags then select words in all three kinds of text.
+    #[test]
+    fn every_selectable_text_selects_dictionary_words() {
+        use std::sync::OnceLock;
+
+        use nsh_base::rich_editor::{
+            extensions::{ExtensionManager, kit},
+            state::{EditorState, EditorStateConfig},
+            view::{EditorSession, NodeViews, rich_editor},
+        };
+        use nsh_core::{
+            Points as Pt,
+            element::{text as label, view},
+            prelude::*,
+        };
+
+        use crate::{
+            gtk_test::{run, show, surface, wait_until},
+            input::{Simulated, simulate},
+        };
+
+        const ALONE: &str = "今日は良い天気ですね";
+        const AREA: &str = "𠀀选择这一句话";
+        const EDITOR: &str = "我喜欢北京天安门";
+
+        static SESSION: OnceLock<EditorSession> = OnceLock::new();
+
+        #[component]
+        fn Words() -> impl IntoElement {
+            view()
+                .child(label(ALONE).select_text())
+                .child(view().selectable(true).child(label(AREA)))
+                .child(
+                    rich_editor()
+                        .h(Pt(200.0))
+                        .editor(SESSION.get().expect("a session").clone()),
+                )
+        }
+
+        let manager = ExtensionManager::with_core(vec![kit::starter_kit()]).unwrap();
+        let schema = manager.schema().clone();
+        let doc = schema
+            .node_from_json(&serde_json::json!({
+                "type": "doc",
+                "content": [{
+                    "type": "paragraph",
+                    "content": [{ "type": "text", "text": EDITOR }],
+                }],
+            }))
+            .unwrap();
+        let state = EditorState::create(
+            EditorStateConfig::new(schema)
+                .doc(doc)
+                .plugins(manager.plugins()),
+        )
+        .unwrap();
+        assert!(
+            SESSION
+                .set(EditorSession::new(state, NodeViews::new()))
+                .is_ok()
+        );
+
+        run(|| {
+            let surface = surface();
+            surface.start(nsh_engine::EngineConfig::new(
+                nsh_engine::Root::of::<Words>(),
+            ));
+            let window = show(&surface);
+            window.set_default_size(500, 400);
+            let find = |content: &str| {
+                let views: Vec<NshView> =
+                    surface.mounter.borrow().views.values().cloned().collect();
+                views.into_iter().find(|v| {
+                    v.is_mapped()
+                        && v.state()
+                            .text
+                            .as_ref()
+                            .is_some_and(|t| t.text.text == *content)
+                })
+            };
+            assert!(wait_until(|| {
+                surface.root.width() == 500
+                    && [ALONE, AREA, EDITOR]
+                        .iter()
+                        .all(|s| find(s).is_some_and(|v| v.width() > 0))
+            }));
+            // The middle of the character at `offset` (UTF-16), in the view.
+            let inside = |view: &NshView, offset: u32| {
+                let state = view.state();
+                let drawn = state.text.as_ref().unwrap();
+                let layout = drawn.layout.downcast::<LinuxLayout>().unwrap();
+                let mut rects = Vec::new();
+                layout.range_rects(offset..offset + 1, &mut rects);
+                let (r, c) = (rects[0], drawn.content.origin);
+                (
+                    c.x.0 + r.origin.x.0 + r.size.width.0 * 0.4,
+                    c.y.0 + r.origin.y.0 + r.size.height.0 / 2.0,
+                )
+            };
+            let at = |content: &str, offset: u32| {
+                let view = find(content).unwrap();
+                let (x, y) = inside(&view, offset);
+                let p = view
+                    .compute_point(&surface.root, &gtk::graphene::Point::new(x, y))
+                    .unwrap();
+                (p.x(), p.y())
+            };
+            let down = |(x, y)| simulate(&surface, Simulated::Down(x, y));
+            let up = |(x, y)| simulate(&surface, Simulated::Up(x, y));
+            let double = |p| {
+                down(p);
+                up(p);
+                down(p);
+            };
+
+            let first = at(EDITOR, 0);
+            down(first);
+            up(first);
+            crate::words::wait_for_dictionary();
+
+            // The paragraph's text starts at position 1.
+            let selects = |from: usize, to: usize| {
+                wait_until(|| {
+                    let state = SESSION.get().unwrap().state();
+                    let s = state.selection();
+                    (s.from(), s.to()) == (from, to)
+                })
+            };
+            double(at(EDITOR, 4));
+            assert!(selects(4, 6), "北京");
+            let end = at(EDITOR, 6);
+            simulate(&surface, Simulated::Move(end.0, end.1));
+            assert!(selects(4, 9), "北京天安门");
+            up(end);
+
+            let area = find(AREA).unwrap();
+            let lit = || area.state().area_selection.map(|(a, b)| (a, b.get()));
+            double(at(AREA, 3));
+            assert_eq!(lit(), Some((2, 4)));
+            let end = at(AREA, 5);
+            simulate(&surface, Simulated::Move(end.0, end.1));
+            assert_eq!(lit(), Some((2, 7)));
+            up(end);
+
+            // GTK's gestures select here, which simulated input does not reach.
+            let alone = find(ALONE).unwrap();
+            let range = || view_selection(&alone).unwrap().range.get();
+            let (x, y) = inside(&alone, 4);
+            pressed(&alone, 2, x, y, gtk::gdk::ModifierType::empty());
+            assert_eq!(range(), Some((3, 5)));
+            let (to_x, to_y) = inside(&alone, 0);
+            dragged(&alone, to_x - x, to_y - y, to_x, to_y);
+            assert_eq!(range(), Some((0, 5)));
+            surface.stop();
+            window.destroy();
+        });
     }
 }

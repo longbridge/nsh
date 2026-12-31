@@ -31,6 +31,8 @@ from `nsh_core::element::desktop` in Rust ([Desktop title bars](./rust.md#deskto
   still starts; loading a sound then fails with an error naming the missing library. `nsh package` leaves sounds (the
   runtime's Cargo feature `sound`) out of a TSX app's runner when the app imports no `Sound`; video and `AudioPlayer`
   play through GTK either way.
+- **ICU** (optional; `libicu74` on Ubuntu 24.04, `icu` on Arch, `libicu` on Fedora; many desktops have it), whose
+  dictionary finds Chinese and Japanese words for a double-click. Nothing of it is needed to build or to start an app.
 
 ## Running an app
 
@@ -259,6 +261,9 @@ scrolls both ways while zoomed.
 
 The app's own shortcuts ([`keymap`](../modules/nsh.md#keymap)) are a window-wide shortcut controller; Ctrl+Q and
 F11 cannot be bound.
+
+In selectable text and `RichEditor`, double-click a Chinese or Japanese word to select it, and drag on to select by
+words. With ICU installed, NSH uses its dictionary: double-clicking 择 in 选择这一句话 selects 选择.
 
 Shortcuts work with any keyboard layout (on a Cyrillic or Greek one, Ctrl+C is the key that types C on a US layout).
 A return that commits an input method's composition (Chinese, Japanese, ...) never submits. `onKeyPress` reports

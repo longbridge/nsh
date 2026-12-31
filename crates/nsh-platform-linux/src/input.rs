@@ -2529,6 +2529,16 @@ fn down(surface: &Rc<Surface>, key: Key, x: f32, y: f32, time: f64, modifiers: g
             p.clicked(self::modifiers(modifiers), clicks)
         })
     };
+    // RichEditor hears PressDown on a view around its texts; selectable texts
+    // and views select here on the main thread.
+    if (selects
+        || press
+            .as_ref()
+            .is_some_and(|p| p.events.contains(EventKind::PressDown)))
+        && let Some(drawn) = &hit.view.state().text
+    {
+        crate::words::prepare(&drawn.text);
+    }
     if touch && press.is_none() {
         input.taps.take();
     }

@@ -27,6 +27,8 @@ NSH 应用也能在 Linux 上运行。Linux 后端用 GTK 4 控件渲染应用�
   才加载 GStreamer。应用运行的机器上需要 GStreamer 及其 base 插件（桌面系统自带），以及应用要播放的视频和音频格式对应的插件。
   没有 GStreamer 时应用照常启动，加载声音会失败，错误信息会写明缺少哪个库。应用没有导入 `Sound` 时，`nsh package` 构建的
   TSX 应用 runner 不包含声音（运行时的 Cargo feature `sound`）；视频和 `AudioPlayer` 都通过 GTK 播放，不受影响。
+- **ICU**（可选；Ubuntu 24.04 上为 `libicu74`，Arch 上为 `icu`，Fedora 上为 `libicu`；许多桌面系统已自带）：双击中文或日文时，
+  NSH 用它的词典识别词语。构建和启动应用都不需要它。
 
 ## 运行应用
 
@@ -221,6 +223,9 @@ TSX 应用用 [`<Window>` 和 `Window.open`](../modules/nsh-desktop.md#windows) 
 | Ctrl+R | 重新加载最新的构建（`nsh run`） |
 
 应用自己的快捷键（[`keymap`](../modules/nsh.md#keymap)）是一个窗口范围的快捷键控制器；Ctrl+Q 和 F11 不能被绑定。
+
+在可选文本和 `RichEditor` 中，双击中文或日文会选中整个词，按住继续拖动则按词扩展选区。系统装有 ICU 时，NSH 使用它的词典：
+在「选择这一句话」中双击「择」，就会选中「选择」。
 
 快捷键适用于任何键盘布局（在西里尔或希腊字母布局下，Ctrl+C 是美式布局中输入 C 的那个键）。确认输入法组合文字（中文、日文等）的回车
 不会提交。`onKeyPress` 报告的与 React Native 一致：输入的文字、`"Enter"`、`"Backspace"` 和 `"Escape"`；该回调仅用于通知，不会阻止 `closeOnEscape` 关闭窗口（如需先拦截 Escape，请使用 [`keymap`](../modules/nsh.md#keymap)），粘贴的文字不报告。
