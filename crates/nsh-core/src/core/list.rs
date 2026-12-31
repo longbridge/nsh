@@ -1740,7 +1740,9 @@ impl ListState {
     /// multiple scroll reports arriving before the next commit accumulate into
     /// one turn step instead of each decaying `lead` on its own.
     pub(super) fn reported_scroll(&mut self, offset: f32, applied: u32, coalesce: bool) {
-        self.pending.retain(|&(n, _)| n > applied);
+        if !self.pending.is_empty() {
+            self.pending.retain(|&(n, _)| n > applied);
+        }
         if self.rescaled && self.predates_rescale(applied) {
             return;
         }

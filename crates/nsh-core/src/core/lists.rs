@@ -1086,13 +1086,8 @@ impl<M: TextEngine> Core<M> {
             }
             return;
         }
-        if anchor != 0.0 {
-            list.issue_scroll_by(anchor);
-        }
-        for (offset, animated) in scrolls_to {
-            list.issue_scroll_to(offset, animated);
-        }
         let scroll_by = (anchor != 0.0).then(|| {
+            list.issue_scroll_by(anchor);
             let (dx, dy) = if horizontal {
                 (Points(anchor), Points::ZERO)
             } else {
@@ -1100,6 +1095,9 @@ impl<M: TextEngine> Core<M> {
             };
             MountItem::ScrollBy { id, dx, dy }
         });
+        for (offset, animated) in scrolls_to {
+            list.issue_scroll_to(offset, animated);
+        }
         // Platforms clamp the offset to the content and the viewport:
         // scroll before the viewport grows or the content shrinks, and
         // after the content grows (a shrinking viewport's frame comes
