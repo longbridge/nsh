@@ -351,6 +351,18 @@ impl ChildProcess {
         }
     }
 
+    /// Waits until earlier writes reach the stdin pipe. One outstanding
+    /// drain per child. A closed pipe rejects instead of leaving a waiter.
+    pub(crate) fn drain(&self) -> Result<Later<()>, JsError> {
+        if !self.child.stdin_open.get() {
+            return Err(JsError::Error("process input is closed".into()).with_code("EPIPE"));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        return native::drain(&self.child);
+        #[cfg(target_arch = "wasm32")]
+        Err(unavailable())
+    }
+
     /// Closes stdin.
     pub(crate) fn end(&self) {
         if self.child.stdin_open.replace(false) {
@@ -480,6 +492,7 @@ mod native {
 
     pub(super) enum Input {
         Write(Vec<u8>),
+        Drain(tokio::sync::oneshot::Sender<()>),
         Close,
         Kill,
     }
@@ -549,6 +562,7 @@ mod native {
 
     /// What the object and its task use to reach the child.
     pub(super) struct Control {
+        draining: Rc<std::cell::Cell<bool>>,
         input: mpsc::Sender<Input>,
         queued_input: Arc<AtomicUsize>,
     }
@@ -910,6 +924,7 @@ mod native {
             id,
             pid,
             Control {
+                draining: Rc::default(),
                 input,
                 queued_input,
             },
@@ -1074,6 +1089,27 @@ mod native {
                 }
             }
         }
+    }
+
+    pub(super) fn drain(child: &Child) -> Result<Later<()>, JsError> {
+        let pending = child.control.draining.clone();
+        if pending.get() {
+            return Err(JsError::Error("stdin drain already pending".into())
+                .with_code(codes::QUOTA_EXCEEDED));
+        }
+        let (send, receive) = tokio::sync::oneshot::channel();
+        let closed = || JsError::Error("process input is closed".into()).with_code("EPIPE");
+        child
+            .control
+            .input
+            .send(Input::Drain(send))
+            .map_err(|_| closed())?;
+        pending.set(true);
+        Ok(Later::new(async move {
+            let result = receive.await;
+            pending.set(false);
+            result.map_err(|_| closed())
+        }))
     }
 
     pub(super) fn write(child: &Child, text: String) -> Result<(), JsError> {
@@ -1296,7 +1332,14 @@ mod native {
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             };
-            let Input::Write(bytes) = command else { break };
+            let bytes = match command {
+                Input::Write(bytes) => bytes,
+                Input::Drain(done) => {
+                    let _ = done.send(());
+                    continue;
+                }
+                Input::Close | Input::Kill => break,
+            };
             queued.fetch_sub(bytes.len(), Ordering::AcqRel);
             let mut remaining = bytes.as_slice();
             while !remaining.is_empty() && !stop.load(Ordering::Acquire) {
@@ -1699,8 +1742,8 @@ mod native {
             // A pipe write may block: stdin is written on its own thread, never
             // this supervisor.
             match input.recv_timeout(Duration::from_millis(10)) {
-                Ok(Input::Write(bytes)) => {
-                    let _ = writer_tx.send(Input::Write(bytes));
+                Ok(command @ (Input::Write(_) | Input::Drain(_))) => {
+                    let _ = writer_tx.send(command);
                 }
                 Ok(Input::Close) => {
                     let _ = writer_tx.send(Input::Close);
