@@ -303,12 +303,14 @@ public final class InputCompositionRegression extends Instrumentation {
         method.finishComposingText();
         hears(heard, "(ni)[\u4f60]()(hao)[hao]()~(ni)()");
 
-        // A finger slides from Backspace: the keyboard selects what it deletes when the finger lifts.
+        // A finger slides from Backspace: the keyboard selects what it deletes when the finger lifts, from either end.
         method.commitText("one two", 1);
         method.setSelection(caret + 6, caret + 7);
         method.setSelection(caret + 4, caret + 7);
         method.commitText("", 1);
-        hears(heard, "[one two]<<<");
+        method.setSelection(caret + 4, caret + 2);
+        method.commitText("", 1);
+        hears(heard, "[one two]<<<<<");
         // It moves the caret: typing goes on at the end.
         method.setSelection(caret, caret);
         method.commitText("c", 1);

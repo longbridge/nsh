@@ -240,7 +240,8 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
             }
             // The app's caret does not follow the keyboard's: typing goes on at the end. A selection up to there stays:
             // a finger that slides from Backspace selects what the keyboard deletes when it lifts.
-            if (to < 0 && Selection.getSelectionEnd(text) != text.length()) Selection.setSelection(text, text.length());
+            int reach = Math.max(Selection.getSelectionStart(text), Selection.getSelectionEnd(text));
+            if (to < 0 && reach != text.length()) Selection.setSelection(text, text.length());
 
             TypedChange change = new TypedChange(heard, done);
             heard = done;
