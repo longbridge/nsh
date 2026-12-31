@@ -392,6 +392,8 @@ before each redirect and cancels one the grant does not allow, reporting it to t
   springs back from where it shows at the fingers' speed as they lift (`GestureSpeed`: none after a stop; at rest it
   falls as `e^(-t / 80 ms)`), with `onScrollEnd` at the end; moving back in fast enough that a glide from there would
   take it past the edge, it glides in instead, as AppKit's glide calculator takes it on from past an edge (`let_go`).
+  The spring starts at 20 points per ms at most (`BOUNCE_SPEED_MAX`), as the calculator's does (tabulated on macOS 27),
+  so content never goes more than 182.5 points past an edge it runs into, however hard the flick.
   A glide that runs into an edge of a view that bounces leaves it at its speed there and springs back, as the
   calculator does (tabulated: from the edge, at the curve's speed there), and `onMomentumEnd` and `onScrollEnd` come
   when the content is back. Measured against `NSScrollView` with a trackpad on a 120 Hz display, run into the top at
