@@ -497,7 +497,7 @@ final class WebBox extends WidgetBox {
         return scheme + "://" + uri.getHost().toLowerCase(java.util.Locale.ROOT) + (port < 0 ? "" : ":" + port);
     }
 
-    /** {@code url} as the log names it (Rust's {@code access::shown_url}): the rest may be a link's one-time token. */
+    /** {@code url} as the log names it, by its site or only its scheme: the rest may be a link's one-time token. */
     private static String shown(String url) {
         String site = siteOf(url);
         return site != null ? site : Uri.parse(url).getScheme() + ":";

@@ -1013,11 +1013,13 @@ pub fn parse_url(url: &str) -> Option<UrlParts<'_>> {
 /// `url` as a log line names it: its scheme, host and port, or only its
 /// scheme where it has no host (`mailto:`). The rest may be private, as a
 /// sign-in link's one-time token is, and a log ends up in a file that is
-/// sent with a report. What does not parse is no address: it stays as it is.
+/// sent with a report. What does not parse, as without its scheme, stays as
+/// it is up to a query.
 #[doc(hidden)]
 pub fn shown_url(url: &str) -> String {
     let Ok(url) = crate::url_host::ParsedUrl::parse(url) else {
-        return url.to_owned();
+        let before = url.split_once(['?', '#']).map_or(url, |(before, _)| before);
+        return before.to_owned();
     };
     if !url.has_host() {
         return format!("{}:", url.scheme());
@@ -4487,6 +4489,8 @@ mod tests {
             ("file:///Users/ann/a.html", "file:"),
             ("data:text/html,<p>1", "data:"),
             ("docs/page.html", "docs/page.html"),
+            ("a.com/sign-in?token=1", "a.com/sign-in"),
+            ("https://a.com:99999/s#token=1", "https://a.com:99999/s"),
         ] {
             assert_eq!(shown_url(url), shown, "{url}");
         }
