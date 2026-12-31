@@ -574,8 +574,8 @@ final class Native {
     /**
      * Shader view {@code id}'s picture of {@code input} (0 content, 1 backdrop,
      * 2 from, 3 to): {@code height} rows of {@code width} premultiplied RGBA
-     * pixels {@code stride} bytes apart in a direct buffer (null: none);
-     * whether frames should come.
+     * pixels {@code stride} bytes apart in a direct buffer (null: not taken,
+     * {@link Pictures#tooLarge}); whether frames should come.
      */
     static native boolean shaderInput(long handle, int id, int input, java.nio.ByteBuffer pixels, int width,
                                       int height, int stride);
