@@ -1042,7 +1042,9 @@ dialog around it (`Modal`). It is the one mechanism popups are built on (`nsh/ba
   anchor decides nothing again). Before any input the focus counts as the keyboard's (an `autoFocus`), as it
   does for `focus-visible:`. A hint binds no key, as the desktops' tooltips take none: Escape does with
   one shown what it does without it. A hint a press hid shows for the focus again only once the keyboard brings the
-  focus back. The overlay hears what the pointer and the focus ask for (`Show`, `Dismiss`: `on_hint_show` /
+  focus back. A popup that opens against a hint's anchor, or with it as its trigger, hides the hint and ends its wait
+  (`Core::hide_hints_beside`), as a shortcut, hover or the app opens one with no press; the pointer's does not show
+  while it is open. The overlay hears what the pointer and the focus ask for (`Show`, `Dismiss`: `on_hint_show` /
   `on_hint_hide`, with a `HintReason`: `Pointer`, `Focus`, `View`), and `OverlayConfig::open`
   (`hint_open`) decides instead when its owner does (`nsh/base`'s `Tooltip`, whose own state is controlled or not).
   Touch screens never watch the pointer: a hint shows there for the keyboard's focus (a hardware keyboard) or when
