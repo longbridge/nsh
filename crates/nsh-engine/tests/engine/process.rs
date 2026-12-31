@@ -522,3 +522,30 @@ fn a_child_runs_under_the_name_it_was_given() {
     );
     assert_eq!(app.shown("done"), "done /bin/sh");
 }
+
+#[test]
+fn vm_shutdown_allows_opted_in_child_to_finish_cleanup() {
+    let mut app = App::start(
+        r#"process.spawn("/bin/sh", ["-c", "trap 'echo clean > cleanup; exit 0' TERM; echo $$ > ready.pid; while :; do sleep 0.1; done"], {shutdownGraceMs: 1200});"#,
+        shell(),
+    );
+    let pid = pid_in(&app.data.join("ready.pid"));
+    assert!(app.drop_engine() < Duration::from_secs(3));
+    assert_stopped(pid);
+    assert_eq!(
+        std::fs::read_to_string(app.data.join("cleanup")).unwrap(),
+        "clean\n"
+    );
+}
+
+#[test]
+fn teardown_deadline_also_bounds_a_child_that_ignores_term() {
+    let mut app = App::start(
+        r#"process.spawn("/bin/sh", ["-c", "trap '' TERM; echo $$ > ready.pid; sleep 30"], {shutdownGraceMs: 150});"#,
+        shell(),
+    );
+    let pid = pid_in(&app.data.join("ready.pid"));
+    let elapsed = app.drop_engine();
+    assert!(elapsed >= Duration::from_millis(140) && elapsed < Duration::from_secs(2));
+    assert_stopped(pid);
+}

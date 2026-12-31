@@ -7,7 +7,7 @@
 //! writer for stdin; they never touch the VM. Output goes through a channel
 //! to a task of the core, which posts it to the app's listeners, or, for
 //! `run`, captures it. The VM's children are a [`Local`]: when the VM goes,
-//! every child is killed at once and the supervisors are joined together.
+//! every child is signalled and the supervisors are joined together.
 
 use std::{
     cell::{Cell, RefCell},
@@ -98,7 +98,7 @@ impl Process {
         #[cfg(not(target_arch = "wasm32"))]
         return native::spawn(
             &sys,
-            launch,
+            launch.with_shutdown_grace(options.shutdown_grace_ms.unwrap_or_default())?,
             options.stdin == Some(Stdin::Pipe),
             options.lines.unwrap_or(false),
             cx,
@@ -196,6 +196,8 @@ pub(crate) struct SpawnOptions {
     cwd: Option<String>,
     /// As `run`'s; a spawned child has no deadline by default.
     timeout_ms: Option<f64>,
+    /// Unix VM teardown grace in milliseconds (0–2000, default 0).
+    shutdown_grace_ms: Option<u32>,
     /// `"pipe"` lets `write` and `end` feed stdin; it is closed otherwise.
     stdin: Option<Stdin>,
     /// Delivers complete lines (without `\n` or `\r\n`) instead of chunks.
@@ -501,8 +503,8 @@ mod native {
     }
 
     impl Children {
-        /// Every supervisor is told before any is joined, and kills at once
-        /// (no grace) when the VM stops, so teardown takes about as long as
+        /// Every supervisor is told before any is joined, and starts termination
+        /// when the VM stops, so teardown takes about as long as
         /// one child does.
         pub(super) fn close(&self) {
             self.stopped.store(true, Ordering::Release);
@@ -555,6 +557,7 @@ mod native {
 
     /// A checked launch: the command, its arguments, where and how long.
     pub(super) struct Launch {
+        shutdown_grace: Duration,
         pub(super) command: String,
         pub(super) args: Vec<String>,
         cwd: PathBuf,
@@ -563,6 +566,14 @@ mod native {
     }
 
     impl Launch {
+        pub(super) fn with_shutdown_grace(mut self, ms: u32) -> Result<Self, JsError> {
+            if ms > 2000 {
+                return Err(JsError::Type("shutdownGraceMs must be at most 2000".into()));
+            }
+            self.shutdown_grace = Duration::from_millis(u64::from(ms));
+            Ok(self)
+        }
+
         pub(super) fn new(
             sys: &System,
             command: String,
@@ -653,6 +664,7 @@ mod native {
                 args,
                 cwd,
                 timeout,
+                shutdown_grace: Duration::ZERO,
                 env: child_env(&sys.access),
             })
         }
@@ -874,6 +886,7 @@ mod native {
         let queued_input = Arc::new(AtomicUsize::new(0));
         let worker_input = queued_input.clone();
         let timeout = launch.timeout;
+        let grace = launch.shutdown_grace;
         // The leader goes to the supervisor once it runs: a child whose
         // supervisor cannot start is killed here, not left running.
         let (hand, handed) = mpsc::channel::<Leader>();
@@ -881,7 +894,7 @@ mod native {
             .name("nsh-process".into())
             .spawn(move || {
                 if let Ok(leader) = handed.recv() {
-                    supervise(leader, inputs, mailbox, timeout, worker_input);
+                    supervise(leader, inputs, mailbox, timeout, grace, worker_input);
                 }
             });
         let worker = match worker {
@@ -1663,6 +1676,7 @@ mod native {
         input: mpsc::Receiver<Input>,
         mailbox: Mailbox,
         timeout: Option<Duration>,
+        shutdown_grace: Duration,
         queued_input: Arc<AtomicUsize>,
     ) {
         let stdout = leader.child.stdout.take().expect("piped stdout");
@@ -1713,9 +1727,12 @@ mod native {
                 terminating = Some(Instant::now());
                 let _ = writer_tx.send(Input::Close);
             }
-            // A VM being torn down gives no grace period.
+            // Teardown stays immediate unless this child opted in.
             let stopped = mailbox.stopped.load(Ordering::Acquire);
-            if forced.is_none() && terminating.is_some_and(|at| stopped || at.elapsed() >= GRACE) {
+            if forced.is_none()
+                && terminating
+                    .is_some_and(|at| at.elapsed() >= if stopped { shutdown_grace } else { GRACE })
+            {
                 leader.terminate(true);
                 forced = Some(Instant::now());
             }

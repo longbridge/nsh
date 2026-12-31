@@ -82,7 +82,7 @@ check("process.dataDir", runtimeProcess.dataDir === process.dataDir
 check("process.logFile", runtimeProcess.logFile === process.logFile
   && (process.logFile === null || typeof process.logFile === "string"));
 const runDenied = rejected(() => run("nsh-compat-ungranted", []), "nsh-compat-ungranted");
-check("process.spawnDenied", denied(() => spawn("nsh-compat-ungranted", []), "nsh-compat-ungranted"));
+check("process.spawnDenied", denied(() => spawn("nsh-compat-ungranted", [], {shutdownGraceMs: 200}), "nsh-compat-ungranted"));
 check("process.childConstructor", misused(() => new (ChildProcess as any)()));
 check("process.exitDenied", denied(() => exit(7), "exit"));
 check("process.nextTickInvalid", misused(() => nextTick(null as any)));
