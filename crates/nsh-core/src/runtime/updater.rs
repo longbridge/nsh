@@ -722,15 +722,13 @@ mod native {
     use super::*;
 
     /// What the VM's last check found and its download left, the
-    /// operation in progress, the package the last package check
-    /// found, and the end of a cancelled download's transfer still
-    /// winding down.
+    /// operation in progress, and the package the last package check
+    /// found.
     #[derive(Default)]
     struct Found(
         RefCell<Option<Rc<Pending>>>,
         Cell<Option<Kind>>,
         RefCell<Option<Arc<PendingPackage>>>,
-        RefCell<Option<tokio::sync::oneshot::Receiver<()>>>,
         /// What the last `checkForExtension` of each extension found.
         RefCell<BTreeMap<String, Arc<PendingExtension>>>,
         /// Tells the calls that wait for a check that it ended.
@@ -774,7 +772,7 @@ mod native {
     impl Drop for Operation<'_> {
         fn drop(&mut self) {
             self.0.1.set(None);
-            self.0.5.notify_waiters();
+            self.0.4.notify_waiters();
         }
     }
 
@@ -789,7 +787,7 @@ mod native {
                     found.1.set(Some(kind));
                     return Ok(Operation(found));
                 }
-                Some(Kind::Check) => found.5.notified().await,
+                Some(Kind::Check) => found.4.notified().await,
                 Some(Kind::Update) => {
                     return Err(JsError::Error(
                         "an update operation is already in progress".into(),
@@ -809,38 +807,154 @@ mod native {
         sys.locals.get::<Found>().1.get() == Some(Kind::Update)
     }
 
-    /// Restores a winding-down transfer handle to `found.3` if the future
-    /// awaiting it is aborted or dropped before it finishes.
-    struct KeepWindingDown<'a> {
-        found: &'a Found,
-        ended: Option<tokio::sync::oneshot::Receiver<()>>,
+    /// Completion barrier for a blocking transfer that is still winding down
+    /// after its awaiting future was aborted or dropped.
+    struct WindingDown {
+        done: std::sync::atomic::AtomicBool,
+        ended: AbortSignal,
     }
 
-    impl Drop for KeepWindingDown<'_> {
+    impl WindingDown {
+        fn new() -> Self {
+            Self {
+                done: std::sync::atomic::AtomicBool::new(false),
+                ended: AbortSignal::default(),
+            }
+        }
+
+        async fn wait(&self) {
+            self.ended.wait().await;
+        }
+    }
+
+    /// Process-wide winding-down transfers keyed by their normalized updates
+    /// directory, so separate [`System`] instances (such as consecutive Rust
+    /// [`prompt_for_update`] calls) wait on the same partial files.
+    static WINDING_DOWN: std::sync::Mutex<BTreeMap<PathBuf, Vec<Arc<WindingDown>>>> =
+        std::sync::Mutex::new(BTreeMap::new());
+
+    fn normalize_dir(dir: &std::path::Path) -> PathBuf {
+        dir.components().collect()
+    }
+
+    /// Marks a blocking transfer complete, removes it from [`WINDING_DOWN`]
+    /// (pruning empty entries), and wakes any waiting callers.
+    struct FinishTransfer {
+        dir: PathBuf,
+        handle: Arc<WindingDown>,
+    }
+
+    impl Drop for FinishTransfer {
         fn drop(&mut self) {
-            if let Some(ended) = self.ended.take() {
-                *self.found.3.borrow_mut() = Some(ended);
+            {
+                let mut map = WINDING_DOWN.lock().unwrap_or_else(|e| e.into_inner());
+                self.handle
+                    .done
+                    .store(true, std::sync::atomic::Ordering::Release);
+                if let Some(list) = map.get_mut(&self.dir) {
+                    list.retain(|entry| !Arc::ptr_eq(entry, &self.handle));
+                    if list.is_empty() {
+                        map.remove(&self.dir);
+                    }
+                }
+            }
+            self.handle.ended.abort();
+        }
+    }
+
+    /// Waits for any winding-down transfer in `dir` to end, aborting early if
+    /// `signal` aborts. Never holds [`WINDING_DOWN`] across `.await`.
+    async fn wound_down_signal(dir: &std::path::Path, signal: &AbortSignal) -> Result<(), JsError> {
+        if signal.aborted() {
+            return Err(aborted());
+        }
+        let key = normalize_dir(dir);
+        loop {
+            let pending = {
+                let map = WINDING_DOWN.lock().unwrap_or_else(|e| e.into_inner());
+                map.get(&key).cloned().unwrap_or_default()
+            };
+            if pending.is_empty() {
+                return Ok(());
+            }
+            for handle in pending {
+                tokio::select! {
+                    biased;
+                    () = handle.wait() => {}
+                    () = signal.wait() => return Err(aborted()),
+                }
             }
         }
     }
 
-    /// Waits for the transfer of a download its signal cancelled to end:
-    /// until then it may still write or delete the files an install reads.
+    /// Waits for any winding-down transfer in `dir` to end: until then it may
+    /// still write or delete the files an install reads.
     #[cfg(any(
         all(target_os = "linux", not(target_env = "ohos")),
         target_os = "macos",
         windows,
         target_os = "android"
     ))]
-    async fn wound_down(found: &Found) {
-        let winding_down = found.3.borrow_mut().take();
-        if let Some(ended) = winding_down {
-            let mut keep = KeepWindingDown {
-                found,
-                ended: Some(ended),
+    async fn wound_down(dir: &std::path::Path) {
+        let key = normalize_dir(dir);
+        loop {
+            let pending = {
+                let map = WINDING_DOWN.lock().unwrap_or_else(|e| e.into_inner());
+                map.get(&key).cloned().unwrap_or_default()
             };
-            let _ = keep.ended.as_mut().expect("winding down receiver").await;
-            keep.ended = None;
+            if pending.is_empty() {
+                return;
+            }
+            for handle in pending {
+                handle.wait().await;
+            }
+        }
+    }
+
+    /// Resolves the updates directory key matching [`Pending::dir`] for
+    /// `prepare_install`, `install`, and `install_on_quit`.
+    #[cfg(any(
+        all(target_os = "linux", not(target_env = "ohos")),
+        target_os = "macos",
+        windows,
+        target_os = "android"
+    ))]
+    fn updates_dir(sys: &System, update: Option<&Rc<Pending>>) -> Option<PathBuf> {
+        update
+            .map(|pending| pending.dir.clone())
+            .or_else(|| found(sys).map(|pending| pending.dir.clone()))
+            .or_else(|| sys.data_dir.as_ref().map(|dir| dir.join(UPDATES)))
+    }
+
+    /// Whether a blocking transfer should stop (either because the caller's
+    /// [`AbortSignal`] aborted or because the awaiting future dropped).
+    trait StopSignal {
+        fn stopped(&self) -> bool;
+    }
+
+    impl StopSignal for AbortSignal {
+        fn stopped(&self) -> bool {
+            self.aborted()
+        }
+    }
+
+    /// Separates stopping a blocking transfer on future drop (`stop`) from an
+    /// explicit caller `AbortSignal` (`signal`), which also deletes partial
+    /// files on disk.
+    struct TransferStop<'a> {
+        stop: &'a AbortSignal,
+        signal: &'a AbortSignal,
+    }
+
+    impl TransferStop<'_> {
+        fn caller_aborted(&self) -> bool {
+            self.signal.aborted()
+        }
+    }
+
+    impl StopSignal for TransferStop<'_> {
+        fn stopped(&self) -> bool {
+            self.stop.aborted() || self.signal.aborted()
         }
     }
 
@@ -1591,14 +1705,14 @@ mod native {
     fn download_with_retry(
         target: &DownloadTarget<'_>,
         policy: RetryPolicy,
-        cancel: &AbortSignal,
+        cancel: &impl StopSignal,
         mut progress: impl FnMut(u64, Option<u64>) -> bool,
         verify: impl Fn(&std::path::Path) -> Result<(), String>,
     ) -> Result<(), String> {
         let mut failures = 0u32;
         let mut furthest = 0u64;
         loop {
-            if cancel.aborted() {
+            if cancel.stopped() {
                 return Err("download cancelled".to_owned());
             }
             let mut reached = 0u64;
@@ -1627,13 +1741,13 @@ mod native {
             let until = std::time::Instant::now() + wait;
             loop {
                 let left = until.saturating_duration_since(std::time::Instant::now());
-                if left.is_zero() || cancel.aborted() {
+                if left.is_zero() || cancel.stopped() {
                     break;
                 }
                 std::thread::sleep(left.min(std::time::Duration::from_millis(50)));
             }
             // Let a cancellation made during the wait stop the retry.
-            if cancel.aborted() || !progress(furthest, target.size) {
+            if cancel.stopped() || !progress(furthest, target.size) {
                 return Err("download cancelled".to_owned());
             }
         }
@@ -1774,7 +1888,7 @@ mod native {
         {
             return Err(changed());
         }
-        transfer(&found, pending(&sys)?, on_progress, signal).await
+        transfer(pending(&sys)?, on_progress, signal).await
     }
 
     /// Downloads `update`, whatever later checks found.
@@ -1785,32 +1899,20 @@ mod native {
     ) -> Result<(), JsError> {
         let found = sys.locals.get::<Found>();
         let _operation = begin(&found, Kind::Update).await?;
-        transfer(&found, update, on_progress, AbortSignal::default()).await
+        transfer(update, on_progress, AbortSignal::default()).await
     }
 
     /// The download of `pending`, in an operation its caller began.
     async fn transfer(
-        found: &Found,
         pending: Rc<Pending>,
         on_progress: Option<Box<dyn Fn(UpdateProgress)>>,
         signal: AbortSignal,
     ) -> Result<(), JsError> {
-        // A cancelled download whose transfer is still winding down (a
-        // stalled body notices only at the host's timeout) holds the
+        let dir_key = normalize_dir(&pending.dir);
+        // A stopped or aborted download whose transfer is still winding down
+        // (a stalled body notices only at the host's timeout) holds the
         // partial file's lock: wait for it before starting again.
-        let winding_down = found.3.borrow_mut().take();
-        if let Some(ended) = winding_down {
-            let mut keep = KeepWindingDown {
-                found,
-                ended: Some(ended),
-            };
-            tokio::select! {
-                _ = keep.ended.as_mut().expect("winding down receiver") => {
-                    keep.ended = None;
-                }
-                () = signal.wait() => return Err(aborted()),
-            }
-        }
+        wound_down_signal(&dir_key, &signal).await?;
         if signal.aborted() {
             return Err(aborted());
         }
@@ -1830,21 +1932,32 @@ mod native {
             .clone()
             .map(|delta| (delta, pending.installation.clone()));
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        // Closed when the transfer ends, also one this call stopped waiting for.
-        let (ended, ended_rx) = tokio::sync::oneshot::channel::<()>();
-        let cancel = signal.clone();
+        // Separate stop signal for future drops so partial files stay on disk
+        // for resume unless the caller's own `signal` aborted.
+        let stop = AbortSignal::default();
+        let handle = Arc::new(WindingDown::new());
+        let finish = FinishTransfer {
+            dir: dir_key.clone(),
+            handle: handle.clone(),
+        };
+        let worker_stop = stop.clone();
+        let worker_signal = signal.clone();
         let in_use = archives_in_use();
         let mut work = std::pin::pin!(blocking(move || {
-            let _ended = ended;
+            let _finish = finish;
             std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
             let key = part_key(&sha256);
             let part_name = format!("download-{key}.part");
             let dest_name = format!("download-{key}");
             let part = dir.join(&part_name);
+            let cancel = TransferStop {
+                stop: &worker_stop,
+                signal: &worker_signal,
+            };
             let progress =
-                |received, total| !cancel.aborted() && tx.send((received, total)).is_ok();
+                |received, total| !cancel.stopped() && tx.send((received, total)).is_ok();
             let result = (|| {
-                if cancel.aborted() {
+                if cancel.stopped() {
                     return Err("download cancelled".to_owned());
                 }
                 cleanup_stale_downloads(&dir, &part_name, &dest_name, &in_use);
@@ -1866,7 +1979,7 @@ mod native {
                         progress,
                     ) {
                         Ok(path) => return Ok(path),
-                        Err(e) if cancel.aborted() => return Err(e),
+                        Err(e) if cancel.stopped() => return Err(e),
                         Err(e) => {
                             log::warn!("updater: downloading the whole app, the patch failed: {e}")
                         }
@@ -1895,36 +2008,40 @@ mod native {
                 })?;
                 Ok(dest)
             })();
-            if result.is_err() && cancel.aborted() {
-                // Cancelled by the app: start over next time.
+            if result.is_err() && cancel.caller_aborted() {
+                // Cancelled by the app's AbortSignal: start over next time.
                 let _ = std::fs::remove_file(&part);
                 remove_delta_parts(&dir);
             }
             result
         }));
-        // Aborts the blocking transfer and records `ended` in `found.3` if
-        // this future is aborted or dropped before `work` finishes.
-        // Declared after `work` and `rx` so `cancel.abort()` runs before
-        // `rx` drops and `tx.send()` fails on the blocking thread.
-        struct InFlight<'a> {
-            found: &'a Found,
-            cancel: AbortSignal,
-            ended: Option<tokio::sync::oneshot::Receiver<()>>,
+        // Stops the blocking transfer (without aborting the caller's `signal`)
+        // and records `handle` in `WINDING_DOWN` if this future is aborted or
+        // dropped before `work` finishes.
+        // Declared after `work` and `rx` so `stop.abort()` runs before `rx`
+        // drops and `tx.send()` fails on the blocking thread.
+        struct InFlight {
+            dir: PathBuf,
+            stop: AbortSignal,
+            handle: Option<Arc<WindingDown>>,
         }
 
-        impl Drop for InFlight<'_> {
+        impl Drop for InFlight {
             fn drop(&mut self) {
-                if let Some(ended) = self.ended.take() {
-                    self.cancel.abort();
-                    *self.found.3.borrow_mut() = Some(ended);
+                if let Some(handle) = self.handle.take() {
+                    self.stop.abort();
+                    let mut map = WINDING_DOWN.lock().unwrap_or_else(|e| e.into_inner());
+                    if !handle.done.load(std::sync::atomic::Ordering::Acquire) {
+                        map.entry(self.dir.clone()).or_default().push(handle);
+                    }
                 }
             }
         }
 
         let mut in_flight = InFlight {
-            found,
-            cancel: signal.clone(),
-            ended: Some(ended_rx),
+            dir: dir_key,
+            stop,
+            handle: Some(handle),
         };
         let post = |received: u64, total: Option<u64>| {
             if let Some(on_progress) = &on_progress {
@@ -1940,7 +2057,7 @@ mod native {
                 // meanwhile; an abort over progress still queued.
                 biased;
                 result = &mut work => {
-                    in_flight.ended = None;
+                    in_flight.handle = None;
                     break result;
                 }
                 () = signal.wait() => {
@@ -2011,7 +2128,7 @@ mod native {
         dir: &std::path::Path,
         delta: &nsh_updater::Delta,
         in_use: &[PathBuf],
-        cancel: &AbortSignal,
+        cancel: &TransferStop<'_>,
         progress: impl FnMut(u64, Option<u64>) -> bool,
     ) -> Result<PathBuf, String> {
         use std::{fs, io::BufWriter};
@@ -2053,8 +2170,10 @@ mod native {
                 size: Some(delta.size),
             };
             download_with_retry(&target, RetryPolicy::DEFAULT, cancel, progress, |_| Ok(()))?;
-            if cancel.aborted() {
-                let _ = fs::remove_file(&patch);
+            if cancel.stopped() {
+                if cancel.caller_aborted() {
+                    let _ = fs::remove_file(&patch);
+                }
                 return Err("download cancelled".to_owned());
             }
             let base = fs::read(&base_path).map_err(|e| e.to_string())?;
@@ -2511,7 +2630,7 @@ mod native {
         let found = sys.locals.get::<Found>();
         let _operation = begin(&found, Kind::Check).await?;
         let (Some(host), Some(data_dir)) = (sys.updater.clone(), sys.data_dir.clone()) else {
-            found.4.borrow_mut().remove(&id);
+            found.3.borrow_mut().remove(&id);
             return Ok(None);
         };
         let worker = host.clone();
@@ -2562,7 +2681,7 @@ mod native {
         })
         .await?;
         let Some((config, available, installed_build)) = checked else {
-            found.4.borrow_mut().remove(&id);
+            found.3.borrow_mut().remove(&id);
             return Ok(None);
         };
         let update = ExtensionUpdate {
@@ -2573,7 +2692,7 @@ mod native {
             size: available.size.map(|size| size as f64),
         };
         let updates = data_dir.join(UPDATES);
-        found.4.borrow_mut().insert(
+        found.3.borrow_mut().insert(
             id.clone(),
             Arc::new(PendingExtension {
                 host,
@@ -2595,7 +2714,7 @@ mod native {
         let found = sys.locals.get::<Found>();
         let _operation = begin(&found, Kind::Update).await?;
         let pending = found
-            .4
+            .3
             .borrow()
             .get(&wanted.id)
             .filter(|pending| pending.available.build as f64 == wanted.build)
@@ -2881,7 +3000,9 @@ mod native {
 
         let found = sys.locals.get::<Found>();
         let _operation = begin(&found, Kind::Update).await?;
-        wound_down(&found).await;
+        if let Some(dir) = updates_dir(&sys, update.as_ref()) {
+            wound_down(&dir).await;
+        }
         let (pending, archive) = downloaded_app(&sys, update)?;
         let installation = pending.installation.clone();
         let version = pending.available.version.clone();
@@ -2943,7 +3064,9 @@ mod native {
     pub(super) async fn install(sys: System, update: Option<Rc<Pending>>) -> Result<(), JsError> {
         let found = sys.locals.get::<Found>();
         let _operation = begin(&found, Kind::Update).await?;
-        wound_down(&found).await;
+        if let Some(dir) = updates_dir(&sys, update.as_ref()) {
+            wound_down(&dir).await;
+        }
         let (pending, archive) = downloaded_app(&sys, update)?;
         let Some(android) = android_updater() else {
             return Err(unavailable());
@@ -2977,7 +3100,9 @@ mod native {
     ) -> Result<(), JsError> {
         let found = sys.locals.get::<Found>();
         let _operation = begin(&found, Kind::Update).await?;
-        wound_down(&found).await;
+        if let Some(dir) = updates_dir(&sys, update.as_ref()) {
+            wound_down(&dir).await;
+        }
         let (pending, archive) = downloaded_app(&sys, update)?;
         let installation = pending.installation.clone();
         // Keep any previously staged exit hook intact until the new stage
@@ -4637,8 +4762,21 @@ mod native {
             target_os = "macos",
             windows
         ))]
+        fn has_winding_down(dir: &std::path::Path) -> bool {
+            let key = normalize_dir(dir);
+            WINDING_DOWN
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&key)
+        }
+
+        #[cfg(any(
+            all(target_os = "linux", not(target_env = "ohos")),
+            target_os = "macos",
+            windows
+        ))]
         #[test]
-        fn dropping_a_held_download_aborts_the_transfer_and_waits_for_it() {
+        fn dropping_a_held_download_stops_waits_across_systems_and_resumes() {
             use std::{
                 future::Future,
                 task::{Context, Poll, Waker},
@@ -4649,7 +4787,7 @@ mod native {
                 .build()
                 .unwrap();
 
-            let dir = TempDir::new("drop-held");
+            let dir = TempDir::new("drop-held-resume");
             let payload = b"0123456789abcdef";
             let sha256 = nsh_updater::sha256(payload);
             let root = dir.path().join("app");
@@ -4673,72 +4811,75 @@ mod native {
             available.size = Some(payload.len() as u64);
 
             let updates = dir.path().join("updates");
-            std::fs::create_dir_all(&updates).unwrap();
-            let delta_part = updates.join("delta-stale.patch.part");
-            std::fs::write(&delta_part, b"stale-patch").unwrap();
+            let make_prompt_state = || {
+                let sys = System {
+                    data_dir: Some(dir.path().to_path_buf()),
+                    ..System::default()
+                };
+                let pending = Rc::new(Pending {
+                    host: host.clone(),
+                    available: available.clone(),
+                    dir: updates.clone(),
+                    archive: RefCell::new(None),
+                    installation: nsh_updater::install::Installation::directory(&root, &exe)
+                        .unwrap(),
+                });
+                (sys, pending)
+            };
 
-            let sys = System::default();
-            let found = sys.locals.get::<Found>();
-            let pending = Rc::new(Pending {
-                host: host.clone(),
-                available,
-                dir: updates.clone(),
-                archive: RefCell::new(None),
-                installation: nsh_updater::install::Installation::directory(&root, &exe).unwrap(),
-            });
-            *found.0.borrow_mut() = Some(pending.clone());
+            let (sys1, pending1) = make_prompt_state();
 
-            // 1. Dropping `download_held` while the blocking transfer is stalled
-            //    (as when the prompt closes or Cancel is pressed) must abort the
-            //    transfer and record `ended_rx` in `found.3`.
+            // 1. Dropping `download_held` on `sys1` while stalled (window close,
+            //    Cancel, or app quit) stops the transfer, keeps `.part` on disk,
+            //    and records the winding-down barrier under `updates`.
             rt.block_on(async {
                 tokio::select! {
-                    _ = download_held(sys.clone(), pending.clone(), None) => {
+                    _ = download_held(sys1.clone(), pending1.clone(), None) => {
                         panic!("stalled download finished unexpectedly");
                     }
                     _ = stalled_rx => {}
                 }
             });
-            assert!(!updating(&sys));
+            assert!(!updating(&sys1));
             assert!(
-                found.3.borrow().is_some(),
-                "dropping download_held must record winding_down receiver in found.3"
+                has_winding_down(&updates),
+                "dropping download_held must record a winding-down barrier for the updates dir"
             );
             let part = updates.join(format!("download-{sha256}.part"));
-            assert!(part.exists());
+            assert_eq!(std::fs::read(&part).unwrap(), &payload[..4]);
 
-            // 2. Dropping a subsequent `download_held` while it is suspended
-            //    waiting on `winding_down` must restore `found.3` instead of
-            //    dropping the barrier.
+            // 2. A brand-new `System` (as Rust `prompt_for_update` creates on
+            //    every call) waits on the same directory barrier instead of
+            //    racing on `.part.lock`, and dropping it mid-wait keeps the
+            //    barrier intact.
+            let (sys2, pending2) = make_prompt_state();
             {
                 let mut cx = Context::from_waker(Waker::noop());
-                let mut second = std::pin::pin!(download_held(sys.clone(), pending.clone(), None));
+                let mut second = std::pin::pin!(download_held(sys2, pending2, None));
                 assert!(matches!(second.as_mut().poll(&mut cx), Poll::Pending));
-                assert!(found.3.borrow().is_none());
             }
             assert!(
-                found.3.borrow().is_some(),
-                "dropping download_held while waiting on winding_down must restore found.3"
+                has_winding_down(&updates),
+                "dropping a second download mid-wait must keep the barrier"
             );
             assert_eq!(host.requests.lock().unwrap().len(), 1);
 
-            // 3. Dropping `wound_down` while waiting must likewise restore `found.3`.
+            // 3. Dropping `wound_down` mid-wait likewise keeps the barrier.
             {
                 let mut cx = Context::from_waker(Waker::noop());
-                let mut waiting = std::pin::pin!(wound_down(&found));
+                let mut waiting = std::pin::pin!(wound_down(&updates));
                 assert!(matches!(waiting.as_mut().poll(&mut cx), Poll::Pending));
-                assert!(found.3.borrow().is_none());
             }
             assert!(
-                found.3.borrow().is_some(),
-                "dropping wound_down must restore found.3"
+                has_winding_down(&updates),
+                "dropping wound_down mid-wait must keep the barrier"
             );
 
-            // 4. The next download waits for the cancelled transfer to wind down,
-            //    does not race on the `.part` lock, and starts fresh from byte 0
-            //    after the cancelled transfer removes `.part` and `delta-*.patch.part`.
+            // 4. A third brand-new `System` waits until `sys1`'s transfer exits,
+            //    then resumes from byte 4 via HTTP Range and completes cleanly.
+            let (sys3, pending3) = make_prompt_state();
             rt.block_on(async {
-                let mut third = std::pin::pin!(download_held(sys.clone(), pending.clone(), None));
+                let mut third = std::pin::pin!(download_held(sys3, pending3, None));
                 {
                     let mut cx = Context::from_waker(Waker::noop());
                     assert!(matches!(third.as_mut().poll(&mut cx), Poll::Pending));
@@ -4752,11 +4893,14 @@ mod native {
                 *host.requests.lock().unwrap(),
                 [
                     ("https://x.dev/app.tar.gz".to_owned(), 0),
-                    ("https://x.dev/app.tar.gz".to_owned(), 0),
+                    ("https://x.dev/app.tar.gz".to_owned(), 4),
                 ]
             );
             assert!(!part.exists());
-            assert!(!delta_part.exists());
+            assert!(
+                !has_winding_down(&updates),
+                "winding-down map entry must be removed once the transfer finishes"
+            );
             let dest = updates.join(format!("download-{sha256}"));
             assert_eq!(std::fs::read(&dest).unwrap(), payload);
         }
@@ -4767,7 +4911,7 @@ mod native {
             windows
         ))]
         #[test]
-        fn dropping_a_held_delta_download_stops_without_full_fallback() {
+        fn dropping_a_held_delta_download_stops_without_full_fallback_and_keeps_part() {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_time()
                 .build()
@@ -4810,8 +4954,10 @@ mod native {
             available.delta = Some(delta);
 
             let updates = dir.path().join("updates");
-            let sys = System::default();
-            let found = sys.locals.get::<Found>();
+            let sys = System {
+                data_dir: Some(dir.path().to_path_buf()),
+                ..System::default()
+            };
             let pending = Rc::new(Pending {
                 host: host.clone(),
                 available,
@@ -4828,20 +4974,131 @@ mod native {
                     _ = stalled_rx => {}
                 }
             });
-            assert!(found.3.borrow().is_some());
+            assert!(has_winding_down(&updates));
 
             release_tx.send(()).unwrap();
-            rt.block_on(wound_down(&found));
+            rt.block_on(wound_down(&updates));
 
-            // Must stop after the delta transfer aborts: no fallback request
-            // to the full archive URL, and no leftover `.patch.part` or `.base`.
+            // Must stop after the delta transfer stops: no fallback request to
+            // the full archive URL, keeps `delta-{key}.patch.part` on disk for
+            // resume, cleans transient `delta-{key}.base`, and clears the map.
             assert_eq!(
                 *host.requests.lock().unwrap(),
                 [("https://x.dev/app.patch".to_owned(), 0)]
             );
             let key = part_key(&sha256);
-            assert!(!updates.join(format!("delta-{key}.patch.part")).exists());
+            let delta_part = updates.join(format!("delta-{key}.patch.part"));
+            assert_eq!(std::fs::read(&delta_part).unwrap(), &payload[..4]);
             assert!(!updates.join(format!("delta-{key}.base")).exists());
+            assert!(!has_winding_down(&updates));
+        }
+
+        #[cfg(any(
+            all(target_os = "linux", not(target_env = "ohos")),
+            target_os = "macos",
+            windows
+        ))]
+        #[test]
+        fn abort_signal_deletes_partial_file_and_waits_across_systems() {
+            use std::{
+                future::Future,
+                task::{Context, Poll, Waker},
+            };
+
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap();
+
+            let dir = TempDir::new("abort-cross-system");
+            let payload = b"0123456789abcdef";
+            let sha256 = nsh_updater::sha256(payload);
+            let root = dir.path().join("app");
+            let exe = root.join("App");
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::write(&exe, b"1.0.0").unwrap();
+
+            let (stalled_tx, stalled_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let host = Arc::new(BlockingStallHost {
+                payload: payload.to_vec(),
+                stalled: std::sync::Mutex::new(Some(stalled_tx)),
+                release: std::sync::Mutex::new(release_rx),
+                requests: Default::default(),
+            });
+
+            let mut available = Available::default();
+            available.version = "2.0.0".into();
+            available.url = "https://x.dev/app.tar.gz".into();
+            available.sha256 = Some(sha256.clone());
+            available.size = Some(payload.len() as u64);
+
+            let updates = dir.path().join("updates");
+            std::fs::create_dir_all(&updates).unwrap();
+            let delta_part = updates.join("delta-stale.patch.part");
+            std::fs::write(&delta_part, b"stale-patch").unwrap();
+
+            let make_sys = || {
+                let sys = System {
+                    data_dir: Some(dir.path().to_path_buf()),
+                    ..System::default()
+                };
+                *sys.locals.get::<Found>().0.borrow_mut() = Some(Rc::new(Pending {
+                    host: host.clone(),
+                    available: available.clone(),
+                    dir: updates.clone(),
+                    archive: RefCell::new(None),
+                    installation: nsh_updater::install::Installation::directory(&root, &exe)
+                        .unwrap(),
+                }));
+                sys
+            };
+
+            let sys1 = make_sys();
+            let signal = AbortSignal::default();
+            let err = rt
+                .block_on(async {
+                    let abort = async {
+                        let _ = stalled_rx.await;
+                        signal.abort();
+                        std::future::pending::<()>().await
+                    };
+                    tokio::select! {
+                        result = download(sys1, None, Some(signal.clone())) => result,
+                        () = abort => unreachable!(),
+                    }
+                })
+                .unwrap_err();
+            assert_eq!(err.code(), Some("ABORT_ERR"));
+            assert!(has_winding_down(&updates));
+
+            // A second `System` waits until the aborted transfer deletes its
+            // partial files and exits, then starts fresh from byte 0.
+            let sys2 = make_sys();
+            rt.block_on(async {
+                let mut next = std::pin::pin!(download(sys2, None, None));
+                {
+                    let mut cx = Context::from_waker(Waker::noop());
+                    assert!(matches!(next.as_mut().poll(&mut cx), Poll::Pending));
+                }
+                assert_eq!(host.requests.lock().unwrap().len(), 1);
+                release_tx.send(()).unwrap();
+                next.await.unwrap();
+            });
+
+            assert_eq!(
+                *host.requests.lock().unwrap(),
+                [
+                    ("https://x.dev/app.tar.gz".to_owned(), 0),
+                    ("https://x.dev/app.tar.gz".to_owned(), 0),
+                ]
+            );
+            let part = updates.join(format!("download-{sha256}.part"));
+            assert!(!part.exists());
+            assert!(!delta_part.exists());
+            assert!(!has_winding_down(&updates));
+            let dest = updates.join(format!("download-{sha256}"));
+            assert_eq!(std::fs::read(&dest).unwrap(), payload);
         }
 
         #[test]
