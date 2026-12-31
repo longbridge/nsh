@@ -1,0 +1,424 @@
+use std::{
+    sync::atomic::AtomicUsize,
+    time::{Duration, SystemTime},
+};
+
+use super::*;
+use crate::element::{JsError, JsObject, component, module, text, view};
+
+/// A row.
+#[derive(Clone, Debug, PartialEq, JsObject)]
+struct Row {
+    /// Its name.
+    name: String,
+    /// How many.
+    count: Option<u32>,
+}
+
+/// Text helpers.
+#[module]
+struct Format;
+
+static DROPPED: AtomicUsize = AtomicUsize::new(0);
+
+struct Dropped;
+
+impl Drop for Dropped {
+    fn drop(&mut self) {
+        DROPPED.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[module]
+impl Format {
+    /// The most.
+    pub const MOST: f64 = 3.0;
+
+    /// "3 times".
+    fn times(count: u32) -> String {
+        format!("{count} times")
+    }
+
+    /// Nothing.
+    fn nothing() {}
+
+    /// Backwards.
+    fn reverse(mut bytes: Vec<u8>) -> Vec<u8> {
+        bytes.reverse();
+        bytes
+    }
+
+    /// The rows with one more each.
+    fn more(rows: Vec<Row>, by: Option<u32>) -> Vec<Row> {
+        rows.into_iter()
+            .map(|row| Row {
+                count: row.count.map(|n| n + by.unwrap_or(1)),
+                ..row
+            })
+            .collect()
+    }
+
+    /// A day later.
+    fn tomorrow(day: SystemTime) -> SystemTime {
+        day + Duration::from_secs(86_400)
+    }
+
+    /// As it came.
+    fn echo(value: JsonValue) -> JsonValue {
+        value
+    }
+
+    /// Fails.
+    fn refuse(path: String) -> Result<String, JsError> {
+        Err(JsError::Range("too far".to_owned())
+            .with_code("EFAR")
+            .with("path", path))
+    }
+
+    /// Panics.
+    fn boom() -> String {
+        panic!("boom")
+    }
+
+    /// Asks the app.
+    fn asks() -> bool {
+        crate::element::signal(1).get() == 1
+    }
+
+    /// What a module guards itself with: "no app" must not read as "no limit".
+    fn allowed() -> bool {
+        !crate::element::access().is_some_and(|access| !access.allows_speech())
+    }
+
+    /// Which engine calls.
+    fn engine() -> bool {
+        crate::element::engine_id().is_some()
+    }
+
+    /// After another thread answers.
+    async fn later(text: String) -> Result<String, String> {
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            let _ = sender.send(text);
+        });
+        let text = receiver.await.map_err(|e| e.to_string())?;
+        if text.is_empty() {
+            return Err("nothing to say".to_owned());
+        }
+        Ok(format!("later {text}"))
+    }
+
+    /// Panics in the task.
+    async fn boom_later() -> u32 {
+        tokio::task::yield_now().await;
+        panic!("boom later")
+    }
+
+    /// Never answers.
+    async fn never() {
+        let _held = Dropped;
+        std::future::pending::<()>().await;
+    }
+}
+
+fn set() -> Registry {
+    let mut set = Registry::ui_set("acme-format");
+    set.defined_by(SetCrate::new("acme-format", "1.2.3"));
+    set.module::<Format>();
+    set
+}
+
+extern "C" fn entry() -> *const Library {
+    library(set)
+}
+
+fn loaded() -> Registry {
+    // SAFETY: an entry of this process.
+    unsafe { registry(entry) }.expect("the library loads")
+}
+
+fn function(name: &str) -> &'static LibraryFunction {
+    let modules = loaded().module_specs();
+    let f = modules[0].functions.iter().find(|f| f.name == name);
+    match f.expect("the function").call {
+        FunctionCall::Library(f) => f,
+        _ => panic!("not the library's"),
+    }
+}
+
+/// Calls `name` with `args`, a task polled to its end.
+fn called(name: &str, args: Vec<Node>) -> Result<Node, Thrown> {
+    // The app's side reads values the same way through any host.
+    let host = LibraryHost {
+        values: RefCell::default(),
+        args: args.into_iter().map(Rc::new).collect(),
+    };
+    let raw = match function(name).call(&host)? {
+        LibraryAnswer::Value(raw) => raw,
+        LibraryAnswer::Task(start) => {
+            let runtime = tokio::runtime::Builder::new_current_thread().build();
+            let value = runtime.unwrap().block_on(start())?;
+            value.to_js_value(&host)?.into_raw()
+        }
+    };
+    Ok(Rc::unwrap_or_clone(host.node_of(raw)))
+}
+
+fn string(text: &str) -> Node {
+    Node::String(text.to_owned())
+}
+
+fn fields(fields: Vec<(&str, Node)>) -> Node {
+    Node::Object(
+        fields
+            .into_iter()
+            .map(|(key, value)| (key.to_owned(), Rc::new(value)))
+            .collect(),
+    )
+}
+
+#[test]
+fn a_library_describes_its_nshm() {
+    let set = loaded();
+    assert_eq!(set.specifier(), Some("acme-format"));
+    let krate = set.defining_crate().unwrap();
+    assert_eq!((krate.name, krate.version), ("acme-format", "1.2.3"));
+    let (own, read) = (set().module_specs(), set.module_specs());
+    assert_eq!(read.len(), 1);
+    assert_eq!(read[0].name, "Format");
+    assert_eq!(read[0].constants[0].name, "MOST");
+    assert_eq!(read[0].constants[0].value, ConstantValue::Number(3.0));
+    for (own, read) in own[0].functions.iter().zip(&read[0].functions) {
+        assert_eq!(own.name, read.name);
+        assert_eq!(own.kind, read.kind, "{}", own.name);
+        assert_eq!(own.promises(), read.promises(), "{}", own.name);
+        assert_eq!(own.params.len(), read.params.len(), "{}", own.name);
+    }
+}
+
+#[test]
+fn values_cross_both_ways() {
+    assert_eq!(
+        called("times", vec![Node::Number(3.0)]),
+        Ok(string("3 times"))
+    );
+    assert_eq!(called("nothing", vec![]), Ok(Node::Undefined));
+    let bytes = |bytes: &[u8]| Node::Bytes(bytes.to_owned());
+    assert_eq!(
+        called("reverse", vec![bytes(&[0, 200, 255])]),
+        Ok(bytes(&[255, 200, 0]))
+    );
+    assert_eq!(called("reverse", vec![bytes(&[])]), Ok(bytes(&[])));
+    let row = |name: &str, count: Node| fields(vec![("name", string(name)), ("count", count)]);
+    let rows = |items: Vec<Node>| Node::Array(items.into_iter().map(Rc::new).collect());
+    let given = rows(vec![row("a", Node::Number(1.0)), row("é", Node::Undefined)]);
+    let own = {
+        let host = LibraryHost::default();
+        let made = vec![
+            Row {
+                name: "a".to_owned(),
+                count: Some(2),
+            },
+            Row {
+                name: "é".to_owned(),
+                count: None,
+            },
+        ];
+        use crate::element::JsValue;
+        let raw = made.to_js(&host).unwrap().into_raw();
+        Rc::unwrap_or_clone(host.node_of(raw))
+    };
+    assert_eq!(called("more", vec![given]), Ok(own));
+    assert_eq!(
+        called("tomorrow", vec![Node::Date(1_500.0)]),
+        Ok(Node::Date(86_401_500.0))
+    );
+    let json = fields(vec![
+        (
+            "list",
+            rows(vec![Node::Null, Node::Bool(true), Node::Number(0.5)]),
+        ),
+        ("text", string("\u{1F600}\0")),
+    ]);
+    assert_eq!(called("echo", vec![json.clone()]), Ok(json));
+}
+
+#[test]
+fn a_call_throws_as_the_nshms_own_code_does() {
+    // What the function throws when the app links its source.
+    let own = |name: &str, args: Vec<Node>| {
+        let host = LibraryHost {
+            values: RefCell::default(),
+            args: args.into_iter().map(Rc::new).collect(),
+        };
+        let modules = set().module_specs();
+        let f = modules[0].functions.iter().find(|f| f.name == name);
+        let FunctionCall::Sync(f) = f.unwrap().call else {
+            panic!("not synchronous")
+        };
+        f(&host).map(|_| ()).unwrap_err()
+    };
+    for (name, args) in [
+        ("times", vec![string("x")]),
+        ("times", vec![]),
+        (
+            "times",
+            vec![Node::Opaque(JsKind::Function, "a function".to_owned())],
+        ),
+        ("reverse", vec![Node::Array(vec![])]),
+        ("more", vec![Node::Array(vec![Rc::new(fields(vec![]))])]),
+        ("refuse", vec![string("/a")]),
+    ] {
+        let thrown = called(name, args.clone()).unwrap_err();
+        assert_eq!(thrown, own(name, args), "{name}");
+    }
+    assert_eq!(
+        called("boom", vec![]),
+        Err(Thrown::Error("boom".to_owned()))
+    );
+}
+
+#[test]
+fn a_function_that_needs_the_app_says_so() {
+    for name in ["asks", "allowed", "engine"] {
+        let Err(Thrown::Error(message)) = called(name, vec![]) else {
+            panic!("{name} ran")
+        };
+        assert!(message.contains("build the nshm from source"), "{message}");
+    }
+}
+
+#[test]
+fn a_task_waits_and_wakes_the_app() {
+    assert_eq!(called("later", vec![string("hi")]), Ok(string("later hi")));
+    assert_eq!(
+        called("later", vec![string("")]),
+        Err(Thrown::Error("nothing to say".to_owned()))
+    );
+    assert_eq!(
+        called("boomLater", vec![]),
+        Err(Thrown::Error("boom later".to_owned()))
+    );
+    // A wrong argument is refused in the call, before there is a task.
+    assert!(matches!(
+        called("later", vec![Node::Null]),
+        Err(Thrown::Type(_))
+    ));
+}
+
+#[test]
+fn a_task_the_app_ends_drops_what_it_holds() {
+    let host = LibraryHost::default();
+    let Ok(LibraryAnswer::Task(start)) = function("never").call(&host) else {
+        panic!("no task")
+    };
+    let mut future = start();
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(future.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(DROPPED.load(Ordering::SeqCst), 0);
+    drop(future);
+    assert_eq!(DROPPED.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn bytes_of_another_build_are_refused() {
+    for bytes in [
+        &[][..],
+        &[99],
+        // A string longer than what follows.
+        &[5, 255, 255, 255, 255, b'a'],
+        // Text that is no UTF-8.
+        &[5, 1, 0, 0, 0, 0xff],
+        // An array of more items than there are bytes.
+        &[8, 255, 255, 255, 255],
+        // More after the value.
+        &[0, 0],
+    ] {
+        assert!(decode(bytes).is_err(), "{bytes:?}");
+    }
+    let deep: Vec<u8> = [8, 1, 0, 0, 0].repeat(MAX_DEPTH + 2);
+    assert!(decode(&deep).is_err());
+}
+
+#[test]
+fn an_unknown_table_is_refused() {
+    extern "C" fn later() -> *const Library {
+        // SAFETY: `entry`'s table lives as long as the process.
+        let known = unsafe { &*entry() };
+        Box::leak(Box::new(Library {
+            abi: ABI + 1,
+            ..*known
+        }))
+    }
+    extern "C" fn none() -> *const Library {
+        std::ptr::null()
+    }
+    // SAFETY: entries of this process.
+    let error = |entry: Entry| unsafe { registry(entry) }.unwrap_err();
+    assert!(error(later).contains("another version of nsh"));
+    assert!(error(none).contains("did not start"));
+}
+
+/// What a library cannot carry.
+#[module]
+struct Needs;
+
+#[module]
+impl Needs {
+    /// Data.
+    fn data(row: Row, by: std::collections::BTreeMap<String, Vec<Row>>) -> Option<Row> {
+        by.is_empty().then_some(row)
+    }
+
+    /// A context.
+    fn context(cx: &mut crate::element::ModuleCx) {
+        cx.dismiss_keyboard();
+    }
+
+    /// A callback.
+    fn callback(done: crate::element::Callback<(u32,)>) {
+        drop(done);
+    }
+
+    /// A node.
+    fn node(at: crate::element::NodeRef) {
+        let _ = at;
+    }
+}
+
+/// A component.
+#[component]
+fn Label() -> impl crate::element::IntoElement {
+    view().child(text("a"))
+}
+
+#[test]
+fn what_needs_the_source_is_named() {
+    if !crate::element::DECLARATIONS {
+        return;
+    }
+    assert_eq!(source_only(&set()), Vec::<String>::new());
+    let mut set = Registry::ui_set("acme-needs");
+    set.register::<Label>().module::<Needs>().setup(|| {});
+    assert_eq!(
+        source_only(&set),
+        [
+            "component `Label`",
+            "`Needs.context`: it takes a `ModuleCx`",
+            "`Needs.callback`: a function is no plain data",
+            "`Needs.node`: `ViewRef` is no plain data",
+            "a setup (`Registry::setup`)",
+        ]
+    );
+}
+
+#[test]
+fn type_names_skip_properties_strings_and_comments() {
+    assert_eq!(
+        type_names(
+            "interface Row { /** A `Name` */ name?: string; kind: \"Left\" | 'R\\'x' | 12; at: Date }"
+        ),
+        ["interface", "Row", "string", "Date"]
+    );
+}

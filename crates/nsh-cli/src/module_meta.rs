@@ -260,6 +260,13 @@ impl ModuleMeta {
         Self::from_metadata(&json)
     }
 
+    /// Whether the crates add anything to a macOS package.
+    pub(crate) fn asks_for_macos(&self) -> bool {
+        !(self.macos_info.is_empty()
+            && self.macos_entitlements.is_empty()
+            && self.macos_strings.is_empty())
+    }
+
     /// What `cargo metadata`'s output `json` declares: each resolved
     /// package's `[package.metadata.nsh]`, its sections for the features
     /// Cargo turned on; and the warnings about what was left out.

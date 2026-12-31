@@ -1504,7 +1504,7 @@ fetched through `nshm::fetch::Fetch`, compared by `nsh_js::surface`); its tests 
   which installed by version, has its `dir` rewritten once. The app's entry decides a package's
   origin; two nshm naming different origins
   without one is an error. Published nshm cannot depend on directories. It also rejects two packages exporting one
-  specifier or platform, and specifiers of NSH's own. `nsh.lock` v2 holds each package's version, source, commit,
+  specifier or platform, and specifiers of NSH's own. `nsh.lock` v2 (v3 with a prebuilt library) holds each package's version, source, commit,
   checksum, installed `dir` (or `path`), `module`, `exports`, `platform` and dependency names; an earlier format is
   resolved again.
 - `mod.rs`: `crates` (called by `rust_app::of` for every command) resolves when the lock no longer fits, installs
@@ -1517,6 +1517,20 @@ fetched through `nshm::fetch::Fetch`, compared by `nsh_js::surface`); its tests 
   workspace root above the copy, and a published crate's manifest has no `[workspace]`). The program's path is the
   one Cargo's build messages report, wherever `CARGO_TARGET_DIR` or its configuration put it.
   `platforms::dispatch` tries it before `PATH`.
+- Prebuilt libraries (`crates/nsh-cli/src/prebuilt/`, macOS arm64 only). `make.rs` is `nsh package` in an nshm's
+  directory: the describe program (`"source_only"` names what a library cannot have), a generated crate around the
+  nshm (`RustApp::library_workspace`) built as a static library, and `ld -r` to one object with a single global symbol,
+  the entry `nsh_nshm_<package>`. `mod.rs` decides whether an app uses libraries (`use_for`, before `rust_app::of`:
+  when it does, there is no `RustApp` and Cargo never runs), and checks them. `nsh.lock`'s `"prebuilt"` hashes come
+  from the `.crate` or the Git commit (`Fetch::prebuilt`), never from `~/.nsh/nshms`, and a lock with one has format 3.
+  Both files are read once; the hash, `object::check` (one global symbol, no linker instructions, no bitcode) and
+  `check_imports` (each import is in a library of the system, by `dlsym`) run on those bytes, and the linker gets a
+  private copy. Anything wrong stops the command: it never falls back to source or to the whole runner. `nsh package`
+  points a slot of the runner's link kit at each entry (`nsh_library_<i>`, gate `nsh_feature_prebuilt`,
+  `crates/nsh-macos-app`). `nsh run` and `nsh test` link the same object to a dynamic library, which `nsh_dev::prebuilt`
+  loads: in `nsh-macos-host`, told by `NSH_NSHM_LIBRARIES`, and in `nsh` itself for headless tests. No release runner has
+  that code. How calls cross is `nsh_core::element::prebuilt`: a versioned C table and an encoding of plain data. Raise
+  `ABI` when it changes, and keep reading from `OLDEST` on, as published libraries stay in use.
 - `"targets"` (an app's entries only; `manifest.rs` refuses them in an nshm's, `check_targets` on a TSX nshm) lists
   the `platform.os` names a Rust nshm is linked for. Resolution and `nsh.lock` ignore it. `main.rs` passes the
   command's target (`run::Target::os`, `PackageTarget::asset_target`, this machine's for a headless `nsh test`,

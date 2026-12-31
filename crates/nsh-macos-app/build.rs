@@ -29,6 +29,10 @@ const PARTS: &[(&str, Option<&str>)] = &[
     ("term", Some("TERM")),
 ];
 
+/// How many prebuilt nshm an app's runner may link (`src/main.rs`,
+/// `prebuilt`; `nsh`'s `prebuilt::link` counts with it).
+const LIBRARIES: usize = 16;
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
@@ -58,6 +62,13 @@ fn main() {
                 "cargo:rustc-link-arg-bins=-Wl,-alias,_nsh_have_feature_websocket,_nsh_feature_websocket"
             );
         }
+        println!(
+            "cargo:rustc-link-arg-bins=-Wl,-alias,_nsh_have_feature_prebuilt,_nsh_feature_prebuilt"
+        );
+        // `nsh package` points one at the entry of each prebuilt nshm.
+        for i in 0..LIBRARIES {
+            println!("cargo:rustc-link-arg-bins=-Wl,-alias,_nsh_library_none,_nsh_library_{i}");
+        }
         for extra in ["camera", "location", "photos", "push", "share", "speech"] {
             println!(
                 "cargo:rustc-link-arg-bins=-Wl,-alias,_nsh_have_extra_{extra},_nsh_part_extra_{extra}"
@@ -74,6 +85,8 @@ fn main() {
         "_nsh_std_*",
         "_nsh_have_feature_*",
         "_nsh_feature_*",
+        "_nsh_library_*",
+        "_nsh_nshm_*",
     ] {
         println!("cargo:rustc-link-arg-bins=-Wl,-unexported_symbol,{symbol}");
     }

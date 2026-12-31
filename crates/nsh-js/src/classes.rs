@@ -41,6 +41,7 @@ use nsh_core::{
         CallbackHandle, ClassDef, ClassInstance, Exception, JsCall, JsClass, JsHost, JsIn, JsKind,
         JsRaw, Member, MemberCall, MemberKind, Posts, PropError, RowField, RustCall, RustOp,
         SharedString, SyncCall, Thrown, Tracer,
+        prebuilt::{LibraryAnswer, LibraryFunction},
     },
 };
 use rquickjs::qjs;
@@ -468,6 +469,28 @@ pub(crate) fn send(
     CallHost::new(cx, this, UNDEFINED, args).send(promise, make)
 }
 
+/// Calls function `f` of an nshm's prebuilt library: in this call, or as the
+/// start of a task ([`send`]).
+pub(crate) fn library(cx: Ctx, this: Raw, args: js::Args<'_>, f: &LibraryFunction) -> Raw {
+    let host = CallHost::new(cx, this, UNDEFINED, args);
+    if f.is_async() {
+        host.send(true, |host| match f.call(host)? {
+            LibraryAnswer::Task(task) => Ok(RustCall::Task(task)),
+            LibraryAnswer::Value(value) => {
+                host.free(value);
+                Err("the prebuilt nshm answered at once where a task was expected".into())
+            }
+        })
+    } else {
+        host.run_sync(|host| match f.call(host)? {
+            LibraryAnswer::Value(value) => Ok(value),
+            LibraryAnswer::Task(_) => {
+                Err("the prebuilt nshm answered with a task where a value was expected".into())
+            }
+        })
+    }
+}
+
 /// The pending exception as a rejected promise (an uncatchable one, an
 /// interrupt, stays thrown).
 fn rejected_with_exception(cx: Ctx) -> Raw {
@@ -660,7 +683,7 @@ impl<'a> CallHost<'a> {
 
     /// Runs `f` in this call (catching a panic): its result, or the
     /// exception.
-    fn run_sync(&self, f: SyncCall) -> Raw {
+    fn run_sync(&self, f: impl FnOnce(&dyn JsHost) -> Result<JsRaw, Thrown>) -> Raw {
         let depth = &classes(self.cx).depth;
         depth.set(depth.get() + 1);
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(self)))

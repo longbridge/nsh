@@ -894,6 +894,7 @@ pub fn app_info() -> Option<crate::platform::AppInfo> {
 /// }
 /// ```
 pub fn access() -> Option<Arc<crate::access::Access>> {
+    super::prebuilt::refuse_without_app();
     super::reactive::try_with_data(|d| d.ambient.access.clone()).flatten()
 }
 
@@ -920,6 +921,7 @@ impl EngineId {
 /// let displaced_by_another_app = running.owner != engine_id();
 /// ```
 pub fn engine_id() -> Option<EngineId> {
+    super::prebuilt::refuse_without_app();
     super::reactive::try_with_data(|d| d.ambient.engine_id).flatten()
 }
 
@@ -1952,6 +1954,7 @@ impl Future for Delay {
             }
             #[cfg(not(target_arch = "wasm32"))]
             None => {
+                super::prebuilt::refuse_without_app();
                 let sleep = self
                     .elsewhere
                     .insert(Box::pin(tokio::time::sleep_until(at.into())));

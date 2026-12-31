@@ -221,7 +221,10 @@ unsafe impl r::Host for Rust {
         let graph = CURRENT.with(Cell::get);
         assert!(
             !graph.is_null(),
-            "no reactive runtime: signals are used on the engine thread, while components run"
+            "{}",
+            super::prebuilt::no_app().unwrap_or(
+                "no reactive runtime: signals are used on the engine thread, while components run"
+            )
         );
         // SAFETY: an entered graph lives until its guard drops.
         unsafe { &mut *graph }

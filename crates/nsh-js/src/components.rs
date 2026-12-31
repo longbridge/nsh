@@ -1036,6 +1036,7 @@ fn module_function_spec(cx: *mut JsContext, spec: &nsh_core::element::FunctionSp
         FunctionCall::Op(make) => (Some(call_op), make as *const ()),
         FunctionCall::Async(start) => (Some(call_task), start as *const ()),
         FunctionCall::Start(start) => (Some(call_start), start as *const ()),
+        FunctionCall::Library(f) => (Some(call_library), std::ptr::from_ref(f).cast()),
     };
     let name = CString::new(spec.name).unwrap_or_default();
     // SAFETY: the opaque is the function's conversion (a function pointer,
@@ -1118,6 +1119,26 @@ unsafe extern "C" fn call_start(
         )
     };
     crate::classes::send(cx, this, args, true, |host| start(host).map(RustCall::Task))
+}
+
+/// A function of an nshm's prebuilt library.
+unsafe extern "C" fn call_library(
+    cx: *mut JsContext,
+    this: JsValue,
+    argc: c_int,
+    argv: *mut JsValue,
+    _magic: c_int,
+    opaque: *mut std::ffi::c_void,
+) -> JsValue {
+    // SAFETY: `module_function` made the opaque from a function that lives
+    // as long as the process, and QuickJS passes `argc` live arguments.
+    let (f, args) = unsafe {
+        (
+            &*opaque.cast::<nsh_core::element::prebuilt::LibraryFunction>(),
+            crate::web::js::Args::new(argc, argv),
+        )
+    };
+    crate::classes::library(cx, this, args, f)
 }
 
 /// A module's object: its functions.

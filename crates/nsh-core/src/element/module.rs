@@ -114,6 +114,9 @@ pub enum FunctionCall {
     /// a promise of the task, rejected with what the call refuses (a
     /// function returning a promise never throws).
     Start(AsyncCall),
+    /// In the prebuilt library of an nshm ([`super::prebuilt`]).
+    #[doc(hidden)]
+    Library(&'static super::prebuilt::LibraryFunction),
 }
 
 impl std::fmt::Debug for FunctionCall {
@@ -129,6 +132,8 @@ impl FunctionCall {
             FunctionCall::Sync(_) => FunctionKind::Sync,
             FunctionCall::Op(_) => FunctionKind::Op,
             FunctionCall::Async(_) | FunctionCall::Start(_) => FunctionKind::Async,
+            FunctionCall::Library(f) if f.is_async() => FunctionKind::Async,
+            FunctionCall::Library(_) => FunctionKind::Sync,
         }
     }
 }

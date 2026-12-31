@@ -11,6 +11,9 @@
 //! - `server` (feature `server`): the CLI side, and [`SiteServer`]: a
 //!   static site as a CDN would serve it (`nsh package --target web --run`).
 
+#[cfg(feature = "prebuilt")]
+#[doc(hidden)]
+pub mod prebuilt;
 pub mod protocol;
 
 #[cfg(feature = "client")]

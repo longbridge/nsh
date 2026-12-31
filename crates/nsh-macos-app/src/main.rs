@@ -22,6 +22,8 @@ fn main() -> std::process::ExitCode {
         if let Some(extra) = extra_parts::registry() {
             sets.push(extra);
         }
+        #[cfg(feature = "link-gates")]
+        sets.extend(prebuilt::registries());
         nsh_platform_macos::set_ui_sets(sets);
     }
     nsh_macos_app::main()
@@ -95,6 +97,7 @@ mod feature_gates {
         fn nsh_feature_shader();
         #[cfg(feature = "websocket")]
         fn nsh_feature_websocket();
+        pub(crate) fn nsh_feature_prebuilt();
     }
 
     #[cfg(feature = "shader")]
@@ -121,6 +124,67 @@ mod feature_gates {
         unsafe {
             nsh_feature_websocket();
         }
+    }
+}
+
+/// The prebuilt nshm `nsh package` links into the runner
+/// (`nsh_core::element::prebuilt`), each reached through a slot the link
+/// points at its entry. The runner of an app without one has its gate at
+/// `nsh_feature_none`, and nothing of this.
+#[cfg(all(target_os = "macos", feature = "link-gates"))]
+mod prebuilt {
+    use std::cell::RefCell;
+
+    use nsh_core::element::{
+        Registry,
+        prebuilt::{Library, registry},
+    };
+
+    thread_local! {
+        /// What the gate found, for [`registries`].
+        static FOUND: RefCell<Vec<Registry>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// The entry of a slot no nshm takes.
+    #[unsafe(no_mangle)]
+    extern "C" fn nsh_library_none() -> *const Library {
+        std::ptr::null()
+    }
+
+    macro_rules! slots {
+        ($($slot:ident)*) => {
+            unsafe extern "C" {
+                $(fn $slot() -> *const Library;)*
+            }
+            const SLOTS: &[nsh_core::element::prebuilt::Entry] = &[$($slot),*];
+        };
+    }
+    slots!(
+        nsh_library_0 nsh_library_1 nsh_library_2 nsh_library_3
+        nsh_library_4 nsh_library_5 nsh_library_6 nsh_library_7
+        nsh_library_8 nsh_library_9 nsh_library_10 nsh_library_11
+        nsh_library_12 nsh_library_13 nsh_library_14 nsh_library_15
+    );
+
+    #[unsafe(no_mangle)]
+    fn nsh_have_feature_prebuilt() {
+        let none = nsh_library_none as *const ();
+        let linked = SLOTS.iter().filter(|slot| **slot as *const () != none);
+        let sets = linked.filter_map(|slot| {
+            // SAFETY: the link points the slot at the entry of a library `nsh`
+            // checked, which is part of this executable.
+            unsafe { registry(*slot) }
+                .inspect_err(|why| log::error!("a prebuilt nshm is not used: {why}"))
+                .ok()
+        });
+        FOUND.with_borrow_mut(|found| found.extend(sets));
+    }
+
+    pub(crate) fn registries() -> Vec<Registry> {
+        // SAFETY: the linker resolves the gate to `nsh_have_feature_prebuilt`
+        // or `nsh_feature_none`, both `fn()`.
+        unsafe { super::feature_gates::nsh_feature_prebuilt() };
+        FOUND.take()
     }
 }
 

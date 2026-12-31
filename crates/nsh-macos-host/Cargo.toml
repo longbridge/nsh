@@ -19,5 +19,5 @@ log.workspace = true
 [target.'cfg(target_os = "macos")'.dependencies]
 nsh-base.workspace = true
 nsh-platform-macos = { workspace = true, features = ["dev"] }
-nsh-dev.workspace = true
+nsh-dev = { workspace = true, features = ["prebuilt"] }
 nsh-engine = { workspace = true, features = ["js"] }

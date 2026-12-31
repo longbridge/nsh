@@ -37,6 +37,7 @@ mod output_dir;
 mod package;
 mod platforms;
 mod play;
+mod prebuilt;
 mod provisioning;
 mod publish_ios;
 mod publish_windows;
@@ -1496,6 +1497,19 @@ fn run(mut command: Command) -> anyhow::Result<ExitCode> {
         }
         *entry = test::app_entry_for_paths(paths)?;
     }
+    // In a Rust nshm's directory, which has no app: its prebuilt library.
+    if let Command::Package(args) = &command
+        && prebuilt::make::is_nshm(&args.entry)
+    {
+        if args.target != package::PackageTarget::Macos {
+            anyhow::bail!(
+                "{} is an nshm: `nsh package` makes its prebuilt library, for `--target macos` \
+                 only so far",
+                ui::path(&args.entry)
+            );
+        }
+        return prebuilt::make::make(&args.entry).map(|()| ExitCode::SUCCESS);
+    }
     if let Some(entry) = command.entry_mut() {
         *entry = entry::resolve(entry)?;
         // A Rust app has no TypeScript to declare things for, unless it
@@ -1622,7 +1636,22 @@ fn run(mut command: Command) -> anyhow::Result<ExitCode> {
         } => Some(entry::resolve(dir).with_context(|| format!("--app {}", dir.display()))?),
         _ => None,
     };
+    // An app whose Rust nshm are all prebuilt for the target needs no Rust.
+    // Not what is made for hosts built elsewhere (a published update, a
+    // server for other machines' hosts), which say what they have.
+    let prebuilt = match &mut command {
+        Command::Publish { .. }
+        | Command::Dev {
+            server_only: true, ..
+        } => false,
+        Command::Package(args) if !args.takes_prebuilt() => false,
+        command => match command.entry_mut() {
+            Some(entry) => prebuilt::use_for(entry, target)?,
+            None => false,
+        },
+    };
     let app = match command.entry_mut() {
+        _ if prebuilt => None,
         Some(entry) => rust_app::of(host.as_deref().unwrap_or(entry), unify, target)?,
         None => None,
     };
@@ -1642,7 +1671,9 @@ fn run(mut command: Command) -> anyhow::Result<ExitCode> {
                 init::write_types_for(entry);
             }
         }
-        return dispatch(command);
+        let result = dispatch(command);
+        prebuilt::clear();
+        return result;
     };
     // An app with Rust crates of its own: described by the program built
     // from them, its hosts built with them. A development session ends
@@ -1700,6 +1731,15 @@ fn run(mut command: Command) -> anyhow::Result<ExitCode> {
             }
             result => return result,
         }
+    }
+}
+
+impl PackageArgs {
+    /// Whether the package may link prebuilt nshm ([`prebuilt`]): one for
+    /// macOS on this Mac's processor, whose runner has a link kit.
+    fn takes_prebuilt(&self) -> bool {
+        self.target == package::PackageTarget::Macos
+            && self.arch.is_none_or(|arch| arch == package::Arch::native())
     }
 }
 

@@ -664,6 +664,32 @@ impl RustApp {
         host_platform: Option<Platform>,
     ) -> anyhow::Result<(Vec<SetDescription>, Vec<SetSplit>)> {
         let what = self.crates_what();
+        let text = self.description_text(host_platform)?;
+        let (sets, mut splits) = read_description(&text, &self.crates, &what)?;
+        let defined = nsh_core::element::description::crates_from_json(&text)
+            .map_err(|e| anyhow::anyhow!("the description of {what}: {e}"))?;
+        set_cargo_nshm(
+            &self.dir,
+            linked_through_cargo(&self.crates, &splits, &defined),
+        );
+        for (split, krate) in splits.iter_mut().zip(&self.crates) {
+            split.foreign = self.shared
+                || !krate.is_listed()
+                || self
+                    .modules
+                    .iter()
+                    .any(|(_, _, copy)| krate.dir.starts_with(copy));
+        }
+        Ok((sets, splits))
+    }
+
+    /// The document [`Self::describe_with`] reads, as the describing program
+    /// printed it.
+    pub(crate) fn description_text(
+        &self,
+        host_platform: Option<Platform>,
+    ) -> anyhow::Result<String> {
+        let what = self.crates_what();
         // Another `nsh` describing the same app (parallel `nsh test`) builds
         // the same program in the same target directory: Cargo relinks it
         // there, removing the former file first, so between this build and
@@ -739,22 +765,7 @@ impl RustApp {
             }
             text
         };
-        let (sets, mut splits) = read_description(&text, &self.crates, &what)?;
-        let defined = nsh_core::element::description::crates_from_json(&text)
-            .map_err(|e| anyhow::anyhow!("the description of {what}: {e}"))?;
-        set_cargo_nshm(
-            &self.dir,
-            linked_through_cargo(&self.crates, &splits, &defined),
-        );
-        for (split, krate) in splits.iter_mut().zip(&self.crates) {
-            split.foreign = self.shared
-                || !krate.is_listed()
-                || self
-                    .modules
-                    .iter()
-                    .any(|(_, _, copy)| krate.dir.starts_with(copy));
-        }
-        Ok((sets, splits))
+        Ok(text)
     }
 
     /// The profile the describing program builds with. A command that

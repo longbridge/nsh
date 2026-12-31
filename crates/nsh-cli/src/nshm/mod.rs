@@ -60,7 +60,7 @@ use anyhow::{Context as _, bail};
 pub(crate) use cargo_toml::relative;
 use dep::Dep;
 pub(crate) use dep::{Added, Origin, Ref};
-pub(crate) use fetch::{Candidate, Fetch, Net, Unpublished, git};
+pub(crate) use fetch::{Candidate, Fetch, Net, Unpublished, checksum, git};
 pub(crate) use manifest::needs_later;
 use nsh_core::platform::Os;
 use resolve::{Lock, Locked, Resolved};
@@ -146,6 +146,77 @@ pub(crate) fn crates(
     let resolved = ensure(dir, config, nsh)?;
     check_targets(&resolved, &deps)?;
     rust_crates(&resolved, &deps, Some(nsh), target)
+}
+
+/// A Rust nshm of an app that has a prebuilt library ([`prebuilt`]).
+#[derive(Debug)]
+pub(crate) struct PrebuiltNshm {
+    pub name: String,
+    pub version: String,
+    /// Its specifier.
+    pub module: String,
+    /// Where it is installed.
+    pub dir: PathBuf,
+    /// The files of its libraries as the lock pins them
+    /// ([`Locked::prebuilt`]).
+    pub files: BTreeMap<String, String>,
+}
+
+/// The Rust nshm the app whose entry is `entry` links for `target`, when
+/// every one has a prebuilt library in `prebuilt/<directory>/` and the app
+/// needs no Rust otherwise. `None`: it builds from source, as one with Rust
+/// of its own does, one with an nshm from a local directory (whose source may
+/// have changed since), one of nsh's own, or one with `"features"`.
+pub(crate) fn prebuilt(
+    entry: &Path,
+    target: Os,
+    directory: &str,
+) -> anyhow::Result<Option<Vec<PrebuiltNshm>>> {
+    let entry = dunce::canonicalize(entry)
+        .with_context(|| format!("entry not found: {}", entry.display()))?;
+    let dir = nsh_bundler::app_dir::app_dir_of(&entry);
+    let Some(text) = nsh_bundler::app_dir::read_optional(&dir.join("nsh.json"))? else {
+        return Ok(None);
+    };
+    // What is wrong with the manifest is said where it is read for good.
+    let Ok(config) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return Ok(None);
+    };
+    if config.get("rust").is_some() || config.get("dependencies").is_none() {
+        return Ok(None);
+    }
+    let deps = dep::read_all(&config)?;
+    let resolved = ensure(&dir, &config, &|| Nsh::for_app(&[]))?;
+    check_targets(&resolved, &deps)?;
+    let packages: Vec<&Locked> = resolved.iter().map(|r| &r.locked).collect();
+    let linked = linked_for(&deps, &packages, Some(target));
+    let mut found = Vec::new();
+    for r in resolved.iter().filter(|r| linked.contains(&r.locked.name)) {
+        let Some(module) = &r.locked.module else {
+            continue;
+        };
+        let has_features = deps
+            .iter()
+            .any(|d| d.name == r.locked.name && !d.features.is_empty());
+        // One that is there and not pinned counts: using it is refused.
+        let library = r.dir.join(fetch::PREBUILT).join(directory);
+        let pinned = r.locked.prebuilt.keys();
+        let has_library = library.is_dir()
+            || pinned
+                .clone()
+                .any(|file| file.split('/').next() == Some(directory));
+        if r.own || has_features || !has_library || matches!(r.origin, Origin::Path(_)) {
+            return Ok(None);
+        }
+        found.push(PrebuiltNshm {
+            name: r.locked.name.clone(),
+            version: r.locked.version.clone(),
+            module: module.clone(),
+            dir: r.dir.clone(),
+            files: r.locked.prebuilt.clone(),
+        });
+    }
+    Ok(Some(found))
 }
 
 /// The names of `packages` (the lock's, or a resolution's) linked for
@@ -531,9 +602,37 @@ fn depend_from_own_crate(
     Ok(())
 }
 
+/// Says which nshm bring a compiled library that `lock` (before the change)
+/// did not pin: nobody can read what is in it.
+fn say_prebuilt(lock: &Lock, resolved: &[Resolved]) {
+    for r in resolved.iter().filter(|r| !r.locked.prebuilt.is_empty()) {
+        let before = lock.packages.iter().find(|p| p.name == r.locked.name);
+        if before.is_some_and(|p| p.prebuilt == r.locked.prebuilt) {
+            continue;
+        }
+        let files = r.locked.prebuilt.keys();
+        let targets: BTreeSet<&str> = files.filter_map(|f| f.split('/').next()).collect();
+        let targets: Vec<&str> = targets.into_iter().collect();
+        notice(
+            "Note",
+            format!(
+                "{} {} brings a compiled library for {}: it runs with the app's permissions, and \
+                 NSH cannot tell whether it was built from the source beside it",
+                r.locked.name,
+                r.locked.version,
+                targets.join(", ")
+            ),
+        );
+    }
+}
+
 /// Says the app needs Rust now, when its nshm bring Rust in, it has no
 /// crate of its own and `lock` (before the change) had no Rust nshm.
 fn say_rust_needed(app: &App, lock: &Lock, resolved: &[Resolved]) {
+    say_prebuilt(lock, resolved);
+    if crate::prebuilt::suffices(&app.dir) {
+        return;
+    }
     if app.config.get("rust").is_some() || lock.packages.iter().any(|p| p.module.is_some()) {
         return;
     }
@@ -576,7 +675,9 @@ pub(crate) fn add(cwd: &Path, added: Added) -> anyhow::Result<()> {
     let result = add_to(&mut app, &mut backup, added);
     if result.is_err() {
         backup.restore()?;
-    } else if let Ok(exe) = std::env::current_exe() {
+    } else if !crate::prebuilt::suffices(&app.dir)
+        && let Ok(exe) = std::env::current_exe()
+    {
         // The next `nsh run` finds the nshm built.
         rust_app::spawn_prebuild(&exe, &app.dir);
     }
@@ -1060,6 +1161,7 @@ fn relock(cwd: &Path, names: &[String]) -> anyhow::Result<()> {
         )?;
         check_rust(&app, &resolved, &deps)?;
         write_lock(&app.dir, &lock, &resolved)?;
+        say_prebuilt(&lock, &resolved);
         let mut changed = false;
         for r in &resolved {
             let old = lock.packages.iter().find(|p| p.name == r.locked.name);
@@ -1338,6 +1440,7 @@ mod tests {
             module: Some(name.into()),
             exports: Default::default(),
             platform: None,
+            prebuilt: BTreeMap::new(),
             dependencies: dependencies.iter().map(|d| (*d).to_owned()).collect(),
         };
         let lock = [

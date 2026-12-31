@@ -16,8 +16,12 @@ workspace = true
 client = ["dep:tungstenite"]
 server = ["dep:axum", "dep:tokio", "dep:nsh-core", "dep:futures-util"]
 
+# Loading the prebuilt libraries of nshm: development hosts and `nsh` only.
+prebuilt = ["dep:nsh-core", "dep:libloading"]
+
 [dependencies]
 dunce.workspace = true
+libloading = { workspace = true, optional = true }
 log.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -372,6 +372,9 @@ fn start(
         .arg("--data-dir")
         .arg(data.path())
         .stdin(Stdio::null());
+    if target == Target::Macos {
+        crate::prebuilt::pass_to_host(&mut command).map_err(|e| format!("{e:#}"))?;
+    }
     if target == Target::Tui {
         command.arg("--headless");
         command.arg("--log-file").arg(data.path().join("host.log"));

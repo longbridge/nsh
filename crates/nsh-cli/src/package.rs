@@ -4526,7 +4526,8 @@ fn prebuilt_extra_link_kit(
 /// link kit (macOS arm64, [`crate::runner_link`]): only the parts the app
 /// imports, in place of the prebuilt runner, which has them all. Returns
 /// the linked runner, to remove once it is installed; a failure keeps the
-/// prebuilt one, with a warning.
+/// prebuilt one, with a warning, unless the app has prebuilt nshm
+/// ([`crate::prebuilt`]), which only linking puts into it.
 fn link_macos_runner(
     options: &PackageOptions<'_>,
     config: &AppConfig,
@@ -4534,17 +4535,26 @@ fn link_macos_runner(
     runners: &mut [MacRunner],
 ) -> anyhow::Result<Option<PathBuf>> {
     use crate::runner_link::Os;
+    // The prebuilt runner as it is lacks the app's prebuilt nshm: an app with
+    // one is linked, or not packaged.
+    let has_libraries = crate::prebuilt::current().is_some();
+    let unlinked = |why: &str| {
+        if has_libraries {
+            bail!("the app's prebuilt nshm cannot be linked into its runner: {why}");
+        }
+        Ok(None)
+    };
     let [runner] = runners else {
-        return Ok(None);
+        return unlinked("a package for several processors has one runner each");
     };
     if runner.fat || crate::rust_app::current().is_some() {
-        return Ok(None);
+        return unlinked("it is not nsh's own runner for this processor");
     }
     let Some(uses) = built.native_use.as_ref() else {
-        return Ok(None);
+        return unlinked("what the bundle imports is not known");
     };
     let Some(kit) = crate::runner_link::kit_for(&runner.path) else {
-        return Ok(None);
+        return unlinked("the runner has no link kit");
     };
     let mut gates = crate::native_features::part_gates(
         Some(uses),
@@ -4553,10 +4563,16 @@ fn link_macos_runner(
         PackageTarget::Macos,
     );
     gates.extend(crate::rust_app::extra_link_gates());
+    if has_libraries {
+        gates.push(crate::prebuilt::GATE.to_owned());
+    }
     if let Err(e) = crate::runner_link::ensure_linker(Os::Macos, &kit) {
         ui::warn(format!("could not add the runner's linker: {e:#}"));
     }
     if let Err(e) = fs::create_dir_all(options.out) {
+        if has_libraries {
+            return unlinked(&e.to_string());
+        }
         ui::warn(format!("kept the prebuilt runner: {e}"));
         return Ok(None);
     }
@@ -4571,6 +4587,10 @@ fn link_macos_runner(
             ui::debug(format!("left out: {}", left_out.join(", ")));
             runner.path = linked.clone();
             Ok(Some(linked))
+        }
+        Err(e) if has_libraries => {
+            let _ = fs::remove_file(&linked);
+            Err(e.context("the app's prebuilt nshm did not link into its runner"))
         }
         Err(e) => {
             step.done("kept the prebuilt runner");

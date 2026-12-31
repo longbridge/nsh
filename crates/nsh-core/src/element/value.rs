@@ -196,6 +196,11 @@ impl TsTypes {
         }
     }
 
+    /// The declaration of type `name`, if it is one of them.
+    pub(crate) fn declaration(&self, name: &str) -> Option<&str> {
+        self.types.get(name).map(String::as_str)
+    }
+
     pub(crate) fn declarations(&self) -> impl Iterator<Item = &str> {
         self.types.values().map(String::as_str)
     }
