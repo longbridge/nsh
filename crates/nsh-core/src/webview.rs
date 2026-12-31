@@ -142,7 +142,8 @@ const SCROLL_SCRIPT: &str = r"function (scrolls) {
     const root = document.documentElement, body = document.body ?? root;
     const styles = [root, body].map((element) => getComputedStyle(element));
     const taken = styles[0].overflow === 'visible'
-      && styles.every(({ contain, containerType }) => contain === 'none' && containerType === 'normal');
+      && styles.every(({ contain, containerType, contentVisibility = 'visible' }) =>
+        contain === 'none' && containerType === 'normal' && contentVisibility === 'visible');
     const kept = taken ? 'visible' : styles[1].overflow.replace(/auto|scroll/g, 'hidden');
     for (const { style } of [root, body])
       for (const side of ['overflow-x', 'overflow-y'])
