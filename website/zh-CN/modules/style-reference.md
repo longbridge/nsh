@@ -424,6 +424,13 @@ view()
 | `pointerEvents` | `"auto" \| "none" \| "box-none" \| "box-only"` | `.pointer_events(PointerEvents::BoxNone)` | 视图及其中的视图接收哪些触摸（`pointer-events-none`、`pointer-events-auto`、`pointer-events-box-none`）。`"none"`：都不接收，其中的视图也不接收，除非某个视图设置了 `"auto"`，与 CSS 一样会继承。`"box-none"`：视图本身不接收，其中的视图照常接收；`"box-only"`：视图本身接收，其中的视图都不接收（两者都来自 React Native，只作用于该视图）。默认为 `"auto"`。见 [触摸与手势](../docs/touch-and-gestures.md#pointerevents)。 |
 | `userSelect` | `"auto" \| "none" \| "text"` | `.select_text()`、`.select_none()` | `<Text>` 能否被选择和复制：`"text"`（`select-text`）可以，`"none"`（`select-none`）不可以；设在视图上时，作用于其中未自行设置的文本。`"auto"`（`select-auto`）为默认值，交给外层视图决定，没有则由平台决定。见 [text](../elements/text.md)。 |
 
+用 `cursor-cell` 提示可以选择单元格，`cursor-all-scroll` 提示可以向任意方向平移，`cursor-context-menu` 提示有上下文菜单。
+拖动时，`copy` 表示复制，`alias` 表示创建快捷方式，`no-drop` 表示当前位置不能放下拖动项。
+光标只改变指针外观。用 [`canDrop`](../elements/drag-and-drop.md#candrop) 指定目标能接收哪些拖动项。
+
+web、Linux 和 Android 用各自的系统光标表示这些操作。macOS 和 GPUI 有上下文菜单、复制和快捷方式光标。
+具体形状随系统而异。例如 Windows 对 `context-menu`、`alias`、`copy` 和 `cell` 都显示箭头。
+
 ### SVG 绘制
 
 CSS 中 SVG 图形的绘制属性：任何元素都可以设置，并像在浏览器中一样由内部元素继承。它们决定 Rust 组件在画布上绘制的内容的颜色和线条。

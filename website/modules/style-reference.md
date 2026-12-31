@@ -424,6 +424,15 @@ For animations driven by values, gestures or springs, use [`nsh`'s animation API
 | `pointerEvents` | `"auto" \| "none" \| "box-none" \| "box-only"` | `.pointer_events(PointerEvents::BoxNone)` | Which touches the view and the views in it take (`pointer-events-none`, `pointer-events-auto`, `pointer-events-box-none`). `"none"`: none, for the views in it too unless one sets `"auto"`, inherited as in CSS. `"box-none"`: none on the view itself, the views in it take theirs; `"box-only"`: the view itself takes them, the views in it none (both React Native's, for the view only). Default `"auto"`. See [touch and gestures](../docs/touch-and-gestures.md#pointerevents). |
 | `userSelect` | `"auto" \| "none" \| "text"` | `.select_text()`, `.select_none()` | Whether a `<Text>` can be selected and copied (`"text"`, `select-text`) or not (`"none"`, `select-none`); a view's reaches the texts in it that set none. `"auto"` (`select-auto`), the default, leaves it to the view around it, else to the platform. See [text](../elements/text.md). |
 
+`cursor-cell` shows where you can select cells, `cursor-all-scroll` where you can pan in any direction and
+`cursor-context-menu` where you can open a context menu. During a drag, use `copy` to suggest a copy and
+`alias` to suggest a shortcut. Use `no-drop` where you can't drop the item. The cursor only changes the
+pointer's appearance. Set [`canDrop`](../elements/drag-and-drop.md#candrop) to decide what a target accepts.
+
+The web, Linux and Android use their own shapes for these keywords. macOS and GPUI have context menu, copy
+and shortcut cursors. The exact shapes depend on the system. For example, Windows shows the arrow for
+`context-menu`, `alias`, `copy` and `cell`.
+
 ### SVG paint
 
 CSS's paint properties of SVG shapes, which any element takes and the elements inside it inherit, as in a browser.
