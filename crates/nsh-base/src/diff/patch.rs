@@ -655,9 +655,11 @@ fn git_names(names: &str) -> Option<(String, String)> {
         return paths(old, new);
     }
     let at = names.as_bytes().windows(3).position(|w| w == b" b/");
-    // An unchanged path under Git's own prefixes has equal halves (above).
+    // After `a/`, a literal ` b/` in an unchanged path with a longer
+    // destination prefix ends before the midpoint and occurs in both copies.
     if let Some(at) = at
         && names.starts_with("a/")
+        && (at + 3 >= names.len() / 2 || !names[at + 3..].contains(" b/"))
     {
         return paths(&names[..at], &names[at + 1..]);
     }
@@ -1374,10 +1376,14 @@ new mode 100755
     #[test]
     fn mode_changes_with_unequal_git_prefixes_keep_spaces_in_the_path() {
         // A mode-only diff has no --- / +++ lines to supply the name.
-        for path in ["docs/start here.sh", "one two", "dir b/start here.sh"] {
-            let patch = format!(
-                "diff --git before/{path} after/{path}\nold mode 100644\nnew mode 100755\n"
-            );
+        for (src, path) in [
+            ("before", "docs/start here.sh"),
+            ("before", "one two"),
+            ("before", "dir b/start here.sh"),
+            ("a", "dir b/start here.sh"),
+        ] {
+            let patch =
+                format!("diff --git {src}/{path} after/{path}\nold mode 100644\nnew mode 100755\n");
             assert_eq!(listed(&patch), [(Some(path.into()), Some(path.into()), 0)]);
         }
     }
