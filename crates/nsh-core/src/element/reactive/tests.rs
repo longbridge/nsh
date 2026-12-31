@@ -738,6 +738,130 @@ fn a_root_that_ran_before_it_goes_with_an_owner_is_kept_with_it() {
     outer.dispose();
 }
 
+/// What a run makes in an owner that is gone lasts to the end of the round,
+/// and so does what goes after it, though no run was let go.
+#[test]
+fn a_row_that_goes_after_something_was_made_in_a_gone_owner_is_kept() {
+    let runtime = Runtime::default();
+    let _entered = runtime.enter();
+    r::FINISHES_RUNS.set(true);
+    let before = runtime.slots_in_use();
+    let (outer, tick) = create_root(|| signal(0));
+    let gone = outer.run(|| create_root(|| ()).0);
+    gone.dispose();
+    let value = Rc::new(());
+    let held = Rc::downgrade(&value);
+    let row = outer.run(|| create_root(|| signal(value)).0);
+    let during = Rc::new(Cell::new(false));
+    let (still, at_end) = (held.clone(), during.clone());
+    let reader = outer.run(|| {
+        let list = computed(move || {
+            if tick.get() == 1 {
+                // This marks what runs; the next leaves something for later.
+                create_root(|| signal(0)).0.dispose();
+                gone.run(|| signal(0));
+                row.dispose();
+                at_end.set(still.upgrade().is_some());
+            }
+        });
+        computed(move || {
+            tick.get();
+            list.get();
+        })
+    });
+    batch(|| {
+        tick.set(1);
+        // Two runs, the list's inside this one.
+        reader.get();
+    });
+    assert!(during.get(), "the run may still read it");
+    assert!(held.upgrade().is_none(), "it went with the round");
+    assert!(runtime.take_failures().is_empty());
+    outer.dispose();
+    assert_eq!(runtime.slots_in_use(), before, "nothing stays");
+}
+
+/// Rows that let an owner go in a run of their own before go at once when
+/// nothing in them runs, and stay when something does, however often a list
+/// lets such rows go.
+#[test]
+fn rows_that_ran_before_go_at_once_unless_they_run() {
+    let runtime = Runtime::default();
+    let _entered = runtime.enter();
+    r::FINISHES_RUNS.set(true);
+    let before = runtime.slots_in_use();
+    let (outer, tick) = create_root(|| signal(0));
+    // Two computations run in it when it lets one go.
+    let row = move || {
+        let value = Rc::new(());
+        let held = Rc::downgrade(&value);
+        let (row, _) = create_root(|| {
+            signal(value);
+            effect(|| {
+                computed(|| create_root(|| signal(0)).0.dispose());
+            });
+        });
+        (row, held)
+    };
+    let idle = Rc::new(RefCell::new(vec![outer.run(row)]));
+    let busy: Rc<RefCell<Option<Owner>>> = Rc::default();
+    let place: Rc<Cell<Option<(Owner, Owner)>>> = Rc::default();
+    let kept_idle = Rc::new(Cell::new(0));
+    let (rows, reading, joins, kept) =
+        (idle.clone(), busy.clone(), place.clone(), kept_idle.clone());
+    let list = outer.run(move || {
+        computed(move || {
+            for (row, held) in rows.borrow_mut().drain(..) {
+                row.dispose();
+                kept.set(kept.get() + held.upgrade().is_some() as i32);
+            }
+            if let Some((view, place)) = joins.take() {
+                // Around what runs only from now on, after a look at it.
+                view.dispose_with(place);
+                place.dispose();
+            } else if let Some(row) = reading.take() {
+                row.dispose();
+            }
+            tick.get()
+        })
+    });
+    // More often than there are marks.
+    for n in 1..=600 {
+        let value = Rc::new(());
+        let mut held = Rc::downgrade(&value);
+        let (view, reader) = outer.run(|| {
+            create_root(|| {
+                signal(value);
+                computed(move || tick.get() + list.get())
+            })
+        });
+        idle.borrow_mut().push(outer.run(row));
+        let goes = n % 3 != 0;
+        if n % 3 == 1 {
+            *busy.borrow_mut() = Some(view);
+        } else if n % 3 == 2 {
+            // The value is the place's, which goes with what runs in it.
+            let value = Rc::new(());
+            held = Rc::downgrade(&value);
+            let made = outer.run(|| create_root(|| signal(value)).0);
+            place.set(Some((view, made)));
+        }
+        batch(|| {
+            tick.set(n);
+            // Let go in its run, it gives what it was before.
+            let was = if goes { 2 * n - 2 } else { 2 * n };
+            assert_eq!(reader.get_untracked(), was);
+            assert!(held.upgrade().is_some(), "round {n}: what runs is kept");
+        });
+        assert_eq!(held.upgrade().is_none(), goes, "round {n}");
+        view.dispose();
+        assert_eq!(kept_idle.get(), 0, "round {n}: nothing ran in the others");
+    }
+    assert!(runtime.take_failures().is_empty());
+    outer.dispose();
+    assert_eq!(runtime.slots_in_use(), before, "nothing stays");
+}
+
 #[test]
 fn a_removed_list_row_never_starts_its_queued_computation() {
     let runtime = Runtime::default();
