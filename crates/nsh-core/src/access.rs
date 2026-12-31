@@ -2922,6 +2922,25 @@ impl Access {
         Ok(())
     }
 
+    /// Leaves out of `attributes` what the implicit first window and NSH's own
+    /// windows, which open without a `windows` grant, may not have, and
+    /// returns their names, for a warning. They keep the levels a main window
+    /// always had, unless a `windows` grant of the app or its host lists
+    /// others; what is never granted by default (the `screenSaver` level,
+    /// click-through) needs its grant as in any window.
+    pub(crate) fn deny_exempt_window_attributes(
+        &self,
+        attributes: &mut crate::desktop::WindowAttributes,
+    ) -> Vec<&'static str> {
+        let level = attributes.level.take_if(|level| {
+            *level != crate::desktop::WindowLevel::ScreenSaver
+                && self.each(|c| c.windows.as_ref().is_none_or(|w| w.allows_level(*level)))
+        });
+        let denied = self.deny_window_attributes(attributes);
+        attributes.level = attributes.level.or(level);
+        denied
+    }
+
     /// Leaves out of `attributes` what the app's capabilities do not grant
     /// a window (an ungranted level, click-through without `overlay`) and
     /// returns their
