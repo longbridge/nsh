@@ -269,6 +269,7 @@ impl Mounter {
                     crate::native::deleted(surface, &view);
                     crate::shader::deleted(surface, &view);
                     crate::gpu::deleted(surface, &view);
+                    let measured = view.is_measured();
                     // A removal animation detaches the view when it ends.
                     // One in a view that animates out leaves with it.
                     let animates = self.layout_animation.is_some() || surface.removals.any();
@@ -284,6 +285,9 @@ impl Mounter {
                     {
                         crate::transition::deleted(surface, &view);
                         self.detach(surface, &view);
+                        if measured {
+                            crate::popup::deleted(&view);
+                        }
                     }
                 }
             }

@@ -146,7 +146,10 @@ impl Mark {
     pub fn touch(&self) -> bool {
         // SAFETY: a `Cell` is not shared with other threads, nothing here
         // runs while the reference lives, and none leaves this module.
-        unsafe { &*self.0.as_ptr() }.is_some() && self.touch_kept()
+        unsafe { &*self.0.as_ptr() }
+            .as_deref()
+            .is_some_and(|kept| !kept.touched)
+            && self.touch_kept()
     }
 
     #[cold]
@@ -193,6 +196,18 @@ impl Mark {
     /// The popup has less room than it had: [`outgrown`] asks again.
     pub fn less_room(&self) {
         self.update(|kept| kept.fits = false);
+    }
+
+    /// Whether it is the overlay of a popup, which closes as the overlay
+    /// leaves its view: what it and its views keep is right for the next one,
+    /// which has no room yet.
+    pub fn closes(&self) -> bool {
+        let mut overlay = false;
+        self.update(|kept| {
+            overlay = kept.overlay;
+            kept.fits &= !overlay;
+        });
+        overlay
     }
 
     fn set(&self, new: Kept) {
@@ -267,6 +282,50 @@ pub fn child_left<V: View>(parent: V, child: &V) -> bool {
 /// marked `parent`. True if that one counts it for as much as before: it was
 /// noted here, and the change is no [`Mark::touch`].
 pub fn moved_inside(mark: &Mark, parent: &Mark, at: (f32, f32)) -> bool {
+    counted_inside(mark, parent, at, |_| true)
+}
+
+/// [`moved_inside`] of a view that goes from size `old` to `new` as well, not
+/// transformed. `views`: it has views, which may draw past it as it shrinks.
+pub fn resized_inside(
+    mark: &Mark,
+    parent: &Mark,
+    at: (f32, f32),
+    (old, new): ((f32, f32), (f32, f32)),
+    views: bool,
+) -> bool {
+    let frame = |(w, h): (f32, f32)| Area {
+        top: Points(0.0),
+        right: Points(w),
+        bottom: Points(h),
+        left: Points(0.0),
+    };
+    counted_inside(mark, parent, at, |kept| {
+        // It draws its frame, no more, and so it will.
+        let drawn = Drawn::of(frame(old));
+        let grows = old.0 <= new.0 && old.1 <= new.1;
+        if kept.look.own != drawn.rest
+            || kept.drawn != Some(drawn)
+            || (views && !kept.look.clips && !grows)
+        {
+            return false;
+        }
+        kept.look.own = frame(new);
+        kept.drawn = Some(Drawn::of(kept.look.own));
+        true
+    })
+}
+
+/// Notes the view marked `mark` as `change` has it, at `at` in the view marked
+/// `parent`, if that one counts it for as much as before. Else nothing is
+/// noted.
+#[inline]
+fn counted_inside(
+    mark: &Mark,
+    parent: &Mark,
+    at: (f32, f32),
+    change: impl FnOnce(&mut Kept) -> bool,
+) -> bool {
     let mut kept = mark.0.take();
     // SAFETY: as in `Mark::touch`.
     let around = unsafe { &*parent.0.as_ptr() }.as_deref();
@@ -278,11 +337,16 @@ pub fn moved_inside(mark: &Mark, parent: &Mark, at: (f32, f32)) -> bool {
         if kept.touched || kept.overlay || drawn.rest != drawn.moved || given.rest != given.moved {
             return None;
         }
+        let was = kept.look;
+        if !change(kept) {
+            return None;
+        }
+        let new = kept.drawn?.rest;
         let to = Area {
-            top: Points(drawn.rest.top.0 + at.1),
-            right: Points(drawn.rest.right.0 + at.0),
-            bottom: Points(drawn.rest.bottom.0 + at.1),
-            left: Points(drawn.rest.left.0 + at.0),
+            top: Points(new.top.0 + at.1),
+            right: Points(new.right.0 + at.0),
+            bottom: Points(new.bottom.0 + at.1),
+            left: Points(new.left.0 + at.0),
         };
         let as_far = |all: Area| {
             holds(all, to)
@@ -291,6 +355,7 @@ pub fn moved_inside(mark: &Mark, parent: &Mark, at: (f32, f32)) -> bool {
         // Cut off, it counts for nothing.
         if !around.look.clips && !(as_far(all.rest) && (all.rest == all.moved || as_far(all.moved)))
         {
+            (kept.look, kept.drawn) = (was, Some(drawn));
             return None;
         }
         kept.given = Some(Drawn::of(to));
@@ -714,7 +779,7 @@ mod tests {
             seed ^= seed << 17;
             (seed >> 16) as usize % below
         };
-        let mut noted = 0;
+        let (mut noted, mut resized) = (0, 0);
         for _ in 0..40 {
             let mut ask = true;
             let counts = Counts::default();
@@ -737,7 +802,24 @@ mod tests {
                             touched.push(view.clone());
                         }
                     };
-                    match next(9) {
+                    match next(10) {
+                        9 => {
+                            let (x, y) = node.at.get();
+                            let to = (x + next(5) as f32 - 2.0, y);
+                            let (old, new) = (node.size.get(), next(60) as f32);
+                            let sizes = ((old, old), (new, new));
+                            let views = !node.children.borrow().is_empty();
+                            let inside = node.scale.get().is_none()
+                                && view.parent().is_some_and(|parent| {
+                                    resized_inside(&node.mark, &parent.0.mark, to, sizes, views)
+                                });
+                            resized += usize::from(inside);
+                            if !inside {
+                                state();
+                            }
+                            node.size.set(new);
+                            node.at.set(to);
+                        }
                         8 => {
                             let (x, y) = node.at.get();
                             let to = (x + next(5) as f32 - 2.0, y + next(5) as f32 - 2.0);
@@ -802,5 +884,6 @@ mod tests {
             }
         }
         assert!(noted > 100, "{noted} moves noted in place");
+        assert!(resized > 50, "{resized} sizes noted in place");
     }
 }

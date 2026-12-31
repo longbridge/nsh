@@ -91,10 +91,19 @@ popover.nsh-popup > arrow { min-width: 0; min-height: 0; }";
 /// in motion (a submenu's row scaled as it shows), beyond its own shadows.
 const MOTION_ROOM: f32 = 12.0;
 
-/// A popup's room is a multiple of this (points): each new one resizes its
-/// surface and adds a rule to the display's styles ([`shadow_class`]), which
-/// a view moving by a transform would otherwise ask for at every point.
+/// An open popup's room grows to a multiple of this (points): each new one
+/// resizes its surface and adds a rule to the display's styles
+/// ([`shadow_class`]), which a view moving by a transform would otherwise ask
+/// for at every point.
 const ROOM_STEP: f32 = 16.0;
+
+/// The longer side of a display is no shorter than this (points): a popup's
+/// room up to it needs no look at which display that is ([`most_room`]).
+const LEAST_DISPLAY: f32 = 256.0;
+
+/// How many changed views of closed popups wait to be looked at until one
+/// opens ([`sync`]).
+const MOST_WAITING: usize = 64;
 
 thread_local! {
     /// Every open popup of this thread: input on a popup surface finds its
@@ -428,8 +437,6 @@ type Told = (Point<Points>, Placement, Size<Points>);
 /// popup, those no longer marked lose theirs, and each root view's room is
 /// given to the core.
 pub(crate) fn sync(surface: &Rc<Surface>) {
-    // Also when no popup is left to place.
-    settle();
     let enabled = surface.popups.enabled();
     let windows = crate::window::roots(surface);
     let mut roots = Vec::with_capacity(1 + windows.len());
@@ -444,18 +451,28 @@ pub(crate) fn sync(surface: &Rc<Surface>) {
             .collect()
     });
     for popup in shown {
+        let (view, root) = (popup.view.upgrade(), popup.root.upgrade());
         let keep = enabled
-            && match (popup.view.upgrade(), popup.root.upgrade()) {
+            && match (&view, &root) {
                 (Some(view), Some(root)) => {
-                    view.parent_view().as_ref() == Some(&root) && shows_beyond(&view)
+                    view.parent_ptr() == root.upcast_ref::<gtk::Widget>().as_ptr()
+                        && shows_beyond(view)
                 }
                 _ => false,
             };
         if keep {
             place(&popup);
         } else {
-            close(surface, &popup);
+            close(surface, &popup, view.as_ref(), root.as_ref());
         }
+    }
+    // Placing an open one looked at what changed. With none open, that waits
+    // until one opens.
+    if TOUCHED.with_borrow(|t| t.len() > MOST_WAITING) {
+        // Too many: they are to be measured again instead, with those above
+        // them. Until then their changes cost nothing.
+        TOUCHED.take().into_iter().for_each(room::children_changed);
+        overlay_changed();
     }
     if !enabled {
         return;
@@ -589,16 +606,19 @@ fn open(surface: &Rc<Surface>, root_id: NodeId, root: &NshView, view: &NshView) 
     root.queue_draw();
 }
 
-fn close(surface: &Surface, popup: &Rc<Popup>) {
+/// Closes `popup`, of overlay `view` in `root` where these are still there.
+fn close(surface: &Surface, popup: &Rc<Popup>, view: Option<&NshView>, root: Option<&NshView>) {
     OPEN.with_borrow_mut(|o| o.retain(|p| !Rc::ptr_eq(p, popup)));
     popup.popover.popdown();
     popup.popover.unparent();
-    settle();
-    if let Some(view) = popup.view.upgrade() {
-        room::forget(&view);
+    // One that left its view keeps what was measured until it opens again;
+    // one still there is the window's to draw.
+    if let Some(view) = view.filter(|view| !view.parent_ptr().is_null()) {
+        settle();
+        room::forget(view);
     }
     // Drawn in the window again while it stays there.
-    if let Some(root) = popup.root.upgrade() {
+    if let Some(root) = root {
         root.queue_draw();
     }
     let any = OPEN.with_borrow(|o| o.iter().any(|p| p.surface == surface.key()));
@@ -634,12 +654,14 @@ fn place(popup: &Popup) {
     let old = popup.margin.get().0;
     if let Some(wanted) = margin(&view, frame.size, old.max(popup.wanted.get())) {
         popup.wanted.set(wanted);
-        let most = popup.root.upgrade().and_then(|root| most_room(&root));
+        let most = (wanted > LEAST_DISPLAY)
+            .then(|| popup.root.upgrade().and_then(|root| most_room(&root)))
+            .flatten();
         let m = most.map_or(wanted, |most| wanted.min(most));
         // The same on both axes: the popover's shadow (`shadow_class`) is.
         if m > old {
             popup.margin.set((m, m));
-            shadow_class(&popup.popover, m as i32);
+            shadow_class(&popup.popover, old as i32, m as i32);
         }
     }
     // The drawing follows the frame wherever the core put it: the painter is
@@ -819,15 +841,24 @@ fn mirror(
 /// that frame (their shadows and outlines), the same on every side so a
 /// flipped popup keeps its gap, and room for motion, or more when a transform
 /// moves them further (a drag preview centred on the pointer is half its width
-/// out), in steps ([`ROOM_STEP`]).
+/// out), in steps ([`ROOM_STEP`]) but for what an opening one draws at rest.
 fn margin(view: &NshView, size: Size<Points>, has: f32) -> Option<f32> {
     let (w, h) = (size.width.0, size.height.0);
     let reach = |area: Area| {
         let [left, top, right, bottom] = sides_of(area);
         (-left).max(-top).max(right - w).max(bottom - h).max(0.0)
     };
-    let room = |drawn: Drawn| (reach(drawn.rest) + MOTION_ROOM).max(reach(drawn.moved));
-    room::outgrown(view, |drawn| room(drawn) <= has).map(|drawn| in_steps(room(drawn)))
+    let rest = |drawn: Drawn| reach(drawn.rest) + MOTION_ROOM;
+    let room = |drawn: Drawn| rest(drawn).max(reach(drawn.moved));
+    let drawn = room::outgrown(view, |drawn| room(drawn) <= has)?;
+    let wanted = room(drawn);
+    // No more than its shadows take as it opens: the popup's surface has it
+    // all round.
+    Some(if has == 0.0 && wanted == rest(drawn) {
+        wanted.ceil().max(ROOM_STEP)
+    } else {
+        in_steps(wanted)
+    })
 }
 
 /// `[left, top, right, bottom]` as an [`Area`], and back.
@@ -861,7 +892,37 @@ fn most_room(root: &NshView) -> Option<f32> {
 /// ([`room::Mark::touch`]), for [`settle`].
 #[cold]
 pub(crate) fn touched(view: &NshView) {
-    TOUCHED.with_borrow_mut(|touched| touched.push(view.clone()));
+    TOUCHED.with_borrow_mut(|touched| {
+        view.imp().waits_at.set(touched.len() as u32);
+        touched.push(view.clone());
+    });
+}
+
+/// `view`, which a popup measured, was deleted: it keeps nothing, and does not
+/// wait to be looked at.
+#[cold]
+pub(crate) fn deleted(view: &NshView) {
+    view.imp().measured.clear();
+    waits_no_more(view);
+}
+
+/// `view` keeps nothing to look at: waiting for that would keep it alive.
+#[cold]
+pub(crate) fn waits_no_more(view: &NshView) {
+    let at = view.imp().waits_at.get() as usize;
+    // Views also go as the thread ends, after the list.
+    let _waited = TOUCHED.try_with(|touched| {
+        let mut touched = touched.borrow_mut();
+        // Looked at since, or never one of them.
+        if touched.get(at) != Some(view) {
+            return None;
+        }
+        let waited = touched.swap_remove(at);
+        if let Some(moved) = touched.get(at) {
+            moved.imp().waits_at.set(at as u32);
+        }
+        Some(waited)
+    });
 }
 
 /// Has every popup placed anew ([`CHANGES`]).
@@ -870,7 +931,7 @@ pub(crate) fn overlay_changed() {
 }
 
 /// Looks at what the views in popups that changed since the last time draw.
-fn settle() {
+pub(crate) fn settle() {
     if TOUCHED.with_borrow(Vec::is_empty) {
         return;
     }
@@ -983,11 +1044,9 @@ impl room::View for NshView {
 /// The contents take a see-through shadow `m` wide (GTK puts them, and the
 /// painter in them, `m` in from the surface's edges) and do not clip, so the
 /// painter draws the overlay's shadow in that room.
-fn shadow_class(popover: &gtk::Popover, m: i32) {
-    for class in popover.css_classes() {
-        if class.starts_with("nsh-popup-shadow-") {
-            popover.remove_css_class(&class);
-        }
+fn shadow_class(popover: &gtk::Popover, old: i32, m: i32) {
+    if old > 0 {
+        popover.remove_css_class(&format!("nsh-popup-shadow-{old}"));
     }
     // One sheet for every room, a few as they come in steps ([`ROOM_STEP`]),
     // kept for the next popup of the same room.
@@ -1394,6 +1453,12 @@ mod tests {
         Bounds::new(point(px(x), px(y)), size(px(w), px(h)))
     }
 
+    /// Closes `popup` as [`sync`] does.
+    fn close(surface: &Surface, popup: &Rc<Popup>) {
+        let (view, root) = (popup.view.upgrade(), popup.root.upgrade());
+        super::close(surface, popup, view.as_ref(), root.as_ref());
+    }
+
     /// A window showing a view whose overlay popup is open.
     fn with_popup() -> (Rc<Surface>, gtk::Window, gtk::Popover) {
         let mut props = Box::<nsh_core::ViewProps>::default();
@@ -1511,6 +1576,133 @@ mod tests {
         });
     }
 
+    /// Nor does a menu that fades out wait, which its frames change with no
+    /// batch after them, nor a row taken out of a closed one before it is
+    /// deleted.
+    #[test]
+    fn what_left_a_popup_is_not_kept_alive() {
+        gtk_test::run(|| {
+            let ids = [2, 1000, 1001, 1002];
+            let gone = |surface: &Rc<Surface>, items: &[MountItem]| {
+                let weak = ids.map(|id| gtk_test::view(surface, id).downgrade());
+                gtk_test::apply(surface, items);
+                weak
+            };
+            let (surface, window, _) = with_popup();
+            fill(&surface, 1);
+            place(&popups_of(&surface.root).pop().expect("the popup"));
+            let fade = nsh_core::LayoutAnimation {
+                delete: Some(nsh_core::LayoutTransition::new(
+                    nsh_core::LayoutCurve::Linear,
+                    30.0,
+                )),
+                ..Default::default()
+            };
+            let mut items = vec![MountItem::LayoutAnimation(fade)];
+            items.extend(ids.map(|id| MountItem::Delete { id }));
+            let menu = gone(&surface, &items);
+            assert!(menu[0].upgrade().is_some(), "it fades out");
+            let left = || menu.iter().all(|view| view.upgrade().is_none());
+            assert!(wait_until(left), "it waited for the next popup");
+            window.destroy();
+
+            let (surface, window, _) = with_popup();
+            fill(&surface, 1);
+            place(&popups_of(&surface.root).pop().expect("the popup"));
+            gtk_test::apply(&surface, &[MountItem::Remove { id: 2 }]);
+            sync(&surface);
+            let items = [
+                hovered(1000, true),
+                moved_by(40.0),
+                MountItem::Remove { id: 1000 },
+                MountItem::Delete { id: 1000 },
+            ];
+            let menu = gone(&surface, &items);
+            assert!(menu[0].upgrade().is_some(), "it may show again");
+            assert!(menu[1].upgrade().is_none(), "the row waited");
+            window.destroy();
+        });
+    }
+
+    /// An overlay that closed and stays keeps what was measured: shown again,
+    /// only the views that changed meanwhile are looked at, and a deleted one
+    /// is not kept alive for that.
+    #[test]
+    fn a_popup_shown_again_looks_only_at_what_changed() {
+        gtk_test::run(|| {
+            let (surface, window, _) = with_popup();
+            fill(&surface, 100);
+            let tall = MountItem::Frame {
+                id: 2,
+                frame: gtk_test::frame(20.0, 20.0, 80.0, 2000.0),
+            };
+            gtk_test::apply(&surface, &[tall]);
+            let overlay = gtk_test::view(&surface, 2);
+            let close = || {
+                gtk_test::apply(&surface, &[MountItem::Remove { id: 2 }]);
+                sync(&surface);
+                assert!(popups_of(&surface.root).is_empty());
+            };
+            let show = || {
+                let insert = MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: 2,
+                    before: None,
+                };
+                gtk_test::apply(&surface, &[insert]);
+                LOOKED.set(0);
+                if popups_of(&surface.root).is_empty() {
+                    open(&surface, ROOT_ID, &surface.root, &overlay);
+                }
+                let looked = LOOKED.get();
+                let kept = room::drawn(&overlay);
+                room::forget(&overlay);
+                assert_eq!(kept, room::drawn(&overlay), "as measured whole");
+                let popup = popups_of(&surface.root).pop().expect("the popup");
+                (looked, popup.margin.get().0)
+            };
+            let hidden = |id: NodeId| {
+                let mut style = Box::<nsh_core::ViewStyle>::default();
+                style.hidden = true;
+                MountItem::ViewStyle { id, style }
+            };
+            place(&popups_of(&surface.root).pop().expect("the popup"));
+            close();
+            let (looked, room) = show();
+            assert!(looked <= 1, "{looked}: nothing changed but the overlay");
+            assert_eq!(room, ROOM_STEP);
+            close();
+            let gone = [1003, 1006].map(|id| gtk_test::view(&surface, id).downgrade());
+            let changes = [moved_by(40.0), hidden(1003), hidden(1006), hidden(1009)];
+            gtk_test::apply(&surface, &changes);
+            // Not in the order they changed in.
+            gtk_test::apply(&surface, &[1003, 1006].map(|id| MountItem::Delete { id }));
+            for gone in gone {
+                assert!(gone.upgrade().is_none(), "it waited for the next popup");
+            }
+            assert_eq!(TOUCHED.with_borrow(Vec::len), 2);
+            let (looked, room) = show();
+            assert!((2..=3).contains(&looked), "{looked}: the rows still there");
+            assert_eq!(room, in_steps(40.0), "a row moved past the edge");
+            close();
+            gtk_test::apply(&surface, &[hidden(1015), hidden(1012)]);
+            sync(&surface);
+            let (looked, _) = show();
+            assert!((2..=3).contains(&looked), "{looked}: the two rows");
+            close();
+            // Many do not wait, and note no change until they are measured.
+            let rows: Vec<_> = (10..99).map(|row| hidden(1000 + row * 3)).collect();
+            gtk_test::apply(&surface, &rows);
+            sync(&surface);
+            assert!(TOUCHED.with_borrow(Vec::is_empty));
+            gtk_test::apply(&surface, &[hovered(1030, true), hidden(1033)]);
+            assert!(TOUCHED.with_borrow(Vec::is_empty));
+            let (looked, _) = show();
+            assert!((89..=91).contains(&looked), "{looked}: those rows");
+            window.destroy();
+        });
+    }
+
     /// Every batch places the open popups: it looks at the views that
     /// changed in one, and where one draws over another area now, at those
     /// above it, whose other views keep theirs.
@@ -1546,6 +1738,14 @@ mod tests {
             assert_eq!(looked(&[hovered(1003, true)]), 0, "a row's color");
             assert_eq!(looked(&[hovered(1003, false)]), 0);
             assert_eq!(looked(&[frame(1001, 5.0)]), 0, "it moved in its row");
+            let sized = |id, w, h| MountItem::Frame {
+                id,
+                frame: gtk_test::frame(4.0, 2.0, w, h),
+            };
+            assert_eq!(looked(&[sized(1001, 40.0, 14.0)]), 0, "smaller in its row");
+            assert_eq!(looked(&[sized(1001, 60.0, 16.0)]), 0, "and larger");
+            assert_eq!(looked(&[sized(1001, 90.0, 16.0)]), 1, "past the edge");
+            assert_eq!(looked(&[sized(1001, 50.0, 16.0)]), 1, "and back");
             assert_eq!(looked(&[moved_by(3.0)]), 1, "past the overlay's edge");
             // Which it alone reached: the room stays while it is open.
             assert_eq!(looked(&[moved_by(1.0)]), 1, "and back");
@@ -1636,6 +1836,36 @@ mod tests {
                     .compute_point(&popup.popover, &graphene::Point::zero());
                 at.is_some_and(|at| at.x() == 208.0 && at.y() == 208.0)
             }));
+            window.destroy();
+        });
+    }
+
+    /// A popup opens with the room its shadow takes, not the next step.
+    #[test]
+    fn a_popup_opens_as_large_as_its_shadow() {
+        gtk_test::run(|| {
+            let (surface, window, _) = with_popup();
+            fill(&surface, 1);
+            let mut style = Box::<nsh_core::ViewStyle>::default();
+            std::sync::Arc::make_mut(style.effects.get_or_insert_default()).box_shadows =
+                [nsh_core::BoxShadow {
+                    offset_y: Points(4.0),
+                    blur: Points(12.0),
+                    color: nsh_core::Color(0x0000_0040),
+                    ..Default::default()
+                }]
+                .into_iter()
+                .collect();
+            gtk_test::apply(&surface, &[MountItem::ViewStyle { id: 2, style }]);
+            let popup = popups_of(&surface.root).pop().expect("the popup");
+            close(&surface, &popup);
+            let overlay = gtk_test::view(&surface, 2);
+            open(&surface, ROOT_ID, &surface.root, &overlay);
+            let popup = popups_of(&surface.root).pop().expect("the popup");
+            assert_eq!(popup.margin.get().0, 34.0, "4 down, 18 of blur, 12 more");
+            gtk_test::apply(&surface, &[moved_by(40.0)]);
+            place(&popup);
+            assert_eq!(popup.margin.get().0, in_steps(40.0), "it grows in steps");
             window.destroy();
         });
     }

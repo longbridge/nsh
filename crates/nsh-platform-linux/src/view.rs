@@ -999,6 +999,9 @@ mod imp {
         pub(crate) bars_round: Cell<u32>,
         /// What it was measured to draw, in a popup (`crate::popup`).
         pub(crate) measured: nsh_core::overlay::room::Mark,
+        /// Where it was last put among those that wait to be looked at
+        /// (`crate::popup::touched`).
+        pub(crate) waits_at: Cell<u32>,
         /// What it keeps of being composited offscreen.
         pub(crate) composited: crate::composite::Composited,
         /// Cached screen-order children for `AccessibleImpl` traversal.
@@ -1020,6 +1023,7 @@ mod imp {
                 parent_id: Cell::new(None),
                 bars_round: Cell::new(0),
                 measured: Default::default(),
+                waits_at: Cell::new(0),
                 composited: Default::default(),
                 reading_order: RefCell::new(None),
             }
@@ -1645,25 +1649,38 @@ impl NshView {
         self.imp().state.borrow_mut()
     }
 
+    /// Whether a popup measured it ([`crate::popup`]).
+    #[inline]
+    pub(crate) fn is_measured(&self) -> bool {
+        self.imp().measured.is_kept()
+    }
+
     /// Whether a popup measured it and `style` leaves what it draws over the
     /// same area: most changes of a style (a hover) are of a color.
     #[inline]
     pub(crate) fn restyles_inside(&self, style: &ViewStyle) -> bool {
-        self.imp().measured.is_kept() && self.state().draws_as_far(style)
+        self.is_measured() && self.state().draws_as_far(style)
     }
 
-    /// Whether a popup measured it and it only moves, to `frame`, inside the
-    /// view it is in ([`nsh_core::overlay::room::moved_inside`]).
+    /// Whether a popup measured it and `frame` leaves it inside the view it is
+    /// in ([`nsh_core::overlay::room::moved_inside`]).
     #[inline]
     pub(crate) fn moves_inside(&self, frame: &Bounds<Points>) -> bool {
-        self.imp().measured.is_kept() && self.moves_inside_parent(frame)
+        self.is_measured() && self.moves_inside_parent(frame)
     }
 
     #[inline(never)]
     fn moves_inside_parent(&self, frame: &Bounds<Points>) -> bool {
-        if self.state().frame.size != frame.size {
-            return false;
-        }
+        let old = {
+            let s = self.state();
+            // A transform may take it elsewhere at another size.
+            if s.frame.size != frame.size
+                && (s.live.is_some() || !s.style.transform.ops().is_empty())
+            {
+                return false;
+            }
+            s.frame.size
+        };
         let parent = self.parent_ptr();
         if parent.is_null() {
             return false;
@@ -1673,11 +1690,17 @@ impl NshView {
         let parent: glib::translate::Borrowed<gtk::Widget> =
             unsafe { glib::translate::from_glib_borrow(parent) };
         parent.downcast_ref::<NshView>().is_some_and(|parent| {
-            nsh_core::overlay::room::moved_inside(
-                &self.imp().measured,
-                &parent.imp().measured,
-                (frame.origin.x.0, frame.origin.y.0),
-            )
+            let (mark, around) = (&self.imp().measured, &parent.imp().measured);
+            let at = (frame.origin.x.0, frame.origin.y.0);
+            if old == frame.size {
+                return nsh_core::overlay::room::moved_inside(mark, around, at);
+            }
+            let sizes = (
+                (old.width.0, old.height.0),
+                (frame.size.width.0, frame.size.height.0),
+            );
+            let views = self.has_children();
+            nsh_core::overlay::room::resized_inside(mark, around, at, sizes, views)
         })
     }
 
@@ -1990,8 +2013,16 @@ impl NshView {
         let ids = self.imp().scroll_ids.get();
         if let Some(old) = old_parent {
             old.track_scrolls(count, ids, false);
-            if nsh_core::overlay::room::child_left(old, self) {
-                crate::popup::overlay_changed();
+            let measured = &self.imp().measured;
+            if measured.is_kept() {
+                let overlay = !old.imp().measured.is_kept() && measured.closes() || {
+                    let overlay = nsh_core::overlay::room::child_left(old, self);
+                    crate::popup::waits_no_more(self);
+                    overlay
+                };
+                if overlay {
+                    crate::popup::overlay_changed();
+                }
             }
         }
         if let Some(new) = &new_parent {

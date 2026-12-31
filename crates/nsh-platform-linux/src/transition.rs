@@ -848,10 +848,16 @@ fn tick(surface: &Rc<Surface>, view: &NshView, now: f64, drawn: bool) -> (Next, 
         ended(surface, view);
         // A removed view may be inserted again later.
         view.set_can_target(true);
+        let measured = view.is_measured();
         if let Some(parent) = view.parent() {
             view.unparent();
             parent.queue_allocate();
             parent.queue_draw();
+        }
+        if measured {
+            // It and the views in it may wait for the next popup, which would
+            // keep them alive: this frame changed it.
+            crate::popup::settle();
         }
         return (Next::Done, false);
     }
