@@ -92,6 +92,8 @@ final class TouchTracker {
                     tracked.clear();
                     endGate();
                     mounter.touchDown(root, e);
+                    View focus = root.findFocus();
+                    if (focus instanceof Box) ((Box) focus).customTouchDown();
                 } else {
                     // Two fingers may zoom or scroll what is under them: nothing waits for an edge pan then.
                     if (tracked.isEmpty() && gateState == 0) endGate();

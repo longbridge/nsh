@@ -1367,6 +1367,15 @@ pub enum SceneQuery {
         /// After the last character.
         end: u32,
     },
+    /// How far scroll view `id` can still scroll along an axis, in points:
+    /// `[back, on]`, towards its left or top and towards its right or
+    /// bottom, or `null` where the platform does not say.
+    ScrollRoom {
+        /// The scroll view.
+        id: u32,
+        /// Along its width, else its height.
+        horizontal: bool,
+    },
     /// The viewport's size in points.
     Viewport,
     /// The text view showing span `id` (a nested text that takes presses)
@@ -2027,6 +2036,23 @@ mod tests {
             serde_json::from_str::<Option<TestClipboardItem>>("null").unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn scroll_room_query_round_trips() {
+        let step = TestStep::Scene {
+            query: SceneQuery::ScrollRoom {
+                id: 2,
+                horizontal: true,
+            },
+        };
+        let wire = serde_json::to_string(&step).unwrap();
+        // As `nsh.js` reads it (`testPage`).
+        assert_eq!(
+            wire,
+            r#"{"step":"scene","query":{"query":"scroll_room","id":2,"horizontal":true}}"#
+        );
+        assert_eq!(serde_json::from_str::<TestStep>(&wire).unwrap(), step);
     }
 
     #[test]

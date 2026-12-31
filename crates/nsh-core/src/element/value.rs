@@ -661,6 +661,7 @@ impl JsValue for crate::AccessibilityState {
             ("busy", self.busy),
             ("hasPopup", self.has_popup),
             ("invalid", self.invalid),
+            ("required", self.required),
         ] {
             if on {
                 host.set_field(object, key, true.to_js(host)?.into_raw())?;
@@ -1226,6 +1227,22 @@ mod tests {
         custom: u32,
         #[prop(default = Some(9))]
         nullable: Option<u32>,
+    }
+
+    /// Every flag an app gives goes back to JS as it came, `required` too.
+    #[test]
+    fn an_accessibility_state_with_required_goes_to_js_and_back() {
+        use crate::element::json_host::{from_json, to_json};
+        let given = serde_json::json!({
+            "disabled": true, "selected": true, "busy": true, "hasPopup": true,
+            "invalid": true, "required": true, "checked": "mixed",
+            "pressed": false, "expanded": true, "current": "page",
+        });
+        let state: crate::AccessibilityState = from_json(&given).unwrap();
+        assert!(state.required);
+        assert_eq!(to_json(&state).unwrap(), given);
+        let none = crate::AccessibilityState::default();
+        assert_eq!(to_json(&none).unwrap(), serde_json::json!({}));
     }
 
     #[test]

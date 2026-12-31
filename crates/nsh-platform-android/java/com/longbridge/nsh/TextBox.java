@@ -648,6 +648,13 @@ final class TextBox extends android.view.ViewGroup implements Node {
         return best;
     }
 
+    /** Whether a tap at ({@code x}, {@code y}) (view pixels) is this text's, or a span's in it. */
+    boolean takesTap(float x, float y) {
+        if (mounter.handlesTap(id)) return true;
+        int link = linkAt(x, y);
+        return link >= 0 && Mounter.hasTap(linkEvents(link));
+    }
+
     int linkNode(int link) {
         return links[link * 3 + 2];
     }

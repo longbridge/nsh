@@ -176,20 +176,22 @@ pub(super) fn update(work_dir: &Path, app_dir: &Path, ran_files: &[RanFile]) -> 
                 }
             }
         }
+        // Two tests may share a name (a loop's): failures go in after the
+        // passes have come out, so one stays recorded whichever ran last.
+        let mut failed = Vec::new();
         for result in &ran.results {
             let entry = FailedTest {
                 file: key.clone(),
                 test: Some(result.name.clone()),
             };
             match result.status {
-                TestStatus::Failed => {
-                    set.insert(entry);
-                }
+                TestStatus::Failed => failed.push(entry),
                 TestStatus::Passed | TestStatus::Skipped | TestStatus::Todo => {
                     set.remove(&entry);
                 }
             }
         }
+        set.extend(failed);
     }
 
     if set.is_empty() {
@@ -318,6 +320,45 @@ mod tests {
         .unwrap();
         assert!(!state_path(&work_dir).exists());
         assert_eq!(load(&work_dir, &root).unwrap(), None);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_name_two_tests_share_stays_while_one_of_them_fails() {
+        let root =
+            std::env::temp_dir().join(format!("nsh-last-failed-shared-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let a = root.join("A.test.ts");
+        std::fs::write(&a, "").unwrap();
+        let root = dunce::canonicalize(&root).unwrap();
+        let a = dunce::canonicalize(&a).unwrap();
+        let work_dir = root.join(".nsh/test");
+        let shared = vec!["adds".to_owned()];
+        let run = |results, scope| {
+            update(&work_dir, &root, &[ran(a.clone(), results, None, scope)]).unwrap();
+        };
+
+        // The one that passes ran after the one that fails.
+        run(vec![failed("adds"), passed("adds")], RunScope::WholeFile);
+        let loaded = load(&work_dir, &root).unwrap().unwrap();
+        assert_eq!(loaded.get(&a), Some(&shared));
+
+        // `--only-failed` runs both again, with the same outcome.
+        run(
+            vec![failed("adds"), passed("adds")],
+            RunScope::Selected(shared.clone()),
+        );
+        let loaded = load(&work_dir, &root).unwrap().unwrap();
+        assert_eq!(loaded.get(&a), Some(&shared));
+
+        // Both pass.
+        run(
+            vec![passed("adds"), passed("adds")],
+            RunScope::Selected(shared.clone()),
+        );
+        assert!(!state_path(&work_dir).exists());
 
         let _ = std::fs::remove_dir_all(&root);
     }
