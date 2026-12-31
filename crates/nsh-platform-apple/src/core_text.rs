@@ -1474,11 +1474,11 @@ impl RunFonts {
         if self.len != len {
             return false;
         }
-        for i in 0..usize::from(len) {
-            let Some(cached) = self.fonts[i].as_deref() else {
+        for (font, &ptr) in self.fonts.iter().zip(ptrs).take(usize::from(len)) {
+            let Some(cached) = font.as_deref() else {
                 return false;
             };
-            if !std::ptr::eq(cached, ptrs[i]) {
+            if !std::ptr::eq(cached, ptr) {
                 return false;
             }
         }
@@ -4394,6 +4394,27 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn run_fonts_match_only_the_active_pointers_in_order() {
+        let small = system_font_size_weight(14.0, 400);
+        let large = system_font_size_weight(28.0, 400);
+        let mut ptrs = [std::ptr::null(); MAX_CACHED_RUN_FONTS];
+        ptrs[0] = &*small as *const CTFont;
+        ptrs[1] = &*large as *const CTFont;
+
+        let mut cached = RunFonts::default();
+        cached.fonts[0] = Some(small);
+        cached.len = 1;
+        assert!(cached.matches(&ptrs, 1));
+        assert!(!cached.matches(&ptrs, 2));
+
+        cached.fonts[1] = Some(large);
+        cached.len = 2;
+        assert!(cached.matches(&ptrs, 2));
+        ptrs.swap(0, 1);
+        assert!(!cached.matches(&ptrs, 2));
     }
 
     #[test]
