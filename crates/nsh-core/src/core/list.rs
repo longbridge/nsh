@@ -2129,18 +2129,23 @@ impl ListState {
         self.pin.is_some()
     }
 
-    /// The items of the row `scrollToIndex` went to while one of them is
-    /// not measured. `viewOffset` may put the viewport far into a row, and
-    /// the row's estimate then ends above all that the window renders: it is
-    /// bound wherever it is, or its size would never be known.
-    fn unmeasured_target(&self) -> Option<RangeInclusive<u32>> {
+    /// The items of the row `scrollToIndex` went to.
+    fn target_row(&self) -> Option<RangeInclusive<u32>> {
         let PinTarget::Index { index, .. } = self.pin?.target else {
             return None;
         };
         let first = self.row_of(index.min(self.count.checked_sub(1)?)) * self.columns;
         let last = first.saturating_add(self.columns).min(self.count) - 1;
-        let measured = self.sizes.items.range(first..=last).count();
-        (measured < (last - first + 1) as usize).then_some(first..=last)
+        Some(first..=last)
+    }
+
+    /// The items of [`Self::target_row`] while one of them is not measured.
+    /// `viewOffset` may put the viewport far into a row, and the row's
+    /// estimate then ends above all that the window renders: it is bound
+    /// wherever it is, or its size would never be known.
+    fn unmeasured_target(&self) -> Option<RangeInclusive<u32>> {
+        self.target_row()
+            .filter(|row| row.clone().any(|i| !self.sizes.items.contains_key(&i)))
     }
 
     /// Whether every item overlapping the viewport has its measured size.
@@ -3481,11 +3486,19 @@ impl ListState {
                 .last()
                 .copied()
         });
-        let kept = std::mem::take(&mut self.kept);
-        // An animated scroll goes by the estimate and is corrected as it
-        // lands.
-        let target = (self.pin.filter(|pin| !pin.animating)).and_then(|_| self.unmeasured_target());
-        let targeted = |i: u32| target.as_ref().is_some_and(|t| t.contains(&i));
+        let mut kept = std::mem::take(&mut self.kept);
+        let kept_len = kept.len();
+        // The row a scroll went to is kept rendered too until it is
+        // measured, also outside the window. An animated scroll goes by the
+        // estimate and is corrected as it lands.
+        if self.pin.is_some_and(|pin| !pin.animating)
+            && self
+                .target_row()
+                .is_some_and(|row| range.is_none_or(|(f, l)| *row.start() < f || l < *row.end()))
+            && let Some(target) = self.unmeasured_target()
+        {
+            kept.extend(target);
+        }
         let mut shown = 0;
         for slot in 0..self.slots.len() as u32 {
             let Some(i) = self.slots[slot as usize].index else {
@@ -3493,7 +3506,7 @@ impl ListState {
             };
             if range.is_some_and(|(f, l)| (f..=l).contains(&i)) {
                 shown += 1;
-            } else if sticky != Some(i) && before != Some(i) && !kept.contains(&i) && !targeted(i) {
+            } else if sticky != Some(i) && before != Some(i) && !kept.contains(&i) {
                 self.unbind(slot);
             }
         }
@@ -3600,9 +3613,6 @@ impl ListState {
             for &i in kept.iter().filter(|&&i| i < count) {
                 bind(self, i, own);
             }
-            for i in target.iter().cloned().flatten() {
-                bind(self, i, own);
-            }
         }
         let (start, end) = self.urgent_span(at);
         // A list that costs its rows first binds its first window's
@@ -3623,7 +3633,6 @@ impl ListState {
                 || sticky == Some(i)
                 || before == Some(i)
                 || kept.contains(&i)
-                || targeted(i)
                 || self.item_overlaps(i, start, end)
             {
                 self.slots[slot].requested = Some(i);
@@ -3632,6 +3641,7 @@ impl ListState {
             }
         }
         binds[new..].sort_unstable_by_key(|b| b.1);
+        kept.truncate(kept_len);
         self.kept = kept;
         // The overscan binds the next round, once the viewport's rows are
         // laid out.
