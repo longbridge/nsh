@@ -387,13 +387,12 @@ impl<M: TextEngine> Core<M> {
             .or_else(|| self.inherited_text_align(key))
             .unwrap_or_default();
         let base = inherited.inherit(&node.text_style);
-        let locale = self.components.shaping_locale;
-        let paragraph = |node: &Node| AttributedText {
+        let mut text = AttributedText {
             paragraph_strut: Some(base),
             align: directed_align(align, node.rtl && !physical),
             writing_direction: node.text_style.writing_direction,
             rtl: node.rtl,
-            locale: Some(locale),
+            locale: Some(self.components.shaping_locale),
             max_lines,
             ellipsize,
             // A line clamp already keeps lines from wrapping past it, and
@@ -421,32 +420,15 @@ impl<M: TextEngine> Core<M> {
         self.attachments_of(key, &mut attached);
         let unplaced = self.update_attachments(key, &attached);
         let in_line = self.attachments_in_line(&attached);
-        let attachments = |joins: Vec<bool>| TextAttachments {
+        let mut parts = TextAttachments {
             alignments: crate::AttachmentAlignments::default(),
-            spacers: Vec::new(),
-            first_byte: 0,
-            joins: joins.into_iter(),
+            padding: Vec::new(),
             in_line: in_line.iter(),
         };
-        let node = &self.nodes[key as usize];
-        let mut text = paragraph(node);
-        let mut parts = attachments(Vec::new());
         self.collect_text(key, base, &mut text, &mut parts, false);
-        if !parts.spacers.is_empty() && !text.no_wrap {
-            let joins = padding_joins(&text.text, &parts.spacers, parts.first_byte);
-            if joins.contains(&true) {
-                text = paragraph(node);
-                parts = attachments(joins);
-                self.collect_text(key, base, &mut text, &mut parts, false);
-            }
-        }
         // Kept for as long as the block shows it: no room past its runs.
         text.spans.shrink_to_fit();
-        let TextAttachments {
-            alignments,
-            spacers,
-            ..
-        } = parts;
+        let mut alignments = parts.alignments;
         self.hide_attachments(key, false);
         if self.font_scaling.is_curved() {
             let paragraph = &self.nodes[key as usize].rare().paragraph;
@@ -467,7 +449,11 @@ impl<M: TextEngine> Core<M> {
         let merge_paint_spans = self.text_engine.shapes_across_paint_spans();
         let cx = self.text_cx(layout);
         cx.deferred = deferred;
-        cx.spacers = spacers;
+        if parts.padding.is_empty() {
+            cx.spacers = Vec::new();
+        } else {
+            text.join_padding(&parts.padding, &mut alignments, &mut cx.spacers);
+        }
         let pretty_changed = cx.pretty.is_some() != pretty;
         if pretty_changed {
             cx.pretty = pretty.then(|| Box::new(Pretty::new()));
@@ -664,9 +650,10 @@ impl<M: TextEngine> Core<M> {
                     // Horizontal padding takes room in the line, as a CSS
                     // inline box's does: an empty attachment at each end in
                     // the span's style, so its background spans it too,
-                    // glued on the inside and, where the attachment would
-                    // add a break, on the outside (`crate::text::PADDING_GLUE`).
-                    // Both the attachment and its glue are
+                    // glued to the span's characters by a word joiner on
+                    // its inner side, so a line breaks around the padded
+                    // span as around its characters, never between them and
+                    // their padding (`crate::text::PADDING_GLUE`). Both are
                     // synthetic: offsets for the app skip them.
                     let (first, last) = span_padding(child, out.rtl);
                     let pad = |out: &mut AttributedText,
@@ -676,23 +663,15 @@ impl<M: TextEngine> Core<M> {
                         if w <= 0.0 {
                             return;
                         }
-                        if parts.spacers.is_empty() {
-                            parts.first_byte = out.text.len();
+                        parts.padding.push((out.text.len(), out.len_utf16()));
+                        let mut buf = [0; 4];
+                        let glue = crate::text::PADDING_GLUE.encode_utf8(&mut buf);
+                        if !start {
+                            out.push(glue, inner);
                         }
-                        let outer = parts.joins.next().unwrap_or(false);
-                        let spacers = &mut parts.spacers;
-                        let glue = |out: &mut AttributedText, spacers: &mut Vec<u32>| {
-                            spacers.push(out.len_utf16());
-                            let mut buf = [0; 4];
-                            out.push(crate::text::PADDING_GLUE.encode_utf8(&mut buf), inner);
-                        };
-                        if !start || outer {
-                            glue(out, spacers);
-                        }
-                        spacers.push(out.len_utf16());
                         out.push_attachment(crate::geometry::size_pt(w, 0.0), inner);
-                        if start || outer {
-                            glue(out, spacers);
+                        if start {
+                            out.push(glue, inner);
                         }
                     };
                     pad(out, parts, first, true);

@@ -2136,6 +2136,37 @@ fn span_padding_does_not_split_the_word_around_it() {
 }
 
 #[test]
+fn span_padding_leaves_thai_word_breaks_to_the_platform() {
+    let mut c = core();
+    apply(&mut c, hidden_span_ops(false));
+    apply(
+        &mut c,
+        vec![
+            Op::SetText {
+                id: 3,
+                text: "ภาษา".into(),
+            },
+            Op::SetText {
+                id: 5,
+                text: "ไทย".into(),
+            },
+            Op::SetText {
+                id: 7,
+                text: "".into(),
+            },
+            Op::SetText {
+                id: 8,
+                text: "สวยมาก".into(),
+            },
+            style_op(4, &[("paddingHorizontal", StyleValue::Number(4.0))]),
+        ],
+    );
+    let text = text_item(&c.commit().unwrap()).unwrap();
+    assert_eq!(text.copied_text(0..text.len_utf16()), "ภาษาไทยสวยมาก");
+    assert_eq!(text.text, "ภาษา\u{fffc}\u{2060}ไทย\u{2060}\u{fffc}สวยมาก");
+}
+
+#[test]
 fn span_padding_widens_its_box_in_the_line() {
     // <Text>a <Text bg paddingHorizontal=4>b</Text> c</Text>
     let mut c = core();

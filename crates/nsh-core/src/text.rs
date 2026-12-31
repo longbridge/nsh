@@ -845,7 +845,145 @@ impl AttachmentCopyText {
     }
 }
 
+const PADDING_PAIR: usize = ATTACHMENT_CHAR.len_utf8() + PADDING_GLUE.len_utf8();
+
+/// Whether the outer edge of this padding adds a break. Look back only
+/// to a safe split, skipping the other spacers of nested or adjacent spans.
+fn padding_break(
+    s: &str,
+    pads: &[(usize, u32)],
+    i: usize,
+    edge: usize,
+    plain: &mut String,
+) -> bool {
+    use unicode_linebreak::{
+        BreakClass::ComplexContext, break_property, linebreaks, split_at_safe,
+    };
+    let byte = pads[i].0;
+    let mut right = byte + PADDING_PAIR;
+    // Letters stay together (LB28); a padding attachment separates them (LB20).
+    if byte > 0
+        && s.as_bytes()[byte - 1].is_ascii_alphabetic()
+        && s.as_bytes().get(right).is_some_and(u8::is_ascii_alphabetic)
+    {
+        return true;
+    }
+    let (_, left) = split_at_safe(&s[..edge]);
+    let next = s[edge..].chars().next().expect("inside the paragraph");
+    let padded = &s[edge - left.len()..edge + next.len_utf8()];
+    if !linebreaks(padded).any(|(at, _)| at == left.len()) {
+        return false;
+    }
+    for &(byte, _) in &pads[i + 1..] {
+        if byte != right {
+            break;
+        }
+        right += PADDING_PAIR;
+    }
+    let Some(after) = s[right..].chars().next() else {
+        return false;
+    };
+    plain.clear();
+    for j in (0..=i).rev() {
+        let start = if j == 0 {
+            0
+        } else {
+            pads[j - 1].0 + PADDING_PAIR
+        };
+        let (rest, tail) = split_at_safe(&s[start..pads[j].0]);
+        plain.insert_str(0, tail);
+        if j == 0 || !rest.is_empty() || !split_at_safe(plain).0.is_empty() {
+            break;
+        }
+    }
+    let Some(before) = plain.chars().next_back() else {
+        return false;
+    };
+    // Dictionary breaks (Thai, Lao, Khmer, Burmese) belong to the platform.
+    if break_property(before as u32) == ComplexContext
+        && break_property(after as u32) == ComplexContext
+    {
+        return false;
+    }
+    let at = plain.len();
+    plain.push(after);
+    !linebreaks(plain).any(|(i, _)| i == at)
+}
+
 impl AttributedText {
+    /// Adds outer joiners to the finished paragraph, counting them with
+    /// the padding they belong to in every UTF-16 range.
+    pub(crate) fn join_padding(
+        &mut self,
+        pads: &[(usize, u32)],
+        alignments: &mut AttachmentAlignments,
+        spacers: &mut Vec<u32>,
+    ) {
+        spacers.clear();
+        spacers.reserve(pads.len() * 2);
+        let mut joins = Vec::new();
+        let mut plain = String::new();
+        for (i, &(byte, unit)) in pads.iter().enumerate() {
+            let opens = self.text[byte..].starts_with(ATTACHMENT_CHAR);
+            let edge = if opens { byte } else { byte + PADDING_PAIR };
+            let start = unit + joins.len() as u32;
+            if edge != 0
+                && edge < self.text.len()
+                && self.text.as_bytes()[edge - 1] != b' '
+                && self.text.as_bytes()[edge] != b' '
+                && !self.no_wrap
+                && joins.last().is_none_or(|&(at, _, _)| at != edge)
+                && padding_break(&self.text, pads, i, edge, &mut plain)
+            {
+                joins.push((edge, unit + u32::from(!opens), opens));
+            }
+            spacers.extend(start..unit + 2 + joins.len() as u32);
+        }
+        if joins.is_empty() {
+            return;
+        }
+        let mut text =
+            String::with_capacity(self.text.len() + joins.len() * PADDING_GLUE.len_utf8());
+        let mut prev = 0;
+        for &(at, _, _) in &joins {
+            text.push_str(&self.text[prev..at]);
+            text.push(PADDING_GLUE);
+            prev = at;
+        }
+        text.push_str(&self.text[prev..]);
+        self.text = text;
+        let shift = |x: &mut u32| *x += joins.partition_point(|&(_, at, _)| at < *x) as u32;
+        for s in &mut self.spans {
+            shift(&mut s.start);
+            shift(&mut s.end);
+        }
+        for l in &mut self.links {
+            shift(&mut l.start);
+            shift(&mut l.end);
+        }
+        for id in &mut self.test_ids {
+            shift(&mut id.start);
+            shift(&mut id.end);
+        }
+        for c in &mut self.copy_texts {
+            shift(&mut c.index);
+        }
+        for a in &mut self.attachments {
+            a.index += joins
+                .partition_point(|&(_, at, opens)| at < a.index || (opens && at == a.index))
+                as u32;
+        }
+        for (index, _) in &mut alignments.values {
+            shift(index);
+        }
+        for (index, _) in &mut alignments.baselines {
+            shift(index);
+        }
+        for (index, _) in &mut alignments.shifts {
+            shift(index);
+        }
+    }
+
     /// Whether the text was made selectable (`userSelect: "text"`, `select-text`).
     pub fn is_selectable(&self) -> bool {
         self.selectable == Some(true)
