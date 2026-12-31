@@ -11,6 +11,10 @@
 //! An entry larger than the whole budget is still shown while leased, and
 //! goes the moment its last lease does.
 //!
+//! Entries not in use can also rest ([`Budget::rest`]): they stay, and a
+//! cache that knows how ([`MemoryCache::rest_with`]) lets the system take
+//! their memory back when it runs short.
+//!
 //! Entries are evicted on the thread that pushed the budget over its limit;
 //! a cache that must release its values somewhere else (a GPU texture on
 //! the render thread) does it from its `on_evict` hook.
@@ -19,7 +23,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     hash::Hash,
     sync::{
-        Arc, LazyLock, Mutex, Weak,
+        Arc, LazyLock, Mutex, OnceLock, Weak,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
@@ -182,6 +186,16 @@ impl Budget {
         give_back();
     }
 
+    /// Rests every entry not in use, in the caches that can
+    /// ([`MemoryCache::rest_with`]). A cache is locked for one entry at a
+    /// time, so a thread that shows an image meanwhile hardly waits.
+    #[doc(hidden)]
+    pub fn rest(&self) {
+        for cache in self.caches() {
+            cache.rest();
+        }
+    }
+
     fn tick(&self) -> u64 {
         self.clock.fetch_add(1, Ordering::Relaxed) + 1
     }
@@ -230,6 +244,8 @@ trait Evict: Send + Sync {
     fn evict_oldest(&self) -> bool;
     /// Evicts every entry not in use.
     fn clear(&self);
+    /// Rests every entry not in use.
+    fn rest(&self);
 }
 
 /// A cache of decoded entries by key, counted in a [`Budget`]. Cloning one
@@ -249,10 +265,28 @@ impl<K, V> Clone for MemoryCache<K, V> {
 /// Called with an entry the cache dropped.
 type OnEvict<K, V> = Box<dyn Fn(&K, &V) + Send + Sync>;
 
+/// How a cache rests its values ([`MemoryCache::rest_with`]).
+struct Rest<V> {
+    rest: fn(&V) -> bool,
+    wake: fn(&V) -> bool,
+}
+
+/// Where an entry's contents are.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Contents {
+    /// In memory.
+    Kept,
+    /// In memory unless the system took them back.
+    Resting,
+    /// Taken back: the entry only waits to be replaced or evicted.
+    Lost,
+}
+
 struct Inner<K, V> {
     budget: Arc<Budget>,
     state: Mutex<State<K, V>>,
     on_evict: Option<OnEvict<K, V>>,
+    rest: OnceLock<Rest<V>>,
 }
 
 struct State<K, V> {
@@ -269,6 +303,7 @@ struct Entry<V> {
     transient: bool,
     /// When it was last used (its place in `unused` while not in use).
     stamp: u64,
+    contents: Contents,
 }
 
 impl<K, V> MemoryCache<K, V>
@@ -299,6 +334,7 @@ where
                 unused: BTreeMap::new(),
             }),
             on_evict,
+            rest: OnceLock::new(),
         });
         let weak = Arc::downgrade(&inner) as Weak<dyn Evict>;
         budget
@@ -309,10 +345,23 @@ where
         MemoryCache { inner }
     }
 
+    /// Has [`Budget::rest`] rest this cache's entries: `rest` lets the
+    /// system take a value's memory back (`false`: it cannot now, the value
+    /// stays as it is), and `wake` keeps it again before a use (`false`: its
+    /// contents are gone, and the entry with them). Both run with the cache
+    /// locked and must not use it.
+    #[doc(hidden)]
+    pub fn rest_with(&self, rest: fn(&V) -> bool, wake: fn(&V) -> bool) {
+        let _ = self.inner.rest.set(Rest { rest, wake });
+    }
+
     /// The entry of `key`, leased for as long as the lease is kept.
     pub fn get(&self, key: &K) -> Option<(V, Lease)> {
         let mut state = self.inner.state();
         let entry = state.entries.get_mut(key)?;
+        if entry.contents != Contents::Kept && !self.inner.wake(entry) {
+            return None;
+        }
         let value = entry.value.clone();
         let unused = entry.leases == 0;
         entry.leases += 1;
@@ -366,6 +415,7 @@ where
                     leases: leases + 1,
                     transient,
                     stamp,
+                    contents: Contents::Kept,
                 },
             );
             old
@@ -490,6 +540,18 @@ impl<K, V> Inner<K, V> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Has a resting entry's contents kept again; whether they still are.
+    /// A lost entry is left for the insert that follows to replace: the
+    /// caller may hold locks `on_evict` takes.
+    #[cold]
+    fn wake(&self, entry: &mut Entry<V>) -> bool {
+        if entry.contents == Contents::Resting {
+            let kept = self.rest.get().is_some_and(|r| (r.wake)(&entry.value));
+            entry.contents = if kept { Contents::Kept } else { Contents::Lost };
+        }
+        entry.contents == Contents::Kept
+    }
+
     fn evicted(&self, key: &K, value: &V) {
         if let Some(f) = &self.on_evict {
             f(key, value);
@@ -549,6 +611,27 @@ impl<K: Hash + Eq + Clone + Send, V: Send> Evict for Inner<K, V> {
         self.budget.used.fetch_sub(entry.cost, Ordering::Relaxed);
         self.evicted(&key, &entry.value);
         true
+    }
+
+    fn rest(&self) {
+        let Some(Rest { rest, .. }) = self.rest.get() else {
+            return;
+        };
+        let mut last = 0;
+        loop {
+            let mut state = self.state();
+            let State { entries, unused } = &mut *state;
+            let Some((stamp, key)) = unused.range(last + 1..).next() else {
+                return;
+            };
+            last = *stamp;
+            if let Some(entry) = entries.get_mut(key)
+                && entry.contents == Contents::Kept
+                && rest(&entry.value)
+            {
+                entry.contents = Contents::Resting;
+            }
+        }
     }
 
     fn clear(&self) {
@@ -696,6 +779,53 @@ mod tests {
         assert!(!cache.contains(&"b"), "b was the oldest");
         assert!(cache.contains(&"a") && cache.contains(&"c") && cache.contains(&"d"));
         assert_eq!(budget.used(), 3 * MB);
+    }
+
+    #[test]
+    fn unused_entries_rest_until_they_are_used() {
+        use std::sync::atomic::AtomicU8;
+
+        const KEPT: u8 = 0;
+        const RESTING: u8 = 1;
+        const TAKEN: u8 = 2;
+        type Value = Arc<AtomicU8>;
+        let state = |v: &Value| v.load(Ordering::Relaxed);
+
+        let budget = Budget::new(10 * MB);
+        let cache = MemoryCache::<_, Value>::new(&budget);
+        cache.rest_with(
+            |v| {
+                v.store(RESTING, Ordering::Relaxed);
+                true
+            },
+            |v| v.swap(KEPT, Ordering::Relaxed) == RESTING,
+        );
+        let plain = MemoryCache::new(&budget);
+        drop(plain.insert("plain", 1, MB));
+        let (shown, away, taken) = (Value::default(), Value::default(), Value::default());
+        let lease = cache.insert("shown", shown.clone(), MB);
+        drop(cache.insert("away", away.clone(), MB));
+        drop(cache.insert("taken", taken.clone(), MB));
+        budget.rest();
+        assert_eq!([&shown, &away, &taken].map(state), [KEPT, RESTING, RESTING]);
+        assert_eq!(budget.used(), 4 * MB, "a resting entry still counts");
+        assert!(plain.get(&"plain").is_some());
+
+        // Used again, it is kept, and rests again only when asked.
+        drop(cache.get(&"away").unwrap());
+        assert_eq!(state(&away), KEPT);
+
+        // The system took this one back: it is not handed out, however often
+        // it is asked for, and the next decode replaces it.
+        taken.store(TAKEN, Ordering::Relaxed);
+        assert!(cache.get(&"taken").is_none());
+        assert!(cache.get(&"taken").is_none());
+        drop(cache.insert("taken", Value::default(), MB));
+        assert!(cache.get(&"taken").is_some());
+        assert_eq!(budget.used(), 4 * MB);
+        drop(lease);
+        budget.clear();
+        assert_eq!(budget.used(), 0);
     }
 
     #[test]
