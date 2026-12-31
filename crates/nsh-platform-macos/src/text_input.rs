@@ -419,6 +419,8 @@ pub(crate) struct InputState {
     lift: RefCell<Option<Lift>>,
     /// Clips copied from the ancestors the lifted pad left behind.
     clips: RefCell<Vec<PadClip>>,
+    /// Its view was deleted; it may still animate out ([`sync`]).
+    deleted: Cell<bool>,
     /// User edits reported to the engine.
     count: Cell<u32>,
     /// A change made here, not by the user, is being applied.
@@ -4881,6 +4883,7 @@ pub(crate) fn create(surface: &Rc<Surface>, view: &NshView) {
             content: Cell::new(None),
             lift: RefCell::new(None),
             clips: RefCell::new(Vec::new()),
+            deleted: Cell::new(false),
             count: Cell::new(0),
             applying: Cell::new(false),
             clipping: Cell::new(false),
@@ -4909,6 +4912,7 @@ pub(crate) fn create(surface: &Rc<Surface>, view: &NshView) {
         }
     });
     view.state_mut().input = Some(input);
+    surface.inputs.borrow_mut().push(view.clone());
 }
 
 // A zero-delta begin has no direction. The first move owns the gesture
@@ -5399,6 +5403,10 @@ pub(crate) fn deleted(view: &NshView) {
     let Some(input) = view.state().input.clone() else {
         return;
     };
+    input.deleted.set(true);
+    if let Some(surface) = input.cx.surface.upgrade() {
+        surface.recall_inputs();
+    }
     let editor = input.editor.borrow().clone();
     input.clear_undo(&editor);
 }
@@ -5956,8 +5964,9 @@ pub(crate) fn resized(view: &NshView) {
 
 /// One display frame: the views above an input can move, scale or fade (a
 /// camera, an animation, a layout) without the input's own frame changing,
-/// and the pad is hosted above them ([`lifted`]). Walks only the branches
-/// that hold inputs.
+/// and the pad is hosted above them ([`lifted`]). Goes through the surface's
+/// inputs, not down the tree to them: what stands beside them and around
+/// them can be thousands of views (#9078).
 pub(crate) fn sync(surface: &Rc<Surface>) {
     #[cfg(test)]
     surface.input_syncs.set(surface.input_syncs.get() + 1);
@@ -5973,41 +5982,58 @@ pub(crate) fn sync(surface: &Rc<Surface>) {
             FORGOTTEN.with(|q| q.borrow_mut().extend(again));
         }
     }
-    let roots = std::iter::once(surface.root.clone()).chain(crate::window::roots(surface));
     let mut lifted = false;
-    for root in roots {
-        sync_view(&root, &mut lifted);
-        // Overlays shown in panels of their own are not among the root
-        // view's subviews any more, but their inputs are still its.
-        for overlay in crate::popup::overlays_of(&root) {
-            sync_view(&overlay, &mut lifted);
+    let mut at = 0;
+    // Read anew for each: placing one reaches AppKit, which may end an edit
+    // and mount or delete another before it returns.
+    loop {
+        let Some(view) = surface.inputs.borrow().get(at).cloned() else {
+            break;
+        };
+        let Some(input) = view.state().input.clone() else {
+            at += 1;
+            continue;
+        };
+        if view.ns().window().is_none() {
+            if input.deleted.get() {
+                // The last one takes its place in the list.
+                surface.inputs.borrow_mut().swap_remove(at);
+                continue;
+            }
+            let raised = input.lift.borrow().is_some();
+            if raised {
+                at += 1;
+            } else {
+                // Before hiding its pad, which may recall it.
+                let view = surface.inputs.borrow_mut().swap_remove(at);
+                surface.inputs_aside.borrow_mut().push(view);
+            }
+            // One out of the tree keeps its pad as it is, ready for the
+            // window it goes into ([`left`]).
+            if (raised || !input.pad.isHidden()) && mounted(&view) {
+                set_hidden(&input, true);
+                lifted |= raised;
+            }
+            continue;
         }
+        let bounds = bounds_of(view.state().frame);
+        let content = input.content.get().unwrap_or(bounds);
+        let around = surroundings(&view, bounds, content);
+        set_hidden(&input, around.hidden);
+        if !around.hidden {
+            place_pad(&view, &input, bounds, around.lifted);
+        }
+        lifted |= input.lift.borrow().is_some();
+        at += 1;
     }
     surface.inputs_lifted.set(lifted);
 }
 
-/// Places the inputs in `view`'s subtree; `lifted` is set when one of their
-/// pads is hosted above its transforms.
-fn sync_view(view: &NshView, lifted: &mut bool) {
-    // Clone before placing: hosting the pad reaches AppKit, which may end
-    // an edit (and change this view's state) before it returns.
-    let input = view.state().input.clone();
-    if let Some(input) = input {
-        let bounds = bounds_of(view.state().frame);
-        let content = input.content.get().unwrap_or(bounds);
-        let around = surroundings(view, bounds, content);
-        set_hidden(&input, around.hidden);
-        if !around.hidden {
-            place_pad(view, &input, bounds, around.lifted);
-        }
-        *lifted |= input.lift.borrow().is_some();
-    }
-    if view.state().input_count == 0 {
-        return;
-    }
-    for child in view.child_views() {
-        sync_view(&child, lifted);
-    }
+/// Whether `view` is under the root of its surface or of a window.
+fn mounted(view: &NshView) -> bool {
+    std::iter::successors(Some(view.clone()), NshView::parent_view)
+        .last()
+        .is_some_and(|top| top.is_root())
 }
 
 /// Lays out and draws the editors of `views` that show, all in visible
@@ -6095,6 +6121,18 @@ fn set_hidden(input: &InputState, hidden: bool) {
     if input.pad.isHidden() != hidden {
         input.pad.setHidden(hidden);
         input.cx.shows_anew();
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn pad_hidden(input: &InputState) -> bool {
+    input.pad.isHidden()
+}
+
+/// The input's view came into a window: [`sync`] places it again.
+pub(crate) fn entered(input: &InputState) {
+    if let Some(surface) = input.cx.surface.upgrade() {
+        surface.recall_inputs();
     }
 }
 
