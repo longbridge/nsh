@@ -6072,7 +6072,9 @@ mod tests {
                     Point::new(Points(0.0), Points(0.0)),
                     Size::new(Points(w), Points(h)),
                 );
-                s.image = Some(crate::image::ImageState::loaded_for_test(64, 64.0));
+                s.image = Some(Box::new(crate::image::ImageState::loaded_for_test(
+                    64, 64.0,
+                )));
             }
 
             // Show and paint -> uploads the 64x64 image GPU bitmap into `BITMAPS`.
@@ -6108,7 +6110,7 @@ mod tests {
                 img.state()
                     .image
                     .as_ref()
-                    .is_some_and(crate::image::ImageState::has_picture_for_test),
+                    .is_some_and(|i| i.has_picture_for_test()),
                 "hiding window must preserve decoded CPU picture on the view"
             );
 
