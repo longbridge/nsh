@@ -256,7 +256,9 @@
   on by them, Shift+click extends; Ctrl / Cmd+A, Ctrl / Cmd+C, Escape; a press elsewhere clears, unless it is on a
   link or a control that selects no text itself (`nsh_core::input::keeps_selection`), whose action may be about the
   selected text, as native buttons leave it; an `Editor`, pressed or focused by the app, ends it; a dialog over the
-  selection has the keys; other text put where an end is clears it (`SelectionModel::texts_changed`); keys extend the
+  selection has the keys; other text put where an end is clears it (`SelectionModel::texts_changed`). When text
+  grows before a trailing inline view with no `copyText`, a drag through that view still selects only the original
+  words. Keys extend the
   selection's focus with `SelectionModel::extend` by a `Movement` (a character cluster, a word, a line at a kept x, a
   line's or paragraph's edge, the document's) and the backend reveals `focus_caret`: macOS and Windows so far), touch screens with a
   long press (a word) and then the platform's handles and edit menu (Copy, Select All). Texts with `userSelect: "none"`
