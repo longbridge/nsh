@@ -144,7 +144,7 @@ pub(crate) struct HostWindow<'a> {
     pub(crate) size: Option<&'a str>,
     /// The display the window opens on, from 1 (the primary display).
     pub(crate) display: Option<usize>,
-    /// Never the active app (`--no-focus`): the window shows, the
+    /// Never the active app (`--silent`): the window shows, the
     /// keyboard stays with the app the user types in, as `nsh test` runs
     /// its apps.
     pub(crate) background: bool,
@@ -189,7 +189,7 @@ impl HostWindow<'_> {
             && (!crate::test_host::runs_in_background(target) || rust_root)
         {
             bail!(
-                "--no-focus needs --target ios, or a desktop host (--target macos, linux, windows or gpui) and a TSX entry"
+                "--silent needs --target ios, or a desktop host (--target macos, linux, windows or gpui) and a TSX entry"
             );
         }
         if self.headless
@@ -372,7 +372,7 @@ pub(crate) fn run(
                 if window.headless {
                     "headless"
                 } else {
-                    "no-focus"
+                    "silent"
                 },
                 device.name
             );
@@ -2635,7 +2635,7 @@ pub(crate) enum SimulatorWindow {
     Front,
     /// Opened, or left where it is, without becoming the active app, so the
     /// keyboard stays with the app the user types in: `nsh run
-    /// --no-focus`, and `nsh test`, whose input goes to the app in the
+    /// --silent`, and `nsh test`, whose input goes to the app in the
     /// simulator directly.
     Behind,
 }
@@ -3309,7 +3309,7 @@ mod tests {
     use crate::android::DevRoute;
 
     /// `nsh run` brings the simulators' window to the front; `nsh run
-    /// --no-focus` and `nsh test` open it without activating it (`open
+    /// --silent` and `nsh test` open it without activating it (`open
     /// -g`), so the keyboard stays with the app the user types in.
     #[test]
     fn only_a_run_brings_the_simulator_to_the_front() {
@@ -3570,7 +3570,7 @@ mod tests {
         assert_eq!(placed.args(), ["--display", "2"]);
     }
 
-    /// `--no-focus` reaches the desktop hosts that run tests in the
+    /// `--silent` reaches the desktop hosts that run tests in the
     /// background, for a TSX entry, and the simulators' window, for any app.
     #[test]
     fn the_desktop_hosts_and_the_simulators_run_in_the_background() {
