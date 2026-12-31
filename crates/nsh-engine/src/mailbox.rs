@@ -1,13 +1,12 @@
 //! The queue of the engine's thread on Apple platforms: crossbeam's unbounded
-//! channel, with a receiver that spins for a moment on an empty queue and
-//! then parks.
+//! channel, with another way to wait for a message.
 //!
 //! crossbeam's own `recv` yields the processor a few times before it parks.
-//! On Darwin a thread that yields while others wait for a processor runs
-//! below them for up to 10 ms, whatever its priority class, so on a busy
+//! On Darwin `sched_yield` lowers the thread below all others that wait for a
+//! processor, for up to 10 ms and whatever its priority class, so on a busy
 //! machine a message sent then waited several milliseconds for the engine.
-//! The spin lasts a little less than those yields do on an idle machine, so
-//! it costs no more than they did, and never gives the processor away.
+//! This one yields as often with `swtch`, which gives way to threads of the
+//! same priority but lowers nothing, and then parks.
 //! Elsewhere the engine uses crossbeam's channel as it is.
 
 use std::{
@@ -17,15 +16,18 @@ use std::{
         atomic::{Ordering, fence},
     },
     thread::Thread,
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 use crossbeam_channel::{RecvError, RecvTimeoutError, SendError, TryIter, TryRecvError};
 
-/// How long the thread looks at an empty queue before it parks. Crossbeam's
-/// four yields take about 2.8 µs on an idle M6, and a spin of that length
-/// used 1% more processor time than they did.
-const SPIN: Duration = Duration::from_nanos(2_400);
+/// How often the thread yields before it parks, as crossbeam does.
+const YIELDS: u32 = 4;
+
+unsafe extern "C" {
+    /// `<mach/mach_traps.h>`: `sched_yield` without the lowered priority.
+    safe fn swtch() -> libc::boolean_t;
+}
 
 /// A queue without a limit. One thread at most waits on it
 /// ([`Receiver::recv`]): the first that does.
@@ -116,9 +118,8 @@ pub(crate) struct Receiver<T> {
 }
 
 impl<T> Receiver<T> {
-    /// Returns once a message is queued, at the latest after about [`SPIN`].
+    /// Returns once a message is queued, at the latest after the last yield.
     fn spin(&self) {
-        // Crossbeam's own spins, which need no clock.
         for step in 0..=6 {
             if !self.rx.is_empty() {
                 return;
@@ -127,9 +128,11 @@ impl<T> Receiver<T> {
                 std::hint::spin_loop();
             }
         }
-        let end = Instant::now() + SPIN;
-        while self.rx.is_empty() && Instant::now() < end {
-            std::hint::spin_loop();
+        for _ in 0..YIELDS {
+            if !self.rx.is_empty() {
+                return;
+            }
+            swtch();
         }
     }
 
@@ -193,6 +196,8 @@ impl<T> Clone for Receiver<T> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
 
     #[test]
