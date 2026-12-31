@@ -4116,8 +4116,8 @@ impl<M: TextEngine> Core<M> {
         let Some((inner, shown)) = view else {
             // Gone from the tree, as when its row scrolled so far that the
             // list took its cell.
-            let (at, kept, _) = self.overlay(key)?.covered?;
-            return (kept == size).then_some(at);
+            let covered = self.overlay(key)?.covered.as_deref()?;
+            return (covered.size == size).then_some(covered.at);
         };
         // Its frame in its parent: a scroll moves the parent's content,
         // not this; a row inserted before it does. Its size too: placed
