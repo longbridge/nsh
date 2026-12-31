@@ -75,6 +75,8 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
     static boolean recording;
     /** The backdrops in windows, which invalidations in the same window mark ({@link #changed}). */
     private static final java.util.ArrayList<Backdrop> attached = new java.util.ArrayList<>();
+    /** The scroll views whose invalidation this frame's recordings took ({@link #owe}). */
+    private static final java.util.ArrayList<ScrollBox> owed = new java.util.ArrayList<>();
     /** The box invalidating for a change inside its bounds ({@link Box#invalidateInside}), or null. */
     static View inside;
     private static final android.graphics.Rect changedRect = new android.graphics.Rect();
@@ -234,6 +236,7 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
         Box.piecesStale = true;
         view.removeOnAttachStateChangeListener(this);
         view.getViewTreeObserver().removeOnPreDrawListener(this);
+        repayAll();
         node.discardDisplayList();
         releaseWebViews();
         under = java.util.Collections.emptyList();
@@ -251,6 +254,7 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
     @Override
     public void onViewDetachedFromWindow(View v) {
         v.getViewTreeObserver().removeOnPreDrawListener(this);
+        repayAll();
         attached.remove(this);
         Box.piecesStale = true;
         window = null;
@@ -259,6 +263,44 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
         node.discardDisplayList();
         releaseWebViews();
         under = java.util.Collections.emptyList();
+    }
+
+    /**
+     * The scroller of `box` was recorded into the node of a backdrop, which took its invalidation and skipped its
+     * {@code computeScroll()}. {@link #repay} makes up for both once every backdrop of the window has recorded:
+     * before that, each later one would record the scroller anew.
+     */
+    static void owe(ScrollBox box) {
+        if (!owed.contains(box)) owed.add(box);
+    }
+
+    /** Whether its pre-draw is the last of the window's backdrops: they run in the order the views were attached. */
+    private boolean last() {
+        for (int i = attached.size() - 1; i >= 0; i--) {
+            if (attached.get(i).window == window) return attached.get(i) == this;
+        }
+        return false;
+    }
+
+    /**
+     * Runs what the recordings skipped, before the frame draws. Only a scroller still moving is drawn again: at rest,
+     * dragged or held past an end, the frame shows the display list the backdrops recorded.
+     */
+    private void repay() {
+        for (int i = owed.size() - 1; i >= 0; i--) {
+            // A scroll listener may have taken others out.
+            if (i >= owed.size()) continue;
+            ScrollBox box = owed.get(i);
+            // Another window's stay until its own backdrops recorded.
+            if (box.getRootView() != window && box.isAttachedToWindow()) continue;
+            owed.remove(i);
+            if (box.step()) box.scroller().invalidate();
+        }
+    }
+
+    /** One left before the frame drew: it may have been the last of its window. */
+    private static void repayAll() {
+        for (int i = owed.size() - 1; i >= 0; i--) owed.remove(i).scroller().invalidate();
     }
 
     /**
@@ -320,17 +362,24 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
 
     @Override
     public boolean onPreDraw() {
+        record();
+        if (!owed.isEmpty() && last()) repay();
+        return true;
+    }
+
+    /** Records what is behind the view, unless what it recorded still holds. */
+    private void record() {
         View root = view.getRootView();
         int w = view.getWidth(), h = view.getHeight();
-        if (recording) return true;
+        if (recording) return;
         if (early != -1) {
             boolean done = early == view.getDrawingTime() && !stale;
             early = -1;
-            if (done) return true;
+            if (done) return;
         }
         if (!(root instanceof ViewGroup) || root == view || w == 0 || h == 0) {
             releaseWebViews();
-            return true;
+            return;
         }
         // The chain from the root down to the view.
         java.util.ArrayList<View> chain = new java.util.ArrayList<>();
@@ -339,14 +388,14 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
         }
         if (chain.get(0) != root) {
             releaseWebViews();
-            return true;
+            return;
         }
         // Off screen (a pager's other pages, a drawer slid out), the node would still be drawn into
         // its layer and blurred on every frame.
         if (!view.isShown() || !view.getGlobalVisibleRect(visible)) {
             node.discardDisplayList();
             releaseWebViews();
-            return true;
+            return;
         }
         view.getLocationInWindow(at);
         root.getLocationInWindow(rootAt);
@@ -368,7 +417,7 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
         if (pictured && observed && this.observed && !stale && node.hasDisplayList() && start == recordedFrom
                 && scale == recordedScale && recordedAt[0] == at[0] && recordedAt[1] == at[1]
                 && recordedAt[2] == w && recordedAt[3] == h) {
-            return true;
+            return;
         }
         int sw = Math.max(1, (int) Math.ceil(w * scale)), sh = Math.max(1, (int) Math.ceil(h * scale));
         node.setPosition(0, 0, sw, sh);
@@ -434,7 +483,6 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
         sampledWebViews = previous;
         sampledWebViews.clear();
         if (!had) view.invalidate();
-        return true;
     }
 
     /**
@@ -591,7 +639,7 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
                     if (!before) continue;
                 }
                 if (i > turn && b.early != frame) {
-                    b.onPreDraw();
+                    b.record();
                     b.early = frame;
                 }
                 if (behind.size() == parts.length) parts = java.util.Arrays.copyOf(parts, parts.length * 2 + 8);
