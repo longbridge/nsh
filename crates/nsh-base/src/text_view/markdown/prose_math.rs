@@ -26,6 +26,11 @@ use crate::mdast_tree::{Mdast, shift};
 /// does. Not beside what may take the `$` for itself (code, an escape, a tag,
 /// `$$`).
 pub(super) fn prose_math(root: &Node, source: &str, opens: &mut Vec<usize>) {
+    // No pair without two: most texts.
+    let dollar = source.find('$');
+    if dollar.is_none() || dollar == source.rfind('$') {
+        return;
+    }
     let mut pairs = Pairs {
         source,
         opens,
@@ -60,7 +65,9 @@ impl Pairs<'_> {
             self.end = position.end.offset;
         }
         for child in node.children().into_iter().flatten() {
-            self.node(child, depth + 1);
+            if !matches!(child, Node::Text(_)) {
+                self.node(child, depth + 1);
+            }
         }
         if block
             && let Some(free) = self.free.take()
@@ -101,7 +108,10 @@ impl Pairs<'_> {
 
 /// Whether nothing in `text` may take a `$` after it for itself.
 fn is_simple(text: &str) -> bool {
-    !text.contains(['`', '\\', '<', ']'])
+    // Without an early end, which reads many bytes at a time.
+    text.bytes().fold(true, |simple, b| {
+        simple & !matches!(b, b'`' | b'\\' | b'<' | b']')
+    })
 }
 
 /// Whether `node` holds a block's text: a pair of `$` never crosses its end.
@@ -137,15 +147,11 @@ fn is_prose(source: &str, start: usize, end: usize) -> bool {
 /// also has to end as no formula does, or be a variable or a substitution
 /// itself, as what follows is.
 fn starts_variable(raw: &str, rest: &str) -> bool {
-    let Some(next) = rest.chars().next() else {
-        return false;
+    let next = match rest.as_bytes().first() {
+        Some(b'{') => return true,
+        Some(&next) if next.is_ascii_alphabetic() || matches!(next, b'_' | b'(') => next,
+        _ => return false,
     };
-    if next == '{' {
-        return true;
-    }
-    if !(next.is_ascii_alphabetic() || matches!(next, '_' | '(')) {
-        return false;
-    }
     let Some(last) = raw.chars().next_back() else {
         return false;
     };
@@ -168,7 +174,7 @@ fn starts_variable(raw: &str, rest: &str) -> bool {
         // Not a prime (`f'`).
         '\'' => !before.ends_with(|c: char| c.is_alphanumeric() || matches!(c, '\'' | ')' | '}')),
         // Not `$(0,1)$(open)`, `$(n)$(see below)` or `$(10)$(below)`.
-        ')' if next == '(' => raw.strip_prefix('(').is_some_and(|command| {
+        ')' if next == b'(' => raw.strip_prefix('(').is_some_and(|command| {
             let word = command
                 .split(|c: char| !(c.is_ascii_lowercase() || c.is_ascii_digit()))
                 .next()
@@ -355,6 +361,11 @@ impl Settle<'_> {
         at: usize,
     ) -> Option<(Range<usize>, Vec<Node>)> {
         let source = self.source;
+        // Asked first: mostly what a parse is needed for.
+        let pair = children[at].position()?;
+        if !self.is_plain(source.get(pair.start.offset + 1..pair.end.offset - 1)?) {
+            return None;
+        }
         let block = source.get(self.block.clone())?;
         if *self.doubled.get_or_insert_with(|| block.contains("$$")) {
             return None;
@@ -383,7 +394,7 @@ impl Settle<'_> {
             let close = pair.end.offset.checked_sub(1)?;
             let between = source.get(pair.start.offset + skip..close)?;
             if url.reaches(&text.value)
-                || !self.is_plain(between.strip_prefix('$').unwrap_or(between))
+                || next > at && !self.is_plain(between.strip_prefix('$').unwrap_or(between))
             {
                 return None;
             }
