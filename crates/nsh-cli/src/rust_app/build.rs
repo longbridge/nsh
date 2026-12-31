@@ -338,6 +338,12 @@ impl RustApp {
             )
         })?;
         let path = place(root.clone());
+        // Cargo can replace the host on any build. Finish its resources
+        // before recording the binary's stamp and content hash.
+        #[cfg(windows)]
+        if package == self.bin("windows-host") {
+            crate::windows::ensure_host_manifest(&path)?;
+        }
         if let Some(once) = once {
             // A cross build runs build scripts and builds proc-macros for
             // the host, in the host's profile directory.
@@ -743,10 +749,6 @@ pub(super) struct Build<'a> {
 /// need the same ones as `nsh-platform-android`'s `build.rs`: 16 KB
 /// alignment and packed relocations.
 pub(super) const ANDROID_BUILD_RS: &str = include_str!("templates/android_build.rs");
-
-/// Cargo keeps `rustc-link-arg-bins` on the declaring package's binaries.
-/// The generated host must link the manifest just as `nsh-windows-host` does.
-pub(super) const WINDOWS_HOST_BUILD_RS: &str = include_str!("templates/windows_host_build.rs");
 
 /// The `build.rs` of the web runtimes: the 8 MiB stack nsh's own has.
 pub(super) const WEB_BUILD_RS: &str = include_str!("templates/web_build.rs");

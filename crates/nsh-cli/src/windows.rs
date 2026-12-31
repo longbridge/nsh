@@ -50,7 +50,7 @@ const MANIFEST_ID: u16 = 1;
 /// Common-Controls 6.0 and the per-monitor v2 DPI awareness they also request
 /// in code (`SetProcessDpiAwarenessContext`). The standalone host links the
 /// same manifest (`crates/nsh-windows-host/windows.manifest`).
-pub(crate) const MANIFEST: &str = include_str!("windows.manifest");
+const MANIFEST: &str = include_str!("windows.manifest");
 
 /// The sizes of the icon's images: the small and large icons at 100% to
 /// 200% scaling, and Explorer's largest view.
@@ -307,14 +307,7 @@ pub(crate) fn package(
             config.build.unwrap_or(1),
         ),
     )];
-    // A manifest the app linked (a `build.rs` resource script) stays.
-    let has_manifest = fs::read(exe)
-        .ok()
-        .and_then(|bytes| resource_types(&bytes))
-        .is_some_and(|types| types.contains(&RT_MANIFEST));
-    if !has_manifest {
-        embedded.push((RT_MANIFEST, MANIFEST_ID, MANIFEST.as_bytes().to_vec()));
-    }
+    embedded.extend(manifest_if_missing(exe)?);
     if let Some(icon) = config.icon(crate::package::PackageTarget::Windows) {
         let images = icon_images(icon)?;
         fs::write(resources.join("icon.ico"), icon_file(&images))?;
@@ -1167,6 +1160,26 @@ fn version_block(
     let len = block.len() as u16;
     block[0..2].copy_from_slice(&len.to_le_bytes());
     block
+}
+
+/// A native crate can link its own manifest in any language. Adding a
+/// neutral one alongside it could mask settings such as the UTF-8 code page.
+fn manifest_if_missing(exe: &Path) -> anyhow::Result<Option<(u16, u16, Vec<u8>)>> {
+    let bytes = fs::read(exe).with_context(|| format!("read {}", exe.display()))?;
+    let types =
+        resource_types(&bytes).with_context(|| format!("read resources of {}", exe.display()))?;
+    Ok((!types.contains(&RT_MANIFEST))
+        .then(|| (RT_MANIFEST, MANIFEST_ID, MANIFEST.as_bytes().to_vec())))
+}
+
+/// Give a generated development host the same default as a packaged runner.
+#[cfg(windows)]
+pub(crate) fn ensure_host_manifest(exe: &Path) -> anyhow::Result<()> {
+    if let Some(manifest) = manifest_if_missing(exe)? {
+        set_resources(exe, &[manifest])
+            .with_context(|| format!("embed the manifest in {}", exe.display()))?;
+    }
+    Ok(())
 }
 
 /// Writes `resources` (type, id, data) into the executable `exe`.

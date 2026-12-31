@@ -190,11 +190,6 @@ incremental = false
             // fat-LTO runner each time (#5362).
             self.write_host(ws, dir, lib, what, !dir.ends_with("-app"))?;
         }
-        write(&ws.join("windows-host/build.rs"), WINDOWS_HOST_BUILD_RS)?;
-        write(
-            &ws.join("windows-host/windows.manifest"),
-            crate::windows::MANIFEST,
-        )?;
         self.write_web(ws)?;
         if let Some(root) = &self.root {
             self.write_rust_runners(ws, root)?;
@@ -1506,10 +1501,17 @@ opt-level = \"s\"
                 features,
             )
         };
+        // Do not let Cargo auto-detect a leftover build.rs that links a
+        // second manifest when the app supplies its own.
+        let build = if dir == "windows-host" {
+            "build = false\n"
+        } else {
+            ""
+        };
         write(
             &ws.join(dir).join("Cargo.toml"),
             &format!(
-                "[package]\nname = {:?}\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n\n\
+                "[package]\nname = {:?}\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n{build}\n\
                  [[bin]]\nname = {:?}\npath = \"main.rs\"\n\n[dependencies]\n{lib} = {lib_dep}\nnsh-core = {}\nnsh-base = {base_dep}\n{app}\n{hack}\n\
                  [target.'cfg({os})'.dependencies]\n{platform} = {platform_dep}\n{features}",
                 self.bin(dir),

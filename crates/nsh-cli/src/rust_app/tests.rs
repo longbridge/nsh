@@ -455,51 +455,90 @@ use std::{
 
 use super::{AppCrate, BuiltOnce, HACK_KEY, Link, Nsh, RootConfig, RustApp, binary_stamp, write};
 
-/// Cargo only passes the host crate's link arguments to its own binaries.
-/// The generated binary must link the same manifest itself (#9283).
+/// Link the generated package with just the app crate. A library's build
+/// script can supply the process manifest to the final link (#9283).
+#[cfg(all(windows, target_env = "msvc"))]
 #[test]
-fn the_generated_windows_host_links_the_manifest_like_nsh_s_own() {
-    let dir = std::env::temp_dir().join(format!("nsh-windows-manifest-{}", std::process::id()));
-    let app = app(&dir, &[("app-native", dir.join("native"))], None);
-    app.write_workspace().unwrap();
-    let host = app.workspace.join("windows-host");
-    let script = fs::read_to_string(host.join("build.rs")).unwrap();
-    assert_eq!(script, include_str!("../../../nsh-windows-host/build.rs"));
-    let manifest = fs::read_to_string(host.join("windows.manifest")).unwrap();
-    assert!(manifest.contains("Microsoft.Windows.Common-Controls"));
-    assert!(manifest.contains("version=\"6.0.0.0\""));
-    assert!(manifest.contains("PerMonitorV2"));
-    // Packaging embeds the runner's manifest separately.
-    assert!(!app.workspace.join("windows-app/build.rs").exists());
-
-    // Link a minimal binary with the generated build script, without
-    // rebuilding the platform and the app's dependency graph.
-    #[cfg(all(windows, target_env = "msvc"))]
-    {
-        fs::write(
-            host.join("Cargo.toml"),
-            "[workspace]\n[package]\nname = \"probe\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\
-             [[bin]]\nname = \"probe\"\npath = \"main.rs\"\n",
+fn the_generated_windows_host_keeps_the_apps_manifest_or_gets_nshs() {
+    let default = include_str!("../windows.manifest");
+    let custom = default.replace(
+        "</windowsSettings>",
+        r#"<activeCodePage xmlns="http://schemas.microsoft.com/SMI/2019/WindowsSettings">UTF-8</activeCodePage></windowsSettings>"#,
+    );
+    for language in [Some(1033u16), Some(0), None] {
+        let case = language.map_or("default".to_owned(), |id| id.to_string());
+        let name = format!("manifest-{}-{case}", std::process::id());
+        let dir = std::env::temp_dir().join(&name);
+        let native = dir.join("native");
+        let app = app(&dir, &[(&name, native.clone())], None);
+        app.write_workspace().unwrap();
+        let host = app.workspace.join("windows-host");
+        let cargo = host.join("Cargo.toml");
+        let manifest = fs::read_to_string(&cargo).unwrap();
+        let (package, _) = manifest.split_once("[dependencies]").unwrap();
+        write(
+            &app.workspace.join("Cargo.toml"),
+            "[workspace]\nresolver = \"3\"\nmembers = [\"windows-host\"]\n",
         )
         .unwrap();
-        fs::write(host.join("main.rs"), "fn main() {}\n").unwrap();
-        let built = Command::new(env!("CARGO"))
-            .current_dir(&host)
-            .args(["build", "--offline", "--target-dir", "target"])
-            .output()
+        write(
+            &cargo,
+            &format!("{package}[dependencies]\nnative = {{ path = \"../../../native\" }}\n"),
+        )
+        .unwrap();
+        write(&host.join("main.rs"), "fn main() { native::probe(); }").unwrap();
+        write(
+            &native.join("Cargo.toml"),
+            "[package]\nname = \"native\"\nversion = \"0.0.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        // Import by name, independent of the SDK import library's ordinals.
+        write(
+            &native.join("src/lib.rs"),
+            r#"#[link(name = "comctl32", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn GetWindowSubclass(hwnd: *mut (), callback: *const (), id: usize, data: *mut usize) -> i32;
+}
+pub fn probe() {
+    std::hint::black_box(GetWindowSubclass as *const ());
+}
+"#,
+        )
+        .unwrap();
+        if let Some(lang) = language {
+            // A .res with the empty header, then RT_MANIFEST #1, without
+            // depending on rc.exe being on PATH.
+            let mut res = Vec::new();
+            for (kind, id, language, data) in [(0u16, 0u16, 0, ""), (24, 1, lang, custom.as_str())]
+            {
+                res.extend((data.len() as u32).to_le_bytes());
+                res.extend(32u32.to_le_bytes());
+                for word in [0xffff, kind, 0xffff, id, 0, 0, 0x30, language, 0, 0, 0, 0] {
+                    res.extend(word.to_le_bytes());
+                }
+                res.extend(data.as_bytes());
+                res.resize(res.len().next_multiple_of(4), 0);
+            }
+            fs::write(native.join("own.res"), res).unwrap();
+            write(
+                &native.join("build.rs"),
+                r#"fn main() {
+    println!("cargo:rustc-link-search=native={}", env!("CARGO_MANIFEST_DIR"));
+    println!("cargo:rustc-link-lib=dylib:+verbatim=own.res");
+}
+"#,
+            )
             .unwrap();
-        assert!(
-            built.status.success(),
-            "{}",
-            String::from_utf8_lossy(&built.stderr)
-        );
-        let exe = fs::read(host.join("target/debug/probe.exe")).unwrap();
-        assert!(
-            exe.windows(manifest.len())
-                .any(|w| w == manifest.as_bytes())
-        );
+        }
+        let exe = app.test_host(crate::runtime::Platform::Windows).unwrap();
+        let bytes = fs::read(&exe).unwrap();
+        let has = |s: &str| bytes.windows(s.len()).any(|w| w == s.as_bytes());
+        assert!(has("GetWindowSubclass"));
+        assert_eq!(has(default), language.is_none(), "{language:?}");
+        assert_eq!(has(&custom), language.is_some(), "{language:?}");
+        assert!(Command::new(&exe).status().unwrap().success());
+        fs::remove_dir_all(dir).unwrap();
     }
-    fs::remove_dir_all(dir).unwrap();
 }
 
 /// An app's own `libnsh.so` links as nsh's prebuilt one does: the
