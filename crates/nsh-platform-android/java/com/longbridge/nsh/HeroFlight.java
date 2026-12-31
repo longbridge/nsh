@@ -155,13 +155,17 @@ final class HeroFlight {
      * where it lies.
      */
     static boolean into(View root, View view, Matrix into) {
+        return toRoot(root, view, into) && into.invert(into);
+    }
+
+    private static boolean toRoot(View root, View view, Matrix to) {
         for (ViewParent p = view.getParent(); p instanceof View; p = p.getParent()) {
             HeroFlight flight = p instanceof StackBox ? ((StackBox) p).flight() : null;
-            if (flight == null) continue;
-            into.reset();
-            if (TouchTracker.toRoot(root, flight.stack, into) && flight.toStack(view, into)) return into.invert(into);
+            // The stack may lie in a hero of another flight.
+            if (flight != null && toRoot(root, flight.stack, to) && flight.toStack(view, to)) return true;
         }
-        return TouchTracker.into(root, view, into);
+        to.reset();
+        return TouchTracker.toRoot(root, view, to);
     }
 
     /** Takes {@code to} from the stack to {@code view}, as the flight draws it; false unless a hero holds it. */
