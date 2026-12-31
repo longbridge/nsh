@@ -1506,21 +1506,7 @@ fn sizer(
             Some(SelectEntry::of(&items[at], at))
         })
     });
-    let group = computed(move || {
-        lb.items.with(|items| {
-            let at = widest(items.iter().enumerate().filter_map(|(at, item)| {
-                let title = item.group.as_ref()?;
-                let first = at == 0 || items[at - 1].group.as_ref() != Some(title);
-                first.then_some((at, &**title))
-            }))?;
-            Some((items[at].group.clone()?, at))
-        })
-    });
-    let custom_item = computed(move || parts.render_item.with(Option::is_some));
-    let custom_group = computed(move || parts.render_group.with(Option::is_some));
-    let grouped = computed(move || group.with(Option::is_some));
     view()
-        .flex_col()
         .h(px(0.0))
         .overflow_hidden()
         .pointer_events(PointerEvents::None)
@@ -1538,41 +1524,52 @@ fn sizer(
         })
         .child(
             view()
-                .flex_shrink(0.0)
+                .h(px(0.0))
                 .app_class(parts.list_class)
                 .inline_style(parts.list_style)
                 .child(
                     view()
-                        .flex_shrink(0.0)
-                        .focusable(false)
                         .app_class(parts.item_class)
                         .inline_style(move || parts.item_style.get())
-                        .child(dynamic(move || match custom_item.get() {
-                            true => drawn_item(parts, "sizer", entry),
-                            false => text(move || {
-                                entry.with(|e| {
+                        .child(dynamic(move || {
+                            match parts.render_item.with(Option::is_some) {
+                                true => drawn_item(parts, "sizer", entry),
+                                false => text(entry.with(|e| {
                                     e.as_ref().map(|e| e.title.clone()).unwrap_or_default()
-                                })
-                            })
-                            .into_element(),
+                                }))
+                                .into_element(),
+                            }
                         })),
                 )
                 .child(when(
-                    move || grouped.get(),
                     move || {
+                        lb.items
+                            .with(|items| items.iter().any(|i| i.group.is_some()))
+                    },
+                    move || {
+                        let group = computed(move || {
+                            lb.items.with(|items| {
+                                let at =
+                                    widest(items.iter().enumerate().filter_map(|(at, item)| {
+                                        let title = item.group.as_ref()?;
+                                        let first =
+                                            at == 0 || items[at - 1].group.as_ref() != Some(title);
+                                        first.then_some((at, &**title))
+                                    }))?;
+                                Some((items[at].group.clone()?, at))
+                            })
+                        });
                         view()
-                            .flex_shrink(0.0)
-                            .focusable(false)
                             .app_class(parts.group_class)
                             .inline_style(parts.group_style)
-                            .child(dynamic(move || match custom_group.get() {
-                                true => drawn_group(parts, "sizer", group),
-                                false => text(move || {
-                                    group.with(|g| {
+                            .child(dynamic(move || {
+                                match parts.render_group.with(Option::is_some) {
+                                    true => drawn_group(parts, "sizer", group),
+                                    false => text(group.with(|g| {
                                         g.as_ref().map(|g| g.0.clone()).unwrap_or_default()
-                                    })
-                                })
-                                .into_element(),
+                                    }))
+                                    .into_element(),
+                                }
                             }))
                     },
                 )),
