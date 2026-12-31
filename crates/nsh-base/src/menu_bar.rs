@@ -5,7 +5,7 @@
 //! platform's own bar is (an Edit menu, Quit:
 //! [`nsh_core::element::desktop::application_menu`]), so the app keeps one
 //! menu for every desktop. A chosen item runs as the platform's menu runs
-//! it: its role ([`nsh_core::element::desktop::perform_menu_role`]) or the
+//! it: its role ([`nsh_core::element::desktop::perform_menu_role`]) and the
 //! app's handler. On macOS, whose menu bar is the system's, and off the
 //! desktops it draws nothing. Its parts are base `Menu`s, `MenuItem`s,
 //! `Submenu`s and `MenuSeparator`s with no look of their own: the app
@@ -24,6 +24,7 @@ use nsh_core::{
 
 use crate::{
     menu::{menu, menu_item, menu_separator, submenu},
+    roving::{bar, nested_bar, provide_bar},
     toolbar::toolbar,
 };
 
@@ -55,8 +56,8 @@ pub struct MenuBarProps {
 /// sets, with the standard menus the platform's bar adds (an Edit menu
 /// with Undo, Cut, Copy, Paste and Select All; Exit or Quit), titled in
 /// the app's language. It follows the menu as the app sets it again. A
-/// chosen item runs as in the platform's bar: the app's `onSelect`, or its
-/// role (`Menu.perform`: Copy copies from the focused field). It is a
+/// chosen item runs as in the platform's bar: its role (`Menu.perform`:
+/// Copy copies from the focused field) and the app's `onSelect`. It is a
 /// `Toolbar` of `Menu`s: one stop of the keyboard focus, Left and Right
 /// move between the titles, and each menu has `Menu`'s keyboard. On macOS,
 /// whose menu bar is the system's, and off the desktops it draws nothing,
@@ -108,11 +109,49 @@ pub fn MenuBar(props: MenuBarProps, _cx: Scope<NoEvent>) -> impl IntoElement {
                         .unwrap_or_default()
                 })
             };
-            menu()
+            let disabled = move || {
+                bar.with(|bar| {
+                    bar.iter().any(|item| {
+                        matches!(item, DesktopMenuItem::Submenu {
+                            label: l, enabled: false, ..
+                        } if *l == title.get())
+                    })
+                })
+            };
+            bar_menu()
+                .label(label)
+                .disabled(disabled)
+                .title_class(looks.title)
                 .popup_class(looks.popup)
-                .trigger(view().app_class(looks.title).child(text(label)))
                 .child(dynamic(move || rows(&items(), looks)))
         }))
+}
+
+#[derive(Debug, Clone, PartialEq, Props)]
+struct BarMenuProps {
+    label: Prop<String>,
+    disabled: Prop<bool>,
+    title_class: Prop<Option<SharedString>>,
+    popup_class: Prop<Option<SharedString>>,
+    children: Prop<Children>,
+}
+
+/// One menu of the bar. A component of its own to say which bar its title
+/// joins: while the app disables the menu, a disabled part of the toolbar,
+/// as a `ToolbarGroup`'s, with no view around the `Menu`.
+#[component]
+fn BarMenu(props: BarMenuProps, _cx: Scope<NoEvent>) -> impl IntoElement {
+    if let Some(outer) = bar() {
+        provide_bar(nested_bar(outer, props.disabled));
+    }
+    menu()
+        .popup_class(props.popup_class)
+        .trigger(
+            view()
+                .app_class(props.title_class)
+                .child(text(props.label.get_untracked())),
+        )
+        .child(props.children)
 }
 
 type Look = Prop<Option<SharedString>>;

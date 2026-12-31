@@ -1958,6 +1958,12 @@ fn handle(
         }
         // `WM_UAHDRAWMENU`, `WM_UAHDRAWMENUITEM`: the menu bar.
         0x0091 | 0x0092 => return crate::chrome::draw_menu_bar(surface, hwnd, msg, lparam),
+        // The bar's menus (`wparam` is 0; a context menu's is 1).
+        WM_ENTERMENULOOP | WM_EXITMENULOOP
+            if wparam.0 == 0 && (data.top_level || data.window.is_some()) =>
+        {
+            crate::chrome::menu_loop(surface, hwnd, msg == WM_ENTERMENULOOP);
+        }
         WM_COMMAND if (wparam.0 >> 16) & 0xFFFF == 0 && lparam.0 == 0 => {
             crate::chrome::menu_command(surface, hwnd, (wparam.0 & 0xFFFF) as u16);
             return Some(LRESULT(0));
@@ -3755,6 +3761,45 @@ pub(crate) fn refresh_cursor(surface: &Rc<Surface>) {
     }
 }
 
+/// A native component went with cursors of its own ([`crate::native`]): the
+/// window shows what is under a resting mouse now, as [`refresh_cursor`]
+/// does, or as the batch being applied ends (what the mouse is over may be
+/// half made then).
+pub(crate) fn cursor_set_now(surface: &Rc<Surface>) {
+    if surface.mounter.try_borrow_mut().is_ok() {
+        refresh_cursor(surface);
+    } else {
+        crate::input::cursor_changed(surface);
+    }
+}
+
+/// Makes sure the cursor this thread shows is not `old`, a native
+/// component's own (0: none), which its component may destroy as this
+/// returns (`DestroyCursor` fails on the cursor shown, and it would show a
+/// destroyed handle). Nothing when the window showed another already.
+/// Else `instead` takes its place: the handle the component set in its
+/// stead (shown where `old` was, over the component), or with 0 (the
+/// component goes) an arrow until the window shows what is under the
+/// mouse. Whether it took `old`'s place.
+pub(crate) fn release_cursor(old: isize, instead: isize) -> bool {
+    if old == 0 || old == instead {
+        return false;
+    }
+    // SAFETY: plain calls on this thread's cursor; `instead` is a handle its
+    // component keeps alive, the arrow a shared system cursor.
+    unsafe {
+        if GetCursor().0 as isize != old {
+            return false;
+        }
+        if instead != 0 {
+            SetCursor(Some(HCURSOR(instead as *mut _)));
+        } else if let Ok(arrow) = LoadCursorW(None, IDC_ARROW) {
+            SetCursor(Some(arrow));
+        }
+    }
+    true
+}
+
 /// Sets the cursor shown over the window.
 pub(crate) fn set_cursor(hwnd: HWND, cursor: crate::input::Cursor) {
     use crate::{cursor::Made, input::Cursor};
@@ -3765,19 +3810,22 @@ pub(crate) fn set_cursor(hwnd: HWND, cursor: crate::input::Cursor) {
             return;
         }
         Cursor::Native(handle) => {
-            // SAFETY: a cursor handle WebView2 gave (system cursors and its
-            // own stay valid while it shows them).
+            // SAFETY: a cursor handle WebView2 gave, or a native component
+            // set (`ComponentContext::set_cursor`); both keep it alive while
+            // it is theirs, and `SetCursor` only fails on one that is gone.
             unsafe { SetCursor(Some(HCURSOR(handle as *mut _))) };
             return;
         }
         Cursor::ZoomIn if crate::cursor::set(Made::ZoomIn, dpi(hwnd)) => return,
         Cursor::ZoomOut if crate::cursor::set(Made::ZoomOut, dpi(hwnd)) => return,
         Cursor::Arrow | Cursor::ZoomIn | Cursor::ZoomOut => IDC_ARROW,
-        Cursor::Hand => IDC_HAND,
+        Cursor::Grab if crate::cursor::set(Made::Grab, dpi(hwnd)) => return,
+        Cursor::Grabbing if crate::cursor::set(Made::Grabbing, dpi(hwnd)) => return,
+        Cursor::Hand | Cursor::Grab => IDC_HAND,
         Cursor::VerticalText if crate::cursor::set(Made::VerticalText, dpi(hwnd)) => return,
         Cursor::Text | Cursor::VerticalText => IDC_IBEAM,
         Cursor::Crosshair => IDC_CROSS,
-        Cursor::Move => IDC_SIZEALL,
+        Cursor::Move | Cursor::Grabbing => IDC_SIZEALL,
         Cursor::NotAllowed => IDC_NO,
         Cursor::ResizeEw => IDC_SIZEWE,
         Cursor::ResizeNs => IDC_SIZENS,

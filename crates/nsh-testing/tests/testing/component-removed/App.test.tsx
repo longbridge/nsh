@@ -47,3 +47,116 @@ test("a toolbar whose first button went takes the focus on the next", async () =
   await app.press("id:focus");
   await app.waitFor("Focused: second");
 });
+
+test("a menu opened again on its way out goes on from the item the key asked for", async () => {
+  for (const [keys, name] of [
+    [["up"], "last"],
+    [["up", "up"], "middle"],
+    [["down"], "first"],
+    [["down", "down"], "middle"],
+  ] as const) {
+    const app = await open("./Reopened.tsx", { platform: "macos", clock: {} });
+    await app.keyboard.press("tab");
+    await app.keyboard.press("up");
+    await app.waitFor("item last");
+    await app.keyboard.press("escape");
+    // Still there, fading out.
+    await app.clock!.runFor(50);
+    for (const key of keys) await app.keyboard.press(key);
+    await app.keyboard.press("enter");
+    await app.waitFor(`Picked: ${name}`);
+  }
+});
+
+test("items made anew in an open menu take no focus once the keys moved on", async () => {
+  const app = await open("./Refreshed.tsx", { platform: "macos" });
+  await app.keyboard.press("tab");
+  for (const key of ["down", "down", "enter"]) await app.keyboard.press(key);
+  await app.waitFor("Picks: middle");
+  // None of the new items has the focus: the keys start from the first.
+  for (const key of ["down", "enter"]) await app.keyboard.press(key);
+  await app.waitFor("Picks: middle first");
+});
+
+test("items that load after a menu opened again leave the focus in its filter", async () => {
+  const app = await open("./Loading.tsx", { platform: "macos", clock: {} });
+  await app.keyboard.press("tab");
+  await app.keyboard.press("up");
+  await app.clock!.runFor(600);
+  await app.waitFor("item last");
+  await app.keyboard.press("escape");
+  await app.clock!.runFor(50);
+  await app.keyboard.press("up");
+  await app.type("id:filter", "a");
+  await app.clock!.runFor(600);
+  await app.waitFor("item last");
+  await app.keyboard.press("b");
+  await app.waitFor("Filter: ab");
+});
+
+test("a menu's keys pass over items that left together in a view the app keeps", async () => {
+  const app = await open("./Results.tsx", { platform: "macos" });
+  await app.keyboard.press("tab");
+  await app.keyboard.press("down");
+  await app.waitFor("Focused: first");
+  await app.press("id:toggle");
+  await app.waitUntil(() => !app.shows("item first"));
+  // No item is left: the focus stays, and the keys are on none.
+  await app.keyboard.press("down");
+  await app.waitFor("Focused: toggle");
+  await app.press("id:toggle");
+  await app.waitFor("item first");
+  await app.keyboard.press("down");
+  await app.waitFor("Focused: first");
+  await app.keyboard.press("down");
+  await app.waitFor("Focused: last");
+});
+
+test("a menu opened again while its items are out focuses the first once they are back", async () => {
+  const app = await open("./Results.tsx", { platform: "macos", clock: {} });
+  await app.press("id:fade");
+  await app.keyboard.press("tab");
+  await app.keyboard.press("down");
+  await app.waitFor("Focused: first");
+  await app.press("id:toggle");
+  await app.waitUntil(() => !app.shows("item first"));
+  await app.keyboard.press("escape");
+  // Still there, fading out.
+  await app.clock!.runFor(50);
+  await app.keyboard.press("down");
+  await app.clock!.runFor(600);
+  await app.press("id:toggle");
+  await app.waitFor("item first");
+  await app.waitFor("Focused: first");
+});
+
+test("items the app keeps from one opening to the next take the focus and the keys", async () => {
+  const app = await open("./Results.tsx", { platform: "macos" });
+  await app.keyboard.press("tab");
+  await app.keyboard.press("down");
+  await app.waitFor("Focused: first");
+  await app.keyboard.press("down");
+  await app.waitFor("Focused: last");
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => !app.shows("item first"));
+  await app.keyboard.press("down");
+  await app.waitFor("Focused: first");
+  await app.keyboard.press("down");
+  await app.waitFor("Focused: last");
+});
+
+test("a menu opened by a key while the items it keeps are out focuses the first once they are back", async () => {
+  const app = await open("./Results.tsx", { platform: "macos" });
+  await app.keyboard.press("tab");
+  await app.keyboard.press("down");
+  await app.waitFor("Focused: first");
+  await app.press("id:toggle");
+  await app.waitUntil(() => !app.shows("item first"));
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => !app.shows("toggle"));
+  await app.keyboard.press("down");
+  await app.waitFor("toggle");
+  await app.press("id:toggle");
+  await app.waitFor("item first");
+  await app.waitFor("Focused: first");
+});

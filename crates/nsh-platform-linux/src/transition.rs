@@ -211,6 +211,10 @@ pub(crate) fn removing(
 /// A keyframe `animation` repeats for good, and its frame callback would
 /// keep the display frames going for the deleted view.
 pub(crate) fn deleted(surface: &Rc<Surface>, view: &NshView) {
+    // Read first: a change would have a popup that measured it look again.
+    if view.state().live.is_none() {
+        return;
+    }
     let Some(live) = view.state_mut().live.take() else {
         return;
     };
@@ -272,12 +276,22 @@ pub(crate) fn follow_content(view: &NshView, resize: SharedResize, size: Size<Po
     view.changed();
 }
 
-/// `view`'s style changed from `old` (the new one is in its state).
-pub(crate) fn style_changed(surface: &Rc<Surface>, view: &NshView, old: &ViewStyle) {
+/// `view`'s style changed from `old` (the new one is in its state), and it
+/// draws over the same area if `inside` ([`NshView::restyles_inside`]).
+pub(crate) fn style_changed(surface: &Rc<Surface>, view: &NshView, old: &ViewStyle, inside: bool) {
     let reduce = reduce_motion(surface);
-    let restyle = transition::restyle(old, &mut view.state_mut().style, reduce);
+    let restyle = {
+        let mut state = if inside {
+            view.state_mut_inside()
+        } else {
+            view.state_mut()
+        };
+        transition::restyle(old, &mut state.style, reduce)
+    };
     let Some(restyle) = restyle else {
-        if let Some(live) = view.state_mut().live.as_deref_mut() {
+        if view.state().live.is_some()
+            && let Some(live) = view.state_mut().live.as_deref_mut()
+        {
             live.stop_style();
         }
         return;
@@ -834,10 +848,16 @@ fn tick(surface: &Rc<Surface>, view: &NshView, now: f64, drawn: bool) -> (Next, 
         ended(surface, view);
         // A removed view may be inserted again later.
         view.set_can_target(true);
+        let measured = view.is_measured();
         if let Some(parent) = view.parent() {
             view.unparent();
             parent.queue_allocate();
             parent.queue_draw();
+        }
+        if measured {
+            // It and the views in it may wait for the next popup, which would
+            // keep them alive: this frame changed it.
+            crate::popup::settle();
         }
         return (Next::Done, false);
     }

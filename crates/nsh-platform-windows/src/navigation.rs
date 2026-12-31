@@ -277,7 +277,7 @@ fn is_back_key(vk: u16, m: Modifiers) -> bool {
 fn record(surface: &Surface, view: &NshView, rasterize: bool) -> Option<Picture> {
     let gfx = crate::gfx::get().ok()?;
     let (hwnd, scale) = crate::app_window::window_showing(surface, view);
-    let dark = crate::system::dark(surface);
+    let dark = crate::shell::dark(surface, hwnd);
     let params = crate::text::rendering_params(hwnd, scale);
     let dc = &gfx.dc;
     // Draws the subtree on `dc`'s current target, under `transform`.
@@ -1483,16 +1483,21 @@ impl Nav {
         }
     }
 
-    /// Going back: a stack inside the newest modal pops, else the modal
-    /// asks to close; without a modal the app's `onBackPress` hears it
-    /// first when it listens (it sends `Command::Back` when no listener
-    /// takes it), else the innermost stack pops. Whether something took it.
+    /// Going back: the overlays in the newest modal hear it first
+    /// (`BackPress`, while its root view listens for one), else a stack
+    /// inside that modal pops, else the modal asks to close; without a
+    /// modal the app's `onBackPress` hears it first when it listens (it
+    /// sends `Command::Back` when no listener takes it), else the innermost
+    /// stack pops. Whether something took it.
     fn go_back(&mut self, surface: &Rc<Surface>) -> bool {
-        self.go_back_in(
-            surface,
-            surface.root.state().events.contains(EventKind::BackPress),
-            Self::input_window(surface).as_ref(),
-        )
+        let window = Self::input_window(surface);
+        let front = self.focus_scope_in(surface, window.clone());
+        let back_press = front.state().events.contains(EventKind::BackPress);
+        if back_press && front != surface.root {
+            surface.event(front.id(), EventKind::BackPress, EventPayload::None);
+            return true;
+        }
+        self.go_back_in(surface, back_press, window.as_ref())
     }
 
     /// Goes back to what [`Nav::back_target_in`] names.

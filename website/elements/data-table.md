@@ -446,6 +446,59 @@ classes apply, and the `group-active:` classes in it; they end when a scroll or 
 columns. Where a column's `cellClass`, `positiveClass`, `negativeClass` or the `cellClasses` change how the text looks
 (`tabular-nums`, `font-bold`), it is measured that way; `fitPadding` makes room for the paddings of those classes.
 
+### A menu for each row
+
+Use `onContextMenu` to open a [`Menu`](./menu.md) for the row under the pointer. `Menu` opens next to its trigger, so
+put it in a one-point view where the event happened. `x` and `y` are in the root view, which is what `fixed` positions
+against:
+
+```tsx
+import { signal, Text, View } from "nsh";
+import { DataTable, type DataTableContextMenu, type DataTableRef, Menu, MenuItem } from "nsh/base";
+
+function People() {
+  let table: DataTableRef | undefined;
+  const people = signal([{ name: "Ada" }, { name: "Grace" }]);
+  const at = signal<DataTableContextMenu>({ x: 0, y: 0 });
+  const open = signal(false);
+  return (
+    <View class="flex-1">
+      <DataTable
+        ref={(ref) => { table = ref; }}
+        class="flex-1"
+        columns={[{ key: "name", title: "Name", width: 160 }]}
+        data={people()}
+        onContextMenu={(event) => {
+          if (typeof event.row !== "number") return;
+          at.set(event);
+          open.set(true);
+        }}
+      />
+      <View class="fixed size-px" style={{ left: at().x, top: at().y }}>
+        <Menu
+          open={open()}
+          onOpenChange={(event) => {
+            open.set(event.open);
+            if (!event.open) table?.clearMenuTarget();
+          }}
+          trigger={<View class="size-px" />}
+          popupClass="rounded-lg bg-white p-1 shadow-lg"
+        >
+          <MenuItem class="px-3 py-1" onSelect={() => people.set(people().filter((_, row) => row !== at().row))}>
+            <Text>Remove</Text>
+          </MenuItem>
+        </Menu>
+      </View>
+    </View>
+  );
+}
+```
+
+`clearMenuTarget()` drops the mark on the row when the menu closes. A title has no `row`, so this example
+ignores it.
+
+A `ContextMenu` around the table does not open, because the table handles the secondary press itself.
+
 ## The ref
 
 `ref` gives a `DataTableRef`. A method given a row, a column or a column key the table does not have changes nothing
