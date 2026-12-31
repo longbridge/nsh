@@ -109,7 +109,7 @@ fn paint(
     paint_some(cx, drawing, values, images, colors, base, None, &|_| true);
 }
 
-/// [`paint`], without the paints whose index `wanted` says no to; `depth`:
+/// [`paint`], without the operations whose index `wanted` says no to; `depth`:
 /// of the bitmap painted off the main thread
 /// ([`nsh_platform_apple::canvas_depth`]).
 #[allow(clippy::too_many_arguments)]
@@ -138,7 +138,7 @@ fn paint_some(
     };
     CGContext::save_g_state(Some(cx));
     for (i, op) in drawing.ops.iter().enumerate() {
-        if !op.paints() || wanted(i) {
+        if wanted(i) {
             replay.op(op);
         }
     }

@@ -133,7 +133,7 @@ impl Job {
             let base = CGContext::ctm(Some(cx));
             let mut replay = Replay::new(cx, &canvas, base).off_main(depth);
             for (i, op) in ops.iter().enumerate() {
-                if !op.paints() || wanted(i) {
+                if wanted(i) {
                     replay.op(op);
                 }
             }
@@ -314,6 +314,101 @@ mod tests {
             );
             assert!(more * 1000 < n && most <= 32);
         }
+    }
+
+    /// `n` random operations over `w` × `h` points that set states more than
+    /// they paint: `save`s that nest, never end or never began, clips in
+    /// clips, paths used after the `save` they were built in or added to
+    /// after a paint, and what paints or clears far from its shape.
+    fn states(r: &mut Random, n: usize, (w, h): (f32, f32)) -> Vec<CanvasOp> {
+        use nsh_core::{
+            canvas::{Composite, FillRule, PathOp},
+            geometry::{Point, px},
+        };
+        let c = Num::Const;
+        let color =
+            |r: &mut Random| Color((r.below(1 << 24) as u32) << 8 | (30 + r.below(200) as u32));
+        // Translucent, so painted in floats.
+        let mut ops = vec![CanvasOp::FillStyle(Paint::Color(Color(0x3366_9980)))];
+        for _ in 0..n {
+            let (x, y) = (r.within(-0.1, 0.9) * w, r.within(-0.1, 0.9) * h);
+            let (dx, dy) = (r.within(0.02, 0.3) * w, r.within(0.02, 0.3) * h);
+            let rect = [c(x), c(y), c(dx), c(dy)];
+            let op = match r.below(32) {
+                0..=4 => CanvasOp::Save,
+                5..=9 => CanvasOp::Restore,
+                10 | 11 => CanvasOp::BeginPath,
+                12 => CanvasOp::Path(PathOp::Rect(rect)),
+                13 => CanvasOp::Path(PathOp::RoundRect(rect, [c(dy / 4.0); 4])),
+                14 => CanvasOp::Path(PathOp::LineTo(c(x), c(y))),
+                15 => {
+                    // Wide, for clips within it to leave something.
+                    let wide = [c(x - w / 4.0), c(y - h / 4.0), c(w / 1.5), c(h / 1.5)];
+                    ops.extend([CanvasOp::BeginPath, CanvasOp::Path(PathOp::Rect(wide))]);
+                    CanvasOp::Clip(None, FillRule::NonZero)
+                }
+                16 => CanvasOp::Translate(c(dx / 9.0), c(dy / 9.0)),
+                17 => CanvasOp::Rotate(c(r.within(-0.3, 0.3))),
+                18 | 19 => CanvasOp::FillStyle(Paint::Color(color(r))),
+                20 => CanvasOp::StrokeStyle(Paint::Color(color(r))),
+                21 => CanvasOp::LineWidth(c(r.within(0.5, 5.0))),
+                22 => CanvasOp::GlobalAlpha(c(r.within(0.3, 1.0))),
+                23 => CanvasOp::Composite(
+                    [
+                        Composite::SourceOver,
+                        Composite::SourceOver,
+                        Composite::SourceOver,
+                        Composite::SourceOver,
+                        Composite::SourceOver,
+                        Composite::SourceIn,
+                        Composite::SourceOut,
+                        Composite::SourceAtop,
+                        Composite::DestinationOver,
+                        Composite::DestinationIn,
+                        Composite::DestinationOut,
+                        Composite::DestinationAtop,
+                        Composite::Lighter,
+                        Composite::Copy,
+                        Composite::Xor,
+                        Composite::Multiply,
+                    ][r.below(16)],
+                ),
+                24 if r.below(3) == 0 => CanvasOp::ShadowColor(color(r)),
+                24 => CanvasOp::ShadowColor(Color(0)),
+                25 if r.below(2) == 0 => CanvasOp::ShadowBlur(px(r.within(0.0, 6.0))),
+                25 => CanvasOp::ShadowOffset(Point::new(px(3.0), px(h / 3.0))),
+                26 => CanvasOp::ClearRect(rect),
+                27 => CanvasOp::FillRect(rect),
+                28 => CanvasOp::FillText {
+                    text: "row".into(),
+                    x: c(x),
+                    y: c(y),
+                    max_width: None,
+                },
+                29 | 30 => CanvasOp::Fill(None, FillRule::NonZero),
+                _ => CanvasOp::Stroke(None),
+            };
+            ops.push(op);
+        }
+        ops
+    }
+
+    #[test]
+    fn a_band_has_every_state_its_paints_need() {
+        // More rounds: `NSH_TILE_ROUNDS=200`.
+        let rounds = std::env::var("NSH_TILE_ROUNDS").map_or(12, |v| v.parse().unwrap());
+        // Three bands.
+        let size = (8192, 384);
+        let mut r = Random(0x2545_f491_4f6c_dd1d);
+        let mut painted = 0;
+        for round in 0..rounds {
+            let ops = states(&mut r, 120, (size.0 as f32, size.1 as f32));
+            let bands = image_pixels(&job(ops.clone(), size, 1.0).paint().unwrap());
+            let all = unculled(&job(ops.clone(), size, 1.0), true);
+            assert!(bands == all, "round {round}: {ops:?}");
+            painted += usize::from(bands.iter().any(|&b| b != 0));
+        }
+        assert!(painted * 2 > rounds, "{painted} of {rounds} paint anything");
     }
 
     #[test]

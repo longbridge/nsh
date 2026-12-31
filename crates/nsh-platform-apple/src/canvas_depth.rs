@@ -238,9 +238,9 @@ pub fn rasterized(
     if depth == Depth::Float {
         let cx = float_context(width, height)?;
         paint(&cx);
-        let bytes = bitmap_context(width, height)?;
-        narrow(&cx, 0..height, &bytes, 0)?;
-        return image(&bytes);
+        let mut bytes = Narrowed::new(width, height)?;
+        bytes.append(&cx, 0..height)?;
+        return bytes.image();
     }
     let cx = bitmap_context(width, height)?;
     let turn =
@@ -261,7 +261,7 @@ fn image(bytes: &CGContext) -> Result<CFRetained<CGImage>, RenderFailure> {
 ///
 /// `paint` replays them into the context, whose base space is the whole
 /// canvas's (its pixels, y up), and is told how it is painted ([`Sums`])
-/// and which paints to leave out: those whose index the function says no
+/// and which operations to leave out: those whose index the function says no
 /// to. It is called once, or for floats once for every band of rows, each
 /// into a small bitmap of its own, one after the other in the same memory.
 pub fn offscreen(
@@ -296,19 +296,10 @@ fn in_bands(
     if depth != Depth::Float || height <= rows {
         return rasterized(depth, width, height, |cx| paint(cx, depth, &|_| true));
     }
-    let bytes = bitmap_context(width, height)?;
+    let mut bytes = Narrowed::new(width, height)?;
     let margin = margin(ops, scale);
     let tall = rows.saturating_add(margin.saturating_mul(2)).min(height);
-    // Where each paint may paint, as if the drawing were panned by nothing
-    // at its first operation; that one is not indexed, and always painted.
-    let still = PanZoom {
-        index: 0,
-        x: Num::Const(0.0),
-        y: Num::Const(0.0),
-        zoom: None,
-    };
-    let index = PaintIndex::build(ops, &still, |_| 0.0);
-    let mut wanted = vec![false; ops.len()];
+    let mut needed = Needed::new(ops);
     let mut top = 0;
     while top < height {
         let band = top..(top + rows).min(height);
@@ -320,24 +311,129 @@ fn in_bands(
             Point::new(points(-1.0), points(first as f32 - 1.0)),
             size(points(width as f32 + 2.0), points(tall as f32 + 2.0)),
         );
-        wanted.fill(false);
-        for i in index.paints_in(area) {
-            wanted[i] = true;
-        }
+        needed.find(area);
         // As tall for every band, so the memory of the last one fits.
         floats.painted(width, tall, |cx| {
             // Rows are stored top first, and y goes up.
             let below = height - first - tall;
             CGContext::translate_ctm(Some(cx), 0.0, -(below as CGFloat));
-            paint(cx, depth, &|i| i == 0 || wanted[i]);
+            paint(cx, depth, &|i| needed.ops[i]);
             let within = band.start - first..band.end - first;
-            narrow(cx, within, &bytes, band.start)
+            bytes.append(cx, within)
         })?;
         top = band.end;
     }
     // Before the image, which may need memory of its own.
     floats.clear();
-    image(&bytes)
+    bytes.image()
+}
+
+/// Which operations of a drawing a band needs: the paints that may reach it
+/// and what sets their state. A band replayed with all states of a drawing
+/// that saves, clips and builds paths a lot spends more on those than on
+/// its paints. Left out:
+///
+/// - all from a `save` to its `restore` with none of the band's paints in
+///   between. A `restore` does not bring back the current path, so not when
+///   a path built there is still used after it;
+/// - what builds a path that none of the band's paints and no clip uses;
+/// - all after the band's last paint.
+///
+/// Transforms, styles and clips elsewhere stay, needed or not: finding out
+/// costs about what they do.
+struct Needed<'a> {
+    drawing: &'a [CanvasOp],
+    index: PaintIndex,
+    /// Every `save` that ends and its `restore`, in the order of the latter.
+    saved: Vec<(usize, usize)>,
+    /// The paints of the band looked for last, in order.
+    paints: Vec<usize>,
+    /// Whether that band needs each operation.
+    ops: Vec<bool>,
+}
+
+impl<'a> Needed<'a> {
+    fn new(drawing: &'a [CanvasOp]) -> Self {
+        // As if the drawing were panned by nothing at its first operation;
+        // that one is not indexed.
+        let still = PanZoom {
+            index: 0,
+            x: Num::Const(0.0),
+            y: Num::Const(0.0),
+            zoom: None,
+        };
+        let (mut open, mut saved) = (Vec::new(), Vec::new());
+        for (i, op) in drawing.iter().enumerate() {
+            match op {
+                CanvasOp::Save => open.push(i),
+                CanvasOp::Restore => saved.extend(open.pop().map(|save| (save, i))),
+                _ => {}
+            }
+        }
+        Needed {
+            drawing,
+            index: PaintIndex::build(drawing, &still, |_| 0.0),
+            saved,
+            paints: Vec::new(),
+            ops: vec![false; drawing.len()],
+        }
+    }
+
+    /// Finds those of a band, `area` in the canvas's points.
+    fn find(&mut self, area: Bounds<Points>) {
+        self.paints.clear();
+        // In every band, being in no index.
+        let first = self.drawing.first().is_some_and(CanvasOp::paints);
+        self.paints.extend(first.then_some(0));
+        self.paints.extend(self.index.paints_in(area));
+        self.mark();
+    }
+
+    /// Marks what `paints` need, from the last operation to the first: what
+    /// comes later tells whether one is needed.
+    fn mark(&mut self) {
+        self.ops.fill(false);
+        // Those before operation `i`.
+        let (mut paints, mut saved) = (self.paints.as_slice(), self.saved.as_slice());
+        // Whether the current path is used before another one begins.
+        let mut path = false;
+        let mut i = self.paints.last().map_or(0, |last| last + 1);
+        while i > 0 {
+            i -= 1;
+            self.ops[i] = match &self.drawing[i] {
+                op if op.paints() => {
+                    let wanted = paints.last() == Some(&i);
+                    if wanted {
+                        paints = &paints[..paints.len() - 1];
+                        path |= matches!(op, CanvasOp::Fill(None, _) | CanvasOp::Stroke(None));
+                    }
+                    wanted
+                }
+                CanvasOp::Restore => {
+                    while saved.last().is_some_and(|(_, restore)| *restore > i) {
+                        saved = &saved[..saved.len() - 1];
+                    }
+                    if let Some(&(save, restore)) = saved.last()
+                        && restore == i
+                        && !path
+                        && paints.last().is_none_or(|paint| *paint < save)
+                    {
+                        // None of it: on before the `save`.
+                        i = save;
+                        continue;
+                    }
+                    true
+                }
+                CanvasOp::Path(_) => path,
+                CanvasOp::BeginPath => std::mem::take(&mut path),
+                CanvasOp::Clip(None, _) => {
+                    path = true;
+                    true
+                }
+                _ => true,
+            };
+        }
+    }
 }
 
 /// How many rows a band is painted past its own on either side. Culling
@@ -365,7 +461,7 @@ const MIN_MARGIN: usize = 16;
 const MAX_MARGIN: usize = 128;
 
 /// A transparent bitmap context as [`bitmap_context`]'s, with 16-bit float
-/// channels, to be converted by [`narrow`]. Core Graphics allocates its
+/// channels, to be converted by [`Narrowed`]. Core Graphics allocates its
 /// memory.
 fn float_context(width: usize, height: usize) -> Result<CFRetained<CGContext>, RenderFailure> {
     // SAFETY: no memory of ours.
@@ -499,11 +595,11 @@ impl SpareFloats {
         }
         self.painted(width, height, |cx| {
             paint(cx);
-            let bytes = bitmap_context(width, height)?;
-            narrow(cx, 0..height, &bytes, 0)?;
+            let mut bytes = Narrowed::new(width, height)?;
+            bytes.append(cx, 0..height)?;
             Ok(bytes)
         })
-        .and_then(|bytes| image(&bytes))
+        .and_then(Narrowed::image)
     }
 
     /// Runs `paint` with a transparent float bitmap in memory kept here,
@@ -634,50 +730,86 @@ impl Drop for Pages {
     }
 }
 
-/// Converts rows `rows` of `float` ([`float_context`]) into `bytes`
-/// ([`bitmap_context`], as wide), from its row `at` on.
-fn narrow(
-    float: &CGContext,
-    rows: Range<usize>,
-    bytes: &CGContext,
-    at: usize,
-) -> Result<(), RenderFailure> {
-    let (f, b) = (Some(float), Some(bytes));
-    CGContext::flush(f);
-    let (from, to) = (CGBitmapContextGetData(f), CGBitmapContextGetData(b));
-    if from.is_null() || to.is_null() {
-        return Err("a bitmap has no pixels".into());
+/// The 8-bit bitmap ([`bitmap_context`]) that float ones are converted
+/// into, from the top down.
+///
+/// Rows with nothing in them are not written: a new bitmap is transparent,
+/// and its memory costs nothing until it is touched, which matters for a
+/// large canvas with little on it. So it has to be new and each row has to
+/// be converted once: it makes the bitmap itself, lends it to nobody and
+/// goes on where it stopped.
+struct Narrowed {
+    bytes: CFRetained<CGContext>,
+    /// The rows converted so far.
+    rows: usize,
+}
+
+impl Narrowed {
+    fn new(width: usize, height: usize) -> Result<Self, RenderFailure> {
+        let bytes = bitmap_context(width, height)?;
+        Ok(Narrowed { bytes, rows: 0 })
     }
-    let width = CGBitmapContextGetWidth(f);
-    assert_eq!(width, CGBitmapContextGetWidth(b));
-    assert!(rows.end <= CGBitmapContextGetHeight(f));
-    assert!(at + rows.len() <= CGBitmapContextGetHeight(b));
-    let (from_row, to_row) = (
-        CGBitmapContextGetBytesPerRow(f),
-        CGBitmapContextGetBytesPerRow(b),
-    );
-    let convert = narrow_row();
-    for (i, y) in rows.enumerate() {
-        // SAFETY: each bitmap holds its height (checked above) in rows of
-        // its bytes per row, at least `width` pixels of four half floats
-        // and of four bytes, while its context lives; both are only
-        // touched here now, and Core Graphics aligns them to more than a
-        // half float.
-        let (from, to) = unsafe {
-            (
+
+    /// Converts rows `rows` of `float` ([`float_context`], as wide) into
+    /// the next ones.
+    fn append(&mut self, float: &CGContext, rows: Range<usize>) -> Result<(), RenderFailure> {
+        let (f, b) = (Some(float), Some(&*self.bytes));
+        CGContext::flush(f);
+        let (from, to) = (CGBitmapContextGetData(f), CGBitmapContextGetData(b));
+        if from.is_null() || to.is_null() {
+            return Err("a bitmap has no pixels".into());
+        }
+        let width = CGBitmapContextGetWidth(f);
+        assert_eq!(width, CGBitmapContextGetWidth(b));
+        assert!(rows.end <= CGBitmapContextGetHeight(f));
+        assert!(self.rows + rows.len() <= CGBitmapContextGetHeight(b));
+        let (from_row, to_row) = (
+            CGBitmapContextGetBytesPerRow(f),
+            CGBitmapContextGetBytesPerRow(b),
+        );
+        let convert = narrow_row();
+        for y in rows {
+            let at = self.rows;
+            self.rows += 1;
+            // SAFETY: the bitmap holds its height (checked above) in rows of
+            // its bytes per row, at least `width` pixels of four half
+            // floats, while its context lives; it is only read here now, and
+            // Core Graphics aligns it to more than a half float.
+            let from = unsafe {
                 std::slice::from_raw_parts(
                     from.cast::<u8>().add(y * from_row).cast::<[u16; 4]>(),
                     width,
-                ),
+                )
+            };
+            if is_empty(from) {
+                continue;
+            }
+            // SAFETY: as above, with pixels of four bytes, and only this
+            // touches them.
+            let to = unsafe {
                 std::slice::from_raw_parts_mut(
-                    to.cast::<u8>().add((at + i) * to_row).cast::<[u8; 4]>(),
+                    to.cast::<u8>().add(at * to_row).cast::<[u8; 4]>(),
                     width,
-                ),
-            )
-        };
-        convert(from, to);
+                )
+            };
+            convert(from, to);
+        }
+        Ok(())
     }
-    Ok(())
+
+    fn image(self) -> Result<CFRetained<CGImage>, RenderFailure> {
+        image(&self.bytes)
+    }
+}
+
+/// Whether every pixel of a row is all zero bits, as in a new bitmap. One
+/// that only converts to zeros (negative zero, NaN, less than half of
+/// 1/255) says no. A row painted from its start is told by the first pixels.
+fn is_empty(row: &[[u16; 4]]) -> bool {
+    // 64 pixels at a time without a branch, for the compiler to look at
+    // several at once.
+    row.chunks(64)
+        .all(|pixels| pixels.as_flattened().iter().fold(0, |all, half| all | half) == 0)
 }
 
 /// Converts a row of half-float `[r, g, b, a]` pixels to 8-bit
@@ -778,7 +910,10 @@ fn within_one(half: u16) -> u16 {
 
 #[cfg(test)]
 mod tests {
-    use nsh_core::Color;
+    use nsh_core::{
+        Color,
+        canvas::{FillRule, PathOp},
+    };
     use objc2_core_foundation::{CGPoint, CGRect, CGSize};
     use objc2_core_graphics::CGColor;
 
@@ -976,6 +1111,289 @@ mod tests {
             let alpha = pixels[y * row + 4 * 4 + 3];
             assert_eq!(alpha, if inside { 0x80 } else { 0 }, "row {y}");
         }
+    }
+
+    /// What a band with paints `paints` of `ops` needs.
+    fn needed(ops: &[CanvasOp], paints: &[usize]) -> Vec<usize> {
+        let mut needed = Needed::new(ops);
+        assert!(paints.iter().all(|&i| ops[i].paints()));
+        needed.paints = paints.to_vec();
+        needed.mark();
+        (0..ops.len()).filter(|&i| needed.ops[i]).collect()
+    }
+
+    fn part() -> CanvasOp {
+        CanvasOp::Path(PathOp::Rect([Num::Const(1.0); 4]))
+    }
+
+    fn fill_path() -> CanvasOp {
+        CanvasOp::Fill(None, FillRule::NonZero)
+    }
+
+    fn clip() -> CanvasOp {
+        CanvasOp::Clip(None, FillRule::NonZero)
+    }
+
+    fn moved() -> CanvasOp {
+        CanvasOp::Translate(Num::Const(1.0), Num::Const(2.0))
+    }
+
+    #[test]
+    fn saves_without_a_paint_of_the_band_are_left_out() {
+        use CanvasOp::{Restore, Save};
+        let a = || square(0.0, 0.0, 1.0);
+        // 0..4 and 4..12, in which 6..9 and 9..11 are; then a paint.
+        let ops = [
+            Save,
+            moved(),
+            a(),
+            Restore, // 3
+            Save,
+            moved(),
+            Save,
+            a(),
+            Restore, // 8
+            Save,
+            Restore,
+            Restore, // 11
+            fill(1),
+            a(), // 13
+        ];
+        assert_eq!(needed(&ops, &[13]), [12, 13]);
+        assert_eq!(needed(&ops, &[2]), [0, 1, 2]);
+        assert_eq!(needed(&ops, &[7]), [4, 5, 6, 7]);
+        assert_eq!(needed(&ops, &[7, 13]), [4, 5, 6, 7, 8, 11, 12, 13]);
+        assert_eq!(needed(&ops, &[2, 13]), [0, 1, 2, 3, 12, 13]);
+        assert!(needed(&ops, &[]).is_empty());
+    }
+
+    #[test]
+    fn a_path_built_in_a_save_and_used_after_it_is_kept() {
+        use CanvasOp::{BeginPath, Restore, Save};
+        // Through every level, with the transforms it is built under.
+        let ops = [
+            Save,
+            moved(),
+            Save,
+            moved(),
+            BeginPath,
+            part(),
+            Restore, // 6
+            Restore,
+            part(),
+            fill_path(), // 9
+        ];
+        let all: Vec<_> = (0..ops.len()).collect();
+        assert_eq!(needed(&ops, &[9]), all);
+        // Not when it is begun anew, in between or in a later `save`.
+        let again = [&ops[..8], &[BeginPath], &ops[8..]].concat();
+        assert_eq!(needed(&again, &[10]), [8, 9, 10]);
+        let again = [&ops[..8], &[Save, BeginPath, Restore], &ops[8..]].concat();
+        assert_eq!(needed(&again, &[12]), [8, 9, 10, 11, 12]);
+        // One nothing began, and one only a clip uses.
+        let ops = [Save, part(), Restore, clip(), square(0.0, 0.0, 1.0)];
+        assert_eq!(needed(&ops, &[4]), [0, 1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn paths_that_the_band_does_not_use_are_left_out() {
+        use CanvasOp::{BeginPath, Restore, Save, Stroke};
+        let own = [PathOp::Rect([Num::Const(1.0); 4])].into();
+        let ops = [
+            BeginPath,
+            part(),
+            fill_path(),
+            Stroke(None), // 3
+            part(),
+            fill_path(), // 5
+            BeginPath,
+            part(),
+            CanvasOp::Fill(Some(own), FillRule::NonZero), // 8
+            square(0.0, 0.0, 1.0),                        // 9
+        ];
+        assert_eq!(needed(&ops, &[9]), [9]);
+        // One with a path of its own does not use the current one.
+        assert_eq!(needed(&ops, &[8]), [8]);
+        assert_eq!(needed(&ops, &[2]), [0, 1, 2]);
+        // Added to after a paint of another band.
+        assert_eq!(needed(&ops, &[5]), [0, 1, 4, 5]);
+        assert_eq!(needed(&ops, &[3, 9]), [0, 1, 3, 9]);
+        // A clip needs its path when anything is painted after it, a clip
+        // that ended does not.
+        let ops = [
+            Save,
+            BeginPath,
+            part(),
+            clip(),
+            fill_path(),
+            Restore, // 5
+            BeginPath,
+            part(),
+            clip(),
+            part(),
+            square(0.0, 0.0, 1.0), // 10
+        ];
+        assert_eq!(needed(&ops, &[10]), [6, 7, 8, 10]);
+        assert_eq!(needed(&ops, &[4]), [0, 1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn saves_and_restores_without_the_other_are_kept() {
+        use CanvasOp::{Restore, Save};
+        let a = || square(0.0, 0.0, 1.0);
+        // A `restore` too many: it does nothing, and is no one's end.
+        let ops = [moved(), Restore, Save, a(), Restore, Restore, a()];
+        assert_eq!(needed(&ops, &[6]), [0, 1, 5, 6]);
+        // A `save` that never ends: all in it lasts.
+        let ops = [Save, moved(), Save, a(), Restore, a()];
+        assert_eq!(needed(&ops, &[5]), [0, 1, 5]);
+        assert_eq!(needed(&ops, &[3]), [0, 1, 2, 3]);
+    }
+
+    /// The state each of `paints` is painted in when the operations `keep`
+    /// says yes to are replayed, as a number that stands for all that made
+    /// it: the operations in effect, in order, and the paths they used.
+    fn states(ops: &[CanvasOp], paints: &[usize], keep: impl Fn(usize) -> bool) -> Vec<u64> {
+        use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+        let with = |a: u64, b: u64| BuildHasherDefault::<DefaultHasher>::default().hash_one((a, b));
+        // The state, and of it only the transform.
+        let (mut state, mut stack, mut path) = ((0, 0), Vec::new(), 0);
+        let mut out = Vec::new();
+        for (i, op) in ops.iter().enumerate().filter(|(i, _)| keep(*i)) {
+            let id = i as u64 + 1;
+            match op {
+                CanvasOp::Save => stack.push(state),
+                CanvasOp::Restore => state = stack.pop().unwrap_or(state),
+                CanvasOp::BeginPath => path = 0,
+                CanvasOp::Path(_) => path = with(with(path, id), state.1),
+                CanvasOp::Clip(None, _) => state.0 = with(with(state.0, id), path),
+                CanvasOp::Translate(..) => state = (with(state.0, id), with(state.1, id)),
+                op if op.paints() => {
+                    if paints.contains(&i) {
+                        let own = matches!(op, CanvasOp::Fill(None, _) | CanvasOp::Stroke(None));
+                        out.push(with(with(state.0, id), if own { path } else { 1 }));
+                    }
+                }
+                _ => state.0 = with(state.0, id),
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn every_paint_of_a_band_has_the_state_of_the_whole_drawing() {
+        use CanvasOp::{BeginPath, Restore, Save, Stroke};
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut below = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 16) as usize % n
+        };
+        let (mut kept, mut all) = (0, 0);
+        for round in 0..20_000 {
+            let len = 1 + below(60);
+            // Saves that never end and restores too many come by themselves.
+            let ops: Vec<_> = (0..len)
+                .map(|_| match below(16) {
+                    0..=2 => Save,
+                    3..=5 => Restore,
+                    6 => moved(),
+                    7 | 8 => BeginPath,
+                    9 | 10 => part(),
+                    11 => clip(),
+                    12 => fill(1),
+                    13 => fill_path(),
+                    14 => Stroke(None),
+                    _ => square(0.0, 0.0, 1.0),
+                })
+                .collect();
+            let paints: Vec<_> = (0..len)
+                .filter(|&i| ops[i].paints() && below(3) == 0)
+                .collect();
+            let some = needed(&ops, &paints);
+            let want = states(&ops, &paints, |_| true);
+            let have = states(&ops, &paints, |i| some.contains(&i));
+            assert_eq!(have, want, "round {round}: {paints:?} of {ops:?}");
+            // Of the paints, the band's and no other.
+            let painted = some.iter().copied().filter(|&i| ops[i].paints());
+            assert!(painted.eq(paints), "round {round}");
+            (kept, all) = (kept + some.len(), all + len);
+        }
+        assert!(kept * 2 < all, "{kept} of {all}");
+    }
+
+    #[test]
+    fn paints_that_may_reach_anywhere_are_in_every_band() {
+        use nsh_core::canvas::{CanvasImage, Composite::*};
+        // One in the second of 10 bands, after another in the last.
+        let bands = |set: &[CanvasOp], paint: CanvasOp| {
+            let ops = [&[fill(0x1122_3380), square(0.0, 950.0, 5.0)], set, &[paint]].concat();
+            let mut needed = Needed::new(&ops);
+            let mut bands = Vec::new();
+            for band in 0..10 {
+                let top = band as f32 * 100.0;
+                needed.find(Bounds::new(
+                    Point::new(Points(0.0), Points(top)),
+                    size(Points(1000.0), Points(99.0)),
+                ));
+                assert_eq!(needed.ops[1], band == 9);
+                if needed.ops[ops.len() - 1] {
+                    // With all that is set for it.
+                    assert!(needed.ops[2..].iter().all(|&n| n), "{set:?}");
+                    bands.push(band);
+                }
+            }
+            bands
+        };
+        let all: Vec<_> = (0..10).collect();
+        let here = || square(0.0, 150.0, 5.0);
+        assert_eq!(bands(&[], here()), [1]);
+        for mode in [
+            SourceIn,
+            SourceOut,
+            SourceAtop,
+            DestinationOver,
+            DestinationIn,
+            DestinationOut,
+            DestinationAtop,
+            Lighter,
+            Copy,
+            Xor,
+            Multiply,
+            Screen,
+            Overlay,
+            Darken,
+            Lighten,
+            HardLight,
+            SoftLight,
+            Difference,
+            Exclusion,
+        ] {
+            assert_eq!(bands(&[CanvasOp::Composite(mode)], here()), all, "{mode:?}");
+        }
+        assert_eq!(
+            bands(&[CanvasOp::ShadowColor(nsh_core::Color(0x80))], here()),
+            all
+        );
+        // What clears does so in its rectangle, under any mode everywhere.
+        let c = Num::Const;
+        let clear = || CanvasOp::ClearRect([c(0.0), c(150.0), c(5.0), c(5.0)]);
+        assert_eq!(bands(&[], clear()), [1]);
+        assert_eq!(bands(&[CanvasOp::Composite(Copy)], clear()), all);
+        // An image in its rectangle, or at a size not known here.
+        let image = |w: f32, h: f32| CanvasOp::DrawImage {
+            image: CanvasImage {
+                uri: "a.png".into(),
+            },
+            source: None,
+            dest: [c(0.0), c(150.0), c(w), c(h)],
+        };
+        assert_eq!(bands(&[], image(5.0, 5.0)), [1]);
+        assert_eq!(bands(&[], image(f32::NAN, f32::NAN)), all);
+        // Not finite.
+        let endless = CanvasOp::FillRect([c(0.0), c(150.0), c(f32::INFINITY), c(5.0)]);
+        assert_eq!(bands(&[], endless), all);
     }
 
     #[test]
@@ -1390,6 +1808,176 @@ mod tests {
         }
     }
 
+    /// The half floats of a float bitmap, to write.
+    fn halves(cx: &mut CFRetained<CGContext>) -> &mut [[u16; 4]] {
+        let c = Some(&**cx);
+        let (width, height) = (CGBitmapContextGetWidth(c), CGBitmapContextGetHeight(c));
+        assert_eq!(CGBitmapContextGetBytesPerRow(c), width * 8);
+        // SAFETY: the context's own pixels, which nothing else uses in a
+        // test, for as long as it lives.
+        unsafe { std::slice::from_raw_parts_mut(CGBitmapContextGetData(c).cast(), width * height) }
+    }
+
+    /// The bytes of a [`Narrowed`], and the ranges of them whose pages are
+    /// in memory.
+    fn bytes_in_memory(narrowed: &Narrowed) -> (&[u8], Vec<Range<usize>>) {
+        let b = Some(&*narrowed.bytes);
+        let len = CGBitmapContextGetBytesPerRow(b) * CGBitmapContextGetHeight(b);
+        let data = CGBitmapContextGetData(b).cast::<u8>();
+        // SAFETY: asks for the size of a page; then for the state of those
+        // the bitmap is on, a byte for each. Its bytes are read after that.
+        unsafe {
+            let page = libc::sysconf(libc::_SC_PAGESIZE) as usize;
+            // Core Graphics may have something before the pixels.
+            let before = data as usize % page;
+            let mut pages = vec![0; (before + len).div_ceil(page)];
+            let start = data.sub(before).cast();
+            assert_eq!(libc::mincore(start, before + len, pages.as_mut_ptr()), 0);
+            let there = pages.iter().enumerate();
+            let there = there.filter(|(_, p)| **p & libc::MINCORE_INCORE as i8 != 0);
+            let there = there.map(|(i, _)| {
+                (i * page).saturating_sub(before)..((i + 1) * page - before).min(len)
+            });
+            let there = there.collect();
+            (std::slice::from_raw_parts(data, len), there)
+        }
+    }
+
+    #[test]
+    fn rows_with_nothing_in_them_take_no_memory() {
+        // A row is a page or more, on every processor.
+        let (width, rows) = (4096, 64);
+        let mut float = float_context(width, rows).unwrap();
+        let mut narrowed = Narrowed::new(width, rows * 2).unwrap();
+        // The first and last pixel of a row, and one in the middle.
+        for (row, x) in [(3, 0), (20, width - 1), (41, 2000)] {
+            halves(&mut float)[row * width + x] = [0x3c00; 4];
+        }
+        narrowed.append(&float, 0..rows).unwrap();
+        // The last rows of a bitmap, all empty but one.
+        halves(&mut float).fill([0; 4]);
+        halves(&mut float)[(rows - 1) * width] = [0x3c00; 4];
+        narrowed.append(&float, 0..rows).unwrap();
+        let painted = [3, 20, 41, 127];
+        let (bytes, there) = bytes_in_memory(&narrowed);
+        let row = width * 4;
+        for painted in painted {
+            let at = painted * row;
+            assert!(there.iter().any(|p| p.contains(&at)), "row {painted}");
+        }
+        for page in there {
+            // The first has what Core Graphics keeps before the pixels.
+            let painted = painted.iter().map(|r| r * row..(r + 1) * row);
+            let mut met = painted.filter(|r| r.start < page.end && page.start < r.end);
+            assert!(page.start == 0 || met.next().is_some(), "{page:?}");
+        }
+        for (row, bytes) in bytes.chunks(width * 4).enumerate() {
+            let set = bytes.iter().filter(|&&b| b == 255).count();
+            let zero = bytes.iter().filter(|&&b| b == 0).count();
+            let want = if painted.contains(&row) { 4 } else { 0 };
+            assert_eq!((set, zero), (want, bytes.len() - want), "row {row}");
+        }
+    }
+
+    #[test]
+    fn a_row_is_empty_only_when_all_its_bits_are_zero() {
+        for width in [0, 1, 63, 64, 65, 127, 128, 200] {
+            let mut row = vec![[0; 4]; width];
+            assert!(is_empty(&row), "{width}");
+            for x in 0..width {
+                for channel in 0..4 {
+                    // One, the least, negative zero, NaN and infinity.
+                    for half in [0x3c00, 1, 0x8000, 0x7e00, 0xfe00, 0x7c00] {
+                        row[x][channel] = half;
+                        assert!(!is_empty(&row), "{width}: {half:#06x} in {x}");
+                    }
+                    row[x][channel] = 0;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rows_come_out_as_converted_one_by_one() {
+        // What rounds to nothing, what is nothing in other bits, erased and
+        // never painted: all transparent, between rows that are not.
+        let kinds: [[u16; 4]; 8] = [
+            [0; 4],
+            [0x3800, 0x3400, 0, 0x3c00],
+            [0x8000; 4],
+            [0x7e00, 0, 0xfe00, 0],
+            [0; 4],
+            [1; 4],
+            [0, 0, 0, 0x3c00],
+            [0xbc00; 4],
+        ];
+        for width in [1, 63, 64, 65, 130] {
+            let rows = kinds.len();
+            let mut float = float_context(width, rows).unwrap();
+            for (row, kind) in halves(&mut float).chunks_mut(width).zip(kinds) {
+                row[width - 1] = kind;
+            }
+            let mut want = vec![[9; 4]; width * rows];
+            for (from, to) in halves(&mut float).chunks(width).zip(want.chunks_mut(width)) {
+                narrow_row_plain(from, to);
+            }
+            // In one go and in parts, with a last one of a single row.
+            for ends in [&[8][..], &[3, 7, 8]] {
+                let mut narrowed = Narrowed::new(width, rows).unwrap();
+                let mut start = 0;
+                for &end in ends {
+                    narrowed.append(&float, start..end).unwrap();
+                    start = end;
+                }
+                assert_eq!(pixels(&narrowed.image().unwrap()), want.as_flattened());
+            }
+        }
+    }
+
+    #[test]
+    fn what_is_painted_and_erased_is_transparent() {
+        let clear_all = |cx: &CGContext| {
+            untidy(0x3366_99ff)(cx);
+            CGContext::restore_g_state(Some(cx));
+            let all = CGRect::new(CGPoint::ZERO, CGSize::new(64.0, 64.0));
+            CGContext::clear_rect(Some(cx), all);
+        };
+        let nothing = pixels(&rasterized(Depth::Float, 64, 64, |_| {}).unwrap());
+        assert!(nothing.iter().all(|&b| b == 0));
+        let spare = SpareFloats::empty();
+        for _ in 0..2 {
+            let image = spare.rasterized(Depth::Float, 64, 64, clear_all).unwrap();
+            assert!(pixels(&image) == nothing);
+        }
+        // One band of a canvas.
+        let mut band = 0;
+        let floats = SpareFloats::empty();
+        let image = in_bands(
+            &[fill(0x1122_3380)],
+            (64, 437),
+            1.0,
+            100,
+            &floats,
+            |cx, _, _| {
+                let at = CGContext::ctm(Some(cx));
+                CGContext::translate_ctm(Some(cx), -at.tx, -at.ty);
+                if band == 1 {
+                    clear_all(cx)
+                } else {
+                    middle(cx)
+                }
+                band += 1;
+            },
+        );
+        let image = pixels(&image.unwrap());
+        let rows: Vec<bool> = image
+            .chunks(64 * 4)
+            .map(|r| r.iter().any(|&b| b != 0))
+            .collect();
+        assert!(rows[100..200].iter().all(|&painted| !painted));
+        assert!(rows[..100].contains(&true) && rows[200..300].contains(&true));
+    }
+
     #[test]
     fn opaque_colors_survive_the_float_bitmap() {
         // The same bytes as an 8-bit bitmap's, for every value: parts of a
@@ -1412,11 +2000,11 @@ mod tests {
         paint(&bytes);
         let float = float_context(256, 1).unwrap();
         paint(&float);
-        let narrowed = bitmap_context(256, 1).unwrap();
-        narrow(&float, 0..1, &narrowed, 0).unwrap();
+        let mut narrowed = Narrowed::new(256, 1).unwrap();
+        narrowed.append(&float, 0..1).unwrap();
         assert_eq!(
             pixels(&image(&bytes).unwrap()),
-            pixels(&image(&narrowed).unwrap()),
+            pixels(&narrowed.image().unwrap()),
         );
     }
 

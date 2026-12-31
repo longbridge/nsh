@@ -285,6 +285,69 @@ mod tests {
     }
 
     #[test]
+    fn a_band_has_every_state_its_paints_need() {
+        use nsh_core::canvas::{FillRule, PathOp};
+        let c = Num::Const;
+        let rect = |y: f32, w: f32, h: f32| PathOp::Rect([c(8.0), c(y), c(w), c(h)]);
+        let color = |v: u32| CanvasOp::FillStyle(Paint::Color(Color(v)));
+        let fill = || CanvasOp::Fill(None, FillRule::NonZero);
+        let mut ops = vec![color(0x3366_9980)];
+        // In each of three bands: a clip, a path built in a `save` and used
+        // after it, and one added to after a paint.
+        for band in 0..3 {
+            let y = band as f32 * 128.0;
+            ops.extend([
+                CanvasOp::Save,
+                CanvasOp::BeginPath,
+                CanvasOp::Path(rect(y + 10.0, 60.0, 100.0)),
+                CanvasOp::Clip(None, FillRule::NonZero),
+                color(0xff00_0080 + band),
+                CanvasOp::FillRect([c(0.0), c(y), c(40.0), c(50.0)]),
+                CanvasOp::Save,
+                CanvasOp::Translate(c(90.0), c(0.0)),
+                CanvasOp::BeginPath,
+                CanvasOp::Path(rect(y + 20.0, 30.0, 40.0)),
+                CanvasOp::Restore,
+                CanvasOp::Restore,
+                fill(),
+                CanvasOp::Path(rect(y + 70.0, 200.0, 20.0)),
+                fill(),
+            ]);
+        }
+        // A `restore` too many, and a `save` that never ends.
+        ops.extend([CanvasOp::Restore, CanvasOp::Save]);
+        ops.extend([CanvasOp::Translate(c(300.0), c(0.0)), fill()]);
+        let size = (8192, 384);
+        let culled = job(ops, size, 1.0);
+        let bands = culled.paint().unwrap();
+        // Every operation in every band.
+        let (drawing, images) = (&culled.drawing, &culled.images);
+        let colors = DrawingColors::new(&drawing.ops);
+        let whole = (size.0 as usize, size.1 as usize);
+        let all = canvas_depth::offscreen(&drawing.ops, whole, 1.0, |cx, depth, _| {
+            CGContext::translate_ctm(Some(cx), 0.0, whole.1 as CGFloat);
+            CGContext::scale_ctm(Some(cx), 1.0, -1.0);
+            let base = CGContext::ctm(Some(cx));
+            let every = |_| true;
+            super::super::paint_some(cx, drawing, &[], images, &colors, base, Some(depth), &every);
+        })
+        .unwrap();
+        let bytes = |image: &CGImage| {
+            let data = CGImage::data_provider(Some(image));
+            objc2_core_graphics::CGDataProvider::data(data.as_deref())
+                .unwrap()
+                .to_vec()
+        };
+        assert!(bytes(&bands) == bytes(&all));
+        // The path built under the second `save`, filled twice, and what was
+        // added to it, filled once.
+        assert_eq!(pixel(&bands, 110, 128 + 40)[3], 192);
+        assert_eq!(pixel(&bands, 150, 128 + 80)[3], 0x80);
+        // The last band's once more, in the `save` that never ends.
+        assert_eq!(pixel(&bands, 150, 256 + 80)[3], 192);
+    }
+
+    #[test]
     fn what_lighter_adds_up_stops_at_one_before_the_next_paint() {
         use nsh_core::canvas::Composite;
         let c = Num::Const;
