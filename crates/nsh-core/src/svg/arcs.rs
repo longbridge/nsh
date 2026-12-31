@@ -331,7 +331,11 @@ fn may_have_large_arc(data: Data<'_>, has_exponent: bool, longest: Option<f64>) 
         false => lots::has_wide_numbers(data, false),
     };
     if is_wide {
-        return !has_small_arcs(data, longest);
+        let are_even = match has_exponent {
+            true => lots::has_even_arcs(data, true),
+            false => lots::has_even_arcs(data, false),
+        };
+        return !are_even && !has_small_arcs(data, longest);
     }
     data.bytes.len() > MANY_LONG && adds_up(data) && !has_small_arcs(data, Some(2e8))
 }
@@ -1656,6 +1660,69 @@ mod tests {
         }
     }
 
+    #[test]
+    fn svg_even_arcs_of_a_path_are_told() {
+        for (arc, is_even) in [
+            ("A50 50 0 0 1 9999999999 5", true),
+            ("a50,50 0 0112345678,5", true),
+            ("A 50,50 0 0,1 5,5", true),
+            ("A 12.3456 12.3456 0 0 1 5 5", true),
+            ("A123456.7 123456.7 0 0 1 5 5", true),
+            ("A1234567.25 1234567.25 0 0 1 5 5", true),
+            (".5 5A.5 .5 0 0 1 5 5", true),
+            ("A1.2e+04 1.2e+04 0 0 1 1.2e-300 123e7", true),
+            ("A1.23456e+04 1.23456e+04 0 0 1 5 5", true),
+            ("A1.2345e+04 1.2345e+04 0 0 1 5 5", true),
+            ("A5e-5 5e-5 0 0 1 6.12e-17 5", true),
+            ("A0 5 0 0 1 5 5", true),
+            // Not the same, but not far from it.
+            ("A50 30 0 0 1 9999999999 5", true),
+            ("A1 999.5 0 0 1 5 5", true),
+            ("A.25 .5 0 0 1 5 5", true),
+            ("A-5 -5 0 0 1 5 5", true),
+            ("A5e3 6e3 0 0 1 5 5", true),
+            ("A5 6000 0 0 1 5 5", false),
+            ("A.005 6 0 0 1 5 5", false),
+            ("A5 6e7 0 0 1 5 5", false),
+            ("A50 501 0 0 1 5 5", true),
+            ("A50 50123 0 0 1 5 5", false),
+            // Large numbers.
+            ("A5 5 0 0 1 12345678901 5", false),
+            ("A5 5 0 0 1 1234e7 5", false),
+            ("A5 5 0 0 1 1e8 5", false),
+            ("A5 5 0 0 1 1e+10 5", false),
+            // Numbers and arcs that follow each other.
+            ("A5 5 0 0 1 5 5 5 5 0 0 1 5 5", false),
+            ("A5 5 0 015 5 5 5 0 015 5", false),
+            ("A5.5.5 5.5.5 0 0 1 5 5", false),
+            ("A11.5.5.5 11.5.5.5 5 5", false),
+            ("A5 5 0 0 1 5e-5.5", false),
+            ("A5 5 0 0 1 5..5", false),
+        ] {
+            for length in (0..150).chain([190, 191, 192, 255, 256, 257, 320]) {
+                for after in [0, 1, 7, 8, 57, 64, 65] {
+                    let data = format!("{}M{arc}z{}", "l".repeat(length), " ".repeat(after));
+                    let has_exponent = arc.contains('e');
+                    let told = look(&data, |data| lots::has_even_arcs(data, true));
+                    assert_eq!(told, is_even, "{data}");
+                    if !has_exponent {
+                        let told = look(&data, |data| lots::has_even_arcs(data, false));
+                        assert_eq!(told, is_even, "{data}");
+                    }
+                }
+            }
+        }
+        // Moves that add up lead too far for radii that differ.
+        for (letter, is_even) in [("L", true), ("l", false)] {
+            let far = format!("{letter}5 5").repeat(20_000);
+            let data = format!("M5 5{far}A50 50 0 0 1 5 5");
+            assert!(look(&data, |data| lots::has_even_arcs(data, false)));
+            let data = format!("M5 5{far}A50 30 0 0 1 5 5");
+            let told = look(&data, |data| lots::has_even_arcs(data, false));
+            assert_eq!(told, is_even, "{letter}");
+        }
+    }
+
     /// The numbers that usvg reads are not wide where none is found, however they are put
     /// together, and where the arcs are read and all are small, they take few curves.
     #[test]
@@ -1697,7 +1764,7 @@ mod tests {
             state ^= state << 17;
             (state >> 20) as usize % count
         };
-        let (mut narrow, mut small) = (0, 0);
+        let (mut narrow, mut even, mut small) = (0, 0, 0);
         for _ in 0..200_000 {
             // Few of them, so that some data has none that is wide.
             let numbers = [0; 3].map(|_| NUMBERS[any(NUMBERS.len())]);
@@ -1733,7 +1800,9 @@ mod tests {
                     }
                 }
             }
-            if look(&data, |data| has_small_arcs(data, Some(f64::INFINITY))) {
+            let is_even = look(&data, |data| lots::has_even_arcs(data, true));
+            even += usize::from(is_even && data.contains(['A', 'a']));
+            if is_even || look(&data, |data| has_small_arcs(data, Some(f64::INFINITY))) {
                 small += 1;
                 // As usvg makes them. An ellipse of the largest radius has 300.
                 let curves = svgtypes::SimplifyingPathParser::from(data.as_str());
@@ -1741,7 +1810,10 @@ mod tests {
                 assert!(curves <= 310 * segments().count(), "{data}: {curves}");
             }
         }
-        assert!(narrow > 2_000 && small > 2_000, "{narrow} {small}");
+        assert!(
+            narrow > 2_000 && even > 1_000 && small > 2_000,
+            "{narrow} {even} {small}"
+        );
     }
 
     #[test]

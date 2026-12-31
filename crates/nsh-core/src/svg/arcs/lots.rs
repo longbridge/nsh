@@ -7,7 +7,7 @@ use std::arch::aarch64::*;
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
 
-use super::{Data, LOT};
+use super::{Data, LOT, adds_up, find_in, read_number};
 
 /// `bits`, each `count` places after where it was. `before` are those of the lot before.
 #[inline(always)]
@@ -76,15 +76,33 @@ impl Lot {
     }
 }
 
+/// The bits `OF` of each byte of `first`, and the others of `second`. The compiler makes
+/// three instructions of what the standard library has for this one, as it sees which
+/// bits they are.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+fn either<const OF: u8>(mut first: uint8x16_t, second: uint8x16_t) -> uint8x16_t {
+    // SAFETY: this reads and sets vectors and nothing else.
+    unsafe {
+        std::arch::asm!(
+            "bif {:v}.16b, {:v}.16b, {:v}.16b",
+            inout(vreg) first, in(vreg) second, in(vreg) vdupq_n_u8(OF),
+            options(pure, nomem, nostack, preserves_flags)
+        );
+    }
+    first
+}
+
 /// On arm64.
 #[cfg(target_arch = "aarch64")]
 impl Lot {
     #[inline(always)]
     fn new(bytes: &[u8; LOT], skip: usize) -> Self {
         Self {
+            // The first vector has the first byte of each four, and so on.
             // SAFETY: a lot has as many bytes as four vectors, and all processors for
             // arm64 that NSH is built for have NEON.
-            parts: unsafe { vld1q_u8_x4(bytes.as_ptr()) },
+            parts: unsafe { vld4q_u8(bytes.as_ptr()) },
             last: bytes[LOT - 1],
             skip,
         }
@@ -101,6 +119,14 @@ impl Lot {
     fn below(self, first: u8, count: u8) -> u64 {
         // SAFETY: as above.
         self.bits(|part| unsafe { vcltq_u8(vsubq_u8(part, vdupq_n_u8(first)), vdupq_n_u8(count)) })
+    }
+
+    /// The letters, and others that are in no path: those with a bit that no digit, sign
+    /// or space has.
+    #[inline(always)]
+    fn letters(self) -> u64 {
+        // SAFETY: as above.
+        self.bits(|part| unsafe { vtstq_u8(part, vdupq_n_u8(0x40)) })
     }
 
     /// Those that are `byte` but for the bits `but`.
@@ -138,10 +164,13 @@ impl Lot {
         let uint8x16x4_t(a, b, c, d) = self.parts;
         // SAFETY: as above.
         let bits = unsafe {
-            let places = vreinterpretq_u8_u64(vdupq_n_u64(0x8040_2010_0804_0201));
-            let [a, b, c, d] = [a, b, c, d].map(|part| vandq_u8(look(part), places));
-            let sums = vpaddq_u8(vpaddq_u8(a, b), vpaddq_u8(c, d));
-            vgetq_lane_u64::<0>(vreinterpretq_u64_u8(vpaddq_u8(sums, sums)))
+            // Each half of a byte gets the bits of four bytes in a row, then the halves
+            // that differ are put together.
+            let pairs = either::<0x55>(look(a), look(b));
+            let others = either::<0x55>(look(c), look(d));
+            let fours = either::<0x33>(pairs, others);
+            let bits = vshrn_n_u16::<4>(vreinterpretq_u16_u8(fours));
+            vget_lane_u64::<0>(vreinterpret_u64_u8(bits))
         };
         bits >> self.skip
     }
@@ -153,6 +182,12 @@ impl Lot {
     #[inline(always)]
     fn of_exponents(self) -> u64 {
         self.below(b'0', 8) | self.equal(b'+')
+    }
+
+    /// The letters, and others that are in no path.
+    #[inline(always)]
+    fn letters(self) -> u64 {
+        self.below(b'A', b'z' - b'A' + 1)
     }
 }
 
@@ -363,6 +398,249 @@ impl<const HAS_EXPONENT: bool> Look for Wide<'_, HAS_EXPONENT> {
         (self.digits, self.pairs, self.fours) = (digits, pairs, fours);
         (self.points, self.starts) = (points, starts);
         found != 0
+    }
+}
+
+/// Whether no arc of `data` is far from round, or a number so large that one has a
+/// radius of more than 6e16. An arc with two radii that are the same grows no farther
+/// than it reaches, whatever they are, so this tells of small ones and of large
+/// coordinates what [`has_wide_numbers`] does not. It is false for much that takes more
+/// care: numbers that follow each other with nothing between them but a point, and arcs
+/// that follow each other without a letter.
+///
+/// All numbers are less than 1e10, and take a byte each and one for each digit, so all
+/// moves in the largest document lead to less than 3e16.
+#[inline(always)]
+pub(super) fn has_even_arcs(data: Data<'_>, has_exponent: bool) -> bool {
+    match has_exponent {
+        true => !any_lot(data, Uneven::<true>::new(data)),
+        false => !any_lot(data, Uneven::<false>::new(data)),
+    }
+}
+
+/// Looks for what makes [`has_even_arcs`] false.
+struct Uneven<'a, const HAS_EXPONENT: bool> {
+    data: Data<'a>,
+    /// What the lot before has, as in [`Wide`].
+    digits: u64,
+    pairs: u64,
+    fours: u64,
+    eights: u64,
+    points: u64,
+    starts: u64,
+    minuses: u64,
+    /// Numbers of four digits or more before the point, and digits after one.
+    numbers: Ends,
+    parts: Ends,
+    exponents: Exponents,
+    /// The numbers of the arc that the lot before ends in.
+    open: Option<u32>,
+    /// Whether an arc may have two radii that are not the same, once that is known.
+    may_differ: Option<bool>,
+}
+
+impl<'a, const HAS_EXPONENT: bool> Uneven<'a, HAS_EXPONENT> {
+    /// The numbers of two arcs, if the flags are not apart from what follows them. One
+    /// has seven at most.
+    const TWO: u32 = 10;
+
+    /// The bytes in which moves do not lead too far for radii that differ.
+    const NEAR: usize = 64 << 10;
+
+    #[inline(always)]
+    fn new(data: Data<'a>) -> Self {
+        Self {
+            data,
+            digits: 0,
+            pairs: 0,
+            fours: 0,
+            eights: 0,
+            points: 0,
+            starts: 0,
+            minuses: 0,
+            numbers: Ends::default(),
+            parts: Ends::default(),
+            exponents: Exponents::default(),
+            open: None,
+            may_differ: None,
+        }
+    }
+
+    /// Whether the radii of the arc whose numbers start at `at` are the same, or not far
+    /// from it.
+    #[inline(always)]
+    fn is_even(&mut self, at: usize) -> bool {
+        self.has_same(at) || self.is_near(at)
+    }
+
+    /// Whether the radii are written in the same way, of up to 15 bytes.
+    #[inline(always)]
+    fn has_same(&self, at: usize) -> bool {
+        // Many are after a space.
+        let at = at + usize::from(self.data.bytes.get(at) == Some(&b' '));
+        let Some(first) = self.word(at) else {
+            return false;
+        };
+        let ends = Self::ends(first, 0);
+        if ends == 0 {
+            return self.has_same_long(at, first);
+        }
+        let length = ends.trailing_zeros() as usize / 8;
+        let Some(second) = self.word(at + length + 1).filter(|_| length > 0) else {
+            return false;
+        };
+        Self::is_same(first, second, length)
+            || (!HAS_EXPONENT
+                && self.data.bytes.len() <= Self::NEAR
+                && first >> (8 * length) & 0xFF == u64::from(b' ')
+                && Self::is_common(first)
+                && Self::is_common(second))
+    }
+
+    /// Whether the number that `word` starts with is 1 or more and less than 1,000, if it
+    /// has no exponent.
+    #[inline(always)]
+    fn is_common(word: u64) -> bool {
+        const HIGH: u64 = u64::from_ne_bytes([0x80; 8]);
+        const ZEROS: u64 = u64::from_ne_bytes([b'0'; 8]);
+
+        // As for the end, but for a point too.
+        let others = !((word | HIGH) - ZEROS) & !word & HIGH;
+        (word as u8).wrapping_sub(b'1') < 9 && others & 0xFFFF_FFFF != 0
+    }
+
+    /// The same for more than 7 bytes, of which `first` are the first ones.
+    #[inline(never)]
+    fn has_same_long(&self, at: usize, first: u64) -> bool {
+        let Some(rest) = self.word(at + 8) else {
+            return false;
+        };
+        let ends = Self::ends(rest, first);
+        let length = ends.trailing_zeros() as usize / 8;
+        let next = at + 8 + length + 1;
+        ends != 0
+            && self.word(next) == Some(first)
+            && (self.word(next + 8)).is_some_and(|second| Self::is_same(rest, second, length))
+    }
+
+    /// The eight bytes from `at` on.
+    #[inline(always)]
+    fn word(&self, at: usize) -> Option<u64> {
+        let bytes = self.data.bytes.get(at..)?.first_chunk()?;
+        Some(u64::from_le_bytes(*bytes))
+    }
+
+    /// The highest bit of the first byte of `word` that ends a number, and of some after
+    /// it: one that is less than a point and not the sign of an exponent. `before` are
+    /// the eight bytes before.
+    #[inline(always)]
+    fn ends(word: u64, before: u64) -> u64 {
+        const HIGH: u64 = u64::from_ne_bytes([0x80; 8]);
+        const POINTS: u64 = u64::from_ne_bytes([b'.'; 8]);
+
+        let ends = !((word | HIGH) - POINTS) & !word & HIGH;
+        if !HAS_EXPONENT {
+            return ends;
+        }
+        let powers = find_in(&word.to_le_bytes(), b'e', 0x20);
+        let is_after = u64::from(before >> 56 | 0x20 == u64::from(b'e')) << 7;
+        ends & !(powers << 8 | is_after)
+    }
+
+    /// Whether the first `length` bytes of the words are the same, and a space or a comma
+    /// is after them in both.
+    #[inline(always)]
+    fn is_same(first: u64, second: u64, length: usize) -> bool {
+        // Those two differ in these bits. What else has the others is in no path.
+        const EITHER: u64 = (b' ' ^ b',') as u64;
+
+        let end = first >> (8 * length) & 0xFF;
+        let differs = (first ^ second) << (56 - 8 * length);
+        end & !EITHER == u64::from(b' ') && differs & !(EITHER << 56) == 0
+    }
+
+    /// Whether one radius is up to a thousand times the other, or 0, and moves do not
+    /// lead too far for that.
+    #[inline(never)]
+    fn is_near(&mut self, mut at: usize) -> bool {
+        let data = self.data;
+        let is_short = data.bytes.len() <= Self::NEAR;
+        let mut read = || read_number(data.bytes, &mut at);
+        let (Some(first), Some(second)) = (read(), read()) else {
+            return false;
+        };
+        let (least, most) = (first.min(second), first.max(second));
+        first == second
+            || least == 0.0
+            || (most <= 1000.0 * least
+                && *(self.may_differ).get_or_insert_with(|| is_short || !adds_up(data)))
+    }
+}
+
+impl<const HAS_EXPONENT: bool> Look for Uneven<'_, HAS_EXPONENT> {
+    #[inline(always)]
+    fn look(&mut self, lot: Lot, at: usize) -> bool {
+        let (digits, points) = (lot.digits(), lot.equal(b'.'));
+        let number = digits | points;
+        let before = after(number, self.digits | self.points, 1);
+        let starts = digits & !before;
+        let pairs = digits & after(digits, self.digits, 1);
+        let fours = pairs & after(pairs, self.pairs, 2);
+        let eights = fours & after(fours, self.fours, 4);
+        // An eleventh digit.
+        let mut found = eights & after(eights, self.eights, 3) & after(starts, self.starts, 10);
+        // A point after another one, with digits between them or none.
+        let mut parts = digits & after(points, self.points, 1);
+        found |= points & after(points, self.points, 1);
+        let mut letters = lot.letters();
+        // The first digit or point of each number.
+        let mut firsts = number & !before;
+        if HAS_EXPONENT {
+            let powers = lot.equal_but(0x20, b'E');
+            letters &= !powers;
+            let fourth = fours & after(starts, self.starts, 3);
+            found |= self.numbers.after(number, fourth) & powers;
+            // What is after a minus makes a small number, however large it is.
+            let minuses = after(powers, self.exponents.powers, 1) & lot.equal(b'-');
+            let small = after(minuses, self.minuses, 1) & digits;
+            let (others, is_other) = self.exponents.look(lot, digits, lot.equal(b'0'), powers);
+            found |= is_other & !(minuses | small);
+            parts |= others | small;
+            firsts &= !(others | small);
+            self.minuses = minuses;
+        }
+        found |= self.parts.after(digits, parts) & points;
+        (self.digits, self.pairs, self.fours) = (digits, pairs, fours);
+        (self.eights, self.points, self.starts) = (eights, points, starts);
+        if found != 0 {
+            return true;
+        }
+        // The numbers of the arc before the first letter, then those of each arc.
+        let count = |from: u64, letters: u64| {
+            // All up to the next letter.
+            let until = letters & letters.wrapping_neg();
+            (firsts & from & until.wrapping_sub(1)).count_ones()
+        };
+        if let Some(open) = self.open {
+            let open = open + count(!0, letters);
+            if open >= Self::TWO {
+                return true;
+            }
+            self.open = (letters == 0).then_some(open);
+        }
+        let mut arcs = letters & lot.equal_but(0x20, b'A');
+        while arcs != 0 {
+            let place = arcs.trailing_zeros();
+            // Those after the letter.
+            let from = !1 << place;
+            arcs &= from;
+            let numbers = count(from, letters & from);
+            if numbers >= Self::TWO || !self.is_even(at + place as usize + 1) {
+                return true;
+            }
+            self.open = (letters & from == 0).then_some(numbers);
+        }
+        false
     }
 }
 

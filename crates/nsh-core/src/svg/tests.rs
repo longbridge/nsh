@@ -189,7 +189,7 @@ fn svg_raster_size_percentages() {
 fn svg_size_from_the_root_alone_is_that_of_the_whole_document() {
     let is_alone = |text: &str| {
         let doc = xml(text).unwrap();
-        root_alone(&doc, text, Nesting::of(&doc).unwrap()).is_some()
+        root_alone(&doc, text, Nesting::of(&doc, true).unwrap()).is_some()
     };
     let ns = r#"xmlns="http://www.w3.org/2000/svg""#;
     let filler = format!(
@@ -1310,7 +1310,7 @@ fn on_gcd_worker(doc: String) -> Result<Size<Points>, Error> {
 }
 
 fn nesting(doc: &str) -> Nesting {
-    Nesting::of(&xml(doc).unwrap()).unwrap()
+    Nesting::of(&xml(doc).unwrap(), true).unwrap()
 }
 
 /// Whether `doc` is drawn on a stack of its own.
@@ -1616,7 +1616,7 @@ fn svg_safety_references_in_a_document_are_limited() {
     for (doc, at) in docs.iter().zip(0..) {
         // Not with `xml`, which refuses the styles of one before this.
         let xml = roxmltree::Document::parse(doc).unwrap();
-        assert_eq!(Nesting::of(&xml), None, "{at}");
+        assert_eq!(Nesting::of(&xml, true), None, "{at}");
         assert_eq!(
             size(doc.as_bytes()).err(),
             Some(Error::TooManyNodes),
@@ -2041,7 +2041,7 @@ fn svg_safety_nesting_is_found_in_linear_time() {
     for (doc, at) in docs.iter().zip(0..) {
         let doc = xml(doc).unwrap();
         let start = Instant::now();
-        let _ = Nesting::of(&doc);
+        let _ = Nesting::of(&doc, true);
         let took = start.elapsed();
         assert!(took.as_secs() < 5, "{at}: {took:?}");
     }

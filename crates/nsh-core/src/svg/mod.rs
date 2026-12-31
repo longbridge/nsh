@@ -291,12 +291,12 @@ fn guarded_nesting<T: Send>(
     caught(|| {
         let text = &*text_of(bytes)?;
         let mut checked = checked(text)?;
-        let nesting = Nesting::of(&checked.doc)
+        let nesting = Nesting::of(&checked.doc, checked.has_sheets)
             .filter(|nesting| nesting.levels <= MAX_LEVELS)
             .ok_or(Error::TooManyNodes)?;
         // A short document has few styles, but a `<use>` may copy them many times.
         if nesting.uses && limits::is_short(text) {
-            checked.css = limits::check_css(&checked.doc)?;
+            (checked.css, _) = limits::check_css(&checked.doc)?;
         }
         #[cfg(not(target_arch = "wasm32"))]
         if nesting.cyclic || nesting.levels > MAX_INLINE_LEVELS {
@@ -448,7 +448,11 @@ fn parse(checked: Checked<'_>, text: &str) -> Result<usvg::Tree, Error> {
 fn parse_drawing(text: &str, css: Option<CssRead>) -> Result<usvg::Tree, Error> {
     let doc = xml_checked(text)?;
     check_drawn(&doc, css.as_ref())?;
-    let checked = Checked { doc, css };
+    let checked = Checked {
+        doc,
+        css,
+        has_sheets: true,
+    };
     parse_tree(checked, text, &usvg::Options::default(), &resolvers())
 }
 
@@ -501,7 +505,7 @@ fn parse_with(
 
 /// Converts a checked document, completing a one-sided root first.
 fn parse_tree(
-    Checked { doc, css }: Checked<'_>,
+    Checked { doc, css, .. }: Checked<'_>,
     text: &str,
     options: &usvg::Options,
     resolvers: &usvg::Resolvers<'_>,
@@ -1197,6 +1201,8 @@ struct Checked<'a> {
     doc: roxmltree::Document<'a>,
     /// What was read of its stylesheets to tell, if that was needed.
     css: Option<CssRead>,
+    /// False if it is known to have none.
+    has_sheets: bool,
 }
 
 /// Parses the document's XML. What simplecss would take for its styles is
@@ -1209,11 +1215,15 @@ fn checked(text: &str) -> Result<Checked<'_>, Error> {
         limits::check_xml(text)?;
     }
     let doc = xml_checked(text)?;
-    let css = match is_short {
-        true => None,
+    let (css, has_sheets) = match is_short {
+        true => (None, true),
         false => limits::check_css(&doc)?,
     };
-    Ok(Checked { doc, css })
+    Ok(Checked {
+        doc,
+        css,
+        has_sheets,
+    })
 }
 
 #[cfg(test)]
@@ -1380,7 +1390,11 @@ pub fn size(bytes: &[u8]) -> Result<Size<Points>, Error> {
         // Not held beside the next one, which has no stylesheet.
         drop(checked);
         let doc = xml_checked(&root)?;
-        let checked = Checked { doc, css: None };
+        let checked = Checked {
+            doc,
+            css: None,
+            has_sheets: true,
+        };
         let tree = parse_tree(checked, &root, &usvg::Options::default(), &resolvers())?;
         Ok(points(tree.size()))
     })

@@ -58,9 +58,13 @@ pub(super) struct Nesting {
 }
 
 impl Nesting {
-    /// None for a document with more references than [`MAX_LINKS`].
-    pub(super) fn of(doc: &Document<'_>) -> Option<Self> {
-        let sheets = Sheets::of(doc);
+    /// None for a document with more references than [`MAX_LINKS`]. `has_sheets` is
+    /// false for one that is known to have no stylesheet.
+    pub(super) fn of(doc: &Document<'_>, has_sheets: bool) -> Option<Self> {
+        let sheets = match has_sheets {
+            true => Sheets::of(doc),
+            false => Sheets::default(),
+        };
         let nesting = Self::within(doc, &sheets, None)?;
         let length: usize = sheets.texts.iter().map(|text| text.len()).sum();
         // Reading the rules takes the stack of a selector.
@@ -514,8 +518,7 @@ impl<'a> Graph<'a> {
     fn add_elements(&mut self, doc: &Document<'_>) -> Option<()> {
         if let [root] = &mut *self.vertices {
             // Nothing is referred to.
-            let deepest = limits::levels(doc).map(|(_, level)| level).max();
-            root.levels = u64::from(deepest.unwrap_or(0)) + 1;
+            root.levels = u64::from(limits::deepest(doc)) + 1;
             return Some(());
         }
         // By XML node: its level, and the vertex of the element it is in.

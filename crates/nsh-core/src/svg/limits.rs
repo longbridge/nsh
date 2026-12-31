@@ -166,7 +166,7 @@ pub(super) fn check_xml(text: &str) -> Result<(), Error> {
         return Err(Error::TooLarge);
     }
     // A value holds no `<`.
-    let crowded = |tag: &str| tag.len() > SHORT && attributes(tag) > MAX_ATTRIBUTES;
+    let crowded = |tag: &str| tag.len() > SHORT && attributes(tag).0 > MAX_ATTRIBUTES;
     if declared.split('<').any(crowded) {
         return Err(Error::TooManyNodes);
     }
@@ -184,9 +184,12 @@ pub(super) fn check_xml(text: &str) -> Result<(), Error> {
         if let Some((start, end)) = hidden.find(|(start, _)| rest.starts_with(start)) {
             rest = &rest[start.len()..];
             rest = rest.find(end).map_or("", |at| &rest[at..]);
+        } else if let Some(end) = find_byte(near(rest), b'<') {
+            rest = &rest[end..];
         } else {
-            let (tag, after) = rest.split_at(find_byte(rest, b'<').unwrap_or(rest.len()));
-            if crowded(tag) {
+            // A path may take megabytes, so its end is not looked for first.
+            let (count, after) = attributes(rest);
+            if count > MAX_ATTRIBUTES {
                 return Err(Error::TooManyNodes);
             }
             rest = after;
@@ -333,8 +336,13 @@ fn unquoted(text: &str, ends: [char; 2]) -> Option<usize> {
     }
 }
 
-/// The attributes of the tag that `text` starts in.
-fn attributes(text: &str) -> usize {
+/// The first bytes of `text`, of which a tag has more if it has too many attributes.
+fn near(text: &str) -> &str {
+    &text[..text.floor_char_boundary(SHORT + 1)]
+}
+
+/// The attributes of the tag that `text` starts in, and what is after the last one.
+fn attributes(text: &str) -> (usize, &str) {
     let mut count = 0;
     let mut rest = text;
     while let Some(at) = rest.find(['"', '\'', '>']) {
@@ -346,7 +354,7 @@ fn attributes(text: &str) -> usize {
         count += 1;
         rest = &after[close + 1..];
     }
-    count
+    (count, rest)
 }
 
 /// The references to declared entities in `text`.
@@ -360,8 +368,25 @@ fn references(text: &str) -> usize {
 
 /// All nodes of a document, and how deep each is: 0 for its root.
 pub(super) fn levels<'a>(doc: &'a Document<'_>) -> impl Iterator<Item = (Node<'a, 'a>, u32)> {
+    levels_of(doc, |_| true)
+}
+
+/// How deep the deepest node of a document is.
+pub(super) fn deepest(doc: &Document<'_>) -> u32 {
+    // Most have nothing in them, and it takes less to tell than how deep they are.
+    let around = levels_of(doc, Node::has_children);
+    around.map(|(_, level)| level + 1).max().unwrap_or(0)
+}
+
+/// The nodes that are `wanted`, and how deep each is. All that have one of those in them
+/// have to be.
+fn levels_of<'a>(
+    doc: &'a Document<'_>,
+    wanted: impl Fn(&Node<'a, 'a>) -> bool,
+) -> impl Iterator<Item = (Node<'a, 'a>, u32)> {
     let (mut level, mut last) = (0, doc.root());
-    doc.descendants().map(move |node| {
+    let nodes = doc.descendants().filter(wanted);
+    nodes.map(move |node| {
         if let Some(parent) = node.parent() {
             // The parent is the node before this, or around that.
             while last != parent {
@@ -376,8 +401,8 @@ pub(super) fn levels<'a>(doc: &'a Document<'_>) -> impl Iterator<Item = (Node<'a
 }
 
 /// Refuses the styles of a document that the CSS parser takes too much for.
-/// Returns what it read of the stylesheets, if it had to.
-pub(super) fn check_css(doc: &Document<'_>) -> Result<Option<CssRead>, Error> {
+/// Returns what it read of the stylesheets, if it had to, and whether there are any.
+pub(super) fn check_css(doc: &Document<'_>) -> Result<(Option<CssRead>, bool), Error> {
     let (mut again, mut longest) = (0u64, 0u64);
     let (mut uses, mut sheets) = (false, Vec::new());
     for node in doc.descendants().filter(Node::is_element) {
@@ -412,7 +437,7 @@ pub(super) fn check_css(doc: &Document<'_>) -> Result<Option<CssRead>, Error> {
     if uses && longest.saturating_mul(u64::from(layers::MAX_VISITS)) > MAX_REREAD {
         check_copies(doc)?;
     }
-    Ok(read)
+    Ok((read, !sheets.is_empty()))
 }
 
 /// Whether the rules of stylesheets take few enough bytes, and are read again
