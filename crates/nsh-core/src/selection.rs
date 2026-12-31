@@ -677,19 +677,15 @@ impl SelectionModel {
             find(self.keys[0], anchor.text),
             find(self.keys[1], focus.text),
         );
-        let mut shifted = None;
+        let mut shifted = [None; 2];
         for (side, (end, at)) in [(anchor, a), (focus, f)].into_iter().enumerate() {
             let Some(at) = at.filter(|_| self.trailing[side]) else {
                 continue;
             };
             let before = &mut self.before[side];
-            let now = texts.content(at);
-            if now.len() > before.len()
-                && now.ends_with(OBJECT_REPLACEMENT)
-                && !now.starts_with(before.as_str())
-            {
+            if !texts.content(at).starts_with(before.as_str()) {
                 before.pop();
-                shifted = Some(end);
+                shifted[side] = Some(end);
             }
         }
         if self.all {
@@ -710,9 +706,10 @@ impl SelectionModel {
         if replaced(a, &self.before[0]) || replaced(f, &self.before[1]) {
             return self.clear();
         }
-        let moved = a != anchor.text || f != focus.text || shifted.is_some();
-        let remap =
-            |p: TextPosition, i| TextPosition::new(i, p.offset - u32::from(Some(p) == shifted));
+        let moved = a != anchor.text || f != focus.text || shifted != [None; 2];
+        let remap = |p: TextPosition, i| {
+            TextPosition::new(i, p.offset - u32::from(shifted.contains(&Some(p))))
+        };
         anchor = remap(anchor, a);
         focus = remap(focus, f);
         self.anchor = Some(anchor);
@@ -757,8 +754,7 @@ impl SelectionModel {
             if let Some(end) = end.filter(|p| p.text < texts.len()) {
                 let content = texts.content(end.text);
                 before.push_str(&content[..byte_offset(content, end.offset)]);
-                if end.text + 1 == texts.len()
-                    && before.len() == content.len()
+                if before.len() == content.len()
                     && content.ends_with(OBJECT_REPLACEMENT)
                     && let Some(text) = texts.attributed(end.text)
                     && let Some(last) = text.attachments.last()
@@ -3397,16 +3393,16 @@ mod tests {
 
     #[test]
     fn a_selection_survives_an_append_before_a_trailing_inline_view() {
-        for attached in [false, true] {
-            let writing = |s: &str| {
+        for (attached, stays) in [(false, false), (true, true), (true, false)] {
+            let writing = |s: &str, attached| {
                 let mut text = rich(&[(s, 400, false, None)]);
                 if attached {
                     text.push_attachment(crate::geometry::size_pt(2.0, 14.0), Default::default());
                 }
                 Rich(vec![(text, None)], 0.0)
             };
-            let before = writing("The cup is warm.");
-            let after = writing("The cup is warm. Ready.");
+            let before = writing("The cup is warm.", attached);
+            let after = writing("The cup is warm. Ready.", stays);
             let start = at(1.0, 5.0);
             let end = at(1.0, 60.0);
             for (from, to) in [(end, start), (start, end)] {
@@ -3421,10 +3417,27 @@ mod tests {
                 assert_eq!(
                     model.text(&after),
                     "The cup is warm.",
-                    "attached={attached}"
+                    "attached={attached}, stays={stays}"
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_text_after_the_growing_paragraph_does_not_cost_it_the_selection() {
+        let page = |words| {
+            let mut text = rich(&[(words, 400, false, None)]);
+            text.push_attachment(crate::geometry::size_pt(2.0, 14.0), Default::default());
+            let time = rich(&[("12:30", 400, false, None)]);
+            Rich(vec![(text, None), (time, None)], 0.0)
+        };
+        let before = page("The cup is warm.");
+        let after = page("The cup is warm. Ready.");
+        let mut model = SelectionModel::new();
+        model.select_range(&before, pos(0, 0), pos(0, 17));
+        assert_eq!(model.text(&before), "The cup is warm.");
+        model.texts_changed(&after);
+        assert_eq!(model.text(&after), "The cup is warm.");
     }
 
     #[test]
