@@ -374,7 +374,7 @@ impl HostValue for PanActivation {
 
 /// `{ disabled, selected, checked: true | false | "mixed", busy, expanded,
 /// pressed: true | false | "mixed", current: true | false | "page" | ...,
-/// hasPopup, invalid }`.
+/// hasPopup, invalid, required }`.
 impl HostValue for AccessibilityState {
     fn decode<I: HostInput>(input: &I, _: &mut HostCx) -> Option<Self> {
         let flag = |key| input.field(key).and_then(|v| v.as_bool()).unwrap_or(false);
@@ -399,6 +399,7 @@ impl HostValue for AccessibilityState {
             pressed: tristate("pressed"),
             has_popup: flag("hasPopup"),
             invalid: flag("invalid"),
+            required: flag("required"),
             // `false` and unknown words are no current item, as ARIA has it.
             current: match current.as_ref().and_then(|c| c.as_bool()) {
                 Some(true) => Some(AccessibilityCurrent::True),
@@ -428,7 +429,9 @@ impl HostValue for AccessibilityState {
              /** Opens a popup, a menu or a list (ARIA's `aria-haspopup`); `expanded` says whether it is open. */\n  \
              hasPopup?: boolean;\n  \
              /** The content does not pass the app's checks (ARIA's `aria-invalid`): a rejected field. */\n  \
-             invalid?: boolean;\n}"
+             invalid?: boolean;\n  \
+             /** User input or selection is required before submission (ARIA's `aria-required`). */\n  \
+             required?: boolean;\n}"
                 .into()
         })
     }
@@ -718,6 +721,7 @@ fn decode_menu_item<I: HostInput>(input: &I, cx: &mut HostCx) -> Option<crate::d
             items,
             icon,
             symbol,
+            subtitle: None,
             inline: flag("inline").unwrap_or(false),
         });
     }

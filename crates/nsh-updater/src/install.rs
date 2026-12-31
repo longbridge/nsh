@@ -1,12 +1,13 @@
 //! Replacing the installed app with a downloaded one, on the desktop.
 //!
 //! The new app is unpacked next to the installed one (a rename needs the
-//! same volume) and checked: it must hold one runnable app, and on macOS
-//! `codesign` must accept it. Its id and executable name may differ from the
-//! installed app's (an app renamed, or moved to a new id): the manifest's
-//! signature, checked before, is what binds the update to this app. Then, on
-//! Linux, the whole directory is swapped by two renames, under the path the
-//! user knows. On macOS the `.app` directory itself stays and its `Contents`
+//! same volume) and checked: it must hold one runnable app, and on macOS a
+//! `.app` is replaced only by a `.app` that `codesign` accepts. Its id and
+//! executable name may differ from the installed app's (an app renamed, or
+//! moved to a new id): the manifest's signature, checked before, is what
+//! binds the update to this app. Then, on Linux, the whole directory is
+//! swapped by two renames, under the path the user knows. On macOS the `.app`
+//! directory itself stays and its `Contents`
 //! is swapped, so the bundle remains the same file for the Dock and Launch
 //! Services (a new directory at the same path left a pinned Dock tile on the
 //! old one, and the restarted app showed as a second icon); a renamed `.app`
@@ -147,8 +148,7 @@ impl Installation {
         let parent = executable.parent()?;
         let root = if cfg!(target_os = "macos") {
             let root = parent.parent()?.parent()?;
-            root.extension().filter(|e| *e == "app")?;
-            root
+            is_app_bundle(root).then_some(root)?
         } else {
             parent
         };
@@ -247,7 +247,32 @@ impl Installation {
     /// so a failed or concurrent stage never disturbs an already-staged
     /// update. What a process that ended without finishing or dropping left is
     /// removed by the next [`Installation::remove_leftovers`].
+    ///
+    /// `archive` is taken as it is: whoever downloaded it checked it. With the
+    /// hash its manifest names, use [`Installation::stage_verified`].
     pub fn stage(&self, archive: &Path) -> Result<Staged, Error> {
+        self.stage_file(fs::File::open(archive)?)
+    }
+
+    /// As [`Installation::stage`], for an `archive` that must have the SHA-256
+    /// `sha256` (in hex) and, when given, be `size` bytes long, as the
+    /// verified manifest says ([`crate::Available`]; [`crate::Delta::result`]
+    /// for what a patch made). It is checked here, whatever its download
+    /// checked, through the open file it is then unpacked from: another file
+    /// put at its path meanwhile is not the one installed.
+    pub fn stage_verified(
+        &self,
+        archive: &Path,
+        sha256: &str,
+        size: Option<u64>,
+    ) -> Result<Staged, Error> {
+        let mut file = fs::File::open(archive)?;
+        verify(&mut file, sha256, size)?;
+        self.stage_file(file)
+    }
+
+    /// [`Installation::stage`], from the open archive.
+    fn stage_file(&self, archive: fs::File) -> Result<Staged, Error> {
         let scratch = self.staged_dir()?;
         let _ = fs::remove_dir_all(&scratch);
         fs::create_dir(&scratch)?;
@@ -308,7 +333,15 @@ impl Installation {
                 return Err(Error::Install("the new app is not executable".into()));
             }
         }
-        if cfg!(target_os = "macos") && new.extension().is_some_and(|e| e == "app") {
+        // The installed app says what the new one must be: an archive may name
+        // its directory anything.
+        let replaces_bundle = is_app_bundle(&self.root);
+        if cfg!(target_os = "macos") && replaces_bundle && !is_app_bundle(new) {
+            return Err(Error::Install(
+                "the new app is not an application bundle (.app)".into(),
+            ));
+        }
+        if cfg!(target_os = "macos") && (replaces_bundle || is_app_bundle(new)) {
             let status = Command::new("/usr/bin/codesign")
                 .args(["--verify", "--deep", "--strict"])
                 .arg(new)
@@ -481,9 +514,30 @@ fn dunce_like(path: &Path) -> PathBuf {
 }
 
 /// Whether `path` is a macOS application bundle (`*.app`): only a bundle takes
-/// a new name from an update; a plain directory (`~/.nsh`) keeps its own.
+/// a new name from an update; a plain directory (`~/.nsh`) keeps its own. In
+/// any case, as macOS reads the extension.
 fn is_app_bundle(path: &Path) -> bool {
-    path.extension().is_some_and(|e| e == "app")
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("app"))
+}
+
+/// Whether `file` is what the manifest says ([`crate::Download`]), leaving it
+/// at its start.
+fn verify(file: &mut fs::File, sha256: &str, size: Option<u64>) -> Result<(), Error> {
+    use std::io::{Read as _, Seek as _};
+    let mut download = crate::Download::new(sha256, size);
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => download.update(&buf[..n])?,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        };
+    }
+    download.finish()?;
+    file.rewind()?;
+    Ok(())
 }
 
 /// A fresh directory in `parent`.
@@ -566,8 +620,7 @@ fn too_large() -> std::io::Error {
 /// Symbolic links are made last, so that no entry is unpacked through one: it
 /// would be deeper than its path says. An entry whose path has a link in it
 /// makes a directory in the link's place, and the link then fails.
-fn unpack(archive: &Path, into: &Path, limits: Limits) -> Result<(), Error> {
-    let mut file = fs::File::open(archive)?;
+fn unpack(mut file: fs::File, into: &Path, limits: Limits) -> Result<(), Error> {
     let mut magic = [0u8; 2];
     std::io::Read::read_exact(&mut file, &mut magic)?;
     std::io::Seek::rewind(&mut file)?;
@@ -1876,6 +1929,10 @@ mod tests {
 
     const CONFIG: &[u8] = b"{config}";
 
+    fn unpack_at(archive: &Path, into: &Path, limits: Limits) -> Result<(), Error> {
+        unpack(fs::File::open(archive)?, into, limits)
+    }
+
     /// A package of `id`, version `version`, under `dir/name`.
     fn package(dir: &Path, name: &str, id: &str, version: &str) -> (PathBuf, PathBuf) {
         package_of(dir, name, "App", id, version)
@@ -2136,6 +2193,43 @@ mod tests {
         assert_eq!(version(&root), "1.0.0");
     }
 
+    /// The installed app decides that the new one is a bundle and its
+    /// signature is checked, not what the archive calls its directory.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_app_bundle_is_replaced_only_by_a_signed_one() {
+        for (new_name, signed, error) in [
+            ("App", false, Some("application bundle")),
+            ("App", true, Some("application bundle")),
+            ("App.bundle", true, Some("application bundle")),
+            ("App.APP", false, Some("code signature")),
+            ("App.APP", true, None),
+        ] {
+            let dir = TempDir::new();
+            let (root, exe) = package(dir.path(), name(), "com.example.app", "1.0.0");
+            let build = dir.path().join("build");
+            let (new, _) = package(&build, new_name, "com.example.app", "2.0.0");
+            if signed {
+                sign(&new);
+            }
+            let archive = tar_gz(&build, &new, "new.tar.gz");
+            let installation = Installation::of(&exe, "com.example.app", CONFIG).unwrap();
+            let installed = installation.install(&archive);
+            match error {
+                Some(error) => {
+                    let refused = installed.expect_err(new_name).to_string();
+                    assert!(refused.contains(error), "{new_name}: {refused}");
+                    assert_eq!(version(&root), "1.0.0", "{new_name}");
+                }
+                None => {
+                    installed.unwrap();
+                    assert_eq!(version(&root), "2.0.0", "{new_name}");
+                }
+            }
+            assert_eq!(left_beside(dir.path()), Vec::<String>::new());
+        }
+    }
+
     /// A directory installation (`nsh upgrade` replacing `~/.nsh` with an
     /// archive whose top entry is `nsh/`) stays where it is on every
     /// platform: only an `.app` takes the name of the new one.
@@ -2368,7 +2462,7 @@ mod tests {
             let unpacked = |name: &str, limits| {
                 let into = dir.path().join(format!("{name}-{i}"));
                 fs::create_dir(&into).unwrap();
-                (unpack(archive, &into, limits), into)
+                (unpack_at(archive, &into, limits), into)
             };
 
             let (result, into) = unpacked("exact", exact);
@@ -2420,7 +2514,7 @@ mod tests {
             for archive in ["tar", "zip"] {
                 let into = dir.path().join(format!("{archive}-{extra}"));
                 fs::create_dir(&into).unwrap();
-                let result = unpack(&dir.path().join(archive), &into, LIMITS);
+                let result = unpack_at(&dir.path().join(archive), &into, LIMITS);
                 assert_eq!(into.join(&name).exists(), unpacks, "{archive}");
                 match result {
                     Ok(()) => assert!(unpacks),
@@ -2505,7 +2599,7 @@ mod tests {
         for (i, archive) in archives.iter().enumerate() {
             let into = dir.path().join(i.to_string());
             fs::create_dir(&into).unwrap();
-            unpack(archive, &into, LIMITS).unwrap();
+            unpack_at(archive, &into, LIMITS).unwrap();
             let app = into.join("App");
             for (link, target) in [
                 ("F/lib", "Versions/Current/lib"),
@@ -2543,7 +2637,7 @@ mod tests {
         );
         let into = dir.path().join("into");
         fs::create_dir(&into).unwrap();
-        unpack(&tar, &into, LIMITS).unwrap();
+        unpack_at(&tar, &into, LIMITS).unwrap();
         assert_eq!(fs::metadata(into.join("App/same")).unwrap().nlink(), 2);
         for link in ["link", "bin/link", "bin/third"] {
             let target = fs::read_link(into.join("App").join(link)).unwrap();
@@ -2574,7 +2668,7 @@ mod tests {
             for archive in &archives[..1 + usize::from(in_zip)] {
                 let into = dir.path().join("into");
                 fs::create_dir(&into).unwrap();
-                let refused = unpack(archive, &into, LIMITS).unwrap_err();
+                let refused = unpack_at(archive, &into, LIMITS).unwrap_err();
                 assert!(refused.to_string().contains(error), "{refused}");
                 assert!(!into.join("App/dir/new").exists());
                 fs::remove_dir_all(&into).unwrap();
@@ -2611,7 +2705,7 @@ mod tests {
             let [_, zip] = archives_of(dir.path(), &entries);
             let into = dir.path().join("into");
             fs::create_dir(&into).unwrap();
-            let refused = unpack(&zip, &into, LIMITS).unwrap_err();
+            let refused = unpack_at(&zip, &into, LIMITS).unwrap_err();
             assert!(refused.to_string().contains("outside"), "{refused}");
             assert!(fs::symlink_metadata(into.join("App/link")).is_err());
         }
@@ -2625,7 +2719,7 @@ mod tests {
         let [_, zip] = archives_of(dir.path(), &entries);
         let into = dir.path().join("into");
         fs::create_dir(&into).unwrap();
-        let refused = unpack(&zip, &into, LIMITS).unwrap_err();
+        let refused = unpack_at(&zip, &into, LIMITS).unwrap_err();
         assert!(refused.to_string().contains("too deep"), "{refused}");
     }
 
@@ -2663,7 +2757,7 @@ mod tests {
             tar.finish().unwrap();
             let into = dir.path().join("into");
             fs::create_dir(&into).unwrap();
-            let refused = unpack(&tar_path, &into, LIMITS).unwrap_err();
+            let refused = unpack_at(&tar_path, &into, LIMITS).unwrap_err();
             assert!(
                 refused.to_string().contains("outside the archive"),
                 "{refused}"
@@ -2679,7 +2773,7 @@ mod tests {
         let [_, zip] = archives_of(dir.path(), &[Entry::Link("App/link", &target)]);
         let into = dir.path().join("into");
         fs::create_dir(&into).unwrap();
-        let refused = unpack(&zip, &into, LIMITS).unwrap_err();
+        let refused = unpack_at(&zip, &into, LIMITS).unwrap_err();
         assert!(refused.to_string().contains("4096 byte limit"), "{refused}");
     }
 
@@ -2703,7 +2797,7 @@ mod tests {
                 held: first + 64,
                 ..LIMITS
             };
-            let refused = unpack(&tar, &into, limits).unwrap_err();
+            let refused = unpack_at(&tar, &into, limits).unwrap_err();
             assert!(refused.to_string().contains("too many"), "{refused}");
         }
     }
@@ -2720,7 +2814,7 @@ mod tests {
         let [tar, _] = archives_of(dir.path(), &entries);
         let into = dir.path().join("into");
         fs::create_dir(&into).unwrap();
-        let refused = unpack(&tar, &into, LIMITS).unwrap_err();
+        let refused = unpack_at(&tar, &into, LIMITS).unwrap_err();
         assert!(refused.to_string().contains("too deep"), "{refused}");
     }
 
@@ -2794,7 +2888,7 @@ mod tests {
         fs::write(&archive, bytes).unwrap();
         let into = dir.path().join("into");
         fs::create_dir(&into).unwrap();
-        let refused = unpack(&archive, &into, LIMITS).unwrap_err();
+        let refused = unpack_at(&archive, &into, LIMITS).unwrap_err();
         assert!(
             refused.to_string().contains("larger than its declared"),
             "{refused}"
@@ -2819,6 +2913,40 @@ mod tests {
         assert!(installation.stage(&archive).is_err());
         assert_eq!(version(&root), "1.0.0");
         assert_eq!(left_beside(dir.path()), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_verified_stage_takes_only_what_the_manifest_names() {
+        let dir = TempDir::new();
+        let (root, exe) = package(dir.path(), name(), "com.example.app", "1.0.0");
+        let build = dir.path().join("build");
+        let (new, _) = package(&build, name(), "com.example.app", "2.0.0");
+        sign(&new);
+        let archive = tar_gz(&build, &new, "new.tar.gz");
+        let bytes = fs::read(&archive).unwrap();
+        let (sha256, size) = (crate::sha256(&bytes), bytes.len() as u64);
+        let installation = Installation::of(&exe, "com.example.app", CONFIG).unwrap();
+        for (sha256, size) in [
+            (&*crate::sha256(b"other"), Some(size)),
+            (&*sha256, Some(size - 1)),
+            (&*sha256, Some(size + 1)),
+            ("", None),
+        ] {
+            let refused = installation.stage_verified(&archive, sha256, size);
+            assert!(matches!(refused, Err(Error::Download(_))), "{refused:?}");
+            assert_eq!(left_beside(dir.path()), Vec::<String>::new());
+        }
+        // The manifest's hex is of either case, and its size optional.
+        for (sha256, size) in [(sha256.to_uppercase(), None), (sha256, Some(size))] {
+            let staged = installation
+                .stage_verified(&archive, &sha256, size)
+                .unwrap();
+            assert_eq!(version(&root), "1.0.0");
+            drop(staged);
+        }
+        let staged = installation.stage_verified(&archive, &crate::sha256(&bytes), None);
+        staged.unwrap().finish().unwrap();
+        assert_eq!(version(&root), "2.0.0");
     }
 
     #[test]

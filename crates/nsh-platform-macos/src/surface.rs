@@ -2376,7 +2376,6 @@ mod tests {
     use std::{
         cell::Cell,
         rc::Rc,
-        sync::{Mutex, MutexGuard},
         time::{Duration, Instant},
     };
 
@@ -2387,25 +2386,14 @@ mod tests {
         geometry::Points,
     };
     use nsh_engine::{Environment, perf::PerfMonitor};
-    use objc2::MainThreadMarker;
 
     use super::{
         NodeId, NshView, Surface, frame_rate_range, keeper_runs_frame, keeper_wait, vsync_at,
     };
-
-    /// Detached AppKit views share class/object state across unit tests.
-    fn detached_views_lock() -> MutexGuard<'static, ()> {
-        static DETACHED_VIEWS: Mutex<()> = Mutex::new(());
-        DETACHED_VIEWS
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
+    use crate::test_appkit::lock as detached_views_lock;
 
     fn detached_surface() -> Rc<Surface> {
-        // SAFETY: the marker is used only for a detached hierarchy: the test
-        // opens no window, starts no application or event monitor, and keeps
-        // every view on this thread.
-        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let mtm = crate::test_appkit::marker();
         Surface::detached_for_tests(mtm, Environment::default())
     }
 
@@ -2831,6 +2819,42 @@ mod tests {
                 .expect("mounted")
         });
         (surface, views)
+    }
+
+    /// A deleted view keeps nothing of being measured in a popup, and the
+    /// views it was in are measured again without it, whichever of them stay
+    /// and whether it is gone at once or animates out.
+    #[test]
+    fn a_popup_does_not_count_what_was_deleted_in_it() {
+        use nsh_core::overlay::room;
+        let _guard = detached_views_lock();
+        for ids in [&[12][..], &[11, 12], &[12, 11]] {
+            for fades in [false, true] {
+                let case = format!("{ids:?}, fades {fades}");
+                let (surface, views) = panel_to_remove();
+                let [panel, card, dot] = &views;
+                dot.state_mut().frame.origin.x = Points(50.0);
+                assert_eq!(room::drawn(panel).rest.right, Points(70.0), "{case}");
+                assert!(views.iter().all(|v| v.measured().is_kept()), "{case}");
+                let start = objc2_quartz_core::CACurrentMediaTime();
+                let mut batch = deletes(ids);
+                if fades {
+                    batch.items.splice(0..0, fade_out(&ids[..1]).items);
+                }
+                surface.apply(&batch);
+                assert!(!dot.measured().is_kept(), "{case}");
+                assert!(!panel.measured().is_kept(), "{case}");
+                if fades {
+                    for n in 1..=30 {
+                        // As a batch does while it is open.
+                        room::drawn(panel);
+                        surface.frame(start + f64::from(n) / 60.0, 1.0 / 60.0, true);
+                    }
+                }
+                assert_eq!(room::drawn(panel).rest.right, Points(20.0), "{case}");
+                assert_eq!(card.has_parent(), ids.len() == 1, "{case}");
+            }
+        }
     }
 
     fn fade_out(ids: &[NodeId]) -> MountBatch {

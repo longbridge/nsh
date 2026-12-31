@@ -10,8 +10,15 @@
 //! system runs the screen at the highest rate any link or animation asks
 //! for.
 
+use std::cell::Cell;
+
 use nsh_core::animation::{AnimationOp, AnimationValue, Finished, Graph, NodeId, ReachScratch};
-use objc2::{MainThreadMarker, rc::Retained, sel};
+use objc2::{
+    MainThreadMarker,
+    rc::Retained,
+    runtime::{AnyObject, Sel},
+    sel,
+};
 use objc2_foundation::{NSRunLoop, NSRunLoopCommonModes};
 use objc2_quartz_core::{CADisplayLink, CAFrameRateRange};
 use objc2_ui_kit::UIScreen;
@@ -19,30 +26,105 @@ use rustc_hash::FxHashSet;
 
 use crate::target::EventTarget;
 
+/// A display link on the main run loop, firing in its common modes, so also
+/// while a scroll view is tracking. It fires while its owner has it
+/// [run](Self::set_running), but never while the surface's scene is in the
+/// background ([`Self::suspend`]), where nothing it does can be seen: an app
+/// that goes on working there (a background task, audio) would be woken for
+/// every frame.
+pub(crate) struct Link {
+    link: Retained<CADisplayLink>,
+    /// Its owner has it run.
+    running: Cell<bool>,
+    /// The scene is in the background.
+    suspended: Cell<bool>,
+}
+
+impl Link {
+    /// A link that calls `action` on `target` at the screen's full rate
+    /// ([`full_rate`]) once it runs.
+    ///
+    /// # Safety
+    ///
+    /// `target` answers `action`, a method taking the link.
+    pub(crate) unsafe fn new(target: &AnyObject, action: Sel) -> Self {
+        // SAFETY: the caller's; the link retains its target until it is
+        // invalidated (`Drop`).
+        let link = unsafe { CADisplayLink::displayLinkWithTarget_selector(target, action) };
+        full_rate(&link);
+        link.setPaused(true);
+        // SAFETY: the main run loop and standard modes.
+        unsafe { link.addToRunLoop_forMode(&NSRunLoop::mainRunLoop(), NSRunLoopCommonModes) };
+        Self {
+            link,
+            running: Cell::new(false),
+            suspended: Cell::new(false),
+        }
+    }
+
+    pub(crate) fn set_running(&self, running: bool) {
+        if self.running.replace(running) != running {
+            self.follow();
+        }
+    }
+
+    /// The surface's scene went to the background, or came back: a link
+    /// that ran, or was started meanwhile, goes on then.
+    pub(crate) fn suspend(&self, suspended: bool) {
+        if self.suspended.replace(suspended) != suspended {
+            self.follow();
+        }
+    }
+
+    pub(crate) fn suspended(&self) -> bool {
+        self.suspended.get()
+    }
+
+    /// Has it fire at `rate` Hz ([`rate_range`]).
+    pub(crate) fn set_rate(&self, rate: Option<f32>) {
+        set_rate(&self.link, rate);
+    }
+
+    fn follow(&self) {
+        self.link
+            .setPaused(!self.running.get() || self.suspended.get());
+    }
+
+    /// Whether it does not fire now.
+    #[cfg(test)]
+    pub(crate) fn is_paused(&self) -> bool {
+        self.link.isPaused()
+    }
+
+    /// When the frame it fires for shows, in seconds.
+    pub(crate) fn target_timestamp(&self) -> f64 {
+        self.link.targetTimestamp()
+    }
+}
+
+impl Drop for Link {
+    fn drop(&mut self) {
+        // The link retains its target; invalidating breaks the cycle.
+        self.link.invalidate();
+    }
+}
+
 pub(crate) struct Animator {
     graph: Graph,
     finished: Vec<Finished>,
-    link: Retained<CADisplayLink>,
-    running: bool,
+    link: Link,
     /// The rate the link was last asked for (`None`: the screen's highest).
     rate: Option<f32>,
 }
 
 impl Animator {
     pub(crate) fn new(target: &EventTarget) -> Self {
-        // SAFETY: `tick:` is implemented by `EventTarget`, which outlives the
-        // link (the link is invalidated in `Drop`).
-        let link = unsafe { CADisplayLink::displayLinkWithTarget_selector(target, sel!(tick:)) };
-        full_rate(&link);
-        link.setPaused(true);
-        // SAFETY: the main run loop and standard modes. Common modes keep
-        // animations running while a scroll view is tracking.
-        unsafe { link.addToRunLoop_forMode(&NSRunLoop::mainRunLoop(), NSRunLoopCommonModes) };
+        // SAFETY: `tick:` is implemented by `EventTarget`.
+        let link = unsafe { Link::new(target, sel!(tick:)) };
         Self {
             graph: Graph::new_tracked(),
             finished: Vec::new(),
             link,
-            running: false,
             rate: None,
         }
     }
@@ -84,7 +166,7 @@ impl Animator {
     pub(crate) fn tick(&mut self) -> bool {
         let changed = self
             .graph
-            .tick_frame(self.link.targetTimestamp(), &mut self.finished);
+            .tick_frame(self.link.target_timestamp(), &mut self.finished);
         self.update_link();
         changed
     }
@@ -130,27 +212,24 @@ impl Animator {
             let rate = self.graph.frame_rate();
             if rate != self.rate {
                 self.rate = rate;
-                set_rate(&self.link, rate);
+                self.link.set_rate(rate);
             }
         }
-        if animating != self.running {
-            self.running = animating;
-            self.link.setPaused(!animating);
-        }
+        self.link.set_running(animating);
+    }
+
+    /// Its link rests while the scene is in the background
+    /// ([`Link::suspend`]).
+    pub(crate) fn suspend(&self, suspended: bool) {
+        self.link.suspend(suspended);
     }
 }
 
 /// A paused display link calling `frame:` on `target` for JS frame requests
 /// and for rechecking a backdrop blocked by a finite native animation.
-pub(crate) fn frame_link(target: &EventTarget) -> Retained<CADisplayLink> {
-    // SAFETY: `frame:` is implemented by `EventTarget`, which outlives the
-    // link (the mounter invalidates it when dropped).
-    let link = unsafe { CADisplayLink::displayLinkWithTarget_selector(target, sel!(frame:)) };
-    full_rate(&link);
-    link.setPaused(true);
-    // SAFETY: the main run loop and standard modes.
-    unsafe { link.addToRunLoop_forMode(&NSRunLoop::mainRunLoop(), NSRunLoopCommonModes) };
-    link
+pub(crate) fn frame_link(target: &EventTarget) -> Link {
+    // SAFETY: `frame:` is implemented by `EventTarget`.
+    unsafe { Link::new(target, sel!(frame:)) }
 }
 
 /// Has `link` fire at the screen's `maximumFramesPerSecond` (120 Hz on
@@ -184,12 +263,6 @@ pub(crate) fn rate_range(rate: Option<f32>) -> CAFrameRateRange {
     }
 }
 
-impl Drop for Animator {
-    fn drop(&mut self) {
-        self.link.invalidate();
-    }
-}
-
 fn collect_animating_nodes_in_graph(
     graph: &Graph,
     candidates: &FxHashSet<NodeId>,
@@ -218,7 +291,30 @@ mod tests {
     };
     use rustc_hash::FxHashSet;
 
-    use super::collect_animating_nodes_in_graph;
+    use super::{Link, collect_animating_nodes_in_graph};
+
+    /// In the background no link fires, one started there included; back in
+    /// the foreground those that run go on, and only those.
+    #[test]
+    fn a_link_rests_in_the_background_and_goes_on_after() {
+        let target = objc2_foundation::NSObject::new();
+        // SAFETY: the link never fires: no run loop turns in this test.
+        let link = unsafe { Link::new(&target, objc2::sel!(description)) };
+        assert!(link.is_paused(), "made at rest");
+        link.set_running(true);
+        assert!(!link.is_paused());
+        link.suspend(true);
+        assert!(link.is_paused(), "resting in the background");
+        link.set_running(false);
+        link.set_running(true);
+        assert!(link.is_paused(), "started in the background");
+        link.suspend(false);
+        assert!(!link.is_paused(), "back in the foreground");
+        link.suspend(true);
+        link.set_running(false);
+        link.suspend(false);
+        assert!(link.is_paused(), "stopped in the background");
+    }
 
     #[test]
     fn per_node_reachability_settles_finite_timing_alongside_endless_loop() {

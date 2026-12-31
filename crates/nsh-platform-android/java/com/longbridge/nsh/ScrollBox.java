@@ -297,8 +297,7 @@ final class ScrollBox extends FrameLayout implements Node {
                 momentum = false;
                 emit(Native.SCROLL_DRAG_START);
             }
-            float d = mounter.density;
-            mounter.scroll(id, x / d, y / d, applied);
+            report();
             removeCallbacks(settled);
             postDelayed(settled, 120);
             if (x != ox || y != oy) for (NshScrollListener l : hostListeners) l.onScroll(x, y, x - ox, y - oy);
@@ -339,7 +338,8 @@ final class ScrollBox extends FrameLayout implements Node {
         } else {
             // Sized right away: scrolling in the same batch (anchoring, a
             // jump to an item) is clamped to the content's current size.
-            int w = Math.max(width, scroller.getWidth()), h = Math.max(height, scroller.getHeight());
+            int w = Math.max(width, scroller.getWidth() - scroller.getPaddingLeft() - scroller.getPaddingRight());
+            int h = Math.max(height, scroller.getHeight() - scroller.getPaddingTop() - scroller.getPaddingBottom());
             content.measure(MeasureSpec.makeMeasureSpec(w, MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(h, MeasureSpec.EXACTLY));
             content.layout(0, 0, w, h);
             content.requestLayout();
@@ -433,13 +433,14 @@ final class ScrollBox extends FrameLayout implements Node {
 
     /** Moves the sticky cells with the scroll offset (and their animated offsets). */
     void pinSticky() {
-        float offset = horizontal ? scroller.getScrollX() : scroller.getScrollY();
+        int x = offsetX(), y = offsetY();
+        float offset = horizontal ? x : y;
         for (int i = 0; i < stickyCells.length; i++) {
             View v = mounter.view(stickyCells[i]);
             if (v == null) continue;
             if (stickyPinned[i]) {
-                v.setTranslationX(scroller.getScrollX() - insetLeft);
-                v.setTranslationY(scroller.getScrollY() - insetTop - scroller.getTranslationY());
+                v.setTranslationX(x);
+                v.setTranslationY(y - scroller.getTranslationY());
                 Skew.moved(v);
                 continue;
             }
@@ -472,6 +473,7 @@ final class ScrollBox extends FrameLayout implements Node {
         this.keyboardTaps = keyboardTaps;
         this.oneStep = oneStep;
         float d = mounter.density;
+        int wasTop = insetTop, wasLeft = insetLeft;
         insetTop = Math.round(top * d);
         insetRight = Math.round(right * d);
         insetBottom = Math.round(bottom * d);
@@ -480,6 +482,36 @@ final class ScrollBox extends FrameLayout implements Node {
         scroller.setPadding(insetLeft, insetTop, insetRight, insetBottom + keyboardPadding);
         if (fading) scroller.invalidate();
         if (stickyCells.length > 0) pinSticky();
+        // The content moved with the room before it, which the scroll view does not tell as a scroll. It rests there at
+        // once, or as the finger on it lifts: a header that hides as the content scrolls (`diffClamp`) moved as well,
+        // and is not left halfway.
+        if (!rescaling && (insetTop != wasTop || insetLeft != wasLeft)) {
+            report();
+            if (touching) {
+                removeCallbacks(settled);
+                postDelayed(settled, 120);
+            } else {
+                mounter.scrollEnded(id);
+            }
+        }
+    }
+
+    /**
+     * The offset as the core counts it (px): from the start of the content, so less than 0 in the room
+     * `contentInset` keeps before it. That room is padding here, and the scroll view counts from its start.
+     */
+    private int offsetX() {
+        return scroller.getScrollX() - insetLeft;
+    }
+
+    private int offsetY() {
+        return scroller.getScrollY() - insetTop;
+    }
+
+    /** Tells the core where the content is. */
+    private void report() {
+        float d = mounter.density;
+        mounter.scroll(id, offsetX() / d, offsetY() / d, applied);
     }
 
     // `fadingEdgeLength` (px), along the axis: start at the top (left), end at the bottom (right).
@@ -793,16 +825,16 @@ final class ScrollBox extends FrameLayout implements Node {
         if (scroller instanceof ZScroll) return;
         float d = mounter.density;
         boolean h = horizontal;
-        float offset = (h ? scroller.getScrollX() : scroller.getScrollY()) / d;
+        float offset = (h ? offsetX() : offsetY()) / d;
         float viewport = (h ? scroller.getWidth() : scroller.getHeight()) / d;
-        float length = (h ? content.getWidth() + scroller.getPaddingLeft() + scroller.getPaddingRight()
-                : content.getHeight() + scroller.getPaddingTop() + scroller.getPaddingBottom()) / d;
+        float length = (h ? content.getWidth() + scroller.getPaddingRight()
+                : content.getHeight() + scroller.getPaddingBottom()) / d;
         float v = velocity / d / 1000f;
         // Where UIKit's deceleration would glide (velocity kept per ms).
         float rate = deceleration > 0 ? deceleration : (snapInterval > 0 || snapOffsets.length > 0) ? 0.99f : 0.998f;
         float projected = offset + v * rate / (1 - rate);
         float target = snapTarget(offset, projected, v, viewport, length);
-        int px = Math.round(target * d);
+        int px = (h ? insetLeft : insetTop) + Math.round(target * d);
         if (scroller instanceof ScrollView) ((ScrollView) scroller).smoothScrollTo(0, px);
         else ((HorizontalScrollView) scroller).smoothScrollTo(px, 0);
     }
@@ -1455,9 +1487,12 @@ final class ScrollBox extends FrameLayout implements Node {
     }
 
     private void emit(int kind) {
-        if (!mounter.wants(id, kind)) return;
+        if (mounter.wants(id, kind)) event(kind);
+    }
+
+    private void event(int kind) {
         float d = mounter.density;
-        mounter.event(id, kind, null, 0, scroller.getScrollX() / d, scroller.getScrollY() / d);
+        mounter.event(id, kind, null, 0, offsetX() / d, offsetY() / d);
     }
 
     /**
@@ -1495,13 +1530,13 @@ final class ScrollBox extends FrameLayout implements Node {
         return r.bottom > bottom ? Math.min(r.bottom - bottom, r.top - top) : Math.min(0, r.top - top);
     }
 
-    /** Saved pixel target in the new density, until content and viewport are laid out. */
+    /** Saved target in the new density ({@link #offsetX}), until content and viewport are laid out. */
     private boolean rescaling, rescaledContent;
     private int rescaledX, rescaledY;
 
     void rescale(float scale) {
-        rescaledX = Math.round((rescaling ? rescaledX : scroller.getScrollX() + owedX) * scale);
-        rescaledY = Math.round((rescaling ? rescaledY : scroller.getScrollY() + owedY) * scale);
+        rescaledX = Math.round((rescaling ? rescaledX : offsetX() + owedX) * scale);
+        rescaledY = Math.round((rescaling ? rescaledY : offsetY() + owedY) * scale);
         rescaling = true;
         rescaledContent = false;
         owedX = owedY = 0;
@@ -1530,15 +1565,15 @@ final class ScrollBox extends FrameLayout implements Node {
         // Unlike a core scroll command, changing coordinate systems does
         // not increment `applied`. A smaller content area may clamp this
         // final offset; tell the core so virtual lists follow the result.
-        if (scroller instanceof ZScroll) ((ZScroll) scroller).scrollToPx(rescaledX, rescaledY, false);
-        else scroller.scrollTo(rescaledX, rescaledY);
+        int x = insetLeft + rescaledX, y = insetTop + rescaledY;
+        if (scroller instanceof ZScroll) ((ZScroll) scroller).scrollToPx(x, y, false);
+        else scroller.scrollTo(x, y);
         // The zero-velocity native scroller must also start at this new
         // position, rather than writing its pre-rescale position next frame.
         stopMotion();
         rescaling = false;
         pinSticky();
-        float d = mounter.density;
-        mounter.scroll(id, scroller.getScrollX() / d, scroller.getScrollY() / d, applied);
+        report();
         postDelayed(settled, 120);
     }
 
@@ -1741,13 +1776,16 @@ final class ScrollBox extends FrameLayout implements Node {
         capOwed();
     }
 
+    /** `scrollTo` ({@link #offsetX}): a zoomable view goes to both, any other along its axis. */
     void scrollToPx(int x, int y, boolean animated) {
         applied++;
         if (rescaling) {
-            rescaledX = x;
-            rescaledY = y;
+            if (scrollsAlong(true)) rescaledX = x;
+            if (scrollsAlong(false)) rescaledY = y;
             return;
         }
+        x = scrollsAlong(true) ? insetLeft + x : scroller.getScrollX();
+        y = scrollsAlong(false) ? insetTop + y : scroller.getScrollY();
         if (scroller instanceof ZScroll) {
             owedX = owedY = 0;
             ((ZScroll) scroller).scrollToPx(x, y, animated);
@@ -1755,8 +1793,8 @@ final class ScrollBox extends FrameLayout implements Node {
         }
         // Where the scroll view can go now; the rest is owed until the
         // content (or the view) grows to it (`payOwed`).
-        int maxX = Math.max(0, content.getWidth() - scroller.getWidth());
-        int maxY = Math.max(0, content.getHeight() - scroller.getHeight());
+        int maxX = content.getWidth() + scroller.getPaddingLeft() + scroller.getPaddingRight() - scroller.getWidth();
+        int maxY = content.getHeight() + scroller.getPaddingTop() + scroller.getPaddingBottom() - scroller.getHeight();
         int toX = Math.max(0, Math.min(x, maxX)), toY = Math.max(0, Math.min(y, maxY));
         owedX = x - toX;
         owedY = y - toY;
@@ -1900,8 +1938,7 @@ final class ScrollBox extends FrameLayout implements Node {
             emit(Native.MOMENTUM_END);
         }
         mounter.scrollEnded(id);
-        float d = mounter.density;
-        mounter.event(id, Native.SCROLL_END, null, 0, scroller.getScrollX() / d, scroller.getScrollY() / d);
+        event(Native.SCROLL_END);
     }
 
     // --- Zoom ------------------------------------------------------------
@@ -2135,10 +2172,7 @@ final class ScrollBox extends FrameLayout implements Node {
             // Before the offset, whose report the new scale goes out with.
             if (changed) mounter.zoom(id, s);
             scrollTo(clamp(x, maxX()), clamp(y, maxY()));
-            if (changed && sx == getScrollX() && sy == getScrollY()) {
-                float d = mounter.density;
-                mounter.scroll(id, getScrollX() / d, getScrollY() / d, applied);
-            }
+            if (changed && sx == getScrollX() && sy == getScrollY()) report();
         }
 
         /** The content moved or a zoom ended: once it stays, the images in sight are decoded for its scale. */

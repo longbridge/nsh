@@ -254,6 +254,205 @@ fn a_tooltip_given_a_component_shows_on_its_root() {
     );
 }
 
+#[derive(Clone, PartialEq, Props)]
+struct HintedProps {
+    trigger: crate::element::Prop<Option<crate::element::Slot>>,
+}
+
+/// Gives its trigger a tooltip while the step is 0, none at 1, and places
+/// no trigger after.
+#[component]
+fn Hinted(props: HintedProps) -> impl IntoElement {
+    let step = signal(0u8);
+    STEP.with(|s| s.set(Some(step)));
+    let trigger = props.trigger;
+    view()
+        .mt(px(100.0))
+        .child(dynamic(move || match step.get() {
+            0 => view().child(trigger.place(|t| t.tooltip(text("Opens it")))),
+            1 => view().child(trigger.place(|t| t.on_press(|| {}))),
+            _ => view(),
+        }))
+}
+
+/// Whether node `id`'s tooltip shows once the pointer rested on it, and
+/// hides as it leaves.
+fn hints_on_hover(c: &mut Core<FakeEngine>, clock: &crate::time::Clock, id: NodeId) -> bool {
+    let shown = |c: &Core<FakeEngine>| {
+        let made = c.overlay_state.tooltips.get(&id);
+        made.is_some_and(|t| c.overlay(c.key(t.overlay).unwrap()).unwrap().hint_shown())
+    };
+    let mouse = EventPayload::Mouse(crate::MouseEvent::default());
+    let mut told = Vec::new();
+    for (kind, wait) in [
+        (EventKind::MouseEnter, Duration::from_millis(500)),
+        (EventKind::MouseLeave, Duration::from_secs(5)),
+    ] {
+        c.component_event(id, kind, &mouse);
+        clock.advance_to(crate::time::now() + wait);
+        c.run_component_tasks();
+        let _ = c.commit();
+        told.push(shown(c));
+    }
+    told == [true, false]
+}
+
+fn desktop_core() -> Core<FakeEngine> {
+    let mut c = core();
+    c.set_environment(crate::element::Environment {
+        os: crate::platform::Os::Linux,
+        idiom: crate::platform::Idiom::Desktop,
+        ..crate::element::Environment::default()
+    });
+    c
+}
+
+/// #9083: a component's tooltip on its slot was dropped. It shows on the
+/// TSX app's element, as the rest the slot's element is given, and the
+/// slot's node holds nothing but the app's.
+#[test]
+fn a_tooltip_given_a_slot_shows_on_the_tsx_apps_element() {
+    let clock = crate::time::Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+    let _clock = clock.enter();
+    let mut c = desktop_core();
+    let mut registry = crate::element::Registry::new();
+    registry.register::<Hinted>();
+    c.set_components(registry);
+    let create = |id| Op::Create { id, tag: Tag::View };
+    let insert = |parent, child| Op::Insert {
+        parent,
+        child,
+        before: None,
+    };
+    apply(
+        &mut c,
+        vec![
+            create(2),
+            Op::SetProp {
+                id: 2,
+                prop: crate::Prop::Component(std::any::type_name::<Hinted>().into()),
+            },
+            create(4),
+            Op::SetProp {
+                id: 4,
+                prop: crate::Prop::ComponentSlot("trigger".into()),
+            },
+            create(6),
+            insert(4, 6),
+            insert(2, 4),
+            insert(ROOT_ID, 2),
+        ],
+    );
+    c.commit().unwrap();
+    let holds = |c: &Core<FakeEngine>| {
+        let holder = c.key(4).unwrap() as usize;
+        c.nodes[holder]
+            .children
+            .iter()
+            .map(|&k| c.nodes[k as usize].id)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(holds(&c), [6]);
+    assert!(hints_on_hover(&mut c, &clock, 6));
+
+    // Another element of the app's in the slot: it moves there.
+    apply(
+        &mut c,
+        vec![
+            Op::Remove {
+                parent: 4,
+                child: 6,
+            },
+            create(8),
+            insert(4, 8),
+        ],
+    );
+    c.commit().unwrap();
+    assert_eq!(holds(&c), [8]);
+    assert!(!c.overlay_state.tooltips.contains_key(&6));
+    assert!(hints_on_hover(&mut c, &clock, 8));
+
+    // Emptied in one commit, filled in a later one, with two elements, then
+    // one: the slot is empty meanwhile, whatever it shows itself, and the
+    // tooltip is the one element's again.
+    let remove = |parent, child| Op::Remove { parent, child };
+    apply(&mut c, vec![remove(4, 8)]);
+    let _ = c.commit();
+    assert!(c.slot_is_empty(c.key(4).unwrap()));
+    apply(&mut c, vec![insert(4, 8)]);
+    let _ = c.commit();
+    assert_eq!(holds(&c), [8]);
+    assert!(hints_on_hover(&mut c, &clock, 8));
+    apply(&mut c, vec![create(10), insert(4, 10)]);
+    let _ = c.commit();
+    assert!(hints_on_hover(&mut c, &clock, 4), "the slot's, of two");
+    apply(&mut c, vec![remove(4, 10)]);
+    let _ = c.commit();
+    assert_eq!(holds(&c), [8]);
+    assert!(hints_on_hover(&mut c, &clock, 8));
+
+    // Given none, then the slot not placed: it goes with its nodes.
+    for step in [1, 2] {
+        set_step(&mut c, 0);
+        let _ = c.commit();
+        let made = c.overlay_state.tooltips[&8];
+        set_step(&mut c, step);
+        c.commit().unwrap();
+        assert!(c.overlay_state.tooltips.is_empty(), "step {step}");
+        assert!(c.key(made.overlay).is_err(), "step {step}: it is released");
+        assert!(c.key(8).is_ok(), "the app's element is the app's");
+    }
+}
+
+thread_local! {
+    static SWAPPED: Cell<Option<Signal<bool>>> = const { Cell::new(None) };
+}
+
+/// [`Hinted`] with a trigger of a Rust app's, a view or a text.
+#[component]
+fn HintedApp() -> impl IntoElement {
+    let swapped = signal(false);
+    SWAPPED.with(|s| s.set(Some(swapped)));
+    hinted().trigger(dynamic(move || {
+        if swapped.get() {
+            text("Open").label("trigger").into_element()
+        } else {
+            view().size_10().label("trigger").into_element()
+        }
+    }))
+}
+
+#[test]
+fn a_tooltip_given_a_slot_shows_on_the_rust_apps_element() {
+    let clock = crate::time::Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+    let _clock = clock.enter();
+    let mut c = desktop_core();
+    c.mount_root(&Root::new::<HintedApp>(|| ()));
+    c.commit().unwrap();
+    let trigger = labeled(&c, "trigger");
+    assert!(hints_on_hover(&mut c, &clock, trigger));
+    // Another element in its place.
+    let swapped = SWAPPED.with(Cell::get).unwrap();
+    {
+        let _entered = c.components.runtime.enter();
+        swapped.set(true);
+    }
+    c.commit().unwrap();
+    let other = labeled(&c, "trigger");
+    assert_ne!(other, trigger);
+    assert!(hints_on_hover(&mut c, &clock, other));
+
+    for step in [1, 2] {
+        set_step(&mut c, 0);
+        let _ = c.commit();
+        let made = c.overlay_state.tooltips[&labeled(&c, "trigger")];
+        set_step(&mut c, step);
+        c.commit().unwrap();
+        assert!(c.overlay_state.tooltips.is_empty(), "step {step}");
+        assert!(c.key(made.overlay).is_err(), "step {step}: it is released");
+    }
+}
+
 /// [`Acts`] given what screen readers call it.
 #[component]
 fn Names() -> impl IntoElement {

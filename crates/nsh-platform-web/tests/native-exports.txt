@@ -347,6 +347,7 @@ nsh/mobile Icon
 nsh/mobile InputAccessoryView
 nsh/mobile TabBar
 nsh/mobile isAvailable
+nsh/mobile setSupportedOrientations
 nsh/web Head
 nsh:rt append
 nsh:rt bindProp
