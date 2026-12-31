@@ -9733,7 +9733,7 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// The key that fired `binding` goes on to the bindings below it, as if
-    /// that one were not there.
+    /// that one were not there, then to the application menu.
     fn pass_key(&mut self, binding: u32) {
         let _entered = self.components.runtime.enter();
         let keymap = self.keymap();
@@ -9761,28 +9761,58 @@ impl<M: TextEngine> Core<M> {
             editing: focused.is_some_and(|(key, _)| self.nodes[key as usize].kind == Kind::Input),
             ..KeyFocus::default()
         };
-        let mut below = binding;
-        loop {
-            let found = keymap.find_below(below, window, keystroke, focus, false);
-            let (KeyMatch::Fire(id) | KeyMatch::Notify(id)) = found else {
-                break;
-            };
-            if id < crate::element::keys::FIRST_ID {
-                self.events.push(JsEvent::Event(
-                    crate::ROOT_ID,
-                    EventKind::KeyCommand,
-                    EventPayload::Value(crate::PayloadValue::Number(f64::from(id))),
-                ));
-            } else {
-                self.run_view_key(id, None);
-            }
-            if matches!(found, KeyMatch::Fire(_)) {
-                return;
-            }
-            below = id;
+        // A terminal that cannot report Command sends Ctrl for it: the key
+        // is first the one with Ctrl, then the one with Command, for the
+        // bindings as for the menu.
+        let ctrl_for_command = self.components.environment.ctrl_for_command;
+        let pressed = keystroke.pressed(ctrl_for_command);
+        let mut keystrokes = vec![pressed];
+        if ctrl_for_command && pressed.modifiers.ctrl && !pressed.modifiers.cmd {
+            let mut command = pressed;
+            command.modifiers.ctrl = false;
+            command.modifiers.cmd = true;
+            keystrokes.push(command);
         }
-        // The platform took the key as used, so an Escape in a dialog, which
-        // closes it unused, goes back from here, in the dialog's window.
+        let mut below = Some(binding);
+        for &keystroke in keystrokes.iter().skip_while(|&&k| k != keystroke) {
+            loop {
+                let found = match below.take() {
+                    Some(below) => keymap.find_below(below, window, keystroke, focus, false),
+                    None => keymap.find_with(window, keystroke, focus, false),
+                };
+                let (KeyMatch::Fire(id) | KeyMatch::Notify(id)) = found else {
+                    break;
+                };
+                if id < crate::element::keys::FIRST_ID {
+                    self.events.push(JsEvent::Event(
+                        crate::ROOT_ID,
+                        EventKind::KeyCommand,
+                        EventPayload::Value(crate::PayloadValue::Number(f64::from(id))),
+                    ));
+                } else {
+                    self.run_view_key(id, None);
+                }
+                if matches!(found, KeyMatch::Fire(_)) {
+                    return;
+                }
+                below = Some(id);
+            }
+        }
+        // The platform took the key as used, so what it does with one no
+        // binding takes runs from here. First the item with that shortcut in
+        // the application menu, which an app needs `application` to show.
+        if self.access.allows_application()
+            && let Some(item) = keystrokes
+                .into_iter()
+                .find_map(crate::element::desktop::application_menu_shortcut)
+            && (!focus.editing || item.fires_while_editing())
+        {
+            crate::element::desktop::choose_application_menu_item(&item);
+            self.apply_actions();
+            return;
+        }
+        // An Escape in a dialog, which closes it unused, goes back, in the
+        // dialog's window.
         let escape = crate::keymap::Keystroke {
             modifiers: crate::keymap::Modifiers::default(),
             key: crate::keymap::Key::Escape,

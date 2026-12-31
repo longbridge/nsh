@@ -353,22 +353,50 @@ export function Chip(props: { label: string; class?: string }) {
 
 ### Liquid Glass on Apple platforms
 
-Use the native material on a floating `View`, with a blur for older systems and other platforms:
+Use the native material on a small floating `View` (a composer, a menu, a pill, a bar), with a blur for older systems:
 
 ```tsx
-<View style={{ borderRadius: 24, borderCurve: "continuous", glassEffect: "regular", backdropFilter: "blur(20px)" }}>
+import { colorScheme, platform, View } from "nsh";
+
+const { os } = platform;
+const version = Number.parseInt(platform.version, 10);
+const liquid = ((os === "ios" || os === "macos") && version >= 26) || (os === "android" && version >= 33);
+// Linux and Android before 12 blur nothing, and Windows not reliably behind a popup.
+const fill = os === "linux" || (os === "android" && version < 31) ? 1 : os === "windows" ? 0.96 : 0.8;
+const dark = () => colorScheme() === "dark";
+
+<View
+  style={{
+    borderRadius: 24,
+    glassEffect: "regular",
+    glassTintColor: dark() ? "rgba(14, 18, 24, 0.55)" : "rgba(255, 255, 255, 0.34)",
+    backgroundColor: liquid ? "transparent" : dark() ? `rgba(18, 22, 29, ${fill})` : `rgba(255, 255, 255, ${fill})`,
+    backdropFilter: "blur(24px) saturate(1.6)",
+    boxShadow: dark()
+      ? "0 0 0 0.5px rgba(0,0,0,0.48), 0 6px 20px rgba(0,0,0,0.42), inset 0 0 0 0.5px rgba(255,255,255,0.14)"
+      : "0 0 0 0.5px rgba(0,0,0,0.16), 0 6px 20px rgba(0,0,0,0.10)",
+  }}
+>
   {props.children}
 </View>
 ```
 
-`glassEffect` draws Apple's Liquid Glass on iOS 26+ and macOS 26+ and a matching glass material on Android 13+; elsewhere `backdropFilter` supplies the fallback.
-Verify these properties against the project's generated types. An opaque background drawn over the material hides the
-effect; use a transparent or restrained translucent tint if needed, checking contrast in light and dark appearance.
-The native material already draws its edge: inspect before adding a border or shadow, which can make a double outline.
-Platforms without a usable backdrop need a legible solid fallback. Keep content and hit targets above the material.
-Test against both light and dark content moving behind the surface, in focused and unfocused states on the actual
-target when available; an empty or uniform background and a headless test cannot establish the visual result. Use glass
-for surfaces that float over content when appropriate, not automatically for every settings row or card.
+`glassEffect` draws Apple's Liquid Glass on iOS 26+ and macOS 26+ and a matching glass material on Android 13+; elsewhere
+`backdropFilter` supplies the fallback, and where nothing blurs the fill is opaque.
+
+- **The color is the tint.** A `backgroundColor` is drawn over the glass and turns it flat grey: keep it transparent.
+  A tint above about 0.8 is a flat fill again; only a small main action takes 0.88, to stay black on white.
+- **The edge is yours.** On a white page the material shows none: one hairline and one soft shadow, no border. In dark
+  mode the light line is an `inset`.
+- **`"regular"` under text.** `"clear"` turns opaque dark grey on macOS with Reduce Transparency, in light mode too.
+- **Controls**: `"regular interactive"` on the pressable view itself, plain `"regular"` while disabled.
+- **Never as large as the window or a pane**, nor on settings rows and cards: on macOS that can halve the frame rate of
+  scrolling. No glass on glass, except a surface's one main action.
+- **Look at it over moving content**, light and dark: `xcrun simctl io booted screenshot`, or a Mac in use. A headless
+  test, `app.screenshot` on iOS and a locked Mac do not show the glass.
+
+The tints for each kind of surface, sheets and the Rust form are in the design guide, "Liquid Glass and macOS-style
+interfaces" (the `nsh-design-guides` skill).
 
 ## Events take one object
 

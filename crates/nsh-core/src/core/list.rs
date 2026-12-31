@@ -2962,7 +2962,11 @@ impl ListState {
             // short of the end. Let the platform finish its drag and bounce
             // instead of sending a competing ScrollBy on every report.
             let settle = bottom && (0.0..=PIN_SLACK).contains(&distance);
-            if !opening && (was.is_nan() || distance > threshold || (end <= was && !settle)) {
+            // The new end and the old one shifted by `kept` round separately.
+            let grew_below = !revealing && distance >= 0.0 && end > was + kept + PIN_SLACK;
+            if !opening
+                && (was.is_nan() || distance > threshold || (end <= was && !settle && !grew_below))
+            {
                 return 0.0;
             }
             // A row growing under its own layout animation: the scroll
@@ -5136,6 +5140,46 @@ mod tests {
         l.anchor_end(0.0);
         l.offset = l.own_end();
         l
+    }
+
+    #[test]
+    fn a_followed_list_stays_at_the_end_as_rows_trade_height() {
+        for revealing in [false, true] {
+            let mut l = followed_list();
+            let kept = l.measured(50, 30.0);
+            l.measured(99, 70.0);
+            l.offset += kept;
+            l.revealing = revealing;
+            let scroll = l.anchor_end(kept);
+            if revealing {
+                assert_eq!(scroll, 0.0);
+            } else {
+                assert_eq!(kept + scroll, 0.0);
+                assert_eq!(l.offset, l.own_end());
+            }
+        }
+    }
+
+    #[test]
+    fn a_followed_log_shows_the_new_row_when_it_drops_the_oldest() {
+        let mut l = followed_list();
+        l.splice(0, 1, 0);
+        l.splice(l.count, 0, 1);
+        lay_out(&mut l, &[]);
+        assert_eq!(l.offset, l.own_end());
+    }
+
+    #[test]
+    fn shrinking_rows_above_does_not_pull_a_reader_to_the_end() {
+        let mut l = list(4000, 47.1, 400.0);
+        l.set_follow_end(Some(50.0), false);
+        l.anchor_end(0.0);
+        for i in 0..3000 {
+            l.offset = l.own_end() - 30.0;
+            let kept = l.measured(i, if i % 2 == 0 { 33.3 } else { 33.4 });
+            l.offset += kept;
+            assert_eq!(l.anchor_end(kept), 0.0, "row {i}");
+        }
     }
 
     /// The last row grows by `by`: `end` moves away by that much.

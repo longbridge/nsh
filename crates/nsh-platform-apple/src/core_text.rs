@@ -44,6 +44,19 @@ fn hard_break_set() -> &'static CFRetained<objc2_core_foundation::CFCharacterSet
     &s.0
 }
 
+/// The characters of Unicode's mark categories, which draw on the character
+/// before them.
+fn mark_set() -> &'static CFRetained<objc2_core_foundation::CFCharacterSet> {
+    use objc2_core_foundation::{CFCharacterSet, CFCharacterSetPredefinedSet};
+
+    static SET: OnceLock<SetKey> = OnceLock::new();
+    &SET.get_or_init(|| {
+        let set = CFCharacterSet::predefined(CFCharacterSetPredefinedSet::NonBase);
+        SetKey(set.expect("the system's set of marks"))
+    })
+    .0
+}
+
 fn static_key(slot: &'static OnceLock<CFStringKey>, name: &'static str) -> &'static CFString {
     &slot
         .get_or_init(|| CFStringKey(CFString::from_static_str(name)))
@@ -1835,11 +1848,53 @@ unsafe fn range_has_hard_break(source: &CFAttributedString, range: CFRange) -> b
     false
 }
 
+/// Where the characters `line` shows of a text `len` UTF-16 units long end:
+/// at its ellipsis, if it has one after them.
+///
 /// # Safety
 ///
-/// `source` and `line` must be valid; non-ellipsis run ranges must lie within `source`.
+/// `line` must be valid.
+unsafe fn shown_end(line: &CTLine, len: CFIndex) -> CFIndex {
+    let token: *const CFString = ellipsis_key();
+    // SAFETY: the line's own run array (of CTRuns).
+    unsafe {
+        let runs = line.glyph_runs();
+        (0..runs.count())
+            .map(|i| &*runs.value_at_index(i).cast::<CTRun>())
+            .find(|run| run.attributes().contains_ptr_key(token.cast()))
+            .map_or(len, |run| run.string_range().location)
+            .clamp(0, len)
+    }
+}
+
+/// The part of a run's `range` that a text `len` UTF-16 units long has, for a
+/// run of a line whose shown characters end at `shown` ([`shown_end`]).
+/// CoreText can report the run before an ellipsis as if it held the characters
+/// cut after it as well, and one more than the text has.
+fn text_range(range: CFRange, shown: CFIndex, len: CFIndex) -> CFRange {
+    if range.location < 0 {
+        // `kCFNotFound`.
+        return CFRange {
+            location: 0,
+            length: 0,
+        };
+    }
+    let start = range.location.min(len);
+    // The runs after an ellipsis at the start or in the middle of a line.
+    let limit = if start < shown { shown } else { len };
+    let end = range.location.saturating_add(range.length).min(limit);
+    CFRange {
+        location: start,
+        length: (end - start).max(0),
+    }
+}
+
+/// # Safety
+///
+/// `source` and `line` must be valid, and `line` made of `source`'s characters.
 unsafe fn line_has_hard_break(source: &CFAttributedString, line: &CTLine) -> bool {
     let token: *const CFString = ellipsis_key();
+    let len = source.length();
     // SAFETY: valid line and source.
     unsafe {
         let runs = line.glyph_runs();
@@ -1848,9 +1903,13 @@ unsafe fn line_has_hard_break(source: &CFAttributedString, line: &CTLine) -> boo
             if run.attributes().contains_ptr_key(token.cast()) {
                 continue;
             }
-            let range = run.string_range();
+            // Where the ellipsis is matters only to a run with a break.
+            let range = text_range(run.string_range(), len, len);
             if range.length > 0 && range_has_hard_break(source, range) {
-                return true;
+                let range = text_range(range, shown_end(line, len), len);
+                if range.length > 0 && range_has_hard_break(source, range) {
+                    return true;
+                }
             }
         }
     }
@@ -1915,22 +1974,28 @@ unsafe fn frame_slot(framesetter: &CTFramesetter, range: CFRange) -> LineSlot {
 ///
 /// # Safety
 ///
-/// `source` and `line` must be valid; non-ellipsis run ranges must lie within `source`.
-unsafe fn can_use_resolved_runs(source: &CFAttributedString, line: &CTLine) -> bool {
+/// `source` and `line` must be valid, and `line` made of `source`'s characters.
+unsafe fn can_use_resolved_runs(source: &CFAttributedString, line: &CTLine) -> (bool, CFIndex) {
     const MAX_RUNS: usize = 16;
     let token: *const CFString = ellipsis_key();
+    let len = source.length();
     // SAFETY: valid line and source.
     unsafe {
         let runs = line.glyph_runs();
         let count = runs.count();
         if count <= 0 || count as usize > MAX_RUNS {
-            return false;
+            return (false, shown_end(line, len));
         }
+        let (mut ellipsis, mut shown) = (count, len);
         let mut run_fonts = [std::ptr::null::<CTFont>(); MAX_RUNS];
         let mut n_fonts = 0usize;
         for i in 0..count {
             let run = &*runs.value_at_index(i).cast::<CTRun>();
             let attributes = run.attributes();
+            if ellipsis == count && attributes.contains_ptr_key(token.cast()) {
+                ellipsis = i;
+                shown = run.string_range().location.clamp(0, len);
+            }
             let attributes: &CFDictionary<CFString, CFType> = attributes.cast_unchecked();
             if let Some(font) = attributes
                 .get(kCTFontAttributeName)
@@ -1942,11 +2007,12 @@ unsafe fn can_use_resolved_runs(source: &CFAttributedString, line: &CTLine) -> b
         }
         let bounds = line_bounds(line);
         for i in 0..count {
-            let run = &*runs.value_at_index(i).cast::<CTRun>();
-            if run.attributes().contains_ptr_key(token.cast()) {
+            if i == ellipsis {
                 continue;
             }
-            let range = run.string_range();
+            let run = &*runs.value_at_index(i).cast::<CTRun>();
+            // Only its start is read, which an ellipsis leaves as it is.
+            let range = text_range(run.string_range(), len, len);
             if range.length <= 0 {
                 continue;
             }
@@ -1958,17 +2024,17 @@ unsafe fn can_use_resolved_runs(source: &CFAttributedString, line: &CTLine) -> b
                 )
                 .and_then(|f| f.downcast::<CTFont>().ok())
             else {
-                return false;
+                return (false, shown);
             };
             let ptr = (&*src_font) as *const CTFont;
             if !run_fonts[..n_fonts].contains(&ptr) {
                 let src_metrics = (src_font.ascent(), src_font.descent(), src_font.leading());
                 if metrics_reach_past(src_metrics, bounds) {
-                    return false;
+                    return (false, shown);
                 }
             }
         }
-        true
+        (true, shown)
     }
 }
 
@@ -1982,15 +2048,17 @@ unsafe fn line_slot(source: &CFAttributedString, line: &CTLine) -> LineSlot {
     let string = CFMutableAttributedString::new(None, 0).expect("CFAttributedStringCreateMutable");
     let token: *const CFString = ellipsis_key();
     // SAFETY: valid source and line.
-    let use_resolved = unsafe { can_use_resolved_runs(source, line) };
+    let (use_resolved, shown) = unsafe { can_use_resolved_runs(source, line) };
     let source_str = source.string();
-    // SAFETY: the line's own run array (of CTRuns); run ranges lie within
-    // `source` (the caller's guarantee) and appending is at the end.
+    let len = source.length();
+    // SAFETY: the line's own run array (of CTRuns); ranges within `source`
+    // (`text_range`) and appending is at the end.
     unsafe {
         let runs = line.glyph_runs();
         for r in 0..runs.count() {
             let run = &*runs.value_at_index(r).cast::<CTRun>();
             let attributes = run.attributes();
+            let range = text_range(run.string_range(), shown, len);
             // A token's run claims the characters it stands for.
             let piece = if attributes.contains_ptr_key(token.cast()) {
                 CFAttributedString::new(
@@ -1999,10 +2067,10 @@ unsafe fn line_slot(source: &CFAttributedString, line: &CTLine) -> LineSlot {
                     Some(&attributes),
                 )
             } else if use_resolved && let Some(text) = source_str.as_deref() {
-                CFString::with_substring(None, Some(text), run.string_range())
+                CFString::with_substring(None, Some(text), range)
                     .and_then(|sub| CFAttributedString::new(None, Some(&sub), Some(&attributes)))
             } else {
-                CFAttributedString::with_substring(None, Some(source), run.string_range())
+                CFAttributedString::with_substring(None, Some(source), range)
             };
             if let Some(piece) = piece {
                 let end = CFAttributedString::length(&string);
@@ -2481,6 +2549,11 @@ pub fn language_ranges(text: &str, language: &str) -> Vec<std::ops::Range<usize>
             )
         {
             Class::Other
+        } else if may_be_mark(c) && mark_set().is_long_character_member(c.into()) {
+            // The marks of other scripts that are not letters: a Thai tone
+            // mark, a virama. CoreText misreports the characters of a cut
+            // line's runs where an attribute starts inside a Thai cluster.
+            runs.last().map_or(Class::Neutral, |r| r.2)
         } else {
             Class::Neutral
         };
@@ -2706,6 +2779,13 @@ fn is_cjk_form_punctuation(c: char) -> bool {
     matches!(c as u32,
         0x00B7 | 0x2014..=0x2016 | 0x2018..=0x201F | 0x2025..=0x2027 | 0x2030 | 0x2032..=0x2033 | 0x203B
     )
+}
+
+/// Whether the system's set of marks is worth asking about `c`: no mark is in
+/// Latin text, nor among the punctuation, symbols and emoji (but for those
+/// [`is_mark`] has).
+fn may_be_mark(c: char) -> bool {
+    !matches!(c as u32, 0..=0x02FF | 0x2000..=0x2BFF | 0x1F000..=0x1FAFF)
 }
 
 /// Combining marks, variation selectors and joiners: they shape with the
@@ -3629,6 +3709,274 @@ mod tests {
     }
 
     #[test]
+    fn characters_not_asked_about_are_no_marks() {
+        for c in ('\0'..=char::MAX).filter(|&c| !may_be_mark(c) && !is_mark(c)) {
+            assert!(!mark_set().is_long_character_member(c.into()), "{c:?}");
+        }
+    }
+
+    #[test]
+    fn a_runs_range_stays_inside_the_text() {
+        let range = |location, length| CFRange { location, length };
+        for (run, shown, len, expected) in [
+            // As it is: before an ellipsis, after one, without one.
+            ((4, 2), 7, 13, (4, 2)),
+            ((9, 4), 3, 13, (9, 4)),
+            ((0, 13), 13, 13, (0, 13)),
+            // With the characters an ellipsis stands for, and one more.
+            ((6, 8), 7, 13, (6, 1)),
+            ((6, 5), 7, 13, (6, 1)),
+            // Past the end.
+            ((9, 8), 3, 13, (9, 4)),
+            ((13, 1), 13, 13, (13, 0)),
+            ((20, 3), 13, 13, (13, 0)),
+            ((4, CFIndex::MAX), 13, 13, (4, 9)),
+            // `kCFNotFound`.
+            ((-1, 5), 13, 13, (0, 0)),
+            ((4, -1), 13, 13, (4, 0)),
+        ] {
+            assert_eq!(
+                text_range(range(run.0, run.1), shown, len),
+                range(expected.0, expected.1),
+                "{run:?} of a line shown up to {shown} of {len}"
+            );
+        }
+    }
+
+    /// [`can_use_resolved_runs`] finds the ellipsis on every way out, and does
+    /// not take the font of the first character hidden for one of the line's.
+    #[test]
+    fn the_ellipsis_is_found_whatever_the_runs() {
+        use objc2_core_text::{CTLineTruncationType, CTTypesetter};
+
+        let font = system_font_size_weight(17.0, 400);
+        let hidden = system_font_size_weight(60.0, 400);
+        for (name, resolved) in [
+            ("two fonts", true),
+            ("many runs", false),
+            ("no font", false),
+        ] {
+            let (attr, whole) = set_in("Home Total 1234 and more to hide", &font);
+            // SAFETY: ranges within the string and a CTFont for the font key.
+            let line = unsafe {
+                let set = |start, length, font: Option<&CTFont>| {
+                    let range = CFRange {
+                        location: start,
+                        length,
+                    };
+                    CFMutableAttributedString::set_attribute(
+                        Some(&attr),
+                        range,
+                        Some(kCTFontAttributeName),
+                        font.map(|font| font.as_ref()),
+                    );
+                };
+                match name {
+                    // The last character's font is the ellipsis's.
+                    "two fonts" => set(4, whole.length - 5, Some(&hidden)),
+                    "many runs" => {
+                        for at in 0..whole.length / 2 {
+                            let font = system_font_size_weight(12.0 + at as CGFloat / 8.0, 400);
+                            set(at * 2, 1, Some(&font));
+                        }
+                    }
+                    _ => CFMutableAttributedString::remove_attribute(
+                        Some(&attr),
+                        whole,
+                        Some(kCTFontAttributeName),
+                    ),
+                }
+                CTTypesetter::with_attributed_string(&attr).line(CFRange {
+                    location: 0,
+                    length: 0,
+                })
+            };
+            // SAFETY: an index within the string.
+            let token = unsafe { ellipsis_token(&attr, whole.length - 1) };
+            let mut found = 0;
+            for width in 20..=400 {
+                // SAFETY: valid lines.
+                let Some(cut) = (unsafe {
+                    line.truncated_line(width.into(), CTLineTruncationType::End, Some(&token))
+                }) else {
+                    continue;
+                };
+                // SAFETY: valid lines made of the string's characters.
+                let (shown, runs, got) = unsafe {
+                    (
+                        shown_end(&cut, whole.length),
+                        cut.glyph_runs().count(),
+                        can_use_resolved_runs(&attr, &cut),
+                    )
+                };
+                // Cut where the hidden font starts, for the two fonts.
+                let at = shown == 4 || (name != "two fonts" && shown > 0);
+                if shown == whole.length || !at || (name == "many runs" && runs <= 16) {
+                    continue;
+                }
+                found += 1;
+                assert_eq!(got, (resolved, shown), "{name}, {width} wide");
+            }
+            assert!(found > 0, "{name}: no such cut");
+        }
+    }
+
+    /// A Thai letter whose tone mark starts another span: cut before that
+    /// letter, CoreText reports the run before it past the end of the text.
+    /// The characters the ellipsis hides are much larger than those around
+    /// them, or hold a line break: neither counts for the cut line.
+    #[test]
+    fn a_cut_lines_runs_stay_inside_the_text() {
+        use objc2_core_text::{CTLineTruncationType, CTTypesetter};
+
+        let font = system_font_size_weight(17.0, 400);
+        let larger = system_font_size_weight(20.0, 400);
+        let hidden = system_font_size_weight(60.0, 400);
+        // Without Thai and much taller than the font that has it: a cut line
+        // whose first letters are in it is measured in the text's own fonts,
+        // not in those of its runs.
+        // SAFETY: a font by name; no matrix.
+        let tall = unsafe {
+            CTFont::with_name(
+                &CFString::from_static_str("Zapfino"),
+                17.0,
+                std::ptr::null(),
+            )
+        };
+        // SAFETY: a valid font.
+        assert!(unsafe { tall.ascent() } > 30.0, "Zapfino");
+        for (text, first) in [
+            ("ญฐ ผู้国家中文", &font),
+            ("ญฐ ผู้国家中文", &tall),
+            ("ญฐ ผู้한국어", &font),
+            ("ญฐ ผู้ Home", &font),
+            ("ญฐ ผู้国\n家中文", &font),
+            // Tibetan is taller at the same size too.
+            ("ญฐ ผู้བསྒྲུབ Home", &font),
+        ] {
+            let mut past = 0;
+            let (attr, whole) = set_in(text, &font);
+            let hard_break = text.encode_utf16().position(|unit| unit == 0x0a);
+            // SAFETY: a valid attributed string, ranges within it and CTFonts
+            // for the font key.
+            let line = unsafe {
+                // The last character's font is the ellipsis's.
+                for (font, start, end) in [
+                    (first, 0, 2),
+                    (&larger, 5, whole.length),
+                    (&hidden, 6, whole.length - 1),
+                ] {
+                    CFMutableAttributedString::set_attribute(
+                        Some(&attr),
+                        CFRange {
+                            location: start,
+                            length: end - start,
+                        },
+                        Some(kCTFontAttributeName),
+                        Some(font.as_ref()),
+                    );
+                }
+                CTTypesetter::with_attributed_string(&attr).line(CFRange {
+                    location: 0,
+                    length: 0,
+                })
+            };
+            // SAFETY: an index within the string.
+            let token = unsafe { ellipsis_token(&attr, whole.length - 1) };
+            for width in 30..=120 {
+                // SAFETY: valid lines.
+                let Some(cut) = (unsafe {
+                    line.truncated_line(width.into(), CTLineTruncationType::End, Some(&token))
+                }) else {
+                    continue;
+                };
+                if !line_has_ellipsis_token(&cut) {
+                    continue;
+                }
+                let of = format!("{text} {width} wide");
+                // SAFETY: valid lines made of the string's characters; the
+                // line's own run array (of CTRuns); ranges checked to lie
+                // within the string.
+                unsafe {
+                    let shown = shown_end(&cut, whole.length);
+                    let runs = cut.glyph_runs();
+                    let mut end = 0;
+                    for i in 0..runs.count() {
+                        let run = &*runs.value_at_index(i).cast::<CTRun>();
+                        let key: *const CFString = ellipsis_key();
+                        if run.attributes().contains_ptr_key(key.cast()) {
+                            continue;
+                        }
+                        let range = run.string_range();
+                        past += i32::from(range.location + range.length > whole.length);
+                        let range = text_range(range, shown, whole.length);
+                        assert_eq!(range.location, end, "{of}: the next characters");
+                        end += range.length;
+                    }
+                    assert_eq!(end, shown, "{of}: the characters before the ellipsis");
+                    let breaks = hard_break.is_some_and(|at| (at as CFIndex) < shown);
+                    assert_eq!(line_has_hard_break(&attr, &cut), breaks, "{of}: a break");
+                    if breaks {
+                        // A frame would set it on two lines.
+                        continue;
+                    }
+                    // The line's place is that of those characters with one.
+                    let string = CFMutableAttributedString::new(None, 0).expect("a string");
+                    for piece in [
+                        CFAttributedString::with_substring(
+                            None,
+                            Some(&attr),
+                            CFRange {
+                                location: 0,
+                                length: shown,
+                            },
+                        ),
+                        CFAttributedString::with_substring(
+                            None,
+                            Some(&attr),
+                            CFRange {
+                                location: whole.length - 1,
+                                length: 1,
+                            },
+                        ),
+                    ] {
+                        let at = CFRange {
+                            location: CFAttributedString::length(&string),
+                            length: 0,
+                        };
+                        CFMutableAttributedString::replace_attributed_string(
+                            Some(&string),
+                            at,
+                            piece.as_deref(),
+                        );
+                    }
+                    CFMutableAttributedString::replace_string(
+                        Some(&string),
+                        CFRange {
+                            location: shown,
+                            length: 1,
+                        },
+                        Some(&CFString::from_static_str("\u{2026}")),
+                    );
+                    let expected = frame_slot(&CTFramesetter::with_attributed_string(&string), {
+                        CFRange {
+                            location: 0,
+                            length: 0,
+                        }
+                    });
+                    let (LineSlot::Fit(up, down), LineSlot::Fit(expected_up, expected_down)) =
+                        (line_slot(&attr, &cut), expected)
+                    else {
+                        panic!("{of}: no line height is fixed");
+                    };
+                    assert_eq!((up, down), (expected_up, expected_down), "{of}");
+                }
+            }
+            assert!(past > 0, "{text}: no run went past the end of the text");
+        }
+    }
+
+    #[test]
     fn truncated_line_growth_fast_path_matches_reference_slot() {
         use objc2_core_text::{CTLineTruncationType, kCTParagraphStyleAttributeName};
 
@@ -3863,7 +4211,7 @@ mod tests {
                     .truncated_line(120.0, CTLineTruncationType::Start, Some(&token))
                     .unwrap();
                 if require_rejected {
-                    assert!(!can_use_resolved_runs(source, &shown), "{name}");
+                    assert!(!can_use_resolved_runs(source, &shown).0, "{name}");
                 }
                 let expected = reference_truncated_line_growth(source, &set, &shown);
                 let actual = truncated_line_growth(&framesetter, source, &set, &shown, None);
@@ -4943,6 +5291,46 @@ mod language_ranges_tests {
     }
 
     #[test]
+    fn marks_stay_with_their_letter() {
+        // Thai, Lao, Hindi, Khmer, Burmese and Arabic words ending in a mark
+        // that is not a letter, right before Chinese and with a space between.
+        for word in ["ผู้", "ที่", "ແລ້", "क्", "ក្", "မြန်", "مرحبًا كتابٌ"]
+        {
+            assert_eq!(tagged(&format!("{word}中文"), "zh"), ["中文"], "{word}");
+            assert_eq!(tagged(&format!("{word} 中文"), "zh"), [" 中文"], "{word}");
+            assert_eq!(tagged(&format!("中文{word}"), "zh"), ["中文"], "{word}");
+            assert!(tagged(word, "zh").is_empty(), "{word}");
+        }
+    }
+
+    /// A mark apart from its letter in the language's range is drawn on its
+    /// own, beside the letter, which makes the line wider.
+    #[test]
+    fn marks_are_drawn_on_their_letter() {
+        for word in ["ผู้", "ที่", "ใช้"] {
+            let text = format!("{word}中文");
+            let width = |range: std::ops::Range<usize>| {
+                let ranges = std::slice::from_ref(&range);
+                // A kern keeps out the space CoreText adds beside CJK
+                // where the user's languages have none that is CJK.
+                let kern = Some(super::NO_SPACE_KERN);
+                let string = super::in_system_font(&text, "zh", ranges, kern);
+                // SAFETY: a valid attributed string.
+                let line = unsafe { super::CTLine::with_attributed_string(&string) };
+                super::line_width(&line)
+            };
+            let mark = word.encode_utf16().count() - 1;
+            let whole = width(0..mark + 3);
+            assert!(width(mark..mark + 3) > whole + 1.0, "{word}: apart");
+            let [range] = &language_ranges(&text, "zh")[..] else {
+                panic!("{word}: one range");
+            };
+            let got = width(range.clone());
+            assert!((got - whole).abs() < 0.01, "{word}: {got}, not {whole}");
+        }
+    }
+
+    #[test]
     fn other_languages_tag_the_whole_text() {
         assert_eq!(tagged("fi İstanbul", "tr"), ["fi İstanbul"]);
         assert_eq!(tagged("бб", "sr"), ["бб"]);
@@ -4990,26 +5378,35 @@ mod cjk_latin_kern_tests {
     /// What [`cjk_latin_kern`] relies on, which CoreText does not document:
     /// the kern takes the space even from text whose language has it. In no
     /// need of a user's language, so a system that changes this fails here.
+    ///
+    /// Against its own pieces, not the same text in a language without the
+    /// space: that can take its Han characters from another font, which
+    /// follows the user's languages, and they differ in width.
     #[test]
     fn the_kern_takes_the_space_away() {
-        for text in ["中a中", "a中", "中文120hz的"] {
-            let whole = 0..text.encode_utf16().count();
-            let width = |language, kern| {
-                let string = in_system_font(text, language, std::slice::from_ref(&whole), kern);
+        for pieces in [
+            &["中", "a", "中"][..],
+            &["a", "中"],
+            &["中文", "120hz", "的"],
+        ] {
+            let width = |text: &str, kern| {
+                let whole = 0..text.encode_utf16().count();
+                let string = in_system_font(text, "zh-Hans", std::slice::from_ref(&whole), kern);
                 // SAFETY: a valid attributed string.
                 let line = unsafe { CTLine::with_attributed_string(&string) };
                 line_width(&line)
             };
-            let none = width("en", None);
-            assert!(width("zh-Hans", None) - none > 1.0, "{text:?} has a space");
+            let text = pieces.concat();
+            let space = |kern| {
+                let apart: CGFloat = pieces.iter().map(|piece| width(piece, kern)).sum();
+                width(&text, kern) - apart
+            };
+            assert!(space(None) > 1.0, "{text:?} has a space");
             // A span's own kern replaces it: its letter spacing, or zero
             // for its kerning turned off.
             for kern in [NO_SPACE_KERN, 0.0, 2.0] {
-                let (kerned, none) = (width("zh-Hans", Some(kern)), width("en", Some(kern)));
-                assert!(
-                    (kerned - none).abs() < 0.01,
-                    "{text:?} with {kern}: {kerned}, not {none}"
-                );
+                let space = space(Some(kern));
+                assert!(space.abs() < 0.01, "{text:?} with {kern}: {space} left");
             }
         }
     }
