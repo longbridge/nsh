@@ -266,6 +266,8 @@ mod video_controls;
 #[cfg(target_os = "macos")]
 mod web_background;
 #[cfg(target_os = "macos")]
+mod web_dialogs;
+#[cfg(target_os = "macos")]
 mod web_file_input;
 #[cfg(target_os = "macos")]
 mod web_focus;
@@ -315,6 +317,8 @@ mod window_screen_effect;
 mod window_tab_layout;
 #[cfg(target_os = "macos")]
 mod zoom;
+#[cfg(target_os = "macos")]
+mod zoom_glide;
 fn main() {
     if !std::env::args().any(|arg| arg == "--ignored") {
         println!("Native AppKit checks skipped; run with --ignored in a desktop session.");
@@ -435,6 +439,8 @@ fn main() {
             } else if std::env::var_os("NSH_FILE_PANELS_CHECK_ONLY").is_some() {
                 window_press::run();
                 file_panels::run();
+            } else if std::env::var_os("NSH_WEB_DIALOGS_CHECK_ONLY").is_some() {
+                web_dialogs::run();
             } else if std::env::var_os("NSH_WEB_FILE_INPUT_CHECK_ONLY").is_some() {
                 window_press::run();
                 web_file_input::run();
@@ -662,6 +668,8 @@ fn main() {
                 press_momentum::run();
             } else if std::env::var_os("NSH_MOMENTUM_BOUNCE_CHECK_ONLY").is_some() {
                 momentum_bounce::run();
+            } else if std::env::var_os("NSH_ZOOM_GLIDE_CHECK_ONLY").is_some() {
+                zoom_glide::run();
             } else if std::env::var_os("NSH_SHRUNK_SCROLL_CHECK_ONLY").is_some() {
                 shrunk_scroll::run();
             } else if std::env::var_os("NSH_NESTED_RUN_LOOP_CHECK_ONLY").is_some() {
@@ -738,6 +746,7 @@ fn main() {
                 menu_copy::run();
                 editor_selection_copy::run();
                 file_panels::run();
+                web_dialogs::run();
                 web_file_input::run();
                 tray_owner::run();
                 tray_access::run();
@@ -846,6 +855,7 @@ fn main() {
                 press_momentum::run();
                 window_escape::run();
                 momentum_bounce::run();
+                zoom_glide::run();
                 shrunk_scroll::run();
                 tap_feedback::run();
                 unbound_animation::run();

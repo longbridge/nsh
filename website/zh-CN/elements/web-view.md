@@ -217,6 +217,7 @@ fn bridge() -> impl IntoElement {
 ## 平台说明
 
 - iOS 在第一次创建 web view 时才加载 WebKit，应用在显示 web view 时才为此付出开销。最后一个 web view 关闭后，下一个会提前创建好，因此紧接着打开的页面能更快显示。它会保留 WebKit 的进程和它们占用的内存，10 秒内没有打开新页面、应用进入后台或内存不足时就会释放。
+- 在 iOS 和 macOS 上，页面的 `alert()`、`confirm()` 和 `prompt()` 显示为系统的提示框（在 macOS 上是窗口的 sheet），按钮用系统自己的文案，标题是发起页面的来源（应用自己的 HTML 没有网页 `baseUrl` 时没有标题）。离开页面、重新加载或移除 web view 时，还开着的提示框会关闭，页面得到的结果等同于取消；没有来源的框架（如沙箱里的 `data:` 框架）弹出的，应用已移除（移除动画可能还在播放）或不在任何窗口里的 web view 弹出的，以及 macOS 上窗口已隐藏或最小化的 web view 弹出的，也不显示并按取消处理。连续弹出十个（回答后不到一秒又弹出下一个）之后，页面再弹的也按取消处理，直到它停顿下来或应用加载新的内容。过长的文字会被截断。
 - 在 macOS 上，`onDownload` 通过 WebKit 的 `WKDownload` 保存下载内容。
 - 在 Android 上，页面的 `postMessage` 调用会到达后台线程，再按顺序转发给应用。
 - 在 Android 上，页面的 `prefers-color-scheme` 与应用显示的外观一致：跟随系统，或 `setColorScheme` 设置的外观。

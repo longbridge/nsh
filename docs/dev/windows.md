@@ -312,7 +312,8 @@ when the pixel scale changes.
   Typing, editing keys, IME messages, edit-menu `Menu` / `Shift+F10`, keymap editing / composing checks, keyboard
   scroll suppression and caret activation all apply only to a focused field in the window receiving the input
   (`Surface::input_root`, or the IME message's window).
-- **Selectable text** (`text.rs`) with a selection: Ctrl+A, Ctrl+C / Ctrl+Insert, Escape.
+- **Selectable text** (`text.rs`, `selectable_view.rs`): Ctrl+A, Ctrl+C / Ctrl+Insert, Escape. A hidden text or
+  selectable view, including one under a hidden parent, keeps its selection but does not take these keys.
 - **Navigation** (`navigation::key_pressed`): Escape (which leaves a focused field outside the newest dialog instead;
   in a dialog's field it goes back in that dialog), Alt+Left and the Browser Back key (also from a field) go back.
 - **Scrolling** (`scroll.rs`), then **Tab / Shift+Tab** (`input::tab`): the next focus stop in tree order — a text
@@ -752,7 +753,14 @@ measured and are not used: they bring back that latency (48 ms) for the same fra
   closed with its views). The layers are presented unsynchronized with the window's swap chain, so for a frame NSH
   content above and below a page may come from consecutive frames while both animate. `baseUrl` answers only the
   document's request: other requests (images, scripts, links) go to the network, and `http(s)` base URLs are the ones
-  WebView2 lets the app answer. The URL schemes the app serves are registered once per browser process (WebView2
+  WebView2 lets the app answer. HTML without a base URL is loaded with `NavigateToString`, which takes at most
+  1,572,834 bytes: WebView2 makes a base64 `data:` URL of it, which has to stay under 2 MiB. Longer HTML is served
+  like HTML with a base URL, at an address of NSH's own (`long_html_url`), another each time the app loads HTML. The app
+  hears `about:blank` as its URL, but the page's scripts see the address, and have an origin with storage where shorter
+  HTML has none. NSH answers every other request to that address with an empty 404, so whoever runs the network cannot
+  put a script or a frame in the page. The address stays answered while the next source loads, and its port (1) is one
+  browsers do not connect to, as WebView2 reports no WebSockets.
+  The URL schemes the app serves are registered once per browser process (WebView2
   requires every environment of a profile folder to have the same registrations): a scheme first asked for after the
   app's first web view was made is not registered (with a warning): pages still load its URLs as images, but `fetch`
   and XHR never reach the handler; a failed request answers 404 rather than a network error; a
@@ -943,11 +951,16 @@ bottom visual of the tree, below web views and their layers, and frames clear
 to transparent instead of the window background. Web views reuse that
 composition, and only such a window shows `windows={{ backdrop }}` (Architecture). Example: `cargo run -p nsh-platform-windows --example transparent`.
 
-`run_app` also makes the main window composed (with its frame) wherever the system
-draws backdrops (Windows 11 22H2, build 22621, and later), and in a development host:
-a `<Window id="main" backdrop>` arrives after the window is made, and only a window
-being made can drop its redirection bitmap. Until a backdrop comes it draws its opaque
-background (`Surface::transparent`).
+In `run_app`, a standalone app's never-shown host window uses its own top-level
+class (`NshHost`) with an empty title, `0x0` size, no `WS_EX_NOREDIRECTIONBITMAP`,
+no `Composition`, and no menu bar, while still serving system broadcasts,
+single-instance forwarding, tray icons and global shortcuts (its title is kept on
+`Surface::title` for `<Window>` defaults and tray tooltips, and its initial
+logical size and display scale seed `windowSize()` / `pixelRatio()` before the
+first `<Window>` opens). A development host (`AppSource::DevServer`) still makes
+a framed, composed `NshWindow` (wherever the system draws backdrops, Windows 11
+22H2, build 22621, and later) because it may show to host a build-error overlay;
+until a backdrop comes it draws its opaque background (`Surface::transparent`).
 
 On those same Windows builds, `app_window::open` also uses DirectComposition for
 normal `<Window>` roots. These are the windows users see when the host stays

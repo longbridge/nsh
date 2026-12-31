@@ -26,6 +26,9 @@ use crate::Tag;
 pub(crate) enum Region {
     /// Made again whenever what it read changes.
     Dynamic(Rc<dyn Fn() -> Vec<AnyElement>>),
+    /// As `Dynamic`, the content of an item at a time
+    /// ([`super::Renderer::render_into`]).
+    Item(Rc<dyn Fn() -> (Vec<AnyElement>, Run)>),
     /// One branch or the other, made again when the condition flips.
     If {
         when: Reactive<bool>,
@@ -58,12 +61,38 @@ pub(crate) struct PlaceholderReplacement {
 /// region without re-reading its items list.
 pub(crate) type ReplacePlaceholders = Rc<dyn Fn(Vec<PlaceholderReplacement>)>;
 
-/// What gets a region's elements for each run of it, with the branch they
-/// are of for a [`when`] (`Some(true)`: `then`'s) and a [`catch_error`]
-/// (`Some(true)`: the view's, `Some(false)`: the fallback's): a run of the
-/// other branch than the one shown is a flip, which the core reconciles as
-/// one (`Core::reconcile_region`). `None` for the other regions.
-pub(crate) type Show = Rc<dyn Fn(Vec<RegionElement>, Option<bool>)>;
+/// What gets a region's elements for each run of it, with what they are of.
+pub(crate) type Show = Rc<dyn Fn(Vec<RegionElement>, Run)>;
+
+/// What a run of a region made its elements of: how the core matches them
+/// with those shown (`Core::reconcile_region`).
+pub(crate) enum Run {
+    /// The same as the last run's.
+    Same,
+    /// A [`when`]'s branch (true: `then`'s) or a [`catch_error`]'s (true:
+    /// the view's, false: the fallback's): of the other one than the one
+    /// shown, a flip.
+    Branch(bool),
+    /// An item's, of a [`Region::Item`].
+    Item(ItemRun),
+}
+
+/// A run of an item's content ([`Region::Item`]).
+pub(crate) struct ItemRun {
+    pub(crate) item: u64,
+    /// The item of the run the core applied last: one that another replaced
+    /// before the commit shows nothing.
+    pub(crate) shown: Rc<Cell<Option<u64>>>,
+}
+
+impl ItemRun {
+    /// The core applies the run: whether the views shown are another item's.
+    pub(crate) fn shows_another(&self) -> bool {
+        self.shown
+            .replace(Some(self.item))
+            .is_some_and(|item| item != self.item)
+    }
+}
 
 /// An element of a region's new run.
 pub(crate) enum RegionElement {
@@ -129,7 +158,19 @@ impl Region {
                         .into_iter()
                         .map(|element| RegionElement::made(owner, element))
                         .collect();
-                    show(elements, None);
+                    show(elements, Run::Same);
+                });
+            }
+            Region::Item(f) => {
+                let f = f.clone();
+                super::reactive::render_effect(move || {
+                    let owner = run_owner();
+                    let (elements, run) = owner.scope(|| f());
+                    let elements = elements
+                        .into_iter()
+                        .map(|element| RegionElement::made(owner, element))
+                        .collect();
+                    show(elements, run);
                 });
             }
             Region::If {
@@ -154,7 +195,7 @@ impl Region {
                             .into_iter()
                             .map(|element| RegionElement::made(owner, element))
                             .collect();
-                    show(elements, Some(holds));
+                    show(elements, Run::Branch(holds));
                 });
             }
             Region::Each(rows) => rows.clone().bind(show, replace),
@@ -185,7 +226,7 @@ impl Region {
                     // Going from the view to the fallback or back is a
                     // flip, as a `when`'s; a run on the side shown (a reset
                     // while the view shows) is not.
-                    show(elements, Some(shows_view));
+                    show(elements, Run::Branch(shows_view));
                 });
             }
         }
@@ -233,6 +274,11 @@ fn region(region: Region) -> AnyElement {
     let mut node = super::ElNode::new(Tag::View);
     node.kind = ElKind::Region(region);
     AnyElement(node)
+}
+
+/// The content of an item at a time: `f` returns it, and what it is of.
+pub(crate) fn item(f: impl Fn() -> (Vec<AnyElement>, Run) + 'static) -> AnyElement {
+    region(Region::Item(Rc::new(f)))
 }
 
 /// Elements made again whenever what `f` reads changes (TS: a child that is
@@ -642,7 +688,7 @@ impl<T: Clone + PartialEq + 'static, K: Hash + Eq + Clone + 'static> EachRows fo
         super::reactive::render_effect(move || {
             let items = items_rows.items.get();
             let out = untracked(|| items_rows.update(items));
-            show(out, None);
+            show(out, Run::Same);
         });
         if let (Some(asks), Some(replace)) = (asks, replace) {
             let ask_rows = self;

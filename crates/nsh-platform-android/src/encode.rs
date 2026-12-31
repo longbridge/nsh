@@ -1602,10 +1602,10 @@ fn effects(e: &mut Encoded, s: &ViewStyle) {
         Cursor::Progress => 5,
         Cursor::Help => 6,
         Cursor::Crosshair => 7,
-        Cursor::Move => 8,
+        Cursor::Move | Cursor::AllScroll => 8,
         Cursor::Grab => 9,
         Cursor::Grabbing => 10,
-        Cursor::NotAllowed => 11,
+        Cursor::NotAllowed | Cursor::NoDrop => 11,
         Cursor::ZoomIn => 12,
         Cursor::ZoomOut => 13,
         // Android's pointer icons have no single-arrow or barred resize
@@ -1616,6 +1616,10 @@ fn effects(e: &mut Encoded, s: &ViewStyle) {
         Cursor::NwseResize | Cursor::NwResize | Cursor::SeResize => 17,
         Cursor::NeswResize | Cursor::NeResize | Cursor::SwResize => 18,
         Cursor::VerticalText => 19,
+        Cursor::ContextMenu => 20,
+        Cursor::Alias => 21,
+        Cursor::Copy => 22,
+        Cursor::Cell => 23,
     });
     // The duration a spring takes to settle; then the curve: 0 a cubic
     // Bézier's control points, 1 a spring's stiffness, damping and mass.
