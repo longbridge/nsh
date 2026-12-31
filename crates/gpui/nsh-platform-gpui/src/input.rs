@@ -1226,7 +1226,11 @@ pub(crate) fn pointer(surface: &Rc<Surface>, event: PointerEvent) {
     }
     match event.kind {
         PointerKind::Down => {
-            if mouse && let Some(pressed) = mouse_button(event.button) {
+            // [`down`] tells of the primary button.
+            if mouse
+                && let Some(pressed) = mouse_button(event.button)
+                && pressed != nsh_core::MouseButton::Left
+            {
                 mouse_down(surface, x, y, event.modifiers, pressed);
             }
             // The secondary button (GPUI's macOS window already turns a
@@ -1243,11 +1247,10 @@ pub(crate) fn pointer(surface: &Rc<Surface>, event: PointerEvent) {
                 }
                 return;
             }
-            // Any press elsewhere clears a text selection, except on a
-            // control, which may act on it.
-            if !keeps_selection(surface, x, y, key != Key::Mouse) {
-                crate::text::window_pressed(surface, x, y);
-                crate::selectable_view::window_pressed(surface, x, y);
+            // [`down`] does it for the primary button and fingers, after
+            // `onMouseDown`.
+            if mouse && event.button != 0 {
+                clear_selection(surface, key, x, y);
             }
             if mouse {
                 surface.input.last.set(Some((x, y)));
@@ -2227,6 +2230,15 @@ fn blur_field_for_selection(surface: &Rc<Surface>, hit: &NshView) {
     }
 }
 
+/// Any press elsewhere clears a text selection, except on a control, which
+/// may act on it.
+fn clear_selection(surface: &Surface, key: Key, x: f32, y: f32) {
+    if !keeps_selection(surface, x, y, key != Key::Mouse) {
+        crate::text::window_pressed(surface, x, y);
+        crate::selectable_view::window_pressed(surface, x, y);
+    }
+}
+
 fn down(
     surface: &Rc<Surface>,
     key: Key,
@@ -2240,7 +2252,13 @@ fn down(
     if let Some(stale) = take(surface, key) {
         finish(surface, stale, true);
     }
-    let Some(mut hit) = pick(&surface.input_root(), x, y, true) else {
+    let hit = pick(&surface.input_root(), x, y, true);
+    if key == Key::Mouse && surface.input.mouse_downs.borrow().listens() {
+        let over = hit.as_ref().map(|hit| &hit.view);
+        mouse_down_over(surface, over, x, y, modifiers, nsh_core::MouseButton::Left);
+    }
+    clear_selection(surface, key, x, y);
+    let Some(mut hit) = hit else {
         return;
     };
     crate::key_focus::pointer_down(surface, &hit.view);
@@ -3412,10 +3430,8 @@ fn release_lost(surface: &Surface, modifiers: Modifiers, button: nsh_core::Mouse
     }
 }
 
-/// `onMouseDown` of the views under the mouse at `(x, y)` (root coordinates)
-/// and the views they are inside, inside out, before what the press does.
-/// They hear the button's `onMouseUp` wherever it is released
-/// ([`mouse_up`]).
+/// [`mouse_down_over`] of the view at `(x, y)`, for the buttons other than
+/// the primary one, whose [`down`] has found that view.
 fn mouse_down(
     surface: &Surface,
     x: f32,
@@ -3423,14 +3439,34 @@ fn mouse_down(
     modifiers: Modifiers,
     button: nsh_core::MouseButton,
 ) {
-    if !surface.input.mouse_downs.borrow().listens() {
-        return;
+    if surface.input.mouse_downs.borrow().listens() {
+        let hit = pick(&surface.input_root(), x, y, true);
+        let over = hit.as_ref().map(|hit| &hit.view);
+        mouse_down_over(surface, over, x, y, modifiers, button);
     }
+}
+
+/// `onMouseDown` of `over`, the view under the mouse at `(x, y)` (root
+/// coordinates), and the views it is inside, inside out, before what the
+/// press does. They hear the button's `onMouseUp` wherever it is released
+/// ([`mouse_up`]). Only while a view listens ([`input::MouseDownTracker::listens`]).
+fn mouse_down_over(
+    surface: &Surface,
+    over: Option<&NshView>,
+    x: f32,
+    y: f32,
+    modifiers: Modifiers,
+    button: nsh_core::MouseButton,
+) {
     release_lost(surface, modifiers, button);
-    let mut heard = pick(&surface.input_root(), x, y, true)
-        .map(|hit| chain(&hit.view))
-        .unwrap_or_default();
-    heard.retain(|view| view.state().events.contains(EventKind::MouseDown));
+    let mut heard = Vec::new();
+    let mut current = over.cloned();
+    while let Some(view) = current {
+        current = view.parent_view();
+        if view.state().events.contains(EventKind::MouseDown) {
+            heard.push(view);
+        }
+    }
     for view in &heard {
         let (location_x, location_y) = local(view, x, y);
         let event = nsh_core::MouseEvent::pressed(

@@ -1541,7 +1541,6 @@ fn dispatch_event(surface: &Rc<Surface>, event: &NSEvent) {
                 return;
             }
             remember_pointer(surface, position, event);
-            mouse_down(surface, x, y, Mouse::of(event), MouseButton::Left);
             down(
                 surface,
                 x,
@@ -2756,6 +2755,8 @@ fn put(surface: &Surface, p: Pointer) {
     *surface.input.pointer.borrow_mut() = Some(p);
 }
 
+/// The primary button went down: `onMouseDown`, then the press, both of the
+/// one view under it.
 fn down(
     surface: &Rc<Surface>,
     x: f32,
@@ -2774,6 +2775,10 @@ fn down(
     end_momentum(surface);
     let root = event_root(surface);
     let hit = pick(&root, x, y);
+    if surface.input.mouse_downs.borrow().listens() {
+        let over = hit.as_ref().map(|hit| &hit.view);
+        mouse_down_over(surface, over, x, y, modifiers(flags), MouseButton::Left);
+    }
     // A selectable view around the view selects across its texts; else a
     // selectable text selects alone.
     let selecting = hit.as_ref().filter(|h| h.native.is_none()).and_then(|h| {
@@ -3121,7 +3126,6 @@ fn window_press_up(surface: &Rc<Surface>, x: f32, y: f32, time: f64) {
             x: p.x,
             y: p.y,
         }));
-        mouse_down(surface, p.x, p.y, Mouse::now(), MouseButton::Left);
         down(surface, p.x, p.y, p.time, 1, p.modifiers);
         // Only those that heard it go down: this release is no `onMouseUp`
         // of the views under it.
@@ -4347,25 +4351,43 @@ fn tell_mouse_up(
     surface.event(id, EventKind::MouseUp, EventPayload::Mouse(with_pen(event)));
 }
 
-/// `onMouseDown` of the views under the mouse at `(x, y)` (root coordinates)
-/// and the views they are inside, inside out, before what the press does.
-/// They hear the button's `onMouseUp` wherever it is released
-/// ([`mouse_up`]).
+/// [`mouse_down_over`] of the view at `(x, y)`, for the buttons other than
+/// the primary one, whose [`down`] has found that view.
 fn mouse_down(surface: &Surface, x: f32, y: f32, mouse: Mouse, button: MouseButton) {
-    if !surface.input.mouse_downs.borrow().listens() {
-        return;
+    if surface.input.mouse_downs.borrow().listens() {
+        let hit = pick(&event_root(surface), x, y);
+        let over = hit.as_ref().map(|hit| &hit.view);
+        mouse_down_over(surface, over, x, y, mouse.modifiers, button);
     }
+}
+
+/// `onMouseDown` of `over`, the view under the mouse at `(x, y)` (root
+/// coordinates), and the views it is inside, inside out, before what the
+/// press does. They hear the button's `onMouseUp` wherever it is released
+/// ([`mouse_up`]). Only while a view listens ([`input::MouseDownTracker::listens`]).
+fn mouse_down_over(
+    surface: &Surface,
+    over: Option<&NshView>,
+    x: f32,
+    y: f32,
+    modifiers: nsh_core::keymap::Modifiers,
+    button: MouseButton,
+) {
     release_lost(surface, Some(button));
-    let mut heard = pick(&event_root(surface), x, y)
-        .map(|hit| chain(&hit.view))
-        .unwrap_or_default();
-    heard.retain(|view| view.state().events.contains(EventKind::MouseDown));
+    let mut heard = Vec::new();
+    let mut current = over.cloned();
+    while let Some(view) = current {
+        current = view.parent_view();
+        if view.state().events.contains(EventKind::MouseDown) {
+            heard.push(view);
+        }
+    }
     for view in &heard {
         let (location_x, location_y) = local(surface, view, x, y);
         let event = nsh_core::MouseEvent::pressed(
             point(Points(location_x), Points(location_y)),
             point(Points(x), Points(y)),
-            mouse.modifiers,
+            modifiers,
             button,
         );
         let id = view.state().id;

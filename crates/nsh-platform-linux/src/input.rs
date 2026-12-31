@@ -870,7 +870,6 @@ fn dispatch(surface: &Rc<Surface>, event: &gdk::Event, hit: Option<Hit>) -> glib
         }
         T::ButtonPress if button() == Some(gdk::BUTTON_PRIMARY) => {
             *surface.input.control_press.borrow_mut() = window_control(surface, x, y);
-            mouse_down(surface, x, y, event.modifier_state(), MouseButton::Left);
             down(surface, Key::Mouse, x, y, time, event.modifier_state())
         }
         T::ButtonPress if button() == Some(gdk::BUTTON_SECONDARY) => {
@@ -906,23 +905,32 @@ fn dispatch(surface: &Rc<Surface>, event: &gdk::Event, hit: Option<Hit>) -> glib
         }
         T::ButtonRelease if button() == Some(gdk::BUTTON_PRIMARY) => {
             let pending = surface.input.window_press.borrow_mut().take();
-            let click = pending.as_ref().is_some_and(|press| {
+            // Released without a drag: a click, where it was pressed.
+            let click = pending.as_ref().and_then(|press| {
                 pick(&event_root(surface), press.x, press.y)
-                    .is_some_and(|hit| hit.view == press.view)
-                    && window_drag(surface, press.x, press.y)
+                    .filter(|hit| hit.view == press.view)
+                    .filter(|_| window_drag(surface, press.x, press.y))
             });
-            if let Some(press) = pending.as_ref().filter(|_| click) {
+            if let (Some(press), Some(hit)) = (&pending, &click)
+                && surface.input.mouse_downs.borrow().listens()
+            {
                 let state = press.event.modifier_state();
-                mouse_down(surface, press.x, press.y, state, MouseButton::Left);
+                let over = Some(&hit.view);
+                mouse_down_over(surface, over, press.x, press.y, state, MouseButton::Left);
             }
             mouse_up(surface, x, y, event.modifier_state(), MouseButton::Left);
             if let Some(press) = pending {
-                if !click {
+                let Some(hit) = click else {
                     return glib::Propagation::Stop;
+                };
+                // Not [`down`], which would tell `onMouseDown` again.
+                if let Some(stale) = take(surface, Key::Mouse) {
+                    finish(surface, stale, true);
                 }
-                down(
+                self::press(
                     surface,
                     Key::Mouse,
+                    hit,
                     press.x,
                     press.y,
                     event_time(surface, Some(&press.event)),
@@ -1784,7 +1792,6 @@ pub(crate) fn simulate(surface: &Rc<Surface>, action: Simulated) {
         Simulated::Down(x, y) => {
             // Simulated drags carry no state: the button held is recorded.
             surface.input.button.set(Some(MouseButton::Left));
-            mouse_down(surface, x, y, held, MouseButton::Left);
             down(surface, Key::Mouse, x, y, time, held);
         }
         Simulated::Up(x, y) => {
@@ -1853,7 +1860,9 @@ pub(crate) fn simulate(surface: &Rc<Surface>, action: Simulated) {
                 .input
                 .last_state
                 .set(Some(held | button_mask(button)));
-            mouse_down(surface, x, y, held, button);
+            if button != MouseButton::Left {
+                mouse_down(surface, x, y, held, button);
+            }
             match button {
                 MouseButton::Left => down(surface, Key::Mouse, x, y, time, held),
                 MouseButton::Right => {
@@ -2411,14 +2420,33 @@ fn put(surface: &Surface, p: Pointer) {
     surface.input.pointers.borrow_mut().push(p);
 }
 
+/// A finger or the primary button went down: `onMouseDown` of the button,
+/// then the press, both of the one view under it.
 fn down(surface: &Rc<Surface>, key: Key, x: f32, y: f32, time: f64, modifiers: gdk::ModifierType) {
     // A release we never saw (the window lost the grab).
     if let Some(stale) = take(surface, key) {
         finish(surface, stale, true);
     }
-    let Some(hit) = pick(&event_root(surface), x, y) else {
-        return;
-    };
+    let hit = pick(&event_root(surface), x, y);
+    if key == Key::Mouse && surface.input.mouse_downs.borrow().listens() {
+        let over = hit.as_ref().map(|hit| &hit.view);
+        mouse_down_over(surface, over, x, y, modifiers, MouseButton::Left);
+    }
+    if let Some(hit) = hit {
+        press(surface, key, hit, x, y, time, modifiers);
+    }
+}
+
+/// The press of [`down`] on `hit`, the view at `(x, y)`.
+fn press(
+    surface: &Rc<Surface>,
+    key: Key,
+    hit: Hit,
+    x: f32,
+    y: f32,
+    time: f64,
+    modifiers: gdk::ModifierType,
+) {
     let input = &surface.input;
     if input.pointers.borrow().is_empty() {
         input.js_block.set(false);
@@ -3927,19 +3955,37 @@ pub(crate) fn release_lost(surface: &Surface, button: Option<MouseButton>) {
     }
 }
 
-/// `onMouseDown` of the views under the mouse at `(x, y)` (root coordinates)
-/// and the views they are inside, inside out, before what the press does.
-/// They hear the button's `onMouseUp` wherever it is released
-/// ([`mouse_up`]).
+/// [`mouse_down_over`] of the view at `(x, y)`, for the buttons other than
+/// the primary one, whose [`down`] has found that view.
 fn mouse_down(surface: &Surface, x: f32, y: f32, state: gdk::ModifierType, button: MouseButton) {
-    if !surface.input.mouse_downs.borrow().listens() {
-        return;
+    if surface.input.mouse_downs.borrow().listens() {
+        let hit = pick(&event_root(surface), x, y);
+        let over = hit.as_ref().map(|hit| &hit.view);
+        mouse_down_over(surface, over, x, y, state, button);
     }
+}
+
+/// `onMouseDown` of `over`, the view under the mouse at `(x, y)` (root
+/// coordinates), and the views it is inside, inside out, before what the
+/// press does. They hear the button's `onMouseUp` wherever it is released
+/// ([`mouse_up`]). Only while a view listens ([`MouseDownTracker::listens`]).
+fn mouse_down_over(
+    surface: &Surface,
+    over: Option<&NshView>,
+    x: f32,
+    y: f32,
+    state: gdk::ModifierType,
+    button: MouseButton,
+) {
     release_lost(surface, Some(button));
-    let mut heard = pick(&event_root(surface), x, y)
-        .map(|hit| chain(&hit.view))
-        .unwrap_or_default();
-    heard.retain(|view| view.state().events.contains(EventKind::MouseDown));
+    let mut heard = Vec::new();
+    let mut current = over.cloned();
+    while let Some(view) = current {
+        current = view.parent_view();
+        if view.state().events.contains(EventKind::MouseDown) {
+            heard.push(view);
+        }
+    }
     for view in &heard {
         let (location_x, location_y) = local(surface, view, x, y);
         let event = nsh_core::MouseEvent::pressed(
@@ -4791,6 +4837,17 @@ mod tests {
             assert_eq!(heard(), ["a down Right Some(Right) 5", "a up Right None 8"]);
             mouse_up(&surface, 8.0, 5.0, none, Right);
             assert!(heard().is_empty(), "told twice");
+            // The primary button's press tells it, of the one view it picks.
+            let before = PICKS.get();
+            down(&surface, Key::Mouse, 5.0, 5.0, 0.0, none);
+            assert_eq!(PICKS.get() - before, 1);
+            mouse_up(&surface, 6.0, 5.0, none, Left);
+            up(&surface, Key::Mouse, 6.0, 5.0, 0.0, false);
+            assert_eq!(heard(), ["a down Left Some(Left) 5", "a up Left None 6"]);
+            // A finger's does not.
+            down(&surface, Key::Touch(1), 5.0, 5.0, 0.0, none);
+            up(&surface, Key::Touch(1), 5.0, 5.0, 0.0, false);
+            assert!(heard().is_empty());
             // The buttons `nsh test` presses.
             #[cfg(feature = "dev")]
             {
@@ -4800,6 +4857,9 @@ mod tests {
                     heard(),
                     ["a down Middle Some(Middle) 5", "a up Middle None 6"]
                 );
+                simulate(&surface, Simulated::ButtonDown(5.0, 5.0, Left));
+                simulate(&surface, Simulated::ButtonUp(6.0, 5.0, Left));
+                assert_eq!(heard(), ["a down Left Some(Left) 5", "a up Left None 6"]);
             }
             // A removed view hears nothing.
             mouse_down(&surface, 5.0, 5.0, none, Left);

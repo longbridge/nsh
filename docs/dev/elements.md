@@ -284,7 +284,8 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   released, outside them and the window too, and when the system takes the mouse (`WM_CAPTURECHANGED`, `GrabBroken`,
   `pointercancel`, a menu tracking the mouse), where it was last: `nsh_core::input::MouseDownTracker`, `nsh.js`'s
   `buttonDown` / `mouseUp`. A view removed meanwhile hears nothing. Until a view listens, a press costs one flag
-  test and no hit test. A press that moves or resizes the window is the window's and is not reported.
+  test and no hit test; then the primary button's is told by `down`, of the view it found for the press. A press that
+  moves or resizes the window is the window's and is not reported.
 - **`onMouseUp`** (any element): a mouse button was released over it or a view inside it (the DOM's `mouseup`):
   `button` names it (`"left"`, `"right"`, `"middle"`, `"back"`, `"forward"`), with `position`, `pagePosition` and
   `modifiers` (`EventPayload::Mouse`, `MouseEvent`; Rust `.on_mouse_up`). The primary button's release also
