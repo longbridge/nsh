@@ -288,8 +288,8 @@ pub struct SelectionModel {
     /// The anchor's and the focus's text up to them, as of the last change:
     /// what tells other text put in their place from text that grew.
     before: [String; 2],
-    /// Marks the later end if it includes a trailing view with no copy text.
-    trailing: [bool; 2],
+    /// Which end, the later one, includes a trailing view with no copy text.
+    trailing: Option<usize>,
     /// The x (area coordinates) a run of [`Movement::Line`] keeps to.
     goal_x: Option<f32>,
     /// The focus is at the end of a line rather than at the start of the
@@ -677,16 +677,22 @@ impl SelectionModel {
             find(self.keys[0], anchor.text),
             find(self.keys[1], focus.text),
         );
-        let mut shifted = None;
-        for (side, (end, at)) in [(anchor, a), (focus, f)].into_iter().enumerate() {
-            let Some(at) = at.filter(|_| self.trailing[side]) else {
-                continue;
-            };
-            let before = &mut self.before[side];
-            if !texts.content(at).starts_with(before.as_str()) {
-                before.pop();
-                shifted = Some(end);
+        // Words came before the view the selection ends after, or the view
+        // is gone: the end goes back to the words selected.
+        let mut shifted = false;
+        if let Some(side) = self.trailing
+            && let Some(at) = [a, f][side]
+            && !texts.content(at).starts_with(self.before[side].as_str())
+        {
+            self.before[side].pop();
+            let end = [anchor, focus][side];
+            let units = self.anchor_unit.iter_mut().flat_map(|(a, b)| [a, b]);
+            for p in [&mut anchor, &mut focus].into_iter().chain(units) {
+                if *p == end {
+                    p.offset -= 1;
+                }
             }
+            shifted = true;
         }
         if self.all {
             // Its ends move to the texts that come: one of those may go
@@ -706,16 +712,17 @@ impl SelectionModel {
         if replaced(a, &self.before[0]) || replaced(f, &self.before[1]) {
             return self.clear();
         }
-        let moved = a != anchor.text || f != focus.text || shifted.is_some();
-        let remap =
-            |p: TextPosition, i| TextPosition::new(i, p.offset - u32::from(Some(p) == shifted));
-        anchor = remap(anchor, a);
-        focus = remap(focus, f);
+        let moved = a != anchor.text || f != focus.text || shifted;
+        anchor.text = a;
+        focus.text = f;
         self.anchor = Some(anchor);
         self.focus = Some(focus);
         if let Some((u0, u1)) = self.anchor_unit {
             self.anchor_unit = match (find(self.keys[2], u0.text), find(self.keys[3], u1.text)) {
-                (Some(i), Some(j)) => Some((remap(u0, i), remap(u1, j))),
+                (Some(i), Some(j)) => Some((
+                    TextPosition::new(i, u0.offset),
+                    TextPosition::new(j, u1.offset),
+                )),
                 _ => None,
             };
         }
@@ -729,8 +736,12 @@ impl SelectionModel {
         if self.anchor_unit.is_none() {
             self.granularity = Unit::Character;
         }
-        self.remember(texts);
-        moved || self.bounds() != before
+        let moved = moved || self.bounds() != before;
+        // Ends that stayed where they were have the same words up to them.
+        if moved || self.trailing.is_some() {
+            self.remember(texts);
+        }
+        moved
     }
 
     /// Records the keys of the texts the selection is in, and what they say
@@ -746,17 +757,17 @@ impl SelectionModel {
             key(self.anchor_unit.map(|u| u.0)),
             key(self.anchor_unit.map(|u| u.1)),
         ];
-        self.trailing = [false; 2];
-        let last = self.bounds().map(|(_, last)| last);
-        for (side, end) in [self.anchor, self.focus].into_iter().enumerate() {
-            let before = &mut self.before[side];
+        self.trailing = None;
+        let ends = [self.anchor, self.focus];
+        for (side, (before, end)) in self.before.iter_mut().zip(ends).enumerate() {
             before.clear();
             if let Some(end) = end.filter(|p| p.text < texts.len()) {
                 let content = texts.content(end.text);
-                before.push_str(&content[..byte_offset(content, end.offset)]);
-                if Some(end) == last
-                    && before.len() == content.len()
+                let to = byte_offset(content, end.offset);
+                before.push_str(&content[..to]);
+                if to == content.len()
                     && content.ends_with(OBJECT_REPLACEMENT)
+                    && self.anchor.max(self.focus) == Some(end)
                     && let Some(text) = texts.attributed(end.text)
                     && let Some(last) = text.attachments.last()
                     && last.index + 1 == end.offset
@@ -765,7 +776,7 @@ impl SelectionModel {
                         .last()
                         .is_none_or(|copy| copy.index != last.index)
                 {
-                    self.trailing[side] = true;
+                    self.trailing = Some(side);
                 }
             }
         }
