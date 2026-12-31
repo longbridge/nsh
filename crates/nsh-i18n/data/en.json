@@ -258,7 +258,14 @@
     },
     "AU": {"numbers": {"exponential": "e"}, "dates": {"hour12": true}},
     "NZ": {"dates": {"hour12": true}},
-    "IN": {"numbers": {"indian": true}, "dates": {"hour12": true}},
+    "IN": {
+      "numbers": {
+        "indian": true,
+        "compactShort": [[3, "K"], [5, "L"], [7, "Cr"], [10, "KCr"], [12, "LCr"]],
+        "compactLong": [[3, " thousand"], [5, " lakh"], [7, " crore"], [12, " lakh crore"]]
+      },
+      "dates": {"hour12": true}
+    },
     "ZA": {"numbers": {"group": " ", "decimal": ","}}
   }
 }
