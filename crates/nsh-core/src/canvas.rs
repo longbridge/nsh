@@ -556,7 +556,21 @@ pub fn measure_line(
     if text.is_empty() {
         return Points::ZERO;
     }
-    advance(engine, font, text)
+    advance(engine, font, text, None)
+}
+
+/// The width of `text` on one line in `font`, shaped in `locale` (the same
+/// locale `Text` elements use).
+pub(crate) fn measure_line_in_locale(
+    engine: &impl crate::text::TextEngine,
+    font: &CanvasFont,
+    text: &str,
+    locale: crate::platform::Locale,
+) -> Points {
+    if text.is_empty() {
+        return Points::ZERO;
+    }
+    advance(engine, font, text, Some(locale))
 }
 
 /// What closes a text ending in white space while it is measured.
@@ -567,8 +581,13 @@ const MARK: &str = "x";
 /// out without the white space at its end (it hangs past the line, as in
 /// CSS), so a run of spaces measures 0 and `"a "` as `"a"`: such a text is
 /// measured with a mark after it, less the mark.
-fn advance(engine: &impl crate::text::TextEngine, font: &CanvasFont, text: &str) -> Points {
-    styled_advance(engine, font.text_style(), text)
+fn advance(
+    engine: &impl crate::text::TextEngine,
+    font: &CanvasFont,
+    text: &str,
+    locale: Option<crate::platform::Locale>,
+) -> Points {
+    styled_advance(engine, font.text_style(), text, locale)
 }
 
 /// [`advance`] in a text style, which can say more than a canvas font (a
@@ -577,11 +596,13 @@ pub(crate) fn styled_advance(
     engine: &impl crate::text::TextEngine,
     style: crate::text::ResolvedTextStyle,
     text: &str,
+    locale: Option<crate::platform::Locale>,
 ) -> Points {
     let width = |text: &str| {
         let mut attributed = crate::text::AttributedText {
             no_wrap: true,
             max_lines: 1,
+            locale,
             ..Default::default()
         };
         attributed.push(text, style);
@@ -628,7 +649,7 @@ pub fn line_metrics(
     let width = if text.is_empty() {
         Points::ZERO
     } else {
-        advance(engine, font, text)
+        advance(engine, font, text, None)
     };
     TextMetrics {
         width,
@@ -1320,26 +1341,43 @@ impl<Cx> OpArg<Cx> for Point<Points> {
     }
 }
 
-/// The signed sweep of `arc` / `ellipse` from `start` to `end`, as the
-/// Canvas spec defines it: a full turn when the angles are a turn or more
-/// apart in the drawing direction, else the angle between them going that
-/// way.
+/// The signed sweep of `arc` / `ellipse` from `start` to `end`, as
+/// browsers draw it: a full turn when the angles are a turn or more apart
+/// in the drawing direction, or whole turns apart against it (`0` to `2π`
+/// counterclockwise); else the angle between them going that way. Equal
+/// angles draw nothing.
 pub fn arc_sweep(start: Radians, end: Radians, ccw: bool) -> Radians {
     Radians(sweep(start.0, end.0, ccw))
 }
 
 pub(crate) fn sweep(start: f32, end: f32, ccw: bool) -> f32 {
     use std::f32::consts::TAU;
-    if !ccw {
-        if end - start >= TAU {
+    // `delta`: from `start` to `end`, positive in the drawing direction.
+    let turn = |delta: f32| {
+        if delta >= TAU {
+            return TAU;
+        }
+        if delta >= 0.0 {
+            return delta;
+        }
+        // Most angles are less than a turn apart and need no division.
+        let rest = if delta >= -TAU {
+            delta + TAU
+        } else {
+            delta % TAU + TAU
+        };
+        // Nothing left over after turning back: whole turns, give or take
+        // the rounding of angles such as `-π/2` and `3π/2`.
+        if rest <= 4.0 * f32::EPSILON * TAU {
             TAU
         } else {
-            (end - start).rem_euclid(TAU)
+            rest
         }
-    } else if start - end >= TAU {
-        -TAU
+    };
+    if !ccw {
+        turn(end - start)
     } else {
-        -(start - end).rem_euclid(TAU)
+        -turn(start - end)
     }
 }
 
@@ -1960,6 +1998,17 @@ mod tests {
         assert_eq!(sweep(0.0, 3.0 * TAU, false), TAU);
         assert!((sweep(0.0, PI / 2.0, true) + 1.5 * PI).abs() < 1e-5);
         assert_eq!(sweep(TAU, 0.0, true), -TAU);
+        // Whole turns against the drawing direction are the whole circle
+        // too, as browsers draw them; only equal angles are empty.
+        assert_eq!(sweep(0.0, TAU, true), -TAU);
+        assert_eq!(sweep(TAU, 0.0, false), TAU);
+        assert_eq!(sweep(0.0, 3.0 * TAU, true), -TAU);
+        assert_eq!(sweep(-PI / 2.0, 1.5 * PI, true), -TAU);
+        assert_eq!(sweep(1.0, 1.0, false), 0.0);
+        assert_eq!(sweep(1.0, 1.0, true), 0.0);
+        // Only rounding is forgiven: these are still short arcs.
+        assert_eq!(sweep(1.0, 1.001, false), 1.001 - 1.0);
+        assert!(sweep(0.0, TAU - 0.001, true) > -0.002);
         let corners = |[top_left, top_right, bottom_right, bottom_left]: [f32; 4]| Corners {
             top_left: px(top_left),
             top_right: px(top_right),

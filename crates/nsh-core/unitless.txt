@@ -391,6 +391,8 @@ svg::rasterize_scaled(scale)                                     # a scale facto
 svg_off::rasterize_scaled(_scale)                                # a scale factor (device pixels per point); the no-`svg` stub
 text::ResolvedTextStyle.line_height_multiple                     # a multiple of the font's line height
 time::Clock::unix_ms ->                                          # time (milliseconds since the epoch: `Date.now()`)
+time::performance_now ->                                         # time (milliseconds: `performance.now()`)
+time::set_performance_now(read)                                  # time (milliseconds: `performance.now()`)
 time::unix_ms ->                                                 # time
 transform::Decomposed.scale                                      # a scale factor
 transform::Matrix.0                                              # a transform operand (any of its kinds' units)

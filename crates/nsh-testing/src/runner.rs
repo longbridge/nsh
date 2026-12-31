@@ -27,7 +27,7 @@ use crate::run::{BailCounter, Built, Entry, TestResult, TestRun, run_file};
 
 /// The version of the [`TestRequest`], [`RunnerMessage`] and [`Reply`]
 /// formats: `nsh` and the runner it built speak the same.
-pub const PROTOCOL: u32 = 7;
+pub const PROTOCOL: u32 = 8;
 
 /// What `nsh` asks of a runner: the test files to run and how.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -134,8 +134,9 @@ impl RunnerMessage {
 pub enum Reply {
     /// The bytecode `nsh` compiled for the runner, and its source map.
     Js {
-        /// The bytecode's file.
-        bytecode: PathBuf,
+        /// The bytecode's file; `None`: the runner compiles the entry with
+        /// nshs (`nsh test --nshs`).
+        bytecode: Option<PathBuf>,
         /// The source map's file.
         source_map: Option<PathBuf>,
         /// The capabilities the app declares (JSON), which it runs under.
@@ -236,6 +237,8 @@ pub fn runner(ui_sets: Vec<Registry>, root: Option<fn() -> Root>) -> ExitCode {
     let coverage = request.coverage_root.is_some().then(|| {
         nsh_engine::CoverageSink::new(|snapshot| send(&RunnerMessage::Coverage { snapshot }))
     });
+    #[cfg(feature = "nshs")]
+    let (sets, coverage_root) = (ui_sets.clone(), request.coverage_root.clone());
     let compile = move |entry: &Path, kind: Entry| -> Result<Built, String> {
         let mut input = input.lock().unwrap_or_else(|e| e.into_inner());
         send(&RunnerMessage::Build {
@@ -256,8 +259,6 @@ pub fn runner(ui_sets: Vec<Registry>, root: Option<fn() -> Root>) -> ExitCode {
                 application,
                 asset_root,
             } => {
-                let bytes = std::fs::read(&bytecode)
-                    .map_err(|e| format!("read {}: {e}", bytecode.display()))?;
                 let map = match source_map {
                     Some(map) => Some(
                         std::fs::read_to_string(&map)
@@ -265,14 +266,6 @@ pub fn runner(ui_sets: Vec<Registry>, root: Option<fn() -> Root>) -> ExitCode {
                     ),
                     None => None,
                 };
-                // SAFETY: nsh compiled it for this runner just now, for the
-                // QuickJS build it links (the request's version, checked).
-                let bundle = unsafe { Bundle::bytecode(bytes) }
-                    .with_capabilities_json(capabilities.as_deref())?
-                    .with_links(links)
-                    .with_main_window(main_window.as_deref())
-                    .with_application(application.as_deref())
-                    .with_coverage_sink(coverage.clone());
                 // An app's entry may be its directory.
                 let asset_root = asset_root.unwrap_or_else(|| {
                     if entry.is_dir() {
@@ -281,6 +274,29 @@ pub fn runner(ui_sets: Vec<Registry>, root: Option<fn() -> Root>) -> ExitCode {
                         entry.parent().unwrap_or(Path::new(".")).to_owned()
                     }
                 });
+                let bundle = match bytecode {
+                    Some(bytecode) => {
+                        let bytes = std::fs::read(&bytecode)
+                            .map_err(|e| format!("read {}: {e}", bytecode.display()))?;
+                        // SAFETY: nsh compiled it for this runner just now,
+                        // for the QuickJS build it links (the request's
+                        // version, checked).
+                        unsafe { Bundle::bytecode(bytes) }
+                    }
+                    #[cfg(feature = "nshs")]
+                    None => {
+                        let coverage = coverage_root.as_deref();
+                        crate::nshs::bundle(entry, kind, &sets, &asset_root, coverage)?
+                    }
+                    #[cfg(not(feature = "nshs"))]
+                    None => return Err("this runner is built without nshs".into()),
+                };
+                let bundle = bundle
+                    .with_capabilities_json(capabilities.as_deref())?
+                    .with_links(links)
+                    .with_main_window(main_window.as_deref())
+                    .with_application(application.as_deref())
+                    .with_coverage_sink(coverage.clone());
                 Ok(Built::Js {
                     bundle: Box::new(bundle),
                     source_map: map,
@@ -391,7 +407,7 @@ mod tests {
         assert_eq!(RunnerMessage::parse("thread 'main' panicked"), None);
         assert_eq!(RunnerMessage::parse("{\"other\": 1}"), None);
         let reply = Reply::Js {
-            bytecode: "/app/.nsh/test/build/1.nshc".into(),
+            bytecode: Some("/app/.nsh/test/build/1.nshc".into()),
             source_map: None,
             capabilities: Some(r#"{"network":{"hosts":["api.test"]}}"#.into()),
             links: nsh_core::url_scheme::AppLinks::from_json(&serde_json::json!({

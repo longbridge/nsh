@@ -8,8 +8,8 @@ test("a line number function's texts stand beside the lines in view", async () =
     return Number(app.texts().find((t) => t.startsWith("Asked: "))!.slice(7));
   };
   // The numbers from the top, and the lines of the text they stand beside.
-  const numbers = () => app.texts().flatMap((t) => /^(\d+)\/\d+$/.exec(t)?.[1] ?? []);
-  const lines = () => app.texts().flatMap((t) => /^line (\d+)$/.exec(t)?.[1] ?? []);
+  const numbers = () => app.texts().flatMap((t) => /^(\d+)\/\d+$/.exec(t)?.slice(1, 2) ?? []);
+  const lines = () => app.texts().flatMap((t) => /^line (\d+)$/.exec(t)?.slice(1, 2) ?? []);
   const aligned = (line: string) => {
     expect(lines()).toContain(line);
     expect(numbers()).toEqual(lines());

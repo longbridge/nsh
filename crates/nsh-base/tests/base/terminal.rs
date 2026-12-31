@@ -1514,7 +1514,7 @@ fn Pages() -> impl IntoElement {
 
 #[test]
 fn a_terminals_pagination_is_a_row_of_words_two_cells_apart() {
-    // Previous  1  2  3  4  …  24  Next: the app's item boxes are left out,
+    // Previous  1  2  3  4  5  …  24  Next: the app's item boxes are left out,
     // the pages and the ellipsis two blank Cells apart.
     let at = text_starts::<Pages>();
     let x = |t: &str| *at.get(t).unwrap_or_else(|| panic!("no {t:?}: {at:?}"));
@@ -1522,7 +1522,8 @@ fn a_terminals_pagination_is_a_row_of_words_two_cells_apart() {
     assert_eq!(x("2") - x("1"), 3.0 * 8.0);
     assert_eq!(x("3") - x("2"), 3.0 * 8.0);
     assert_eq!(x("4") - x("3"), 3.0 * 8.0);
-    assert_eq!(x("…") - x("4"), 3.0 * 8.0);
+    assert_eq!(x("5") - x("4"), 3.0 * 8.0);
+    assert_eq!(x("…") - x("5"), 3.0 * 8.0);
     assert_eq!(x("24") - x("…"), 3.0 * 8.0);
     assert_eq!(x("Next") - x("24"), 4.0 * 8.0);
 }

@@ -1235,6 +1235,51 @@ fn a_node_joining_a_group_in_a_state_reads_it() {
 }
 
 #[test]
+fn a_leaf_is_restyled_by_a_group_it_joins_or_leaves_only_for_a_state_it_reads() {
+    use crate::tailwind::state::HOVERED;
+    let mut c = core();
+    // A disabled handle in a hovered card: its line reads the handle's
+    // hover, a label the card's.
+    view_with_classes(&mut c, 2, "group/card");
+    views_in(&mut c, &[(3, 2, "group h-8")]);
+    apply(
+        &mut c,
+        vec![Op::SetProp {
+            id: 3,
+            prop: Prop::Native(NativeProp::Disabled(true)),
+        }],
+    );
+    c.set_states(2, HOVERED);
+    c.commit().unwrap();
+    let work = |c: &mut Core<FakeEngine>| c.components.group_work.replace((0, 0)).1;
+    let line = "h-4 opacity-100 group-hover:opacity-50";
+    let label = "h-4 opacity-100 group-hover/card:opacity-30";
+
+    work(&mut c);
+    views_in(&mut c, &[(10, 3, line)]);
+    let batch = c.commit();
+    assert_eq!(opacity_of(&batch, 10), None);
+    assert_eq!(work(&mut c), 0);
+    // The card is hovered beyond the handle, which is in no state it reads.
+    views_in(&mut c, &[(11, 3, label)]);
+    let batch = c.commit();
+    assert_eq!(opacity_of(&batch, 11), Some(0.3));
+    assert_eq!(work(&mut c), 1);
+
+    let out = |child| Op::Insert {
+        parent: ROOT_ID,
+        child,
+        before: None,
+    };
+    apply(&mut c, vec![out(10), out(11)]);
+    let batch = c.commit();
+    assert_eq!(opacity_of(&batch, 10), None);
+    assert_eq!(opacity_of(&batch, 11), Some(1.0));
+    assert_eq!(work(&mut c), 1);
+    c.assert_group_readers_counted();
+}
+
+#[test]
 fn a_groups_change_restyles_only_the_readers_of_what_changed() {
     use crate::tailwind::state::{FOCUSED, HOVERED};
     // A long list in a `group`: its hover restyles the few views that read

@@ -408,13 +408,7 @@ impl Field {
             });
         }
         for row in &mut self.rows {
-            let spare = self.columns.saturating_sub(row.width);
-            row.indent = match config.align {
-                TextAlign::Center => spare / 2,
-                TextAlign::Right => spare,
-                TextAlign::Auto if config.rtl => spare,
-                _ => 0,
-            };
+            row.indent = indent(config, self.columns, || row.width);
         }
     }
 
@@ -612,7 +606,14 @@ impl Field {
             config
                 .placeholder
                 .lines()
-                .map(|line| Line::styled(crate::control::cell_string(line), style))
+                .map(|line| {
+                    let mut line = crate::control::cell_string(line);
+                    let indent = indent(config, self.columns, || crate::text_width(&line));
+                    if indent > 0 {
+                        line.to_mut().insert_str(0, &" ".repeat(indent));
+                    }
+                    Line::styled(line, style)
+                })
                 .collect()
         } else {
             self.rows
@@ -653,6 +654,42 @@ impl Field {
         Paragraph::new(lines)
             .scroll(scroll)
             .render(self.visible, buffer);
+    }
+}
+
+/// The blank columns that align a line `width` wide in a field `columns`
+/// wide, measured only where the alignment takes them.
+fn indent(config: &InputConfig, columns: usize, width: impl FnOnce() -> usize) -> usize {
+    let spare = || columns.saturating_sub(width());
+    match config.align {
+        TextAlign::Center => spare() / 2,
+        TextAlign::Right => spare(),
+        TextAlign::Auto if config.rtl => spare(),
+        _ => 0,
+    }
+}
+
+pub(crate) fn mutates_field(action: EditAction) -> bool {
+    match action {
+        EditAction::Move(_, _)
+        | EditAction::ReadlineWord(_)
+        | EditAction::Boundary(_)
+        | EditAction::Document(_)
+        | EditAction::Vertical(_)
+        | EditAction::SelectAll
+        | EditAction::Copy
+        | EditAction::Leave => false,
+        EditAction::Delete(_, _)
+        | EditAction::KillLine(_)
+        | EditAction::KillWord(_)
+        | EditAction::KillWhitespaceWord
+        | EditAction::Yank
+        | EditAction::Transpose
+        | EditAction::Cut
+        | EditAction::Paste
+        | EditAction::Undo
+        | EditAction::Redo
+        | EditAction::Enter(_) => true,
     }
 }
 

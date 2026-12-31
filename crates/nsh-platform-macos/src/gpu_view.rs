@@ -297,6 +297,19 @@ fn sync(surface: &Surface, sight: bool) {
     }
 }
 
+/// Whether a GPU view in sight waits for a frame while nothing on the
+/// display link says so: its pass is queued, or the render thread draws it
+/// ([`Drive::Soon`], then [`Drive::Idle`]). On the link the views are one
+/// of its frame callbacks, which [`Surface::animating`] counts already.
+#[cfg(any(feature = "dev", test))]
+pub(crate) fn picture_due(surface: &Surface) -> bool {
+    let Ok(gpu) = surface.gpu.try_borrow() else {
+        // A nested run loop still holds the views: a pass is under way.
+        return true;
+    };
+    gpu.drive != Drive::Link && gpu.views.as_ref().is_some_and(GpuViews::wants_frame)
+}
+
 /// The render thread or an external waker found the views idle.
 fn ready(key: u64, ticking: Arc<AtomicBool>) {
     DispatchQueue::main().exec_async(move || {
@@ -422,6 +435,13 @@ fn soon(key: u64, ticking: Arc<AtomicBool>) {
 fn pass(surface: &Rc<Surface>, ticking: &Arc<AtomicBool>) {
     frame(surface);
     finish_or_continue(surface, ticking, Drive::Soon);
+}
+
+/// [`pass`], for unit tests that run no main queue.
+#[cfg(test)]
+pub(crate) fn pass_for_tests(surface: &Rc<Surface>) {
+    let ticking = surface.gpu.borrow().ticking.clone();
+    pass(surface, &ticking);
 }
 
 /// Renders on every display frame until the views need it no more.

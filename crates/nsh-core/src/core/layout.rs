@@ -532,7 +532,7 @@ impl<M: TextEngine> Core<M> {
                 } else if !c.header_visible {
                     0.0
                 } else if let Some(measured) = measured {
-                    measured
+                    measured / self.ui_scale
                 } else {
                     let bar = if large_title {
                         self.header_heights().1

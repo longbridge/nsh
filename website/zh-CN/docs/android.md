@@ -67,6 +67,8 @@ release APK 中的 `libnsh.so` 不带符号表和调试信息。要还原原生�
 | 带 Rust crate 的 TSX | `.nsh/rust/android-release/symbols/<abi>/libnsh.so` |
 | Rust | `.nsh/rust/android-rust-release/symbols/<abi>/libnsh.so` |
 
+带 Rust crate 的应用中，机器码相同的函数只保留一份，因此某一帧可能显示为另一个代码相同的函数的名字。
+
 ## 上传到 Google Play
 
 `nsh publish android` 把 Android App Bundle（`.aab`）上传到 Google Play 的某个轨道，未用 `--track` 指定时为内部测试（[CLI](./cli.md#nsh-publish-android)）：
@@ -438,6 +440,22 @@ let application = unsafe { jni::objects::JObject::from_raw(context.context().cas
 `ndk-context` 每个进程只保存一个 context，再次设置会 panic，所以在 NSH 应用中不要自己调用
 `ndk_context::initialize_android_context`。要从前台的 activity 显示系统界面，通过下面的 `activity` 启动并取回结果，或通过上面的
 `permissions` 申请权限。
+
+有些 crate 要你把 context 交给它。`rustls-platform-verifier` 按系统信任的根证书校验 TLS 证书，`reqwest` 从 0.13 起默认使用它；没有拿到
+context 之前，它在第一次连接时就会 panic。在你的 Rust 代码发起任何连接之前交给它：
+
+```rust
+let android = ndk_context::android_context();
+// SAFETY: VM 与进程同寿。
+let vm = unsafe { jni::JavaVM::from_raw(android.vm().cast()) }; // jni 0.22，与该 crate 一致
+vm.attach_current_thread(|env| {
+    // SAFETY: NSH 在进程的整个生命周期内保留的全局引用。
+    let application = unsafe { jni::objects::JObject::from_raw(env, android.context().cast()) };
+    rustls_platform_verifier::android::init_with_env(env, application)
+})?;
+```
+
+每个 NSH 应用都带有 `rustls-platform-verifier` 0.7 的 Java 部分，所以它的 README 里 Gradle 和 ProGuard 的步骤可以跳过。
 
 ## 在 Rust 中启动 activity
 

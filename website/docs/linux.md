@@ -279,7 +279,10 @@ Not supported:
   experiments using GTK 4.22's copy and paste nodes are not part of the renderer.
 - **Window `backdrop`**: no system material is drawn; the window keeps its own background.
 - **Input accessory views** and the **status bar** (no desktop equivalent).
-- **Accessibility**: `accessible` grouping, custom `accessibilityActions`; live regions are announced instead.
+- **Accessibility**: `accessible` grouping; live regions are announced instead. Custom `accessibilityActions` are
+  exposed as `GAction` names without `label` (names using only ASCII letters, digits, `-`, and `.` without a leading
+  `x-` are used verbatim; other names are hex-encoded as `x-<hex>`, such as `move_up` → `x-6d6f76655f7570`, so prefer
+  ASCII letters, digits, `-`, and `.` for readable action names on Linux).
 
 ## See also
 

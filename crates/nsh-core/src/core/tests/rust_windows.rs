@@ -318,6 +318,117 @@ fn opened_title(c: &mut Core<FakeEngine>) -> Option<String> {
     title
 }
 
+#[test]
+fn closing_an_old_ref_does_not_close_the_next_window_with_its_id() {
+    use crate::element::desktop::open_window;
+    for (mount, commit_close) in [(true, true), (true, false), (false, false)] {
+        let mut c = core();
+        c.set_environment(crate::element::Environment {
+            os: crate::platform::Os::MacOs,
+            ..Default::default()
+        });
+        c.mount_root(&Root::of::<Empty>());
+        c.commit().unwrap();
+        let closes = Rc::new(std::cell::Cell::new(0));
+        let open = |title| {
+            let closes = closes.clone();
+            open_window(window().id("doc").title(title).on_open_change(move |_| {
+                closes.set(closes.get() + 1);
+            }))
+            .unwrap()
+        };
+        let first = {
+            let _entered = c.components.runtime.enter();
+            open("First")
+        };
+        if mount {
+            assert_eq!(opened_title(&mut c).as_deref(), Some("First"));
+        }
+        {
+            let _entered = c.components.runtime.enter();
+            first.close();
+            if !mount {
+                assert!(first.dialog_root().unwrap().target().is_none());
+            }
+        }
+        if commit_close {
+            opened_title(&mut c);
+        }
+        let second = {
+            let _entered = c.components.runtime.enter();
+            open("Second")
+        };
+        assert_eq!(opened_title(&mut c).as_deref(), Some("Second"));
+        {
+            let _entered = c.components.runtime.enter();
+            first.close();
+        }
+        assert_eq!(closes.get(), 1);
+        opened_title(&mut c);
+        {
+            let _entered = c.components.runtime.enter();
+            second.focus();
+        }
+        assert!(matches!(
+            &window_commands(&c.commit().unwrap())[..],
+            [(_, DesktopCommand::Request(WindowRequest::Focus))]
+        ));
+    }
+}
+
+#[test]
+fn replacing_the_last_window_in_one_batch_opens_the_next_without_quitting() {
+    use crate::element::desktop::open_window;
+    for id in ["doc", "other"] {
+        let mut c = core();
+        c.set_environment(crate::element::Environment {
+            os: crate::platform::Os::Linux,
+            ..Default::default()
+        });
+        let mut access = crate::access::Access::all();
+        access.declared.windows = Some(crate::access::WindowsGrant {
+            max: Some(1),
+            ..Default::default()
+        });
+        c.set_access(std::sync::Arc::new(access));
+        c.apply(Op::Command {
+            id: crate::ROOT_ID,
+            command: Command::Desktop(Box::new(DesktopCommand::SetQuitMode(
+                crate::desktop::QuitMode::LastWindowClosed,
+            ))),
+        })
+        .unwrap();
+        c.mount_root(&Root::of::<Empty>());
+        c.commit().unwrap();
+        let first = {
+            let _entered = c.components.runtime.enter();
+            open_window(window().id("doc").title("First").content(view)).unwrap()
+        };
+        assert_eq!(opened_title(&mut c).as_deref(), Some("First"));
+        {
+            let _entered = c.components.runtime.enter();
+            crate::element::batch(|| {
+                first.close();
+                open_window(window().id(id).title("Second").content(view)).unwrap();
+            });
+        }
+        let mut opened = Vec::new();
+        let mut quit = false;
+        while let Some(batch) = c.commit() {
+            quit |= app_commands(&batch).contains(&DesktopCommand::Quit);
+            for (_, command) in window_commands(&batch) {
+                if let DesktopCommand::OpenWindow(open) = command {
+                    opened.push((open.options.id, open.options.attributes.title));
+                }
+            }
+        }
+        assert_eq!(
+            (opened, quit),
+            (vec![(id.into(), Some("Second".into()))], false)
+        );
+    }
+}
+
 // #2759: what the ref `open_window` returns is asked for in the same
 // turn follows the opening, in order; attributes join its options.
 #[test]
@@ -1687,6 +1798,138 @@ fn a_window_replacing_the_first_one_inherits_the_launch_defaults_again() {
     close(&mut c, 30);
     open(&mut c, 40, "main");
     assert_eq!(opened(&mut c), [("main".to_owned(), false)]);
+}
+
+/// The implicit first window opens whatever the app declares, without the
+/// attributes that need a grant it does not have.
+#[test]
+fn the_implicit_window_opens_without_ungranted_attributes() {
+    use crate::{
+        access::{Access, Capabilities},
+        desktop::{MainWindowOptions, WindowLevel, WindowPointerEvents as Pointer},
+    };
+
+    let caps = |json: &str| Capabilities::from_json(&serde_json::from_str(json).unwrap()).unwrap();
+    let narrow = r#"{ "windows": { "levels": ["normal"] } }"#;
+    let overlay = r#"{ "windows": { "overlay": true } }"#;
+    let (floating, normal) = (WindowLevel::Floating, WindowLevel::Normal);
+    // From nsh.json's `window` or from the app's own first render.
+    for launch in [true, false] {
+        for builtin in [false, true] {
+            for (declared, granted, asked, expected, denied) in [
+                // Click-through needs `overlay`; the level the main window
+                // always had does not need `windows`.
+                (
+                    "{}",
+                    None,
+                    (floating, Pointer::None),
+                    (floating, Pointer::Auto),
+                    1,
+                ),
+                (
+                    "{}",
+                    None,
+                    (floating, Pointer::BoxNone),
+                    (floating, Pointer::Auto),
+                    1,
+                ),
+                (
+                    overlay,
+                    None,
+                    (floating, Pointer::None),
+                    (floating, Pointer::None),
+                    0,
+                ),
+                // The host's grant narrows the app's.
+                (
+                    overlay,
+                    Some("{}"),
+                    (floating, Pointer::None),
+                    (floating, Pointer::Auto),
+                    1,
+                ),
+                // A list of levels holds for it too.
+                (
+                    narrow,
+                    None,
+                    (floating, Pointer::Auto),
+                    (normal, Pointer::Auto),
+                    1,
+                ),
+                (
+                    overlay,
+                    Some(narrow),
+                    (floating, Pointer::Auto),
+                    (normal, Pointer::Auto),
+                    1,
+                ),
+            ] {
+                let mut c = core();
+                c.set_access(Arc::new(Access {
+                    declared: caps(declared),
+                    granted: granted.map(caps),
+                }));
+                c.set_environment(crate::element::Environment {
+                    os: crate::platform::Os::MacOs,
+                    ..Default::default()
+                });
+                let attributes = WindowAttributes {
+                    title: Some("Notes".into()),
+                    level: Some(asked.0),
+                    pointer_events: Some(asked.1),
+                    ..Default::default()
+                };
+                let mut open = OpenWindow {
+                    implicit: !builtin,
+                    ..OpenWindow::default()
+                };
+                open.options.builtin = builtin;
+                open.options.id = "main".into();
+                if launch {
+                    c.set_main_window(&MainWindowOptions {
+                        attributes,
+                        ..Default::default()
+                    });
+                } else {
+                    open.options.attributes = attributes;
+                }
+                c.apply(Op::Create {
+                    id: 2,
+                    tag: Tag::Modal,
+                })
+                .unwrap();
+                c.apply(Op::Insert {
+                    parent: crate::ROOT_ID,
+                    child: 2,
+                    before: None,
+                })
+                .unwrap();
+                c.apply(Op::Command {
+                    id: 2,
+                    command: Command::Desktop(Box::new(DesktopCommand::OpenWindow(Box::new(open)))),
+                })
+                .unwrap();
+                let commands = window_commands(&c.commit().unwrap());
+                let opened = commands
+                    .iter()
+                    .find_map(|(_, command)| match command {
+                        DesktopCommand::OpenWindow(window) => Some(&window.options.attributes),
+                        _ => None,
+                    })
+                    .expect("the window opens");
+                let case = format!("{declared} {granted:?} {asked:?} {launch} {builtin}");
+                assert_eq!(opened.title.as_deref(), Some("Notes"), "{case}");
+                assert_eq!(
+                    (opened.level, opened.pointer_events),
+                    (Some(expected.0), Some(expected.1)),
+                    "{case}"
+                );
+                // The host's own record of the launch attributes says its part.
+                let said = c.denied.iter().filter(|m| m.contains("opens without"));
+                assert_eq!(said.count(), denied, "{case}: {:?}", c.denied);
+            }
+        }
+    }
 }
 
 #[test]
@@ -3212,4 +3455,307 @@ fn rust_windows_render_nothing_off_desktops() {
     c.mount_root(&Root::of::<Windows>());
     let batch = c.commit().unwrap();
     assert!(window_commands(&batch).is_empty());
+}
+
+thread_local! {
+    static SCHEME: RefCell<Option<Signal<Option<crate::platform::ColorScheme>>>> =
+        const { RefCell::new(None) };
+}
+
+fn shade() -> &'static str {
+    if dark() { "dark" } else { "light" }
+}
+
+#[component]
+fn SchemedWindow() -> impl IntoElement {
+    let scheme = signal(None::<crate::platform::ColorScheme>);
+    SCHEME.with(|s| *s.borrow_mut() = Some(scheme));
+    view()
+        .child(text(move || format!("main {}", shade())))
+        .child(
+            window()
+                .id("viewer")
+                .attributes(move || WindowAttributes {
+                    color_scheme: Some(scheme.get()),
+                    ..Default::default()
+                })
+                .content(|| text(move || format!("viewer {}", shade()))),
+        )
+}
+
+/// A Rust window's own color scheme reaches `dark()` in its content: the
+/// first, after the content read the app's, then clearing it. The app root
+/// keeps the app's.
+#[test]
+fn a_rust_windows_scheme_reaches_dark_in_it() {
+    use crate::platform::ColorScheme;
+    let mut c = core();
+    c.set_environment(crate::element::Environment {
+        os: crate::platform::Os::MacOs,
+        ..Default::default()
+    });
+    c.mount_root(&Root::of::<SchemedWindow>());
+    let texts = texts_of(&c.commit().unwrap());
+    assert!(texts.iter().any(|t| t == "viewer light"), "{texts:?}");
+    assert!(texts.iter().any(|t| t == "main light"), "{texts:?}");
+    let set = |c: &mut Core<FakeEngine>, scheme: Option<ColorScheme>| {
+        let _entered = c.components.runtime.enter();
+        SCHEME.with(|s| s.borrow().unwrap().set(scheme));
+    };
+    set(&mut c, Some(ColorScheme::Dark));
+    let texts = texts_of(&c.commit().unwrap());
+    assert!(texts.iter().any(|t| t == "viewer dark"), "{texts:?}");
+    assert!(!texts.iter().any(|t| t == "main dark"), "{texts:?}");
+    set(&mut c, None);
+    let texts = texts_of(&c.commit().unwrap());
+    assert!(texts.iter().any(|t| t == "viewer light"), "{texts:?}");
+}
+
+thread_local! {
+    static READS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Keeps what `dark()` reads now, as `<how> <dark | light>`.
+fn read(how: &str) {
+    let line = format!("{how} {}", shade());
+    READS.with(|r| r.borrow_mut().push(line));
+}
+
+/// A dark window of the app's own in a light app, whose shortcut and
+/// context menu read its scheme and toggle it, and whose view pops up a
+/// menu when pressed; the app's own shortcut and menu, made in the app
+/// root.
+#[component]
+fn SchemedKeys() -> impl IntoElement {
+    use crate::{
+        element::{
+            KeyOptions, KeyScope,
+            desktop::{MenuItem, popup_menu, set_application_menu},
+        },
+        platform::ColorScheme,
+    };
+    let scheme = signal(Some(ColorScheme::Dark));
+    let toggle = move |how: &str| {
+        read(how);
+        scheme.set(Some(if dark() {
+            ColorScheme::Light
+        } else {
+            ColorScheme::Dark
+        }));
+    };
+    on_key_with(
+        "mod+k",
+        KeyOptions {
+            scope: KeyScope::App,
+            ..Default::default()
+        },
+        |_| read("app key"),
+    );
+    set_application_menu(vec![MenuItem::submenu(
+        "View",
+        [MenuItem::new("Read").on_select(|| read("app menu"))],
+    )]);
+    view()
+        .child(text(move || format!("main {}", shade())))
+        .child(
+            window()
+                .id("viewer")
+                .attributes(move || WindowAttributes {
+                    color_scheme: Some(scheme.get()),
+                    ..Default::default()
+                })
+                .content(move || {
+                    on_key("mod+j", move |_| toggle("key"));
+                    view()
+                        .context_menu(vec![
+                            MenuItem::new("Toggle").on_select(move || toggle("menu")),
+                        ])
+                        .child(text(move || format!("viewer {}", shade())))
+                        .child(text("Pop up").on_press(|_: &PressEvent| {
+                            // Its answer, that it closed, is not awaited.
+                            drop(popup_menu(vec![
+                                MenuItem::new("Read").on_select(|| read("popup")),
+                            ]));
+                        }))
+                }),
+        )
+}
+
+/// The handlers of a Rust window's shortcut, of its context menu's items
+/// and of a menu a listener of its view pops up read the window's color
+/// scheme (a dark window of a light app), so they can toggle it by what
+/// they read. The app's own shortcut and menu, made in the app root, read
+/// the focused window's: the main window's while none of the app's is.
+#[test]
+fn a_rust_windows_shortcuts_and_menus_read_its_scheme() {
+    use crate::{
+        desktop::{MenuItem as Item, WindowMode, WindowPlacement, WindowState},
+        geometry::{Bounds, point},
+        keymap::{KeyMatch, Keystroke},
+    };
+    let mut c = core();
+    c.set_environment(crate::element::Environment {
+        os: crate::platform::Os::MacOs,
+        ..Default::default()
+    });
+    c.set_viewport(size(px(800.0), px(600.0)));
+    c.mount_root(&Root::of::<SchemedKeys>());
+    let mut batches = Vec::new();
+    for _ in 0..3 {
+        batches.extend(c.commit());
+    }
+    let items = || batches.iter().flat_map(|b| &b.items);
+    let viewer = batches
+        .iter()
+        .flat_map(window_commands)
+        .find_map(|(id, c)| matches!(c, DesktopCommand::OpenWindow(_)).then_some(id))
+        .expect("the viewer opens");
+    let table = items()
+        .filter_map(|i| match i {
+            MountItem::Keymap(k) => Some(k.clone()),
+            _ => None,
+        })
+        .next_back()
+        .expect("a table");
+    let fired = |key: &str| {
+        let key = Keystroke::parse_with(key, true).unwrap();
+        match table.find_in(viewer, key, false, false) {
+            KeyMatch::Fire(id) => id,
+            other => panic!("{other:?}"),
+        }
+    };
+    let (key, app_key) = (fired("mod+j"), fired("mod+k"));
+    let action = |items: &[Item], label: &str| {
+        items.iter().find_map(|i| match i {
+            Item::Action(a) if a.label == label => Some(a.id),
+            _ => None,
+        })
+    };
+    let toggle = items()
+        .find_map(|i| match i {
+            MountItem::ViewProps { props, .. } => action(props.context_menu.as_deref()?, "Toggle"),
+            _ => None,
+        })
+        .expect("the context menu");
+    let app_menu = items()
+        .find_map(|i| match i {
+            MountItem::Command {
+                command: Command::Desktop(command),
+                ..
+            } => match &**command {
+                DesktopCommand::SetMenu(Some(menu)) => match &menu[0] {
+                    Item::Submenu { items, .. } => action(items, "Read"),
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => None,
+        })
+        .expect("the application menu");
+    let pop_up = items()
+        .find_map(|i| match i {
+            MountItem::Text { id, text, .. } if text.text == "Pop up" => Some(*id),
+            _ => None,
+        })
+        .expect("the view that pops up a menu");
+    let run = |c: &mut Core<FakeEngine>, kind: EventKind, id: u32| {
+        let payload = match kind {
+            EventKind::KeyCommand => {
+                EventPayload::Value(crate::PayloadValue::Number(f64::from(id)))
+            }
+            _ => EventPayload::Map(vec![("id", crate::PayloadValue::Number(f64::from(id)))]),
+        };
+        assert!(c.component_event(ROOT_ID, kind, &payload));
+        let texts = c.commit().map(|b| texts_of(&b)).unwrap_or_default();
+        (READS.with(|r| r.take()), texts)
+    };
+    // The window's shortcut and context menu: its dark, then its light.
+    let (read, texts) = run(&mut c, EventKind::KeyCommand, key);
+    assert_eq!(read, ["key dark"]);
+    assert!(texts.iter().any(|t| t == "viewer light"), "{texts:?}");
+    let (read, texts) = run(&mut c, EventKind::Menu, toggle);
+    assert_eq!(read, ["menu light"]);
+    assert!(texts.iter().any(|t| t == "viewer dark"), "{texts:?}");
+    // The app's, with no window of the app's focused: the main window's.
+    assert_eq!(
+        run(&mut c, EventKind::KeyCommand, app_key).0,
+        ["app key light"]
+    );
+    assert_eq!(run(&mut c, EventKind::Menu, app_menu).0, ["app menu light"]);
+    // The viewer focused: its own.
+    let bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(300.0), px(200.0)));
+    let mut state = WindowState::new(bounds, WindowPlacement::new(WindowMode::Normal, bounds));
+    state.focused = true;
+    let window_event =
+        |state: WindowState| EventPayload::Window(Box::new(WindowEvent::State(Box::new(state))));
+    c.component_event(viewer, EventKind::Window, &window_event(state));
+    assert_eq!(
+        run(&mut c, EventKind::KeyCommand, app_key).0,
+        ["app key dark"]
+    );
+    assert_eq!(run(&mut c, EventKind::Menu, app_menu).0, ["app menu dark"]);
+    // It loses the focus: the main window's again.
+    state.focused = false;
+    c.component_event(viewer, EventKind::Window, &window_event(state));
+    assert_eq!(
+        run(&mut c, EventKind::KeyCommand, app_key).0,
+        ["app key light"]
+    );
+    // A menu a listener of the viewer's view pops up: the viewer's, as the
+    // listener read it.
+    assert!(c.component_event(pop_up, EventKind::Press, &EventPayload::None));
+    let popup = c
+        .commit()
+        .iter()
+        .flat_map(|b| &b.items)
+        .find_map(|i| match i {
+            MountItem::Command {
+                command: Command::Desktop(command),
+                ..
+            } => match &**command {
+                DesktopCommand::PopupMenu { items, .. } => action(items, "Read"),
+                _ => None,
+            },
+            _ => None,
+        })
+        .expect("the menu pops up");
+    assert_eq!(run(&mut c, EventKind::Menu, popup).0, ["popup dark"]);
+}
+
+/// Two characters as wide as [`crate::element::class_text_measurer`] says
+/// they are drawn where it is called.
+fn measured() -> String {
+    let measure = crate::element::class_text_measurer("10px sans-serif", "dark:tabular-nums");
+    measure("12").0.to_string()
+}
+
+#[component]
+fn MeasuringWindow() -> impl IntoElement {
+    view()
+        .child(text(move || format!("main {} {}", shade(), measured())))
+        .child(
+            window()
+                .id("viewer")
+                .attributes(WindowAttributes {
+                    color_scheme: Some(Some(crate::platform::ColorScheme::Dark)),
+                    ..Default::default()
+                })
+                .content(|| text(move || format!("viewer {} {}", shade(), measured()))),
+        )
+}
+
+/// Text measured for a view's classes (a `DataTable` column fitted to its
+/// cells) resolves them in the color scheme of its window, as the view does.
+#[test]
+fn text_measured_for_classes_takes_its_windows_scheme() {
+    let mut c = Core::any(SizedEngine, size_pt(800.0, 600.0));
+    c.set_tokens(crate::element::tokens::sample());
+    c.set_environment(crate::element::Environment {
+        os: crate::platform::Os::MacOs,
+        ..Default::default()
+    });
+    c.mount_root(&Root::of::<MeasuringWindow>());
+    let texts = texts_of(&c.commit().unwrap());
+    assert!(texts.iter().any(|t| t == "viewer dark 20"), "{texts:?}");
+    assert!(texts.iter().any(|t| t == "main light 10"), "{texts:?}");
 }

@@ -120,6 +120,8 @@ Things that were found the hard way. Read the section of the area you change bef
   its maximum for all of its base, so a container could be measured at one size and laid out at another: a wrapping row was as tall as
   its items had been measured, and they were laid out past it. `compute_flex_layout` works out the max-content size where an item
   grows or has a maximum. Changing it, check the layout counts and `a_container_sized_by_its_items_holds_them_to_their_maximum`.
+  A size worked out so is not one percentages are of, so a container whose own style gives its size (a dialog, a page)
+  must not take that step for an item's maximum: `a_percentage_maximum_in_a_layout_root_is_of_its_height`.
 - **An image's height gives a box its width back.** A column sized by its content asks a stretched item for its height in all of the
   space offered; for an image that height is as large as the space, and so was the box. `View::fit_image` asks an item with an image in
   it at the width its content gives it, and `compute_flex_layout` lays such a column out again at its final width. That width is worked
@@ -301,6 +303,11 @@ Things that were found the hard way. Read the section of the area you change bef
   Preserve those faces at the standard weights; only intermediate weights and explicitly named variable
   families need the OpenType coordinate. Use the face's selection through a generic family, not its private
   family name, to distinguish the two.
+- **Set a font's axes with a descriptor that has only those axes** (macOS and iOS): the system font takes its
+  optical size (`opsz`) from the font size, and a copy of its own descriptor with another `opsz`
+  (`CTFontDescriptorCreateCopyWithVariation`) comes back at the first one, without an error. A descriptor with
+  nothing but `kCTFontVariationAttribute`, passed to `CTFontCreateCopyWithAttributes`, sets it, and keeps the
+  weight, features, cascade list and CJK metrics (`with_axes` in `core_text.rs`).
 - **A CoreText truncation token can be taller than the source text**: a last line consisting of CJK fallback
   glyphs can have less ascent or descent than its Latin ellipsis, even in one style. A measurement that skips
   truncating must bound both the rest of the source line and the marked token. A font containing U+2026 can
@@ -385,6 +392,16 @@ Things that were found the hard way. Read the section of the area you change bef
   range the text never had (`NSMutableRLEArray` out of bounds). Inserting other text from the delegate during that
   paste crashes the same way. An input with `maxLength` therefore pastes by itself (`input::paste_text`): it clips the
   text, asks the delegate and calls `insertText:`, whose undo is right.
+- **A subclass of `UITextField` does not hear typing in `insertText:` or `setMarkedText:selectedRange:`** (iOS 27.3):
+  a character comes by the private `insertFilteredText:`, an input method's text by
+  `setAttributedMarkedText:selectedRange:`, and neither calls those. `UIControlEventEditingChanged` follows every edit
+  of the user's. The hidden field of a view that listens with `onTextInput` (`input.rs`, `CustomImeField`) reads its
+  text there. It has no undo manager, as undoing text that has left crashes the app like above. The on-screen Return
+  asks the field's delegate. UIKit takes a hardware Backspace and Return the same ways, when the press goes on to it.
+- **Many iOS keyboards change letters they have typed, and mark nothing** (iOS 27.3): Korean, Vietnamese and Tamil Anjal
+  with the next key, a transliteration keyboard (Hindi, Bangla) the whole Latin word when it ends. They can do so only
+  while the word is in the field. So the hidden field above keeps the word until it ends, a key that types nothing goes
+  down or the app hears a touch, and reports what the keyboard takes away as Backspace.
 - **An input method's marked range and caret are drawn in the input's tint whatever its colors**: an editor's sink
   (transparent text, `caret={false}`, whose `caretRectForPosition:` is empty) showed UIKit's blue marked range and
   caret at the editor's caret while composing pinyin. An input that draws no caret and no text is tinted clear
@@ -430,11 +447,12 @@ Things that were found the hard way. Read the section of the area you change bef
   `lineHeight`. A text area as tall as its text (`onContentSizeChange`) held a line a point taller than its box, so an
   empty composer's placeholder scrolled and bounced under a quick swipe (8 points on the iOS 18.6 simulator), and a
   `lineHeight` left the lines packed at the top of the box. `Area` gives its text a paragraph style of the core's lines
-  (`AreaLines`: each as tall as the core's first, less the font's leading that TextKit adds below it) and insets its
-  text container by the core's space around the glyphs. A negative inset lifts the glyphs but counts for nothing in the
-  content size, and spacing between lines also goes under an empty text view's line, so where the core steps later
-  lines further apart than its first (a font with a leading, such as Hiragino Sans, without a `lineHeight`) TextKit's
-  lines stay closer instead.
+  (`AreaLines`: each as tall as the core's first, less the font's leading that TextKit adds below it) and insets it by
+  the core's space around the glyphs. TextKit sets the glyphs on the bottom of a line taller than the font, so the space
+  above them is negative, and that is the scroll view's `contentInset`: UIKit counts a negative `textContainerInset` as
+  none (iOS 27.3), and a baseline offset takes from TextKit 2's lines (28 points became 26). Spacing between lines also
+  goes under an empty text view's line, so where the core steps later lines further apart than its first (a font with a
+  leading, such as Hiragino Sans, without a `lineHeight`) TextKit's lines stay closer instead.
 - **A TextKit 2 `UITextView` scrolls back to its first line whenever its text container takes a new width**, focused
   or not (verified on the iOS 26.5 simulator, and by `tests/text_area` on 18.6; a height change keeps the offset, and
   so does TextKit 1, which touching `layoutManager` would switch a text view to for good): a text area that narrows as
@@ -470,7 +488,11 @@ Things that were found the hard way. Read the section of the area you change bef
   launch). When a method is missing after using a new API, enable the header feature named in its `#[cfg(feature = ...)]`; check
   `otool -L` on a release `nsh-ios-app` afterwards (only UIKit, Foundation, CoreFoundation, CoreGraphics, CoreText, QuartzCore, ImageIO).
 - **`TextView` uses `UIViewContentMode::Redraw`**: list cells can get their text before their frame; without redrawing on
-  resize the text stays drawn at zero size.
+  resize the text stays drawn at zero size. It also stretches the picture over the box, and a layout animation draws a
+  text once, at the size it ends with: its letters were out of shape on the way. So a text that an animation resizes
+  keeps its picture in its own size, at the side its lines are flush with (`TextView::pin`). Only then: doing that for
+  every text on every update costs several times the rest of `set_layout`. Setting a content mode turns
+  `needsDisplayOnBoundsChange` off, so it is set again after it. `tests/text_resize` checks it.
 - **UINavigationController breaks transitions started during another one**: stack changes that arrive while
   `transitionCoordinator()` is set wait for the transition's end (`didShow`, or the coordinator's completion: a modal
   presented or dismissed over the stack sets the coordinator too and never reaches `didShow`) and are applied on the next
@@ -764,7 +786,9 @@ Things that were found the hard way. Read the section of the area you change bef
   clips at the last line shown, reported and hit (`TextLayouts.shownLines`), not at its box, which may be taller;
   build layouts from `PrecomputedText` with the same break strategy / hyphenation / text direction as its params, or it
   measures again. A layout of precomputed text does not draw `UnderlineSpan` / `StrikethroughSpan` (even ones set after
-  `create`): runs carry a `TextLayouts.Decoration` marker and `TextBox` draws the lines. Text
+  `create`): runs carry a `TextLayouts.Decoration` marker and `TextBox` draws the lines.
+  `PrecomputedText.getWidth` sums advances and knows neither tab stops nor margins: a text with tabs takes its natural width from
+  `Layout.getDesiredWidth`, which counts both, or its last word wraps (`TextLayouts.Prepared.desired`). Text
   that ends in an ellipsis after a hard break is neither measured nor laid out at its natural width: that is the line's own, with
   no room for the ellipsis, and characters go. `Layout.Alignment` is relative to each
   paragraph's direction: absolute left / right alignment sets an `AlignmentSpan` per paragraph from its resolved direction.
@@ -947,6 +971,12 @@ Things that were found the hard way. Read the section of the area you change bef
   frame though its cards only move, so a box of a card's size is drawn into a picture of its own once
   (`Backdrop.drawKept`), and that picture into each recording, until an invalidation in the box reaches the box
   around it (`Box.onDescendantInvalidated`); a box out of the blur's reach is neither drawn nor looked into (#8020).
+  A card that blurs its own content moves with what is behind it, so its recording stays as it is while only the page
+  scrolls (`Backdrop.carrier`, #9269): everything behind the view has to be in the scroll view's content, over one
+  opaque color (or in an opaque box that covers the view), which is looked at again on every frame, and a change in that
+  content that may show in the view, on screen or not, records anew. Such a recording holds all of the view, also what is
+  off screen, so what a picture cannot draw is looked for there too (`Backdrop.whole`). Over a gradient or an image that
+  does not scroll, what is behind the card does change, and it records on every frame as before.
   A view of no size reports no invalidation, so a view hidden in an empty box, or the box moving, is told by hand
   (`Box.changedEmpty`), and only boxes that show where they are laid out are left out (`Backdrop.placesAsLaidOut`:
   a skew and a shared element's scale are not in `getMatrix()`).
@@ -980,12 +1010,17 @@ Things that were found the hard way. Read the section of the area you change bef
   frame's real draw, advancing `OverScroller` multiple times per VSync (and multiplying fling speed or causing
   large single-frame jumps on OEM scrollers that step per `computeScrollOffset()` call). `ScrollBox`'s `VScroll`,
   `HScroll` and `ZScroll` return early from `computeScroll()` while `Backdrop.recording` is true
-  (`ScrollBox.deferBackdropScroll`). Only a hardware recording consumes the scroller's invalidation.
-  `ScrollBox.flushDeferredScroll` restores it there so the frame's own draw advances the fling or snap.
-  A software picture leaves `PFLAG_INVALIDATED` alone. Invalidating again would schedule another traversal
-  even for a label change in a resting scroll view, since a descendant invalidation also makes it dirty
-  (#8876, checked in the same stretch test). `ZScroll` flushes in `dispatchDraw` because a `FrameLayout`
-  with no background keeps `PFLAG_SKIP_DRAW` and Android skips `draw(Canvas)`.
+  (`ScrollBox.skipsScroll`). A software picture leaves the scroller's invalidation, so the frame's own draw advances
+  the fling or snap. A hardware recording consumes it: `ScrollBox.drawn` reports that to `Backdrop.owe`, and at the
+  end of the window's last backdrop's pre-draw `Backdrop.repay` runs the skipped `computeScroll()` once
+  (`ScrollBox.step`) and invalidates the scroller only if it moved or asked for another frame. At rest, dragged or
+  held past an end, the frame shows the display list the backdrops recorded. Do not decide by `isDirty()`:
+  `View.draw` clears the dirty flag of a view a backdrop draws, so with several backdrops a later one found a clean
+  scroller, took the invalidation and left the frame no draw. A fling handed to the platform scroller at an end then
+  stood still for 0.4 s or more before its stretch (#9262). Do not invalidate between two backdrops either: the next
+  one records the scroller anew, so three blurs drew it four times a frame. A label changing in a resting scroll view
+  must take one traversal (#8876). The same stretch test checks all of it. `ZScroll` reports in `dispatchDraw`
+  because a `FrameLayout` with no background keeps `PFLAG_SKIP_DRAW` and Android skips `draw(Canvas)`.
 - **Android, covered `StackBox` screens and pop transitions**: HWUI drops the display list of a RenderNode no longer
   drawn, and `setVisibility` tells every view under the one that changes, whose background `Drawable.setVisible`
   calls `invalidateSelf`. `Decor.setVisible` does not invalidate (#519), and `StackBox` slides both screens as
@@ -1002,6 +1037,13 @@ Things that were found the hard way. Read the section of the area you change bef
   push) would otherwise cover the revealed one. A push or replace keeps the new top in front. The views' order does
   not matter to a `transitionShader`, which draws both pages itself. `tests/stack-pop-order/run.py` checks push, pop,
   a `setRoutes` two pages shorter, a pop during a push and the back button on a device or emulator.
+- **Android, a page the app pops is deleted before it has slid away**: a Rust app's in the batch that takes it out,
+  what is in it first; a TSX app's in the next collection (`collect_if_idle`), which comes at once after 5 s without
+  one, as when someone has read the page for a while. The stack changes only once the batch is applied, so the page
+  vanished. `Flattener` puts the `Remove` of a page ahead of the batch, and what is deleted in a page that shows
+  without being one of the app's (`StackBox.keeps`), its header items and the page itself included, stays until its
+  motion ends (`StackBox.over`). Its node and event mask are gone by then: it is told the end without asking `wants`.
+  `tests/hero-flight/run.py` checks the views, `tests/nav-transition.test.tsx` the events.
 - **Android, a view removed under a layout animation**: JS releases what it removes at once, so the batch that starts
   the `delete` phase's animation also deletes the view and everything in it. Deleting took each view down, which ended
   the animation as it started: the view vanished in one frame. `Mounter.leaving` keeps the views deleted in one that
@@ -1133,13 +1175,18 @@ Things that were found the hard way. Read the section of the area you change bef
   device or emulator.
 - **Android, the bars over a dialog**: the system bars follow the window with the focus, so a modal's dialog window
   brought back the ones a host had hidden. The dialog hides the navigation bar where the app's window does
-  (`SystemUi.matchNavigationBar`), and the status bar too until the app sets its own (`Mounter.dialogBarHidden`).
-  `tests/dialog-bars/run.py` checks both on a device or emulator.
+  (`SystemUi.matchNavigationBar`), and the status bar too until the app sets its own (`Mounter.dialogBarHidden`). A
+  window tells what it hides a moment after it changed: a dialog the app opens as it shows the navigation bar again
+  would read it hidden, so it takes the bar from what the apps and the host want (`HostStatusBar.navigationBarHidden`)
+  instead. `tests/dialog-bars/run.py` checks these on a device or emulator.
 - **Android, the status bar an app leaves**: it is set on the host activity's window, so an app that stopped left it
   there. `HostStatusBar` keeps the host's own from before the first app that sets one, by window, and gives it back with
   the last. An app that replaces another keeps the old one until its first batch (`Mounter.settleLeft`): given back as
-  the old app stops, it would flash on every reload. `tests/host-status-bar/run.py` checks this on a device or emulator,
-  above and below API 30.
+  the old app stops, it would flash on every reload. The navigation bar an app hides (`systemBarsHidden`) is kept there
+  too (`NavigationBars`): hidden while any app of the window hides it, and the host's own, read before the first app hid
+  it and forgotten once the last gave it back, as the host may change its own meanwhile. What a swipe does is read with
+  the rest before an app changes either bar, as hiding one sets it. `tests/host-status-bar/run.py` checks this on a
+  device or emulator, above and below API 30, and `NavigationBarTest` on a plain JDK.
 - **Android, inputs**: `EditText` reconfiguration (input type, filters, single line) sets the same text again and fires
   `afterTextChanged`: only text that differs from the last known one counts as an edit, or JS values are rejected as stale.
   Soft keyboards edit through the input connection (`KeyConnection`: composing text, commits, deletes), hardware keys arrive
@@ -1158,6 +1205,17 @@ Things that were found the hard way. Read the section of the area you change bef
   layouts of Gboard delete with `deleteSurroundingText`, and the input runs empty: with `setText`, the held Delete
   stopped at each 128 bytes and at the start of each textblock. Others send `KEYCODE_DEL`, which the engine takes, and
   the input still holds the text deleted: with `setText`, it stopped after one character.
+- **Android, keyboards change text they have committed**: Gboard makes ". " of two spaces and puts the accent on a
+  Vietnamese vowel with `replaceText` (Android 14 and later); other keyboards delete with `deleteSurroundingText` and
+  commit again. A `BaseInputConnection` that keeps no text takes these calls and changes nothing, and a key sent with
+  `sendKeyEvent` arrives after the text committed next. So the connection of a view that listens with `onTextInput`
+  (`Box.CustomTextInputConnection`) keeps the last thousand characters or more of what the keyboard has typed, compares
+  them after each batch (`TypedChange`) and dispatches the Backspaces itself, before the new text. The keyboard's caret
+  always goes back to the end, where the app types, but a selection up to the end stays: sliding from Backspace selects
+  the words that are deleted when the finger lifts. A keyboard counts where its own keys leave the caret, and
+  `updateSelection` passes on no position it has told before: when the text starts anew, the keyboard is told of the
+  empty text first, or Gboard ends the next Korean syllable at its first letter. The system asks for connections it does
+  not use (two for one focus), so the one edited through counts (`tests/input-composition/run.py`).
 - **Android, handwriting gestures**: `Layout.getRangeForRect` (Android 14 and later) throws
   `ArrayIndexOutOfBoundsException` for an area by the space that ends a right-to-left line after a left-to-right word.
   `TextView` calls it for a stylus gesture (select, delete), inside the input method's call, so it would end the app:
@@ -1481,6 +1539,19 @@ Things that were found the hard way. Read the section of the area you change bef
 - **GTK delivers pointer events by allocation**, ignoring NSH's clipping (`overflow: hidden` in `snapshot`), `hidden`
   and `pointerEvents`: a hosted widget (a web view's page) gets clicks and wheels outside what is drawn of it unless
   the root's capture controller stops them (`input.rs`'s `shields_page`).
+- **A popup is placed after every batch** (`popup::sync`, on Linux and macOS), whatever changed: what it measures there,
+  an open menu costs every update of the window. The room round its frame takes in what each view of the overlay draws
+  and where its transforms put it, so each view keeps what it was measured to draw (`nsh_core::overlay::room`). One
+  whose state changes is noted (`Mark::touch`, from `state_mut`) and compared after the batch (`room::settle`): a color
+  ends there, a larger area goes into those of the views above it. The room never shrinks while the popup is open, so a
+  smaller one asks no sibling how far it reaches: what is above it stays, noted as holding maybe more than is drawn
+  (`loose`), and is measured again only where that would ask for more room (`room::outgrown`). On Linux a view that
+  comes in is settled as one that was hidden and shows (`room::child_added`), and one that goes as one that hides
+  (`room::child_left`), so no sibling is read again; on macOS, which walks the popup after each batch anyway, its parent
+  is measured again (`room::children_changed`). State written around `state_mut` would be missed. On Linux the room
+  grows in steps of 16 points, as each new one resizes the popup's surface and adds a rule to the popups' one style
+  sheet (`popup::shadow_class`), which restyles the display. It ends at the longer side of the display (on macOS at the
+  screen's, side by side), past which nothing of it shows.
 - **GTK sizes a window only as it shows it, and drops the size while it is hidden**: a window maps, and may take the
   focus, a frame before it has a size (its width reads 0 until then), and showing it again need not allocate the
   root again when its size is the one it had. The main window's state reads it shown once it is sized
