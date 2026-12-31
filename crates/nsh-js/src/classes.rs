@@ -482,7 +482,7 @@ pub(crate) fn library(cx: Ctx, this: Raw, args: js::Args<'_>, f: &LibraryFunctio
             }
         })
     } else {
-        host.run_sync(|host| match f.call(host)? {
+        host.run_here(|host| match f.call(host)? {
             LibraryAnswer::Value(value) => Ok(value),
             LibraryAnswer::Task(_) => {
                 Err("the prebuilt nshm answered with a task where a value was expected".into())
@@ -683,7 +683,14 @@ impl<'a> CallHost<'a> {
 
     /// Runs `f` in this call (catching a panic): its result, or the
     /// exception.
-    fn run_sync(&self, f: impl FnOnce(&dyn JsHost) -> Result<JsRaw, Thrown>) -> Raw {
+    fn run_sync(&self, f: SyncCall) -> Raw {
+        self.run_here(f)
+    }
+
+    /// [`Self::run_sync`] of any code: inlined, so that a prebuilt library's
+    /// calls ([`library`]) leave the others compiled as they were.
+    #[inline(always)]
+    fn run_here(&self, f: impl FnOnce(&dyn JsHost) -> Result<JsRaw, Thrown>) -> Raw {
         let depth = &classes(self.cx).depth;
         depth.set(depth.get() + 1);
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(self)))
