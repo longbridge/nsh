@@ -5187,7 +5187,7 @@ pub enum Op {
         host: NodeId,
         /// The events with a handler, a bit each, in the order of the
         /// component's spec (`element::__private::event_bit`); 0 for none.
-        events: u32,
+        events: u16,
     },
     /// Inserts (or moves) `child` into `parent` before `before`, or appends.
     Insert {

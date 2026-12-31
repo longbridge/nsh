@@ -63,11 +63,14 @@ pub(crate) struct RustData {
     /// The hosts of JS's components that lost what they were placed in, for
     /// the core ([`Runtime::take_displaced`]).
     displaced: Vec<crate::NodeId>,
-    /// The events with a handler, by host, a bit each
-    /// ([`super::component::event_bit`]); none has no entry (the core keeps
+    /// Hosts with at least one event handler registered (the core keeps
     /// this in step with its handler lists; see
     /// [`super::Scope::has_listeners`]).
-    pub(super) listened: rustc_hash::FxHashMap<crate::NodeId, u32>,
+    pub(super) listened: rustc_hash::FxHashSet<crate::NodeId>,
+    /// The component whose view was made last, and which of its events have
+    /// a handler, a bit each ([`super::component::event_bit`]). Asked only
+    /// while a view is made ([`super::Scope::__hears`]).
+    made: (crate::NodeId, u16),
     /// What components read of the core (the free functions of [`super`]).
     pub(crate) ambient: super::Ambient,
     /// The APIs views registered, by host ([`super::Scope::methods`]).
@@ -188,10 +191,23 @@ pub(crate) fn emit(host: crate::NodeId, event: Box<dyn super::builder::AnyEvent>
     graph().data.emits.push((host, event));
 }
 
-/// The events of the component on `host` with a handler, a bit each (the
-/// core records it as handlers register and go).
-pub(crate) fn listened_events(host: crate::NodeId) -> u32 {
-    graph().data.listened.get(&host).copied().unwrap_or(0)
+/// The view of the component on `host` is made next: `heard` of its events
+/// have a handler, a bit each.
+pub(crate) fn making(host: crate::NodeId, heard: u16) {
+    graph().data.made = (host, heard);
+}
+
+/// The events of the component on `host` with a handler, a bit each, while
+/// its view is made.
+pub(crate) fn heard(host: crate::NodeId) -> Option<u16> {
+    let (made, heard) = graph().data.made;
+    (made == host).then_some(heard)
+}
+
+/// Whether any handler is registered for the component on `host` (the core
+/// records it as handlers register and go).
+pub(crate) fn has_listeners(host: crate::NodeId) -> bool {
+    graph().data.listened.contains(&host)
 }
 
 crate::pooled_thread_local! {
@@ -401,28 +417,28 @@ impl Runtime {
         std::mem::take(&mut graph().data.emits)
     }
 
-    /// Records which `events` of the component on `host` have a handler, a
-    /// bit each, as the core registers and drops them.
-    pub(crate) fn set_listened(&self, host: crate::NodeId, events: u32) {
+    /// Records whether the component on `host` has any handler, as the
+    /// core registers and drops them.
+    pub(crate) fn set_listened(&self, host: crate::NodeId, listened: bool) {
         let _entered = self.enter();
-        if events == 0 {
-            graph().data.listened.remove(&host);
+        if listened {
+            graph().data.listened.insert(host);
         } else {
-            graph().data.listened.insert(host, events);
+            graph().data.listened.remove(&host);
         }
     }
 
     /// Whether the component on `host` has any handler.
     pub(crate) fn is_listened(&self, host: crate::NodeId) -> bool {
         let _entered = self.enter();
-        listened_events(host) != 0
+        has_listeners(host)
     }
 
     /// Every host recorded as having a handler, in order.
     #[cfg(test)]
     pub(crate) fn listened(&self) -> Vec<crate::NodeId> {
         let _entered = self.enter();
-        let mut hosts: Vec<_> = graph().data.listened.keys().copied().collect();
+        let mut hosts: Vec<_> = graph().data.listened.iter().copied().collect();
         hosts.sort_unstable();
         hosts
     }

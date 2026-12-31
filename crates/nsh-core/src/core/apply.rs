@@ -357,7 +357,7 @@ impl<M: TextEngine> Core<M> {
                 result
             }
             Op::SetListened { host, events } => {
-                self.components.runtime.set_listened(host, events);
+                self.set_heard_by_js(host, events);
                 Ok(())
             }
             Op::Listen { id, event, enabled } => {

@@ -416,8 +416,8 @@ impl<E: Event, F: Fn() -> &'static E> AnyEvent for Constant<F> {
 /// which of its events have a handler ([`super::Scope::__hears`]). The
 /// events past the last bit share it: each counts as heard while one is.
 #[doc(hidden)]
-pub fn event_bit(index: usize) -> u32 {
-    1 << index.min(u32::BITS as usize - 1)
+pub fn event_bit(index: usize) -> u16 {
+    1 << index.min(u16::BITS as usize - 1)
 }
 
 /// The events of a component that has none.

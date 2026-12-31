@@ -491,11 +491,11 @@ export function rustComponent(name: string, props: any, makeRef?: (node: ViewNod
   // The events the app handles, a bit each (`event_bit`).
   let heard = 0;
   for (let i = 0; i < events.length; i++) {
-    if (given.has(handlerName(events[i]))) heard |= 1 << Math.min(i, 31);
+    if (given.has(handlerName(events[i]))) heard |= 1 << Math.min(i, 15);
   }
   const handles = heard !== 0;
   // (The core tells other Rust components too what the app listens to.)
-  if (handles) setListened(node.id, heard >>> 0);
+  if (handles) setListened(node.id, heard);
   const takesChildren: boolean = spec.children && given.has("children");
   const lazy: boolean = spec.lazy && takesChildren;
   // (Any may be asked to render: with a function in a prop's data, a table

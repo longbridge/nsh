@@ -576,7 +576,7 @@ pub(crate) struct ComponentEl {
     /// The handlers of its events in the view that has it, in order.
     pub(crate) on_event: Vec<Listener<dyn Any>>,
     /// The events they hear, a bit each ([`super::component::event_bit`]).
-    pub(crate) heard: u32,
+    pub(crate) heard: u16,
     /// Made by its registered type, not by `make` and `spec`
     /// ([`ComponentElement::by_name`]): the code of the component is only
     /// what registers it (a web runtime's side module). Its type
@@ -3899,11 +3899,11 @@ impl<C: Component> ComponentElement<C> {
     /// instead (`.on_press(..)`: [`ComponentBuilder`]); this stays for
     /// components implemented by hand.
     pub fn on_event<M>(self, listener: impl IntoListener<C::Event, M>) -> Self {
-        self.hear(u32::MAX, listener.into_listener())
+        self.hear(u16::MAX, listener.into_listener())
     }
 
     /// Adds `listener`, which hears `events` (a bit each).
-    fn hear(mut self, events: u32, listener: Listener<C::Event>) -> Self {
+    fn hear(mut self, events: u16, listener: Listener<C::Event>) -> Self {
         if let ElKind::Component(c) = &mut self.node.kind {
             c.heard |= events;
             c.on_event.push(listener.wrap(|inner, event: &dyn Any| {

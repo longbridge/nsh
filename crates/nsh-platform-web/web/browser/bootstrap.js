@@ -4460,7 +4460,7 @@
 				"onNativeEvent",
 				true
 			]);
-			const heard = spec.events.reduce((bits, name, at) => handler(name) in props ? bits | 1 << Math.min(at, 31) : bits, 0) >>> 0;
+			const heard = spec.events.reduce((bits, name, at) => handler(name) in props ? bits | 1 << Math.min(at, 15) : bits, 0);
 			if (heard) {
 				write(316, [node, heard]);
 				reactive.cleanup(() => write(316, [node, 0]));

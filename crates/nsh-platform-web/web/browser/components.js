@@ -55,8 +55,8 @@ export function createComponents(invoke, values, reactive, dom, wake) {
     if (spec.events.length || spec.lazy || spec.props.some(p => p.kind === "renderer")) write(305, [node, "onNativeEvent", true]);
     // The core's presence record (`Scope::has_listeners`) must see TSX
     // handlers too, as the native JS host reports them: a bit per event
-    // (`event_bit`), as an unsigned number.
-    const heard = spec.events.reduce((bits, name, at) => handler(name) in props ? bits | 1 << Math.min(at, 31) : bits, 0) >>> 0;
+    // (`event_bit`).
+    const heard = spec.events.reduce((bits, name, at) => handler(name) in props ? bits | 1 << Math.min(at, 15) : bits, 0);
     if (heard) {
       write(316, [node, heard]);
       reactive.cleanup(() => write(316, [node, 0]));

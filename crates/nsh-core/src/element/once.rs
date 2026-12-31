@@ -55,7 +55,7 @@ impl<E> Scope<E> {
     /// for it: geometry inside the component follows either way, only
     /// the reporting is skipped.
     pub fn has_listeners(&self) -> bool {
-        super::reactive::listened_events(self.host) != 0
+        super::reactive::has_listeners(self.host)
     }
 }
 
@@ -63,14 +63,14 @@ impl<E: Event> Scope<E> {
     /// Whether a handler is registered for `event`'s variant (its data is
     /// not looked at), where [`Self::has_listeners`] counts them all. For a
     /// view's listener that only passes an event on: one that no handler
-    /// hears need not be registered. The answer holds for as long as the
-    /// component does, as one given other handlers is made anew.
+    /// hears need not be registered. Ask as the view is made: the answer
+    /// holds for as long as the component does, as one given other handlers
+    /// is made anew, and is not kept. Asked later, any handler counts.
     #[doc(hidden)]
     pub fn __hears(&self, event: &E) -> bool {
-        let heard = super::reactive::listened_events(self.host);
-        match event.__index() {
-            Some(index) => heard & super::component::event_bit(index) != 0,
-            None => heard != 0,
+        match (super::reactive::heard(self.host), event.__index()) {
+            (Some(heard), Some(index)) => heard & super::component::event_bit(index) != 0,
+            _ => self.has_listeners(),
         }
     }
 

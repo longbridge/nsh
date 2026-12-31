@@ -93,7 +93,25 @@ pub fn Tab(props: TabProps, cx: Scope<TabEvent>) -> impl IntoElement {
             cx.emit(TabEvent::Press);
         })
     });
-    member(view(), &node, list)
+    // Few tabs have a handler of these two: the platform reports them for
+    // those only. Asked before the view is built, as adding them to a built
+    // one would move all of it, in every tab.
+    let (down, up) = (
+        cx.__hears(&TabEvent::PressDown),
+        cx.__hears(&TabEvent::PressUp),
+    );
+    let tab = if down || up {
+        view()
+            .when(down, |tab| {
+                tab.on_press_down(move |_: &()| cx.emit(TabEvent::PressDown))
+            })
+            .when(up, |tab| {
+                tab.on_press_up(move |_: &()| cx.emit(TabEvent::PressUp))
+            })
+    } else {
+        view()
+    };
+    member(tab, &node, list)
         .disabled(props.disabled)
         .role(AccessibilityRole::Tab)
         .optional_label(props.accessibility_label)
@@ -105,14 +123,6 @@ pub fn Tab(props: TabProps, cx: Scope<TabEvent>) -> impl IntoElement {
         .selected_style(props.selected_style)
         .hit_slop(props.hit_slop)
         .on_press(move |_: &()| cx.emit(TabEvent::Press))
-        // Few tabs have a handler of these two: the platform reports them
-        // for those only.
-        .when(cx.__hears(&TabEvent::PressDown), |view| {
-            view.on_press_down(move |_: &()| cx.emit(TabEvent::PressDown))
-        })
-        .when(cx.__hears(&TabEvent::PressUp), |view| {
-            view.on_press_up(move |_: &()| cx.emit(TabEvent::PressUp))
-        })
         .child(props.children)
 }
 

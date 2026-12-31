@@ -348,9 +348,9 @@ fn a_component_js_makes_knows_which_of_its_events_have_a_handler() {
 fn events_past_the_last_bit_count_as_heard_together() {
     use crate::element::component::event_bit;
     assert_eq!(event_bit(0), 1);
-    assert_eq!(event_bit(30), 1 << 30);
-    assert_eq!(event_bit(31), 1 << 31);
-    assert_eq!(event_bit(200), 1 << 31);
+    assert_eq!(event_bit(14), 1 << 14);
+    assert_eq!(event_bit(15), 1 << 15);
+    assert_eq!(event_bit(200), 1 << 15);
 }
 
 /// Events of a type with a `Drop` of its own.

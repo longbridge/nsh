@@ -763,7 +763,7 @@ impl Dom {
                 let host = Self::id(args.index(0)?)?;
                 self.bindings.ops.borrow_mut().push(Op::SetListened {
                     host,
-                    events: args.index(1)?.as_number().unwrap_or(0.0) as u32,
+                    events: args.index(1)?.as_number().unwrap_or(0.0) as u16,
                 });
                 Ok(Value(0))
             }

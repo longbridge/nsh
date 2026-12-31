@@ -437,7 +437,7 @@ pub(crate) fn natives(module: HostModule, shared: &Rc<RefCell<Shared>>) -> HostM
     let module = module.func("setListened", move |id: f64, events: f64| {
         s.borrow_mut().ops.push(Op::SetListened {
             host: id as NodeId,
-            events: events as u32,
+            events: events as u16,
         });
     });
     let s = shared.clone();
