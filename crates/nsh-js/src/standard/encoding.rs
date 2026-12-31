@@ -7,7 +7,8 @@
 //! as one byte per UTF-16 code unit. `Buffer.alloc` is filled here: LLRT
 //! divides by the fill's length, so a fill of no bytes (`Buffer.alloc(8, '')`)
 //! would panic and end the process. `toString` of bytes is done here too: LLRT
-//! would panic on a `start` past the `end`.
+//! would panic on a `start` past the `end`. An optional argument given as
+//! `undefined` is an omitted one, which LLRT would refuse to convert.
 use quickjs_jit_stdlib::{
     encoding::Encoder,
     utils::{bytes::ObjectBytes, result::ResultExt},
@@ -143,7 +144,7 @@ fn alloc_filled<'js>(
     else {
         return Ok(None);
     };
-    let label = match params.arg(2) {
+    let label = match params.arg(2).filter(|label| !label.is_undefined()) {
         None => None,
         Some(label) => match label.as_string() {
             Some(label) => Some(label.to_string()?),
@@ -213,6 +214,7 @@ fn text<'js>(params: &Params<'_, 'js>) -> Result<Option<String>> {
     };
     let label = params
         .arg(0)
+        .filter(|label| !label.is_undefined())
         .map(|label| String::from_js(cx, label))
         .transpose()?;
     let kind = label
@@ -222,7 +224,7 @@ fn text<'js>(params: &Params<'_, 'js>) -> Result<Option<String>> {
     let number = |i: usize| -> Result<Option<usize>> {
         params
             .arg(i)
-            .filter(|number| kind.is_none() || !number.is_undefined())
+            .filter(|number| !number.is_undefined())
             .map(|number| Ok(i32::from_js(cx, number)?.max(0) as usize))
             .transpose()
     };
@@ -288,12 +290,17 @@ impl<'js> JsClass<'js> for Encoded<'js> {
         {
             return text.into_js(cx);
         }
-        let mut args = Args::new(cx.clone(), params.len());
+        // The first argument stays: only the ones after it are optional.
+        let mut len = params.len();
+        while len > 1 && params.arg(len - 1).is_some_and(|arg| arg.is_undefined()) {
+            len -= 1;
+        }
+        let mut args = Args::new(cx.clone(), len);
         args.this(params.this())?;
         // write(string[, offset[, length]][, encoding]) takes the first
         // string after the payload. Never rewrite the payload itself.
         let mut encoding = Some(method.index);
-        for i in 0..params.len() {
+        for i in 0..len {
             let value = params.arg(i).expect("argument in range");
             if encoding == Some(i) {
                 if let Some(label) = value.as_string() {
