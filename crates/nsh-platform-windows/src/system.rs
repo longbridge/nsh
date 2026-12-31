@@ -5053,6 +5053,22 @@ fn set_clipboard_image(owner: HWND, uri: &str) -> bool {
 /// becomes the clipboard's owner: `EmptyClipboard` takes it from the window
 /// that opened the clipboard, and with none `SetClipboardData` fails.
 fn set_clipboard_formats(owner: HWND, formats: &[(u32, &[u8])]) -> bool {
+    use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+
+    let mut status = MEMORYSTATUSEX {
+        dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: the output buffer has the size specified in dwLength.
+    let available = if unsafe { GlobalMemoryStatusEx(&mut status) }.is_ok() {
+        status.ullAvailPageFile.min(status.ullAvailVirtual)
+    } else {
+        0
+    };
+    write_clipboard_formats(owner, formats, available)
+}
+
+fn write_clipboard_formats(owner: HWND, formats: &[(u32, &[u8])], available: u64) -> bool {
     use windows::{
         Win32::{
             Foundation::HANDLE,
@@ -5063,24 +5079,42 @@ fn set_clipboard_formats(owner: HWND, formats: &[(u32, &[u8])]) -> bool {
         },
         core::Owned,
     };
+    let mut total = 0u64;
+    for &(format, bytes) in formats {
+        if format == 0 {
+            return false;
+        }
+        total = total.saturating_add(bytes.len().max(1) as u64);
+    }
     // SAFETY: each locked block fits its bytes. Owned frees every block
     // not transferred to the clipboard by a successful SetClipboardData.
     unsafe {
-        let mut prepared = Vec::with_capacity(formats.len());
-        for &(format, bytes) in formats {
-            if format == 0 {
-                return false;
+        let allocate = |bytes: &[u8]| {
+            GlobalAlloc(GMEM_MOVEABLE, bytes.len().max(1))
+                .ok()
+                .map(|memory| Owned::new(memory))
+        };
+        // Best effort: a missing format or, when memory is short, a failed
+        // allocation leaves the previous copy intact. With room for two copies
+        // we empty first, so running out after the check can still lose it.
+        let mut prepared = Vec::new();
+        if available / 2 < total {
+            for &(_, bytes) in formats {
+                let Some(memory) = allocate(bytes) else {
+                    return false;
+                };
+                prepared.push(memory);
             }
-            let Ok(memory) = GlobalAlloc(GMEM_MOVEABLE, bytes.len().max(1)) else {
-                return false;
-            };
-            prepared.push((format, bytes, Owned::new(memory)));
         }
+        let mut prepared = prepared.into_iter();
         if OpenClipboard(Some(owner)).is_err() {
             return false;
         }
         let ok = EmptyClipboard().is_ok()
-            && prepared.into_iter().all(|(format, bytes, memory)| {
+            && formats.iter().all(|&(format, bytes)| {
+                let Some(memory) = prepared.next().or_else(|| allocate(bytes)) else {
+                    return false;
+                };
                 let ptr = GlobalLock(*memory).cast::<u8>();
                 if ptr.is_null() {
                     return false;
@@ -5717,6 +5751,15 @@ mod tests {
             !set_clipboard_formats(hwnd, formats)
         });
         assert_eq!(text.as_deref(), Some("previous text"));
+
+        for available in [0, 8] {
+            let (hwnd, owner, text) = owner_after(|hwnd| {
+                let unicode = u32::from(windows::Win32::System::Ole::CF_UNICODETEXT.0);
+                write_clipboard_formats(hwnd, &[(unicode, b"x\0\0\0")], available)
+            });
+            assert_eq!(owner, hwnd);
+            assert_eq!(text.as_deref(), Some("x"));
+        }
 
         let (hwnd, owner, text) = owner_after(|hwnd| set_clipboard_text(hwnd, "owned text"));
         assert_eq!(owner, hwnd, "text");
