@@ -326,10 +326,6 @@ fn date_parts(
     if let Some(alone) = alone_month {
         field(&mut parts, "month", alone[c.month as usize - 1].clone());
     }
-    // A month with no day beside it takes its stand-alone name where the
-    // language has one (Russian `январь 2026`, `января` after a day).
-    // Chinese's is for a month alone, written above.
-    let standing = f.day.is_none() && !dates.cjk;
     for (i, (kind, sep)) in fields.iter().enumerate() {
         if alone_month.is_some() {
             break;
@@ -360,14 +356,10 @@ fn date_parts(
                     Some(Month::Text(_)) if dates.text.is_none() => {
                         numbers.in_digits(c.month.to_string())
                     }
-                    Some(Month::Text(Text::Long)) => match &names.months_alone {
-                        Some(alone) if standing => alone[c.month as usize - 1].clone(),
-                        _ => names.months[c.month as usize - 1].to_owned(),
-                    },
-                    Some(Month::Text(Text::Short)) => match &names.months_short_alone {
-                        Some(alone) if standing => alone[c.month as usize - 1].clone(),
-                        _ => names.months_short[c.month as usize - 1].to_owned(),
-                    },
+                    Some(Month::Text(Text::Long)) => names.months[c.month as usize - 1].to_owned(),
+                    Some(Month::Text(Text::Short)) => {
+                        names.months_short[c.month as usize - 1].to_owned()
+                    }
                     Some(Month::Text(Text::Narrow)) => match &names.months_narrow {
                         Some(narrow) => narrow[c.month as usize - 1].clone(),
                         None => narrow(&names.months_short[c.month as usize - 1]).to_uppercase(),
@@ -704,7 +696,8 @@ mod tests {
                 day: day.then_some(Num::Numeric),
                 ..Format::default()
             };
-            let locale = resolve(&[tag.to_owned()], "en-US");
+            let mut locale = resolve(&[tag.to_owned()], "en-US");
+            locale.stand_alone(&f);
             format(ms, 0, Zone::Utc, None, None, &f, &locale)
                 .into_iter()
                 .map(|p| p.value)

@@ -310,6 +310,33 @@ pub(crate) struct Dates {
     /// that number and `월` (`1월`), a name that keeps its digits under
     /// another numbering system.
     pub(crate) cjk: bool,
+    /// These dates with the months' stand-alone names, for a format without
+    /// a day ([`Locale::stand_alone`]); `None` where no name differs there.
+    #[serde(skip)]
+    standing: Option<Rc<Dates>>,
+}
+
+impl Dates {
+    /// [`Self::standing`] for these dates. Chinese's stand-alone names are
+    /// for a month alone only, which the formatter writes by itself.
+    fn with_standing(mut self) -> Self {
+        if !self.cjk
+            && let Some(names) = &self.names
+            && (names.months_alone.is_some() || names.months_short_alone.is_some())
+        {
+            let mut standing = self.clone();
+            if let Some(names) = &mut standing.names {
+                if let Some(alone) = &names.months_alone {
+                    names.months = alone.clone();
+                }
+                if let Some(alone) = &names.months_short_alone {
+                    names.months_short = alone.clone();
+                }
+            }
+            self.standing = Some(Rc::new(standing));
+        }
+        self
+    }
 }
 
 /// A calendar dates can be written in: the Gregorian one, or the Buddhist
@@ -429,6 +456,20 @@ pub(crate) struct Locale {
     pub(crate) dates: Rc<Dates>,
     pub(crate) lists: Rc<Lists>,
     pub(crate) relative: Rc<Relative>,
+}
+
+impl Locale {
+    /// Has a `format` with no day beside its month write the month's
+    /// stand-alone name, where the language has one (Russian `январь 2026`,
+    /// `января` after a day). Chosen once for a formatter, so that writing a
+    /// date costs what it did.
+    pub(crate) fn stand_alone(&mut self, format: &super::date::Format) {
+        if format.day.is_none()
+            && let Some(standing) = &self.dates.standing
+        {
+            self.dates = standing.clone();
+        }
+    }
 }
 
 /// English's data, built into the runtime.
@@ -565,7 +606,7 @@ impl Languages {
             name,
             calendar,
             numbers: Rc::new(numbers),
-            dates: Rc::new(dates),
+            dates: Rc::new(dates.with_standing()),
             lists: Rc::new(lists),
             relative: Rc::new(relative),
         };
