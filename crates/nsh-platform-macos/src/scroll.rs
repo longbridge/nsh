@@ -609,14 +609,14 @@ struct Rubber {
 }
 
 impl Rubber {
-    /// The rubber band of `s` (in `state`) along an axis.
-    fn of(state: &ViewState, s: &ScrollState, horizontal: bool) -> Self {
+    /// The rubber band of `s` (in `state`, its limits `lims`) along an axis.
+    fn of(state: &ViewState, s: &ScrollState, lims: (Offset, Offset), horizontal: bool) -> Self {
         let refreshes = !horizontal
             && !s.horizontal
             && !s.live.refreshing
             && state.events.contains(EventKind::Refresh);
         Self {
-            bounces: bounces_along(s, limits(state), horizontal),
+            bounces: bounces_along(s, lims, horizontal),
             refresh: refreshes.then(|| s.behavior.refresh_threshold().0),
         }
     }
@@ -4497,8 +4497,18 @@ pub(crate) fn wheel_begin(surface: &Rc<Surface>, view: &NshView) {
                 let (min, max) = limits(&state);
                 let p = pos(s);
                 Offset::new(
-                    unstretched(p.x, min.x, max.x.max(min.x), Rubber::of(&state, s, true)),
-                    unstretched(p.y, min.y, max.y.max(min.y), Rubber::of(&state, s, false)),
+                    unstretched(
+                        p.x,
+                        min.x,
+                        max.x.max(min.x),
+                        Rubber::of(&state, s, (min, max), true),
+                    ),
+                    unstretched(
+                        p.y,
+                        min.y,
+                        max.y.max(min.y),
+                        Rubber::of(&state, s, (min, max), false),
+                    ),
                 )
             }
             None => Offset::default(),
@@ -4579,7 +4589,7 @@ pub(crate) fn wheel(
                 d.x,
                 min.x,
                 max.x.max(min.x),
-                Rubber::of(&state, s, true),
+                Rubber::of(&state, s, (min, max), true),
             );
             let (ry, y) = gesture_move(
                 prev.y,
@@ -4587,7 +4597,7 @@ pub(crate) fn wheel(
                 d.y,
                 min.y,
                 max.y.max(min.y),
-                Rubber::of(&state, s, false),
+                Rubber::of(&state, s, (min, max), false),
             );
             (
                 Offset::new(x, y),
