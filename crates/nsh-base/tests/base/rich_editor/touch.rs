@@ -765,3 +765,68 @@ fn a_tap_on_the_insertion_handles_knob_is_never_the_next_lines() {
     assert!(app.menu().is_none());
     assert_eq!(selection(&app), caret);
 }
+
+/// The insertion handle dragged while an input method composes: the caret
+/// goes where the finger is in the text as drawn, from the first move on.
+#[test]
+fn the_handle_dragged_while_composing_goes_where_the_finger_is() {
+    use nsh_testing::{TouchAction, TouchPointer};
+    let made = session(paragraphs(&[LINE]));
+    let editor = made.clone();
+    let mut app = start_session(move || made.clone(), Os::Android, false, Idiom::Phone);
+    let at = char_point(&app, LINE, 2);
+    let advance = (char_point(&app, LINE, 1).x - char_point(&app, LINE, 0).x).0;
+    app.press_at(&format!("text:{LINE}"), at).unwrap();
+    let caret = selection(&app).0;
+    compose(&mut app, true, "WXYZ");
+    sink_text(&mut app, &format!("{}WXYZ", &LINE[..caret - 1]));
+    let (knob, handle) = caret_handle(&app).expect("the insertion handle");
+    let down = Point::new(
+        knob.origin.x - handle.bounds.origin.x + knob.size.width / 2.0,
+        knob.origin.y - handle.bounds.origin.y + knob.size.height / 2.0,
+    );
+    app.touch(&[TouchPointer::new(
+        1,
+        vec![
+            TouchAction::Down {
+                target: format!("view:{}", handle.id),
+                position: Some(down),
+            },
+            TouchAction::Move {
+                position: Point::new(down.x + px(advance * 3.0), down.y),
+            },
+            TouchAction::Up,
+        ],
+    )])
+    .unwrap();
+    app.settle();
+    assert_eq!(editor.state().selection().head(), caret + 4 + 3);
+}
+
+/// An input method composes over a touch selection: it is about to be
+/// replaced, so its handles and menu go, as with typed text. A cancel leaves
+/// the selection, and the handles come back.
+#[test]
+fn composing_over_a_touch_selection_hides_its_handles_and_menu() {
+    for os in [Os::Android, Os::Ios] {
+        let made = session(paragraphs(&[LINE]));
+        let editor = made.clone();
+        let mut app = start_session(move || made.clone(), os, false, Idiom::Phone);
+        let at = char_point(&app, LINE, 7);
+        app.long_press_at(&format!("text:{LINE}"), at).unwrap();
+        assert_eq!(selection(&app), (7, 11));
+        let handles = |app: &Headless| knobs(app).len() + stems(app).len();
+        let shown = handles(&app);
+        assert!(shown > 0);
+        assert!(app.menu().is_some());
+        compose(&mut app, true, "W");
+        app.settle();
+        assert_eq!(handles(&app), 0, "{os:?}");
+        assert!(app.menu().is_none(), "{os:?}");
+        compose(&mut app, false, "");
+        app.settle();
+        assert_eq!(selection(&app), (7, 11), "{os:?}");
+        assert_eq!(handles(&app), shown, "{os:?}");
+        assert_eq!(doc_text(editor.state().doc()), LINE);
+    }
+}

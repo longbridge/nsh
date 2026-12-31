@@ -190,6 +190,7 @@ view()
 - **Radii** per corner: `borderTopLeftRadius`, `borderTopRightRadius`, `borderBottomRightRadius`, `borderBottomLeftRadius`, and `borderTopStartRadius` / `borderTopEndRadius` / `borderBottomStartRadius` / `borderBottomEndRadius` (top start, top end, bottom start, bottom end), which follow the [layout direction](./layout.md#right-to-left) (`.rounded_tl(..)`, ..., `.rounded_ss(..)`, `.rounded_se(..)`, `.rounded_es(..)`, `.rounded_ee(..)` in Rust, and the presets `.rounded_lg()`, `.rounded_full()`, ...).
 - **`borderCurve: "continuous"`** (`.border_curve(BorderCurve::Continuous)`, the class `corner-squircle`) draws superellipse corners, whose curvature eases into the edges, like iOS app icons: on iOS, Android, macOS, Linux and Windows, and on the web where the browser has CSS `corner-shape` (Chromium); elsewhere circular corners of the same radius. A pill (`borderRadius` of half the height) stays a pill.
 - **`overflow: "hidden"`** (`.overflow_hidden()`) clips children to the rounded shape. What it clips away is clipped in layout too: it does not reach an enclosing scroll view's content size, so a box that lays a child out wider than itself and scales it down with a `transform` (transforms do not affect layout) leaves the scroll view alone.
+- **Android [native components](./native-components.md)** clip their view to the element's box like any Android child. Setting `overflow: "visible"` (`.overflow_visible()`) lets the view draw past the box. `overflow: "hidden"` follows the rounded corners.
 
 Radii larger than half the side are clamped, so `borderRadius: 9999` (`.rounded_full()`) makes a circle or a pill.
 
@@ -342,8 +343,8 @@ Glass belongs to no particular container: any view can have it, the window's sid
 `Dialog`, a `Sheet`, a `Popover`, a `HoverCard` or a menu, which take it through their `class` / `style` or
 `popupClass` / `popupStyle`. A popover that reaches past the window, in a panel of its own on macOS, still takes in
 the window's content behind it. The classes `glass`, `glass-clear` and `glass-none` set `glassEffect` (`"regular"`,
-`"clear"`, `"none"`). Leave the panel's background transparent or lightly translucent: an opaque fill is drawn over
-the glass and hides it.
+`"clear"`, `"none"`). Leave the panel's background transparent and give the glass its color with
+`glassTintColor`: a fill is drawn over the glass, so even a translucent one flattens it.
 
 Add `interactive` after the material (`"regular interactive"`, `"clear interactive"`) to let the glass react to
 presses on iOS 26, macOS 27 and Android 13 and later: it swells and its highlight follows the finger or pointer. Interactive

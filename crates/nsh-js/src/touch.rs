@@ -445,8 +445,12 @@ fn call_with(
     let Some(f) = dom::touch_handler(cx, id, prop) else {
         return Ok(UNDEFINED);
     };
-    // SAFETY: an owned function, called then freed.
-    let r = unsafe { qjs::JS_Call(cx, f, UNDEFINED, args.len() as c_int, args.as_mut_ptr()) };
+    // Run as the handler of an event of the view, as its other events are
+    // (`Host::dispatch_event`).
+    let r = crate::keymap::in_event_of(cx, id, || {
+        // SAFETY: an owned function, called then freed.
+        unsafe { qjs::JS_Call(cx, f, UNDEFINED, args.len() as c_int, args.as_mut_ptr()) }
+    });
     free(cx, f);
     // SAFETY: an inline tag check.
     if unsafe { qjs::JS_IsException(r) } {
@@ -535,6 +539,22 @@ fn release(cx: *mut JsContext) -> Result<(), JsValue> {
         command(cx, 1, Command::ClearJsResponder)?;
     }
     Ok(())
+}
+
+/// Whether an active responder or touch path currently lies inside `subtree`.
+/// O(1) fast path when no touch is active.
+pub(crate) fn has_active_under(cx: *mut JsContext, subtree: NodeId) -> bool {
+    let t = touches(cx);
+    if let Some(id) = t.responder.get()
+        && dom::is_ancestor_of(cx, subtree, id)
+    {
+        return true;
+    }
+    let paths = t.paths.borrow();
+    !paths.is_empty()
+        && paths
+            .values()
+            .any(|path| path.iter().any(|&id| dom::is_ancestor_of(cx, subtree, id)))
 }
 
 /// A responder whose view was removed, and the last point its

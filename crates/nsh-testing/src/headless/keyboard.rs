@@ -474,7 +474,7 @@ impl Headless {
                 if stroke.key == keymap::Key::Escape
                     && plain
                     && !m.shift
-                    && self.screen.back_target() != crate::screen::Back::Nothing
+                    && self.back_target() != crate::screen::Back::Nothing
                 {
                     go_back = true;
                 }
@@ -878,12 +878,8 @@ impl Headless {
             ) else {
                 continue;
             };
-            // Between the content insets, where bars may float; the browser
-            // host keeps no room for them.
-            let inset = match self.environment.os {
-                Os::Web => Default::default(),
-                _ => scroll.behavior.content_inset,
-            };
+            // Between the content insets, where bars may float.
+            let inset = self.screen.scroll_room(view);
             let (start, len, clear, whole, offset) = if scroll.horizontal {
                 (
                     target.origin.x - viewport.origin.x - inset.left,
@@ -1335,6 +1331,7 @@ fn with_role_shortcuts(items: Vec<MenuItem>, mac: bool) -> Vec<MenuItem> {
                 items,
                 icon,
                 symbol,
+                subtitle,
                 inline,
             } => MenuItem::Submenu {
                 label,
@@ -1342,6 +1339,7 @@ fn with_role_shortcuts(items: Vec<MenuItem>, mac: bool) -> Vec<MenuItem> {
                 items: with_role_shortcuts(items, mac),
                 icon,
                 symbol,
+                subtitle,
                 inline,
             },
             other => other,

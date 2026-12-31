@@ -854,6 +854,16 @@ impl Composition {
         }
     }
 
+    /// Shows the whole tree `(x, y)` pixels from the window's corner.
+    pub(crate) fn shift(&self, (x, y): (i32, i32)) -> Result<()> {
+        // SAFETY: plain calls on this composition's live visuals.
+        unsafe {
+            self.root.SetOffsetX2(x as f32)?;
+            self.root.SetOffsetY2(y as f32)?;
+            self.device.Commit()
+        }
+    }
+
     /// A swap chain is shown at the bottom ([`Composition::set_base`]).
     #[cfg(test)]
     pub(crate) fn has_base(&self) -> bool {

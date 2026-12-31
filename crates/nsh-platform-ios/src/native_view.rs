@@ -16,7 +16,7 @@ use nsh_engine::EngineControl;
 use objc2::{
     ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send,
     rc::{Retained, Weak},
-    runtime::AnyObject,
+    runtime::{AnyObject, ProtocolObject},
     sel,
 };
 use objc2_core_foundation::{CFRetained, CGPoint, CGRect, CGSize};
@@ -33,7 +33,8 @@ use objc2_ui_kit::{
     UIAccessibilityTraitSummaryElement, UIAccessibilityTraitUpdatesFrequently,
     UIAccessibilityTraits, UIEvent, UIFocusAnimationCoordinator, UIFocusUpdateContext,
     UIGestureRecognizer, UIGestureRecognizerState, UIKeyCommand, UIPress, UIPressesEvent,
-    UIResponder, UIScrollView, UIScrollViewDelegate, UITapGestureRecognizer, UITouch, UIView,
+    UIResponder, UIScrollView, UIScrollViewDelegate, UITapGestureRecognizer, UITextField,
+    UITextFieldDelegate, UITouch, UIView,
 };
 
 use crate::target::EventTarget;
@@ -964,6 +965,28 @@ define_class!(
             }
         }
     }
+
+    unsafe impl NSObjectProtocol for NshView {}
+
+    /// Of its `ime_field`.
+    unsafe impl UITextFieldDelegate for NshView {
+        /// The on-screen keyboard's Return, which leaves the keyboard open.
+        #[unsafe(method(textFieldShouldReturn:))]
+        fn text_field_should_return(&self, field: &UITextField) -> bool {
+            if let Some(field) = field.downcast_ref::<crate::input::CustomImeField>() {
+                field.end_word();
+            }
+            crate::keyboard::screen_key(self, crate::keyboard::RETURN);
+            false
+        }
+
+        #[unsafe(method(textFieldDidChangeSelection:))]
+        fn text_field_did_change_selection(&self, field: &UITextField) {
+            if let Some(field) = field.downcast_ref::<crate::input::CustomImeField>() {
+                field.keep_caret();
+            }
+        }
+    }
 );
 
 define_class!(
@@ -1375,6 +1398,13 @@ impl NshView {
         }
     }
 
+    /// Whether `ref.focus()` gives the page of this web view the keyboard.
+    pub(crate) fn takes_page_focus(&self) -> bool {
+        self.ivars().props.borrow().focus_stop(true)
+            && crate::keyboard::shown(self)
+            && !crate::keyboard::in_disabled_subtree(self)
+    }
+
     /// The events the app listens to.
     pub(crate) fn events(&self) -> EventMask {
         self.ivars().events.get()
@@ -1404,7 +1434,7 @@ impl NshView {
     }
 
     /// Whether this view's mounted capture rule captures `stroke` (`None`
-    /// for a key no keystroke names: only `KeyCapture::All` captures it).
+    /// for a key no keystroke names: only a rule for every key captures it).
     pub(crate) fn captures_key(&self, stroke: Option<&Keystroke>) -> bool {
         let props = self.ivars().props.borrow();
         !props.accessibility.state.disabled && props.key_capture.captures_key(stroke)
@@ -1458,6 +1488,7 @@ impl NshView {
                 .clone();
             if field.superview().is_none() {
                 self.addSubview(&field);
+                field.setDelegate(Some(ProtocolObject::from_ref(self)));
             }
             field
         };
@@ -1616,6 +1647,14 @@ impl NshView {
     /// `None` keeps the system's own.
     pub(crate) fn context_menu(&self) -> Option<std::sync::Arc<[nsh_core::desktop::MenuItem]>> {
         self.ivars().props.borrow().context_menu.clone()
+    }
+
+    /// Where the view goes as a link with a menu (`ViewProps::href`,
+    /// `EventKind::Menu`: `TextView`'s linked images).
+    pub(crate) fn menu_href(&self) -> Option<Arc<str>> {
+        let ivars = self.ivars();
+        let menu = ivars.events.get().contains(EventKind::Menu);
+        menu.then(|| ivars.props.borrow().href.clone())?
     }
 
     /// The view is a text that continues the one before it
@@ -2067,6 +2106,10 @@ fn state_value(props: &ViewProps, words: &crate::state_words::StateWords) -> Opt
     if a.state.invalid {
         parts.push(words.invalid.into());
     }
+    // ARIA's `aria-required`, read after the value as WebKit reads it.
+    if a.state.required {
+        parts.push(words.required.into());
+    }
     (!parts.is_empty()).then(|| parts.join(", "))
 }
 
@@ -2181,6 +2224,14 @@ mod tests {
             state_value(&page, zh).as_deref(),
             Some("已收起, 当前页面, 数据无效")
         );
+        page.accessibility.state.required = true;
+        assert_eq!(
+            state_value(&page, zh).as_deref(),
+            Some("已收起, 当前页面, 数据无效, 必填")
+        );
+        let mut req = props(AccessibilityRole::Textbox, &[]);
+        req.accessibility.state.required = true;
+        assert_eq!(state_value(&req, en).as_deref(), Some("required"));
         // Groups and toolbars are containers (a labelled toolbar names the
         // controls VoiceOver enters), others are not.
         assert!(is_container(

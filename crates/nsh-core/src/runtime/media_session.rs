@@ -78,7 +78,8 @@ impl MediaSession {
     }
 
     /// Sets or clears (`null`) the handler for transport `action` (`"play"`,
-    /// `"pause"` or `"stop"`). Calling it again for the same action replaces
+    /// `"pause"`, `"stop"`, `"nexttrack"` or `"previoustrack"`).
+    /// Calling it again for the same action replaces
     /// the previous handler. Throws `ERR_ACCESS_DENIED` when the
     /// `mediaSession` capability is not granted.
     pub(crate) fn set_action_handler(
@@ -132,7 +133,7 @@ impl Arg for ActionHandler {
 /// One VM's `MediaSession.setActionHandler` callbacks, cleared when the VM
 /// closes so QuickJS references do not outlive their runtime.
 #[derive(Default)]
-struct Handlers([RefCell<Option<Callback<()>>>; 3]);
+struct Handlers([RefCell<Option<Callback<()>>>; MediaSessionAction::ALL.len()]);
 
 impl Handlers {
     fn slot(&self, action: MediaSessionAction) -> &RefCell<Option<Callback<()>>> {

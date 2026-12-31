@@ -232,6 +232,46 @@ fn placeholder_and_masked_text_draw_in_the_content_box_and_click_places_the_care
 }
 
 #[test]
+fn a_placeholder_lines_up_with_the_text_that_replaces_it() {
+    let code = nsh_bundler::compile_module(
+        "App.tsx",
+        r#"
+        import { mount, View, Text } from "nsh";
+        import { Input } from "nsh/base";
+        mount(() => <View>
+            <Input placeholder="Name" style={{ width: 160, height: 16, textAlign: "center" }} />
+            <Input placeholder="Name" style={{ width: 160, height: 16, textAlign: "right" }} />
+            <Input placeholder="Name" style={{ width: 160, height: 16, direction: "rtl" }} />
+            <Input placeholder={"漢字\nab"} multiline
+                style={{ width: 160, height: 32, textAlign: "right" }} />
+            <Text>ready</Text>
+        </View>);
+    "#,
+        &[],
+    )
+    .unwrap();
+    let (mut view, rx) = surface();
+    let mut terminal = Terminal::new(TestBackend::new(40, 8)).unwrap();
+    view.load(Bundle::source(code)).unwrap();
+    draw_until(&mut view, &mut terminal, &rx, "ready");
+    let column = |terminal: &Terminal<TestBackend>, row: u16, symbol: &str| {
+        (0..40).find(|&x| terminal.backend().buffer()[(x, row)].symbol() == symbol)
+    };
+    assert_eq!(column(&terminal, 0, "N"), Some(7));
+    assert_eq!(column(&terminal, 1, "N"), Some(15));
+    assert_eq!(column(&terminal, 2, "N"), Some(15));
+    assert_eq!(column(&terminal, 3, "漢"), Some(15));
+    assert_eq!(column(&terminal, 4, "a"), Some(17));
+    // Where the caret of the focused, empty field is.
+    view.handle(key("Tab"));
+    terminal
+        .draw(|frame| view.render(frame, frame.area()))
+        .unwrap();
+    terminal.backend_mut().assert_cursor_position((9, 0));
+    assert_eq!(column(&terminal, 0, "N"), Some(7));
+}
+
+#[test]
 fn a_long_field_scrolls_the_caret_into_view_and_home_reveals_the_start() {
     let (mut view, mut terminal, rx) = field("");
     view.handle(Input::Paste("01234567890123456789012345".into()));
@@ -1037,4 +1077,742 @@ fn killing_in_a_secure_field_deletes_text_without_writing_to_the_kill_ring() {
     view.handle(key("Tab"));
     view.handle(modified("y", true, false, false));
     draw_until(&mut view, &mut terminal, &rx, "plain:\"X\"");
+}
+
+#[test]
+fn a_single_line_field_yanks_killed_lines_as_one_line() {
+    let code = nsh_bundler::compile_module(
+        "App.tsx",
+        r#"
+        import { mount, signal, View, Text } from "nsh";
+        import { Input } from "nsh/base";
+        const many = signal(""), one = signal("");
+        mount(() => <View>
+            <Input multiline style={{ width: 160, height: 48 }}
+                onChange={({ value }) => many.set(value)} />
+            <Input defaultValue="ab" style={{ width: 160, height: 16 }}
+                onChange={({ value }) => one.set(value)} />
+            <Text>many:{JSON.stringify(many())} one:{JSON.stringify(one())}</Text>
+        </View>);
+    "#,
+        &[],
+    )
+    .unwrap();
+    let (mut view, rx) = surface();
+    let mut terminal = Terminal::new(TestBackend::new(60, 8)).unwrap();
+    view.load(Bundle::source(code)).unwrap();
+    draw_until(&mut view, &mut terminal, &rx, "many:\"\" one:\"\"");
+
+    // The whole text, killed at once. The multi-line field gets it back as it was.
+    view.handle(key("Tab"));
+    view.handle(Input::Paste("x\ny\n".into()));
+    view.handle(modified("a", true, false, true));
+    view.handle(modified("k", true, false, false));
+    draw_until(&mut view, &mut terminal, &rx, "many:\"\"");
+    view.handle(modified("y", true, false, false));
+    draw_until(&mut view, &mut terminal, &rx, r#"many:"x\ny\n""#);
+
+    view.handle(modified("a", true, false, true));
+    view.handle(modified("k", true, false, false));
+    draw_until(&mut view, &mut terminal, &rx, "many:\"\"");
+    view.handle(key("Tab"));
+    view.handle(key("End"));
+    view.handle(modified("y", true, false, false));
+    draw_until(&mut view, &mut terminal, &rx, "one:\"abx y\"");
+
+    // A line break alone leaves nothing to insert: the selection stays.
+    view.handle(modified("Tab", false, false, true));
+    view.handle(Input::Paste("\n".into()));
+    view.handle(key("ArrowUp"));
+    view.handle(modified("k", true, false, false));
+    draw_until(&mut view, &mut terminal, &rx, "many:\"\"");
+    view.handle(key("Tab"));
+    view.handle(modified("a", true, false, true));
+    view.handle(modified("y", true, false, false));
+    view.handle(key("End"));
+    view.handle(key("z"));
+    draw_until(&mut view, &mut terminal, &rx, "one:\"abx yz\"");
+}
+
+fn surface_with_clipboard() -> (
+    nsh_platform_tui::AppView,
+    crossbeam_channel::Receiver<()>,
+    std::sync::Arc<nsh_core::clipboard::MemoryClipboard>,
+) {
+    use std::sync::Arc;
+
+    use nsh_core::clipboard::MemoryClipboard;
+    use nsh_platform_tui::{AppOptions, AppView, CacheOptions};
+
+    let clipboard = Arc::new(MemoryClipboard::default());
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let mut options = AppOptions::default();
+    options.clipboard = Some(clipboard.clone());
+    options.cache = CacheOptions::off();
+    options.wake = Some(Arc::new(move || {
+        let _ = tx.send(());
+    }));
+    (AppView::new(options), rx, clipboard)
+}
+
+fn cmd(name: &str) -> Input {
+    Input::Key {
+        key: name.into(),
+        modifiers: Modifiers {
+            cmd: true,
+            ..Default::default()
+        },
+        release: false,
+    }
+}
+
+#[test]
+fn focusable_readonly_input_supports_focus_selection_copy_and_blur() {
+    use std::{cell::Cell, rc::Rc};
+
+    use nsh_core::clipboard::ClipboardBackend;
+    use nsh_platform_tui::{CursorStyle, MouseButton::Left, MouseKind};
+
+    let code = nsh_bundler::compile_module(
+        "App.tsx",
+        r#"
+        import { mount, signal, View, Text } from "nsh";
+        import { Input } from "nsh/base";
+        const btnPressed = signal(0), skippedFocus = signal("no");
+        const roFocus = signal("blurred"), sel = signal("0-0");
+        const changes = signal(0), submits = signal(0), pastes = signal(0);
+        mount(() => <View style={{ flex: 1 }}>
+            <View role="button" onPress={() => btnPressed.set(btnPressed() + 1)} style={{ width: 80, height: 16 }}>
+                <Text>btn</Text>
+            </View>
+            <Input value="skip me" readonly style={{ width: 160, height: 16 }}
+                onFocus={() => skippedFocus.set("yes")} />
+            <Input value="hello world" readonly focusable={true} style={{ width: 160, height: 16 }}
+                onFocus={() => roFocus.set("focused")}
+                onBlur={() => roFocus.set("blurred")}
+                onSelectionChange={(e) => sel.set(`${e.start}-${e.end}`)}
+                onChange={() => changes.set(changes() + 1)}
+                onSubmit={() => submits.set(submits() + 1)}
+                onPaste={() => pastes.set(pastes() + 1)} />
+            <View style={{ width: 160, height: 16 }}>
+                <Text>outside</Text>
+            </View>
+            <Text>{`ro:${roFocus()} skip:${skippedFocus()} sel:${sel()}`}</Text>
+            <Text>{`btn:${btnPressed()} ch:${changes()} sub:${submits()} paste:${pastes()}`}</Text>
+        </View>);
+    "#,
+        &[],
+    )
+    .unwrap();
+
+    let (mut view, rx, clipboard) = surface_with_clipboard();
+    let styles = Rc::new(Cell::new(Vec::<CursorStyle>::new()));
+    let seen = styles.clone();
+    view.on_cursor_style_changed(move |style| {
+        let mut all = seen.take();
+        all.push(style);
+        seen.set(all);
+    });
+    let mut terminal = Terminal::new(TestBackend::new(40, 10)).unwrap();
+    view.load(Bundle::source(code)).unwrap();
+    draw_until(&mut view, &mut terminal, &rx, "ro:blurred skip:no sel:0-0");
+
+    // Tab stops at btn first, then skips non-focusable readonly input and reaches focusable readonly input.
+    assert_eq!(view.handle(key("Tab")), Handled::Yes);
+    draw_until(&mut view, &mut terminal, &rx, "ro:blurred");
+    assert_eq!(view.handle(key("Tab")), Handled::Yes);
+    draw_until(&mut view, &mut terminal, &rx, "ro:focused");
+    assert_eq!(view.cursor_style(), CursorStyle::Default);
+    assert!(!terminal.backend().cursor_visible());
+
+    // Shift+Tab moves back to btn, blurring the readonly input.
+    assert_eq!(
+        view.handle(modified("Tab", false, false, true)),
+        Handled::Yes
+    );
+    draw_until(&mut view, &mut terminal, &rx, "ro:blurred");
+
+    // Clicking non-focusable readonly input does not focus it.
+    let (skip_x, skip_y) = super::dock::find(&terminal, "skip me").unwrap();
+    press_cell(&mut view, skip_x + 1, skip_y);
+    terminal
+        .draw(|frame| view.render(frame, frame.area()))
+        .unwrap();
+    assert!(super::dock::dump(&terminal).contains("skip:no"));
+
+    // Clicking focusable readonly input focuses it and places caret.
+    let (ro_x, ro_y) = super::dock::find(&terminal, "hello world").unwrap();
+    press_cell(&mut view, ro_x + 3, ro_y);
+    draw_until(&mut view, &mut terminal, &rx, "ro:focused skip:no sel:3-3");
+    assert_eq!(view.cursor_style(), CursorStyle::Default);
+    assert!(!terminal.backend().cursor_visible());
+
+    // Caret movement and Shift selection.
+    assert_eq!(view.handle(key("Home")), Handled::Yes);
+    draw_until(&mut view, &mut terminal, &rx, "sel:0-0");
+    assert_eq!(view.handle(key("End")), Handled::Yes);
+    draw_until(&mut view, &mut terminal, &rx, "sel:11-11");
+    assert_eq!(view.handle(modified("a", true, false, false)), Handled::Yes);
+    draw_until(&mut view, &mut terminal, &rx, "sel:0-0");
+    assert_eq!(view.handle(key("Right")), Handled::Yes);
+    draw_until(&mut view, &mut terminal, &rx, "sel:1-1");
+    assert_eq!(
+        view.handle(modified("Right", true, false, false)),
+        Handled::Yes
+    );
+    draw_until(&mut view, &mut terminal, &rx, "sel:6-6");
+    assert_eq!(
+        view.handle(modified("Right", false, false, true)),
+        Handled::Yes
+    );
+    assert_eq!(
+        view.handle(modified("Right", false, false, true)),
+        Handled::Yes
+    );
+    draw_until(&mut view, &mut terminal, &rx, "sel:6-8");
+
+    // Cmd+A and Ctrl+Shift+A select all with reversed cells painted.
+    assert_eq!(view.handle(cmd("a")), Handled::Yes);
+    draw_until(&mut view, &mut terminal, &rx, "sel:0-11");
+    for x in 0..11 {
+        assert!(
+            terminal.backend().buffer()[(ro_x + x, ro_y)]
+                .modifier
+                .contains(ratatui_core::style::Modifier::REVERSED)
+        );
+    }
+    assert_eq!(view.handle(modified("a", true, false, false)), Handled::Yes);
+    draw_until(&mut view, &mut terminal, &rx, "sel:0-0");
+    assert_eq!(view.handle(modified("a", true, false, true)), Handled::Yes);
+    draw_until(&mut view, &mut terminal, &rx, "sel:0-11");
+
+    // Double-click selects word and Ctrl+C copies without quitting.
+    press_cell(&mut view, ro_x + 7, ro_y);
+    press_cell(&mut view, ro_x + 7, ro_y);
+    draw_until(&mut view, &mut terminal, &rx, "sel:6-11");
+    assert_eq!(view.handle(modified("c", true, false, false)), Handled::Yes);
+    assert!(!view.exit_requested());
+    assert_eq!(clipboard.text().as_deref(), Some("world"));
+
+    // Mouse drag selects range and Cmd+C copies without quitting.
+    view.handle(super::app::mouse(MouseKind::Down(Left), ro_x, ro_y));
+    view.handle(super::app::mouse(MouseKind::Move, ro_x + 5, ro_y));
+    view.handle(super::app::mouse(MouseKind::Up(Left), ro_x + 5, ro_y));
+    draw_until(&mut view, &mut terminal, &rx, "sel:0-5");
+    assert_eq!(view.handle(cmd("c")), Handled::Yes);
+    assert!(!view.exit_requested());
+    assert_eq!(clipboard.text().as_deref(), Some("hello"));
+
+    // Clicking outside any focus stop blurs the readonly input.
+    let (out_x, out_y) = super::dock::find(&terminal, "outside").unwrap();
+    press_cell(&mut view, out_x, out_y);
+    draw_until(&mut view, &mut terminal, &rx, "ro:blurred");
+    assert!(super::dock::dump(&terminal).contains("btn:0 ch:0 sub:0 paste:0"));
+    assert_eq!(view.cursor_style(), CursorStyle::Default);
+    assert!(styles.take().is_empty());
+}
+
+#[test]
+fn focusable_readonly_input_blocks_mutations_and_paste_without_activating() {
+    use nsh_core::clipboard::ClipboardBackend;
+    use nsh_platform_tui::CursorStyle;
+
+    let code = nsh_bundler::compile_module(
+        "App.tsx",
+        r#"
+        import { mount, signal, View, Text } from "nsh";
+        import { Input } from "nsh/base";
+        const value = signal("hello world");
+        const changes = signal(0), submits = signal(0), pastes = signal(0), presses = signal(0);
+        const lastKey = signal("none"), focused = signal("no");
+        mount(() => <View style={{ flex: 1 }}>
+            <Input value={value()} readonly focusable={true} style={{ width: 160, height: 16 }}
+                onFocus={() => focused.set("yes")}
+                onBlur={() => focused.set("no")}
+                onPress={() => presses.set(presses() + 1)}
+                onChange={({ value: v }) => { value.set(v); changes.set(changes() + 1); }}
+                onSubmit={() => submits.set(submits() + 1)}
+                onPaste={() => pastes.set(pastes() + 1)}
+                onKeyPress={(e) => lastKey.set(e.key)} />
+            <Text>{`val:${value()} focus:${focused()}`}</Text>
+            <Text>{`ch:${changes()} sub:${submits()} paste:${pastes()} press:${presses()} key:${lastKey()}`}</Text>
+        </View>);
+    "#,
+        &[],
+    )
+    .unwrap();
+
+    let (mut view, rx, clipboard) = surface_with_clipboard();
+    clipboard.set_text(Some("CLIPBOARD".into()));
+    let mut terminal = Terminal::new(TestBackend::new(60, 8)).unwrap();
+    view.load(Bundle::source(code)).unwrap();
+    draw_until(&mut view, &mut terminal, &rx, "val:hello world focus:no");
+
+    assert_eq!(view.handle(key("Tab")), Handled::Yes);
+    draw_until(&mut view, &mut terminal, &rx, "focus:yes");
+    assert_eq!(view.handle(key("Home")), Handled::Yes);
+    assert_eq!(view.handle(key("Right")), Handled::Yes);
+    assert_eq!(view.handle(key("Right")), Handled::Yes);
+
+    for input in [
+        key("x"),
+        key(" "),
+        key("Backspace"),
+        key("Delete"),
+        modified("h", true, false, false),
+        modified("k", true, false, false),
+        modified("u", true, false, false),
+        modified("w", true, false, false),
+        modified("t", true, false, false),
+        modified("z", true, false, false),
+        modified("z", true, false, true),
+        modified("v", true, false, false),
+        cmd("v"),
+        Input::Paste("pasted".into()),
+        key("Enter"),
+        modified("Enter", false, false, true),
+    ] {
+        assert_eq!(view.handle(input.clone()), Handled::Ignored, "{input:?}");
+    }
+    assert_eq!(view.handle(modified("a", true, false, true)), Handled::Yes);
+    for input in [
+        cmd("x"),
+        modified("x", true, false, true),
+        modified("x", true, false, false),
+    ] {
+        assert_eq!(view.handle(input.clone()), Handled::Ignored, "{input:?}");
+    }
+
+    terminal
+        .draw(|frame| view.render(frame, frame.area()))
+        .unwrap();
+    let dump = super::dock::dump(&terminal);
+    assert!(dump.contains("val:hello world focus:yes"), "{dump}");
+    assert!(
+        dump.contains("ch:0 sub:0 paste:0 press:0 key:none"),
+        "{dump}"
+    );
+    assert_eq!(clipboard.text().as_deref(), Some("CLIPBOARD"));
+    assert_eq!(view.cursor_style(), CursorStyle::Default);
+    assert!(!terminal.backend().cursor_visible());
+}
+
+#[test]
+fn focusable_readonly_input_escape_blurs_before_closing_modal() {
+    use nsh_core::clipboard::ClipboardBackend;
+    use nsh_platform_tui::CursorStyle;
+
+    let code = nsh_bundler::compile_module(
+        "App.tsx",
+        r#"
+        import { mount, signal, View, Text } from "nsh";
+        import { Dialog, Input } from "nsh/base";
+        const open = signal(true), focused = signal("no"), lastKey = signal("none"), keyCount = signal(0);
+        mount(() => <View style={{ flex: 1 }}>
+            <Text style={{ position: "absolute", left: 0, top: 80 }}>
+                {open() ? "modal:open" : "modal:closed"}
+            </Text>
+            <Text style={{ position: "absolute", left: 0, top: 96 }}>
+                {`focus:${focused()} key:${lastKey()}:${keyCount()}`}
+            </Text>
+            <Dialog open={open()} closeOnBackdropPress={false}
+                onOpenChange={({ open: next }) => open.set(next)}>
+                <View style={{ width: 200, height: 48 }}>
+                    <Input defaultValue="modal readonly" readonly focusable={true}
+                        style={{ width: 160, height: 16 }}
+                        onFocus={() => focused.set("yes")}
+                        onBlur={() => focused.set("no")}
+                        onKeyPress={(e) => { lastKey.set(e.key); keyCount.set(keyCount() + 1); }} />
+                </View>
+            </Dialog>
+        </View>);
+    "#,
+        &[],
+    )
+    .unwrap();
+
+    let (mut view, rx, clipboard) = surface_with_clipboard();
+    let mut terminal = Terminal::new(TestBackend::new(40, 10)).unwrap();
+    view.load(Bundle::source(code)).unwrap();
+    draw_until(&mut view, &mut terminal, &rx, "modal readonly");
+    draw_until(&mut view, &mut terminal, &rx, "modal:open");
+    draw_until(&mut view, &mut terminal, &rx, "focus:yes key:none:0");
+    assert_eq!(view.cursor_style(), CursorStyle::Default);
+    assert!(!terminal.backend().cursor_visible());
+
+    assert_eq!(view.handle(modified("a", true, false, true)), Handled::Yes);
+    assert_eq!(view.handle(modified("c", true, false, false)), Handled::Yes);
+    assert_eq!(clipboard.text().as_deref(), Some("modal readonly"));
+    assert!(!view.exit_requested());
+
+    // First Escape blurs the readonly input without closing the modal.
+    assert_eq!(view.handle(key("Escape")), Handled::Yes);
+    draw_until(&mut view, &mut terminal, &rx, "focus:no key:Escape:1");
+    assert!(super::dock::dump(&terminal).contains("modal:open"));
+
+    // Refocus via Tab, then Ctrl+G (EditAction::Leave) also blurs without closing the modal.
+    assert_eq!(view.handle(key("Tab")), Handled::Yes);
+    draw_until(&mut view, &mut terminal, &rx, "focus:yes");
+    assert_eq!(view.handle(modified("g", true, false, false)), Handled::Yes);
+    draw_until(&mut view, &mut terminal, &rx, "focus:no key:Escape:2");
+    assert!(super::dock::dump(&terminal).contains("modal:open"));
+
+    // Second Escape closes the modal.
+    assert_eq!(view.handle(key("Escape")), Handled::Yes);
+    draw_until(&mut view, &mut terminal, &rx, "modal:closed");
+}
+
+#[test]
+fn masked_focusable_readonly_input_does_not_copy_text() {
+    use nsh_core::clipboard::ClipboardBackend;
+
+    let code = nsh_bundler::compile_module(
+        "App.tsx",
+        r#"
+        import { mount, signal, View, Text } from "nsh";
+        import { Input } from "nsh/base";
+        const sel = signal("0-0"), focused = signal("no");
+        mount(() => <View style={{ flex: 1 }}>
+            <Input value="secret123" masked readonly focusable={true} autoFocus
+                style={{ width: 160, height: 16 }}
+                onFocus={() => focused.set("yes")}
+                onBlur={() => focused.set("no")}
+                onSelectionChange={(e) => sel.set(`${e.start}-${e.end}`)} />
+            <Text>{`focus:${focused()} sel:${sel()}`}</Text>
+        </View>);
+    "#,
+        &[],
+    )
+    .unwrap();
+
+    let (mut view, rx, clipboard) = surface_with_clipboard();
+    clipboard.set_text(Some("KEEP".into()));
+    let mut terminal = Terminal::new(TestBackend::new(40, 8)).unwrap();
+    view.load(Bundle::source(code)).unwrap();
+    draw_until(&mut view, &mut terminal, &rx, "•••••••••");
+    draw_until(&mut view, &mut terminal, &rx, "focus:yes");
+
+    assert_eq!(view.handle(cmd("a")), Handled::Yes);
+    draw_until(&mut view, &mut terminal, &rx, "sel:0-9");
+    assert_eq!(view.handle(modified("c", true, false, false)), Handled::Yes);
+    assert!(!view.exit_requested());
+    assert_eq!(clipboard.text().as_deref(), Some("KEEP"));
+    assert_eq!(view.handle(cmd("c")), Handled::Yes);
+    assert_eq!(clipboard.text().as_deref(), Some("KEEP"));
+}
+
+#[test]
+fn menu_edit_roles_allow_select_all_and_copy_but_block_mutations_when_readonly() {
+    use nsh_core::clipboard::ClipboardBackend;
+
+    let code = nsh_bundler::compile_module(
+        "App.tsx",
+        r#"
+        import { keymap, mount, signal, View, Text } from "nsh";
+        import { Input } from "nsh/base";
+        import { Menu } from "nsh/desktop";
+        const value = signal(""), editable = signal(true);
+        const changes = signal(0), pastes = signal(0), sel = signal("0-0");
+        Menu.setApplicationMenu([
+            {
+                label: "Edit",
+                submenu: [
+                    { role: "selectAll" },
+                    { role: "copy" },
+                    { role: "cut" },
+                    { role: "paste" },
+                    { role: "undo" },
+                    { role: "redo" },
+                ],
+            },
+        ]);
+        keymap.bind("f5", () => editable.set(false), { when: "always" });
+        mount(() => <View style={{ flex: 1 }}>
+            <Input value={value()} readonly={!editable()} focusable={true} autoFocus
+                style={{ width: 160, height: 16 }}
+                onChange={({ value: v }) => { value.set(v); changes.set(changes() + 1); }}
+                onPaste={() => pastes.set(pastes() + 1)}
+                onSelectionChange={(e) => sel.set(`${e.start}-${e.end}`)} />
+            <Text>{`val:${value()} ed:${editable()} ch:${changes()} paste:${pastes()} sel:${sel()}`}</Text>
+        </View>);
+    "#,
+        &[],
+    )
+    .unwrap();
+
+    let (mut view, rx, clipboard) = surface_with_clipboard();
+    let mut terminal = Terminal::new(TestBackend::new(50, 12)).unwrap();
+    view.load(Bundle::source(code)).unwrap();
+    draw_until(&mut view, &mut terminal, &rx, "val: ed:true ch:0");
+
+    // Populate undo and redo stacks while editable, then switch to readonly.
+    assert_eq!(view.handle(Input::Paste("hello".into())), Handled::Yes);
+    draw_until(&mut view, &mut terminal, &rx, "val:hello ed:true ch:1");
+    assert_eq!(view.handle(Input::Paste(" world".into())), Handled::Yes);
+    draw_until(
+        &mut view,
+        &mut terminal,
+        &rx,
+        "val:hello world ed:true ch:2",
+    );
+    assert_eq!(view.handle(cmd("z")), Handled::Yes);
+    draw_until(&mut view, &mut terminal, &rx, "val:hello ed:true ch:3");
+    assert_eq!(view.handle(key("F5")), Handled::Yes);
+    draw_until(&mut view, &mut terminal, &rx, "val:hello ed:false ch:3");
+
+    let choose_edit = |view: &mut nsh_platform_tui::AppView,
+                       terminal: &mut Terminal<TestBackend>,
+                       index: usize| {
+        assert_eq!(view.handle(key("F10")), Handled::Yes);
+        assert_eq!(view.handle(key("ArrowDown")), Handled::Yes);
+        draw_until(view, terminal, &rx, "Redo");
+        for _ in 0..index {
+            assert_eq!(view.handle(key("ArrowDown")), Handled::Yes);
+        }
+        assert_eq!(view.handle(key("Enter")), Handled::Yes);
+    };
+
+    // Menu SelectAll (0) and Copy (1) work on readonly focusable input.
+    choose_edit(&mut view, &mut terminal, 0);
+    draw_until(&mut view, &mut terminal, &rx, "sel:0-5");
+    choose_edit(&mut view, &mut terminal, 1);
+    assert_eq!(clipboard.text().as_deref(), Some("hello"));
+
+    // Menu Cut (2), Paste (3), Undo (4), Redo (5) are blocked without mutating state or clipboard.
+    clipboard.set_text(Some("KEEP".into()));
+    for index in [2, 3, 4, 5] {
+        choose_edit(&mut view, &mut terminal, index);
+    }
+    terminal
+        .draw(|frame| view.render(frame, frame.area()))
+        .unwrap();
+    let dump = super::dock::dump(&terminal);
+    assert!(
+        dump.contains("val:hello ed:false ch:3 paste:2 sel:0-5"),
+        "{dump}"
+    );
+    assert_eq!(clipboard.text().as_deref(), Some("KEEP"));
+}
+
+#[test]
+fn multiline_focusable_readonly_input_navigates_lines_and_blocks_enter() {
+    use nsh_core::clipboard::ClipboardBackend;
+
+    let code = nsh_bundler::compile_module(
+        "App.tsx",
+        r#"
+        import { mount, signal, View, Text } from "nsh";
+        import { Input } from "nsh/base";
+        const sel = signal("0-0"), changes = signal(0), submits = signal(0);
+        mount(() => <View style={{ flex: 1 }}>
+            <Input defaultValue={"line one\nline two"} readonly focusable={true}
+                multiline submitBehavior="newline" style={{ width: 160, height: 48 }}
+                onSelectionChange={(e) => sel.set(`${e.start}-${e.end}`)}
+                onChange={() => changes.set(changes() + 1)}
+                onSubmit={() => submits.set(submits() + 1)} />
+            <Text>{`sel:${sel()} ch:${changes()} sub:${submits()}`}</Text>
+        </View>);
+    "#,
+        &[],
+    )
+    .unwrap();
+
+    let (mut view, rx, clipboard) = surface_with_clipboard();
+    let mut terminal = Terminal::new(TestBackend::new(40, 10)).unwrap();
+    view.load(Bundle::source(code)).unwrap();
+    draw_until(&mut view, &mut terminal, &rx, "sel:0-0 ch:0 sub:0");
+
+    assert_eq!(view.handle(key("Tab")), Handled::Yes);
+    assert_eq!(
+        view.handle(modified("Home", true, false, false)),
+        Handled::Yes
+    );
+    draw_until(&mut view, &mut terminal, &rx, "sel:0-0");
+    assert_eq!(view.handle(key("Down")), Handled::Yes);
+    draw_until(&mut view, &mut terminal, &rx, "sel:9-9");
+    assert_eq!(
+        view.handle(modified("Up", false, false, true)),
+        Handled::Yes
+    );
+    draw_until(&mut view, &mut terminal, &rx, "sel:0-9");
+    assert_eq!(view.handle(modified("c", true, false, false)), Handled::Yes);
+    assert_eq!(clipboard.text().as_deref(), Some("line one\n"));
+
+    assert_eq!(view.handle(key("Enter")), Handled::Ignored);
+    assert_eq!(
+        view.handle(modified("Enter", false, false, true)),
+        Handled::Ignored
+    );
+    terminal
+        .draw(|frame| view.render(frame, frame.area()))
+        .unwrap();
+    assert!(super::dock::dump(&terminal).contains("ch:0 sub:0"));
+}
+
+#[test]
+fn ctrl_c_and_page_selection_behave_consistently_on_focusable_readonly_input() {
+    use nsh_core::clipboard::ClipboardBackend;
+    use nsh_platform_tui::{MouseButton::Left, MouseKind};
+
+    let code = nsh_bundler::compile_module(
+        "App.tsx",
+        r#"
+        import { keymap, mount, signal, View, Text, type ViewRef } from "nsh";
+        import { Input } from "nsh/base";
+        const interrupts = signal(0), focused = signal("yes");
+        let selView: ViewRef | undefined;
+        keymap.bind("ctrl+c", () => interrupts.set(interrupts() + 1), { when: "always" });
+        keymap.bind("ctrl+l", () => selView?.selectAll(), { when: "always" });
+        mount(() => <View style={{ flex: 1 }}>
+            <View ref={(r) => { selView = r; }} selectable style={{ height: 16 }}>
+                <Text>page text</Text>
+            </View>
+            <Input value="readonly text" readonly focusable={true} autoFocus
+                style={{ width: 160, height: 16 }}
+                onFocus={() => focused.set("yes")}
+                onBlur={() => focused.set("no")} />
+            <Text>{`int:${interrupts()} focus:${focused()}`}</Text>
+        </View>);
+    "#,
+        &[],
+    )
+    .unwrap();
+
+    let (mut view, rx, clipboard) = surface_with_clipboard();
+    let mut terminal = Terminal::new(TestBackend::new(40, 10)).unwrap();
+    view.load(Bundle::source(code)).unwrap();
+    draw_until(&mut view, &mut terminal, &rx, "int:0 focus:yes");
+
+    // Unselected readonly input lets bare Ctrl+C reach app binding.
+    assert_eq!(view.handle(modified("c", true, false, false)), Handled::Yes);
+    draw_until(&mut view, &mut terminal, &rx, "int:1 focus:yes");
+
+    // With a field selection, bare Ctrl+C copies instead of firing app binding.
+    assert_eq!(view.handle(modified("a", true, false, true)), Handled::Yes);
+    assert_eq!(view.handle(modified("c", true, false, false)), Handled::Yes);
+    assert_eq!(clipboard.text().as_deref(), Some("readonly text"));
+    terminal
+        .draw(|frame| view.render(frame, frame.area()))
+        .unwrap();
+    assert!(super::dock::dump(&terminal).contains("int:1 focus:yes"));
+
+    // Collapse selection, activate page selection while readonly input holds focus:
+    // bare Ctrl+C copies page selection, and Escape clears page selection first
+    // before a second Escape blurs the readonly input.
+    assert_eq!(view.handle(key("Right")), Handled::Yes);
+    assert_eq!(view.handle(modified("l", true, false, false)), Handled::Yes);
+    super::app::draw_until_true(&mut view, &mut terminal, &rx, "page selected", |t| {
+        super::app::reversed(t.backend().buffer(), 0, 0)
+    });
+    assert_eq!(view.handle(modified("c", true, false, false)), Handled::Yes);
+    assert_eq!(clipboard.text().as_deref(), Some("page text"));
+    assert_eq!(view.handle(key("Escape")), Handled::Yes);
+    assert_eq!(view.handle(modified("c", true, false, false)), Handled::Yes);
+    draw_until(&mut view, &mut terminal, &rx, "int:2 focus:yes");
+    assert_eq!(view.handle(key("Escape")), Handled::Yes);
+    draw_until(&mut view, &mut terminal, &rx, "int:2 focus:no");
+
+    // Refocus via Tab, then drag page text: outside-click blurs readonly input and copies drag range.
+    assert_eq!(view.handle(key("Tab")), Handled::Yes);
+    draw_until(&mut view, &mut terminal, &rx, "int:2 focus:yes");
+    let (page_x, page_y) = super::dock::find(&terminal, "page text").unwrap();
+    view.handle(super::app::mouse(MouseKind::Down(Left), page_x, page_y));
+    view.handle(super::app::mouse(MouseKind::Move, page_x + 4, page_y));
+    view.handle(super::app::mouse(MouseKind::Up(Left), page_x + 4, page_y));
+    draw_until(&mut view, &mut terminal, &rx, "int:2 focus:no");
+    assert_eq!(view.handle(modified("c", true, false, false)), Handled::Yes);
+    assert_eq!(clipboard.text().as_deref(), Some("page"));
+}
+
+#[test]
+fn focusable_readonly_input_keeps_keys_under_capture_keys_all() {
+    use nsh_core::clipboard::ClipboardBackend;
+
+    let code = nsh_bundler::compile_module(
+        "App.tsx",
+        r#"
+        import { mount, signal, View, Text } from "nsh";
+        import { Input } from "nsh/base";
+        const focused = signal("no"), sel = signal("0-0"), rawDown = signal(0);
+        mount(() => <View captureKeys="all" onKeyDown={() => rawDown.set(rawDown() + 1)} style={{ flex: 1 }}>
+            <Input value="hello world" readonly focusable={true} autoFocus
+                style={{ width: 160, height: 16 }}
+                onFocus={() => focused.set("yes")}
+                onBlur={() => focused.set("no")}
+                onSelectionChange={(e) => sel.set(`${e.start}-${e.end}`)} />
+            <Text>{`focus:${focused()} sel:${sel()} raw:${rawDown()}`}</Text>
+        </View>);
+    "#,
+        &[],
+    )
+    .unwrap();
+
+    let (mut view, rx, clipboard) = surface_with_clipboard();
+    let mut terminal = Terminal::new(TestBackend::new(40, 8)).unwrap();
+    view.load(Bundle::source(code)).unwrap();
+    draw_until(&mut view, &mut terminal, &rx, "focus:yes");
+
+    assert_eq!(view.handle(key("Home")), Handled::Yes);
+    assert_eq!(
+        view.handle(modified("Right", false, false, true)),
+        Handled::Yes
+    );
+    assert_eq!(
+        view.handle(modified("Right", false, false, true)),
+        Handled::Yes
+    );
+    draw_until(&mut view, &mut terminal, &rx, "sel:0-2 raw:0");
+    assert_eq!(view.handle(modified("c", true, false, false)), Handled::Yes);
+    assert_eq!(clipboard.text().as_deref(), Some("he"));
+
+    assert_eq!(view.handle(cmd("a")), Handled::Yes);
+    draw_until(&mut view, &mut terminal, &rx, "sel:0-11 raw:0");
+    assert_eq!(view.handle(modified("c", true, false, false)), Handled::Yes);
+    assert_eq!(clipboard.text().as_deref(), Some("hello world"));
+    assert!(!view.exit_requested());
+
+    assert_eq!(view.handle(key("Escape")), Handled::Yes);
+    draw_until(&mut view, &mut terminal, &rx, "focus:no sel:0-11 raw:0");
+
+    assert_eq!(view.handle(key("Tab")), Handled::Yes);
+    draw_until(&mut view, &mut terminal, &rx, "focus:yes");
+    assert_eq!(view.handle(modified("g", true, false, false)), Handled::Yes);
+    draw_until(&mut view, &mut terminal, &rx, "focus:no sel:0-11 raw:0");
+}
+
+#[test]
+fn paging_keys_scroll_around_a_focusable_readonly_input() {
+    let code = nsh_bundler::compile_module(
+        "App.tsx",
+        r#"
+        import { mount, signal, Scroll, View, Text } from "nsh";
+        import { Input } from "nsh/base";
+        const focused = signal("no");
+        mount(() => <View style={{ flex: 1 }}>
+            <Text>{`focus:${focused()}`}</Text>
+            <Scroll style={{ height: 64 }}>
+                <Input value="readonly text" readonly focusable={true} autoFocus
+                    style={{ width: 160, height: 16 }}
+                    onFocus={() => focused.set("yes")} />
+                {Array.from({ length: 12 }, (_, i) => <Text style={{ height: 16 }}>{`row ${i}`}</Text>)}
+            </Scroll>
+        </View>);
+    "#,
+        &[],
+    )
+    .unwrap();
+
+    let (mut view, rx, _) = surface_with_clipboard();
+    let mut terminal = Terminal::new(TestBackend::new(40, 8)).unwrap();
+    view.load(Bundle::source(code)).unwrap();
+    draw_until(&mut view, &mut terminal, &rx, "focus:yes");
+    draw_until(&mut view, &mut terminal, &rx, "readonly text");
+
+    // Ctrl+V is Paste in an editable field; a read-only one has no use for
+    // it, so it pages, as Alt+V pages back.
+    assert_eq!(view.handle(modified("v", true, false, false)), Handled::Yes);
+    draw_until(&mut view, &mut terminal, &rx, "row 5");
+    assert!(!super::dock::dump(&terminal).contains("readonly text"));
+    assert_eq!(view.handle(modified("v", false, true, false)), Handled::Yes);
+    draw_until(&mut view, &mut terminal, &rx, "readonly text");
 }

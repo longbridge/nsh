@@ -16,6 +16,7 @@
 pub use std::time::Instant;
 use std::{
     cell::RefCell,
+    rc::Rc,
     sync::{Arc, Mutex},
     time::{Duration, SystemTime},
 };
@@ -58,9 +59,28 @@ pub fn current() -> Clock {
 /// the display's frames moves by each frame ([`Clock::with_frames`]).
 pub const FRAME: Duration = Duration::from_nanos(16_666_667);
 
+/// What gives `performance.now()` ([`set_performance_now`]).
+type PerformanceNow = Rc<dyn Fn() -> Option<f64>>;
+
 crate::pooled_thread_local! {
     /// The clock of the engine on this thread.
     static CURRENT: RefCell<Option<Clock>> = const { RefCell::new(None) };
+    static PERFORMANCE_NOW: RefCell<Option<PerformanceNow>> = const { RefCell::new(None) };
+}
+
+/// Has `performance.now()` on this thread's engine give what `read` does,
+/// where that is something: a test file's, which reads the clock of the app
+/// it opened. (On nshs; on QuickJS `nsh test` replaces the function.)
+#[doc(hidden)]
+pub fn set_performance_now(read: impl Fn() -> Option<f64> + 'static) {
+    PERFORMANCE_NOW.with(|now| *now.borrow_mut() = Some(Rc::new(read)));
+}
+
+/// What [`set_performance_now`] gives in place of the clock's time.
+#[doc(hidden)]
+pub fn performance_now() -> Option<f64> {
+    let read = PERFORMANCE_NOW.with(|now| now.borrow().clone())?;
+    read()
 }
 
 /// The time an engine runs on: the system's, or a manual clock that moves

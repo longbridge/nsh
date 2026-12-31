@@ -249,6 +249,11 @@ pub enum EditorEvent {
     Focus,
     /// The editor lost the focus.
     Blur,
+    /// An input method started or ended a composition, a cancelled one
+    /// included. Reported once per start and end, after the `onChange` of
+    /// what it committed.
+    #[args(composing)]
+    CompositionChange(bool),
     /// The search's matches changed (a new `search`, an edit, a move to
     /// another match).
     #[args(result)]

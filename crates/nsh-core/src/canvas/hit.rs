@@ -594,6 +594,24 @@ mod tests {
     }
 
     #[test]
+    fn a_counterclockwise_full_circle_cuts_a_hole() {
+        // The usual donut: the same angles for both circles, the inner one
+        // counterclockwise.
+        let circle = |radius, ccw| PathOp::Arc {
+            x: c(50.0),
+            y: c(50.0),
+            radius: c(radius),
+            start: c(0.0),
+            end: c(TAU),
+            ccw,
+        };
+        let donut = [circle(40.0, false), circle(20.0, true)];
+        let hit = |x, y| point_in_path(&[], Some(&donut), FillRule::NonZero, pt(x, y), zero);
+        assert!(hit(80.0, 50.0));
+        assert!(!hit(50.0, 50.0));
+    }
+
+    #[test]
     fn the_transform_and_current_path_come_from_the_recording() {
         let ops = [
             CanvasOp::Translate(c(100.0), c(0.0)),

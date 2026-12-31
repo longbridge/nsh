@@ -256,7 +256,7 @@ blob（`blob:null/…`），都不允许。各原生平台的检查方式相同�
 
 ### `statusBar`
 
-`"statusBar": true` 允许应用修改状态栏（[`nsh/base`](../modules/nsh-base.md#status-bar) 中页面和对话框的 `statusBar`，以及 `nsh.json` 中 `"statusBar"` 的默认值）。
+`"statusBar": true` 允许应用修改状态栏（[`nsh/base`](../modules/nsh-base.md#status-bar) 中页面和对话框的 `statusBar`，以及 `nsh.json` 中 `"statusBar"` 的默认值），并在页面或对话框全屏显示内容时隐藏系统栏（`systemBarsHidden`）：状态栏、Android 的导航栏和 iOS 的主屏幕指示条（[系统栏](../modules/nsh-base.md#system-bars)）。
 
 ### `clipboard`
 
@@ -292,11 +292,11 @@ blob（`blob:null/…`），都不允许。各原生平台的检查方式相同�
 
 ### `mediaSession`
 
-`"mediaSession": true` 允许应用通过 [`MediaSession`](../modules/nsh.md#mediasession) 向系统媒体控件发布曲目元数据与播放状态，并处理媒体传输动作（`play`、`pause`、`stop`）。即使应用声明了 `"mediaSession": true`，嵌入视图也不会占用宿主应用的媒体会话。
+`"mediaSession": true` 允许应用通过 [`MediaSession`](../modules/nsh.md#mediasession) 向系统媒体控件发布曲目元数据与播放状态，并处理媒体控制动作（`play`、`pause`、`stop`、`nexttrack`、`previoustrack`）。即使应用声明了 `"mediaSession": true`，嵌入视图也不会占用宿主应用的媒体会话。
 
 ### `application`
 
-`"application": true` 允许应用作用于整个应用：在桌面上（[`nsh/desktop`](../modules/nsh-desktop.md)）是应用菜单（`Menu.setApplicationMenu`）、托盘、全局快捷键、`Application.quit()`、`Application.setQuitMode()`、`Application.restart()` 和 `Application.setLaunchAtLogin()`，在 iOS 和 Android 上是系统设置中本应用的页面（`nsh/mobile` 的 [`AppSettings.open()`](../modules/nsh-mobile.md#appsettings)；嵌入的视图打开宿主应用的页面）。没有这项能力时它们什么也不做，`Application.launchAtLogin()` 和 `AppSettings.available()` 返回 `false`，`setLaunchAtLogin` 和 `AppSettings.open()` 以 `ERR_ACCESS_DENIED`（`permission` 为 `"application"`）拒绝。右键菜单（`Menu.popup`）显示在应用自己的视图中，应用打开的窗口由 [`windows`](#windows) 授权，两者都不需要这项能力。nsh.json 的 [`window`](./project-structure.md) 启动设置属于读取它的宿主，在应用运行前应用，同样不需要这项能力。平台的标准菜单和编辑菜单按应用显示的语言显示，也不需要这项能力。
+`"application": true` 允许应用作用于整个应用：在桌面上（[`nsh/desktop`](../modules/nsh-desktop.md)）是应用菜单（`Menu.setApplicationMenu`）、托盘、全局快捷键、`Application.quit()`、`Application.setQuitMode()`、`Application.restart()` 和 `Application.setLaunchAtLogin()`，在 iOS 和 Android 上是系统设置中本应用的页面（`nsh/mobile` 的 [`AppSettings.open()`](../modules/nsh-mobile.md#appsettings)；嵌入的视图打开宿主应用的页面）。没有这项能力时它们什么也不做，`Application.launchAtLogin()` 和 `AppSettings.available()` 返回 `false`，`setLaunchAtLogin` 和 `AppSettings.open()` 以 `ERR_ACCESS_DENIED`（`permission` 为 `"application"`）拒绝。右键菜单（`Menu.popup`）显示在应用自己的视图中，应用打开的窗口由 [`windows`](#windows) 授权，两者都不需要这项能力。用 [`nsh/updater`](../modules/nsh-updater.md) 重启到更新后的版本也不需要。nsh.json 的 [`window`](./project-structure.md) 启动设置属于读取它的宿主，在应用运行前应用，同样不需要这项能力。平台的标准菜单和编辑菜单按应用显示的语言显示，也不需要这项能力。
 
 ### `homeDir`
 
@@ -370,7 +370,7 @@ if (host.available()) {
 | 文件（`fs/promises`） | Promise 以 `ERR_ACCESS_DENIED` 被 reject，`permission` 为 `"fs"`，`resource` 为该路径；不会访问磁盘。 |
 | 进程（`process`） | `run` 被 reject，`spawn` 和 `exit` 抛出，错误为 `ERR_ACCESS_DENIED`，`permission` 为 `"process"`，`resource` 为该命令（`exit` 为 `"exit"`）；不会启动子进程。 |
 | TCP socket（`net.connect`） | Promise 以 `ERR_ACCESS_DENIED` 被 reject，`permission` 为 `"network"`，`resource` 为 `"host:port"`；发生在任何 DNS 查询之前。 |
-| 窗口（`Window.open`、`<Window>`） | 抛出 `ERR_ACCESS_DENIED`，`permission` 为 `"windows"`，`resource` 为窗口的 id；不会打开任何窗口。`set()` 中未授权的属性保持不变，并给出警告。 |
+| 窗口（`Window.open`、`<Window>`） | 抛出 `ERR_ACCESS_DENIED`，`permission` 为 `"windows"`，`resource` 为窗口的 id；不会打开任何窗口。`set()` 中未授权的属性保持不变，并给出警告。没有声明 `<Window>` 的应用，其主窗口总会打开，但会去掉需要授权而未授权的属性（点击穿透、`"screenSaver"`、`levels` 未列出的层级），并给出警告。 |
 | WebSocket | `websocket` 模块的 `connect` 以 `ERR_ACCESS_DENIED` 被 reject，`permission` 为 `"network"`，`resource` 为该 URL；全局 `WebSocket` 像连接失败时那样先触发 `error`，再触发 `close`（code 为 1006）。 |
 
 [标准模块](../modules/standard-modules.md#失败)的错误带有 `code` `"ERR_ACCESS_DENIED"`，应用借此区分被拒绝与操作失败；

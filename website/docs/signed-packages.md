@@ -234,7 +234,7 @@ A host app runs packages that a newer `nsh publish` signed, as long as its runti
 runtime](#which-runtimes-run-a-package). What a newer version adds and the host's runtime does not know is left out, and never widens what the
 package may do:
 
-- header fields and files it does not know are ignored (they are still covered by the signature and their hashes),
+- header fields and files it does not know are ignored (they are still covered by the signature),
   unless the package marks a field as one its runtime must understand: then older runtimes refuse it;
 - [capabilities](./sandbox-and-capabilities.md) it does not know are not granted, and a capability or `http` grant
   with a key it does not know is dropped as a whole, since that key may restrict it.
@@ -273,7 +273,7 @@ packages its own builds made. Rust tools sign again with `nsh_package::resign(&b
 
 ## Verify a package
 
-`nsh verify` checks a package exactly as a host app trusting the given roots would:
+`nsh verify` checks a package as a host app trusting the given roots would, and that every file matches its hash:
 
 ```sh
 nsh verify .nsh/out/com.example.counter-2.nshpkg --root keys/root.pub
@@ -296,7 +296,7 @@ A device checks, in order:
 4. that the app id is one path segment (no `/`, `\`, `:` or NUL, and not `.` or `..`: it names the package's
    directories on the device), and that the certificate covers it and the signing time;
 5. the minimum runtime the package needs;
-6. that the file table covers the data exactly and each file matches its hash;
+6. that the file table covers the data exactly and, in a compressed package, each file matches its hash;
 7. that the package itself is not revoked;
 8. that its build is not older than the highest build of that app accepted before (rollback protection).
 

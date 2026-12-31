@@ -49,12 +49,14 @@ echo 'await app.screenshot("a.png"); await app.press("label:Navigation"); await 
 ./target/debug/nsh run examples/gallery --target gpui                      # in a GPUI window (macOS, Windows, Linux), as GPUI apps embed it
 ./target/debug/nsh run examples/gallery --target web                       # in the browser (the dev server serves the page)
 ./target/debug/nsh package examples/gallery --target web --run             # a static site (files named by content), served on this machine
+./target/debug/nsh run examples/gallery --nshs                            # experimental: the app compiled by nshs in place of QuickJS (also test, package, publish, dev; every target)
+./target/debug/nsh run examples/gallery --nshs --target web               # the app checked by nshs first (also build, package) (docs/dev/web.md "nshs")
 ./target/debug/nsh package examples/gallery --target ios-simulator --run   # installable app (.app / .ipa / .apk)
 cargo xtask android [--release] [--dev]                                            # Android runtime into target/android/<profile>[-dev]
 cargo xtask android --release --link-kits [--abi <abi>]                            # the same with the link kits `nsh package` links an app's library from (minutes per ABI); package with them through `NSH_RUNTIME`, as a checkout's `nsh` builds the runtime again without
 cargo xtask android-embed [--no-dev] [--abi <abi>]                                 # nsh.aar and nsh-dev.aar into dist/nsh/embed/android
 cargo xtask android-embed --runtime <crate>                                        # the same with an embedding app's own UI sets (docs/dev/embedding.md)
-cargo xtask dist                                                                   # the distribution in dist/nsh
+cargo xtask dist [--part cli|desktop|gpui|tui|ios|ios-embed|web|android]...        # the distribution in dist/nsh, or parts of it
 ./target/debug/nsh dev examples/counter --server-only                      # dev server only (for simulators / devices); prints local and LAN URLs
 ./target/debug/nsh build examples/counter --release                        # writes bundle.js / bundle.nshc
 ./target/debug/nsh keygen keys/root && ./target/debug/nsh keygen keys/release      # signing keys (.secret / .pub)
@@ -95,7 +97,7 @@ build, the iOS SDK's and the website demos' intermediate files, and the `nsh-com
 host it is an empty crate, so always run clippy on platform code with the Catalyst target. That target is for
 compiling; to run an app on macOS use the default AppKit host, and `--target catalyst` only for Catalyst-specific work. Likewise
 `nsh-platform-android` is empty off Android: check it with `cargo xtask android` (which sets up the NDK linker, `CC`,
-`AR` and bindgen's sysroot) and `cargo xtask clippy-android`. CI's iOS and Android workflows run these two clippy checks, and compile the Android
+`AR` and bindgen's sysroot) and `cargo xtask clippy-android`, which also type checks it and `nsh-extra`'s Android modules for `armv7-linux-androideabi`. CI's iOS and Android workflows run these two clippy checks, and compile the Android
 Java runtime with its tests, on pull requests that touch the crates they build. `nsh-platform-linux` and its hosts are empty off Linux:
 check them on Linux, with the GTK 4 (≥ 4.14) and GStreamer (core and base plug-ins, for sounds) development packages
 installed. `nsh-platform-macos` and its hosts are
