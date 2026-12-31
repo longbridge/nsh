@@ -208,7 +208,7 @@ pub(crate) fn command(
             let call = Call::Show {
                 control: control.clone(),
                 id: *id,
-                notification: Box::new(notification.clone()),
+                notification: notification.clone(),
                 sound: sound_file(notification, base),
                 icon: None,
                 surface: Rc::downgrade(surface),
@@ -521,10 +521,11 @@ fn show(
 }
 
 /// The app's sound for `notification` on disk, for the daemon: an asset
-/// served over HTTP (the dev server) has none, and plays the default.
+/// served over HTTP (the dev server) has none, and plays the default, as does
+/// a path that leaves the app's assets.
 fn sound_file(notification: &Notification, base: Option<&AssetBase>) -> Option<String> {
-    let file = base?.file(notification.sound_path()?)?;
-    file.exists().then(|| file.to_string_lossy().into_owned())
+    let file = base?.asset_file(&format!("asset:/{}", notification.sound_path()?))?;
+    Some(file.to_string_lossy().into_owned())
 }
 
 /// The arguments of `Notify`.
@@ -811,6 +812,14 @@ mod tests {
         );
         let missing = Notification::new("a", "T", "").sound("sounds/none.wav");
         assert_eq!(sound_file(&missing, Some(&base)), None);
+        // Outside the assets, by its path or through a link: the default.
+        let assets = AssetBase::Directory(dir.join("sounds"));
+        std::fs::write(dir.join("outside.wav"), b"RIFF").unwrap();
+        std::os::unix::fs::symlink(dir.join("outside.wav"), dir.join("sounds/link.wav")).unwrap();
+        for path in ["asset:/../outside.wav", "../outside.wav", "link.wav"] {
+            let outside = Notification::new("a", "T", "").sound(path);
+            assert_eq!(sound_file(&outside, Some(&assets)), None, "{path}");
+        }
         let served = AssetBase::Http("http://localhost/assets".into());
         assert_eq!(sound_file(&found, Some(&served)), None);
         std::fs::remove_dir_all(dir).unwrap();

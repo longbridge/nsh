@@ -275,6 +275,23 @@ the area leaves it, and when even that does not fit, the docks shrink with the r
 yield. `renderDock` draws a dock's own chrome before its layout (a title strip, a collapse button), told its
 `placement`, `open`, `size` and `collapsible`; `dockClass` styles its frame.
 
+By default the bottom dock sits beneath the center alone, between the side docks. `bottomDockSpan` chooses another
+arrangement:
+
+| `bottomDockSpan` | The bottom dock sits beneath | Full height |
+|---|---|---|
+| `"center"` (default) | the center | both side docks |
+| `"leftAndCenter"` | the left dock and the center | the right dock |
+| `"centerAndRight"` | the center and the right dock | the left dock |
+| `"full"` | the whole area | neither side dock |
+
+```tsx
+<DockArea bottomDockSpan="leftAndCenter" defaultLayout={layout} renderPanel={(panel) => <Editor file={panel.id} />} />
+```
+
+From right to left the arrangement mirrors with the side docks. The app can change it at any time: the layout stays as
+it is, and every panel keeps its content.
+
 Open, close and resize docks from the app through the ref (`toggleDock`, `setDockOpen`, `setDockSize`), which work
 in both presentations, or by writing the dock's `open` and `size` in the layout it passes (`open` is the full
 presentation's). `onDockOpenChange` reports
@@ -397,6 +414,7 @@ rest of the area.
 | `defaultLayout` | `.default_layout(..)` | `DockAreaLayout` | an empty center | The layout at first, when `layout` is not set; the area keeps its own from then on. |
 | `locked` | `.locked(..)` | `boolean` | `false` | No tab drags, drops or closes. |
 | `compact` | `.compact(..)` | `boolean` | by width | The phone presentation (`true`) or the full one (`false`); without it, compact while the area is narrower than 600 points. |
+| `bottomDockSpan` | `.bottom_dock_span(..)` | `"center" \| "leftAndCenter" \| "centerAndRight" \| "full"` | `"center"` | Which regions the bottom dock sits beneath, in the full presentation. |
 | `panels` | `.panels(..)` | `DockPanelOptions[]` | `[]` | What each panel allows, by key: `closable`, `zoomable`, `visible`. |
 | `renderPanel` | `.render_panel(\|panel\| ..)` | `(panel: DockPanel) => JSX.Element` | none | A panel's content, by its key (`panel.id`). |
 | `renderTab` | `.render_tab(\|tab\| ..)` | `(tab: DockTab) => JSX.Element` | the key | What a tab shows. |
@@ -458,7 +476,7 @@ rest of the area.
   it. Its label is the text `renderTab` draws.
 - Each group's content is a tab panel, which its tabs name as what they control: screen readers say they enter the
   panel of the selected tab.
-- Every handle, between a split's groups and at each dock's edge, is an adjustable element labeled
+- Every handle, between a split's groups and at each dock's edge, is a `"splitter"` labeled
   `handleAccessibilityLabel`. The handles between a split's groups are [Resizable](./resizable.md)'s: a screen reader
   moves them 10 points at a time, reported with `onLayoutChange`.
 - In the compact presentation, Escape and back dismiss the drawer or sheet shown.

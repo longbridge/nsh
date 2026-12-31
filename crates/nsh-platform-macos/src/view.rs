@@ -48,6 +48,7 @@ use nsh_core::{
     animation::AnimValues,
     desktop::MenuRole,
     geometry::{Point, Size, point},
+    overlay::room,
 };
 use objc2::{
     AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send,
@@ -735,6 +736,8 @@ struct LeafChildren {
 /// Ivars of [`ViewObj`].
 pub(crate) struct Ivars {
     state: RefCell<ViewState>,
+    /// What it was measured to draw, in a popup (`crate::popup`).
+    measured: room::Mark,
     /// Holds the children (scroll views; views that clip their children
     /// and cast a shadow).
     container: RefCell<Option<Retained<Container>>>,
@@ -816,7 +819,7 @@ pub(crate) struct Ivars {
     box_paint: Cell<crate::decor::BoxPaint>,
     /// The border a leaf's box draws ([`crate::decor::box_border`]), made
     /// only for a box that has one.
-    box_sides: RefCell<Option<Box<crate::decor::BoxSides>>>,
+    box_sides: Cell<Option<Box<crate::decor::BoxSides>>>,
     /// Whether it has its backing layer yet: a mounted plain view gets one
     /// only once it goes into the view hierarchy or needs one
     /// ([`NshView::ensure_backed`], #2066).
@@ -908,6 +911,7 @@ impl Ivars {
     fn new(id: NodeId, kind: ViewKind, lazy: bool) -> Self {
         Ivars {
             state: RefCell::new(ViewState::new(id, kind)),
+            measured: Default::default(),
             container: RefCell::new(None),
             glass_content: RefCell::new(None),
             root: RefCell::new(None),
@@ -935,7 +939,7 @@ impl Ivars {
             listed_by: RefCell::new(None),
             cell_box: RefCell::new(None),
             box_paint: Cell::new(Default::default()),
-            box_sides: RefCell::new(None),
+            box_sides: Cell::new(None),
             backed: Cell::new(!lazy),
             weakly_held: Cell::new(false),
         }
@@ -946,6 +950,7 @@ impl Ivars {
     fn reset(&self, new: Ivars) {
         let Ivars {
             state,
+            measured: _,
             container,
             glass_content,
             root,
@@ -977,6 +982,7 @@ impl Ivars {
             test_top_shown,
         } = new;
         self.state.replace(state.into_inner());
+        self.measured.clear();
         self.container.replace(container.into_inner());
         self.glass_content.replace(glass_content.into_inner());
         self.root.replace(root.into_inner());
@@ -2287,6 +2293,15 @@ define_class!(
                 crate::access::settle(&NshView(self.retain()));
                 // SAFETY: NSView's own answer, as its setter set it.
                 unsafe { msg_send![super(self), isAccessibilityExpanded] }
+            })
+        }
+
+        #[unsafe(method(isAccessibilityRequired))]
+        fn is_accessibility_required(&self) -> bool {
+            crate::access::on_main(|| {
+                crate::access::settle(&NshView(self.retain()));
+                // SAFETY: NSView's own answer, as its setter set it.
+                unsafe { msg_send![super(self), isAccessibilityRequired] }
             })
         }
 
@@ -3884,7 +3899,35 @@ impl NshView {
     /// [`NshView::moved`] afterwards.
     pub(crate) fn state_mut(&self) -> RefMut<'_, ViewState> {
         crate::access::table::invalidate();
-        self.ivars().state.borrow_mut()
+        self.changing().state.borrow_mut()
+    }
+
+    /// What it was measured to draw, in a popup (`crate::popup`).
+    pub(crate) fn measured(&self) -> &room::Mark {
+        &self.ivars().measured
+    }
+
+    /// Its ivars, as its state is about to change: what it draws past its
+    /// frame may too. In no popup, as nearly all views are, it reads its mark
+    /// alone.
+    #[inline]
+    fn changing(&self) -> &Ivars {
+        let ivars = self.ivars();
+        match ivars.measured.is_kept() {
+            true => self.touch(),
+            false => ivars,
+        }
+    }
+
+    /// [`NshView::changing`] of a view a popup measured. It gives the ivars
+    /// back, so that nothing is kept over the call where it is not made.
+    #[cold]
+    #[inline(never)]
+    fn touch(&self) -> &Ivars {
+        if self.ivars().measured.touch() {
+            crate::popup::touched(self);
+        }
+        self.ivars()
     }
 
     /// Its state, unless it is borrowed to change.
@@ -3894,7 +3937,7 @@ impl NshView {
 
     /// Its state, to change, unless it is borrowed.
     pub(crate) fn try_state_mut(&self) -> Option<RefMut<'_, ViewState>> {
-        self.ivars().state.try_borrow_mut().ok()
+        self.changing().state.try_borrow_mut().ok()
     }
 
     /// Node id.
@@ -5554,7 +5597,7 @@ impl NshView {
                     .is_leaf_layer()
                     .then(|| crate::decor::box_border(&s))
                     .flatten();
-                let mut sides = self.ivars().box_sides.borrow_mut();
+                let mut sides = self.ivars().box_sides.take();
                 if border.is_some() || sides.is_some() {
                     sides.get_or_insert_with(Box::default).show(
                         border,
@@ -5562,6 +5605,7 @@ impl NshView {
                         size.width as f32,
                         size.height as f32,
                     );
+                    self.ivars().box_sides.set(sides);
                 }
             }
         }
@@ -5667,6 +5711,23 @@ impl NshView {
                 crate::transition::moved_elsewhere();
             }
         }
+        // Asked here: with no popup open there is no view to keep for it.
+        if parent.measured().is_kept() {
+            room::children_changed(parent.clone());
+        }
+    }
+
+    /// Is in no parent from now on: the one it was in.
+    fn leave(&self) -> Option<objc2::rc::Weak<ViewObj>> {
+        let parent = self.ivars().parent.borrow_mut().take();
+        self.ivars().left_parent();
+        // One that was not measured counts for nothing in its parent.
+        if self.measured().is_kept()
+            && let Some(parent) = parent.as_ref().and_then(|p| p.load())
+        {
+            room::children_changed(NshView(parent));
+        }
+        parent
     }
 
     /// Whether it is the root view of a surface or of a window.
@@ -6299,7 +6360,7 @@ impl NshView {
 
     /// Takes the border its box draws out of it.
     fn clear_box_sides(&self) {
-        if let Some(mut sides) = self.ivars().box_sides.borrow_mut().take() {
+        if let Some(mut sides) = self.ivars().box_sides.take() {
             crate::surface::quiet(|| sides.clear());
         }
     }
@@ -6618,8 +6679,7 @@ impl NshView {
         };
         for leaf in leaves {
             let leaf = NshView(leaf);
-            leaf.ivars().parent.borrow_mut().take();
-            leaf.ivars().left_parent();
+            leaf.leave();
             leaf.ivars().leaf_of.set(0);
             leaf.ivars().listed_in.set(0);
             leaf.ivars().listed_by.borrow_mut().take();
@@ -6715,8 +6775,7 @@ impl NshView {
             old_parent.track_scrolls(self, false);
             old_parent.adjust_waiting(self.ivars().waiting.get(), false);
         }
-        self.ivars().parent.borrow_mut().take();
-        self.ivars().left_parent();
+        self.leave();
         true
     }
 
@@ -6728,9 +6787,7 @@ impl NshView {
         }
         if self.ivars().leaf_of.replace(0) != 0 {
             crate::surface::quiet(|| crate::text::clear_selection_layer(self));
-            let parent = self.ivars().parent.borrow_mut().take();
-            self.ivars().left_parent();
-            if let Some(parent) = parent.and_then(|p| p.load()).map(NshView) {
+            if let Some(parent) = self.leave().and_then(|p| p.load()).map(NshView) {
                 // Left in its list until the list is next read or the
                 // batch ends ([`NshView::compact_leaves`]).
                 let gone = {
@@ -6757,8 +6814,7 @@ impl NshView {
         if self.state().input_count != 0 {
             crate::text_input::left(self);
         }
-        self.ivars().parent.borrow_mut().take();
-        self.ivars().left_parent();
+        self.leave();
         self.ns().removeFromSuperview();
     }
 

@@ -291,7 +291,9 @@ of one the web view may show: list a meeting service's host under `hosts` to emb
 ### `statusBar`
 
 `"statusBar": true` lets the app change the status bar (the `statusBar` of pages and dialogs in
-[`nsh/base`](../modules/nsh-base.md#status-bar), and `nsh.json`'s `"statusBar"` default).
+[`nsh/base`](../modules/nsh-base.md#status-bar), and `nsh.json`'s `"statusBar"` default), and hide the system's bars
+while a page or dialog fills the screen (`systemBarsHidden`): the status bar, Android's navigation bar and iOS's home
+indicator ([System bars](../modules/nsh-base.md#system-bars)).
 
 ### `clipboard`
 
@@ -437,7 +439,7 @@ if (host.available()) {
 | Files (`fs/promises`) | The promise rejects with `ERR_ACCESS_DENIED`, `permission` `"fs"` and `resource` the path; the disk is never touched. |
 | Processes (`process`) | `run` rejects, and `spawn` and `exit` throw, with `ERR_ACCESS_DENIED`, `permission` `"process"` and `resource` the command (`"exit"` for `exit`); no child starts. |
 | TCP socket (`net.connect`) | The promise rejects with `ERR_ACCESS_DENIED`, `permission` `"network"` and `resource` the `"host:port"`, before any DNS lookup. |
-| Window (`Window.open`, `<Window>`) | Throws `ERR_ACCESS_DENIED`, `permission` `"windows"` and `resource` the window's id; nothing opens. An attribute of `set()` not granted is left as it is, with a warning. |
+| Window (`Window.open`, `<Window>`) | Throws `ERR_ACCESS_DENIED`, `permission` `"windows"` and `resource` the window's id; nothing opens. An attribute of `set()` not granted is left as it is, with a warning. The main window of an app that declares no `<Window>` always opens, without the attributes it needs a grant for (click-through, `"screenSaver"`, a level `levels` leaves out), with a warning. |
 | WebSocket | The `websocket` module's `connect` rejects with `ERR_ACCESS_DENIED`, `permission` `"network"` and `resource` the URL; the global `WebSocket` fires `error` and then `close` (code 1006), as a connection that fails does. |
 
 The errors of the [standard modules](../modules/standard-modules.md#failures) carry `code` `"ERR_ACCESS_DENIED"`, so an
