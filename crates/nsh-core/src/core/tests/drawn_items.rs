@@ -262,7 +262,7 @@ fn taken_over(
     hold: impl FnOnce(&mut Core<FakeEngine>, NodeId),
 ) -> [bool; 2] {
     let mut c = drawn(kind);
-    let mut stays = |c: &mut Core<FakeEngine>, item| {
+    let stays = |c: &mut Core<FakeEngine>, item| {
         let before = named(c, "held");
         show(c, item);
         named(c, "held") == before
