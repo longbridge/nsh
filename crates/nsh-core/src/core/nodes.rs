@@ -503,7 +503,6 @@ impl<M: TextEngine> Core<M> {
             self.unmake(id, made);
         }
         if !in_place && parent != NO_KEY {
-            self.unlink_placement(key);
             self.unlink_inner(key, false, false, false);
         } else if parent != NO_KEY
             && self.nodes[parent as usize]

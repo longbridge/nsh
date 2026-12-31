@@ -2334,7 +2334,8 @@ impl KeyBindingHandle {
     }
 
     /// The key that fired this binding goes on to the next binding below it,
-    /// for a handler that turns out to have no use for it.
+    /// then to the application menu, for a handler that turns out to have
+    /// no use for it.
     #[doc(hidden)]
     pub fn pass_on(&self) {
         act_if_running(Action::PassKey { binding: self.id });
@@ -2624,7 +2625,8 @@ pub fn watch_order(
 /// (not those on no node yet), and returns whether it changed anything. The
 /// core looks after a round that took a node out of the subtree the
 /// elements share too, and while an element is away, after any that put a
-/// node in or took one out.
+/// node in or took one out. Elements that are all out below one node are
+/// looked at again once that node is back.
 #[doc(hidden)]
 pub fn watch_placement(
     elements: impl Fn() -> Vec<super::ElementRef> + 'static,

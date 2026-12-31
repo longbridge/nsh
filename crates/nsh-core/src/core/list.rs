@@ -80,7 +80,7 @@
 //! their ranges are in its offsets, and the last one stops at the end of
 //! the list's content, as CSS `position: sticky` stops at its container's.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, ops::RangeInclusive};
 
 use rustc_hash::FxHashMap;
 
@@ -1756,7 +1756,14 @@ impl ListState {
             }
             && self.viewport_measured()
         {
-            self.pin = None;
+            // The row it scrolled to may be out of the viewport and not
+            // measured yet: followed from here as after a landing.
+            let measured = self.unmeasured_target().is_none();
+            self.dirty |= !measured;
+            self.pin = (!measured).then_some(Pin {
+                animating: false,
+                ..pin
+            });
         }
     }
 
@@ -2077,8 +2084,8 @@ impl ListState {
 
     /// After measurements: where a pinned list goes for its target, which
     /// moved as estimated sizes became real ones. The pin ends once the
-    /// list is there and every item in the viewport is measured (nothing
-    /// visible can move it any more).
+    /// list is there and every item in the viewport and the target's row
+    /// are measured (nothing visible can move it any more).
     pub(super) fn follow_pin(&mut self, anchored: f32) -> Follow {
         let Some(mut pin) = self.pin else {
             return Follow::Stay;
@@ -2109,7 +2116,7 @@ impl ListState {
             self.jump(target);
         }
         pin.at = target;
-        self.pin = (!self.viewport_measured()).then_some(pin);
+        self.pin = (!self.viewport_measured() || self.unmeasured_target().is_some()).then_some(pin);
         if delta == 0.0 {
             Follow::Stay
         } else {
@@ -2120,6 +2127,25 @@ impl ListState {
     /// Whether a scroll command's target is still followed.
     pub(super) fn pinned(&self) -> bool {
         self.pin.is_some()
+    }
+
+    /// The items of the row `scrollToIndex` went to.
+    fn target_row(&self) -> Option<RangeInclusive<u32>> {
+        let PinTarget::Index { index, .. } = self.pin?.target else {
+            return None;
+        };
+        let first = self.row_of(index.min(self.count.checked_sub(1)?)) * self.columns;
+        let last = first.saturating_add(self.columns).min(self.count) - 1;
+        Some(first..=last)
+    }
+
+    /// The items of [`Self::target_row`] while one of them is not measured.
+    /// `viewOffset` may put the viewport far into a row, and the row's
+    /// estimate then ends above all that the window renders: it is bound
+    /// wherever it is, or its size would never be known.
+    fn unmeasured_target(&self) -> Option<RangeInclusive<u32>> {
+        self.target_row()
+            .filter(|row| row.clone().any(|i| !self.sizes.items.contains_key(&i)))
     }
 
     /// Whether every item overlapping the viewport has its measured size.
@@ -2931,7 +2957,11 @@ impl ListState {
             // short of the end. Let the platform finish its drag and bounce
             // instead of sending a competing ScrollBy on every report.
             let settle = bottom && (0.0..=PIN_SLACK).contains(&distance);
-            if !opening && (was.is_nan() || distance > threshold || (end <= was && !settle)) {
+            // The new end and the old one shifted by `kept` round separately.
+            let grew_below = !revealing && distance >= 0.0 && end > was + kept + PIN_SLACK;
+            if !opening
+                && (was.is_nan() || distance > threshold || (end <= was && !settle && !grew_below))
+            {
                 return 0.0;
             }
             // A row growing under its own layout animation: the scroll
@@ -3460,7 +3490,19 @@ impl ListState {
                 .last()
                 .copied()
         });
-        let kept = std::mem::take(&mut self.kept);
+        let mut kept = std::mem::take(&mut self.kept);
+        let kept_len = kept.len();
+        // The row a scroll went to is kept rendered too until it is
+        // measured, also outside the window. An animated scroll goes by the
+        // estimate and is corrected as it lands.
+        if self.pin.is_some_and(|pin| !pin.animating)
+            && self
+                .target_row()
+                .is_some_and(|row| range.is_none_or(|(f, l)| *row.start() < f || l < *row.end()))
+            && let Some(target) = self.unmeasured_target()
+        {
+            kept.extend(target);
+        }
         let mut shown = 0;
         for slot in 0..self.slots.len() as u32 {
             let Some(i) = self.slots[slot as usize].index else {
@@ -3603,6 +3645,7 @@ impl ListState {
             }
         }
         binds[new..].sort_unstable_by_key(|b| b.1);
+        kept.truncate(kept_len);
         self.kept = kept;
         // The overscan binds the next round, once the viewport's rows are
         // laid out.
@@ -5105,6 +5148,46 @@ mod tests {
         l.anchor_end(0.0);
         l.offset = l.own_end();
         l
+    }
+
+    #[test]
+    fn a_followed_list_stays_at_the_end_as_rows_trade_height() {
+        for revealing in [false, true] {
+            let mut l = followed_list();
+            let kept = l.measured(50, 30.0);
+            l.measured(99, 70.0);
+            l.offset += kept;
+            l.revealing = revealing;
+            let scroll = l.anchor_end(kept);
+            if revealing {
+                assert_eq!(scroll, 0.0);
+            } else {
+                assert_eq!(kept + scroll, 0.0);
+                assert_eq!(l.offset, l.own_end());
+            }
+        }
+    }
+
+    #[test]
+    fn a_followed_log_shows_the_new_row_when_it_drops_the_oldest() {
+        let mut l = followed_list();
+        l.splice(0, 1, 0);
+        l.splice(l.count, 0, 1);
+        lay_out(&mut l, &[]);
+        assert_eq!(l.offset, l.own_end());
+    }
+
+    #[test]
+    fn shrinking_rows_above_does_not_pull_a_reader_to_the_end() {
+        let mut l = list(4000, 47.1, 400.0);
+        l.set_follow_end(Some(50.0), false);
+        l.anchor_end(0.0);
+        for i in 0..3000 {
+            l.offset = l.own_end() - 30.0;
+            let kept = l.measured(i, if i % 2 == 0 { 33.3 } else { 33.4 });
+            l.offset += kept;
+            assert_eq!(l.anchor_end(kept), 0.0, "row {i}");
+        }
     }
 
     /// The last row grows by `by`: `end` moves away by that much.

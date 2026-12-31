@@ -27,8 +27,8 @@ use nsh_core::{
     Points,
     geometry::{Bounds, Point, bounds, point, px, size},
     selection::{
-        Handle, KeptRows, SelectionDocument, SelectionModel, SelectionTexts, expand_hit_frame,
-        marker_of, reading_order, reorder,
+        Handle, KeptRows, SelectionDocument, SelectionModel, SelectionTexts, autoscroll_step,
+        expand_hit_frame, marker_of, reading_order, reorder,
     },
 };
 
@@ -622,4 +622,16 @@ extern "system" fn Java_com_longbridge_nsh_SelectableView_nativeKept(
         ),
         None => std::ptr::null_mut(),
     }
+}
+
+/// How far a drag at `at` along a scroll view `extent` long scrolls it per
+/// 60 Hz frame ([`autoscroll_step`], dp).
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_longbridge_nsh_SelectableView_nativeAutoscrollStep(
+    _: JNIEnv<'_>,
+    _: JClass<'_>,
+    at: jfloat,
+    extent: jfloat,
+) -> jfloat {
+    autoscroll_step(Points(at), Points(extent)).0
 }

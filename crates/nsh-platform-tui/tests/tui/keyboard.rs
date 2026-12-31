@@ -1838,8 +1838,9 @@ fn another_portals_capture_does_not_take_a_sibling_portals_keys() {
 }
 
 /// A view that captures every key and listens, around a disabled view that
-/// does both and a focus stop of its own: the focused stop hears the key,
-/// the disabled view hears nothing, and the enabled ancestor still decides.
+/// does both and a portaled focus stop of its own: the focused stop hears
+/// the key, the disabled view hears nothing, and the enabled ancestor still
+/// decides.
 #[component]
 fn DisabledAncestorKeys() -> impl IntoElement {
     let heard = signal(String::from("none"));
@@ -1867,12 +1868,20 @@ fn DisabledAncestorKeys() -> impl IntoElement {
                     ))
                 })
                 .child(
-                    view()
+                    overlay()
+                        .absolute()
+                        .left(px(0.0))
+                        .top(px(0.0))
+                        .w(px(80.0))
                         .h(px(16.0))
-                        .focusable(true)
-                        .on_press(|_: &()| {})
-                        .on_focus(move |_: &()| focused.set("child".into()))
-                        .child(text("child")),
+                        .child(
+                            view()
+                                .h(px(16.0))
+                                .focusable(true)
+                                .on_press(|_: &()| {})
+                                .on_focus(move |_: &()| focused.set("child".into()))
+                                .child(text("child")),
+                        ),
                 ),
         )
         .child(
@@ -2242,4 +2251,81 @@ fn an_app_binding_of_ctrl_h_wins_over_the_diagnostics_prefix() {
     view.handle(key("e", Default::default()));
     draw_until(&mut view, &mut terminal, &rx, "Logs and errors");
     let _ = std::fs::remove_file(&path);
+}
+
+#[component]
+fn StaleRawKeyOnDisable() -> impl IntoElement {
+    let disabled = signal(false);
+    let focused = signal("none");
+    let heard = signal(String::from("none"));
+    let probes = signal(0);
+    on_key("ctrl+k", move |_| probes.update(|n| *n += 1));
+    view()
+        .flex_1()
+        .child(
+            view().disabled(disabled).child(
+                view()
+                    .h(px(16.0))
+                    .focusable(true)
+                    .on_focus(move |_: &()| {
+                        focused.set("child");
+                        disabled.set(true);
+                    })
+                    .on_key_down(move |e: &KeyEvent| heard.set(e.key.to_string()))
+                    .child(text("stale-child")),
+            ),
+        )
+        .child(
+            view().disabled(disabled).child(
+                view()
+                    .h(px(16.0))
+                    .focusable(true)
+                    .on_focus(move |_: &()| focused.set("sibling"))
+                    .child(text("stale-sibling")),
+            ),
+        )
+        .child(
+            view()
+                .h(px(16.0))
+                .focusable(true)
+                .on_focus(move |_: &()| focused.set("after"))
+                .child(text("after")),
+        )
+        .child(text(move || {
+            format!(
+                "dis:{} foc:{} heard:{} pr:{}",
+                disabled.get(),
+                focused.get(),
+                heard.get(),
+                probes.get()
+            )
+        }))
+}
+
+#[test]
+fn stale_raw_key_and_tab_skip_disabled_ancestor_before_redraw() {
+    let (mut view, rx) = surface();
+    let mut terminal = Terminal::new(TestBackend::new(60, 8)).unwrap();
+    view.load(App::Rust(Root::new::<StaleRawKeyOnDisable>(|| ())))
+        .unwrap();
+    draw_until(
+        &mut view,
+        &mut terminal,
+        &rx,
+        "dis:false foc:none heard:none pr:0",
+    );
+
+    assert_eq!(view.handle(key("Tab", Default::default())), Handled::Yes);
+    // Before render() runs reconcile(), catch_up_with_focus applies the batch
+    // that disabled both ancestors; raw_target must not dispatch KeyDown to it,
+    // and Tab must fall back to a live tree check and skip stale-sibling.
+    assert_eq!(view.handle(key("a", Default::default())), Handled::Ignored);
+    assert_eq!(view.handle(key("Tab", Default::default())), Handled::Yes);
+    view.handle(ctrl("k"));
+    draw_until(&mut view, &mut terminal, &rx, "pr:1");
+    let dump = super::dock::dump(&terminal);
+    assert!(
+        dump.contains("dis:true foc:after heard:none pr:1"),
+        "stale raw key or Tab reached disabled descendant:\n{dump}"
+    );
 }
