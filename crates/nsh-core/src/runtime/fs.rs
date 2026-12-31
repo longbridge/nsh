@@ -16,8 +16,8 @@ use crate::access::{fs_roots, in_root, resolved};
 use crate::{
     access::{inside, lexical},
     element::{
-        ClassDef, Held, Instance, JsError, JsHost, JsIn, JsKind, JsObject, JsOwned, JsValue, Later,
-        PropError, Quotas, Ret, System, TsTypes, class, codes, module,
+        Callback, ClassDef, Exception, Held, Instance, JsError, JsHost, JsIn, JsKind, JsObject,
+        JsOwned, JsValue, Later, PropError, Quotas, Ret, System, TsTypes, class, codes, module,
     },
 };
 
@@ -32,10 +32,16 @@ const MAX_PENDING: usize = 1024;
 /// is written, and data read (contents and directory names) until JS takes
 /// it.
 const MAX_IN_FLIGHT: usize = 64 * 1024 * 1024;
+/// The chunks of streams one VM may hold until they are written. Apart from
+/// [`MAX_IN_FLIGHT`], so that a large read beside it does not fail a download
+/// half way.
+const MAX_STREAMED: usize = MAX_WRITE;
 /// The [`Quotas`] kind of outstanding operations.
 const PENDING: &str = "fs.pending";
 /// The [`Quotas`] kind of bytes in flight.
 const IN_FLIGHT: &str = "fs.bytes";
+/// The [`Quotas`] kind of streams' chunks being written.
+const STREAMED: &str = "fs.streamed";
 /// What a read holds of the budget at a time past the size the file had
 /// when it was opened.
 #[cfg(not(target_arch = "wasm32"))]
@@ -78,40 +84,36 @@ impl Fs {
         }))
     }
 
-    /// Writes UTF-8 or Uint8Array bytes, replacing an existing regular
-    /// file; at most 64 MiB, which count toward the file data in flight
-    /// until they are written.
+    /// Writes a string as UTF-8, bytes, or the chunks of an async iterable
+    /// (a `fetch` response's `body`) as they come, replacing an existing
+    /// regular file. A string, a buffer and each chunk are at most 64 MiB;
+    /// the chunks together have no limit, but in a browser 64 MiB. What a
+    /// failed iterable gave before it failed stays in the file, as in Node.
     pub(crate) fn write_file(
         path: String,
-        data: FileData,
+        data: WriteData,
         sys: System,
     ) -> Result<Later<()>, JsError> {
         let grant = grant(&sys, &path, true)?;
-        let too_long = |len: usize| {
-            JsError::Range(format!(
-                "`{}` write is {len} bytes, over the {MAX_WRITE}-byte fs.writeFile limit",
-                grant.name()
-            ))
-            .with_code("ERR_OUT_OF_RANGE")
-        };
         let bytes = match data {
-            FileData::Text(text) => text.into_bytes(),
-            FileData::Bytes(bytes) => bytes,
-            FileData::TooLong(len) => return Err(too_long(len)),
+            WriteData::Chunks(chunks) => {
+                let pending = pending(&sys)?;
+                return Ok(Later::new(async move {
+                    let _pending = pending;
+                    let written = grant.write_chunks(&chunks, &sys.quotas).await;
+                    if written.is_err() {
+                        chunks.stop();
+                    }
+                    written
+                }));
+            }
+            WriteData::Whole(data) => data.into_bytes(grant.name())?,
         };
-        if bytes.len() > MAX_WRITE {
-            return Err(too_long(bytes.len()));
-        }
         let pending = pending(&sys)?;
         let held = sys
             .quotas
             .reserve(IN_FLIGHT, bytes.len(), MAX_IN_FLIGHT)
-            .ok_or_else(|| {
-                JsError::Error(format!(
-                    "fs exceeded the per-runtime limit of {MAX_IN_FLIGHT} bytes of file data in flight"
-                ))
-                .with_code(codes::QUOTA_EXCEEDED)
-            })?;
+            .ok_or_else(in_flight_exceeded)?;
         Ok(Later::new(async move {
             let _held = (pending, held);
             grant.write(bytes).await
@@ -256,6 +258,152 @@ pub(crate) enum FileData {
     Bytes(Vec<u8>),
     /// Bytes past what one `writeFile` writes, left uncopied: their length.
     TooLong(usize),
+}
+
+impl FileData {
+    /// The bytes to write to `name`, at most [`MAX_WRITE`].
+    fn into_bytes(self, name: &str) -> Result<Vec<u8>, JsError> {
+        let len = match self {
+            FileData::Text(text) if text.len() <= MAX_WRITE => return Ok(text.into_bytes()),
+            FileData::Bytes(bytes) if bytes.len() <= MAX_WRITE => return Ok(bytes),
+            FileData::Text(text) => text.len(),
+            FileData::Bytes(bytes) => bytes.len(),
+            FileData::TooLong(len) => len,
+        };
+        Err(too_long(name, len))
+    }
+}
+
+/// A write of `len` bytes to `name` at once, past [`MAX_WRITE`].
+fn too_long(name: &str, len: usize) -> JsError {
+    JsError::Range(format!(
+        "`{name}` write is {len} bytes, over the {MAX_WRITE}-byte fs.writeFile limit"
+    ))
+    .with_code("ERR_OUT_OF_RANGE")
+}
+
+/// A write past the VM's [`MAX_IN_FLIGHT`].
+fn in_flight_exceeded() -> JsError {
+    JsError::Error(format!(
+        "fs exceeded the per-runtime limit of {MAX_IN_FLIGHT} bytes of file data in flight"
+    ))
+    .with_code(codes::QUOTA_EXCEEDED)
+}
+
+/// What `writeFile` writes: all of it, or an async iterable's chunks.
+#[derive(Debug)]
+pub(crate) enum WriteData {
+    Whole(FileData),
+    Chunks(Chunks),
+}
+
+impl JsValue for WriteData {
+    fn ts_type(_types: &mut TsTypes) -> String {
+        "string | Uint8Array | AsyncIterable<string | Uint8Array>".into()
+    }
+
+    fn from_js(value: JsIn<'_>) -> Result<Self, PropError> {
+        if value.kind() == JsKind::Object
+            && let Some(pull) = value.host().chunk_puller(value.raw())?
+        {
+            let pull = JsOwned::new(value.host(), pull);
+            if let Some(handle) = value.host().callback(pull.get().raw()) {
+                return Ok(WriteData::Chunks(Chunks(Callback::from_handle(handle))));
+            }
+        }
+        FileData::from_js(value).map(WriteData::Whole)
+    }
+
+    fn to_js<'a>(&self, host: &'a dyn JsHost) -> Result<JsOwned<'a>, PropError> {
+        match self {
+            WriteData::Whole(data) => data.to_js(host),
+            WriteData::Chunks(_) => Err(PropError("an iterable is only taken from JS".into())),
+        }
+    }
+}
+
+/// An async iterable's chunks: [`JsHost::chunk_puller`]'s function. The
+/// iteration starts with the first chunk asked for, once the file is open,
+/// so a path that does not open leaves the iterable unused.
+#[derive(Debug)]
+pub(crate) struct Chunks(Callback<bool, Step>);
+
+/// One result of the iterator.
+enum Step {
+    Done,
+    Chunk(FileData),
+    /// Not what an iterator gives, or no chunk to write.
+    Wrong(PropError),
+}
+
+impl crate::element::CallbackRet for Step {
+    fn ts_type(_types: &mut TsTypes) -> String {
+        "IteratorResult<string | Uint8Array>".into()
+    }
+
+    fn from_js(value: JsIn<'_>) -> Result<Self, PropError> {
+        if value.kind() != JsKind::Object {
+            return Ok(Step::Wrong(value.expected("an iterator result")));
+        }
+        let done = value.field("done")?;
+        let over = match done.get().kind() {
+            JsKind::Undefined | JsKind::Null => false,
+            JsKind::Bool => done.get().as_bool() == Some(true),
+            JsKind::Number => done.get().as_number().is_some_and(|n| n != 0.0),
+            _ => true,
+        };
+        if over {
+            return Ok(Step::Done);
+        }
+        Ok(<FileData as JsValue>::from_js(value.field("value")?.get())
+            .map_or_else(Step::Wrong, Step::Chunk))
+    }
+}
+
+impl Chunks {
+    /// The next chunk to write to `name` (`None`: that was all), and what
+    /// it holds of the budget; or what the iterable failed with.
+    async fn next(&self, name: &str, quotas: &Quotas) -> Result<Option<(Vec<u8>, Held)>, JsError> {
+        let bytes = match self.0.call_async_traced(false).await {
+            Ok(Step::Done) => return Ok(None),
+            Ok(Step::Chunk(data)) => data.into_bytes(name)?,
+            Ok(Step::Wrong(e)) => return Err(JsError::Type(format!("writeFile chunk: {}", e.0))),
+            Err(e) => return Err(rethrown(e)),
+        };
+        let held = quotas
+            .reserve(STREAMED, bytes.len(), MAX_STREAMED)
+            .ok_or_else(|| {
+                JsError::Error(format!(
+                    "cannot write `{name}`: the runtime already holds {MAX_STREAMED} bytes of streamed file data"
+                ))
+                .with_code(codes::QUOTA_EXCEEDED)
+            })?;
+        Ok(Some((bytes, held)))
+    }
+
+    /// Ends an iteration nobody goes on with, as leaving a `for await` does:
+    /// a response's body stops downloading. Nothing once it ended by itself
+    /// or before it began.
+    fn stop(&self) {
+        self.0.post(true);
+    }
+}
+
+/// What an iterable threw, as `writeFile` rejects with it: its message, its
+/// `name` (`"AbortError"`) and its `code`.
+fn rethrown(e: Exception) -> JsError {
+    let field = |key: &str| Some(e.thrown.as_ref()?.get(key)?.as_str()?.to_owned());
+    let (name, code) = (field("name"), field("code"));
+    let error = match name.as_deref() {
+        Some("TypeError") => JsError::Type(e.message),
+        Some("RangeError") => JsError::Range(e.message),
+        Some("Error") | None => JsError::Error(e.message),
+        Some(name) => JsError::Error(e.message).with("name", name),
+    };
+    match code {
+        Some(code) => error.with_code(&code),
+        None => error,
+    }
 }
 
 impl JsValue for FileData {
@@ -1501,6 +1649,32 @@ impl Grant {
         .await
     }
 
+    /// Writes `chunks` one after another: the next is asked for once the one
+    /// before is written, so a fast sender waits for the disk.
+    async fn write_chunks(self, chunks: &Chunks, quotas: &Quotas) -> Result<(), JsError> {
+        let (grant, mut file) = blocking(move || {
+            let file = self
+                .open(true)
+                .and_then(|(dir, relative)| confined::open_file(&dir, &relative, true))
+                .map_err(|e| self.error("write", "open", e))?;
+            file.set_len(0)
+                .map_err(|e| self.error("write", "ftruncate", e))?;
+            Ok((std::sync::Arc::new(self), file))
+        })
+        .await?;
+        while let Some((bytes, _held)) = chunks.next(&grant.name, quotas).await? {
+            let writer = grant.clone();
+            file = blocking(move || {
+                use std::io::Write;
+                file.write_all(&bytes)
+                    .map_err(|e| writer.error("write", "write", e))?;
+                Ok(file)
+            })
+            .await?;
+        }
+        Ok(())
+    }
+
     async fn mkdir(self, recursive: bool, mode: Option<u32>) -> Result<(), JsError> {
         blocking(move || {
             self.open_without_dangling(true)
@@ -1743,6 +1917,27 @@ impl VirtualGrant {
     async fn write(self, bytes: Vec<u8>) -> Result<(), JsError> {
         self.unit(crate::filesystem::FileOperation::Write(bytes), "write")
             .await
+    }
+    /// The host replaces a file in one piece: the chunks are gathered, at most
+    /// [`MAX_WRITE`] bytes of them. The file is emptied first, as natively: a
+    /// path that does not open leaves the iterable unused.
+    async fn write_chunks(self, chunks: &Chunks, quotas: &Quotas) -> Result<(), JsError> {
+        let mut all = Vec::new();
+        let mut held = Vec::new();
+        self.run(crate::filesystem::FileOperation::Write(Vec::new()), "write")
+            .await?;
+        while let Some((bytes, _)) = chunks.next(self.name(), quotas).await? {
+            if all.len() + bytes.len() > MAX_WRITE {
+                return Err(too_long(self.name(), all.len() + bytes.len()));
+            }
+            held.push(
+                quotas
+                    .reserve(IN_FLIGHT, bytes.len(), MAX_IN_FLIGHT)
+                    .ok_or_else(in_flight_exceeded)?,
+            );
+            all.extend_from_slice(&bytes);
+        }
+        self.write(all).await
     }
     /// The host filesystem has no permission bits to set: `mode` is ignored.
     async fn mkdir(self, recursive: bool, _mode: Option<u32>) -> Result<(), JsError> {
@@ -2816,7 +3011,7 @@ mod tests {
         for line in [
             "export declare function readFile(path: string): Promise<Uint8Array>;",
             r#"export declare function readFile(path: string, encoding: "utf8" | { encoding: "utf8" }): Promise<string>;"#,
-            "export declare function writeFile(path: string, data: string | Uint8Array): Promise<void>;",
+            "export declare function writeFile(path: string, data: string | Uint8Array | AsyncIterable<string | Uint8Array>): Promise<void>;",
             "export declare function readdir(path: string, options: { withFileTypes: true }): Promise<Dirent[]>;",
             "export declare function readdir(path: string, options?: ReaddirOptions | null): Promise<(string)[]>;",
             "export declare function mkdir(path: string, options?: MakeDirectoryOptions | null): Promise<void>;",

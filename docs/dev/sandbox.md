@@ -165,7 +165,8 @@ trusted: every limit and check is enforced in Rust, never in JS.
   root by cap-std where there is an `O_PATH`, else by `confined::enter` (Apple's platforms). A write creates a root
   that does not exist yet, a read finds nothing in it. Operations on links (`lstat`, `readlink`,
   `exists`, `unlink`, `rename`, `rmdir`) act on the last component itself. Files are opened non-blocking and must be regular files. One VM has at most 1024 operations and
-  64 MiB of file data in flight (`nsh_core::runtime::fs`, counted in the VM's `Quotas`). `${dataDir}`, `${pluginDir}`,
+  64 MiB of file data in flight (`nsh_core::runtime::fs`, counted in the VM's `Quotas`). The chunks of streams
+  `writeFile` takes are counted apart (64 MiB waiting to be written), so a large read does not fail a download. `${dataDir}`, `${pluginDir}`,
   `${homeDir}` and `${cacheDir}` are resolved from trusted host configuration; `${cacheDir}` is the
   directory `nsh_core::cache_dir()` reports, and is unconfigured (so grants nothing) where the app keeps no disk cache:
   the web, or disk caching off. On Windows the root `/` stands for every local drive (`access::fs_roots`, expanded

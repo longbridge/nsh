@@ -32,6 +32,7 @@ use std::{
     ptr,
 };
 
+pub(crate) use streams::readable::chunk_puller;
 use js::{Args, Closure, Ctx, Native, R, Raw, Throw, Trace, UNDEFINED, V};
 use rquickjs::qjs;
 

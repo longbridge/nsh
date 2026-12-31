@@ -486,6 +486,115 @@ import fs from "fs/promises";
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// `writeFile` writes an async iterable's chunks as they come: more of them
+/// than one write holds, beside a write that uses the whole budget of file
+/// data up. The next chunk is asked for once the one before is written.
+#[test]
+fn a_stream_is_written_past_the_limit_of_one_write() {
+    let (root, app) = support_dir("streamed-write");
+    let (_engine, rx) = start(
+        r#"
+import fs from "fs/promises";
+(async () => {
+  const size = 16 * 1024 * 1024;
+  async function* chunks() {
+    for (let i = 1; i <= 5; i++) {
+      const written = i === 1 ? 0 : (await fs.stat("large")).size;
+      if (written !== (i - 1) * size) throw new Error(`${written} bytes before chunk ${i}`);
+      yield new Uint8Array(size).fill(i);
+    }
+    yield "end é";
+  }
+  await fs.writeFile("large", "what was there");
+  const streamed = fs.writeFile("large", chunks());
+  await fs.writeFile("beside", new Uint8Array(64 * 1024 * 1024));
+  await streamed;
+  await fs.writeFile("body", new Response("from a response").body);
+  await fs.writeFile("empty", "old");
+  await fs.writeFile("empty", (async function* () {})());
+  report("ok");
+})().catch((e) => report(String(e)));
+"#,
+        DATA_GRANT,
+        Some(root.clone()),
+        Default::default(),
+    );
+    assert_eq!(shown(&rx, "done"), "done ok");
+    let large = std::fs::read(app.join("large")).unwrap();
+    let size = 16 * 1024 * 1024;
+    assert_eq!(large.len(), 5 * size + "end é".len());
+    for (i, chunk) in large.chunks(size).take(5).enumerate() {
+        assert!(chunk.iter().all(|b| usize::from(*b) == i + 1), "chunk {i}");
+    }
+    assert_eq!(&large[5 * size..], "end é".as_bytes());
+    assert_eq!(std::fs::read(app.join("body")).unwrap(), b"from a response");
+    assert_eq!(std::fs::read(app.join("empty")).unwrap(), b"");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// A streamed write that fails rejects with why and lets go of the iterable:
+/// one that threw is over, one that gave no data is returned from, and one
+/// whose file did not open was never begun.
+#[test]
+fn a_failed_streamed_write_says_why_and_ends_the_iterable() {
+    let (root, app) = support_dir("streamed-write-fails");
+    let (_engine, rx) = start(
+        r#"
+import fs from "fs/promises";
+(async () => {
+  const seen = [];
+  const why = async (path, data) => {
+    try { await fs.writeFile(path, data); seen.push("written"); }
+    catch (e) { seen.push(`${e instanceof TypeError} ${e.name} ${e.code} ${e.message}`); }
+  };
+  await why("threw", (async function* () {
+    yield "kept";
+    throw Object.assign(new Error("line dropped"), { name: "AbortError", code: "ECONNRESET" });
+  })());
+  let ended = false;
+  const wrong = (async function* () { try { yield "a"; yield 7; } finally { ended = true; } })();
+  await why("wrong", wrong);
+  // `return()` runs in a turn of its own.
+  await new Promise((r) => setTimeout(r, 0));
+  seen.push(`ended ${ended}`);
+  let cancelled = false;
+  await why("wrong", new ReadableStream({ pull: (c) => c.enqueue(7), cancel: () => { cancelled = true; } }));
+  await new Promise((r) => setTimeout(r, 0));
+  seen.push(`cancelled ${cancelled}`);
+  await why("aborted", new ReadableStream({ start: (c) => c.error(AbortSignal.abort().reason) }));
+  const body = new Response("again").body;
+  await why("missing/file", body);
+  seen.push(`locked ${body.locked}`);
+  await why("retried", body);
+  await why("/outside", new Response("x").body);
+  await why("number", 7);
+  report(seen.join("|"));
+})().catch((e) => report(String(e)));
+"#,
+        DATA_GRANT,
+        Some(root.clone()),
+        Default::default(),
+    );
+    let shown = shown(&rx, "done");
+    let seen: Vec<&str> = shown.trim_start_matches("done ").split('|').collect();
+    assert_eq!(seen[0], "false AbortError ECONNRESET line dropped");
+    assert!(seen[1].starts_with("true TypeError undefined"), "{shown}");
+    assert_eq!(seen[2], "ended true");
+    assert!(seen[3].starts_with("true TypeError undefined"), "{shown}");
+    assert_eq!(seen[4], "cancelled true");
+    assert!(seen[5].starts_with("false AbortError"), "{shown}");
+    assert!(seen[6].starts_with("false Error ENOENT"), "{shown}");
+    assert_eq!(seen[7..9], ["locked false", "written"]);
+    assert!(
+        seen[9].starts_with("false Error ERR_ACCESS_DENIED"),
+        "{shown}"
+    );
+    assert!(seen[10].starts_with("true TypeError"), "{shown}");
+    assert_eq!(std::fs::read(app.join("threw")).unwrap(), b"kept");
+    assert_eq!(std::fs::read(app.join("retried")).unwrap(), b"again");
+    let _ = std::fs::remove_dir_all(root);
+}
+
 /// `writeFile` takes as much as `readFile` returns, so an app can read back
 /// what it wrote. Such a write holds the VM's whole budget of file data
 /// until it settles.

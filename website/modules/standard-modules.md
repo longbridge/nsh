@@ -116,7 +116,47 @@ Roots are absolute paths, `${dataDir}` (this app's data directory, chosen by the
 
 Failures carry Node's error properties: `code` (`ENOENT`, `EEXIST`, `ENOTDIR`, `EISDIR`, `ENOTEMPTY`, `ELOOP`, `EACCES`, `EPERM`, ...; `EILSEQ` for text that is not UTF-8, `ERR_FS_FILE_TOO_LARGE` past the read limit), `syscall` and `path`, so `error.code === "ENOENT"` tells a missing file apart. A path outside the grants rejects with `ERR_ACCESS_DENIED`, a call in a browser without OPFS with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`, and a wrong argument (an unknown encoding or option) with a `TypeError`.
 
-`readFile` returns a `Uint8Array`, or a string with `"utf8"`, and reads files up to 64 MiB. `writeFile` writes a string or `Uint8Array` of up to 64 MiB (text counts in UTF-8 bytes), creating or replacing a regular file. `readdir` lists up to 10 000 names (1 MiB of them; a larger directory rejects with a `RangeError`, `code` `ERR_OUT_OF_RANGE`), sorted, or `Dirent`s (`name`, `isDirectory()`) with `{ withFileTypes: true }`. `stat` and `lstat` resolve a `Stats` with `size`, `mode`, `mtimeMs` / `atimeMs` / `birthtimeMs`, `mtime` / `atime` / `birthtime` as `Date`s, and `isFile()`, `isDirectory()` and `isSymbolicLink()`. `rmdir` removes one empty directory. One VM runs up to 1024 operations at a time and holds up to 64 MiB of file data in flight (data handed to `writeFile` until it is written, data read until its promise settles); a call past these limits rejects with `ERR_NSH_QUOTA_EXCEEDED`, and a `writeFile` past 64 MiB with a `RangeError` (`code` `ERR_OUT_OF_RANGE`). Reads and writes share the 64 MiB, so await a large `writeFile` before starting other reads or writes.
+`readFile` returns a `Uint8Array`, or a string with `"utf8"`, and reads files up to 64 MiB. `writeFile` writes a string or `Uint8Array` of up to 64 MiB (text counts in UTF-8 bytes), creating or replacing a regular file. Like Node's, it also takes an async iterable of them, such as a `fetch` response's `body`, and writes each chunk as it comes, so a download of any size goes to disk without being held in memory ([below](#large-downloads)). `readdir` lists up to 10 000 names (1 MiB of them; a larger directory rejects with a `RangeError`, `code` `ERR_OUT_OF_RANGE`), sorted, or `Dirent`s (`name`, `isDirectory()`) with `{ withFileTypes: true }`. `stat` and `lstat` resolve a `Stats` with `size`, `mode`, `mtimeMs` / `atimeMs` / `birthtimeMs`, `mtime` / `atime` / `birthtime` as `Date`s, and `isFile()`, `isDirectory()` and `isSymbolicLink()`. `rmdir` removes one empty directory. One VM runs up to 1024 operations at a time and holds up to 64 MiB of file data in flight (data handed to `writeFile` until it is written, data read until its promise settles); a call past these limits rejects with `ERR_NSH_QUOTA_EXCEEDED`, and a `writeFile` past 64 MiB with a `RangeError` (`code` `ERR_OUT_OF_RANGE`). Reads and writes share the 64 MiB, so await a large `writeFile` before starting other reads or writes.
+
+### Large downloads
+
+```tsx
+import { rename, writeFile } from "fs/promises";
+
+async function download(url: string, path: string) {
+  const response = await fetch(url);
+  if (!response.ok || !response.body) throw new Error(`HTTP ${response.status}`);
+  await writeFile(`${path}.part`, response.body);
+  await rename(`${path}.part`, path);
+}
+```
+
+The next chunk is read once the one before is written. Any async iterable works, so an `async function*` can report progress, or go on with a `Range` request when the connection drops. This one is for a file the server sends as it is, without a `Content-Encoding`; `If-Range` makes it fail, not mix two versions, when the file changed meanwhile:
+
+```tsx
+async function* resumable(url: string, onProgress: (bytes: number) => void) {
+  let at = 0;
+  let etag = "";
+  for (let tries = 0; ; tries++) {
+    try {
+      const response = await fetch(url, { headers: at > 0 ? { Range: `bytes=${at}-`, "If-Range": etag } : {} });
+      if (response.status !== (at > 0 ? 206 : 200) || !response.body) throw new Error(`HTTP ${response.status}`);
+      etag = response.headers.get("etag") ?? "";
+      for await (const chunk of response.body) {
+        yield chunk;
+        onProgress((at += chunk.length));
+      }
+      return;
+    } catch (error) {
+      if (tries === 5 || (at > 0 && !etag)) throw error;
+    }
+  }
+}
+
+await writeFile(path, resumable(url, setProgress));
+```
+
+When the iterable fails, `writeFile` rejects with its error (the message, `name` and `code`) and the file keeps the chunks written so far. When the write fails, the iterable is ended, which stops a download. Each chunk is at most 64 MiB. In a browser the chunks are gathered before they are stored, at most 64 MiB together.
 
 Browser storage is scoped to the page's origin and the app's own namespace, with the same file grants and size limits checked in Rust. OPFS requires a secure context, such as HTTPS or localhost. File modification times come from browser metadata; unknown access/birth times and modes are zero. `rename` uses an atomic browser handle move and reports `ENOTSUP` when the browser does not provide it. Browser entries are regular files or directories, and `readlink` reports `EINVAL`.
 

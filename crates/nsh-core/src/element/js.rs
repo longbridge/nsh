@@ -288,6 +288,16 @@ pub trait JsHost {
         let _ = (v, args);
         Err(PropError(format!("`{name}` cannot be called here")))
     }
+    /// A function that iterates `v`, an async iterable (`null` or `undefined`
+    /// as its `Symbol.asyncIterator`: `None`, as for a host without them).
+    /// `pull(false)` starts the iteration the first time and gives the
+    /// promise of the iterator's next result; `pull(true)` ends one that
+    /// started and is not over (the iterator's `return()`), ignoring what
+    /// that fails with.
+    fn chunk_puller(&self, v: JsRaw) -> Result<Option<JsRaw>, PropError> {
+        let _ = v;
+        Ok(None)
+    }
     /// `v` as JSON (as `JSON.stringify` sees it).
     fn to_json(&self, v: JsRaw) -> Result<JsonValue, PropError>;
     /// A short text showing `v`, for errors (`"abc"`, `{}`).
