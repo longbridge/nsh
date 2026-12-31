@@ -273,18 +273,32 @@ struct PageOrigin {
     in_tree: bool,
 }
 
-/// A drag measures the siblings in a row or list together, often also
-/// a scroll view in each row. Keep the last parent at each of those
-/// two levels for one scan, ending before anything can move.
+/// Parent origins used during one scan of destinations or scroll views.
+/// Keep the storage for the drag, but measure again on every scan.
 #[derive(Default)]
 pub(super) struct DragOrigins {
-    parent: Option<(Key, DragOrigin)>,
-    outer: Option<(Key, DragOrigin)>,
+    /// The page epoch in this private table identifies the scan. A
+    /// scroll invalidates every entry without clearing the whole table.
+    scan: u64,
+    parents: Vec<DragOrigin>,
+    walk: Vec<Key>,
+}
+
+impl DragOrigins {
+    pub(super) fn begin(&mut self) {
+        self.scan += 1;
+    }
+
+    #[inline]
+    fn get(&self, key: Key) -> Option<DragOrigin> {
+        let origin = self.parents.get(key as usize)?;
+        (origin.page.epoch == self.scan).then_some(*origin)
+    }
 }
 
 /// Keep the unshifted origin too: an unknown transform anywhere on the
 /// path leaves the whole hit box at its layout position.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct DragOrigin {
     page: PageOrigin,
     shift: Option<(f32, f32)>,
@@ -549,7 +563,7 @@ impl<M: TextEngine> Core<M> {
                     return false;
                 }
             }
-            if node.parent == NO_KEY || node.is_overlay() || self.own_root_view(k) {
+            if node.parent == NO_KEY || node.is_overlay() || self.is_own_root_view(node) {
                 return true;
             }
             k = node.parent;
@@ -566,12 +580,8 @@ impl<M: TextEngine> Core<M> {
         let mut k = key;
         loop {
             let node = &self.nodes[k as usize];
-            let (dx, dy) = self.translation_of(node)?;
-            let (px, py) = self.pin_shift(k)?;
-            let scale = self.page_origin(k).scale;
-            x += (dx + px) * scale;
-            y += (dy + py) * scale;
-            if node.parent == NO_KEY || node.is_overlay() || self.own_root_view(k) {
+            (x, y) = self.add_drawn_shift(k, node, (x, y), || self.page_origin(k).scale)?;
+            if node.parent == NO_KEY || node.is_overlay() || self.is_own_root_view(node) {
                 return Some((x, y));
             }
             k = node.parent;
@@ -579,6 +589,31 @@ impl<M: TextEngine> Core<M> {
                 return None;
             }
         }
+    }
+
+    /// A plain view contributes no shift. In particular we can skip
+    /// looking up its page scale when testing a clip.
+    #[inline]
+    fn add_drawn_shift(
+        &self,
+        key: Key,
+        node: &Node,
+        (x, y): (f32, f32),
+        scale: impl FnOnce() -> f32,
+    ) -> Option<(f32, f32)> {
+        let pin = self.pinning_scrolls != 0
+            && (node.kind == Kind::Cell || node.rare.as_ref().is_some_and(|r| r.sticky.is_some()));
+        if !pin && node.view_style.transform.ops().is_empty() {
+            return Some((x, y));
+        }
+        let (dx, dy) = self.translation_of(node)?;
+        let (px, py) = if pin {
+            self.pin_shift(key)?
+        } else {
+            (0.0, 0.0)
+        };
+        let scale = scale();
+        Some((x + (dx + px) * scale, y + (dy + py) * scale))
     }
 
     /// What `node`'s transform moves it by, when it only does that.
@@ -1443,12 +1478,14 @@ impl<M: TextEngine> Core<M> {
         if !has_frame(node) {
             return None;
         }
-        let DragOrigin { page, shift } = self.drag_origin(key, &mut origins.parent, |parent| {
-            self.drag_origin(parent, &mut origins.outer, |key| DragOrigin {
-                page: self.page_origin(key),
-                shift: self.drawn_shift(key),
-            })
+        let up = (node.parent != NO_KEY).then(|| {
+            let k = node.parent;
+            let origin = origins
+                .get(k)
+                .unwrap_or_else(|| self.find_drag_origin(k, origins));
+            (&self.nodes[k as usize], origin)
         });
+        let DragOrigin { page, shift } = self.drag_origin_in(key, node, up);
         if !page.in_tree {
             return None;
         }
@@ -1463,58 +1500,55 @@ impl<M: TextEngine> Core<M> {
         ))
     }
 
-    /// One step of [`Self::page_origin_in`] and [`Self::drawn_shift`] from
-    /// a shared parent. The parent need not have a frame of its own.
-    #[inline]
-    fn drag_origin(
-        &self,
-        key: Key,
-        last: &mut Option<(Key, DragOrigin)>,
-        measure: impl FnOnce(Key) -> DragOrigin,
-    ) -> DragOrigin {
-        let node = &self.nodes[key as usize];
-        if node.parent == NO_KEY || node.is_overlay() || self.is_own_root_view(node) {
-            return DragOrigin {
-                page: self.page_origin(key),
-                shift: self.drawn_shift(key),
-            };
+    /// Walk only as far as the first shared ancestor, in any target order.
+    /// Compute the page origin and the shift together on the way back down.
+    fn find_drag_origin(&self, key: Key, origins: &mut DragOrigins) -> DragOrigin {
+        let mut k = key;
+        origins.walk.clear();
+        let mut up = loop {
+            if k == NO_KEY {
+                break None;
+            }
+            let node = &self.nodes[k as usize];
+            match origins.parents.get(k as usize) {
+                Some(origin) if origin.page.epoch == origins.scan => break Some((node, *origin)),
+                Some(_) => {}
+                None => origins
+                    .parents
+                    .resize(k as usize + 1, DragOrigin::default()),
+            }
+            origins.walk.push(k);
+            k = node.parent;
+        };
+        for &k in origins.walk.iter().rev() {
+            let node = &self.nodes[k as usize];
+            let mut origin = self.drag_origin_in(k, node, up);
+            origin.page.epoch = origins.scan;
+            origins.parents[k as usize] = origin;
+            up = Some((node, origin));
         }
-        let parent = &self.nodes[node.parent as usize];
-        let up = match *last {
-            Some((k, up)) if k == node.parent => up,
-            _ => {
-                let mut up = measure(node.parent);
+        up.expect("walk started at a parent").1
+    }
+
+    /// One step of [`Self::page_origin_in`] and [`Self::drawn_shift`].
+    #[inline(always)]
+    fn drag_origin_in(&self, key: Key, node: &Node, up: Option<(&Node, DragOrigin)>) -> DragOrigin {
+        let page = self.page_origin_in(key, node, up.map(|(n, origin)| (n, origin.page)));
+        let shift = match up {
+            Some((parent, up)) if !node.is_overlay() && !self.is_own_root_view(node) => {
                 if parent
                     .list
                     .as_ref()
                     .is_some_and(|l| l.horizontal && l.mirrored)
                 {
-                    up.shift = None;
+                    None
+                } else {
+                    up.shift
                 }
-                *last = Some((node.parent, up));
-                up
             }
+            _ => Some((0.0, 0.0)),
         };
-        let page = self.page_origin_in(key, node, Some((parent, up.page)));
-        // Most siblings inherit the whole shift. Only a sticky view or a
-        // list cell can add a pin of its own.
-        let pin = self.pinning_scrolls != 0
-            && (node.kind == Kind::Cell || node.rare.as_ref().is_some_and(|r| r.sticky.is_some()));
-        if !pin && node.view_style.transform.ops().is_empty() {
-            return DragOrigin {
-                page,
-                shift: up.shift,
-            };
-        }
-        let shift = up.shift.and_then(|(x, y)| {
-            let (dx, dy) = self.translation_of(node)?;
-            let (px, py) = if pin {
-                self.pin_shift(key)?
-            } else {
-                (0.0, 0.0)
-            };
-            Some((x + (dx + px) * page.scale, y + (dy + py) * page.scale))
-        });
+        let shift = shift.and_then(|by| self.add_drawn_shift(key, node, by, || page.scale));
         DragOrigin { page, shift }
     }
 

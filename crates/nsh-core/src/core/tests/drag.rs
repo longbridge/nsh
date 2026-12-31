@@ -1428,6 +1428,43 @@ fn a_held_drag_follows_a_translation_from_its_own_drag_over_style() {
 }
 
 #[test]
+fn a_drag_shares_a_translated_parent_but_only_one_branch_falls_back_to_layout() {
+    use StyleValue::{Number, Str};
+    let mut c = core();
+    add(&mut c, 2, Tag::View, ROOT_ID, &at(280.0, 0.0, 40.0, 40.0));
+    add(&mut c, 4, Tag::Scroll, ROOT_ID, &at(0.0, 0.0, 260.0, 300.0));
+    let content = [
+        ("height", Number(600.0)),
+        ("transform", Str("translateX(40px)")),
+    ];
+    add(&mut c, 6, Tag::View, 4, &content);
+    for (column, x) in [(8, 0.0), (10, 100.0)] {
+        let mut style = at(x, 0.0, 100.0, 100.0).to_vec();
+        if column == 10 {
+            style.push(("transform", Str("scale(2)")));
+        }
+        add(&mut c, column, Tag::View, 6, &style);
+        let row = column + 4;
+        add(&mut c, row, Tag::View, column, &at(0.0, 40.0, 40.0, 40.0));
+        apply(&mut c, listen(row, &DESTINATION));
+    }
+    hold(&mut c, 2, (300.0, 20.0));
+    for scroll in [0.0, 20.0] {
+        c.set_scroll_offset(4, point(px(0.0), px(scroll)), u32::MAX);
+        let y = 50.0 - scroll;
+        assert_eq!(over(&mut c, 2, 50.0, y), Some((12, 10.0, 10.0)));
+        assert_eq!(over(&mut c, 2, 110.0, y), Some((14, 10.0, 10.0)));
+        assert_eq!(over(&mut c, 2, 150.0, y), None);
+    }
+    // Removing the scale makes this branch inherit the translation too.
+    apply(&mut c, vec![style_op(10, &at(100.0, 0.0, 100.0, 100.0))]);
+    c.commit();
+    assert_eq!(over(&mut c, 2, 150.0, 30.0), Some((14, 10.0, 10.0)));
+    apply(&mut c, vec![Op::Release { id: 6 }]);
+    assert_eq!(over(&mut c, 2, 150.0, 30.0), None);
+}
+
+#[test]
 fn a_translated_row_hears_which_half_the_drag_is_over_and_drops_on() {
     let mut row = at(20.0, 10.0, 40.0, 40.0).to_vec();
     row.push(("transform", StyleValue::Str("translateY(40px)")));
@@ -1512,6 +1549,38 @@ fn a_scroll_view_in_a_zoomed_one_steps_near_its_edge_as_it_shows() {
     }
 }
 
+fn add_destinations(
+    c: &mut Core<FakeEngine>,
+    root: NodeId,
+    rows: u32,
+    columns: u32,
+    wrappers: u32,
+    translated: bool,
+) {
+    let mut ids = (10..).step_by(2);
+    for column in 0..columns {
+        let mut parent = root;
+        if columns > 1 {
+            parent = ids.next().unwrap();
+            let x = column as f32 * 50.0;
+            add(c, parent, Tag::View, root, &at(x, 0.0, 50.0, 480.0));
+        }
+        for row in 0..rows / columns {
+            let mut view = parent;
+            for depth in 0..=wrappers {
+                let id = ids.next().unwrap();
+                let y = if depth == 0 { row as f32 * 40.0 } else { 0.0 };
+                add(c, id, Tag::View, view, &at(0.0, y, 50.0, 40.0));
+                view = id;
+            }
+            if translated {
+                apply(c, vec![class_op(view, "translate-x-2")]);
+            }
+            apply(c, listen(view, &DESTINATION));
+        }
+    }
+}
+
 /// Moving within a row can reuse its geometry. Crossing rows changes
 /// `data-drag-over`. Neither case scrolls or commits between moves.
 #[test]
@@ -1530,28 +1599,7 @@ fn per_move_cost_of_a_drag_without_scrolling() {
     ] {
         let mut c = core();
         add(&mut c, 2, Tag::View, ROOT_ID, &at(280.0, 0.0, 40.0, 40.0));
-        let mut ids = (4..).step_by(2);
-        for column in 0..columns {
-            let mut parent = ROOT_ID;
-            if columns > 1 {
-                parent = ids.next().unwrap();
-                let x = column as f32 * 50.0;
-                add(&mut c, parent, Tag::View, ROOT_ID, &at(x, 0.0, 50.0, 480.0));
-            }
-            for row in 0..rows / columns {
-                let mut view = parent;
-                for depth in 0..=wrappers {
-                    let id = ids.next().unwrap();
-                    let y = if depth == 0 { row as f32 * 40.0 } else { 0.0 };
-                    add(&mut c, id, Tag::View, view, &at(0.0, y, 50.0, 40.0));
-                    view = id;
-                }
-                if translated {
-                    apply(&mut c, vec![class_op(view, "translate-x-2")]);
-                }
-                apply(&mut c, listen(view, &DESTINATION));
-            }
-        }
+        add_destinations(&mut c, ROOT_ID, rows, columns, wrappers, translated);
         hold(&mut c, 2, (300.0, 20.0));
         let ys = [20.0, if crossing { 60.0 } else { 21.0 }];
         let hit = ys.map(|y| {
@@ -1580,6 +1628,70 @@ fn per_move_cost_of_a_drag_without_scrolling() {
             "{rows} rows, {columns} columns, {wrappers} wrappers, translated={translated}, crossing={crossing}: {:.1} ns/move",
             times[times.len() / 2]
         );
+    }
+}
+
+/// Measure just the first move after a scroll step. Each step invalidates
+/// the boxes even though the pointer stays over the same destination.
+#[test]
+#[ignore]
+fn per_move_cost_of_a_drag_after_scrolling() {
+    use StyleValue::{Number, Str};
+    for style in ["plain", "translated", "sticky"] {
+        for (rows, columns, wrappers) in [
+            (2000, 1, 0),
+            (1000, 1, 1),
+            (1000, 1, 2),
+            (1000, 1, 3),
+            (200, 5, 0),
+            (200, 5, 1),
+            (12, 3, 3),
+            (3, 1, 20),
+            (1, 1, 0),
+        ] {
+            let mut c = core();
+            add(&mut c, 2, Tag::View, ROOT_ID, &at(280.0, 0.0, 40.0, 40.0));
+            add(&mut c, 4, Tag::Scroll, ROOT_ID, &at(0.0, 0.0, 260.0, 300.0));
+            let height = (rows / columns) as f32 * 40.0 + 500.0;
+            add(&mut c, 6, Tag::View, 4, &[("height", Number(height))]);
+            if style == "sticky" {
+                let sticky = [
+                    ("position", Str("sticky")),
+                    ("top", Number(0.0)),
+                    ("height", Number(4.0)),
+                ];
+                add(&mut c, 8, Tag::View, 6, &sticky);
+            }
+            add_destinations(&mut c, 6, rows, columns, wrappers, style == "translated");
+            hold(&mut c, 2, (300.0, 20.0));
+            assert_eq!(c.pinning_scrolls > 0, style == "sticky");
+            let hit = over(&mut c, 2, 20.0, 20.0).expect("over a destination");
+            let moves = [20.0, 21.0]
+                .map(|y| touch(TouchPhase::Move, PointerType::Mouse, 20.0, y, &[2, ROOT_ID]));
+            let mut events = Vec::new();
+            let mut times = [0.0; 11];
+            for time in &mut times {
+                let mut elapsed = std::time::Duration::ZERO;
+                for i in 0..16 {
+                    c.set_scroll_offset(4, point(px(0.0), px(1.0 + (i % 2) as f32)), u32::MAX);
+                    let start = std::time::Instant::now();
+                    c.component_event(ROOT_ID, EventKind::Touch, &moves[i % 2]);
+                    elapsed += start.elapsed();
+                    c.take_events(&mut events);
+                    events.clear();
+                }
+                *time = elapsed.as_secs_f64() * 1e9 / 16.0;
+            }
+            assert_eq!(
+                over(&mut c, 2, 20.0, 20.0),
+                Some((hit.0, hit.1, hit.2 + 2.0))
+            );
+            times.sort_by(f64::total_cmp);
+            println!(
+                "scroll {style}, {rows} rows, {columns} columns, {wrappers} wrappers: {:.1} ns/move",
+                times[times.len() / 2]
+            );
+        }
     }
 }
 

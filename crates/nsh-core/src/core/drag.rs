@@ -211,6 +211,8 @@ struct Drag {
     /// Boxes accepting the drag at `resolved_at`. Moving the pointer alone
     /// only tests them again, even if it crosses into another destination.
     destinations: std::cell::Cell<Vec<Destination>>,
+    /// Scratch space for one scan of the destinations or scroll views.
+    origins: std::cell::RefCell<DragOrigins>,
     /// Each destination asked: the number of the asking, and whether it
     /// takes the value (`None`: its JS function has not answered yet).
     answers: FxHashMap<NodeId, (u32, Option<bool>)>,
@@ -350,6 +352,7 @@ impl<M: TextEngine> Core<M> {
             over: None,
             resolved_at: (0, 0),
             destinations: Default::default(),
+            origins: Default::default(),
             answers: FxHashMap::default(),
             asked: 0,
             scrollers: Vec::new(),
@@ -465,7 +468,8 @@ impl<M: TextEngine> Core<M> {
         let mut destinations = drag.destinations.take();
         if drag.resolved_at != resolved_at {
             destinations.clear();
-            let mut origins = DragOrigins::default();
+            let mut origins = drag.origins.borrow_mut();
+            origins.begin();
             for (&id, &(_, takes)) in &drag.answers {
                 if takes == Some(true)
                     && let Some(on) = self.destination(id, &mut origins)
@@ -701,7 +705,8 @@ impl<M: TextEngine> Core<M> {
         // The scroll views under the pointer that it is near an edge of. Most
         // ticks find none.
         let mut near = Vec::new();
-        let mut origins = DragOrigins::default();
+        let mut origins = drag.origins.borrow_mut();
+        origins.begin();
         for &id in &drag.scrollers {
             let Ok(key) = self.key(id) else {
                 continue;
