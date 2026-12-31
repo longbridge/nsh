@@ -141,6 +141,7 @@ The bytes are used like those of any `Uint8Array`, with these differences:
 - `slice(start, end)` gives a `Uint8Array` in memory. Only that has a `buffer`, is an `ArrayBuffer.isView`, and has the methods that need all bytes at once (`sort`, `reverse`, `map`, `filter`, ...); on the file's bytes these throw a `TypeError`. For a `DataView`: `new DataView(bytes.slice(0, 64).buffer)`.
 - Writing to the bytes does not change the file. What you write is kept in memory, up to 64 MiB for all files of a VM.
 - **The file must not change while its bytes are in use.** After that, reading them throws and a request, a `Blob` or a `writeFile` of a part fails, with `code` `ERR_NSH_FILE_CHANGED` (a `fetch` with a `TypeError`, as for any failed request). Read the file again. Renaming or deleting it does no harm.
+- **On Windows, a file on any drive but a local NTFS one** (FAT32, exFAT, ReFS, a network drive) cannot be opened for writing while its bytes are in use, by another program or by the app itself: it fails with a sharing violation, a `writeFile` with `code` `EBUSY`. The file is let go once the bytes and all parts of them are collected as garbage. If someone has it open for writing already, `readFile` rejects with `EBUSY`.
 
 A VM can use 64 such files at once; a read past that rejects with `ERR_NSH_QUOTA_EXCEEDED`. A larger file, and one past 64 MiB read as text or in a browser, rejects with `ERR_FS_FILE_TOO_LARGE`.
 

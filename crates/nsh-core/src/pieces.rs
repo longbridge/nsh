@@ -28,7 +28,16 @@ impl SourceFile {
     /// `file`, as it is now; `name` is what errors call it. Blocks for a
     /// moment when the file was written to just now. `place` is dropped when
     /// the file is closed.
+    ///
+    /// On Windows only NTFS shows a write in the time while the writer keeps
+    /// the file open. On any other drive no one else can write to the file as
+    /// long as this is there, and it fails when someone has it open to write.
     pub fn new(file: std::fs::File, name: String, place: Arc<()>) -> io::Result<Self> {
+        #[cfg(windows)]
+        let file = match shows_writes(&file) {
+            true => file,
+            false => without_writers(&file)?,
+        };
         /// Longer than two writes can be apart and leave the same time: a
         /// tick of the kernel's clock on Linux.
         const TICK: std::time::Duration = std::time::Duration::from_millis(20);
@@ -88,6 +97,76 @@ impl SourceFile {
     fn changed(&self) -> io::Error {
         io::Error::other(Changed(self.name.clone()))
     }
+}
+
+/// Whether a write to `file` is in its modification time at once. FAT32, exFAT
+/// and network drives change it when the writer closes the file; a drive that
+/// was not tried counts as one of them.
+#[cfg(windows)]
+fn shows_writes(file: &std::fs::File) -> bool {
+    use std::{os::windows::io::AsRawHandle, ptr::null_mut};
+
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_REMOTE_PROTOCOL_INFO, FileRemoteProtocolInfo, GetFileInformationByHandleEx,
+        GetVolumeInformationByHandleW,
+    };
+    let handle = file.as_raw_handle();
+    // A share says NTFS too. Only a file on one has a protocol.
+    // SAFETY: a plain struct, filled by the call.
+    let mut remote: FILE_REMOTE_PROTOCOL_INFO = unsafe { std::mem::zeroed() };
+    let size = size_of_val(&remote) as u32;
+    // SAFETY: the file's live handle and a struct of `size` to write to.
+    let is_remote = unsafe {
+        GetFileInformationByHandleEx(
+            handle,
+            FileRemoteProtocolInfo,
+            (&raw mut remote).cast(),
+            size,
+        )
+    } != 0;
+    let mut system = [0u16; 32];
+    // SAFETY: the file's live handle and a buffer of the length given; what is
+    // null is not asked for.
+    let known = unsafe {
+        GetVolumeInformationByHandleW(
+            handle,
+            null_mut(),
+            0,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            system.as_mut_ptr(),
+            system.len() as u32,
+        )
+    } != 0;
+    !is_remote && known && system.starts_with(&[b'N', b'T', b'F', b'S', 0].map(u16::from))
+}
+
+/// `file` opened once more, so that no one can open it to write until this is
+/// closed. Renaming and removing it stay possible. Fails with a sharing
+/// violation when someone has it open to write.
+#[cfg(windows)]
+fn without_writers(file: &std::fs::File) -> io::Result<std::fs::File> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
+
+    use windows_sys::Win32::{
+        Foundation::{GENERIC_READ, INVALID_HANDLE_VALUE},
+        Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ, ReOpenFile},
+    };
+    // SAFETY: the file's live handle.
+    let handle = unsafe {
+        ReOpenFile(
+            file.as_raw_handle(),
+            GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_DELETE,
+            0,
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: a new handle, which nothing else owns.
+    Ok(unsafe { std::fs::File::from_raw_handle(handle) })
 }
 
 /// Why a read of a [`SourceFile`] failed that changed.
@@ -419,5 +498,52 @@ mod tests {
             assert!(message.contains(name), "{message}");
         }
         change("removed", &|path| std::fs::remove_file(path).unwrap()).unwrap();
+    }
+
+    /// A writer that keeps the file open: each of its writes shows, also when
+    /// it had the file open, and had written to it, before.
+    #[test]
+    fn a_write_shows_while_its_writer_keeps_the_file_open() {
+        use std::io::{Seek, SeekFrom};
+        let (path, file) = source("held", &[7; 100_000]);
+        // Where writers are kept out, there is nothing to see.
+        #[cfg(windows)]
+        if !shows_writes(&file.file) {
+            return std::fs::remove_file(path).unwrap();
+        }
+        drop(file);
+        let mut writer = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        for round in 0..5 {
+            let file = std::fs::File::open(&path).unwrap();
+            let file = SourceFile::new(file, "held".to_owned(), Arc::default()).unwrap();
+            file.read_at(0, &mut [0; 10]).unwrap();
+            writer.seek(SeekFrom::Start(500)).unwrap();
+            writer.write_all(&[round]).unwrap();
+            let error = file.read_at(0, &mut [0; 10]).unwrap_err();
+            assert_eq!(error_code(&error), "ERR_NSH_FILE_CHANGED", "{round}");
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// What drives get whose times do not show a write.
+    #[cfg(windows)]
+    #[test]
+    fn writers_are_kept_out_while_a_file_is_read() {
+        use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
+        let (path, _) = source("alone", &[7; 1000]);
+        let busy = Some(ERROR_SHARING_VIOLATION as i32);
+        let read = || std::fs::File::open(&path).unwrap();
+        let write = || std::fs::OpenOptions::new().write(true).open(&path);
+        let writer = write().unwrap();
+        assert_eq!(without_writers(&read()).unwrap_err().raw_os_error(), busy);
+        drop(writer);
+        let alone = without_writers(&read()).unwrap();
+        assert_eq!(write().unwrap_err().raw_os_error(), busy);
+        // Others may read it, and several may keep writers out.
+        drop(without_writers(&read()).unwrap());
+        let moved = path.with_extension("moved");
+        std::fs::rename(&path, &moved).unwrap();
+        std::fs::remove_file(moved).unwrap();
+        drop(alone);
     }
 }

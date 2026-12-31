@@ -141,6 +141,7 @@ async function upload(path: string, put: (part: Uint8Array, index: number) => Pr
 - `slice(start, end)` 返回内存中的 `Uint8Array`。只有它才有 `buffer`，`ArrayBuffer.isView` 才为真，也才有需要全部字节的方法（`sort`、`reverse`、`map`、`filter` 等）；直接在文件的字节上使用这些会抛出 `TypeError`。需要 `DataView` 时：`new DataView(bytes.slice(0, 64).buffer)`。
 - 改写这些字节不会改动文件。改写的内容保存在内存中，一个 VM 的所有文件合计最多 64 MiB。
 - **使用期间文件不能改动。** 文件改动之后，读取这些字节会抛出错误，使用其中一段的请求、`Blob` 或 `writeFile` 会失败，`code` 为 `ERR_NSH_FILE_CHANGED`（`fetch` 与其他失败的请求一样，以 `TypeError` 拒绝）。请重新读取文件。重命名或删除文件没有影响。
+- **Windows 上，文件不在本地 NTFS 驱动器时**（FAT32、exFAT、ReFS 或网络驱动器），在这些字节使用期间，其他程序和应用自身都不能以写入方式打开它：打开会因共享冲突而失败，`writeFile` 的 `code` 为 `EBUSY`。这些字节及其所有部分被垃圾回收后，文件才会释放。如果已有程序打开它准备写入，`readFile` 会以 `EBUSY` 拒绝。
 
 一个 VM 最多同时使用 64 个这样的文件，超出的读取以 `ERR_NSH_QUOTA_EXCEEDED` 拒绝。更大的文件，以及超过 64 MiB 而按文本读取或在浏览器中读取的文件，以 `ERR_FS_FILE_TOO_LARGE` 拒绝。
 
