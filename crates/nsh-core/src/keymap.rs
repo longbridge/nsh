@@ -15,7 +15,7 @@
 //! layout's character of the same key, as menus do, so shortcuts work on
 //! any layout.
 
-use std::fmt;
+use std::{borrow::Cow, fmt};
 
 use crate::platform::Os;
 
@@ -504,12 +504,23 @@ pub(crate) fn parse_keystroke<K>(
     parse_key: impl FnOnce(&str, &str) -> Result<K, KeystrokeError>,
 ) -> Result<(Modifiers, K), KeystrokeError> {
     // Case does not matter (lowercase is the style); messages quote
-    // the text as written and suggest lowercase.
-    let lower = text.to_ascii_lowercase();
+    // the text as written and suggest lowercase. Any keystroke fits in
+    // `short`, which saves an allocation for each one parsed.
+    let mut short = [0; 64];
+    let lower = match short.get_mut(..text.len()) {
+        Some(lower) => {
+            lower.copy_from_slice(text.as_bytes());
+            lower.make_ascii_lowercase();
+            std::str::from_utf8(lower).map(Cow::Borrowed)
+        }
+        None => Ok(Cow::Owned(text.to_ascii_lowercase())),
+    }
+    .expect("ASCII case does not change what is UTF-8");
     if text.is_empty() {
         return Err(error(text, "empty"));
     }
-    if text.contains(char::is_whitespace) {
+    // Looked for among the characters only where a byte can be one.
+    if text.bytes().any(|b| b <= b' ' || !b.is_ascii()) && text.contains(char::is_whitespace) {
         return Err(error(
             text,
             "one keystroke per binding (key sequences such as \"mod+k mod+s\" are not supported)",
@@ -1687,6 +1698,10 @@ mod tests {
         let err = |t| parse(t).unwrap_err().0;
         assert_eq!(err(""), "invalid keystroke \"\": empty");
         assert!(err("mod+k mod+s").contains("one keystroke per binding"));
+        assert!(err("mod+k\u{a0}").contains("one keystroke per binding"));
+        // Longer than any keystroke.
+        let long = "Shift+".repeat(20) + "K";
+        assert!(err(&long).contains("\"shift\" twice"));
         assert!(err("cmd+").contains("no key after the modifiers"));
         assert!(err("hyper+k").contains("unknown modifier \"hyper\""));
         assert!(err("cmd+cmd+k").contains("\"cmd\" twice"));

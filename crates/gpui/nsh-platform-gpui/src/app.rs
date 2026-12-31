@@ -110,7 +110,7 @@ pub(crate) fn ui_sets() -> Vec<nsh_core::element::Registry> {
 /// ([`set_ui_sets`]). Verify packages with it ([`crate::load_package`],
 /// [`crate::verify_package`]), so one needing a Rust nshm or a runtime
 /// part this build lacks is refused before it is accepted.
-#[cfg(feature = "js")]
+#[cfg(any(feature = "js", feature = "nshs"))]
 pub fn host_profile() -> nsh_engine::package::HostProfile {
     nsh_engine::host_profile(&ui_sets())
 }
@@ -385,10 +385,9 @@ impl AppView {
     /// A view with no app yet (in `cx.new(|cx| AppView::new(...))`). Set
     /// [`AppOptions::inline_root`] to embed a plain JS root in the view.
     pub fn new(options: AppOptions, window: &mut Window, cx: &mut Context<Self>) -> AppView {
-        #[cfg(feature = "js")]
         let options = if options.inline_root {
             AppOptions {
-                context: nsh_engine::with_inline_root(options.context),
+                context: options.context.with_inline_root(),
                 ..options
             }
         } else {
@@ -467,7 +466,7 @@ impl AppView {
     /// verifies, to go back to. A package whose requirements this view's UI
     /// sets do not meet (a Rust nshm, a runtime part) runs none of its
     /// code: the view reports a load error naming every unmet one.
-    #[cfg(feature = "js")]
+    #[cfg(any(feature = "js", feature = "nshs"))]
     pub fn run_package(&self, package: &nsh_engine::LoadedPackage) {
         self.set_asset_base(Some(AssetBase::Directory(package.assets.clone())));
         self.load(App::Js(package.bundle.clone()));

@@ -37,7 +37,7 @@ nsh <COMMAND>
 ✓ Built the Rust crate gallery-native (5.0s)
 ✓ Built App.tsx (500 B js, 809 B bytecode, 21ms)
 ✓ Built the development host for the iOS simulator (12.7s)
-• iOS Simulator (iPhone 16 Plus) connected, build 1
+• iOS Simulator (iPhone 16 Plus) connected, build 1, QuickJS 0.18.0
 warn iOS Simulator: image failed: An SSL error has occurred and a secure connection to the server cannot be made.
 ✓ Rebuilt App.tsx (18ms), 1 device
 ```
@@ -77,7 +77,7 @@ nsh init [DIR] [--name <NAME>] [--template <ts|rust|mixed>] [--nsh-source <DIR>]
 ## nsh run
 
 ```sh
-nsh run [ENTRY] [--target macos|linux|windows|ios|android|gpui|tui|web|catalyst] [--device <DEVICE>] [--port <PORT>] [--release] [--auto-reload] [--without-token] [--limits [<LIMITS>]] [--trace] [--fps] [--name <NAME>] [--points-per-cell <WIDTHxHEIGHT>] [--window-size <WIDTHxHEIGHT>] [--display <N>] [--background] [--headless] [--sign <IDENTITY>] [--extension <ENTRY>]... [-- <ARG>...]
+nsh run [ENTRY] [--target macos|linux|windows|ios|android|gpui|tui|web|catalyst] [--device <DEVICE>] [--port <PORT>] [--release] [--auto-reload] [--without-token] [--limits [<LIMITS>]] [--trace] [--fps] [--name <NAME>] [--points-per-cell <WIDTHxHEIGHT>] [--window-size <WIDTHxHEIGHT>] [--display <N>] [--silent] [--headless] [--sign <IDENTITY>] [--extension <ENTRY>]... [-- <ARG>...]
 ```
 
 ```sh
@@ -106,10 +106,11 @@ nsh run my-app/App.tsx --target web
 | `--points-per-cell <WIDTHxHEIGHT>` | `nsh.json` 的 `tui.pointsPerCell`，否则 `8x16` | 终端单元格的宽高，单位为点（`--target tui`）。 |
 | `--window-size <WIDTHxHEIGHT>` | 宿主默认值 | 初始窗口尺寸，单位为点，例如 `800x600`（`--target macos`、`linux`、`windows` 和 `gpui`，TSX 入口）。 |
 | `--display <N>` | 主显示器 | 窗口在哪个显示器上居中打开：`1` 是主显示器（带菜单栏的那个），`2` 是下一个，依此类推；没有这个编号的显示器时在主显示器上打开（`--target macos`，TSX 入口）。 |
-| `--background` | | 应用不会成为当前活跃的应用，和 `nsh test` 运行应用的方式一样：窗口照常显示，键盘留在你正在输入的应用里，发给它窗口的输入（驱动它的 agent、UI 测试）照样能到达。在 macOS 上它运行时没有 Dock 图标和菜单栏。使用 `--target ios` 时，启动和每次重新构建原生代码时，模拟器窗口都留在你正在用的应用后面。用于不需要你盯着的运行，比如你工作时 agent 在检查一处改动（`--target macos`、`linux`、`windows` 和 `gpui`，TSX 入口；`ios`，模拟器）。 |
+| `--silent` | | 应用不会成为当前活跃的应用，和 `nsh test` 运行应用的方式一样：窗口和日志照常显示，键盘留在你正在输入的应用里，发给它窗口的输入（驱动它的 agent、UI 测试）照样能到达。在 macOS 上它运行时没有 Dock 图标和菜单栏。使用 `--target ios` 时，启动和每次重新构建原生代码时，模拟器窗口都留在你正在用的应用后面。用于不需要你盯着的运行，比如你工作时 agent 在检查一处改动（`--target macos`、`linux`、`windows` 和 `gpui`，TSX 入口；`ios`，模拟器）。 |
 | `--headless` | | 应用完全不出现在本机屏幕上，运行期间启动的东西也随它一起结束：和 `nsh test --target <TARGET> --headless` 运行应用的方式相同（[不显示窗口](./testing-and-trace.md#不显示窗口)），供 agent 或脚本操作（支持附着的 host 上用 `nsh test --attach`）或读取日志（`--target macos`、`linux`、`windows`、`gpui`、`ios` 和 `android`，TSX 入口）。 |
 | `--sign <IDENTITY>` | ad hoc 签名 | 给 macOS 宿主签名的代码签名身份，与 `nsh package --sign` 取值相同，比如 `"Apple Development: …"`。宿主的签名从此每次构建都保持不变，应用的 Rust 代码重新编译后仍能访问它的钥匙串项（[macOS](./macos.md#为开发宿主签名)）（`--target macos`）。 |
 | `--extension <ENTRY>` | | 在应用之上运行的[扩展包](./extensions.md)入口或目录，运行方式和已安装的扩展相同。它和应用一起构建和提供，修改它会让应用重新加载。可写多次。应用需在 `nsh.json` 的 `"extensions"` 里声明它提供的 API。仅限 TSX 入口。 |
+| `--nshs` | | 实验性：在 nshs 上运行应用，代替 QuickJS（[试用 nshs](./nshs.md)）。 |
 
 使用 `--target android` 时，会选用 `--device` 或 `ANDROID_SERIAL` 指定的设备，否则选用 `adb devices` 列出的第一台（连着多台时 `nsh` 会提示用的是哪一台）；开发服务器的端口通过 `adb reverse` 转发到设备上。参见[快速开始](./getting-started.md)和[开发服务器与调试](./dev-server-and-debugging.md)。
 
@@ -406,7 +407,7 @@ nsh compat record [DIR] [--features <FEATURE>,...]
 
 ## nsh compat check
 
-供 CI 检查 Rust nshm 的 API 记录：记录与 `nsh compat record` 现在写出的一致，`cargo package` 会把它随包发布，并且在一条兼容的版本线内，它保留了不高于 crate 当前版本的最高已发布版本的 API（[在 CI 中检查它](./nshm.md#checking-it-in-ci)）。`--features` 与 `record` 一样决定如何描述 crate。`--baseline` 改为与另一个已发布版本或某个目录中的 crate 比较。`--format json` 在 stdout 上把结果输出为一个带稳定代码的 JSON 文档。nshm 兼容或没有已发布的版本可比较时以 0 退出，不兼容时以 1 退出，读不到任何已发布版本时以 2 退出。
+供 CI 检查 Rust nshm 的 API 记录：记录与 `nsh compat record` 现在写出的一致，`cargo package` 会把它随包发布，并且在一条兼容的版本线内，它保留了不高于 crate 当前版本的最高已发布版本的 API（[在 CI 中检查它](./nshm.md#checking-it-in-ci)）。`--features` 与 `record` 一样决定如何描述 crate。用 `--baseline` 指定已发布的版本或本地 crate 目录。两种方式指定的基线版本都不能高于待检查的版本。`--format json` 在 stdout 上把结果输出为一个带稳定代码的 JSON 文档。nshm 兼容或没有已发布的版本可比较时以 0 退出，不兼容时以 1 退出，读不到任何已发布版本时以 2 退出。
 
 ```sh
 nsh compat check [DIR] [--features <FEATURE>,...] [--baseline <VERSION|PATH>] [--format json]

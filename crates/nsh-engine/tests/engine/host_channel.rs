@@ -32,7 +32,7 @@ fn bundle(app: &str) -> Bundle {
     std::fs::create_dir_all(&dir).unwrap();
     let entry = dir.join("App.tsx");
     std::fs::write(&entry, app).unwrap();
-    let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+    let bundle = crate::vm::bundle(&nsh_bundler::BundleOptions {
         entry,
         minify: false,
         split: false,
@@ -42,7 +42,7 @@ fn bundle(app: &str) -> Bundle {
     .unwrap();
     let bytecode = nsh_js::compile_bytecode_with(&bundle.code, false, &[]).unwrap();
     // SAFETY: compiled just now by this runtime.
-    unsafe { Bundle::bytecode(bytecode) }.with_policy(nsh_engine::Policy {
+    unsafe { crate::vm::bytecode(bytecode) }.with_policy(nsh_engine::Policy {
         declared: Some(
             nsh_core::access::Capabilities::from_json(&json!({ "host": true })).unwrap(),
         ),
@@ -144,7 +144,9 @@ try {
 } catch (e) {
   say(`bad ${(e as Error).name}`);
 }
-host.call(42 as any).catch((e) => say(`not a name ${e.name}`));
+// (On nshs the wrong type is refused before the call is made.)
+const unnamed = async () => host.call(42 as any);
+unnamed().catch((e) => say(`not a name ${e.name}`));
 
 mount(() => <Text>{log().join(" | ")}</Text>);
 "#;

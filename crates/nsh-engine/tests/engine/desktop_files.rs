@@ -20,7 +20,7 @@ fn bundle(app: &str, tag: &str) -> Bundle {
     let entry = dir.join("App.tsx");
     std::fs::write(&entry, app).unwrap();
     let ui_sets = [nsh_base::registry()];
-    let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+    let bundle = crate::vm::bundle(&nsh_bundler::BundleOptions {
         entry,
         minify: false,
         split: false,
@@ -35,7 +35,7 @@ fn bundle(app: &str, tag: &str) -> Bundle {
     )
     .unwrap();
     // SAFETY: compiled just now by this runtime.
-    unsafe { Bundle::bytecode(bytecode) }
+    unsafe { crate::vm::bytecode(bytecode) }
 }
 
 const APP: &str = r#"import { mount, signal, Text } from "nsh";

@@ -2640,8 +2640,16 @@ pub(crate) fn warn_write<H: Host>(
     } else {
         "a component body"
     };
-    let site = site.map_or(String::new(), |s| format!(" at {s}"));
     let made = effect.map_or(String::new(), |e| format!(" (effect made at {e})"));
+    report_write(place, site.as_deref(), &made);
+}
+
+/// Debug builds: the warning of a signal written in `place` at `site` (also
+/// of the graph an app on nshs has of its own).
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn report_write(place: &str, site: Option<&str>, made: &str) {
+    let site = site.map_or(String::new(), |s| format!(" at {s}"));
     log::warn!(
         "a signal was written in {place}{site}{made}: it makes the graph run again from inside a \
          run. For a value that follows another use `computed` or `linked_signal` (TS: \

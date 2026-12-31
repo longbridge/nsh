@@ -142,23 +142,45 @@ impl CloseStatus {
 pub(crate) struct ConnectOptions {
     /// Extra handshake headers, checked in the call.
     headers: Vec<(String, String)>,
+    /// The subprotocols asked for, in preference order.
+    protocols: Vec<String>,
+}
+
+/// Whether `text` is an HTTP token (RFC 9110), as a header's name and a
+/// subprotocol are.
+fn is_token(text: &str) -> bool {
+    !text.is_empty()
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+}
+
+/// Refuses a subprotocol the server chose and the app did not ask for.
+fn check_protocol(chosen: &str, asked: &[String]) -> Result<(), JsError> {
+    if chosen.is_empty() || asked.iter().any(|p| p == chosen) {
+        return Ok(());
+    }
+    Err(JsError::Error("Server selected an unrequested protocol".into()).with_code("EPROTO"))
 }
 
 impl JsValue for ConnectOptions {
     fn ts_type(types: &mut TsTypes) -> String {
         types.declare("WebSocketConnectOptions", |_| {
-            "/** `connect`'s options. */\nexport interface WebSocketConnectOptions {\n  /** Extra handshake headers, including explicit Cookie and Authorization on native hosts. Proxy-Authorization and handshake-control headers are refused; browsers reject all custom headers. */\n  headers?: Record<string, string>;\n}".into()
+            "/** `connect`'s options. */\nexport interface WebSocketConnectOptions {\n  /** Extra handshake headers, including explicit Cookie and Authorization on native hosts. Proxy-Authorization and handshake-control headers are refused; browsers reject all custom headers. */\n  headers?: Record<string, string>;\n  /** Subprotocols to ask for, in preference order (`connection.protocol` is the one the server chose). */\n  protocols?: string[];\n}".into()
         })
     }
 
     fn from_js(value: JsIn<'_>) -> Result<Self, PropError> {
-        let expected = "an object with headers";
+        let expected = "an object with headers and protocols";
         let JsonValue::Object(options) = value.to_json()? else {
             return Err(value.expected(expected));
         };
-        if let Some(key) = options.keys().find(|key| *key != "headers") {
+        if let Some(key) = options
+            .keys()
+            .find(|key| !matches!(key.as_str(), "headers" | "protocols"))
+        {
             return Err(PropError(format!(
-                "unknown option `{key}` for connect(url, options); expected headers"
+                "unknown option `{key}` for connect(url, options); expected headers or protocols"
             )));
         }
         let headers = match options.get("headers") {
@@ -182,11 +204,7 @@ impl JsValue for ConnectOptions {
                     "headers may not set handshake-control or proxy authorization header `{name}`"
                 )));
             }
-            if normalized.is_empty()
-                || !normalized
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
-            {
+            if !is_token(&normalized) {
                 return Err(PropError(format!("invalid header name `{name}`")));
             }
             let name = normalized;
@@ -198,7 +216,27 @@ impl JsValue for ConnectOptions {
             }
             out.push((name, value));
         }
-        Ok(Self { headers: out })
+        let mut protocols: Vec<String> = Vec::new();
+        for protocol in match options.get("protocols") {
+            None | Some(JsonValue::Null) => &[][..],
+            Some(JsonValue::Array(list)) => list,
+            Some(_) => return Err(PropError("protocols: expected an array of strings".into())),
+        } {
+            match protocol.as_str() {
+                Some(p) if is_token(p) && !protocols.iter().any(|q| q == p) => {
+                    protocols.push(p.to_owned());
+                }
+                _ => {
+                    return Err(PropError(
+                        "protocols: expected distinct WebSocket subprotocol names".into(),
+                    ));
+                }
+            }
+        }
+        Ok(Self {
+            headers: out,
+            protocols,
+        })
     }
 
     fn to_js<'a>(&self, host: &'a dyn JsHost) -> Result<JsOwned<'a>, PropError> {
@@ -208,9 +246,12 @@ impl JsValue for ConnectOptions {
             .map(|(name, value)| (name.to_string(), value.clone().into()))
             .collect();
         JsonValue::Object(
-            [("headers".to_owned(), headers.into())]
-                .into_iter()
-                .collect(),
+            [
+                ("headers".to_owned(), headers.into()),
+                ("protocols".to_owned(), self.protocols.clone().into()),
+            ]
+            .into_iter()
+            .collect(),
         )
         .to_js(host)
     }
@@ -323,7 +364,7 @@ impl WebSocket {
             return Err(denied(parsed.as_str()));
         }
         sys.check_connection(parsed.as_str())?;
-        let headers = options.map(|options| options.headers).unwrap_or_default();
+        let ConnectOptions { headers, protocols } = options.unwrap_or_default();
         if !headers.is_empty() && !transport.supports_headers() {
             return Err(JsError::Type(
                 "The browser WebSocket API does not support custom handshake headers".into(),
@@ -340,7 +381,7 @@ impl WebSocket {
         let task = transport.connect(
             WebSocketRequest {
                 url: parsed.into(),
-                protocols: Vec::new(),
+                protocols: protocols.clone(),
                 headers,
             },
             Box::new(move |event| HostState::event(&events, event)),
@@ -368,6 +409,7 @@ impl WebSocket {
                 }),
             )
             .await?;
+            check_protocol(&host.state.borrow().protocol, &protocols)?;
             Ok::<_, JsError>(WebSocketConnection {
                 inner: Connection::Host(host),
             })
@@ -664,6 +706,16 @@ impl WebSocketConnection {
         })
     }
 
+    /// The subprotocol the server chose of those asked for (`""`: none).
+    #[getter]
+    pub(crate) fn protocol(&self) -> String {
+        match &self.inner {
+            #[cfg(all(not(target_arch = "wasm32"), feature = "websocket"))]
+            Connection::Native(connection) => connection.protocol().to_owned(),
+            Connection::Host(host) => host.state.borrow().protocol.clone(),
+        }
+    }
+
     /// The code of the close frame the connection closed with: the peer's
     /// (1005 when it had none), 1006 when the connection ended without one;
     /// `null` while it is open.
@@ -748,6 +800,8 @@ impl Drop for Reading {
 #[derive(Default)]
 struct HostState {
     open: bool,
+    /// The subprotocol the server chose, once open.
+    protocol: String,
     /// How the connection closed, once it ended (cleanly or not).
     status: Option<CloseStatus>,
     /// Why the connection failed, which reads reject with once the
@@ -789,7 +843,10 @@ impl HostState {
         let mut pause = false;
         match event {
             Err(error) => state.end(CloseStatus::abnormal(), Some(error)),
-            Ok(WebSocketEvent::Open { .. }) => state.open = true,
+            Ok(WebSocketEvent::Open { protocol }) => {
+                state.open = true;
+                state.protocol = protocol;
+            }
             Ok(WebSocketEvent::Message(_)) if state.closing => {}
             Ok(WebSocketEvent::Message(message)) => {
                 // A paused transport may still deliver what was on its way;
@@ -1058,6 +1115,7 @@ mod tests {
                 ("authorization".into(), "Bearer token".into()),
                 ("cookie".into(), "session=token".into()),
             ],
+            ..Default::default()
         };
         let Err(error) = WebSocket::connect("ws://example.com".into(), Some(credentials), denied)
         else {
@@ -1068,6 +1126,7 @@ mod tests {
         for name in ["x-test", "authorization", "cookie"] {
             let headers = ConnectOptions {
                 headers: vec![(name.into(), "test".into())],
+                ..Default::default()
             };
             let Err(error) =
                 WebSocket::connect("ws://example.com".into(), Some(headers), sys.clone())

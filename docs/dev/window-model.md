@@ -23,8 +23,8 @@ Not delivered in this version (recorded, not hidden):
 window roles (Close, Minimize, Zoom) act on the window whose bar, context menu
 or shortcut chose them (#3613). On Linux it belongs to the hidden app host and
 is not shown, so an app that needs a visible menu bar there uses its own
-controls and shortcuts, and its menu roles still act on the host's window;
-macOS's responder chain acts on the key window. **GPUI** is not migrated: its host and Linux window behavior
+controls and shortcuts. Menu roles act on the key window there, as macOS's
+responder chain does. **GPUI** is not migrated: its host and Linux window behavior
 follow the old model. **`windowSize()`/`pixelRatio()`** report the host
 surface and the host display, not the calling window's, except on Windows,
 Linux and macOS, where they follow the app's primary window (the first of
@@ -117,9 +117,8 @@ the main-centric lifecycle, menus and keys.
    (Per-window menu bars are not implemented in this delivery; Windows shows
    the application menu on every normal window.)
 6. Window roles, menu accelerators and focus resolve to the focused or owning
-   window, never to a hidden "main" window. (Linux roles still target the
-   host in this delivery; macOS follows the key window, Windows the window
-   the item was chosen in.)
+   window, never to a hidden "main" window. (macOS and Linux follow the key
+   window, Windows the window the item was chosen in.)
 7. Every app declares its windows explicitly with `<Window>`; NSH does not
    create or wrap an implicit window. Migrating an existing app is a
    major-version change.
@@ -242,7 +241,9 @@ the registry's app windows. This avoids a second rendering model.
   unmounts or `open` becomes false.
 - Imperative: `Window.open(Component, options)` creates a window root and
   returns its `WindowRef`. The open window of the same id is returned; the
-  call focuses it.
+  call focuses it. Rust's `open_window` keys the rendered root by its owner:
+  closing and reopening an id in one turn creates a new root. A ref to the
+  old one cannot close the new one.
 - `Window.get(id)`, `windows()` and `focusedWindow()` read the registry.
 - A window can open before any other window and while no window is visible.
   The app host does not depend on a visible window.
@@ -421,6 +422,42 @@ current default (the window the component renders in) stays.
   and `on_close_press` there are the window's, not the hidden host's. Only the context comes from the window: a
   component JS goes on showing elsewhere after the window went keeps working, and its ref then does nothing.
   `focusedWindow()` and `windows()` work in the app root and in any window.
+- A window's own color scheme (`colorScheme`, `WindowAttributes::color_scheme`) applies where its content
+  resolves, never to the app's choice (`setColorScheme`, `"appearance"`). The core keeps the schemes of the windows
+  that have one by their root node (`Core::window_schemes`; the main window's under `ROOT_ID`) and resolves a node's
+  classes in its nearest window's (`Core::class_env_for`; with none set, nothing is walked). A change, or a node moved
+  into another window, restyles what reads `dark:` under it (`restyle_dark_in`). A node taken out of the tree keeps
+  the scheme of its window (`Core::taken_out_schemes`, written as it is unlinked while a window has one), so that
+  where it goes in later, even batches on, it is restyled when that window's differs; the last scheme going
+  restyles those in the app's. Until a window has had a scheme, Rust's `dark()` reads the environment's memo of it,
+  JS's `colorScheme()` and `accentColor()` read the app's accessors through a callable class of their own
+  (`reactive::window_accessor`: called as the accessor memo is) and `token()` tracks the scheme's accessor, as
+  without windows; the first scheme makes their readers run once more, outside of any run: in Rust as the core
+  takes the window's attributes (`ambient::set_window_scheme`, which bumps a count the memo also reads), in JS in a
+  job after the run that sent them (`env::window_schemes_started`: the accessors pass on one change that gives the
+  same value). From then on
+  `dark()` reads one memo of the window its `WindowRef` names (its own scheme, else the app's: one source however
+  often it is read) and the JS functions the scheme of the window `currentWindow()` is. A listener runs with no
+  owner: in it, they answer for the window of the view whose event it is, in Rust through the window the core
+  finds for the event's node (`Core::event_window`, set for each listener of `component_event` and the touch
+  responder's), in JS through the view the handler runs for (`keymap::event_view`, as `forFocus` bindings use it).
+  Shortcuts and menus run from the root's events and read the window they belong to. In JS a window's binding runs
+  for its window, a `contextMenu` item for its view and a popup's items for the window the code that showed it read
+  (`keymap::in_window_of`). In Rust they run under the owner that made them, whose `WindowRef` names the window,
+  and a popup a listener shows keeps the listener's window. The app's own (a binding of every window's, `onAction`,
+  the application, Dock and tray menus, global shortcuts) read the focused window's, as the platform last reported
+  it, else the main window's: in Rust for the handler's own owner only (`Core::app_window`,
+  `events::run_handler`), so effects a component API flushes in it still read theirs.
+  A timer or what follows an `await` reads the main window's. A window of the app's own in Rust opens with its scheme
+  on its ref; later changes come back from the core (`desktop::own_window_scheme`). The platforms draw the native
+  window, its popups and menus in it: `NSWindow.appearance` on macOS; on Windows DWM's dark mode, the backgrounds
+  and the drawing of the window (`shell::dark`), with the process-wide menu theme switched for a window's menus as
+  they open; on Linux the root's `nsh-dark` / `nsh-light` class and its window controls, as GTK's own preference is
+  the display's. What the backends draw for a view takes the scheme of the view's window (`window::view_dark` on
+  macOS and Linux): scroll indicators, refreshed as the window's scheme changes, and the backgrounds of pages; the
+  backgrounds behind a window's root, an alert (from the window it slides down from) and the controls over a hidden
+  title bar take their window's. What is the app's stays the app's: the application's appearance, GTK's display-wide
+  preference and theme, and the windows that follow the app.
 - A `<Window>` unmount disposes its owner, its effects and its bindings; the
   app root is not disposed.
 
@@ -437,7 +474,7 @@ namespace, and objects owned by windows or by the application.
 | Last window | app stays (default) | quits (default) | quits (default) | policy is testable | app lifecycle |
 | Application menu | system menu bar | host only, not shown | host only, not shown | model | none |
 | Per-window menu bar | not rendered | not implemented | not implemented | model | none |
-| Window roles | key window (responder chain) | host (deviation) | host (deviation) | model | none |
+| Window roles | key window (responder chain) | the window the item was chosen in | key window | model | none |
 | Reopen | Dock/Finder `reopen` | second launch shows? app decides | second launch shows? app decides | no | n/a |
 | Session end | system quit request | WM_QUERYENDSESSION | SIGTERM/quit request | n/a | n/a |
 | Placement | `restoreBounds` per id | same | same | model | n/a |
@@ -548,7 +585,7 @@ are real:
 | App windows are dialog roots; close with main | App windows have their own roots; normal windows are independent |
 | Closing the last app window leaves the app running | Last-window policy decides; macOS stays, Windows/Linux quit by default |
 | Application menu is the main window's | macOS global menu; Windows/Linux host-only in this version (per-window bars deferred) |
-| Menu roles target the main window on Windows/Linux | Target the owning/focused window (macOS); Windows/Linux still target the host in this version |
+| Menu roles target the main window on Windows/Linux | Target the owning/focused window |
 | `keymap.bind` is application-wide | Defaults to the current window; `scope: "app"` is explicit |
 | `Window.open` with an open id returns it without focus | Focuses the open window |
 | `currentWindow()` outside a window means main | Still the main window's ref in the app root; components inside `<Window>` get that window |
@@ -610,9 +647,8 @@ Acceptance criteria:
    first; Dock reopen reaches the app's `reopen` handler. (待平台验证)
 2. A Windows app with two windows destroys only the closed window; closing the
    last one quits under `"platform"`; menu Close/Minimize/Zoom act on the
-   focused window. (待平台验证; roles still target the host — not met)
-3. A Linux app behaves as on Windows. (待平台验证; roles still target the
-   host — not met)
+   focused window. (待平台验证)
+3. A Linux app behaves as on Windows. (待平台验证)
 4. A window-scoped shortcut fires only in its window; an app-scoped shortcut
    fires in every window. (Headless/TSX and Rust tests pass.)
 5. A per-window menu bar opens the right menus and roles. (Not implemented.)

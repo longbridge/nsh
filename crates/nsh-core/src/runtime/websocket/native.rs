@@ -30,7 +30,8 @@ use tokio_tungstenite::tungstenite::{
 };
 
 use super::{
-    CloseStatus, ConnectOptions, Data, busy, closed, denied, exceeded, slot, timed_out, too_long,
+    CloseStatus, ConnectOptions, Data, busy, check_protocol, closed, denied, exceeded, slot,
+    timed_out, too_long,
 };
 use crate::element::{Held, JsError, Later, Spawned, System, io_code, spawn};
 
@@ -97,9 +98,8 @@ impl WebSocket {
         }
         sys.check_connection(parsed.as_str())?;
         let held = slot(&sys)?;
-        let headers = options
-            .map(|o| o.headers)
-            .unwrap_or_default()
+        let ConnectOptions { headers, protocols } = options.unwrap_or_default();
+        let headers = headers
             .into_iter()
             .map(|(name, value)| {
                 Ok((
@@ -109,7 +109,7 @@ impl WebSocket {
                 ))
             })
             .collect::<Result<Vec<_>, JsError>>()?;
-        Ok(open(parsed, host, port, headers, held))
+        Ok(open(parsed, host, port, headers, protocols, held))
     }
 }
 
@@ -130,6 +130,8 @@ pub(super) struct WebSocketConnection {
     pending: Rc<Cell<usize>>,
     /// How the connection closed, once it ended; the driver sets it.
     status: Rc<RefCell<Option<CloseStatus>>>,
+    /// The subprotocol the server chose (empty: none).
+    protocol: String,
     /// The task driving the socket; dropping it closes the connection.
     _driver: Spawned<()>,
 }
@@ -204,6 +206,11 @@ impl WebSocketConnection {
         ))
     }
 
+    /// The subprotocol the server chose (empty: none).
+    pub(super) fn protocol(&self) -> &str {
+        &self.protocol
+    }
+
     /// How the connection closed, once it did.
     pub(super) fn status(&self) -> Option<CloseStatus> {
         self.status.borrow().clone()
@@ -262,6 +269,7 @@ async fn open(
     host: String,
     port: u16,
     headers: Vec<(HeaderName, HeaderValue)>,
+    protocols: Vec<String>,
     held: Held,
 ) -> Result<WebSocketConnection, JsError> {
     let mut request = url
@@ -269,6 +277,13 @@ async fn open(
         .into_client_request()
         .map_err(|error| failure("WebSocket handshake failed", error))?;
     request.headers_mut().extend(headers);
+    if !protocols.is_empty() {
+        let value = HeaderValue::from_str(&protocols.join(", "))
+            .map_err(|e| JsError::Type(e.to_string()))?;
+        request
+            .headers_mut()
+            .insert("Sec-WebSocket-Protocol", value);
+    }
     request
         .headers_mut()
         .entry("User-Agent")
@@ -330,13 +345,20 @@ async fn open(
     } else {
         None
     };
-    let (socket, _) = tokio::time::timeout_at(
+    let (socket, response) = tokio::time::timeout_at(
         deadline,
         tokio_tungstenite::client_async_tls_with_config(request, stream, Some(config), connector),
     )
     .await
     .map_err(|_| timed_out("WebSocket handshake"))?
     .map_err(|error| failure("WebSocket handshake failed", error))?;
+    let protocol = response
+        .headers()
+        .get("Sec-WebSocket-Protocol")
+        .and_then(|h| h.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
+    check_protocol(&protocol, &protocols)?;
     let (commands, receiver) = mpsc::channel(UNREAD);
     let status = Rc::<RefCell<Option<CloseStatus>>>::default();
     let driver = spawn(drive(socket, receiver, held, status.clone()));
@@ -345,6 +367,7 @@ async fn open(
         reading: Rc::default(),
         pending: Rc::default(),
         status,
+        protocol,
         _driver: driver,
     })
 }

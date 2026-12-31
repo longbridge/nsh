@@ -165,13 +165,21 @@ impl Default for CanvasState {
 /// A canvas' pixels: the surface it is drawn into, at the display's scale,
 /// and the texture it is shown with.
 struct Raster {
-    surface: cairo::ImageSurface,
+    /// The surface the drawing was replayed into. `None` when `single`
+    /// took ownership of its pixels (or dropped it after cropping) for a
+    /// static drawing that never does partial redraws.
+    surface: Option<cairo::ImageSurface>,
+    /// The surface's size in pixels `(pw, ph)`.
+    size: (i32, i32),
     scale: f64,
     /// The surface's pixels in tiles of [`TILE`] pixels, row by row: a
     /// partial redraw makes the textures of the tiles it touches again,
     /// and GSK keeps the others on the GPU. A tile with no painted pixel
-    /// has no texture.
+    /// has no texture. Empty when `single` holds a dense static drawing.
     tiles: Vec<Option<gdk::Texture>>,
+    /// One texture covering a dense static drawing's painted tile bounds (in
+    /// view points) so adjacent tiles cannot seam at fractional device pixels.
+    single: Option<(gdk::Texture, graphene::Rect)>,
     /// What the operations before the first one reading a slot painted,
     /// when some do and some do not.
     prefix: Option<cairo::ImageSurface>,
@@ -217,20 +225,34 @@ pub(crate) fn reveal() {
 /// in its snapshot, which GTK's transforms do not know, while their
 /// allocations stay the ones they are laid out at.
 pub(crate) fn in_sight(view: &NshView) -> bool {
+    walk_sight::<false>(view).is_some()
+}
+
+/// If `view` may show, returns the tightest `(width, height)` in points
+/// among its clipping ancestors and the window (or `(f32::INFINITY,
+/// f32::INFINITY)` when unclipped), and whether one of them cuts it.
+fn sight_bounds(view: &NshView) -> Option<((f32, f32), bool)> {
+    walk_sight::<true>(view)
+}
+
+/// [`sight_bounds`] with `BOUNDS`; without, only whether `view` may show.
+fn walk_sight<const BOUNDS: bool>(view: &NshView) -> Option<((f32, f32), bool)> {
     let mut b = graphene::Rect::new(0.0, 0.0, view.width() as f32, view.height() as f32);
     let mut at: gtk::Widget = view.clone().upcast();
+    let mut clip = (f32::INFINITY, f32::INFINITY);
+    let mut cut = false;
     while let Some(ancestor) = at.parent() {
         let Some(m) = at.compute_transform(&ancestor) else {
-            return true;
+            return Some((clip, cut));
         };
         b = m.transform_bounds(&b);
         let below = std::mem::replace(&mut at, ancestor);
         let Some(a) = at.downcast_ref::<NshView>() else {
             continue;
         };
-        let (clips, scale) = {
+        let (clips, clips_rest, scale) = {
             let s = a.state();
-            (s.clips(), s.content_scale())
+            (s.clips(), BOUNDS && s.clips_at(true), s.content_scale())
         };
         if let Some((k, o)) = scale {
             b = graphene::Rect::new(
@@ -248,14 +270,37 @@ pub(crate) fn in_sight(view: &NshView) -> bool {
         let (w, h) = (a.width() as f32, a.height() as f32);
         if b.x() >= w || b.y() >= h || b.x() + b.width() <= 0.0 || b.y() + b.height() <= 0.0 {
             // Asked only here: this runs for each canvas on every draw.
-            return root && crate::popup::any_open() && crate::popup::shows(&below);
+            if root && crate::popup::any_open() && crate::popup::shows(&below) {
+                return Some((clip, cut));
+            }
+            return None;
+        }
+        if BOUNDS
+            && (root || clips_rest)
+            && !(root && crate::popup::any_open() && crate::popup::shows(&below))
+        {
+            clip.0 = clip.0.min(w);
+            clip.1 = clip.1.min(h);
+            cut |= b.x() < -0.5
+                || b.y() < -0.5
+                || b.x() + b.width() > w + 0.5
+                || b.y() + b.height() > h + 0.5;
         }
     }
-    true
+    Some((clip, cut))
 }
 
 /// The side of a canvas' tiles, in pixels.
 const TILE: i32 = 256;
+
+/// Hard upper bound on either side (in pixels) of a single-texture static
+/// canvas: larger canvases keep [`TILE`] tiling so GSK can clip and upload
+/// only what is on screen.
+const MAX_SINGLE_SIDE: i32 = 4096;
+
+/// The same for a canvas partly out of sight: a larger texture would cost
+/// more than its tiles in sight, on each frame that shows it.
+const MAX_CUT_SIDE: i32 = 400;
 
 /// The side of the cells, in view points, a partial redraw is tracked in:
 /// separate changes redraw their own cells, not the box around them all.
@@ -580,32 +625,34 @@ pub(crate) fn draw(snapshot: &gtk::Snapshot, view: &NshView, state: &ViewState, 
     let mut raster = canvas.raster.borrow_mut();
     let fits = raster
         .as_ref()
-        .is_some_and(|r| r.scale == scale && r.surface.width() == pw && r.surface.height() == ph);
-    if (!fits || canvas.dirty.get() != Damage::None) && !in_sight(view) {
-        hide(view, canvas);
-        // What it showed until now stays: a canvas misjudged out of sight
-        // for a frame shows its last pixels, not nothing, until revealed.
-        if let Some(raster) = &*raster {
-            append_tiles(snapshot, raster);
-        }
-        return;
-    }
+        .is_some_and(|r| r.scale == scale && r.size == (pw, ph));
+    let clip = if !fits || canvas.dirty.get() != Damage::None {
+        let Some(clip) = sight_bounds(view) else {
+            hide(view, canvas);
+            // What it showed until now stays: a canvas misjudged out of sight
+            // for a frame shows its last pixels, not nothing, until revealed.
+            if let Some(raster) = &*raster {
+                append_tiles(snapshot, raster);
+            }
+            return;
+        };
+        Some(clip)
+    } else {
+        None
+    };
     let damage = match canvas.dirty.replace(Damage::None) {
         _ if !fits => Damage::All,
         damage => damage,
     };
     let cells = std::mem::take(&mut *canvas.dirty_tiles.borrow_mut());
     if damage != Damage::None {
-        let started = crate::fps::measuring().then(nsh_core::time::Instant::now);
-        let rasterized = rasterize(
-            canvas,
-            drawing,
-            raster.take(),
-            damage,
-            &cells,
-            (pw, ph),
+        let target = RasterTarget {
+            size: (pw, ph),
             scale,
-        );
+            max_single: single_limit(clip, scale),
+        };
+        let started = crate::fps::measuring().then(nsh_core::time::Instant::now);
+        let rasterized = rasterize(canvas, drawing, raster.take(), damage, &cells, target);
         if let Some(started) = started {
             crate::fps::rasterized(started.elapsed());
         }
@@ -622,15 +669,200 @@ pub(crate) fn draw(snapshot: &gtk::Snapshot, view: &NshView, state: &ViewState, 
     }
 }
 
+/// Output pixel size, display scale, and maximum single-texture size for
+/// [`rasterize`].
+#[derive(Clone, Copy)]
+struct RasterTarget {
+    size: (i32, i32),
+    scale: f64,
+    max_single: (i32, i32),
+}
+
+impl RasterTarget {
+    #[cfg(test)]
+    fn new(size: (i32, i32), scale: f64) -> Self {
+        Self {
+            size,
+            scale,
+            max_single: (MAX_SINGLE_SIDE, MAX_SINGLE_SIDE),
+        }
+    }
+}
+
+/// The largest single-texture size `(max_w, max_h)` in pixels allowed for a
+/// static canvas, given its [`sight_bounds`] in points: capped to what can
+/// fit on screen and to [`MAX_SINGLE_SIDE`], or [`MAX_CUT_SIDE`] while it is
+/// partly out of sight.
+fn single_limit(sight: Option<((f32, f32), bool)>, scale: f64) -> (i32, i32) {
+    let Some(((w, h), cut)) = sight else {
+        return (MAX_SINGLE_SIDE, MAX_SINGLE_SIDE);
+    };
+    let most = if cut { MAX_CUT_SIDE } else { MAX_SINGLE_SIDE };
+    let cap = |pt: f32| {
+        if pt.is_finite() {
+            ((pt as f64 * scale).ceil() as i32).clamp(0, most)
+        } else {
+            most
+        }
+    };
+    (cap(w), cap(h))
+}
+
 /// Appends `raster`'s tiles at the size it was drawn at.
 fn append_tiles(snapshot: &gtk::Snapshot, raster: &Raster) {
+    if let Some((texture, bounds)) = &raster.single {
+        snapshot.append_texture(texture, bounds);
+        return;
+    }
     let s = raster.scale as f32;
-    let size = (raster.surface.width(), raster.surface.height());
-    for (texture, area) in raster.tiles.iter().zip(tiles(size)) {
+    for (texture, area) in raster.tiles.iter().zip(tiles(raster.size)) {
         let Some(texture) = texture else { continue };
         let [x, y, w, h] = area.map(|v| v as f32 / s);
         snapshot.append_texture(texture, &graphene::Rect::new(x, y, w, h));
     }
+}
+
+/// Builds textures for a static canvas (`split == ops.len()`).
+///
+/// When every [`TILE`] cell inside the bounding box of painted tiles is
+/// non-empty and that box fits within `max_single` pixels, returns one
+/// [`gdk::MemoryTexture`] covering that box so adjacent tiles cannot seam
+/// under `SOURCE_OVER` at fractional device-pixel positions. Sparse static
+/// drawings (such as marks in opposite corners or axes-only charts) and
+/// drawings larger than what can fit on screen keep individual tiles so GSK
+/// only uploads and draws the visible region.
+fn static_textures(
+    mut surface: cairo::ImageSurface,
+    target: RasterTarget,
+) -> Result<Raster, String> {
+    let (pw, ph) = target.size;
+    let scale = target.scale;
+    let max_single = target.max_single;
+    let cols = (pw + TILE - 1) / TILE;
+    let rows = (ph + TILE - 1) / TILE;
+    let total = (cols * rows).max(0) as usize;
+    if total == 0 {
+        return Ok(Raster {
+            surface: Some(surface),
+            size: (pw, ph),
+            scale,
+            tiles: Vec::new(),
+            single: None,
+            prefix: None,
+        });
+    }
+    let data = surface.data().map_err(|e| e.to_string())?;
+    let stride = data.len() / ph.max(1) as usize;
+    let mut stack_bits = [0u64; 4];
+    let mut heap_bits = Vec::new();
+    let bits: &mut [u64] = if total <= 256 {
+        &mut stack_bits[..total.div_ceil(64)]
+    } else {
+        heap_bits.resize(total.div_ceil(64), 0);
+        &mut heap_bits
+    };
+    let mut count = 0usize;
+    let mut c0 = cols;
+    let mut c1 = 0;
+    let mut r0 = rows;
+    let mut r1 = 0;
+    for r in 0..rows {
+        let y = r * TILE;
+        let h = TILE.min(ph - y);
+        for c in 0..cols {
+            let x = c * TILE;
+            let w = TILE.min(pw - x);
+            if !transparent(&data, stride, [x, y, w, h]) {
+                let i = (r * cols + c) as usize;
+                bits[i / 64] |= 1u64 << (i % 64);
+                count += 1;
+                c0 = c0.min(c);
+                c1 = c1.max(c);
+                r0 = r0.min(r);
+                r1 = r1.max(r);
+            }
+        }
+    }
+    if count == 0 {
+        drop(data);
+        return Ok(Raster {
+            surface: Some(surface),
+            size: (pw, ph),
+            scale,
+            tiles: Vec::new(),
+            single: None,
+            prefix: None,
+        });
+    }
+    let bbox_tiles = (c1 - c0 + 1) as usize * (r1 - r0 + 1) as usize;
+    if count == bbox_tiles {
+        let (x0, y0, x1, y1) = if count == 1 {
+            let x = c0 * TILE;
+            let y = r0 * TILE;
+            (x, y, (x + TILE).min(pw), (y + TILE).min(ph))
+        } else {
+            // Keep a 1 px transparent apron on any trimmed edge so bilinear
+            // filtering under rotation or fractional scales samples
+            // transparent pixels instead of clamping to painted content.
+            let x0 = (c0 * TILE - 1).max(0);
+            let y0 = (r0 * TILE - 1).max(0);
+            let x1 = ((c1 + 1) * TILE + 1).min(pw);
+            let y1 = ((r1 + 1) * TILE + 1).min(ph);
+            (x0, y0, x1, y1)
+        };
+        let (bw, bh) = (x1 - x0, y1 - y0);
+        if bw <= max_single.0 && bh <= max_single.1 {
+            let s = scale as f32;
+            let bounds =
+                graphene::Rect::new(x0 as f32 / s, y0 as f32 / s, bw as f32 / s, bh as f32 / s);
+            let texture = if x0 == 0 && y0 == 0 && bw == pw && bh == ph && bw as usize * 4 == stride
+            {
+                // Hand Cairo's pixel buffer directly to GDK without copying,
+                // and drop `Raster::surface`: static drawings never do partial
+                // redraws, so keeping a second full copy only doubles memory.
+                drop(data);
+                let owned = surface.take_data().map_err(|e| e.to_string())?;
+                let bytes = glib::Bytes::from_owned(owned);
+                gdk::MemoryTexture::new(pw, ph, pixels::FORMAT, &bytes, stride).upcast()
+            } else {
+                let texture = memory_texture(&data, stride, [x0, y0, bw, bh]);
+                drop(data);
+                texture
+            };
+            return Ok(Raster {
+                surface: None,
+                size: (pw, ph),
+                scale,
+                tiles: Vec::new(),
+                single: Some((texture, bounds)),
+                prefix: None,
+            });
+        }
+    }
+    let mut out = Vec::with_capacity(total);
+    for r in 0..rows {
+        let y = r * TILE;
+        let h = TILE.min(ph - y);
+        for c in 0..cols {
+            let i = (r * cols + c) as usize;
+            let painted = (bits[i / 64] & (1u64 << (i % 64))) != 0;
+            let tex = painted.then(|| {
+                let x = c * TILE;
+                let w = TILE.min(pw - x);
+                memory_texture(&data, stride, [x, y, w, h])
+            });
+            out.push(tex);
+        }
+    }
+    drop(data);
+    Ok(Raster {
+        surface: Some(surface),
+        size: (pw, ph),
+        scale,
+        tiles: out,
+        single: None,
+        prefix: None,
+    })
 }
 
 /// Puts canvas `view`, out of sight with something to draw, in [`HIDDEN`]
@@ -662,9 +894,16 @@ fn rasterize(
     old: Option<Raster>,
     damage: Damage,
     cells: &DirtyTiles,
-    (pw, ph): (i32, i32),
-    scale: f64,
+    target: RasterTarget,
 ) -> Result<Raster, String> {
+    let (pw, ph) = target.size;
+    let scale = target.scale;
+    // A static raster drops its surface once handed to `single`; if a partial
+    // redraw ever arrived against one, fall back to a full replay.
+    let damage = match damage {
+        Damage::Rect(_) if old.as_ref().is_some_and(|o| o.surface.is_none()) => Damage::All,
+        damage => damage,
+    };
     // The areas redrawn, in view points: the dirty cells within the
     // damaged rect, or the rect.
     let areas: Vec<[f64; 4]> = match damage {
@@ -683,21 +922,32 @@ fn rasterize(
     // fit: no new allocations (pages the kernel must map) per drawing.
     let fits = old
         .as_ref()
-        .is_some_and(|o| o.scale == scale && o.surface.width() == pw && o.surface.height() == ph);
+        .is_some_and(|o| o.scale == scale && o.size == (pw, ph));
+    let new_surface = || -> Result<cairo::ImageSurface, String> {
+        let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, pw, ph)
+            .map_err(|e| format!("image surface {pw}x{ph}: {e}"))?;
+        surface.set_device_scale(scale, scale);
+        Ok(surface)
+    };
     let (surface, mut prefix, kept, spare) = match old {
-        Some(old) if damage != Damage::All => (old.surface, old.prefix, Some(old.tiles), None),
+        Some(old) if damage != Damage::All => {
+            if let Some(surface) = old.surface {
+                (surface, old.prefix, Some(old.tiles), None)
+            } else {
+                (new_surface()?, None, None, None)
+            }
+        }
         Some(old) if fits => {
-            let cr = cairo::Context::new(&old.surface).map_err(|e| e.to_string())?;
-            cr.set_operator(cairo::Operator::Clear);
-            cr.paint().map_err(|e| e.to_string())?;
-            (old.surface, None, None, old.prefix)
+            if let Some(surface) = old.surface {
+                let cr = cairo::Context::new(&surface).map_err(|e| e.to_string())?;
+                cr.set_operator(cairo::Operator::Clear);
+                cr.paint().map_err(|e| e.to_string())?;
+                (surface, None, None, old.prefix)
+            } else {
+                (new_surface()?, None, None, old.prefix)
+            }
         }
-        _ => {
-            let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, pw, ph)
-                .map_err(|e| format!("image surface {pw}x{ph}: {e}"))?;
-            surface.set_device_scale(scale, scale);
-            (surface, None, None, None)
-        }
+        _ => (new_surface()?, None, None, None),
     };
     let ops = &drawing.ops[..];
     let split = canvas.split.min(ops.len());
@@ -779,6 +1029,9 @@ fn rasterize(
             .collect(),
         _ => vec![[0, 0, pw, ph]],
     };
+    if canvas.split == ops.len() {
+        return static_textures(surface, target);
+    }
     let data = surface.data().map_err(|e| e.to_string())?;
     let stride = data.len() / ph.max(1) as usize;
     let mut old = kept.unwrap_or_default().into_iter();
@@ -796,9 +1049,11 @@ fn rasterize(
         .collect();
     drop(data);
     Ok(Raster {
-        surface,
+        surface: Some(surface),
+        size: (pw, ph),
         scale,
         tiles,
+        single: None,
         prefix,
     })
 }
@@ -2560,14 +2815,13 @@ mod tests {
             old,
             damage,
             &DirtyTiles::default(),
-            (600, 80),
-            2.0,
+            RasterTarget::new((600, 80), 2.0),
         )
         .unwrap()
     }
 
     fn pixels(raster: &Raster) -> Vec<u8> {
-        let mut surface = copy(&raster.surface, None, (600, 80), 2.0).unwrap();
+        let mut surface = copy(raster.surface.as_ref().unwrap(), None, (600, 80), 2.0).unwrap();
         let data = surface.data().map(|d| d.to_vec());
         data.unwrap()
     }
@@ -2638,8 +2892,7 @@ mod tests {
             None,
             Damage::All,
             &DirtyTiles::default(),
-            size,
-            2.0,
+            RasterTarget::new(size, 2.0),
         )
         .unwrap();
         let before = first.tiles.clone();
@@ -2658,8 +2911,15 @@ mod tests {
         };
         assert!(rect.size.width.0 > 250.0);
         assert_eq!(cells.cells.len(), 2);
-        let partial =
-            rasterize(&at(9.0), &drawing, Some(first), damage, &cells, size, 2.0).unwrap();
+        let partial = rasterize(
+            &at(9.0),
+            &drawing,
+            Some(first),
+            damage,
+            &cells,
+            RasterTarget::new(size, 2.0),
+        )
+        .unwrap();
         // The middle tile (pixels 256..512) has neither dot: kept.
         assert_ne!(partial.tiles[0], before[0]);
         assert_eq!(partial.tiles[1], before[1]);
@@ -2670,8 +2930,7 @@ mod tests {
             None,
             Damage::All,
             &DirtyTiles::default(),
-            size,
-            2.0,
+            RasterTarget::new(size, 2.0),
         )
         .unwrap();
         assert_eq!(pixels(&partial), pixels(&full));
@@ -2741,8 +3000,7 @@ mod tests {
                         None,
                         Damage::All,
                         &DirtyTiles::default(),
-                        size,
-                        1.0,
+                        RasterTarget::new(size, 1.0),
                     )
                     .unwrap(),
                 );
@@ -2776,8 +3034,15 @@ mod tests {
                     }
                     canvas.args = vec![Some(AnimationValue::Number(r1))];
                     raster = Some(
-                        rasterize(&canvas, &drawing, raster.take(), damage, &cells, size, 1.0)
-                            .unwrap(),
+                        rasterize(
+                            &canvas,
+                            &drawing,
+                            raster.take(),
+                            damage,
+                            &cells,
+                            RasterTarget::new(size, 1.0),
+                        )
+                        .unwrap(),
                     );
                 }
                 (
@@ -2806,11 +3071,10 @@ mod tests {
             None,
             Damage::All,
             &DirtyTiles::default(),
-            (w, h),
-            1.0,
+            RasterTarget::new((w, h), 1.0),
         )
         .unwrap();
-        let mut surface = copy(&raster.surface, None, (w, h), 1.0).unwrap();
+        let mut surface = copy(raster.surface.as_ref().unwrap(), None, (w, h), 1.0).unwrap();
         let stride = surface.stride() as usize;
         let data = surface.data().map(|d| d.to_vec()).unwrap();
         (data, stride)
@@ -2882,11 +3146,11 @@ mod tests {
                     None,
                     Damage::All,
                     &DirtyTiles::default(),
-                    size,
-                    scale as f64,
+                    RasterTarget::new(size, scale as f64),
                 )
                 .unwrap();
-                let mut surface = copy(&raster.surface, None, size, scale as f64).unwrap();
+                let mut surface =
+                    copy(raster.surface.as_ref().unwrap(), None, size, scale as f64).unwrap();
                 let stride = surface.stride() as usize;
                 let data = surface.data().map(|d| d.to_vec()).unwrap();
                 let alpha = |x: i32, y: i32| {
@@ -3212,6 +3476,592 @@ mod tests {
             let mut cache = TextCache::default();
             let layout = cache.layout(&Arc::from("a\0b"), &CanvasFont::default());
             assert_eq!(layout.text().as_str(), "a\u{fffd}b");
+        });
+    }
+
+    #[test]
+    fn dense_static_canvas_has_no_seams_at_fractional_scales_and_transforms() {
+        use gtk4::gsk;
+
+        crate::gtk_test::run(|| {
+            let window = gtk::Window::new();
+            window.set_default_size(400, 400);
+            window.present();
+            assert!(crate::gtk_test::wait_until(|| window.surface().is_some()));
+            let gdk_surface = window.surface().unwrap();
+
+            let mut renderers: Vec<gsk::Renderer> = Vec::new();
+            let cairo = gsk::CairoRenderer::new().upcast::<gsk::Renderer>();
+            cairo.realize(Some(&gdk_surface)).expect("cairo renderer");
+            renderers.push(cairo);
+            if let Some(default_r) = gsk::Renderer::for_surface(&gdk_surface) {
+                renderers.push(default_r);
+            }
+
+            let c = Num::Const;
+            let patterns = [
+                (
+                    "opaque",
+                    (400.0_f64, 400.0_f64),
+                    Arc::new(Drawing {
+                        ops: vec![
+                            CanvasOp::FillStyle(Paint::Color(Color(0xe6e4e0ff))),
+                            CanvasOp::FillRect([c(20.0), c(20.0), c(360.0), c(360.0)]),
+                        ],
+                        ..Drawing::default()
+                    }),
+                ),
+                (
+                    "alpha50",
+                    (400.0, 400.0),
+                    Arc::new(Drawing {
+                        ops: vec![
+                            CanvasOp::FillStyle(Paint::Color(Color(0xe6e4e080))),
+                            CanvasOp::FillRect([c(20.0), c(20.0), c(360.0), c(360.0)]),
+                        ],
+                        ..Drawing::default()
+                    }),
+                ),
+                (
+                    "stroke",
+                    (400.0, 400.0),
+                    Arc::new(Drawing {
+                        ops: vec![
+                            CanvasOp::FillStyle(Paint::Color(Color(0x141414ff))),
+                            CanvasOp::FillRect([c(0.0), c(0.0), c(400.0), c(400.0)]),
+                            CanvasOp::StrokeStyle(Paint::Color(Color(0xe6e4e0ff))),
+                            CanvasOp::LineWidth(c(12.0)),
+                            CanvasOp::BeginPath,
+                            CanvasOp::Path(PathOp::MoveTo(c(20.0), c(20.0))),
+                            CanvasOp::Path(PathOp::LineTo(c(380.0), c(380.0))),
+                            CanvasOp::Path(PathOp::MoveTo(c(20.0), c(200.0))),
+                            CanvasOp::Path(PathOp::LineTo(c(380.0), c(200.0))),
+                            CanvasOp::Stroke(None),
+                        ],
+                        ..Drawing::default()
+                    }),
+                ),
+                (
+                    "inset-block",
+                    (600.0, 600.0),
+                    Arc::new(Drawing {
+                        ops: vec![
+                            CanvasOp::FillStyle(Paint::Color(Color(0xe6e4e0ff))),
+                            CanvasOp::FillRect([c(280.0), c(280.0), c(260.0), c(260.0)]),
+                        ],
+                        ..Drawing::default()
+                    }),
+                ),
+            ];
+
+            let download = |renderer: &gsk::Renderer, snap: gtk::Snapshot, bw: f32, bh: f32| {
+                let tex = renderer.render_texture(
+                    snap.to_node().unwrap(),
+                    Some(&graphene::Rect::new(0.0, 0.0, bw, bh)),
+                );
+                let mut dl = gdk::TextureDownloader::new(&tex);
+                dl.set_format(gdk::MemoryFormat::R8g8b8a8Premultiplied);
+                let (bytes, _) = dl.download_bytes();
+                bytes.to_vec()
+            };
+
+            let mut failures = Vec::new();
+            for scale in [
+                1.0_f64, 1.1, 1.15, 1.2, 1.25, 1.3333334, 1.5, 1.6, 1.75, 2.0,
+            ] {
+                let s = scale as f32;
+                for (name, (w_pt, h_pt), drawing) in &patterns {
+                    let (pw, ph) = ((w_pt * scale).ceil() as i32, (h_pt * scale).ceil() as i32);
+                    let mut canvas = CanvasState::default();
+                    canvas.split = first_animated(&drawing.ops);
+                    canvas.split_path = prefix_path_needed(&drawing.ops, canvas.split);
+                    let raster = rasterize(
+                        &canvas,
+                        drawing,
+                        None,
+                        Damage::All,
+                        &DirtyTiles::default(),
+                        RasterTarget::new((pw, ph), scale),
+                    )
+                    .unwrap();
+                    assert!(
+                        raster.single.is_some() && raster.tiles.is_empty(),
+                        "{name} at scale {scale} should use a single texture"
+                    );
+                    let ref_tex = {
+                        let mut ref_raster = rasterize(
+                            &canvas,
+                            drawing,
+                            None,
+                            Damage::All,
+                            &DirtyTiles::default(),
+                            RasterTarget {
+                                size: (pw, ph),
+                                scale,
+                                max_single: (0, 0),
+                            },
+                        )
+                        .unwrap();
+                        let surf = ref_raster.surface.as_mut().unwrap();
+                        surf.flush();
+                        let data = surf.data().unwrap();
+                        let stride = data.len() / ph as usize;
+                        memory_texture(&data, stride, [0, 0, pw, ph])
+                    };
+
+                    for renderer in &renderers {
+                        for (label, ox_pt, oy_pt, angle) in [
+                            ("origin(0,0)", 0.0_f32, 0.0_f32, 0.0_f32),
+                            ("origin(0,45)", 0.0_f32, 45.0_f32, 0.0_f32),
+                            ("origin(13.3,7.7)", 13.3_f32, 7.7_f32, 0.0_f32),
+                            ("rotated(13.3,7.7)", 13.3_f32, 7.7_f32, 12.0_f32),
+                        ] {
+                            let bw = ((ox_pt + *w_pt as f32 + 40.0) * s).ceil();
+                            let bh = ((oy_pt + *h_pt as f32 + 40.0) * s).ceil();
+                            let make = |inner: &dyn Fn(&gtk::Snapshot)| {
+                                let snap = gtk::Snapshot::new();
+                                snap.append_color(
+                                    &gdk::RGBA::new(0.08, 0.08, 0.08, 1.0),
+                                    &graphene::Rect::new(0.0, 0.0, bw, bh),
+                                );
+                                snap.scale(s, s);
+                                snap.translate(&graphene::Point::new(ox_pt, oy_pt));
+                                if angle != 0.0 {
+                                    snap.translate(&graphene::Point::new(
+                                        *w_pt as f32 * 0.5,
+                                        *h_pt as f32 * 0.5,
+                                    ));
+                                    snap.rotate(angle);
+                                    snap.translate(&graphene::Point::new(
+                                        -*w_pt as f32 * 0.5,
+                                        -*h_pt as f32 * 0.5,
+                                    ));
+                                }
+                                inner(&snap);
+                                download(renderer, snap, bw, bh)
+                            };
+                            let got = make(&|snap| append_tiles(snap, &raster));
+                            let expected = make(&|snap| {
+                                snap.append_texture(
+                                    &ref_tex,
+                                    &graphene::Rect::new(0.0, 0.0, pw as f32 / s, ph as f32 / s),
+                                );
+                            });
+                            let worst = got
+                                .iter()
+                                .zip(&expected)
+                                .map(|(a, b)| a.abs_diff(*b))
+                                .max()
+                                .unwrap_or(0);
+                            let limit = if angle == 0.0 { 1 } else { 2 };
+                            if worst > limit {
+                                failures.push(format!(
+                                    "{name} {} scale={scale} {label}: max_diff={worst}",
+                                    renderer.type_().name()
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+
+            for r in renderers {
+                r.unrealize();
+            }
+            window.destroy();
+            for f in &failures {
+                eprintln!("SEAM: {f}");
+            }
+            assert!(failures.is_empty(), "{} seam failure(s)", failures.len());
+        });
+    }
+
+    #[test]
+    fn moving_parent_keeps_dense_static_canvas_seam_free() {
+        use nsh_core::{MountItem, ROOT_ID, Transform, TransformKind, ViewKind};
+
+        crate::gtk_test::run(|| {
+            let surface = crate::gtk_test::surface();
+            surface.root.state_mut().frame = crate::gtk_test::frame(0.0, 0.0, 440.0, 440.0);
+            surface.root.state_mut().style.background_color = Color(0x0000_00ff);
+            let (parent_id, canvas_id) = (9101, 9102);
+            crate::gtk_test::apply(
+                &surface,
+                &[
+                    MountItem::Create {
+                        id: parent_id,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: parent_id,
+                        before: None,
+                    },
+                    MountItem::Frame {
+                        id: parent_id,
+                        frame: crate::gtk_test::frame(0.0, 0.0, 360.0, 360.0),
+                    },
+                    MountItem::Create {
+                        id: canvas_id,
+                        kind: ViewKind::Canvas,
+                    },
+                    MountItem::Insert {
+                        parent: parent_id,
+                        child: canvas_id,
+                        before: None,
+                    },
+                    MountItem::Frame {
+                        id: canvas_id,
+                        frame: crate::gtk_test::frame(0.0, 0.0, 360.0, 360.0),
+                    },
+                ],
+            );
+            let parent = crate::gtk_test::view(&surface, parent_id);
+            let view = crate::gtk_test::view(&surface, canvas_id);
+            let window = gtk::Window::new();
+            window.set_default_size(440, 440);
+            window.set_child(Some(&surface.root));
+            crate::surface::reveal_on_frames(window.upcast_ref());
+            window.present();
+            assert!(crate::gtk_test::wait_until(|| view.is_mapped()
+                && view.width() > 0
+                && window.renderer().is_some()));
+
+            let c = Num::Const;
+            set(
+                &surface,
+                &view,
+                Arc::new(Drawing {
+                    ops: vec![
+                        CanvasOp::FillStyle(Paint::Color(Color(0xffffffff))),
+                        CanvasOp::FillRect([c(0.0), c(0.0), c(360.0), c(360.0)]),
+                    ],
+                    ..Drawing::default()
+                }),
+            );
+
+            let renderer = window.renderer().unwrap();
+            let render_scale = 1.5_f32;
+            for (phase, px, py) in [
+                ("mid-slide fractional", 7.3_f32, 4.7_f32),
+                ("slid to whole pixel", 10.0_f32, 10.0_f32),
+                ("moved to fractional", 13.3_f32, 7.7_f32),
+            ] {
+                let mut t = Transform::default();
+                t.push(TransformKind::TranslateX, px);
+                t.push(TransformKind::TranslateY, py);
+                parent.state_mut().style.transform = t;
+                parent.moved();
+
+                let clock = window.frame_clock().unwrap();
+                let from = clock.frame_counter();
+                assert!(crate::gtk_test::wait_until(|| {
+                    clock.request_phase(gdk::FrameClockPhase::PAINT);
+                    clock.frame_counter() >= from + 2
+                }));
+
+                let snap = gtk::Snapshot::new();
+                snap.scale(render_scale, render_scale);
+                gtk::WidgetPaintable::new(Some(&surface.root))
+                    .current_image()
+                    .snapshot(&snap, 440.0, 440.0);
+                let bw = (440.0 * render_scale).ceil();
+                let bh = (440.0 * render_scale).ceil();
+                let tex = renderer.render_texture(
+                    snap.to_node().unwrap(),
+                    Some(&graphene::Rect::new(0.0, 0.0, bw, bh)),
+                );
+                let mut dl = gdk::TextureDownloader::new(&tex);
+                dl.set_format(gdk::MemoryFormat::R8g8b8a8Premultiplied);
+                let (bytes, stride) = dl.download_bytes();
+
+                let ox = ((px + 4.0) * render_scale).ceil() as usize;
+                let oy = ((py + 4.0) * render_scale).ceil() as usize;
+                let ex = ((px + 356.0) * render_scale).floor() as usize;
+                let ey = ((py + 356.0) * render_scale).floor() as usize;
+                let mut min_val = 255_u8;
+                let mut worst = (0, 0);
+                for y in oy..ey {
+                    for x in ox..ex {
+                        let i = y * stride + x * 4;
+                        let v = bytes[i].min(bytes[i + 1]).min(bytes[i + 2]);
+                        if v < min_val {
+                            min_val = v;
+                            worst = (x, y);
+                        }
+                    }
+                }
+                assert!(min_val >= 253, "{phase}: seam pixel {min_val} at {worst:?}");
+            }
+
+            window.destroy();
+        });
+    }
+
+    #[test]
+    fn sparse_static_canvas_keeps_tiles() {
+        let c = Num::Const;
+        let raster_of = |ops: Vec<CanvasOp>| {
+            let drawing = Drawing {
+                ops,
+                ..Drawing::default()
+            };
+            let mut canvas = CanvasState::default();
+            canvas.split = first_animated(&drawing.ops);
+            canvas.split_path = prefix_path_needed(&drawing.ops, canvas.split);
+            rasterize(
+                &canvas,
+                &drawing,
+                None,
+                Damage::All,
+                &DirtyTiles::default(),
+                RasterTarget::new((1000, 1000), 1.0),
+            )
+            .unwrap()
+        };
+
+        // Two small marks in opposite corners: 2 of 16 tiles painted -> stays tiled.
+        let corners = raster_of(vec![
+            CanvasOp::FillStyle(Paint::Color(Color(0xffffffff))),
+            CanvasOp::FillRect([c(10.0), c(10.0), c(20.0), c(20.0)]),
+            CanvasOp::FillRect([c(970.0), c(970.0), c(20.0), c(20.0)]),
+        ]);
+        assert!(corners.single.is_none());
+        assert_eq!(corners.tiles.len(), 16);
+        assert_eq!(corners.tiles.iter().filter(|t| t.is_some()).count(), 2);
+
+        // Axes-only L-shape: 7 of 16 tiles painted -> stays tiled.
+        let axes = raster_of(vec![
+            CanvasOp::FillStyle(Paint::Color(Color(0xffffffff))),
+            CanvasOp::FillRect([c(10.0), c(10.0), c(2.0), c(980.0)]),
+            CanvasOp::FillRect([c(10.0), c(988.0), c(980.0), c(2.0)]),
+        ]);
+        assert!(axes.single.is_none());
+        assert_eq!(axes.tiles.len(), 16);
+        assert_eq!(axes.tiles.iter().filter(|t| t.is_some()).count(), 7);
+
+        // Dense 400 x 400 block in the center: fills its 2 x 2 tile box -> single texture.
+        let block = raster_of(vec![
+            CanvasOp::FillStyle(Paint::Color(Color(0xffffffff))),
+            CanvasOp::FillRect([c(300.0), c(300.0), c(400.0), c(400.0)]),
+        ]);
+        let (tex, _) = block
+            .single
+            .as_ref()
+            .expect("dense block uses single texture");
+        assert!(block.tiles.is_empty());
+        assert_eq!((tex.width(), tex.height()), (514, 514));
+    }
+
+    #[test]
+    fn large_static_canvas_keeps_tiles() {
+        use nsh_core::{MountItem, ROOT_ID, ViewKind};
+
+        let c = Num::Const;
+        // Well above MAX_SINGLE_SIDE even without a clipping ancestor.
+        let tall = Drawing {
+            ops: vec![
+                CanvasOp::FillStyle(Paint::Color(Color(0xffffffff))),
+                CanvasOp::FillRect([c(0.0), c(0.0), c(1000.0), c(6000.0)]),
+            ],
+            ..Drawing::default()
+        };
+        let mut canvas = CanvasState::default();
+        canvas.split = first_animated(&tall.ops);
+        canvas.split_path = prefix_path_needed(&tall.ops, canvas.split);
+        let tall_raster = rasterize(
+            &canvas,
+            &tall,
+            None,
+            Damage::All,
+            &DirtyTiles::default(),
+            RasterTarget::new((1000, 6000), 1.0),
+        )
+        .unwrap();
+        assert!(tall_raster.single.is_none());
+        assert_eq!(tall_raster.tiles.len(), 4 * 24);
+        assert!(tall_raster.tiles.iter().all(Option::is_some));
+
+        // Inside a clipping scroll view, a dense canvas taller than the
+        // viewport stays tiled while one that fits uses a single texture.
+        crate::gtk_test::run(move || {
+            let surface = crate::gtk_test::surface();
+            surface.root.state_mut().frame = crate::gtk_test::frame(0.0, 0.0, 600.0, 400.0);
+            let (scroll_id, big_id, small_id) = (9600, 9601, 9602);
+            crate::gtk_test::apply(
+                &surface,
+                &[
+                    MountItem::Create {
+                        id: scroll_id,
+                        kind: ViewKind::Scroll,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: scroll_id,
+                        before: None,
+                    },
+                    MountItem::Frame {
+                        id: scroll_id,
+                        frame: crate::gtk_test::frame(0.0, 0.0, 600.0, 400.0),
+                    },
+                    MountItem::Create {
+                        id: big_id,
+                        kind: ViewKind::Canvas,
+                    },
+                    MountItem::Insert {
+                        parent: scroll_id,
+                        child: big_id,
+                        before: None,
+                    },
+                    MountItem::Frame {
+                        id: big_id,
+                        frame: crate::gtk_test::frame(0.0, 0.0, 600.0, 2000.0),
+                    },
+                    MountItem::Create {
+                        id: small_id,
+                        kind: ViewKind::Canvas,
+                    },
+                    MountItem::Insert {
+                        parent: scroll_id,
+                        child: small_id,
+                        before: None,
+                    },
+                    MountItem::Frame {
+                        id: small_id,
+                        frame: crate::gtk_test::frame(0.0, 0.0, 360.0, 360.0),
+                    },
+                ],
+            );
+            let big = crate::gtk_test::view(&surface, big_id);
+            let small = crate::gtk_test::view(&surface, small_id);
+            let window = gtk::Window::new();
+            window.set_default_size(600, 400);
+            window.set_child(Some(&surface.root));
+            window.present();
+            assert!(crate::gtk_test::wait_until(|| {
+                big.is_mapped() && big.width() > 0 && small.width() > 0
+            }));
+
+            let fill = |w: f32, h: f32| {
+                Arc::new(Drawing {
+                    ops: vec![
+                        CanvasOp::FillStyle(Paint::Color(Color(0xffffffff))),
+                        CanvasOp::FillRect([c(0.0), c(0.0), c(w), c(h)]),
+                    ],
+                    ..Drawing::default()
+                })
+            };
+            crate::canvas::set(&surface, &big, fill(600.0, 2000.0));
+            crate::canvas::set(&surface, &small, fill(360.0, 360.0));
+            let snap = gtk::Snapshot::new();
+            draw(&snap, &big, &big.state(), 1.0);
+            draw(&snap, &small, &small.state(), 1.0);
+
+            {
+                let st = big.state();
+                let r = st.canvas.as_ref().unwrap().raster.borrow();
+                let r = r.as_ref().expect("big raster");
+                assert!(
+                    r.single.is_none() && !r.tiles.is_empty(),
+                    "dense canvas taller than its scroll viewport must stay tiled"
+                );
+            }
+            {
+                let st = small.state();
+                let r = st.canvas.as_ref().unwrap().raster.borrow();
+                let r = r.as_ref().expect("small raster");
+                assert!(
+                    r.single.is_some() && r.tiles.is_empty(),
+                    "dense canvas fitting inside its scroll viewport should use a single texture"
+                );
+                assert!(
+                    r.surface.is_none(),
+                    "single-texture static canvas should not retain a duplicate Cairo surface"
+                );
+            }
+
+            window.destroy();
+        });
+    }
+
+    #[test]
+    fn a_canvas_partly_out_of_sight_keeps_tiles_until_drawn_whole() {
+        use nsh_core::{MountItem, ROOT_ID, ViewKind};
+
+        crate::gtk_test::run(|| {
+            let surface = crate::gtk_test::surface();
+            surface.root.state_mut().frame = crate::gtk_test::frame(0.0, 0.0, 600.0, 600.0);
+            let (scroll_id, id) = (9700, 9701);
+            let place = |y: f32| MountItem::Frame {
+                id,
+                frame: crate::gtk_test::frame(0.0, y, 600.0, 500.0),
+            };
+            crate::gtk_test::apply(
+                &surface,
+                &[
+                    MountItem::Create {
+                        id: scroll_id,
+                        kind: ViewKind::Scroll,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: scroll_id,
+                        before: None,
+                    },
+                    MountItem::Frame {
+                        id: scroll_id,
+                        frame: crate::gtk_test::frame(0.0, 0.0, 600.0, 600.0),
+                    },
+                    MountItem::Create {
+                        id,
+                        kind: ViewKind::Canvas,
+                    },
+                    MountItem::Insert {
+                        parent: scroll_id,
+                        child: id,
+                        before: None,
+                    },
+                    // Only its first 40 points show.
+                    place(560.0),
+                ],
+            );
+            let view = crate::gtk_test::view(&surface, id);
+            let window = gtk::Window::new();
+            window.set_default_size(600, 600);
+            window.set_child(Some(&surface.root));
+            window.present();
+            let top = || {
+                let at = view.compute_bounds(&surface.root);
+                at.map(|b| b.y())
+            };
+            assert!(crate::gtk_test::wait_until(|| {
+                view.is_mapped() && view.width() > 0 && top() == Some(560.0)
+            }));
+
+            let c = Num::Const;
+            let drawing = Arc::new(Drawing {
+                ops: vec![
+                    CanvasOp::FillStyle(Paint::Color(Color(0xffffffff))),
+                    CanvasOp::FillRect([c(0.0), c(0.0), c(600.0), c(500.0)]),
+                ],
+                ..Drawing::default()
+            });
+            let single = || {
+                draw(&gtk::Snapshot::new(), &view, &view.state(), 1.0);
+                let state = view.state();
+                let raster = state.canvas.as_ref().unwrap().raster.borrow();
+                raster.as_ref().expect("drawn").single.is_some()
+            };
+            set(&surface, &view, drawing.clone());
+            assert!(!single(), "tiles while the scroll view cuts it");
+
+            crate::gtk_test::apply(&surface, &[place(50.0)]);
+            assert!(crate::gtk_test::wait_until(|| top() == Some(50.0)));
+            set(&surface, &view, drawing.clone());
+            view.state().canvas.as_ref().unwrap().dirty.set(Damage::All);
+            assert!(single(), "one texture once all of it shows");
+
+            window.destroy();
         });
     }
 }

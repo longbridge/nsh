@@ -933,7 +933,7 @@ fn report_permission(center: &AnyObject, control: EngineControl, id: u32) {
 struct Show {
     control: EngineControl,
     request: u32,
-    notification: Notification,
+    notification: Box<Notification>,
 }
 
 /// A notification's icon written for the framework.
@@ -1107,6 +1107,7 @@ fn add(
     unsafe {
         let content: Retained<AnyObject> = msg_send![content, new];
         let () = msg_send![&*content, setTitle: &*NSString::from_str(&notification.title)];
+        let () = msg_send![&*content, setSubtitle: &*NSString::from_str(&notification.subtitle)];
         let () = msg_send![&*content, setBody: &*NSString::from_str(&notification.body)];
         let marker = NSString::from_str(MARKER);
         let yes = NSNumber::new_bool(true);
