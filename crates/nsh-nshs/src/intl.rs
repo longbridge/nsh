@@ -330,7 +330,7 @@ impl nshs::Intl for AppIntl {
             Made::List(locale, f) => {
                 let items: Vec<String> = serde_json::from_str(value)
                     .map_err(|_| Options(&Value::Null).type_error("List items must be strings"))?;
-                write(list::format(&items, f, &locale.lists), None)
+                write(list::format(&items, f, locale), None)
             }
             Made::Relative(locale, f) if resolves => {
                 resolved_json(resolved::relative_time_format(locale, f))
