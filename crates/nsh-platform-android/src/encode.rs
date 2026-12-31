@@ -1071,7 +1071,7 @@ pub(crate) fn encode(
                         e.string(text);
                     }
                     // The monitor shows no panel here, only its log lines.
-                    Command::PerfMonitorMode(_) | Command::FollowScrolled(_) => e.int(-1),
+                    Command::PerfMonitorMode(_) => e.int(-1),
                     // `Audio.java`: the sub-opcode, then the command's
                     // fields (see `audio_command`).
                     Command::Audio(command) => {

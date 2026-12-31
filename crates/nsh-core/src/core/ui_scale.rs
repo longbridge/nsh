@@ -472,7 +472,6 @@ fn command(command: &mut Command, s: f32) {
         Command::ScrollToIndex { view_offset, .. } => *view_offset *= s,
         Command::ZoomTo { center, .. } => *center = center.map(|c| c * s),
         Command::OpenEditMenu { bounds, .. } => *bounds *= s,
-        Command::FollowScrolled(Some(place)) => place.origin *= s,
         Command::Desktop(desktop) => desktop_command(desktop, s),
         // The rest carry no lengths of the surface.
         _ => {}

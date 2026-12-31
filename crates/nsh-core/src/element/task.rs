@@ -942,12 +942,6 @@ impl Executor {
         }
     }
 
-    /// [`Self::act`] from what the engine is running (a binding, a task): it
-    /// takes the action before it waits again, so it is not woken for it.
-    pub(crate) fn act_awake(&self, action: Action) {
-        self.inner.borrow_mut().actions.push_back(action);
-    }
-
     /// Keeps `answer` until the events emitted so far have been handed to
     /// JS and handled ([`super::after_answer`]).
     pub(crate) fn after_answer(&self, answer: AfterAnswer) {

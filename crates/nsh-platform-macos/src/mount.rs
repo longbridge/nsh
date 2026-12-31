@@ -1504,11 +1504,6 @@ impl Mounter {
                     crate::text_input::commit_composition(view);
                 }
             }
-            Command::FollowScrolled(place) => {
-                if let Some(input) = view.and_then(|v| v.state().input.clone()) {
-                    input.scrolled_place.set(*place);
-                }
-            }
             Command::ScrollTo { y, animated, .. }
                 if view.is_some_and(|v| v.kind() == ViewKind::Input) =>
             {

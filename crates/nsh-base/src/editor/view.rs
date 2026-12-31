@@ -1693,13 +1693,11 @@ fn carets(ed: Ed) -> impl IntoElement {
 /// It lies over the scroll views, not in them, and inside the editor's box:
 /// the platforms scroll a focused field into view, which the editor does
 /// itself for its caret, and would scroll the text from under it.
-/// While the text scrolls it stays where it is ([`Scrolling`]); a platform
-/// whose input method asks meanwhile has the place from `Scrolling::hold`.
+/// While the text scrolls it stays where it is ([`Scrolling`]).
 ///
 /// [`Scrolling`]: crate::sink_place::Scrolling
 fn sink(ed: Ed) -> impl IntoElement {
-    // The sink in the viewport, its height, its origin in the rows' box and
-    // its caret there.
+    // The sink in the viewport, its height and its origin in the rows' box.
     let at = {
         let held_ed = ed.clone();
         let held = move || {
@@ -1712,15 +1710,9 @@ fn sink(ed: Ed) -> impl IntoElement {
             );
             held_ed.st.borrow().composition.is_none().then_some(key)
         };
-        let (scrolling, sink) = (ed.scrolling.clone(), ed.input);
+        let scrolling = ed.scrolling.clone();
         let ed = ed.clone();
-        let of = ed.clone();
-        let follows = move |at: &(_, _, _, Point<Points>)| nsh_core::ScrolledPlace {
-            vertical: of.vscroll.node(),
-            horizontal: of.hscroll.node(),
-            origin: of.in_editor_at(at.3, Point::default()),
-        };
-        let place = move || {
+        scrolling.hold(held, move || {
             ed.text_rev.get();
             ed.sel_rev.get();
             let (caret, height) = {
@@ -1733,9 +1725,8 @@ fn sink(ed: Ed) -> impl IntoElement {
                 anchor.x.min(size.width - px(1.0)).max(px(0.0)),
                 anchor.y.min(size.height - height).max(px(0.0)),
             );
-            (at, height, caret + (at - anchor), caret)
-        };
-        scrolling.hold(sink, held, place, follows)
+            (at, height, caret + (at - anchor))
+        })
     };
     let document_text = {
         let ed = ed.clone();

@@ -1256,28 +1256,3 @@ fn culled_aligned_text_emits_selection_margins_on_first_display_and_after_offscr
     assert_eq!(m6_wide.1, Points::ZERO);
     assert!(m6_wide.0.0 > m6.0.0 + 190.0);
 }
-
-/// In the platform's points, as the scroll offsets it is compared with.
-#[test]
-fn the_place_an_input_follows_is_scaled() {
-    let mut c = approx();
-    apply(&mut c, scene());
-    c.set_ui_scale(2.0);
-    c.commit().unwrap();
-    let place = |x, y| crate::ScrolledPlace {
-        vertical: Some(6),
-        horizontal: None,
-        origin: point(px(x), px(y)),
-    };
-    let command = Command::FollowScrolled(Some(place(3.0, 40.0)));
-    apply(&mut c, vec![Op::Command { id: 4, command }]);
-    let batch = c.commit().unwrap();
-    let told = batch.items.iter().find_map(|i| match i {
-        MountItem::Command {
-            id: 4,
-            command: Command::FollowScrolled(place),
-        } => *place,
-        _ => None,
-    });
-    assert_eq!(told, Some(place(6.0, 80.0)));
-}

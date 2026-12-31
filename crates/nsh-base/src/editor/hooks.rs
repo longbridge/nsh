@@ -461,16 +461,8 @@ impl Ed {
     /// where the rows are and the scroll views (tracked); the rows' box's
     /// own point until the editor was measured.
     pub(crate) fn in_editor(&self, local: Point<Points>) -> Point<Points> {
-        self.in_editor_at(local, Point::new(self.scroll_x.get(), self.scroll_y.get()))
-    }
-
-    /// [`Self::in_editor`] with the scroll views at `scroll`.
-    pub(crate) fn in_editor_at(
-        &self,
-        local: Point<Points>,
-        scroll: Point<Points>,
-    ) -> Point<Points> {
         self.hooks.placed.get();
+        let scroll = Point::new(self.scroll_x.get(), self.scroll_y.get());
         match *self.hooks.place.borrow() {
             Some(place) => local + place.rows_at(scroll),
             None => local,

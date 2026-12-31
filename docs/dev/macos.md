@@ -230,10 +230,7 @@ before each redirect and cancels one the grant does not allow, reporting it to t
   commit first). Since `setBoundsOrigin:` walks the subtree, views without inputs also wait for a quiet frame,
   up to a second. With inputs, a continuing animation must not delay the commit: AppKit can leave a newly visible
   field's text blank until the bounds catch up. Editing, composing or hosting an input pad above transforms needs
-  live bounds instead (a caretless keyboard sink rides the layer until composition).
-  An editor's sink lies beside its scroll views and waits where it is while they scroll: `firstRectForCharacterRange:`
-  adds how far the caret it follows is from it by then (`text_input::scrolled_on`, `Command::FollowScrolled`).
-  Zoomable views update the
+  live bounds instead (a caretless keyboard sink rides the layer until composition). Zoomable views update the
   bounds (their size is the frame's over the zoom scale) on each move and zoom. `view.rs` tracks
   inputs and nested scroll views as subtrees are inserted and removed, without
   searching descendants on scroll frames. Views that clip
@@ -395,13 +392,13 @@ before each redirect and cancels one the grant does not allow, reporting it to t
   window waited up to 33 ms (#8693).
   Dispatched closures must be `Send`, so they find their surface by key in a thread-local map; no globals are shared
   between surfaces.
-- **Resizes are shown at once** (`Surface::await_layout`, the one place the main thread waits for the engine): when the
-  window resizes the root (`Surface::resized`) or a window of the app's own resizes its root (`window::resized`), the
+- **Resizes are shown at once** (`Surface::await_layout`; the main thread waits for the engine here and in
+  `Surface::catch_up` only): when the window resizes the root (`Surface::resized`) or a window of the app's own resizes its root (`window::resized`), the
   main thread waits for the layout at the new size (the engine reports it after its commit: `MountSink::resized`,
   `MountSink::root_resized` for a window's root), at most 16 ms, and applies it before AppKit draws the window. AppKit's animated
   resizes (zoom, the green button, a double click on the title bar, an animated `setBounds`) and live resizes take this path, so the window
   never grows around stale content. An engine that misses the deadline (JS busy) is not waited for again until it
-  reports a resize done, so a busy app resizes as before.
+  reports one done, so a busy app resizes as before.
   A content layer given a new size is drawn again only once it can be seen (`NshView::content_resized`, then
   `Mounter::revisit`), not by `needsDisplayOnBoundsChange`: Core Animation draws every marked layer, seen or not, so
   each resize would draw again all the text a long page had ever shown.
@@ -417,6 +414,12 @@ before each redirect and cancels one the grant does not allow, reporting it to t
   across the view (`text::damage`, through `NshView::redraw_rect`).
   Where the app has not drawn yet, the surface's background shows: the app's top view's opaque background when it
   fills the root (`system.rs`), else white / neutral-950 by the scheme.
+- **An input method's first question after a scroll waits for the engine** (`text_input::catch_up`,
+  `Surface::catch_up`): an editor leaves its sink where it is while its text scrolls and brings it to the caret as it
+  hears of a composition, but the input method asks for the caret (`firstRectForCharacterRange:`) in the same key, once,
+  and leaves its candidates there. The question waits for the engine to handle the composition and applies the sink's
+  move before it answers, within the limit of a resize. Only the first question of a composition that starts within
+  400 ms of a scroll in a caretless input waits; later the sink is at the caret.
 - **Text is typeset on the engine thread** by CoreText (`text.rs`, the iOS engine with `NSFont`); the main thread
   draws the finished `CTLine`s. A final layout is made when first read (`CoreTextLayout`), so text nothing shows is
   not typeset twice; when that read is the main thread's, it holds the text's lock for the time of one layout. Once

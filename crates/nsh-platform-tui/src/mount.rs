@@ -644,10 +644,8 @@ impl Mounter {
                 // colors, as its other programs are, and the app's views
                 // already have the tokens resolved in the core: there is
                 // nothing left for them to change here.
-                // `FollowScrolled`: only macOS answers an input method from it.
                 MountItem::Command {
-                    command:
-                        Command::Tokens(_) | Command::MediaSession(_) | Command::FollowScrolled(_),
+                    command: Command::Tokens(_) | Command::MediaSession(_),
                     ..
                 } => {}
                 MountItem::Command {

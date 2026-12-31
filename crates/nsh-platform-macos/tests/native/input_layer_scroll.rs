@@ -8,9 +8,9 @@
 //! A keyboard sink (a caretless multiline input, as RichEditor and Editor
 //! type through) keeps riding the transform while it composes nothing; an
 //! input method's query commits the offset first, and its composition
-//! scrolls live (nsh#5621). One beside the scroll views, which its editor
-//! leaves where it is through a scroll, answers an input method with where
-//! the text it follows is by then.
+//! scrolls live (nsh#5621). One beside the scroll view, which moves to its
+//! caret only as it hears of a composition (as the editors' sinks do after a
+//! scroll), is there when an input method first asks.
 
 use std::{
     cell::RefCell,
@@ -34,8 +34,6 @@ use objc2_core_graphics::{
 };
 
 const SIZE: (f64, f64) = (400.0, 300.0);
-/// Where the sink beside the scroll view follows its content.
-const FOLLOWS: f64 = 260.0;
 
 #[component]
 fn Page() -> impl IntoElement {
@@ -44,28 +42,7 @@ fn Page() -> impl IntoElement {
         [Keyframe::new(0.0), Keyframe::new(40.0)],
         KeyframeTiming::new(800.0).infinite(),
     );
-    let (scrolls, sink) = (element_ref(), element_ref());
-    let beside = input()
-        .test_id("beside")
-        .multiline(true)
-        .caret(false)
-        .text_size(px(14.0))
-        .absolute()
-        .left(px(300.0))
-        .top(px(200.0))
-        .w(px(40.0))
-        .h(px(20.0))
-        .element_ref(&sink);
-    // Once both are there: a ref reaches only what is rendered.
-    drop(set_timeout(Duration::from_millis(1), move || {
-        sink.follow_scrolled(Some(nsh_core::ScrolledPlace {
-            vertical: scrolls.node(),
-            horizontal: None,
-            origin: Point::new(px(300.0), px(FOLLOWS as f32)),
-        }));
-    }));
     let fields = scroll()
-        .element_ref(&scrolls)
         .flex_1()
         .child(
             input()
@@ -107,7 +84,7 @@ fn Page() -> impl IntoElement {
                 .mx(px(20.0)),
         )
         .child(view().h(px(2000.0)));
-    view().flex_1().child(fields).child(beside).child(
+    view().flex_1().child(fields).child(
         view()
             .test_id("motion")
             .absolute()
@@ -118,6 +95,39 @@ fn Page() -> impl IntoElement {
             .bind_translate_x(&x)
             .child(text("●")),
     )
+}
+
+/// Where the sink of [`Beside`] waits, and where it goes to compose.
+const WAITS: f32 = 200.0;
+const COMPOSES: f32 = 80.0;
+
+/// A keyboard sink beside a scroll view, not in it, as the editors have it.
+#[component]
+fn Beside() -> impl IntoElement {
+    let top = signal(WAITS);
+    view()
+        .flex_1()
+        .child(
+            scroll()
+                .absolute()
+                .inset_0()
+                .child(view().test_id("content").h(px(3000.0))),
+        )
+        .child(
+            input()
+                .test_id("beside")
+                .multiline(true)
+                .caret(false)
+                .text_size(px(14.0))
+                .absolute()
+                .left(px(300.0))
+                .top(move || Length::from(px(top.get())))
+                .w(px(1.0))
+                .h(px(20.0))
+                .on_composition_change(move |e: &Composition| {
+                    top.set(if e.composing { COMPOSES } else { WAITS })
+                }),
+        )
 }
 
 /// Runs the app's events for `ms`.
@@ -295,6 +305,75 @@ fn click(window: &NSWindow, x: f64, y: f64) {
     pump(120);
 }
 
+/// The first question of an input method that composes right after a scroll
+/// finds the sink where the composition moved it: it asks once, before the
+/// run loop gets to what the engine sent. An engine that takes more than a
+/// frame is not waited for, so a busy machine gets a few tries.
+fn asks_after_a_scroll(window: &NSWindow, mtm: MainThreadMarker) {
+    let surface = platform::AppView::new(
+        mtm,
+        platform::AppOptions {
+            size: (SIZE.0 as i32, SIZE.1 as i32),
+            ..Default::default()
+        },
+    );
+    window.setContentView(Some(&surface.view()));
+    surface.load(platform::App::Rust(platform::Root::of::<Beside>()));
+    window.makeKeyAndOrderFront(None);
+    let root = surface.view();
+    until("the sink beside", || {
+        view_with_id(&root, "beside").is_some()
+    });
+    pump(300);
+    let sink = view_with_id(&root, "beside").unwrap();
+    let text = find(&sink, &|v| {
+        v.downcast_ref::<objc2_app_kit::NSTextView>().is_some()
+    })
+    .map(|v| v.downcast::<objc2_app_kit::NSTextView>().unwrap())
+    .expect("the sink's text view");
+    assert!(window.makeFirstResponder(Some(&text)));
+    let at = |y: f32| {
+        on_screen(
+            window,
+            NSRect::new(NSPoint::new(300.0, f64::from(y)), NSSize::new(1.0, 20.0)),
+        )
+    };
+    let mark = |marked: &str| {
+        let marked = NSString::from_str(marked);
+        // SAFETY: NSTextInputClient's method on the main thread, as an
+        // input method calls it.
+        let _: () = unsafe {
+            msg_send![
+                &*text,
+                setMarkedText: &*marked,
+                selectedRange: NSRange::new(marked.length(), 0),
+                replacementRange: NSRange::new(isize::MAX as usize, 0)
+            ]
+        };
+    };
+    let mut t = objc2_foundation::NSProcessInfo::processInfo().systemUptime();
+    let there = (0..5).any(|_| {
+        for (dy, phase) in [(0, 1), (20, 2), (20, 2), (20, 2), (0, 4)] {
+            t += 0.016;
+            window.sendEvent(&wheel(dy, phase, t));
+            pump(16);
+        }
+        mark("n");
+        // SAFETY: NSTextInputClient's query on the main thread.
+        let rect = unsafe {
+            text.firstRectForCharacterRange_actualRange(NSRange::new(0, 1), std::ptr::null_mut())
+        };
+        mark("");
+        pump(200);
+        let composes = at(COMPOSES);
+        println!("input layer scroll: beside {rect:?}, composes at {composes:?}");
+        let mid = rect.origin.y + rect.size.height / 2.0;
+        (composes.origin.y..composes.origin.y + 20.0).contains(&mid)
+    });
+    assert!(there, "an input method opens where the sink waited");
+    surface.stop();
+}
+
 pub(super) fn run() {
     let mtm = MainThreadMarker::new().expect("the checks run on the main thread");
     let app = NSApplication::sharedApplication(mtm);
@@ -312,6 +391,7 @@ pub(super) fn run() {
     // SAFETY: This scope retains the window until after it closes.
     unsafe { window.setReleasedWhenClosed(false) };
     window.setTitle(&NSString::from_str("NSH input layer scroll regression"));
+    asks_after_a_scroll(&window, mtm);
     let surface = platform::AppView::new(
         mtm,
         platform::AppOptions {
@@ -631,63 +711,6 @@ pub(super) fn run() {
     if text.string().to_string() != "拼" {
         fail(format!("the sink holds {:?}", text.string().to_string()));
     }
-
-    // 4. A sink beside the scroll view, which nothing moves meanwhile.
-    let beside = view_with_id(&root, "beside").expect("the sink beside the scroll view");
-    let place = drawn(&window, &beside);
-    click(
-        &window,
-        place.origin.x + place.size.width / 2.0,
-        place.origin.y + place.size.height / 2.0,
-    );
-    let beside_text = || {
-        window
-            .firstResponder()
-            .and_then(|r| r.downcast::<objc2_app_kit::NSTextView>().ok())
-            .filter(|t| t.isDescendantOf(&beside))
-    };
-    until("the focus of the sink beside", || beside_text().is_some());
-    let text = beside_text().unwrap();
-    // The first field is at the content's start.
-    let asked = |what: &str| {
-        // SAFETY: NSTextInputClient's query on the main thread.
-        let rect = unsafe {
-            text.firstRectForCharacterRange_actualRange(text.selectedRange(), std::ptr::null_mut())
-        };
-        let offset = -drawn(&window, &view_with_id(&root, "top").unwrap())
-            .origin
-            .y;
-        let to = (FOLLOWS - offset).clamp(0.0, SIZE.1 - 20.0);
-        let expected = on_screen(
-            &window,
-            NSRect::new(NSPoint::new(300.0, to), NSSize::new(40.0, 20.0)),
-        );
-        let mid = rect.origin.y + rect.size.height / 2.0;
-        println!("input layer scroll: {what}: offset {offset}, {rect:?} in {expected:?}");
-        if mid < expected.origin.y - 1.0 || mid > expected.origin.y + 21.0 {
-            fail(format!(
-                "{what}: an input method opens at {rect:?}, not in {expected:?}"
-            ));
-        }
-        if (drawn(&window, &beside).origin.y - 200.0).abs() > 0.5 {
-            fail(format!("{what}: the sink moved itself"));
-        }
-        offset
-    };
-    let before = asked("at rest");
-    send(0, 1);
-    for _ in 0..4 {
-        send(20, 2);
-    }
-    let after = asked("scrolled");
-    if after - before < 40.0 {
-        fail(format!("the scroll went from {before} to {after} only"));
-    }
-    for _ in 0..14 {
-        send(20, 2);
-    }
-    asked("scrolled past the top");
-    send(0, 4);
 
     surface.stop();
     window.close();

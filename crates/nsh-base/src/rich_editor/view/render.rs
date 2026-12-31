@@ -3289,8 +3289,7 @@ fn sink_anchor(rv: &Rv) -> Point<Points> {
 /// caret (where the input method's candidates open), invisible. It lies
 /// over the scroll view, not in it: the platforms scroll a focused field
 /// into view, which the editor does itself for its caret.
-/// While the text scrolls it stays where it is ([`Scrolling`]); a platform
-/// whose input method asks meanwhile has the place from `Scrolling::hold`.
+/// While the text scrolls it stays where it is ([`Scrolling`]).
 ///
 /// [`Scrolling`]: crate::sink_place::Scrolling
 fn sink(rv: Rv) -> impl IntoElement {
@@ -3304,15 +3303,9 @@ fn sink(rv: Rv) -> impl IntoElement {
             );
             held_rv.composition.with(Option::is_none).then_some(key)
         };
-        let (scrolling, sink) = (rv.scrolling.clone(), rv.input);
+        let scrolling = rv.scrolling.clone();
         let rv = rv.clone();
-        let of = rv.clone();
-        let follows = move |at: &(_, _, Point<Points>)| nsh_core::ScrolledPlace {
-            vertical: of.scroll.node(),
-            horizontal: None,
-            origin: at.2,
-        };
-        let place = move || {
+        scrolling.hold(held, move || {
             rv.sel_rev.get();
             rv.layout_rev.get();
             let anchor = sink_anchor(&rv);
@@ -3322,9 +3315,8 @@ fn sink(rv: Rv) -> impl IntoElement {
                 position.x.min(size.width - px(1.0)).max(px(0.0)),
                 position.y.min(size.height - px(1.0)).max(px(0.0)),
             );
-            (at, anchor + (at - position), anchor)
-        };
-        scrolling.hold(sink, held, place, follows)
+            (at, anchor + (at - position))
+        })
     };
     // The sink's origin in the content box changes on scroll only when
     // clamped. While it follows the caret, reuse the selection rects.

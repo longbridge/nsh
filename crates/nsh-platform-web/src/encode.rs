@@ -2196,9 +2196,6 @@ fn encode_command(out: &mut Out, id: u32, command: &Command) {
         Command::CommitComposition => {
             out.item("cmd").num(id).str("commitComposition").end();
         }
-        // For a platform whose input method asks before the editor hears of
-        // the key; the browser places it at the input.
-        Command::FollowScrolled(_) => {}
         Command::Dialog(d) => {
             out.item("cmd").num(id).str("dialog").num(d.id);
             out.opt_str(d.title.as_deref())

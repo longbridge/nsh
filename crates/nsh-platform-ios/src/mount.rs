@@ -3180,8 +3180,6 @@ impl Mounter {
             }
             (Command::ClearJsResponder, _) => self.clear_js_responder(),
             (Command::EndPresses, _) => self.end_presses(id),
-            // Only macOS answers an input method from it.
-            (Command::FollowScrolled(_), _) => {}
             (Command::Announce(text), _) => crate::system::announce(&text),
             (Command::Haptic(haptic), _) => self.target.haptics().play(haptic, self.mtm),
             (Command::Orientations(bits), _) if id == nsh_core::ROOT_ID => {

@@ -3480,13 +3480,6 @@ pub enum Command {
     /// rather than commit it first: committing would be a newer edit that
     /// drops the value as stale. Nothing happens without a composition.
     CommitComposition,
-    /// The point of scrolled content the input stands for from outside its
-    /// scroll views, while its component leaves it behind there
-    /// (`ElementRef::follow_scrolled`); `None` once it is there again. A
-    /// platform an input method asks where the input is answers from it;
-    /// the others ignore it.
-    #[doc(hidden)]
-    FollowScrolled(Option<crate::ScrolledPlace>),
     /// Have the screen reader read a message (on the root).
     Announce(String),
     /// Turn the performance monitor on or off (on the root;

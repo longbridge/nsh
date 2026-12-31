@@ -1706,7 +1706,7 @@ fn report_ax_idle(view: &NshView) {
 }
 
 fn report(surface: &Surface, view: &NshView) {
-    let (id, x, y, applied, zoom, unzoomed, post_ax) = {
+    let (id, x, y, applied, zoom, unzoomed, post_ax, t) = {
         let mut state = view.state_mut();
         let Some(s) = state.scroll.as_mut() else {
             return;
@@ -1730,13 +1730,14 @@ fn report(surface: &Surface, view: &NshView) {
             s.live.last_ax_report = t;
         }
         let (x, y) = reported(&state);
-        (state.id, x, y, applied, zoom, unzoomed, post_ax)
+        (state.id, x, y, applied, zoom, unzoomed, post_ax, t)
     };
     surface.set_raster_scroll(id, unzoomed.then_some((x, y)));
     if let Some(zoom) = zoom {
         surface.control(|c| c.zoom(id, zoom));
     }
     surface.control(|c| c.scroll(id, point(Points(x), Points(y)), applied));
+    surface.scrolled_at.set(t);
     if post_ax {
         crate::access::scroll_bar::moved(view);
     }
