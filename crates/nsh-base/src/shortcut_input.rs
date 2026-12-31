@@ -1,9 +1,9 @@
 //! `ShortcutInput`: records a keyboard shortcut (a settings page's "press
 //! the keys for New Tab"), with no look of its own.
 //!
-//! A focusable view that captures every key while it has the focus
-//! (`KeyCapture::All`, so the window's own keys such as F11's full screen
-//! do not run) and turns the app's keymap off meanwhile
+//! A focusable view that captures every key but Tab while it has the focus
+//! (`KeyCapture::AllButTab`, so the window's own keys such as F11's full
+//! screen do not run) and turns the app's keymap off meanwhile
 //! (`suspend_shortcuts`, so `on_key` and JS keymap bindings do not fire
 //! on the keys the user presses to record). The next key pressed with its modifiers is the new value, as
 //! `nsh/keymap` writes a keystroke (`ctrl+shift+t`, `cmd+k`, `f11`):
@@ -61,8 +61,8 @@ pub enum ShortcutInputEvent {
 /// next key pressed with its modifiers is its value, the keystroke text
 /// `nsh/keymap` takes (`ctrl+shift+t`), shown as menus show it (`⌃⇧T`,
 /// `Ctrl+Shift+T`). While it has the focus every key is its own: the app's
-/// shortcuts and the window's (F11) do not run. Escape stops recording,
-/// Backspace clears the shortcut. It owns its behavior and leaves its look
+/// shortcuts and the window's (F11) do not run. Tab and Shift+Tab alone move
+/// the focus on. Escape stops recording, Backspace clears the shortcut. It owns its behavior and leaves its look
 /// to the app: `focus:` classes style it while it records, `data-empty:`
 /// while it holds no shortcut, `disabled:` when disabled.
 #[component]
@@ -109,7 +109,7 @@ pub fn ShortcutInput(props: ShortcutInputProps, cx: Scope<ShortcutInputEvent>) -
             if disabled.get() {
                 KeyCapture::None
             } else {
-                KeyCapture::All
+                KeyCapture::AllButTab
             }
         })
         .project_data("empty", move || current().is_empty())

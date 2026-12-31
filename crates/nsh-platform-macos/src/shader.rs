@@ -2007,9 +2007,20 @@ fn drive_on_link(surface: &Rc<Surface>) {
     });
 }
 
+/// The GPU device opened (`device`; else there is none), for unit tests
+/// that run no main queue; whether there is one.
+#[cfg(test)]
+pub(crate) fn open_for_tests(surface: &Rc<Surface>, device: bool) -> bool {
+    opened(
+        surface,
+        device.then(|| Renderer::new(PixelFormat::Rgba)).flatten(),
+    );
+    surface.shaders.renderer().is_some()
+}
+
 /// One pass over the views off the display link, then what renders them
 /// next.
-fn pass(surface: &Rc<Surface>) {
+pub(crate) fn pass(surface: &Rc<Surface>) {
     frame(surface);
     match next_drive(surface) {
         Drive::Link => drive_on_link(surface),
@@ -2070,6 +2081,44 @@ fn needs(surface: &Surface) -> Need {
         .map(need)
         .max()
         .unwrap_or(Need::None)
+}
+
+/// Whether a shader in sight waits for a picture while nothing on the
+/// display link says so: its device opens, its pipeline compiles, or its
+/// frame is queued or with the GPU ([`Drive`]). Each of those ends by
+/// itself. On the link the views are one of its frame callbacks, which
+/// [`Surface::animating`] counts already.
+///
+/// A window that is covered still counts: a test pictures it all the same,
+/// and these frames need no display link, which stops for it.
+#[cfg(any(feature = "dev", test))]
+pub(crate) fn picture_due(surface: &Surface) -> bool {
+    let shaders = &surface.shaders;
+    if shaders.drive.get() == Drive::Link || shaders.missing() {
+        return false;
+    }
+    // Only views with something left are in the list: none, without
+    // shaders or once they rest.
+    shaders
+        .views
+        .borrow()
+        .iter()
+        .any(|view| need(view) != Need::None && in_sight(surface, view))
+}
+
+/// Whether `view`'s shader may show: it is in sight (a screen's draws over
+/// its window's root, wherever it is itself), in a window that is neither
+/// ordered out nor in the Dock.
+#[cfg(any(feature = "dev", test))]
+fn in_sight(surface: &Surface, view: &NshView) -> bool {
+    let Some(role) = view.state().shader.as_ref().map(|s| s.role) else {
+        return false;
+    };
+    (is_screen(role) || view.shown())
+        && host(surface, view, role)
+            .ns()
+            .window()
+            .is_none_or(|w| w.isVisible() && !w.isMiniaturized())
 }
 
 /// What `view` has left ([`ShaderState::need`]).
@@ -3176,10 +3225,7 @@ mod tests {
     /// A detached surface, and a view of it among the pictured views whose
     /// shader holds a children and a backdrop canvas.
     fn pictured_view() -> (Rc<Surface>, NshView) {
-        // SAFETY: the marker is used only for a detached hierarchy: the test
-        // opens no window, starts no application or event monitor, and keeps
-        // every view on this thread.
-        let mtm = unsafe { objc2::MainThreadMarker::new_unchecked() };
+        let mtm = crate::test_appkit::marker();
         let surface = Surface::detached_for_tests(mtm, nsh_engine::Environment::default());
         let view = NshView::new(mtm, 10, nsh_core::ViewKind::View);
         let mut shader = Box::new(ShaderState::new(Rc::downgrade(&surface)));
@@ -3199,6 +3245,7 @@ mod tests {
 
     #[test]
     fn a_screen_effect_off_screen_keeps_its_picture_due_and_takes_no_frames() {
+        let _appkit = crate::test_appkit::lock();
         let (surface, view) = pictured_view();
         let renderer = Renderer::new(PixelFormat::Rgba);
         if renderer.is_none() {
@@ -3235,6 +3282,7 @@ mod tests {
 
     #[test]
     fn trim_drops_the_pictured_views_canvases() {
+        let _appkit = crate::test_appkit::lock();
         let (surface, view) = pictured_view();
         trim(&surface.shaders);
         assert_eq!(canvases(&view), (false, false));
@@ -3249,6 +3297,7 @@ mod tests {
 
     #[test]
     fn trim_skips_a_view_whose_state_is_borrowed() {
+        let _appkit = crate::test_appkit::lock();
         let (surface, view) = pictured_view();
         {
             let _state = view.state();
@@ -3261,6 +3310,7 @@ mod tests {
 
     #[test]
     fn a_view_leaving_the_pictured_views_drops_its_canvases() {
+        let _appkit = crate::test_appkit::lock();
         let (surface, view) = pictured_view();
         // Its shader removed: no more pictures, and out of `trim`'s reach.
         set(&surface, &view, None);

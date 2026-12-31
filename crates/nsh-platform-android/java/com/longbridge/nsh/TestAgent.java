@@ -48,6 +48,33 @@ import java.util.concurrent.TimeUnit;
 final class TestAgent {
     private TestAgent() {}
 
+    /** Registers the test host's own components (`nsh/` names, reserved from apps). */
+    static void registerComponents(NshView host) {
+        host.mounter().components.put("nsh/test-fill", Fill::new);
+    }
+
+    /** `nsh/test-fill`: fills its view in `onDraw`, for tests of component clipping. */
+    private static final class Fill implements NshComponent {
+        private final View view;
+
+        Fill(NshComponentContext context) {
+            view = new View(context.getContext()) {
+                @Override
+                protected void onDraw(Canvas canvas) {
+                    canvas.drawColor(Color.RED);
+                }
+            };
+        }
+
+        @Override
+        public View view() {
+            return view;
+        }
+
+        @Override
+        public void setProp(String name, Object value) {}
+    }
+
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
 
     /** The dialog the app shows now, for answering it. */
@@ -163,7 +190,10 @@ final class TestAgent {
             long now = SystemClock.uptimeMillis();
             if (action == MotionEvent.ACTION_DOWN) {
                 downTime = now;
-                touchTarget = target(host);
+                // A selection handle is a window of its own, over the app's: it takes the touches on it.
+                SelectableView area = host.mounter().selectedArea;
+                SelectionHandle handle = area != null ? area.handleAt(x, y) : null;
+                touchTarget = handle != null ? handle : target(host);
             }
             View root = touchTarget != null ? touchTarget : target(host);
             MotionEvent e = MotionEvent.obtain(downTime, now, action, x, y, 0);

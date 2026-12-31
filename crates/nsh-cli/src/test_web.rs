@@ -337,6 +337,15 @@ impl Native for WebNative {
         ))
     }
 
+    fn scroll_room(&self, id: NodeId, horizontal: bool) -> Option<(Points, Points)> {
+        // A page of an older runtime fails the question, which it does not
+        // know: `None` then, and the gestures find out as they did before.
+        let [back, on] = self
+            .query::<Option<[f32; 2]>>(SceneQuery::ScrollRoom { id, horizontal })
+            .ok()??;
+        Some((Points(back), Points(on)))
+    }
+
     fn viewport(&self) -> Size<Points> {
         let [width, height] = self
             .query::<[f32; 2]>(SceneQuery::Viewport)

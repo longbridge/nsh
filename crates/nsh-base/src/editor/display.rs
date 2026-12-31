@@ -234,6 +234,19 @@ impl DisplayMap {
         self.dirty = true;
     }
 
+    /// Drops the widths measured in the decorations' fonts too, for when
+    /// the same fonts measure otherwise (the app's language changed). Takes
+    /// effect with the next [`Self::rebuild`].
+    pub(crate) fn forget_face_widths(&mut self) {
+        for face in &mut self.fonts.faces {
+            let Metrics {
+                measure, tab_size, ..
+            } = &face.metrics;
+            face.metrics = Metrics::new(measure.clone(), *tab_size);
+        }
+        self.dirty = true;
+    }
+
     /// The height of a row in the editor's font. Takes effect with the
     /// next [`Self::rebuild`].
     pub(crate) fn set_line_height(&mut self, line_height: Points) {
@@ -537,15 +550,31 @@ impl DisplayMap {
     pub(crate) fn blocks_in(&self, rows: Range<usize>) -> Vec<PlacedBlock> {
         let mut out = Vec::new();
         let count = self.rows.len();
+        if self.blocks.is_empty() || rows.is_empty() || rows.start >= count {
+            return out;
+        }
+        // Anchor order is line order. Include both edge lines in full:
+        // a stack belongs to one side of a line, even when it wraps.
+        let first = self.rows[rows.start].line;
+        let last = self.row(rows.end - 1).line;
+        let from = self.blocks.partition_point(|b| b.line < first);
+        let mut blocks = &self.blocks[from..];
+
         // The bottom of the last block placed, and its line and side: the
         // next of that line and side goes below it.
         let mut stack: Option<(usize, bool, f32)> = None;
-        for block in &self.blocks {
-            let height = self.block_height(block);
-            if height <= 0.0 || self.is_hidden(block.line) {
+        while let Some((block, rest)) = blocks.split_first() {
+            if block.line > last {
+                break;
+            }
+            if let Some(fold) = self.hiding_fold(block.line) {
+                // Two adjacent rows in view can straddle a large fold.
+                blocks = &rest[rest.partition_point(|b| b.line <= fold.end)..];
                 continue;
             }
-            if !block.above && self.is_folded(block.line) {
+            blocks = rest;
+            let height = self.block_height(block);
+            if height <= 0.0 || (!block.above && self.is_folded(block.line)) {
                 continue;
             }
             let row = match block.above {
@@ -595,6 +624,9 @@ impl DisplayMap {
             &mut laid,
             &mut self.scratch,
         );
+        // Wrapped lines have more rows than lines: up to twice the room.
+        laid.rows.shrink_to_fit();
+        laid.widths.shrink_to_fit();
         self.rows = laid.rows;
         *self.widths.get_mut() = laid.widths;
         self.line_rows = laid.line_rows;
@@ -1954,7 +1986,8 @@ fn wrap<const ASCII: bool>(
             at_offset = at;
             at_start_x = x;
         }
-        let blank = label.is_none() && unit.chars().all(char::is_whitespace);
+        // Asked of a unit past the edge, and of each in an ASCII line.
+        let blank = || label.is_none() && unit.chars().all(char::is_whitespace);
         let advance = match label {
             Some(label) => label.width,
             None => faced.advance(start + at, unit, x),
@@ -1962,7 +1995,7 @@ fn wrap<const ASCII: bool>(
         // `at < text.len()` keeps end-of-line empty-range labels on the last
         // visual row: they never soft-wrap, so a long EOL label overflows the
         // wrap width and triggers horizontal scroll.
-        while !blank && at > row_start && at < text.len() && x + advance > available {
+        while at > row_start && at < text.len() && x + advance > available && !blank() {
             let found = if ascii {
                 break_at.filter(|&(offset, _)| offset > row_start)
             } else {
@@ -1991,7 +2024,7 @@ fn wrap<const ASCII: bool>(
         }
         x += advance;
         // The indentation is no place to break: a row of only it is no use.
-        if ascii && blank && at + unit.len() > lead {
+        if ascii && blank() && at + unit.len() > lead {
             break_at = Some((at + unit.len(), x));
         }
     }
@@ -2070,15 +2103,18 @@ fn last_break(
     // Inline (empty-range) labels at `at` bound `units`'s grapheme runs
     // without replacing text or suppressing breaks at `at`.
     while labels.next_if(|label| label.start == at).is_some() {}
-    // Most rows of CJK text overflow between two ideographs, a break that
-    // needs no context: UAX #14 always breaks between them, and they never
-    // share a grapheme.
-    if inclusive
-        && at > floor
-        && labels.peek().is_none_or(|label| label.end < at)
-        && between_ideographs(text, at)
-    {
-        return Some(at);
+    // Most rows of CJK text overflow between ideographs and marks, whose
+    // breaks need no context ([`cjk_break`]): at `at`, or a few chars before
+    // it when a mark there may not start a row. What is left is UAX #14's.
+    if inclusive {
+        let label_end = labels.peek().map(|label| label.end);
+        while bound > floor && label_end.is_none_or(|end| end < bound) {
+            match cjk_break(text, bound) {
+                Some((true, _)) => return Some(bound),
+                Some((false, before)) => bound -= before.len_utf8(),
+                None => break,
+            }
+        }
     }
     loop {
         // The text between the label before `bound` and `bound`, its
@@ -2116,13 +2152,45 @@ fn last_break(
     }
 }
 
-/// Whether the chars on both sides of `at` in `text` are ideographic
-/// (UAX #14's ID class: CJK ideographs, kana, most emoji).
-fn between_ideographs(text: &str, at: usize) -> bool {
+/// Whether UAX #14 breaks at `at` of `text`, with the char before it, when
+/// the chars on both sides decide that alone: ideographs, kana and most
+/// emoji (its ID class), and the marks among CJK text. It never breaks
+/// before a closing mark or an ellipsis, after an opening one, beside a
+/// quote or between two dashes, and always between the others, which never
+/// share a grapheme. `None` for any other char.
+fn cjk_break(text: &str, at: usize) -> Option<(bool, char)> {
     use unicode_linebreak::{BreakClass, break_property};
-    let ideographic =
-        |c: Option<char>| c.is_some_and(|c| break_property(c as u32) == BreakClass::Ideographic);
-    ideographic(text[..at].chars().next_back()) && ideographic(text[at..].chars().next())
+    let before = text[..at].chars().next_back()?;
+    let after = text[at..].chars().next()?;
+    // ASCII marks have the same classes, but between two of them a row
+    // breaks after whitespace only.
+    if before.is_ascii() || after.is_ascii() {
+        return None;
+    }
+    let before_class = break_property(before as u32);
+    let ends = match before_class {
+        BreakClass::Ideographic
+        | BreakClass::ClosePunctuation
+        | BreakClass::Exclamation
+        | BreakClass::NonStarter
+        | BreakClass::ConditionalJapaneseStarter
+        | BreakClass::Inseparable
+        | BreakClass::BeforeAndAfter => true,
+        BreakClass::OpenPunctuation | BreakClass::Quotation => false,
+        _ => return None,
+    };
+    let starts = match break_property(after as u32) {
+        BreakClass::Ideographic | BreakClass::OpenPunctuation => true,
+        BreakClass::BeforeAndAfter => before_class != BreakClass::BeforeAndAfter,
+        BreakClass::ClosePunctuation
+        | BreakClass::Exclamation
+        | BreakClass::NonStarter
+        | BreakClass::ConditionalJapaneseStarter
+        | BreakClass::Inseparable
+        | BreakClass::Quotation => false,
+        _ => return None,
+    };
+    Some((ends && starts, before))
 }
 
 /// Whether a row may break before the label of `label` (a range of
@@ -2970,7 +3038,7 @@ mod tests {
     fn ideographs_never_share_a_grapheme() {
         use unicode_linebreak::{BreakClass, break_property};
         use unicode_segmentation::UnicodeSegmentation;
-        // `last_break` breaks between two ideographs without checking
+        // `cjk_break` breaks between two ideographs without checking
         // graphemes: no ideographic char joins the one before or after it.
         let ideographs: Vec<char> = (0..=char::MAX as u32)
             .filter_map(char::from_u32)
@@ -2980,6 +3048,76 @@ mod tests {
         for &c in &ideographs {
             for pair in [format!("中{c}"), format!("{c}中"), format!("{c}{c}")] {
                 assert_eq!(pair.graphemes(true).count(), 2, "{c:?} ({:04X})", c as u32);
+            }
+        }
+    }
+
+    #[test]
+    fn cjk_breaks_are_those_of_unicode() {
+        use unicode_segmentation::UnicodeSegmentation;
+        // Some of each class, voiced marks that join the char before them
+        // and chars `cjk_break` leaves alone among them.
+        let chars: Vec<char> =
+            "中か😀，。、」）！？：；・ーっ々ﾞﾟ「（《“”…—a1 (,)é한\u{301}\u{200D}\u{3000}%￥"
+                .chars()
+                .collect();
+        let mut decided = 0;
+        for &before in &chars {
+            for &after in &chars {
+                for context in [
+                    "",
+                    "中",
+                    "a",
+                    " ",
+                    "（",
+                    "“",
+                    "1",
+                    "，",
+                    "中\u{200D}",
+                    "—",
+                    "é\u{301}",
+                ] {
+                    for rest in ["", "中", "\u{301}"] {
+                        let text = format!("{context}{before}{after}{rest}");
+                        let at = context.len() + before.len_utf8();
+                        let Some((breaks, _)) = cjk_break(&text, at) else {
+                            continue;
+                        };
+                        decided += 1;
+                        let unicode = unicode_linebreak::linebreaks(&text).any(|(i, _)| i == at)
+                            && text.grapheme_indices(true).any(|(i, _)| i == at);
+                        assert_eq!(breaks, unicode, "{text:?} at {at}");
+                    }
+                }
+            }
+        }
+        assert!(decided > 5_000, "{decided}");
+    }
+
+    #[test]
+    fn rows_of_cjk_marks_break_as_unicode_does() {
+        // Every line of six of these chars, and after a label over the
+        // second.
+        let chars: Vec<char> = "中，「”…—a ".chars().collect();
+        for n in 0..chars.len().pow(6) {
+            let text: String = (0..6)
+                .map(|i| chars[n / chars.len().pow(i) % chars.len()])
+                .collect();
+            let offsets: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
+            let at = offsets[5];
+            for floor in [0, offsets[2]] {
+                assert_eq!(
+                    last_break(&text, 0, &[], floor, 0, at),
+                    crate::editor::line_break::text_break(&text, floor, 0, floor, at, true),
+                    "{text:?} from {floor}"
+                );
+            }
+            let label = labeled(offsets[1]..offsets[2], 10.0);
+            let end = offsets[2];
+            let after = crate::editor::line_break::text_break(&text, 0, end, end, at, true);
+            if after.is_some() {
+                let found = last_break(&text, 0, &[label], 0, 0, at);
+                assert_eq!(found, after, "{text:?} with a label");
             }
         }
     }
@@ -3835,6 +3973,38 @@ mod tests {
     }
 
     #[test]
+    fn a_window_uses_the_first_and_last_wrap_for_whole_stacks() {
+        let buffer = Buffer::new("a\naaaa aaaa aaaa\n\nc");
+        let mut map = map(&buffer, Some(60.0), vec![]);
+        with_blocks(
+            &mut map,
+            &buffer,
+            &[
+                (1, false, 7.0),
+                (2, true, 5.0),
+                (0, true, 4.0),
+                (1, true, 3.0),
+                (1, false, 0.0),
+                (1, false, 11.0),
+                (2, false, 9.0),
+                (3, true, 1.0),
+            ],
+        );
+        assert_eq!(map.row_count(), 6);
+        let all = map.blocks_in(0..6);
+        assert_eq!(
+            all.iter().map(|b| b.item).collect::<Vec<_>>(),
+            [2, 3, 0, 5, 1, 6, 7]
+        );
+        assert_eq!(map.blocks_in(1..3), all[1..2]);
+        assert!(map.blocks_in(2..3).is_empty());
+        assert_eq!(map.blocks_in(2..5), all[2..6]);
+        assert_eq!(map.blocks_in(4..usize::MAX), all[4..]);
+        assert!(map.blocks_in(3..3).is_empty());
+        assert!(map.blocks_in(6..8).is_empty());
+    }
+
+    #[test]
     fn a_fold_hides_the_blocks_inside_it() {
         let buffer = Buffer::new("a\nb\nc\nd");
         // Folded: lines 1 and 2 hide under line 0.
@@ -3852,12 +4022,14 @@ mod tests {
         );
         // Above the fold's line, and above the line after it.
         assert_eq!(placed(&map), vec![(0, 0.0, 10.0), (4, 30.0, 50.0)]);
+        assert_eq!(map.blocks_in(1..2), &map.blocks_in(0..2)[1..]);
         assert_eq!(map.row_top(1), px(80.0));
         assert_eq!(map.rows_height(), px(100.0));
         // Unfolded, all show.
         map.set_folds(vec![]);
         map.rebuild(&buffer);
         assert_eq!(placed(&map).len(), 5);
+        assert_eq!(map.blocks_in(1..3), &map.blocks_in(0..4)[2..4]);
         assert_eq!(map.rows_height(), px(230.0));
     }
 

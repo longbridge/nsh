@@ -160,14 +160,22 @@ trusted: every limit and check is enforced in Rust, never in JS.
   canonical form (the nearest existing ancestor canonicalized once per VM, `Roots` in `sys.locals`), so the call
   does no disk work on the engine thread; a path reaching a root through an outside symlink is refused. The
   operation then runs off the engine thread in the granted root, opened (on Unix component by component with
-  `O_NOFOLLOW` from `/`, ancestors for search only) as a cap-std `Dir`, so no symlink leads it outside; a write
-  creates a root that does not exist yet, a read finds nothing in it. Operations on links (`lstat`, `readlink`,
+  `O_NOFOLLOW` from `/`) as a cap-std `Dir`, so no symlink leads it outside. The root and the folders on the way to
+  the entry are opened for search only, as a phone lets an app reach its files through `/` but not list it: below the
+  root by cap-std where there is an `O_PATH`, else by `confined::enter` (Apple's platforms). A write creates a root
+  that does not exist yet, a read finds nothing in it. Operations on links (`lstat`, `readlink`,
   `exists`, `unlink`, `rename`, `rmdir`) act on the last component itself. Files are opened non-blocking and must be regular files. One VM has at most 1024 operations and
   64 MiB of file data in flight (`nsh_core::runtime::fs`, counted in the VM's `Quotas`). `${dataDir}`, `${pluginDir}`,
   `${homeDir}` and `${cacheDir}` are resolved from trusted host configuration; `${cacheDir}` is the
   directory `nsh_core::cache_dir()` reports, and is unconfigured (so grants nothing) where the app keeps no disk cache:
   the web, or disk caching off. On Windows the root `/` stands for every local drive (`access::fs_roots`, expanded
-  where roots are walked, not in the signed manifest). Relative roots are anchored at the host plugin
+  where roots are walked, not in the signed manifest), and for the user's WSL distributions: `access::wsl_path` lists
+  them from the registry, for a path that names one only. A path `"/"` grants this way is opened as `\\wsl$\<name>\`, whichever name
+  the path has: `wsl.localhost` is a valid host name, which Windows asks the DNS server for, to log in over SMB to
+  the address in the answer, when no distribution answers. Calls that resolve a path as written on the engine thread (`openPath`,
+  `revealPath`, `moveToTrash`, `System::readable_file`) refuse these paths (`fs::grant_with`). Whatever write roots grant,
+  `updates` in the app's data directory, where NSH keeps installed updates, is read-only to the app, also through a
+  distribution's mount of the drive (`/mnt/c`). Relative roots are anchored at the host plugin
   directory; an unconfigured anchor grants nothing. Read and write grants are separate. Environment visibility
   uses the default metadata-name list in `default-env` (language, time zone, terminal and desktop kind only: no
   identity, paths or proxies, which can carry credentials), plus explicit `process.env` names (matched exactly, ignoring case only on Windows)

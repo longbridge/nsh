@@ -13,8 +13,7 @@ use std::{
 use crossbeam_channel::Receiver;
 use nsh_core::{ApproxTextEngine, MountBatch, MountItem, element::Root, prelude::*, time::Clock};
 use nsh_engine::{
-    App, Bundle, Engine, EngineConfig, FetchEvent, FetchEvents, FetchTask, HttpHead, HttpRequest,
-    Network,
+    App, Engine, EngineConfig, FetchEvent, FetchEvents, FetchTask, HttpHead, HttpRequest, Network,
 };
 
 /// Sends the batches, and fails on the app's errors.
@@ -42,7 +41,7 @@ fn start_time() -> std::time::SystemTime {
 const APP: &str = r#"import { mount, signal, Text } from "nsh";
 
 const log = signal("");
-const add = (what) => log.set(`${log()} ${what}@${performance.now()}`);
+const add = (what: string) => log.set(`${log()} ${what}@${performance.now()}`);
 const started = new Date();
 setTimeout(() => add("b"), 300);
 setTimeout(() => {
@@ -92,7 +91,7 @@ fn start_app(
     std::fs::create_dir_all(&dir).unwrap();
     let entry = dir.join("App.tsx");
     std::fs::write(&entry, source).unwrap();
-    let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+    let bundle = crate::vm::bundle(&nsh_bundler::BundleOptions {
         entry,
         minify: false,
         split: false,
@@ -105,7 +104,9 @@ fn start_app(
         clock,
         network,
         // SAFETY: compiled just now by this runtime.
-        ..EngineConfig::new(nsh_engine::App::Js(unsafe { Bundle::bytecode(bytecode) }))
+        ..EngineConfig::new(nsh_engine::App::Js(unsafe {
+            crate::vm::bytecode(bytecode)
+        }))
     };
     let (tx, rx) = crossbeam_channel::unbounded();
     (
@@ -210,7 +211,7 @@ impl Network for HeldNetwork {
 const FLUSHED: &str = r#"import { mount, signal, Text } from "nsh";
 
 const log = signal("");
-const add = (what) => log.set(`${log()} ${what}@${performance.now()}`);
+const add = (what: string) => log.set(`${log()} ${what}@${performance.now()}`);
 // Due now, a turn after another: a microtask, then a timer that sets one.
 Promise.resolve().then(() => setTimeout(() => setTimeout(() => add("now"), 0), 0));
 setTimeout(() => {
@@ -289,7 +290,7 @@ const FRAMES: &str = r#"import { mount, signal, Text } from "nsh";
 
 const frames = signal(0);
 const at = signal(0);
-const loop = (time) => {
+const loop = (time: number) => {
   frames.set(frames() + 1);
   at.set(Math.round(time));
   requestAnimationFrame(loop);
@@ -304,7 +305,7 @@ fn a_clock_that_moves_with_frames_runs_them_at_the_display_pace() {
     std::fs::create_dir_all(&dir).unwrap();
     let entry = dir.join("App.tsx");
     std::fs::write(&entry, FRAMES).unwrap();
-    let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+    let bundle = crate::vm::bundle(&nsh_bundler::BundleOptions {
         entry,
         minify: false,
         split: false,
@@ -316,7 +317,9 @@ fn a_clock_that_moves_with_frames_runs_them_at_the_display_pace() {
     let config = EngineConfig {
         clock: Clock::manual(start_time()).with_frames(),
         // SAFETY: compiled just now by this runtime.
-        ..EngineConfig::new(nsh_engine::App::Js(unsafe { Bundle::bytecode(bytecode) }))
+        ..EngineConfig::new(nsh_engine::App::Js(unsafe {
+            crate::vm::bytecode(bytecode)
+        }))
     };
     let (tx, rx) = crossbeam_channel::unbounded();
     let engine = Engine::start(config, || ApproxTextEngine, Sink(tx)).unwrap();
@@ -391,7 +394,7 @@ fn a_held_clock_keeps_the_frames_the_app_asks_for_until_a_move_runs_them() {
     std::fs::create_dir_all(&dir).unwrap();
     let entry = dir.join("App.tsx");
     std::fs::write(&entry, FRAMES).unwrap();
-    let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+    let bundle = crate::vm::bundle(&nsh_bundler::BundleOptions {
         entry,
         minify: false,
         split: false,
@@ -403,7 +406,9 @@ fn a_held_clock_keeps_the_frames_the_app_asks_for_until_a_move_runs_them() {
     let config = EngineConfig {
         clock: Clock::manual(start_time()).with_frames(),
         // SAFETY: compiled just now by this runtime.
-        ..EngineConfig::new(nsh_engine::App::Js(unsafe { Bundle::bytecode(bytecode) }))
+        ..EngineConfig::new(nsh_engine::App::Js(unsafe {
+            crate::vm::bytecode(bytecode)
+        }))
     };
     let (tx, rx) = crossbeam_channel::unbounded();
     let asks = Arc::new(AtomicUsize::new(0));

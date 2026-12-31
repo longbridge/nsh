@@ -78,6 +78,14 @@ function App() {
         <Box id="margin-negative-a" />
         <Box id="margin-negative-b" style={{ marginLeft: -20, marginVertical: -5 }} />
       </Frame>
+      {/* The theme uses an 8 point step: mx-2 adds 16 points on each side. */}
+      <Frame id="margin-inline" style={{ alignItems: "flex-start" }}>
+        <Text testID="margin-inline-line" style={{ height: 32 }}>
+          <View testID="margin-inline-view" class="flex-row mx-2 max-w-[240px]">
+            <Box id="margin-inline-box" />
+          </View>
+        </Text>
+      </Frame>
       {/* minimum and maximum sizes */}
       <Frame id="min" style={{ alignItems: "flex-start" }}>
         <View testID="min-a" style={{ width: 20, height: 10, minWidth: 60, minHeight: 30 }} />

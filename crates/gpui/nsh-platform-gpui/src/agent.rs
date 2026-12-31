@@ -572,6 +572,13 @@ impl Native for GpuiNative {
         true
     }
 
+    // A touchpad's scroll without phases ends once it paused, and a snapping
+    // view then moves on to the next snap point.
+    fn scroll_ending(&self, id: NodeId) -> bool {
+        self.with_surface(move |s| scroll_in_motion(s, id))
+            .unwrap_or(false)
+    }
+
     fn focused(&self) -> Option<NodeId> {
         self.in_app(|surface, _| crate::text_input::focused(surface).map(|view| view.id()))
             .flatten()
@@ -783,6 +790,12 @@ impl Native for GpuiNative {
     }
 }
 
+/// Whether scroll view `id` has not come to rest.
+fn scroll_in_motion(surface: &Surface, id: NodeId) -> bool {
+    let view = surface.mounter.borrow().views.get(id);
+    view.is_some_and(|v| v.state().scroll.as_ref().is_some_and(|s| s.in_motion()))
+}
+
 /// The box `(x, y, width, height)` of a view (in its coordinates) in the
 /// root's, through `map`, the view's transform to the root: the box
 /// around its mapped corners.
@@ -814,7 +827,67 @@ fn mapped_bounds(
 
 #[cfg(test)]
 mod tests {
+    use nsh_core::{MountItem, ScrollBehavior, ViewKind};
+
     use super::*;
+
+    #[test]
+    fn a_touchpad_scroll_is_ending_until_its_page_has_turned() {
+        let surface = Surface::new(Default::default());
+        let apply = |items: &[MountItem]| {
+            let mut mounter = surface.mounter.borrow_mut();
+            for item in items {
+                mounter.apply(&surface, item);
+            }
+            mounter.end_batch(&surface);
+        };
+        apply(&[
+            MountItem::Create {
+                id: 2,
+                kind: ViewKind::Scroll,
+            },
+            MountItem::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+            MountItem::Frame {
+                id: 2,
+                frame: Bounds::new(
+                    point(Points(0.0), Points(0.0)),
+                    Size::new(Points(200.0), Points(200.0)),
+                ),
+            },
+            MountItem::ScrollContent {
+                id: 2,
+                size: Size::new(Points(200.0), Points(1000.0)),
+            },
+            MountItem::ScrollBehavior {
+                id: 2,
+                behavior: Box::new(ScrollBehavior {
+                    paging: true,
+                    ..Default::default()
+                }),
+            },
+        ]);
+        let view = surface.mounter.borrow().views.get(2).unwrap();
+        let offset = || view.state().scroll.as_ref().unwrap().y.0;
+        assert!(!scroll_in_motion(&surface, 2));
+        // Less than half a page: it stands still, then moves on.
+        crate::scroll::wheel_begin(&surface, &view);
+        crate::scroll::wheel(&surface, &view, 0.0, 40.0);
+        assert_eq!(offset(), 40.0);
+        assert!(scroll_in_motion(&surface, 2));
+        crate::scroll::wheel_end(&surface, &view, 0.0, 0.0);
+        assert!(scroll_in_motion(&surface, 2));
+        let start = Instant::now();
+        while scroll_in_motion(&surface, 2) {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(5));
+            surface.tick();
+        }
+        assert_eq!(offset(), 200.0);
+    }
 
     #[test]
     fn presses_near_each_other_in_time_count_up() {

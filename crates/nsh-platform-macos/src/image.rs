@@ -2635,8 +2635,8 @@ mod tests {
         use nsh_core::{MountItem, ROOT_ID, ViewKind};
         use nsh_engine::Environment;
 
-        // SAFETY: a detached hierarchy with no windows, on this thread.
-        let mtm = unsafe { objc2::MainThreadMarker::new_unchecked() };
+        let _appkit = crate::test_appkit::lock();
+        let mtm = crate::test_appkit::marker();
         let surface = Surface::detached_for_tests(mtm, Environment::default());
         {
             let mut mounter = surface.mounter.borrow_mut();

@@ -79,7 +79,8 @@ use objc2_app_kit::{
 use objc2_core_foundation::CGSize;
 use objc2_foundation::{
     NSArray, NSNotification, NSNotificationCenter, NSObject, NSObjectProtocol, NSOperationQueue,
-    NSPoint, NSRect, NSString, NSURL, NSURLErrorCancelled, NSURLErrorDomain, ns_string,
+    NSPoint, NSProcessInfo, NSRect, NSString, NSURL, NSURLErrorCancelled, NSURLErrorDomain,
+    ns_string,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -873,6 +874,8 @@ fn show_covered_in_tests(web: &AnyObject, key: u64) {
     }
 }
 
+mod web_mouse;
+
 /// The `WKWebView` the web views are: one that reports its page taking and
 /// leaving the keyboard, which a click does without NSH ([`page_focus`]).
 /// Made at run time, as WebKit is loaded then.
@@ -882,6 +885,7 @@ fn web_view_class() -> Option<&'static AnyClass> {
         return Some(made);
     }
     let mut builder = ClassBuilder::new(NAME, class(c"WKWebView")?)?;
+    web_mouse::register(&mut builder);
     // SAFETY: both methods have `NSResponder`'s signatures.
     unsafe {
         builder.add_method(
@@ -965,12 +969,46 @@ pub(crate) fn page_host(object: &AnyObject) -> Option<(Rc<Surface>, NshView)> {
     Some((emitter.surface.upgrade()?, view))
 }
 
+/// Safari's version where it is not the system's: before macOS 26 the two were
+/// numbered apart. New enough for the sites that ask for a minimum.
+const DEFAULT_SAFARI_VERSION: &str = "18.4";
+const SAFARI_ENGINE_TOKEN: &str = "Safari/605.1.15";
+
+/// The version Safari has on macOS `major.minor`: the system's own since
+/// macOS 26. Safari's bundle is not read for it, which takes the main thread
+/// about 2 ms in the frame of the first web view.
+fn safari_version(major: isize, minor: isize) -> String {
+    if major >= 26 {
+        format!("{major}.{minor}")
+    } else {
+        DEFAULT_SAFARI_VERSION.to_owned()
+    }
+}
+
+/// Standard macOS Safari application token appended to `WKWebView`'s default
+/// user agent (`Version/<safari> Safari/605.1.15`). Without it, a bare
+/// `WKWebView` ends at `AppleWebKit/605.1.15 (KHTML, like Gecko)`, which sites
+/// checking for a browser version token reject as an unsupported browser.
+/// Explicit `userAgent` props still override it via `setCustomUserAgent:`.
+fn default_safari_user_agent_suffix() -> &'static str {
+    static SUFFIX: OnceLock<String> = OnceLock::new();
+    SUFFIX.get_or_init(|| {
+        let system = NSProcessInfo::processInfo().operatingSystemVersion();
+        let version = safari_version(system.majorVersion, system.minorVersion);
+        format!("Version/{version} {SAFARI_ENGINE_TOKEN}")
+    })
+}
+
 /// The configuration every web view starts from, the spare one too: the warmed
 /// process pool, if there is one, and what no prop decides.
 fn web_configuration() -> Option<Retained<AnyObject>> {
     // SAFETY: WebKit's documented API, sent dynamically.
     unsafe {
         let config: Retained<AnyObject> = msg_send![class(c"WKWebViewConfiguration")?, new];
+        let _: () = msg_send![
+            &config,
+            setApplicationNameForUserAgent: &*NSString::from_str(default_safari_user_agent_suffix())
+        ];
         if let Some(pool) = WEB_POOL.with(|p| p.borrow().clone()) {
             let _: () = msg_send![&config, setProcessPool: &*pool];
         }
@@ -1468,7 +1506,7 @@ fn place_in(shown: &NSView, top: &NSView) -> Option<Place> {
 }
 
 /// The intersection of two rectangles; `None` when it is empty.
-fn intersect(a: NSRect, b: NSRect) -> Option<NSRect> {
+pub(crate) fn intersect(a: NSRect, b: NSRect) -> Option<NSRect> {
     let x0 = a.origin.x.max(b.origin.x);
     let y0 = a.origin.y.max(b.origin.y);
     let x1 = (a.origin.x + a.size.width).min(b.origin.x + b.size.width);
@@ -2470,6 +2508,7 @@ const BRIDGE: &str = "window.nsh = window.nsh || { postMessage: function (data) 
 /// Ivars of [`WebHandler`].
 struct WebIvars {
     emitter: Emitter,
+    mouse: web_mouse::MouseOrder,
     /// What the app may show (its `webview` capability); `None`: nothing
     /// is known about the app, so nothing is refused.
     access: Option<Arc<Access>>,
@@ -2695,6 +2734,7 @@ define_class!(
 
         #[unsafe(method(webViewWebContentProcessDidTerminate:))]
         fn process_terminated(&self, _web: &AnyObject) {
+            self.ivars().mouse.clear();
             self.ivars().evaluations.process_terminated();
             self.ivars().loading.set(false);
             // The app keeps running; the page comes back on its next reload.
@@ -2753,6 +2793,7 @@ impl WebHandler {
     ) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(WebIvars {
             emitter,
+            mouse: web_mouse::MouseOrder::default(),
             access,
             download,
             defer_downloads: Cell::default(),
@@ -3427,6 +3468,7 @@ impl Drop for WebHost {
         // alive until WebKit confirms it stopped, so the core can clean
         // its staging directory afterwards.
         self.handler.cancel_downloads();
+        self.handler.ivars().mouse.clear();
         self.handler.ivars().evaluations.dispose();
         // SAFETY: breaks the cycle web view → content controller → handler
         // and stops the page.
@@ -3983,5 +4025,15 @@ mod tests {
         assert!(ignore_navigation_error(webkit_domain, 102, true));
         assert!(!ignore_navigation_error(webkit_domain, 102, false));
         assert!(!ignore_navigation_error(webkit_domain, 101, true));
+    }
+
+    #[test]
+    fn default_safari_user_agent_suffix_carries_version_and_safari_token() {
+        assert_eq!(safari_version(15, 7), "18.4");
+        assert_eq!(safari_version(26, 0), "26.0");
+        assert_eq!(safari_version(27, 3), "27.3");
+        let suffix = default_safari_user_agent_suffix();
+        assert!(suffix.starts_with("Version/"), "{suffix}");
+        assert!(suffix.ends_with(" Safari/605.1.15"), "{suffix}");
     }
 }

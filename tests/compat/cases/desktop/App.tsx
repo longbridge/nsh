@@ -9,6 +9,7 @@ import { type JSX, View, mount, signal } from "nsh";
 import { Window } from "nsh/desktop";
 import TrayClick from "./tray-click";
 import WindowAccess from "./window-access";
+import WindowColorScheme from "./window-color-scheme";
 import WindowElement from "./window-element";
 import WindowOpen from "./window-open";
 import WindowProps from "./window-props";
@@ -26,6 +27,7 @@ const cases: Record<string, () => JSX.Element> = {
   "window-ref": WindowRef,
   "window-access": WindowAccess,
   "window-props": WindowProps,
+  "window-color-scheme": WindowColorScheme,
   "tray-click": TrayClick,
   "home-dir-access": HomeDirAccess,
   "launch-at-login": LaunchAtLogin,

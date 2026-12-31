@@ -10,6 +10,8 @@ pub mod app_dir;
 #[cfg(feature = "bundle")]
 mod bundle;
 #[cfg(feature = "bundle")]
+mod checked;
+#[cfg(feature = "bundle")]
 mod classes;
 mod compile;
 #[cfg(feature = "bundle")]
@@ -22,6 +24,7 @@ mod image;
 mod jsx;
 #[cfg(feature = "bundle")]
 mod link;
+mod list;
 #[cfg(feature = "bundle")]
 mod minify;
 #[cfg(feature = "bundle")]
@@ -40,6 +43,8 @@ mod workers;
 
 #[cfg(feature = "bundle")]
 pub use bundle::*;
+#[cfg(feature = "bundle")]
+pub use checked::{Checked, CheckedSource, Checker};
 #[cfg(feature = "bundle")]
 pub use classes::{UnknownClassAt, unknown_class_warnings, unknown_classes};
 #[cfg(feature = "bundle")]
@@ -93,6 +98,9 @@ pub fn compile_module(
     }
     for w in &compiled.workers {
         log::warn!(target: "nsh::build", "{name}:{}:{}: {}", w.line, w.column, w.message());
+    }
+    for s in &compiled.list_snapshots {
+        log::warn!(target: "nsh::build", "{name}:{}:{}: {}", s.line, s.column, s.message());
     }
     Ok(compiled.code)
 }

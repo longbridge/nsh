@@ -419,7 +419,7 @@ None.
   swiped down (`closeOnSwipe`). A sheet rests at its `detents`, with the system's grabber when `grabber` is set;
   custom heights need iOS 16, and iOS 15 takes the nearer of medium and large.
 - Android: the dialog fills the window and shows the app's popup and backdrop. The back button goes to the topmost
-  dialog first, before stacks and `BackHandler` listeners.
+  dialog first, before stacks and `BackHandler` listeners. A menu or popover open in the dialog closes before it.
 - Desktops (macOS, Windows, Linux, GPUI) and the web: the dialog is a transparent layer over the whole window that
   shows the app's popup and backdrop. Escape is a close attempt.
 - `detents`, `detent`, `defaultDetent`, `grabber`, `largestUndimmedDetent` and `onDetentChange` are iOS's: Android,

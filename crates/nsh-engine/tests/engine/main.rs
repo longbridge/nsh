@@ -86,6 +86,7 @@ mod shutdown;
 mod sounds;
 mod split;
 mod split_view;
+mod standard;
 mod storage;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod system;
@@ -94,8 +95,12 @@ mod theme;
 mod tooltips;
 mod ui_scale;
 mod url_scheme;
+mod vm;
+mod web_globals;
 mod web_url_schemes;
 mod websocket;
+#[cfg(unix)]
+mod window_scheme_bench;
 
 /// Hands the engine's batches to the test.
 struct ChannelSink(Sender<MountBatch>);

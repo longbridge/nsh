@@ -526,11 +526,11 @@ view()
 `Menu.popup(items, e.pagePosition)`), the `modifiers` and `pointerType`, the DOM's: `"mouse"`, `"pen"` or `"touch"`
 for a pointer, `null` for the keyboard or a screen reader, whose positions are the view's bottom-start corner, so a
 menu placed there opens below the view; in Rust `position`, `page_position`, `modifiers` and `pointer_type`
-(`Option<PointerType>`). The nearest view that listens, from the one under the pointer outwards, hears it. A text input, or
-selectable text with an edit menu (Windows, the GPUI backend, browsers), nearer than that view shows its own menu
-instead. The platform decides this as the button goes down, from what is mounted, so the handler is told after the fact
-and nothing has to be cancelled. A `disabled` view leaves the click to the nearest enabled listener around it. On
-touchscreens, a long press opens menus: handle `onLongPress` with the same function.
+(`Option<PointerType>`). The nearest view that listens, from the one under the pointer outwards, hears it. A text input,
+the page of a `WebView`, or selectable text with an edit menu (Windows, the GPUI backend, browsers), nearer than that
+view shows its own menu instead. The platform decides this as the button goes down, from what is mounted, so the handler
+is told after the fact and nothing has to be cancelled. A `disabled` view leaves the click to the nearest enabled
+listener around it. On touchscreens, a long press opens menus: handle `onLongPress` with the same function.
 
 On Windows, a focused `Input` reports any pending selection change through `onSelectionChange` before calling
 `onContextMenu`. This applies to right-clicks, Shift+F10 and the Menu key. Use the latest selection to decide

@@ -10,7 +10,7 @@ use std::{
 
 use nsh_core::{
     Command, EventKind, EventPayload, LayoutAnimation, MountItem, NodeId, ROOT_ID, ViewKind,
-    canvas::Damage,
+    canvas::Damage, overlay::room,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -86,9 +86,10 @@ pub(crate) struct Mounter {
     /// selectability in a way that could affect an active area selection.
     selection_dirty: Cell<bool>,
     /// The views that lost the keyboard focus as this batch took them out
-    /// of their window, and whether it put them in a parent again
+    /// of their window, the node that had it (the view's own, or a link's of
+    /// its text), and whether the batch put them in a parent again
     /// ([`Mounter::report_moved_blurs`]).
-    unfocused: RefCell<Vec<(NshView, bool)>>,
+    unfocused: RefCell<Vec<(NshView, NodeId, bool)>>,
 }
 
 /// Whether `a` and `b` are identical in every field except `transform` and
@@ -104,13 +105,13 @@ fn transform_or_opacity_only(a: &nsh_core::ViewStyle, b: &nsh_core::ViewStyle) -
         borders,
         opacity: _,
         overflow_hidden,
+        overflow_visible,
         transform: _,
         tint_color,
         accent_color,
         elevation,
         transform_origin,
         object_position,
-        image_rendering,
         backface_hidden,
         effects,
         blend_mode,
@@ -140,12 +141,12 @@ fn transform_or_opacity_only(a: &nsh_core::ViewStyle, b: &nsh_core::ViewStyle) -
         && *continuous_corners == b.continuous_corners
         && *borders == b.borders
         && *overflow_hidden == b.overflow_hidden
+        && *overflow_visible == b.overflow_visible
         && *tint_color == b.tint_color
         && *accent_color == b.accent_color
         && *elevation == b.elevation
         && *transform_origin == b.transform_origin
         && *object_position == b.object_position
-        && *image_rendering == b.image_rendering
         && *effects == b.effects
         && *blend_mode == b.blend_mode
         && *backdrop_material == b.backdrop_material
@@ -172,13 +173,13 @@ fn background_color_only(a: &nsh_core::ViewStyle, b: &nsh_core::ViewStyle) -> bo
         borders,
         opacity,
         overflow_hidden,
+        overflow_visible,
         transform,
         tint_color,
         accent_color,
         elevation,
         transform_origin,
         object_position,
-        image_rendering,
         backface_hidden,
         effects,
         blend_mode,
@@ -206,13 +207,13 @@ fn background_color_only(a: &nsh_core::ViewStyle, b: &nsh_core::ViewStyle) -> bo
         && *borders == b.borders
         && *opacity == b.opacity
         && *overflow_hidden == b.overflow_hidden
+        && *overflow_visible == b.overflow_visible
         && *transform == b.transform
         && *tint_color == b.tint_color
         && *accent_color == b.accent_color
         && *elevation == b.elevation
         && *transform_origin == b.transform_origin
         && *object_position == b.object_position
-        && *image_rendering == b.image_rendering
         && *backface_hidden == b.backface_hidden
         && *effects == b.effects
         && *blend_mode == b.blend_mode
@@ -260,6 +261,48 @@ fn item_keeps_selection_geometry(item: &MountItem) -> bool {
             | MountItem::ComponentProps { .. }
             | MountItem::ViewStyle { .. }
             | MountItem::ViewProps { .. }
+    )
+}
+
+/// Whether applying `item` itself tells [`crate::sight`] what it moves, shows
+/// or uncovers, so a batch of such items alone needs no pass over the views
+/// put off ([`Surface::revisit_after_batch`]). An item not listed counts as a
+/// move whatever it did: a view left out here would stay blank.
+fn item_tells_sight(item: &MountItem) -> bool {
+    matches!(
+        item,
+        // Placing a view tells its moves (`NshView::place`), and so does an
+        // offset that changes (`crate::scroll::apply_offset`).
+        MountItem::Frame { .. }
+            | MountItem::ScrollContent { .. }
+            | MountItem::ScrollBy { .. }
+            // The mounter tells for these.
+            | MountItem::Insert { .. }
+            | MountItem::Delete { .. }
+            | MountItem::ViewStyle { .. }
+            // What leaves shows nothing by it.
+            | MountItem::Remove { .. }
+            // Read only for frames that wait, which each batch looks at.
+            | MountItem::Overflow { .. }
+            // The rest is not about where views are.
+            | MountItem::Create { .. }
+            | MountItem::FrameFrom { .. }
+            | MountItem::FrameContent { .. }
+            | MountItem::LayoutAnimation(_)
+            | MountItem::Text { .. }
+            | MountItem::Canvas { .. }
+            | MountItem::Image { .. }
+            | MountItem::Shader { .. }
+            | MountItem::ShaderInput { .. }
+            | MountItem::GpuView { .. }
+            | MountItem::InputValue { .. }
+            | MountItem::InputContent { .. }
+            | MountItem::ViewProps { .. }
+            | MountItem::Events { .. }
+            | MountItem::TrackStates { .. }
+            | MountItem::Gestures { .. }
+            | MountItem::Directions(_)
+            | MountItem::AccessibilityLabel { .. }
     )
 }
 
@@ -389,6 +432,7 @@ impl Mounter {
                 view.unparent();
             }
         }
+        crate::links::host();
         self.views.insert(ROOT_ID, root);
         self.layout_animation = None;
         self.frame_content = None;
@@ -404,7 +448,7 @@ impl Mounter {
     /// redraw them all on every frame.
     pub(crate) fn draw_when_shown(&self, view: &NshView, damage: Damage) {
         // Already waiting: it was out of sight, and anything that could
-        // show it since (a move, a batch) has the frame revisit it. Charts
+        // show it since (`crate::sight::moved`) has the frame revisit it. Charts
         // below the fold get new values on every frame of their appear.
         // No picture waits for it: one kept would hold its whole atlas
         // until the view shows, if ever.
@@ -461,7 +505,7 @@ impl Mounter {
             Ok(mut sights) => {
                 // Nothing moves while it decides (drawing comes after).
                 sights.clear();
-                let tree = MounterViews(&self.views);
+                let tree = MounterViews::new(&self.views);
                 let decided = drawn
                     .into_iter()
                     .filter(|(view, _)| self.alive(view))
@@ -524,7 +568,7 @@ impl Mounter {
         // Nothing moves while the pass decides (drawing comes after), so
         // what it resolves stays true until it ends.
         sights.clear();
-        let tree = MounterViews(&self.views);
+        let tree = MounterViews::new(&self.views);
         let shown: Vec<NshView> = stale
             .extract_if(.., |v| {
                 let id = v.id();
@@ -585,8 +629,8 @@ impl Mounter {
         };
         sights.clear();
         planned.clear();
-        let tree = MounterViews(&self.views);
-        let planned_tree = MounterPlanned(&self.views);
+        let tree = MounterViews::new(&self.views);
+        let planned_tree = MounterPlanned(MounterViews::new(&self.views));
         let shown: Vec<NshView> = unplaced
             .extract_if(.., |v| {
                 let id = v.id();
@@ -606,6 +650,24 @@ impl Mounter {
                 view.moved();
             }
         }
+    }
+
+    /// Whether frames wait to be placed ([`Mounter::place_shown`]).
+    pub(crate) fn has_unplaced(&self) -> bool {
+        self.unplaced.try_borrow().is_ok_and(|u| !u.is_empty())
+    }
+
+    /// Whether a pass would find something to do, asked of every view put
+    /// off whatever told [`crate::sight`]: tests check with it that a pass
+    /// left out was not needed.
+    #[cfg(test)]
+    pub(crate) fn misses_a_pass(&self) -> bool {
+        let tree = MounterViews::new(&self.views);
+        let mut sights = Sights::default();
+        self.stale.borrow().iter().any(|v| {
+            let id = v.id();
+            self.views.get(&id) != Some(v) || sights.shows(&tree, &id)
+        })
     }
 
     /// Whether `view` is still mounted (not deleted).
@@ -728,16 +790,16 @@ impl Mounter {
     /// window itself (one still in it only as its removal animates too), and
     /// a deleted one hears none.
     fn report_moved_blurs(&self, surface: &Surface) {
-        let moved: Vec<NshView> = self
+        let moved: Vec<(NshView, NodeId)> = self
             .unfocused
             .borrow_mut()
-            .extract_if(.., |(view, moved)| {
+            .extract_if(.., |(view, _, moved)| {
                 *moved && view.key_window().is_some() && !crate::transition::animating_out(view)
             })
-            .map(|(view, _)| view)
+            .map(|(view, node, _)| (view, node))
             .collect();
-        for view in moved.iter().filter(|view| self.alive(view)) {
-            surface.event(view.id(), EventKind::Blur, EventPayload::None);
+        for (_, node) in moved.iter().filter(|(view, _)| self.alive(view)) {
+            surface.event(*node, EventKind::Blur, EventPayload::None);
         }
     }
 
@@ -781,6 +843,7 @@ impl Mounter {
         self.stale_values.clear();
         crate::navigation::end_batch(surface);
         crate::input::release_hidden_focus(surface);
+        crate::links::host();
         crate::system::end_batch(surface);
         crate::input::content_moved(surface, None);
         // The views the batch took out live on, until `release_later` frees
@@ -850,6 +913,9 @@ impl Mounter {
         {
             view.ensure_backed();
         }
+        if !item_tells_sight(item) {
+            crate::sight::moved();
+        }
         match item {
             MountItem::Create { id, kind } => {
                 let spare = (*kind == ViewKind::Text)
@@ -893,7 +959,7 @@ impl Mounter {
                 let (Some(parent), Some(child)) = (self.get(parent_id), self.get(*child)) else {
                     return;
                 };
-                for (view, moved) in self.unfocused.borrow_mut().iter_mut() {
+                for (view, _, moved) in self.unfocused.borrow_mut().iter_mut() {
                     *moved |= view.is_within(child.ns());
                 }
                 match child.kind() {
@@ -920,12 +986,21 @@ impl Mounter {
                 if child.has_parent() && !child.detach_for_same_window_insert(parent) {
                     // It leaves the window, if for a moment, and the focus
                     // does not go with it.
-                    if let Some(view) = crate::input::end_focus(surface, child) {
-                        self.unfocused.borrow_mut().push((view, true));
+                    if let Some((view, node)) = crate::input::end_focus(surface, child) {
+                        self.unfocused.borrow_mut().push((view, node, true));
                     }
                     child.unparent();
                 }
                 child.insert_before(parent, before);
+                if child.state().input_count != 0 {
+                    surface.recall_inputs();
+                }
+                // Placed where it was in its last parent, it did not move
+                // for `place`.
+                if child.has_waiting() {
+                    crate::sight::moved();
+                }
+                crate::links::host();
                 bars_moved(surface, child);
                 crate::transition::inserted(surface, child, self.layout_animation.as_ref());
                 if parent.kind() == ViewKind::Stack {
@@ -940,8 +1015,8 @@ impl Mounter {
             MountItem::Remove { id } => {
                 self.removed.insert(*id);
                 if let Some(view) = self.get(*id) {
-                    if let Some(focused) = crate::input::removed(surface, view) {
-                        self.unfocused.borrow_mut().push((focused, false));
+                    if let Some((focused, node)) = crate::input::removed(surface, view) {
+                        self.unfocused.borrow_mut().push((focused, node, false));
                     }
                     // A removal animation detaches the view when it ends.
                     let animates = self.layout_animation.is_some() || surface.removals.any();
@@ -963,6 +1038,13 @@ impl Mounter {
                 crate::file_drop::deleted(surface, *id);
                 crate::input::deleted(surface, *id);
                 if let Some(view) = self.views.remove(id) {
+                    // First: what follows changes its state, which a popup
+                    // that measured it would look at again.
+                    let measured = view.measured().is_kept() && view.measured().clear();
+                    // The next pass lets go of it.
+                    if view.has_waiting() {
+                        crate::sight::moved();
+                    }
                     if view.kind() == ViewKind::Scroll {
                         surface.moved_bars.borrow_mut().deleted(*id);
                     }
@@ -980,16 +1062,27 @@ impl Mounter {
                     // elsewhere and its detach takes it down. One in a view
                     // that animates out stays in it too, whatever the batch
                     // deletes with it.
-                    let parent = (!matches!(view.kind(), ViewKind::Modal | ViewKind::HeaderItem))
-                        .then(|| view.parent_view())
-                        .flatten();
-                    let inside = (parent.as_ref()).is_some_and(|p| self.deleting.contains(&p.id()))
-                        || crate::transition::leaves_with_ancestor(surface, &view, parent, |p| {
+                    let elsewhere = matches!(view.kind(), ViewKind::Modal | ViewKind::HeaderItem);
+                    let with_parent = !elsewhere
+                        && (view.parent_id()).is_some_and(|id| self.deleting.contains(&id));
+                    // A parent that stays, or animates out, is measured
+                    // again without it.
+                    if measured
+                        && !with_parent
+                        && let Some(parent) = view.parent_view()
+                    {
+                        room::children_changed(parent);
+                    }
+                    let inside = with_parent || {
+                        let parent = (!elsewhere).then(|| view.parent_view()).flatten();
+                        crate::transition::leaves_with_ancestor(surface, &view, parent, |p| {
                             self.views.get(&p.id()) == Some(p)
-                        });
+                        })
+                    };
                     // Inside, it leaves with its root.
-                    if !inside && let Some(focused) = crate::input::removed(surface, &view) {
-                        self.unfocused.borrow_mut().push((focused, false));
+                    if !inside && let Some((focused, node)) = crate::input::removed(surface, &view)
+                    {
+                        self.unfocused.borrow_mut().push((focused, node, false));
                     }
                     if inside {
                         crate::transition::deleted_inside(&view);
@@ -1104,7 +1197,7 @@ impl Mounter {
                 // viewport.
                 if old.size != frame.size {
                     crate::access::scroll_bar::moved(view);
-                    crate::scroll::resized(surface, view);
+                    crate::scroll::resized(surface, view, old.size);
                 }
                 match view.kind() {
                     ViewKind::Stack => crate::navigation::stack_resized(surface, view),
@@ -1137,7 +1230,7 @@ impl Mounter {
                 // Fast path: transform / opacity only on a view with no active
                 // transitions or keyframe animations (e.g. animated cards).
                 if !has_live && transform_or_opacity_only(old, style) {
-                    if old.transform != style.transform && crate::text::can_copy(surface) {
+                    if old.transform != style.transform && crate::text::has_selection(surface) {
                         self.selection_dirty.set(true);
                     }
                     view.apply_transform_opacity();
@@ -1157,6 +1250,11 @@ impl Mounter {
                 if !crate::decor::boxable(&view.state()) {
                     view.ensure_backed();
                 }
+                // Whether it clipped what waits in it: one that stops shows
+                // what lay outside it.
+                let clipped = view
+                    .has_waiting()
+                    .then(|| old.overflow_hidden || view.has_glass_content());
                 if old.hidden != style.hidden {
                     self.selection_dirty.set(true);
                     // The focus inside goes to the root, as when a batch
@@ -1166,7 +1264,7 @@ impl Mounter {
                     }
                     view.sync_hidden();
                 }
-                if old.transform != style.transform && crate::text::can_copy(surface) {
+                if old.transform != style.transform && crate::text::has_selection(surface) {
                     self.selection_dirty.set(true);
                 }
                 crate::input::style_changed(surface, view, old);
@@ -1179,6 +1277,11 @@ impl Mounter {
                 }
                 // A leaf that gets a decoration becomes a view (#2066).
                 view.settle_leaf();
+                if clipped
+                    .is_some_and(|was| was != (style.overflow_hidden || view.has_glass_content()))
+                {
+                    crate::sight::moved();
+                }
                 crate::access::style_changed(view, old);
                 if old.background_color != style.background_color {
                     crate::native::style_changed(surface, view);
@@ -1576,7 +1679,21 @@ impl Mounter {
 /// Visibility tree keyed by [`NodeId`] over [`Mounter::views`] so passes over
 /// deferred views resolve ancestors in Rust without retaining views or loading
 /// weak Objective-C references.
-struct MounterViews<'a>(&'a FxHashMap<NodeId, NshView>);
+struct MounterViews<'a> {
+    views: &'a FxHashMap<NodeId, NshView>,
+    /// Whether any overlay is in a panel of its own, asked once: none opens
+    /// or closes while a pass decides.
+    popups: bool,
+}
+
+impl<'a> MounterViews<'a> {
+    fn new(views: &'a FxHashMap<NodeId, NshView>) -> Self {
+        Self {
+            views,
+            popups: crate::popup::any_open(),
+        }
+    }
+}
 
 impl crate::sight::Tree for MounterViews<'_> {
     type Node = NodeId;
@@ -1586,47 +1703,47 @@ impl crate::sight::Tree for MounterViews<'_> {
     }
 
     fn parent(&self, node: &NodeId) -> Option<NodeId> {
-        let view = self.0.get(node)?;
+        let view = self.views.get(node)?;
         // An overlay in a panel of its own is the top of what shows there.
-        if crate::popup::any_open() && crate::popup::adopted(view) {
+        if self.popups && crate::popup::adopted(view) {
             return None;
         }
         let parent = view.parent_id()?;
-        self.0.contains_key(&parent).then_some(parent)
+        self.views.contains_key(&parent).then_some(parent)
     }
 
     fn hidden(&self, node: &NodeId) -> bool {
-        self.0.get(node).is_none_or(NshView::sight_hidden)
+        self.views.get(node).is_none_or(NshView::sight_hidden)
     }
 
     fn top_shown(&self, node: &NodeId) -> bool {
-        self.0.get(node).is_some_and(NshView::top_shown)
+        self.views.get(node).is_some_and(NshView::top_shown)
     }
 
     fn frame(&self, node: &NodeId) -> crate::sight::Span {
-        self.0
+        self.views
             .get(node)
             .map_or((0.0, 0.0, 0.0, 0.0), NshView::sight_frame)
     }
 
     fn transform(&self, node: &NodeId) -> Option<nsh_core::Matrix> {
-        self.0.get(node)?.state().transform()
+        self.views.get(node)?.state().transform()
     }
 
     fn content(&self, node: &NodeId) -> ((f32, f32), f32, bool) {
-        self.0
+        self.views
             .get(node)
             .map_or(((0.0, 0.0), 1.0, false), NshView::sight_content)
     }
 
     fn overflow(&self, node: &NodeId) -> Option<crate::sight::Span> {
-        self.0.get(node)?.sight_overflow()
+        self.views.get(node)?.sight_overflow()
     }
 }
 
 /// [`MounterViews`] with planned frames (placed or waiting to be placed) for
 /// [`Mounter::place_shown`].
-struct MounterPlanned<'a>(&'a FxHashMap<NodeId, NshView>);
+struct MounterPlanned<'a>(MounterViews<'a>);
 
 impl crate::sight::Tree for MounterPlanned<'_> {
     type Node = NodeId;
@@ -1636,33 +1753,34 @@ impl crate::sight::Tree for MounterPlanned<'_> {
     }
 
     fn parent(&self, node: &NodeId) -> Option<NodeId> {
-        MounterViews(self.0).parent(node)
+        self.0.parent(node)
     }
 
     fn hidden(&self, node: &NodeId) -> bool {
-        MounterViews(self.0).hidden(node)
+        self.0.hidden(node)
     }
 
     fn top_shown(&self, node: &NodeId) -> bool {
-        MounterViews(self.0).top_shown(node)
+        self.0.top_shown(node)
     }
 
     fn frame(&self, node: &NodeId) -> crate::sight::Span {
         self.0
+            .views
             .get(node)
             .map_or((0.0, 0.0, 0.0, 0.0), NshView::planned_span)
     }
 
     fn transform(&self, node: &NodeId) -> Option<nsh_core::Matrix> {
-        MounterViews(self.0).transform(node)
+        self.0.transform(node)
     }
 
     fn content(&self, node: &NodeId) -> ((f32, f32), f32, bool) {
-        MounterViews(self.0).content(node)
+        self.0.content(node)
     }
 
     fn overflow(&self, node: &NodeId) -> Option<crate::sight::Span> {
-        MounterViews(self.0).overflow(node)
+        self.0.overflow(node)
     }
 }
 
@@ -1746,6 +1864,7 @@ pub(crate) fn detach(surface: &Rc<Surface>, view: &NshView) {
     let parent = view.parent_view();
     if view.has_parent() {
         view.unparent();
+        crate::links::host();
     }
     if let Some(parent) = parent
         && parent.kind() == ViewKind::Stack

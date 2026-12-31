@@ -485,11 +485,17 @@ fn tip_units(tip: &str) -> Vec<u16> {
     units
 }
 
-/// The tooltip when the app gives none: the app's name, else the window's
-/// title.
+/// The tooltip when the app gives none: the app's name, else the surface's
+/// or window's title.
 fn app_name(hwnd: HWND) -> String {
     if let Some(name) = crate::notifications::app_name() {
         return name;
+    }
+    if let Some(surface) = crate::window::surface_of(hwnd) {
+        let title = surface.title.borrow();
+        if !title.is_empty() {
+            return title.clone();
+        }
     }
     let mut text = [0u16; MAX_TIP];
     // SAFETY: a plain query into a local buffer.

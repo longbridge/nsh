@@ -12,9 +12,16 @@ repository.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = ["js", "nshs"]
+# Apps' JS bundles on QuickJS.
+js = ["nsh-platform-ios/dev", "nsh-platform-ios/js", "nsh-platform-ios/zlib", "nsh-platform-ios/crypto", "nsh-engine/js"]
+# Apps compiled by nshs, beside QuickJS's (`--nshs`).
+nshs = ["nsh-platform-ios/nshs", "nsh-platform-ios/dev"]
+
 [dependencies]
 nsh-base.workspace = true
-nsh-platform-ios = { workspace = true, features = ["dev"] }
+nsh-platform-ios.workspace = true
 nsh-dev.workspace = true
-nsh-engine = { workspace = true, features = ["js"] }
+nsh-engine.workspace = true
 log.workspace = true
