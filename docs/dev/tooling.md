@@ -122,7 +122,8 @@ step, the details only when something fails. Every command prints through it:
   stdout is the commands' results (`nsh test --trace`'s mount items, the signing commands' lines).
 - A Rust app `nsh run` runs on the desktop has the terminal as its own stdout and stderr. Not on Windows, where its
   runner is a windowed program and what it writes to a console it is not attached to is lost: `ui::forward` reads both
-  through pipes and prints them line by line, each on the stream it came from.
+  through a pipe and prints them line by line, in the order they were written; redirected, each through a pipe of its
+  own to the stream it came from.
 - Tools run captured: `element::cargo` (every cargo build: the app's crate, the hosts, `cargo xtask android`) shows the
   crate being compiled in its spinner, counts cargo's warnings into the `✓` line and, when the build fails, returns a
   `element::failure` whose details are cargo's whole output; `element::report` prints `error <message>` and those details (the

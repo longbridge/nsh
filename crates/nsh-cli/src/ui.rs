@@ -1050,10 +1050,26 @@ pub(crate) fn quiet(cmd: &mut Command) -> std::io::Result<(std::process::Child, 
 /// inherited is lost, so it cannot be given this terminal itself.
 #[cfg(windows)]
 pub(crate) fn forward(cmd: &mut Command) -> std::io::Result<(std::process::Child, Forwarding)> {
-    let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
     let (open, ended) = std::sync::mpsc::channel();
+    if std::io::stdout().is_terminal() && std::io::stderr().is_terminal() {
+        // One pipe for both: the lines keep the order the app wrote them in.
+        let (reader, writer) = std::io::pipe()?;
+        cmd.stdout(writer.try_clone()?).stderr(writer);
+        let child = cmd.spawn();
+        // `cmd` holds the pipe's other end until then: it would never end.
+        cmd.stdout(Stdio::null()).stderr(Stdio::null());
+        let child = child?;
+        forward_from(reader, |line| plain(line), open);
+        return Ok((child, Forwarding(ended)));
+    }
+    // Redirected: each on its own stream.
+    let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
     if let Some(stdout) = child.stdout.take() {
-        forward_from(stdout, app_stdout, open.clone());
+        // A stdout that is gone must not end the reading.
+        let show = |line: &str| {
+            let _ = std::io::stdout().write_all(format!("{line}\n").as_bytes());
+        };
+        forward_from(stdout, show, open.clone());
     }
     if let Some(stderr) = child.stderr.take() {
         forward_from(stderr, |line| plain(line), open);
@@ -1100,23 +1116,6 @@ fn forward_lines(mut reader: impl std::io::BufRead, mut show: impl FnMut(&str)) 
         show(&String::from_utf8_lossy(text));
         line.clear();
     }
-}
-
-/// A line of the app's stdout, on this command's: a redirected `nsh run`
-/// keeps the two apart. On a terminal above the spinner, as [`plain`].
-#[cfg(windows)]
-fn app_stdout(line: &str) {
-    // One write; a stdout that is gone must not end the reading.
-    let write = || drop(std::io::stdout().write_all(format!("{line}\n").as_bytes()));
-    if !std::io::stdout().is_terminal() {
-        // Without the lock: a paused reader holds up nothing else.
-        return write();
-    }
-    let mut out = out();
-    let mut err = std::io::stderr();
-    out.clear(&mut err);
-    write();
-    out.draw(&mut err);
 }
 
 #[cfg(test)]
