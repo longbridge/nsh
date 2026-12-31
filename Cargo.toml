@@ -40,6 +40,9 @@ unreachable_pub = "deny"
 private_interfaces = "deny"
 
 [workspace.dependencies]
+# At a commit of its `main` that is not published yet: a published crate of
+# nsh takes the version from crates.io.
+nshs = { version = "0.0.1", git = "https://github.com/longbridge/nshs", rev = "5cf893be5c61e5748df6ca1f0def9f1b07aa0ad0" }
 ratatui-core = { version = "0.1.2", features = ["std", "layout-cache", "underline-color"] }
 ratatui-widgets = { version = "0.3.2", default-features = false, features = ["std"] }
 ratatui-crossterm = "0.1.2"

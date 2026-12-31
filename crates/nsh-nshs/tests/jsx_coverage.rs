@@ -137,10 +137,12 @@ fn only_the_apps_own_modules_are_counted() {
     }
 }
 
-/// Counting changes nothing of what the language's own tests do.
+/// Counting changes nothing of what programs do: those of nshs's own tests
+/// (its `tests/run`, which its crate leaves out) of statements, functions and
+/// classes.
 #[test]
 fn counted_programs_do_the_same() {
-    let dir = Path::new(nshs::SOURCE_DIR).join("../../tests/run");
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/coverage");
     let mut files = Vec::new();
     let mut dirs = vec![dir.canonicalize().unwrap()];
     while let Some(dir) = dirs.pop() {
@@ -148,7 +150,7 @@ fn counted_programs_do_the_same() {
             let path = entry.unwrap().path();
             match path.extension().and_then(|e| e.to_str()) {
                 None if path.is_dir() => dirs.push(path),
-                Some("ts") if path.with_extension("out").is_file() => files.push(path),
+                Some("ts") => files.push(path),
                 _ => {}
             }
         }
