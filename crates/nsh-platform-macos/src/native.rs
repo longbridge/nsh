@@ -78,8 +78,8 @@ use objc2_app_kit::{
 };
 use objc2_core_foundation::CGSize;
 use objc2_foundation::{
-    NSArray, NSBundle, NSNotification, NSNotificationCenter, NSObject, NSObjectProtocol,
-    NSOperationQueue, NSPoint, NSRect, NSString, NSURL, NSURLErrorCancelled, NSURLErrorDomain,
+    NSArray, NSNotification, NSNotificationCenter, NSObject, NSObjectProtocol, NSOperationQueue,
+    NSPoint, NSProcessInfo, NSRect, NSString, NSURL, NSURLErrorCancelled, NSURLErrorDomain,
     ns_string,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -966,44 +966,20 @@ pub(crate) fn page_host(object: &AnyObject) -> Option<(Rc<Surface>, NshView)> {
     Some((emitter.surface.upgrade()?, view))
 }
 
-/// Fallback Safari version token when Safari.app's bundle version cannot be
-/// read.
+/// Safari's version where it is not the system's: before macOS 26 the two were
+/// numbered apart. New enough for the sites that ask for a minimum.
 const DEFAULT_SAFARI_VERSION: &str = "18.4";
 const SAFARI_ENGINE_TOKEN: &str = "Safari/605.1.15";
 
-fn parse_safari_version(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || !trimmed
-            .split('.')
-            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
-    {
-        return None;
+/// The version Safari has on macOS `major.minor`: the system's own since
+/// macOS 26. Safari's bundle is not read for it, which takes the main thread
+/// about 2 ms in the frame of the first web view.
+fn safari_version(major: isize, minor: isize) -> String {
+    if major >= 26 {
+        format!("{major}.{minor}")
+    } else {
+        DEFAULT_SAFARI_VERSION.to_owned()
     }
-    Some(trimmed.to_owned())
-}
-
-fn safari_version_from_bundle() -> Option<String> {
-    for path in [
-        "/Applications/Safari.app",
-        "/System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app",
-    ] {
-        let Some(bundle) = NSBundle::bundleWithPath(&NSString::from_str(path)) else {
-            continue;
-        };
-        let Some(info) = bundle.infoDictionary() else {
-            continue;
-        };
-        let Some(value) = info.objectForKey(ns_string!("CFBundleShortVersionString")) else {
-            continue;
-        };
-        if let Ok(text) = value.downcast::<NSString>()
-            && let Some(version) = parse_safari_version(&text.to_string())
-        {
-            return Some(version);
-        }
-    }
-    None
 }
 
 /// Standard macOS Safari application token appended to `WKWebView`'s default
@@ -1014,8 +990,8 @@ fn safari_version_from_bundle() -> Option<String> {
 fn default_safari_user_agent_suffix() -> &'static str {
     static SUFFIX: OnceLock<String> = OnceLock::new();
     SUFFIX.get_or_init(|| {
-        let version =
-            safari_version_from_bundle().unwrap_or_else(|| DEFAULT_SAFARI_VERSION.to_owned());
+        let system = NSProcessInfo::processInfo().operatingSystemVersion();
+        let version = safari_version(system.majorVersion, system.minorVersion);
         format!("Version/{version} {SAFARI_ENGINE_TOKEN}")
     })
 }
@@ -4046,13 +4022,9 @@ mod tests {
 
     #[test]
     fn default_safari_user_agent_suffix_carries_version_and_safari_token() {
-        assert_eq!(parse_safari_version("18.4"), Some("18.4".into()));
-        assert_eq!(parse_safari_version(" 27.3.1\n"), Some("27.3.1".into()));
-        assert_eq!(parse_safari_version(""), None);
-        assert_eq!(parse_safari_version("18."), None);
-        assert_eq!(parse_safari_version(".4"), None);
-        assert_eq!(parse_safari_version("18..4"), None);
-        assert_eq!(parse_safari_version("beta"), None);
+        assert_eq!(safari_version(15, 7), "18.4");
+        assert_eq!(safari_version(26, 0), "26.0");
+        assert_eq!(safari_version(27, 3), "27.3");
         let suffix = default_safari_user_agent_suffix();
         assert!(suffix.starts_with("Version/"), "{suffix}");
         assert!(suffix.ends_with(" Safari/605.1.15"), "{suffix}");
