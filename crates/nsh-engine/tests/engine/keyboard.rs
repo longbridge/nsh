@@ -50,11 +50,11 @@ function App() {
 mount(() => <Window id="main"><App /></Window>);
 "#;
 
-fn start() -> (Engine, Receiver<MountBatch>) {
-    let dir = std::env::temp_dir().join(format!("nsh-keyboard-{}", std::process::id()));
+fn start(name: &str, app: &str) -> (Engine, Receiver<MountBatch>) {
+    let dir = std::env::temp_dir().join(format!("nsh-{name}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let entry = dir.join("App.tsx");
-    std::fs::write(&entry, APP).unwrap();
+    std::fs::write(&entry, app).unwrap();
     let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
         entry,
         minify: false,
@@ -95,7 +95,7 @@ fn until_log(rx: &Receiver<MountBatch>, want: &str) -> Vec<MountBatch> {
 
 #[test]
 fn one_key_event_bubbles_once_with_its_capture() {
-    let (engine, rx) = start();
+    let (engine, rx) = start("keyboard", APP);
     let first = until_log(&rx, "log ");
     let items = || first.iter().flat_map(|b| &b.items);
     let props = |wanted: &str| -> (NodeId, ViewProps) {
@@ -180,4 +180,63 @@ fn one_key_event_bubbles_once_with_its_capture() {
         &rx,
         "log inner down k at 1000.5|mid down k|outer down k KeyK true false false|inner up k|outer up k true false false 1250.5|inner up k|outer up k false true false 1500|inner down a at 1750|mid down a|outer down a KeyA false false true",
     );
+}
+
+/// Each key press moves `captureKeys` to the next of these values.
+const RELEASE_APP: &str = r#"import { mount, signal, View } from "nsh";
+import { Window } from "nsh/desktop";
+
+const values = [["down"], undefined, ["down"], false, "all", "typo"];
+const at = signal(0);
+
+function App() {
+  return (
+    <View
+      testID="pad"
+      focusable
+      captureKeys={values[at()] as never}
+      onKeyDown={() => at.update((i) => i + 1)}
+    />
+  );
+}
+
+mount(() => <Window id="main"><App /></Window>);
+"#;
+
+/// A value that names no keys gives them back, as leaving the prop out does.
+#[test]
+fn capture_keys_that_name_no_keys_release_them() {
+    let (engine, rx) = start("release-keys", RELEASE_APP);
+    let pad = |capture: &KeyCapture| -> NodeId {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut last = None;
+        while let Ok(batch) = rx.recv_deadline(deadline) {
+            for item in &batch.items {
+                if let MountItem::ViewProps { id, props } = item
+                    && props.test_id.as_deref() == Some("pad")
+                {
+                    if props.key_capture == *capture {
+                        return *id;
+                    }
+                    last = Some(props.key_capture.clone());
+                }
+            }
+        }
+        panic!("the rule never became {capture:?}: {last:?}");
+    };
+    let down = KeyCapture::keys([Keystroke::parse_with("down", true).unwrap()]);
+    let id = pad(&down);
+    let control = engine.control();
+    for next in [
+        &KeyCapture::None, // undefined
+        &down,
+        &KeyCapture::None, // false
+        &KeyCapture::All,
+        &KeyCapture::None, // an unknown string
+    ] {
+        let mut key = KeyEvent::default();
+        key.key = "ArrowDown".into();
+        control.dispatch_event(id, EventKind::KeyDown, EventPayload::Key(key));
+        pad(next);
+    }
 }

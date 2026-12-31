@@ -328,7 +328,7 @@ define_class!(
             let text = field.text().map(|t| t.to_string()).unwrap_or_default();
             let marked = input::marked_text(field);
             let id = field.tag() as NodeId;
-            self.with_mounter(move |m| m.input_edited(id, text, marked));
+            self.edited(id, text, marked);
         }
     }
 
@@ -390,6 +390,9 @@ define_class!(
             if fits && let Some(key) = input::key_of(range, replacement) {
                 self.key_press_in(field.tag() as NodeId, key, range);
             }
+            if !fits {
+                crate::keymap::text_arrived(self);
+            }
             fits
         }
     }
@@ -400,7 +403,7 @@ define_class!(
             let text = view.text().to_string();
             let marked = input::marked_text(view);
             let id = view.tag() as NodeId;
-            self.with_mounter(move |m| m.input_edited(id, text, marked));
+            self.edited(id, text, marked);
         }
 
         #[unsafe(method(textViewDidChangeSelection:))]
@@ -433,6 +436,9 @@ define_class!(
                 let fits = input::fits(&view.text(), range, replacement, input::max_length(view));
                 if fits && let Some(key) = input::key_of(range, replacement) {
                     self.key_press_in(view.tag() as NodeId, key, range);
+                }
+                if !fits {
+                    crate::keymap::text_arrived(self);
                 }
                 fits
             }
@@ -990,6 +996,18 @@ impl EventTarget {
         }
     }
 
+    /// Input `id` was edited to `text`, `marked` what an input method
+    /// composes in it: reports it, then the key bindings pressed after the
+    /// key that typed it.
+    fn edited(&self, id: NodeId, text: String, marked: Option<String>) {
+        // An edit of the app's own comes while a batch is applied.
+        let typed = self.ivars().mounter.get(self.mtm()).try_borrow().is_ok();
+        self.with_mounter(move |m| m.input_edited(id, text, marked));
+        if typed {
+            crate::keymap::text_arrived(self);
+        }
+    }
+
     pub(crate) fn dispatch(&self, id: NodeId, event: EventKind, payload: EventPayload) {
         self.ivars().control.dispatch_event(id, event, payload);
     }
@@ -1081,6 +1099,7 @@ impl EventTarget {
         self.key_press(id, "Enter".to_owned());
         let text = view.text().to_string();
         self.with_mounter(move |m| m.input_submitted(id, text));
+        crate::keymap::text_arrived(self);
         true
     }
 
