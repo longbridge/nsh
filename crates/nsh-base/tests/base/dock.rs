@@ -10,12 +10,13 @@
 //! The app controls the layout: what it shows is what the area reported.
 
 use nsh_base::dock::{
-    DockArea, DockAreaApi, DockAreaEvent, DockAreaLayout, DockDropIndicator, DockLayout, DockNode,
-    DockPanel, DockPanelOptions, DockPlacement, DockRegion, DockTab, PanelId, dock_area,
+    BottomDockSpan, DockArea, DockAreaApi, DockAreaEvent, DockAreaLayout, DockDropIndicator,
+    DockLayout, DockNode, DockPanel, DockPanelOptions, DockPlacement, DockRegion, DockTab, PanelId,
+    dock_area,
 };
 use nsh_core::{
     Size, ViewKind,
-    geometry::{Axis, point},
+    geometry::{Axis, Point, point},
     keymap::{OverFocused, When},
     platform::{Idiom, Os},
     prelude::*,
@@ -2742,4 +2743,290 @@ fn an_area_that_only_becomes_compact_presents_no_dock() {
         .unwrap();
     app.settle();
     assert!(!app.shows("Panel files"));
+}
+
+/// An area of 800 × 600 with a dock of 150 on each edge (unless the button
+/// `hide-right` closed the right one), whose bottom dock spans what the
+/// buttons `span-<span>` say, from right to left after a press on `rtl`.
+#[component]
+fn Spanning() -> impl IntoElement {
+    let region = |panel: &'static str| {
+        let mut region = DockRegion::new(DockLayout::tabs().panel(panel));
+        region.size = Some(px(150.0));
+        region
+    };
+    let layout = signal(
+        DockAreaLayout::new(DockLayout::tabs().panel("a").panel("b"))
+            .with_dock(DockPlacement::Left, region("files"))
+            .with_dock(DockPlacement::Right, region("outline"))
+            .with_dock(DockPlacement::Bottom, region("terminal")),
+    );
+    let span = signal(BottomDockSpan::default());
+    let rtl = signal(false);
+    let area = component_ref::<DockArea>();
+    let button = |id: String| view().test_id(&id).w(px(20.0)).h(px(20.0));
+    view()
+        .child(
+            view()
+                .w(px(800.0))
+                .h(px(600.0))
+                .direction(move || match rtl.get() {
+                    true => LayoutDirection::Rtl,
+                    false => LayoutDirection::Ltr,
+                })
+                .child(
+                    dock_area()
+                        .layout(move || layout.get())
+                        .on_layout_change(move |next: &DockAreaLayout| layout.set(next.clone()))
+                        .compact(false)
+                        .bottom_dock_span(move || span.get())
+                        .tab_bar_class("flex-row h-6")
+                        .render_tab(|tab: &DockTab| {
+                            view()
+                                .test_id(&format!("tab-{}", tab.panel))
+                                .w(px(80.0))
+                                .h(px(24.0))
+                                .child(text(format!("Tab {}", tab.panel)))
+                        })
+                        .render_panel(|panel: &DockPanel| {
+                            let id = panel.id.to_string();
+                            let count = signal(0);
+                            view()
+                                .test_id(&format!("panel-{id}"))
+                                .flex_1()
+                                .on_press(move || count.update(|n| *n += 1))
+                                .child(text(move || format!("Count {id} {}", count.get())))
+                        })
+                        .component_ref(&area)
+                        .size_full(),
+                ),
+        )
+        .child(text(move || layout_text(&layout.get())))
+        .child(
+            view()
+                .flex_row()
+                .children(
+                    SPANS
+                        .into_iter()
+                        .map(|to| button(format!("span-{to:?}")).on_press(move || span.set(to)))
+                        .collect::<Vec<_>>(),
+                )
+                .child(button("rtl".into()).on_press(move || rtl.set(true)))
+                .child(button("hide-right".into()).on_press(move || {
+                    if let Some(api) = area.api::<DockAreaApi>() {
+                        api.set_dock_open(DockPlacement::Right, false);
+                    }
+                })),
+        )
+}
+
+const SPANS: [BottomDockSpan; 4] = [
+    BottomDockSpan::Center,
+    BottomDockSpan::LeftAndCenter,
+    BottomDockSpan::CenterAndRight,
+    BottomDockSpan::Full,
+];
+
+fn start_spanning() -> Headless {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(1000.0), px(900.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<Spanning>())
+    };
+    config.environment.os = Os::MacOs;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.wait_for("Count terminal 0").unwrap();
+    app
+}
+
+/// Where panel `id` is: its left, top, width and height.
+fn panel_at(app: &Headless, id: &str) -> [f32; 4] {
+    let bounds = test_bounds(app, &format!("panel-{id}"));
+    [
+        bounds.origin.x,
+        bounds.origin.y,
+        bounds.size.width,
+        bounds.size.height,
+    ]
+    .map(|p| p.0.round())
+}
+
+/// Every panel's place with the bottom dock spanning `span`: the area is
+/// 800 × 600, each dock 150 and each tab bar 24.
+fn expect_spanning(app: &Headless, span: BottomDockSpan, rtl: bool) {
+    let under_left = matches!(span, BottomDockSpan::LeftAndCenter | BottomDockSpan::Full);
+    let under_right = matches!(span, BottomDockSpan::CenterAndRight | BottomDockSpan::Full);
+    let height = |under: bool| if under { 426.0 } else { 576.0 };
+    let from = if under_left { 0.0 } else { 150.0 };
+    let to = if under_right { 800.0 } else { 650.0 };
+    for (id, [x, y, w, h]) in [
+        ("files", [0.0, 24.0, 150.0, height(under_left)]),
+        ("a", [150.0, 24.0, 500.0, 426.0]),
+        ("outline", [650.0, 24.0, 150.0, height(under_right)]),
+        ("terminal", [from, 474.0, to - from, 126.0]),
+    ] {
+        let x = if rtl { 800.0 - x - w } else { x };
+        assert_eq!(panel_at(app, id), [x, y, w, h], "{id}, {span:?}, rtl {rtl}");
+    }
+}
+
+#[test]
+fn the_bottom_dock_sits_beneath_the_regions_it_spans() {
+    let mut app = start_spanning();
+    expect_spanning(&app, BottomDockSpan::Center, false);
+    for rtl in [false, true] {
+        if rtl {
+            app.press("id:rtl").unwrap();
+        }
+        // Each one from each other one.
+        for from in SPANS {
+            for to in SPANS {
+                app.press(&format!("id:span-{from:?}")).unwrap();
+                app.settle();
+                app.press(&format!("id:span-{to:?}")).unwrap();
+                app.settle();
+                expect_spanning(&app, to, rtl);
+            }
+        }
+    }
+}
+
+#[test]
+fn panels_keep_their_state_as_the_bottom_dock_spans_other_regions() {
+    let mut app = start_spanning();
+    let panels = ["files", "a", "outline", "terminal"];
+    for id in panels {
+        app.press(&format!("id:panel-{id}")).unwrap();
+        app.wait_for(&format!("Count {id} 1")).unwrap();
+    }
+    for span in SPANS.into_iter().rev() {
+        app.press(&format!("id:span-{span:?}")).unwrap();
+        app.settle();
+        for id in panels {
+            assert!(app.shows(&format!("Count {id} 1")), "{id}, {span:?}");
+        }
+    }
+}
+
+#[test]
+fn a_bottom_dock_that_spans_a_side_dock_resizes_and_takes_tabs() {
+    for span in SPANS {
+        let mut app = start_spanning();
+        app.press(&format!("id:span-{span:?}")).unwrap();
+        app.settle();
+        // Its handle, along its top edge, 50 up. Handles are in tree order:
+        // the bottom dock's follows those of the side docks above it.
+        let top = test_bounds(&app, "tab-terminal").origin.y;
+        assert_eq!(app.screen().count("role:splitter"), Ok(3), "{span:?}");
+        let bottom = match span {
+            BottomDockSpan::Center | BottomDockSpan::LeftAndCenter => 1,
+            _ => 2,
+        };
+        app.drag(
+            &format!("role:splitter >> nth={bottom}"),
+            point(px(0.0), px(-50.0)),
+            DragOptions::default(),
+        )
+        .unwrap();
+        app.wait_for("Layout h([*a b]) left [*files] open 150 bottom [*terminal] open 200")
+            .unwrap();
+        let tab = test_bounds(&app, "tab-terminal");
+        assert_eq!(tab.origin.y, top - px(50.0), "{span:?}");
+        // A tab dropped in the middle of its content joins it.
+        let from = test_bounds(&app, "tab-b").center();
+        let to = test_bounds(&app, "panel-terminal").center();
+        app.drag(
+            "id:tab-b",
+            point(to.x - from.x, to.y - from.y),
+            DragOptions::default(),
+        )
+        .unwrap();
+        app.wait_for("Layout h([*a]) left [*files] open 150 bottom [terminal *b] open 200")
+            .unwrap();
+    }
+}
+
+#[test]
+fn a_closed_side_dock_leaves_its_room_to_the_bottom_dock_that_spans_it() {
+    let mut app = start_spanning();
+    app.press("id:hide-right").unwrap();
+    app.settle();
+    for span in SPANS {
+        app.press(&format!("id:span-{span:?}")).unwrap();
+        app.settle();
+        let [x, _, w, _] = panel_at(&app, "terminal");
+        assert_eq!(x + w, 800.0, "{span:?}");
+        assert_eq!(panel_at(&app, "a")[2], 650.0, "{span:?}");
+    }
+}
+
+/// A pointer that goes down on `target` and moves to `to`, and stays down.
+fn hold(app: &mut Headless, target: &str, to: Point<Points>) {
+    app.touch(&[TouchPointer::new(
+        1,
+        vec![
+            TouchAction::Down {
+                target: target.into(),
+                position: None,
+            },
+            TouchAction::Move { position: to },
+        ],
+    )])
+    .unwrap();
+}
+
+/// The held pointer moves to `to` and lifts.
+fn let_go(app: &mut Headless, to: Point<Points>) {
+    app.touch(&[TouchPointer::new(
+        1,
+        vec![TouchAction::Move { position: to }, TouchAction::Up],
+    )])
+    .unwrap();
+}
+
+#[test]
+fn a_drag_ends_as_the_bottom_dock_spans_other_regions() {
+    let mut app = start_spanning();
+    let place = |app: &Headless| ["files", "a", "outline"].map(|id| panel_at(app, id)[2]);
+    // The left dock, being resized to 200: back at its size.
+    hold(
+        &mut app,
+        "role:splitter >> nth=0",
+        point(px(200.0), px(200.0)),
+    );
+    app.wait_until(
+        "the left dock follows the pointer",
+        std::time::Duration::from_secs(5),
+        |screen| {
+            screen.layout_nodes().iter().any(|n| {
+                n.test_id.as_deref() == Some("panel-files") && n.bounds.size.width > px(180.0)
+            })
+        },
+    )
+    .unwrap();
+    app.press("id:span-Full").unwrap();
+    app.settle();
+    expect_spanning(&app, BottomDockSpan::Full, false);
+    let_go(&mut app, point(px(260.0), px(200.0)));
+    app.settle();
+    assert_eq!(place(&app), [150.0, 500.0, 150.0]);
+    // A tab over the bottom dock: it moves nothing.
+    let to = test_bounds(&app, "panel-terminal").center();
+    hold(&mut app, "id:tab-b", to);
+    app.press("id:span-Center").unwrap();
+    app.settle();
+    let_go(&mut app, to);
+    app.settle();
+    assert!(app.shows("Layout h([*a b]) left [*files] open 150 bottom [*terminal] open 150"));
+    // The next drags work.
+    let from = test_bounds(&app, "tab-b").center();
+    let to = test_bounds(&app, "panel-terminal").center();
+    app.drag(
+        "id:tab-b",
+        point(to.x - from.x, to.y - from.y),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.wait_for("Layout h([*a]) left [*files] open 150 bottom [terminal *b] open 150")
+        .unwrap();
 }

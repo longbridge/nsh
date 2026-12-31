@@ -84,7 +84,11 @@
 //! dismissed by a press on its backdrop, Escape or back; the layout's
 //! `open` stays the full presentation's. A drag there only reorders tabs.
 
-use std::{cell::RefCell, collections::HashMap, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    rc::Rc,
+};
 
 use nsh_core::{
     element::{
@@ -113,6 +117,24 @@ use crate::resizable::{
 const COMPACT_WIDTH: Points = px(600.0);
 
 // --- The values JS exchanges ------------------------------------------------
+
+/// Which regions the bottom dock of a [`DockArea`] sits beneath.
+///
+/// `Left` and `Right` name the docks as [`DockPlacement`] does, so a
+/// right-to-left layout mirrors them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PropEnum)]
+#[non_exhaustive]
+pub enum BottomDockSpan {
+    /// The center alone: both side docks keep the full height.
+    #[default]
+    Center,
+    /// The left dock and the center: the right dock keeps the full height.
+    LeftAndCenter,
+    /// The center and the right dock: the left dock keeps the full height.
+    CenterAndRight,
+    /// The whole area: neither side dock keeps the full height.
+    Full,
+}
 
 /// A panel, as `renderPanel` renders it.
 #[derive(Clone, Debug, Default, PartialEq, JsObject)]
@@ -273,6 +295,10 @@ pub struct DockAreaProps {
     /// drawers and a sheet) when true, the full one when false; by default
     /// compact below 600 points of the area's own width.
     pub compact: Prop<Option<bool>>,
+    /// Which regions the bottom dock sits beneath, in the full presentation:
+    /// the center alone by default.
+    #[prop(default)]
+    pub bottom_dock_span: Prop<BottomDockSpan>,
     /// What each panel allows (closable, zoomable, visible), by key.
     #[prop(default)]
     pub panels: Prop<Vec<DockPanelOptions>>,
@@ -1242,12 +1268,21 @@ impl AreaCx {
                 untracked(|| self.set_zoom(None));
             }
         });
-        // Locking or zooming the area cancels any active tab drag.
+        // Locking or zooming the area cancels any active tab drag. So does
+        // another arrangement of its regions, which are made again: the
+        // zones the drag measured are gone, and so is the handle of a dock
+        // being resized, which then never says that its drag ended.
+        let arranged = Cell::new(self.props.bottom_dock_span.get_untracked());
         effect(move || {
             let locked = self.props.locked.get();
             let zoomed = self.zoomed.get().is_some();
-            if (locked || zoomed) && self.drag.with_untracked(Option::is_some) {
+            let span = self.props.bottom_dock_span.get();
+            let rearranged = arranged.replace(span) != span;
+            if (locked || zoomed || rearranged) && self.drag.with_untracked(Option::is_some) {
                 untracked(|| self.cancel_drag());
+            }
+            if rearranged && self.dock_drag.with_untracked(Option::is_some) {
+                self.dock_drag.set(None);
             }
         });
     }
@@ -1272,32 +1307,70 @@ fn regular_view(a: AreaCx) -> impl IntoElement {
                 .min_w(px(0.0))
                 .min_h(px(0.0))
                 .style_when(move || zoomed().is_some(), |s| s.hidden())
-                .child(dock_frame(a, DockPlacement::Left))
-                .child(
-                    view()
-                        .flex_1()
-                        .flex_col()
-                        .min_w(px(0.0))
-                        .min_h(px(0.0))
-                        .child(
-                            view()
-                                .flex_1()
-                                .min_h(px(0.0))
-                                .child(region(a, DockPlacement::Center)),
-                        )
-                        .child(dock_frame(a, DockPlacement::Bottom)),
-                )
-                .child(dock_frame(a, DockPlacement::Right)),
+                .child(dynamic(move || {
+                    let span = a.props.bottom_dock_span.get();
+                    untracked(|| regions(a, span))
+                })),
         )
-        .child(dynamic(move || {
-            zoomed().map(|node| {
+        // A row keyed by the arrangement as well: a panel shows in its last
+        // place, so the zoomed group's comes again after regions made again.
+        .child(each(
+            move || {
+                let span = a.props.bottom_dock_span.get();
+                Vec::from_iter(zoomed().map(|node| (node, span)))
+            },
+            |zoomed| *zoomed,
+            move |zoomed, _| {
+                let (node, _) = zoomed.get_untracked();
                 view()
                     .flex_1()
                     .min_w(px(0.0))
                     .min_h(px(0.0))
                     .child(super::tab_group::tab_group(a, node))
-            })
-        }))
+            },
+        ))
+}
+
+/// The center and the docks around it, for the row they fill: the bottom
+/// dock is in a column under the regions `span` names, and a side dock out
+/// of that column keeps the row's full height. Another `span` makes the
+/// frames again; the panels are placed by their keys, so they keep what
+/// they show.
+fn regions(a: AreaCx, span: BottomDockSpan) -> Vec<AnyElement> {
+    let left = || dock_frame(a, DockPlacement::Left);
+    let right = || dock_frame(a, DockPlacement::Right);
+    let center = || {
+        view()
+            .flex_1()
+            .min_h(px(0.0))
+            .child(region(a, DockPlacement::Center))
+    };
+    let row = || view().flex_1().flex_row().min_w(px(0.0)).min_h(px(0.0));
+    let above_bottom = |above: View| {
+        view()
+            .flex_1()
+            .flex_col()
+            .min_w(px(0.0))
+            .min_h(px(0.0))
+            .child(above)
+            .child(dock_frame(a, DockPlacement::Bottom))
+            .into_element()
+    };
+    // Beside a dock in a row, the center's content gives it no minimum
+    // width either.
+    let beside = || center().min_w(px(0.0));
+    match span {
+        BottomDockSpan::Center => vec![left(), above_bottom(center()), right()],
+        BottomDockSpan::LeftAndCenter => {
+            vec![above_bottom(row().child(left()).child(beside())), right()]
+        }
+        BottomDockSpan::CenterAndRight => {
+            vec![left(), above_bottom(row().child(beside()).child(right()))]
+        }
+        BottomDockSpan::Full => vec![above_bottom(
+            row().child(left()).child(beside()).child(right()),
+        )],
+    }
 }
 
 /// The layout of region `placement`: its root container, made again when

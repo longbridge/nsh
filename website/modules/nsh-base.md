@@ -124,6 +124,7 @@ import type {
   AvatarGroupProps,
   AvatarProps,
   AvatarStatus,
+  BottomDockSpan,
   ButtonProps,
   CarouselContentProps,
   CarouselControlProps,
