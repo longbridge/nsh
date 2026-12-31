@@ -292,7 +292,11 @@ pub(crate) fn custom_ime_began(view: &NshView, presses: &NSSet<UIPress>) -> bool
                 return false;
             }
             let chars = key.characters().to_string();
-            !chars.is_empty() && !chars.chars().all(char::is_control)
+            // UIKit has names for the keys that type nothing
+            // (`UIKeyInputLeftArrow`).
+            !chars.is_empty()
+                && !chars.starts_with("UIKeyInput")
+                && !chars.chars().all(char::is_control)
         })
     });
     if typing {
