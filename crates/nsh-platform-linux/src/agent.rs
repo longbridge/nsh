@@ -7,10 +7,11 @@
 //! waits for a busy main loop (software rendering redrawing) to be idle.
 
 use std::{
-    rc::Rc,
+    cell::RefCell,
+    rc::{Rc, Weak},
     sync::{
         Arc,
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicU32, AtomicU64, Ordering},
         mpsc,
     },
     time::{Duration, Instant},
@@ -23,6 +24,7 @@ use nsh_core::{
     geometry::{Bounds, Point, Points, Size, point},
 };
 use nsh_testing::agent::{Key, Native};
+use rustc_hash::FxHashMap;
 
 use crate::{input::Simulated, surface::Surface, synth, xtest::Xtest};
 
@@ -41,6 +43,15 @@ const FRAME: Duration = Duration::from_millis(16);
 const KEY_SETTLE: Duration = Duration::from_millis(20);
 /// How far one scroll event moves at most, in points.
 const SCROLL_STEP: f32 = 20.0;
+
+type PressTarget = (Weak<Surface>, glib::WeakRef<crate::view::NshView>);
+
+static NEXT_PRESS: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    static PRESS_TARGETS: RefCell<FxHashMap<u64, PressTarget>> =
+        RefCell::new(FxHashMap::default());
+}
 
 /// The surface the agent acts on, by key (its calls must be `Send`).
 pub(crate) struct LinuxNative {
@@ -218,6 +229,253 @@ impl LinuxNative {
         self.sim(false, move |s| {
             crate::input::simulate(s, Simulated::Up(x, y))
         });
+    }
+
+    fn press_keys_fallback(&self, stroke: nsh_core::keymap::Keystroke) -> Result<(), String> {
+        use nsh_core::keymap::Key as K;
+        // The app's shortcuts first, as GTK's shortcut controller (capture
+        // phase) runs before the focus; then Return and Space press the
+        // focused control, as the window's key controller has them do
+        // (`key_focus`).
+        if self
+            .on_main(move |surface| {
+                crate::keymap::press(surface, stroke)
+                    || crate::key_focus::press_key(surface, stroke)
+            })
+            .unwrap_or(false)
+        {
+            return Ok(());
+        }
+        let m = stroke.modifiers;
+        let plain = !(m.ctrl || m.alt || m.cmd);
+        let mut modifiers = gdk::ModifierType::empty();
+        for (on, mask) in [
+            (m.ctrl, gdk::ModifierType::CONTROL_MASK),
+            (m.alt, gdk::ModifierType::ALT_MASK),
+            (m.shift, gdk::ModifierType::SHIFT_MASK),
+            (m.cmd, gdk::ModifierType::SUPER_MASK),
+        ] {
+            if on {
+                modifiers |= mask;
+            }
+        }
+        match stroke.key {
+            K::Tab if !m.ctrl && !m.alt && !m.cmd => {
+                let direction = if m.shift {
+                    gtk::DirectionType::TabBackward
+                } else {
+                    gtk::DirectionType::TabForward
+                };
+                self.with_key_window(move |_, w| {
+                    crate::key_focus::tab_with(|| w.child_focus(direction));
+                });
+            }
+            // The focused field's own keys, through its signals.
+            K::Enter if !m.alt && !m.cmd => {
+                let plain_single_line = !m.shift && !m.ctrl;
+                self.with_key_window(move |_, w| {
+                    if let Some(field) = synth::focused_text(w)
+                        && is_editable_field(&field)
+                    {
+                        if crate::text_input::submit_on_enter(&field, modifiers) {
+                            return;
+                        }
+                        if field.is::<gtk::TextView>() {
+                            delete_field_selection(&field);
+                            synth::enter(w);
+                        } else if plain_single_line {
+                            synth::enter(w);
+                        }
+                    }
+                });
+            }
+            K::Backspace if plain => {
+                self.with_key_window(|_, w| synth::backspace(w));
+            }
+            K::Delete if !m.alt && !m.cmd => {
+                self.with_key_window(move |_, w| {
+                    if let Some(field) = synth::focused_text(w) {
+                        if m.shift && !m.ctrl {
+                            if is_editable_field(&field) {
+                                field.emit_by_name::<()>("cut-clipboard", &[]);
+                            }
+                            return;
+                        }
+                        let kind = if m.ctrl {
+                            gtk::DeleteType::WordEnds
+                        } else {
+                            gtk::DeleteType::Chars
+                        };
+                        field.emit_by_name::<()>("delete-from-cursor", &[&kind, &1_i32]);
+                    }
+                });
+            }
+            K::Char('a') if m.ctrl && !m.alt && !m.cmd => {
+                self.with_key_window(|_, w| synth::select_all(w));
+            }
+            K::Char('c') if m.ctrl && !m.alt && !m.cmd => {
+                self.with_key_window(|_, w| {
+                    if let Some(field) = synth::focused_text(w) {
+                        field.emit_by_name::<()>("copy-clipboard", &[]);
+                    } else if let Some(focus) = gtk::prelude::GtkWindowExt::focus(w) {
+                        let _ = focus.activate_action("clipboard.copy", None);
+                    }
+                });
+            }
+            K::Char('x') if m.ctrl && !m.alt && !m.cmd => {
+                self.with_key_window(|_, w| {
+                    if let Some(field) = synth::focused_text(w) {
+                        field.emit_by_name::<()>("cut-clipboard", &[]);
+                    }
+                });
+            }
+            K::Char('v') if m.ctrl && !m.alt && !m.cmd => {
+                self.with_key_window(|_, w| {
+                    if let Some(field) = synth::focused_text(w) {
+                        field.emit_by_name::<()>("paste-clipboard", &[]);
+                    }
+                });
+            }
+            K::Char('z') if m.ctrl && !m.alt && !m.cmd => {
+                let redo = m.shift;
+                self.with_key_window(move |_, w| synth::undo(w, redo));
+            }
+            K::Char(' ') if plain => {
+                self.with_key_window(move |surface, w| {
+                    if let Some(field) = synth::focused_text(w) {
+                        if is_editable_field(&field) {
+                            type_editable_char(w, &field, " ");
+                        }
+                    } else {
+                        let root = crate::window::key_root(surface);
+                        crate::scroll::key_pressed(surface, &root, gdk::Key::space, modifiers);
+                    }
+                });
+            }
+            K::Char(c) if plain => {
+                let c = if m.shift { shifted(c) } else { c };
+                self.with_key_window(move |_, w| {
+                    if let Some(field) = synth::focused_text(w)
+                        && is_editable_field(&field)
+                    {
+                        type_editable_char(w, &field, &c.to_string());
+                    }
+                });
+            }
+            // The focused window's keys: Escape closes a window of the
+            // app's own that `closeOnEscape` lets close; the main window's
+            // go back.
+            K::Escape => {
+                self.with_key_window(move |surface, w| {
+                    let main = synth::window(surface);
+                    if Some(w) != main.as_ref() {
+                        crate::window::press_key(surface, w, gdk::Key::Escape, modifiers);
+                        return;
+                    }
+                    crate::navigation::key_pressed(surface, gdk::Key::Escape, modifiers);
+                });
+            }
+            K::Left | K::Right | K::Up | K::Down | K::Home | K::End | K::PageUp | K::PageDown => {
+                let (gdk_key, step, count, arrow_dir) = match stroke.key {
+                    K::Left => (
+                        gdk::Key::Left,
+                        if m.ctrl {
+                            gtk::MovementStep::Words
+                        } else {
+                            gtk::MovementStep::VisualPositions
+                        },
+                        -1_i32,
+                        Some(gtk::DirectionType::Left),
+                    ),
+                    K::Right => (
+                        gdk::Key::Right,
+                        if m.ctrl {
+                            gtk::MovementStep::Words
+                        } else {
+                            gtk::MovementStep::VisualPositions
+                        },
+                        1_i32,
+                        Some(gtk::DirectionType::Right),
+                    ),
+                    K::Up => (
+                        gdk::Key::Up,
+                        gtk::MovementStep::DisplayLines,
+                        -1_i32,
+                        Some(gtk::DirectionType::Up),
+                    ),
+                    K::Down => (
+                        gdk::Key::Down,
+                        gtk::MovementStep::DisplayLines,
+                        1_i32,
+                        Some(gtk::DirectionType::Down),
+                    ),
+                    K::Home => (
+                        gdk::Key::Home,
+                        if m.ctrl {
+                            gtk::MovementStep::BufferEnds
+                        } else {
+                            gtk::MovementStep::DisplayLineEnds
+                        },
+                        -1_i32,
+                        None,
+                    ),
+                    K::End => (
+                        gdk::Key::End,
+                        if m.ctrl {
+                            gtk::MovementStep::BufferEnds
+                        } else {
+                            gtk::MovementStep::DisplayLineEnds
+                        },
+                        1_i32,
+                        None,
+                    ),
+                    K::PageUp => (gdk::Key::Page_Up, gtk::MovementStep::Pages, -1_i32, None),
+                    K::PageDown => (gdk::Key::Page_Down, gtk::MovementStep::Pages, 1_i32, None),
+                    _ => unreachable!(),
+                };
+                self.with_key_window(move |surface, w| {
+                    // Guard with `!m.alt && !m.cmd` so `Alt+Left`/`Alt+Right`
+                    // navigation shortcuts are not swallowed in focused fields.
+                    if !m.alt
+                        && !m.cmd
+                        && let Some(field) = synth::focused_text(w)
+                    {
+                        field.emit_by_name::<()>("move-cursor", &[&step, &count, &m.shift]);
+                        return;
+                    }
+                    if m.alt
+                        && !m.ctrl
+                        && !m.cmd
+                        && !m.shift
+                        && matches!(stroke.key, K::Left | K::Right)
+                        && let Some(focus) = gtk::prelude::GtkWindowExt::focus(w)
+                        && crate::native::web_history(&focus, stroke.key == K::Right)
+                    {
+                        return;
+                    }
+                    let main = synth::window(surface);
+                    if Some(w) != main.as_ref() {
+                        if crate::window::press_key(surface, w, gdk_key, modifiers) {
+                            return;
+                        }
+                    } else if crate::navigation::key_pressed(surface, gdk_key, modifiers) {
+                        return;
+                    }
+                    let root = crate::window::key_root(surface);
+                    if crate::scroll::key_pressed(surface, &root, gdk_key, modifiers) {
+                        return;
+                    }
+                    if plain
+                        && !m.shift
+                        && let Some(dir) = arrow_dir
+                    {
+                        w.child_focus(dir);
+                    }
+                });
+            }
+            _ => {}
+        }
+        Ok(())
     }
 }
 
@@ -416,6 +674,76 @@ impl Native for LinuxNative {
         .ok_or_else(|| "the window is gone".to_owned())
     }
 
+    fn press_button(&self, at: Point<Points>, button: nsh_core::MouseButton) -> Result<(), String> {
+        match button {
+            nsh_core::MouseButton::Left => {
+                self.click(at, CLICK);
+                Ok(())
+            }
+            nsh_core::MouseButton::Right => self.right_click(at),
+            nsh_core::MouseButton::Middle
+            | nsh_core::MouseButton::Back
+            | nsh_core::MouseButton::Forward => {
+                let (x, y) = (at.x.0, at.y.0);
+                let target = self.target.load(Ordering::Relaxed);
+                let key = self.key;
+                let token = NEXT_PRESS.fetch_add(1, Ordering::Relaxed);
+                self.on_main(move |s| {
+                    let root = if target != ROOT_ID {
+                        crate::window::root_view(s, target)
+                            .ok_or_else(|| "the window is gone".to_owned())?
+                    } else {
+                        s.root.clone()
+                    };
+                    PRESS_TARGETS.with_borrow_mut(|targets| {
+                        targets.insert(token, (Rc::downgrade(s), root.downgrade()));
+                    });
+                    crate::input::set_event_root(s, (target != ROOT_ID).then_some(root));
+                    crate::window::activate_for_press(s, target);
+                    crate::input::simulate(s, Simulated::Hover(x, y));
+                    crate::input::simulate(s, Simulated::ButtonDown(x, y, button));
+                    Ok::<(), String>(())
+                })
+                .unwrap_or_else(|| Err("the window is gone".to_owned()))?;
+                std::thread::sleep(CLICK);
+                let (tx, rx) = mpsc::channel();
+                glib::MainContext::default().invoke_with_priority(
+                    glib::Priority::DEFAULT,
+                    move || {
+                        let stored =
+                            PRESS_TARGETS.with_borrow_mut(|targets| targets.remove(&token));
+                        if Surface::by_key(key).is_none() {
+                            let _ = tx.send(Err("the window is gone".to_owned()));
+                            return;
+                        }
+                        if let Some((weak_surface, weak_root)) = stored
+                            && let Some(s) = weak_surface.upgrade()
+                        {
+                            if let Some(root) = weak_root.upgrade()
+                                && root.root().is_some()
+                                && (target == ROOT_ID
+                                    || crate::window::root_view(&s, target).as_ref() == Some(&root))
+                            {
+                                crate::input::set_event_root(
+                                    &s,
+                                    (target != ROOT_ID).then_some(root),
+                                );
+                                crate::input::simulate(&s, Simulated::ButtonUp(x, y, button));
+                            } else {
+                                // Release held button state even when target window closed mid-press
+                                // so subsequent main-window pointer moves see no stuck button.
+                                crate::input::release_buttons(&s);
+                            }
+                        }
+                        let _ = tx.send(Ok(()));
+                    },
+                );
+                rx.recv_timeout(MAIN)
+                    .unwrap_or_else(|_| Err("the window is gone".to_owned()))
+            }
+        }
+    }
+
     fn choose_menu_item(&self, path: &[String]) -> Result<(), String> {
         let path = path.to_vec();
         self.on_main(move |s| crate::chrome::choose_open_menu(s, &path))
@@ -468,7 +796,7 @@ impl Native for LinuxNative {
     }
 
     fn press_keys(&self, keys: &str) -> Result<(), String> {
-        use nsh_core::keymap::{Key as K, Keystroke};
+        use nsh_core::keymap::Keystroke;
         let stroke =
             Keystroke::parse(keys, nsh_core::platform::Os::Linux).map_err(|e| e.to_string())?;
         // As a keyboard's keys do (`key_focus`), whichever way the
@@ -496,73 +824,7 @@ impl Native for LinuxNative {
         if self.real_keys(move |x| x.stroke(&held, keysym)) == Some(true) {
             return Ok(());
         }
-        // The app's shortcuts first, as GTK's shortcut controller (capture
-        // phase) runs before the focus; then Return and Space press the
-        // focused control, as the window's key controller has them do
-        // (`key_focus`).
-        if self
-            .on_main(move |surface| {
-                crate::keymap::press(surface, stroke)
-                    || crate::key_focus::press_key(surface, stroke)
-            })
-            .unwrap_or(false)
-        {
-            return Ok(());
-        }
-        let m = stroke.modifiers;
-        let plain = !(m.ctrl || m.alt || m.cmd);
-        let mut modifiers = gdk::ModifierType::empty();
-        for (on, mask) in [
-            (m.ctrl, gdk::ModifierType::CONTROL_MASK),
-            (m.alt, gdk::ModifierType::ALT_MASK),
-            (m.shift, gdk::ModifierType::SHIFT_MASK),
-            (m.cmd, gdk::ModifierType::SUPER_MASK),
-        ] {
-            if on {
-                modifiers |= mask;
-            }
-        }
-        match stroke.key {
-            // The focused field's own keys, through its signals.
-            K::Enter if plain => {
-                self.with_key_window(|_, w| synth::enter(w));
-            }
-            K::Backspace if plain => {
-                self.with_key_window(|_, w| synth::backspace(w));
-            }
-            K::Char('a') if m.ctrl && !m.alt && !m.cmd => {
-                self.with_key_window(|_, w| synth::select_all(w));
-            }
-            K::Char('z') if m.ctrl && !m.alt && !m.cmd => {
-                let redo = m.shift;
-                self.with_key_window(move |_, w| synth::undo(w, redo));
-            }
-            K::Char(c) if plain => {
-                let c = if m.shift { shifted(c) } else { c };
-                self.with_key_window(move |_, w| synth::type_text(w, &c.to_string()));
-            }
-            // The focused window's keys: Escape closes a window of the
-            // app's own that `closeOnEscape` lets close; the main window's
-            // go back.
-            K::Escape | K::Left => {
-                let key = if stroke.key == K::Escape {
-                    gdk::Key::Escape
-                } else {
-                    gdk::Key::Left
-                };
-                self.on_main(move |surface| {
-                    let window = crate::window::key_window(surface);
-                    let main = synth::window(surface);
-                    if let Some(window) = window.as_ref().filter(|&w| Some(w) != main.as_ref()) {
-                        crate::window::press_key(surface, window, key, modifiers);
-                        return;
-                    }
-                    crate::navigation::key_pressed(surface, key, modifiers);
-                });
-            }
-            _ => {}
-        }
-        Ok(())
+        self.press_keys_fallback(stroke)
     }
 
     fn focused(&self) -> Option<NodeId> {
@@ -598,6 +860,19 @@ impl Native for LinuxNative {
                 synth::type_text(w, &content.text);
             }
             Ok(())
+        })
+        .unwrap_or_else(|| Err("the window is gone".into()))
+    }
+
+    fn compose(&self, text: &str) -> Result<(), String> {
+        let text = text.to_owned();
+        self.with_key_window(move |_, w| {
+            let field = synth::focused_text(w).ok_or("no focused input to compose in")?;
+            let view = field
+                .ancestor(crate::view::NshView::static_type())
+                .and_then(|v| v.downcast::<crate::view::NshView>().ok())
+                .ok_or("the focused field is no input's")?;
+            crate::text_input::compose(&view, &text)
         })
         .unwrap_or_else(|| Err("the window is gone".into()))
     }
@@ -736,6 +1011,39 @@ fn scroll_in_motion(surface: &Surface, id: NodeId) -> bool {
     view.is_some_and(|v| v.state().scroll.as_ref().is_some_and(|s| s.in_motion()))
 }
 
+/// Whether a focused GTK text widget (`gtk::Text` or `gtk::TextView`) allows edits.
+fn is_editable_field(widget: &gtk::Widget) -> bool {
+    if let Some(t) = widget.downcast_ref::<gtk::Text>() {
+        t.is_editable()
+    } else if let Some(v) = widget.downcast_ref::<gtk::TextView>() {
+        v.is_editable()
+    } else {
+        false
+    }
+}
+
+/// Deletes any active selection inside an editable GTK text field before
+/// inserting replacement text via `synth::type_text`.
+fn delete_field_selection(field: &gtk::Widget) {
+    if let Some(t) = field.downcast_ref::<gtk::Text>() {
+        t.delete_selection();
+    } else if let Some(v) = field.downcast_ref::<gtk::TextView>() {
+        v.buffer().delete_selection(true, v.is_editable());
+    }
+}
+
+/// Inserts `text` into an editable focused GTK field through its IM context's
+/// `"commit"` signal so GTK replaces any active selection atomically in one
+/// undoable edit step.
+fn type_editable_char(window: &gtk::Window, field: &gtk::Widget, text: &str) {
+    if let Some(im) = crate::text_input::im_context(field) {
+        let text = crate::text::sanitize_nul(text);
+        im.emit_by_name::<()>("commit", &[&text.as_ref()]);
+    } else {
+        delete_field_selection(field);
+        synth::type_text(window, text);
+    }
+}
 /// The character Shift and `c` type on a US layout, as a keyboard's keys
 /// name them: a letter's capital, a digit's or a symbol's upper sign.
 fn shifted(c: char) -> char {
@@ -891,5 +1199,874 @@ mod tests {
         let scale = width / 200;
         let at = (50 * scale * width + 50 * scale) * 4;
         assert_eq!(&pixels[at..at + 4], [0, 0, 255, 255], "{width}×{height}");
+    }
+
+    type Recorded = Arc<std::sync::Mutex<Vec<(nsh_core::EventKind, nsh_core::EventPayload)>>>;
+
+    struct AgentRecorder(Recorded);
+
+    struct AgentTestWindow(gtk::Window);
+
+    impl Drop for AgentTestWindow {
+        fn drop(&mut self) {
+            self.0.destroy();
+        }
+    }
+
+    fn run_on_worker<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static) -> R {
+        let handle = std::thread::spawn(f);
+        assert!(crate::gtk_test::wait_until(|| handle.is_finished()));
+        handle.join().unwrap()
+    }
+
+    #[nsh_core::element::component]
+    fn ComposeApp() -> impl nsh_core::element::IntoElement {
+        use nsh_core::prelude::*;
+
+        let events = engine_context::<AgentRecorder>().unwrap().0.clone();
+        let on_comp = events.clone();
+        let on_multi = events.clone();
+        let on_change = events.clone();
+
+        let editable = nsh_core::element::input()
+            .test_id("editable-input")
+            .w(px(160.0))
+            .h(px(32.0))
+            .on(EventKind::CompositionChange, move |p: &EventPayload| {
+                on_comp
+                    .lock()
+                    .unwrap()
+                    .push((EventKind::CompositionChange, p.clone()));
+            })
+            .on(EventKind::ChangeText, move |p: &EventPayload| {
+                on_change
+                    .lock()
+                    .unwrap()
+                    .push((EventKind::ChangeText, p.clone()));
+            });
+        let multi = nsh_core::element::input()
+            .test_id("multiline-input")
+            .multiline(true)
+            .w(px(160.0))
+            .h(px(60.0))
+            .on(EventKind::CompositionChange, move |p: &EventPayload| {
+                on_multi
+                    .lock()
+                    .unwrap()
+                    .push((EventKind::CompositionChange, p.clone()));
+            });
+        let readonly = nsh_core::element::input()
+            .test_id("readonly-input")
+            .readonly(true)
+            .focusable(true)
+            .w(px(160.0))
+            .h(px(32.0));
+        view().child(editable).child(multi).child(readonly)
+    }
+
+    #[test]
+    fn compose_starts_updates_ends_and_rejects_readonly_or_unfocused() {
+        let _ = crate::gtk_test::run(|| {
+            use nsh_core::{EventKind, EventPayload, PayloadValue};
+
+            let surface = crate::gtk_test::surface();
+            surface.environment.set(nsh_engine::Environment {
+                os: nsh_engine::Os::Linux,
+                idiom: nsh_engine::Idiom::Desktop,
+                ..surface.environment.get()
+            });
+            let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let mut config = nsh_engine::EngineConfig::new(nsh_engine::Root::of::<ComposeApp>());
+            config.context = config.context.with(AgentRecorder(recorded.clone()));
+            surface.start(config);
+            let _window = AgentTestWindow(crate::gtk_test::show(&surface));
+
+            let find = |id: &str| {
+                surface
+                    .mounter
+                    .borrow()
+                    .views
+                    .values()
+                    .find(|v| v.state().props.test_id.as_deref() == Some(id))
+                    .cloned()
+            };
+            assert!(crate::gtk_test::wait_until(|| {
+                find("editable-input").is_some_and(|v| v.is_mapped())
+                    && find("multiline-input").is_some_and(|v| v.is_mapped())
+                    && find("readonly-input").is_some_and(|v| v.is_mapped())
+            }));
+
+            let editable = find("editable-input").unwrap();
+            let multi = find("multiline-input").unwrap();
+            let readonly = find("readonly-input").unwrap();
+            let native_key = surface.key();
+
+            // Unfocused: returns descriptive error.
+            let err =
+                run_on_worker(move || LinuxNative::new(native_key).compose("ni")).unwrap_err();
+            assert!(err.contains("no focused input"), "{err}");
+
+            // Focus single-line editable input and compose start -> update -> end.
+            crate::text_input::focus(&editable);
+            let editor = crate::text_input::editor(&editable).unwrap();
+            assert!(crate::gtk_test::wait_until(|| editor.has_focus()));
+
+            run_on_worker(move || LinuxNative::new(native_key).compose("ni")).unwrap();
+            assert!(crate::text_input::is_composing_for_test(&editable));
+            assert!(editor.has_css_class("nsh-composing"));
+            assert_eq!(crate::text_input::native_preedit_for_test(&editable), "ni");
+
+            run_on_worker(move || LinuxNative::new(native_key).compose("nihao")).unwrap();
+            crate::gtk_test::flush(&surface);
+            assert_eq!(
+                crate::text_input::native_preedit_for_test(&editable),
+                "nihao"
+            );
+
+            run_on_worker(move || LinuxNative::new(native_key).compose("a\0b")).unwrap();
+            crate::gtk_test::flush(&surface);
+
+            run_on_worker(move || LinuxNative::new(native_key).compose("")).unwrap();
+            assert!(crate::gtk_test::wait_until(|| {
+                !crate::text_input::is_composing_for_test(&editable)
+            }));
+            assert!(!editor.has_css_class("nsh-composing"));
+            assert_eq!(crate::text_input::native_preedit_for_test(&editable), "");
+            crate::gtk_test::flush(&surface);
+            // Ending composition when none is active is a no-op.
+            run_on_worker(move || LinuxNative::new(native_key).compose("")).unwrap();
+            crate::gtk_test::flush(&surface);
+            assert_eq!(
+                crate::text_input::current_text(&editable).as_deref(),
+                Some("")
+            );
+            assert_eq!(
+                *recorded.lock().unwrap(),
+                vec![
+                    (
+                        EventKind::CompositionChange,
+                        EventPayload::Map(vec![
+                            ("composing", PayloadValue::Bool(true)),
+                            ("text", PayloadValue::Str("ni".into())),
+                        ])
+                    ),
+                    (
+                        EventKind::CompositionChange,
+                        EventPayload::Map(vec![
+                            ("composing", PayloadValue::Bool(true)),
+                            ("text", PayloadValue::Str("nihao".into())),
+                        ])
+                    ),
+                    (
+                        EventKind::CompositionChange,
+                        EventPayload::Map(vec![
+                            ("composing", PayloadValue::Bool(true)),
+                            ("text", PayloadValue::Str("a\u{fffd}b".into())),
+                        ])
+                    ),
+                    (
+                        EventKind::CompositionChange,
+                        EventPayload::Map(vec![
+                            ("composing", PayloadValue::Bool(false)),
+                            ("text", PayloadValue::Str(String::new())),
+                        ])
+                    ),
+                ]
+            );
+            recorded.lock().unwrap().clear();
+
+            // Focus multiline input and compose; GTK's TextView layout wraps preedit across lines.
+            crate::text_input::focus(&multi);
+            let multi_editor = crate::text_input::editor(&multi).unwrap();
+            let text_view = multi_editor
+                .downcast_ref::<gtk::TextView>()
+                .unwrap()
+                .clone();
+            assert!(crate::gtk_test::wait_until(|| multi_editor.has_focus()));
+            let line_h = || text_view.line_yrange(&text_view.buffer().start_iter()).1;
+            assert!(crate::gtk_test::wait_until(|| line_h() > 0));
+            let base_h = line_h();
+            let long_preedit = "kanji ".repeat(10).trim().to_owned();
+            let expected_preedit = long_preedit.clone();
+            run_on_worker(move || LinuxNative::new(native_key).compose(&long_preedit)).unwrap();
+            assert!(crate::text_input::is_composing_for_test(&multi));
+            assert_eq!(
+                crate::text_input::native_preedit_for_test(&multi),
+                expected_preedit
+            );
+            assert!(
+                crate::gtk_test::wait_until(|| line_h() > base_h),
+                "preedit text should wrap and grow TextView line height (base={base_h}, now={})",
+                line_h()
+            );
+            run_on_worker(move || LinuxNative::new(native_key).compose("")).unwrap();
+            assert!(crate::gtk_test::wait_until(|| {
+                !crate::text_input::is_composing_for_test(&multi) && line_h() == base_h
+            }));
+            assert_eq!(crate::text_input::native_preedit_for_test(&multi), "");
+
+            // Read-only focused input returns error.
+            crate::text_input::focus(&readonly);
+            let readonly_editor = crate::text_input::editor(&readonly).unwrap();
+            assert!(crate::gtk_test::wait_until(|| readonly_editor.has_focus()));
+            let err =
+                run_on_worker(move || LinuxNative::new(native_key).compose("abc")).unwrap_err();
+            assert!(err.contains("read-only"), "{err}");
+        });
+    }
+
+    #[nsh_core::element::component]
+    fn AuxNoNavApp() -> impl nsh_core::element::IntoElement {
+        use nsh_core::prelude::*;
+
+        let events = engine_context::<AgentRecorder>().unwrap().0.clone();
+        let on_up = events.clone();
+        let on_aux = events.clone();
+
+        view()
+            .test_id("aux-only-target")
+            .w(px(80.0))
+            .h(px(40.0))
+            .on(EventKind::MouseUp, move |p: &EventPayload| {
+                on_up.lock().unwrap().push((EventKind::MouseUp, p.clone()));
+            })
+            .on(EventKind::AuxClick, move |p: &EventPayload| {
+                on_aux
+                    .lock()
+                    .unwrap()
+                    .push((EventKind::AuxClick, p.clone()));
+            })
+    }
+
+    #[nsh_core::element::component]
+    fn AuxAndBackApp() -> impl nsh_core::element::IntoElement {
+        use nsh_core::prelude::*;
+
+        let events = engine_context::<AgentRecorder>().unwrap().0.clone();
+        let on_up = events.clone();
+        let on_aux = events.clone();
+        let on_move = events.clone();
+        let on_close = events.clone();
+
+        let target = view()
+            .test_id("aux-target")
+            .w(px(80.0))
+            .h(px(40.0))
+            .on(EventKind::MouseUp, move |p: &EventPayload| {
+                on_up.lock().unwrap().push((EventKind::MouseUp, p.clone()));
+            })
+            .on(EventKind::AuxClick, move |p: &EventPayload| {
+                on_aux
+                    .lock()
+                    .unwrap()
+                    .push((EventKind::AuxClick, p.clone()));
+            });
+        let blank = view().test_id("blank-target").w(px(80.0)).h(px(40.0)).on(
+            EventKind::MouseMove,
+            move |p: &EventPayload| {
+                on_move
+                    .lock()
+                    .unwrap()
+                    .push((EventKind::MouseMove, p.clone()));
+            },
+        );
+        nsh_core::element::modal()
+            .animation(nsh_core::ModalAnimation::None)
+            .auto_focus(false)
+            .close_on_escape(false)
+            .on(EventKind::RequestClose, move |p: &EventPayload| {
+                on_close
+                    .lock()
+                    .unwrap()
+                    .push((EventKind::RequestClose, p.clone()));
+            })
+            .child(view().child(target).child(blank))
+    }
+
+    #[test]
+    fn press_button_dispatches_aux_and_back_navigation() {
+        let _ = crate::gtk_test::run(|| {
+            use nsh_core::{AuxClickButton, EventKind, EventPayload, MouseButton};
+
+            // Without a navigation handler, Middle/Forward/Back dispatch MouseUp + AuxClick.
+            let plain_surface = crate::gtk_test::surface();
+            plain_surface.environment.set(nsh_engine::Environment {
+                os: nsh_engine::Os::Linux,
+                idiom: nsh_engine::Idiom::Desktop,
+                ..plain_surface.environment.get()
+            });
+            let plain_recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let mut plain_config =
+                nsh_engine::EngineConfig::new(nsh_engine::Root::of::<AuxNoNavApp>());
+            plain_config.context = plain_config
+                .context
+                .with(AgentRecorder(plain_recorded.clone()));
+            plain_surface.start(plain_config);
+            let _plain_window = AgentTestWindow(crate::gtk_test::show(&plain_surface));
+            let find_in = |s: &Rc<Surface>, id: &str| {
+                s.mounter
+                    .borrow()
+                    .views
+                    .values()
+                    .find(|v| v.state().props.test_id.as_deref() == Some(id))
+                    .cloned()
+            };
+            assert!(crate::gtk_test::wait_until(|| {
+                find_in(&plain_surface, "aux-only-target")
+                    .is_some_and(|v| v.is_mapped() && v.width() > 0)
+            }));
+            let aux_only = find_in(&plain_surface, "aux-only-target").unwrap();
+            let aux_only_b = aux_only.compute_bounds(&plain_surface.root).unwrap();
+            let aux_only_pt = point(
+                Points(aux_only_b.x() + aux_only_b.width() / 2.0),
+                Points(aux_only_b.y() + aux_only_b.height() / 2.0),
+            );
+            let plain_key = plain_surface.key();
+            for (button, expected_aux) in [
+                (MouseButton::Middle, AuxClickButton::Middle),
+                (MouseButton::Forward, AuxClickButton::Forward),
+                (MouseButton::Back, AuxClickButton::Back),
+            ] {
+                plain_recorded.lock().unwrap().clear();
+                run_on_worker(move || {
+                    LinuxNative::new(plain_key).press_button(aux_only_pt, button)
+                })
+                .unwrap();
+                crate::gtk_test::flush(&plain_surface);
+                let evs = plain_recorded.lock().unwrap().clone();
+                assert!(
+                    evs.iter().any(|(k, p)| {
+                        *k == EventKind::MouseUp
+                            && matches!(p, EventPayload::Mouse(m) if m.button == Some(button))
+                    }),
+                    "missing MouseUp for {button:?}: {evs:?}"
+                );
+                assert!(
+                    evs.iter().any(|(k, p)| {
+                        *k == EventKind::AuxClick
+                            && matches!(p, EventPayload::AuxClick(a) if a.button == expected_aux)
+                    }),
+                    "missing AuxClick for {button:?}: {evs:?}"
+                );
+            }
+            drop(_plain_window);
+
+            // With an active modal navigation handler:
+            // - Middle / Forward still dispatch MouseUp + AuxClick.
+            // - Back triggers navigation (RequestClose) on press FIRST and cancels AuxClick.
+            let surface = crate::gtk_test::surface();
+            surface.environment.set(nsh_engine::Environment {
+                os: nsh_engine::Os::Linux,
+                idiom: nsh_engine::Idiom::Desktop,
+                ..surface.environment.get()
+            });
+            let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let mut config = nsh_engine::EngineConfig::new(nsh_engine::Root::of::<AuxAndBackApp>());
+            config.context = config.context.with(AgentRecorder(recorded.clone()));
+            surface.start(config);
+            let _window = AgentTestWindow(crate::gtk_test::show(&surface));
+
+            let find = |id: &str| find_in(&surface, id);
+            assert!(crate::gtk_test::wait_until(|| {
+                find("aux-target").is_some_and(|v| v.is_mapped() && v.width() > 0)
+                    && find("blank-target").is_some_and(|v| v.is_mapped() && v.width() > 0)
+            }));
+
+            let aux_view = find("aux-target").unwrap();
+            let blank_view = find("blank-target").unwrap();
+            let center = |v: &crate::view::NshView| {
+                let b = v.compute_bounds(&surface.root).unwrap();
+                point(
+                    Points(b.x() + b.width() / 2.0),
+                    Points(b.y() + b.height() / 2.0),
+                )
+            };
+            let aux_pt = center(&aux_view);
+            let blank_pt = center(&blank_view);
+            let native_key = surface.key();
+
+            for (button, expected_aux) in [
+                (MouseButton::Middle, AuxClickButton::Middle),
+                (MouseButton::Forward, AuxClickButton::Forward),
+            ] {
+                recorded.lock().unwrap().clear();
+                run_on_worker(move || LinuxNative::new(native_key).press_button(aux_pt, button))
+                    .unwrap();
+                crate::gtk_test::flush(&surface);
+                let evs = recorded.lock().unwrap().clone();
+                assert!(
+                    evs.iter().any(|(k, p)| {
+                        *k == EventKind::MouseUp
+                            && matches!(p, EventPayload::Mouse(m) if m.button == Some(button))
+                    }),
+                    "missing MouseUp for {button:?}: {evs:?}"
+                );
+                assert!(
+                    evs.iter().any(|(k, p)| {
+                        *k == EventKind::AuxClick
+                            && matches!(p, EventPayload::AuxClick(a) if a.button == expected_aux)
+                    }),
+                    "missing AuxClick for {button:?}: {evs:?}"
+                );
+                assert!(
+                    !evs.iter().any(|(k, _)| *k == EventKind::RequestClose),
+                    "Middle/Forward should not trigger Back navigation: {evs:?}"
+                );
+            }
+
+            // Back over aux-target prioritizes navigation over onAuxClick.
+            recorded.lock().unwrap().clear();
+            run_on_worker(move || {
+                LinuxNative::new(native_key).press_button(aux_pt, MouseButton::Back)
+            })
+            .unwrap();
+            crate::gtk_test::flush(&surface);
+            let evs = recorded.lock().unwrap().clone();
+            assert!(
+                evs.iter().any(|(k, _)| *k == EventKind::RequestClose),
+                "Back over aux-target should trigger go_back_in: {evs:?}"
+            );
+            assert!(
+                !evs.iter().any(|(k, _)| *k == EventKind::AuxClick),
+                "handled Back navigation must suppress AuxClick: {evs:?}"
+            );
+
+            // Unhandled Back button over blank area triggers navigation::go_back_in on target root.
+            recorded.lock().unwrap().clear();
+            run_on_worker(move || {
+                LinuxNative::new(native_key).press_button(blank_pt, MouseButton::Back)
+            })
+            .unwrap();
+            crate::gtk_test::flush(&surface);
+            let evs = recorded.lock().unwrap().clone();
+            assert!(
+                evs.iter().any(|(k, _)| *k == EventKind::RequestClose),
+                "unhandled Back button should trigger go_back_in: {evs:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn press_button_does_not_leak_release_when_target_window_closes() {
+        let _ = crate::gtk_test::run(|| {
+            use nsh_core::MouseButton;
+
+            let surface = crate::gtk_test::surface();
+            surface.environment.set(nsh_engine::Environment {
+                os: nsh_engine::Os::Linux,
+                idiom: nsh_engine::Idiom::Desktop,
+                ..surface.environment.get()
+            });
+            let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let mut config = nsh_engine::EngineConfig::new(nsh_engine::Root::of::<AuxAndBackApp>());
+            config.context = config.context.with(AgentRecorder(recorded.clone()));
+            surface.start(config);
+            let _main_window = AgentTestWindow(crate::gtk_test::show(&surface));
+
+            let sec_id: NodeId = 8801;
+            crate::gtk_test::apply(
+                &surface,
+                &[
+                    MountItem::Create {
+                        id: sec_id,
+                        kind: ViewKind::Modal,
+                    },
+                    MountItem::Command {
+                        id: sec_id,
+                        command: nsh_core::Command::Desktop(Box::new(
+                            nsh_core::desktop::DesktopCommand::OpenWindow(Box::default()),
+                        )),
+                    },
+                ],
+            );
+            crate::window::batch_applied(&surface);
+            crate::window::batch_applied(&surface);
+            let sec_root = crate::gtk_test::view(&surface, sec_id);
+            let _sec_window =
+                AgentTestWindow(sec_root.root().unwrap().downcast::<gtk::Window>().unwrap());
+            assert!(crate::gtk_test::wait_until(|| sec_root.is_mapped()));
+
+            let native_key = surface.key();
+            recorded.lock().unwrap().clear();
+
+            // Close secondary window mid-press (during CLICK hold) and confirm
+            // ButtonUp does not fall back to the main window.
+            let s_close = surface.clone();
+            glib::timeout_add_local_once(Duration::from_millis(15), move || {
+                crate::gtk_test::apply(&s_close, &[MountItem::Delete { id: sec_id }]);
+            });
+            run_on_worker(move || {
+                let native = LinuxNative::new(native_key);
+                native.target_window(sec_id)?;
+                native.press_button(point(Points(10.0), Points(10.0)), MouseButton::Middle)
+            })
+            .unwrap();
+            crate::gtk_test::flush(&surface);
+            assert!(
+                recorded.lock().unwrap().is_empty(),
+                "ButtonUp must not leak to main window after secondary window closes: {:?}",
+                *recorded.lock().unwrap()
+            );
+
+            // Moving over the main window afterwards must report no stuck held button.
+            let blank = surface
+                .mounter
+                .borrow()
+                .views
+                .values()
+                .find(|v| v.state().props.test_id.as_deref() == Some("blank-target"))
+                .unwrap()
+                .clone();
+            let bb = blank.compute_bounds(&surface.root).unwrap();
+            let blank_pt = point(
+                Points(bb.x() + bb.width() / 2.0),
+                Points(bb.y() + bb.height() / 2.0),
+            );
+            recorded.lock().unwrap().clear();
+            run_on_worker(move || LinuxNative::new(native_key).hover(blank_pt)).unwrap();
+            crate::gtk_test::flush(&surface);
+            let moves = recorded.lock().unwrap().clone();
+            assert!(
+                moves.iter().any(|(k, p)| {
+                    *k == nsh_core::EventKind::MouseMove
+                        && matches!(p, nsh_core::EventPayload::Mouse(m) if m.pressed_button.is_none())
+                }),
+                "subsequent move must have no stuck held button: {moves:?}"
+            );
+        });
+    }
+
+    #[nsh_core::element::component]
+    fn KeysFallbackApp() -> impl nsh_core::element::IntoElement {
+        use nsh_core::prelude::*;
+
+        let events = engine_context::<AgentRecorder>().unwrap().0.clone();
+        let on_close = events.clone();
+        let on_ro_submit = events.clone();
+        let on_area_submit = events.clone();
+
+        let btn1 = view()
+            .test_id("btn1")
+            .focusable(true)
+            .w(px(160.0))
+            .h(px(30.0));
+        let field = nsh_core::element::input()
+            .test_id("field")
+            .default_value("hello world")
+            .w(px(160.0))
+            .h(px(30.0));
+        let readonly = nsh_core::element::input()
+            .test_id("readonly")
+            .default_value("keep")
+            .readonly(true)
+            .focusable(true)
+            .w(px(160.0))
+            .h(px(30.0))
+            .on(EventKind::SubmitEditing, move |p: &EventPayload| {
+                on_ro_submit
+                    .lock()
+                    .unwrap()
+                    .push((EventKind::SubmitEditing, p.clone()));
+            });
+        let submit_area = nsh_core::element::input()
+            .test_id("submit-area")
+            .multiline(true)
+            .submit_behavior(nsh_core::SubmitBehavior::Submit)
+            .default_value("multi")
+            .w(px(160.0))
+            .h(px(40.0))
+            .on(EventKind::SubmitEditing, move |p: &EventPayload| {
+                on_area_submit
+                    .lock()
+                    .unwrap()
+                    .push((EventKind::SubmitEditing, p.clone()));
+            });
+        let newline_area = nsh_core::element::input()
+            .test_id("newline-area")
+            .multiline(true)
+            .submit_behavior(nsh_core::SubmitBehavior::Newline)
+            .default_value("nl")
+            .w(px(160.0))
+            .h(px(40.0));
+        let scroller = scroll()
+            .test_id("scroller")
+            .w(px(160.0))
+            .h(px(60.0))
+            .child(view().w(px(160.0)).h(px(400.0)).flex_shrink_0());
+
+        nsh_core::element::modal()
+            .animation(nsh_core::ModalAnimation::None)
+            .auto_focus(false)
+            .close_on_escape(false)
+            .on(EventKind::RequestClose, move |p: &EventPayload| {
+                on_close
+                    .lock()
+                    .unwrap()
+                    .push((EventKind::RequestClose, p.clone()));
+            })
+            .child(
+                view()
+                    .child(btn1)
+                    .child(field)
+                    .child(readonly)
+                    .child(submit_area)
+                    .child(newline_area)
+                    .child(scroller),
+            )
+    }
+
+    #[test]
+    fn press_keys_fallback_handles_tab_edit_navigation_and_scroll() {
+        let _ = crate::gtk_test::run(|| {
+            use nsh_core::{EventKind, keymap::Keystroke, platform::Os};
+
+            let surface = crate::gtk_test::surface();
+            surface.environment.set(nsh_engine::Environment {
+                os: nsh_engine::Os::Linux,
+                idiom: nsh_engine::Idiom::Desktop,
+                ..surface.environment.get()
+            });
+            let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let mut config =
+                nsh_engine::EngineConfig::new(nsh_engine::Root::of::<KeysFallbackApp>());
+            config.context = config.context.with(AgentRecorder(recorded.clone()));
+            surface.start(config);
+            let window = AgentTestWindow(crate::gtk_test::show(&surface));
+
+            let find = |id: &str| {
+                surface
+                    .mounter
+                    .borrow()
+                    .views
+                    .values()
+                    .find(|v| v.state().props.test_id.as_deref() == Some(id))
+                    .cloned()
+            };
+            assert!(crate::gtk_test::wait_until(|| {
+                find("btn1").is_some_and(|v| v.is_mapped() && v.width() > 0)
+                    && find("field").is_some_and(|v| v.is_mapped() && v.width() > 0)
+                    && find("readonly").is_some_and(|v| v.is_mapped() && v.width() > 0)
+                    && find("submit-area").is_some_and(|v| v.is_mapped() && v.width() > 0)
+                    && find("newline-area").is_some_and(|v| v.is_mapped() && v.width() > 0)
+                    && find("scroller").is_some_and(|v| v.is_mapped() && v.width() > 0)
+            }));
+
+            let btn1 = find("btn1").unwrap();
+            let field = find("field").unwrap();
+            let readonly = find("readonly").unwrap();
+            let submit_area = find("submit-area").unwrap();
+            let newline_area = find("newline-area").unwrap();
+            let scroller = find("scroller").unwrap();
+            let editor = crate::text_input::editor(&field).unwrap();
+            let native_key = surface.key();
+            let send = |keys: &str| {
+                let stroke = Keystroke::parse(keys, Os::Linux).unwrap();
+                run_on_worker(move || LinuxNative::new(native_key).press_keys_fallback(stroke))
+                    .unwrap();
+            };
+
+            // Tab moves into btn1, then into field; Shift+Tab returns to btn1.
+            send("Tab");
+            assert!(crate::gtk_test::wait_until(|| btn1.is_focus()));
+            send("Tab");
+            assert!(crate::gtk_test::wait_until(|| editor.has_focus()));
+            send("Shift+Tab");
+            assert!(crate::gtk_test::wait_until(|| btn1.is_focus()));
+            send("Tab");
+            assert!(crate::gtk_test::wait_until(|| editor.has_focus()));
+
+            // Home + Shift+Right + Delete + Space + Ctrl+A + Ctrl+C/X/V inside focused field.
+            send("Home");
+            send("Shift+Right");
+            send("Delete");
+            crate::gtk_test::flush(&surface);
+            assert_eq!(
+                crate::text_input::current_text(&field).as_deref(),
+                Some("ello world")
+            );
+            send("Space");
+            crate::gtk_test::flush(&surface);
+            assert_eq!(
+                crate::text_input::current_text(&field).as_deref(),
+                Some(" ello world")
+            );
+            send("Home");
+            send("Delete");
+            crate::gtk_test::flush(&surface);
+            assert_eq!(
+                crate::text_input::current_text(&field).as_deref(),
+                Some("ello world")
+            );
+
+            // Ctrl+A / Ctrl+C / End / Ctrl+V / Ctrl+X inside focused field.
+            send("Ctrl+A");
+            send("Ctrl+C");
+            send("End");
+            send("Ctrl+V");
+            assert!(crate::gtk_test::wait_until(|| {
+                crate::text_input::current_text(&field).as_deref() == Some("ello worldello world")
+            }));
+            send("Ctrl+A");
+            send("Ctrl+X");
+            crate::gtk_test::flush(&surface);
+            assert_eq!(crate::text_input::current_text(&field).as_deref(), Some(""));
+
+            // Space / printable char replace active selection, and Shift+Delete cuts to clipboard.
+            send("a");
+            send("b");
+            send("c");
+            send("Ctrl+A");
+            send("Space");
+            crate::gtk_test::flush(&surface);
+            assert_eq!(
+                crate::text_input::current_text(&field).as_deref(),
+                Some(" ")
+            );
+            send("Ctrl+A");
+            send("z");
+            crate::gtk_test::flush(&surface);
+            assert_eq!(
+                crate::text_input::current_text(&field).as_deref(),
+                Some("z")
+            );
+            // IM commit selection replacement stays undoable in single-line GtkText.
+            send("Ctrl+Z");
+            crate::gtk_test::flush(&surface);
+            assert_eq!(
+                crate::text_input::current_text(&field).as_deref(),
+                Some(" ")
+            );
+            send("Ctrl+Shift+Z");
+            crate::gtk_test::flush(&surface);
+            assert_eq!(
+                crate::text_input::current_text(&field).as_deref(),
+                Some("z")
+            );
+            send("Ctrl+A");
+            send("Shift+Delete");
+            crate::gtk_test::flush(&surface);
+            assert_eq!(crate::text_input::current_text(&field).as_deref(), Some(""));
+            send("Ctrl+V");
+            assert!(crate::gtk_test::wait_until(|| {
+                crate::text_input::current_text(&field).as_deref() == Some("z")
+            }));
+
+            // Multiline submitBehavior="submit" submits on Enter and Ctrl+Enter without inserting "\n".
+            crate::text_input::focus(&submit_area);
+            let area_editor = crate::text_input::editor(&submit_area).unwrap();
+            assert!(crate::gtk_test::wait_until(|| area_editor.has_focus()));
+            recorded.lock().unwrap().clear();
+            send("Enter");
+            crate::gtk_test::flush(&surface);
+            assert!(
+                recorded.lock().unwrap().iter().any(|(k, p)| {
+                    *k == EventKind::SubmitEditing
+                        && matches!(p, nsh_core::EventPayload::Text { text, .. } if text == "multi")
+                }),
+                "multiline submitBehavior=submit should submit on Enter"
+            );
+            assert_eq!(
+                crate::text_input::current_text(&submit_area).as_deref(),
+                Some("multi")
+            );
+            recorded.lock().unwrap().clear();
+            send("Ctrl+Enter");
+            crate::gtk_test::flush(&surface);
+            assert!(
+                recorded.lock().unwrap().iter().any(|(k, p)| {
+                    *k == EventKind::SubmitEditing
+                        && matches!(p, nsh_core::EventPayload::Text { text, .. } if text == "multi")
+                }),
+                "multiline submitBehavior=submit should submit on Ctrl+Enter"
+            );
+            assert_eq!(
+                crate::text_input::current_text(&submit_area).as_deref(),
+                Some("multi")
+            );
+
+            // Multiline submitBehavior="newline" inserts "\n" on Ctrl+Enter.
+            crate::text_input::focus(&newline_area);
+            let nl_editor = crate::text_input::editor(&newline_area).unwrap();
+            assert!(crate::gtk_test::wait_until(|| nl_editor.has_focus()));
+            send("End");
+            send("Ctrl+Enter");
+            crate::gtk_test::flush(&surface);
+            assert_eq!(
+                crate::text_input::current_text(&newline_area).as_deref(),
+                Some("nl\n")
+            );
+
+            crate::text_input::focus(&field);
+            assert!(crate::gtk_test::wait_until(|| editor.has_focus()));
+
+            // Alt+Left inside a focused field is NOT swallowed as cursor movement;
+            // it falls through to navigation::key_pressed -> RequestClose.
+            recorded.lock().unwrap().clear();
+            send("Alt+Left");
+            crate::gtk_test::flush(&surface);
+            assert!(
+                recorded
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(k, _)| *k == EventKind::RequestClose),
+                "Alt+Left in focused field should reach navigation"
+            );
+
+            // Read-only focused field ignores Space, printable chars, and Enter.
+            crate::text_input::focus(&readonly);
+            let ro_editor = crate::text_input::editor(&readonly).unwrap();
+            assert!(crate::gtk_test::wait_until(|| ro_editor.has_focus()));
+            recorded.lock().unwrap().clear();
+            send("Space");
+            send("a");
+            send("Enter");
+            crate::gtk_test::flush(&surface);
+            assert_eq!(
+                crate::text_input::current_text(&readonly).as_deref(),
+                Some("keep")
+            );
+            assert!(
+                !recorded
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(k, _)| *k == EventKind::SubmitEditing),
+                "read-only field must not submit on Enter"
+            );
+
+            // Move pointer over scroll view, unfocus field, then scroll with PageDown / Home / Space.
+            surface.set_test_model(Some(Arc::new(nsh_testing::agent::Model::default())), true);
+            gtk::prelude::GtkWindowExt::set_focus(&window.0, None::<&gtk::Widget>);
+            let sb = scroller.compute_bounds(&surface.root).unwrap();
+            crate::input::simulate(
+                &surface,
+                Simulated::Hover(sb.x() + sb.width() / 2.0, sb.y() + sb.height() / 2.0),
+            );
+            assert!(
+                scroller.state().scroll.as_ref().unwrap().content.height.0 > 60.0,
+                "scroller content must overflow"
+            );
+            let y_offset = || scroller.state().scroll.as_ref().unwrap().y.0;
+            assert_eq!(y_offset(), 0.0);
+            send("PageDown");
+            assert!(
+                crate::gtk_test::wait_until(|| y_offset() >= 50.0),
+                "PageDown scrolled: {}",
+                y_offset()
+            );
+            send("Home");
+            assert!(
+                crate::gtk_test::wait_until(|| y_offset() == 0.0),
+                "Home returned to top: {}",
+                y_offset()
+            );
+            send("Space");
+            assert!(
+                crate::gtk_test::wait_until(|| y_offset() >= 50.0),
+                "Space scrolled: {}",
+                y_offset()
+            );
+        });
     }
 }
