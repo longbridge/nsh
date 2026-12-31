@@ -247,6 +247,10 @@
   shows it (`tests/native/rgba_pages_bench.rs`). Only when no surface can be made does an opaque buffer become an
   sRGB `NoneSkipLast` CGImage over a data provider holding the original `ImageData`, and one with transparency a
   premultiplied bitmap.
+  A buffer is never in memory when it is set, so a view given a new one shows the one before it until the new one is
+  ready, then swaps with no fade; every other change of source clears the view first. When buffers come faster than
+  they load, the first load under way still ends and shows, so a live picture keeps moving. Windows and Linux do
+  this; Android keeps the shown buffer too.
   A filter reads a `CGImage`, so pictures with a blur or a color matrix skip the surface: they decode to those two
   images in a cache of their own (`filter_sources`, the same budget), and only the filtered copy is made.
   iOS makes those two images always (`nsh_platform_apple::rgba`), at the buffer's own size. Android copies the

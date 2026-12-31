@@ -341,7 +341,8 @@ unfolded foldable shows the app in any orientation: lay its pages out for both.
 
 Leave the key out to omit the attribute and keep Android's default behavior. `nsh run --target android` applies the same
 setting to the development host. A page's [`supportedOrientations`](../elements/nav-stack.md#navpage-props) still
-overrides the activity's orientation while that page is shown and restores it on exit.
+overrides the activity's orientation while that page is shown and restores it on exit, and
+[`setSupportedOrientations`](../modules/nsh-mobile.md#setsupportedorientations) overrides it for the app while it runs.
 
 ### Plain HTTP
 
@@ -1043,7 +1044,7 @@ window title, the app id, the version, the appearance and nsh.json's window opti
 and the same as `.nsh\out\<Name>.zip`. A TSX app needs no tools; a Rust app's runner is built with Visual Studio Build
 Tools. Package on Windows: the runner is built for the machine it is built on, and only Windows can
 embed the icon. The app runs from wherever its directory is copied. `nsh package` also writes the Inno Setup script
-`.nsh\out\<Name>.iss` and, when Inno Setup 6 is installed, compiles it to `.nsh\out\<Name>-setup.exe`: a per-user
+`.nsh\out\<Name>.iss` and, when Inno Setup is installed, compiles it to `.nsh\out\<Name>-setup.exe`: a per-user
 installer (no administrator rights) with a Start menu shortcut, an Installed apps entry, and in-place upgrades. See
 [Windows](./windows.md#packaging).
 
@@ -1097,7 +1098,8 @@ For the Microsoft Store, package an [MSIX](#msix) and submit it with `nsh publis
 On the Windows machine (or CI runner) that packages the app:
 
 1. **Install the tools.** A TSX app needs none; a Rust app's runner is built with Visual Studio Build Tools. For the
-   installer, install Inno Setup 6: `winget install JRSoftware.InnoSetup`.
+   installer, install Inno Setup 7: `winget install JRSoftware.InnoSetup.7`. Inno Setup 6 works too, but its installers
+   are not in Chinese.
 2. **Get a code signing certificate** from a certificate authority, or use a cloud signing service such as Azure
    Trusted Signing. Unsigned executables still run, but SmartScreen warns about an unknown publisher, and some
    antivirus products treat them with suspicion.
@@ -1123,7 +1125,7 @@ nsh package --target windows
 .nsh\out\<Name>\           the app: <Name>.exe and nsh\
 .nsh\out\<Name>.zip        the same, as an archive
 .nsh\out\<Name>.iss        the Inno Setup script
-.nsh\out\<Name>-setup.exe  the installer, when Inno Setup 6 is installed
+.nsh\out\<Name>-setup.exe  the installer, when Inno Setup is installed
 ```
 
 The installer needs no administrator rights: it installs for the current user in `%LOCALAPPDATA%\Programs\<Name>`,
@@ -1139,13 +1141,13 @@ With a certificate in the Windows certificate store:
 
 ```powershell
 signtool sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /n "Example Inc" .nsh\out\Notes\Notes.exe
-& "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe" .nsh\out\Notes.iss
+& "$env:LOCALAPPDATA\Programs\Inno Setup 7\ISCC.exe" .nsh\out\Notes.iss
 signtool sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /n "Example Inc" .nsh\out\Notes-setup.exe
 signtool verify /pa .nsh\out\Notes-setup.exe
 ```
 
 `ISCC.exe` compiles the installer again from the script `nsh package` wrote, now with the signed executable; its path
-depends on where Inno Setup is installed (`C:\Program Files (x86)\Inno Setup 6\ISCC.exe` for a machine-wide install).
+depends on where Inno Setup is installed (`C:\Program Files\Inno Setup 7\ISCC.exe` for a machine-wide install).
 Make the `.zip` again from the signed directory too if you publish it. Always timestamp (`/tr`): the signature then
 stays valid after the certificate expires.
 
@@ -1171,7 +1173,7 @@ the file is signed. Keep signing every release with the same certificate so the 
 
 | Problem | What to do |
 |---|---|
-| No `<Name>-setup.exe` in `.nsh\out` | Inno Setup 6 is not installed, or not where `nsh package` looks: install it with `winget install JRSoftware.InnoSetup`, or compile `.nsh\out\<Name>.iss` with `ISCC.exe`. |
+| No `<Name>-setup.exe` in `.nsh\out` | Inno Setup is not installed, or not where `nsh package` looks: install it with `winget install JRSoftware.InnoSetup.7`, or compile `.nsh\out\<Name>.iss` with `ISCC.exe`. |
 | The executable shows the default icon | It was packaged on macOS or Linux: package on Windows to embed the icon. |
 | `signtool` is not recognized | Run it from a Developer PowerShell, or add the Windows SDK's `bin\<version>\x64` directory to `PATH`. |
 | `SignTool Error: No certificates were found that met all the given criteria` | The certificate is not in the store `signtool` searches, or `/n` does not match its subject: list them with `certutil -user -store My`. |

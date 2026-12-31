@@ -1504,3 +1504,160 @@ fn style_constants_match_default() {
         crate::style::TextStyle::default()
     );
 }
+
+#[test]
+fn explicit_overflow_visible_is_kept_only_for_native_components() {
+    let mut c = core();
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::View,
+            },
+            Op::Create {
+                id: 3,
+                tag: Tag::Native,
+            },
+            Op::Create {
+                id: 4,
+                tag: Tag::View,
+            },
+            Op::Create {
+                id: 5,
+                tag: Tag::View,
+            },
+            style_op(
+                2,
+                &[
+                    ("backgroundColor", StyleValue::Str("#ff0000")),
+                    ("overflow", StyleValue::Str("visible")),
+                ],
+            ),
+            style_op(3, &[("overflow", StyleValue::Str("visible"))]),
+            style_op(4, &[("backgroundColor", StyleValue::Str("#ff0000"))]),
+            style_op(5, &[("overflow", StyleValue::Str("visible"))]),
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 3,
+                before: None,
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 4,
+                before: None,
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 5,
+                before: None,
+            },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    let plain = view_style_of(&batch, 2).expect("plain style");
+    let plain_control = view_style_of(&batch, 4).expect("plain control style");
+    assert_eq!(plain, plain_control);
+    assert!(!plain.overflow_hidden && !plain.overflow_visible);
+    let native = view_style_of(&batch, 3).expect("native style");
+    assert!(!native.overflow_hidden && native.overflow_visible);
+    assert!(view_style_of(&batch, 5).is_none());
+}
+
+#[test]
+fn explicit_overflow_visible_class_is_dropped_for_plain_views() {
+    let mut c = core();
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::View,
+            },
+            Op::Create {
+                id: 3,
+                tag: Tag::Native,
+            },
+            Op::Create {
+                id: 4,
+                tag: Tag::View,
+            },
+            Op::Create {
+                id: 5,
+                tag: Tag::Native,
+            },
+            class_op(2, "overflow-visible bg-white"),
+            class_op(3, "overflow-visible bg-white"),
+            class_op(4, "bg-white"),
+            class_op(5, "bg-white"),
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 3,
+                before: None,
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 4,
+                before: None,
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 5,
+                before: None,
+            },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    let plain = view_style_of(&batch, 2).expect("plain class style");
+    let plain_control = view_style_of(&batch, 4).expect("plain control style");
+    assert_eq!(plain, plain_control);
+    assert_eq!(plain.background_color, Color(0xffff_ffff));
+    assert!(!plain.overflow_hidden && !plain.overflow_visible);
+    let native = view_style_of(&batch, 3).expect("native class style");
+    assert_eq!(native.background_color, plain.background_color);
+    assert!(!native.overflow_hidden && native.overflow_visible);
+    assert_eq!(view_style_of(&batch, 5), Some(plain_control));
+}
+
+#[test]
+fn views_with_an_overflow_visible_class_share_one_style() {
+    let mut c = core();
+    let mut ops = Vec::new();
+    for id in 2..8 {
+        ops.push(Op::Create {
+            id,
+            tag: if id % 2 == 0 { Tag::View } else { Tag::Native },
+        });
+        ops.push(class_op(id, "overflow-visible bg-white"));
+        ops.push(Op::Insert {
+            parent: ROOT_ID,
+            child: id,
+            before: None,
+        });
+    }
+    apply(&mut c, ops);
+    c.commit().unwrap();
+    let style = |id| {
+        let key = c.key(id).unwrap();
+        c.nodes[key as usize].view_style.0.clone().unwrap()
+    };
+    let plain = style(2);
+    assert!(!plain.overflow_visible);
+    let native = style(3);
+    assert!(native.overflow_visible);
+    assert_eq!(plain.background_color, native.background_color);
+    for id in 4..8 {
+        let shared = if id % 2 == 0 { &plain } else { &native };
+        assert!(std::rc::Rc::ptr_eq(shared, &style(id)), "view {id}");
+    }
+}

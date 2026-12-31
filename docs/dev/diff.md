@@ -57,6 +57,10 @@ last down only, and a gap that would hide a single line, or none, shows in full.
 (other texts, a hunk reverted) clears the expansions. Rows are made only for what shows: a gap costs its shown lines
 and one separator, so a big text with few changes lays out in time proportional to its rows.
 
+A separator that expands is a stop of Tab, a button named `Show 17 hidden lines`; a patch's hunk header has nothing to
+expand and takes no press. On a desktop the gutter is the mouse's alone and no stop (`focusable(false)`,
+`accessible(false)`); on touch screens it takes a tap.
+
 ## Patches
 
 `patch.rs` reads the files of a unified diff: `git diff` and `git format-patch` (renames, copies, modes, new,
@@ -72,7 +76,9 @@ before applying it hides nothing:
 - **Where a git header ends.** At the first line git does not know, or a binary file's. A plain diff after a
   mode change or a binary file is a file of its own.
 - **Paths.** `git apply` takes the first directory off every path (`-p1`): `a/` and `b/`, or `i/`, `w/` and the
-  like of `diff.mnemonicPrefix`. Identical paths in a `diff --git` header mean Git omitted the prefixes
+  like of `diff.mnemonicPrefix`. A mode change can give both paths only on the `diff --git` line. Match the
+  repeated path after its prefixes even when their lengths differ and the path contains spaces.
+  Identical paths in a `diff --git` header mean Git omitted the prefixes
   (`--no-prefix`). A patch in which no file has a prefix keeps its paths whole, an `a/` or `b/` naming a directory:
   `git apply` needs `-p0` for it. With one that has, every path loses its first directory, as git does. For
   renames and copies the extended headers give the repository paths directly.
@@ -195,7 +201,9 @@ and so does the web, whose selection is the browser's.
 wheel and the view moves (`Dv::user_scrolled` ends the aim, `Dv::scrolled_to` the navigation) or the view leaves the place it reached, the aim alive or not (a key, a bar, the platform:
 `Dv::scrolled_to` clears the navigation, as the base did), or, after a wheel or a drag start, reports another offset than it had (`Nav.seen`; the distance to the target does not decide there); while the view has not reached the target and the aim runs, an offset the scroll view reports ends the navigation only when it is farther than the view is tall from the target and the navigation is not an animation (its own animation starts from where the view was, however far the target is). A new target (`Dv::scroll_to_target`, `setScrollOffset` to the end) ends the navigation before it (`end_nav`, which takes the empty wrappers held); the rows moving aim at the same target again (`aim_at`) and keep them. Otherwise they go on from the top of the view, so a
 change near the end that cannot reach the top still counts; they wrap around. `currentHunk` is that change, else the
-one at the top of the view, else the first starting in view.
+one at the top of the view, else the first starting in view. The queries start at the row found by the height tree
+and look for nearby changes. After a jump they follow change numbers, skipping collapsed files. Only a request for
+all the bounds needs every change's position.
 
 **Revealing a line.** `revealLine` finds the line in the side's text (`State::text_line`: with a patch, through
 the file's hunks, as decorations are, `file_runs`), makes it show, then places its row (`scroll_to_line`). A line

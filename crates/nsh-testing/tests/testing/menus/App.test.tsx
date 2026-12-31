@@ -24,3 +24,13 @@ test("an item that leaves its shortcut to a focused field is not chosen while on
   await app.keyboard.press("mod+n");
   await app.waitFor("Chosen: New");
 });
+
+test("a key a focused RichEditor has no use for chooses its item", async () => {
+  const app = await open("./App.tsx", DESKTOP);
+  await app.type("label:Notes", "a");
+  await app.keyboard.press("mod+e");
+  await app.wait(100);
+  expect(app.texts()).toContain("Chosen: nothing");
+  await app.keyboard.press("mod+n");
+  await app.waitFor("Chosen: New");
+});

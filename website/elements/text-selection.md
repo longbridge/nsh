@@ -175,6 +175,56 @@ message.selectAll();
 The texts keep their styling, which an `Input` would lose. `onSelectionChange` hears the selected text as after a
 drag. In Rust it is `ElementRef::select_all`.
 
+In a long message that leaves both handles far from the words the user pressed. To start from the word under the finger
+instead, leave the long press to the selection, turn its own menu off with `contextMenu={[]}`, and open the app's menu
+once the finger lifts. The word is highlighted while the menu is open, and "Select text" only closes the menu:
+
+```tsx
+import { Overlay, signal, Text, View, type ViewRef } from "nsh";
+
+function Message(props: { text: string; onReply: (quote: string) => void }) {
+  let message!: ViewRef;
+  const selected = signal("");
+  // "done": the menu was closed for this selection, so dragging a handle does not open it again.
+  const menu = signal<"idle" | "open" | "done">("idle");
+  return (
+    <>
+      <View
+        ref={message}
+        selectable
+        contextMenu={[]}
+        onSelectionChange={({ text, dragging }) => {
+          selected.set(text);
+          if (!text) menu.set("idle");
+          else if (!dragging && menu() === "idle") menu.set("open");
+        }}
+      >
+        <Text>{props.text}</Text>
+      </View>
+      {menu() === "open" ? (
+        <Overlay class="absolute inset-x-4 bottom-8 rounded-xl bg-white p-2 shadow-lg">
+          <View
+            class="p-3"
+            onPress={() => {
+              props.onReply(selected());
+              message.clearSelection();
+            }}
+          >
+            <Text>Reply</Text>
+          </View>
+          <View class="p-3" onPress={() => menu.set("done")}>
+            <Text>Select text</Text>
+          </View>
+        </Overlay>
+      ) : null}
+    </>
+  );
+}
+```
+
+After "Select text", the menu opens again once the selection has ended, by a tap on blank space or a selection in
+another message. A long press where the message has no text to select selects nothing and opens no menu.
+
 ### As Markdown or HTML
 
 A `selectable` `TextView`'s ref reads its selection when the app asks: `selectedText({ format })` gives the selected

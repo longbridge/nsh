@@ -219,7 +219,7 @@ keymap.bind("mod+k", () => open.set(!open()));
 
 ## 无障碍
 
-- 列表的角色是 `"listbox"`，名称来自 `accessibilityLabel`；每一行是一个 `"option"`，名称是项目的标签，勾选和禁用状态与项目一致；分区标题是 `"header"`，分隔行对屏幕阅读器隐藏。
+- 列表的角色是 `"listbox"`，名称来自 `accessibilityLabel`；每一行是一个 `"option"`，名称是项目的标签，勾选和禁用状态与项目一致；分区标题是 `"header"`，分隔行对屏幕阅读器隐藏。设置 `searchable={false}` 时，获得键盘焦点的命令面板本身就是这个列表。
 - 搜索框是一个文本框，名称来自 `searchAccessibilityLabel`（未设置时为 `accessibilityLabel`）；占位文字是它为空时显示的提示。
 - 方向键移动高亮时键盘焦点留在搜索框里，屏幕阅读器读出高亮项的标签。没有搜索框时，高亮的行获得屏幕阅读器的焦点。
 - `loading` 期间列表处于忙碌状态。

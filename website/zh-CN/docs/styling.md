@@ -190,6 +190,7 @@ view()
 - **圆角半径**可按角设置：`borderTopLeftRadius`、`borderTopRightRadius`、`borderBottomRightRadius`、`borderBottomLeftRadius`，以及跟随[布局方向](./layout.md)的 `borderTopStartRadius` / `borderTopEndRadius` / `borderBottomStartRadius` / `borderBottomEndRadius`（顶部起始、顶部结束、底部起始、底部结束；Rust 中的 `.rounded_tl(..)` 等、`.rounded_ss(..)`、`.rounded_se(..)`、`.rounded_es(..)`、`.rounded_ee(..)`，以及预设 `.rounded_lg()`、`.rounded_full()` 等）。
 - **`borderCurve: "continuous"`**（`.border_curve(BorderCurve::Continuous)`，类名 `corner-squircle`）绘制超椭圆圆角，曲率平滑过渡到边，就像 iOS 应用图标：iOS、Android、macOS、Linux、Windows 支持，Web 上在浏览器支持 CSS `corner-shape` 时生效（Chromium）；其他情况下是相同半径的圆角。胶囊形状（`borderRadius` 为高度一半）仍是胶囊。
 - **`overflow: "hidden"`**（`.overflow_hidden()`）把子视图裁剪到圆角形状内。裁掉的部分在布局上同样被裁掉：它不会进入外层滚动视图的内容尺寸，所以一个盒子把子视图按更大的尺寸排版、再用 `transform` 缩小（transform 不影响布局）时，不会让滚动视图多出可滚动的范围。
+- **Android [原生组件](./native-components.md)** 会把视图裁剪到元素边界内，和普通 Android 子视图一样。设置 `overflow: "visible"`（`.overflow_visible()`）后，视图可以绘制到边界之外。设置 `overflow: "hidden"` 后按圆角裁剪。
 
 超过边长一半的半径会被截断，所以 `borderRadius: 9999`（`.rounded_full()`）会得到圆形或胶囊。
 
@@ -344,7 +345,7 @@ view().backdrop_blur(px(30.0)).backdrop_material(BackdropMaterial::Regular)
 玻璃不限于某种容器：任何视图都可以使用，窗口的侧栏可以，`Dialog`、`Sheet`、`Popover`、`HoverCard` 和菜单的面板也可以，
 通过它们的 `class` / `style` 或 `popupClass` / `popupStyle` 设置。超出窗口的弹出框在 macOS 上位于独立的面板中，
 仍然会透出窗口在它背后的内容。类名 `glass`、`glass-clear` 和 `glass-none` 设置 `glassEffect`（`"regular"`、
-`"clear"`、`"none"`）。面板背景保持透明或轻微半透明：不透明的填充画在玻璃之上，会把玻璃遮住。
+`"clear"`、`"none"`）。面板背景保持透明，颜色用 `glassTintColor` 给：填充画在玻璃之上，半透明的填充也会让玻璃变平。
 
 在材质后加上 `interactive`（`"regular interactive"`、`"clear interactive"`），玻璃会在 iOS 26、macOS 27、Android 13 及更高版本上响应按压：按住时向外扩展，高光随手指或指针移动。互动玻璃按自身形状裁剪内容，即使 `overflow` 为 `"visible"` 也如此。在 iOS 和 macOS 上，它还会接收落在上面的触摸；在 Android 上，没有按压或拖动处理的玻璃会把触摸留给外层视图，因此从列表内的玻璃头部开始拖动，列表仍会滚动。其他系统上与普通材质相同。Rust 中传入 `GlassEffect::Regular.interactive()`。
 
