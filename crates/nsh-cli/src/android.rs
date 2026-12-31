@@ -81,6 +81,12 @@ pub(crate) const ABIS: [&str; 3] = ["arm64-v8a", "armeabi-v7a", "x86_64"];
 /// an emulator's `x86_64`).
 pub(crate) const DEFAULT_ABIS: [&str; 2] = ["arm64-v8a", "armeabi-v7a"];
 
+/// Whether nshs (`--nshs`) runs on `abi`: it is made for 64-bit processors
+/// only. The development library of another ABI has QuickJS alone.
+pub(crate) fn has_nshs(abi: &str) -> bool {
+    abi != "armeabi-v7a"
+}
+
 /// The Android SDK.
 pub(crate) struct Sdk {
     root: PathBuf,

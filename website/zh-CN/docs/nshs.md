@@ -45,6 +45,7 @@ nsh run --nshs
 | 平台 | 应用的运行方式 |
 |---|---|
 | macOS、Windows、Linux、Android、终端 | 运行时编译成原生代码。Windows 尚未测试。 |
+| 32 位 ARM 的 Android（`armeabi-v7a`） | 不支持：`nsh package --nshs` 默认只为 `arm64-v8a` 构建。使用 QuickJS 的应用可以在上面运行。 |
 | iOS | 解释执行：iOS 不允许应用生成原生代码。 |
 | Web | nshs 只检查类型，应用由浏览器的引擎运行。 |
 
