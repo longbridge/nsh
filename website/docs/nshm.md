@@ -1256,7 +1256,7 @@ Libraries are for macOS on Apple silicon so far. An app uses them when all of th
 - It has no Rust of its own (`"rust"` in `nsh.json`).
 - Each Rust nshm it links has a library for macOS, comes from crates.io or Git, and is listed without `"features"`.
 
-Otherwise the whole app builds from source, as it does without libraries. `nsh-extra` and nshm from a local `"path"` always build from source. So does `nsh publish`.
+Otherwise the whole app builds from source, as it does without libraries. `nsh-extra` and nshm from a local `"path"` always build from source. So do `nsh publish` and commands with `--nshs`.
 
 A library can only have functions whose parameters and results are plain data: numbers, strings, booleans, bytes, dates, arrays and objects. Functions may be `async`, return a `Result` and wrap C code. `nsh package` stops and names what does not fit:
 

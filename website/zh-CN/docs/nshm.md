@@ -1058,7 +1058,7 @@ nsh package --target macos
 - 应用没有自己的 Rust（`nsh.json` 里没有 `"rust"`）。
 - 链接的每个 Rust nshm 都有 macOS 的库，来自 crates.io 或 Git，并且没有写 `"features"`。
 
-否则整个应用照常从源码构建。`nsh-extra` 和用本地 `"path"` 引用的 nshm 始终从源码构建，`nsh publish` 也是。
+否则整个应用照常从源码构建。`nsh-extra` 和用本地 `"path"` 引用的 nshm 始终从源码构建，`nsh publish` 和带 `--nshs` 的命令也是。
 
 库里只能有参数和返回值都是普通数据的函数：数字、字符串、布尔值、字节、日期、数组和对象。函数可以是 `async`，可以返回 `Result`，也可以封装 C 代码。遇到不支持的内容，`nsh package` 会停下并写出名字：
 
