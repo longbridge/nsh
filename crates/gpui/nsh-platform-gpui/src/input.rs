@@ -1227,17 +1227,14 @@ pub(crate) fn pointer(surface: &Rc<Surface>, event: PointerEvent) {
     match event.kind {
         PointerKind::Down => {
             // [`down`] tells of the primary button.
-            if mouse
-                && let Some(pressed) = mouse_button(event.button)
-                && pressed != nsh_core::MouseButton::Left
-            {
-                mouse_down(surface, x, y, event.modifiers, pressed);
-            }
+            let found = mouse_button(event.button)
+                .filter(|pressed| mouse && *pressed != nsh_core::MouseButton::Left)
+                .and_then(|pressed| mouse_down(surface, x, y, event.modifiers, pressed));
             // The secondary button (GPUI's macOS window already turns a
             // Control-click into one).
             if mouse && event.button == 1 {
                 if !context_menu(surface, x, y, event.modifiers) {
-                    aux_click_down(surface, key, x, y, AuxClickButton::Right);
+                    aux_click_down(surface, found, key, x, y, AuxClickButton::Right);
                 } else {
                     surface.input.aux_clicks.borrow_mut().cancel_button(
                         &surface.input_root().id(),
@@ -1263,7 +1260,7 @@ pub(crate) fn pointer(surface: &Rc<Surface>, event: PointerEvent) {
                     // The mouse's back button goes back, as in browsers.
                     3 => {
                         if !crate::navigation::go_back(surface) {
-                            aux_click_down(surface, key, x, y, AuxClickButton::Back);
+                            aux_click_down(surface, found, key, x, y, AuxClickButton::Back);
                         } else {
                             surface.input.aux_clicks.borrow_mut().cancel_button(
                                 &surface.input_root().id(),
@@ -1277,7 +1274,7 @@ pub(crate) fn pointer(surface: &Rc<Surface>, event: PointerEvent) {
                         if let Some(aux) =
                             mouse_button(other).and_then(AuxClickButton::from_mouse_button)
                         {
-                            aux_click_down(surface, key, x, y, aux);
+                            aux_click_down(surface, found, key, x, y, aux);
                         }
                         return;
                     }
@@ -3431,19 +3428,22 @@ fn release_lost(surface: &Surface, modifiers: Modifiers, button: nsh_core::Mouse
 }
 
 /// [`mouse_down_over`] of the view at `(x, y)`, for the buttons other than
-/// the primary one, whose [`down`] has found that view.
+/// the primary one, whose [`down`] has found that view. What it found, for
+/// [`aux_click_down`]; nothing while no view listens.
 fn mouse_down(
     surface: &Surface,
     x: f32,
     y: f32,
     modifiers: Modifiers,
     button: nsh_core::MouseButton,
-) {
-    if surface.input.mouse_downs.borrow().listens() {
-        let hit = pick(&surface.input_root(), x, y, true);
-        let over = hit.as_ref().map(|hit| &hit.view);
-        mouse_down_over(surface, over, x, y, modifiers, button);
+) -> Option<Hit> {
+    if !surface.input.mouse_downs.borrow().listens() {
+        return None;
     }
+    let hit = pick(&surface.input_root(), x, y, true);
+    let over = hit.as_ref().map(|hit| &hit.view);
+    mouse_down_over(surface, over, x, y, modifiers, button);
+    hit
 }
 
 /// `onMouseDown` of `over`, the view under the mouse at `(x, y)` (root
@@ -3516,9 +3516,18 @@ fn within_root(root: &NshView, view: &NshView) -> bool {
     false
 }
 
-fn aux_click_down(surface: &Surface, key: Key, x: f32, y: f32, button: AuxClickButton) {
+/// The press of an `onAuxClick` at `(x, y)`.
+/// `found` is what [`mouse_down`] found there, so the press looks once.
+fn aux_click_down(
+    surface: &Surface,
+    found: Option<Hit>,
+    key: Key,
+    x: f32,
+    y: f32,
+    button: AuxClickButton,
+) {
     let root = surface.input_root();
-    let Some(hit) = pick(&root, x, y, true) else {
+    let Some(hit) = found.or_else(|| pick(&root, x, y, true)) else {
         surface
             .input
             .aux_clicks

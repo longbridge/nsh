@@ -873,7 +873,7 @@ fn dispatch(surface: &Rc<Surface>, event: &gdk::Event, hit: Option<Hit>) -> glib
             down(surface, Key::Mouse, x, y, time, event.modifier_state())
         }
         T::ButtonPress if button() == Some(gdk::BUTTON_SECONDARY) => {
-            mouse_down(surface, x, y, event.modifier_state(), MouseButton::Right);
+            let found = mouse_down(surface, x, y, event.modifier_state(), MouseButton::Right);
             match context_menu(surface, x, y, event.modifier_state()) {
                 SecondaryMenu::Taken => {
                     surface.input.aux_clicks.borrow_mut().cancel_button(
@@ -891,16 +891,16 @@ fn dispatch(surface: &Rc<Surface>, event: &gdk::Event, hit: Option<Hit>) -> glib
                     );
                 }
                 SecondaryMenu::Unused => {
-                    aux_click_down(surface, x, y, AuxClickButton::Right);
+                    aux_click_down(surface, found, x, y, AuxClickButton::Right);
                 }
             }
         }
         T::ButtonPress => {
-            if let Some(button) = button().and_then(mouse_button) {
-                mouse_down(surface, x, y, event.modifier_state(), button);
-            }
+            let found = button()
+                .and_then(mouse_button)
+                .and_then(|button| mouse_down(surface, x, y, event.modifier_state(), button));
             if let Some(aux) = button().and_then(aux_button) {
-                aux_click_down(surface, x, y, aux);
+                aux_click_down(surface, found, x, y, aux);
             }
         }
         T::ButtonRelease if button() == Some(gdk::BUTTON_PRIMARY) => {
@@ -910,17 +910,17 @@ fn dispatch(surface: &Rc<Surface>, event: &gdk::Event, hit: Option<Hit>) -> glib
                 pick(&event_root(surface), press.x, press.y)
                     .filter(|hit| hit.view == press.view)
                     .filter(|_| window_drag(surface, press.x, press.y))
+                    .map(|hit| (chain(&hit.view), hit))
             });
-            if let (Some(press), Some(hit)) = (&pending, &click)
+            if let (Some(press), Some((views, _))) = (&pending, &click)
                 && surface.input.mouse_downs.borrow().listens()
             {
                 let state = press.event.modifier_state();
-                let over = Some(&hit.view);
-                mouse_down_over(surface, over, press.x, press.y, state, MouseButton::Left);
+                mouse_down_over(surface, views, press.x, press.y, state, MouseButton::Left);
             }
             mouse_up(surface, x, y, event.modifier_state(), MouseButton::Left);
             if let Some(press) = pending {
-                let Some(hit) = click else {
+                let Some((views, hit)) = click else {
                     return glib::Propagation::Stop;
                 };
                 // Not [`down`], which would tell `onMouseDown` again.
@@ -931,6 +931,7 @@ fn dispatch(surface: &Rc<Surface>, event: &gdk::Event, hit: Option<Hit>) -> glib
                     surface,
                     Key::Mouse,
                     hit,
+                    views,
                     press.x,
                     press.y,
                     event_time(surface, Some(&press.event)),
@@ -1838,10 +1839,10 @@ pub(crate) fn simulate(surface: &Rc<Surface>, action: Simulated) {
         // A right click: the press opens the menu, the release follows,
         // as a real one's does.
         Simulated::ContextMenu(x, y) => {
-            mouse_down(surface, x, y, held, MouseButton::Right);
+            let found = mouse_down(surface, x, y, held, MouseButton::Right);
             let unused = context_menu(surface, x, y, held) == SecondaryMenu::Unused;
             if unused {
-                aux_click_down(surface, x, y, AuxClickButton::Right);
+                aux_click_down(surface, found, x, y, AuxClickButton::Right);
             } else {
                 surface.input.aux_clicks.borrow_mut().cancel_button(
                     &event_root(surface).state().id,
@@ -1860,14 +1861,14 @@ pub(crate) fn simulate(surface: &Rc<Surface>, action: Simulated) {
                 .input
                 .last_state
                 .set(Some(held | button_mask(button)));
-            if button != MouseButton::Left {
-                mouse_down(surface, x, y, held, button);
-            }
+            let found = (button != MouseButton::Left)
+                .then(|| mouse_down(surface, x, y, held, button))
+                .flatten();
             match button {
                 MouseButton::Left => down(surface, Key::Mouse, x, y, time, held),
                 MouseButton::Right => {
                     if context_menu(surface, x, y, held) == SecondaryMenu::Unused {
-                        aux_click_down(surface, x, y, AuxClickButton::Right);
+                        aux_click_down(surface, found, x, y, AuxClickButton::Right);
                     } else {
                         surface.input.aux_clicks.borrow_mut().cancel_button(
                             &event_root(surface).state().id,
@@ -1902,7 +1903,7 @@ pub(crate) fn simulate(surface: &Rc<Surface>, action: Simulated) {
                         return;
                     }
                     if let Some(aux) = mouse_to_aux(button) {
-                        aux_click_down(surface, x, y, aux);
+                        aux_click_down(surface, found, x, y, aux);
                     }
                 }
             }
@@ -2428,20 +2429,23 @@ fn down(surface: &Rc<Surface>, key: Key, x: f32, y: f32, time: f64, modifiers: g
         finish(surface, stale, true);
     }
     let hit = pick(&event_root(surface), x, y);
+    let views = hit.as_ref().map(|hit| chain(&hit.view)).unwrap_or_default();
     if key == Key::Mouse && surface.input.mouse_downs.borrow().listens() {
-        let over = hit.as_ref().map(|hit| &hit.view);
-        mouse_down_over(surface, over, x, y, modifiers, MouseButton::Left);
+        mouse_down_over(surface, &views, x, y, modifiers, MouseButton::Left);
     }
     if let Some(hit) = hit {
-        press(surface, key, hit, x, y, time, modifiers);
+        press(surface, key, hit, views, x, y, time, modifiers);
     }
 }
 
-/// The press of [`down`] on `hit`, the view at `(x, y)`.
+/// The press of [`down`] on `hit`, the view at `(x, y)`, and `views`, its
+/// [`chain`].
+#[allow(clippy::too_many_arguments)]
 fn press(
     surface: &Rc<Surface>,
     key: Key,
     hit: Hit,
+    views: Vec<NshView>,
     x: f32,
     y: f32,
     time: f64,
@@ -2453,7 +2457,6 @@ fn press(
     }
     let touch = key != Key::Mouse;
     let native = hit.native.is_some();
-    let views = chain(&hit.view);
     // The mouse drags an indicator as a scroll bar: its thumb follows the
     // pointer, where a drag on the content moves the content with it.
     let thumb = (!touch && !native)
@@ -3956,36 +3959,45 @@ pub(crate) fn release_lost(surface: &Surface, button: Option<MouseButton>) {
 }
 
 /// [`mouse_down_over`] of the view at `(x, y)`, for the buttons other than
-/// the primary one, whose [`down`] has found that view.
-fn mouse_down(surface: &Surface, x: f32, y: f32, state: gdk::ModifierType, button: MouseButton) {
-    if surface.input.mouse_downs.borrow().listens() {
-        let hit = pick(&event_root(surface), x, y);
-        let over = hit.as_ref().map(|hit| &hit.view);
-        mouse_down_over(surface, over, x, y, state, button);
+/// the primary one, whose [`down`] has found that view. What it found, with
+/// its [`chain`], for [`aux_click_down`]; nothing while no view listens.
+fn mouse_down(
+    surface: &Surface,
+    x: f32,
+    y: f32,
+    state: gdk::ModifierType,
+    button: MouseButton,
+) -> Option<(Hit, Vec<NshView>)> {
+    if !surface.input.mouse_downs.borrow().listens() {
+        return None;
     }
+    let found = pick(&event_root(surface), x, y).map(|hit| {
+        let views = chain(&hit.view);
+        (hit, views)
+    });
+    let views = found.as_ref().map_or(&[][..], |(_, views)| views);
+    mouse_down_over(surface, views, x, y, state, button);
+    found
 }
 
-/// `onMouseDown` of `over`, the view under the mouse at `(x, y)` (root
-/// coordinates), and the views it is inside, inside out, before what the
-/// press does. They hear the button's `onMouseUp` wherever it is released
-/// ([`mouse_up`]). Only while a view listens ([`MouseDownTracker::listens`]).
+/// `onMouseDown` of `views`, the [`chain`] of the view under the mouse at
+/// `(x, y)` (root coordinates), before what the press does. They hear the
+/// button's `onMouseUp` wherever it is released ([`mouse_up`]). Only while a
+/// view listens ([`MouseDownTracker::listens`]).
 fn mouse_down_over(
     surface: &Surface,
-    over: Option<&NshView>,
+    views: &[NshView],
     x: f32,
     y: f32,
     state: gdk::ModifierType,
     button: MouseButton,
 ) {
     release_lost(surface, Some(button));
-    let mut heard = Vec::new();
-    let mut current = over.cloned();
-    while let Some(view) = current {
-        current = view.parent_view();
-        if view.state().events.contains(EventKind::MouseDown) {
-            heard.push(view);
-        }
-    }
+    let heard: Vec<_> = views
+        .iter()
+        .filter(|view| view.state().events.contains(EventKind::MouseDown))
+        .cloned()
+        .collect();
     for view in &heard {
         let (location_x, location_y) = local(surface, view, x, y);
         let event = nsh_core::MouseEvent::pressed(
@@ -4025,10 +4037,24 @@ pub(crate) fn cancel_aux_surface_button(surface: &Surface, root: NodeId, button:
         .cancel_surface_button(&root, button);
 }
 
-fn aux_click_down(surface: &Surface, x: f32, y: f32, button: AuxClickButton) {
+/// The press of an `onAuxClick` at `(x, y)`.
+/// `found` is what [`mouse_down`] found there, so the press looks once.
+fn aux_click_down(
+    surface: &Surface,
+    found: Option<(Hit, Vec<NshView>)>,
+    x: f32,
+    y: f32,
+    button: AuxClickButton,
+) {
     let root = event_root(surface);
     let root_id = root.state().id;
-    let Some(hit) = pick(&root, x, y).filter(|hit| hit.native.is_none()) else {
+    let found = found.or_else(|| {
+        pick(&root, x, y).map(|hit| {
+            let views = chain(&hit.view);
+            (hit, views)
+        })
+    });
+    let Some((_, views)) = found.filter(|(hit, _)| hit.native.is_none()) else {
         surface
             .input
             .aux_clicks
@@ -4041,7 +4067,7 @@ fn aux_click_down(surface: &Surface, x: f32, y: f32, button: AuxClickButton) {
         0,
         button,
         point(Points(x), Points(y)),
-        chain(&hit.view),
+        views,
     );
 }
 
@@ -4851,7 +4877,10 @@ mod tests {
             // The buttons `nsh test` presses.
             #[cfg(feature = "dev")]
             {
+                // `onMouseDown` and `onAuxClick` share one lookup.
+                let before = PICKS.get();
                 simulate(&surface, Simulated::ButtonDown(5.0, 5.0, Middle));
+                assert_eq!(PICKS.get() - before, 1);
                 simulate(&surface, Simulated::ButtonUp(6.0, 5.0, Middle));
                 assert_eq!(
                     heard(),

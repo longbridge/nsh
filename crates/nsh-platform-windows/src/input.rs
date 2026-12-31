@@ -1841,12 +1841,9 @@ pub(crate) fn pointer(surface: &Rc<Surface>, event: PointerEvent) {
     match event.kind {
         PointerKind::Down => {
             // [`down`] tells of the primary button.
-            if hovers
-                && let Some(pressed) = released_button(event.button)
-                && pressed != MouseButton::Left
-            {
-                mouse_down(surface, x, y, event.modifiers, pressed, pen);
-            }
+            let found = released_button(event.button)
+                .filter(|pressed| hovers && *pressed != MouseButton::Left)
+                .and_then(|pressed| mouse_down(surface, x, y, event.modifiers, pressed, pen));
             if hovers && event.button == 1 {
                 remember_pointer(surface, (root_id, x, y));
                 let pointer_type = if event.pen {
@@ -1855,7 +1852,7 @@ pub(crate) fn pointer(surface: &Rc<Surface>, event: PointerEvent) {
                     nsh_core::PointerType::Mouse
                 };
                 if !context_menu_for(surface, x, y, event.modifiers, pointer_type) {
-                    aux_click_down(surface, key, x, y, AuxClickButton::Right);
+                    aux_click_down(surface, found, key, x, y, AuxClickButton::Right);
                 } else {
                     surface.input.aux_clicks.borrow_mut().cancel_button(
                         &root_id,
@@ -1877,7 +1874,7 @@ pub(crate) fn pointer(surface: &Rc<Surface>, event: PointerEvent) {
                     // The mouse's or stylus's back button goes back, as in browsers.
                     3 => {
                         if !crate::navigation::go_back(surface) {
-                            aux_click_down(surface, key, x, y, AuxClickButton::Back);
+                            aux_click_down(surface, found, key, x, y, AuxClickButton::Back);
                         } else {
                             surface.input.aux_clicks.borrow_mut().cancel_button(
                                 &root_id,
@@ -1891,7 +1888,7 @@ pub(crate) fn pointer(surface: &Rc<Surface>, event: PointerEvent) {
                         if let Some(aux) =
                             released_button(other).and_then(AuxClickButton::from_mouse_button)
                         {
-                            aux_click_down(surface, key, x, y, aux);
+                            aux_click_down(surface, found, key, x, y, aux);
                         }
                         return;
                     }
@@ -4664,7 +4661,8 @@ fn release_lost(
 }
 
 /// [`mouse_down_over`] of the view at `(x, y)`, for the buttons other than
-/// the primary one, whose [`down`] has found that view.
+/// the primary one, whose [`down`] has found that view. What it found, for
+/// [`aux_click_down`]; nothing while no view listens.
 fn mouse_down(
     surface: &Surface,
     x: f32,
@@ -4672,12 +4670,14 @@ fn mouse_down(
     modifiers: Modifiers,
     button: MouseButton,
     pen: Option<PenPointer>,
-) {
-    if surface.input.mouse_downs.borrow().listens() {
-        let hit = pick(&surface.input_root(), x, y, true);
-        let over = hit.as_ref().map(|hit| &hit.view);
-        mouse_down_over(surface, over, (x, y), modifiers, button, pen);
+) -> Option<Hit> {
+    if !surface.input.mouse_downs.borrow().listens() {
+        return None;
     }
+    let hit = pick(&surface.input_root(), x, y, true);
+    let over = hit.as_ref().map(|hit| &hit.view);
+    mouse_down_over(surface, over, (x, y), modifiers, button, pen);
+    hit
 }
 
 /// `onMouseDown` of `over`, the view under the mouse at `(x, y)` (root
@@ -4809,9 +4809,18 @@ pub(crate) fn window_closed(surface: &Surface, root: &NshView) {
     );
 }
 
-fn aux_click_down(surface: &Surface, key: Key, x: f32, y: f32, button: AuxClickButton) {
+/// The press of an `onAuxClick` at `(x, y)`.
+/// `found` is what [`mouse_down`] found there, so the press looks once.
+fn aux_click_down(
+    surface: &Surface,
+    found: Option<Hit>,
+    key: Key,
+    x: f32,
+    y: f32,
+    button: AuxClickButton,
+) {
     let root = surface.input_root();
-    let Some(hit) = pick(&root, x, y, true) else {
+    let Some(hit) = found.or_else(|| pick(&root, x, y, true)) else {
         surface
             .input
             .aux_clicks
