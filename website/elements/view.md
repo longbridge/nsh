@@ -186,7 +186,7 @@ view()
 | `onFileDrop` | `.on_file_drop` | `{ uris: string[], mimeTypes: string[], links: string[], pagePosition?, modifiers }` (`FileDropEvent`) | Local files, directories or web links were dropped on the destination (desktops, iOS, Android and the Web). |
 | `onDragEnter` / `onDragOver` / `onDragLeave` | `.on_drag_enter` / `.on_drag_over` / `.on_drag_leave` | `{ value }`; `onDragOver`: `{ value, x, y, width, height }` (`DragEvent`) | A drag the destination takes came over it / moved over it, with the pointer in it / left it. |
 | `onDrop` | `.on_drop` | `{ value, x, y, width, height }` (`DragEvent`) | A drag inside the app was let go over the view; listening makes it a drop destination. |
-| `onLayout` | `.on_layout` | `{ bounds }` (`Bounds<Points>`) | The frame relative to the parent changed. |
+| `onLayout` | `.on_layout` | `{ bounds }` (`Bounds<Points>`) | The frame relative to the parent changed. At a fractional display scale the size can change by one device pixel when only the position did. |
 | `onPanStart` / `onPanEnd` | `.on_pan_start` / `.on_pan_end` | `PanEvent` | A drag bound with `pan` started / ended; `cancelled` is true when the system cancels it. |
 | `onPinchStart` / `onPinchEnd` | `.on_pinch_start` / `.on_pinch_end` | `{ scale, velocity }` | A pinch bound with `pinch` started / ended. |
 | `onRotationStart` / `onRotationEnd` | `.on_rotation_start` / `.on_rotation_end` | `{ rotation, velocity }` | A rotation bound with `rotation` started / ended. |

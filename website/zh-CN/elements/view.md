@@ -168,7 +168,7 @@ view()
 | `onFileDrop` | `.on_file_drop` | `{ uris: string[], mimeTypes: string[], links: string[], pagePosition?, modifiers }`（`FileDropEvent`） | 拖放目标收到本地文件、目录或网页链接（桌面、iOS、Android 与 Web）。 |
 | `onDragEnter` / `onDragOver` / `onDragLeave` | `.on_drag_enter` / `.on_drag_over` / `.on_drag_leave` | `{ value }`；`onDragOver`：`{ value, x, y, width, height }`（`DragEvent`） | 放置目标接受的拖动进入其上方 / 在其上移动并给出指针位置 / 离开它。 |
 | `onDrop` | `.on_drop` | `{ value, x, y, width, height }`（`DragEvent`） | 应用内的拖动在该视图上松开；监听它即使视图成为放置目标。 |
-| `onLayout` | `.on_layout` | `{ bounds }`（`Bounds<Points>`） | 相对父视图的 frame 发生变化。 |
+| `onLayout` | `.on_layout` | `{ bounds }`（`Bounds<Points>`） | 相对父视图的 frame 发生变化。显示缩放为小数时，只有位置变化，尺寸也可能相差一个设备像素。 |
 | `onPanStart` / `onPanEnd` | `.on_pan_start` / `.on_pan_end` | `PanEvent` | 通过 `pan` 绑定的拖动开始 / 结束；系统取消时 `cancelled` 为 true。 |
 | `onPinchStart` / `onPinchEnd` | `.on_pinch_start` / `.on_pinch_end` | `{ scale, velocity }` | 通过 `pinch` 绑定的捏合开始 / 结束。 |
 | `onRotationStart` / `onRotationEnd` | `.on_rotation_start` / `.on_rotation_end` | `{ rotation, velocity }` | 通过 `rotation` 绑定的旋转开始 / 结束。 |

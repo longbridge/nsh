@@ -2472,7 +2472,9 @@ pub trait Interactive: Element {
         )
     }
 
-    /// Its frame changed (relative to its parent).
+    /// Its frame changed (relative to its parent). Its edges are on whole
+    /// device pixels, so at a fractional pixel ratio its size can change by
+    /// a pixel when only its position did.
     fn on_layout<M>(self, listener: impl IntoListener<Bounds<Points>, M>) -> Self {
         self.on(
             EventKind::Layout,
