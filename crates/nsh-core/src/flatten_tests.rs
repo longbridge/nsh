@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     geometry::{Size, bounds},
-    ops::{EventMask, ROOT_ID},
+    ops::{EventMask, ROOT_ID, SharedResize},
     platform::MENU_BUTTON_COMPONENT,
     props::{LayoutAnimation, LayoutCurve, LayoutTransition},
 };
@@ -585,12 +585,67 @@ fn a_shared_element_in_a_moving_flat_node_keeps_its_own_move() {
     assert_eq!(
         moves(&out),
         [
-            "frame 4 21 102 10 animated",
+            // Taken for rounding until its own move is known: the start at once
+            // below ends this one.
+            "frame 4 21 102.5 10 animated",
             "frame 5 23 104 10 animated",
             "frame 4 21 102.5 10",
             "frame 4 21 102 10 animated",
         ]
     );
+}
+
+#[test]
+fn shared_elements_that_start_together_keep_their_own_moves() {
+    let mut f = Flattener::new();
+    mount_row(&mut f);
+    // Both start before either moves, and the first says how its content
+    // follows the frame after it: its start is not that frame.
+    let out = run(
+        &mut f,
+        vec![
+            animation(true),
+            place(3, 20.0, 100.0),
+            animation(false),
+            place(4, 1.0, 2.5),
+            place(5, 3.0, 4.5),
+            MountItem::FrameContent {
+                id: 4,
+                resize: SharedResize::Clip,
+                size: Size::default(),
+            },
+            animation(true),
+            place(4, 1.0, 2.0),
+            place(5, 3.0, 4.0),
+        ],
+    );
+    let content = out
+        .iter()
+        .position(|i| matches!(i, MountItem::FrameContent { .. }));
+    let (before, after) = out.split_at(content.unwrap());
+    // Each start is placed once, with the other.
+    assert_eq!(
+        moves(before)[2..],
+        ["frame 4 21 102.5 10", "frame 5 23 104.5 10"]
+    );
+    assert_eq!(
+        moves(after),
+        ["frame 4 21 102 10 animated", "frame 5 23 104 10 animated"]
+    );
+}
+
+#[test]
+fn the_last_of_a_long_list_is_found_from_the_end() {
+    for len in 0..40 {
+        let ids: Vec<NodeId> = (0..len).map(|i| i % 11).collect();
+        for id in 0..12 {
+            assert_eq!(
+                last_position(&ids, id),
+                ids.iter().rposition(|c| *c == id),
+                "{id} in {len}"
+            );
+        }
+    }
 }
 
 #[test]

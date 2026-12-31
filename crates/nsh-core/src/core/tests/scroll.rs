@@ -1510,6 +1510,77 @@ fn reveal_follows_unreported_scrolls() {
     assert_eq!(scrolls_of_scroll_view(&mut c), Vec::<f32>::new());
 }
 
+/// `scrollTo` moves a strip along its axis alone: a `reveal` that follows it,
+/// in the same commit or before the platform reported it, still counts the
+/// room the strip keeps above its content.
+#[test]
+fn reveal_counts_the_room_beside_the_content_of_a_strip_scrolled_before_it() {
+    let mut c = scroll_around_view(400.0, 116.0);
+    let height = ("height", StyleValue::Number(116.0));
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 8,
+                tag: Tag::Scroll,
+            },
+            Op::SetProp {
+                id: 8,
+                prop: Prop::Horizontal(true),
+            },
+            Op::SetProp {
+                id: 8,
+                prop: Prop::Scroll(ScrollProp::ContentInset(EdgeInsets {
+                    top: px(16.0),
+                    ..EdgeInsets::default()
+                })),
+            },
+            style_op(8, &[height]),
+            Op::Create {
+                id: 10,
+                tag: Tag::View,
+            },
+            style_op(10, &[("width", StyleValue::Number(900.0)), height]),
+            Op::Insert {
+                parent: 8,
+                child: 10,
+                before: None,
+            },
+            Op::Insert {
+                parent: 6,
+                child: 8,
+                before: None,
+            },
+        ],
+    );
+    c.commit().unwrap();
+    c.set_scroll_offset(8, point(px(0.0), px(-16.0)), u32::MAX);
+    let reveal = || Op::Command {
+        id: 10,
+        command: Command::Reveal(crate::RevealOptions {
+            vertical: crate::ScrollAlignment::Nearest,
+            animated: false,
+            ..Default::default()
+        }),
+    };
+    c.apply(Op::Command {
+        id: 8,
+        command: Command::ScrollTo {
+            x: px(80.0),
+            y: px(0.0),
+            animated: false,
+        },
+    })
+    .unwrap();
+    c.apply(reveal()).unwrap();
+    // The strip is 420 down the page. What it shows ends 16 below its 116,
+    // and the viewport is 300 high.
+    assert_eq!(scrolls_of_scroll_view(&mut c), vec![252.0]);
+    c.set_scroll_offset(2, point(px(0.0), px(0.0)), u32::MAX);
+    c.apply(reveal()).unwrap();
+    assert_eq!(scrolls_of_scroll_view(&mut c), vec![252.0]);
+}
+
 /// A zoomed scroll view scrolls over its zoomed content: `reveal` of a view
 /// near the content's end goes as far as the platform scrolls, not as far
 /// as the content would at scale 1.
@@ -2952,6 +3023,65 @@ fn a_scroll_view_keeps_its_place_when_the_modal_resizes() {
     assert_eq!(scrolled_from(&c.commit().unwrap(), 140.0), 0.0);
 }
 
+/// A container query answers after the first layout round: the scroll view of
+/// a fixed size is laid out again only in the next one.
+#[test]
+fn a_scroll_view_keeps_its_place_when_a_container_query_answers_the_modal() {
+    let mut c = core();
+    add(&mut c, 3, Tag::Modal, ROOT_ID, &[]);
+    add(&mut c, 7, Tag::View, 3, &[]);
+    add(&mut c, 2, Tag::Scroll, 7, &[]);
+    add(&mut c, 4, Tag::View, 2, &[]);
+    apply(&mut c, child_view(5, 2, 300.0, &[]));
+    for (id, class) in [
+        (7, "@container w-full"),
+        (2, "w-[100px] h-[100px]"),
+        (4, "h-[20px] @md:h-[60px]"),
+    ] {
+        apply(&mut c, vec![class_op(id, class)]);
+    }
+    c.set_root_size(3, size_pt(300.0, 400.0), Default::default());
+    c.commit().unwrap();
+    c.set_scroll_offset(2, point(px(0.0), px(100.0)), 0);
+
+    c.set_root_size(3, size_pt(500.0, 400.0), Default::default());
+    assert_eq!(scrolled_from(&c.commit().unwrap(), 100.0), 140.0);
+}
+
+/// Right to left, a boundary is walked again after its modal: what it keeps
+/// is noted once, or a later round would move it twice.
+#[test]
+fn a_right_to_left_modal_moves_its_scroll_view_once() {
+    let mut c = core();
+    add(&mut c, 3, Tag::Modal, ROOT_ID, &[]);
+    add(
+        &mut c,
+        7,
+        Tag::View,
+        3,
+        &[("direction", StyleValue::Str("rtl"))],
+    );
+    add(&mut c, 2, Tag::Scroll, 7, &[]);
+    add(&mut c, 6, Tag::View, 2, &[]);
+    add(&mut c, 4, Tag::View, 2, &[]);
+    apply(&mut c, child_view(5, 2, 300.0, &[]));
+    for (id, class) in [
+        (7, "@container w-full"),
+        (2, "w-[100px] h-[100px]"),
+        (6, "h-[10px]"),
+        (4, "h-[20px] @md:h-[60px]"),
+    ] {
+        apply(&mut c, vec![class_op(id, class)]);
+    }
+    c.set_root_size(3, size_pt(300.0, 400.0), Default::default());
+    c.commit().unwrap();
+    c.set_scroll_offset(2, point(px(0.0), px(100.0)), 0);
+
+    apply(&mut c, vec![class_op(6, "h-[30px]")]);
+    c.set_root_size(3, size_pt(500.0, 400.0), Default::default());
+    assert_eq!(scrolled_from(&c.commit().unwrap(), 100.0), 160.0);
+}
+
 /// Text above the viewport wrapping onto more lines moves what shows: the
 /// scroll view keeps it in place through the drag and the commit after it.
 #[test]
@@ -3898,6 +4028,62 @@ fn a_scroll_sent_after_the_list_went_is_replayed_too() {
     // The platform reports all three.
     c.set_scroll_offset(2, point(px(0.0), px(at)), 3);
     assert_eq!(commit_told(&mut c, 10).during, -40.0);
+}
+
+/// So is an offset the app sends then: the view shows what that puts there, not
+/// that and the scroll before it.
+#[test]
+fn an_offset_sent_after_the_list_went_is_replayed_too() {
+    let mut c = page_below_text();
+    add_parent_list(&mut c);
+    c.commit();
+    let by = Command::ScrollBy {
+        x: Points::ZERO,
+        y: Points(40.0),
+    };
+    apply(&mut c, vec![Op::Command { id: 2, command: by }]);
+    let gone = Op::Remove {
+        parent: 2,
+        child: 7,
+    };
+    c.commit();
+    apply(&mut c, vec![gone]);
+    c.commit();
+    let top = c.measure(10).unwrap().page.y.0 + 40.0;
+    let at = c.nodes[c.key(2).unwrap() as usize]
+        .scroll
+        .as_ref()
+        .unwrap()
+        .offset
+        .1;
+    let to = Command::ScrollTo {
+        x: Points::ZERO,
+        y: Points(at + 100.0),
+        animated: false,
+    };
+    apply(&mut c, vec![Op::Command { id: 2, command: to }]);
+    c.commit();
+    assert_eq!(c.measure(10).unwrap().page.y.0, top - 100.0);
+}
+
+/// An embedding app zooms as the content of a view kept at its end grows: the
+/// view gets one offset, which has the distance, so none is noted as counted.
+#[test]
+fn a_zoom_of_a_view_kept_at_its_end_counts_no_scroll() {
+    let mut c = page_to_its_end(80.0);
+    c.set_scroll_offset(2, point(px(0.0), px(480.0)), 0);
+    c.commit();
+    c.set_ui_scale(1.25);
+    set_height(&mut c, 6, 110.0);
+    let told = commit_told(&mut c, 10);
+    assert!(
+        matches!(told.scrolls[..], [(true, _)]),
+        "{:?}",
+        told.scrolls
+    );
+    assert_eq!((told.during, told.after), (-10.0, -10.0));
+    let scroll = c.nodes[c.key(2).unwrap() as usize].scroll.as_ref().unwrap();
+    assert_eq!((scroll.offset.1, scroll.ahead), (510.0, 0.0));
 }
 
 /// A view on its way to the end a key asked for takes no scroll from a resize,

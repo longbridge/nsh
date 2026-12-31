@@ -251,6 +251,8 @@ impl<M: TextEngine> Core<M> {
             resolve_uncached: false,
             class_env: ClassEnvironment::default(),
             appearance: crate::platform::Appearance::System,
+            window_schemes: rustc_hash::FxHashMap::default(),
+            taken_out_schemes: rustc_hash::FxHashMap::default(),
             system_dark: false,
             overlays: Vec::new(),
             overlay_state: overlay::Overlays::default(),
