@@ -1638,8 +1638,6 @@ impl InputState {
         let config = self.config.borrow();
         let style = &config.style;
         let color = self.anim_color.get().unwrap_or(style.color);
-        let color_changed =
-            self.configured.get() && e.props().char_format.Base.crTextColor != colorref(color);
         let bits = self.bits();
         let target_lcid = locale_to_lcid(config.locale);
         let composing = self.is_composing();
@@ -1679,6 +1677,7 @@ impl InputState {
         if shrink_client.is_some() {
             notify |= TXTBIT_CLIENTRECTCHANGE | TXTBIT_EXTENTCHANGE;
         }
+        let old = e.props().char_format;
         e.update(
             |p| {
                 let cf = &mut p.char_format;
@@ -1777,9 +1776,13 @@ impl InputState {
             self.applied_lcid.set(target_lcid);
             self.pending_inserted.set(None);
         }
-        if color_changed && !composing && e.is_empty() {
-            let mut cf = e.props().char_format;
-            cf.Base.dwMask = CFM_COLOR;
+        let mut cf = e.props().char_format;
+        if self.configured.get()
+            && !composing
+            && (cf.Base != old.Base || cf.wWeight != old.wWeight || cf.sSpacing != old.sSpacing)
+            && e.text_len() == Some(0)
+        {
+            cf.Base.dwMask &= !(CFM_LCID | CFM_CHARSET);
             e.without_undo(|| {
                 e.send(
                     EM_SETCHARFORMAT,
@@ -11044,9 +11047,9 @@ mod tests {
     }
 
     #[test]
-    fn an_emptied_input_types_in_its_new_color() {
+    fn an_emptied_input_types_in_its_new_style() {
         let surface = Surface::new(Default::default());
-        let (view, input) = multiline(&surface, 20.0, (460.0, 120.0));
+        let (view, input) = multiline(&surface, 32.0, (360.0, 120.0));
         let mut cfg = input.config.borrow().clone();
         cfg.locale = Some(nsh_core::platform::Locale::EN_US);
         cfg.style.color = Color(0xf5f3_ffff);
@@ -11057,16 +11060,17 @@ mod tests {
         process(&surface, &view, &input);
         assert_eq!(input.text(), "");
 
-        window_focus(&surface, false);
         cfg.style.color = Color(0x1b1a_2bff);
+        cfg.style.font_size = Points(24.0);
+        cfg.style.font_weight = 700;
         config(&surface, &view, &cfg);
-        window_focus(&surface, true);
         char_input(&surface, "b");
         assert_eq!(input.text(), "b");
-        assert_eq!(
-            selection_format_at(&input, 0).Base.crTextColor,
-            colorref(cfg.style.color)
-        );
+        let typed = selection_format_at(&input, 0);
+        let expected = editor(&input).props().char_format;
+        assert_eq!(typed.Base.crTextColor, colorref(cfg.style.color));
+        assert_eq!(typed.Base.yHeight, expected.Base.yHeight);
+        assert_eq!(typed.wWeight, cfg.style.font_weight);
         destroyed(&surface);
     }
 
