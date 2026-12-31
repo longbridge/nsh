@@ -991,10 +991,11 @@ struct Node {
     /// States it shows as a part of a control (`Prop::ProjectedStates`):
     /// its classes read them with its own, nothing else does.
     projected: u16,
-    /// `HOVERED` while a component's hit layer passes a pointer on to it
-    /// (`ElementRef::hover_at`): its classes and the `group-hover:`
-    /// classes inside it read it with its own states.
-    passed_hover: bool,
+    /// `HOVERED` and `PRESSED` while a component's hit layer passes a
+    /// pointer on to it (`ElementRef::hover_at`, `press_down_at`): its
+    /// classes and the `group-*:` classes inside it read them with its own
+    /// states. A byte holds both: every node has one.
+    passed: u8,
     /// How many nodes inside it (not itself) read a group's states: their
     /// classes have `group-*:` variants or they show a group's press
     /// (`classes.rs` `count_group_readers`). A group whose subtree has none
@@ -1667,7 +1668,7 @@ impl Node {
                 0
             },
             projected: 0,
-            passed_hover: false,
+            passed: 0,
             group_inside: 0,
             group_seen: 0,
             parts: None,
@@ -2762,6 +2763,9 @@ pub struct Core<M: TextEngine> {
     /// The views a pointer passed on into an element is over
     /// (`ElementRef::hover_at`), by element, innermost first.
     passed_hovers: rustc_hash::FxHashMap<NodeId, Vec<NodeId>>,
+    /// The views a pointer passed on into an element went down over
+    /// (`ElementRef::press_down_at`), by element: those that read `active:`.
+    passed_presses: rustc_hash::FxHashMap<NodeId, Vec<NodeId>>,
     /// Nodes whose `position: fixed` changed: made overlays (or views again)
     /// as the commit starts ([`Core::sync_fixed`]).
     fixed_changed: Vec<(Key, NodeId)>,
@@ -2945,6 +2949,13 @@ impl<M: TextEngine + 'static> Core<M> {
             .set_measure(Rc::new(move |font, text| {
                 crate::canvas::line_metrics(&*engine, font, text)
             }));
+        let engine = core.text_engine.clone();
+        core.components
+            .runtime
+            .set_measure_styled(Rc::new(move |style, text| {
+                crate::canvas::styled_advance(&*engine, style, text)
+            }));
+        core.share_classes();
         core
     }
 }
