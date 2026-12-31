@@ -1275,7 +1275,12 @@ program that describes them, builds the hosts and runners with them, and does ev
   components or modules of the same name when an engine starts. Crates may depend on each other, or on crates not
   listed (a shared crate of components), through plain Cargo path dependencies; only listed ones export to TS.
 - A Cargo workspace in `<app>/.nsh/rust`, written on every command (files only when they change; the `cli` crate and
-  `app.json` earlier versions wrote are removed), each member depending on every listed crate:
+  `app.json` earlier versions wrote are removed), each member depending on every listed crate. For a Rust app (`"root"`),
+  the workspace of `nsh package`, `nsh build` and `nsh check` (`.nsh/rust-describe`) has only `describe` and the `rust-*`
+  members: `test`, the hosts, the `*-app` runners, `android` and `web` (`JS_MEMBERS`) link QuickJS, and a member makes
+  Cargo resolve its crates even when it is not built. For the same reason no feature a Rust app
+  turns on may name one weakly (`nsh-js?/…`): Cargo locks such a crate as if it were on, so `nsh-js` takes `websocket`
+  from `nsh-core` (`__if_websocket!`). `nsh vendor` vendors the workspace of `nsh test` too. The members:
   - `describe` (nsh-core and the app's crates, nothing else): calls each crate's entry and prints one JSON document,
     `nsh_core::element::description::Description` (format `FORMAT`, the nsh-core version that wrote it, then per crate in
     `"rust"`'s order its specifier, exports with their kinds, TypeScript declarations, re-exported runtime values and
