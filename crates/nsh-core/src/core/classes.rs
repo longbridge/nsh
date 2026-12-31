@@ -12,7 +12,7 @@
 //! group name and state bits that changed, and walks only the subtrees that
 //! hold such readers (`restyle_group_readers`).
 
-use super::{Core, Key, Kind, NO_KEY, Positional, dirty, disabling_changes, pointer_bit};
+use super::{Core, Key, Kind, NO_KEY, Positional, dirty, disabling_changes, pointer_bit, prop_bit};
 use crate::{
     element::JsEvent,
     geometry::{Corners, Points, Size},
@@ -1837,7 +1837,11 @@ impl<M: TextEngine> Core<M> {
         let tracked = node
             .classes
             .as_ref()
-            .map_or(0, |c| c.tracked_states() & REPORTED);
+            .map_or(0, |c| c.tracked_states() & REPORTED)
+            | match node.prop_bits & prop_bit::TRACKS_PRESS {
+                0 => 0,
+                _ => state::PRESSED,
+            };
         if tracked != node.tracked {
             node.tracked = tracked;
             // The platform stops reporting the states it no longer tracks,

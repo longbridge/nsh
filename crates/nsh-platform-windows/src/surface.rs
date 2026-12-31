@@ -575,6 +575,14 @@ pub(crate) struct Surface {
     /// A top-level window that has not shown yet: its first show paints it
     /// before DWM composites it ([`crate::app::show_main`]).
     pub(crate) main_unshown: Cell<bool>,
+    /// The surface's window is a hidden standalone app host (`NshHost`) that
+    /// never shows; the app opens visible windows with `<Window>`.
+    pub(crate) hidden_host: Cell<bool>,
+    /// The app's title ([`AppOptions::title`](crate::AppOptions::title),
+    /// updated when the main window's title changes), kept here so a hidden
+    /// host can keep an empty Win32 title while `<Window>` and the tray read
+    /// it.
+    pub(crate) title: RefCell<String>,
     /// The surface is the standalone app's ([`crate::app::run_app`]'s
     /// view), not one embedded in another app, which keeps its lifecycle.
     pub(crate) standalone: Cell<bool>,
@@ -735,6 +743,8 @@ impl Surface {
             input_root: RefCell::default(),
             chrome: Default::default(),
             main_unshown: Cell::new(true),
+            hidden_host: Cell::new(false),
+            title: RefCell::new(String::new()),
             standalone: Cell::new(false),
             display: Cell::new(None),
             keep_size: Cell::new(false),
@@ -1458,6 +1468,34 @@ impl Surface {
         // otherwise do on every step.
         self.environment.set(env);
         self.control(|c| c.set_environment(env));
+    }
+
+    /// Seeds the logical size and scale of a hidden standalone host window
+    /// (`0x0`, never shown) before the engine starts, so `windowSize()` and
+    /// `pixelRatio()` reflect the launch defaults until the app opens a
+    /// `<Window>`.
+    pub(crate) fn assume_host_window(&self, size: Size<Points>, scale: f32) {
+        let scale = if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        };
+        let width = if size.width.0.is_finite() {
+            size.width.0.max(0.0)
+        } else {
+            0.0
+        };
+        let height = if size.height.0.is_finite() {
+            size.height.0.max(0.0)
+        } else {
+            0.0
+        };
+        self.scale.set(scale);
+        {
+            let mut s = self.root.state_mut();
+            s.frame.size = Size::new(Points(width), Points(height));
+        }
+        self.window_environment();
     }
 
     /// The window's client area is `pixels` big at `scale` pixels per point.

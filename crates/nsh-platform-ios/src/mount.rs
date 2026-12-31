@@ -963,6 +963,8 @@ pub(crate) struct Mounter {
     web_keyboard: Rc<crate::web::KeyboardEdge>,
     /// Animates the frames, insertions and removals of the current batch.
     layout_animation: Option<LayoutAnimation>,
+    /// The texts it resizes ([`TextView::pin`](crate::text_view::TextView::pin)).
+    pinned: RefCell<Vec<NodeId>>,
     /// How the content of a view follows its next frame
     /// (`MountItem::FrameContent`): the view, the mode and the size its
     /// children are laid out at.
@@ -1223,6 +1225,7 @@ impl Mounter {
             auto_focus: Vec::new(),
             web_keyboard: Rc::default(),
             layout_animation: None,
+            pinned: RefCell::default(),
             frame_content: None,
             carried: Vec::new(),
             follow_runs: Cell::new(0),
@@ -1385,6 +1388,17 @@ impl Mounter {
         }
         if let Some(animation) = self.layout_animation.take() {
             self.animate_appearing(&animation, previews.as_ref());
+            // A batch brings a text's new size before its new lines, which
+            // may be flush with the other side.
+            for id in self.pinned.take() {
+                if let Some(Slot {
+                    native: Native::Text(text),
+                    ..
+                }) = self.slot(id)
+                {
+                    text.pin();
+                }
+            }
         }
         self.frame_content = None;
         self.carried.clear();
@@ -2286,6 +2300,16 @@ impl Mounter {
                     let moves = match update {
                         // Views that already had a frame move; new ones appear.
                         Some(t) if !self.appears(id) && from != CGSize::ZERO => {
+                            let to = CGSize::new(
+                                frame.size.width.0 as CGFloat,
+                                frame.size.height.0 as CGFloat,
+                            );
+                            if let Native::Text(text) = &s.native
+                                && from != to
+                            {
+                                text.pin();
+                                self.pinned.borrow_mut().push(id);
+                            }
                             let target = view.retain();
                             // A shared element's content follows the move
                             // until it ends ([`Mounter::content_followed`]).
@@ -2635,23 +2659,24 @@ impl Mounter {
                     // UIKit keeps the offset when the inset changes: content
                     // resting at its start would end up under the new inset
                     // (a page's first rows under a header it scrolls under),
-                    // or short of it. It rests at the new start instead.
-                    let horizontal = s.horizontal;
+                    // or short of it. It rests at the new start instead, on
+                    // either axis: a strip keeps the room above its cards.
                     let start = |scroll: &UIScrollView| {
                         let inset = scroll.adjustedContentInset();
-                        if horizontal { -inset.left } else { -inset.top }
+                        CGPoint::new(-inset.left, -inset.top)
                     };
-                    let along = |offset: CGPoint| if horizontal { offset.x } else { offset.y };
-                    let at_start =
-                        !scroll.isDragging() && along(scroll.contentOffset()) <= start(scroll);
+                    let (at, rest) = (scroll.contentOffset(), start(scroll));
+                    // UIKit rounds an offset to whole pixels.
+                    let still = !scroll.isDragging();
+                    let left = still && at.x <= rest.x + 0.5;
+                    let top = still && at.y <= rest.y + 0.5;
                     target.with_discrete_scroll(|| scroll.setContentInset(inset));
-                    if at_start && along(scroll.contentOffset()) != start(scroll) {
-                        let mut offset = scroll.contentOffset();
-                        if horizontal {
-                            offset.x = start(scroll);
-                        } else {
-                            offset.y = start(scroll);
-                        }
+                    let (at, rest) = (scroll.contentOffset(), start(scroll));
+                    let offset = CGPoint::new(
+                        if left { rest.x } else { at.x },
+                        if top { rest.y } else { at.y },
+                    );
+                    if offset != at {
                         target.with_discrete_scroll(|| scroll.setContentOffset(offset));
                     }
                     // The indicators' insets by the same change, keeping the
@@ -3139,10 +3164,20 @@ impl Mounter {
                 let bounds = scroll.bounds().size;
                 let max_x = (size.width + inset.right - bounds.width).max(-inset.left);
                 let max_y = (size.height + inset.bottom - bounds.height).max(-inset.top);
-                let offset = CGPoint::new(
+                let mut offset = CGPoint::new(
                     (x.0 as CGFloat).clamp(-inset.left, max_x),
                     (y.0 as CGFloat).clamp(-inset.top, max_y),
                 );
+                // Zoomable content goes to both; any other view along its
+                // axis, keeping the inset beside its content.
+                if s.zoom_view().is_none() {
+                    let at = scroll.contentOffset();
+                    if s.horizontal {
+                        offset.y = at.y;
+                    } else {
+                        offset.x = at.x;
+                    }
+                }
                 self.target.scroll_applied(id);
                 self.target.set_offset(scroll, offset, animated);
             }

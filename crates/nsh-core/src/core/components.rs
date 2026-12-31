@@ -1485,6 +1485,18 @@ struct SecondInstances {
     next: Option<AnswerSlot<crate::single_instance::SecondInstance>>,
 }
 
+/// Whether what is matched is an item's content ([`Region::Item`]).
+///
+/// [`Region::Item`]: crate::element::flow::Region::Item
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum InItem {
+    No,
+    /// The item shown, drawn again.
+    Same,
+    /// Another one than shown.
+    New,
+}
+
 /// The core's component state.
 pub(super) struct Components {
     pub(super) web_evaluations: super::web_evaluation::Evaluations,
@@ -1630,6 +1642,23 @@ pub(super) struct Components {
     /// they take over: a view with a shared element key, old or new, takes
     /// part in no matching ([`Core::match_child`]).
     pub(super) flipping: bool,
+    /// While an item's content is matched ([`Region::Item`]), down through
+    /// its nodes: what is pressable there reports a press going in and out,
+    /// listened to or not, and what hears one end of a pan, a pinch or a
+    /// rotation the other too, so the core knows of one in progress
+    /// ([`Core::item_held`]). (Regions in it are made anew with the next
+    /// item.)
+    ///
+    /// [`Region::Item`]: crate::element::flow::Region::Item
+    pub(super) in_item: InItem,
+    /// The views whose content took another item's in this commit
+    /// ([`Core::show_new_items`]).
+    pub(super) new_items: Vec<NodeId>,
+    /// The texts that changed color and have a transition for it: in a view
+    /// of `new_items`, or `prop_bit::STILL`.
+    pub(super) recolored: Vec<NodeId>,
+    /// Whether any node was ever `prop_bit::STILL`.
+    pub(super) still: bool,
     /// The parents nodes moved out of and into since the order watches
     /// last looked (`core/watch.rs`), as an app's keyed reorder moves its
     /// rows: only a watch whose elements share one of them (or an ancestor
@@ -1928,6 +1957,10 @@ impl Default for Components {
             merges: FxHashMap::default(),
             filling: None,
             flipping: false,
+            in_item: InItem::No,
+            new_items: Vec::new(),
+            recolored: Vec::new(),
+            still: false,
             moved: Vec::new(),
             relinked: Vec::new(),
             placement_counts,
@@ -5325,6 +5358,9 @@ impl<M: TextEngine> Core<M> {
             let _ = self.apply_op(Op::SetProp { id, prop });
         }
         self.components.props = props;
+        if self.components.in_item == InItem::New {
+            self.take_initial_text(id, new, old);
+        }
         let animated_changed = has_rare && new.animated() != old.animated();
         if new.inline != old.inline || animated_changed {
             let _ = self.apply_op(inline_style(id, new.inline.as_deref(), new.animated(), app));
@@ -5374,6 +5410,30 @@ impl<M: TextEngine> Core<M> {
                     }
                 }
             }
+        }
+    }
+
+    /// Input `id`, unedited, is another item's now: it starts from that
+    /// one's text (a `defaultValue` is only read by a new input).
+    fn take_initial_text(&mut self, id: NodeId, new: &Attrs, old: &Attrs) {
+        let value = |attrs: &Attrs| attrs.props.iter().any(|p| matches!(p, Prop::Value(_)));
+        let initial = |attrs: &Attrs| {
+            attrs.props.iter().find_map(|p| match p {
+                Prop::DefaultValue(text) => Some(text.clone()),
+                _ => None,
+            })
+        };
+        let text = initial(new);
+        if value(new) || text.is_none() && !value(old) && initial(old).is_none() {
+            return;
+        }
+        let text = text.unwrap_or_default();
+        let shown = (self.key(id).ok())
+            .and_then(|key| self.nodes[key as usize].input.as_ref())
+            .is_some_and(|input| input.value == text);
+        if !shown {
+            let prop = Prop::Value(text);
+            let _ = self.apply_op(Op::SetProp { id, prop });
         }
     }
 
@@ -5583,6 +5643,25 @@ impl<M: TextEngine> Core<M> {
         for (kind, handler) in &el.handlers {
             mask.set(*kind, true);
             inst.handlers.push(id, *kind, handler.clone());
+        }
+        if self.components.in_item != InItem::No {
+            if crate::input::has_tap(mask) {
+                mask.set(EventKind::PressDown, true);
+                mask.set(EventKind::PressUp, true);
+            } else if mask.contains(EventKind::LongPress) {
+                // (`onPressDown` would make it take the taps meant for what
+                // is around it.)
+                if let Ok(key) = self.key(id) {
+                    self.nodes[key as usize].prop_bits |= super::prop_bit::TRACKS_PRESS;
+                    self.update_tracking(key);
+                }
+            }
+            for (start, end) in super::touch::GESTURES {
+                if mask.contains(start) || mask.contains(end) {
+                    mask.set(start, true);
+                    mask.set(end, true);
+                }
+            }
         }
         // The responder hears the touches the platform reports.
         if let Some(responder) = &el.responder {
@@ -8973,6 +9052,7 @@ impl<M: TextEngine> Core<M> {
         // Before a cancelled press's release is dropped: it still ends the
         // span's press.
         self.span_state(id, kind);
+        self.note_gesture(id, kind);
         // A cancelled press's release reaches no one, JS included.
         if self.drop_cancelled_press(id, kind, payload) {
             return true;
@@ -11265,8 +11345,8 @@ impl<M: TextEngine> Core<M> {
             }
             EventKind::BackPress => {
                 // The top overlay listening to it in the root view that
-                // heard it takes it first: the surface's, or a dialog's,
-                // which listens for its overlays alone.
+                // heard it takes it first: the surface's, another window's
+                // or a dialog's, which listen for their overlays alone.
                 if self.overlay_cancel(id, true) {
                     return true;
                 }
@@ -11283,10 +11363,13 @@ impl<M: TextEngine> Core<M> {
                         return false;
                     }
                 }
-                let _ = self.apply_op(Op::Command {
-                    id: crate::ROOT_ID,
-                    command: Command::Back,
-                });
+                // In the window it was pressed in, unless that has closed.
+                if let Ok(key) = self.key(id) {
+                    let _ = self.apply_op(Op::Command {
+                        id: self.key_window(key),
+                        command: Command::Back,
+                    });
+                }
                 true
             }
             EventKind::BackProgress if id == crate::ROOT_ID => {

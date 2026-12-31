@@ -538,7 +538,7 @@ fn display_room(root: &NshView) -> Option<Size<Points>> {
     Some(size(px(g.width() as f32), px(g.height() as f32)))
 }
 
-fn open(surface: &Rc<Surface>, root_id: NodeId, root: &NshView, view: &NshView) {
+pub(crate) fn open(surface: &Rc<Surface>, root_id: NodeId, root: &NshView, view: &NshView) {
     style_display(root);
     let painter: PopupPainter = glib::Object::new();
     let popover = gtk::Popover::new();

@@ -1805,7 +1805,7 @@ fn a_dialog_above_takes_escape_and_back_from_the_overlays_under_it() {
 }
 
 #[test]
-fn escape_cancels_the_top_overlay_of_the_window_it_is_pressed_in() {
+fn escape_and_back_cancel_the_top_overlay_of_the_window_they_are_pressed_in() {
     use crate::{
         KeyCapture,
         desktop::{DesktopCommand, OpenWindow},
@@ -1914,6 +1914,17 @@ fn escape_cancels_the_top_overlay_of_the_window_it_is_pressed_in() {
         "A's overlay, not B's"
     );
     assert_eq!(cancelled(&press(&mut c, in_b)), [34]);
+    // Back does the same, from the window's root view, which listens to it
+    // for its overlays.
+    let hears_back = |c: &Core<FakeEngine>, id: NodeId| {
+        let key = c.key(id).unwrap();
+        c.nodes[key as usize]
+            .mounted_events()
+            .contains(EventKind::BackPress)
+    };
+    assert!(hears_back(&c, 10) && hears_back(&c, 30) && !hears_back(&c, ROOT_ID));
+    assert!(c.component_event(10, EventKind::BackPress, &EventPayload::None));
+    assert_eq!(cancelled(&js_events(&mut c)), [14]);
 
     // A's content taking Escape leaves B's bound.
     apply(
@@ -1945,6 +1956,17 @@ fn escape_cancels_the_top_overlay_of_the_window_it_is_pressed_in() {
     // A key matched in the old table still names A: B's overlay does not
     // hear it.
     assert!(cancelled(&press(&mut c, in_a)).is_empty());
+    // Back sent before goes back in A.
+    assert!(!hears_back(&c, 10) && hears_back(&c, 30));
+    assert!(c.component_event(10, EventKind::BackPress, &EventPayload::None));
+    let batch = c.commit().unwrap();
+    assert!(batch.items.iter().any(|i| matches!(
+        i,
+        MountItem::Command {
+            id: 10,
+            command: Command::Back,
+        }
+    )));
 }
 
 #[test]
