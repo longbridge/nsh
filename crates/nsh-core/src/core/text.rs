@@ -997,12 +997,13 @@ impl<M: TextEngine> Core<M> {
         let hidden = created && self.displays_none(key);
         let (mut width, had_need) = block_layout.map_or((None, f32::INFINITY), |l| {
             let cx = self.text_cx(l);
+            let width = Some(cx.attachment_width).filter(|w| !w.is_nan());
             let need = if cx.attachments_limited {
                 f32::INFINITY
             } else {
                 cx.attachments_need
             };
-            (cx.attachment_width, need)
+            (width, need)
         });
         let old = self.nodes[key as usize]
             .rare
@@ -1063,10 +1064,20 @@ impl<M: TextEngine> Core<M> {
                     // What is around the text did not cut its views, and the
                     // width it got from what was in it is no limit to what is
                     // in it now: they are fitted again in the one it then has.
-                    self.text_cx(l).attachment_width = room;
+                    let cx = self.text_cx(l);
+                    (cx.attachment_width, cx.attached_width) = (room.unwrap_or(f32::NAN), f32::NAN);
                     width = room;
                     // Also where the text comes out as it was.
                     unplaced |= created;
+                } else if let (Some(width), Some(l)) = (width, block_layout) {
+                    let had = self.text_cx(l).attached_width;
+                    let laid = self.layout.unrounded_layout(layout);
+                    if had < width && laid.size.width + laid.margin.horizontal_axis_sum() > had {
+                        // Wider than the text was: the room there is may be
+                        // less by now, and the text come out as it was.
+                        self.text_cx(l).attached_width = f32::NAN;
+                        unplaced |= created;
+                    }
                 }
                 need = need.max(laid.needs);
                 cut_from = laid.cut_from;
@@ -1095,7 +1106,7 @@ impl<M: TextEngine> Core<M> {
                 // than they need.
                 if width.is_none_or(|room| stay && had_need > room) {
                     // Others were laid out in more room.
-                    (cx.attachment_width, cx.attachments_need) = (None, f32::INFINITY);
+                    (cx.attachment_width, cx.attachments_need) = (f32::NAN, f32::INFINITY);
                 } else {
                     cx.attachments_limited = true;
                 }
@@ -1197,40 +1208,48 @@ impl<M: TextEngine> Core<M> {
             return false;
         };
         let cx = self.text_cx(l);
-        let last = cx.attachment_width.replace(width);
-        let mut room = Some(width);
-        if cx.attachments_limited {
+        let last = cx.attachment_width;
+        let had = std::mem::replace(&mut cx.attached_width, width);
+        let (limited, mut space) = (cx.attachments_limited, Some(width));
+        if limited {
             cx.attachments_limited = false;
             let widest = std::mem::replace(&mut cx.attachments_need, f32::INFINITY);
             // What is around it may have got wider in this very layout.
             let now = self.own_maximum(l);
-            if now.is_none() || now > last {
-                room = now;
+            if now.is_none_or(|now| now > last) {
+                space = now;
             } else if widest <= width {
+                // Cut by that maximum, not by the text, which is as wide as
+                // their longest lines.
+                let room = self.attachment_room(l, last, width);
+                let cx = self.text_cx(l);
+                cx.attachment_width = if cx.attachments_fit { width } else { room };
                 return false;
             }
         }
         let cx = self.text_cx(l);
         if cx.attachments_need <= width {
             // They fit as they are.
-            cx.attachments_fit = true;
+            (cx.attachments_fit, cx.attachment_width) = (true, width);
             return false;
         }
-        if last == Some(width) && room == last {
+        let same = had == width || limited && last == width;
+        if same && !last.is_nan() && space == Some(width) {
             return false;
         }
         if !self.was_fitted(key) {
             self.set_fitted(key);
-        } else if last.is_some() {
+        } else if !last.is_nan() && !had.is_nan() {
             // Fitted once in this commit, the text took another width from
             // them: sized by its content, its attachments by its width (a
-            // cyclic percentage). That width is the one they settle in, or
-            // each later layout of the text would fit them again and widen
-            // it again. Not where a later round let them take their own widths
-            // again (`update_attachments`).
+            // cyclic percentage). They settle in it, or each later layout of
+            // the text would fit them again and widen it again. Not where a
+            // later round let them take their own widths again, or one of them
+            // got wider than the text (`update_attachments`).
+            self.text_cx(l).attachment_width = self.attachment_room(l, last, width);
             return false;
         }
-        let (mut fit, mut need) = (true, 0.0f32);
+        let (mut fit, mut shares, mut need) = (true, false, 0.0f32);
         // Of the first one, and known only where there is no other.
         let mut cut_from = self.text_cx(l).attachment_cut_from;
         let ratio = self.frame_ratio();
@@ -1249,10 +1268,11 @@ impl<M: TextEngine> Core<M> {
             } else {
                 f32::NAN
             };
-            let laid = self.layout_attachment(a, layout, room, None, known);
+            let laid = self.layout_attachment(a, layout, space, None, known);
             cut_from = if i == 1 { laid.cut_from } else { f32::NAN };
             let now = placed(self.layout.unrounded_layout(layout));
             fit &= !self.is_squeezed(layout, &laid);
+            shares |= laid.shares;
             need = need.max(laid.needs);
             let size = |(at, size)| rounded_size(at, size, ratio);
             if laid.margins_changed || now != before && size(now) != size(before) {
@@ -1267,13 +1287,21 @@ impl<M: TextEngine> Core<M> {
                 self.emit_attachment_frames(a, false);
             }
         }
+        // Cut, but as they were in more room: that is not what cuts them.
+        let room = if !fit && !resized && !shares {
+            self.attachment_room(l, last, width)
+        } else {
+            width
+        };
         let cx = self.text_cx(l);
         (cx.attachments_fit, cx.attachments_need) = (fit, need);
         cx.attachment_cut_from = cut_from;
-        if resized && room != Some(width) {
+        cx.attachment_width = if resized && space != Some(width) {
             // To be fitted to what the text then has.
-            cx.attachment_width = None;
-        }
+            f32::NAN
+        } else {
+            room
+        };
         resized = resized || moved && self.baselines_moved(key, l);
         if resized {
             // Mounted also where the text comes out equal, as when a view gives
@@ -1282,6 +1310,20 @@ impl<M: TextEngine> Core<M> {
             self.attachments_resized = true;
         }
         resized
+    }
+
+    /// The width to lay out the attachments of text `layout` in from now on,
+    /// which came out as they are in a content box `last` wide and leave it
+    /// `width`. Where a text sized by its content got narrower that is `last`:
+    /// what is around it may leave it as much for others. If it is less by
+    /// then, those that come out wider than the text are fitted again
+    /// ([`Self::update_attachments`]).
+    fn attachment_room(&self, layout: LayoutId, last: f32, width: f32) -> f32 {
+        if last > width && self.layout.width_from_content(layout) {
+            last
+        } else {
+            width
+        }
     }
 
     /// Whether the attachments of text block `key` were fitted to its width in

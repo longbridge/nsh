@@ -1804,11 +1804,15 @@ struct TextContext<P> {
     /// it again ([`Core::emit_frames_in`]). [`LaidText::content`] is where
     /// its lines went, which can differ (`align-middle`, `text-nowrap`).
     content_box: Bounds<Points>,
-    /// The width of the content box its attachments are laid out in (that
-    /// of its last final layout, [`Core::fit_attachments`]); `None` until
-    /// it has one, or it is to take another from them, when they take their
+    /// The width its attachments are laid out in: that of its content box when
+    /// they were fitted to it ([`Core::fit_attachments`]). `NAN` until they
+    /// were, or it is to take another from them, when they take their
     /// max-content width.
-    attachment_width: Option<f32>,
+    attachment_width: f32,
+    /// The width of its content box with them in it, `NAN` where they are to
+    /// be fitted to it again. Less than [`Self::attachment_width`] where it is
+    /// sized by views that wrap: they are as wide as their longest lines.
+    attached_width: f32,
     /// Its attachments are as wide in [`Self::attachment_width`] as they would
     /// be with more room: one that is not later may be cut by a width that came
     /// from them ([`Core::update_attachments`]).
@@ -1995,7 +1999,8 @@ impl<P> TextContext<P> {
             baseline: NO_BASELINE,
             laid_out: None,
             content_box: Bounds::default(),
-            attachment_width: None,
+            attachment_width: f32::NAN,
+            attached_width: f32::NAN,
             attachments_fit: false,
             attachments_need: f32::INFINITY,
             attachment_cut_from: f32::NAN,
@@ -2031,6 +2036,7 @@ impl<P> TextContext<P> {
             laid_out: None,
             content_box: Bounds::default(),
             attachment_width: self.attachment_width,
+            attached_width: self.attached_width,
             attachments_fit: self.attachments_fit,
             attachments_need: if self.attachments_limited {
                 f32::INFINITY

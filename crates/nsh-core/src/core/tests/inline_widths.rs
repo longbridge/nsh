@@ -133,6 +133,114 @@ fn a_label_that_wraps_short_of_the_text_sizes_it() {
     }
 }
 
+/// A text cut by a maximum of its own, or of a box around it, gets as narrow as
+/// the longest line of its views: that is not all the room there is for them.
+#[test]
+fn a_text_cut_by_a_maximum_keeps_the_room_it_has() {
+    let labels = [
+        "hello world and more",
+        "a label on several lines",
+        "wider than that one is",
+        "a longer label that goes on",
+        "hi",
+        "eighteen letters in",
+        LABELS[4],
+        "hello world and more",
+        "hello world",
+        "hello world or more",
+    ];
+    let paddings = ["", "px-2", "px-5", "p-1", "px-3 border-2", "", "px-1"];
+    for (around, text) in [
+        ("items-start", "max-w-[90px]"),
+        ("items-start max-w-[90px]", ""),
+        ("items-start w-[90px]", "max-w-full"),
+        ("items-start max-w-[90px]", "max-w-full"),
+        ("flex-row w-[90px]", ""),
+        ("items-start", "w-[90px]"),
+        ("items-start w-[90px]", "w-full"),
+        ("w-[90px]", ""),
+    ] {
+        for before in ["", "ab "] {
+            for view in ["", "px-2", "mx-2", "max-w-[80px]", "max-w-full"] {
+                let steps: Vec<_> = labels.iter().map(|label| (view, *label)).collect();
+                steps_with(|| LongestLine, around, text, before, &steps);
+            }
+            for label in labels {
+                let steps = paddings.map(|view| (view, label));
+                steps_with(|| LongestLine, around, text, before, &steps);
+            }
+        }
+    }
+}
+
+/// That room can get less while the text stays as narrow as it is: views that
+/// change then are cut by what is left.
+#[test]
+fn a_text_cut_by_a_maximum_that_gets_less_cuts_its_views() {
+    for text in ["", "max-w-full"] {
+        for before in ["", "ab "] {
+            for view in ["", "px-2", "max-w-full"] {
+                for left in [85, 80, 75, 70, 40] {
+                    let around = format!("items-start w-[{left}px]");
+                    let shown = |around: &str, label: &str| {
+                        paragraph(LongestLine, around, text, before, view, label)
+                    };
+                    let first = "eighteen letters in";
+                    let (mut c, mut sent) = shown("items-start w-[90px]", first);
+                    apply(&mut c, vec![class_op(1000, &around)]);
+                    sent.items.extend(settled(&mut c).items);
+                    for label in ["sixteen letters", "hello world and more", "hi", first] {
+                        let set = label.into();
+                        apply(
+                            &mut c,
+                            vec![Op::SetText {
+                                id: LABEL_TEXT,
+                                text: set,
+                            }],
+                        );
+                        sent.items.extend(settled(&mut c).items);
+                        assert_eq!(
+                            frames(&sent),
+                            frames(&shown(&around, label).1),
+                            "{text:?} {before:?} {view:?} {left} {label:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Also where its view takes more of what is left once the text was laid out in
+/// it, as with the style of a container that got narrower.
+#[test]
+fn a_view_restyled_by_its_container_is_cut_by_what_is_left() {
+    for (view, label) in [
+        ("@max-[80px]:px-[10px]", "eleven chars twelve chars"),
+        ("@max-[80px]:px-[10px]", "twelve chars"),
+        ("@max-[80px]:px-[10px]", "hello world and more"),
+    ] {
+        let narrow = "@container items-start w-[70px]";
+        let shown = |around: &str, label: &str| {
+            paragraph(LongestLine, around, "max-w-full", "", view, label)
+        };
+        let (mut c, mut sent) = shown("@container items-start w-[90px]", "eighteen letters in");
+        let set = Op::SetText {
+            id: LABEL_TEXT,
+            text: label.into(),
+        };
+        apply(&mut c, vec![class_op(1000, narrow), set]);
+        while let Some(next) = c.commit() {
+            sent.items.extend(next.items);
+        }
+        assert_eq!(
+            frames(&sent),
+            frames(&shown(narrow, label).1),
+            "{view:?} {label:?}"
+        );
+    }
+}
+
 /// What the padding of a view grows by is not taken from its label.
 #[test]
 fn padding_that_changes_sizes_the_text() {
