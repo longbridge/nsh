@@ -29,7 +29,7 @@ use nsh_core::{
 };
 use rustc_hash::FxHashMap;
 
-use crate::view::{NshView, TEXT_OVERHANG, ViewState};
+use crate::view::{NshView, ViewState};
 
 /// Pango units per point.
 const SCALE: f32 = pango::SCALE as f32;
@@ -2964,9 +2964,16 @@ pub(crate) fn clip_room(state: &ViewState) -> Option<(f32, f32)> {
         return None;
     }
     // Glyphs are about as tall as their font size: from a quarter more on, a line
-    // holds what hinting adds.
+    // holds what hinting adds. The room goes on to half more, where the clip then
+    // holds the whole text node and GSK can drop it. Continuous corners are drawn
+    // in pieces, which it would only make larger.
     let size = (drawn.text.spans.iter()).fold(0.0, |most: f32, s| most.max(s.style.font_size.0));
-    let tight = |line: &Line| line.info.height.0 < size * 1.25;
+    let most = if state.style.continuous_corners {
+        1.25
+    } else {
+        1.5
+    };
+    let tight = |line: &Line| line.info.height.0 < size * most;
     let borders = state.borders();
     let widths = borders.widths.to_array();
     let room = |gap: f32, line: &Line, side: usize| {
@@ -3090,7 +3097,7 @@ pub(crate) fn draw_clipped_background(
         for span in &mut text.spans {
             span.style.color = nsh_core::Color(0x000000ff);
         }
-        build(&text, layout, drawn.content).map(|node| with_room(&node))
+        build(&text, layout, drawn.content, true)
     });
     if let Some(mask) = mask {
         // The mask first, then what it masks.
@@ -3145,7 +3152,8 @@ pub(crate) fn draw(snapshot: &gtk::Snapshot, state: &ViewState, cut: Option<Edge
     }
     let node = drawn.node.get_or_init(|| {
         let layout = drawn.layout.downcast::<LinuxLayout>()?;
-        build(&drawn.text, layout, drawn.content)
+        let room = drawn.text.shadow.is_some();
+        build(&drawn.text, layout, drawn.content, room)
     });
     let Some(node) = node else { return };
     match cut {
@@ -3203,14 +3211,8 @@ fn draw_shadowed(
     };
     let glyphs = glyphs.get_or_init(|| {
         let [x0, y0, x1, y1] = edges(&shadowed.child().bounds());
-        // But for what [`with_room`] added.
-        let room = TEXT_OVERHANG;
-        [
-            (x0 - 1.0).floor(),
-            (y0 + room - 1.0).floor(),
-            (x1 + 1.0).ceil(),
-            (y1 - room + 1.0).ceil(),
-        ]
+        // [`roomy_bounds`] are so above and below.
+        [(x0 - 1.0).floor(), y0, (x1 + 1.0).ceil(), y1]
     });
     // Only the edges that hide about a point of the glyphs or more: a view its
     // text's size cuts nothing, and may grow without a new node.
@@ -3244,9 +3246,15 @@ fn draw_shadowed(
 /// a mask, a shadow). A text node's bounds may miss a row of a hinted glyph on
 /// a fractional baseline: a clear node around it makes room.
 fn with_room(node: &gsk::RenderNode) -> gsk::RenderNode {
-    let bounds = node.bounds().inset_r(0.0, -TEXT_OVERHANG);
-    let room = gsk::ColorNode::new(&gtk::gdk::RGBA::TRANSPARENT, &bounds);
+    let room = gsk::ColorNode::new(&gtk::gdk::RGBA::TRANSPARENT, &roomy_bounds(&node.bounds()));
     gsk::ContainerNode::new(&[room.upcast(), node.clone()]).upcast()
+}
+
+/// `bounds` with a point more above and below, out to whole points: a fractional
+/// baseline may take a row a part of one further.
+fn roomy_bounds(bounds: &graphene::Rect) -> graphene::Rect {
+    let [x0, y0, x1, y1] = edges(bounds);
+    rect([x0, (y0 - HINTED_INK).floor(), x1, (y1 + HINTED_INK).ceil()])
 }
 
 /// Appends the text's node in the color it has now. `roomy` keeps the node
@@ -3302,16 +3310,20 @@ fn append(
 }
 
 /// The render node of a laid out text: glyph runs split where the color
-/// or decoration changes, decorations, the shadow.
+/// or decoration changes, decorations, the shadow. With `room` it is as
+/// [`with_room`] makes one.
 fn build(
     text: &AttributedText,
     layout: &LinuxLayout,
     content: Bounds<Points>,
+    room: bool,
 ) -> Option<gsk::RenderNode> {
     if layout.runs.is_empty() {
         return None;
     }
     let snapshot = gtk::Snapshot::new();
+    // The bounds of the glyphs, for `room`.
+    let mut ink: Option<graphene::Rect> = None;
     let default = ResolvedTextStyle::default();
     let px = device_pixel();
     // One underline per line: a line set in several fonts (a CJK fallback
@@ -3404,6 +3416,10 @@ fn build(
                     &graphene::Point::new(origin + first, baseline),
                 )
             {
+                if room {
+                    let bounds = node.bounds();
+                    ink = Some(ink.map_or(bounds, |ink| ink.union(&bounds)));
+                }
                 snapshot.append_node(node);
             }
             if !style.decoration.is_none() {
@@ -3438,6 +3454,9 @@ fn build(
             }
         },
     );
+    if let Some(ink) = ink {
+        snapshot.append_color(&gtk::gdk::RGBA::TRANSPARENT, &roomy_bounds(&ink));
+    }
     let node = snapshot.to_node()?;
     Some(match text.shadow {
         Some(shadow) => {
@@ -3447,7 +3466,7 @@ fn build(
                 shadow.offset_y.0,
                 shadow.radius.0,
             );
-            gsk::ShadowNode::new(with_room(&node), &[shadow]).upcast()
+            gsk::ShadowNode::new(node, &[shadow]).upcast()
         }
         None => node,
     })
@@ -5541,6 +5560,81 @@ mod tests {
         });
     }
 
+    /// A glyph at any place between two pixels loses no row where GSK draws its
+    /// text into an image: with a shadow, as a mask, in an animated color and
+    /// clipped to continuous corners.
+    #[test]
+    fn a_text_drawn_into_an_image_keeps_its_strokes() {
+        crate::gtk_test::run(|| {
+            let engine = PangoTextEngine::new("sans-serif".into());
+            // A GPU renderer, where there is one: the cairo renderer clips less.
+            let window = gtk::Window::new();
+            WidgetExt::realize(&window);
+            let renderer = window.renderer().expect("a renderer");
+            let drawn = |s: &str, size: f32, top: f32, case: &str| {
+                let style = ResolvedTextStyle {
+                    font_family: Some(nsh_core::FontFamily::new("Noto Sans CJK SC")),
+                    font_size: Points(size),
+                    line_height: Points((size * 1.45).round()),
+                    color: Color(if case == "gradient" { 0 } else { 0x000000ff }),
+                    ..ResolvedTextStyle::default()
+                };
+                let mut t = text(&[(s, style)]);
+                // Far from the view.
+                t.shadow = blue_shadow(500.0, 0.0, 0.0).filter(|_| case == "shadow");
+                let prepared = engine.prepare(&t);
+                let measured = engine.measure(&prepared, None);
+                let layout = engine.layout(&prepared, measured);
+                let view = NshView::new(1, nsh_core::ViewKind::Text);
+                let at = nsh_core::geometry::point(Points(0.0), Points(top));
+                set(&view, &Arc::new(t), &layout, Bounds::new(at, measured));
+                let mut state = view.state_mut();
+                match case {
+                    "gradient" => {
+                        let mut style = nsh_core::Style::default();
+                        for (name, value) in [
+                            ("backgroundImage", "linear-gradient(#000, #000)"),
+                            ("backgroundClip", "text"),
+                        ] {
+                            style.set(name, nsh_core::StyleValue::Str(value)).unwrap();
+                        }
+                        *state.style = style.view;
+                    }
+                    "animated color" => state.anim.color = Some(Color(0x000000ff)),
+                    "continuous corners" => {
+                        state.style.overflow_hidden = true;
+                        state.style.border_radius = Points(4.0);
+                        state.style.continuous_corners = true;
+                    }
+                    _ => {}
+                }
+                let (width, height) = (measured.width.0, measured.height.0);
+                state.frame = crate::gtk_test::frame(0.0, 0.0, width, height);
+                drop(state);
+                let pixels = painted_by(&renderer, |s| view.draw(s));
+                pixels.iter().map(|p| p[3]).collect::<Vec<_>>()
+            };
+            let cases = ["shadow", "gradient", "animated color", "continuous corners"];
+            for size in [11.0, 13.0, 14.0, 16.0] {
+                for top in [0.0, 0.25, 0.4, 0.6, 0.8] {
+                    // One at a time: a taller glyph beside one makes room for it.
+                    for c in "载日志签盒全".chars() {
+                        // The corners hold no ink.
+                        let s = format!("\u{2003}{c}\u{2003}");
+                        let plain = drawn(&s, size, top, "");
+                        assert!(plain.iter().any(|a| *a > 8), "{c} is drawn");
+                        for case in cases {
+                            let got = drawn(&s, size, top, case);
+                            let most = plain.iter().zip(&got).map(|(a, b)| a.abs_diff(*b)).max();
+                            assert!(most < Some(64), "{case}, {c}, {size} px at {top}: {most:?}");
+                        }
+                    }
+                }
+            }
+            window.destroy();
+        });
+    }
+
     /// The row that hinting takes a glyph past a tight line is drawn wherever
     /// GSK clips the text or draws it into an image, and nothing else there.
     #[test]
@@ -5656,16 +5750,22 @@ mod tests {
     /// What `draw` paints, in and around a view: [`PICTURE`] rows of as many
     /// pixels, red, green, blue and (premultiplied) alpha.
     fn painted(draw: impl FnOnce(&gtk::Snapshot)) -> Vec<[u8; 4]> {
-        let snapshot = gtk::Snapshot::new();
-        draw(&snapshot);
         let renderer = gsk::CairoRenderer::new().upcast::<gsk::Renderer>();
         renderer.realize(None::<&gtk::gdk::Surface>).unwrap();
+        let pixels = painted_by(&renderer, draw);
+        renderer.unrealize();
+        pixels
+    }
+
+    /// [`painted`] by another renderer.
+    fn painted_by(renderer: &gsk::Renderer, draw: impl FnOnce(&gtk::Snapshot)) -> Vec<[u8; 4]> {
+        let snapshot = gtk::Snapshot::new();
+        draw(&snapshot);
         let (at, side) = (-(AROUND as f32), PICTURE as f32);
         let texture = renderer.render_texture(
             snapshot.to_node().unwrap(),
             Some(&graphene::Rect::new(at, at, side, side)),
         );
-        renderer.unrealize();
         let mut downloader = gtk::gdk::TextureDownloader::new(&texture);
         downloader.set_format(gtk::gdk::MemoryFormat::R8g8b8a8Premultiplied);
         let (bytes, stride) = downloader.download_bytes();
@@ -5875,7 +5975,7 @@ mod tests {
                 let l = layout.downcast::<LinuxLayout>().unwrap();
                 let content =
                     Bounds::new(nsh_core::geometry::point(Points(0.0), Points(0.0)), size);
-                let node = build(&t, l, content).expect("a node");
+                let node = build(&t, l, content, false).expect("a node");
                 (drawn_glyphs(&node), node)
             };
             let (shown, _) = built(false);
@@ -6675,7 +6775,7 @@ mod tests {
                 let content =
                     Bounds::new(nsh_core::geometry::point(Points(0.0), Points(0.0)), size);
                 let mut drawn = Vec::new();
-                starts(&build(&t, l, content).unwrap(), &mut drawn);
+                starts(&build(&t, l, content, false).unwrap(), &mut drawn);
                 // Where the caret stands before each letter: the glyphs are
                 // drawn there.
                 let mut laid_out = Vec::new();
@@ -7347,7 +7447,7 @@ mod font_rendering_tests {
             let window = gtk::Window::new();
             WidgetExt::realize(&window);
             let renderer = window.renderer().expect("a renderer");
-            let rows = |recolor: bool, c: char| {
+            let rows = |recolor: bool, c: char, baseline: f32| {
                 let layout = pango::Layout::new(&context);
                 layout.set_font_description(Some(&font));
                 layout.set_text(&c.to_string());
@@ -7357,7 +7457,7 @@ mod font_rendering_tests {
                     &run.item().analysis().font(),
                     &run.glyph_string(),
                     &gtk::gdk::RGBA::BLACK,
-                    &graphene::Point::new(8.0, 25.4),
+                    &graphene::Point::new(8.0, baseline),
                 )
                 .expect("ink");
                 let snapshot = gtk::Snapshot::new();
@@ -7377,9 +7477,11 @@ mod font_rendering_tests {
                 pixels.chunks(40 * 4).map(inked).collect::<Vec<_>>()
             };
             for c in "卷设置日志挂载镜像".chars() {
-                let plain = rows(false, c);
-                assert!(plain.contains(&true), "{c} is drawn");
-                assert_eq!(rows(true, c), plain, "{c}");
+                for baseline in [25.0, 25.2, 25.4, 25.6, 25.8] {
+                    let plain = rows(false, c, baseline);
+                    assert!(plain.contains(&true), "{c} is drawn");
+                    assert_eq!(rows(true, c, baseline), plain, "{c} at {baseline}");
+                }
             }
             window.destroy();
         });
