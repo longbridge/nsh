@@ -388,6 +388,21 @@ final class ModalHost {
         if (dialog != null && !closing) SystemUi.statusBar(dialog.getWindow(), style, hidden, night);
     }
 
+    /** The navigation bar while the dialog is up, as its {@link #statusBar}. */
+    void navigationBar(boolean hidden) {
+        if (dialog != null && !closing) SystemUi.navigationBar(dialog.getWindow(), hidden);
+    }
+
+    /** The navigation bar as the activity's window has it, the host's own: hidden with what a swipe does there. */
+    void matchNavigationBar() {
+        if (dialog == null || closing || dialog.getWindow() == null) return;
+        if (SystemUi.navigationBarHidden(mounter.host)) {
+            SystemUi.matchNavigationBar(mounter.host, dialog.getWindow());
+        } else {
+            SystemUi.navigationBar(dialog.getWindow(), false);
+        }
+    }
+
     /** The dialog's bar icons as the activity's again (they changed with the appearance), then its status bar. */
     void systemBars(int style, boolean hidden, boolean night) {
         if (dialog == null || closing) return;

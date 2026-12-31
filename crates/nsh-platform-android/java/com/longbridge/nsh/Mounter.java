@@ -101,6 +101,22 @@ final class Mounter {
     private int barStyle = -1;
     private boolean barHidden;
     /**
+     * The navigation bar, hidden too while the page or dialog shown fills the screen ({@code systemBarsHidden}): over the activity's
+     * window as all its apps and the host want it ({@link HostStatusBar#navigationBar}), and over the app's dialogs.
+     */
+    private final NavigationBar navigationBar = new NavigationBar(new NavigationBar.Windows() {
+        @Override
+        public void hide(boolean hidden) {
+            HostStatusBar.navigationBar(Mounter.this, hidden);
+            Boolean dialogs = HostStatusBar.navigationBarOfDialogs(Mounter.this);
+            for (ModalHost m : shownModals) {
+                // The host's again: as the activity's window has it, with what a swipe does there.
+                if (dialogs == null) m.matchNavigationBar();
+                else m.navigationBar(dialogs);
+            }
+        }
+    });
+    /**
      * The status bar ({@link #barStyle}) or the {@link #appearance} is still that of the app this one replaced: it
      * stays until this one's first batch ({@link #settleLeft}), so the same app loaded again shows no other in between.
      */
@@ -130,6 +146,7 @@ final class Mounter {
         }
         if (barStyle >= 0 || ownsSystemBars) showStatusBar(false);
         for (ModalHost m : shownModals) m.systemBars(dialogBarStyle(), dialogBarHidden(), night);
+        navigationBar.apply();
     }
 
     /**
@@ -160,9 +177,10 @@ final class Mounter {
         return barHidden;
     }
 
-    /** The app has no status bar any more: the host's comes back. */
+    /** The app has no status bar any more: the host's comes back, and the navigation bar the app hid. */
     private void giveBackStatusBar() {
         barLeft = false;
+        navigationBar.hide(false);
         if (barStyle < 0 || ownsSystemBars) return;
         HostStatusBar.giveBack(this);
         barStyle = -1;
@@ -3549,6 +3567,11 @@ final class Mounter {
                 shownModals.remove(modal);
                 shownModals.add(modal);
                 modal.statusBar(dialogBarStyle(), dialogBarHidden(), night());
+                // As the apps want it, not as the window tells it: shown or hidden in this batch, it tells so a
+                // moment later. The host's own bar the dialog took from the window as it opened, with what a swipe
+                // does there.
+                Boolean bar = HostStatusBar.navigationBarOfDialogs(this);
+                if (bar != null) modal.navigationBar(bar);
             } else {
                 modal.dismiss();
                 shownModals.remove(modal);
@@ -3625,11 +3648,18 @@ final class Mounter {
         } else if (fullScreenWeb == web) {
             fullScreenWeb = null;
             applySystemBars();
+            navigationBar.hold(false);
             HostStatusBar.forgetUnused(this);
         } else {
             return;
         }
         updateBack();
+    }
+
+    /** A web view's page is about to hide the bars, for its full screen: what they are now is what comes back. */
+    void beforeWebFullScreen() {
+        HostStatusBar.read(this);
+        navigationBar.hold(true);
     }
 
     /** Ends a page's full screen, if one has the screen (Back in a modal's window). Whether one did. */
@@ -4510,10 +4540,12 @@ final class Mounter {
                 int style = b.getInt();
                 boolean hidden = b.getInt() != 0;
                 b.getInt(); // animated: the system animates bar changes
+                boolean fullScreen = b.getInt() != 0;
                 barStyle = style;
                 barHidden = hidden;
                 barLeft = false;
-                // Applied as a page's full screen ends (webFullScreen).
+                // Both applied as a page's full screen ends (webFullScreen).
+                navigationBar.hide(fullScreen);
                 if (fullScreenWeb != null) break;
                 showStatusBar(true);
                 for (ModalHost m : shownModals) m.statusBar(style, hidden, night());

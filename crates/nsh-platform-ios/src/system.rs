@@ -342,6 +342,12 @@ pub fn prefers_status_bar_hidden() -> bool {
     asked_status_bar().hidden
 }
 
+/// Whether the page or dialog shown hides the system's bars (`systemBarsHidden`),
+/// for `prefersHomeIndicatorAutoHidden`.
+pub fn prefers_home_indicator_auto_hidden() -> bool {
+    asked_status_bar().full_screen
+}
+
 /// How status bar changes animate, for `preferredStatusBarUpdateAnimation`.
 pub fn status_bar_animation() -> UIStatusBarAnimation {
     if asked_status_bar().animated {
@@ -351,11 +357,12 @@ pub fn status_bar_animation() -> UIStatusBarAnimation {
     }
 }
 
-/// Has UIKit ask `window`'s controllers for the status bar again.
+/// Has UIKit ask `window`'s controllers for the status bar and the home indicator again.
 fn update_status_bar(window: &UIWindow) {
     let mut controller = window.rootViewController();
     while let Some(c) = controller {
         c.setNeedsStatusBarAppearanceUpdate();
+        c.setNeedsUpdateOfHomeIndicatorAutoHidden();
         controller = c.presentedViewController();
     }
 }
@@ -1760,7 +1767,7 @@ mod tests {
 
     use super::{
         Asked, alert_tint, alert_tint_color, observe_memory, page_orientations,
-        preferred_status_bar_style, prefers_status_bar_hidden,
+        preferred_status_bar_style, prefers_home_indicator_auto_hidden, prefers_status_bar_hidden,
     };
 
     /// The files a pasteboard held as data are copied in their order, each
@@ -1849,11 +1856,19 @@ mod tests {
         // SAFETY: a test's view, in no window, which no other thread sees.
         let mtm = unsafe { MainThreadMarker::new_unchecked() };
         let view = UIView::new(mtm);
-        let shown = || (preferred_status_bar_style(), prefers_status_bar_hidden());
+        let shown = || {
+            // The home indicator goes with the bars the app hid.
+            assert_eq!(
+                prefers_home_indicator_auto_hidden(),
+                prefers_status_bar_hidden()
+            );
+            (preferred_status_bar_style(), prefers_status_bar_hidden())
+        };
         let bar = |style, hidden| StatusBarConfig {
             style,
             hidden,
             animated: false,
+            full_screen: hidden,
         };
         let (first, second) = (Asked::default(), Asked::default());
         assert_eq!(first.app_started(), Default::default());
