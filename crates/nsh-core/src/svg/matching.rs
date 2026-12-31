@@ -445,16 +445,48 @@ impl Mix {
     }
 }
 
+/// The `bytes` as a number, of which there are fewer than 8.
+#[inline]
+pub(super) fn few_bytes(bytes: &[u8]) -> u64 {
+    let length = bytes.len();
+    if let (Some(first), Some(last)) = (bytes.first_chunk::<4>(), bytes.last_chunk::<4>()) {
+        // These meet in the middle, with the same bytes there.
+        let first = u64::from(u32::from_be_bytes(*first));
+        first << (8 * (length - 4)) | u64::from(u32::from_be_bytes(*last))
+    } else if let (Some(&first), Some(&last)) = (bytes.first(), bytes.last()) {
+        let middle = u64::from(bytes[length / 2]) << (8 * (length - 1 - length / 2));
+        u64::from(first) << (8 * (length - 1)) | middle | u64::from(last)
+    } else {
+        0
+    }
+}
+
+/// Whether `sought` is in `bytes`, which are fewer than 16.
+#[inline]
+pub(super) fn contains(bytes: &[u8], sought: u8) -> bool {
+    const ONES: u64 = u64::MAX / 255;
+    // A byte that is zero then borrows from its highest bit.
+    let has = |word: u64| {
+        let word = word ^ (ONES * u64::from(sought));
+        word.wrapping_sub(ONES) & !word & (ONES << 7) != 0
+    };
+    match (bytes.first_chunk::<8>(), bytes.last_chunk::<8>()) {
+        (Some(first), Some(last)) => {
+            has(u64::from_le_bytes(*first)) || has(u64::from_le_bytes(*last))
+        }
+        _ if bytes.is_empty() => false,
+        // The first byte takes the place of those that are not there.
+        _ => has(few_bytes(bytes) | (ONES * u64::from(bytes[0])) << (8 * bytes.len())),
+    }
+}
+
 impl Hasher for Mix {
     fn write(&mut self, bytes: &[u8]) {
         let (words, rest) = bytes.as_chunks::<8>();
         for word in words {
             self.add(u64::from_le_bytes(*word));
         }
-        let rest = rest
-            .iter()
-            .fold(rest.len() as u64, |all, &b| all << 8 | u64::from(b));
-        self.add(rest);
+        self.add(few_bytes(rest) | (rest.len() as u64) << (8 * rest.len()));
     }
 
     fn write_u64(&mut self, word: u64) {
@@ -642,13 +674,30 @@ fn is_small<'a>(
     // Most are for a class, an id or a name.
     rules.all = Set::default();
     rules.names = HashMap::default();
-    for (name, set) in sets {
+    // Where there are many, most of them are often for a class that no element has.
+    let is_long = sets.len() as u64 > sheets.elements / 8;
+    let classes = is_long.then(|| sheets.class_bits(doc));
+    let mut has_names = false;
+    // Many in a row may be for the same.
+    for same in sets.chunk_by(|(name, _), (next, _)| is_same(name, next)) {
+        let mut set = Set::default();
+        for (_, one) in same {
+            set.add(*one);
+        }
+        let name = same[0].0;
+        if let Some(("class", class)) = name
+            && classes.is_some_and(|classes| classes & class_bit(class.as_bytes()) == 0)
+        {
+            has_names = true;
+            continue;
+        }
         match name.filter(|(attribute, _)| rules.asks(attribute)) {
             Some(name) => rules.names.entry(name).or_default().add(set),
             None => rules.all.add(set),
         }
     }
-    if rules.names.is_empty() {
+    has_names |= !rules.names.is_empty();
+    if !has_names {
         return Ok(false);
     }
     // That may be enough where each has little, and tells nothing about only
@@ -670,6 +719,40 @@ fn is_small<'a>(
     }
     let look = look.get_or_init(|| Look::of(doc));
     Ok(rules.fit_names(doc, look, sheets, inherits()))
+}
+
+/// Whether both names are the same: most that are not differ in the last byte.
+fn is_same(name: &Option<Name<'_>>, next: &Option<Name<'_>>) -> bool {
+    match (name, next) {
+        (Some(name), Some(next)) => {
+            name.1.len() == next.1.len()
+                && name.1.as_bytes().last() == next.1.as_bytes().last()
+                && name == next
+        }
+        (name, next) => name.is_none() && next.is_none(),
+    }
+}
+
+/// A bit for the length and the last byte of a name, to tell most others.
+#[inline]
+pub(super) fn class_bit(name: &[u8]) -> u64 {
+    let last = name.last().map_or(0, |&last| usize::from(last));
+    1 << ((last + 5 * name.len()) % 64)
+}
+
+/// The [`class_bit`] of each class that an element has.
+fn class_bits(doc: &Document<'_>) -> u64 {
+    let mut bits = 0;
+    for node in doc.descendants().filter(Node::is_element) {
+        for attribute in node.attributes().filter(|it| it.name() == "class") {
+            let value = attribute.value();
+            // Only a space is between two, but not all that reads them knows that.
+            for class in value.split(' ').chain(value.split_ascii_whitespace()) {
+                bits |= class_bit(class.as_bytes());
+            }
+        }
+    }
+    bits
 }
 
 /// The most that an element of a document may have, which is quicker to tell
@@ -766,7 +849,11 @@ impl<'a, 'input> Look<'a, 'input> {
                 own += 1;
                 length += name.len() + value.len();
                 if name == "class" {
-                    let spaces = value.bytes().filter(|byte| *byte == b' ').count();
+                    let is_one = value.len() < 16 && !contains(value.as_bytes(), b' ');
+                    let spaces = match is_one {
+                        true => 0,
+                        false => limits::count(value, |byte| byte == b' ') as usize,
+                    };
                     list += value.len() + 8 * NAME as usize * (spaces + 1);
                     own_words += spaces + 1;
                 } else if name == "id" {
@@ -1587,9 +1674,16 @@ pub(super) struct Sheets<'a, 'input> {
     elements: u64,
     /// Every `<use>`, which copies some of the elements.
     pub(super) uses: Vec<Node<'a, 'input>>,
+    /// What [`Self::class_bits`] found.
+    classes: OnceCell<u64>,
 }
 
 impl<'a, 'input> Sheets<'a, 'input> {
+    /// The [`class_bit`] of each class that an element of the document has.
+    pub(super) fn class_bits(&self, doc: &Document<'_>) -> u64 {
+        *self.classes.get_or_init(|| class_bits(doc))
+    }
+
     /// Takes the next element of the document.
     pub(super) fn add(&mut self, node: Node<'a, 'input>) {
         self.elements += 1;

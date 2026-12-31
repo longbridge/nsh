@@ -721,7 +721,7 @@ fn may_have_font(text: &str) -> bool {
         // The word by its first and last letter: few others have these.
         let mut found = 0;
         for at in 0..EACH {
-            let is_font = (chunk[at] == b'f') & (chunk[at + 3] == b't');
+            let is_font = (chunk[at] == b'f') & (chunk[at + 1] == b'o') & (chunk[at + 3] == b't');
             let is_number = (chunk[at] == b'&') & (chunk[at + 1] == b'#');
             found |= u8::from(is_font | is_number);
         }
