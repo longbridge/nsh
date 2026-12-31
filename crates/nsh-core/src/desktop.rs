@@ -1086,12 +1086,23 @@ impl MenuItem {
     /// The action of `items` (or their submenus) that `shortcut` chooses:
     /// enabled, with an id or a role that is not a text field's own.
     pub fn find_shortcut<'a>(items: &'a [MenuItem], shortcut: &Shortcut) -> Option<&'a MenuAction> {
+        MenuItem::find_shortcut_among(items, shortcut, &|_| true)
+    }
+
+    /// [`find_shortcut`](Self::find_shortcut) in a menu that shows only the
+    /// items `shown` accepts.
+    pub(crate) fn find_shortcut_among<'a>(
+        items: &'a [MenuItem],
+        shortcut: &Shortcut,
+        shown: &impl Fn(&MenuAction) -> bool,
+    ) -> Option<&'a MenuAction> {
         for item in items {
             match item {
                 MenuItem::Action(action)
                     if action.enabled
                         && action.shortcut.as_ref() == Some(shortcut)
-                        && !action.role.is_some_and(MenuRole::edits_text) =>
+                        && !action.role.is_some_and(MenuRole::edits_text)
+                        && shown(action) =>
                 {
                     return Some(action);
                 }
@@ -1100,7 +1111,7 @@ impl MenuItem {
                     items,
                     ..
                 } => {
-                    if let Some(found) = MenuItem::find_shortcut(items, shortcut) {
+                    if let Some(found) = MenuItem::find_shortcut_among(items, shortcut, shown) {
                         return Some(found);
                     }
                 }

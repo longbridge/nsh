@@ -6099,6 +6099,20 @@ tap id:case-base-rich-editor-paste-hooks
 expect PasteHooks true paste true
 expect PasteHTML true true false <p>a <em>b c</em></p>
 
+# base-rich-editor-menu-keys
+tap id:case-base-rich-editor-menu-keys
+type label:Notes x
+expect Bold: false
+# Bold's shortcut is the editor's: the menu's item with it is not chosen.
+key mod+b
+expect Bold: true
+expect Chosen: none
+# The editor has no use for this one, so the menu's item is chosen.
+key mod+n
+expect Chosen: New
+covers [nsh/base] RichEditor
+covers [nsh/desktop] Menu
+
 # base-rich-editor-view
 tap id:case-base-rich-editor-view
 expect BubbleMenu

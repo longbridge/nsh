@@ -1209,17 +1209,21 @@ pub(crate) fn application_menu_shortcut(
     keystroke: crate::keymap::Keystroke,
 ) -> Option<desktop::MenuAction> {
     let pressed = desktop::Shortcut::pressed(keystroke);
-    let find = |items: &[_]| desktop::MenuItem::find_shortcut(items, &pressed).cloned();
-    let terminal = super::idiom() == Idiom::Terminal;
-    super::menus::app_menu(&super::view_menus()).with_untracked(|menu| match super::os() {
-        // A terminal and iPadOS add nothing to the app's menu, and leave out
-        // the items of the roles they have no use for.
-        _ if terminal => find(menu.items.as_deref()?)
-            .filter(|item| matches!(item.role, None | Some(MenuRole::Quit | MenuRole::Close))),
-        Os::Ios => find(menu.items.as_deref()?)
-            .filter(|item| matches!(item.role, None | Some(MenuRole::About))),
-        os @ (Os::MacOs | Os::Windows | Os::Linux) => find(&menu.bar(os == Os::MacOs)),
-        Os::Android | Os::Web => None,
+    let (os, terminal) = (super::os(), super::idiom() == Idiom::Terminal);
+    // Each platform leaves out the items of the roles it has no use for.
+    let shown = |item: &desktop::MenuAction| match item.role {
+        Some(role) if terminal => matches!(role, MenuRole::Quit | MenuRole::Close),
+        Some(role) if os == Os::Ios => role == MenuRole::About && item.id != 0,
+        Some(MenuRole::HideOthers | MenuRole::ShowAll) => os == Os::MacOs,
+        _ => true,
+    };
+    let find =
+        |items: &[_]| desktop::MenuItem::find_shortcut_among(items, &pressed, &shown).cloned();
+    super::menus::app_menu(&super::view_menus()).with_untracked(|menu| match os {
+        // A terminal and iPadOS add nothing to the app's menu.
+        _ if terminal || os == Os::Ios => find(menu.items.as_deref()?),
+        Os::MacOs | Os::Windows | Os::Linux => find(&menu.bar(os == Os::MacOs)),
+        _ => None,
     })
 }
 

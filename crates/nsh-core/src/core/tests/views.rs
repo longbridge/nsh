@@ -7552,13 +7552,19 @@ fn PassesOnToMenu(props: PassesOnAroundProps) -> impl IntoElement {
         item("Save", "mod+s").disabled(true),
         item("Kill", "ctrl+k"),
     ];
-    // Only for its own key: macOS adds no Window menu to one with this role.
+    let role = |role, shortcut: &str| {
+        MenuItem::role(role)
+            .shortcut(shortcut)
+            .on_select(move || chosen.set("Role".into()))
+    };
+    // Each only for its own key: macOS adds no Window menu to one with the
+    // first role and no app menu to one with the second.
     if props.key.ends_with("+j") {
-        items.push(
-            MenuItem::role(MenuRole::Close)
-                .shortcut("mod+j")
-                .on_select(move || chosen.set("Role".into())),
-        );
+        items.push(role(MenuRole::Close, "mod+j"));
+    }
+    if props.key.ends_with("+o") {
+        items.push(role(MenuRole::HideOthers, "mod+o"));
+        items.push(item("Open", "mod+o"));
     }
     set_application_menu(vec![MenuItem::submenu("File", items)]);
     view()
@@ -7640,6 +7646,10 @@ fn a_passed_on_key_no_binding_takes_chooses_from_the_application_menu() {
         (Os::MacOs, "mod+j", true, "", Some(MenuRole::Close)),
         (Os::Linux, "mod+j", true, "Role", Some(MenuRole::Close)),
         (Os::Ios, "mod+j", true, "", None),
+        // Only macOS shows Hide Others: elsewhere its key is the next item's.
+        (Os::MacOs, "mod+o", true, "", Some(MenuRole::HideOthers)),
+        (Os::Windows, "mod+o", true, "Open", None),
+        (Os::Ios, "mod+o", true, "Open", None),
         (Os::MacOs, "ctrl+n", true, "", None),
         (Os::MacOs, "ctrl+k", true, "Kill", None),
     ] {
@@ -7657,6 +7667,7 @@ fn a_passed_on_key_no_binding_takes_chooses_from_the_application_menu() {
         ("ctrl+s", "", None),
         ("ctrl+w", "", None),
         ("ctrl+j", "Role", Some(MenuRole::Close)),
+        ("ctrl+o", "Open", None),
     ] {
         assert_eq!(
             press(&mut on(Os::MacOs, Idiom::Terminal), key, true),
