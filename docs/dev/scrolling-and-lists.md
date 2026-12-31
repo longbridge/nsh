@@ -202,8 +202,11 @@ origin, while an ordinary one translates by `clamp(offset + value - start, 0, en
   `scrollTo` / `scrollToIndex` only end a settling release (`ListState::command_scrolled`). A `ScrollEnd` that
   arrives under a new drag (a late `didEndDecelerating`, a programmatic scroll ending with a finger down) is not
   the new drag's end, and discrete wheel notches and key scrolls are not drags: their short animations simply
-  settle, and the next growth within the threshold follows. Above-viewport anchoring (`kept`) and `inverted`
-  lists are untouched, and `viewport="parent"` lists never watch — the view around them owns the drag.
+  settle, and the next growth within the threshold follows. When a log drops its oldest row and appends
+  another, the end can stay put while the offset falls short of it. `anchor_end` accounts for the move
+  that kept the visible rows in place (`kept`), allowing `PIN_SLACK` for rounding so a shrink above alone
+  does not pull the reader to the end. `inverted` lists are untouched, and `viewport="parent"` lists never
+  watch — the view around them owns the drag.
 - **Loading at either end** (`ListState::update_window`, which returns the `Edges` to raise; both raised by the core):
   `onLoadMore` fires once per item count when the viewport comes within `loadMoreThreshold` viewports of the end (also
   where the list opens: a first page shorter than that asks for the next). `onLoadMoreAtStart` is its counterpart at
