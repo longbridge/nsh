@@ -253,7 +253,7 @@ fn svg_size_from_the_root_alone_is_that_of_the_whole_document() {
             r#"{prolog}<svg {ns} xmlns:xlink="{XLINK_NS}" {attributes}>{content}{filler}</svg>"#
         );
         assert_eq!(is_alone(&text), alone, "{text}");
-        let whole = parse(checked(&text).unwrap(), &text).map(|tree| points(tree.size()));
+        let whole = parse(checked(&text).unwrap().0, &text).map(|tree| points(tree.size()));
         assert_eq!(size(text.as_bytes()), whole, "{text}");
     }
     // Sooner converted than another document is parsed.

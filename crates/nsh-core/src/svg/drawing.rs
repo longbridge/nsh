@@ -62,8 +62,7 @@ const SENTINELS: [(u8, u8, u8); 4] = [
 /// its size does): the canvas lays out at the SVG's size where its style
 /// sets none. Its `currentColor` is the canvas's text color.
 pub fn drawing(source: &str) -> Result<Drawing, Error> {
-    super::guarded(source.as_bytes(), |checked, source| {
-        let super::Checked { doc, css, .. } = checked;
+    super::guarded(source.as_bytes(), |super::Checked { doc, css }, source| {
         let root = doc.root_element();
         let lower = source.to_ascii_lowercase();
         let sentinel = SENTINELS

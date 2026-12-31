@@ -290,8 +290,8 @@ fn guarded_nesting<T: Send>(
     }
     caught(|| {
         let text = &*text_of(bytes)?;
-        let mut checked = checked(text)?;
-        let nesting = Nesting::of(&checked.doc, checked.has_sheets)
+        let (mut checked, has_sheets) = checked(text)?;
+        let nesting = Nesting::of(&checked.doc, has_sheets)
             .filter(|nesting| nesting.levels <= MAX_LEVELS)
             .ok_or(Error::TooManyNodes)?;
         // A short document has few styles, but a `<use>` may copy them many times.
@@ -448,11 +448,7 @@ fn parse(checked: Checked<'_>, text: &str) -> Result<usvg::Tree, Error> {
 fn parse_drawing(text: &str, css: Option<CssRead>) -> Result<usvg::Tree, Error> {
     let doc = xml_checked(text)?;
     check_drawn(&doc, css.as_ref())?;
-    let checked = Checked {
-        doc,
-        css,
-        has_sheets: true,
-    };
+    let checked = Checked { doc, css };
     parse_tree(checked, text, &usvg::Options::default(), &resolvers())
 }
 
@@ -498,14 +494,14 @@ fn parse_with(
     resolvers: &usvg::Resolvers<'_>,
 ) -> Result<usvg::Tree, Error> {
     let text = &*text_of(bytes)?;
-    let checked = checked(text)?;
+    let (checked, _) = checked(text)?;
     check_text(&checked.doc, checked.css.as_ref())?;
     parse_tree(checked, text, options, resolvers)
 }
 
 /// Converts a checked document, completing a one-sided root first.
 fn parse_tree(
-    Checked { doc, css, .. }: Checked<'_>,
+    Checked { doc, css }: Checked<'_>,
     text: &str,
     options: &usvg::Options,
     resolvers: &usvg::Resolvers<'_>,
@@ -1201,15 +1197,14 @@ struct Checked<'a> {
     doc: roxmltree::Document<'a>,
     /// What was read of its stylesheets to tell, if that was needed.
     css: Option<CssRead>,
-    /// False if it is known to have none.
-    has_sheets: bool,
 }
 
 /// Parses the document's XML. What simplecss would take for its styles is
 /// checked here, as [`Nesting`] reads them before usvg does. Those of a short
 /// document are not: only the copies of a `<use>` could take long, and
-/// [`Nesting::uses`] tells whether there are any.
-fn checked(text: &str) -> Result<Checked<'_>, Error> {
+/// [`Nesting::uses`] tells whether there are any. Returns false too if the document is
+/// known to have no stylesheet.
+fn checked(text: &str) -> Result<(Checked<'_>, bool), Error> {
     let is_short = limits::is_short(text);
     if !is_short {
         limits::check_xml(text)?;
@@ -1219,16 +1214,12 @@ fn checked(text: &str) -> Result<Checked<'_>, Error> {
         true => (None, true),
         false => limits::check_css(&doc)?,
     };
-    Ok(Checked {
-        doc,
-        css,
-        has_sheets,
-    })
+    Ok((Checked { doc, css }, has_sheets))
 }
 
 #[cfg(test)]
 fn xml(text: &str) -> Result<roxmltree::Document<'_>, Error> {
-    checked(text).map(|checked| checked.doc)
+    checked(text).map(|(checked, _)| checked.doc)
 }
 
 /// Parses XML whose text [`checked`] checked, before an attribute was added to
@@ -1390,11 +1381,7 @@ pub fn size(bytes: &[u8]) -> Result<Size<Points>, Error> {
         // Not held beside the next one, which has no stylesheet.
         drop(checked);
         let doc = xml_checked(&root)?;
-        let checked = Checked {
-            doc,
-            css: None,
-            has_sheets: true,
-        };
+        let checked = Checked { doc, css: None };
         let tree = parse_tree(checked, &root, &usvg::Options::default(), &resolvers())?;
         Ok(points(tree.size()))
     })
