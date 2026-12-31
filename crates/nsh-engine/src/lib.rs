@@ -2949,9 +2949,13 @@ struct CirclingLayouts {
     settled: bool,
 }
 
+// `commit` calls the cold ones. Out of line, they leave its code as it is
+// without them.
 impl CirclingLayouts {
     /// Another commit follows. If the last one never settled, something else
     /// goes on: the reports it held go out, once a commit.
+    #[cold]
+    #[inline(never)]
     fn begin_commit(&mut self, events: &mut Vec<JsEvent>) {
         self.commits = self.commits.wrapping_add(1);
         // An app may make new views for good.
@@ -2965,6 +2969,8 @@ impl CirclingLayouts {
     }
 
     /// Takes the reports that come back out of those a round made.
+    #[cold]
+    #[inline(never)]
     fn sift(&mut self, events: &mut Vec<JsEvent>) {
         if !self.counting {
             if self.commits % COMMITS_A_LOOK == COMMITS_A_LOOK / 2 {
@@ -3000,6 +3006,8 @@ impl CirclingLayouts {
 
     /// The layout settled: lets the next report go, if one is left that may
     /// be.
+    #[cold]
+    #[inline(never)]
     fn release(&mut self, events: &mut Vec<JsEvent>) -> bool {
         self.settled = true;
         self.released = None;
@@ -3044,6 +3052,8 @@ impl CirclingLayouts {
 
     /// The layout settled for good: names the views whose reports it took to
     /// hold.
+    #[cold]
+    #[inline(never)]
     fn warn<M: TextEngine>(&self, core: &Core<M>) {
         for (id, frame) in &self.held {
             // Removed meanwhile.
