@@ -1359,11 +1359,11 @@ pub(crate) struct ExtensionHost {
 }
 
 /// The version of the code of extensions an app of `bundle` runs: QuickJS's
-/// bytecode (or the source, for another version's), ts-lite's sources.
+/// bytecode (or the source, for another version's), nshs's sources.
 fn code_version(bundle: &Bundle) -> &'static str {
-    #[cfg(feature = "tsl")]
-    if bundle.is_ts_lite() {
-        return nsh_tsl::extensions::EXTENSION_VERSION;
+    #[cfg(feature = "nshs")]
+    if bundle.is_nshs() {
+        return nsh_nshs::extensions::EXTENSION_VERSION;
     }
     let _ = bundle;
     EXTENSION_CODE
@@ -1373,7 +1373,7 @@ fn code_version(bundle: &Bundle) -> &'static str {
 #[cfg(feature = "js-core")]
 const EXTENSION_CODE: &str = crate::BYTECODE_VERSION;
 #[cfg(not(feature = "js-core"))]
-const EXTENSION_CODE: &str = nsh_tsl::extensions::EXTENSION_VERSION;
+const EXTENSION_CODE: &str = nsh_nshs::extensions::EXTENSION_VERSION;
 
 type Host = ExtensionHost;
 
@@ -1533,10 +1533,10 @@ fn verify_extension(
     if let Err(unmet) = crate::runs_on(&package, &host.profile) {
         return Err(incompatible(unmet.to_string()));
     }
-    #[cfg(feature = "tsl")]
-    if host.code == nsh_tsl::extensions::EXTENSION_VERSION && package.bytecode().is_none() {
+    #[cfg(feature = "nshs")]
+    if host.code == nsh_nshs::extensions::EXTENSION_VERSION && package.bytecode().is_none() {
         return Err(incompatible(
-            "it was published for apps on QuickJS (`nsh publish --extension --vm tsl` makes one \
+            "it was published for apps on QuickJS (`nsh publish --extension --nshs` makes one \
              for apps on either)"
                 .into(),
         ));
@@ -2263,7 +2263,7 @@ pub(crate) struct RuntimeExtensionInstall {
     pub(crate) info: nsh_core::runtime::ExtensionInfo,
     pub(crate) source: String,
     pub(crate) bytecode: Option<Vec<u8>>,
-    /// (ts-lite's stacks need none.)
+    /// (nshs's stacks need none.)
     #[cfg_attr(not(feature = "js-core"), allow(dead_code))]
     pub(crate) source_map: Option<Arc<str>>,
     pub(crate) assets: Option<PathBuf>,

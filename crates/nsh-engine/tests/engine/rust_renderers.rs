@@ -161,7 +161,7 @@ fn keys_holding_a_nul_render_and_go_as_others() {
 fn renders_each_key_and_lets_it_go(app: &str) {
     let (_engine, rx) = crate::rust_classes::start(app, vec![registry()]);
     let mut batches = until_text(&rx, "end");
-    // (ts-lite lets the views go when it collects them, a moment later.)
+    // (nshs lets the views go when it collects them, a moment later.)
     let live = |batches: &[MountBatch]| {
         let mut live = HashSet::new();
         for item in batches.iter().flat_map(|b| &b.items) {

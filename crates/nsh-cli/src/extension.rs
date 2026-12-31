@@ -187,9 +187,9 @@ pub(crate) fn compile_dev(entry: &Path, api: ApiVersion) -> Result<DevBuilt, Bui
         options
     };
     let mut bundle = nsh_bundler::bundle(&options)?;
-    // For hosts on ts-lite, its TypeScript; what it ships is the bundle's.
-    if crate::tsl::packages_apps() {
-        let (code, _, files) = crate::tsl::extension(entry, &id).map_err(BuildError::other)?;
+    // For hosts on nshs, its TypeScript; what it ships is the bundle's.
+    if crate::nshs::packages_apps() {
+        let (code, _, files) = crate::nshs::extension(entry, &id).map_err(BuildError::other)?;
         bundle.code = String::from_utf8(code).map_err(|e| BuildError::other(e.into()))?;
         bundle.source_map = None;
         bundle.watch_files.extend(files);
@@ -258,10 +258,10 @@ pub(crate) fn contents(
         let bytes = fs::read(source).with_context(|| format!("read {path}"))?;
         assets.push((path.clone(), bytes));
     }
-    // For apps on ts-lite, its TypeScript in place of the bytecode: apps on
+    // For apps on nshs, its TypeScript in place of the bytecode: apps on
     // QuickJS run the script.
-    let (code, version, what) = if crate::tsl::packages_apps() {
-        let (code, version, _) = crate::tsl::extension(entry, &app.id)?;
+    let (code, version, what) = if crate::nshs::packages_apps() {
+        let (code, version, _) = crate::nshs::extension(entry, &app.id)?;
         (code, version, "TypeScript")
     } else {
         (built.bytecode, nsh_js::BYTECODE_VERSION, "bytecode")

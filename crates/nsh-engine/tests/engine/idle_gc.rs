@@ -105,9 +105,9 @@ mount(() => <View><Text>{`tick ${tick()}`}</Text></View>);
         .memory
         .expect("read after the collection");
 
-    // (ts-lite frees no garbage without collecting: it does once more, and
+    // (nshs frees no garbage without collecting: it does once more, and
     // then waits longer, as there was little.)
-    let most = if crate::vm::ts_lite() { 2 } else { 1 };
+    let most = if crate::vm::nshs() { 2 } else { 1 };
     let batches = drain(&rx, Duration::from_secs(4));
     let ticks = texts(&batches)
         .iter()

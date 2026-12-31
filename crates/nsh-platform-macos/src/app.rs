@@ -112,7 +112,7 @@ pub(crate) fn ui_sets() -> Vec<nsh_core::element::Registry> {
 /// (`nsh_engine::updates::launch`) or verifying one
 /// (`nsh_engine::load_package`) passes it, so a package needing a Rust
 /// nshm or a runtime part this build lacks is refused before it runs.
-#[cfg(any(feature = "js", feature = "tsl"))]
+#[cfg(any(feature = "js", feature = "nshs"))]
 pub fn host_profile() -> nsh_engine::package::HostProfile {
     nsh_engine::host_profile(&ui_sets())
 }

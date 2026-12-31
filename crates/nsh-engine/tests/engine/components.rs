@@ -1262,9 +1262,9 @@ fn calls_of_a_components_methods() {
         }
     }
     assert!(shown.contains(&"42".to_owned()), "{shown:?}");
-    // A wrong argument's error names the component (ts-lite's the types, as
+    // A wrong argument's error names the component (nshs's the types, as
     // the call is checked before it).
-    let wrong = match crate::vm::ts_lite() {
+    let wrong = match crate::vm::nshs() {
         true => "got 42 | TypeError: cannot convert a string to `number`",
         false => "got 42 | TypeError: Stepper.setValue: `value`: expected a number, got \"x\"",
     };
@@ -3397,8 +3397,8 @@ mount(() => <Window id="main"><Text>{results.join(" ")}</Text></Window>);
 /// tray's title read: one of more than 2^20 runs is refused.
 #[test]
 fn menus_too_long_or_nested_in_themselves_are_refused() {
-    // (An array of ts-lite's has every element it is long.)
-    let app = match crate::vm::ts_lite() {
+    // (An array of nshs's has every element it is long.)
+    let app = match crate::vm::nshs() {
         true => MENU_CYCLES.replace("2 ** 32 - 1", "2 ** 21"),
         false => MENU_CYCLES.to_owned(),
     };
@@ -3437,8 +3437,8 @@ fn menu_icons_reach_the_platform_as_image_sources() {
             ..Environment::default()
         },
     );
-    // (ts-lite checks the value where the app says it is a string.)
-    let wrong = match crate::vm::ts_lite() {
+    // (nshs checks the value where the app says it is a string.)
+    let wrong = match crate::vm::nshs() {
         true => "cannot convert a number to `string | undefined | ImageAsset`",
         false => "nsh/desktop: an item's `icon` is a URL or an imported image",
     };
@@ -4707,11 +4707,11 @@ function App() { const steps = ["mixed", "partial", "empty"] as const; const idx
   return <View><View role="button" testID="projects" onPress={() => idx.set(idx() + 1)} accessibilityControls={controls() as readonly ViewRef[]}><Text>{steps[idx()]}</Text></View><View testID="design" ref={design}/><View testID="docs" ref={docs}/></View>; }
 mount(App);"#.into(), vec![("partial", &["docs"][..]), ("empty", &[])]),
     ];
-    // (ts-lite checks the app's claim that the last one's are view refs, and
+    // (nshs checks the app's claim that the last one's are view refs, and
     // throws there.)
     let cases = cases
         .into_iter()
-        .take(if crate::vm::ts_lite() { 2 } else { 3 });
+        .take(if crate::vm::nshs() { 2 } else { 3 });
     for (src, steps) in cases {
         let (engine, rx) = start(&src);
         let mut batches = vec![

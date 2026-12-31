@@ -15,9 +15,9 @@ workspace = true
 [features]
 default = ["js", "websocket", "updater", "net", "svg"]
 js = ["nsh-engine/js"]
-# Apps compiled from TypeScript by ts-lite (`nsh-tsl`, an experiment) in place
+# Apps compiled from TypeScript by nshs (`nsh-nshs`, an experiment) in place
 # of QuickJS; turn `js` off with it.
-tsl = ["nsh-engine/tsl"]
+nshs = ["nsh-engine/nshs"]
 run-app = []
 dev = ["websocket", "updater", "dep:nsh-dev", "dep:nsh-testing", "dep:serde_json", "dep:ureq", "net"]
 

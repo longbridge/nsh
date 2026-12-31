@@ -135,7 +135,7 @@ pub enum Reply {
     /// The bytecode `nsh` compiled for the runner, and its source map.
     Js {
         /// The bytecode's file; `None`: the runner compiles the entry with
-        /// ts-lite (`nsh test --vm tsl`).
+        /// nshs (`nsh test --nshs`).
         bytecode: Option<PathBuf>,
         /// The source map's file.
         source_map: Option<PathBuf>,
@@ -237,7 +237,7 @@ pub fn runner(ui_sets: Vec<Registry>, root: Option<fn() -> Root>) -> ExitCode {
     let coverage = request.coverage_root.is_some().then(|| {
         nsh_engine::CoverageSink::new(|snapshot| send(&RunnerMessage::Coverage { snapshot }))
     });
-    #[cfg(feature = "tsl")]
+    #[cfg(feature = "nshs")]
     let (sets, coverage_root) = (ui_sets.clone(), request.coverage_root.clone());
     let compile = move |entry: &Path, kind: Entry| -> Result<Built, String> {
         let mut input = input.lock().unwrap_or_else(|e| e.into_inner());
@@ -283,13 +283,13 @@ pub fn runner(ui_sets: Vec<Registry>, root: Option<fn() -> Root>) -> ExitCode {
                         // version, checked).
                         unsafe { Bundle::bytecode(bytes) }
                     }
-                    #[cfg(feature = "tsl")]
+                    #[cfg(feature = "nshs")]
                     None => {
                         let coverage = coverage_root.as_deref();
-                        crate::ts_lite::bundle(entry, kind, &sets, &asset_root, coverage)?
+                        crate::nshs::bundle(entry, kind, &sets, &asset_root, coverage)?
                     }
-                    #[cfg(not(feature = "tsl"))]
-                    None => return Err("this runner is built without ts-lite".into()),
+                    #[cfg(not(feature = "nshs"))]
+                    None => return Err("this runner is built without nshs".into()),
                 };
                 let bundle = bundle
                     .with_capabilities_json(capabilities.as_deref())?

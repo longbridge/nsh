@@ -220,16 +220,6 @@ impl HostWindow<'_> {
     }
 }
 
-/// The VM `nsh run` runs the app on (`--vm`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
-pub(crate) enum Vm {
-    /// QuickJS: the app's JS bundle, from the dev server.
-    Quickjs,
-    /// ts-lite (an experiment): the app compiled from its TypeScript
-    /// sources.
-    Tsl,
-}
-
 fn validate_listen(listen: crate::dev::Listen, target: Target) -> anyhow::Result<()> {
     if target == Target::Android
         && !matches!(

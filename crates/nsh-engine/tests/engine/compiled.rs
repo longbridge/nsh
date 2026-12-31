@@ -631,8 +631,8 @@ fn a_closing_dialog_keeps_what_its_components_were_given() {
         }
     }
     assert_eq!(removed, [modal]);
-    // (ts-lite frees what nothing holds when it collects.)
-    while crate::vm::ts_lite() && !given.iter().all(|id| deleted.contains(id)) {
+    // (nshs frees what nothing holds when it collects.)
+    while crate::vm::nshs() && !given.iter().all(|id| deleted.contains(id)) {
         let batch = rx.recv_timeout(Duration::from_secs(5)).expect("a batch");
         deleted.extend(batch.items.iter().filter_map(|i| match i {
             MountItem::Delete { id } => Some(*id),
@@ -1605,9 +1605,9 @@ mount(() => (
 #[test]
 fn sheet_detents_reach_the_platform_and_the_users_moves_the_app() {
     use nsh_core::{SheetDetent, geometry::Percentage};
-    // (ts-lite refuses a value that is not of the prop's type where it is
+    // (nshs refuses a value that is not of the prop's type where it is
     // given; the detents that are of it are checked by the core.)
-    let (engine, rx) = start_app(&match crate::vm::ts_lite() {
+    let (engine, rx) = start_app(&match crate::vm::nshs() {
         true => SHEET_DETENTS.replace("\"bogus\", ", ""),
         false => SHEET_DETENTS.to_owned(),
     });
@@ -2630,8 +2630,8 @@ fn header_item_badges_other_than_strings_throw() {
         .expect("first frame");
     let wrong = "TypeError(nsh: ios.headerRightItems: a header item's badge is a string \
                  (`\"\"`: a dot))";
-    // (ts-lite checks the value where the app says it is a string.)
-    let (number, object) = match crate::vm::ts_lite() {
+    // (nshs checks the value where the app says it is a string.)
+    let (number, object) = match crate::vm::nshs() {
         true => (
             "TypeError(cannot convert a number to `string`)",
             "TypeError(cannot convert an object to `string`)",
@@ -2738,7 +2738,7 @@ mount(() => <Text>{results.join(" ")}</Text>);
 /// engine thread for billions of reads.
 #[test]
 fn arrays_too_long_to_render_are_refused() {
-    // (ts-lite has no `Proxy`, and no array longer than what it holds.)
+    // (nshs has no `Proxy`, and no array longer than what it holds.)
     if crate::vm::quickjs_only() {
         return;
     }
@@ -2834,8 +2834,8 @@ Promise.all([
 /// theme holding itself are read.
 #[test]
 fn values_too_long_or_nested_in_themselves_are_refused_when_decoded() {
-    // (An array of ts-lite's has every element it is long.)
-    let (_engine, rx) = start_app(&match crate::vm::ts_lite() {
+    // (An array of nshs's has every element it is long.)
+    let (_engine, rx) = start_app(&match crate::vm::nshs() {
         true => DECODED_VALUES.replace("2 ** 32 - 1", "2 ** 21"),
         false => DECODED_VALUES.to_owned(),
     });
@@ -2849,9 +2849,9 @@ fn values_too_long_or_nested_in_themselves_are_refused_when_decoded() {
             break;
         }
     }
-    // (On ts-lite what a native component and `clamp` are given is refused as
+    // (On nshs what a native component and `clamp` are given is refused as
     // any other.)
-    let (native, clamp) = match crate::vm::ts_lite() {
+    let (native, clamp) = match crate::vm::nshs() {
         true => ("RangeError", "RangeError"),
         false => (
             "RangeError(a native component value is nested deeper than 64 or has more than \

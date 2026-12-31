@@ -45,6 +45,8 @@ mod headless;
 pub mod menu;
 #[cfg(feature = "js")]
 mod module;
+#[cfg(feature = "nshs")]
+pub mod nshs;
 #[cfg(feature = "js")]
 mod page_host;
 #[cfg(any(feature = "agent", feature = "js"))]
@@ -61,8 +63,6 @@ mod storage;
 mod style_protocol;
 mod touch;
 mod trace;
-#[cfg(feature = "tsl")]
-pub mod ts_lite;
 #[cfg(feature = "js")]
 mod values;
 #[cfg(any(feature = "agent", feature = "js"))]
@@ -149,7 +149,7 @@ fn build(
         .flat_map(Registry::sets)
         .map(SetDescription::from)
         .collect();
-    #[cfg_attr(not(feature = "tsl"), allow(unused_mut))]
+    #[cfg_attr(not(feature = "nshs"), allow(unused_mut))]
     let mut bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
         entry: entry.to_path_buf(),
         minify: false,
@@ -166,17 +166,17 @@ fn build(
     let capabilities = bundle.capabilities.map(|c| c.to_json().to_string());
     // SAFETY: compiled by this runtime just now, from the app's sources.
     let app = unsafe { Bundle::bytecode(bytecode) };
-    #[cfg(feature = "tsl")]
+    #[cfg(feature = "nshs")]
     let app = match std::env::var_os("NSH_TEST_VM") {
-        // (This crate's own tests on ts-lite, as `nsh-engine`'s. Its
+        // (This crate's own tests on nshs, as `nsh-engine`'s. Its
         // positions are the sources' own.)
-        Some(vm) if vm == "tsl" => {
+        Some(vm) if vm == "nshs" => {
             bundle.source_map = None;
             let own: Vec<Registry> = match kind {
                 Entry::App => ui_sets.to_vec(),
                 Entry::TestFile => ui_sets[..ui_sets.len() - test_sets().len()].to_vec(),
             };
-            ts_lite::bundle(entry, kind, &own, &bundle.asset_root, None)?
+            nshs::bundle(entry, kind, &own, &bundle.asset_root, None)?
         }
         _ => app,
     };

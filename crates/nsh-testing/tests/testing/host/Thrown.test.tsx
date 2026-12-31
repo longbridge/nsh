@@ -1,4 +1,4 @@
-// What is no `Error`, thrown: on QuickJS only (ts-lite throws errors).
+// What is no `Error`, thrown: on QuickJS only (nshs throws errors).
 import { open, test } from "nsh/test";
 
 test("an object a module's stand-in throws reaches the app as it is", async () => {

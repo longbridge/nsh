@@ -16,7 +16,7 @@ mod access;
 mod app_directory;
 mod cache;
 mod error;
-#[cfg(any(feature = "js-core", feature = "tsl"))]
+#[cfg(any(feature = "js-core", feature = "nshs"))]
 mod extension_run;
 #[cfg(not(all(feature = "shader", feature = "link-gates")))]
 #[cfg_attr(not(feature = "shader"), path = "gpu_off.rs")]
@@ -39,16 +39,16 @@ mod local_storage;
 pub mod logging;
 #[cfg(feature = "net")]
 pub mod net;
+#[cfg(feature = "nshs")]
+mod nshs;
 pub mod perf;
 mod script;
-#[cfg(all(feature = "tsl", feature = "js-core"))]
+#[cfg(all(feature = "nshs", feature = "js-core"))]
 mod script_both;
-#[cfg(feature = "tsl")]
-mod script_tsl;
-#[cfg(feature = "tsl")]
-mod ts_lite;
-#[cfg(feature = "tsl")]
-pub use ts_lite::TsLiteApp;
+#[cfg(feature = "nshs")]
+mod script_nshs;
+#[cfg(feature = "nshs")]
+pub use nshs::NshsApp;
 #[cfg(not(all(feature = "shader", feature = "link-gates")))]
 #[cfg_attr(not(feature = "shader"), path = "shader_off.rs")]
 pub mod shader;
@@ -132,13 +132,13 @@ pub use nsh_js::BYTECODE_VERSION;
 #[cfg(feature = "js-core")]
 #[doc(hidden)]
 pub use nsh_js::{CoverageSink, CoverageSnapshot};
+/// The version of the compiled apps this runtime runs: without QuickJS,
+/// nshs's ([`Bundle::compiled`]).
+#[cfg(all(feature = "nshs", not(feature = "js-core")))]
+pub use nsh_nshs::PACKAGE_VERSION as BYTECODE_VERSION;
 /// Signed packages, release-key certificates, revocations and trust stores.
 #[cfg(feature = "packages")]
 pub use nsh_package as package;
-/// The version of the compiled apps this runtime runs: without QuickJS,
-/// ts-lite's ([`Bundle::compiled`]).
-#[cfg(all(feature = "tsl", not(feature = "js-core")))]
-pub use nsh_tsl::PACKAGE_VERSION as BYTECODE_VERSION;
 use rustc_hash::FxHashMap;
 #[cfg(not(target_arch = "wasm32"))]
 pub use storage::{FileStorage, resolve_data_dir, support_dir};
@@ -174,7 +174,7 @@ const PERF_MEMORY_INTERVAL: Duration = IDLE_GC_LONGEST;
 /// engine collects only after commits that made or detached nodes
 /// ([`State::nodes_changed_since_gc`]): other garbage holds no native view
 /// and is left to QuickJS's own collections, which run as the heap grows.
-/// (ts-lite has no other way to free any: see [`Script::keeps_garbage`].)
+/// (nshs has no other way to free any: see [`Script::keeps_garbage`].)
 const IDLE_GC_INTERVAL: Duration = Duration::from_secs(1);
 
 /// How long the engine has had nothing to do (no message, no timer due)
@@ -509,8 +509,8 @@ pub struct LaunchedExtension {
 #[cfg(feature = "packages")]
 impl LaunchedExtension {
     /// An extension a development server sends with the app (`nsh run
-    /// --extension`): its module as source (for an app on ts-lite, its
-    /// sources as `nsh_tsl::extensions::ExtensionCode::to_text` has them), its
+    /// --extension`): its module as source (for an app on nshs, its
+    /// sources as `nsh_nshs::extensions::ExtensionCode::to_text` has them), its
     /// files served with the app's, on no trial. `None` when `api` is not `MAJOR.MINOR`.
     pub fn development(
         id: impl Into<String>,
@@ -681,10 +681,10 @@ pub enum BundleCode {
     Bytecode(Vec<u8>),
     /// JS source; slower to start than bytecode.
     Source(String),
-    /// A TypeScript app for ts-lite (`nsh-tsl`): its entry module's path
+    /// A TypeScript app for nshs (`nsh-nshs`): its entry module's path
     /// and source (the modules it imports are read from disk).
-    #[cfg(feature = "tsl")]
-    TsLite {
+    #[cfg(feature = "nshs")]
+    Nshs {
         /// The entry module's path.
         path: String,
         /// Its source.
@@ -698,10 +698,10 @@ pub enum BundleCode {
         /// ([`Bundle::with_coverage_sink`]).
         coverage: Option<std::path::PathBuf>,
     },
-    /// A TypeScript app ts-lite compiled ahead ([`nsh_tsl::App::package`]):
+    /// A TypeScript app nshs compiled ahead ([`nsh_nshs::App::package`]):
     /// it needs neither its sources nor their compiler's time.
-    #[cfg(feature = "tsl")]
-    TsLitePackage(Arc<nsh_tsl::Package>),
+    #[cfg(feature = "nshs")]
+    NshsPackage(Arc<nsh_nshs::Package>),
 }
 
 impl Default for Bundle {
@@ -754,11 +754,11 @@ impl Bundle {
         }
     }
 
-    /// A TypeScript app run by ts-lite (`nsh-tsl`): its entry module.
-    #[cfg(feature = "tsl")]
-    pub fn ts_lite(path: String, source: String) -> Self {
+    /// A TypeScript app run by nshs (`nsh-nshs`): its entry module.
+    #[cfg(feature = "nshs")]
+    pub fn nshs(path: String, source: String) -> Self {
         Self {
-            code: BundleCode::TsLite {
+            code: BundleCode::Nshs {
                 path,
                 source,
                 cache: None,
@@ -769,15 +769,15 @@ impl Bundle {
         }
     }
 
-    /// A TypeScript app ts-lite compiled ahead, as
-    /// [`nsh_tsl::Package::to_bytes`] wrote it; `None` for other bytes. It
+    /// A TypeScript app nshs compiled ahead, as
+    /// [`nsh_nshs::Package::to_bytes`] wrote it; `None` for other bytes. It
     /// runs with the UI sets it was compiled for. As with bytecode, `bytes`
     /// are to come from a trusted source: the app's own signed resources.
-    #[cfg(feature = "tsl")]
-    pub fn ts_lite_package(bytes: impl Into<nsh_tsl::Bytes>) -> Option<Self> {
-        let package = nsh_tsl::Package::from_bytes(bytes)?;
+    #[cfg(feature = "nshs")]
+    pub fn nshs_package(bytes: impl Into<nsh_nshs::Bytes>) -> Option<Self> {
+        let package = nsh_nshs::Package::from_bytes(bytes)?;
         Some(Self {
-            code: BundleCode::TsLitePackage(Arc::new(package)),
+            code: BundleCode::NshsPackage(Arc::new(package)),
             ..Self::source(String::new())
         })
     }
@@ -786,70 +786,70 @@ impl Bundle {
     /// from its source.
     #[cfg(feature = "packages")]
     fn of_package_source(package: &nsh_package::VerifiedPackage) -> Bundle {
-        #[cfg(feature = "tsl")]
-        if let Some(app) = nsh_tsl::Package::from_sources(&package.source) {
+        #[cfg(feature = "nshs")]
+        if let Some(app) = nsh_nshs::Package::from_sources(&package.source) {
             return Bundle {
-                code: BundleCode::TsLitePackage(Arc::new(app)),
+                code: BundleCode::NshsPackage(Arc::new(app)),
                 ..Bundle::source(String::new())
             };
         }
         Bundle::source(package.source.clone())
     }
 
-    /// Whether ts-lite runs the app.
-    #[cfg(all(feature = "tsl", not(target_arch = "wasm32")))]
-    pub(crate) fn is_ts_lite(&self) -> bool {
+    /// Whether nshs runs the app.
+    #[cfg(all(feature = "nshs", not(target_arch = "wasm32")))]
+    pub(crate) fn is_nshs(&self) -> bool {
         matches!(
             self.code,
-            BundleCode::TsLite { .. } | BundleCode::TsLitePackage(_)
+            BundleCode::Nshs { .. } | BundleCode::NshsPackage(_)
         )
     }
 
-    /// What `appInfo()` of a ts-lite app ([`Bundle::ts_lite`]) reports, in
+    /// What `appInfo()` of an nshs app ([`Bundle::nshs`]) reports, in
     /// place of its `nsh.json`'s.
-    #[cfg(feature = "tsl")]
+    #[cfg(feature = "nshs")]
     pub fn with_app_info(mut self, info: nsh_core::platform::AppInfo) -> Self {
-        if let BundleCode::TsLite { app_info, .. } = &mut self.code {
+        if let BundleCode::Nshs { app_info, .. } = &mut self.code {
             *app_info = Some(info);
         }
         self
     }
 
-    /// Compiles a ts-lite app ([`Bundle::ts_lite`]) to run with `ui_sets`
+    /// Compiles an nshs app ([`Bundle::nshs`]) to run with `ui_sets`
     /// ahead of its start, into the directory it is kept in
     /// ([`Bundle::with_code_cache`]); `Err` with what does not compile.
     /// Nothing for other bundles, and without such a directory.
-    #[cfg(feature = "tsl")]
+    #[cfg(feature = "nshs")]
     pub fn compile(&self, ui_sets: &[nsh_core::element::Registry]) -> Result<(), String> {
         match &self.code {
-            BundleCode::TsLite {
+            BundleCode::Nshs {
                 path,
                 source,
                 cache: Some(cache),
                 coverage,
                 ..
-            } => nsh_tsl::App::compile(path, source, ui_sets, cache, coverage.as_deref())
+            } => nsh_nshs::App::compile(path, source, ui_sets, cache, coverage.as_deref())
                 .map_err(|e| e.0),
             _ => Ok(()),
         }
     }
 
-    /// Has the modules of a ts-lite app ([`Bundle::ts_lite`]) that are in
+    /// Has the modules of an nshs app ([`Bundle::nshs`]) that are in
     /// `root` count what of them runs, for [`Bundle::with_coverage_sink`].
-    #[cfg(feature = "tsl")]
+    #[cfg(feature = "nshs")]
     #[doc(hidden)]
     pub fn with_coverage_of(mut self, root: Option<&std::path::Path>) -> Self {
-        if let BundleCode::TsLite { coverage, .. } = &mut self.code {
+        if let BundleCode::Nshs { coverage, .. } = &mut self.code {
             *coverage = root.map(std::path::Path::to_path_buf);
         }
         self
     }
 
-    /// Keeps a ts-lite app ([`Bundle::ts_lite`]) compiled in `dir`, in
+    /// Keeps an nshs app ([`Bundle::nshs`]) compiled in `dir`, in
     /// place of the engine's cache.
-    #[cfg(feature = "tsl")]
+    #[cfg(feature = "nshs")]
     pub fn with_code_cache(mut self, dir: std::path::PathBuf) -> Self {
-        if let BundleCode::TsLite { cache, .. } = &mut self.code {
+        if let BundleCode::Nshs { cache, .. } = &mut self.code {
             *cache = Some(dir);
         }
         self
@@ -1031,36 +1031,36 @@ impl Bundle {
         unsafe { Self::read_trusted(path) }
     }
 
-    /// The contents of a `bundle.nshc`: an app ts-lite compiled
-    /// ([`Bundle::ts_lite_package`]), or bytecode.
+    /// The contents of a `bundle.nshc`: an app nshs compiled
+    /// ([`Bundle::nshs_package`]), or bytecode.
     ///
     /// # Safety
     ///
     /// As for [`Bundle::bytecode`].
     pub unsafe fn compiled(bytes: Vec<u8>) -> io::Result<Bundle> {
-        #[cfg(feature = "tsl")]
-        if nsh_tsl::Package::is(&bytes) {
-            return Bundle::ts_lite_package(bytes)
-                .ok_or_else(|| io::Error::other("a damaged ts-lite app"));
+        #[cfg(feature = "nshs")]
+        if nsh_nshs::Package::is(&bytes) {
+            return Bundle::nshs_package(bytes)
+                .ok_or_else(|| io::Error::other("a damaged nshs app"));
         }
         // SAFETY: guaranteed by the caller.
         Ok(unsafe { Bundle::bytecode(bytes) })
     }
 
-    /// [`Bundle::compiled`] of a file. An app ts-lite compiled is used where
+    /// [`Bundle::compiled`] of a file. An app nshs compiled is used where
     /// it is there: it takes no memory of the process's own.
     ///
     /// # Safety
     ///
     /// As for [`Bundle::read_trusted`].
     unsafe fn read_compiled(path: &std::path::Path) -> io::Result<Bundle> {
-        #[cfg(feature = "tsl")]
+        #[cfg(feature = "nshs")]
         {
             // SAFETY: guaranteed by the caller.
-            let bytes = unsafe { nsh_tsl::map_file(path)? };
-            if nsh_tsl::Package::is(&bytes) {
-                return Bundle::ts_lite_package(bytes)
-                    .ok_or_else(|| io::Error::other("a damaged ts-lite app"));
+            let bytes = unsafe { nsh_nshs::map_file(path)? };
+            if nsh_nshs::Package::is(&bytes) {
+                return Bundle::nshs_package(bytes)
+                    .ok_or_else(|| io::Error::other("a damaged nshs app"));
             }
         }
         // SAFETY: guaranteed by the caller.
@@ -1295,16 +1295,16 @@ pub(crate) fn runs_code(package: &nsh_package::VerifiedPackage) -> Result<(), St
     if package.bytecode().is_some() {
         return Ok(());
     }
-    let ts_lite = package.source.starts_with("NSHTSLS");
-    match ts_lite {
-        true if !cfg!(feature = "tsl") => Err(format!(
-            "{} was published for an app on ts-lite (`nsh publish --vm tsl`), this one runs on \
+    let nshs = package.source.starts_with("NSHSSRC");
+    match nshs {
+        true if !cfg!(feature = "nshs") => Err(format!(
+            "{} was published for an app on nshs (`nsh publish --nshs`), this one runs on \
              QuickJS",
             package.app.id
         )),
         false if cfg!(not(feature = "js-core")) => Err(format!(
-            "{} was published for an app on QuickJS, this one runs on ts-lite (`nsh publish \
-             --vm tsl`)",
+            "{} was published for an app on QuickJS, this one runs on nshs (`nsh publish \
+             --nshs`)",
             package.app.id
         )),
         _ => Ok(()),
@@ -4142,7 +4142,7 @@ struct LaunchResources {
     image_cache: Option<nsh_core::image::DiskCache>,
     #[cfg(any(
         feature = "packages",
-        feature = "tsl",
+        feature = "nshs",
         all(feature = "browser", target_arch = "wasm32")
     ))]
     bundle_paths: Option<nsh_core::access::TrustedPaths>,
@@ -4165,7 +4165,7 @@ impl LaunchResources {
             image_cache,
             #[cfg(any(
                 feature = "packages",
-                feature = "tsl",
+                feature = "nshs",
                 all(feature = "browser", target_arch = "wasm32")
             ))]
             bundle_paths,
@@ -4196,13 +4196,13 @@ impl<M: TextEngine + 'static> Driver<M> {
         updates::started();
         #[cfg(any(
             feature = "packages",
-            feature = "tsl",
+            feature = "nshs",
             all(feature = "browser", target_arch = "wasm32")
         ))]
         let system_tx = tx.clone();
         #[cfg(any(
             feature = "packages",
-            feature = "tsl",
+            feature = "nshs",
             all(feature = "browser", target_arch = "wasm32")
         ))]
         let host_bridge = config.host.bridge(tx.clone());
@@ -4325,13 +4325,13 @@ impl<M: TextEngine + 'static> Driver<M> {
         // Every VM reads the core's address where it is (`UrlScheme.url()`).
         #[cfg(any(
             feature = "packages",
-            feature = "tsl",
+            feature = "nshs",
             all(feature = "browser", target_arch = "wasm32")
         ))]
         let app_url = core.app_url_cell();
         #[cfg(any(
             feature = "packages",
-            feature = "tsl",
+            feature = "nshs",
             all(feature = "browser", target_arch = "wasm32")
         ))]
         let media_session = core.media_session_cell();
@@ -4575,7 +4575,7 @@ impl<M: TextEngine + 'static> Driver<M> {
             App::Js(bundle) => {
                 #[cfg(any(
                     feature = "packages",
-                    feature = "tsl",
+                    feature = "nshs",
                     all(feature = "browser", target_arch = "wasm32")
                 ))]
                 let system = {
@@ -4650,7 +4650,7 @@ impl<M: TextEngine + 'static> Driver<M> {
                 };
                 #[cfg(not(any(
                     feature = "packages",
-                    feature = "tsl",
+                    feature = "nshs",
                     all(feature = "browser", target_arch = "wasm32")
                 )))]
                 let system = script::SystemConfig;
@@ -5570,7 +5570,7 @@ impl<M: TextEngine + 'static> Driver<M> {
             });
             if done {
                 // What the listeners called last may run in a turn of its own
-                // (ts-lite's calls into Rust are the commit's).
+                // (nshs's calls into Rust are the commit's).
                 if !self.stopped {
                     with_autorelease_pool(|| self.turn());
                 }

@@ -21,9 +21,9 @@ default = ["js", "shader", "editor", "emoji-picker", "highlight", "math", "plot"
 # JS apps (the bundle in the app). Without it the runner runs a Rust app
 # only (`run_rust`) and links no QuickJS.
 js = ["nsh-platform-ios/js", "nsh-engine/js-core"]
-# Apps compiled by ts-lite (`nsh package --vm tsl`) in place of `js`, with
-# every part: built with `--no-default-features --features tsl`.
-tsl = ["nsh-platform-ios/tsl", "nsh-engine/tsl", "shader", "editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "term", "websocket", "updater", "svg"]
+# Apps compiled by nshs (`nsh package --nshs`) in place of `js`, with
+# every part: built with `--no-default-features --features nshs`.
+nshs = ["nsh-platform-ios/nshs", "nsh-engine/nshs", "shader", "editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "term", "websocket", "updater", "svg"]
 # Shaders, on naga and wgpu. Without them, the runner links neither.
 shader = ["nsh-platform-ios/shader"]
 # The large parts of `nsh/base` and the standard JS modules

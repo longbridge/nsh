@@ -375,16 +375,16 @@ impl Nsh {
         self.source().map(|dir| nsh_crate(dir, name))
     }
 
-    /// Whether the generated workspace has the development hosts on ts-lite
-    /// (`nsh run --vm tsl`): this command line runs apps on it, and nsh's
+    /// Whether the generated workspace has the development hosts on nshs
+    /// (`nsh run --nshs`): this command line runs apps on it, and nsh's
     /// crates are a checkout whose hosts can (no published one can, and
     /// Cargo refuses a workspace that asks for a feature a crate lacks).
-    pub(super) fn has_ts_lite_hosts(&self) -> bool {
-        cfg!(feature = "tsl")
+    pub(super) fn has_nshs_hosts(&self) -> bool {
+        cfg!(feature = "nshs")
             && self
                 .crate_dir("nsh-macos-host")
                 .and_then(|dir| std::fs::read_to_string(dir.join("Cargo.toml")).ok())
-                .is_some_and(|manifest| manifest.lines().any(|l| l.starts_with("tsl = ")))
+                .is_some_and(|manifest| manifest.lines().any(|l| l.starts_with("nshs = ")))
     }
 
     /// The dependency on nsh's crate `name` for a generated manifest, with

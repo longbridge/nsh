@@ -121,26 +121,26 @@ fn drain(rx: &Receiver<MountBatch>, screen: &mut Screen) {
 /// run on.
 enum Builds {
     QuickJs(Box<nsh_bundler::HotBundle>),
-    #[cfg(feature = "tsl")]
-    TsLite(Box<nsh_tsl::hot::Builder>),
+    #[cfg(feature = "nshs")]
+    Nshs(Box<nsh_nshs::hot::Builder>),
 }
 
 impl Builds {
     /// The first, as `nsh dev` compiles it.
     fn start(dir: &Path) -> (nsh_engine::App, Self) {
         let entry = dir.join("App.tsx");
-        #[cfg(feature = "tsl")]
-        if crate::vm::ts_lite() {
+        #[cfg(feature = "nshs")]
+        if crate::vm::nshs() {
             let entry = entry.canonicalize().unwrap();
             let sets = [nsh_base::registry()];
-            let mut builder = nsh_tsl::hot::Builder::new(&entry.to_string_lossy(), &sets, None);
-            let nsh_tsl::hot::Build::Start(package) = builder.build().unwrap() else {
+            let mut builder = nsh_nshs::hot::Builder::new(&entry.to_string_lossy(), &sets, None);
+            let nsh_nshs::hot::Build::Start(package) = builder.build().unwrap() else {
                 panic!("the first build starts the app");
             };
-            let bundle = nsh_engine::Bundle::ts_lite_package(package.to_bytes());
+            let bundle = nsh_engine::Bundle::nshs_package(package.to_bytes());
             return (
                 nsh_engine::App::Js(bundle.unwrap()),
-                Self::TsLite(Box::new(builder)),
+                Self::Nshs(Box::new(builder)),
             );
         }
         let sets = [nsh_base::registry().into()];
@@ -166,10 +166,10 @@ impl Builds {
                     other => panic!("expected an update, got {other:?}"),
                 }
             }
-            #[cfg(feature = "tsl")]
-            Self::TsLite(builder) => match builder.build().unwrap() {
-                nsh_tsl::hot::Build::Update(package) => {
-                    (nsh_tsl::update_code(&package.to_bytes()), None)
+            #[cfg(feature = "nshs")]
+            Self::Nshs(builder) => match builder.build().unwrap() {
+                nsh_nshs::hot::Build::Update(package) => {
+                    (nsh_nshs::update_code(&package.to_bytes()), None)
                 }
                 other => panic!("expected an update, got {other:?}"),
             },
@@ -314,8 +314,8 @@ fn edits_replace_modules_and_keep_unrelated_state() {
             let next = nsh_bundler::bundle_hot(&dir.join("App.tsx"), &sets).unwrap();
             assert!(matches!(next.patch(bundle), nsh_bundler::HotPatch::Reload));
         }
-        #[cfg(feature = "tsl")]
-        Builds::TsLite(_) => {
+        #[cfg(feature = "nshs")]
+        Builds::Nshs(_) => {
             control.hot_update(builds.update(&dir, 6));
             drain(&rx, &mut screen);
             assert_eq!(screen.texts(), ["app! 0", "taps: 0"]);
@@ -1214,7 +1214,7 @@ fn field(items: &[MountItem], placeholder: &str) -> NodeId {
 }
 
 /// The commands of `items`, but the `blur()` of the input an update removed:
-/// on ts-lite it is there, out of the window, until it is collected.
+/// on nshs it is there, out of the window, until it is collected.
 fn commands(items: &[MountItem]) -> Vec<(NodeId, nsh_core::Command)> {
     items
         .iter()
@@ -1222,7 +1222,7 @@ fn commands(items: &[MountItem]) -> Vec<(NodeId, nsh_core::Command)> {
             MountItem::Command {
                 command: nsh_core::Command::Blur,
                 ..
-            } if crate::vm::ts_lite() => None,
+            } if crate::vm::nshs() => None,
             MountItem::Command { id, command } => Some((*id, command.clone())),
             _ => None,
         })

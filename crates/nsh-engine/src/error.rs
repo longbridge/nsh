@@ -118,9 +118,9 @@ impl std::error::Error for AppError {}
 /// (QuickJS's `    at name (file:line:column)` lines, as the VM wrote
 /// them, before they are mapped to sources) is in. Frames without a place
 /// (`native`) are skipped: a callback a built-in called is still the
-/// extension's. ts-lite's name the source files instead:
+/// extension's. nshs's name the source files instead:
 /// `ext/<id>/Tools.tsx`.
-#[cfg_attr(not(any(feature = "js-core", feature = "tsl")), allow(dead_code))]
+#[cfg_attr(not(any(feature = "js-core", feature = "nshs")), allow(dead_code))]
 pub(crate) fn extension_in_stack(text: &str) -> Option<String> {
     let (_, stack) = split_stack(text);
     stack?
@@ -140,7 +140,7 @@ pub(crate) fn extension_in_stack(text: &str) -> Option<String> {
 /// The module of a stack frame line (`at f (file:1:2)`, `at file:1:2`),
 /// without its line and column; `None` for a frame without a place
 /// (`at f (native)`).
-#[cfg_attr(not(any(feature = "js-core", feature = "tsl")), allow(dead_code))]
+#[cfg_attr(not(any(feature = "js-core", feature = "nshs")), allow(dead_code))]
 fn frame_module(line: &str) -> Option<&str> {
     let frame = line.trim().strip_prefix("at ")?;
     let place = match frame.strip_suffix(')') {

@@ -448,12 +448,12 @@ pub(crate) fn serve_on(
         .and_then(|built| built.asset_root.clone())
         .unwrap_or_else(|| nsh_bundler::app_dir::app_dir_of(entry));
     // (The web's page takes the script.)
-    let ts_lite = crate::tsl::packages_apps() && !root;
+    let nshs = crate::nshs::packages_apps() && !root;
     let trace = options.trace.clone();
     let server =
         DevServer::start(
             addr,
-            crate::tsl::code_version(),
+            crate::nshs::code_version(),
             Some(dir),
             move |event| match event {
                 // The app's log lines, as `nsh run` shows them (a traced app's
@@ -498,8 +498,8 @@ pub(crate) fn serve_on(
             .map(|a| (a.path.clone(), a.source.clone())),
     );
     let capabilities = built.capabilities_json();
-    let bytecode = match ts_lite {
-        true => crate::tsl::package(entry, None).map_err(|e| format!("{e:#}"))?,
+    let bytecode = match nshs {
+        true => crate::nshs::package(entry, None).map_err(|e| format!("{e:#}"))?,
         false => built.bytecode,
     };
     server.publish(

@@ -190,7 +190,7 @@ pub(crate) fn root() -> PathBuf {
 
 /// Builds `libnsh.so` for `abis` (unless `dex_only`, for an app that
 /// builds its own library) and `classes.dex` into
-/// `target/android/<profile>[-dev][-tsl]` (`tsl`: with ts-lite in place of
+/// `target/android/<profile>[-dev][-nshs]` (`nshs`: with nshs in place of
 /// QuickJS), returning that directory. With `runtime`, `libnsh.so` is that crate's library, and the directory is in
 /// its target directory: `nsh/android/<profile>[-dev]`.
 ///
@@ -203,7 +203,7 @@ pub(crate) fn root() -> PathBuf {
 pub(crate) fn build(
     release: bool,
     dev: bool,
-    tsl: bool,
+    nshs: bool,
     abis: &[String],
     dex_only: bool,
     runtime: Option<&RuntimeCrate>,
@@ -216,8 +216,8 @@ pub(crate) fn build(
     } else {
         profile.to_owned()
     };
-    if tsl {
-        variant.push_str("-tsl");
+    if nshs {
+        variant.push_str("-nshs");
     }
     let out = match runtime {
         Some(runtime) => runtime.target_dir.join("nsh/android").join(variant),
@@ -228,7 +228,7 @@ pub(crate) fn build(
     if !dex_only {
         for abi in abis {
             let triple = triple(abi)?;
-            let so = cargo_lib(&sdk, triple, abi, release, dev, tsl, runtime)?;
+            let so = cargo_lib(&sdk, triple, abi, release, dev, nshs, runtime)?;
             check_elf(&sdk, &so)?;
             check_exports(&sdk, &so, runtime.is_some())?;
             let dest = out.join("lib").join(abi);
@@ -526,7 +526,7 @@ fn cargo_lib(
     abi: &str,
     release: bool,
     dev: bool,
-    tsl: bool,
+    nshs: bool,
     runtime: Option<&RuntimeCrate>,
 ) -> anyhow::Result<PathBuf> {
     let profile = if release { "release" } else { "debug" };
@@ -559,9 +559,9 @@ fn cargo_lib(
     if release {
         cmd.arg("--release");
     }
-    match (tsl, dev) {
-        (true, true) => cmd.args(["--no-default-features", "--features", "tsl,dev"]),
-        (true, false) => cmd.args(["--no-default-features", "--features", "tsl,parts"]),
+    match (nshs, dev) {
+        (true, true) => cmd.args(["--no-default-features", "--features", "nshs,dev"]),
+        (true, false) => cmd.args(["--no-default-features", "--features", "nshs,parts"]),
         (false, true) => cmd.args(["--features", "dev"]),
         (false, false) => &mut cmd,
     };

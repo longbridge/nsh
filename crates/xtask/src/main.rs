@@ -77,9 +77,9 @@ enum Task {
         /// Only classes.dex: no libnsh.so (an app builds its own).
         #[arg(long)]
         dex_only: bool,
-        /// With ts-lite in place of QuickJS (`nsh package --vm tsl`).
+        /// With nshs in place of QuickJS (`nsh package --nshs`).
         #[arg(long)]
-        tsl: bool,
+        nshs: bool,
     },
     /// Run clippy on the Android crate and `nsh-extra`'s modules for
     /// Android (with the NDK set up).
@@ -164,14 +164,14 @@ fn task(task: Task) -> anyhow::Result<()> {
             dev,
             abi,
             dex_only,
-            tsl,
+            nshs,
         } => {
             let abis = if abi.is_empty() {
                 android::ABIS.iter().map(|a| a.to_string()).collect()
             } else {
                 abi
             };
-            android::build(release, dev, tsl, &abis, dex_only, None).map(|_| ())
+            android::build(release, dev, nshs, &abis, dex_only, None).map(|_| ())
         }
         Task::ClippyAndroid => android::clippy(),
         Task::AndroidEmbed(options) => android::embed(options).map(|out| term::note(out.display())),

@@ -31,6 +31,7 @@ mod native_features;
 mod nsh_lock;
 mod nshm;
 mod nshm_api;
+mod nshs;
 mod package;
 mod platforms;
 mod play;
@@ -53,7 +54,6 @@ mod test_attach;
 mod test_host;
 mod test_ios;
 mod test_web;
-mod tsl;
 mod ui;
 mod updater;
 mod web;
@@ -189,10 +189,10 @@ enum Command {
         /// (`Screen.js`, ...), loaded on demand: how web apps are published.
         #[arg(long)]
         split: bool,
-        /// `tsl` (an experiment): the app's TypeScript is checked by ts-lite
-        /// first, and may use what only its language has.
-        #[arg(long, value_enum, default_value_t = run::Vm::Quickjs)]
-        vm: run::Vm,
+        /// Check the app's TypeScript with nshs (an experiment) first; it may
+        /// use what only nshs's language has.
+        #[arg(long)]
+        nshs: bool,
     },
     /// Run an app's tests headless: its test files (`*.test.tsx`,
     /// `*.test.ts`, importing `nsh/test`), each test opening the app on an
@@ -208,11 +208,10 @@ enum Command {
         /// The entry of the app `paths` are part of (set from them).
         #[arg(skip)]
         entry: PathBuf,
-        /// The VM the test files and the apps they open run on: `quickjs`, or
-        /// `tsl` (an experiment: compiled from their TypeScript sources by
-        /// ts-lite).
-        #[arg(long, value_enum, default_value_t = run::Vm::Quickjs)]
-        vm: run::Vm,
+        /// Run the test files and the apps they open on nshs (an experiment:
+        /// compiled from their TypeScript sources) in place of QuickJS.
+        #[arg(long)]
+        nshs: bool,
         /// Run only the tests whose name contains this substring
         /// (repeatable; multiple filters match any; `cargo test`'s too).
         #[arg(long, value_name = "PATTERN")]
@@ -426,10 +425,10 @@ enum Command {
             value_parser = clap::builder::BoolishValueParser::new()
         )]
         auto_reload: bool,
-        /// The VM the app runs on, as `nsh run --vm`. With --server-only the
+        /// Run the app on nshs, as `nsh run --nshs`. With --server-only the
         /// hosts started elsewhere are ones built for it.
-        #[arg(long, value_enum, default_value_t = run::Vm::Quickjs)]
-        vm: run::Vm,
+        #[arg(long)]
+        nshs: bool,
     },
     /// Package an installable app from the prebuilt runtime (no Rust
     /// needed). Metadata comes from `nsh.json` next to the entry, overridden
@@ -548,13 +547,12 @@ enum Command {
             value_parser = clap::builder::BoolishValueParser::new()
         )]
         auto_reload: bool,
-        /// The VM the app runs on: `quickjs` (its JS bundle, from the dev
-        /// server) or `tsl` (an experiment: compiled from its TypeScript
-        /// sources by ts-lite, in a host built for it from this checkout).
-        /// With `--target web` ts-lite checks the sources, and the browser
-        /// runs their JS.
-        #[arg(long, value_enum, default_value_t = run::Vm::Quickjs)]
-        vm: run::Vm,
+        /// Run the app on nshs (an experiment: compiled from its TypeScript
+        /// sources, in a host built for it from this checkout) in place of
+        /// QuickJS (its JS bundle, from the dev server). With `--target web`
+        /// nshs checks the sources, and the browser runs their JS.
+        #[arg(long)]
+        nshs: bool,
     },
     /// Create a signing key: `<name>.secret` (keep it offline for a root)
     /// and `<name>.pub` (what apps trust, for a root).
@@ -786,11 +784,10 @@ enum Command {
         /// imports of the extension, and it gives `--host` and `--api`.
         #[arg(long, requires = "extension", value_name = "DIR")]
         app: Option<PathBuf>,
-        /// The VM of the app the package is for: `quickjs`, or `tsl` (an
-        /// experiment) for one packaged with `--vm tsl`. An extension
-        /// published for `tsl` runs in hosts on either.
-        #[arg(long, value_enum, default_value_t = run::Vm::Quickjs)]
-        vm: run::Vm,
+        /// Publish for an app packaged with `--nshs` (an experiment). An
+        /// extension published with it runs in hosts on nshs and on QuickJS.
+        #[arg(long)]
+        nshs: bool,
     },
     /// Map the positions in a reported error stack (`bundle.js:LINE:COL`)
     /// to the app's sources, with a package's source map.
@@ -939,12 +936,12 @@ struct PackageArgs {
     /// What to build for.
     #[arg(long, value_enum)]
     target: package::PackageTarget,
-    /// The VM the packaged app runs on: `quickjs`, or `tsl` (an
-    /// experiment): compiled from its TypeScript sources by ts-lite, with a
-    /// runner built for it from this checkout. With `--target web` ts-lite
-    /// checks the sources, and the browser runs their JS.
-    #[arg(long, value_enum, default_value_t = run::Vm::Quickjs)]
-    vm: run::Vm,
+    /// Run the packaged app on nshs (an experiment: compiled from its
+    /// TypeScript sources, with a runner built for it from this checkout) in
+    /// place of QuickJS. With `--target web` nshs checks the sources, and
+    /// the browser runs their JS.
+    #[arg(long)]
+    nshs: bool,
     /// Output directory.
     #[arg(short, long, default_value = ".nsh/out")]
     out: PathBuf,
@@ -1377,18 +1374,14 @@ fn acquire_port(
     }
 }
 
-/// Refuses `--limits` for an app of Rust only: they are its JS VM's, and it
-/// runs no JS.
-/// The VM of the app of entry `entry` where `--vm` says `vm`: an app of Rust
-/// only (`nsh.json` `"root"`) has no code for either.
-fn vm_for(entry: &std::path::Path, vm: run::Vm) -> run::Vm {
-    if rust_app::is_root(entry) {
-        run::Vm::Quickjs
-    } else {
-        vm
-    }
+/// Whether the app of entry `entry` runs on nshs where `--nshs` says `nshs`:
+/// an app of Rust only (`nsh.json` `"root"`) has no code for it.
+fn on_nshs(entry: &std::path::Path, nshs: bool) -> bool {
+    nshs && !rust_app::is_root(entry)
 }
 
+/// Refuses `--limits` for an app of Rust only: they are its JS VM's, and it
+/// runs no JS.
 fn no_limits_for_rust(
     entry: &std::path::Path,
     limits: Option<nsh_core::js::HostLimits>,
@@ -1786,10 +1779,10 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
             out,
             release,
             split,
-            vm,
+            nshs,
         } => {
-            if vm == run::Vm::Tsl {
-                tsl::check_builds()?;
+            if nshs {
+                nshs::check_builds()?;
             }
             check::advise(&entry);
             build::build(&entry, &out, release, split)
@@ -1803,7 +1796,7 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
         Command::Test {
             paths,
             entry,
-            vm,
+            nshs,
             filter,
             only_failed,
             bail,
@@ -1828,12 +1821,12 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
             attach,
         } => {
             ios_device::set_signing(sign, profile);
-            if vm == run::Vm::Tsl {
-                tsl::run_tests()?;
+            if nshs {
+                nshs::run_tests()?;
                 match target {
-                    // The browser runs the app: ts-lite checks it.
-                    Some(run::Target::Web) => tsl::check_builds()?,
-                    Some(_) => tsl::package_apps()?,
+                    // The browser runs the app: nshs checks it.
+                    Some(run::Target::Web) => nshs::check_builds()?,
+                    Some(_) => nshs::package_apps()?,
                     None => {}
                 }
             }
@@ -1872,13 +1865,15 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
             device,
             server_only,
             auto_reload,
-            vm,
+            nshs,
         } => {
             no_limits_for_rust(&entry, limits)?;
-            match vm_for(&entry, vm) {
-                run::Vm::Quickjs => {}
-                run::Vm::Tsl if target == run::Target::Web && !server_only => tsl::check_builds()?,
-                run::Vm::Tsl => tsl::package_apps()?,
+            if on_nshs(&entry, nshs) {
+                if target == run::Target::Web && !server_only {
+                    nshs::check_builds()?;
+                } else {
+                    nshs::package_apps()?;
+                }
             }
             dev::set_auto_reload(auto_reload);
             let listen = dev_listen(port, target, server_only, host);
@@ -1909,7 +1904,7 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
             let PackageArgs {
                 entry,
                 target,
-                vm,
+                nshs,
                 out,
                 name,
                 id,
@@ -1930,10 +1925,10 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
                 asset_url,
                 shared_runtime,
             } = *args;
-            if vm_for(&entry, vm) == run::Vm::Tsl {
+            if on_nshs(&entry, nshs) {
                 match target {
-                    package::PackageTarget::Web => tsl::check_builds()?,
-                    _ => tsl::package_apps()?,
+                    package::PackageTarget::Web => nshs::check_builds()?,
+                    _ => nshs::package_apps()?,
                 }
             }
             check::advise(&entry);
@@ -1988,19 +1983,19 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
             profile,
             extensions,
             auto_reload,
-            vm,
+            nshs,
         } => {
             no_limits_for_rust(&entry, limits)?;
-            let vm = vm_for(&entry, vm);
+            let nshs = on_nshs(&entry, nshs);
             if target == run::Target::Ios {
                 ios_device::set_signing(sign.clone(), profile);
             }
             dev::set_auto_reload(auto_reload);
-            if vm == run::Vm::Tsl && target == run::Target::Web {
-                tsl::check_builds()?;
-            } else if vm == run::Vm::Tsl {
+            if nshs && target == run::Target::Web {
+                nshs::check_builds()?;
+            } else if nshs {
                 // Its hosts take the app compiled, from the dev server.
-                tsl::package_apps()?;
+                nshs::package_apps()?;
             }
             extension::set_dev_entries(
                 extensions
@@ -2116,10 +2111,10 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
             host,
             api,
             app,
-            vm,
+            nshs,
         } => {
-            if vm_for(&entry, vm) == run::Vm::Tsl {
-                tsl::package_apps()?;
+            if on_nshs(&entry, nshs) {
+                nshs::package_apps()?;
             }
             let mut config = package::read_config(&entry)?;
             config.id = id.or(config.id);

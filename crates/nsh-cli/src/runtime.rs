@@ -257,8 +257,8 @@ pub(crate) fn test_android(abis: &[String]) -> anyhow::Result<PathBuf> {
 /// else only `abis` (none named: xtask's defaults, every ABI).
 fn android_xtask_args(release: bool, dev: bool, abis: &[String], dex_only: bool) -> Vec<&str> {
     let mut args = vec!["android"];
-    if crate::tsl::packages_apps() {
-        args.push("--tsl");
+    if crate::nshs::packages_apps() {
+        args.push("--nshs");
     }
     if release {
         args.push("--release");
@@ -287,15 +287,15 @@ fn prebuilt_android(dev: bool, abis: &[String], dex_only: bool) -> anyhow::Resul
     let exe = cli_exe()?;
     let bin = exe.parent().context("cli has no parent directory")?;
     let dist = bin.join("../runtime/android").join(variant);
-    // (No distribution has a library of ts-lite: [`locate`].)
-    let ts_lite = crate::tsl::packages_apps() && !dex_only;
-    if ts_lite && cli_build().is_none() {
-        bail!("--vm tsl packages with a runner built from an nsh checkout (or NSH_RUNTIME)");
+    // (No distribution has a library of nshs: [`locate`].)
+    let nshs = crate::nshs::packages_apps() && !dex_only;
+    if nshs && cli_build().is_none() {
+        bail!("--nshs packages with a runner built from an nsh checkout (or NSH_RUNTIME)");
     }
-    if !ts_lite && dist.join("classes.dex").exists() && distribution_current("android") {
+    if !nshs && dist.join("classes.dex").exists() && distribution_current("android") {
         return Ok(dist);
     }
-    if !ts_lite && add_component("android", &dist.join("classes.dex"))? {
+    if !nshs && add_component("android", &dist.join("classes.dex"))? {
         return Ok(dist);
     }
     // Cargo checkout: `cargo xtask android [--release] [--dev]` output.
@@ -325,8 +325,8 @@ fn prebuilt_android(dev: bool, abis: &[String], dex_only: bool) -> anyhow::Resul
     } else {
         profile.into_owned()
     };
-    if crate::tsl::packages_apps() {
-        name.push_str("-tsl");
+    if crate::nshs::packages_apps() {
+        name.push_str("-nshs");
     }
     let built = bin
         .parent()
@@ -696,18 +696,18 @@ pub(crate) fn locate(
     }
     let exe = cli_exe()?;
     let bin = exe.parent().context("cli has no parent directory")?;
-    // No distribution ships a runner or host of ts-lite apps: a checkout
+    // No distribution ships a runner or host of nshs apps: a checkout
     // builds it.
-    let ts_lite = crate::tsl::packages_apps();
-    if ts_lite && cli_build().is_none() {
-        bail!("--vm tsl runs apps in a host or runner built from an nsh checkout (or NSH_RUNTIME)");
+    let nshs = crate::nshs::packages_apps();
+    if nshs && cli_build().is_none() {
+        bail!("--nshs runs apps in a host or runner built from an nsh checkout (or NSH_RUNTIME)");
     }
     // Distribution: bin/nsh + runtime/.
     let dist = bin.join("../runtime").join(platform.dir()).join(&file_name);
-    if !ts_lite && dist.exists() && platform.component().is_none_or(distribution_current) {
+    if !nshs && dist.exists() && platform.component().is_none_or(distribution_current) {
         return Ok(prebuilt(dist));
     }
-    if !ts_lite
+    if !nshs
         && let Some(component) = platform.component()
         && add_component(component, &dist)?
     {
@@ -725,8 +725,8 @@ pub(crate) fn locate(
         // Web views need WebKitGTK 6.0 to build: without it, the host shows
         // a placeholder instead (#2377).
         let web_views = !matches!(platform, Platform::Linux) || runner || linux_web_views();
-        if ts_lite {
-            args.extend(["--no-default-features", "--features", "tsl"]);
+        if nshs {
+            args.extend(["--no-default-features", "--features", "nshs"]);
             if matches!(platform, Platform::Linux) && !runner && web_views {
                 args.extend(["--features", "webview"]);
             }
@@ -781,8 +781,8 @@ pub(crate) fn locate(
     let path = match &root {
         Some(root) if cfg!(target_os = "macos") && triple.is_none() => stable_copy(
             &path,
-            &root.join(".nsh/hosts").join(profile).join(if ts_lite {
-                format!("{file_name}-tsl")
+            &root.join(".nsh/hosts").join(profile).join(if nshs {
+                format!("{file_name}-nshs")
             } else {
                 file_name
             }),

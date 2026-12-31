@@ -6,10 +6,10 @@
 /// Host-owned permissions, data root and event wakeup for native system modules.
 #[cfg(any(
     feature = "js-core",
-    feature = "tsl",
+    feature = "nshs",
     all(feature = "browser", target_arch = "wasm32")
 ))]
-#[cfg_attr(all(feature = "tsl", not(feature = "js-core")), allow(dead_code))]
+#[cfg_attr(all(feature = "nshs", not(feature = "js-core")), allow(dead_code))]
 pub(crate) struct SystemConfig {
     pub(crate) access: nsh_core::access::Access,
     pub(crate) websocket: Option<std::sync::Arc<dyn nsh_core::websocket::WebSocketTransport>>,
@@ -57,28 +57,28 @@ pub(crate) struct SystemConfig {
 
 #[cfg(not(any(
     feature = "js-core",
-    feature = "tsl",
+    feature = "nshs",
     all(feature = "browser", target_arch = "wasm32")
 )))]
 pub(crate) struct SystemConfig;
 
-#[cfg(all(feature = "js-core", feature = "tsl"))]
+#[cfg(all(feature = "js-core", feature = "nshs"))]
 pub(crate) use imp::Script as Js;
-#[cfg(all(feature = "js-core", not(feature = "tsl")))]
+#[cfg(all(feature = "js-core", not(feature = "nshs")))]
 pub(crate) use imp::Script;
 #[cfg(all(
     not(feature = "js-core"),
-    not(feature = "tsl"),
+    not(feature = "nshs"),
     not(all(feature = "browser", target_arch = "wasm32"))
 ))]
 pub(crate) use stub::Script;
 
 #[cfg(all(feature = "browser", target_arch = "wasm32", not(feature = "js-core")))]
 pub(crate) use crate::browser::Script;
-#[cfg(all(feature = "tsl", feature = "js-core"))]
+#[cfg(all(feature = "nshs", feature = "js-core"))]
 pub(crate) use crate::script_both::Script;
-#[cfg(all(feature = "tsl", not(feature = "js-core")))]
-pub(crate) use crate::script_tsl::Script;
+#[cfg(all(feature = "nshs", not(feature = "js-core")))]
+pub(crate) use crate::script_nshs::Script;
 
 #[cfg(feature = "js-core")]
 mod imp {
@@ -327,17 +327,17 @@ mod imp {
                     BundleCode::Bytecode(bytes) => unsafe {
                         script.host.add_chunk_bytecode(&id, bytes.clone())
                     },
-                    #[cfg(feature = "tsl")]
-                    BundleCode::TsLite { .. } | BundleCode::TsLitePackage(_) => {}
+                    #[cfg(feature = "nshs")]
+                    BundleCode::Nshs { .. } | BundleCode::NshsPackage(_) => {}
                 }
             }
             let start = Instant::now();
             let loaded: Result<(), JsError> = match &bundle.code {
                 BundleCode::Bytecode(bytes) => script.host.eval_bytecode(bytes),
                 BundleCode::Source(code) => script.host.eval_source(code),
-                #[cfg(feature = "tsl")]
-                BundleCode::TsLite { .. } | BundleCode::TsLitePackage(_) => {
-                    unreachable!("`script_both` starts ts-lite's apps on ts-lite")
+                #[cfg(feature = "nshs")]
+                BundleCode::Nshs { .. } | BundleCode::NshsPackage(_) => {
+                    unreachable!("`script_both` starts nshs's apps on nshs")
                 }
             };
             if let Err(err) = loaded {
@@ -392,8 +392,8 @@ mod imp {
                         BundleCode::Bytecode(bytes) => unsafe {
                             self.host.add_chunk_bytecode(&chunk.id, bytes)
                         },
-                        #[cfg(feature = "tsl")]
-                        BundleCode::TsLite { .. } | BundleCode::TsLitePackage(_) => {}
+                        #[cfg(feature = "nshs")]
+                        BundleCode::Nshs { .. } | BundleCode::NshsPackage(_) => {}
                     }
                 }
                 Err((id, message)) => self.host.chunk_failed(&id, &message),
@@ -699,7 +699,7 @@ mod imp {
 }
 
 #[cfg(not(feature = "js-core"))]
-#[cfg_attr(feature = "tsl", allow(dead_code))]
+#[cfg_attr(feature = "nshs", allow(dead_code))]
 mod stub {
     #[cfg(not(all(feature = "browser", target_arch = "wasm32")))]
     use std::{

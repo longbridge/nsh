@@ -196,9 +196,9 @@ fn bad_urls_options_and_grants_reject() {
   }));
   report(results.join("|"));
 })().catch((e) => report(String(e)));"#;
-    // (On ts-lite what the app calls it with is checked before the call: an
+    // (On nshs what the app calls it with is checked before the call: an
     // argument of another type throws its `TypeError` there.)
-    let app = match crate::vm::ts_lite() {
+    let app = match crate::vm::nshs() {
         true => app.replace(
             "catch { return \"threw\"; }",
             "catch (e) { return e.name; }",

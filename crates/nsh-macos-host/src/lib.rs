@@ -38,8 +38,8 @@
 //!   is kept under the id its bundle carries, in the system's data
 //!   directory.
 //!
-//! - `nsh-macos-host --ts-lite <App.tsx>` (built with feature `tsl` and
-//!   without `js`) compiles the app from its TypeScript sources with ts-lite
+//! - `nsh-macos-host --nshs <App.tsx>` (built with feature `nshs` and
+//!   without `js`) compiles the app from its TypeScript sources with nshs
 //!   and runs it, `nsh.json` beside the entry giving its window, id and
 //!   capabilities, the assets read where they are.
 //!
@@ -49,8 +49,8 @@
 //! `"rust"`) builds the development host with them: its `main` calls
 //! `nsh_platform_macos::set_ui_sets` and then [`main`].
 
-#[cfg(all(target_os = "macos", not(any(feature = "js", feature = "tsl"))))]
-compile_error!("nsh-macos-host needs feature `js` or `tsl`");
+#[cfg(all(target_os = "macos", not(any(feature = "js", feature = "nshs"))))]
+compile_error!("nsh-macos-host needs feature `js` or `nshs`");
 
 /// The host's Info.plist, embedded in the executable as AppKit reads it for
 /// one outside an app bundle: the host runs any app, which may let its web
@@ -79,7 +79,7 @@ pub fn main() -> std::process::ExitCode {
 
     dev::init_logging();
     let mut source: Option<AppSource> = None;
-    #[cfg(feature = "tsl")]
+    #[cfg(feature = "nshs")]
     let mut entry: Option<PathBuf> = None;
     let mut name = None;
     // Named "nsh" unless `--name` names the app.
@@ -93,9 +93,9 @@ pub fn main() -> std::process::ExitCode {
         match arg.as_str() {
             "--" => break,
             "--dev-server" => source = args.next().map(AppSource::DevServer),
-            #[cfg(feature = "tsl")]
-            "--ts-lite" => entry = args.next().map(PathBuf::from),
-            // (QuickJS's, or an app ts-lite compiled.)
+            #[cfg(feature = "nshs")]
+            "--nshs" => entry = args.next().map(PathBuf::from),
+            // (QuickJS's, or an app nshs compiled.)
             "--bundle" => {
                 let path = PathBuf::from(args.next().unwrap_or_default());
                 // SAFETY: the developer names the file to run on the
@@ -171,12 +171,12 @@ pub fn main() -> std::process::ExitCode {
         }
     }
     let _launch = nsh_engine::dev_launch(args);
-    // ts-lite: the app from its entry and `nsh.json` (the window's title,
-    // size, the app's id). (`nsh run --vm tsl` compiles it itself: the host
+    // nshs: the app from its entry and `nsh.json` (the window's title,
+    // size, the app's id). (`nsh run --nshs` compiles it itself: the host
     // takes it from the dev server.)
-    #[cfg(feature = "tsl")]
+    #[cfg(feature = "nshs")]
     if let Some(entry) = entry {
-        match nsh_platform_macos::ts_lite_app(&entry, &mut options, name.take()) {
+        match nsh_platform_macos::nshs_app(&entry, &mut options, name.take()) {
             Ok(app) => source = Some(app),
             Err(err) => {
                 log::error!("{err}");

@@ -2729,16 +2729,16 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
         let mut built = crate::build::compile_package(&entry, split, config)
             .map_err(|e| e.into_error(&entry))?;
         ui::done(format!("built {} {}", ui::path(&entry), built.summary("")));
-        // ts-lite's code in place of QuickJS's; the bundler's build is for
+        // nshs's code in place of QuickJS's; the bundler's build is for
         // what the app ships and declares. (Its errors name the sources'
         // lines without a map.)
-        if crate::tsl::packages_apps() {
-            let step = ui::Step::start("compiling with ts-lite");
+        if crate::nshs::packages_apps() {
+            let step = ui::Step::start("compiling with nshs");
             let info = crate::build::app_info(&entry, config);
-            built.bytecode = crate::tsl::package(&entry, Some(info))?;
+            built.bytecode = crate::nshs::package(&entry, Some(info))?;
             built.source_map = None;
             step.done(format!(
-                "compiled with ts-lite, {} KB",
+                "compiled with nshs, {} KB",
                 built.bytecode.len() / 1024
             ));
         }
@@ -2787,7 +2787,7 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
     // web), which links them where used, not by the set. What that code
     // calls by name counts as well (`prompt_for_update`'s window).
     if !crate::rust_app::is_root(&entry)
-        && !crate::tsl::packages_apps()
+        && !crate::nshs::packages_apps()
         && let Some(uses) = built.native_use.as_ref()
     {
         crate::rust_app::set_runner_parts(&crate::native_features::part_gates(
@@ -2808,7 +2808,7 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
     let mut own_runner = false;
     if options.target != PackageTarget::Web
         && !crate::rust_app::is_root(&entry)
-        && !crate::tsl::packages_apps()
+        && !crate::nshs::packages_apps()
         && (has_crates
             || (needs_source_trimmed_runner(&options) && trimmed_runner(&entry, options.target)))
     {
@@ -3968,9 +3968,9 @@ fn macos_signing(
 ) -> anyhow::Result<(Option<Profile>, plist::Dictionary)> {
     let mut entitlements = config.macos.entitlements()?;
     config.web_media_entitlements(&mut entitlements);
-    // ts-lite makes native code as the app runs, which Hardened Runtime
+    // nshs makes native code as the app runs, which Hardened Runtime
     // forbids without this.
-    if crate::tsl::packages_apps() {
+    if crate::nshs::packages_apps() {
         entitlements.insert(
             "com.apple.security.cs.allow-unsigned-executable-memory".into(),
             true.into(),
@@ -4265,7 +4265,7 @@ fn link_macos_runner(
 ) -> Option<PathBuf> {
     use crate::runner_link::Os;
     let [runner] = runners else { return None };
-    if crate::tsl::packages_apps() {
+    if crate::nshs::packages_apps() {
         return None;
     }
     if runner.fat || crate::rust_app::current().is_some() {

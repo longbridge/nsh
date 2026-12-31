@@ -387,11 +387,11 @@ fn handle(ui: &Rc<RefCell<DevUi>>, event: DevEvent) {
                 .with_main_window(window.as_deref())
                 .with_application(application.as_deref());
             // (Extension packages run on QuickJS only.)
-            #[cfg(any(feature = "js", feature = "tsl"))]
+            #[cfg(any(feature = "js", feature = "nshs"))]
             {
                 bundle = bundle.with_extensions(dev_extensions(extensions));
             }
-            #[cfg(not(any(feature = "js", feature = "tsl")))]
+            #[cfg(not(any(feature = "js", feature = "nshs")))]
             drop(extensions);
             bundle = match bundle
                 .with_url_schemes(url_schemes)
@@ -1027,7 +1027,7 @@ fn hide_error(ui: &RefCell<DevUi>) {
 
 /// The extensions the dev server sends with the app (`nsh run --extension`),
 /// as the engine runs them: from source, on no trial.
-#[cfg(any(feature = "js", feature = "tsl"))]
+#[cfg(any(feature = "js", feature = "nshs"))]
 fn dev_extensions(
     extensions: Vec<nsh_dev::protocol::DevExtension>,
 ) -> Vec<nsh_engine::LaunchedExtension> {

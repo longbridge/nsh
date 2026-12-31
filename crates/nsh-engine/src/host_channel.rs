@@ -39,7 +39,7 @@ use std::{
 use crossbeam_channel::{Receiver, SendError, Sender};
 #[cfg(any(
     feature = "js-core",
-    feature = "tsl",
+    feature = "nshs",
     all(feature = "browser", target_arch = "wasm32")
 ))]
 use nsh_core::host_channel::HostBridge;
@@ -507,7 +507,7 @@ impl HostChannel {
     /// as they are now.
     #[cfg(any(
         feature = "js-core",
-        feature = "tsl",
+        feature = "nshs",
         all(feature = "browser", target_arch = "wasm32")
     ))]
     pub(crate) fn bridge(&self, tx: Sender<Message>) -> EngineBridge {
@@ -582,7 +582,7 @@ impl Drop for HostAttachment {
 /// ([`nsh_core::host_channel::HostBridge`]).
 #[cfg(any(
     feature = "js-core",
-    feature = "tsl",
+    feature = "nshs",
     all(feature = "browser", target_arch = "wasm32")
 ))]
 pub(crate) struct EngineBridge {
@@ -595,7 +595,7 @@ pub(crate) struct EngineBridge {
 
 #[cfg(any(
     feature = "js-core",
-    feature = "tsl",
+    feature = "nshs",
     all(feature = "browser", target_arch = "wasm32")
 ))]
 impl EngineBridge {
@@ -613,7 +613,7 @@ impl EngineBridge {
 
 #[cfg(any(
     feature = "js-core",
-    feature = "tsl",
+    feature = "nshs",
     all(feature = "browser", target_arch = "wasm32")
 ))]
 impl HostBridge for EngineBridge {

@@ -46,8 +46,8 @@ pub(crate) struct DevSession {
     hot: std::cell::RefCell<Option<nsh_bundler::HotBundle>>,
     /// Persistent incremental hot bundler reused across edits.
     hot_bundler: std::cell::RefCell<Option<nsh_bundler::HotBundler>>,
-    /// The app as ts-lite compiles it, for hosts built with it.
-    ts_lite: std::cell::RefCell<crate::tsl::DevApp>,
+    /// The app as nshs compiles it, for hosts built with it.
+    nshs: std::cell::RefCell<crate::nshs::DevApp>,
     /// Cached `(code, source_map)` of the last `hot.script()` so unchanged
     /// rebuilds skip re-joining all modules and source maps.
     last_script: std::cell::RefCell<Option<(String, Option<String>)>>,
@@ -178,7 +178,7 @@ impl DevSession {
             devices,
             hot: Default::default(),
             hot_bundler: Default::default(),
-            ts_lite: Default::default(),
+            nshs: Default::default(),
             last_script: Default::default(),
             watch_files: Default::default(),
             builds: Cell::new(0),
@@ -460,8 +460,8 @@ impl DevSession {
         if self.release {
             let built = build::compile_with_id(&self.entry, true, self.app_id.as_deref()).and_then(
                 |mut built| {
-                    if crate::tsl::packages_apps() {
-                        built.bytecode = self.ts_lite_code()?;
+                    if crate::nshs::packages_apps() {
+                        built.bytecode = self.nshs_code()?;
                     }
                     Ok(built)
                 },
@@ -510,7 +510,7 @@ impl DevSession {
                 Some(b) => b,
                 None => {
                     let mut b = nsh_bundler::HotBundler::new(&self.entry, &crate::ui_sets())?;
-                    if let Some(checker) = crate::tsl::checker() {
+                    if let Some(checker) = crate::nshs::checker() {
                         b = b.with_checker(checker);
                     }
                     slot.insert(b)
@@ -558,20 +558,20 @@ impl DevSession {
                         .collect(),
                 );
                 self.serve_assets(&built);
-                // ts-lite's code comes of the sources, types included, not of
+                // nshs's code comes of the sources, types included, not of
                 // the script: the server keeps none for the next build.
-                let mut ts_lite = None;
-                if crate::tsl::packages_apps() {
+                let mut nshs = None;
+                if crate::nshs::packages_apps() {
                     self.server.forget_compiled();
                     let restart = hot_patch.is_none();
-                    match (self.ts_lite.borrow_mut()).build(&self.entry, restart) {
-                        Ok(build) => ts_lite = Some(build),
+                    match (self.nshs.borrow_mut()).build(&self.entry, restart) {
+                        Ok(build) => nshs = Some(build),
                         Err(err) => return self.failed(build::BuildError::other(err)),
                     }
                 }
                 let patch = match hot_patch {
-                    _ if ts_lite.is_some() => {
-                        let update = ts_lite.as_mut().and_then(|b| b.update.take());
+                    _ if nshs.is_some() => {
+                        let update = nshs.as_mut().and_then(|b| b.update.take());
                         update.map(|code| (code, None))
                     }
                     Some(nsh_bundler::HotPatch::Update { code, source_map }) => {
@@ -600,7 +600,7 @@ impl DevSession {
                     patch,
                     built.ui_sets,
                     |script| {
-                        match ts_lite {
+                        match nshs {
                             Some(build) => Ok(build.code),
                             None => build::hot_bytecode(script),
                         }
@@ -623,9 +623,9 @@ impl DevSession {
         }
     }
 
-    /// The app as ts-lite compiles it, for hosts built with it.
-    fn ts_lite_code(&self) -> Result<Vec<u8>, build::BuildError> {
-        crate::tsl::package(&self.entry, None).map_err(build::BuildError::other)
+    /// The app as nshs compiles it, for hosts built with it.
+    fn nshs_code(&self) -> Result<Vec<u8>, build::BuildError> {
+        crate::nshs::package(&self.entry, None).map_err(build::BuildError::other)
     }
 
     /// Builds the session's extensions for the API the app offers and
@@ -857,7 +857,7 @@ fn start_server(
     let addr = SocketAddr::from((host, port));
     DevServer::start(
         addr,
-        crate::tsl::code_version(),
+        crate::nshs::code_version(),
         Some(assets_root.to_path_buf()),
         move |event| devices.on_event(event),
     )

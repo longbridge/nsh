@@ -16,9 +16,9 @@ default = ["js", "webview", "shader", "editor", "emoji-picker", "highlight", "ma
 # JS apps (bundles, signed packages); without it, the library only runs a
 # Rust app and links no QuickJS.
 js = ["nsh-engine/js-core"]
-# Apps compiled from TypeScript by ts-lite (`nsh-tsl`, an experiment) in place
+# Apps compiled from TypeScript by nshs (`nsh-nshs`, an experiment) in place
 # of QuickJS; turn `js` off with it.
-tsl = ["nsh-engine/tsl"]
+nshs = ["nsh-engine/nshs"]
 # Development support: dev server client, log forwarding, error overlay, test
 # agent. It leaves the optional parts as the build has them, so an embedding
 # app's development build runs its apps with the parts of its release build. A

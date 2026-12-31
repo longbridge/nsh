@@ -221,17 +221,17 @@ pub(crate) fn publish(options: PublishOptions<'_>) -> anyhow::Result<()> {
         let bytes = fs::read(&asset.source).with_context(|| format!("read {}", asset.path))?;
         assets.push((asset.path.clone(), bytes));
     }
-    // For apps on ts-lite: compiled, and in place of the script, which they
+    // For apps on nshs: compiled, and in place of the script, which they
     // do not run, its TypeScript.
     let mut version = nsh_js::BYTECODE_VERSION;
-    if crate::tsl::packages_apps() {
-        let step = crate::ui::Step::start("compiling with ts-lite");
+    if crate::nshs::packages_apps() {
+        let step = crate::ui::Step::start("compiling with nshs");
         let info = crate::build::app_info(&entry, config);
-        (built.bytecode, built.code) = crate::tsl::publish(&entry, info)?;
-        version = crate::tsl::code_version();
+        (built.bytecode, built.code) = crate::nshs::publish(&entry, info)?;
+        version = crate::nshs::code_version();
         built.source_map = None;
         step.done(format!(
-            "compiled with ts-lite, {}",
+            "compiled with nshs, {}",
             crate::ui::bytes(built.bytecode.len())
         ));
     }
@@ -450,10 +450,10 @@ pub(crate) fn verify(
     }
     let mut verified = store.verify(&bytes, nsh_js::BYTECODE_VERSION)?;
     let mut code = "for this runtime";
-    for version in crate::tsl::code_versions() {
+    for version in crate::nshs::code_versions() {
         if verified.bytecode().is_none() {
             verified = store.verify(&bytes, version)?;
-            code = "for apps on ts-lite";
+            code = "for apps on nshs";
         }
     }
     println!(

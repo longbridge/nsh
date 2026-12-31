@@ -1,18 +1,18 @@
 //! The VM the tests' apps run on: QuickJS, as built by the bundler, or
-//! ts-lite with `NSH_TEST_VM=tsl` (feature `tsl`), which compiles the same
-//! entry module: `NSH_TEST_VM=tsl cargo test -p nsh-engine --features tsl
+//! nshs with `NSH_TEST_VM=nshs` (feature `nshs`), which compiles the same
+//! entry module: `NSH_TEST_VM=nshs cargo test -p nsh-engine --features nshs
 //! --test engine`.
 
 use nsh_bundler::{BundleError, BundleOptions};
 use nsh_engine::Bundle;
 
-#[cfg(feature = "tsl")]
+#[cfg(feature = "nshs")]
 thread_local! {
     /// The last app this thread bundled (tests delete its files).
     static LAST: std::cell::RefCell<Option<App>> = const { std::cell::RefCell::new(None) };
 }
 
-#[cfg(feature = "tsl")]
+#[cfg(feature = "nshs")]
 #[derive(Clone)]
 struct App {
     /// Its entry module.
@@ -24,15 +24,15 @@ struct App {
     info: nsh_core::platform::AppInfo,
 }
 
-/// Whether the tests' apps run on ts-lite.
-pub(crate) fn ts_lite() -> bool {
-    cfg!(feature = "tsl") && std::env::var_os("NSH_TEST_VM").is_some_and(|vm| vm == "tsl")
+/// Whether the tests' apps run on nshs.
+pub(crate) fn nshs() -> bool {
+    cfg!(feature = "nshs") && std::env::var_os("NSH_TEST_VM").is_some_and(|vm| vm == "nshs")
 }
 
 /// Skips a test of what only QuickJS's bundles have (chunks, bytecode, a
-/// `Proxy`): `true` on ts-lite, whose apps are one compiled module.
+/// `Proxy`): `true` on nshs, whose apps are one compiled module.
 pub(crate) fn quickjs_only() -> bool {
-    let skip = ts_lite();
+    let skip = nshs();
     if skip {
         eprintln!("skipped: about QuickJS's bundles");
     }
@@ -42,7 +42,7 @@ pub(crate) fn quickjs_only() -> bool {
 /// [`nsh_bundler::bundle`], for [`bytecode`] and [`source`].
 pub(crate) fn bundle(options: &BundleOptions) -> Result<nsh_bundler::Bundle, BundleError> {
     let bundle = nsh_bundler::bundle(options)?;
-    #[cfg(feature = "tsl")]
+    #[cfg(feature = "nshs")]
     LAST.set(Some(App {
         entry: kept(&options.entry),
         source: std::fs::read_to_string(&options.entry).unwrap(),
@@ -61,10 +61,10 @@ pub(crate) fn bundle(options: &BundleOptions) -> Result<nsh_bundler::Bundle, Bun
 }
 
 /// `entry` in a copy of its directory: tests delete theirs once the app is
-/// bundled, and ts-lite reads the modules it imports and `nsh.json` when it
+/// bundled, and nshs reads the modules it imports and `nsh.json` when it
 /// starts. The copy is named by what it holds, so that the same app has its
 /// compiled code from the run before.
-#[cfg(feature = "tsl")]
+#[cfg(feature = "nshs")]
 fn kept(entry: &std::path::Path) -> std::path::PathBuf {
     use std::hash::{Hash, Hasher};
     let dir = entry.parent().unwrap();
@@ -97,7 +97,7 @@ fn kept(entry: &std::path::Path) -> std::path::PathBuf {
     let mut hasher = std::hash::DefaultHasher::new();
     read.hash(&mut hasher);
     let copy = std::env::temp_dir()
-        .join("nsh-engine-tests-tsl/apps")
+        .join("nsh-engine-tests-nshs/apps")
         .join(format!("{:016x}", hasher.finish()));
     if !copy.is_dir() {
         // (Another test's process may write the same one.)
@@ -114,13 +114,13 @@ fn kept(entry: &std::path::Path) -> std::path::PathBuf {
     copy.join(entry.strip_prefix(dir).unwrap())
 }
 
-#[cfg(feature = "tsl")]
+#[cfg(feature = "nshs")]
 fn of_app(app: App) -> Bundle {
     // (What does not compile is logged only.)
     let _ = env_logger::builder().try_init();
     // (Compiled ahead, as the bundler builds for QuickJS.)
-    let cache = std::env::temp_dir().join("nsh-engine-tests-tsl");
-    let bundle = Bundle::ts_lite(app.entry.to_string_lossy().replace('\\', "/"), app.source)
+    let cache = std::env::temp_dir().join("nsh-engine-tests-nshs");
+    let bundle = Bundle::nshs(app.entry.to_string_lossy().replace('\\', "/"), app.source)
         .with_code_cache(cache)
         .with_app_info(app.info);
     // (An app that does not compile fails when it starts.)
@@ -137,8 +137,8 @@ fn of_app(app: App) -> Bundle {
 ///
 /// As [`Bundle::bytecode`].
 pub(crate) unsafe fn bytecode(bytes: Vec<u8>) -> Bundle {
-    #[cfg(feature = "tsl")]
-    if ts_lite()
+    #[cfg(feature = "nshs")]
+    if nshs()
         && let Some(app) = LAST.with_borrow(Clone::clone)
     {
         return of_app(app);
@@ -149,14 +149,14 @@ pub(crate) unsafe fn bytecode(bytes: Vec<u8>) -> Bundle {
 
 /// [`Bundle::source`]: the app bundled last, when `code` is its bundle.
 pub(crate) fn source(code: String) -> Bundle {
-    #[cfg(feature = "tsl")]
-    if ts_lite() {
+    #[cfg(feature = "nshs")]
+    if nshs() {
         // (What does not compile is logged only.)
         let _ = env_logger::builder().try_init();
         let last = LAST.with_borrow(Clone::clone);
         return match last {
             Some(app) if app.code == code => of_app(app),
-            _ => Bundle::ts_lite("app.tsx".to_owned(), code),
+            _ => Bundle::nshs("app.tsx".to_owned(), code),
         };
     }
     Bundle::source(code)
@@ -165,8 +165,8 @@ pub(crate) fn source(code: String) -> Bundle {
 /// [`source`], of `entry` bundled into `code` by another function of the
 /// bundler than [`bundle`].
 pub(crate) fn script(entry: &std::path::Path, code: String) -> Bundle {
-    #[cfg(feature = "tsl")]
-    if ts_lite() {
+    #[cfg(feature = "nshs")]
+    if nshs() {
         return of_app(App {
             entry: kept(entry),
             source: std::fs::read_to_string(entry).unwrap(),
@@ -174,7 +174,7 @@ pub(crate) fn script(entry: &std::path::Path, code: String) -> Bundle {
             info: Default::default(),
         });
     }
-    #[cfg(not(feature = "tsl"))]
+    #[cfg(not(feature = "nshs"))]
     let _ = entry;
     Bundle::source(code)
 }

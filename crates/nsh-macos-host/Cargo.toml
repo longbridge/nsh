@@ -25,12 +25,12 @@ js = [
     "nsh-platform-macos/updater",
     "nsh-engine/js",
 ]
-# Apps compiled from their TypeScript sources by ts-lite (`--ts-lite
+# Apps compiled from their TypeScript sources by nshs (`--nshs
 # <App.tsx>`, with `--dev-server` reloading on every build) in place of
-# QuickJS: build with `--no-default-features --features tsl` (`nsh run --vm
-# tsl`). Without the parts only QuickJS has (`zlib`, `crypto`, `websocket`,
+# QuickJS: build with `--no-default-features --features nshs` (`nsh run
+# --nshs`). Without the parts only QuickJS has (`zlib`, `crypto`, `websocket`,
 # `updater`).
-tsl = ["parts", "nsh-platform-macos/tsl"]
+nshs = ["parts", "nsh-platform-macos/nshs"]
 # The development client and the parts of `nsh/base` either VM's host has.
 parts = [
     "dep:nsh-dev",

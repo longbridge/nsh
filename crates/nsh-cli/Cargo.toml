@@ -17,12 +17,12 @@ name = "nsh"
 path = "src/main.rs"
 
 [features]
-# `--vm tsl` (an experiment): apps checked by ts-lite (`nsh-tsl`) for
+# `--nshs` (an experiment): apps checked by nshs (`nsh-nshs`) for
 # `--target web`, and those `nsh test` opens run on it.
-tsl = ["dep:nsh-tsl", "nsh-engine/tsl", "nsh-testing/tsl"]
+nshs = ["dep:nsh-nshs", "nsh-engine/nshs", "nsh-testing/nshs"]
 
 [dependencies]
-nsh-tsl = { path = "../nsh-tsl", optional = true }
+nsh-nshs = { path = "../nsh-nshs", optional = true }
 dunce.workspace = true
 semver.workspace = true
 nsh-bundler = { workspace = true, features = ["bundle"] }

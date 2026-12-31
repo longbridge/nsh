@@ -2494,7 +2494,7 @@ pub(crate) fn warn_write<H: Host>(
 }
 
 /// Debug builds: the warning of a signal written in `place` at `site` (also
-/// of the graph an app on ts-lite has of its own).
+/// of the graph an app on nshs has of its own).
 #[cfg(debug_assertions)]
 #[doc(hidden)]
 pub fn report_write(place: &str, site: Option<&str>, made: &str) {

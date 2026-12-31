@@ -70,7 +70,7 @@ crate::pooled_thread_local! {
 
 /// Has `performance.now()` on this thread's engine give what `read` does,
 /// where that is something: a test file's, which reads the clock of the app
-/// it opened. (On ts-lite; on QuickJS `nsh test` replaces the function.)
+/// it opened. (On nshs; on QuickJS `nsh test` replaces the function.)
 #[doc(hidden)]
 pub fn set_performance_now(read: impl Fn() -> Option<f64> + 'static) {
     PERFORMANCE_NOW.with(|now| *now.borrow_mut() = Some(Rc::new(read)));

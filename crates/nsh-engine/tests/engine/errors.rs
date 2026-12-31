@@ -64,7 +64,7 @@ fn config(bundle: Bundle, limits: nsh_engine::Limits) -> EngineConfig {
 }
 
 /// The errors `code` (JS source) reports, until none came for a while.
-fn reports(code: &str, limits: nsh_engine::Limits) -> Vec<AppError> {
+pub(crate) fn reports(code: &str, limits: nsh_engine::Limits) -> Vec<AppError> {
     let (tx, rx) = mpsc::channel();
     let bundle = crate::vm::source(code.to_owned());
     let _engine = Engine::start(
@@ -177,7 +177,7 @@ fn published_bytecode_keeps_positions_for_the_source_map() {
     let bundle = failing_app("published-errors", true);
     let map = bundle.source_map.clone().expect("source map");
     let bytecode = nsh_js::compile_bytecode(&bundle.code, nsh_js::Strip::Source).unwrap();
-    if crate::vm::ts_lite() {
+    if crate::vm::nshs() {
         // Its compiled code has the source's positions itself.
         // SAFETY: as below; the app bundled last runs.
         let error = first_error(unsafe { crate::vm::bytecode(bytecode) });
@@ -233,7 +233,7 @@ fn non_ascii_text_keeps_minified_positions() {
         first_error(unsafe { crate::vm::bytecode(bytecode.clone()) }.with_source_map(map.clone()));
     assert!(error.contains("App.tsx:5:"), "wrong position: {error}");
 
-    if crate::vm::ts_lite() {
+    if crate::vm::nshs() {
         return; // (Its stacks name the sources: there is no map.)
     }
     // A stack reported without the map, mapped later (`nsh symbolicate`).
@@ -314,8 +314,8 @@ fn a_stopped_vm_is_reported_as_fatal() {
         memory_bytes: 16 << 20,
         ..nsh_engine::Limits::default()
     };
-    // (ts-lite needs the type of an array filled in a callback.)
-    let ty = if crate::vm::ts_lite() {
+    // (nshs needs the type of an array filled in a callback.)
+    let ty = if crate::vm::nshs() {
         ": number[][]"
     } else {
         ""
@@ -379,8 +379,8 @@ fn an_import_the_runtime_was_built_without_names_it() {
         let error = rx
             .recv_timeout(Duration::from_secs(5))
             .expect("error reported");
-        // (ts-lite quotes names like this: `Editor`.)
-        let named = match crate::vm::ts_lite() {
+        // (nshs quotes names like this: `Editor`.)
+        let named = match crate::vm::nshs() {
             true => named.replace('\'', "`"),
             false => named.to_owned(),
         };

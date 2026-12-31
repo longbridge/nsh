@@ -1,5 +1,5 @@
 //! An app's TypeScript checked before it is bundled, by a compiler the
-//! bundler does not know (ts-lite: `nsh_tsl::check`).
+//! bundler does not know (nshs: `nsh_nshs::check`).
 
 use std::{
     collections::HashMap,

@@ -360,11 +360,11 @@ const absoluteLink = ABSOLUTE;
 })().catch((e) => report(String(e)));
 "#
     .replace("ABSOLUTE", &absolute)
-    // (ts-lite checks what the app claims with `as any` before the call:
+    // (nshs checks what the app claims with `as any` before the call:
     // that throws, and here rejects.)
     .replace(
         "CALL",
-        match crate::vm::ts_lite() {
+        match crate::vm::nshs() {
             true => "(async () => await op())()",
             false => "op()",
         },

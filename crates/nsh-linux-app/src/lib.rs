@@ -7,10 +7,10 @@
 //! `"rust"`) builds the release runner with them: its `main` calls
 //! `nsh_platform_linux::set_ui_sets` and then [`main`]. A Rust app
 //! (`nsh.json` `"root"`) calls [`run_rust`] with its root instead, built
-//! without the features `js` and `tsl`: the runner then links no VM.
+//! without the features `js` and `nshs`: the runner then links no VM.
 
 /// Runs the release runner (until its window closes).
-#[cfg(all(target_os = "linux", any(feature = "js", feature = "tsl")))]
+#[cfg(all(target_os = "linux", any(feature = "js", feature = "nshs")))]
 pub fn main() -> std::process::ExitCode {
     use nsh_platform_linux::{AppSource, AssetBase, Bundle};
 
@@ -186,9 +186,9 @@ fn run(
     }
 }
 
-/// Built without the features `js` and `tsl`: runs Rust apps only
+/// Built without the features `js` and `nshs`: runs Rust apps only
 /// ([`run_rust`]).
-#[cfg(all(target_os = "linux", not(any(feature = "js", feature = "tsl"))))]
+#[cfg(all(target_os = "linux", not(any(feature = "js", feature = "nshs"))))]
 pub fn main() -> std::process::ExitCode {
     eprintln!("this runner was built without the feature `js`: it runs Rust apps (run_rust)");
     std::process::ExitCode::FAILURE

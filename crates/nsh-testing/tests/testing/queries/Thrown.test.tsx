@@ -1,4 +1,4 @@
-// What is no `Error`, thrown: on QuickJS only (ts-lite throws errors).
+// What is no `Error`, thrown: on QuickJS only (nshs throws errors).
 import { expect, test } from "nsh/test";
 
 test("a string thrown is no Error", () => {

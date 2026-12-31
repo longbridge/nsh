@@ -339,14 +339,14 @@ fn a_verified_package_reports_its_headers_app_info() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// An update over the air of an app on ts-lite (`nsh publish --vm tsl`): it
-/// runs as compiled, and from its sources where its ts-lite is not the
+/// An update over the air of an app on nshs (`nsh publish --nshs`): it
+/// runs as compiled, and from its sources where its nshs is not the
 /// runtime's.
-#[cfg(feature = "tsl")]
+#[cfg(feature = "nshs")]
 #[test]
-fn a_ts_lite_package_runs_on_another_version() {
+fn a_nshs_package_runs_on_another_version() {
     let _ = env_logger::builder().try_init();
-    let dir = std::env::temp_dir().join(format!("nsh-package-tsl-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("nsh-package-nshs-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("app")).unwrap();
     let entry = dir.join("app/App.tsx");
@@ -361,7 +361,7 @@ fn a_ts_lite_package_runs_on_another_version() {
     .unwrap();
     let sets = [nsh_base::registry()];
     let (package, sources) =
-        nsh_tsl::App::publish(&entry.to_string_lossy(), source, &sets, None).unwrap();
+        nsh_nshs::App::publish(&entry.to_string_lossy(), source, &sets, None).unwrap();
     // (Nothing of it is read any more.)
     std::fs::remove_dir_all(dir.join("app")).unwrap();
     let root = SecretKey::generate().unwrap();
@@ -369,7 +369,7 @@ fn a_ts_lite_package_runs_on_another_version() {
     let cert = certify(&root, &release.public(), &["*".into()], 0, u64::MAX);
     let mut trust = TrustStore::open(dir.join("trust")).unwrap();
     trust.add_root(root.public());
-    for version in [nsh_engine::BYTECODE_VERSION, "ts-lite-of-next-year"] {
+    for version in [nsh_engine::BYTECODE_VERSION, "nshs-of-next-year"] {
         let app = App {
             id: "com.example.signed".into(),
             name: "Signed".into(),

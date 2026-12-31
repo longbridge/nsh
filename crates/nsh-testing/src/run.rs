@@ -631,10 +631,10 @@ fn drive(
                             .take()
                             .map(|stack| nsh_engine::symbolicate(map, &stack));
                     }
-                    #[cfg(feature = "tsl")]
+                    #[cfg(feature = "nshs")]
                     if source_map.is_none() {
                         let stack = failure.stack.take();
-                        failure.stack = stack.map(|stack| crate::ts_lite::own_frames(&stack));
+                        failure.stack = stack.map(|stack| crate::nshs::own_frames(&stack));
                     }
                     if failure.location.is_none() {
                         failure.location = failure.stack.as_deref().and_then(extract_location);
@@ -808,7 +808,7 @@ fn relative_import(from_dir: &Path, to_file: &Path) -> Option<String> {
 /// Resolves a relative POSIX import specifier (from [`import_specifier`])
 /// against `base_dir` lexically before canonicalizing, because Win32 verbatim
 /// paths (`\\?\...`) do not normalize `..` or `/` themselves.
-#[cfg(any(feature = "bundle", feature = "tsl"))]
+#[cfg(any(feature = "bundle", feature = "nshs"))]
 pub(crate) fn resolve_import_specifier(base_dir: &Path, spec: &str) -> PathBuf {
     if spec.starts_with("./") || spec.starts_with("../") {
         let mut resolved = base_dir.to_path_buf();

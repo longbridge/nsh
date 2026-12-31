@@ -58,7 +58,7 @@ pub struct BundleOptions {
     /// host's) nor of a file it can bundle is refused as an extension's.
     /// Not with [`BundleOptions::split`].
     pub extension: Option<String>,
-    /// Checks the app's TypeScript first (`nsh build --vm tsl`).
+    /// Checks the app's TypeScript first (`nsh build --nshs`).
     pub checker: Option<crate::Checker>,
 }
 

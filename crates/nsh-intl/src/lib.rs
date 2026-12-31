@@ -1,6 +1,6 @@
 //! Native Shell's `Intl` (ECMA-402): numbers, dates, lists and relative
 //! times as languages write them, and strings as they sort. The JS engines
-//! bind it (`nsh-js`'s `web/format`, `nsh-tsl`'s `intl`): each reads its
+//! bind it (`nsh-js`'s `web/format`, `nsh-nshs`'s `intl`): each reads its
 //! options objects through [`options::Source`] and makes what
 //! `resolvedOptions()` gives of [`resolved`]'s.
 //!

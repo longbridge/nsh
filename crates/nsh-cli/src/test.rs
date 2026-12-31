@@ -1156,7 +1156,7 @@ fn build_for_runner(
                     .with_context(|| format!("write {}", file.display()))?;
                 Some(file)
             }
-            Code::TsLite => None,
+            Code::Nshs => None,
         };
         let source_map = match built.source_map {
             Some(map) => {
@@ -1184,15 +1184,15 @@ fn build_for_runner(
 /// The entry made for a test file, bundled against the app's sets and
 /// `nsh/test`, and compiled. Test files always keep debug info so failure
 /// stacks report exact source locations. `placeholders`: the file runs
-/// without the app's crates, which only QuickJS can (ts-lite checks what is
+/// without the app's crates, which only QuickJS can (nshs checks what is
 /// imported of them).
 fn test_file(
     entry: &Path,
     coverage_root: Option<&Path>,
     placeholders: bool,
 ) -> anyhow::Result<Compiled> {
-    if crate::tsl::runs_tests() && !placeholders {
-        return Compiled::for_ts_lite(entry);
+    if crate::nshs::runs_tests() && !placeholders {
+        return Compiled::for_nshs(entry);
     }
     let mut sets = crate::ui_sets().to_vec();
     sets.extend(
@@ -1226,19 +1226,19 @@ struct Compiled {
 enum Code {
     /// QuickJS's.
     Bytecode(Vec<u8>),
-    /// ts-lite compiles the entry in the process that runs it
-    /// (`nsh_testing::ts_lite`).
-    TsLite,
+    /// nshs compiles the entry in the process that runs it
+    /// (`nsh_testing::nshs`).
+    Nshs,
 }
 
 impl Compiled {
-    /// `entry` to run on ts-lite.
-    fn for_ts_lite(entry: &Path) -> anyhow::Result<Self> {
+    /// `entry` to run on nshs.
+    fn for_nshs(entry: &Path) -> anyhow::Result<Self> {
         let app = nsh_bundler::app_dir::app_dir_of(entry);
         let config = nsh_bundler::app_dir::config_dir_of(entry);
         let failed = |e: nsh_bundler::BundleError| BuildError::from(e).into_error(entry);
         Ok(Self {
-            code: Code::TsLite,
+            code: Code::Nshs,
             source_map: None,
             capabilities: nsh_bundler::capabilities(&app)
                 .map_err(failed)?
@@ -1251,7 +1251,7 @@ impl Compiled {
     }
 }
 
-/// The app of entry `entry` for a test to open: for ts-lite, else
+/// The app of entry `entry` for a test to open: for nshs, else
 /// [`compile_bundle`].
 fn compile(
     entry: &Path,
@@ -1260,8 +1260,8 @@ fn compile(
     release: bool,
     coverage_root: Option<&Path>,
 ) -> anyhow::Result<Compiled> {
-    if crate::tsl::runs_tests() {
-        return Compiled::for_ts_lite(entry);
+    if crate::nshs::runs_tests() {
+        return Compiled::for_nshs(entry);
     }
     compile_bundle(entry, sets, announce, release, coverage_root)
 }
@@ -1365,7 +1365,7 @@ fn show(file: &str, result: &TestResult) {
     }
     if let Some(stack) = &failure.stack {
         // The frames in the test file: the runtime's own (QuickJS's, or
-        // ts-lite's: nsh's modules and its library) say nothing.
+        // nshs's: nsh's modules and its library) say nothing.
         let own = ["(native)", "(nsh:", "(nsh/", "(<prelude:"];
         for frame in (stack.lines()).filter(|l| !own.iter().any(|o| l.contains(o))) {
             ui::detail(ui::dim(format!("  {}", frame.trim_start())));
@@ -1800,8 +1800,8 @@ fn compiler(
         let mut bundle = match compiled.code {
             // SAFETY: compiled just now by this runtime.
             Code::Bytecode(bytecode) => unsafe { Bundle::bytecode(bytecode) },
-            Code::TsLite => {
-                crate::tsl::test_bundle(entry, kind, &compiled.asset_root, coverage_root)?
+            Code::Nshs => {
+                crate::nshs::test_bundle(entry, kind, &compiled.asset_root, coverage_root)?
             }
         };
         if matches!(kind, Entry::TestFile) {
@@ -2455,7 +2455,7 @@ test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out
             let app = compile_bundle(&entry, &sets, false, release, None).unwrap();
             match app.code {
                 Code::Bytecode(bytecode) => bytecode.len(),
-                Code::TsLite => panic!("bytecode expected"),
+                Code::Nshs => panic!("bytecode expected"),
             }
         };
         let (debug, release) = (size(false), size(true));

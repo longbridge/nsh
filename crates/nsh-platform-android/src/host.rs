@@ -675,7 +675,7 @@ impl MountSink for Sink {
         });
     }
 
-    #[cfg(any(feature = "js", feature = "tsl"))]
+    #[cfg(any(feature = "js", feature = "nshs"))]
     fn installed_extension_assets(&self, dirs: &[std::path::PathBuf]) {
         with_env(|env| {
             let dirs: Vec<_> = dirs.iter().map(|dir| dir.as_path()).collect();
@@ -1578,14 +1578,14 @@ extern "system" fn Java_com_longbridge_nsh_Native_load(
     {
         bundle = with_app_json(bundle, &String::from(app));
     }
-    #[cfg_attr(not(any(feature = "js", feature = "tsl")), allow(unused_mut))]
+    #[cfg_attr(not(any(feature = "js", feature = "nshs")), allow(unused_mut))]
     let mut bundle = match bundle.with_capabilities_json(declared.as_deref()) {
         Ok(bundle) => bundle,
         Err(err) => return log::error!("cannot load the bundle: {err}"),
     };
     // A packaged app (`AppActivity`) runs a newer signed package of its code
     // it downloaded instead, and its extensions beside either.
-    #[cfg(any(feature = "js", feature = "tsl"))]
+    #[cfg(any(feature = "js", feature = "nshs"))]
     if bytecode != 0 && !updater.is_null() {
         // The updates are the running app's until its engine stops: its
         // trial ends with it, and its package's files may go.
@@ -1605,7 +1605,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_load(
             });
         }
     }
-    #[cfg(not(any(feature = "js", feature = "tsl")))]
+    #[cfg(not(any(feature = "js", feature = "nshs")))]
     let _ = (updater, extensions, dir);
     host.load(bundle);
 }

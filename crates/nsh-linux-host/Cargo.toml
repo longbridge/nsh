@@ -16,9 +16,9 @@ workspace = true
 default = ["js", "webview"]
 # Apps' JS bundles on QuickJS.
 js = ["nsh-platform-linux/dev", "nsh-platform-linux/js", "nsh-platform-linux/zlib", "nsh-platform-linux/crypto", "nsh-engine/js"]
-# Apps compiled by ts-lite in place of QuickJS, from the dev server: built with
-# `--no-default-features --features tsl` (`nsh run --vm tsl`).
-tsl = ["nsh-platform-linux/tsl", "nsh-platform-linux/dev"]
+# Apps compiled by nshs in place of QuickJS, from the dev server: built with
+# `--no-default-features --features nshs` (`nsh run --nshs`).
+nshs = ["nsh-platform-linux/nshs", "nsh-platform-linux/dev"]
 # Web views (WebKitGTK 6.0): `libwebkitgtk-6.0-dev` to build; off, a web
 # view shows a placeholder.
 webview = ["nsh-platform-linux/webview"]

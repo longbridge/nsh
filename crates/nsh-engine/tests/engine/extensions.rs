@@ -73,21 +73,21 @@ fn extension(id: &str, code: &str, trial: &Arc<Recorded>) -> LaunchedExtension {
 }
 
 /// `contents`, an extension's, for apps on either VM (`nsh publish
-/// --extension --vm tsl`): `code` without its types is their QuickJS code.
+/// --extension --nshs`): `code` without its types is their QuickJS code.
 fn for_both(contents: nsh_engine::package::Contents) -> nsh_engine::package::Contents {
-    #[cfg(feature = "tsl")]
-    if crate::vm::ts_lite() {
-        use nsh_tsl::extensions::{EXTENSION_VERSION, ExtensionCode};
+    #[cfg(feature = "nshs")]
+    if crate::vm::nshs() {
+        use nsh_nshs::extensions::{EXTENSION_VERSION, ExtensionCode};
         let code = ExtensionCode::of_source(&contents.source).to_bytes();
         return contents.bytecode(code, EXTENSION_VERSION);
     }
     contents
 }
 
-/// `typed` with what only ts-lite reads left out for QuickJS, the types
+/// `typed` with what only nshs reads left out for QuickJS, the types
 /// written as `/*: string */`.
 fn code(typed: &str) -> String {
-    if crate::vm::ts_lite() {
+    if crate::vm::nshs() {
         typed
             .replace("/*:", ":")
             .replace("/*!", "")
@@ -404,7 +404,7 @@ fn runtime_hot_install_upgrade_assets_and_uninstall_without_restart() {
     let engine = Engine::start(cfg, || ApproxTextEngine, sink).unwrap();
     let mut done_json = None;
     let deadline =
-        std::time::Instant::now() + Duration::from_secs(if crate::vm::ts_lite() { 60 } else { 5 });
+        std::time::Instant::now() + Duration::from_secs(if crate::vm::nshs() { 60 } else { 5 });
     while std::time::Instant::now() < deadline {
         match rx.recv_timeout(Duration::from_millis(200)) {
             Ok(err) => {
@@ -589,7 +589,7 @@ fn runtime_hot_install_activation_failure_rolls_back_without_failing_app() {
     let mut ext_errors = Vec::new();
     let mut done_json = None;
     let deadline =
-        std::time::Instant::now() + Duration::from_secs(if crate::vm::ts_lite() { 60 } else { 5 });
+        std::time::Instant::now() + Duration::from_secs(if crate::vm::nshs() { 60 } else { 5 });
     while std::time::Instant::now() < deadline {
         match rx.recv_timeout(Duration::from_millis(200)) {
             Ok(err) => {
@@ -748,8 +748,8 @@ fn runtime_hot_install_enforces_immutable_host_config_and_refuses_asset_fallback
         let (tx, rx) = mpsc::channel();
         let engine = Engine::start(cfg, || ApproxTextEngine, ReportSink(Mutex::new(tx))).unwrap();
         let mut done = None;
-        let deadline = std::time::Instant::now()
-            + Duration::from_secs(if crate::vm::ts_lite() { 60 } else { 5 });
+        let deadline =
+            std::time::Instant::now() + Duration::from_secs(if crate::vm::nshs() { 60 } else { 5 });
         while std::time::Instant::now() < deadline {
             if let Ok(err) = rx.recv_timeout(Duration::from_millis(200))
                 && let Some(val) = err.message.strip_prefix("Error: DONE:")
@@ -874,7 +874,7 @@ fn runtime_hot_install_failed_trial_asset_refresh_and_uninstall() {
     let mut done_json = None;
     let mut late_crash_attributed = false;
     let deadline =
-        std::time::Instant::now() + Duration::from_secs(if crate::vm::ts_lite() { 60 } else { 5 });
+        std::time::Instant::now() + Duration::from_secs(if crate::vm::nshs() { 60 } else { 5 });
     while std::time::Instant::now() < deadline {
         match rx.recv_timeout(Duration::from_millis(200)) {
             Ok(err) => {

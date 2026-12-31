@@ -17,9 +17,9 @@ default = ["js", "zlib", "crypto", "parts"]
 # JS apps (bundles, signed packages, the embedding API's loaders); without
 # it, a Rust app links no QuickJS.
 js = ["nsh-engine/js-core"]
-# Apps compiled from TypeScript by ts-lite (`nsh-tsl`, an experiment) in place
+# Apps compiled from TypeScript by nshs (`nsh-nshs`, an experiment) in place
 # of QuickJS; turn `js` off with it.
-tsl = ["nsh-engine/tsl"]
+nshs = ["nsh-engine/nshs"]
 # What an app may use on either VM.
 parts = ["shader", "editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "term", "websocket", "updater", "svg"]
 # Development host support: dev-server client, log forwarding, error overlay.

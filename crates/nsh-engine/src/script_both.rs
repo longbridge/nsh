@@ -1,5 +1,5 @@
 //! The VM of an app in a build with both runtimes (features `js-core` and
-//! `tsl`): QuickJS's, or ts-lite's for a [`BundleCode::TsLite`]. What
+//! `nshs`): QuickJS's, or nshs's for a [`BundleCode::Nshs`]. What
 //! `nsh test` runs on: the test file on QuickJS, the app it opens on either.
 
 use std::{
@@ -14,7 +14,7 @@ use nsh_core::{EventKind, EventPayload, JsonValue, NodeId, Op, TextEngine, time:
 use crate::{
     AppErrorKind, Bundle, BundleCode, Chunk, Environment, HotUpdate, Limits, MountSink,
     script::{Js, NetworkQueue, RequestId, SystemConfig},
-    script_tsl::Script as Ts,
+    script_nshs::Script as Ts,
 };
 
 /// An app's VM (one of an engine: its size does not matter).
@@ -72,7 +72,7 @@ impl Script {
             };
         }
         match bundle.code {
-            BundleCode::TsLite { .. } | BundleCode::TsLitePackage(_) => start!(Ts, Script::Ts),
+            BundleCode::Nshs { .. } | BundleCode::NshsPackage(_) => start!(Ts, Script::Ts),
             _ => start!(Js, Script::Js),
         }
     }

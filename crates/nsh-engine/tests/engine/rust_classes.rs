@@ -622,11 +622,11 @@ mount(() => <Text>{shown()}</Text>);
 
 #[test]
 fn async_members_run_as_tasks_and_resolve_with_their_results() {
-    // (ts-lite's methods have no `call`: none runs on another object.)
+    // (nshs's methods have no `call`: none runs on another object.)
     const FOREIGN: &str =
         "lines.push(await msg((Counter.prototype as any).addLater.call({}, 1, 1)));";
     assert!(ASYNC.contains(FOREIGN));
-    let (source, foreign) = match crate::vm::ts_lite() {
+    let (source, foreign) = match crate::vm::nshs() {
         true => (ASYNC.replace(FOREIGN, ""), ""),
         false => (
             ASYNC.to_owned(),
@@ -721,7 +721,7 @@ fn calls_take_bytes_the_vms_system_and_start_tasks_that_reject_what_they_refuse(
         vec![registry()],
         Some(r#"{"network":{"sockets":["127.0.0.1:4000"]}}"#),
     );
-    let refused = match crate::vm::ts_lite() {
+    let refused = match crate::vm::nshs() {
         true => "cannot convert an array to `Uint8Array`",
         false => "Sys.reversed: `bytes`: expected a Uint8Array, got an array",
     };
@@ -807,7 +807,7 @@ fn an_op_failing_unawaited_logs_an_unhandled_rejection() {
 fn ops_returning_nothing_are_plain_calls_and_others_promises() {
     let (_engine, rx) = start(VOID, vec![registry()]);
     // A task's posts reach JS before its result.
-    let refused = match crate::vm::ts_lite() {
+    let refused = match crate::vm::nshs() {
         true => "cannot convert a number to `string`",
         false => "Tools.mark: `word`: expected a string, got 1",
     };

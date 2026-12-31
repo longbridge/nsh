@@ -16,9 +16,9 @@ workspace = true
 default = ["js"]
 # Apps' JS bundles on QuickJS.
 js = ["nsh-platform-ios/dev", "nsh-platform-ios/js", "nsh-platform-ios/zlib", "nsh-platform-ios/crypto", "nsh-engine/js"]
-# Apps compiled by ts-lite in place of QuickJS, from the dev server: built with
-# `--no-default-features --features tsl` (`nsh run --vm tsl`).
-tsl = ["nsh-platform-ios/tsl", "nsh-platform-ios/dev"]
+# Apps compiled by nshs in place of QuickJS, from the dev server: built with
+# `--no-default-features --features nshs` (`nsh run --nshs`).
+nshs = ["nsh-platform-ios/nshs", "nsh-platform-ios/dev"]
 
 [dependencies]
 nsh-base.workspace = true

@@ -144,7 +144,7 @@ try {
 } catch (e) {
   say(`bad ${(e as Error).name}`);
 }
-// (On ts-lite the wrong type is refused before the call is made.)
+// (On nshs the wrong type is refused before the call is made.)
 const unnamed = async () => host.call(42 as any);
 unnamed().catch((e) => say(`not a name ${e.name}`));
 

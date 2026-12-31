@@ -121,7 +121,7 @@ impl RustApp {
     ) -> Option<(IosBinary, PathBuf)> {
         [
             (IosBinary::Host, "ios-host"),
-            (IosBinary::Host, "ios-host-tsl"),
+            (IosBinary::Host, "ios-host-nshs"),
             (IosBinary::App, "ios-app"),
             (IosBinary::RustApp, "rust-ios"),
         ]
@@ -397,32 +397,28 @@ impl RustApp {
         self.host(platform, runner, triple)
     }
 
-    /// Compiles the app of entry `entry` with ts-lite and the app's crates
-    /// (`nsh package --vm tsl`): the bytes its runner reads. `info`: what
+    /// Compiles the app of entry `entry` with nshs and the app's crates
+    /// (`nsh package --nshs`): the bytes its runner reads. `info`: what
     /// `appInfo()` reports, as JSON (`None`: what `nsh.json` says, as a
     /// development build).
-    #[cfg(feature = "tsl")]
-    pub(crate) fn ts_lite_package(
-        &self,
-        entry: &Path,
-        info: Option<&str>,
-    ) -> anyhow::Result<Vec<u8>> {
-        let (_, bytes) = self.ts_lite_compile(entry, info.map(std::ffi::OsStr::new))?;
+    #[cfg(feature = "nshs")]
+    pub(crate) fn nshs_package(&self, entry: &Path, info: Option<&str>) -> anyhow::Result<Vec<u8>> {
+        let (_, bytes) = self.nshs_compile(entry, info.map(std::ffi::OsStr::new))?;
         Ok(bytes)
     }
 
-    /// [`Self::ts_lite_package`] for an update over the air, with the app's
-    /// sources (`nsh_tsl::App::publish`).
-    #[cfg(feature = "tsl")]
-    pub(crate) fn ts_lite_publish(
+    /// [`Self::nshs_package`] for an update over the air, with the app's
+    /// sources (`nsh_nshs::App::publish`).
+    #[cfg(feature = "nshs")]
+    pub(crate) fn nshs_publish(
         &self,
         entry: &Path,
         info: &str,
     ) -> anyhow::Result<(Vec<u8>, String)> {
-        let file = self.workspace.join("compile-tsl").join("app.sources");
+        let file = self.workspace.join("compile-nshs").join("app.sources");
         let mut sources = std::ffi::OsString::from("--sources=");
         sources.push(&file);
-        let (_, bytes) = self.ts_lite_compile(entry, [std::ffi::OsStr::new(info), &sources])?;
+        let (_, bytes) = self.nshs_compile(entry, [std::ffi::OsStr::new(info), &sources])?;
         let text =
             std::fs::read_to_string(&file).with_context(|| format!("read {}", file.display()))?;
         let _ = std::fs::remove_file(&file);
@@ -430,61 +426,61 @@ impl RustApp {
     }
 
     /// Compiles extension `id` with entry module `entry` for apps with this
-    /// one's crates: its code (`nsh_tsl::extensions::ExtensionCode`) and the
+    /// one's crates: its code (`nsh_nshs::extensions::ExtensionCode`) and the
     /// files it was compiled from.
-    #[cfg(feature = "tsl")]
-    pub(crate) fn ts_lite_extension(
+    #[cfg(feature = "nshs")]
+    pub(crate) fn nshs_extension(
         &self,
         entry: &Path,
         id: &str,
     ) -> anyhow::Result<(Vec<u8>, Vec<PathBuf>)> {
         let arg = std::ffi::OsString::from(format!("--extension={id}"));
-        let (said, code) = self.ts_lite_compile(entry, [&arg])?;
+        let (said, code) = self.nshs_compile(entry, [&arg])?;
         Ok((code, said.lines().map(PathBuf::from).collect()))
     }
 
-    /// Compiles the app of entry `entry` as [`Self::ts_lite_package`] for a
+    /// Compiles the app of entry `entry` as [`Self::nshs_package`] for a
     /// development host: whether one running the build before can go on with
     /// it, and the bytes; `None` when nothing changed since. `restart`: the
     /// build is no update of the one before.
-    #[cfg(feature = "tsl")]
-    pub(crate) fn ts_lite_dev_build(
+    #[cfg(feature = "nshs")]
+    pub(crate) fn nshs_dev_build(
         &self,
         entry: &Path,
         restart: bool,
     ) -> anyhow::Result<Option<(bool, Vec<u8>)>> {
         // What the program goes on from.
-        let state = self.workspace.join("compile-tsl").join("app.state");
+        let state = self.workspace.join("compile-nshs").join("app.state");
         if restart {
             let _ = std::fs::remove_file(&state);
         }
         let mut arg = std::ffi::OsString::from("--hot=");
         arg.push(&state);
-        let (said, bytes) = self.ts_lite_compile(entry, Some(&arg))?;
+        let (said, bytes) = self.nshs_compile(entry, Some(&arg))?;
         Ok(match said.trim() {
             "unchanged" => None,
             said => Some((said == "update", bytes)),
         })
     }
 
-    /// Runs the app's compiler (`nsh_tsl::package_main`): what it printed and
+    /// Runs the app's compiler (`nsh_nshs::package_main`): what it printed and
     /// wrote.
-    #[cfg(feature = "tsl")]
-    fn ts_lite_compile(
+    #[cfg(feature = "nshs")]
+    fn nshs_compile(
         &self,
         entry: &Path,
         args: impl IntoIterator<Item = impl AsRef<std::ffi::OsStr>>,
     ) -> anyhow::Result<(String, Vec<u8>)> {
         let program = self.build_profiled(
             &self.workspace,
-            &self.bin("compile-tsl"),
+            &self.bin("compile-nshs"),
             None,
             true,
             None,
             &[],
-            "the app's compiler with ts-lite",
+            "the app's compiler with nshs",
         )?;
-        let out = self.workspace.join("compile-tsl").join("app.nshc");
+        let out = self.workspace.join("compile-nshs").join("app.nshc");
         let output = std::process::Command::new(&program)
             .arg(entry)
             .arg(&out)
@@ -529,13 +525,13 @@ impl RustApp {
         triple: Option<&str>,
     ) -> anyhow::Result<PathBuf> {
         let name = match (platform, runner) {
-            (Platform::Linux, false) if crate::tsl::packages_apps() => "linux-host-tsl",
+            (Platform::Linux, false) if crate::nshs::packages_apps() => "linux-host-nshs",
             (Platform::Linux, false) => "linux-host",
             (Platform::Linux, true) => "linux-app",
-            (Platform::MacOs, false) if crate::tsl::packages_apps() => "macos-host-tsl",
+            (Platform::MacOs, false) if crate::nshs::packages_apps() => "macos-host-nshs",
             (Platform::MacOs, false) => "macos-host",
             (Platform::MacOs, true) => "macos-app",
-            (Platform::Windows, false) if crate::tsl::packages_apps() => "windows-host-tsl",
+            (Platform::Windows, false) if crate::nshs::packages_apps() => "windows-host-nshs",
             (Platform::Windows, false) => "windows-host",
             (Platform::Windows, true) => "windows-app",
             (Platform::Tui, false) => "tui-host",
@@ -544,7 +540,7 @@ impl RustApp {
             }
             (Platform::Gpui, false) => "gpui-host",
             (Platform::Gpui, true) => unreachable!("GPUI apps are embedded, never packaged"),
-            (_, false) if crate::tsl::packages_apps() => "ios-host-tsl",
+            (_, false) if crate::nshs::packages_apps() => "ios-host-nshs",
             (_, false) => "ios-host",
             (_, true) => "ios-app",
         };
@@ -796,8 +792,8 @@ impl RustApp {
                 Vec::new()
             };
             let trimmed: Vec<&str> = trimmed.iter().map(String::as_str).collect();
-            let features: &[&str] = if dev && !rust && crate::tsl::packages_apps() {
-                &["--no-default-features", "--features", "tsl,dev"]
+            let features: &[&str] = if dev && !rust && crate::nshs::packages_apps() {
+                &["--no-default-features", "--features", "nshs,dev"]
             } else if dev && !rust {
                 &["--features", "dev"]
             } else {
@@ -2619,30 +2615,12 @@ pub(super) fn web_runtime_file(kind: crate::runtime::WebKind, rust: bool) -> &'s
 pub(super) const DEV_OPTIMIZED_CRATES: &[&str] =
     &["quickjs-jit-sys", "taffy", "objc2", "objc2-encode"];
 
-/// The same where the workspace has hosts on ts-lite
-/// ([`Nsh::has_ts_lite_hosts`]): they compile the app from its TypeScript when
+/// The same where the workspace has hosts on nshs
+/// ([`Nsh::has_nshs_hosts`]): they compile the app from its TypeScript when
 /// it starts, which takes minutes with an unoptimized compiler. nsh's own
 /// `Cargo.toml` optimizes the same ones (a test checks).
-pub(super) const TS_LITE_OPTIMIZED_CRATES: &[&str] = &[
-    "ts-lite",
-    "nsh-jsx",
-    "tsl-abi",
-    "tsl-bytecode",
-    "tsl-diagnostics",
-    "tsl-driver",
-    "tsl-gc",
-    "tsl-hir",
-    "tsl-interp",
-    "tsl-jit",
-    "tsl-mir",
-    "tsl-native",
-    "tsl-regex",
-    "tsl-runtime",
-    "tsl-syntax",
-    "tsl-types",
-    "tsl-std-path",
-    "tsl-std-crypto",
-    "tsl-std-zlib",
+pub(super) const NSHS_OPTIMIZED_CRATES: &[&str] = &[
+    "nshs",
     "cranelift-codegen",
     "cranelift-frontend",
     "cranelift-entity",

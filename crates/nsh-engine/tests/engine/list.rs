@@ -519,7 +519,7 @@ impl Paced {
     }
 
     /// Settles, and until what `seen` reads is `expected` (at most 5 s):
-    /// ts-lite lets removed views go when it collects them, a moment later.
+    /// nshs lets removed views go when it collects them, a moment later.
     fn settle_until<T: PartialEq>(&mut self, expected: &T, seen: impl Fn(&Self) -> T) {
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         self.settle(|_, _| {});
