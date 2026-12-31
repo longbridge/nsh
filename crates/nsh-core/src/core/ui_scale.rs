@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
 
-use super::{Core, Key, NO_KEY, resize_anchor::ResizeAnchor};
+use super::{Core, Key, Kind, resize_anchor::ResizeAnchor};
 use crate::{
     animation::{self, AnimationOp, AnimationProp, MathOp, Operand},
     canvas::{CanvasOp, Drawing, Num},
@@ -42,18 +42,10 @@ pub(super) struct UiScaleState {
     node: Option<animation::NodeId>,
     /// An app's node -> the node bound in its place.
     proxies: FxHashMap<animation::NodeId, animation::NodeId>,
-    /// What the scroll views keep through the changes since the last commit
-    /// ([`Core::keep_scrolled`]), in the order of the nodes.
-    kept: Vec<Kept>,
-}
-
-/// What a scroll view keeps through a change of the scale.
-struct Kept {
-    view: NodeId,
-    /// Its offset, in the app's points at the new scale.
-    offset: (f32, f32),
-    /// The view shown at its start and where that was in the content.
-    anchor: Option<(NodeId, f32)>,
+    /// What the scroll views keep through the changes since the last layout
+    /// ([`Core::keep_scrolled`]), in the order of the nodes. `None` without
+    /// a change.
+    pub(super) kept: Option<Vec<ResizeAnchor>>,
 }
 
 impl<M: TextEngine> Core<M> {
@@ -123,78 +115,53 @@ impl<M: TextEngine> Core<M> {
             beyond if beyond < 0.0 => beyond * rescale - lead.0,
             _ => offset,
         };
-        // An earlier change of this turn noted what shows, and where the
-        // views are is forgotten since.
-        let mut kept = std::mem::take(&mut self.ui_scaled.kept);
-        let noted = !kept.is_empty();
+        let mut lists = Vec::new();
+        let noted = self.ui_scaled.kept.is_some();
+        let mut kept = self.ui_scaled.kept.take().unwrap_or_default();
         for k in &mut kept {
-            if let Some(&key) = self.slots.get(k.view as usize)
-                && let Some(scroll) = self.nodes[key as usize].scroll.as_ref()
-            {
+            if let Some(scroll) = self.kept_scroll(k) {
                 let inset = scroll.behavior.content_inset;
                 k.offset = (at(k.offset.0, inset.left), at(k.offset.1, inset.top));
             }
         }
-        let anchors: Vec<_> = match noted {
-            true => Vec::new(),
-            // Where a view zoomed by a pinch is in its content is not where
-            // that shows.
-            false => (self.resize_anchors().into_iter())
-                .filter(|a| {
-                    let scroll = self.nodes[a.view as usize].scroll.as_ref();
-                    scroll.is_some_and(|s| s.zoom == 1.0)
-                })
-                .map(|a| (a.view, (self.nodes[a.anchor as usize].id, a.at)))
-                .collect(),
-        };
-        let mut anchors = anchors.into_iter().peekable();
-        for (key, n) in self.nodes.iter_mut() {
-            if !n.created {
-                continue;
-            }
-            let Some(scroll) = n.scroll.as_mut() else {
+        for (key, n) in self.nodes.iter() {
+            let Some(scroll) = n.scroll.as_deref().filter(|_| n.created) else {
                 continue;
             };
-            // Kept here too: the platform reports nothing where it does not
-            // move.
+            if n.list.is_some() {
+                lists.push(key as Key);
+                continue;
+            }
+            // An earlier change of this turn noted what shows, and where the
+            // views are is forgotten since.
             let (x, y) = scroll.offset;
+            if noted || (x == 0.0 && y == 0.0) {
+                continue;
+            }
             let inset = scroll.behavior.content_inset;
             let offset = (at(x, inset.left), at(y, inset.top));
-            scroll.offset = offset;
-            if let Some(list) = n.list.as_mut() {
-                list.rescale(|offset, lead| at(offset, Points(lead)));
-                continue;
-            }
-            if noted || offset == (0.0, 0.0) {
-                continue;
-            }
-            // Both go in the order of the nodes.
-            let anchor = anchors.next_if(|a| a.0 == key as Key).map(|a| a.1);
-            let view = n.id;
-            kept.push(Kept {
-                view,
-                offset,
-                anchor,
-            });
-        }
-        self.ui_scaled.kept = kept;
-    }
-
-    /// Adds what the scroll views keep through a change of the scale
-    /// ([`Core::keep_scrolled`]) to the anchors of the layout to come.
-    pub(super) fn take_kept_scrolls(&mut self, anchors: &mut Vec<ResizeAnchor>) {
-        for k in std::mem::take(&mut self.ui_scaled.kept) {
-            let Ok(view) = self.key(k.view) else { continue };
-            // A view that went anchors nothing.
-            let anchor = k.anchor.and_then(|(id, at)| Some((self.key(id).ok()?, at)));
-            let Some(scroll) = self.nodes[view as usize].scroll.as_deref_mut() else {
-                continue;
+            // Where a view zoomed by a pinch is in its content is not where
+            // that shows.
+            let anchor = match n.kind == Kind::Scroll && scroll.zoom == 1.0 {
+                true => self.resize_anchor(key as Key, n, scroll),
+                false => None,
             };
-            // Reports since are of where the old scale left the platform.
-            scroll.offset = k.offset;
-            let (anchor, at) = anchor.unwrap_or((NO_KEY, 0.0));
-            anchors.push(ResizeAnchor::new(view, scroll, anchor, at, true));
+            kept.push(ResizeAnchor::rescaled(
+                key as Key, n, scroll, offset, anchor,
+            ));
         }
+        for key in lists {
+            let n = &mut self.nodes[key as usize];
+            if let (Some(scroll), Some(list)) = (&mut n.scroll, &mut n.list) {
+                // Kept here too: the platform reports nothing where it does
+                // not move.
+                let inset = scroll.behavior.content_inset;
+                let (x, y) = scroll.offset;
+                scroll.offset = (at(x, inset.left), at(y, inset.top));
+                list.rescale(|offset, lead| at(offset, Points(lead)));
+            }
+        }
+        self.ui_scaled.kept = Some(kept);
     }
 
     /// Converts the batch about to leave the core to the platform's points

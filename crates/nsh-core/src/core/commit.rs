@@ -353,9 +353,15 @@ impl<M: TextEngine> Core<M> {
             self.needs_layout = false;
             self.cull_epoch += 1;
             let settling = std::mem::take(&mut self.resize_settling);
-            // Once this round's renders made and released their views.
-            self.take_kept_scrolls(commit_anchors);
-            if (settling || self.measure_cache.resizing.is_some()) && commit_anchors.is_empty() {
+            // After a change of the UI scale the views are nowhere until they
+            // are laid out: what they showed was noted before.
+            let kept = self.ui_scaled.kept.take();
+            let rescaled = kept.is_some();
+            if let Some(kept) = kept {
+                *commit_anchors = self.take_kept_scrolls(kept);
+            } else if (settling || self.measure_cache.resizing.is_some())
+                && commit_anchors.is_empty()
+            {
                 *commit_anchors = self.resize_anchors();
             }
             if self.measure_cache.resizing.is_some() {
@@ -396,7 +402,7 @@ impl<M: TextEngine> Core<M> {
             if !self.edge_pinned.is_empty() {
                 self.keep_edge_pins();
             }
-            if !commit_anchors.is_empty() {
+            if rescaled && !commit_anchors.is_empty() {
                 self.send_kept_scrolls(commit_anchors);
             }
         }
@@ -868,35 +874,23 @@ impl<M: TextEngine> Core<M> {
             // Platforms count the scrolls they applied; lists count theirs.
             if let Command::ScrollTo { x, y, animated } = command
                 && self.nodes[key as usize].kind == Kind::Scroll
+                && let Some(scroll) = self.nodes[key as usize].scroll.as_deref_mut()
             {
-                let horizontal = self.nodes[key as usize]
-                    .scroll
-                    .as_ref()
-                    .is_some_and(|s| s.horizontal);
-                let to = if horizontal { x.0 } else { y.0 };
-                // An edge asked after this app command goes out at the end
-                // of this commit. An app command after the key cancelled it.
-                if !self.nodes[key as usize]
-                    .scroll
-                    .as_ref()
-                    .is_some_and(|s| s.key_target().is_some() && s.asked.is_some())
-                {
-                    self.edge_released(key);
+                let to = if scroll.horizontal { x.0 } else { y.0 };
+                let asked = scroll.asked;
+                // It goes where that puts it, not back to an edge. An edge
+                // asked after this app command goes out at the end of this
+                // commit. An app command after the key cancelled it.
+                if asked.is_none() || scroll.key_target().is_none() {
+                    scroll.edge = None;
                 }
                 // What a `ScrollBy` asked of the view before this command goes
                 // out before it (an edge asked waits for the end of the
-                // commit). A batch without one sends in the order it had.
-                // So does what a change of its layout asked of a plain view:
-                // it is of where the view was before the command.
-                if (by_asked.contains(&key)
-                    || self.nodes[key as usize]
-                        .scroll
-                        .as_ref()
-                        .is_some_and(|s| s.asked.is_some() && s.dependents.is_empty()))
-                    && !self.nodes[key as usize]
-                        .scroll
-                        .as_ref()
-                        .is_some_and(|s| s.asked.is_some_and(|a| a.key))
+                // commit), and what the layout asked of a plain one: both are
+                // of where the view was before the command. A batch without
+                // one sends in the order it had.
+                if asked.is_some_and(|a| !a.key)
+                    && (scroll.dependents.is_empty() || by_asked.contains(&key))
                 {
                     self.send_outer_scroll(key);
                 }

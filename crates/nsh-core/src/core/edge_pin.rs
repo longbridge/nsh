@@ -208,14 +208,6 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
-    /// The core sends scroll view `key` a scroll of its own (an app's
-    /// `scrollTo`): it goes where that puts it, not back to an edge.
-    pub(super) fn edge_released(&mut self, key: Key) {
-        if let Some(scroll) = self.nodes[key as usize].scroll.as_deref_mut() {
-            scroll.edge = None;
-        }
-    }
-
     /// After a layout: each pinned scroll view whose edge moved scrolls
     /// back to it (sent with the batch, as resize anchors are), and culls
     /// at the new offset in the next round.
