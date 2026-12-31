@@ -228,7 +228,7 @@ Anything loaded from a dev server, `--release` or not, skips the runtime's harde
 ## Logs
 
 A Rust app logs with the `log` crate (`log::info!`, `log::warn!`, `log::error!`): `nsh run` shows the lines in its
-terminal, with the app's output, on the desktops and in the iOS simulator.
+terminal, with what the app prints (`println!`), on the desktops and in the iOS simulator.
 
 In TSX, `console.log`, `console.info`, `console.debug`, `console.warn` and `console.error` go to the native log with
 target `js`. While a host is connected, its log lines are forwarded to the terminal running `nsh run` / `nsh dev`: your
@@ -236,7 +236,7 @@ target `js`. While a host is connected, its log lines are forwarded to the termi
 errors after the device's name:
 
 ```text
-• iPhone 16 Pro connected, build 1
+• iPhone 16 Pro connected, build 1, QuickJS 0.18.0
 loading more after 1000
 warn iPhone 16 Pro: deprecated option
 error iPhone 16 Pro: uncaught exception: TypeError: cannot read property 'id' of undefined

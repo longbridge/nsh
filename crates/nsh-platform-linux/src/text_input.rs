@@ -130,6 +130,19 @@ impl Editor {
         }
     }
 
+    /// Where the selection starts, in UTF-16.
+    fn selection_start(&self) -> u32 {
+        let start = self.selection().0.max(0);
+        match self {
+            Editor::Line(..) => char_to_utf16(&self.text(), start as usize),
+            Editor::Area { view, .. } => {
+                let b = view.buffer();
+                let before = b.text(&b.start_iter(), &b.iter_at_offset(start), false);
+                before.encode_utf16().count() as u32
+            }
+        }
+    }
+
     /// The caret's bounds in `target`'s coordinates (`onCaretMove`'s
     /// `bounds`): where the editor draws it, its scrolling applied.
     fn caret_bounds(&self, target: &gtk::Widget) -> Option<Bounds<Points>> {
@@ -578,9 +591,13 @@ impl Ctx {
         if input.composition.borrow().as_deref() == Some(text) {
             return;
         }
+        let starts = input.composition.borrow().is_none();
         *input.composition.borrow_mut() = Some(text.to_owned());
         input.set_composing(true);
-        self.send_composition(true, text);
+        // What the input method committed before it composes on (a Korean
+        // syllable, then the next) is reported first.
+        self.flush_change();
+        self.send_composition(true, text, starts);
     }
 
     /// Cancels an active input-method composition, returning whether one was
@@ -620,7 +637,7 @@ impl Ctx {
                 return;
             }
             c.flush_change();
-            c.send_composition(false, "");
+            c.send_composition(false, "", false);
             let held = input.held.borrow_mut().take();
             if let Some((text, count)) = held {
                 value(&view, &text, count);
@@ -628,12 +645,19 @@ impl Ctx {
         });
     }
 
-    fn send_composition(&self, composing: bool, text: &str) {
+    /// One that `starts` says where in the text it does: the rich editor's
+    /// sink can still hold an older text than it set.
+    fn send_composition(&self, composing: bool, text: &str, starts: bool) {
         self.send(EventKind::CompositionChange, || {
-            EventPayload::Map(vec![
+            let mut fields = vec![
                 ("composing", PayloadValue::Bool(composing)),
                 ("text", PayloadValue::Str(text.to_owned())),
-            ])
+            ];
+            if starts && let Some(input) = self.input.upgrade() {
+                let at = input.editor.borrow().selection_start();
+                fields.push(("at", PayloadValue::Number(f64::from(at))));
+            }
+            EventPayload::Map(fields)
         });
     }
 
@@ -1353,10 +1377,11 @@ pub(crate) fn text_box(view: &NshView) -> Option<gtk::Widget> {
     Some(input.editor.borrow().text_box())
 }
 
-/// `Input`.
-pub(crate) fn config(surface: &Rc<Surface>, view: &NshView, config: &InputConfig) {
+/// `Input`. True when a new input asks for the focus (`autoFocus`), which
+/// it takes once its batch is applied ([`auto_focus_now`]).
+pub(crate) fn config(surface: &Rc<Surface>, view: &NshView, config: &InputConfig) -> bool {
     let Some(input) = view.state().input.clone() else {
-        return;
+        return false;
     };
     let fits = match &*input.editor.borrow() {
         Editor::Area { .. } => config.multiline,
@@ -1501,10 +1526,17 @@ pub(crate) fn config(surface: &Rc<Surface>, view: &NshView, config: &InputConfig
     report_scroll(surface, view, &input);
     input.update_placeholder();
     let first = !input.configured.replace(true);
-    if first && config.auto_focus {
-        auto_focus(&input, &editor);
-    }
     place(view, &input);
+    first && config.auto_focus
+}
+
+/// Gives a new input the focus its `autoFocus` asks for ([`config`]).
+pub(crate) fn auto_focus_now(view: &NshView) {
+    let Some(input) = view.state().input.clone() else {
+        return;
+    };
+    let editor = input.editor.borrow().clone();
+    auto_focus(&input, &editor);
 }
 
 /// Reports how far a multiline input's text scrolled while a bar of the
@@ -2787,7 +2819,8 @@ pub(crate) fn place_caret(view: &NshView, at: Point<Points>) {
 /// `Command::CommitComposition`: GTK resets the input method, as it does
 /// when the focus leaves or the text changes under it, and the input method
 /// ends its preedit there (`preedit_changed`), committing it or dropping it
-/// as on a blur. A value JS wrote during the composition replaces what was
+/// as on a blur; one that composes on is ended, and what it composed is
+/// typed. A value JS wrote during the composition replaces what was
 /// composed now rather than at that end: a commit coming then would be a
 /// newer edit, and the value would be dropped as stale.
 pub(crate) fn commit_composition(view: &NshView) {
@@ -2805,7 +2838,25 @@ pub(crate) fn commit_composition(view: &NshView) {
         Editor::Area { view, .. } => view.upcast_ref(),
     };
     if let Some(im) = im_context(widget) {
+        let composed = input.composition.borrow().clone();
+        let text = editor.text();
         im.reset();
+        // Over Wayland a reset does not reach every input method (fcitx5
+        // composes on, and would commit wherever the caret went), but the
+        // focus leaving does, and drops what is composed.
+        if input.composition.borrow().is_some() {
+            im.focus_out();
+            im.focus_in();
+            if let Some(cx) = input.cx.get() {
+                cx.composition_ended();
+            }
+            let replaced = held
+                .as_ref()
+                .is_some_and(|(_, count)| *count >= input.count.get());
+            if let Some(composed) = composed.filter(|_| !replaced && editor.text() == text) {
+                insert_text(view, &composed);
+            }
+        }
     }
     if let Some((text, count)) = held
         && count >= input.count.get()
@@ -4248,7 +4299,9 @@ mod tests {
                         input(false, false),
                     ],
                 );
+                surface.mounter.borrow_mut().end_batch(&surface);
                 apply(&surface, &[input(multiline, secure)]);
+                surface.mounter.borrow_mut().end_batch(&surface);
                 let state = view(&surface, 2)
                     .state()
                     .input
@@ -4259,6 +4312,113 @@ mod tests {
                     wait_until(|| state.focused.get()),
                     "multiline={multiline}, secure={secure}"
                 );
+                window.destroy();
+            }
+        });
+    }
+
+    /// `autoFocus` waits for the batch: the value comes after the
+    /// configuration, and is what `selectTextOnFocus` selects.
+    #[test]
+    fn auto_focus_selects_the_value_its_batch_brings() {
+        use nsh_core::{Command, MountItem, ROOT_ID, ViewKind};
+
+        use crate::gtk_test::{apply, frame, run, show, surface, view, wait_until};
+
+        run(|| {
+            for multiline in [false, true] {
+                let field = |id, select_text_on_focus| {
+                    vec![
+                        MountItem::Create {
+                            id,
+                            kind: ViewKind::Input,
+                        },
+                        MountItem::Insert {
+                            parent: ROOT_ID,
+                            child: id,
+                            before: None,
+                        },
+                        MountItem::Frame {
+                            id,
+                            frame: frame(0.0, 0.0, 160.0, 40.0),
+                        },
+                        MountItem::Input {
+                            id,
+                            config: Box::new(InputConfig {
+                                auto_focus: true,
+                                select_text_on_focus,
+                                multiline,
+                                ..Default::default()
+                            }),
+                        },
+                        MountItem::InputValue {
+                            id,
+                            text: "PRESET".into(),
+                            count: 0,
+                        },
+                    ]
+                };
+                let surface = surface();
+                let apply = |surface: &Rc<Surface>, items: &[MountItem]| {
+                    apply(surface, items);
+                    surface.mounter.borrow_mut().end_batch(surface);
+                };
+                // Mounted before the window shows, then into a shown one.
+                apply(&surface, &field(2, true));
+                let window = show(&surface);
+                let state = |id| view(&surface, id).state().input.clone().expect("input");
+                let selection = |id| state(id).editor.borrow().selection();
+                assert!(wait_until(|| state(2).focused.get()));
+                assert_eq!(selection(2), (0, 6), "multiline={multiline}");
+
+                apply(&surface, &field(3, true));
+                assert!(wait_until(|| state(3).focused.get()));
+                assert_eq!(selection(3), (0, 6), "multiline={multiline}");
+
+                apply(&surface, &field(4, false));
+                assert!(wait_until(|| state(4).focused.get()));
+                assert_eq!(selection(4), (6, 6), "multiline={multiline}");
+
+                // What the app asks for in the same batch wins.
+                let mut items = field(5, true);
+                items.push(MountItem::Command {
+                    id: 5,
+                    command: Command::SetSelection { start: 1, end: 2 },
+                });
+                apply(&surface, &items);
+                assert!(wait_until(|| state(5).focused.get()));
+                assert_eq!(selection(5), (1, 2), "multiline={multiline}");
+                let mut items = field(6, true);
+                items.push(MountItem::Command {
+                    id: 2,
+                    command: Command::Focus,
+                });
+                apply(&surface, &items);
+                assert!(wait_until(|| state(2).focused.get()));
+                assert!(!state(6).focused.get());
+
+                // A modal the batch presents after it takes the focus, and
+                // gives it back.
+                let mut items = field(7, true);
+                items.extend([
+                    MountItem::Create {
+                        id: 10,
+                        kind: ViewKind::Modal,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: 10,
+                        before: None,
+                    },
+                ]);
+                apply(&surface, &items);
+                assert!(wait_until(|| !state(2).focused.get()));
+                assert!(!state(7).focused.get());
+                apply(
+                    &surface,
+                    &[MountItem::Remove { id: 10 }, MountItem::Delete { id: 10 }],
+                );
+                assert!(wait_until(|| state(7).focused.get()));
                 window.destroy();
             }
         });

@@ -251,8 +251,18 @@ pub(crate) enum Cursor {
     /// The arrow.
     #[default]
     Arrow,
+    /// The arrow with a plus.
+    Copy,
+    /// The arrow with a shortcut symbol.
+    Alias,
+    /// The arrow with a menu.
+    ContextMenu,
     /// A hand (`cursor: pointer`: links).
     Hand,
+    /// An open hand over something that can be dragged.
+    Grab,
+    /// A closed hand holding it.
+    Grabbing,
     /// The I-beam (text).
     Text,
     /// The I-beam on its side (vertical text).
@@ -1322,7 +1332,10 @@ pub(crate) fn css_cursor(cursor: nsh_core::Cursor) -> Option<Cursor> {
     use nsh_core::Cursor as C;
     Some(match cursor {
         C::Auto => return None,
-        C::Default => Cursor::Arrow,
+        C::Default | C::Cell => Cursor::Arrow,
+        C::ContextMenu => Cursor::ContextMenu,
+        C::Alias => Cursor::Alias,
+        C::Copy => Cursor::Copy,
         C::Pointer => Cursor::Hand,
         C::Text => Cursor::Text,
         C::VerticalText => Cursor::VerticalText,
@@ -1330,16 +1343,14 @@ pub(crate) fn css_cursor(cursor: nsh_core::Cursor) -> Option<Cursor> {
         C::Progress => Cursor::Progress,
         C::Help => Cursor::Help,
         C::Crosshair => Cursor::Crosshair,
-        C::Move => Cursor::Move,
-        // Windows has no grab cursors: the hand offers to take, the four
-        // arrows show it is being moved.
-        C::Grab => Cursor::Hand,
-        C::Grabbing => Cursor::Move,
-        C::NotAllowed => Cursor::NotAllowed,
+        C::Move | C::AllScroll => Cursor::Move,
+        C::Grab => Cursor::Grab,
+        C::Grabbing => Cursor::Grabbing,
+        C::NotAllowed | C::NoDrop => Cursor::NotAllowed,
         C::ZoomIn => Cursor::ZoomIn,
         C::ZoomOut => Cursor::ZoomOut,
-        // Nor single-arrow or barred resize cursors: each resize cursor
-        // shows its axis's double arrow.
+        // Windows has no single-arrow or barred resize cursors: each
+        // resize cursor shows its axis's double arrow.
         C::ColResize | C::EwResize | C::EResize | C::WResize => Cursor::ResizeEw,
         C::RowResize | C::NsResize | C::NResize | C::SResize => Cursor::ResizeNs,
         C::NwseResize | C::NwResize | C::SeResize => Cursor::ResizeNwse,
@@ -6146,7 +6157,16 @@ mod tests {
         use nsh_core::Cursor as C;
         assert_eq!(css_cursor(C::Auto), None);
         assert_eq!(css_cursor(C::Default), Some(Cursor::Arrow));
+        assert_eq!(css_cursor(C::ContextMenu), Some(Cursor::ContextMenu));
+        assert_eq!(css_cursor(C::Alias), Some(Cursor::Alias));
+        assert_eq!(css_cursor(C::Copy), Some(Cursor::Copy));
+        assert_eq!(css_cursor(C::Cell), Some(Cursor::Arrow));
+        assert_eq!(css_cursor(C::AllScroll), Some(Cursor::Move));
+        assert_eq!(css_cursor(C::NoDrop), Some(Cursor::NotAllowed));
         assert_eq!(css_cursor(C::Pointer), Some(Cursor::Hand));
+        assert_eq!(css_cursor(C::Grab), Some(Cursor::Grab));
+        assert_eq!(css_cursor(C::Grabbing), Some(Cursor::Grabbing));
+        assert_eq!(css_cursor(C::Move), Some(Cursor::Move));
         assert_eq!(css_cursor(C::NotAllowed), Some(Cursor::NotAllowed));
         assert_eq!(css_cursor(C::None), Some(Cursor::Hidden));
         assert_eq!(css_cursor(C::NwseResize), Some(Cursor::ResizeNwse));

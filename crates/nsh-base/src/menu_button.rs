@@ -367,7 +367,7 @@ fn json_level(items: &[MenuButtonItem], off: bool) -> JsonValue {
 /// The items as the desktops' context menu: a section's items between
 /// separators (never two in a row, none at either end), each action
 /// reporting its id.
-fn desktop_items(
+pub(crate) fn desktop_items(
     items: &[MenuButtonItem],
     select: impl Fn(SharedString) + Clone + 'static,
 ) -> Vec<DesktopMenuItem> {

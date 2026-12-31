@@ -980,10 +980,10 @@ dialog around it (`Modal`). It is the one mechanism popups are built on (`nsh/ba
   while no dialog is shown above its root view, whose own close takes the key first (`Core::under_dialog`): the
   core binds Escape in the root's table, one binding in each window showing such an overlay, scoped to that window
   like a view's `on_key` (`KeyBinding::window`), its id derived from the window (`overlay::escape_binding`), so
-  Escape goes to the top overlay of the window it is pressed in; the back button, which only the main window sends,
-  goes to the top overlay of the root view in front, the newest dialog's or without one the surface's, before the
-  dialog and the views' and JS's listeners: that root view listens to `BackPress` meanwhile (`watch::BACK`), and the
-  platform asks it before it closes the dialog). Whether to close is the app's or `nsh/base`'s.
+  Escape goes to the top overlay of the window it is pressed in; so does the back button (on the desktops the mouse's
+  and the keys that go back), to that of the root view in front there, the newest dialog's or without one the window's,
+  before the dialog and the views' and JS's listeners: that root view listens to `BackPress` meanwhile
+  (`watch::BACK`), and the platform asks it first). Whether to close is the app's or `nsh/base`'s.
 - **Shown beyond the root view**: a platform that shows a root view's anchored overlays outside it gives the core
   the area they may take, in that root view's coordinates (`Core::set_overlay_area` for the surface's root view,
   `Core::set_root_overlay_area` for any; `None` takes it back, and a window root forgets its area as it goes). The
@@ -1144,6 +1144,12 @@ that URL is a page of its own). Every other document then gets it from `evaluate
 runs after the document's first scripts; run there for the `html` document, it landed in the blank document before it
 and never ran.
 
+In a page with `javaScriptEnabled={false}` WebKit treats only the page's own scripts as off. Chromium turns off everything
+the page would call: WebView2 still runs a script the host hands it, but no listener, timer or observer that script sets
+up. So what the document scripts leave to a listener (`injectedJavaScript` and the style of `scrollable={false}` wait for
+the document) runs again from the host on `DOMContentLoaded` (`WebItem::scripts_left`). Android's WebView runs no script
+of the host's either.
+
 A ref's `sendInput` (`Command::SendInput`, where `Environment::web_input` is set) gives the page trusted input. macOS
 sends the `WKWebView` AppKit events, Windows goes through the composition controller's mouse input and DevTools' key
 events. Android's `WebBox.sendInput` hands the WebView itself a finger's down and up (at `getScale()`, the pixels of a
@@ -1153,11 +1159,30 @@ for an event without one. What no US key types is committed through the focused 
 
 `scrollable={false}` stops only the user scrolling the page's viewport: the page still
 gets every touch (its own drag handlers, sliders and sortable lists work) and its scripts
-still scroll it, as a `UIScrollView` with `scrollEnabled` off on iOS. Android and Windows
-put `html { overflow: hidden !important; }` in each document (Android from `WebBox.java`
-as the document starts and when the prop changes, never by keeping moves from the
-WebView), Linux a user style sheet hiding the top document's overflow; macOS keeps wheel
-and trackpad scrolls from the page.
+still scroll it, as a `UIScrollView` with `scrollEnabled` off on iOS. macOS keeps wheel and
+trackpad scrolls from the page. Android puts `html { overflow: hidden !important; }` in each
+document (from `WebBox.java` as the document starts and when the prop changes, never by keeping
+moves from the WebView). Windows and Linux run `nsh_core::webview::scroll_script` in it, which
+adds that rule and one for the body. The viewport takes the `overflow` of `html`, or the body's
+when `html` has none and neither has containment. With `html` hidden, a body whose `overflow` was
+the viewport's would keep it for itself: a box that the user can scroll, or that cuts the page off
+and hides its size from the page's scripts. So it gets `visible`. In every other page the body's
+makes it a box in a browser too, and stays, with `hidden` for what the user could scroll. The
+script looks at the page's own styles when its body appears, before that is drawn, again once the
+document is parsed, and when its style sheets have loaded. In a page without scripts on Windows
+the host runs it again on `DOMContentLoaded` and once the page has loaded.
+
+The script holds the page in two ways, since the page can undo either. The rules are in a constructed
+style sheet, which works while the page loads and which no content security policy refuses, as it can
+a `<style>` element. They are in a cascade layer, so they go before the `!important` ones in the
+page's own sheets. Once the document is parsed, the `style` attributes of `html` and `body` get the
+same values: these go before a layer of the page's own as well, and stay when the page sets
+`document.adoptedStyleSheets` anew. There they are `overflow-inline` and `overflow-block`: what a
+page reads and writes as `overflow` stays its own, so a dialog that puts back what it found does no
+harm, and the script only takes the two away when the user may scroll again. One of the two that the
+page sets there itself is left as it is. Engines older than Chromium 135 and Safari 26 do not know
+the two, and only the style sheet holds a page there. An `overflow` that a script of the page sets
+with `!important` once the page has loaded lets the user scroll.
 
 Inside an app scroll view, a drag the page does not use is that scroll view's, as WebKit
 leaves it to an enclosing `UIScrollView` on iOS. Android's `WebBox` keeps enclosing scroll

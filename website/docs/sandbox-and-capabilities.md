@@ -343,7 +343,7 @@ allowed holds for the whole app, so this capability is what decides which code r
 ### `mediaSession`
 
 `"mediaSession": true` lets the app publish track metadata and playback state to the system's media controls and handle
-transport commands (`play`, `pause`, `stop`) with [`MediaSession`](../modules/nsh.md#mediasession). Embedded views never
+transport commands (`play`, `pause`, `stop`, `nexttrack`, `previoustrack`) with [`MediaSession`](../modules/nsh.md#mediasession). Embedded views never
 claim their host app's media session even when the bundle declares `"mediaSession": true`.
 
 ### `application`
@@ -355,7 +355,8 @@ shortcuts, `Application.quit()`, `Application.setQuitMode()`, `Application.resta
 ([`AppSettings.open()`](../modules/nsh-mobile.md#appsettings) of `nsh/mobile`; for an embedded view, the embedding
 app's page). Without it they do nothing, `Application.launchAtLogin()` and `AppSettings.available()` resolve `false`,
 and `setLaunchAtLogin` and `AppSettings.open()` reject with `ERR_ACCESS_DENIED` (`permission` `"application"`). Context menus (`Menu.popup`) show in the app's own view, and windows the app opens are
-granted by [`windows`](#windows), so neither needs it. nsh.json's [`window`](./project-structure.md) launch settings are
+granted by [`windows`](#windows), so neither needs it. Restarting into an update with
+[`nsh/updater`](../modules/nsh-updater.md) needs none either. nsh.json's [`window`](./project-structure.md) launch settings are
 the host's, applied before the app runs, so they need neither. The platform's standard menus and edit menus
 follow the language the app shows without it too.
 

@@ -236,10 +236,15 @@
   does.
 - **Line heights**: unitless values inherit as multipliers. Percentages and `em` resolve against the element's
   font size before inheritance, so descendants inherit a computed length (`TextStyle::line_height_em`).
-- **`cursor`** keeps every resize keyword in the core, as CSS draws them: `col-resize` / `row-resize` are a
-  divider's (arrows on both sides of a bar), `ew-resize` / `ns-resize` / `nwse-resize` / `nesw-resize` an edge's or
-  corner's both ways (no bar), `n-resize` … `sw-resize` one edge or corner moving outward (#4535). The web and GTK
-  take the CSS names. AppKit uses its frame resize cursors for the edges and corners on macOS 15 and later (macOS 14:
+- **`cursor`** keeps every CSS keyword in the core. The web and GTK use `Cursor::name` directly, except that
+  `auto` inherits. Android uses its pointer icons for `context-menu`, `alias`, `copy` and `cell`. AppKit and GPUI
+  have the first three and show the arrow for `cell`. Windows adds a menu, shortcut or plus badge to the user's
+  arrow (`cursor.rs`), keeping its hot spot, and shows the plain arrow for `cell`. UIKit keeps the system pointer.
+  Where the platform shares a shape, `all-scroll` uses `move`'s and `no-drop` uses `not-allowed`'s.
+  For resizing, `col-resize` / `row-resize` are a divider's (arrows on both sides of a bar),
+  `ew-resize` / `ns-resize` / `nwse-resize` / `nesw-resize` an edge's or corner's both ways (no bar),
+  `n-resize` … `sw-resize` one edge or corner moving outward (#4535).
+  AppKit uses its frame resize cursors for the edges and corners on macOS 15 and later (macOS 14:
   the barred, single-arrow or open-hand cursors it has); GPUI its column, row, single-arrow and double-arrow
   styles (its diagonals are double arrows); Windows and Android, which have only double arrows, their axis's.
   iPad and Mac Catalyst use UIKit's pointer effects. The terminal treats every horizontal or vertical resize
@@ -249,7 +254,8 @@
   Windows shows it for the window's DPI and the user's pointer settings (`cursor.rs`), again when any changes.
   `zoom-in` / `zoom-out` are a magnifier: GTK, Android, the web and AppKit (macOS 15 and later) have one, and Windows,
   whose schemes have nothing like it, draws one at the same size (`cursor.rs`, black with a white edge). GPUI and
-  macOS 14 show the arrow.
+  macOS 14 show the arrow. Windows draws the open and closed hands for `grab` and `grabbing` at that same size,
+  with a common hot spot on the palm. If creation fails they fall back to the pointing hand and four arrows.
 - **`pointerEvents`** (the style key and the `pointer-events-*` classes) inherits `none` as CSS's `pointer-events`;
   `box-none` and `box-only`, React Native's, apply to the view alone (the views in it inherit `auto`): a view that is
   `none` by its own value or the nearest one above mounts `box-none` when a view inside it that sets another value is a

@@ -32,7 +32,7 @@
 use super::{
     Core, Key, Kind, NO_KEY, ScrollState, dirty,
     list::{Outer, PendingScroll, StickyRange, ignored, push_pending, replay},
-    prop_bit, scroll_axis_range,
+    prop_bit, scroll_axis_range, scroll_to_offset,
 };
 use crate::{
     ListViewport,
@@ -190,6 +190,11 @@ impl Asked {
         }
     }
 
+    /// Whether it goes to an offset, not only by some.
+    pub(super) fn is_absolute(&self) -> bool {
+        self.to.is_some()
+    }
+
     /// Where `at` shows once the instant asked scroll is applied: an
     /// animated scroll not applied yet has not moved the content.
     pub(super) fn shown(&self, at: f32, bounds: Option<(f32, f32)>) -> f32 {
@@ -197,6 +202,12 @@ impl Asked {
             Some((to, false)) => clamp_bounds(to + self.by, bounds),
             _ => at + self.by,
         }
+    }
+
+    /// Whether the asked scroll is only by `ahead`, which the offset of its
+    /// view already has ([`super::ScrollState::ahead`]).
+    pub(super) fn is_ahead(&self, ahead: f32) -> bool {
+        self.to.is_none() && self.by == ahead
     }
 
     /// Accumulated unclamped target of an instant outer `ScrollTo`, if one is
@@ -263,7 +274,7 @@ fn scroll_offset(node: &super::Node) -> f32 {
     let reported = if scroll.horizontal {
         scroll.offset.0
     } else {
-        scroll.offset.1
+        scroll.offset.1 - scroll.ahead
     };
     let at = replay(reported, &scroll.pending);
     scroll
@@ -769,6 +780,23 @@ impl<M: TextEngine> Core<M> {
         self.dependents_dirty(view);
     }
 
+    /// Scrolls plain scroll view `view` down to `to` with this batch, and
+    /// moves its offset there now: what culling makes next and the next
+    /// layout should not wait for the platform's report. The scroll asked and
+    /// the offset both have the distance, so it is noted as counted.
+    pub(super) fn scroll_ahead(&mut self, view: Key, to: f32) {
+        let Some(scroll) = self.nodes[view as usize].scroll.as_mut() else {
+            return;
+        };
+        let by = to - scroll.offset.1;
+        scroll.offset.1 = to;
+        // An edge asked by a key takes no scroll beside its own.
+        if scroll.key_target().is_none() {
+            scroll.ahead += by;
+        }
+        self.ask_outer(view, None, by);
+    }
+
     /// The lists virtualized against scroll view `view` update in the
     /// next round.
     pub(super) fn dependents_dirty(&mut self, view: Key) {
@@ -880,6 +908,12 @@ impl<M: TextEngine> Core<M> {
                 command: Command::ScrollTo { x, y, animated },
             });
         }
+        // Nothing is left to replay: the offset stands until the next report.
+        if let Some(scroll) = self.nodes[view as usize].scroll.as_mut()
+            && scroll.pending.is_empty()
+        {
+            scroll.ahead = 0.0;
+        }
     }
 
     /// A plain scroll view `key` was sent a scroll of the core's (each one
@@ -891,6 +925,34 @@ impl<M: TextEngine> Core<M> {
         };
         issue(state, scroll);
         if !state.dependents.is_empty() {
+            self.dependents_dirty(key);
+        }
+    }
+
+    /// Notes a `ScrollTo` of scroll view `key` as it is mounted. The view
+    /// goes where that puts it, not back to an edge, unless a key asked for
+    /// one since.
+    #[inline]
+    pub(super) fn scroll_sent(&mut self, key: Key, at: (f32, f32), animated: bool) {
+        let node = &mut self.nodes[key as usize];
+        let ends = node.events.contains(EventKind::ScrollEnd);
+        let Some(scroll) = node.scroll.as_deref_mut() else {
+            return;
+        };
+        if scroll.asked.is_none() || scroll.key_target().is_none() {
+            scroll.edge = None;
+        }
+        let offset = if scroll.horizontal { at.0 } else { at.1 };
+        let issued = scroll.issued.wrapping_add(1);
+        scroll.issued = issued;
+        scroll.target = Some((issued, scroll_to_offset(scroll, at)));
+        scroll.landing = ends.then(|| Box::new(Landing::new(issued, offset)));
+        let dependents = !scroll.dependents.is_empty();
+        if dependents || !scroll.pending.is_empty() {
+            let to = PendingScroll::To { offset, animated };
+            push_pending(&mut scroll.pending, issued, to);
+        }
+        if dependents {
             self.dependents_dirty(key);
         }
     }
@@ -961,8 +1023,10 @@ impl<M: TextEngine> Core<M> {
     }
 }
 
-/// Counts a scroll sent to a plain scroll view, kept for its lists'
-/// replay while it has any.
+/// Counts a scroll sent to a plain scroll view, kept for its lists' replay
+/// while it has any. One sent while it had a list may still be there after the
+/// last one went, and is replayed until the platform reports it: so are those
+/// sent after it.
 fn issue(scroll: &mut ScrollState, pending: PendingScroll) {
     scroll.issued = scroll.issued.wrapping_add(1);
     if let Some((n, (x, y))) = scroll.target.as_mut() {
@@ -980,7 +1044,7 @@ fn issue(scroll: &mut ScrollState, pending: PendingScroll) {
     {
         landing.shifts.push((scroll.issued, by));
     }
-    if !scroll.dependents.is_empty() {
+    if !scroll.dependents.is_empty() || !scroll.pending.is_empty() {
         push_pending(&mut scroll.pending, scroll.issued, pending);
     }
 }

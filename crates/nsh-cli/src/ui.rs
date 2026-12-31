@@ -1068,6 +1068,80 @@ pub(crate) fn quiet(cmd: &mut Command) -> std::io::Result<(std::process::Child, 
     Ok((child, tail))
 }
 
+/// Spawns `cmd`, an app whose own output (stdout and stderr) shows in this
+/// terminal line by line, through pipes. On Windows a windowed program is
+/// not attached to the console: what it writes to a console handle it
+/// inherited is lost, so it cannot be given this terminal itself.
+#[cfg(windows)]
+pub(crate) fn forward(cmd: &mut Command) -> std::io::Result<(std::process::Child, Forwarding)> {
+    let (open, ended) = std::sync::mpsc::channel();
+    if std::io::stdout().is_terminal() && std::io::stderr().is_terminal() {
+        // One pipe for both: the lines keep the order the app wrote them in.
+        let (reader, writer) = std::io::pipe()?;
+        cmd.stdout(writer.try_clone()?).stderr(writer);
+        let child = cmd.spawn();
+        // `cmd` holds the pipe's other end until then: it would never end.
+        cmd.stdout(Stdio::null()).stderr(Stdio::null());
+        let child = child?;
+        forward_from(reader, |line| plain(line), open);
+        return Ok((child, Forwarding(ended)));
+    }
+    // Redirected: each on its own stream.
+    let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    if let Some(stdout) = child.stdout.take() {
+        // A stdout that is gone must not end the reading.
+        let show = |line: &str| {
+            let _ = std::io::stdout().write_all(format!("{line}\n").as_bytes());
+        };
+        forward_from(stdout, show, open.clone());
+    }
+    if let Some(stderr) = child.stderr.take() {
+        forward_from(stderr, |line| plain(line), open);
+    }
+    Ok((child, Forwarding(ended)))
+}
+
+/// Forwards `reader` on a thread of its own, which holds `open` until the
+/// end of it.
+#[cfg(any(windows, test))]
+fn forward_from(
+    reader: impl std::io::Read + Send + 'static,
+    show: impl FnMut(&str) + Send + 'static,
+    open: std::sync::mpsc::Sender<()>,
+) {
+    std::thread::spawn(move || {
+        forward_lines(BufReader::new(reader), show);
+        drop(open);
+    });
+}
+
+/// The output of an app being forwarded ([`forward`]).
+#[cfg(any(windows, test))]
+pub(crate) struct Forwarding(std::sync::mpsc::Receiver<()>);
+
+#[cfg(any(windows, test))]
+impl Forwarding {
+    /// Waits, once the app ended, until what it still had in its pipes is
+    /// shown. Not for long: a process it started may hold them open.
+    pub(crate) fn finish(self) {
+        let _ = self.0.recv_timeout(Duration::from_secs(1));
+    }
+}
+
+/// Calls `show` with each line of `reader` as it comes, without its line
+/// ending, until the end. Bytes that are not UTF-8 are replaced: they must
+/// not end the reading, or the app would block on a full pipe.
+#[cfg(any(windows, test))]
+fn forward_lines(mut reader: impl std::io::BufRead, mut show: impl FnMut(&str)) {
+    let mut line = Vec::new();
+    while reader.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
+        let text = line.strip_suffix(b"\n").unwrap_or(&line);
+        let text = text.strip_suffix(b"\r").unwrap_or(text);
+        show(&String::from_utf8_lossy(text));
+        line.clear();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1080,6 +1154,47 @@ mod tests {
             compiling("nsh-app-charts-ef5aa537-describe v0.0.0 (/app/.nsh/rust)"),
             ""
         );
+    }
+
+    #[test]
+    fn forwarded_lines_come_whole_and_survive_bad_utf8() {
+        let mut lines = Vec::new();
+        forward_lines(&b"one\r\n\ntwo \xff\n\xe4\xbd\xa0\nno end"[..], |line| {
+            lines.push(line.to_owned());
+        });
+        assert_eq!(lines, ["one", "", "two \u{fffd}", "\u{4f60}", "no end"]);
+    }
+
+    #[test]
+    fn forwarding_shows_all_and_does_not_wait_for_a_held_pipe() {
+        // More than a pipe holds: the writer goes on only while it is read.
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        let shown = std::sync::Arc::new(AtomicUsize::new(0));
+        let count = shown.clone();
+        let (open, ended) = std::sync::mpsc::channel();
+        forward_from(
+            reader,
+            move |_| {
+                count.fetch_add(1, Ordering::SeqCst);
+            },
+            open,
+        );
+        for _ in 0..20_000 {
+            writer.write_all(b"a line of the app's log\n").unwrap();
+        }
+        drop(writer);
+        // `finish` waits a second, a busy machine may need more.
+        let _ = ended.recv_timeout(Duration::from_secs(60));
+        assert_eq!(shown.load(Ordering::SeqCst), 20_000);
+
+        // As a process the app started and left running does.
+        let (reader, held) = std::io::pipe().unwrap();
+        let (open, ended) = std::sync::mpsc::channel();
+        forward_from(reader, |_| {}, open);
+        let start = Instant::now();
+        Forwarding(ended).finish();
+        assert!(start.elapsed() < Duration::from_secs(10));
+        drop(held);
     }
 
     #[test]

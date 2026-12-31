@@ -169,7 +169,7 @@ input()
     })
 ```
 
-A composition ends when the user commits it or leaves the input, not when they press a button: a chat composer that empties itself on Send would keep what is still being composed (an English word typed with a Chinese keyboard, say) and send it again with the next message. The input ref's `commitComposition()` (Rust `commit_composition()`) ends it as the user's commit would and applies the value set meanwhile at once. On iOS, Android, macOS and the web what was composed is part of the value the app read; on Windows and Linux a value the app set during the composition replaces it, and without one the input method commits it or drops it as when the input loses the focus.
+A composition ends when the user commits it or leaves the input, not when they press a button: a chat composer that empties itself on Send would keep what is still being composed (an English word typed with a Chinese keyboard, say) and send it again with the next message. The input ref's `commitComposition()` (Rust `commit_composition()`) ends it as the user's commit would and applies the value set meanwhile at once. On iOS, Android, macOS and the web what was composed is part of the value the app read; on Windows and Linux a value the app set during the composition replaces it, and without one the input method commits it or drops it; on Linux, what one that goes on composing (Fcitx 5 over Wayland) had composed is typed.
 
 ```tsx tabs
 const draft = signal("");

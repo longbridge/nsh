@@ -10,7 +10,9 @@
   after a change of the viewport a plain vertical scroll view past its start scrolls by as much as the first view it
   shows moved, with a `ScrollBy` in the same batch, clamped to its content. Text above the viewport wrapping onto more
   lines moves nothing on screen, through a window's drag and when text that waited catches up (`docs/dev/text.md`).
-  Lists keep their rows themselves.
+  After its first size report, a window or modal that changes size or insets (`set_root_size`) anchors only its own
+  scroll views, each as the layout walk reaches it and before new frames go to its rows (`Core::anchor_before_frames`):
+  no work is spent on one that is not laid out again. A viewport resize or resize burst still anchors all of them. Lists keep their rows themselves.
 - **A component keeps what its scroll view shows** (`ElementRef::scroll_by`, `Command::ScrollBy`, doc-hidden): a
   component that moves what is above the rows the user sees (a row above the top one changes its size) asks the same
   relative scroll. The core resolves it in `commit.rs` through `ask_outer` (the asks of a commit sum, one
@@ -292,7 +294,9 @@ origin, while an ordinary one translates by `clamp(offset + value - start, 0, en
 - **List scroll commands**: the core resolves a list's `scrollToEnd` / `scrollToIndex` to a `ScrollTo` with the sizes it
   knows, which are estimates for rows never rendered; the target stays pinned (`ListState::follow_pin`), and as the rows
   around it are measured the list follows it (a `ScrollBy`, or a retargeted `ScrollTo` while an animated scroll is in
-  flight) until the rows in the viewport are all measured, the user scrolls away or the items change; an animated scroll
+  flight) until the rows in the viewport and the row `scrollToIndex` went to are all measured, the user scrolls away or
+  the items change. That row is bound until then even out of the window (`ListState::unmeasured_target`): a `viewOffset`
+  far into a tall row puts its estimated box above everything the list renders. An animated scroll
   that moves away from its target (farther than anchoring moved the target) once every scroll the core issued is applied
   was taken over by the user (a wheel, a drag, the scroll bar). On native desktops a vertical Home or End key reaches
   the core through `EngineControl::key_scrolled` before the native offset changes. A distant jump (more than three viewports) mounts

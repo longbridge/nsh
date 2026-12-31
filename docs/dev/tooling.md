@@ -16,8 +16,9 @@
   `token()`; a theme that does not parse gives the default's names, and the build reports it). Each file declares its own names; the `import type` lines between them are worked out
   from the names each uses. Next to them nsh writes `.nsh/tsconfig.json` (`nsh_bundler::TSCONFIG_BASE`): the
   compiler options mapping `nsh` and `nsh/*` there (`jsxImportSource: "nsh"`, `allowImportingTsExtensions`, no DOM library, `ESNext.Disposable`)
-  and the globals, assets and tokens files; the `tsconfig.json` `nsh init` writes (`nsh_bundler::TSCONFIG`) only extends it
-  and includes the app's sources, so editors type-check apps without `node_modules` and a change of nsh's settings
+  and the globals, assets and tokens files. It includes the app's sources too: TypeScript includes every file by default
+  only when there are no `files`, and a `tsconfig.json` that only extends this one inherits them. The `tsconfig.json`
+  `nsh init` writes (`nsh_bundler::TSCONFIG`) extends it and includes the app's sources, so editors type-check apps without `node_modules` and a change of nsh's settings
   (a new `lib`, a path) reaches existing apps with the next build, without an edit of theirs. An app's
   `tsconfig.json` that an earlier `nsh init` wrote and the app never changed (`templates/tsconfig/*.json`, compared
   byte for byte) is replaced by the new one, with a note saying so; one the app changed is never rewritten, and
@@ -120,6 +121,10 @@ step, the details only when something fails. Every command prints through it:
   word on a terminal), plain lines for the app's own output. Paths are relative to the current directory when inside
   it. Colors on terminals unless `NO_COLOR` is set; redirected, the result lines and the slow steps' lines, no ANSI. All of it is stderr:
   stdout is the commands' results (`nsh test --trace`'s mount items, the signing commands' lines).
+- A Rust app `nsh run` runs on the desktop has the terminal as its own stdout and stderr. Not on Windows, where its
+  runner is a windowed program and what it writes to a console it is not attached to is lost: `ui::forward` reads both
+  through a pipe and prints them line by line, in the order they were written; redirected, each through a pipe of its
+  own to the stream it came from.
 - Tools run captured: `element::cargo` (every cargo build: the app's crate, the hosts, `cargo xtask android`) shows the
   crate being compiled in its spinner, counts cargo's warnings into the `✓` line and, when the build fails, returns a
   `element::failure` whose details are cargo's whole output; `element::report` prints `error <message>` and those details (the

@@ -705,6 +705,20 @@ function tracked(target, deltaY, deltaMode = 0) {
   return e;
 }
 
+test('scrollTo goes along the axis of a view, and both ways in a zoomable one', (t) => {
+  t.mock.method(performance, 'now', () => clock);
+  for (const animated of [false, true]) {
+    for (const [zoom, end] of [[1, [80, 30]], [3, [80, 0]]]) {
+      const { p, el } = scroller();
+      // A strip lower than its content, which the browser moved to what it focused.
+      Object.assign(el, { _horizontal: true, _behavior: { minZoom: 1, maxZoom: zoom }, scrollWidth: 900, scrollTop: 30 });
+      p.op_cmd(['cmd', 1, 'scrollTo', 80, 0, animated]);
+      runFrames();
+      assert.deepEqual([el.scrollLeft, el.scrollTop], end);
+    }
+  }
+});
+
 test('scroll commands win over a wheel or key glide', (t) => {
   t.mock.method(performance, 'now', () => clock);
   const commands = [

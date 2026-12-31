@@ -5,13 +5,15 @@
 
 use std::{cell::RefCell, rc::Rc};
 
+use nsh_core::web_body::{Decoder, Malformed};
+
 use super::{
     Algo,
     transform::{self, Sides, Transformer, new_transform},
 };
 use crate::web::{
     Class, Object, Spec, data,
-    encoding::{Decoder, Malformed, decoder_options},
+    encoding::decoder_options,
     instance,
     js::{self, Ctx, R, Raw, V, native, trace},
 };
