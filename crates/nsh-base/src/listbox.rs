@@ -1485,9 +1485,9 @@ fn widest<'a>(titles: impl Iterator<Item = (usize, &'a str)>) -> Option<usize> {
 /// so they tell none. Rows of no height, unseen and unheard, drawn as the
 /// item with the widest title and the header with the widest are. Of all
 /// the items rather than the ones the query leaves: the list keeps its
-/// width while the user types, as it does while they scroll. A list with a
-/// class or a style of its own has them in a view with the same, whose
-/// padding and border the popup has to fit too.
+/// width while the user types, as it does while they scroll. They are in a
+/// view with the list's class and style, whose padding and border the popup
+/// has to fit too.
 ///
 /// It is at least as wide as the trigger (`width`) too. The popup has that
 /// as its minimum already, unless the app's style sets another (`min-w-32`,
@@ -1519,42 +1519,6 @@ fn sizer(
     let custom_item = computed(move || parts.render_item.with(Option::is_some));
     let custom_group = computed(move || parts.render_group.with(Option::is_some));
     let grouped = computed(move || group.with(Option::is_some));
-    let rows = move || {
-        let item = view()
-            .flex_shrink(0.0)
-            .focusable(false)
-            .app_class(parts.item_class)
-            .inline_style(move || parts.item_style.get())
-            .child(dynamic(move || match custom_item.get() {
-                true => drawn_item(parts, "sizer", entry),
-                false => text(move || {
-                    entry.with(|e| e.as_ref().map(|e| e.title.clone()).unwrap_or_default())
-                })
-                .into_element(),
-            }));
-        let group = when(
-            move || grouped.get(),
-            move || {
-                view()
-                    .flex_shrink(0.0)
-                    .focusable(false)
-                    .app_class(parts.group_class)
-                    .inline_style(parts.group_style)
-                    .child(dynamic(move || match custom_group.get() {
-                        true => drawn_group(parts, "sizer", group),
-                        false => text(move || {
-                            group.with(|g| g.as_ref().map(|g| g.0.clone()).unwrap_or_default())
-                        })
-                        .into_element(),
-                    }))
-            },
-        );
-        vec![item.into_element(), group.into_element()]
-    };
-    let styled = computed(move || {
-        parts.list_class.with(Option::is_some)
-            || parts.list_style.with(|style| *style != Style::default())
-    });
     view()
         .flex_col()
         .h(px(0.0))
@@ -1563,6 +1527,7 @@ fn sizer(
         .accessible(false)
         .accessibility_elements_hidden(true)
         .self_stretch()
+        .min_w(move || Length::from(floor.get()))
         .on_layout(move |frame: &Bounds<Points>| {
             inside.set(Some(frame.size.width));
             let sides = frame.origin.x * 2.0;
@@ -1571,18 +1536,47 @@ fn sizer(
                 floor.set(trigger - sides);
             }
         })
-        .child(view().w(move || Length::from(floor.get())))
-        .child(dynamic(move || match styled.get() {
-            true => vec![
-                view()
-                    .flex_shrink(0.0)
-                    .app_class(parts.list_class)
-                    .inline_style(parts.list_style)
-                    .children(rows())
-                    .into_element(),
-            ],
-            false => rows(),
-        }))
+        .child(
+            view()
+                .flex_shrink(0.0)
+                .app_class(parts.list_class)
+                .inline_style(parts.list_style)
+                .child(
+                    view()
+                        .flex_shrink(0.0)
+                        .focusable(false)
+                        .app_class(parts.item_class)
+                        .inline_style(move || parts.item_style.get())
+                        .child(dynamic(move || match custom_item.get() {
+                            true => drawn_item(parts, "sizer", entry),
+                            false => text(move || {
+                                entry.with(|e| {
+                                    e.as_ref().map(|e| e.title.clone()).unwrap_or_default()
+                                })
+                            })
+                            .into_element(),
+                        })),
+                )
+                .child(when(
+                    move || grouped.get(),
+                    move || {
+                        view()
+                            .flex_shrink(0.0)
+                            .focusable(false)
+                            .app_class(parts.group_class)
+                            .inline_style(parts.group_style)
+                            .child(dynamic(move || match custom_group.get() {
+                                true => drawn_group(parts, "sizer", group),
+                                false => text(move || {
+                                    group.with(|g| {
+                                        g.as_ref().map(|g| g.0.clone()).unwrap_or_default()
+                                    })
+                                })
+                                .into_element(),
+                            }))
+                    },
+                )),
+        )
         .into_element()
 }
 
