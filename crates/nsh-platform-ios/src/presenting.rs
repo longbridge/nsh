@@ -87,6 +87,17 @@ pub(crate) fn present_settled(
     controller: Retained<UIViewController>,
     done: impl FnOnce(bool) + 'static,
 ) {
+    present_settled_while(view, controller, || true, done);
+}
+
+/// [`present_settled`], given up if `wanted` no longer holds when the way is
+/// free.
+pub(crate) fn present_settled_while(
+    view: &UIView,
+    controller: Retained<UIViewController>,
+    wanted: impl Fn() -> bool + 'static,
+    done: impl FnOnce(bool) + 'static,
+) {
     let done: Done = Box::new(done);
     // What covers the whole screen (a preview shown already) takes the view
     // out of its window.
@@ -96,6 +107,7 @@ pub(crate) fn present_settled(
     let presentation = Presentation {
         window,
         controller,
+        wanted: Box::new(wanted),
         done: Rc::new(Cell::new(Some(done))),
         looks: 0,
     };
@@ -110,6 +122,7 @@ type Done = Box<dyn FnOnce(bool)>;
 struct Presentation {
     window: Retained<UIWindow>,
     controller: Retained<UIViewController>,
+    wanted: Box<dyn Fn() -> bool>,
     done: Rc<Cell<Option<Done>>>,
     looks: u32,
 }
@@ -117,6 +130,9 @@ struct Presentation {
 impl Presentation {
     /// Presents the controller if nothing is in its way.
     fn look(self) {
+        if !(self.wanted)() {
+            return self.finish(false);
+        }
         let Some(root) = self.window.rootViewController() else {
             return self.finish(false);
         };
