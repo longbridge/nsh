@@ -362,6 +362,16 @@ impl ViewState {
         self.natives.get_or_insert_with(Box::default)
     }
 
+    /// Stop tracking the native without detaching it from its window.
+    pub(crate) fn untrack_native(&mut self, view: &NSView) {
+        if let Some(natives) = self.natives.as_deref_mut() {
+            natives.retain(|n| &*n.view != view);
+            if natives.is_empty() {
+                self.natives = None;
+            }
+        }
+    }
+
     /// Its descendant overflow bounds (`MountItem::Overflow`).
     pub(crate) fn overflow(&self) -> Option<Bounds<Points>> {
         self.overflow.as_deref().copied()
@@ -6921,6 +6931,19 @@ impl NshView {
         view.setFrame(container_frame(self, rect));
     }
 
+    /// Move an already raised pad without changing its stacking order.
+    pub(crate) fn place_raised(&self, view: &NSView, rect: Bounds<Points>) {
+        if let Some(n) = self
+            .state_mut()
+            .natives_mut()
+            .iter_mut()
+            .find(|n| &*n.view == view)
+        {
+            n.rect = rect;
+        }
+        view.setFrame(container_frame(self, rect));
+    }
+
     /// Where a native raised directly above `anchor`, one of its children,
     /// lives: the node's container, or for an overlay of this root view
     /// moved into a panel of its own (`crate::popup`), the panel's host,
@@ -6994,15 +7017,7 @@ impl NshView {
 
     /// Stops hosting `view`.
     pub(crate) fn remove_native(&self, view: &NSView) {
-        {
-            let mut s = self.state_mut();
-            if let Some(natives) = s.natives.as_deref_mut() {
-                natives.retain(|n| &*n.view != view);
-                if natives.is_empty() {
-                    s.natives = None;
-                }
-            }
-        }
+        self.state_mut().untrack_native(view);
         if self.hosts(view) {
             view.removeFromSuperview();
         }
@@ -7015,12 +7030,7 @@ impl NshView {
     pub(crate) fn forget_native(&self, view: &NSView) -> bool {
         let forgotten = match self.0.ivars().state.try_borrow_mut() {
             Ok(mut s) => {
-                if let Some(natives) = s.natives.as_deref_mut() {
-                    natives.retain(|n| &*n.view != view);
-                    if natives.is_empty() {
-                        s.natives = None;
-                    }
-                }
+                s.untrack_native(view);
                 true
             }
             Err(_) => false,
