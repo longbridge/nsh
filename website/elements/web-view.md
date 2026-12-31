@@ -253,7 +253,10 @@ download of the page's own content (`data:` and `blob:` URLs) comes from no host
 
 ## Platform notes
 
-- iOS loads WebKit the first time a web view is created, so it costs an app something only once it shows one.
+- iOS loads WebKit the first time a web view is created, so it costs an app something only once it shows one. When the
+  last web view closes, the next one is made ahead, so a page opened soon after shows sooner. It keeps WebKit's
+  processes and their memory, and goes after 10 seconds without a new page, when the app goes to the background or
+  when memory runs low.
 - On macOS `onDownload` saves downloads with WebKit's `WKDownload`.
 - On Android the page's `postMessage` calls arrive on a background thread and are forwarded to the app in order.
 - On Android the page's `prefers-color-scheme` is the appearance the app shows: the system's, or the one
