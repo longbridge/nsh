@@ -184,6 +184,31 @@ spawn(async move {
 | Pending stdin per child | 1 MiB; `write` throws `ERR_NSH_QUOTA_EXCEEDED` past it |
 | Listeners | 64 per event per child |
 
+To send a child more than 1 MiB, write it in pieces and retry a piece that does not fit. A `write` that throws `ERR_NSH_QUOTA_EXCEEDED` has queued nothing, so writing the same piece again loses and repeats no data:
+
+```tsx
+import process from "process";
+
+const rows = Array.from({ length: 20_000 }, (_, i) => `${i} ${"x".repeat(1000)}`);
+const child = process.spawn("wc", ["-l"], { stdin: "pipe" });
+child.on("stdout", (text) => console.log(text));
+
+for (const row of rows) {
+  for (;;) {
+    try {
+      child.write(`${row}\n`);
+      break;
+    } catch (error) {
+      if ((error as { code?: string }).code !== "ERR_NSH_QUOTA_EXCEEDED") throw error;
+      await new Promise((resolve) => setTimeout(resolve, 4));
+    }
+  }
+}
+child.end();
+```
+
+Keep each piece under 1 MiB of UTF-8, since a larger one never fits. Any other error means the child no longer takes input, for example because it has exited. Pass it on, as the example does.
+
 `process.exit(code?)` requests that the host close this app surface. Grant it with `"exit": true` in `capabilities.process`; the engine forwards the request through the platform's app-exit command. A call the grant does not cover throws `ERR_ACCESS_DENIED` (`permission` `"process"`, `resource` `"exit"`). Hosts take exit requests through an exit handler they install; elsewhere the call throws `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`. On macOS, this closes the surface window. In a browser, it stops the app and clears its surface while keeping the host page open. An embedding host controls how its surface handles the request. Gallery denies this capability so its **Request host exit** action demonstrates permission handling and keeps the demo open.
 
 ## Network permissions and boundaries

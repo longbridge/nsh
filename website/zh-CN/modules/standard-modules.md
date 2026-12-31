@@ -184,6 +184,31 @@ spawn(async move {
 | 每个子进程待写入的 stdin | 1 MiB；超出时 `write` 抛出 `ERR_NSH_QUOTA_EXCEEDED` |
 | 监听器 | 每个子进程每个事件 64 个 |
 
+要向子进程发送超过 1 MiB 的数据，请分段写入，放不下的那一段稍后重试。`write` 抛出 `ERR_NSH_QUOTA_EXCEEDED` 时，这一段完全没有进入队列，所以重新写入同一段既不会丢数据，也不会重复：
+
+```tsx
+import process from "process";
+
+const rows = Array.from({ length: 20_000 }, (_, i) => `${i} ${"x".repeat(1000)}`);
+const child = process.spawn("wc", ["-l"], { stdin: "pipe" });
+child.on("stdout", (text) => console.log(text));
+
+for (const row of rows) {
+  for (;;) {
+    try {
+      child.write(`${row}\n`);
+      break;
+    } catch (error) {
+      if ((error as { code?: string }).code !== "ERR_NSH_QUOTA_EXCEEDED") throw error;
+      await new Promise((resolve) => setTimeout(resolve, 4));
+    }
+  }
+}
+child.end();
+```
+
+每段的 UTF-8 大小不要超过 1 MiB，否则永远放不下。其他错误表示子进程不再接收输入，例如它已经退出，请像示例那样继续抛出。
+
 `process.exit(code?)` 请求宿主关闭当前应用界面。在 `capabilities.process` 中设置 `"exit": true` 后，引擎通过平台的应用退出命令转发请求。授权未覆盖的调用抛出 `ERR_ACCESS_DENIED`（`permission` 为 `"process"`，`resource` 为 `"exit"`）。宿主通过其安装的退出处理函数接收退出请求；在其他宿主上，该调用抛出 `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`。在 macOS 上，该请求关闭当前界面所在的窗口。在浏览器中，它停止应用并清空其界面，宿主页面保持打开。嵌入宿主决定如何处理其界面的退出请求。Gallery 禁用此权限，让 **Request host exit** 操作展示权限拦截结果，并保持演示界面打开。
 
 ## 网络授权与边界
