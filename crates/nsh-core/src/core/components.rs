@@ -9952,6 +9952,22 @@ impl<M: TextEngine> Core<M> {
                 }
                 let _ = self.apply_op(Op::Command { id, command });
             }
+            #[cfg(all(
+                feature = "updater",
+                any(
+                    all(target_os = "linux", not(target_env = "ohos")),
+                    target_os = "macos",
+                    windows
+                )
+            ))]
+            Action::UpdaterRestart => {
+                // Only where the check would take it.
+                self.updater_restart = !self.access.allows_application();
+                let _ = self.apply_op(Op::Command {
+                    id: crate::ROOT_ID,
+                    command: Command::Desktop(Box::new(crate::desktop::DesktopCommand::Restart)),
+                });
+            }
             Action::Listen {
                 id,
                 kind,
