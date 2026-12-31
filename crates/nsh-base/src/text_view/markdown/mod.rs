@@ -24,6 +24,7 @@ pub(crate) mod container;
 mod incremental;
 mod latex;
 mod offsets;
+mod prose_math;
 mod streaming;
 #[cfg(test)]
 mod tests;
@@ -37,7 +38,7 @@ use markdown::{
 };
 
 pub use self::incremental::MarkdownStream;
-use self::{container::Segment, walk::Found};
+use self::{container::Segment, prose_math::prose_math, walk::Found};
 pub(crate) use self::{
     incremental::{Incremental, Parsed, SharedBlock},
     streaming::repair_streaming,
@@ -192,56 +193,97 @@ fn tree<'s>(parser: &Parser, text: &'s str, first: bool) -> Tree<'s> {
     let strip = !inserted.is_empty();
     let mut root = Mdast(parse_tree(parser, &source, first, found));
     if parser.options.math {
-        // Pairs of `$` that are prose: their opening `$` escaped, the text
-        // is read again, as a whole (emphasis may span the pair); a
-        // closing `$` may pair with a later one, so again until none is.
-        // Defer escape validation until no prose `$` remains: intermediate
-        // rounds can temporarily place an escaped `$` inside a still-open
-        // prose math span, whereas at fixpoint any escape still outside
-        // escapable text (inline code, autolink, or real math) is a literal
-        // `\` and must be dropped.
+        let parse_block = |text: &str, opens| {
+            let (escaped, mut root, escaped_dollars) =
+                parse_escaped(parser, text, false, found, opens);
+            let mut inserted = offsets::Inserted::default();
+            inserted.insert(&escaped_dollars, 1);
+            offsets::restore(&mut root, &escaped, &inserted, false);
+            root
+        };
         let mut opens = Vec::new();
         prose_math(&root, &source, &mut opens);
-        if !opens.is_empty() {
-            let base = source.into_owned();
-            let mut escaped_dollars = Vec::new();
-            let mut current = String::new();
-            let mut settled = false;
-            for _ in 0..32 {
-                if opens.is_empty() {
-                    if !retain_escapable_dollars(&root, &current, &mut escaped_dollars) {
-                        settled = true;
-                        break;
-                    }
-                } else {
-                    let added: Vec<usize> = opens
-                        .iter()
-                        .map(|&open| to_base_offset(&escaped_dollars, open))
-                        .collect();
-                    escaped_dollars.extend(added);
-                    escaped_dollars.sort_unstable();
-                }
-                current = with_escaped_dollars(&base, &escaped_dollars);
-                root = Mdast(parse_tree(parser, &current, first, found));
-                opens.clear();
-                prose_math(&root, &current, &mut opens);
-            }
-            // Out of rounds: leftover prose may read as math, but never
-            // leave a literal `\` inside inline code, autolinks, or math.
-            while !settled && retain_escapable_dollars(&root, &current, &mut escaped_dollars) {
-                current = with_escaped_dollars(&base, &escaped_dollars);
-                root = Mdast(parse_tree(parser, &current, first, found));
-            }
+        // Pairs of `$` that are prose: mostly the tree is changed as it
+        // stands, or a block of it parsed again; else the whole text.
+        if !opens.is_empty() && !settles_prose(&mut root, &source, mdx, &opens, parse_block) {
+            // Not kept beside the ones parsed next.
+            drop(root);
+            let (escaped, read, escaped_dollars) =
+                parse_escaped(parser, &source, first, found, opens);
+            root = read;
             if !escaped_dollars.is_empty() {
                 inserted.insert(&escaped_dollars, 1);
             }
-            source = Cow::Owned(current);
+            source = Cow::Owned(escaped);
         }
     }
     if !inserted.is_empty() {
         offsets::restore(&mut root, &source, &inserted, strip);
     }
     Tree { source: text, root }
+}
+
+/// Markdown `base` parsed with the opening `$` of the pairs that are prose
+/// escaped, `opens` first: the text as parsed, its tree and the offsets in
+/// `base` of the `$` escaped. The text is read as a whole (emphasis may span
+/// the pair); a closing `$` may pair with a later one, so again until none
+/// does.
+/// Escape validation is deferred until no prose `$` remains: intermediate
+/// rounds can temporarily place an escaped `$` inside a still-open prose math
+/// span, whereas at fixpoint any escape still outside escapable text (inline
+/// code, autolink, or real math) is a literal `\` and must be dropped.
+fn parse_escaped(
+    parser: &Parser,
+    base: &str,
+    first: bool,
+    found: Found,
+    mut opens: Vec<usize>,
+) -> (String, Mdast, Vec<usize>) {
+    let mut escaped_dollars = Vec::new();
+    let mut settled = false;
+    escaped_dollars.append(&mut opens);
+    let mut current = with_escaped_dollars(base, &escaped_dollars);
+    let mut root = Mdast(parse_tree(parser, &current, first, found));
+    for _ in 1..32 {
+        prose_math(&root, &current, &mut opens);
+        if opens.is_empty() {
+            if !retain_escapable_dollars(&root, &current, &mut escaped_dollars) {
+                settled = true;
+                break;
+            }
+        } else {
+            let added: Vec<usize> = opens
+                .drain(..)
+                .map(|open| to_base_offset(&escaped_dollars, open))
+                .collect();
+            escaped_dollars.extend(added);
+            escaped_dollars.sort_unstable();
+        }
+        current = with_escaped_dollars(base, &escaped_dollars);
+        root = Mdast(parse_tree(parser, &current, first, found));
+    }
+    // Out of rounds: leftover prose may read as math, but never leave a
+    // literal `\` inside inline code, autolinks, or math.
+    while !settled && retain_escapable_dollars(&root, &current, &mut escaped_dollars) {
+        current = with_escaped_dollars(base, &escaped_dollars);
+        root = Mdast(parse_tree(parser, &current, first, found));
+    }
+    (current, root, escaped_dollars)
+}
+
+/// [`prose_math::settle`], but where a test wants the text parsed again.
+fn settles_prose(
+    root: &mut Node,
+    source: &str,
+    mdx: bool,
+    opens: &[usize],
+    parse: impl Fn(&str, Vec<usize>) -> Mdast,
+) -> bool {
+    #[cfg(test)]
+    if PROSE_PARSED.with(std::cell::Cell::get) {
+        return false;
+    }
+    prose_math::settle(root, source, mdx, opens, parse)
 }
 
 /// The syntax tree of Markdown `text`, for `RichEditor`: GitHub's Markdown
@@ -306,6 +348,8 @@ thread_local! {
     static LONGEST_PARSE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many bytes `markdown-rs` parses read on this thread, in all.
     static PARSED_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Prose `$` are settled by parsing the text again only.
+    static PROSE_PARSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// How many texts were shown as their source ([`source_tree`]) on this
     /// thread.
     static SOURCES_SHOWN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -405,105 +449,6 @@ fn own_options(parser: &Parser, frontmatter: bool, mdx: bool) -> ParseOptions {
         c.mdx_jsx_text = true;
     }
     options
-}
-
-/// Formulas that are prose: `markdown-rs` pairs any two `$`, so "costs $5
-/// and $10" holds a formula `5 and `. As Pandoc decides, a single `$`
-/// opens a formula only before a non-space and closes one only after a
-/// non-space not followed by a digit; nor does one that starts a shell
-/// variable ([`starts_variable`]). The offsets of the opening `$` of the
-/// other pairs go into `opens`, in order.
-fn prose_math(node: &Node, source: &str, opens: &mut Vec<usize>) {
-    prose_math_at(node, source, opens, 0);
-}
-
-fn prose_math_at(node: &Node, source: &str, opens: &mut Vec<usize>, depth: usize) {
-    if depth >= MAX_DEPTH * 2 {
-        return;
-    }
-    if let Node::InlineMath(math) = node
-        && let Some(position) = &math.position
-        && is_prose(source, position.start.offset, position.end.offset)
-    {
-        opens.push(position.start.offset);
-        return;
-    }
-    for child in node.children().into_iter().flatten() {
-        prose_math_at(child, source, opens, depth + 1);
-    }
-}
-
-fn is_prose(source: &str, start: usize, end: usize) -> bool {
-    let Some(literal) = source.get(start..end) else {
-        return false;
-    };
-    if literal.starts_with("$$") {
-        return false;
-    }
-    // Check raw source rather than `math.value`, which has surrounding spaces
-    // stripped by `markdown-rs` (so `$ 5 and $` would otherwise look non-prose).
-    let Some(raw) = literal.strip_prefix('$').and_then(|s| s.strip_suffix('$')) else {
-        return false;
-    };
-    raw.starts_with(char::is_whitespace)
-        || raw.ends_with(char::is_whitespace)
-        || source[end..].starts_with(|c: char| c.is_ascii_digit())
-        || starts_variable(raw, &source[end..])
-}
-
-/// Whether the `$` between `raw` and `rest` starts a shell variable or a
-/// substitution (`"$FOO" with "$BAR"`, `$HOME/$USER`, `$(pwd)/$(date)`)
-/// rather than ending the formula `raw`. A word or a parenthesis right after
-/// is no proof, as formulas are followed by both (`$n$th`, `$f$(x)`): `raw`
-/// also has to end as no formula does, or be a variable or a substitution
-/// itself, as what follows is.
-fn starts_variable(raw: &str, rest: &str) -> bool {
-    let Some(next) = rest.chars().next() else {
-        return false;
-    };
-    if next == '{' {
-        return true;
-    }
-    if !(next.is_ascii_alphabetic() || matches!(next, '_' | '(')) {
-        return false;
-    }
-    let Some(last) = raw.chars().next_back() else {
-        return false;
-    };
-    let before = &raw[..raw.len() - last.len_utf8()];
-    // Signs alone (`$=$`, `$:=$`) and an escaped one (`$\#$`) are formulas.
-    if before.ends_with('\\') || raw.bytes().all(|b| b.is_ascii_punctuation()) {
-        return false;
-    }
-    match last {
-        '"' | '`' | '/' | '@' | '=' | '<' | '>' | '&' | '#' | '~' | '(' | '[' | '{' | '_' => true,
-        // Not the end of a sentence in the formula (`$x=1.$Then`).
-        '.' | ',' | ':' | ';' | '?' => {
-            !before.contains(|c: char| c.is_whitespace() || matches!(c, '=' | '\\'))
-        }
-        // Not `$p-$adic`, `$C^*$algebra` or `$H^+$ion`.
-        '+' | '-' | '*' => variable_name(before) == Some(before.len()),
-        // Not a prime (`f'`).
-        '\'' => !before.ends_with(|c: char| c.is_alphanumeric() || matches!(c, '\'' | ')' | '}')),
-        // Not `$(0,1)$(open)` or `$(n)$(see below)`.
-        ')' if next == '(' => raw.strip_prefix('(').is_some_and(|command| {
-            let word = command
-                .split(|c: char| !(c.is_ascii_lowercase() || c.is_ascii_digit()))
-                .next()
-                .unwrap_or_default();
-            word.len() > 1 && command[word.len()..].starts_with([')', ' ', '-', '_'])
-        }),
-        _ => variable_name(raw) == Some(raw.len()) && variable_name(rest).is_some(),
-    }
-}
-
-/// The length of the environment variable's name `s` starts with, longer
-/// than one letter.
-fn variable_name(s: &str) -> Option<usize> {
-    let end = s
-        .find(|c: char| !(c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'))
-        .unwrap_or(s.len());
-    (end > 1).then_some(end)
 }
 
 fn with_escaped_dollars(base: &str, escaped_dollars: &[usize]) -> String {

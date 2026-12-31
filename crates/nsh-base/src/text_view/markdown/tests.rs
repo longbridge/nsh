@@ -4,10 +4,13 @@ use std::time::Instant;
 
 use markdown::{Constructs, ParseOptions};
 
-use super::super::{
-    Alert, Block, CodeBlock, ColumnAlign, CustomNode, Document, Footnote, Image, Inline, ListItem,
-    MarkdownExtension, MarkdownOptions, MarkdownPlugin, ParseContext, Parser, Table, TableCell,
-    mdast,
+use super::{
+    super::{
+        Alert, Block, CodeBlock, ColumnAlign, CustomNode, Document, Footnote, Image, Inline,
+        ListItem, MarkdownExtension, MarkdownOptions, MarkdownPlugin, ParseContext, Parser, Table,
+        TableCell, mdast,
+    },
+    PARSED_BYTES, PROSE_PARSED, tree,
 };
 
 fn md(source: &str) -> Document {
@@ -2219,6 +2222,92 @@ fn formulas_a_word_or_a_parenthesis_follows_stay_formulas() {
             _ => None,
         });
         assert_eq!(math.as_deref(), Some(tex), "{source}");
+    }
+}
+
+/// The tree changed where it stands is the one parsed again, positions
+/// included.
+#[test]
+fn prose_dollars_settled_in_the_tree_read_as_when_parsed_again() {
+    let parts = [
+        "$FOO",
+        "$",
+        "$x$",
+        "\"$BAR\"",
+        "/",
+        " ",
+        " and ",
+        "$5",
+        "$(pwd)",
+        "${A}",
+        "a",
+        "\n",
+        "*b*",
+        "**",
+        "`$c`",
+        "\\",
+        "_",
+        "[$d](e)",
+        "https://a.b/",
+        "www.",
+        "&amp;",
+        "~",
+        "\u{4e2d}",
+        "@h.io",
+        "\n> ",
+        "\n\n- ",
+        "| ",
+        "$$",
+        "<b>",
+        "  \n",
+    ];
+    let parser = Parser::default();
+    let read = |text: &str, parsed: bool| {
+        PROSE_PARSED.with(|p| p.set(parsed));
+        PARSED_BYTES.with(|b| b.set(0));
+        let root = tree(&parser, text, true).root;
+        PROSE_PARSED.with(|p| p.set(false));
+        (
+            format!("{:?}", *root),
+            PARSED_BYTES.with(std::cell::Cell::get),
+        )
+    };
+    let mut state = 17_990_u64;
+    let mut pick = |n: usize| {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        (state >> 33) as usize % n
+    };
+    let mut saved = 0;
+    for round in 0..20_000 {
+        // Half of them of the first parts only, which are all prose.
+        let parts = &parts[..if round % 2 == 0 { 12 } else { parts.len() }];
+        let text: String = (0..3 + pick(8)).map(|_| parts[pick(parts.len())]).collect();
+        let (settled, once) = read(&text, false);
+        let (parsed, again) = read(&text, true);
+        assert_eq!(settled, parsed, "{text:?}");
+        saved += usize::from(once < again);
+    }
+    assert!(saved > 3_000, "{saved}");
+}
+
+/// Text with shell variables is parsed once, however many there are.
+#[test]
+fn shell_variables_cost_no_further_parse() {
+    for text in [
+        "Set \"$FOO\" with \"$BAR\", $HOME/$USER and $(pwd)/$(date).",
+        "It costs $5 and $10 now, $20 later, or $30 with $x$ and $y$.",
+        "Wrapped $HOME/bin\nand $MY_VAR/$OTHER_VAR of it.",
+        "- Wrapped $HOME/bin\n  and $MY_VAR/$OTHER_VAR of it.",
+    ] {
+        PARSED_BYTES.with(|b| b.set(0));
+        blocks(text);
+        assert_eq!(
+            PARSED_BYTES.with(std::cell::Cell::get),
+            text.len(),
+            "{text}"
+        );
     }
 }
 
