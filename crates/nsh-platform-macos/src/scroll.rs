@@ -595,6 +595,16 @@ fn stop_at_edges(p: Offset, d: Offset, (min, max): (Offset, Offset)) -> Offset {
     Offset::new(one(p.x, d.x, min.x, max.x), one(p.y, d.y, min.y, max.y))
 }
 
+/// Whether content of scroll state `s` goes past an edge along an axis,
+/// `min` and `max` being its limits. Across its main axis a zoomable view
+/// only does while the content overflows, as `.automatic` elasticity has it
+/// for a view that fits: fingers that scroll down also move across a little,
+/// which would sway it.
+fn bounces_along(s: &ScrollState, (min, max): (Offset, Offset), horizontal: bool) -> bool {
+    let overflows = max.along(horizontal) > min.along(horizontal);
+    s.behavior.bounces && (s.horizontal == horizontal || overflows)
+}
+
 /// How a trackpad gesture stretches content past an edge along one axis
 /// ([`stretched`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -608,14 +618,14 @@ struct Rubber {
 }
 
 impl Rubber {
-    /// The rubber band of `s` (in `state`) along an axis.
-    fn of(state: &ViewState, s: &ScrollState, horizontal: bool) -> Self {
+    /// The rubber band of `s` (in `state`, its limits `lims`) along an axis.
+    fn of(state: &ViewState, s: &ScrollState, lims: (Offset, Offset), horizontal: bool) -> Self {
         let refreshes = !horizontal
             && !s.horizontal
             && !s.live.refreshing
             && state.events.contains(EventKind::Refresh);
         Self {
-            bounces: s.behavior.bounces,
+            bounces: bounces_along(s, lims, horizontal),
             refresh: refreshes.then(|| s.behavior.refresh_threshold().0),
         }
     }
@@ -882,9 +892,13 @@ fn coast(m: Motion, t: f64, min: f32, max: f32, bounces: bool) -> (f32, Option<M
 /// calculator takes it on from past an edge (tabulated): it glides back in
 /// where the glide would take it past the edge, and otherwise springs back
 /// from where it is at that speed (going on out first when moving out).
+/// Within its limits, the other axis being past one, it glides as ever.
 fn let_go(p: f32, back: f32, speed: f32) -> Motion {
     if p == back {
-        return Motion::Still(p);
+        return match speed == 0.0 {
+            true => Motion::Still(p),
+            false => Motion::Glide { from: p, speed },
+        };
     }
     let rests_inside = (p + glide_distance(speed) - back) * (back - p) > 0.0;
     if (back - p) * speed > 0.0 && rests_inside {
@@ -2084,7 +2098,9 @@ fn tick(surface: &Rc<Surface>, view: &NshView, now: f64) -> Tick {
         let Some(s) = &state.scroll else {
             return Tick::Done;
         };
-        (s.live.phase, pos(s), limits(&state), s.behavior.bounces)
+        let lims = limits(&state);
+        let bounces = (bounces_along(s, lims, true), bounces_along(s, lims, false));
+        (s.live.phase, pos(s), lims, bounces)
     };
     match phase {
         Phase::Animate {
@@ -2116,8 +2132,8 @@ fn tick(surface: &Rc<Surface>, view: &NshView, now: f64) -> Tick {
             momentum,
         } if now >= start => {
             let t = now - start;
-            let (at_x, next_x) = coast(x, t, min.x, max.x, bounces);
-            let (at_y, next_y) = coast(y, t, min.y, max.y, bounces);
+            let (at_x, next_x) = coast(x, t, min.x, max.x, bounces.0);
+            let (at_y, next_y) = coast(y, t, min.y, max.y, bounces.1);
             moved_to(surface, view, Offset::new(at_x, at_y));
             if next_x.is_none() && next_y.is_none() {
                 set_phase(view, Phase::Idle);
@@ -4512,8 +4528,18 @@ pub(crate) fn wheel_begin(surface: &Rc<Surface>, view: &NshView) {
                 let (min, max) = limits(&state);
                 let p = pos(s);
                 Offset::new(
-                    unstretched(p.x, min.x, max.x.max(min.x), Rubber::of(&state, s, true)),
-                    unstretched(p.y, min.y, max.y.max(min.y), Rubber::of(&state, s, false)),
+                    unstretched(
+                        p.x,
+                        min.x,
+                        max.x.max(min.x),
+                        Rubber::of(&state, s, (min, max), true),
+                    ),
+                    unstretched(
+                        p.y,
+                        min.y,
+                        max.y.max(min.y),
+                        Rubber::of(&state, s, (min, max), false),
+                    ),
                 )
             }
             None => Offset::default(),
@@ -4594,7 +4620,7 @@ pub(crate) fn wheel(
                 d.x,
                 min.x,
                 max.x.max(min.x),
-                Rubber::of(&state, s, true),
+                Rubber::of(&state, s, (min, max), true),
             );
             let (ry, y) = gesture_move(
                 prev.y,
@@ -4602,7 +4628,7 @@ pub(crate) fn wheel(
                 d.y,
                 min.y,
                 max.y.max(min.y),
-                Rubber::of(&state, s, false),
+                Rubber::of(&state, s, (min, max), false),
             );
             (
                 Offset::new(x, y),
@@ -4783,14 +4809,19 @@ pub(crate) fn momentum_end(surface: &Rc<Surface>, view: &NshView) {
     let (lims, bounces) = {
         let state = view.state();
         let Some(s) = &state.scroll else { return };
-        (limits(&state), s.behavior.bounces)
+        let lims = limits(&state);
+        let bounces = (bounces_along(s, lims, true), bounces_along(s, lims, false));
+        (lims, bounces)
     };
     let t = (now(surface) - start).max(0.0);
-    let stop = |m: Motion, min: f32, max: f32| match coast(m, t, min, max, bounces) {
+    let stop = |m: Motion, min: f32, max: f32, bounces: bool| match coast(m, t, min, max, bounces) {
         (_, Some(spring @ Motion::Spring { .. })) => spring,
         (at, _) => Motion::Still(at),
     };
-    let (x, y) = (stop(x, lims.0.x, lims.1.x), stop(y, lims.0.y, lims.1.y));
+    let (x, y) = (
+        stop(x, lims.0.x, lims.1.x, bounces.0),
+        stop(y, lims.0.y, lims.1.y, bounces.1),
+    );
     if matches!(x, Motion::Spring { .. }) || matches!(y, Motion::Spring { .. }) {
         set_phase(
             view,
@@ -6295,7 +6326,12 @@ mod tests {
             ],
             0.0,
         );
-        assert_eq!(let_go(200.0, 200.0, 3.0), Motion::Still(200.0));
+        assert_eq!(let_go(200.0, 200.0, 0.0), Motion::Still(200.0));
+        let glide = Motion::Glide {
+            from: 200.0,
+            speed: 3.0,
+        };
+        assert_eq!(let_go(200.0, 200.0, 3.0), glide);
     }
 
     fn stops_of(s: &ScrollState, frame: (f32, f32)) -> Option<[(f32, f32); 4]> {
