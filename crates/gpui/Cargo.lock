@@ -6262,8 +6262,8 @@ dependencies = [
 
 [[package]]
 name = "nshs"
-version = "0.1.0"
-source = "git+https://github.com/longbridge/nshs?rev=dc2b8fa8c36bef2b82eb6f68b2d704a3bea73f9a#dc2b8fa8c36bef2b82eb6f68b2d704a3bea73f9a"
+version = "0.0.1"
+source = "git+https://github.com/longbridge/nshs?rev=5cf893be5c61e5748df6ca1f0def9f1b07aa0ad0#5cf893be5c61e5748df6ca1f0def9f1b07aa0ad0"
 dependencies = [
  "aes 0.8.4",
  "aes-gcm 0.10.3",
@@ -6348,8 +6348,8 @@ dependencies = [
 
 [[package]]
 name = "nshs-macros"
-version = "0.1.0"
-source = "git+https://github.com/longbridge/nshs?rev=dc2b8fa8c36bef2b82eb6f68b2d704a3bea73f9a#dc2b8fa8c36bef2b82eb6f68b2d704a3bea73f9a"
+version = "0.0.1"
+source = "git+https://github.com/longbridge/nshs?rev=5cf893be5c61e5748df6ca1f0def9f1b07aa0ad0#5cf893be5c61e5748df6ca1f0def9f1b07aa0ad0"
 dependencies = [
  "proc-macro2",
  "quote",

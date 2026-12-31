@@ -37,7 +37,7 @@ imagesize.workspace = true
 # does not serve itself (nsh-js's llrt modules). To build with a local
 # checkout, `[patch."https://github.com/longbridge/nshs"]` with its path
 # (docs/nsh-integration.md in the nshs repository).
-nshs = { git = "https://github.com/longbridge/nshs", rev = "dc2b8fa8c36bef2b82eb6f68b2d704a3bea73f9a", features = ["js", "std-path", "std-crypto", "std-zlib"] }
+nshs = { git = "https://github.com/longbridge/nshs", rev = "5cf893be5c61e5748df6ca1f0def9f1b07aa0ad0", features = ["js", "std-path", "std-crypto", "std-zlib"] }
 
 [dev-dependencies]
 # With the components the engine has (its features).
