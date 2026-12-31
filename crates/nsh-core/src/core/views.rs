@@ -592,8 +592,12 @@ impl<M: TextEngine> Core<M> {
             Part::JsChild if inst.is_some_and(|i| !i.js_children.contains(&e.id)) => None,
             // One back by then too, until that region puts it in.
             Part::JsChild
-                if !self.components.back_bare.is_empty()
-                    && self.components.back_bare.contains(&e.id)
+                if !self.components.left_each.is_empty()
+                    && self
+                        .components
+                        .left_each
+                        .get(&e.id)
+                        .is_some_and(|l| l.waits_for_region())
                     && self.is_detached(e.id) =>
             {
                 None
@@ -621,7 +625,7 @@ impl<M: TextEngine> Core<M> {
                 let nested = self.components.instances.get(&nested)?;
                 children.find(|id| nested.js_children.contains(id))
             }
-            Placement::None | Placement::Each => None,
+            Placement::None | Placement::Each(_) => None,
         }
     }
 
@@ -691,7 +695,7 @@ impl<M: TextEngine> Core<M> {
                     }
                     anchor = match inst.children_at {
                         Placement::At(_, after) | Placement::Nested(_, after) => after,
-                        Placement::None | Placement::Each => return None,
+                        Placement::None | Placement::Each(_) => return None,
                     };
                 }
             }
@@ -1446,7 +1450,15 @@ impl<M: TextEngine> Core<M> {
         while let Some(&(host, _)) = back.first() {
             let (of_host, others) = back.into_iter().partition(|&(h, _)| h == host);
             back = others;
-            let children: FxHashSet<NodeId> = Vec::into_iter(of_host).map(|(_, c)| c).collect();
+            // (One may have left again since: a nested component it was
+            // passed on to still has it until that region runs.)
+            let Some(inst) = self.components.instances.get(&host) else {
+                continue;
+            };
+            let children: FxHashSet<NodeId> = Vec::into_iter(of_host)
+                .map(|(_, child)| child)
+                .filter(|child| inst.js_children.contains(child))
+                .collect();
             self.put_back_in(host, &children);
         }
     }
@@ -1478,7 +1490,7 @@ impl<M: TextEngine> Core<M> {
                     before = Some(child);
                 }
             }
-            Placement::Each => {
+            Placement::Each(_) => {
                 let mut places = Vec::new();
                 let root = inst.root.as_slice();
                 self.back_places(host, inst, host, root, children, &mut places);

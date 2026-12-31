@@ -175,8 +175,9 @@ pub(super) enum Placement {
     /// anchor: a node, or a region, whose nodes may come later).
     At(NodeId, Anchor),
     /// Each in its own wrapper ([`ParentElement::children_each`]): placed
-    /// by the view's region of wrappers.
-    Each,
+    /// by the view's region of wrappers, in this node (`None`: passed on
+    /// to a nested component, whose view places them).
+    Each(Option<NodeId>),
     /// Passed on as the children of the nested component hosted by this
     /// node (`<Inset>{children}</Inset>`), before the content after them
     /// (their anchor, as [`Self::At`]'s): its view places them.
@@ -189,10 +190,20 @@ pub(super) enum Placement {
 pub(super) struct LeftEach {
     /// That host.
     host: NodeId,
+    /// It is not back in that host.
+    away: bool,
     /// It was a row by itself, among the others in the host's view: the
     /// region of the rows compares them with what is there, and so puts it
-    /// in again without [`Core::put_back_children`].
+    /// in again without [`Core::put_back_children`]. Until that region
+    /// runs, nothing goes before it while it is out of the tree.
     bare: bool,
+}
+
+impl LeftEach {
+    /// Back in its host, whose region of the rows puts it in as it runs.
+    pub(super) fn waits_for_region(&self) -> bool {
+        self.bare && !self.away
+    }
 }
 
 /// A view's handlers of native events, by node, each node's in the order
@@ -606,9 +617,6 @@ pub(super) struct Instance {
     /// A JS child left while the view wrapped its children one by one: a
     /// view that went keeps its element ([`Core::spare_left_children`]).
     child_left: bool,
-    /// The parent of the rows of its JS children while the view places them
-    /// one by one ([`Placement::Each`]).
-    each_in: NodeId,
     /// The nodes of its view with bindings: what was applied last. Boxed:
     /// a record is large, and a map's free slots are as large as its
     /// entries.
@@ -869,7 +877,6 @@ impl Instance {
             ended: false,
             waits: false,
             child_left: false,
-            each_in: 0,
             bound: FxHashMap::default(),
             regions: FxHashSet::default(),
             js_kids: None,
@@ -1532,17 +1539,14 @@ pub(super) struct Components {
     /// JS children that left a host placing them one by one
     /// (`children_each`), detached then, whose element in the host's view
     /// goes at its next render -> that host. Releasing that element leaves
-    /// the node where JS has put it since. Cleared after each commit.
+    /// the node where JS has put it since. Kept as the child comes back in
+    /// the same commit ([`LeftEach::away`]). Cleared after each commit.
     pub(super) left_each: FxHashMap<NodeId, LeftEach>,
     /// JS children put back in the host they left ([`Self::left_each`]) in
     /// the same commit: that host and the child. Their elements stay, so
     /// nothing in the views would put them in again
     /// ([`Core::put_back_children`]).
     pub(super) back_each: Vec<(NodeId, NodeId)>,
-    /// Those that are rows by themselves ([`LeftEach::bare`]): their region
-    /// puts them in as it runs, and until then nothing goes before them.
-    /// Cleared after each commit.
-    pub(super) back_bare: FxHashSet<NodeId>,
     #[cfg(test)]
     pub(super) cleanup_work: super::views::CleanupWork,
     /// The handlers dispatches looked at to find a node's (for a probe that
@@ -1889,7 +1893,6 @@ impl Default for Components {
             js_child_hosts: FxHashMap::default(),
             left_each: FxHashMap::default(),
             back_each: Vec::new(),
-            back_bare: FxHashSet::default(),
             #[cfg(test)]
             cleanup_work: Default::default(),
             #[cfg(test)]
@@ -3141,13 +3144,11 @@ impl<M: TextEngine> Core<M> {
                 // Back in the host it left: its element there stays its own,
                 // and takes it again before the views render.
                 if !self.components.left_each.is_empty()
-                    && let Some(&left) = self.components.left_each.get(&child)
+                    && let Some(left) = self.components.left_each.get_mut(&child)
                     && left.host == parent
                 {
-                    self.components.left_each.remove(&child);
-                    if left.bare {
-                        self.components.back_bare.insert(child);
-                    } else {
+                    left.away = false;
+                    if !left.bare {
                         self.components.back_each.push((parent, child));
                     }
                 }
@@ -3158,7 +3159,7 @@ impl<M: TextEngine> Core<M> {
                 }
                 let place = inst.children_at;
                 self.mark_js_children_changed(parent);
-                if was_empty || place == Placement::Each {
+                if was_empty || matches!(place, Placement::Each(_)) {
                     self.components.mark(parent);
                 }
                 self.join_content(child);
@@ -3180,8 +3181,8 @@ impl<M: TextEngine> Core<M> {
                     // Its wrapper is the view's (a region of them, keyed
                     // by the child): a child moved among the others keeps
                     // its wrapper, which the region moves.
-                    Placement::Each if moved => {}
-                    Placement::Each => self.detach_id(child),
+                    Placement::Each(_) if moved => {}
+                    Placement::Each(_) => self.detach_id(child),
                     Placement::None => self.detach_id(child),
                 }
                 Ok(None)
@@ -3190,23 +3191,30 @@ impl<M: TextEngine> Core<M> {
                 let inst = self.components.instances.get_mut(&parent).expect("host");
                 let removed = inst.forget_js_child(child);
                 let place = inst.children_at;
-                inst.child_left |= removed && place == Placement::Each;
+                inst.child_left |= removed && matches!(place, Placement::Each(_));
                 let empty = inst.js_children.is_empty();
-                let each_in = inst.each_in;
                 if removed {
-                    // (The first it left in this commit: only that one has
-                    // an element for it.)
-                    if place == Placement::Each && !self.components.left_each.contains_key(&child) {
-                        let bare = (each_in == parent || !self.is_host(each_in))
-                            && self.key(each_in).is_ok_and(|row| {
+                    if let Placement::Each(rows) = place {
+                        // (By key: the node may have an alias, where the
+                        // view is the root of another one.)
+                        let bare = rows
+                            .and_then(|rows| self.key(rows).ok())
+                            .is_some_and(|rows| {
                                 self.key(child)
-                                    .is_ok_and(|key| self.nodes[key as usize].parent == row)
+                                    .is_ok_and(|key| self.nodes[key as usize].parent == rows)
                             });
-                        let left = LeftEach { host: parent, bare };
-                        self.components.left_each.insert(child, left);
+                        // (The first it left in this commit: only that one
+                        // has an element for it.)
+                        let first = LeftEach {
+                            host: parent,
+                            away: true,
+                            bare,
+                        };
+                        let left = self.components.left_each.entry(child);
+                        left.and_modify(|left| left.away = true).or_insert(first);
                     }
                     self.mark_js_children_changed(parent);
-                    if empty || place == Placement::Each {
+                    if empty || matches!(place, Placement::Each(_)) {
                         self.components.mark(parent);
                     }
                 }
@@ -4191,7 +4199,11 @@ impl<M: TextEngine> Core<M> {
         while let Some(e) = stack.pop() {
             match e.part {
                 Part::JsChild if !inst.js_children.contains(&e.id) => {
-                    let left = LeftEach { host, bare: false };
+                    let left = LeftEach {
+                        host,
+                        away: true,
+                        bare: false,
+                    };
                     self.components.left_each.insert(e.id, left);
                 }
                 Part::Region(region) => {
@@ -6074,8 +6086,8 @@ impl<M: TextEngine> Core<M> {
                     log::error!(target: "js", "a view places its children once");
                     continue;
                 }
-                inst.children_at = Placement::Each;
-                inst.each_in = parent;
+                let nested = parent != host && self.is_host(parent);
+                inst.children_at = Placement::Each((!nested).then_some(parent));
                 {
                     let children = match inst.js_kids {
                         Some(children) => children,
@@ -6639,7 +6651,7 @@ impl<M: TextEngine> Core<M> {
         let place = inst.children_at;
         let empty = inst.js_children.is_empty();
         self.mark_js_children_changed(nested);
-        if empty || place == Placement::Each {
+        if empty || matches!(place, Placement::Each(_)) {
             self.components.mark(nested);
         }
         // Passed on deeper, it leaves those components' children too.
@@ -6664,7 +6676,8 @@ impl<M: TextEngine> Core<M> {
             .get(at)?;
         self.components
             .left_each
-            .contains_key(&child)
+            .get(&child)
+            .is_some_and(|left| left.away)
             .then_some(child)
     }
 
@@ -8428,9 +8441,8 @@ impl<M: TextEngine> Core<M> {
             // the host before (detached then): JS may have put it in a
             // view of its own since (#5306).
             Part::JsChild => {
-                if self.components.left_each.is_empty()
-                    || self.components.left_each.remove(&e.id).is_none()
-                {
+                let left = &mut self.components.left_each;
+                if left.is_empty() || !left.remove(&e.id).is_some_and(|left| left.away) {
                     self.leave_released(e.id, deleted);
                 }
                 return;

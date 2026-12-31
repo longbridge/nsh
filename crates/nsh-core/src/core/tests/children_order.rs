@@ -421,6 +421,12 @@ fn PassesToEach(props: GroupProps) -> impl IntoElement {
     wraps_each().child(props.children)
 }
 
+/// An [`EachPager`] is all of its view.
+#[component]
+fn RootEachPager(props: GroupProps) -> impl IntoElement {
+    each_pager().child(props.children)
+}
+
 /// The test ids of `id`'s descendants, depth first.
 fn within(c: &Core<FakeEngine>, id: NodeId) -> Vec<String> {
     fn walk(c: &Core<FakeEngine>, key: u32, out: &mut Vec<String>) {
@@ -444,17 +450,17 @@ fn stays_when_put_back<C: Component>(wrong: &mut Wrong) {
         before,
     };
     // (What JS does, the children after.)
-    let steps: [(&str, Vec<Op>, [NodeId; 3]); 6] = [
+    let steps: [(&str, Vec<Op>, &[NodeId]); 9] = [
         (
             "the first",
             vec![js_removes(4), insert(4, Some(6))],
-            [4, 6, 8],
+            &[4, 6, 8],
         ),
-        ("the last", vec![js_removes(8), insert(8, None)], [4, 6, 8]),
+        ("the last", vec![js_removes(8), insert(8, None)], &[4, 6, 8]),
         (
             "to another place",
             vec![js_removes(4), insert(4, None)],
-            [6, 8, 4],
+            &[6, 8, 4],
         ),
         (
             "all, in the order they left",
@@ -466,7 +472,7 @@ fn stays_when_put_back<C: Component>(wrong: &mut Wrong) {
                 insert(6, None),
                 insert(8, None),
             ],
-            [4, 6, 8],
+            &[4, 6, 8],
         ),
         (
             "two, the later one first",
@@ -476,7 +482,33 @@ fn stays_when_put_back<C: Component>(wrong: &mut Wrong) {
                 insert(8, None),
                 insert(6, Some(8)),
             ],
-            [4, 6, 8],
+            &[4, 6, 8],
+        ),
+        (
+            "twice",
+            vec![
+                js_removes(8),
+                insert(8, Some(4)),
+                js_removes(8),
+                insert(8, Some(6)),
+            ],
+            &[4, 8, 6],
+        ),
+        (
+            "and out again, for good",
+            vec![js_removes(4), insert(4, None), js_removes(4)],
+            &[6, 8],
+        ),
+        (
+            "and out again, with another one back",
+            vec![
+                js_removes(4),
+                js_removes(8),
+                insert(8, Some(6)),
+                insert(4, None),
+                js_removes(4),
+            ],
+            &[8, 6],
         ),
         (
             "twice, through a view of the app's",
@@ -494,12 +526,12 @@ fn stays_when_put_back<C: Component>(wrong: &mut Wrong) {
                 },
                 insert(6, Some(8)),
             ],
-            [4, 6, 8],
+            &[4, 6, 8],
         ),
     ];
     let name = std::any::type_name::<C>().rsplit("::").next().unwrap();
     for (step, ops, kids) in steps {
-        let expected = within(&mount_js::<C>(&kids), 2).join(" ");
+        let expected = within(&mount_js::<C>(kids), 2).join(" ");
         let mut c = mount_js::<C>(&[4, 6, 8]);
         apply(&mut c, ops);
         let _ = c.commit();
@@ -526,6 +558,7 @@ fn a_child_taken_out_and_put_back_in_one_commit_stays() {
     stays_when_put_back::<ShellsEach>(&mut wrong);
     stays_when_put_back::<FillsEach>(&mut wrong);
     stays_when_put_back::<PassesToEach>(&mut wrong);
+    stays_when_put_back::<RootEachPager>(&mut wrong);
     wrong.finish();
 }
 
