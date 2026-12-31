@@ -734,6 +734,17 @@ pub extern "C" fn nsh_feature_media_session() {
     });
 }
 
+/// Links the action keymap (`keymap.load`, `keymap.onAction`,
+/// `keymap.keystrokesFor` and `keymap.bind` to an action) with its default
+/// tables. Kept in the main module when the entry uses one of the first
+/// three, or imports `keymap` in an app where any chunk does; in a side
+/// module when only lazy chunks import it; omitted when nothing uses actions.
+#[cfg(feature = "browser-core")]
+#[unsafe(no_mangle)]
+pub extern "C" fn nsh_feature_keymap() {
+    browser::keymap::link_actions();
+}
+
 /// The gated `MediaSession` registry when [`nsh_feature_media_session`] has run.
 #[cfg(feature = "browser-core")]
 pub(crate) fn media_session_registry() -> Option<Registry> {

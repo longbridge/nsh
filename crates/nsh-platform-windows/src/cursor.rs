@@ -1,10 +1,10 @@
-//! `cursor: vertical-text`: Windows has no system cursor for vertical text,
-//! so the I-beam of the user's scheme is turned a quarter turn. Turning
-//! theirs, rather than shipping an image, keeps the color they chose. The
+//! The cursors Windows has none of. For `vertical-text` the I-beam of the
+//! user's scheme is turned a quarter turn. Turning theirs, rather than
+//! shipping an image, keeps the color they chose. For `zoom-in` and
+//! `zoom-out`, which no scheme has anything like, a magnifier is drawn. The
 //! system sizes its own cursors for each display and for the pointer size of
-//! the accessibility settings but shows an app's as it was made, so it is
-//! made at that size, from the image the system shows at that size. Made on
-//! first use, then kept for the thread.
+//! the accessibility settings but shows an app's as it was made, so each is
+//! made at that size. Made on first use, then kept for the thread.
 
 use std::{cell::RefCell, ffi::c_void};
 
@@ -32,6 +32,17 @@ use windows::{
     core::{PCWSTR, w},
 };
 
+/// A cursor made here.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Made {
+    /// The I-beam on its side.
+    VerticalText,
+    /// A magnifier with a plus.
+    ZoomIn,
+    /// A magnifier with a minus.
+    ZoomOut,
+}
+
 /// What a cursor is made from.
 #[derive(PartialEq)]
 struct Source {
@@ -39,12 +50,13 @@ struct Source {
     dpi: u32,
     /// The user's pointer size ([`base_size`]).
     base: u32,
-    /// The user's I-beam ([`beam_file`]).
+    /// The user's I-beam ([`beam_file`]), which only vertical text is made
+    /// from.
     file: Option<Vec<u16>>,
 }
 
-/// The turned I-beam of a thread.
-struct Turned {
+/// A cursor of a thread.
+struct Kept {
     /// `None` when it could not be made. Not made again until it is out of
     /// date: the window asks on every mouse move.
     cursor: Option<HCURSOR>,
@@ -55,39 +67,43 @@ struct Turned {
 }
 
 thread_local! {
-    static TURNED: RefCell<Option<Turned>> = const { RefCell::new(None) };
+    /// By [`Made`].
+    static KEPT: RefCell<[Option<Kept>; 3]> = const { RefCell::new([None, None, None]) };
 }
 
-/// Shows the I-beam for vertical text at `dpi`. False when it could not be
-/// made.
-pub(crate) fn set_vertical_text(dpi: u32) -> bool {
+/// Shows `made` at `dpi`. False when it could not be made.
+pub(crate) fn set(made: Made, dpi: u32) -> bool {
     // Read each time, which takes microseconds: Windows sends no
     // `WM_SETTINGCHANGE` when the pointer goes back to its default size or
     // to a scheme that comes with Windows.
     let from = Source {
         dpi,
         base: base_size(),
-        file: beam_file(),
+        file: match made {
+            Made::VerticalText => beam_file(),
+            Made::ZoomIn | Made::ZoomOut => None,
+        },
     };
-    TURNED.with_borrow_mut(|last| {
-        if let Some(kept) = last.as_ref().filter(|t| t.from == from && !t.stale) {
+    KEPT.with_borrow_mut(|kept| {
+        let last = &mut kept[made as usize];
+        if let Some(kept) = last.as_ref().filter(|k| k.from == from && !k.stale) {
             if kept.cursor.is_some() {
                 // SAFETY: a cursor of this thread's, destroyed only once replaced.
                 unsafe { SetCursor(kept.cursor) };
             }
             return kept.cursor.is_some();
         }
-        let cursor = make(&from);
+        let cursor = make(made, &from);
         // SAFETY: as above. Without one the caller shows a system cursor
         // instead.
         unsafe { SetCursor(cursor) };
-        let old = last.replace(Turned {
+        let old = last.replace(Kept {
             cursor,
             from,
             stale: false,
         });
-        if let Some(old) = old.and_then(|t| t.cursor) {
-            // SAFETY: made by `turned`, and no longer on show.
+        if let Some(old) = old.and_then(|k| k.cursor) {
+            // SAFETY: made by `make`, and no longer on show.
             let _ = unsafe { DestroyCursor(old) };
         }
         cursor.is_some()
@@ -95,25 +111,75 @@ pub(crate) fn set_vertical_text(dpi: u32) -> bool {
 }
 
 /// The user's cursors may have changed (`WM_SETTINGCHANGE`), in the same file
-/// too: the next [`set_vertical_text`] turns the I-beam again.
+/// too: the next [`set`] of vertical text turns the I-beam again.
 pub(crate) fn scheme_changed() {
-    TURNED.with_borrow_mut(|turned| {
-        if let Some(turned) = turned {
+    KEPT.with_borrow_mut(|kept| {
+        if let Some(turned) = &mut kept[Made::VerticalText as usize] {
             turned.stale = true;
         }
     });
 }
 
-fn make(from: &Source) -> Option<HCURSOR> {
-    beam(from.file.as_deref(), shown_size(from.base, from.dpi))
-        .and_then(|beam| {
+fn make(made: Made, from: &Source) -> Option<HCURSOR> {
+    let side = shown_size(from.base, from.dpi);
+    match made {
+        Made::VerticalText => beam(from.file.as_deref(), side).and_then(|beam| {
             let turned = turned(beam);
             // SAFETY: made above, never shown.
             let _ = unsafe { DestroyCursor(beam) };
             turned
+        }),
+        Made::ZoomIn => create(&magnifier(side as usize, true)),
+        Made::ZoomOut => create(&magnifier(side as usize, false)),
+    }
+    .inspect_err(|e| log::warn!("the {made:?} cursor could not be made: {e}"))
+    .ok()
+}
+
+/// A magnifier `side` pixels wide and high, with a plus or a minus in its
+/// lens: black on white with a white edge, to show on any background. It
+/// points with the middle of the lens.
+fn magnifier(side: usize, plus: bool) -> Images {
+    // In the units of a 32-pixel cursor.
+    const CENTER: f32 = 11.5;
+    const RADIUS: f32 = 6.5;
+    const HANDLE: (f32, f32) = (17.0, 21.5);
+    const EDGE: f32 = 1.0;
+
+    let scale = side as f32 / 32.0;
+    // How much of a pixel a shape covers whose edge is `distance` away.
+    let cover = |distance: f32| (0.5 - distance * scale).clamp(0.0, 1.0);
+    let color = (0..side * side)
+        .map(|i| {
+            let x = ((i % side) as f32 + 0.5) / scale;
+            let y = ((i / side) as f32 + 0.5) / scale;
+            let (dx, dy) = ((x - CENTER).abs(), (y - CENTER).abs());
+            let lens = dx.hypot(dy) - RADIUS;
+            // The handle runs down the diagonal: the nearest point of it.
+            let along = ((x + y) / 2.0).clamp(HANDLE.0, HANDLE.1);
+            let handle = (x - along).hypot(y - along) - 1.4;
+            let bar = |along: f32, across: f32| (along - 3.0).max(across - 0.75);
+            let mut sign = bar(dx, dy);
+            if plus {
+                sign = sign.min(bar(dy, dx));
+            }
+            let ink = cover((lens.abs() - 0.75).min(handle).min(sign));
+            let alpha = cover((lens - 0.75).min(handle) - EDGE);
+            let gray = (255.0 * (1.0 - ink)).round() as u32;
+            ((255.0 * alpha).round() as u32) << 24 | gray << 16 | gray << 8 | gray
         })
-        .inspect_err(|e| log::warn!("the cursor for vertical text could not be made: {e}"))
-        .ok()
+        .collect::<Vec<u32>>();
+    Images {
+        width: side,
+        height: side,
+        // Where the alpha is not used, what is mostly covered is drawn.
+        mask: color
+            .iter()
+            .map(|c| if c >> 24 >= 128 { 0 } else { 0x00FF_FFFF })
+            .collect(),
+        color: Some(color),
+        hot_spot: ((CENTER * scale) as usize, (CENTER * scale) as usize),
+    }
 }
 
 /// The user's I-beam as the system shows it `side` pixels wide and high. The
@@ -396,7 +462,10 @@ fn create(images: &Images) -> windows::core::Result<HCURSOR> {
 
 #[cfg(test)]
 mod tests {
-    use windows::Win32::UI::WindowsAndMessaging::GetCursor;
+    use windows::Win32::{
+        Graphics::Gdi::{GdiFlush, SelectObject},
+        UI::WindowsAndMessaging::{DI_NORMAL, DrawIconEx, GetCursor},
+    };
 
     use super::*;
 
@@ -500,31 +569,116 @@ mod tests {
         let gone = |cursor: HCURSOR| unsafe {
             GetIconInfo(HICON(cursor.0), &mut ICONINFO::default()).is_err()
         };
-        assert!(set_vertical_text(96));
+        assert!(set(Made::VerticalText, 96));
         let first = shown();
-        assert!(set_vertical_text(96));
+        assert!(set(Made::VerticalText, 96));
         assert_eq!(shown(), first);
         assert_eq!(width(first), shown_size(base_size(), 96));
 
         // Onto a display at 200 %.
-        assert!(set_vertical_text(192));
+        assert!(set(Made::VerticalText, 192));
         let second = shown();
         assert_eq!(width(second), shown_size(base_size(), 192));
         assert!(gone(first), "the replaced cursor leaked");
 
         scheme_changed();
         assert_eq!(shown(), second, "the one on show stays until replaced");
-        assert!(set_vertical_text(192));
-        assert!(TURNED.with_borrow(|t| {
-            t.as_ref()
-                .is_some_and(|t| !t.stale && t.cursor == Some(shown()))
+        assert!(set(Made::VerticalText, 192));
+        assert!(KEPT.with_borrow(|k| {
+            k[Made::VerticalText as usize]
+                .as_ref()
+                .is_some_and(|k| !k.stale && k.cursor == Some(shown()))
         }));
         assert!(gone(second), "the replaced cursor leaked");
 
         // Another size or scheme, which Windows may not tell.
-        TURNED.with_borrow_mut(|t| t.as_mut().unwrap().from.base += 16);
+        KEPT.with_borrow_mut(|k| k[Made::VerticalText as usize].as_mut().unwrap().from.base += 16);
         let third = shown();
-        assert!(set_vertical_text(192));
+        assert!(set(Made::VerticalText, 192));
         assert!(gone(third), "kept for the old size");
+    }
+
+    /// What `cursor` looks like over a plain `gray`.
+    fn drawn(cursor: HCURSOR, side: usize, gray: u32) -> Vec<u32> {
+        let mut bits: *mut c_void = std::ptr::null_mut();
+        // SAFETY: the section has `side * side` pixels, read before it goes.
+        unsafe {
+            let bitmap = Bitmap(
+                CreateDIBSection(
+                    None,
+                    &format(side, side),
+                    DIB_RGB_COLORS,
+                    &mut bits,
+                    None,
+                    0,
+                )
+                .unwrap(),
+            );
+            let bits = std::slice::from_raw_parts_mut(bits.cast::<u32>(), side * side);
+            bits.fill(gray * 0x01_0101);
+            let dc = CreateCompatibleDC(None);
+            let old = SelectObject(dc, HGDIOBJ(bitmap.0.0));
+            DrawIconEx(
+                dc,
+                0,
+                0,
+                HICON(cursor.0),
+                side as i32,
+                side as i32,
+                0,
+                None,
+                DI_NORMAL,
+            )
+            .unwrap();
+            let _ = GdiFlush();
+            let pixels = bits.iter().map(|p| p & 0x00FF_FFFF).collect();
+            SelectObject(dc, old);
+            let _ = DeleteDC(dc);
+            pixels
+        }
+    }
+
+    #[test]
+    fn magnifiers_show_on_any_background() {
+        for side in [32usize, 48, 64, 96, 128] {
+            for plus in [true, false] {
+                let cursor = create(&magnifier(side, plus)).unwrap();
+                let images = read(cursor).unwrap();
+                assert_eq!((images.width, images.height), (side, side));
+                let hot = side * 23 / 64;
+                assert_eq!(images.hot_spot, (hot, hot));
+                for gray in [0u32, 0x80, 0xFF] {
+                    let shown = drawn(cursor, side, gray);
+                    // In the units of a 32-pixel cursor.
+                    let at = |x: f32, y: f32| {
+                        let at = |v: f32| (v * side as f32 / 32.0) as usize;
+                        shown[at(y) * side + at(x)] & 0xFF
+                    };
+                    assert_eq!(at(1.0, 1.0), gray, "the corner is clear");
+                    assert_eq!(at(28.0, 28.0), gray, "the corner is clear");
+                    assert!(at(9.6, 11.5) < 0x40, "the bar across");
+                    let up = at(11.5, 9.6);
+                    assert!(if plus { up < 0x40 } else { up > 0xC0 }, "the bar up: {up}");
+                    assert!(at(8.6, 8.6) > 0xC0, "the lens is white");
+                    assert!(at(19.0, 19.0) < 0x40, "the handle");
+                    assert!(at(11.5, 3.9) > 0xA0, "the edge");
+                }
+                // SAFETY: a cursor made here, not on show.
+                unsafe { DestroyCursor(cursor) }.unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn each_cursor_is_kept_beside_the_others() {
+        // SAFETY: reads this thread's cursor.
+        let shown = |made| {
+            assert!(set(made, 96));
+            unsafe { GetCursor() }
+        };
+        let all = [Made::ZoomIn, Made::ZoomOut, Made::VerticalText];
+        let first = all.map(shown);
+        assert!(first[0] != first[1] && first[1] != first[2] && first[0] != first[2]);
+        assert_eq!(all.map(shown), first);
     }
 }

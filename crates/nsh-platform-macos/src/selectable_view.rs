@@ -915,11 +915,7 @@ pub(crate) fn cursor_above(view: &NshView) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        rc::Rc,
-        sync::{Arc, Mutex, MutexGuard},
-        time::Instant,
-    };
+    use std::{rc::Rc, sync::Arc, time::Instant};
 
     use nsh_core::{
         AttributedText, Bounds, Color, LayoutAnimation, LayoutCurve, LayoutTransition, MountBatch,
@@ -927,19 +923,13 @@ mod tests {
         ViewProps, ViewStyle,
     };
     use nsh_engine::Environment;
-    use objc2::MainThreadMarker;
     use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 
     use super::*;
-
-    fn lock_detached() -> MutexGuard<'static, ()> {
-        static LOCK: Mutex<()> = Mutex::new(());
-        LOCK.lock().unwrap_or_else(|e| e.into_inner())
-    }
+    use crate::test_appkit::lock as lock_detached;
 
     fn mounted_surface(width: f32, height: f32) -> Rc<Surface> {
-        // SAFETY: detached view hierarchy confined to the test thread.
-        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let mtm = crate::test_appkit::marker();
         let surface = Surface::detached_for_tests(mtm, Environment::default());
         surface.root.set_test_top_shown(true);
         let frame = CGRect::new(CGPoint::ZERO, CGSize::new(width as f64, height as f64));

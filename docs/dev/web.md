@@ -328,6 +328,14 @@ module when the entry imports either from `nsh`, when any chunk takes `nsh` whol
 or when the app imports one of its own Rust UI sets; split into a side module when only a lazy chunk imports them by
 name; and left out otherwise.
 
+Named actions (`nsh_core::actions`: the action keymap, its JSON and context parsers and the default tables of macOS and
+Windows) sit behind `nsh_feature_keymap`. `browser/keymap.js` keeps the `onAction` handlers and asks Rust for the rest
+through operations 452 to 456. The gate is linked when the code reads more of `keymap` than `bind` and `label`
+(`web::uses_actions`, from `NativeUse::members`), takes `nsh` whole or uses a computed `import(name)`, so an app with
+only `keymap.bind("mod+k", handler)` does not carry the tables. `keymap.bind("mod+k", "app::Search")` alone does not
+link it either, as nothing in such an app can handle the action; once any chunk uses actions, every chunk that imports
+`keymap` needs the gate, since it may bind what that chunk handles.
+
 Image header inspection (`imagesize`, `nsh_feature_imagesize`) is a gate the same way: linked when the entry uses images,
 pickers, or file drop, split as a side module when only a lazy chunk does, and left out otherwise; every other runtime
 links `imagesize`.

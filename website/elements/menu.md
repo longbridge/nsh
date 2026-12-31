@@ -608,7 +608,7 @@ there every choice closes it. When several choices in a row matter on every plat
 
 - **iOS and Mac Catalyst**: the trigger is covered by a transparent `UIButton` whose `UIMenu` is its primary action:
   a tap, VoiceOver's activation or a hardware keyboard opens it at once, without waiting for JS. `icon` is an SF
-  Symbol; `title` heads the menu. The menu grows out of the trigger, which hides while the menu is up and comes back as it
+  Symbol, and `svg` an SVG document drawn in the item's text color when there is no `icon`; `title` heads the menu. The menu grows out of the trigger, which hides while the menu is up and comes back as it
   closes, as a system button does. VoiceOver reaches the button, named by `accessibilityLabel`, and not the trigger's
   content under it. New `items` change the menu at once, an open one too. The items show top to bottom in the order
   given, whether the menu opens below the trigger or above it; on iOS 15 a menu opening upward lists them from the
@@ -618,7 +618,7 @@ there every choice closes it. When several choices in a row matter on every plat
 - **Android**: a transparent button over the trigger opens the system's popup menu below it at once, lined up with the
   trigger's end when the trigger is in the end half of the window. `title` is the menu's first row, which cannot be
   chosen (TalkBack reads it as a disabled item); `svg`, an SVG document, is the item's icon, drawn in the item's text
-  color on Android 10 and later (`icon` is iOS's). Checks, radio buttons, submenus and sections are the system's. New
+  color on Android 10 and later (`icon` is not shown). Checks, radio buttons, submenus and sections are the system's. New
   `items` change the menu at once, an open one too. A tap outside closes the menu as the finger lifts; the back button and the back gesture close only the menu, so a
   dialog under it stays open.
 - **The web**: there is no system menu for a view; the trigger shows and opens nothing. Use `Menu` there, picked by
@@ -670,7 +670,7 @@ import { ContextMenu, MenuItem } from "nsh/base";
 
 - **iOS and Mac Catalyst**: `UIContextMenuInteraction` answers a held finger, and an iPad pointer's or a Mac's
   secondary click, natively. The trigger itself is the preview the system lifts, clipped to its own rounded corners;
-  the menu is made from `items` (`MenuButtonItem`s, SF Symbol icons, `title` above them). `onOpenChange`, `onOpen`,
+  the menu is made from `items` (`MenuButtonItem`s, their `icon` or `svg`, `title` above them). `onOpenChange`, `onOpen`,
   `onSelect({ id })`, `onCancel` and `onClose` report what happened, as for the drawn menu. The system opens this menu
   only for the user: `open` set to `true` shows nothing, and `open` set to `false` closes it. The items keep their
   order wherever the menu shows, as for `MenuButton` (iOS 16 and later). An item with `closeOnSelect: false` keeps the

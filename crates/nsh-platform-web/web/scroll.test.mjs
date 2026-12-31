@@ -605,6 +605,15 @@ test('fading edges follow a resize, a pull and the browser', () => {
   // Taller: the viewport and the image grow with it.
   p.op_f(['f', 0, 0, 0, 300, 400]);
   assert.match(layer.style.maskImage, /#000 1780px, rgba\(0,0,0,0\) 1800px\)$/);
+  // Wider: the image is the same, its size is not.
+  const image = layer.style.maskImage;
+  p.op_f(['f', 0, 0, 0, 600, 400]);
+  p.op_scs(['scs', 0, 600, 1000]);
+  assert.equal(layer.style.maskImage, image);
+  assert.equal(layer.style.maskSize, `2400px ${400 + 2 * 1400}px`);
+  assert.equal(layer.style.maskPosition, `-1200px -1400px`);
+  p.op_f(['f', 0, 0, 0, 300, 400]);
+  p.op_scs(['scs', 0, 300, 1000]);
   // Pulled to refresh: the layer moves down, the mask in it up.
   el._pull = 30;
   p.placeLayer(el);

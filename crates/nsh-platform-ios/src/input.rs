@@ -1553,9 +1553,10 @@ fn clipped_paste(view: &UIView, range: NSRange, text: Retained<NSString>) -> Ret
     }
 }
 
-/// What VoiceOver reads after an input's name and value: that it is invalid,
-/// its description and its hint. The value stays what the user typed, so the
-/// state is said here, in the language the app's text shows in by then.
+/// What VoiceOver reads after an input's name and value: that it is invalid
+/// or required, its description and its hint. The value stays what the user
+/// typed, so the states are said here, in the language the app's text shows
+/// in by then.
 fn hint(ivars: &InputIvars) -> Option<Retained<NSString>> {
     let help = ivars.help.borrow();
     let words = ivars
@@ -1563,7 +1564,13 @@ fn hint(ivars: &InputIvars) -> Option<Retained<NSString>> {
         .borrow()
         .load()
         .map_or(crate::state_words::DEFAULT, |target| target.state_words());
-    help.help_text(help.state.invalid.then_some(words.invalid))
+    let state = match (help.state.invalid, help.state.required) {
+        (true, true) => Some(format!("{}, {}", words.invalid, words.required)),
+        (true, false) => Some(words.invalid.to_owned()),
+        (false, true) => Some(words.required.to_owned()),
+        (false, false) => None,
+    };
+    help.help_text(state.as_deref())
         .as_deref()
         .map(NSString::from_str)
 }
@@ -1610,13 +1617,13 @@ pub(crate) fn take_asked_focus(view: &UIView) {
     ivars.focus_asked.set(false);
 }
 
-/// Takes the focus `autoFocus` asks for. UIKit answers `false` to
-/// `becomeFirstResponder` for a view that has no window yet, and that answer
-/// used to be dropped: an input mounted together with the container it arrives
-/// in (a field made with the panel it sits in) got no keyboard at all, and
-/// nothing tried again, since configuration runs once. What UIKit refuses is
-/// kept on the input and taken in `didMoveToWindow`.
-fn auto_focus_now(view: &UIView) {
+/// Takes the focus `autoFocus` asks for, once the batch that made the input
+/// is applied: UIKit scrolls to a field as it takes the focus, so it has to
+/// lie where it will stay. UIKit answers `false` to `becomeFirstResponder`
+/// for a view that has no window yet, and that answer used to be dropped (an
+/// input in a page or dialog still to be presented got no keyboard at all):
+/// what UIKit refuses is kept on the input and taken in `didMoveToWindow`.
+pub(crate) fn auto_focus_now(view: &UIView) {
     let Some(ivars) = ivars_of(view) else { return };
     if view.window().is_some() {
         ivars.focus_when_shown.set(false);
@@ -2734,12 +2741,14 @@ impl Input {
     }
 
     /// Applies a configuration; switching `multiline` swaps the editor.
+    /// Returns whether the input is new and asks for the focus (`autoFocus`),
+    /// which it takes once its batch is applied ([`auto_focus_now`]).
     pub(crate) fn configure(
         &mut self,
         config: InputConfig,
         target: &EventTarget,
         mtm: MainThreadMarker,
-    ) {
+    ) -> bool {
         let reload = self
             .config
             .as_ref()
@@ -2926,9 +2935,7 @@ impl Input {
         if reports {
             target.input_scrolled(self.editor_view());
         }
-        if first && auto_focus {
-            auto_focus_now(self.editor_view());
-        }
+        first && auto_focus
     }
 
     /// Scrolls a text area's text to `y` (`Command::ScrollTo`, a built-in
@@ -3854,6 +3861,7 @@ impl Input {
                 ..Default::default()
             };
             help.state.invalid = from.state.invalid;
+            help.state.required = from.state.required;
             ivars.help.replace(help);
         }
     }

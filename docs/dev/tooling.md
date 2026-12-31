@@ -994,10 +994,14 @@ the gesture; it lands at the scroll view's middle, and after a gesture that move
 itself, a text area, or the gesture was undone) a quarter of the way from the edge the finger moves away from, where
 it has the most room, then a quarter of the way from the other; on a page or a view with snap points that next drag
 by a finger also goes past half a page, short of which the page goes back, and a view it does not show fails the step;
-between gestures it waits only for the view to stop
-moving, `Agent::stopped`, and once it is in view for the app to settle, so a page that is never quiet, a ticking
-timer, costs one settling per step rather than one per gesture), asks the platform where it is (`Native::bounds`, where
-the view is drawn: its transforms included, a thumb centered with `translate(-50%)` pressed on its middle, as the
+so does the wheel's where a page goes back the same way, `Native::wheel_goes_back` (Windows' touchpad scrolls);
+between gestures it waits only for the view to stop moving, `Agent::stopped`, on a page or a view with snap points
+also for the wheel's scroll to come to rest, `Native::scroll_ending` (Windows, Linux and GPUI turn the page only after
+a pause), and once it is in view for the app to settle, so a page that is never quiet, a ticking
+timer, costs one settling per step rather than one per gesture; a view that rests outside a scroll view around it
+after that fails the step, as a press there would reach something else), asks the platform where it is
+(`Native::bounds`, where the view is drawn: its transforms included, a thumb centered with `translate(-50%)`
+pressed on its middle, as the
 platform's hit testing finds it; macOS maps through the views' layer transforms, which AppKit's conversions leave out; a span of a text (`Scene::span`) is pressed on its
 characters' first line, `Native::text_bounds`, the rectangles each platform highlights a selection with, and the
 platform's own hit testing gives the press to the span; a press of a view inside the one that takes it, a cell's
@@ -1121,8 +1125,8 @@ GTK field's own signals (GTK 4 takes no made-up events), dialogs' `GtkButton`s c
 offscreen (`docs/dev/linux.md`). Windows (`nsh-platform-windows`, feature `dev`): input at the input module's entry
 points as on GPUI, screenshots captured with `PrintWindow` (`docs/dev/windows.md`). iOS (`nsh-platform-ios`,
 feature `dev`; `nsh-cli/src/test_ios.rs`): the CLI installs the host in a simulator (the one `--device` names, else a
-booted one, else the newest iPhone; the Simulator app opened behind the app in use, where `nsh run`
-brings it to the front: `run::SimulatorWindow`) and launches it per `open` with `--dev-server` and a fresh `--data-dir` (the
+booted one, else the newest iPhone; the Simulator app opened behind the app in use, where `nsh run` without
+`--background` brings it to the front: `run::SimulatorWindow`) and launches it per `open` with `--dev-server` and a fresh `--data-dir` (the
 simulator shares the Mac's network and files). As `nsh run --target ios` and
 `nsh package --target ios-simulator --run` do, it passes the app the variables of its environment that the app's
 `capabilities.process.env` declares (`run::simctl_app_env`), so `process.env` reads them as on the desktops, whose
@@ -1272,7 +1276,12 @@ program that describes them, builds the hosts and runners with them, and does ev
   components or modules of the same name when an engine starts. Crates may depend on each other, or on crates not
   listed (a shared crate of components), through plain Cargo path dependencies; only listed ones export to TS.
 - A Cargo workspace in `<app>/.nsh/rust`, written on every command (files only when they change; the `cli` crate and
-  `app.json` earlier versions wrote are removed), each member depending on every listed crate:
+  `app.json` earlier versions wrote are removed), each member depending on every listed crate. For a Rust app (`"root"`),
+  the workspace of `nsh package`, `nsh build` and `nsh check` (`.nsh/rust-describe`) has only `describe` and the `rust-*`
+  members: `test`, the hosts, the `*-app` runners, `android` and `web` (`JS_MEMBERS`) link QuickJS, and a member makes
+  Cargo resolve its crates even when it is not built. For the same reason no feature a Rust app
+  turns on may name one weakly (`nsh-js?/…`): Cargo locks such a crate as if it were on, so `nsh-js` takes `websocket`
+  from `nsh-core` (`__if_websocket!`). `nsh vendor` vendors the workspace of `nsh test` too. The members:
   - `describe` (nsh-core and the app's crates, nothing else): calls each crate's entry and prints one JSON document,
     `nsh_core::element::description::Description` (format `FORMAT`, the nsh-core version that wrote it, then per crate in
     `"rust"`'s order its specifier, exports with their kinds, TypeScript declarations, re-exported runtime values and
@@ -1377,8 +1386,10 @@ program that describes them, builds the hosts and runners with them, and does ev
   with `rust_app::Restart` (the hosts it started are stopped with it), and the command starts again in the same
   process (`main.rs` `run`): the app is described again, the hosts are built again and start anew; JS and TSX edits
   stay hot. The watch loops act once the changes pause (`debounce::Changes`): 200 ms without one for TSX, assets and
-  configuration, 1 s for Rust code, whose build is slow and may restart the app, and at most ten times that when they
-  never pause. Events queued while a build blocks the loop are read together, so they make one more build. A TSX
+  configuration, 500 ms for Rust code, whose build is slow and may restart the app, and at most 2 s when they
+  never pause. Events queued while a build blocks the loop are read together, so they make one more build. A
+  session that restarts the app does not watch while it builds: it compares the crates' contents from before the build
+  (`RustApp::before_build`) with those once it watches again, and builds once more when they were edited. A TSX
   change that waits together with a Rust one is not built first: the session that starts with the new Rust code builds it
   against the sets described anew, or the running one does when that Rust code fails to build. After a restart a failing build reports the error and waits for the next change
   (`RustApp::wait_after`).
@@ -1719,10 +1730,10 @@ How users get it (`website/docs/installation.md`):
   user's `PATH`. The CLI resolves its own symlink (`runtime::cli_exe`) to find `bin/../runtime`: macOS reports
   `current_exe` as it was run.
 - `install.sh --nightly` installs the `nightly` release the same way (`NSH_VERSION=nightly` does too).
-- `nsh upgrade [stable|nightly]` (`crates/nsh-cli/src/self_update.rs`) replaces the installed
+- `nsh upgrade [--stable|--nightly]` (`crates/nsh-cli/src/self_update.rs`) replaces the installed
   distribution in place: the directory holding `bin/nsh` with a `runtime/` beside it, never a checkout's build or
   what Homebrew, Scoop or mise installed (it names their command). It stays on the channel stamped at build time
-  unless one is named (as `rustup update nightly`); the stable channel reads the latest tag from the redirect of `releases/latest`, the
+  unless one is named (`nsh upgrade nightly` is the same as `--nightly`); the stable channel reads the latest tag from the redirect of `releases/latest`, the
   nightly one compares `nsh-release.json`'s commit with its own (neither is an API call, so no rate limit). The
   archive is checked against its `.sha256` and swapped by `nsh_updater::install::Installation::directory`, the
   machinery packaged apps update with (on Windows, entry by entry, descending into `bin` past the running exe).
@@ -1730,6 +1741,11 @@ How users get it (`website/docs/installation.md`):
   (`self_update::download_config`). DNS and connection setup each have 30 s. Response headers
   and individual reads each have 60 s. The total limit is 30 minutes per GET, with a separate
   budget for each manual redirect in the release client.
+  The channel not in use waits whole, components included, in `channels/<channel>` of the distribution's directory.
+  A switch installs into that directory only when its build is older than the channel's, then exchanges the two by
+  renames (`self_update::exchange`), entry by entry with `bin` last, undone if one fails. The first installation of a
+  channel gets the components in use; after that each channel keeps its own. Upgrades and the install scripts keep `channels`; an nsh
+  from before it (0.12.0 and earlier) removes it when it upgrades itself.
 - `install.sh --source` clones the latest `main` into `~/.nsh/source`, builds the release CLI with
   Cargo's existing configuration and links to that executable. Re-running fetches `main`; dirty checkouts
   are preserved and rejected. The checkout stays available for on-demand native runtime builds.

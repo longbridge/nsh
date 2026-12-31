@@ -185,6 +185,15 @@ pub(crate) struct Applied {
     accessible: Option<bool>,
 }
 
+const FLAG_DISABLED: u8 = 1 << 0;
+const FLAG_SELECTED: u8 = 1 << 1;
+const FLAG_BUSY: u8 = 1 << 2;
+const FLAG_INVALID: u8 = 1 << 3;
+const FLAG_HIDDEN: u8 = 1 << 4;
+const FLAG_HAS_POPUP: u8 = 1 << 5;
+const FLAG_REQUIRED: u8 = 1 << 6;
+const STATE_FLAGS: u8 = FLAG_DISABLED | FLAG_SELECTED | FLAG_BUSY | FLAG_INVALID | FLAG_HIDDEN;
+
 /// Everything set on a view's `GtkAccessible`.
 #[derive(Debug, Clone, PartialEq)]
 struct Spec {
@@ -193,8 +202,6 @@ struct Spec {
     description: Option<String>,
     /// Min, max, now and text of a range.
     range: Option<Range>,
-    disabled: bool,
-    selected: bool,
     /// `Pressed` for buttons (toggle buttons, as ARIA's `aria-pressed`:
     /// `accessibilityState.pressed`, else `checked`; GTK's `ToggleButton`
     /// role would lose the name computed from the content), `Checked` for
@@ -202,11 +209,17 @@ struct Spec {
     checked: Option<Checked>,
     /// A heading's level, a tree item's depth (`accessibilityLevel`).
     level: Option<u32>,
+    /// Orientation of a tab list, toolbar, slider or splitter (`aria-orientation`).
+    orientation: Option<nsh_core::geometry::Axis>,
     expanded: Option<bool>,
-    busy: bool,
-    /// The content does not pass the app's checks (AT-SPI's invalid entry).
-    invalid: bool,
-    hidden: bool,
+    /// Packed boolean accessibility flags (`FLAG_*`).
+    flags: u8,
+}
+
+impl Spec {
+    fn flag(&self, bit: u8) -> bool {
+        self.flags & bit != 0
+    }
 }
 
 /// The value of a range role.
@@ -366,6 +379,9 @@ pub(crate) fn created(surface: &Surface, view: &NshView) {
     if let Some(role) = PENDING.with_borrow_mut(|p| p.remove(&id)) {
         view.set_accessible_role(role);
     }
+    if view.kind() == ViewKind::Modal {
+        view.update_property(&[accessible::Property::Modal(true)]);
+    }
     let mut rel = surface.relations.borrow_mut();
     if !rel.controllers.is_empty() {
         rel.rebound.insert(id);
@@ -390,7 +406,11 @@ pub(crate) fn props_changed(surface: &Rc<Surface>, view: &NshView) {
                 rel.changed.insert(id);
             }
         }
-        let was_hidden = s.access.spec.as_deref().is_some_and(|spec| spec.hidden);
+        let was_hidden = s
+            .access
+            .spec
+            .as_deref()
+            .is_some_and(|spec| spec.flag(FLAG_HIDDEN));
         let is_hidden = s.props.accessibility.hidden || s.style.hidden;
         if (was_hidden != is_hidden || s.access.accessible != s.props.accessibility.accessible)
             && !rel.controllers.is_empty()
@@ -633,7 +653,7 @@ fn platform_state_changed() -> Option<fn(&NshView, gtk::AccessiblePlatformState)
 /// the labels of the views inside it, in order.
 pub(crate) fn reading(view: &NshView) -> String {
     let label = match view.state().access.spec.as_deref() {
-        Some(spec) if spec.hidden => return String::new(),
+        Some(spec) if spec.flag(FLAG_HIDDEN) => return String::new(),
         Some(spec) => spec.label.clone(),
         None => None,
     };
@@ -718,14 +738,11 @@ fn host_spec(spec: &Spec) -> Spec {
         label: None,
         description: None,
         range: None,
-        disabled: false,
-        selected: false,
         checked: None,
         level: None,
+        orientation: None,
         expanded: None,
-        busy: false,
-        invalid: false,
-        hidden: spec.hidden,
+        flags: spec.flags & FLAG_HIDDEN,
     }
 }
 
@@ -839,6 +856,30 @@ fn apply(view: &gtk::Accessible, old: Option<&Spec>, new: &Spec) {
             None => {}
         }
     }
+    let changed_flags = old.map_or(0, |o| o.flags) ^ new.flags;
+    if changed_flags & FLAG_HAS_POPUP != 0 {
+        if new.flag(FLAG_HAS_POPUP) {
+            props.push(accessible::Property::HasPopup(true));
+        } else {
+            reset.push(gtk::AccessibleProperty::HasPopup);
+        }
+    }
+    if changed_flags & FLAG_REQUIRED != 0 {
+        if new.flag(FLAG_REQUIRED) {
+            props.push(accessible::Property::Required(true));
+        } else {
+            reset.push(gtk::AccessibleProperty::Required);
+        }
+    }
+    if old.and_then(|o| o.orientation) != new.orientation {
+        match new.orientation {
+            Some(axis) => props.push(accessible::Property::Orientation(match axis {
+                nsh_core::geometry::Axis::Horizontal => gtk::Orientation::Horizontal,
+                nsh_core::geometry::Axis::Vertical => gtk::Orientation::Vertical,
+            })),
+            None => reset.push(gtk::AccessibleProperty::Orientation),
+        }
+    }
     if !props.is_empty() {
         view.update_property(&props);
     }
@@ -848,45 +889,42 @@ fn apply(view: &gtk::Accessible, old: Option<&Spec>, new: &Spec) {
 
     let mut states: Vec<accessible::State> = Vec::new();
     let mut reset: Vec<gtk::AccessibleState> = Vec::new();
-    for (on, was, state, key) in [
-        (
-            new.disabled,
-            old.map(|o| o.disabled),
-            accessible::State::Disabled(true),
-            gtk::AccessibleState::Disabled,
-        ),
-        (
-            new.selected,
-            old.map(|o| o.selected),
-            accessible::State::Selected(Some(true)),
-            gtk::AccessibleState::Selected,
-        ),
-        (
-            new.busy,
-            old.map(|o| o.busy),
-            accessible::State::Busy(true),
-            gtk::AccessibleState::Busy,
-        ),
-        (
-            new.invalid,
-            old.map(|o| o.invalid),
-            accessible::State::Invalid(gtk::AccessibleInvalidState::True),
-            gtk::AccessibleState::Invalid,
-        ),
-        (
-            new.hidden,
-            old.map(|o| o.hidden),
-            accessible::State::Hidden(true),
-            gtk::AccessibleState::Hidden,
-        ),
-    ] {
-        if was == Some(on) {
-            continue;
-        }
-        if on {
-            states.push(state);
-        } else if was.is_some() {
-            reset.push(key);
+    if changed_flags & STATE_FLAGS != 0 {
+        for (bit, state, key) in [
+            (
+                FLAG_DISABLED,
+                accessible::State::Disabled(true),
+                gtk::AccessibleState::Disabled,
+            ),
+            (
+                FLAG_SELECTED,
+                accessible::State::Selected(Some(true)),
+                gtk::AccessibleState::Selected,
+            ),
+            (
+                FLAG_BUSY,
+                accessible::State::Busy(true),
+                gtk::AccessibleState::Busy,
+            ),
+            (
+                FLAG_INVALID,
+                accessible::State::Invalid(gtk::AccessibleInvalidState::True),
+                gtk::AccessibleState::Invalid,
+            ),
+            (
+                FLAG_HIDDEN,
+                accessible::State::Hidden(true),
+                gtk::AccessibleState::Hidden,
+            ),
+        ] {
+            if changed_flags & bit == 0 {
+                continue;
+            }
+            if new.flag(bit) {
+                states.push(state);
+            } else {
+                reset.push(key);
+            }
         }
     }
     if old.is_none_or(|o| o.expanded != new.expanded) {
@@ -969,8 +1007,12 @@ fn spec_for(
     let ranged = is_range(role);
     let value = a.value.as_ref();
     // Outside range roles, a value is only read as part of the
-    // description.
-    let value_text = value.and_then(|v| v.text.as_deref()).filter(|_| !ranged);
+    // description; an editor's document value (`text_selection.is_some()`)
+    // is excluded so the full document is not dumped into GTK's description.
+    let value_text = value
+        .filter(|v| v.text_selection.is_none())
+        .and_then(|v| v.text.as_deref())
+        .filter(|_| !ranged);
     let description = a
         .help_text(value_text)
         .map(|s| match crate::text::sanitize_nul(&s) {
@@ -990,17 +1032,20 @@ fn spec_for(
                 std::borrow::Cow::Owned(clean) => clean.into(),
             }),
         }),
-        disabled: a.state.disabled,
-        selected: a.state.selected,
         checked: match role {
             Gtk::Button => a.state.pressed.or(a.state.checked),
             _ => a.state.checked,
         },
         level: a.level,
+        orientation: a.orientation,
         expanded: a.state.expanded,
-        busy: a.state.busy,
-        invalid: a.state.invalid,
-        hidden: a.hidden || invisible,
+        flags: (u8::from(a.state.disabled) * FLAG_DISABLED)
+            | (u8::from(a.state.selected) * FLAG_SELECTED)
+            | (u8::from(a.state.busy) * FLAG_BUSY)
+            | (u8::from(a.state.invalid) * FLAG_INVALID)
+            | (u8::from(a.hidden || invisible) * FLAG_HIDDEN)
+            | (u8::from(a.state.has_popup) * FLAG_HAS_POPUP)
+            | (u8::from(a.state.required) * FLAG_REQUIRED),
     }
 }
 
@@ -1432,7 +1477,7 @@ mod tests {
             assert_eq!(editor.accessible_role(), Gtk::TextBox);
             let spec = input.state().access.spec.clone().unwrap();
             assert_eq!(spec.label.as_deref(), Some("Email"));
-            assert!(spec.invalid);
+            assert!(spec.flag(FLAG_INVALID));
         });
         assert!(ran.is_some(), "the test requires a GTK display");
     }
@@ -3045,8 +3090,29 @@ mod tests {
             },
             ..Default::default()
         };
-        assert!(spec_for(&field, ViewKind::Input, false, None, false).invalid);
-        assert!(!spec_for(&with_role(Role::Button), ViewKind::View, true, None, false).invalid);
+        assert!(spec_for(&field, ViewKind::Input, false, None, false).flag(FLAG_INVALID));
+        assert!(
+            !spec_for(&with_role(Role::Button), ViewKind::View, true, None, false)
+                .flag(FLAG_INVALID)
+        );
+    }
+
+    /// A required field maps to GTK's `Required` accessible property.
+    #[test]
+    fn required() {
+        let field = Accessibility {
+            label: Some("Email".into()),
+            state: AccessibilityState {
+                required: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(spec_for(&field, ViewKind::Input, false, None, false).flag(FLAG_REQUIRED));
+        assert!(
+            !spec_for(&with_role(Role::Button), ViewKind::View, true, None, false)
+                .flag(FLAG_REQUIRED)
+        );
     }
 
     #[test]
@@ -3129,9 +3195,9 @@ mod tests {
             (&none, ViewKind::View, false, None),
         ] {
             let shown = spec_for(a, kind, pressable, text, false);
-            assert!(!shown.hidden, "{kind:?}");
+            assert!(!shown.flag(FLAG_HIDDEN), "{kind:?}");
             let hidden = spec_for(a, kind, pressable, text, true);
-            assert!(hidden.hidden, "{kind:?}");
+            assert!(hidden.flag(FLAG_HIDDEN), "{kind:?}");
             assert_eq!(hidden.role, shown.role, "only hidden changes");
         }
     }
@@ -3174,6 +3240,191 @@ mod tests {
             let v = view(&s, 2);
             announce(v.upcast_ref::<gtk::Accessible>(), "hello\0world");
             assert_eq!(reading(&v), "vol\u{fffd}ume");
+        });
+    }
+
+    #[test]
+    fn editor_document_value_is_excluded_from_description() {
+        let mut editor = Accessibility {
+            role: Role::Textbox,
+            description: Some("Source code".into()),
+            value: Some(AccessibilityValue {
+                text: Some("fn main() {}".into()),
+                text_selection: Some((0, 0)),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let spec = spec_for(&editor, ViewKind::View, false, None, false);
+        assert_eq!(spec.description.as_deref(), Some("Source code"));
+
+        // Non-editor non-range values still contribute to the description.
+        editor.value.as_mut().unwrap().text_selection = None;
+        let spec = spec_for(&editor, ViewKind::View, false, None, false);
+        assert_eq!(
+            spec.description.as_deref(),
+            Some("fn main() {}. Source code")
+        );
+    }
+
+    #[test]
+    fn gtk_maps_has_popup_orientation_and_modal_properties() {
+        use gtk::glib::translate::{IntoGlib, from_glib_full};
+
+        use crate::gtk_test::{apply, run, surface, view};
+        run(|| {
+            let s = surface();
+            let mut props = nsh_core::ViewProps::default();
+            props.accessibility.role = Role::Dialog;
+            props.accessibility.state.has_popup = true;
+            props.accessibility.orientation = Some(nsh_core::geometry::Axis::Vertical);
+            apply(
+                &s,
+                &[
+                    MountItem::Create {
+                        id: 2,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Insert {
+                        parent: nsh_core::ROOT_ID,
+                        child: 2,
+                        before: None,
+                    },
+                    MountItem::ViewProps {
+                        id: 2,
+                        props: Box::new(props),
+                    },
+                ],
+            );
+            let v = view(&s, 2);
+            let ptr = v.upcast_ref::<gtk::Accessible>().as_ptr();
+            // SAFETY: GTK checks the accessible property against a matching value type.
+            unsafe {
+                let check_prop = |prop: gtk::ffi::GtkAccessibleProperty, val: i32| {
+                    from_glib_full::<_, Option<gtk::glib::GString>>(
+                        gtk::ffi::gtk_test_accessible_check_property(ptr, prop, val),
+                    )
+                };
+                assert_eq!(
+                    check_prop(gtk::ffi::GTK_ACCESSIBLE_PROPERTY_HAS_POPUP, 1),
+                    None
+                );
+                // A plain view with role="dialog" is not modal.
+                assert_eq!(
+                    gtk::ffi::gtk_test_accessible_has_property(
+                        ptr,
+                        gtk::ffi::GTK_ACCESSIBLE_PROPERTY_MODAL,
+                    ),
+                    0
+                );
+                assert_eq!(
+                    check_prop(
+                        gtk::ffi::GTK_ACCESSIBLE_PROPERTY_ORIENTATION,
+                        gtk::Orientation::Vertical.into_glib(),
+                    ),
+                    None
+                );
+            }
+
+            // Clearing has_popup and switching/clearing orientation updates and resets GTK properties.
+            let mut next = nsh_core::ViewProps::default();
+            next.accessibility.role = Role::Dialog;
+            next.accessibility.orientation = Some(nsh_core::geometry::Axis::Horizontal);
+            apply(
+                &s,
+                &[MountItem::ViewProps {
+                    id: 2,
+                    props: Box::new(next),
+                }],
+            );
+            // SAFETY: GTK checks the updated accessible properties on the live view.
+            unsafe {
+                let check_prop = |prop: gtk::ffi::GtkAccessibleProperty, val: i32| {
+                    from_glib_full::<_, Option<gtk::glib::GString>>(
+                        gtk::ffi::gtk_test_accessible_check_property(ptr, prop, val),
+                    )
+                };
+                assert_eq!(
+                    check_prop(
+                        gtk::ffi::GTK_ACCESSIBLE_PROPERTY_ORIENTATION,
+                        gtk::Orientation::Horizontal.into_glib(),
+                    ),
+                    None
+                );
+                assert_eq!(
+                    gtk::ffi::gtk_test_accessible_has_property(
+                        ptr,
+                        gtk::ffi::GTK_ACCESSIBLE_PROPERTY_HAS_POPUP,
+                    ),
+                    0
+                );
+            }
+
+            let mut cleared = nsh_core::ViewProps::default();
+            cleared.accessibility.role = Role::Dialog;
+            apply(
+                &s,
+                &[MountItem::ViewProps {
+                    id: 2,
+                    props: Box::new(cleared),
+                }],
+            );
+            // SAFETY: GTK checks that orientation was reset on the live view.
+            unsafe {
+                assert_eq!(
+                    gtk::ffi::gtk_test_accessible_has_property(
+                        ptr,
+                        gtk::ffi::GTK_ACCESSIBLE_PROPERTY_ORIENTATION,
+                    ),
+                    0
+                );
+            }
+
+            // A ViewKind::Modal is marked modal regardless of its role, even before ViewProps.
+            apply(
+                &s,
+                &[MountItem::Create {
+                    id: 3,
+                    kind: ViewKind::Modal,
+                }],
+            );
+            let modal = view(&s, 3);
+            let modal_ptr = modal.upcast_ref::<gtk::Accessible>().as_ptr();
+            // SAFETY: GTK checks the accessible property against a matching value type.
+            unsafe {
+                assert_eq!(
+                    from_glib_full::<_, Option<gtk::glib::GString>>(
+                        gtk::ffi::gtk_test_accessible_check_property(
+                            modal_ptr,
+                            gtk::ffi::GTK_ACCESSIBLE_PROPERTY_MODAL,
+                            1,
+                        ),
+                    ),
+                    None
+                );
+            }
+            let mut modal_props = nsh_core::ViewProps::default();
+            modal_props.accessibility.role = Role::Group;
+            apply(
+                &s,
+                &[MountItem::ViewProps {
+                    id: 3,
+                    props: Box::new(modal_props),
+                }],
+            );
+            // SAFETY: GTK checks that MODAL stays set after a role/props update.
+            unsafe {
+                assert_eq!(
+                    from_glib_full::<_, Option<gtk::glib::GString>>(
+                        gtk::ffi::gtk_test_accessible_check_property(
+                            modal_ptr,
+                            gtk::ffi::GTK_ACCESSIBLE_PROPERTY_MODAL,
+                            1,
+                        ),
+                    ),
+                    None
+                );
+            }
         });
     }
 }
