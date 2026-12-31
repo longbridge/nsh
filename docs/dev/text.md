@@ -212,8 +212,9 @@
   `SelectionColors.handle`): `selectionColor` made opaque, a transparent one kept (it hides the selection: OTP and time
   fields). UIKit draws an input's or a single text's handles, caret and highlight in one tint, so that tint is the
   opaque color and the highlight there is UIKit's own of it; a selectable view's handles, drawn by the area, take the
-  start text's color, as Android's. A touch elsewhere in the surface (`Mounter.touchDown`), new text or
-  detaching ends it; one selection at a time per surface. Copy gives attachments as their copy texts and leaves the
+  start text's color, as Android's. A tap elsewhere in the surface ends it (`Mounter.touchDown`), unless it is on a link
+  or a control outside the selection (`Mounter.keepsSelection`); so do new text, detaching, and a field or an `Editor` taking the
+  focus; one selection at a time per surface. Copy gives attachments as their copy texts and leaves the
   others' placeholders out on both. Text that is
   not selectable has no interaction, listener or extra drawing. `selectable` is `Option<bool>` (unset, or `false` from
   `userSelect: "none"` / `select-none`; a view's `userSelect` reaches the texts in it that set none) because the
