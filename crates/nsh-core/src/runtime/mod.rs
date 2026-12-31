@@ -2,7 +2,7 @@
 //! `nsh/mobile`'s `AppSettings`,
 //! `nsh/accessibility`'s commands, `nsh/device`'s `openUrl`, `nsh`'s
 //! `Image` and `WebView` functions, all of `nsh/clipboard`, `nsh/picker`, `nsh`'s `Share`,
-//! `UrlScheme`, `setFpsEnabled` and `nsh/storage`,
+//! `UrlScheme`, `setFpsEnabled`, `runtimeInfo` and `nsh/storage`,
 //! `nsh/desktop`'s `Application`, the surface-independent `os` metadata,
 //! `net`'s sockets, `websocket`'s connections, `fs/promises`' files and
 //! `nsh/host`'s calls. Their JS face is made
@@ -35,14 +35,18 @@ mod notifications;
 mod os;
 mod picker;
 mod process;
+mod runtime_info;
 mod storage;
 mod updater;
 mod url_scheme;
 mod websocket;
 mod webview;
 
+#[doc(hidden)]
+pub use extensions::requests as extension_requests;
 pub use extensions::{ExtensionInfo, ExtensionState};
 pub use fs::grant_user_files;
+pub use runtime_info::{JsEngine, RuntimeInfo, runtime_info};
 #[cfg(all(
     not(target_arch = "wasm32"),
     feature = "updater",
@@ -113,6 +117,7 @@ pub fn registries() -> &'static [Registry] {
             .module::<storage::Storage>()
             .module::<host::Host>()
             .module::<fps::Fps>()
+            .module::<runtime_info::Runtime>()
             // The environment's accessors and hooks, made by `nsh-js`.
             .reexport(&["safeArea", "safeAreaInsets", "keyboardFrame"], &[]);
         #[cfg(not(feature = "audio-gate"))]

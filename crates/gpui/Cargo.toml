@@ -100,6 +100,38 @@ codegen-units = 1
 # Keep the interpreter and layout fast even in debug builds; they dominate runtime cost.
 [profile.dev.package.quickjs-jit-sys]
 opt-level = 3
+# nshs compiles an app when it starts (`nsh-nshs`): unoptimized, the compiler
+# takes minutes for a large app. As QuickJS above.
+[profile.dev.package.nshs]
+opt-level = 3
+# Its native code generator (functions are compiled as they are first run) and
+# parser.
+[profile.dev.package.cranelift-codegen]
+opt-level = 3
+[profile.dev.package.cranelift-frontend]
+opt-level = 3
+[profile.dev.package.cranelift-entity]
+opt-level = 3
+[profile.dev.package.cranelift-bforest]
+opt-level = 3
+[profile.dev.package.cranelift-bitset]
+opt-level = 3
+[profile.dev.package.cranelift-control]
+opt-level = 3
+[profile.dev.package.cranelift-module]
+opt-level = 3
+[profile.dev.package.cranelift-jit]
+opt-level = 3
+[profile.dev.package.regalloc2]
+opt-level = 3
+[profile.dev.package.oxc_parser]
+opt-level = 3
+[profile.dev.package.oxc_ast]
+opt-level = 3
+[profile.dev.package.oxc_allocator]
+opt-level = 3
+[profile.dev.package.oxc_syntax]
+opt-level = 3
 [profile.dev.package.taffy]
 opt-level = 3
 # Text shaping: an Input reshapes its whole line after each edit, and

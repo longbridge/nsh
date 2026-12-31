@@ -31,6 +31,8 @@ cargo test -p nsh-platform-macos --features dev   # includes AppKit tests that n
 cargo test -p nsh-platform-macos --test accessibility
 cargo build -p nsh-macos-host                     # ./target/debug/nsh-macos-host
 cargo test -p nsh-platform-macos --test native -- --ignored # desktop session required
+# A tap on a web button when an input method answers mouseUp first:
+NSH_WEB_MOUSE_ORDER_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored
 # A hosted native component keeps its size when glass activates Auto Layout:
 NSH_NATIVE_LAYOUT_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored
 # Host bounds scaling, composed with NSH scroll zoom:
@@ -200,6 +202,15 @@ row containing column headers, and each column and cell links to its column head
 
 ## Architecture
 
+On WebKit builds before [325795@main](https://commits.webkit.org/325795@main), an input method can
+answer `mouseUp` before `mouseDown` during a trackpad tap. The page then misses the click. While
+`NshWKWebView` handles a mouse event, `native/web_mouse.rs` forwards the input context’s asynchronous
+answers to WebKit in event order per view. A drag joins them only while an earlier event waits for its
+answer, and moves without a button never do, so neither costs more once the press is answered. Keyboard
+input keeps the original context. Leaving a window
+flushes outstanding events. A move within the same window keeps them pending so the input method can
+still consume them. Closing the view or losing the web process discards them.
+
 Web view downloads (`native.rs`) are opt-in through `onDownload`. Response policy uses WebKit's MIME support
 flag when it does not select a download, preserving the default cancellation of unshowable types. A response
 converted into a download suppresses only its own `WebKitErrorDomain` 102 navigation failure. Downloads are
@@ -285,7 +296,9 @@ before each redirect and cancels one the grant does not allow, reporting it to t
   subview, below its fill layer and effects; see "Not implemented, or different".
 - **Why not `drawRect:`**: `drawRect:` views are redrawn by AppKit's display pass whenever a scroll moves their
   container; plain content layers are not, and are drawn again only when their content or size changes. A canvas
-  that paints often draws asynchronously (`canvas.rs` `Cadence`), one with a long static part keeps it as a
+  that paints often draws asynchronously (`canvas.rs` `Cadence`), the first of the process once a hidden layer drawn
+  on another thread has made Core Animation set up its Metal renderer (`canvas/warm.rs`: that takes the main thread
+  10 ms or more otherwise), one with a long static part keeps it as a
   `CGLayer`. Shorter drawings with a small source-over animated suffix can instead keep that suffix in a small
   sibling content layer (`canvas.rs` `layer_split`, `NshView::update_canvas_overlay`). Animated values redraw only
   that surface; a new drawing redraws both. The geometry scan includes every suffix paint, including constant
@@ -320,9 +333,10 @@ before each redirect and cancels one the grant does not allow, reporting it to t
   layer moves, so shadows and inset shadows avoid masks where their background allows.
 - **Out-of-sight content is not drawn** (`Mounter::draw_when_shown`): text and canvases whose content changes (a
   canvas's animated values on every frame while they run) are drawn only if some of the view can be seen, else when it
-  shows (after scrolls, batches, a resize of the root, even one whose layout changes nothing, and the frames in which a
-  view moved, was hidden or shown, or a scroll offset changed: `sight.rs`; a view out of the tree waits until it is
-  inserted and shows). Seen is `NshView::shown`'s walk up the
+  shows (after scrolls, a resize of the root, even one whose layout changes nothing, and the batches and frames in which a
+  view with such content in it moved, was hidden, shown or clipped no longer, or a scroll offset changed: `sight.rs`; a
+  view out of the tree waits until it is inserted and shows). A batch counts as moving something unless each of its items
+  is known to tell (`mount::item_tells_sight`): leave a new item out of that list unless it does. Seen is `NshView::shown`'s walk up the
   tree (`sight.rs`; a pass over many views shares what it found of their ancestors), not AppKit's `visibleRect`: only ancestors that clip their children (`overflow:
   hidden`, scroll views, stacks, images, inputs) and the root cut a view off, and what overflows any other ancestor
   shows, as in CSS (a label centered on a zero-width anchor: cut at every ancestor, as `visibleRect` cuts, its text was
@@ -346,7 +360,9 @@ before each redirect and cancels one the grant does not allow, reporting it to t
   WebKit's rubber band adds up the same deltas, which `scrollingDeltaY` and the public
   `kCGScrollWheelEventPointDeltaAxis1` carry). A move back towards the content takes the stretch back one to one, and
   fingers that touch stretched content go on from where it shows (`unstretched`). A view that does not bounce stays at
-  the edge, whatever the fingers travel past it, so a move back scrolls it at once. A view that pulls to refresh is less
+  the edge, whatever the fingers travel past it, so a move back scrolls it at once. A zoomable view whose content fits
+  across does not stretch that way (`bounces_along`), as `.automatic` elasticity has it: fingers that scroll down also
+  drift across a little, which swayed the content and, past its edge at the lift, kept it from gliding on down. A view that pulls to refresh is less
   stiff past its top short of its threshold, as AppKit's refresh controller: the fingers' moves divided by
   `0.1 + 0.9 p^4` of the share `p` of the threshold shown, which takes 5.6 times the threshold to reach it
   (`stretch_for`).
@@ -379,6 +395,8 @@ before each redirect and cancels one the grant does not allow, reporting it to t
   springs back from where it shows at the fingers' speed as they lift (`GestureSpeed`: none after a stop; at rest it
   falls as `e^(-t / 80 ms)`), with `onScrollEnd` at the end; moving back in fast enough that a glide from there would
   take it past the edge, it glides in instead, as AppKit's glide calculator takes it on from past an edge (`let_go`).
+  The spring starts at 20 points per ms at most (`BOUNCE_SPEED_MAX`), as the calculator's does (tabulated on macOS 27),
+  so content never goes more than 182.5 points past an edge it runs into, however hard the flick.
   A glide that runs into an edge of a view that bounces leaves it at its speed there and springs back, as the
   calculator does (tabulated: from the edge, at the curve's speed there), and `onMomentumEnd` and `onScrollEnd` come
   when the content is back. Measured against `NSScrollView` with a trackpad on a 120 Hz display, run into the top at
@@ -615,6 +633,10 @@ spell checking and autocorrection are off.
 Inputs draw their text, the text being edited and their placeholders in the inherited `fontSmoothing`, as `Text`
 does: under `antialiased`, without the font smoothing AppKit's text drawing otherwise applies. A masked input's dots
 keep AppKit's smoothing while it is edited: AppKit edits it with a secure field editor of its own.
+
+A single-line password shown as plain text uses the shared field editor. While it edits that password,
+automatic spelling correction, smart quotes, smart dashes and text replacement are off. The next ordinary
+field gets the editor's previous settings back, even if that field has `autoCorrect` off.
 
 The shared single-line field editor starts left-aligned text at the idle cell's origin. On focus,
 `text_input.rs` restores its clip origin after applying a pending selection, preserving a visible caret.
@@ -1028,7 +1050,8 @@ thread and only affects the standalone runner; an embedded host retains its own
 application lifecycle. `WindowRef::close()` (TS `WindowRef.close()`) remains a window-close
 request; an Exit or restart uses `quit_app()` from the host, or the app's
 `quit()` (TS: `Application.quit()`), which takes the same path. `restart()` (TS: `Application.restart()`) takes it
-too (`app.rs` `restart_app`) and marks the run; once `app.run()` returns, `run_app` calls
+too (`app.rs` `restart_app`). If a system quit is pending, both run cleanup and approve termination
+without relaunching into logout. Otherwise restart marks the run; once `app.run()` returns, `run_app` calls
 `nsh_core::restart::spawn_after_exit`, whose shell waits for the process to exit and for Launch Services to drop it
 (an instance started before that gets a second Dock icon) before `open -n` starts the bundle again (the executable
 itself outside a bundle). A development host (feature `dev`) only quits: `nsh run` ends with

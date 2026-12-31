@@ -42,6 +42,10 @@ pub enum ClientEvent {
         /// The build it was sent first: the latest bundle (`None`: none
         /// yet, or the latest build failed).
         build: Option<u64>,
+        /// The formats of the compiled apps it runs, one per JS engine it
+        /// has, each beginning with the engine's name and version. Empty: a
+        /// host that runs JS source only (the web host).
+        compiled_versions: Vec<String>,
     },
     /// A host cannot run the app: the latest bundle imports UI sets it
     /// does not serve (it was built for another app). It gets no bundle
@@ -573,6 +577,12 @@ impl DevServer {
         Ok(())
     }
 
+    /// Has the next [`DevServer::publish_hot`] compile its build even when its
+    /// source is the last one's.
+    pub fn forget_compiled(&self) {
+        *self.compiled.lock().expect("compiled lock") = None;
+    }
+
     /// Numbers a build and publishes it: its hot update first, to the hosts
     /// running the build before it, then its bundle, whose bytecode
     /// `bytecode` makes from its source. Past an error of `bytecode` only the
@@ -1060,6 +1070,7 @@ async fn serve_client(mut socket: WebSocket, shared: Arc<Shared>) -> Result<(), 
     let ClientMessage::Hello {
         protocol,
         bytecode_version,
+        compiled_versions,
         device,
         platform,
         ui_sets,
@@ -1076,7 +1087,9 @@ async fn serve_client(mut socket: WebSocket, shared: Arc<Shared>) -> Result<(), 
             format!("{device}: protocol {protocol}, server speaks {PROTOCOL_VERSION}").into(),
         );
     }
-    let format = if bytecode_version == shared.bytecode_version {
+    let format = if bytecode_version == shared.bytecode_version
+        || compiled_versions.contains(&shared.bytecode_version)
+    {
         BundleFormat::Bytecode
     } else if bytecode_version.is_empty() {
         BundleFormat::Source
@@ -1110,6 +1123,11 @@ async fn serve_client(mut socket: WebSocket, shared: Arc<Shared>) -> Result<(), 
         refused: None,
         prompts: reload_prompt && !test && !auto_reload,
     };
+    // Hosts from before `compiled_versions` say the one they have.
+    let mut engines = compiled_versions;
+    if engines.is_empty() && !bytecode_version.is_empty() {
+        engines.push(bytecode_version);
+    }
 
     // Subscribe before reading the latest state so no event is missed.
     let mut events = shared.events.subscribe();
@@ -1131,6 +1149,7 @@ async fn serve_client(mut socket: WebSocket, shared: Arc<Shared>) -> Result<(), 
         &device,
         host.platform,
         build,
+        engines,
         takes_steps.then(|| step_tx.clone()),
         host.prompts,
     );
@@ -1346,6 +1365,7 @@ impl<'a> Connection<'a> {
         device: &'a str,
         platform: Option<HostPlatform>,
         build: Option<u64>,
+        compiled_versions: Vec<String>,
         steps: Option<tokio::sync::mpsc::UnboundedSender<ServerMessage>>,
         prompts: bool,
     ) -> Self {
@@ -1367,6 +1387,7 @@ impl<'a> Connection<'a> {
         (shared.on_event)(ClientEvent::Connected {
             device: device.to_owned(),
             build,
+            compiled_versions,
         });
         Connection {
             shared,
