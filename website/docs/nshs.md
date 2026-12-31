@@ -19,6 +19,15 @@ You can try it too. Your components, signals and styles stay the same, and nothi
 nsh run --nshs
 ```
 
+The command says which engine is on when it starts, and again when the app connects:
+
+```text
+→ nshs mode (experimental): the app runs on nshs, not QuickJS
+• macOS connected, build 1, nshs 0.0.1
+```
+
+In the app, [`runtimeInfo()`](../modules/nsh.md#runtimeinfo) from `nsh` reports the same: its `engine` is `"nshs"` or `"quickjs"`.
+
 Hot reload works as it does on QuickJS. To go back to QuickJS, run the command without the flag.
 
 ## Commands

@@ -2523,15 +2523,34 @@ fn runs_from_updates(config: &mut EngineConfig) -> Option<updates::Running> {
 /// The context for Rust code, with the app's native directories resolved
 /// before the first synchronous module call or component runs.
 fn app_context(config: &EngineConfig) -> EngineContext {
+    let context = config.context.clone().with(runtime_info(&config.app));
     #[cfg(not(target_arch = "wasm32"))]
-    {
+    let context = {
         let mut dirs = nsh_core::element::AppDirs::default();
         dirs.data_dir = data_dir(config);
         dirs.cache_dir = app_cache_dir(config);
-        config.context.clone().with(dirs)
+        context.with(dirs)
+    };
+    context
+}
+
+/// What `runtimeInfo()` reports to `app`: the VM [`Script::start`] picks for
+/// it.
+fn runtime_info(app: &App) -> nsh_core::runtime::RuntimeInfo {
+    #[allow(unused_imports, reason = "a build may have no JS engine")]
+    use nsh_core::runtime::{JsEngine, RuntimeInfo};
+    match app {
+        #[cfg(all(feature = "nshs", not(target_arch = "wasm32")))]
+        App::Js(bundle) if bundle.is_nshs() => {
+            RuntimeInfo::js(JsEngine::Nshs, Some(nsh_nshs::NSHS_VERSION.to_owned()))
+        }
+        #[cfg(feature = "js-core")]
+        App::Js(_) => RuntimeInfo::js(JsEngine::QuickJs, Some(nsh_js::quickjs_version())),
+        #[cfg(all(feature = "browser", target_arch = "wasm32", not(feature = "js-core")))]
+        App::Js(_) => RuntimeInfo::js(JsEngine::Browser, None),
+        #[allow(unreachable_patterns, reason = "a build may have no JS engine")]
+        _ => RuntimeInfo::default(),
     }
-    #[cfg(target_arch = "wasm32")]
-    config.context.clone()
 }
 
 /// The storage of the app `config` runs: [`EngineConfig::storage`], or a

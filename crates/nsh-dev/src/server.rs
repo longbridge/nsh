@@ -40,6 +40,10 @@ pub enum ClientEvent {
         /// The build it was sent first: the latest bundle (`None`: none
         /// yet, or the latest build failed).
         build: Option<u64>,
+        /// The formats of the compiled apps it runs, one per JS engine it
+        /// has, each beginning with the engine's name and version. Empty: a
+        /// host that runs JS source only (the web host).
+        compiled_versions: Vec<String>,
     },
     /// A host cannot run the app: the latest bundle imports UI sets it
     /// does not serve (it was built for another app). It gets no bundle
@@ -1003,6 +1007,11 @@ async fn serve_client(mut socket: WebSocket, shared: Arc<Shared>) -> Result<(), 
         refused: None,
         prompts: reload_prompt && !test && !auto_reload,
     };
+    // Hosts from before `compiled_versions` say the one they have.
+    let mut engines = compiled_versions;
+    if engines.is_empty() && !bytecode_version.is_empty() {
+        engines.push(bytecode_version);
+    }
 
     // Subscribe before reading the latest state so no event is missed.
     let mut events = shared.events.subscribe();
@@ -1024,6 +1033,7 @@ async fn serve_client(mut socket: WebSocket, shared: Arc<Shared>) -> Result<(), 
         &device,
         host.platform,
         build,
+        engines,
         takes_steps.then(|| step_tx.clone()),
         host.prompts,
     );
@@ -1235,6 +1245,7 @@ impl<'a> Connection<'a> {
         device: &'a str,
         platform: Option<HostPlatform>,
         build: Option<u64>,
+        compiled_versions: Vec<String>,
         steps: Option<tokio::sync::mpsc::UnboundedSender<ServerMessage>>,
         prompts: bool,
     ) -> Self {
@@ -1256,6 +1267,7 @@ impl<'a> Connection<'a> {
         (shared.on_event)(ClientEvent::Connected {
             device: device.to_owned(),
             build,
+            compiled_versions,
         });
         Connection {
             shared,

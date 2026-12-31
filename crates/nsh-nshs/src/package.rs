@@ -14,10 +14,28 @@ pub(crate) const SOURCES_MAGIC: &str = "NSHSSRC1";
 /// The most a package sent is unpacked to.
 pub(crate) const MAX_SENT: usize = 1 << 30;
 
+/// The version of the nshs crate, which does not say it itself. A test
+/// holds it to the lockfile.
+macro_rules! nshs_version {
+    () => {
+        "0.0.1"
+    };
+}
+
 /// What a development server and a host both name when the server's packages
 /// ([`Package::to_bytes`]) are the host's to run, as they name QuickJS's
-/// bytecode by its version.
-pub const PACKAGE_VERSION: &str = concat!("nshs-", env!("CARGO_PKG_VERSION"), "-04");
+/// bytecode by its version: nshs's version, nsh's (whose runtime is compiled
+/// into the app) and the format.
+pub const PACKAGE_VERSION: &str = concat!(
+    "nshs-",
+    nshs_version!(),
+    "+nsh-",
+    env!("CARGO_PKG_VERSION"),
+    "/04"
+);
+
+/// The version of nshs that compiles and runs the apps.
+pub const NSHS_VERSION: &str = nshs_version!();
 
 /// A compiled app with what it needs of its directory ([`App::package`]).
 #[derive(Clone)]
@@ -283,5 +301,22 @@ pub(crate) fn native_order(file: &str) -> u32 {
         _ if file.starts_with("nsh") => 0,
         _ if file.starts_with("<prelude:") => 1,
         _ => 2,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn nshs_version_is_the_locked_one() {
+        let lock = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock"),
+        )
+        .unwrap();
+        let entry = format!("name = \"nshs\"\nversion = \"{}\"\n", super::NSHS_VERSION);
+        assert!(
+            lock.replace("\r\n", "\n").contains(&entry),
+            "Cargo.lock has another nshs than {}: update nshs_version!",
+            super::NSHS_VERSION
+        );
     }
 }

@@ -752,10 +752,16 @@ impl Devices {
 
     fn on_event(&self, event: ClientEvent) {
         match event {
-            ClientEvent::Connected { device, build } => {
+            ClientEvent::Connected {
+                device,
+                build,
+                compiled_versions,
+            } => {
                 self.starting().take();
                 let build = build.map_or(String::new(), |b| format!(", build {b}"));
-                ui::event(format!("{device} connected{build}"));
+                let engine = crate::nshs::engine_of(&compiled_versions)
+                    .map_or(String::new(), |engine| format!(", {engine}"));
+                ui::event(format!("{device} connected{build}{engine}"));
                 self.connected().push(device);
             }
             ClientEvent::CannotRun {

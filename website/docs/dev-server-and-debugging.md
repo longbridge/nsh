@@ -211,7 +211,7 @@ target `js`. While a host is connected, its log lines are forwarded to the termi
 errors after the device's name:
 
 ```text
-• iPhone 16 Pro connected, build 1
+• iPhone 16 Pro connected, build 1, QuickJS 0.18.0
 loading more after 1000
 warn iPhone 16 Pro: deprecated option
 error iPhone 16 Pro: uncaught exception: TypeError: cannot read property 'id' of undefined

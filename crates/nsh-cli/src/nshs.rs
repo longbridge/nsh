@@ -118,6 +118,30 @@ pub(crate) fn code_version() -> &'static str {
     nsh_js::BYTECODE_VERSION
 }
 
+/// The JS engine a host runs this command's app on, with its version, from
+/// the versions of the compiled apps it says it runs (`nshs 0.0.1`,
+/// `QuickJS 0.18.0`). `None`: a host without that engine, or one that names
+/// none (the web's, which has the browser's).
+pub(crate) fn engine_of(compiled_versions: &[String]) -> Option<String> {
+    let (prefix, name) = if packages_apps() {
+        ("nshs-", "nshs")
+    } else {
+        ("quickjs-ng-", "QuickJS")
+    };
+    named_engine(compiled_versions, prefix, name)
+}
+
+fn named_engine(compiled_versions: &[String], prefix: &str, name: &str) -> Option<String> {
+    let version = compiled_versions
+        .iter()
+        .find_map(|version| version.strip_prefix(prefix))?;
+    Some(match version.split_once('+') {
+        Some((version, _)) => format!("{name} {version}"),
+        // A host from before nshs's own version was in it.
+        None => name.to_owned(),
+    })
+}
+
 /// The app of entry `entry` compiled by nshs, as the release `release`
 /// (`None`: a development build): what its runner reads in place of
 /// QuickJS's bytecode.
@@ -255,5 +279,31 @@ impl DevApp {
         };
         self.code.clone_from(&code);
         Ok(DevBuild { code, update })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::named_engine;
+
+    #[test]
+    fn a_host_names_its_engines() {
+        let host = [
+            nsh_js::BYTECODE_VERSION.to_owned(),
+            nsh_nshs::PACKAGE_VERSION.to_owned(),
+        ];
+        assert_eq!(
+            named_engine(&host, "quickjs-ng-", "QuickJS"),
+            Some(format!("QuickJS {}", nsh_js::quickjs_version()))
+        );
+        assert_eq!(
+            named_engine(&host, "nshs-", "nshs"),
+            Some(format!("nshs {}", nsh_nshs::NSHS_VERSION))
+        );
+        assert_eq!(
+            named_engine(&["nshs-0.11.1-04".to_owned()], "nshs-", "nshs").as_deref(),
+            Some("nshs")
+        );
+        assert_eq!(named_engine(&[], "quickjs-ng-", "QuickJS"), None);
     }
 }

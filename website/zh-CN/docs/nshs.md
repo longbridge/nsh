@@ -19,6 +19,15 @@ group: tools
 nsh run --nshs
 ```
 
+命令启动时会说明当前的引擎，应用连接时再报告一次：
+
+```text
+→ nshs mode (experimental): the app runs on nshs, not QuickJS
+• macOS connected, build 1, nshs 0.0.1
+```
+
+在应用里，`nsh` 的 [`runtimeInfo()`](../modules/nsh.md#runtimeinfo) 报告同样的信息：`engine` 为 `"nshs"` 或 `"quickjs"`。
+
 热重载和在 QuickJS 上一样可用。去掉参数再运行，就回到 QuickJS。
 
 ## 命令

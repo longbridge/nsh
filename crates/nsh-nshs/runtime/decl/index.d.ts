@@ -196,6 +196,9 @@ export interface HostCallOptions {
   timeout?: number | null;
 }
 
+/** A JS engine that runs apps. More may come: handle a name you do not know. */
+export type JsEngine = "quickjs" | "nshs" | "browser";
+
 /** What the app plays (`nsh`'s `MediaSession.metadata`, `set_media_metadata`(crate::prelude::set_media_metadata)). */
 export interface MediaMetadata {
   /** Its title. */
@@ -311,6 +314,16 @@ export interface PlayOptions {
 export interface RegisteredFont {
   /** Its family name, for `fontFamily`. */
   family: string;
+}
+
+/** The runtime that runs the app (`runtimeInfo()`). */
+export interface RuntimeInfo {
+  /** The version of the NSH runtime. */
+  version: string;
+  /** The JS engine that runs the app's code; `null` in an app without any. */
+  engine: JsEngine | null;
+  /** The JS engine's own version; `null` where it is not known: in browsers. */
+  engineVersion: string | null;
 }
 
 /** `UrlScheme.setUrl`'s `history`. */
@@ -479,6 +492,9 @@ export interface PickerModule {
 
 /** The system's picker. */
 export declare const Picker: PickerModule;
+
+/** The runtime that runs the app: the version of NSH, and the JS engine with its version. It says what runs the app now, whichever command built or started it: name it in bug reports and logs. `appInfo()` reports the app's own version. */
+export declare function runtimeInfo(): RuntimeInfo;
 
 /** The app's key-value storage: strings by string key, kept on the device across launches (up to 5 MB). Calls run in order, so a read after a write sees it, awaited or not. The promise of a change settles once the change is on the device. */
 export interface StorageModule {

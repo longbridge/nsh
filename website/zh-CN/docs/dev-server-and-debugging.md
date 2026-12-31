@@ -178,7 +178,7 @@ Rust 应用用 `log` crate 记录日志（`log::info!`、`log::warn!`、`log::er
 设备名），警告和错误写在设备名之后：
 
 ```text
-• iPhone 16 Pro connected, build 1
+• iPhone 16 Pro connected, build 1, QuickJS 0.18.0
 loading more after 1000
 warn iPhone 16 Pro: deprecated option
 error iPhone 16 Pro: uncaught exception: TypeError: cannot read property 'id' of undefined

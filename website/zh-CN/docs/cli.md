@@ -37,7 +37,7 @@ nsh <COMMAND>
 ✓ Built the Rust crate gallery-native (5.0s)
 ✓ Built App.tsx (500 B js, 809 B bytecode, 21ms)
 ✓ Built the development host for the iOS simulator (12.7s)
-• iOS Simulator (iPhone 16 Plus) connected, build 1
+• iOS Simulator (iPhone 16 Plus) connected, build 1, QuickJS 0.18.0
 warn iOS Simulator: image failed: An SSL error has occurred and a secure connection to the server cannot be made.
 ✓ Rebuilt App.tsx (18ms), 1 device
 ```

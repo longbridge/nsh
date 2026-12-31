@@ -53,6 +53,8 @@ pub use coverage::Covered;
 use json::Json;
 pub use manifest::app_dir;
 pub use nshs::{Bytes, map_file};
-pub use package::{PACKAGE_VERSION, Package, package_main, update_code, update_package};
+pub use package::{
+    NSHS_VERSION, PACKAGE_VERSION, Package, package_main, update_code, update_package,
+};
 use shared::Shared;
 pub use start::Options;
