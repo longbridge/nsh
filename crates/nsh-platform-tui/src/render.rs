@@ -2247,6 +2247,7 @@ fn text(
                 None if ground.swatch => (palette::swatch_text(ground), Modifier::empty()),
                 None => (Color::Reset, Modifier::empty()),
             };
+            let own = fg;
             modifier |= glyph.modifiers();
             let mut bg = None;
             if own_fill
@@ -2291,14 +2292,17 @@ fn text(
                 .and_then(|color| ink(color, ground).fg)
                 .filter(|&color| color != Color::Reset);
             // A run on its own background is a band: a step of the ramp, an
-            // accent tinted into it, or reverse video without surfaces.
+            // accent tinted into it, or reverse video without surfaces. Its
+            // text is in the accent too, unless it has a hue of its own.
             if let Some(background) = glyph.background()
                 && let Some(ramp) = ground.ramp
             {
                 bg = match palette::surface(background, ground) {
                     Surface::None => None,
                     Surface::Accent(rgb) => {
-                        if let Tone::Accent(accent) = palette::tone(background, ground) {
+                        if palette::is_accent(own) {
+                            fg = own;
+                        } else if let Tone::Accent(accent) = palette::tone(background, ground) {
                             fg = accent;
                         }
                         Some(ramp.tint(rgb, ground.level))

@@ -594,7 +594,7 @@ fn update(surface: &Surface, settings: Settings) {
     }
     env.os_version = os_version();
     env.safe_area = Edges::default();
-    env.keyboard_height = px(0.0);
+    env.keyboard_height = px(surface.touch_keyboard.height());
     env.lifecycle = lifecycle(surface, env.lifecycle);
     env.network = crate::network::current();
     surface.set_environment(env);
@@ -967,10 +967,11 @@ pub(crate) fn command(surface: &Rc<Surface>, id: NodeId, command: &Command) {
             })
         }
         Command::Desktop(command) => crate::chrome::command(surface, command),
-        // The status bar is a phone's; layout animations arrive as mount
-        // items.
+        // The status bar and the screen's orientations are a phone's; layout
+        // animations arrive as mount items.
         Command::StatusBar(_)
         | Command::SetStatusBar(_)
+        | Command::Orientations(_)
         | Command::LayoutAnimation(_)
         | Command::CancelPress
         // `SetJsResponder` ends them.

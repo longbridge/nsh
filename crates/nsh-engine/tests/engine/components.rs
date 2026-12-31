@@ -3022,6 +3022,228 @@ fn the_page_shown_decides_the_orientations() {
     }
 }
 
+const APP_ORIENTATIONS: &str = r#"
+import { cleanup, mount, signal, View } from "nsh";
+import { createNavStack, NavPage, NavStack } from "nsh/base";
+import { setSupportedOrientations } from "nsh/mobile";
+
+const playing = signal(true);
+
+/// Holds landscape-right while it is there.
+function Player() {
+  setSupportedOrientations(["landscape-right"]);
+  cleanup(() => setSupportedOrientations([]));
+  return <View />;
+}
+
+const stack = createNavStack<"home" | "viewer">(["home"]);
+const steps = [
+  () => playing.set(false),
+  () => setSupportedOrientations(["landscape"]),
+  () => stack.push("viewer"),
+  () => {
+    // Under a page that decides: kept for when the page goes.
+    setSupportedOrientations(["portrait", "landscape-left"]);
+    // What is no list of orientations throws and changes nothing.
+    for (const wrong of [["sideways"], ["landscape", "sideways"], [1], [["landscape"]], "landscape", undefined]) {
+      let refused = false;
+      try {
+        setSupportedOrientations(wrong as never);
+      } catch (e) {
+        refused = e instanceof TypeError;
+      }
+      if (!refused) throw new Error(`accepted ${wrong}`);
+    }
+    stack.pop();
+  },
+  () => setSupportedOrientations([]),
+];
+let step = 0;
+
+mount(() => (
+  <View style={{ flex: 1 }}>
+    <View onPress={() => steps[step++]()} />
+    <If when={playing()}>
+      <Player />
+    </If>
+    <NavStack state={stack} style={{ flex: 1 }}>
+      {(route) => (
+        <NavPage ios={{ supportedOrientations: route === "viewer" ? ["portrait"] : undefined }}>
+          <View />
+        </NavPage>
+      )}
+    </NavStack>
+  </View>
+));
+"#;
+
+/// `setSupportedOrientations` decides while no page shown sets its own, is
+/// kept under one that does, and `[]` gives back the app's.
+#[test]
+fn the_app_decides_the_orientations_under_the_pages() {
+    use nsh_core::{ModalConfig as M, platform::Os};
+
+    let (engine, rx) = start_in(
+        APP_ORIENTATIONS,
+        Environment {
+            os: Os::Ios,
+            ..Environment::default()
+        },
+    );
+    let orientation = |item: &MountItem| match item {
+        MountItem::Command {
+            id: ROOT_ID,
+            command: Command::Orientations(bits),
+        } => Some(*bits),
+        _ => None,
+    };
+    let first = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("first frame");
+    let next = first
+        .items
+        .iter()
+        .find_map(|item| match item {
+            MountItem::Events { id, events } if events.contains(EventKind::Press) => Some(*id),
+            _ => None,
+        })
+        .expect("the step trigger");
+    // Set while the app mounts, given back by the component's cleanup.
+    assert_eq!(
+        first
+            .items
+            .iter()
+            .filter_map(orientation)
+            .collect::<Vec<_>>(),
+        [M::LANDSCAPE_RIGHT]
+    );
+    let landscape = M::LANDSCAPE_LEFT | M::LANDSCAPE_RIGHT;
+    for expected in [
+        0,
+        landscape,
+        M::PORTRAIT,
+        M::PORTRAIT | M::LANDSCAPE_LEFT,
+        0,
+    ] {
+        engine
+            .control()
+            .dispatch_event(next, EventKind::Press, EventPayload::None);
+        let batches = until(&rx, |batch| {
+            batch.items.iter().any(|item| orientation(item).is_some())
+        });
+        let sent: Vec<_> = batches
+            .iter()
+            .flat_map(|batch| &batch.items)
+            .filter_map(orientation)
+            .collect();
+        assert_eq!(sent, [expected]);
+    }
+}
+
+const SYSTEM_BARS: &str = r##"import { mount, signal, View } from "nsh";
+import { Dialog, NavPage, NavStack, createNavStack } from "nsh/base";
+
+type Route = { name: string };
+const nav = createNavStack<Route>([{ name: "home" }]);
+const playing = signal(true);
+const dialog = signal<"closed" | "plain" | "bars">("closed");
+const steps = [
+  () => nav.push({ name: "player" }),
+  () => dialog.set("plain"),
+  () => dialog.set("bars"),
+  () => dialog.set("closed"),
+  // As a player does at the end: the bars back and a dialog, in one turn.
+  () => {
+    playing.set(false);
+    dialog.set("plain");
+  },
+  () => {
+    dialog.set("closed");
+    playing.set(true);
+  },
+  () => nav.pop(),
+];
+let step = 0;
+
+mount(() => (
+  <View style={{ flex: 1 }}>
+    <View onPress={() => steps[step++]()} />
+    <NavStack state={nav} style={{ flex: 1 }}>
+      {(route) => (
+        <NavPage title={route.name} systemBarsHidden={route.name === "player" ? playing() : undefined}>
+          <View />
+        </NavPage>
+      )}
+    </NavStack>
+    <Dialog open={dialog() !== "closed"} systemBarsHidden={dialog() === "bars" ? false : undefined}>
+      <View />
+    </Dialog>
+  </View>
+));
+"##;
+
+/// `systemBarsHidden` hides every bar while its page or dialog is up: a
+/// dialog that does not set it keeps them hidden, one that sets `false`
+/// shows them, and they come back with the page that hid them.
+#[test]
+fn a_page_that_fills_the_screen_hides_the_system_bars() {
+    let (engine, rx) = start(SYSTEM_BARS);
+    let bars = |item: &MountItem| match item {
+        MountItem::Command {
+            id: ROOT_ID,
+            command: Command::StatusBar(config),
+        } => Some((config.hidden, config.full_screen)),
+        _ => None,
+    };
+    let first = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("first frame");
+    let trigger = first
+        .items
+        .iter()
+        .find_map(|item| match item {
+            MountItem::Events { id, events } if events.contains(EventKind::Press) => Some(*id),
+            _ => None,
+        })
+        .expect("the trigger");
+    for (what, expected) in [
+        ("the player page", Some((true, true))),
+        ("a dialog that does not say", None),
+        ("a dialog that shows them", Some((false, false))),
+        ("that dialog closed", Some((true, true))),
+        (
+            "the page shows them as a dialog opens",
+            Some((false, false)),
+        ),
+        ("the page hides them again", Some((true, true))),
+        ("the page popped", Some((false, false))),
+    ] {
+        engine
+            .control()
+            .dispatch_event(trigger, EventKind::Press, EventPayload::None);
+        let sent: Vec<_> = match expected {
+            Some(_) => until(&rx, |batch| {
+                batch.items.iter().any(|item| bars(item).is_some())
+            })
+            .iter()
+            .flat_map(|batch| &batch.items)
+            .filter_map(bars)
+            .collect(),
+            None => {
+                let end = std::time::Instant::now() + Duration::from_millis(300);
+                let mut sent = Vec::new();
+                while let Some(left) = end.checked_duration_since(std::time::Instant::now()) {
+                    if let Ok(batch) = rx.recv_timeout(left) {
+                        sent.extend(batch.items.iter().filter_map(bars));
+                    }
+                }
+                sent
+            }
+        };
+        assert_eq!(sent, expected.into_iter().collect::<Vec<_>>(), "{what}");
+    }
+}
+
 const BACK: &str = r#"import { mount, signal, Text } from "nsh";
 import { BackHandler } from "nsh/mobile";
 
@@ -7919,7 +8141,7 @@ function App() {
         items={items}
         defaultValue="rice"
         accessibilityLabel="Own"
-        trigger={<View accessibilityState={{ invalid: true }}><Text>Own</Text></View>}
+        trigger={<View accessibilityState={{ invalid: true, required: true }}><Text>Own</Text></View>}
       />
       <Text>{`Changes: ${changes().join(",")}`}</Text>
     </View>
@@ -7979,11 +8201,13 @@ fn a_base_select_reads_null_as_nothing_chosen_and_renders_the_apps_rows() {
     );
     let state = own.accessibility.state;
     assert!(state.invalid, "the app's invalid state");
+    assert!(state.required, "the app's required state");
     assert!(
         state.has_popup && state.expanded == Some(false),
         "{state:?}"
     );
     assert!(!trigger.accessibility.state.invalid);
+    assert!(!trigger.accessibility.state.required);
 
     // The list, its rows drawn by the app.
     engine
@@ -9675,6 +9899,26 @@ fn the_tab_bar_is_the_systems_component_on_ios_and_android() {
             },
         );
         let batches = until(&rx, |batch| batch.items.iter().any(is_tab_bar));
+        let bar = batches
+            .iter()
+            .flat_map(|batch| &batch.items)
+            .find_map(|item| match item {
+                MountItem::Component { id, .. } if is_tab_bar(item) => Some(*id),
+                _ => None,
+            })
+            .expect("the system bar");
+        let opts_out = batches.iter().flat_map(|batch| &batch.items).any(|item| {
+            matches!(
+                item,
+                MountItem::ViewStyle { id, style }
+                    if *id == bar && style.overflow_visible
+            )
+        });
+        assert_eq!(
+            opts_out,
+            os == Os::Android,
+            "the bar opts out of the Android box clip ({os:?})"
+        );
         let props = batches.iter().find_map(|batch| {
             batch.items.iter().find_map(|i| match i {
                 MountItem::ComponentProps { props, .. } => Some(props.clone()),

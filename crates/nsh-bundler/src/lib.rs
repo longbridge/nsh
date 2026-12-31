@@ -22,6 +22,7 @@ mod image;
 mod jsx;
 #[cfg(feature = "bundle")]
 mod link;
+mod list;
 #[cfg(feature = "bundle")]
 mod minify;
 #[cfg(feature = "bundle")]
@@ -93,6 +94,9 @@ pub fn compile_module(
     }
     for w in &compiled.workers {
         log::warn!(target: "nsh::build", "{name}:{}:{}: {}", w.line, w.column, w.message());
+    }
+    for s in &compiled.list_snapshots {
+        log::warn!(target: "nsh::build", "{name}:{}:{}: {}", s.line, s.column, s.message());
     }
     Ok(compiled.code)
 }

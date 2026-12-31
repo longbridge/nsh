@@ -1375,6 +1375,13 @@ impl NshView {
         }
     }
 
+    /// Whether `ref.focus()` gives the page of this web view the keyboard.
+    pub(crate) fn takes_page_focus(&self) -> bool {
+        self.ivars().props.borrow().focus_stop(true)
+            && crate::keyboard::shown(self)
+            && !crate::keyboard::in_disabled_subtree(self)
+    }
+
     /// The events the app listens to.
     pub(crate) fn events(&self) -> EventMask {
         self.ivars().events.get()
@@ -1404,7 +1411,7 @@ impl NshView {
     }
 
     /// Whether this view's mounted capture rule captures `stroke` (`None`
-    /// for a key no keystroke names: only `KeyCapture::All` captures it).
+    /// for a key no keystroke names: only a rule for every key captures it).
     pub(crate) fn captures_key(&self, stroke: Option<&Keystroke>) -> bool {
         let props = self.ivars().props.borrow();
         !props.accessibility.state.disabled && props.key_capture.captures_key(stroke)
@@ -2067,6 +2074,10 @@ fn state_value(props: &ViewProps, words: &crate::state_words::StateWords) -> Opt
     if a.state.invalid {
         parts.push(words.invalid.into());
     }
+    // ARIA's `aria-required`, read after the value as WebKit reads it.
+    if a.state.required {
+        parts.push(words.required.into());
+    }
     (!parts.is_empty()).then(|| parts.join(", "))
 }
 
@@ -2181,6 +2192,14 @@ mod tests {
             state_value(&page, zh).as_deref(),
             Some("已收起, 当前页面, 数据无效")
         );
+        page.accessibility.state.required = true;
+        assert_eq!(
+            state_value(&page, zh).as_deref(),
+            Some("已收起, 当前页面, 数据无效, 必填")
+        );
+        let mut req = props(AccessibilityRole::Textbox, &[]);
+        req.accessibility.state.required = true;
+        assert_eq!(state_value(&req, en).as_deref(), Some("required"));
         // Groups and toolbars are containers (a labelled toolbar names the
         // controls VoiceOver enters), others are not.
         assert!(is_container(

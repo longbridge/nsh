@@ -1806,7 +1806,8 @@ Native polish on macOS comes from geometry and window behavior as much as from m
   `titleBar: { style: "hidden", height, controlsOffset: { x, y } }` (`TitleBarOptions.controls_offset` in Rust) so `x`
   matches the top gap `(height - 14) / 2`—or aligns cleanly with the sidebar rows' icon spine. On Windows, when an inset
   floating card sits in the top-right corner, pass `controlsOffset: { x: inset, y: inset }` so the system caption
-  buttons' hover fill stays inside the card. When traffic lights sit over a top-left content pane's header (for example
+  buttons' hover fill stays inside the card. Choose the value by `platform.os`: on Windows `y` also shortens the buttons
+  (down to 24 pt), so the traffic lights' value does not suit them. When traffic lights sit over a top-left content pane's header (for example
   when the sidebar is hidden or on the right), reserve a clear leading inset past the zoom button and keep free header
   space draggable (`desktop={{ windowDrag: true }}` / `.window_drag(true)`) while marking interactive titles and
   buttons `windowDrag: false`.

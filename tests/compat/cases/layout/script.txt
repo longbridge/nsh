@@ -34,6 +34,8 @@ frame id:margin-auto-a 125 0 50 20
 frame id:margin-auto-b 125 50 50 20
 frame id:margin-negative-a 0 0 50 20
 frame id:margin-negative-b 30 -5 50 20
+frame id:margin-inline-line 0 0 82 32
+frame id:margin-inline-view 16 0 50 20
 frame id:min-a 0 0 60 30
 frame id:min-b 0 30 150 8
 frame id:max-a 0 0 80 40
