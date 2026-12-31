@@ -26,6 +26,8 @@ mod desktop_files;
 mod errors;
 mod extensions;
 mod external_wake;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod extracted;
 mod fetch;
 mod first_poll;
 mod focus;

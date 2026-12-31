@@ -1650,7 +1650,7 @@ fn choose_extension(
                 remove(&next);
             }
             // Its assets first: a trial that cannot have them does not start.
-            Ok((package, raw)) => match unpack_extension(&package, dir) {
+            Ok((mut package, raw)) => match unpack_extension(&mut package, dir) {
                 Ok(assets) => match install(&raw, &next, &trying) {
                     Ok(()) => chosen = Some((package, assets)),
                     Err(err) => log::error!("extensions: cannot start {id}'s trial: {err}"),
@@ -1675,7 +1675,7 @@ fn choose_extension(
     let on_trial = chosen.is_some();
     let (package, assets) = match (chosen, installed) {
         (Some(chosen), _) => chosen,
-        (None, Some(Ok(package))) => match unpack_extension(&package, dir) {
+        (None, Some(Ok(mut package))) => match unpack_extension(&mut package, dir) {
             Ok(assets) => {
                 record_installed(trust, updates, &host.roots, &package.receipt());
                 (package, assets)
@@ -1722,7 +1722,7 @@ fn choose_installed_extension(
     if !current.exists() {
         return None;
     }
-    let package = match open_extension(&current, id, trust, host) {
+    let mut package = match open_extension(&current, id, trust, host) {
         Ok((package, _)) => package,
         Err(Refused::Incompatible(unloaded)) => return Some(Err(unloaded)),
         Err(Refused::Invalid(err) | Refused::Unavailable(err)) => {
@@ -1730,7 +1730,7 @@ fn choose_installed_extension(
             return None;
         }
     };
-    match unpack_extension(&package, dir) {
+    match unpack_extension(&mut package, dir) {
         Ok(assets) => Some(Ok(launched_extension(&package, assets, None))),
         Err(err) => {
             log::error!("extensions: cannot write {id}'s assets: {err}");
@@ -1983,9 +1983,11 @@ pub(crate) fn read_confined_asset(base: &Path, rel: &str) -> Result<Vec<u8>, Str
 /// `dir/assets/<package identity>/ext/<id>/` via a fresh staging directory,
 /// enforcing symlink confinement, case-collision rejection, file count and
 /// total byte bounds. Partial extractions are deleted on any error, which is
-/// [`Refused::Unavailable`] when writing them failed.
+/// [`Refused::Unavailable`] when writing them failed. Those written before are
+/// used, and compared with the package's on a thread. Takes the assets out of
+/// `package`.
 fn unpack_extension(
-    package: &VerifiedPackage,
+    package: &mut VerifiedPackage,
     dir: &Path,
 ) -> Result<Option<PathBuf>, Refused<String>> {
     if package.assets.is_empty() {
@@ -2018,20 +2020,22 @@ fn unpack_extension(
     let assets_root = ensure_confined_dir(dir, &[ASSETS]).map_err(Refused::Unavailable)?;
     let base = assets_root.join(&package.sha256);
     reject_symlink(&base).map_err(Refused::Unavailable)?;
-    if crate::package_assets::intact(&base, &[EXTENSIONS_URL, &package.app.id], package) {
+    let at = [EXTENSIONS_URL, &package.app.id.clone()];
+    let nonce = STAGE_NONCE.fetch_add(1, Ordering::Relaxed);
+    let stage_name = format!(".stage-{}-{}-{nonce}", package.sha256, std::process::id());
+    let package = crate::package_assets::Package::take(package);
+    if crate::package_assets::complete(&base) {
+        crate::package_assets::check(&base, &at, &base, package);
         return Ok(Some(base));
     }
 
-    let nonce = STAGE_NONCE.fetch_add(1, Ordering::Relaxed);
-    let stage_name = format!(".stage-{}-{}-{nonce}", package.sha256, std::process::id());
     let stage = assets_root.join(&stage_name);
     let _ = std::fs::remove_dir_all(&stage);
     std::fs::create_dir(&stage)
         .map_err(|e| Refused::Unavailable(format!("{}: {e}", stage.display())))?;
 
     let write_res = (|| -> Result<(), Refused<String>> {
-        let into = ensure_confined_dir(&stage, &[EXTENSIONS_URL, &package.app.id])
-            .map_err(Refused::Unavailable)?;
+        let into = ensure_confined_dir(&stage, &at).map_err(Refused::Unavailable)?;
         for (path, data) in &package.assets {
             let parts: Vec<&str> = path.split('/').collect();
             let (file_name, parents) = parts
@@ -2065,8 +2069,7 @@ fn unpack_extension(
             .create_new(true)
             .open(stage.join(crate::COMPLETE))
             .map_err(|e| Refused::Unavailable(format!("{}: {e}", stage.display())))?;
-        let extracted = stage.join(EXTENSIONS_URL).join(&package.app.id);
-        let mark = crate::package_assets::stamp(&extracted, package)
+        let mark = crate::package_assets::stamp(&into, &package)
             .map_or_else(String::new, crate::package_assets::Stamp::mark);
         std::io::Write::write_all(&mut marker, mark.as_bytes())
             .map_err(|e| Refused::Unavailable(e.to_string()))?;
@@ -2086,6 +2089,7 @@ fn unpack_extension(
         let _ = std::fs::remove_dir_all(&stage);
         return Err(Refused::Unavailable(format!("{}: {err}", base.display())));
     }
+    nsh_core::extracted::written(&base);
     Ok(Some(base))
 }
 
@@ -2397,7 +2401,7 @@ pub(crate) fn install_extension_runtime(
 
     // Extract assets FIRST before touching staged package files so a failed
     // extraction never consumes `next.nshpkg` or disturbs active trials.
-    let assets = unpack_extension(&package, &dir)
+    let assets = unpack_extension(&mut package, &dir)
         .map_err(|err| format!("cannot unpack assets for {id}: {err}"))?;
     let trying_file = format!("{TRYING_PREFIX}{}.nshpkg", package.sha256);
     if let Err(err) = write_atomic_confined(&dir, &trying_file, stored_bytes) {
@@ -2516,6 +2520,21 @@ mod tests {
     }
 
     impl Keys {
+        /// Build `build_number` of [`ID`] with an asset no disk takes: its name
+        /// is too long.
+        fn unwritable_package(&self, build_number: u64) -> Vec<u8> {
+            let app = nsh_package::App {
+                id: ID.into(),
+                name: "App".into(),
+                version: format!("1.0.{build_number}"),
+                build: build_number,
+            };
+            let contents = Contents::new(app, "0;")
+                .asset("a.txt", b"a".to_vec())
+                .asset("x".repeat(300), b"b".to_vec());
+            nsh_package::build(&contents, &self.release, &self.cert).unwrap()
+        }
+
         fn new() -> Keys {
             let root = SecretKey::generate().unwrap();
             let release = SecretKey::generate().unwrap();
@@ -3910,29 +3929,58 @@ mod tests {
         assert!(dir.join(CURRENT).exists() && dir.join(NEXT).exists());
         assert!(!dir.join(TRYING).exists());
         remove(&dir.join(PACKAGES));
-        // Some are written and one is not: a directory is where it goes.
+        // Some are written and one is not.
+        let downloaded = std::fs::read(dir.join(NEXT)).unwrap();
         let trust = keys.shipped(1).trust(&dir).unwrap();
-        let bytes = std::fs::read(dir.join(NEXT)).unwrap();
+        let bytes = keys.unwritable_package(3);
         let package = trust.verify(&bytes, crate::BYTECODE_VERSION).unwrap();
         let next = dir.join(PACKAGES).join(ID).join(&package.sha256);
-        std::fs::create_dir_all(next.join("assets/a.txt/x")).unwrap();
+        put(&dir, NEXT, &bytes);
         let chosen = choose(&dir, &keys.shipped(1), &any_host());
         // The installed one runs, and what was written is gone.
         assert_eq!(chosen_build(&chosen), Some(2));
         assert!(dir.join(NEXT).exists() && !next.exists());
+        put(&dir, NEXT, &downloaded);
         let chosen = choose(&dir, &keys.shipped(1), &any_host()).unwrap();
         assert_eq!((chosen.loaded.app.build, chosen.trial.is_some()), (3, true));
+    }
+
+    /// The launch goes on while they are compared: it deletes the packages
+    /// before, which it holds the lock for that marking them takes.
+    #[test]
+    fn a_launch_does_not_wait_for_its_assets_to_be_compared() {
+        let (keys, dir) = (Keys::new(), temp("compared"));
+        put(&dir, CURRENT, &keys.package(ID, 2));
+        let launch = || {
+            choose(&dir, &keys.shipped(1), &any_host())
+                .unwrap()
+                .loaded
+                .assets
+        };
+        let assets = launch();
+        let old = dir.join(PACKAGES).join(ID).join("old");
+        for (change, found) in [(false, false), (true, true), (false, false)] {
+            put(&old, "assets/a.txt", b"old");
+            put(&old, crate::COMPLETE, b"");
+            if change {
+                put(&assets, "a.txt", b"3");
+            }
+            assert_eq!(launch(), assets);
+            assert!(!old.exists());
+            assert_eq!(nsh_core::extracted::changed(&assets).is_some(), found);
+        }
+        assert_eq!(std::fs::read(assets.join("a.txt")).unwrap(), b"2");
     }
 
     #[test]
     fn a_failed_unpacking_deletes_nothing_others_may_be_writing() {
         let (keys, dir) = (Keys::new(), temp("unpacking"));
         let trust = keys.shipped(1).trust(&dir).unwrap();
-        let bytes = keys.package(ID, 2);
+        // One of its assets cannot be written.
+        let bytes = keys.unwritable_package(2);
         let package = trust.verify(&bytes, crate::BYTECODE_VERSION).unwrap();
         let unpacked = dir.join(ID).join(&package.sha256);
-        // An asset another process wrote, and one that cannot be written.
-        std::fs::create_dir_all(unpacked.join("assets/a.txt/x")).unwrap();
+        // Written by another process.
         put(&unpacked, "assets/b.txt", b"b");
         assert!(crate::verify_package(&trust, &bytes, &dir, &any_host()).is_err());
         assert!(unpacked.join("assets/b.txt").exists());
@@ -3947,16 +3995,25 @@ mod tests {
         let bytes = keys.extension(Ext::default());
         let package = trust.verify(&bytes, crate::BYTECODE_VERSION).unwrap();
         let unpack = || {
-            unpack_extension(&package, &dir)
+            unpack_extension(&mut package.clone(), &dir)
                 .unwrap_or_else(|_| panic!("refused"))
                 .unwrap()
         };
+        let changed = |base: &Path| nsh_core::extracted::changed(base);
         let base = unpack();
+        assert!(changed(&base).is_none());
+        assert_eq!(unpack(), base);
+        assert!(changed(&base).is_none());
         let (_, data) = &package.assets[0];
         let files = base.join(EXTENSIONS_URL).join(EXT);
         put(&files, "a.txt", b"other");
         put(&files, "more.txt", b"more");
+        // Found while it runs, and written again the next time.
         assert_eq!(unpack(), base);
+        let found = changed(&base).unwrap();
+        assert!(found.may_have(&format!("ext/{EXT}/a.txt")) && !found.may_have("a.txt"));
+        assert_eq!(unpack(), base);
+        assert!(changed(&base).is_none());
         assert_eq!(&std::fs::read(files.join("a.txt")).unwrap(), data);
         assert!(!files.join("more.txt").exists());
     }
@@ -3981,13 +4038,15 @@ mod tests {
         let bytes = nsh_package::build(&contents, &keys.release, &keys.cert).unwrap();
         let package = trust.verify(&bytes, crate::BYTECODE_VERSION).unwrap();
         let unpack = || {
-            unpack_extension(&package, &dir)
+            unpack_extension(&mut package.clone(), &dir)
                 .unwrap_or_else(|_| panic!("refused"))
                 .unwrap()
         };
         let base = unpack();
         // Outside the assets, so it stays only while the directory does.
         put(&base, "kept", b"");
+        assert_eq!(unpack(), base);
+        assert!(nsh_core::extracted::changed(&base).is_none());
         assert_eq!(unpack(), base);
         assert!(base.join("kept").exists());
         let files = base.join(EXTENSIONS_URL).join(EXT);

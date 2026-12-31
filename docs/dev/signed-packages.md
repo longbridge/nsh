@@ -100,7 +100,7 @@ For code an app downloads (first-party updates, third-party mini apps): `nsh_pac
   app and the time, as for `build`. Signing again vouches for the package's bytecode, which is trusted input: a
   platform signs only what its own builds made.
 - **Forward compatibility** ("Format evolution" in `nsh-package/src/lib.rs`): older runtimes ignore header and `app`
-  fields they do not know, and leave files of unknown kinds or with unknown fields unused (still tiled and hashed),
+  fields they do not know, and leave files of unknown kinds or with unknown fields unused (still tiled and signed),
   so additions are optional by default; a field older runtimes must not ignore is named in the header's `critical`
   (they refuse the package). Capabilities: `Capabilities::from_json_lenient`, see `sandbox.md`. What was left out is
   in `VerifiedPackage::ignored` and logged by `Bundle::from_package`. Incompatible changes bump the format version.
@@ -109,7 +109,9 @@ For code an app downloads (first-party updates, third-party mini apps): `nsh_pac
   signature, the app id as one path segment (`check_app_id`: no `/`, `\`, `:` or NUL, not `.` or `..`, since it names
   directories under the assets root and the data directory; `build` and `resign` refuse it too) and with the signing time
   against the certificate, the minimum runtime, the file table tiling the
-  data exactly, each file's hash, the package hash not revoked, and the build not older than the highest accepted for
+  data exactly, each file's hash when the package is compressed (its files are decompressed again after the signature;
+  otherwise the signature is over the bytes used, and a hash its signer got wrong is found by `resign`, `nsh verify
+  --root` and `nsh update-manifest`), the package hash not revoked, and the build not older than the highest accepted for
   that app (`accept` records it; rollback protection). Accepted builds are recorded by the root that certified them,
   and only those of a root the store trusts count: after an app replaced its root, its own builds go on from the one it
   ships, whatever number the old root's reached. The records stay, for an app that trusts that root again. `builds` in
@@ -120,9 +122,10 @@ For code an app downloads (first-party updates, third-party mini apps): `nsh_pac
   copy (`nsh-trust.json.bak`), read when the first is damaged or missing. With both damaged the store does not open:
   starting over would accept what it refused.
 - `nsh_engine::load_package` verifies (the package's requirements against the host profile it is given included),
-  extracts the assets to `<root>/<app id>/<sha256>/assets` (used again only while they are what the package holds,
-  `nsh-engine` `package_assets.rs`; this relies on nobody else writing there, so a host that passes an `assets_root` of
-  its own keeps it out of reach of the apps it runs),
+  extracts the assets to `<root>/<app id>/<sha256>/assets` (those there already are used at once and compared with the
+  package's on a thread, `nsh-engine` `package_assets.rs`: `process` waits for that and runs nothing with a file of a
+  package that was changed, and the next start extracts it again. A changed picture or other data can be read until
+  then, so a host that passes an `assets_root` of its own keeps it out of reach of the apps it runs),
   accepts the build and returns the bundle (with the package's declared capabilities) and the asset directory: it is
   `verify_package` (all of that but accepting) then `accept_package`. Accepting after verifying is for hosts that run a
   new package and record it only once it proved healthy: `LoadedPackage::receipt` (`VerifiedPackage::receipt`, a

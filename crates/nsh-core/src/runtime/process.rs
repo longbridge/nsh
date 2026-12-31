@@ -59,18 +59,17 @@ impl Process {
         cx: CallCx<'_>,
     ) -> Result<Later<CommandOutput>, JsError> {
         let options = options.unwrap_or_default();
-        let launch = native::Launch::new(
-            &sys,
-            command,
-            args.unwrap_or_default(),
-            options.cwd,
-            timeout(options.timeout_ms)?.or(Some(RUN_TIMEOUT)),
-        )?;
+        let args = args.unwrap_or_default();
+        let timeout = timeout(options.timeout_ms)?.or(Some(RUN_TIMEOUT));
         #[cfg(not(target_arch = "wasm32"))]
-        return Ok(native::run(&sys, launch, cx));
+        let waits = native::waits(&sys, &command, &args);
+        let launch =
+            move |sys: &System| native::Launch::new(sys, command, args, options.cwd, timeout);
+        #[cfg(not(target_arch = "wasm32"))]
+        return native::run(sys, launch, waits, cx);
         #[cfg(target_arch = "wasm32")]
         {
-            let _ = (launch, cx);
+            let _ = (launch(&sys)?, cx);
             Err(unavailable())
         }
     }
@@ -440,6 +439,7 @@ mod native {
     use crate::{
         access::{Access, env_names_match},
         element::{CallCx, Held, JsError, Later, System, codes},
+        extracted,
         image::AssetBase,
     };
 
@@ -693,10 +693,26 @@ mod native {
         };
         // The first directory that has the file, which must still be one of
         // their files once the links of both are resolved.
-        match base
-            .file(path)
-            .filter(|file| file.is_file() && base.confines(file))
-        {
+        let mut found = None;
+        for dir in base.directories() {
+            let file = dir.join(path);
+            // Any file of a package that was changed counts, as a program may
+            // read others beside it. The one named may be gone.
+            if extracted::changed(dir)
+                .is_some_and(|changed| changed.may_have(path) || file.exists())
+            {
+                return Err(JsError::Error(format!(
+                    "`{text}` is in a package whose files were changed since they were \
+                     extracted: they are extracted again when the app starts next"
+                ))
+                .with_code("EACCES"));
+            }
+            if file.exists() {
+                found = Some(file);
+                break;
+            }
+        }
+        match found.filter(|file| file.is_file() && base.confines(file)) {
             // Rebuilt from its parts for the platform's own separators:
             // `cmd.exe` takes a `/` for a switch.
             Some(file) => {
@@ -705,6 +721,17 @@ mod native {
             }
             None => Err(JsError::Error(format!("the app ships no `{text}`")).with_code("ENOENT")),
         }
+    }
+
+    /// Whether launching `command` waits for a package's files
+    /// ([`extracted::changed`]).
+    pub(super) fn waits(sys: &System, command: &str, args: &[String]) -> bool {
+        let shipped = |text: &str| text.starts_with("asset:/");
+        extracted::comparing()
+            && (args.iter().any(|arg| shipped(arg))
+                || shipped(command)
+                    && (sys.access.allows_process(command)
+                        || installed_program(sys, command).is_none()))
     }
 
     /// The program the installed app ships as `command`, an `asset:/` name
@@ -918,18 +945,60 @@ mod native {
         ))
     }
 
-    /// `run`: the captured output once the child exits.
-    pub(super) fn run(sys: &System, launch: Launch, cx: CallCx<'_>) -> Later<CommandOutput> {
-        let (id, _, control, mut events, children) = match start(sys, launch, false) {
-            Ok(started) => started,
-            Err(e) => return Later::new(async move { Err::<CommandOutput, _>(e) }),
+    /// `run`: the captured output once the child exits. The child starts at
+    /// once, or, when it [`waits`], after waiting off the engine's thread.
+    pub(super) fn run(
+        sys: System,
+        launch: impl FnOnce(&System) -> Result<Launch, JsError> + 'static,
+        waits: bool,
+        cx: CallCx<'_>,
+    ) -> Result<Later<CommandOutput>, JsError> {
+        let child = Rc::new(RefCell::new(None::<mpsc::Sender<Input>>));
+        let gone = Rc::new(Cell::new(false));
+        let start = {
+            let child = child.clone();
+            move || {
+                let started = start(&sys, launch(&sys)?, false)?;
+                *child.borrow_mut() = Some(started.2.input.clone());
+                Ok::<_, JsError>(started)
+            }
         };
-        let kill = control.input.clone();
-        let cleanup = cx.on_cleanup(move || {
-            let _ = kill.send(Input::Kill);
+        let started = if waits { Err(start) } else { Ok(start()?) };
+        let cleanup = cx.on_cleanup({
+            let gone = gone.clone();
+            move || {
+                gone.set(true);
+                if let Some(child) = &*child.borrow() {
+                    let _ = child.send(Input::Kill);
+                }
+            }
         });
-        let queued = children.inner.queued.clone();
-        Later::new(async move {
+        Ok(Later::new(async move {
+            let started = match started {
+                Ok(started) => Ok(started),
+                Err(start) => {
+                    // Without a thread `start` waits.
+                    let _ = crate::runtime::fs::blocking(|| {
+                        extracted::wait();
+                        Ok(())
+                    })
+                    .await;
+                    if gone.get() {
+                        let message = "the call's owner went before the process started";
+                        Err(JsError::Error(message.into()))
+                    } else {
+                        start()
+                    }
+                }
+            };
+            let (id, _, control, mut events, children) = match started {
+                Ok(started) => started,
+                Err(e) => {
+                    cleanup.release();
+                    return Err(e);
+                }
+            };
+            let queued = children.inner.queued.clone();
             let mut stdout = String::new();
             let mut stderr = String::new();
             let mut overflowed = false;
@@ -971,7 +1040,7 @@ mod native {
                     }
                 }
             }
-        })
+        }))
     }
 
     /// `spawn`: the child's object; a task of the core delivers its events.
@@ -2132,6 +2201,74 @@ mod tests {
         assert!(message_of(error).contains("resolves no asset paths"));
 
         std::fs::remove_dir_all(&assets).unwrap();
+    }
+
+    /// Neither the program nor an argument, whichever file it was and though a
+    /// later directory has one of that name; another directory's still run.
+    #[test]
+    fn nothing_of_a_changed_package_is_launched() {
+        use super::native::{Launch, waits};
+        use crate::{
+            access::{Access, Capabilities, ProcessGrants},
+            element::{JsError, System},
+            extracted,
+            image::AssetBase,
+        };
+
+        let temp = std::env::temp_dir().join(format!("nsh-changed-run-{}", std::process::id()));
+        let [package, shipped] = ["package", "shipped"].map(|dir| temp.join(dir));
+        for file in [
+            package.join("a.mjs"),
+            package.join("more.mjs"),
+            shipped.join("a.mjs"),
+            shipped.join("b.mjs"),
+        ] {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "").unwrap();
+        }
+        let mut declared = Capabilities::default();
+        declared.process = ProcessGrants {
+            execute: vec!["node".into(), "asset:/a.mjs".into(), "asset:/b.mjs".into()],
+            ..Default::default()
+        };
+        let sys = System {
+            access: std::sync::Arc::new(Access {
+                declared,
+                granted: None,
+            }),
+            data_dir: Some(temp.join("data")),
+            asset_base: Some(AssetBase::Directories(vec![
+                package.clone(),
+                shipped.clone(),
+            ])),
+            os: crate::platform::Os::Linux,
+            ..Default::default()
+        };
+        let launch = |command: &str, args: &[&str]| {
+            let args = args.iter().map(|arg| (*arg).to_owned()).collect();
+            Launch::new(&sys, command.into(), args, None, None)
+        };
+        let refused = |command: &str, args: &[&str]| match launch(command, args) {
+            Err(JsError::Fields(fields)) => fields.message.contains("were changed"),
+            _ => false,
+        };
+        assert!(launch("asset:/a.mjs", &["asset:/a.mjs", "asset:/b.mjs"]).is_ok());
+
+        let comparison = extracted::compare(&package);
+        let args = |args: &[&str]| args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
+        assert!(waits(&sys, "asset:/a.mjs", &[]));
+        assert!(waits(&sys, "node", &args(&["--port=0", "asset:/a.mjs"])));
+        assert!(!waits(&sys, "node", &args(&["a.mjs"])));
+        comparison.changed(["a.mjs".to_owned()]);
+        assert!(refused("asset:/a.mjs", &[]));
+        assert!(refused("node", &["--port=0", "asset:/a.mjs"]));
+        assert!(refused("node", &["asset:/more.mjs"]), "not the package's");
+        std::fs::remove_file(package.join("a.mjs")).unwrap();
+        assert!(refused("node", &["asset:/a.mjs"]), "gone");
+        assert!(launch("asset:/b.mjs", &["asset:/b.mjs"]).is_ok());
+        extracted::written(&package);
+        assert!(launch("node", &["asset:/a.mjs"]).is_ok());
+        std::fs::remove_dir_all(&temp).unwrap();
     }
 
     /// A child the system reaped (its host ignores SIGCHLD) is not

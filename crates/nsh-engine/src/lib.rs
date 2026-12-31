@@ -1031,7 +1031,10 @@ fn read_app_json(path: &std::path::Path) -> Option<serde_json::Value> {
 pub struct LoadedPackage {
     /// Its bundle.
     pub bundle: Bundle,
-    /// Where its assets are (`asset:/…`).
+    /// Where its assets are (`asset:/…`). Those an earlier start wrote may
+    /// still be being compared with the package's, on a thread: `process` waits
+    /// for that and runs nothing with one of them when any was changed. A host
+    /// that runs one itself, or loads it as code, has to check it first.
     pub assets: std::path::PathBuf,
     /// Its app.
     pub app: nsh_package::App,
@@ -1041,8 +1044,8 @@ pub struct LoadedPackage {
 
 /// Verifies the package `bytes` with `trust` for a host that offers `host`
 /// (its [`host_profile()`]), writes its assets under `assets_root`
-/// (`<root>/<app id>/<package identity>/`; again only if they are no longer
-/// what the package has) and records its build (older builds of the app are
+/// (`<root>/<app id>/<package identity>/`; again only once they were found
+/// changed) and records its build (older builds of the app are
 /// refused from now on): [`verify_package`], then [`accept_package`]. A
 /// package whose requirements `host` does not meet is refused before
 /// anything is written or accepted, its message naming every unmet one.
@@ -1062,6 +1065,9 @@ pub fn load_package(
 /// strictly (signature, certificate, revocations, hashes, its build not
 /// older than the highest accepted, and its requirements against `host`)
 /// and its assets written, but the builds accepted before keep verifying.
+/// Assets written before are used at once and compared with the package's on a
+/// thread ([`LoadedPackage::assets`]): when one was changed, the next call
+/// writes them again.
 /// An embedding app runs it, and once it decided the package is healthy
 /// (its first frame drawn, no fatal error for a while) calls
 /// [`accept_package`]; if it fails before, the app can go back to the
@@ -1102,8 +1108,9 @@ pub(crate) fn runs_on(
     host.check(&package.requirements)
 }
 
-/// Held while a package's assets are written or deleted: callers at once do
-/// not write, or delete, the same ones.
+/// Held while a package's assets are written, deleted or marked: callers at
+/// once do not write, or delete, the same ones. A start waits for it, so not
+/// while they are read.
 #[cfg(feature = "js-core")]
 pub(crate) static UNPACKED: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -1112,14 +1119,15 @@ pub(crate) static UNPACKED: std::sync::Mutex<()> = std::sync::Mutex::new(());
 pub(crate) const COMPLETE: &str = ".complete";
 
 /// Writes the assets of `package`, already verified, under `assets_root`
-/// (`<root>/<app id>/<package identity>/`), unless they are there as the
-/// package has them: the second half of [`verify_package`], for callers that
-/// check the verified header first (`updates::open`) and so verify once.
+/// (`<root>/<app id>/<package identity>/`), unless they are there: those are
+/// compared with the package's on a thread ([`package_assets::check`]). The
+/// second half of [`verify_package`], for callers that check the verified
+/// header first (`updates::open`) and so verify once.
 /// What a failure leaves there is not [`COMPLETE`]; it is not deleted, as
 /// another process may be writing it.
 #[cfg(feature = "js-core")]
 pub(crate) fn unpack_verified_package(
-    package: nsh_package::VerifiedPackage,
+    mut package: nsh_package::VerifiedPackage,
     assets_root: &std::path::Path,
 ) -> Result<LoadedPackage, UnpackError> {
     let bundle = Bundle::from_package(&package).map_err(UnpackError::Bundle)?;
@@ -1128,13 +1136,18 @@ pub(crate) fn unpack_verified_package(
     if let Some(app) = dir.parent() {
         package_assets::unlink(app).map_err(UnpackError::Write)?;
     }
-    if !package_assets::intact(&dir, &["assets"], &package) {
+    let assets = dir.join("assets");
+    let files = package_assets::Package::take(&mut package);
+    if package_assets::complete(&dir) {
+        package_assets::check(&dir, &["assets"], &assets, files);
+    } else {
         package_assets::unlink(&dir).map_err(UnpackError::Write)?;
-        package_assets::write(&dir, &package).map_err(UnpackError::Write)?;
+        package_assets::write(&dir, &files).map_err(UnpackError::Write)?;
+        nsh_core::extracted::written(&assets);
     }
     Ok(LoadedPackage {
         bundle,
-        assets: dir.join("assets"),
+        assets,
         receipt: package.receipt(),
         app: package.app,
     })
