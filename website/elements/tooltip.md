@@ -15,6 +15,7 @@ waiting: moving to another trigger within 300 ms of leaving shows that one's too
 tool of a toolbar tells what it is as the pointer passes; a press on a trigger ends it, and the next
 tooltip waits for its `delay` again. On macOS and iOS, the pointer or the app opens the tooltip.
 On other platforms and in terminals, the tooltip also opens at once when the keyboard moves focus to the trigger.
+A menu or popover that opens from the trigger hides its tooltip, however it was opened.
 This includes Tab, arrow keys, shortcuts and the app's `focus()` after a key. Moving focus away hides it.
 A click or a tap that focuses the trigger
 leaves the tooltip to the pointer, as `focus-visible:` styles do: the press hides it, and the pointer resting on the
