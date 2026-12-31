@@ -189,8 +189,7 @@ enum Command {
         /// (`Screen.js`, ...), loaded on demand: how web apps are published.
         #[arg(long)]
         split: bool,
-        /// Check the app's TypeScript with nshs (an experiment) first; it may
-        /// use what only nshs's language has.
+        /// Experimental: check the app's TypeScript with nshs first.
         #[arg(long)]
         nshs: bool,
     },
@@ -208,8 +207,7 @@ enum Command {
         /// The entry of the app `paths` are part of (set from them).
         #[arg(skip)]
         entry: PathBuf,
-        /// Run the test files and the apps they open on nshs (an experiment:
-        /// compiled from their TypeScript sources) in place of QuickJS.
+        /// Experimental: run the tests on nshs in place of QuickJS.
         #[arg(long)]
         nshs: bool,
         /// Run only the tests whose name contains this substring
@@ -425,7 +423,7 @@ enum Command {
             value_parser = clap::builder::BoolishValueParser::new()
         )]
         auto_reload: bool,
-        /// Run the app on nshs, as `nsh run --nshs`.
+        /// Experimental: run the app on nshs in place of QuickJS.
         #[arg(long)]
         nshs: bool,
     },
@@ -546,9 +544,8 @@ enum Command {
             value_parser = clap::builder::BoolishValueParser::new()
         )]
         auto_reload: bool,
-        /// Run the app on nshs (an experiment: compiled from its TypeScript
-        /// sources) in place of QuickJS (its JS bundle). With `--target web`
-        /// nshs checks the sources, and the browser runs their JS.
+        /// Experimental: run the app on nshs in place of QuickJS (with
+        /// `--target web`, only check it with nshs).
         #[arg(long)]
         nshs: bool,
     },
@@ -782,8 +779,7 @@ enum Command {
         /// imports of the extension, and it gives `--host` and `--api`.
         #[arg(long, requires = "extension", value_name = "DIR")]
         app: Option<PathBuf>,
-        /// Publish for an app packaged with `--nshs` (an experiment). An
-        /// extension published with it runs in hosts on nshs and on QuickJS.
+        /// Experimental: publish for an app packaged with `--nshs`.
         #[arg(long)]
         nshs: bool,
     },
@@ -934,10 +930,8 @@ struct PackageArgs {
     /// What to build for.
     #[arg(long, value_enum)]
     target: package::PackageTarget,
-    /// Run the packaged app on nshs (an experiment: compiled from its
-    /// TypeScript sources, with a runner built for it from this checkout) in
-    /// place of QuickJS. With `--target web` nshs checks the sources, and
-    /// the browser runs their JS.
+    /// Experimental: run the packaged app on nshs in place of QuickJS (with
+    /// `--target web`, only check it with nshs).
     #[arg(long)]
     nshs: bool,
     /// Output directory.

@@ -46,7 +46,7 @@ pub(crate) struct RunArgs {
     /// Log per-commit timings.
     #[arg(long)]
     trace: bool,
-    /// Run the app on nshs in place of QuickJS (`nsh run --nshs`).
+    /// Experimental: run the app on nshs in place of QuickJS.
     #[arg(long)]
     nshs: bool,
 }
