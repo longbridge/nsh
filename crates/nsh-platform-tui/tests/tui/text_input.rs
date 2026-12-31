@@ -1079,6 +1079,61 @@ fn killing_in_a_secure_field_deletes_text_without_writing_to_the_kill_ring() {
     draw_until(&mut view, &mut terminal, &rx, "plain:\"X\"");
 }
 
+#[test]
+fn a_single_line_field_yanks_killed_lines_as_one_line() {
+    let code = nsh_bundler::compile_module(
+        "App.tsx",
+        r#"
+        import { mount, signal, View, Text } from "nsh";
+        import { Input } from "nsh/base";
+        const many = signal(""), one = signal("");
+        mount(() => <View>
+            <Input multiline style={{ width: 160, height: 48 }}
+                onChange={({ value }) => many.set(value)} />
+            <Input defaultValue="ab" style={{ width: 160, height: 16 }}
+                onChange={({ value }) => one.set(value)} />
+            <Text>many:{JSON.stringify(many())} one:{JSON.stringify(one())}</Text>
+        </View>);
+    "#,
+        &[],
+    )
+    .unwrap();
+    let (mut view, rx) = surface();
+    let mut terminal = Terminal::new(TestBackend::new(60, 8)).unwrap();
+    view.load(Bundle::source(code)).unwrap();
+    draw_until(&mut view, &mut terminal, &rx, "many:\"\" one:\"\"");
+
+    // The whole text, killed at once. The multi-line field gets it back as it was.
+    view.handle(key("Tab"));
+    view.handle(Input::Paste("x\ny\n".into()));
+    view.handle(modified("a", true, false, true));
+    view.handle(modified("k", true, false, false));
+    draw_until(&mut view, &mut terminal, &rx, "many:\"\"");
+    view.handle(modified("y", true, false, false));
+    draw_until(&mut view, &mut terminal, &rx, r#"many:"x\ny\n""#);
+
+    view.handle(modified("a", true, false, true));
+    view.handle(modified("k", true, false, false));
+    draw_until(&mut view, &mut terminal, &rx, "many:\"\"");
+    view.handle(key("Tab"));
+    view.handle(key("End"));
+    view.handle(modified("y", true, false, false));
+    draw_until(&mut view, &mut terminal, &rx, "one:\"abx y\"");
+
+    // A line break alone leaves nothing to insert: the selection stays.
+    view.handle(modified("Tab", false, false, true));
+    view.handle(Input::Paste("\n".into()));
+    view.handle(key("ArrowUp"));
+    view.handle(modified("k", true, false, false));
+    draw_until(&mut view, &mut terminal, &rx, "many:\"\"");
+    view.handle(key("Tab"));
+    view.handle(modified("a", true, false, true));
+    view.handle(modified("y", true, false, false));
+    view.handle(key("End"));
+    view.handle(key("z"));
+    draw_until(&mut view, &mut terminal, &rx, "one:\"abx yz\"");
+}
+
 fn surface_with_clipboard() -> (
     nsh_platform_tui::AppView,
     crossbeam_channel::Receiver<()>,

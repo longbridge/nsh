@@ -877,12 +877,21 @@ static TERRAFORM: LanguageConfig = LanguageConfig {
 static INI: LanguageConfig = LanguageConfig {
     name: "INI",
     syntax_hint: "ini",
-    aliases: &["properties", "dosini"],
-    extensions: &["ini", "cfg", "conf", "properties", "inf"],
-    file_names: &[".editorconfig", ".gitconfig", ".npmrc"],
+    aliases: &["dosini"],
+    extensions: &["ini", "inf"],
+    // PHP reads no `#` comments.
+    file_names: &[".editorconfig", ".gitconfig", ".npmrc", "php-fpm.conf"],
     line_comment: Some(";"),
     block_comment: None,
     ..C_LIKE
+};
+
+/// Configuration files whose comment is `#`: Java's properties, and those of nginx, SSH, Redis and HAProxy.
+static PROPERTIES: LanguageConfig = LanguageConfig {
+    name: "Properties",
+    syntax_hint: "ini",
+    extensions: &["properties", "conf", "cfg"],
+    ..HASH
 };
 
 static CMAKE: LanguageConfig = LanguageConfig {
@@ -954,6 +963,7 @@ static LANGUAGES: &[&LanguageConfig] = &[
     &PROTOBUF,
     &TERRAFORM,
     &INI,
+    &PROPERTIES,
     &CMAKE,
 ];
 
@@ -1315,6 +1325,22 @@ mod tests {
         assert_eq!(language("refs.bib").name, "BibTeX");
         assert_eq!(language("ci.yml").name, "YAML");
         assert_eq!(language("pwsh").name, "PowerShell");
+    }
+
+    #[test]
+    fn configuration_files_have_the_comments_their_programs_read() {
+        for name in [
+            "properties",
+            "application.properties",
+            "nginx.conf",
+            "haproxy.cfg",
+        ] {
+            assert_eq!(language(name).line_comment, Some("#"), "{name}");
+            assert_eq!(language(name).syntax_hint, "ini", "{name}");
+        }
+        for name in ["ini", "dosini", "php.ini", "php-fpm.conf", ".gitconfig"] {
+            assert_eq!(language(name).line_comment, Some(";"), "{name}");
+        }
     }
 
     #[test]
