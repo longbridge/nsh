@@ -67,6 +67,8 @@ mod glass_overlays;
 #[cfg(all(target_os = "macos", feature = "shader"))]
 mod gpu_view;
 #[cfg(target_os = "macos")]
+mod host_exit;
+#[cfg(target_os = "macos")]
 mod hover_cursor;
 #[cfg(target_os = "macos")]
 mod image_drop_shadow;
@@ -266,6 +268,8 @@ mod video_controls;
 #[cfg(target_os = "macos")]
 mod web_background;
 #[cfg(target_os = "macos")]
+mod web_dialogs;
+#[cfg(target_os = "macos")]
 mod web_file_input;
 #[cfg(target_os = "macos")]
 mod web_focus;
@@ -353,6 +357,10 @@ fn main() {
             } else if std::env::var_os("NSH_QUIT_ANSWER_CHECK_ONLY").is_some() {
                 #[cfg(feature = "updater")]
                 quit_answer::run();
+            } else if std::env::var_os("NSH_HOST_EXIT_CASE").is_some() {
+                host_exit::run_case();
+            } else if std::env::var_os("NSH_HOST_EXIT_CHECK_ONLY").is_some() {
+                host_exit::run();
             } else if std::env::var_os("NSH_QUIT_CHECK_CASE").is_some() {
                 quit_requests::run_case();
             } else if std::env::var_os("NSH_QUIT_CHECK_ONLY").is_some() {
@@ -437,6 +445,8 @@ fn main() {
             } else if std::env::var_os("NSH_FILE_PANELS_CHECK_ONLY").is_some() {
                 window_press::run();
                 file_panels::run();
+            } else if std::env::var_os("NSH_WEB_DIALOGS_CHECK_ONLY").is_some() {
+                web_dialogs::run();
             } else if std::env::var_os("NSH_WEB_FILE_INPUT_CHECK_ONLY").is_some() {
                 window_press::run();
                 web_file_input::run();
@@ -700,6 +710,7 @@ fn main() {
                 #[cfg(feature = "updater")]
                 quit_answer::run();
                 quit_requests::run();
+                host_exit::run();
                 app_appearance::run();
                 #[cfg(feature = "js")]
                 implicit_quit::run();
@@ -742,6 +753,7 @@ fn main() {
                 menu_copy::run();
                 editor_selection_copy::run();
                 file_panels::run();
+                web_dialogs::run();
                 web_file_input::run();
                 tray_owner::run();
                 tray_access::run();

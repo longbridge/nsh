@@ -22,6 +22,8 @@ final class MediaSessionModel {
     boolean canPlay;
     boolean canPause;
     boolean canStop;
+    boolean canSkipNext;
+    boolean canSkipPrevious;
 
     /**
      * Reads one sub-command after opcode 71 ({@code encode.rs} {@code Command::MediaSession}) and returns whether the
@@ -61,10 +63,15 @@ final class MediaSessionModel {
                 boolean nextPlay = b.getInt() != 0;
                 boolean nextPause = b.getInt() != 0;
                 boolean nextStop = b.getInt() != 0;
-                if (canPlay == nextPlay && canPause == nextPause && canStop == nextStop) return false;
+                boolean nextSkipNext = b.getInt() != 0;
+                boolean nextSkipPrevious = b.getInt() != 0;
+                if (canPlay == nextPlay && canPause == nextPause && canStop == nextStop
+                        && canSkipNext == nextSkipNext && canSkipPrevious == nextSkipPrevious) return false;
                 canPlay = nextPlay;
                 canPause = nextPause;
                 canStop = nextStop;
+                canSkipNext = nextSkipNext;
+                canSkipPrevious = nextSkipPrevious;
                 return true;
             }
             default:
@@ -85,11 +92,14 @@ final class MediaSessionModel {
         canPlay = false;
         canPause = false;
         canStop = false;
+        canSkipNext = false;
+        canSkipPrevious = false;
     }
 
     /** Whether the app currently claims an OS {@code MediaSession}. */
     boolean active() {
-        return title != null || playbackState != STATE_NONE || canPlay || canPause || canStop;
+        return title != null || playbackState != STATE_NONE || canPlay || canPause || canStop
+                || canSkipNext || canSkipPrevious;
     }
 
     /**
@@ -105,6 +115,8 @@ final class MediaSessionModel {
         if ("play".equals(action)) return canPlay;
         if ("pause".equals(action)) return canPause;
         if ("stop".equals(action)) return canStop;
+        if ("nexttrack".equals(action)) return canSkipNext;
+        if ("previoustrack".equals(action)) return canSkipPrevious;
         return false;
     }
 
@@ -119,8 +131,8 @@ final class MediaSessionModel {
     }
 
     /**
-     * The transport buttons shown in the compact media notification (at most 2: the primary play/pause action for the
-     * current playback state, followed by stop when registered).
+     * Compact view shows the first three actions. Keep stop last so it only moves to the expanded
+     * view when previous, play/pause and next are all available.
      */
     String[] notificationActions() {
         String primary = null;
@@ -131,9 +143,15 @@ final class MediaSessionModel {
             if (canPlay) primary = "play";
             else if (canPause) primary = "pause";
         }
-        if (primary != null && canStop) return new String[] {primary, "stop"};
-        if (primary != null) return new String[] {primary};
-        if (canStop) return new String[] {"stop"};
-        return NO_ACTIONS;
+        int count = (canSkipPrevious ? 1 : 0) + (primary != null ? 1 : 0)
+                + (canSkipNext ? 1 : 0) + (canStop ? 1 : 0);
+        if (count == 0) return NO_ACTIONS;
+        String[] actions = new String[count];
+        int i = 0;
+        if (canSkipPrevious) actions[i++] = "previoustrack";
+        if (primary != null) actions[i++] = primary;
+        if (canSkipNext) actions[i++] = "nexttrack";
+        if (canStop) actions[i] = "stop";
+        return actions;
     }
 }
