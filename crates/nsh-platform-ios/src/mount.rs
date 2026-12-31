@@ -994,7 +994,7 @@ pub(crate) struct Mounter {
     /// with how many name each: soft while any does (`crate::scroll_edge`).
     soft_edges: Vec<(NodeId, nsh_core::ScrollEdge, u32)>,
     /// Display link for JS frame requests and pending native backdrops.
-    frame_link: Retained<objc2_quartz_core::CADisplayLink>,
+    frame_link: crate::animation::Link,
     frame_requested: Cell<bool>,
     /// Parents of screens, header items and modals (which are not
     /// subviews of their parent).
@@ -1327,6 +1327,7 @@ impl Mounter {
             return;
         }
         let fps = crate::fps::Fps::start(self.mtm);
+        fps.suspend(self.frame_link.suspended());
         self.control.set_perf_monitor(Some(fps.monitor.clone()));
         self.fps = Some(fps);
     }
@@ -1393,6 +1394,7 @@ impl Mounter {
             preview_anim_updated = self.apply_animations(AnimSource::Batch);
         }
         self.lay_out_untransformed();
+        self.shaders.moved();
         let finished_flushed = self.report_finished();
         if previews.as_ref().is_none_or(|p| !p.has_live()) {
             self.clear_preview_anim_tracking();
@@ -1596,7 +1598,7 @@ impl Mounter {
 
     fn wait_for_backdrop(&mut self, candidate: Option<NodeId>) {
         if self.backdrop_waiting != candidate && candidate.is_some() {
-            self.frame_link.setPaused(false);
+            self.frame_link.set_running(true);
         }
         self.backdrop_waiting = candidate;
     }
@@ -6182,6 +6184,8 @@ impl Mounter {
             if !(m.waiting_modals.is_empty() && m.closing_taken.is_empty()) {
                 let waiting = std::mem::take(&mut m.waiting_modals);
                 m.dirty_modals.extend(waiting);
+                // The wait took ticks of those a page has to come in.
+                m.shaders.revisit();
                 m.finish_navigation();
             }
         });
@@ -6298,6 +6302,8 @@ impl Mounter {
             {
                 m.deferred_stacks.swap_remove(i);
                 m.dirty_stacks.push(id);
+                // As in `present_waiting`.
+                m.shaders.revisit();
                 m.finish_navigation();
             }
         });
@@ -6697,6 +6703,7 @@ impl Mounter {
             .as_ref()
             .is_some_and(|c| c.isCollapsed() != split.collapsed);
         if moved {
+            self.shaders.revisit();
             self.finish_navigation();
         } else {
             self.report_split_sizes(id);
@@ -6713,6 +6720,8 @@ impl Mounter {
         mode: objc2_ui_kit::UISplitViewControllerDisplayMode,
         system: bool,
     ) {
+        // UIKit moves the columns itself: a shader in one goes on at once.
+        self.shaders.revisit();
         let Some(split) = self.splits.get_mut(&id) else {
             return;
         };
@@ -7726,17 +7735,31 @@ impl Mounter {
     /// JS waits for a display frame (`requestAnimationFrame`).
     pub(crate) fn request_frame(&self) {
         self.frame_requested.set(true);
-        self.frame_link.setPaused(false);
+        self.frame_link.set_running(true);
     }
 
     #[cfg(test)]
     pub(crate) fn frame_link_paused(&self) -> bool {
-        self.frame_link.isPaused()
+        self.frame_link.is_paused()
+    }
+
+    /// The surface's scene went to the background, or came back: none of
+    /// the surface's display links fires meanwhile
+    /// ([`crate::animation::Link::suspend`]).
+    pub(crate) fn suspend(&mut self, suspended: bool) {
+        self.animator.suspend(suspended);
+        self.frame_link.suspend(suspended);
+        self.shaders.suspend(suspended);
+        self.gpu.suspend(suspended);
+        self.text_colors.suspend(suspended);
+        if let Some(fps) = &self.fps {
+            fps.suspend(suspended);
+        }
     }
 
     /// The frame link fired.
     pub(crate) fn frame(&mut self) {
-        self.frame_link.setPaused(true);
+        self.frame_link.set_running(false);
         if self.frame_requested.replace(false) {
             self.control.frame();
         }
@@ -8433,7 +8456,7 @@ impl Mounter {
         self.pin_sticky(id);
         // Shader and GPU views scrolled back into sight render what fell
         // due.
-        self.shaders.revisit();
+        self.shaders.scrolled();
         self.gpu.reveal();
         if self.shaders.pictured()
             && let Some(s) = self.views.get(id as usize)
@@ -8745,6 +8768,7 @@ impl Mounter {
             self.anim_scratch_views.clear();
         }
         self.lay_out_untransformed();
+        self.shaders.moved();
         if backdrop_dirty && let Some((id, previous)) = self.animated_backdrop {
             self.follow_animated_background(id, previous);
         }
@@ -8898,8 +8922,6 @@ impl Drop for Mounter {
         }
         // Its application menu goes, as `setApplicationMenu(null)` does.
         crate::main_menu::set(&self.shared, None, self.mtm);
-        // The link retains its target; invalidating breaks the cycle.
-        self.frame_link.invalidate();
     }
 }
 
