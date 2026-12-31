@@ -526,7 +526,17 @@ final class Audio {
 
         void setPlaying(boolean playing) {
             this.playing = playing;
-            noisy.heard(playing && volume > 0);
+            listenForNoisy();
+        }
+
+        void setPausedByFocus(boolean paused) {
+            pausedByFocus = paused;
+            listenForNoisy();
+        }
+
+        /** One paused by the focus hears it too: it would play on out of the speaker. */
+        private void listenForNoisy() {
+            noisy.heard((playing || pausedByFocus) && volume > 0);
         }
 
         /** The duration, or -1 for a live stream. */
@@ -809,7 +819,7 @@ final class Audio {
         }
 
         void abandonFocus() {
-            pausedByFocus = false;
+            setPausedByFocus(false);
             if (focusRequest == null) return;
             hasFocus = false;
             AudioManager manager = (AudioManager) mounter.context.getSystemService(Context.AUDIO_SERVICE);
@@ -824,13 +834,13 @@ final class Audio {
             } else if (change == AudioManager.AUDIOFOCUS_LOSS) {
                 // Gone for good: the app plays it again.
                 hasFocus = false;
-                pausedByFocus = false;
+                setPausedByFocus(false);
                 if (playing) pause();
             } else if (playing) {
                 // Lost for a while (a call, a navigation prompt): back on GAIN, which the request still stands for.
                 hasFocus = false;
+                setPausedByFocus(true);
                 pause(true);
-                pausedByFocus = true;
             }
         }
     }
