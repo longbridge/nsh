@@ -8,7 +8,9 @@
 //! A keyboard sink (a caretless multiline input, as RichEditor and Editor
 //! type through) keeps riding the transform while it composes nothing; an
 //! input method's query commits the offset first, and its composition
-//! scrolls live (nsh#5621).
+//! scrolls live (nsh#5621). One beside the scroll view, which moves to its
+//! caret only as it hears of a composition (as the editors' sinks do after a
+//! scroll), is there when an input method first asks.
 
 use std::{
     cell::RefCell,
@@ -93,6 +95,39 @@ fn Page() -> impl IntoElement {
             .bind_translate_x(&x)
             .child(text("●")),
     )
+}
+
+/// Where the sink of [`Beside`] waits, and where it goes to compose.
+const WAITS: f32 = 200.0;
+const COMPOSES: f32 = 80.0;
+
+/// A keyboard sink beside a scroll view, not in it, as the editors have it.
+#[component]
+fn Beside() -> impl IntoElement {
+    let top = signal(WAITS);
+    view()
+        .flex_1()
+        .child(
+            scroll()
+                .absolute()
+                .inset_0()
+                .child(view().test_id("content").h(px(3000.0))),
+        )
+        .child(
+            input()
+                .test_id("beside")
+                .multiline(true)
+                .caret(false)
+                .text_size(px(14.0))
+                .absolute()
+                .left(px(300.0))
+                .top(move || Length::from(px(top.get())))
+                .w(px(1.0))
+                .h(px(20.0))
+                .on_composition_change(move |e: &Composition| {
+                    top.set(if e.composing { COMPOSES } else { WAITS })
+                }),
+        )
 }
 
 /// Runs the app's events for `ms`.
@@ -270,6 +305,75 @@ fn click(window: &NSWindow, x: f64, y: f64) {
     pump(120);
 }
 
+/// The first question of an input method that composes right after a scroll
+/// finds the sink where the composition moved it: it asks once, before the
+/// run loop gets to what the engine sent. An engine that takes more than a
+/// frame is not waited for, so a busy machine gets a few tries.
+fn asks_after_a_scroll(window: &NSWindow, mtm: MainThreadMarker) {
+    let surface = platform::AppView::new(
+        mtm,
+        platform::AppOptions {
+            size: (SIZE.0 as i32, SIZE.1 as i32),
+            ..Default::default()
+        },
+    );
+    window.setContentView(Some(&surface.view()));
+    surface.load(platform::App::Rust(platform::Root::of::<Beside>()));
+    window.makeKeyAndOrderFront(None);
+    let root = surface.view();
+    until("the sink beside", || {
+        view_with_id(&root, "beside").is_some()
+    });
+    pump(300);
+    let sink = view_with_id(&root, "beside").unwrap();
+    let text = find(&sink, &|v| {
+        v.downcast_ref::<objc2_app_kit::NSTextView>().is_some()
+    })
+    .map(|v| v.downcast::<objc2_app_kit::NSTextView>().unwrap())
+    .expect("the sink's text view");
+    assert!(window.makeFirstResponder(Some(&text)));
+    let at = |y: f32| {
+        on_screen(
+            window,
+            NSRect::new(NSPoint::new(300.0, f64::from(y)), NSSize::new(1.0, 20.0)),
+        )
+    };
+    let mark = |marked: &str| {
+        let marked = NSString::from_str(marked);
+        // SAFETY: NSTextInputClient's method on the main thread, as an
+        // input method calls it.
+        let _: () = unsafe {
+            msg_send![
+                &*text,
+                setMarkedText: &*marked,
+                selectedRange: NSRange::new(marked.length(), 0),
+                replacementRange: NSRange::new(isize::MAX as usize, 0)
+            ]
+        };
+    };
+    let mut t = objc2_foundation::NSProcessInfo::processInfo().systemUptime();
+    let there = (0..5).any(|_| {
+        for (dy, phase) in [(0, 1), (20, 2), (20, 2), (20, 2), (0, 4)] {
+            t += 0.016;
+            window.sendEvent(&wheel(dy, phase, t));
+            pump(16);
+        }
+        mark("n");
+        // SAFETY: NSTextInputClient's query on the main thread.
+        let rect = unsafe {
+            text.firstRectForCharacterRange_actualRange(NSRange::new(0, 1), std::ptr::null_mut())
+        };
+        mark("");
+        pump(200);
+        let composes = at(COMPOSES);
+        println!("input layer scroll: beside {rect:?}, composes at {composes:?}");
+        let mid = rect.origin.y + rect.size.height / 2.0;
+        (composes.origin.y..composes.origin.y + 20.0).contains(&mid)
+    });
+    assert!(there, "an input method opens where the sink waited");
+    surface.stop();
+}
+
 pub(super) fn run() {
     let mtm = MainThreadMarker::new().expect("the checks run on the main thread");
     let app = NSApplication::sharedApplication(mtm);
@@ -287,6 +391,7 @@ pub(super) fn run() {
     // SAFETY: This scope retains the window until after it closes.
     unsafe { window.setReleasedWhenClosed(false) };
     window.setTitle(&NSString::from_str("NSH input layer scroll regression"));
+    asks_after_a_scroll(&window, mtm);
     let surface = platform::AppView::new(
         mtm,
         platform::AppOptions {

@@ -95,8 +95,9 @@ pub const WAIT: Duration = Duration::from_secs(5);
 const QUIET: Duration = Duration::from_millis(100);
 
 /// How long a look of [`Headless::next_frame`] waits in real time on a
-/// paused clock ([`Headless::pause_clock`]), as `waitUntil` looks on the
-/// system's clock.
+/// paused clock ([`Headless::pause_clock`]), and how long
+/// [`Headless::wait_until`] waits between predicate checks in real time,
+/// matching `waitUntil` on the system clock.
 const PAUSED_LOOK: Duration = Duration::from_millis(50);
 /// How long a step waits for the app to be quiet at most: an app with a
 /// running timer or animation never is.
@@ -1814,7 +1815,16 @@ impl Headless {
             );
         }
         if let Some(window) = self.screen.take_back_asked() {
-            self.go_back_to(self.screen.back_target_in(window));
+            let target = match self.screen.back_target_in(window) {
+                // A press no listener took names the app's root. An app
+                // whose windows are all its own (`<Window>`) has nothing
+                // there: it goes back where the press would have without a
+                // listener, on a desktop in the window the keys go to
+                // (#9242).
+                Back::Nothing if window == ROOT_ID => self.back_target(),
+                target => target,
+            };
+            self.go_back_to(target);
         }
         // A page's history follows its pages, dialogs and address.
         self.sync_history();
@@ -2545,9 +2555,10 @@ impl Headless {
     /// app window dismiss first, matching those native hosts (and TUI); on the
     /// web, the real host runs `history.back()`, not Escape, so `back` goes
     /// straight to navigation. Otherwise, in the newest modal, else the whole
-    /// screen, the innermost stack that can go back tells its top page
-    /// (`onBackPress`, when it listens) and pops it (`onDismiss`) unless the
-    /// page keeps the user (`popOnBack={false}`); without one, the newest
+    /// screen (on a desktop, the window the keys go to), the innermost stack
+    /// that can go back tells its top page (`onBackPress`, when it listens)
+    /// and pops it (`onDismiss`) unless the page keeps the user
+    /// (`popOnBack={false}`); without one, the newest
     /// dialog gets a close attempt (`onCancel`, reason `"cancel"`) and closes
     /// when `closeOnEscape`. Fails when there is nothing to go back from.
     pub fn back(&mut self) -> Result<(), String> {
@@ -2604,19 +2615,35 @@ impl Headless {
         self.done()
     }
 
-    /// Goes back as a platform does; false when nothing could. The
-    /// root's back listener hears it first, outside dialogs (the overlays'
-    /// `onCancel`, `BackHandler`; what none takes comes back as the app's
-    /// `Command::Back`, which goes back without asking).
+    /// Goes back as a platform does, where [`Self::back_target`] says;
+    /// false when nothing could. The root view in front hears it first
+    /// when it listens: the newest dialog's or the key window's for the
+    /// overlays in it (`onCancel`), else the app's, for its overlays and
+    /// `BackHandler`. What none takes comes back as the app's
+    /// `Command::Back`, which goes back without asking, in the same window.
     fn go_back(&mut self) -> bool {
-        let control = self.engine.control();
-        let target = self.screen.back_target();
-        if !matches!(target, Back::Close { .. }) && self.screen.hears(ROOT_ID, EventKind::BackPress)
-        {
-            control.dispatch_event(ROOT_ID, EventKind::BackPress, EventPayload::None);
+        let hears = |id: &NodeId| self.screen.hears(*id, EventKind::BackPress);
+        let front = self
+            .screen
+            .newest_modal()
+            .or_else(|| Some(self.screen.key_window()).filter(hears))
+            .unwrap_or(ROOT_ID);
+        if hears(&front) {
+            self.engine
+                .control()
+                .dispatch_event(front, EventKind::BackPress, EventPayload::None);
             return true;
         }
-        self.go_back_to(target)
+        self.go_back_to(self.back_target())
+    }
+
+    /// What going back acts on now: on a desktop in the window the keys go
+    /// to, elsewhere on the whole screen.
+    pub(super) fn back_target(&self) -> Back {
+        match self.windows {
+            Some(_) => self.screen.back_target_in(self.screen.key_window()),
+            None => self.screen.back_target(),
+        }
     }
 
     fn go_back_to(&mut self, target: Back) -> bool {
@@ -2742,13 +2769,19 @@ impl Headless {
         while !done(&self.screen) {
             // The clock moves by the timeout at most; then the wait goes on
             // for what comes from outside the app, until as much real time
-            // passed.
+            // passed. Cap each real-time wait to `PAUSED_LOOK` so `done` is
+            // rechecked periodically when the screen is idle.
             let pumped = match clock_end {
                 Some(end) if self.clock.now() < end => {
                     let left = end.saturating_duration_since(self.clock.now());
                     self.wait_frame(left.min(WAIT_STEP))
                 }
-                _ => self.pump(deadline),
+                _ => {
+                    let look_deadline = Instant::now()
+                        .checked_add(PAUSED_LOOK)
+                        .map_or(deadline, |look| look.min(deadline));
+                    self.pump(look_deadline)
+                }
             };
             match pumped {
                 // An app that keeps rendering does not hold the wait past
@@ -3515,12 +3548,16 @@ impl Headless {
             return;
         }
         let shown = marked.as_ref().map(|m| format!("{}{m}", input.text));
+        // Where it is marked, as AppKit says: the input's text is reported
+        // only with a commit.
+        let start = input.text.encode_utf16().count() as f64;
         let payload = EventPayload::Map(vec![
             ("composing", PayloadValue::Bool(marked.is_some())),
             (
                 "text",
                 PayloadValue::Str(marked.clone().unwrap_or_default()),
             ),
+            ("start", PayloadValue::Number(start)),
         ]);
         input.composition = marked;
         input.valued_while_composing = false;
@@ -8646,6 +8683,85 @@ mod tests {
         app.first_render().unwrap();
         assert!(seen.load(Ordering::Relaxed) > 0);
         assert!(app.shows("Label"));
+    }
+
+    /// Two pages; a back listener that takes the press while the second
+    /// shows; and a dialog with an Escape binding that passes the key on.
+    #[component]
+    fn TakenBackThenDialog() -> impl IntoElement {
+        let pages = signal(vec![0_u32, 1]);
+        let open = signal(false);
+        let hits = signal(0);
+        nsh_core::element::on_back_press(move || {
+            hits.update(|n| *n += 1);
+            true
+        });
+        view()
+            .flex_1()
+            .child(text(move || {
+                format!("pages {} hits {}", pages.get().len(), hits.get())
+            }))
+            .child(
+                view()
+                    .test_id("open")
+                    .on_press(move || open.set(true))
+                    .child(text("Open")),
+            )
+            .child(nsh_base::nav_stack().flex_1().child(each(
+                move || pages.get(),
+                |&page: &u32| page,
+                move |page, _| {
+                    let page = page.get_untracked();
+                    nsh_base::nav_page()
+                        .on_dismiss(move |_: &()| pages.update(|p| p.retain(|p| *p < page)))
+                        .child(text(format!("page {page}")))
+                },
+            )))
+            .child(dynamic(move || {
+                open.get().then(|| {
+                    let handle = std::rc::Rc::new(std::cell::RefCell::new(
+                        None::<nsh_core::element::KeyBindingHandle>,
+                    ));
+                    let always = KeyOptions {
+                        when: When::Always,
+                        ..Default::default()
+                    };
+                    let bound = nsh_core::element::on_key_with_handle("escape", always, {
+                        let handle = handle.clone();
+                        move |_| {
+                            if let Some(h) = handle.borrow().as_ref() {
+                                h.pass_on();
+                            }
+                        }
+                    });
+                    *handle.borrow_mut() = Some(bound);
+                    nsh_base::dialog()
+                        .on_close(move || open.set(false))
+                        .child(input().test_id("field").auto_focus(true))
+                })
+            }))
+    }
+
+    /// A press the app's listener took is over: an Escape a dialog's binding
+    /// passes on later closes the dialog, not the page the press was for.
+    #[test]
+    fn escape_closes_a_dialog_after_a_listener_took_a_back() {
+        for os in [Os::MacOs, Os::Windows, Os::Linux] {
+            let mut config = EngineConfig::new(crate::windowed_root::<TakenBackThenDialog>());
+            config.environment.os = os;
+            config.environment.idiom = nsh_core::platform::Idiom::Desktop;
+            let mut app = Headless::start(config).unwrap();
+            app.first_render().unwrap();
+            app.wait_for("pages 2 hits 0").unwrap();
+            app.back().unwrap();
+            app.wait_for("pages 2 hits 1").unwrap();
+            app.press("id:open").unwrap();
+            app.wait_for("id:field").unwrap();
+            app.press_key("escape").unwrap();
+            app.wait_for_gone("id:field", Duration::from_secs(2))
+                .unwrap_or_else(|e| panic!("{os:?}: {e}"));
+            assert!(app.shows("pages 2 hits 1"), "{os:?}");
+        }
     }
 
     // Escape bound in the main window and in a window of the app's own.

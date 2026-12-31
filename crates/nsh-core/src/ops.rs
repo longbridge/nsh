@@ -2075,8 +2075,8 @@ pub enum HeaderItemContent {
 pub struct HeaderItem {
     /// Optional key for keeping a `UIBarButtonItem` across updates: a kept
     /// button takes the new title, symbol, label, menu and state in place.
-    /// Without a key, a button is kept only while its position and its
-    /// content are unchanged; any other change makes a new one. It is also
+    /// Without a key, a button is kept only while its content is
+    /// unchanged; any other change makes a new one. It is also
     /// the button's accessibility identifier, as a view's `testID` is:
     /// tests name it by `id:<key>`.
     pub key: Option<Arc<str>>,
@@ -2794,6 +2794,15 @@ pub enum ScreenProp {
     /// and dialogs share it.
     #[prop(js = "statusBar", on = SCREEN | MODAL)]
     StatusBar(Option<StatusBarSetting>),
+    /// `systemBarsHidden`: the page or dialog fills the screen (iOS and
+    /// Android; ignored on the desktops and the web): `true` hides the status
+    /// bar whatever its `statusBar` says, and with it Android's navigation
+    /// bar, which a swipe from the edge shows for a moment, and iOS's home
+    /// indicator, which shows again on a touch. Not set, it is what the page
+    /// or dialog below says, as the fields of `statusBar`; the bars come back
+    /// when the page or dialog that hid them goes.
+    #[prop(js = "systemBarsHidden", on = SCREEN | MODAL)]
+    SystemBarsHidden(Option<bool>),
     /// `ios={{ supportedOrientations }}` / `android={{ supportedOrientations }}`:
     /// the orientations the screen may take while the page is shown
     /// (default: the app's). Of the pages in the tree and displayed (not
@@ -3837,6 +3846,10 @@ pub struct StatusBarConfig {
     pub hidden: bool,
     /// Animate the change.
     pub animated: bool,
+    /// The page or dialog shown fills the screen (`systemBarsHidden`): the
+    /// status bar is hidden, and with it Android's navigation bar and iOS's
+    /// home indicator.
+    pub full_screen: bool,
 }
 
 /// A status bar setting: what it sets; the fields it leaves out keep the
@@ -4196,6 +4209,10 @@ pub enum Prop {
     /// removed, each row that stays keeping its cell (precedes the new
     /// `Count`). Set by the runtime's lists.
     ListDiff(std::rc::Rc<crate::list_diff::ListDiff>),
+    /// Whether a list classifies its items by type for cell pooling
+    /// (`itemType` / `List::item_type`), so the core queries item types only
+    /// for lists that use them. Set by the runtime's and components' lists.
+    ListTyped(bool),
     /// `inverted`: laid out from the end, item 0 last (chat style); starts scrolled
     /// to the end and keeps its distance from the end as content changes.
     #[prop(js = "inverted", on = LIST)]
@@ -4572,6 +4589,12 @@ pub enum Prop {
     /// layout, rather than laid out through (a holder of the app's JSX is).
     #[prop(js = "ownBox", internal)]
     OwnBox(bool),
+    /// Set by Rust components whose flex rows share their room equally (a
+    /// calendar's weeks): where its content gives the view's main size, it
+    /// is what its items need to flex by the same fraction, so equal shares
+    /// are each as wide as the widest item. Not a JS prop.
+    #[doc(hidden)]
+    IntrinsicFlexFraction(bool),
     /// An accessibility property.
     #[prop(nested)]
     Accessibility(AccessibilityProp),
@@ -5050,6 +5073,10 @@ impl Template {
         true
     }
 }
+
+// A mount queues one op per change, thousands at once, and each takes the
+// size of the largest variant: box what would make it grow.
+const _: () = assert!(size_of::<Op>() <= 128);
 
 /// A mutation produced by the JS renderer.
 #[derive(Debug)]

@@ -50,6 +50,10 @@ pub(crate) struct Shared {
     /// Whether the app may answer an input's edit by writing the text the
     /// input had, which queues no op ([`Host::take_ops`] looks for it).
     pub(crate) watches_texts: Cell<bool>,
+    /// Whether a `Command::LayoutAnimation` was queued since the last
+    /// [`Host::take_ops`]; render-slot recycling falls back to fresh nodes
+    /// for that turn so frame animations never run across different items.
+    pub(crate) has_layout_animation: Cell<bool>,
     /// Native nodes collected since the last [`Host::take_ops`] (their
     /// finalizers queue here: the op queue may be borrowed meanwhile).
     pub(crate) releases: RefCell<Vec<NodeId>>,
@@ -85,10 +89,7 @@ pub(crate) struct Shared {
     /// sockets), handed to their calls' `System`.
     pub(crate) system_quotas: nsh_core::element::Quotas,
     /// The VM's scheduler, for native transports that start its I/O runtime.
-    #[cfg_attr(
-        not(all(not(target_arch = "wasm32"), feature = "websocket")),
-        allow(dead_code)
-    )]
+    #[allow(dead_code)] // read with `nsh-core`'s `websocket` only
     pub(crate) scheduler: std::rc::Weak<Scheduler>,
     /// The VM's state of the runtime's Rust modules (`process`'s
     /// children), closed when the VM goes.
@@ -710,7 +711,7 @@ impl Host {
     #[doc(hidden)]
     pub fn set_extension_runtime_handler(
         &self,
-        handler: Rc<dyn Fn(crate::runtime_extensions::Event)>,
+        handler: Rc<dyn Fn(nsh_core::runtime::extension_requests::Event)>,
     ) {
         if self.fatal().is_some() || !self.cx.is_live() {
             return;
@@ -1003,6 +1004,22 @@ impl Host {
         .unwrap_or(ListItemKey::Failed)
     }
 
+    /// What recycling pool type id row `index` of virtual list `list` belongs
+    /// to (`itemType`), or `0` when untyped, out of range, or the callback
+    /// threw (reported as an uncaught exception).
+    #[doc(hidden)]
+    pub fn list_item_type(&self, list: NodeId, index: u32) -> u32 {
+        self.guarded(Phase::Call, || {
+            self.cx.with(|cx| {
+                crate::list::row_type(cx.as_raw().as_ptr(), list, index).unwrap_or_else(|()| {
+                    self.report::<()>(&cx, Err(rquickjs::Error::Exception));
+                    0
+                })
+            })
+        })
+        .unwrap_or(0)
+    }
+
     /// Resolves the promises of finished (or interrupted) native animations.
     pub fn animations_finished(&self, finished: &[nsh_core::animation::Finished]) {
         self.guarded(Phase::Call, || {
@@ -1069,6 +1086,7 @@ impl Host {
             out.append(&mut ops);
         }
         drop(ops);
+        self.shared.has_layout_animation.set(false);
         let mut releases = self.shared.releases.borrow_mut();
         out.extend(releases.drain(..).map(|id| Op::Release { id }));
         drop(releases);
@@ -3042,7 +3060,7 @@ const report = (v) => text(String(v));
             .collect()
     }
 
-    #[cfg(all(not(target_arch = "wasm32"), feature = "websocket"))]
+    nsh_core::__if_websocket!({
     #[test]
     fn native_future_wakes_engine_and_resumes_without_idle_polling() {
         let host = Host::new().unwrap();
@@ -3077,7 +3095,6 @@ const report = (v) => text(String(v));
         assert!(!host.has_system_tasks());
     }
 
-    #[cfg(all(not(target_arch = "wasm32"), feature = "websocket"))]
     #[test]
     fn dropping_host_cancels_pending_native_future_and_wake_callback() {
         struct Dropped(Arc<AtomicBool>);
@@ -3115,7 +3132,6 @@ const report = (v) => text(String(v));
         );
     }
 
-    #[cfg(all(not(target_arch = "wasm32"), feature = "websocket"))]
     #[test]
     fn stopping_host_cancels_native_work_without_dropping_snapshot() {
         struct Dropped(Arc<AtomicBool>);
@@ -3172,7 +3188,6 @@ const report = (v) => text(String(v));
         );
     }
 
-    #[cfg(all(not(target_arch = "wasm32"), feature = "websocket"))]
     #[test]
     fn top_level_await_resumes_and_reports_rejection_on_native_wake() {
         let mut host = Host::new().unwrap();
@@ -3208,7 +3223,6 @@ const report = (v) => text(String(v));
         );
     }
 
-    #[cfg(all(not(target_arch = "wasm32"), feature = "websocket"))]
     #[test]
     fn oom_retires_pending_native_future_without_dropping_host() {
         struct Dropped(Arc<AtomicBool>);
@@ -3240,6 +3254,7 @@ const report = (v) => text(String(v));
         assert!(dropped.load(Ordering::SeqCst));
         assert!(!host.has_system_tasks());
     }
+    } else {});
 
     #[test]
     fn host_entry_points_on_retired_context_are_noops() {
@@ -3988,6 +4003,33 @@ const report = (v) => text(String(v));
             expected.push("agrees");
         }
         assert_eq!(reported(&host), expected);
+    }
+
+    /// A formatter and `toLocaleDateString` both write a month without a day
+    /// by its stand-alone name.
+    #[test]
+    fn formats_a_month_without_a_day_by_its_stand_alone_name() {
+        let host = Host::new().unwrap();
+        let mut languages = serde_json::Map::new();
+        let data = nsh_i18n::language_data("ru").unwrap();
+        languages.insert("ru".into(), serde_json::from_str(data).unwrap());
+        host.cx
+            .with(|cx| crate::web::add_languages(cx.as_raw().as_ptr(), languages));
+        host.eval_source(&format!(
+            r#"{REPORT}
+            const at = Date.UTC(2026, 0, 15);
+            const month = {{ timeZone: "UTC", month: "long", year: "numeric" }};
+            const day = {{ ...month, day: "numeric" }};
+            report(new Intl.DateTimeFormat("ru", month).format(at));
+            report(new Date(at).toLocaleDateString("ru", month));
+            report(new Intl.DateTimeFormat("ru", day).format(at));
+            "#
+        ))
+        .unwrap();
+        assert_eq!(
+            reported(&host),
+            ["январь 2026", "январь 2026", "15 января 2026"]
+        );
     }
 
     /// `Intl` and the `toLocaleString`s format natively, in the device's

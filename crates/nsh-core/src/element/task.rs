@@ -73,6 +73,18 @@ pub(crate) enum Action {
         takes: bool,
     },
     Command(NodeId, Command),
+    /// The updater restarts the app into what it installed or downloaded:
+    /// `Application.restart()`'s command, but NSH's own, so it needs no
+    /// `application` capability (`Core::updater_restart`).
+    #[cfg(all(
+        feature = "updater",
+        any(
+            all(target_os = "linux", not(target_env = "ohos")),
+            target_os = "macos",
+            windows
+        )
+    ))]
+    UpdaterRestart,
     /// A listener a ref adds to its element's node, or takes off it
     /// ([`super::ElementRef::listen_mouse_move`]).
     Listen {
@@ -338,6 +350,9 @@ pub(crate) enum Action {
     /// the node, with the layout of the last commit; `None`: the pointer
     /// left.
     HoverAt(NodeId, Option<crate::MouseEvent>, AnswerSlot<crate::Cursor>),
+    /// Holds what a pointer down at the page position would press inside
+    /// the node, with the layout of the last commit; `None`: it is up.
+    PressDownAt(NodeId, Option<crate::Point<crate::Points>>),
 }
 
 /// What a sound or a player asks of the core ([`Action::Audio`]).

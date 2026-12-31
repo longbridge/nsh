@@ -277,7 +277,7 @@ fn is_back_key(vk: u16, m: Modifiers) -> bool {
 fn record(surface: &Surface, view: &NshView, rasterize: bool) -> Option<Picture> {
     let gfx = crate::gfx::get().ok()?;
     let (hwnd, scale) = crate::app_window::window_showing(surface, view);
-    let dark = crate::system::dark(surface);
+    let dark = crate::shell::dark(surface, hwnd);
     let params = crate::text::rendering_params(hwnd, scale);
     let dc = &gfx.dc;
     // Draws the subtree on `dc`'s current target, under `transform`.
@@ -1483,16 +1483,22 @@ impl Nav {
         }
     }
 
-    /// Going back: a stack inside the newest modal pops, else the modal
-    /// asks to close; without a modal the app's `onBackPress` hears it
-    /// first when it listens (it sends `Command::Back` when no listener
-    /// takes it), else the innermost stack pops. Whether something took it.
+    /// Going back in the window the input is in (the main one or one of the
+    /// app's own): the root view in front hears it first when it listens
+    /// (the newest modal's or the window's for the overlays in it, the main
+    /// window's for `onBackPress` too; `Command::Back` comes when none
+    /// takes it). Else a stack inside the newest modal pops, else the modal
+    /// asks to close; without a modal the innermost stack pops. Whether
+    /// something took it.
     fn go_back(&mut self, surface: &Rc<Surface>) -> bool {
-        self.go_back_in(
-            surface,
-            surface.root.state().events.contains(EventKind::BackPress),
-            Self::input_window(surface).as_ref(),
-        )
+        let window = Self::input_window(surface);
+        let front = self.focus_scope_in(surface, window.clone());
+        let back_press = front.state().events.contains(EventKind::BackPress);
+        if back_press && front != surface.root {
+            surface.event(front.id(), EventKind::BackPress, EventPayload::None);
+            return true;
+        }
+        self.go_back_in(surface, back_press, window.as_ref())
     }
 
     /// Goes back to what [`Nav::back_target_in`] names.
@@ -1924,8 +1930,16 @@ pub(crate) fn in_focus_scope(surface: &Surface, view: &NshView) -> bool {
 /// Whether `view` is attached, belongs to the window receiving input, and is
 /// within that window's active modal focus scope.
 pub(crate) fn in_input_scope(surface: &Surface, view: &NshView) -> bool {
-    view.attached()
-        && crate::app_window::window_of(surface, view) == surface.input_root().id()
+    view.attached() && in_active_window(surface, view)
+}
+
+/// A page kept mounted keeps its selection, but not the keyboard.
+pub(crate) fn receives_selection_keys(surface: &Surface, view: &NshView) -> bool {
+    is_shown(view) && in_active_window(surface, view)
+}
+
+fn in_active_window(surface: &Surface, view: &NshView) -> bool {
+    crate::app_window::window_of(surface, view) == surface.input_root().id()
         && in_focus_scope(surface, view)
 }
 

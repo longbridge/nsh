@@ -828,7 +828,7 @@ fn props(input: DeriveInput) -> syn::Result<TokenStream2> {
                 specs.push(quote! {
                     #ui::PropSpec {
                         name: #js,
-                        ts: #ui::ts_of::<#ty>()(types),
+                        ts: types.text(#ui::ts_of::<#ty>()),
                         optional: #optional,
                         doc: #field_doc,
                         kind: #ui::PropKind::Value,
@@ -843,7 +843,7 @@ fn props(input: DeriveInput) -> syn::Result<TokenStream2> {
                 specs.push(quote! {
                     #ui::PropSpec {
                         name: #js,
-                        ts: if #ui::DECLARATIONS {
+                        ts: if types.wanted() {
                             ::std::format!("({}) => JSX.Element", #ui::render_params_of::<#t>()(types))
                         } else {
                             ::std::string::String::new()
@@ -868,7 +868,7 @@ fn props(input: DeriveInput) -> syn::Result<TokenStream2> {
                 specs.push(quote! {
                     #ui::PropSpec {
                         name: #js,
-                        ts: if #ui::DECLARATIONS {
+                        ts: if types.wanted() {
                             ::std::string::String::from("JSX.Element")
                         } else {
                             ::std::string::String::new()
@@ -914,7 +914,7 @@ fn props(input: DeriveInput) -> syn::Result<TokenStream2> {
                 specs.push(quote! {
                     #ui::PropSpec {
                         name: "children",
-                        ts: if #ui::DECLARATIONS {
+                        ts: if types.wanted() {
                             ::std::string::String::from("JSX.Element")
                         } else {
                             ::std::string::String::new()
@@ -1289,7 +1289,7 @@ fn event(input: DeriveInput) -> syn::Result<TokenStream2> {
                 #ui::EventSpec {
                     name: #js,
                     arg: "event",
-                    data: if #ui::DECLARATIONS {
+                    data: if types.wanted() {
                         let fields: ::std::vec::Vec<::std::string::String> = ::std::vec![
                             #(::std::format!("{}: {}", #keys, <#tys as #ui::JsValue>::ts_type(types))),*
                         ];
@@ -1344,7 +1344,7 @@ fn event(input: DeriveInput) -> syn::Result<TokenStream2> {
                     #ui::EventSpec {
                         name: #js,
                         arg: #arg,
-                        data: if #ui::DECLARATIONS {
+                        data: if types.wanted() {
                             ::std::string::String::from("void")
                         } else {
                             ::std::string::String::new()
@@ -1365,7 +1365,7 @@ fn event(input: DeriveInput) -> syn::Result<TokenStream2> {
             Fields::Unnamed(f) if f.unnamed.len() == 1 && arg == "event" => {
                 let ty = &f.unnamed[0].ty;
                 specs.push(quote! {
-                    #ui::EventSpec { name: #js, arg: "event", data: #ui::ts_of::<#ty>()(types), doc: #doc }
+                    #ui::EventSpec { name: #js, arg: "event", data: types.text(#ui::ts_of::<#ty>()), doc: #doc }
                 });
                 name_arms.push(quote!(Self::#ident(..) => #js));
                 data_arms.push(quote!(Self::#ident(v) => #ui::JsValue::to_js(v, host)));
@@ -1384,7 +1384,7 @@ fn event(input: DeriveInput) -> syn::Result<TokenStream2> {
                     #ui::EventSpec {
                         name: #js,
                         arg: "event",
-                        data: if #ui::DECLARATIONS {
+                        data: if types.wanted() {
                             ::std::format!("{{ {}: {} }}", #key, <#ty as #ui::JsValue>::ts_type(types))
                         } else {
                             ::std::string::String::new()
@@ -1425,7 +1425,7 @@ fn event(input: DeriveInput) -> syn::Result<TokenStream2> {
                     #ui::EventSpec {
                         name: #js,
                         arg: #arg,
-                        data: if #ui::DECLARATIONS {
+                        data: if types.wanted() {
                             let fields: ::std::vec::Vec<::std::string::String> = ::std::vec![
                                 #(::std::format!("{}: {}", #keys, <#tys as #ui::JsValue>::ts_type(types))),*
                             ];

@@ -336,6 +336,7 @@ fn range_drag(dt: Dt, hit_view: ElementRef) -> impl Fn(&TouchEvent) + Clone {
         let dt = dt.clone();
         move |range| {
             hit_view.cancel_press();
+            dt.release_cell();
             dt.take_focus();
             dt.select_drag_range(range);
         }
@@ -425,6 +426,7 @@ fn hit_layer(dt: Dt, lead: Lead) -> impl IntoElement {
     let (scroll_dt, hscroll_dt, strip_dt) = (dt.clone(), dt.clone(), dt.clone());
     let (top_dt, height_dt, width_dt) = (dt.clone(), dt.clone(), dt.clone());
     let (press, hover, menu) = (dt.clone(), dt.clone(), dt.clone());
+    let touch = dt.clone();
     let indicator_dt = dt.clone();
     let wheel = dt.clone();
     let scaled = {
@@ -450,6 +452,7 @@ fn hit_layer(dt: Dt, lead: Lead) -> impl IntoElement {
         })
         .bounces(move || props.bounces.get())
         .on_scroll(move |e: &ScrollEvent| {
+            scroll_dt.release_cell();
             if scroll_dt
                 .wheel_y
                 .get_untracked()
@@ -509,6 +512,7 @@ fn hit_layer(dt: Dt, lead: Lead) -> impl IntoElement {
                             move |_: &Point<Points>| dt.rest()
                         })
                         .on_scroll(move |e: &ScrollEvent| {
+                            hscroll_dt.release_cell();
                             if hscroll_dt
                                 .wheel_x
                                 .get_untracked()
@@ -550,7 +554,10 @@ fn hit_layer(dt: Dt, lead: Lead) -> impl IntoElement {
                                     let cursor = dt.cell_cursor;
                                     move || cursor.get()
                                 })
-                                .on_touch(drag)
+                                .on_touch(move |e: &TouchEvent| {
+                                    touch.press_state(e);
+                                    drag(e);
+                                })
                                 .on(EventKind::Press, move |p: &EventPayload| {
                                     if let EventPayload::Press(e) = p {
                                         press.press_with(e);
@@ -1767,7 +1774,10 @@ fn cell_content(
                 text: render_dt.cell_text(row, def),
                 ..value
             };
-            Some((render, key.clone(), value, row_hash.get()))
+            // Which cell it is: what a view of one holds never goes to
+            // another's.
+            let cell = u64::from(value.row) << 32 | u64::from(value.column);
+            Some((render, key.clone(), cell, value, row_hash.get()))
         })
         .into_element()
     } else {

@@ -56,7 +56,7 @@
 //!   placed band over the boundary (9 points
 //!   thick, the boundary's line in its middle; on touch screens its hit
 //!   slop adds 10 points on either side), with the resize cursor and the
-//!   role `adjustable`, a `group` whose child, the indicator, is the app's
+//!   role `splitter`, a `group` whose child, the indicator, is the app's
 //!   (`handleClass`, `handleStyle`; its `group-hover:` / `group-active:`
 //!   classes follow the band's hover and press), and so is what is in it
 //!   (`renderHandle`, a render prop keyed by the handle's index, told its
@@ -97,7 +97,7 @@
 //!   A drag the system takes goes back to 0, then ends there, here and in a
 //!   group.
 //!
-//! **Screen readers** adjust a group's handles: each is `adjustable`
+//! **Screen readers** adjust a group's handles: each is a `splitter`
 //! with the `increment` and `decrement` actions (VoiceOver's swipe up and
 //! down, TalkBack's volume keys), which move it 10 points as a whole drag
 //! would (reported with `onResize`; nothing while `disabled`), and its

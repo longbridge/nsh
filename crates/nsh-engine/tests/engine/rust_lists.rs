@@ -373,7 +373,7 @@ fn start_js(app: &str) -> (Engine, Receiver<MountBatch>) {
     let entry = dir.join("App.tsx");
     std::fs::write(&entry, app).unwrap();
     let ui_sets = vec![crate::test_ui::registry()];
-    let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+    let bundle = crate::vm::bundle(&nsh_bundler::BundleOptions {
         entry,
         minify: false,
         split: false,
@@ -390,7 +390,7 @@ fn start_js(app: &str) -> (Engine, Receiver<MountBatch>) {
     let (tx, rx) = crossbeam_channel::unbounded();
     let config = EngineConfig {
         // SAFETY: compiled just now by this runtime.
-        app: App::Js(unsafe { nsh_engine::Bundle::bytecode(bytecode) }),
+        app: App::Js(unsafe { crate::vm::bytecode(bytecode) }),
         viewport: Size::new(px(390.0), px(844.0)),
         trace: false,
         content_culling: false,
@@ -493,4 +493,31 @@ fn rust_components_call_the_methods_of_components_they_render() {
         "the stepper shows its new value: {:?}",
         tree.texts
     );
+}
+
+/// A list whose rows turn out far shorter than estimated.
+#[component]
+fn ShortRows() -> impl IntoElement {
+    list(200, |at| {
+        text(move || format!("row {}", at.index())).h(px(20.0))
+    })
+    .estimated_item_size(px(230.0))
+    .flex_1()
+}
+
+/// Filling the window takes more rounds than a commit has: the rows its last
+/// round asked for come with the next one (#9145).
+#[test]
+fn rows_a_commit_ran_out_of_rounds_for_are_made() {
+    let (engine, rx) = start(Root::of::<ShortRows>());
+    let mut tree = Tree::default();
+    tree.drain(&rx);
+    let list = tree.cell(tree.find("row 0").unwrap()).unwrap().0;
+    engine.control().scroll(list, point(px(0.0), px(900.0)), 0);
+    tree.drain(&rx);
+    // 900 / 20 = 45 is the first row in view, 844 points hold 43.
+    let missing: Vec<u32> = (45..88)
+        .filter(|n| !tree.shows(&format!("row {n}")))
+        .collect();
+    assert_eq!(missing, [0; 0]);
 }

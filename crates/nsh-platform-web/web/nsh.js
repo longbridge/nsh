@@ -153,6 +153,14 @@ const ARIA_ROLES = {
  * and `aria-valuemax` on (ARIA 1.2, range widgets). */
 const RANGE_ROLES = new Set(["slider", "scrollbar", "spinbutton", "progressbar", "meter", "separator"]);
 
+/** The roles ARIA allows `aria-required` on (ARIA 1.2): a button or generic
+ * container does not take it. */
+const REQUIRED_ROLES = new Set([
+  "checkbox", "columnheader", "combobox", "gridcell", "listbox",
+  "radiogroup", "rowheader", "searchbox", "spinbutton", "switch",
+  "textbox", "tree", "treegrid",
+]);
+
 /** Reconcile accessibility props with the element's current attributes. */
 function setAriaAttribute(el, name, value) {
   const next = value == null || value === false ? null : String(value);
@@ -3610,6 +3618,10 @@ class Player {
         }
         return null;
       }
+      case "scroll_room": {
+        const el = this.views.get(query.id);
+        return el?.isConnected && el._kind === "scroll" ? this.scrollRoom(el, query.horizontal) : null;
+      }
       case "input_text": {
         const field = this.views.get(query.id)?._field;
         return field ? field.value : null;
@@ -6269,14 +6281,15 @@ class Player {
   op_e([, id, events]) {
     const el = this.view(id);
     if (!el) return;
-    const listened = el === this.root && el._events?.has("onBackPress");
+    const listened = !!el._events?.has("onBackPress");
     el._events = new Set(events);
     // `onRequestClose` closes one too (`modalCloses`).
     if (el._kind === "modal") this.syncPages();
-    if (el === this.root && listened !== el._events.has("onBackPress")) {
-      // The app started or stopped hearing the back button: its entry
-      // (`holdsBack`) comes or goes.
-      if (!listened) this.backLetGo = false;
+    if (listened !== el._events.has("onBackPress")) {
+      // The app, or a dialog for an overlay in it, started or stopped
+      // hearing the back button: its entry (`holdsBack`, `backDepth`)
+      // comes or goes.
+      if (el === this.root && !listened) this.backLetGo = false;
       this.syncHistorySoon();
     }
     if (el._events.has("onMouseMove")) this.mouseTracked.add(id);
@@ -6669,7 +6682,9 @@ class Player {
     const said = p.current || p.hasPopup || p.expanded != null;
     if (button && p.selected && !said) el._toggled = true;
     const toggled = el._toggled && !said ? String(!!p.selected) : null;
-    set("aria-selected", !button && p.selected && "true");
+    // Nor has a radio one: `Radio` says it is checked and selected both, for
+    // the platforms whose screen readers read the latter, and is checked here.
+    set("aria-selected", !button && role !== "radio" && p.selected && "true");
     set("aria-checked", p.checked);
     set("aria-busy", p.busy && "true");
     // `false` too: a collapsed combo box or disclosure says so.
@@ -6678,6 +6693,12 @@ class Player {
     set("aria-pressed", p.pressed ?? toggled);
     set("aria-current", p.current);
     set("aria-invalid", p.invalid && "true");
+    // Asked of the DOM only for a view that is required or has been: most
+    // never are, and this runs for each at every change.
+    if (!el._field && (p.required || el._required)) {
+      el._required = p.required;
+      set("aria-required", p.required && REQUIRED_ROLES.has(role) && "true");
+    }
     if (el._field) this.fieldAria(el, el._field);
     set("aria-level", p.level);
     const [min, max, now, text] = p.value ?? [];
@@ -6843,6 +6864,13 @@ class Player {
     setAriaAttribute(el, "aria-label", null);
     setAriaAttribute(el, "aria-description", null);
     set("aria-invalid", p.invalid && "true");
+    // As in `updateAria`; the wrapper may hold it from before the field.
+    if (p.required || el._required) {
+      el._required = p.required;
+      const takes = !p.role || p.role === "none" || REQUIRED_ROLES.has(ARIA_ROLES[p.role] ?? p.role);
+      set("aria-required", p.required && takes && "true");
+      setAriaAttribute(el, "aria-required", null);
+    }
     // A combo box's field is the combo box: the focus stays in it while
     // its list is open, and its active descendant is the highlighted row.
     const combobox = p.role === "combobox";
@@ -9848,6 +9876,20 @@ class Player {
     el.classList.toggle("nsh-fits", fits);
   }
 
+  /** How far scroll view `el` can still scroll along an axis (`testPage`):
+   * towards its left or top, and towards its right or bottom, in the
+   * viewport's CSS pixels. A mirrored list's offset counts from the left as
+   * well. The boxes of the view and its content keep the fractions that
+   * `scrollHeight` and `clientHeight` round away: at the end of a list whose
+   * length has a fraction, those can leave a whole pixel to scroll. */
+  scrollRoom(el, horizontal) {
+    if (el._behavior?.enabled === false || !(this.zooms(el) || !!el._horizontal === horizontal)) return [0, 0];
+    const view = el.getBoundingClientRect();
+    const content = el._spacer.getBoundingClientRect();
+    const [start, end] = horizontal ? ["left", "right"] : ["top", "bottom"];
+    return [Math.max(0, view[start] - content[start]), Math.max(0, content[end] - view[end])];
+  }
+
   snapMarkers(el) {
     const b = el._behavior;
     for (const m of el._markers ?? []) m.remove();
@@ -10480,6 +10522,9 @@ class Player {
       if (!this.barHit(el, e)) continue;
       const h = !!el._horizontal;
       e.preventDefault();
+      // The press also began a drag that selects in the text under the bar
+      // (`textDragPointer`, in the capture phase).
+      this.clearTextDrag();
       el._barHeld = true;
       // Snapping would move the content under the thumb: back once it ends.
       el.style.scrollSnapType = "none";
@@ -10697,7 +10742,8 @@ class Player {
     const [x0, x1] = [-fw, cw];
     const [y0, y1] = [-fh, ch];
     const box = `${x0} ${x1} ${y0} ${y1}`;
-    if (el._fadeBox !== box) {
+    const newBox = el._fadeBox !== box;
+    if (newBox) {
       el._fadeBox = box;
       s.boxSizing = "border-box";
       s.left = `${x0}px`;
@@ -10717,14 +10763,18 @@ class Player {
     const across = (el._content[1 - axis] * z + el._frame[3 - axis]) / z;
     const image = `linear-gradient(${h ? "to right" : "to bottom"}, rgba(0,0,0,${1 - s0}) ${pad}px, #000 ${pad + l0 / z}px, `
       + `#000 ${pad + len - l1 / z}px, rgba(0,0,0,${1 - s1}) ${pad + len}px)`;
-    if (el._fadeImage !== image) {
+    const newImage = el._fadeImage !== image;
+    if (newImage) {
       el._fadeImage = image;
       s[`${p}Image`] = image;
-      s[`${p}Size`] = h ? `${len + 2 * pad}px ${2 * across}px` : `${2 * across}px ${len + 2 * pad}px`;
       s[`${p}Repeat`] = "no-repeat";
       // Placed from the content's origin, over the whole box.
       s[`${p}Origin`] = "padding-box";
       s[`${p}Clip`] = "border-box";
+    }
+    // A change across the axis leaves the image the same, not the box.
+    if (newImage || newBox) {
+      s[`${p}Size`] = h ? `${len + 2 * pad}px ${2 * across}px` : `${2 * across}px ${len + 2 * pad}px`;
     }
     const position = h ? `${start - pad}px ${-across}px` : `${-across}px ${start - pad}px`;
     if (el._fadePosition !== position) {
@@ -11196,7 +11246,7 @@ class Player {
       // it out (`paintTree`).
       if (img && !this.paintable(img)) canvas._tainted = true;
       return img;
-    });
+    }, ratio);
     // A canvas and an image can round a fractional edge differently.
     if (w > 0 && h > 0 && w <= ICON_SIZE && h <= ICON_SIZE && pw * ph <= ICON_PIXELS &&
         Number.isInteger(w) && Number.isInteger(h) && w * ratio === pw && h * ratio === ph &&
@@ -11296,9 +11346,10 @@ class Player {
    * Replays a drawing (`cv`'s operations, `src/canvas.rs`) onto 2D context
    * `cx`, whose transform maps points: `slots` are its animated values
    * (missing ones read 0), `image(uri)` the loaded image a `drawImage`
-   * names, or none (it draws nothing).
+   * names, or none (it draws nothing). `ratio` is the caller's points to
+   * pixels scale (the pixel ratio `draw` set, or `renderCanvas`'s scale).
    */
-  replayCanvas(cx, ops, slots, image) {
+  replayCanvas(cx, ops, slots, image, ratio) {
     cx.save();
     const v = (n) => (Array.isArray(n) && n[0] === "$" ? (slots?.[n[1]] ?? 0) : n);
     const paint = (p) => {
@@ -11353,6 +11404,15 @@ class Player {
           );
         } else if (name === "fillText" || name === "strokeText") {
           cx[name](args[0], ...args.slice(1).map(v));
+        } else if (name === "setTransform") {
+          // A drawing's transform is relative to the view, not the device
+          // (CanvasOp::SetTransform; macOS composes with the layer's base via
+          // `concat_ctm`), so compose it onto the caller's points to pixels
+          // scale instead of replacing it.
+          cx.setTransform(
+            v(args[0]) * ratio, v(args[1]) * ratio, v(args[2]) * ratio,
+            v(args[3]) * ratio, v(args[4]) * ratio, v(args[5]) * ratio,
+          );
         } else if (name === "setLineDash") {
           cx.setLineDash(args[0]);
         } else if (typeof cx[name] === "function") {
@@ -11385,7 +11445,7 @@ class Player {
       const images = new Map(await Promise.all(uris.map(async (uri) => [uri, await this.offscreenImage(uri)])));
       const { canvas, cx } = this.offscreenCanvas(width, height);
       cx.setTransform(scale, 0, 0, scale, 0, 0);
-      this.replayCanvas(cx, ops, null, (uri) => images.get(uri));
+      this.replayCanvas(cx, ops, null, (uri) => images.get(uri), scale);
       let blob;
       try {
         blob = canvas.convertToBlob
@@ -12386,16 +12446,18 @@ class Player {
   }
 
   /**
-   * Going back (Escape, the browser's or the mouse's back button): a stack
-   * inside the newest modal pops, else that modal asks to close; without a
-   * modal the app's `onBackPress` hears it first when it listens (it sends
-   * `Command::Back` when no listener takes it), else the innermost stack
-   * pops. Decided here from what is mounted, as on Android and desktops.
-   * Whether something took it.
+   * Going back (Escape, the browser's or the mouse's back button): the root
+   * view in front hears it first when it listens (the newest modal's for the
+   * overlays in it, the app's for its own and `onBackPress`; `Command::Back`
+   * comes when none takes it), else a stack inside the newest modal pops,
+   * else that modal asks to close; without a modal the innermost stack pops.
+   * Decided here from what is mounted, as on Android and desktops. Whether
+   * something took it.
    */
   back() {
-    if (!this.backModal() && this.root._events?.has("onBackPress")) {
-      this.event(ROOT_ID, "onBackPress");
+    const front = this.backModal() ?? this.root;
+    if (front._events?.has("onBackPress")) {
+      this.event(front._id, "onBackPress");
       return true;
     }
     return this.defaultBack();
@@ -12903,7 +12965,14 @@ class Player {
   }
 
   backDepth() {
-    let depth = [...this.root.children].filter((el) => el._kind === "modal" && !this.modalGoing(el)).length;
+    let depth = 0;
+    for (const el of this.root.children) {
+      if (el._kind !== "modal" || this.modalGoing(el)) continue;
+      // One more above a dialog's own while an overlay in it hears the back
+      // button, as the app's (`holdsBack`): the dialog keeps its entry when
+      // the overlay takes a back.
+      depth += el._events?.has("onBackPress") ? 2 : 1;
+    }
     for (const el of this.views.values()) {
       if (el._kind === "stack" && this.stackShown(el) && !this.inGoingModal(el)) {
         depth += Math.max(0, this.screensOf(el).length - 1);
@@ -14420,7 +14489,7 @@ class Player {
         break;
       case "mediaSessionMetadata": this.setMediaSessionMetadata(args[0], args[1], args[2]); break;
       case "mediaSessionPlaybackState": this.setMediaSessionPlaybackState(args[0]); break;
-      case "mediaSessionActions": this.setMediaSessionActions(args[0], args[1], args[2]); break;
+      case "mediaSessionActions": this.setMediaSessionActions(args[0], args[1], args[2], args[3], args[4]); break;
       case "audioLoad": this.audioLoad(args[0], () => this.audioBytesFromBase64(args[1]), args[3]); break;
       case "audioLoadUrl": this.audioLoad(args[0], () => this.audioFetch(args[1], args[2]), args[3]); break;
       case "audioPlay": this.audioPlay(args[0], args[1], args[2]); break;
@@ -15087,7 +15156,7 @@ class Player {
   }
 
   // `MediaSession` (`navigator.mediaSession`): metadata, playbackState and
-  // transport action handlers (`play`, `pause`, `stop`).
+  // transport action handlers.
   setMediaSessionMetadata(title, artist, album) {
     if (!this.mediaSession || !navigator?.mediaSession) return;
     this.mediaSessionDirty = true;
@@ -15117,11 +15186,14 @@ class Player {
     }
   }
 
-  setMediaSessionActions(play, pause, stop) {
+  setMediaSessionActions(play, pause, stop, nextTrack, previousTrack) {
     if (!this.mediaSession || !navigator?.mediaSession) return;
     this.mediaSessionDirty = true;
     const app = this.app;
-    for (const [action, enabled] of [["play", play], ["pause", pause], ["stop", stop]]) {
+    for (const [action, enabled] of [
+      ["play", play], ["pause", pause], ["stop", stop],
+      ["nexttrack", nextTrack], ["previoustrack", previousTrack],
+    ]) {
       try {
         navigator.mediaSession.setActionHandler(
           action,
@@ -15139,7 +15211,7 @@ class Player {
     if (typeof navigator === "undefined" || !navigator?.mediaSession) return;
     try { navigator.mediaSession.metadata = null; } catch {}
     try { navigator.mediaSession.playbackState = "none"; } catch {}
-    for (const action of ["play", "pause", "stop"]) {
+    for (const action of ["play", "pause", "stop", "nexttrack", "previoustrack"]) {
       try { navigator.mediaSession.setActionHandler(action, null); } catch {}
     }
   }
@@ -17970,6 +18042,11 @@ class Player {
     el._applied++;
     this.settleMirrors();
     if (el._mirrored) x = el._mirrorMax - x;
+    // Zoomable content goes to both; any other view along its axis.
+    if (!this.zooms(el)) {
+      if (el._horizontal) y = el.scrollTop;
+      else x = el.scrollLeft;
+    }
     // A command takes over the view's pan momentum, as the native
     // backends interrupt theirs.
     this.stopPanGlide(el);

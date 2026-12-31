@@ -77,8 +77,20 @@ pub(crate) fn pick_images(surface: &Rc<Surface>, id: u32, request: PickRequest) 
             control.dispatch_event(ROOT_ID, EventKind::Pick, EventPayload::Picked { id, files });
         });
     if let Err(e) = spawned {
-        log::warn!("cannot show the file dialog: {e}");
+        pick_not_started(surface, id, e);
     }
+}
+
+pub(crate) fn pick_not_started(surface: &Surface, id: u32, e: std::io::Error) {
+    log::warn!("cannot show the file dialog: {e}");
+    surface.event(
+        ROOT_ID,
+        EventKind::Pick,
+        EventPayload::Picked {
+            id,
+            files: Vec::new(),
+        },
+    );
 }
 
 /// The paths picked in the dialog; none when it was cancelled.
@@ -858,6 +870,24 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn a_pick_is_answered_when_its_thread_cannot_start() {
+        let surface = Surface::new(Default::default());
+        surface.record_events();
+        pick_not_started(&surface, 7, std::io::Error::other("cannot start thread"));
+        assert_eq!(
+            surface.take_events(),
+            [(
+                ROOT_ID,
+                EventKind::Pick,
+                EventPayload::Picked {
+                    id: 7,
+                    files: Vec::new()
+                }
+            )]
+        );
+    }
 
     fn px(w: i32, h: i32) -> Size<DevicePixels> {
         Size::new(DevicePixels(w), DevicePixels(h))

@@ -52,6 +52,9 @@ user-facing page is `website/elements/editor.md`; how each module works inside i
   lines. The JS API speaks positions (`EditorPosition`: a line and a UTF-16 column from 0, as JS strings and LSP's
   `Position` do), converted at the edge (`Buffer::position` / `offset_of`, clamped), so a language server's
   diagnostics pass through as they come.
+- **Subword moves** scan the rope in the direction of travel until the next part of the identifier. A run of
+  underscores goes with the following part when moving right and the preceding one when moving left. The
+  capital in `HTML|Parser` starts a part because a lowercase letter follows it, even across the caret.
 - **An edit is a change list.** `Buffer::edit` takes the edits of one command at once (ranges of the text as it is,
   sorted, not overlapping) with the selections before and after, and returns the `Change`s applied; everything that
   follows the text (the display map, the highlighter, marks, matches) is brought up to date from them in
@@ -68,6 +71,7 @@ user-facing page is `website/elements/editor.md`; how each module works inside i
   to the smallest unit around it that is larger, without a syntax tree: the word, a string's contents (the language's
   `string_quotes`, paired on the line), the string, a bracket pair's contents, the pair, the line's text, the whole
   lines, the text; `shrinkSelection` retraces those steps while nothing else moved the selections.
+  `transposeCharacters` takes pairs in text order and skips a pair that shares a grapheme with the previous swap.
 - **The text is controlled or the editor's own.** `value` replaces the text as one undoable edit that changes only
   what differs (the common prefix and suffix stay, so carets and folds away from the change stay with their text); the
   value `onChange` just reported is recognized and costs nothing. `defaultValue` is the first text of an uncontrolled
@@ -199,7 +203,8 @@ show it, which the editor does itself for its caret, and doing it again moved th
 animated, when the editor took the focus. While the text scrolls it stays where it is, from the second move on, and
 goes to the caret when the scroll ends, the caret moves or an input method starts to compose (`sink_place.rs`, which
 `RichEditor`'s sink uses too): in its parent it moves, unlike the text, and on macOS a view that moves has AppKit lay
-out the whole window and update its tracking areas on that frame. It holds only what was just typed: each `onChange` is
+out the whole window and update its tracking areas on that frame. On macOS an input method asks for the caret before
+that move, so its question waits for it (`text_input::catch_up`). It holds only what was just typed: each `onChange` is
 compared with what it held around the place in it the caret stands for, and the difference becomes Backspaces,
 forward deletions (one per grapheme deleted) and typed text at every selection (`sink_changed`, `sink_text.rs`), which is how autocorrection and
 input methods that replace their text work. The caret stands for the sink's end until the platform moves the sink's
@@ -213,6 +218,11 @@ the composed text's width in that font, and the
 placeholder hides while a composition shows in an empty editor. The sink is emptied when the caret moves (unless a composition is under way) and once it holds 256 bytes.
 A press while an input method composes first ends the composition where it was typed, as in a native text field, and is
 made once the commit is in the text (`Ed::after_composition`).
+`onCompositionChange` (`EditorEvent::CompositionChange(bool)`) reports a composition's start and end, last in
+`Ed::composition`: after the committed text's `onChange`, with the text, selections and sink settled, since an observer
+can replace the text or remove the editor. A text the app sets (`value`, `setValue`) whose change reaches the line
+composed in ends the composition (`Ed::replace_text`, `end_composition_for_app`), as `RichEditor` does: the sink gets
+`commit_composition`, and what the platform reports before that end is not typed into the new text (`Sink::ending`).
 A paste reaches the sink as a paste event (`PasteBehavior::Report`). When the editor is not read-only, `Ed::paste_event`
 forwards the `PasteEvent` to `onPaste` through `Input::__on_paste_forward` (granting exact-path `fs/promises` read
 access for `uris` only on delivery to a listening JS handler), and then inserts `p.text` through `Editing::paste` when

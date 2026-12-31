@@ -24,7 +24,7 @@ function closed(url: string) {
   const socket = new WebSocket(url);
   let message = "";
   socket.onerror = (e) => {
-    message = (e as Event & { message?: string }).message ?? "";
+    message = e.message ?? "";
   };
   socket.onclose = (e) => {
     const by = message.includes('network: "live"') ? "the test" : "the network";

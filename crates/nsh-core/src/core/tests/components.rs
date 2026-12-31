@@ -1667,6 +1667,84 @@ fn a_slot_passed_on_gives_its_props_to_the_apps_element() {
     assert!(is_trigger(&c, 6));
 }
 
+/// A pressable with a label of its own.
+#[component]
+fn PlainButton() -> impl IntoElement {
+    view()
+        .label("Open")
+        .on_press(|| HEARD.with(|h| h.set(h.get() + 10)))
+}
+
+/// A component whose view's root is another one's, as a styled button's.
+#[component]
+fn StyledButton() -> impl IntoElement {
+    plain_button()
+}
+
+/// The app's element may be a component whose view's root is another
+/// component, made after the slot was placed: every part it takes moves to
+/// the id that one makes the node under.
+#[test]
+fn a_slot_passed_on_gives_its_props_to_a_component_built_on_another() {
+    let mut registry = Registry::new();
+    registry.register::<PassedOnHeard>();
+    registry.register::<StyledButton>();
+    let mut c = core();
+    c.set_components(registry);
+    HEARD.with(|h| h.set(0));
+    let component = |id, name: &str| Op::SetProp {
+        id,
+        prop: Prop::Component(name.into()),
+    };
+    let insert = |parent, child| Op::Insert {
+        parent,
+        child,
+        before: None,
+    };
+    apply(
+        &mut c,
+        vec![
+            app_view(2),
+            component(2, std::any::type_name::<PassedOnHeard>()),
+            insert(ROOT_ID, 2),
+            app_view(4),
+            Op::SetProp {
+                id: 4,
+                prop: Prop::ComponentSlot("trigger".into()),
+            },
+            app_view(6),
+            component(6, std::any::type_name::<StyledButton>()),
+            insert(4, 6),
+            insert(2, 4),
+        ],
+    );
+    c.commit().unwrap();
+    assert!(is_trigger(&c, 6));
+    let trigger = props_of(&c, 6).accessibility;
+    assert_eq!(trigger.label.as_deref(), Some("Open"));
+    assert_eq!(trigger.description.as_deref(), Some("passed on"));
+
+    let node = c.nodes[c.key(6).unwrap() as usize].id;
+    c.component_event(node, EventKind::Press, &EventPayload::None);
+    c.commit();
+    assert_eq!(props_of(&c, 6).accessibility.state.expanded, Some(true));
+    assert_eq!(HEARD.with(Cell::get), 11);
+
+    // The parts go: its own is left.
+    let placed = PLACED.with(Cell::get).expect("placed");
+    {
+        let _entered = c.components.runtime.enter();
+        placed.set(false);
+    }
+    c.commit();
+    assert!(!is_trigger(&c, 6));
+    let own = props_of(&c, 6).accessibility;
+    assert_eq!(own.label.as_deref(), Some("Open"));
+    assert_eq!(own.description, None);
+    c.component_event(node, EventKind::Press, &EventPayload::None);
+    assert_eq!(HEARD.with(Cell::get), 21);
+}
+
 /// The component passing a slot on may listen to it and describe it
 /// itself: the app's element takes both parts, the one's it is passed on
 /// to over the other's, and both hear its events.
@@ -5814,6 +5892,125 @@ fn virtual_lists_drop_rows_that_are_gone() {
     assert!(shown.iter().all(|t| !t.starts_with("failed")), "{shown:?}");
 }
 
+thread_local! {
+    /// What a press in [`SelfRemoving`] read of its row's label, and how
+    /// often the label's run reached its end.
+    static LABELS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    static LABEL_RUNS: Cell<u32> = const { Cell::new(0) };
+}
+
+/// A press on a row removes the last row, then reads a memo of its own row:
+/// one that reads the row's position, then another memo of the row.
+#[component]
+fn SelfRemoving() -> impl IntoElement {
+    let rows = signal(vec!["one", "two", "three"]);
+    list(
+        move || rows.with(Vec::len),
+        move |at| {
+            let suffix = computed(move || format!("/{}", rows.with(Vec::len)));
+            let label = computed(move || {
+                let name = rows.with(|r| r.get(at.index()).copied().unwrap_or("gone"));
+                let label = format!("{name}{}", suffix.get());
+                LABEL_RUNS.set(LABEL_RUNS.get() + 1);
+                label
+            });
+            text(move || label.get())
+                .h(px(40.0))
+                .on_press(move |_: &()| {
+                    rows.update(|r| {
+                        r.pop();
+                    });
+                    LABELS.with_borrow_mut(|l| l.push(label.get()));
+                })
+        },
+    )
+    .estimated_item_size(px(40.0))
+    .flex_1()
+}
+
+/// The memo's run lets its own row go. It stops there; where nothing can
+/// stop it (the web), it goes on to its end, and the page with it.
+#[test]
+fn a_row_that_removes_itself_still_reads_its_memos() {
+    for (finishes, runs) in [(false, 2), (true, 3)] {
+        let mut c = core();
+        c.mount_root(&crate::element::Root::new::<SelfRemoving>(|| ()));
+        crate::reactive::FINISHES_RUNS.set(finishes);
+        let batch = c.commit().unwrap();
+        let last = batch
+            .items
+            .iter()
+            .find_map(|i| match i {
+                MountItem::Text { id, text, .. } if text.text == "three/3" => Some(*id),
+                _ => None,
+            })
+            .expect("the last row");
+        let before = LABEL_RUNS.get();
+        c.component_event(last, EventKind::Press, &EventPayload::None);
+        // What it was before the row went.
+        assert_eq!(LABELS.take(), ["three/3"]);
+        // The rows that stay, and this one where it is not stopped.
+        assert_eq!(LABEL_RUNS.get() - before, runs);
+        let _ = c.commit();
+        assert!(c.components.runtime.take_failures().is_empty());
+    }
+}
+
+/// Rows far shorter than estimated.
+#[component]
+fn ShortRows() -> impl IntoElement {
+    list(200, |at| {
+        text(move || format!("row {}", at.index())).h(px(20.0))
+    })
+    .estimated_item_size(px(230.0))
+    .flex_1()
+}
+
+/// A commit that ran out of rounds keeps the binds its last round asked
+/// for, tells its caller to commit again, and the next one makes them.
+#[test]
+fn virtual_lists_keep_the_binds_a_commit_left_over() {
+    let mut c = core();
+    c.mount_root(&crate::element::Root::new::<ShortRows>(|| ()));
+    let batch = c.commit().unwrap();
+    let list = batch
+        .items
+        .iter()
+        .find_map(|i| match i {
+            MountItem::Create { id, kind } if *kind == ViewKind::Scroll => Some(*id),
+            _ => None,
+        })
+        .expect("a list");
+    let mut binds = Vec::new();
+    let mut commits = 0;
+    let mut settle = |c: &mut Core<FakeEngine>| {
+        loop {
+            commits += 1;
+            assert!(commits < 20, "the list never settles");
+            let _ = c.commit();
+            binds.clear();
+            c.take_list_binds(&mut binds);
+            if binds.is_empty() {
+                return;
+            }
+            // Nothing for the caller to bind.
+            assert!(binds.iter().all(|b| b.list == list && b.binds.is_empty()));
+        }
+    };
+    settle(&mut c);
+    c.set_scroll_offset(list, point(px(0.0), px(900.0)), 0);
+    settle(&mut c);
+    assert!(commits > 2, "no commit ran out of rounds");
+    let key = c.key(list).unwrap();
+    let state = c.nodes[key as usize].list.as_ref().unwrap();
+    let first = 900 / 20;
+    let last = first + (c.nodes[key as usize].frame.size.height.0 / 20.0) as u32;
+    let missing: Vec<u32> = (first..last)
+        .filter(|&n| !state.slots.iter().any(|s| s.rendered == Some(n)))
+        .collect();
+    assert_eq!(missing, [0; 0]);
+}
+
 // A list of wrapping texts beside a panel shown while `narrow`; a
 // press toggles the panel inside `animate_layout` when `animated`.
 thread_local! {
@@ -9038,7 +9235,7 @@ fn notifications_go_through_the_platform() {
         panic!("one notification: {commands:?}");
     };
     assert_eq!(
-        *notification,
+        **notification,
         crate::notifications::Notification::new("a", "Title", "Body")
     );
     notification_event(

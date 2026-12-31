@@ -37,7 +37,7 @@ Every command prints one line per step, and the details only when something fail
 ✓ Built the Rust crate gallery-native (5.0s)
 ✓ Built App.tsx (500 B js, 809 B bytecode, 21ms)
 ✓ Built the development host for the iOS simulator (12.7s)
-• iOS Simulator (iPhone 16 Plus) connected, build 1
+• iOS Simulator (iPhone 16 Plus) connected, build 1, QuickJS 0.18.0
 warn iOS Simulator: image failed: An SSL error has occurred and a secure connection to the server cannot be made.
 ✓ Rebuilt App.tsx (18ms), 1 device
 ```
@@ -80,7 +80,7 @@ Apps whose Rust crates depend on NSH through Git use the checkout Cargo resolves
 ## nsh run
 
 ```sh
-nsh run [ENTRY] [--target macos|linux|windows|ios|android|gpui|tui|web|catalyst] [--device <DEVICE>] [--port <PORT>] [--release] [--auto-reload] [--without-token] [--limits [<LIMITS>]] [--trace] [--fps] [--name <NAME>] [--points-per-cell <WIDTHxHEIGHT>] [--window-size <WIDTHxHEIGHT>] [--display <N>] [--background] [--headless] [--sign <IDENTITY>] [--extension <ENTRY>]... [-- <ARG>...]
+nsh run [ENTRY] [--target macos|linux|windows|ios|android|gpui|tui|web|catalyst] [--device <DEVICE>] [--port <PORT>] [--release] [--auto-reload] [--without-token] [--limits [<LIMITS>]] [--trace] [--fps] [--name <NAME>] [--points-per-cell <WIDTHxHEIGHT>] [--window-size <WIDTHxHEIGHT>] [--display <N>] [--silent] [--headless] [--sign <IDENTITY>] [--extension <ENTRY>]... [-- <ARG>...]
 ```
 
 ```sh
@@ -109,10 +109,11 @@ On the native window and mobile targets, a Rust app (`nsh.json` `"root"`, [Build
 | `--points-per-cell <WIDTHxHEIGHT>` | `nsh.json` `tui.pointsPerCell`, otherwise `8x16` | Terminal Cell width and height in points (`--target tui`). |
 | `--window-size <WIDTHxHEIGHT>` | Host default | Initial window size in points, such as `800x600` (`--target macos`, `linux`, `windows` and `gpui`, TSX entries). |
 | `--display <N>` | The main display | The display the window opens on, centered: `1` is the primary display (the one with the menu bar), `2` the next, and so on; a number with no display opens it on the main one (`--target macos`, TSX entries). |
-| `--background` | | The app never becomes the active app, as `nsh test` runs its apps: its window shows, the keyboard stays with the app you type in, and input sent to its windows (an agent driving it, a UI test) still reaches it. On macOS it has no Dock icon or menu bar while it runs. For a run you do not watch, such as an agent checking a change while you work (`--target macos`, `linux`, `windows` and `gpui`, TSX entries). |
+| `--silent` | | The app never becomes the active app, as `nsh test` runs its apps: its window and its logs show, the keyboard stays with the app you type in, and input sent to its windows (an agent driving it, a UI test) still reaches it. On macOS it has no Dock icon or menu bar while it runs. With `--target ios`, the simulator's window stays behind the app you use when the run starts and each time it builds native code again. For a run you do not watch, such as an agent checking a change while you work (`--target macos`, `linux`, `windows` and `gpui`, TSX entries; `ios`, in a simulator). |
 | `--headless` | | Nothing of the app shows on this machine's screen, and what the run started ends with it: the app runs as `nsh test --target <TARGET> --headless` runs its apps ([Without a window](./testing-and-trace.md#without-a-window)), for an agent or a script that drives it (`nsh test --attach`, where the host takes it) or reads its logs (`--target macos`, `linux`, `windows`, `gpui`, `ios` and `android`, TSX entries). |
 | `--sign <IDENTITY>` | Signed ad hoc | The code signing identity the macOS host is signed with, as `nsh package --sign` takes it, such as `"Apple Development: …"`. The host's signature then stays the same from one build to the next, so the app keeps access to its keychain items when its Rust code is rebuilt ([macOS](./macos.md#signing-the-development-host)) (`--target macos`). |
 | `--extension <ENTRY>` | | An [extension package](./extensions.md)'s entry or directory to run on top of the app, as an installed one runs. It is built and served with the app; a change to it reloads the app. Repeatable. The app declares the API it offers (`nsh.json` `"extensions"`). TSX entries. |
+| `--nshs` | | Experimental: run the app on nshs in place of QuickJS ([Trying nshs](./nshs.md)). |
 
 With `--target android`, the device `--device` or `ANDROID_SERIAL` names is used, else the first one `adb devices` lists (`nsh` names it when several are connected); the dev server's port is forwarded to it with `adb reverse`. See [Getting started](./getting-started.md#run-it) and [Dev server and debugging](./dev-server-and-debugging.md).
 
@@ -357,7 +358,7 @@ It lists the nshm in `nsh.json` `"dependencies"` under its package name (the cra
 
 `--features` turns on Cargo features of a Rust nshm, the modules of it the app uses, besides those already listed (`nsh add nsh-extra --features push` after `camera` keeps `camera`); a name the crate does not define stops `nsh add`. To turn one off, remove it from `nsh.json` and from the dependency in the app crate's `Cargo.toml`. What the crates declare under `[package.metadata.nsh]` for the features on goes into the packages, and all but the entitlements into the development hosts ([What the packaged app needs](./nshm.md#what-the-packaged-app-needs)).
 
-Versions are semver requirements with Cargo's meaning: `1.2` and `^1.2` take any 1.x from 1.2.0, and `~1.2`, `=1.2.3`, `>=1.2, <2` and `*` work as in `Cargo.toml` (quote them in the shell: `nsh add "acme-gauge@>=1.2, <2"`). A Git nshm's versions are its tags (`v1.4.0` or `1.4.0`). `nsh.json` says what is acceptable, `nsh.lock` what was resolved: every command builds with the locked versions while they still meet the requirements, without the network; a changed requirement resolves anew. One version of each package is resolved for the whole app, the newest every requirement on it accepts; when none fits, the error names who requires what. The NSH versions an nshm works with are its `nsh.json` `"nsh"` requirement and, for a Rust nshm, its `nsh-core` requirement, checked against the running `nsh`.
+Versions are semver requirements with Cargo's meaning: `1.2` and `^1.2` take any 1.x from 1.2.0, and `~1.2`, `=1.2.3`, `>=1.2, <2` and `*` work as in `Cargo.toml` (quote them in the shell: `nsh add "acme-gauge@>=1.2, <2"`). A Git nshm's versions are its tags (`v1.4.0` or `1.4.0`). `nsh.json` says what is acceptable, `nsh.lock` what was resolved: every command builds with the locked versions while they still meet the requirements, without the network; a changed requirement resolves anew. One version of each package is resolved for the whole app, the newest every requirement on it accepts; when none fits, the error names who requires what. The NSH versions an nshm works with are its `nsh.json` `"nsh"` requirement and, for a Rust nshm, its `nsh-core` requirement. One written for an earlier NSH builds with the running `nsh`; one that needs a later NSH stops, with an error that asks for `nsh upgrade`. An nshm from crates.io or Git that only the app crate's `Cargo.toml` names has to accept the running `nsh`: list it in `nsh.json` too (`nsh add`), at the same version, or take a release for this NSH.
 
 Build scripts and procedural macros of an nshm run when the app builds, and its code runs with the app's permissions: review its source and `nsh.lock` changes like the app's own code.
 
@@ -412,7 +413,7 @@ nsh compat record [DIR] [--features <FEATURE>,...]
 
 ## nsh compat check
 
-Checks the API record of a Rust nshm, for CI: it is what `nsh compat record` writes now, `cargo package` ships it, and it keeps the API of the highest published version at or below the crate's within a compatible version line ([Checking it in CI](./nshm.md#checking-it-in-ci)). `--features` describes the crate as for `record`. `--baseline` compares with another published version, or with the crate in a directory. `--format json` prints the result as one JSON document on stdout, with stable codes. It exits with 0 when the nshm is compatible or nothing is published to compare with, 1 when it is not, and 2 when no published version could be read.
+Checks the API record of a Rust nshm, for CI: it is what `nsh compat record` writes now, `cargo package` ships it, and it keeps the API of the highest published version at or below the crate's within a compatible version line ([Checking it in CI](./nshm.md#checking-it-in-ci)). `--features` describes the crate as for `record`. Use `--baseline` to compare with a published version or a crate in a directory. In both cases the baseline must be at or below the version you are checking. `--format json` prints the result as one JSON document on stdout, with stable codes. It exits with 0 when the nshm is compatible or nothing is published to compare with, 1 when it is not, and 2 when no published version could be read.
 
 ```sh
 nsh compat check [DIR] [--features <FEATURE>,...] [--baseline <VERSION|PATH>] [--format json]
