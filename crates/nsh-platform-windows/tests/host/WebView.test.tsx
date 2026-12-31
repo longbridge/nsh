@@ -29,6 +29,11 @@ test("sendInput clicks and types as the user", async () => {
   await app.waitFor('Result: "a B|true"', { timeout: 10_000 });
 });
 
+test("a page without scripts runs the app's, and does not scroll", async () => {
+  const app = await open("./ScriptsOff.tsx");
+  await app.waitFor("Heard: before, after, hidden", { timeout: 10_000 });
+});
+
 test("a page the user cannot scroll keeps its size", async () => {
   const app = await open("./Unscrollable.tsx");
   await app.waitFor("plain, 800 × 900", { timeout: 10_000 });

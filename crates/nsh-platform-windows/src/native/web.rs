@@ -136,7 +136,7 @@ use webview2_com::{
     CallDevToolsProtocolMethodCompletedHandler, ContentLoadingEventHandler,
     CreateCoreWebView2CompositionControllerCompletedHandler,
     CreateCoreWebView2EnvironmentCompletedHandler, CursorChangedEventHandler,
-    DownloadStartingEventHandler, FocusChangedEventHandler,
+    DOMContentLoadedEventHandler, DownloadStartingEventHandler, FocusChangedEventHandler,
     Microsoft::Web::WebView2::Win32::{
         COREWEBVIEW2_COLOR, COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON,
         COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_HASH_MISMATCH,
@@ -999,6 +999,9 @@ pub(crate) struct WebItem {
     opening: RefCell<Vec<String>>,
     /// The navigation reported with `onLoadStart` and not ended yet.
     loading: RefCell<Option<Loading>>,
+    /// Whether the page shown runs scripts: it keeps the `javaScriptEnabled`
+    /// it was loaded with.
+    page_scripts: Cell<bool>,
     /// Where the last frame put it.
     at: Cell<Option<Placement>>,
     /// The controller's bounds applied (window pixels; `None`: hidden).
@@ -1060,6 +1063,7 @@ impl WebItem {
             defer_pending: Cell::new(0),
             opening: RefCell::default(),
             loading: RefCell::default(),
+            page_scripts: Cell::new(true),
             flushing_pending: Cell::new(false),
             scripts: RefCell::default(),
             scroll_script: RefCell::default(),
@@ -1756,6 +1760,20 @@ impl WebItem {
             Ok(())
         }));
         let weak = Rc::downgrade(self);
+        let parsed = DOMContentLoadedEventHandler::create(Box::new(move |sender, _| {
+            let (Some(item), Some(sender)) =
+                (weak.upgrade().filter(|item| item.is_active()), sender)
+            else {
+                return Ok(());
+            };
+            let none = None::<&ICoreWebView2ExecuteScriptCompletedHandler>;
+            for script in item.scripts_left() {
+                // SAFETY: a WebView2 call on the live web view, on its thread.
+                unsafe { sender.ExecuteScript(&HSTRING::from(script), none)? };
+            }
+            Ok(())
+        }));
+        let weak = Rc::downgrade(self);
         let completed = NavigationCompletedEventHandler::create(Box::new(move |sender, args| {
             let (Some(item), Some(sender), Some(args)) =
                 (weak.upgrade().filter(|item| item.is_active()), sender, args)
@@ -1864,6 +1882,9 @@ impl WebItem {
             let _ = webview.add_NewWindowRequested(&popup, &mut token);
             let _ = webview.add_NavigationStarting(&starting, &mut token);
             let _ = webview.add_ContentLoading(&committed, &mut token);
+            if let Ok(webview) = webview.cast::<ICoreWebView2_2>() {
+                let _ = webview.add_DOMContentLoaded(&parsed, &mut token);
+            }
             let _ = webview.add_NavigationCompleted(&completed, &mut token);
             let _ = webview.add_WebMessageReceived(&message, &mut token);
             let _ = webview.add_ProcessFailed(&failed, &mut token);
@@ -1884,7 +1905,11 @@ impl WebItem {
         if let Some(asked) = &asked {
             state.url.clone_from(asked);
         }
-        *self.loading.borrow_mut() = id.map(|id| Loading { id, asked });
+        *self.loading.borrow_mut() = id.map(|id| Loading {
+            id,
+            asked,
+            scripts: self.javascript_enabled(),
+        });
         self.emitter.emit(EventKind::LoadStart, || state.payload());
         self.emitter
             .emit(EventKind::NavigationStateChange, || state.payload());
@@ -1919,10 +1944,35 @@ impl WebItem {
     /// The page of navigation `id` replaced the one before it and is still
     /// loading, perhaps for long: its URL is the current one from now on.
     fn on_load_committed(&self, id: u64, state: impl FnOnce() -> Navigation) {
-        if self.is_loading(id) {
+        let started = match &*self.loading.borrow() {
+            Some(l) if l.id == id => Some(l.scripts),
+            _ => None,
+        };
+        self.page_scripts
+            .set(started.unwrap_or_else(|| self.javascript_enabled()));
+        if started.is_some() {
             self.emitter
                 .emit(EventKind::NavigationStateChange, || state().payload());
         }
+    }
+
+    /// Whether the page that is loaded next may run scripts.
+    fn javascript_enabled(&self) -> bool {
+        let applied = self.applied.borrow();
+        applied.as_ref().is_none_or(|p| p.javascript_enabled)
+    }
+
+    /// The document scripts to run again now that the document is parsed.
+    /// Those that wait for it do so with a listener, and in a page without
+    /// scripts Chromium calls none, the app's own included.
+    fn scripts_left(&self) -> Vec<String> {
+        let applied = self.applied.borrow();
+        let Some(p) = applied.as_ref().filter(|_| !self.page_scripts.get()) else {
+            return Vec::new();
+        };
+        let scroll = (!p.scrollable).then(|| webview::scroll_script(false));
+        let injected = p.injected_js.as_deref().map(after_content);
+        scroll.into_iter().chain(injected).collect()
     }
 
     /// Navigation `id` ended without loading its page: the page shown is
@@ -3561,11 +3611,7 @@ impl WebItem {
         }
         if self.should_defer_actions() {
             if let Command::Evaluate { request, .. } = command
-                && !self
-                    .applied
-                    .borrow()
-                    .as_ref()
-                    .is_none_or(|p| p.javascript_enabled)
+                && !self.javascript_enabled()
             {
                 self.evaluations.reject_scripts_disabled(*request);
             } else {
@@ -3592,12 +3638,8 @@ impl WebItem {
         }
         match command {
             Command::Evaluate { request, script } => {
-                let scripts = self
-                    .applied
-                    .borrow()
-                    .as_ref()
-                    .is_none_or(|p| p.javascript_enabled);
-                self.evaluations.start(*request, script, scripts);
+                self.evaluations
+                    .start(*request, script, self.javascript_enabled());
                 return;
             }
             Command::CancelEvaluate { request } => {
@@ -5220,6 +5262,10 @@ struct Loading {
     /// The URL the app itself asked for, when it did; `None` for a
     /// navigation the page or the user started, reload and history included.
     asked: Option<String>,
+    /// Whether its page runs scripts: WebView2 takes the setting as it starts
+    /// (each redirect is a start too), and a change on the way has to wait
+    /// for the next page.
+    scripts: bool,
 }
 
 /// The page's navigation state, as `WebViewNavigation`.
@@ -6304,6 +6350,51 @@ mod tests {
         assert_eq!(navigations(&surface)[0].1, NEXT);
         item.on_load_failed(3, || page(NEXT, false));
         assert_eq!(navigations(&surface), []);
+    }
+
+    /// In a page without scripts nothing hears `DOMContentLoaded`: what the
+    /// document scripts leave to it runs from the host.
+    #[test]
+    fn a_page_without_scripts_gets_what_waits_for_its_document_from_the_host() {
+        let (_surface, item) = test_web_item();
+        let scripts = |on| {
+            *item.applied.borrow_mut() = Some(WebProps {
+                injected_js: Some("x()".into()),
+                injected_js_before: Some("y()".into()),
+                scrollable: false,
+                javascript_enabled: on,
+                ..WebProps::default()
+            });
+        };
+        let start = |id| item.on_load_started(Some(id), String::new(), Navigation::default());
+        let commit = |id| item.on_load_committed(id, Navigation::default);
+        scripts(true);
+        start(1);
+        commit(1);
+        assert!(item.scripts_left().is_empty());
+        // The page shown keeps its scripts, and one on its way gets them.
+        start(2);
+        scripts(false);
+        assert!(item.scripts_left().is_empty());
+        commit(2);
+        assert!(item.scripts_left().is_empty());
+        // The next goes without, unless they are back before a redirect.
+        for (redirected, left) in [
+            (
+                false,
+                vec![webview::scroll_script(false), after_content("x()")],
+            ),
+            (true, vec![]),
+        ] {
+            scripts(false);
+            start(3);
+            scripts(true);
+            if redirected {
+                start(3);
+            }
+            commit(3);
+            assert_eq!(item.scripts_left(), left);
+        }
     }
 
     #[test]
