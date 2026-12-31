@@ -6981,6 +6981,26 @@ mod tests {
         destroyed(&surface);
     }
 
+    #[test]
+    fn a_field_grown_to_fit_fractional_lines_starts_at_the_top() {
+        for (pitch, scale) in [(20.25, 1.0), (20.25, 1.25), (20.25, 1.5)] {
+            let surface = Surface::new(Default::default());
+            let (view, input) = multiline(&surface, pitch, (300.0, pitch));
+            surface.resized((1200, 900), scale);
+            input.follow(&view);
+            focus_editor(&input);
+            replace_selection(&input, WRAPPING);
+            process(&surface, &view, &input);
+            let e = editor(&input);
+            assert!(scrolled(&input) > 0);
+            let height = e.vscroll().1 as f32 / scale;
+            resize(&view, (300.0, height));
+            assert_eq!(scrolled(&input), 0, "pitch {pitch} at {scale}x");
+            assert_eq!(e.position(0).y, input.client().top);
+            destroyed(&surface);
+        }
+    }
+
     /// A press on the second of the lines the field shows puts the caret
     /// where it landed, after the field was laid out again (narrower, then
     /// as wide as it is drawn): where a press in a field laid out at that
