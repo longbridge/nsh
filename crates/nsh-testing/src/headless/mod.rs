@@ -95,8 +95,9 @@ pub const WAIT: Duration = Duration::from_secs(5);
 const QUIET: Duration = Duration::from_millis(100);
 
 /// How long a look of [`Headless::next_frame`] waits in real time on a
-/// paused clock ([`Headless::pause_clock`]), as `waitUntil` looks on the
-/// system's clock.
+/// paused clock ([`Headless::pause_clock`]), and how long
+/// [`Headless::wait_until`] waits between predicate checks in real time,
+/// matching `waitUntil` on the system clock.
 const PAUSED_LOOK: Duration = Duration::from_millis(50);
 /// How long a step waits for the app to be quiet at most: an app with a
 /// running timer or animation never is.
@@ -2750,13 +2751,19 @@ impl Headless {
         while !done(&self.screen) {
             // The clock moves by the timeout at most; then the wait goes on
             // for what comes from outside the app, until as much real time
-            // passed.
+            // passed. Cap each real-time wait to `PAUSED_LOOK` so `done` is
+            // rechecked periodically when the screen is idle.
             let pumped = match clock_end {
                 Some(end) if self.clock.now() < end => {
                     let left = end.saturating_duration_since(self.clock.now());
                     self.wait_frame(left.min(WAIT_STEP))
                 }
-                _ => self.pump(deadline),
+                _ => {
+                    let look_deadline = Instant::now()
+                        .checked_add(PAUSED_LOOK)
+                        .map_or(deadline, |look| look.min(deadline));
+                    self.pump(look_deadline)
+                }
             };
             match pumped {
                 // An app that keeps rendering does not hold the wait past
