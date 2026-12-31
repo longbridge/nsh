@@ -88,6 +88,7 @@
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
+    sync::OnceLock,
 };
 
 use nsh_core::{
@@ -103,6 +104,7 @@ use nsh_engine::{
     MeasurementSystem, TimeZone, Weekday,
 };
 use windows::{
+    System::UserProfile::GlobalizationPreferences,
     Win32::{
         Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         Globalization::{
@@ -129,7 +131,7 @@ use windows::{
             LibraryLoader::{GetModuleHandleW, GetProcAddress},
             Registry::{
                 HKEY, HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, RRF_RT_ANY, RRF_RT_REG_BINARY,
-                RRF_RT_REG_DWORD, RegGetValueW,
+                RRF_RT_REG_DWORD, RRF_RT_REG_MULTI_SZ, RegGetValueW,
             },
             SystemInformation::OSVERSIONINFOW,
             Threading::GetCurrentProcessId,
@@ -650,6 +652,57 @@ fn user_locale_name() -> Option<String> {
     let len = unsafe { GetUserDefaultLocaleName(&mut buf) };
     // The length counts the terminating null.
     (len > 1).then(|| String::from_utf16_lossy(&buf[..len as usize - 1]))
+}
+
+/// The language whose fonts Han characters take in an app of a language
+/// without them: the first of the user's that has them, as in CoreText and
+/// Chromium, else that of their formats, else Simplified Chinese. Asked once.
+pub(crate) fn han_language() -> Locale {
+    static HAN: OnceLock<Locale> = OnceLock::new();
+    *HAN.get_or_init(|| {
+        let has = |locale: &Locale| crate::text::has_han_fonts(*locale);
+        stored_languages()
+            .or_else(listed_languages)
+            .and_then(|languages| languages.iter().find(has))
+            .or_else(|| Some(user_locale(user_locale_name().as_deref())).filter(has))
+            .or_else(|| Locale::parse("zh-CN"))
+            .unwrap_or_default()
+    })
+}
+
+/// The languages in Settings, most preferred first, from the registry. The
+/// display languages ([`preferred_languages`]) leave out the ones the user
+/// only reads and types.
+fn stored_languages() -> Option<Languages> {
+    let mut names = [0u16; 512];
+    let mut size = std::mem::size_of_val(&names) as u32;
+    // SAFETY: an out value of the size given.
+    let result = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Control Panel\\International\\User Profile"),
+            w!("Languages"),
+            RRF_RT_REG_MULTI_SZ,
+            None,
+            Some(names.as_mut_ptr().cast()),
+            Some(&mut size),
+        )
+    };
+    if result.is_err() {
+        return None;
+    }
+    // Null-terminated names.
+    let names = String::from_utf16_lossy(&names[..size as usize / 2]);
+    Languages::parse(names.split('\0'))
+}
+
+/// The languages in Settings as Windows gives them, by a WinRT component whose
+/// start takes longer than the first text. It is for when they are not where
+/// [`stored_languages`] looks, a place Windows does not document.
+fn listed_languages() -> Option<Languages> {
+    let tags = GlobalizationPreferences::Languages().ok()?;
+    let tags: Vec<String> = tags.into_iter().map(|tag| tag.to_string()).collect();
+    Languages::parse(tags.iter().map(String::as_str))
 }
 
 /// The locale of a Windows locale name (`en-US`, `zh-Hans-CN`,
@@ -2539,10 +2592,11 @@ impl DialogField {
             let cw = (caret.width as f32 / s).max(1.0 / s);
             let ch = caret.height as f32 / s;
             let snap = (x * s).round() / s;
+            let tint = p.text.with_alpha(e.caret_opacity());
             // SAFETY: a COM call between BeginDraw and EndDraw.
             unsafe {
                 cx.dc
-                    .FillRectangle(&rect_f(snap, y, cw, ch), cx.solid(p.text));
+                    .FillRectangle(&rect_f(snap, y, cw, ch), cx.solid(tint));
             }
         }
         cx.pop();
@@ -5060,6 +5114,11 @@ fn set_clipboard_formats(owner: HWND, formats: &[(u32, &[u8])]) -> bool {
             Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock},
         },
     };
+    // Before the clipboard is emptied: a format that failed to register is
+    // zero, and the previous copy stays.
+    if formats.iter().any(|&(format, _)| format == 0) {
+        return false;
+    }
     // SAFETY: the clipboard is opened and closed here; each format's memory
     // is the clipboard's once `SetClipboardData` succeeds, freed here
     // otherwise.
@@ -5625,6 +5684,14 @@ mod tests {
     }
 
     #[test]
+    fn the_registry_has_the_languages_windows_gives() {
+        // Not every profile has a list there.
+        if let Some(stored) = stored_languages() {
+            assert_eq!(Some(stored), listed_languages());
+        }
+    }
+
+    #[test]
     fn text_scales() {
         assert_eq!(text_scale(None), 1.0);
         assert_eq!(text_scale(Some(100)), 1.0);
@@ -5702,6 +5769,14 @@ mod tests {
     /// them in turn.
     #[test]
     fn what_a_window_puts_on_the_clipboard_is_owned_by_it() {
+        let (_, _, text) = owner_after(|hwnd| {
+            assert!(set_clipboard_text(hwnd, "previous text"));
+            let unicode = u32::from(windows::Win32::System::Ole::CF_UNICODETEXT.0);
+            let formats: &[(u32, &[u8])] = &[(unicode, b"x\0\0\0"), (0, b"unregistered")];
+            !set_clipboard_formats(hwnd, formats)
+        });
+        assert_eq!(text.as_deref(), Some("previous text"));
+
         let (hwnd, owner, text) = owner_after(|hwnd| set_clipboard_text(hwnd, "owned text"));
         assert_eq!(owner, hwnd, "text");
         assert_eq!(text.as_deref(), Some("owned text"));

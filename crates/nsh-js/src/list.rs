@@ -94,6 +94,7 @@ const OWN: &[&str] = &[
     "children",
     "ref",
     "keyExtractor",
+    "itemType",
     "estimatedItemSize",
     "loadMoreThreshold",
     "loadMoreAtStartThreshold",
@@ -112,6 +113,7 @@ pub(crate) const ITEMS_PROPS: &[&str] = &[
     "each",
     "children",
     "keyExtractor",
+    "itemType",
     "estimatedItemSize",
     "stickyHeaderIndices",
     "initialScrollIndex",
@@ -162,7 +164,21 @@ struct ListData {
     latest: (i64, i64),
     /// A pending `minimumViewTime` timer's id.
     timer: Option<f64>,
+    /// Whether the list currently has a function `itemType` prop reported
+    /// to the core (`Prop::ListTyped`).
+    typed: bool,
+    /// Dense type ids (`1..`) assigned to strings returned by `itemType`,
+    /// bounded by [`MAX_TYPE_TABLE`] so high-cardinality callbacks stay O(1)
+    /// in memory.
+    type_strings: FxHashMap<Box<str>, u32>,
+    /// Dense type ids (`1..`) assigned to numbers returned by `itemType`.
+    type_numbers: FxHashMap<u64, u32>,
+    next_type_id: u32,
 }
+
+/// Cap on interned distinct type keys per list (`itemType`), protecting
+/// against callbacks that accidentally return per-item unique ids.
+const MAX_TYPE_TABLE: usize = 256;
 
 macro_rules! list_atoms {
     ($($field:ident => $name:literal),* $(,)?) => {
@@ -210,6 +226,7 @@ list_atoms! {
     ref_ => "ref",
     each => "each",
     key_extractor => "keyExtractor",
+    item_type => "itemType",
     children => "children",
     separator => "separator",
     inverted => "inverted",
@@ -638,6 +655,10 @@ pub(crate) fn render(cx: *mut JsContext, props: JsValue) -> Result<JsValue, JsVa
         reported: (-1, -1),
         latest: (-1, -1),
         timer: None,
+        typed: false,
+        type_strings: FxHashMap::default(),
+        type_numbers: FxHashMap::default(),
+        next_type_id: 1,
     });
     lists(cx).map.borrow_mut().insert(id, data);
     let list_id = qjs::JS_NewFloat64(id as f64);
@@ -1225,6 +1246,35 @@ unsafe extern "C" fn forward_run(
                 return e;
             }
             at += 1;
+        }
+        // Tell core whether `itemType` is active so untyped lists pay zero
+        // overhead during `Core::commit`.
+        let get_type = get_atom(cx, props, list_atoms(cx).item_type);
+        if qjs::JS_IsException(get_type) {
+            return get_type;
+        }
+        let is_typed = qjs::JS_IsFunction(cx, get_type);
+        qjs::JS_FreeValue(cx, get_type);
+        if let Some(id) = dom::node_id(cx, node) {
+            let changed = lists(cx).map.borrow_mut().get_mut(&id).is_some_and(|d| {
+                if d.typed != is_typed {
+                    d.typed = is_typed;
+                    true
+                } else {
+                    false
+                }
+            });
+            if changed
+                && let Err(e) = dom::push_op(
+                    cx,
+                    Op::SetProp {
+                        id,
+                        prop: Prop::ListTyped(is_typed),
+                    },
+                )
+            {
+                return e;
+            }
         }
         for i in 0..length(cx, rest) {
             let name = qjs::JS_GetPropertyInt64(cx, rest, i);
@@ -2349,6 +2399,132 @@ pub(crate) fn row_key(cx: *mut JsContext, list: NodeId, index: u32) -> Result<Li
     }
 }
 
+/// What recycling pool type id row `index` of list `list` belongs to
+/// (`itemType`): `0` for lists without `itemType`, out-of-range rows, or
+/// `undefined`/`null` results; `1..` for distinct string/number type keys.
+/// `Err` when reading the items or `itemType` threw: the exception is
+/// pending, for the caller to report.
+pub(crate) fn row_type(cx: *mut JsContext, list: NodeId, index: u32) -> Result<u32, ()> {
+    let Some((props, items)) = lists(cx)
+        .map
+        .borrow()
+        .get(&list)
+        .filter(|d| d.typed)
+        .map(|d| (d.props, d.items))
+    else {
+        return Ok(0);
+    };
+    let index = i64::from(index);
+    // SAFETY: duplicate owned handles before invoking JS, which may dispose
+    // the list; every allocated/retrieved JS value is freed before return.
+    unsafe {
+        let props = qjs::JS_DupValue(cx, props);
+        let items = qjs::JS_DupValue(cx, items);
+        let get_type = get_atom(cx, props, list_atoms(cx).item_type);
+        if qjs::JS_IsException(get_type) {
+            for v in [items, props] {
+                qjs::JS_FreeValue(cx, v);
+            }
+            return Err(());
+        }
+        if !qjs::JS_IsFunction(cx, get_type) {
+            for v in [get_type, items, props] {
+                qjs::JS_FreeValue(cx, v);
+            }
+            return Ok(0);
+        }
+        let each = reactive::untracked_with(cx, || {
+            qjs::JS_Call(cx, items, UNDEFINED, 0, ptr::null_mut())
+        });
+        let raw = if qjs::JS_IsException(each) {
+            each
+        } else {
+            match reactive::untracked_with(cx, || source_length(cx, each)) {
+                Ok(len) if index < len => {
+                    let item = reactive::untracked_with(cx, || source_item(cx, each, index));
+                    if qjs::JS_IsException(item) {
+                        item
+                    } else {
+                        let mut args = [item, qjs::JS_NewFloat64(index as f64)];
+                        let res = reactive::untracked_with(cx, || {
+                            qjs::JS_Call(cx, get_type, props, 2, args.as_mut_ptr())
+                        });
+                        qjs::JS_FreeValue(cx, item);
+                        res
+                    }
+                }
+                Ok(_) => UNDEFINED,
+                Err(error) => error,
+            }
+        };
+        let result = if qjs::JS_IsException(raw) {
+            Err(())
+        } else if qjs::JS_IsString(raw) {
+            let s = qjs::JS_ToCString(cx, raw);
+            if s.is_null() {
+                Err(())
+            } else {
+                let id = CStr::from_ptr(s)
+                    .to_str()
+                    .ok()
+                    .map_or(0, |key| intern_type_str(cx, list, key));
+                qjs::JS_FreeCString(cx, s);
+                Ok(id)
+            }
+        } else if qjs::JS_IsNumber(raw) {
+            let mut n = 0f64;
+            if qjs::JS_ToFloat64(cx, &mut n, raw) != 0 {
+                Err(())
+            } else if n.is_nan() {
+                Ok(0)
+            } else {
+                let bits = if n == 0.0 { 0 } else { n.to_bits() };
+                Ok(intern_type_num(cx, list, bits))
+            }
+        } else {
+            Ok(0)
+        };
+        for v in [raw, each, get_type, items, props] {
+            qjs::JS_FreeValue(cx, v);
+        }
+        result
+    }
+}
+
+fn intern_type_str(cx: *mut JsContext, list: NodeId, key: &str) -> u32 {
+    let mut map = lists(cx).map.borrow_mut();
+    let Some(d) = map.get_mut(&list) else {
+        return 0;
+    };
+    if let Some(&id) = d.type_strings.get(key) {
+        return id;
+    }
+    if d.type_strings.len() + d.type_numbers.len() >= MAX_TYPE_TABLE {
+        return 0;
+    }
+    let id = d.next_type_id;
+    d.next_type_id = d.next_type_id.saturating_add(1);
+    d.type_strings.insert(key.into(), id);
+    id
+}
+
+fn intern_type_num(cx: *mut JsContext, list: NodeId, bits: u64) -> u32 {
+    let mut map = lists(cx).map.borrow_mut();
+    let Some(d) = map.get_mut(&list) else {
+        return 0;
+    };
+    if let Some(&id) = d.type_numbers.get(&bits) {
+        return id;
+    }
+    if d.type_strings.len() + d.type_numbers.len() >= MAX_TYPE_TABLE {
+        return 0;
+    }
+    let id = d.next_type_id;
+    d.next_type_id = d.next_type_id.saturating_add(1);
+    d.type_numbers.insert(bits, id);
+    id
+}
+
 /// `nsh`'s `List` (its tags compile to `nsh:rt`'s `list`, the same
 /// function).
 pub(crate) const EXPORTS: &[crate::modules::Item] = &[(
@@ -2427,6 +2603,10 @@ export interface ListProps<T> extends Omit<ViewProps, "children" | "ref">, Scrol
    * identity), and `onViewableItemsChange` tokens and the `anchor` and `focus` of a selectable view's
    * `onSelectionChange` name the item by it (default: `item.key`, `item.id`, or the index). */
   keyExtractor?: (item: T, index: number) => string;
+  /** Classifies each item into a recycling pool so heterogeneous lists reuse same-type cells instead
+   * of tearing down and rebuilding different row subtrees on scroll. Called lazily for items entering
+   * the render window. */
+  itemType?: (item: T, index: number) => string | number | undefined;
   onViewableItemsChange?: (info: { viewableItems: ViewToken<T>[]; changed: ViewToken<T>[] }) => void;
   style?: StyleProp<ViewStyle>;
   /** Padding and gaps of the content as classes (`p-*`, `gap-*`);
@@ -2457,7 +2637,7 @@ export interface ListProps<T> extends Omit<ViewProps, "children" | "ref">, Scrol
 /** What an app passes to a Rust component that lays out a list of rows
  * (an `Items` prop): the data and the rows; the component decides the
  * layout. */
-export type ListItemsProps<T> = Pick<ListProps<T>, "each" | "children" | "keyExtractor" | "estimatedItemSize" | "stickyHeaderIndices" | "initialScrollIndex" | "initialScrollAtEnd" | "onViewableItemsChange" | "viewabilityConfig" | "refreshing" | "onRefresh" | "onLoadMore" | "loadMoreThreshold" | "onLoadMoreAtStart" | "loadMoreAtStartThreshold" | "header" | "footer" | "empty">;
+export type ListItemsProps<T> = Pick<ListProps<T>, "each" | "children" | "keyExtractor" | "itemType" | "estimatedItemSize" | "stickyHeaderIndices" | "initialScrollIndex" | "initialScrollAtEnd" | "onViewableItemsChange" | "viewabilityConfig" | "refreshing" | "onRefresh" | "onLoadMore" | "loadMoreThreshold" | "onLoadMoreAtStart" | "loadMoreAtStartThreshold" | "header" | "footer" | "empty">;
 "#;
 
 #[cfg(test)]
@@ -4890,5 +5070,135 @@ mod tests {
             assert_eq!(diffs(&ops).len(), 1);
             eprintln!("js list reorder {n} rows (45 cells): {elapsed:?}");
         }
+    }
+
+    #[test]
+    fn item_type_emits_list_typed_and_interns_values_lazily() {
+        let mut host = Host::with_options(HostOptions::default()).unwrap();
+        let errors: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = errors.clone();
+        host.set_error_handler(Box::new(move |err| {
+            sink.lock().unwrap().push(err.message.clone());
+        }));
+        host.eval_source(
+            r#"
+            import { List, Text, View, mount, signal } from "nsh";
+            const useTyped = signal(true);
+            const sourceReads = [];
+            const source = {
+                length: 1_000_000,
+                at(i) {
+                    sourceReads.push(i);
+                    if (i === 0) return { kind: "user" };
+                    if (i === 1) return { kind: "assistant" };
+                    if (i === 2) return { kind: "user" };
+                    if (i === 3) return { kind: 0 };
+                    if (i === 4) return { kind: -0 };
+                    if (i === 5) return { kind: 7 };
+                    if (i === 6) return { kind: Number.NaN };
+                    if (i === 7) return { kind: undefined };
+                    if (i === 8) throw new Error("boom");
+                    return { kind: "other" };
+                },
+            };
+            globalThis.typedTest = { useTyped, sourceReads };
+            mount(() => View({}, [
+                List({
+                    each: source,
+                    get itemType() {
+                        return useTyped() ? (item) => item.kind : undefined;
+                    },
+                    children: (item) => Text({ get children() { return String(item().kind); } }),
+                }),
+                List({
+                    each: [{ id: "a" }],
+                    children: (item) => Text({ get children() { return item().id; } }),
+                }),
+            ]));
+            "#,
+        )
+        .unwrap();
+
+        let ops = host.take_ops().ops;
+        let list_ids: Vec<nsh_core::NodeId> = ops
+            .iter()
+            .filter_map(|op| match op {
+                Op::Create {
+                    id,
+                    tag: nsh_core::Tag::List,
+                } => Some(*id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(list_ids.len(), 2);
+        let (typed_list, untyped_list) = (list_ids[0], list_ids[1]);
+
+        // Only the typed list emits Prop::ListTyped(true); the untyped list emits none.
+        assert!(ops.iter().any(|op| matches!(
+            op,
+            Op::SetProp {
+                id,
+                prop: Prop::ListTyped(true)
+            } if *id == typed_list
+        )));
+        assert!(!ops.iter().any(|op| matches!(
+            op,
+            Op::SetProp {
+                id,
+                prop: Prop::ListTyped(_)
+            } if *id == untyped_list
+        )));
+        // ReadonlyListSource must never be scanned during mount.
+        assert!(
+            host.eval_script("no-scan", "typedTest.sourceReads.length === 0")
+                .unwrap()
+        );
+
+        // String and number interning, -0 === 0, NaN/undefined -> 0.
+        let t_user = host.list_item_type(typed_list, 0);
+        let t_asst = host.list_item_type(typed_list, 1);
+        let t_user_2 = host.list_item_type(typed_list, 2);
+        let t_zero = host.list_item_type(typed_list, 3);
+        let t_neg_zero = host.list_item_type(typed_list, 4);
+        let t_seven = host.list_item_type(typed_list, 5);
+        assert_ne!(t_user, 0);
+        assert_ne!(t_asst, 0);
+        assert_ne!(t_user, t_asst);
+        assert_eq!(t_user, t_user_2);
+        assert_ne!(t_zero, 0);
+        assert_eq!(t_zero, t_neg_zero);
+        assert_ne!(t_zero, t_seven);
+        assert_eq!(host.list_item_type(typed_list, 6), 0); // NaN
+        assert_eq!(host.list_item_type(typed_list, 7), 0); // undefined
+        assert_eq!(host.list_item_type(typed_list, 1_000_000), 0); // out of bounds
+        assert_eq!(host.list_item_type(untyped_list, 0), 0); // untyped list
+
+        // Throwing callback reports error and returns 0.
+        assert_eq!(host.list_item_type(typed_list, 8), 0);
+        assert!(
+            errors.lock().unwrap().iter().any(|m| m.contains("boom")),
+            "expected exception from itemType to be reported"
+        );
+
+        // Only the 9 queried indices were read from the 1M-row source.
+        assert!(
+            host.eval_script("lazy-reads", "typedTest.sourceReads.length === 9")
+                .unwrap()
+        );
+
+        // Turning itemType off reactively emits Prop::ListTyped(false).
+        assert!(
+            host.eval_script("disable", "typedTest.useTyped.set(false); true")
+                .unwrap()
+        );
+        let ops = host.take_ops().ops;
+        assert!(ops.iter().any(|op| matches!(
+            op,
+            Op::SetProp {
+                id,
+                prop: Prop::ListTyped(false)
+            } if *id == typed_list
+        )));
+        assert_eq!(host.list_item_type(typed_list, 0), 0);
     }
 }

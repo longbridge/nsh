@@ -489,7 +489,8 @@ where a user's press would (`events::takes_focus`).
   missing from the offscreen screenshots of macOS and Windows. On Linux they need X11 (a Wayland window shows a placeholder,
   logged once) and may need `WEBKIT_DISABLE_DMABUF_RENDERER=1`; on macOS and Windows clipping ancestors do not cut
   them. `baseUrl` for HTML, `scrollable` and `allowsBackForwardNavigationGestures` are not supported; failed
-  loads report no `onError` on macOS and Windows.
+  loads report no `onError` on macOS and Windows. A page's `alert()`, `confirm()` and `prompt()` show nothing on macOS
+  (wry has no delegate methods for them).
 - **Overlays past an embedded surface** (`beyond.rs`) are drawn in a layer of their own, outside the root view's
   pass: the root view's opacity and color filter do not reach them, a web view or other native component inside one
   stays where the surface would put it, and a text field's input method candidates are placed against the surface's
