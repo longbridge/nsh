@@ -1369,7 +1369,11 @@ fn acquire_port(
 /// Whether the app of entry `entry` runs on nshs where `--nshs` says `nshs`:
 /// an app of Rust only (`nsh.json` `"root"`) has no code for it.
 fn on_nshs(entry: &std::path::Path, nshs: bool) -> bool {
-    nshs && !rust_app::is_root(entry)
+    if nshs && rust_app::is_root(entry) {
+        ui::warn("--nshs has no effect: the app is written in Rust only");
+        return false;
+    }
+    nshs
 }
 
 /// Refuses `--limits` for an app of Rust only: they are its JS VM's, and it
@@ -1775,6 +1779,7 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
         } => {
             if nshs {
                 nshs::check_builds();
+                nshs::announce();
             }
             check::advise(&entry);
             build::build(&entry, &out, release, split)
@@ -1821,6 +1826,7 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
                     Some(_) => nshs::package_apps(),
                     None => {}
                 }
+                nshs::announce();
             }
             return test::test(
                 &paths,
@@ -1866,6 +1872,7 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
                 } else {
                     nshs::package_apps();
                 }
+                nshs::announce();
             }
             dev::set_auto_reload(auto_reload);
             let listen = dev_listen(port, target, server_only, host);
@@ -1922,6 +1929,7 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
                     package::PackageTarget::Web => nshs::check_builds(),
                     _ => nshs::package_apps(),
                 }
+                nshs::announce();
             }
             check::advise(&entry);
             let mut config = package::read_config(&entry)?;
@@ -1983,11 +1991,14 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
                 ios_device::set_signing(sign.clone(), profile);
             }
             dev::set_auto_reload(auto_reload);
-            if nshs && target == run::Target::Web {
-                nshs::check_builds();
-            } else if nshs {
-                // Its hosts take the app compiled, from the dev server.
-                nshs::package_apps();
+            if nshs {
+                if target == run::Target::Web {
+                    nshs::check_builds();
+                } else {
+                    // Its hosts take the app compiled, from the dev server.
+                    nshs::package_apps();
+                }
+                nshs::announce();
             }
             extension::set_dev_entries(
                 extensions
@@ -2107,6 +2118,7 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
         } => {
             if on_nshs(&entry, nshs) {
                 nshs::package_apps();
+                nshs::announce();
             }
             let mut config = package::read_config(&entry)?;
             config.id = id.or(config.id);

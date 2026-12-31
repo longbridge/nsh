@@ -83,6 +83,32 @@ pub(crate) fn packages_apps() -> bool {
     PACKAGE_APPS.get().is_some()
 }
 
+/// Says before the work starts that `--nshs` is on, and what it does for
+/// this command: runs the app, or only checks it ([`check_builds`]).
+pub(crate) fn announce() {
+    let does = if CHECKER.get().is_some() {
+        "nshs only checks the app's types"
+    } else {
+        "the app runs on nshs, not QuickJS"
+    };
+    crate::ui::note(format!(
+        "{} {does}",
+        crate::ui::yellow("nshs mode (experimental):")
+    ));
+}
+
+/// What the line of a build says after the app's path: that nshs compiled
+/// it, or checked it. Empty without `--nshs`.
+pub(crate) fn built_note() -> &'static str {
+    if packages_apps() {
+        " with nshs"
+    } else if CHECKER.get().is_some() {
+        " checked by nshs"
+    } else {
+        ""
+    }
+}
+
 /// The version of the compiled apps this command's dev server offers, which
 /// the hosts running them name too.
 pub(crate) fn code_version() -> &'static str {

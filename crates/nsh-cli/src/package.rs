@@ -2728,7 +2728,16 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
         let split = matches!(options.target, PackageTarget::Web);
         let mut built = crate::build::compile_package(&entry, split, config)
             .map_err(|e| e.into_error(&entry))?;
-        ui::done(format!("built {} {}", ui::path(&entry), built.summary("")));
+        // (An app that runs on nshs is compiled with it below.)
+        let checked = match split {
+            true => crate::nshs::built_note(),
+            false => "",
+        };
+        ui::done(format!(
+            "built {}{checked} {}",
+            ui::path(&entry),
+            built.summary("")
+        ));
         // nshs's code in place of QuickJS's; the bundler's build is for
         // what the app ships and declares. (Its errors name the sources'
         // lines without a map.)

@@ -436,8 +436,9 @@ impl DevSession {
         // Its spinner ends with the build's line ([`Self::published`],
         // [`Self::failed`]), or here.
         self.building.replace(Some(ui::Step::start(format!(
-            "building {}",
-            ui::path(&self.entry)
+            "building {}{}",
+            ui::path(&self.entry),
+            crate::nshs::built_note()
         ))));
         self.build(changed_paths);
         self.building.take();
@@ -685,7 +686,7 @@ impl DevSession {
     fn published(&self, summary: String) {
         self.building.take();
         self.build_failed.set(false);
-        let entry = ui::path(&self.entry);
+        let entry = format!("{}{}", ui::path(&self.entry), crate::nshs::built_note());
         let builds = self.builds.get();
         self.builds.set(builds + 1);
         if builds == 0 {

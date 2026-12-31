@@ -590,8 +590,9 @@ pub(crate) fn build(entry: &Path, out: &Path, release: bool, split: bool) -> any
         ));
     } else {
         ui::done(format!(
-            "built {} into {} {}",
+            "built {}{} into {} {}",
             ui::path(entry),
+            crate::nshs::built_note(),
             ui::path(out),
             built.summary(&assets)
         ));
