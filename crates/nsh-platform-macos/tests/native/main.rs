@@ -315,6 +315,8 @@ mod window_screen_effect;
 mod window_tab_layout;
 #[cfg(target_os = "macos")]
 mod zoom;
+#[cfg(target_os = "macos")]
+mod zoom_glide;
 fn main() {
     if !std::env::args().any(|arg| arg == "--ignored") {
         println!("Native AppKit checks skipped; run with --ignored in a desktop session.");
@@ -662,6 +664,8 @@ fn main() {
                 press_momentum::run();
             } else if std::env::var_os("NSH_MOMENTUM_BOUNCE_CHECK_ONLY").is_some() {
                 momentum_bounce::run();
+            } else if std::env::var_os("NSH_ZOOM_GLIDE_CHECK_ONLY").is_some() {
+                zoom_glide::run();
             } else if std::env::var_os("NSH_SHRUNK_SCROLL_CHECK_ONLY").is_some() {
                 shrunk_scroll::run();
             } else if std::env::var_os("NSH_NESTED_RUN_LOOP_CHECK_ONLY").is_some() {
@@ -846,6 +850,7 @@ fn main() {
                 press_momentum::run();
                 window_escape::run();
                 momentum_bounce::run();
+                zoom_glide::run();
                 shrunk_scroll::run();
                 tap_feedback::run();
                 unbound_animation::run();

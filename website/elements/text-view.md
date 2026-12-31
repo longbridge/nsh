@@ -306,9 +306,10 @@ match only redraws the matches. Selection, copying and link presses work over th
 
 The ranges are offsets into `TextView.plainText(document)` in UTF-16 code units, which is how JS strings index, so the
 matches of a plain `indexOf` loop can be passed as they are. An emoji or another character of two code units is never
-split: a range that cuts one takes all of it. Ranges inside code blocks, formulas, images and custom nodes count
-toward the offsets but are not drawn. Ranges belong to the text they were given with: when the text changes, they stop
-showing until new ranges are given.
+split: a range that cuts one takes all of it. Ranges inside code blocks, formulas and images count toward the offsets
+but are not drawn. Ranges inside custom nodes are drawn where the nodes show as their content; with `renderCustom` or
+Markdown plugins, which may show them another way, they only count. Ranges belong to the text they were given with:
+when the text changes, they stop showing until new ranges are given.
 
 ```tsx
 const text = TextView.plainText(TextView.parse(reply));

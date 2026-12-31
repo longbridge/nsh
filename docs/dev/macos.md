@@ -333,9 +333,10 @@ before each redirect and cancels one the grant does not allow, reporting it to t
   layer moves, so shadows and inset shadows avoid masks where their background allows.
 - **Out-of-sight content is not drawn** (`Mounter::draw_when_shown`): text and canvases whose content changes (a
   canvas's animated values on every frame while they run) are drawn only if some of the view can be seen, else when it
-  shows (after scrolls, batches, a resize of the root, even one whose layout changes nothing, and the frames in which a
-  view moved, was hidden or shown, or a scroll offset changed: `sight.rs`; a view out of the tree waits until it is
-  inserted and shows). Seen is `NshView::shown`'s walk up the
+  shows (after scrolls, a resize of the root, even one whose layout changes nothing, and the batches and frames in which a
+  view with such content in it moved, was hidden, shown or clipped no longer, or a scroll offset changed: `sight.rs`; a
+  view out of the tree waits until it is inserted and shows). A batch counts as moving something unless each of its items
+  is known to tell (`mount::item_tells_sight`): leave a new item out of that list unless it does. Seen is `NshView::shown`'s walk up the
   tree (`sight.rs`; a pass over many views shares what it found of their ancestors), not AppKit's `visibleRect`: only ancestors that clip their children (`overflow:
   hidden`, scroll views, stacks, images, inputs) and the root cut a view off, and what overflows any other ancestor
   shows, as in CSS (a label centered on a zero-width anchor: cut at every ancestor, as `visibleRect` cuts, its text was
@@ -359,7 +360,9 @@ before each redirect and cancels one the grant does not allow, reporting it to t
   WebKit's rubber band adds up the same deltas, which `scrollingDeltaY` and the public
   `kCGScrollWheelEventPointDeltaAxis1` carry). A move back towards the content takes the stretch back one to one, and
   fingers that touch stretched content go on from where it shows (`unstretched`). A view that does not bounce stays at
-  the edge, whatever the fingers travel past it, so a move back scrolls it at once. A view that pulls to refresh is less
+  the edge, whatever the fingers travel past it, so a move back scrolls it at once. A zoomable view whose content fits
+  across does not stretch that way (`bounces_along`), as `.automatic` elasticity has it: fingers that scroll down also
+  drift across a little, which swayed the content and, past its edge at the lift, kept it from gliding on down. A view that pulls to refresh is less
   stiff past its top short of its threshold, as AppKit's refresh controller: the fingers' moves divided by
   `0.1 + 0.9 p^4` of the share `p` of the threshold shown, which takes 5.6 times the threshold to reach it
   (`stretch_for`).
@@ -392,6 +395,8 @@ before each redirect and cancels one the grant does not allow, reporting it to t
   springs back from where it shows at the fingers' speed as they lift (`GestureSpeed`: none after a stop; at rest it
   falls as `e^(-t / 80 ms)`), with `onScrollEnd` at the end; moving back in fast enough that a glide from there would
   take it past the edge, it glides in instead, as AppKit's glide calculator takes it on from past an edge (`let_go`).
+  The spring starts at 20 points per ms at most (`BOUNCE_SPEED_MAX`), as the calculator's does (tabulated on macOS 27),
+  so content never goes more than 182.5 points past an edge it runs into, however hard the flick.
   A glide that runs into an edge of a view that bounces leaves it at its speed there and springs back, as the
   calculator does (tabulated: from the edge, at the curve's speed there), and `onMomentumEnd` and `onScrollEnd` come
   when the content is back. Measured against `NSScrollView` with a trackpad on a 120 Hz display, run into the top at
@@ -629,6 +634,10 @@ Inputs draw their text, the text being edited and their placeholders in the inhe
 does: under `antialiased`, without the font smoothing AppKit's text drawing otherwise applies. A masked input's dots
 keep AppKit's smoothing while it is edited: AppKit edits it with a secure field editor of its own.
 
+A single-line password shown as plain text uses the shared field editor. While it edits that password,
+automatic spelling correction, smart quotes, smart dashes and text replacement are off. The next ordinary
+field gets the editor's previous settings back, even if that field has `autoCorrect` off.
+
 The shared single-line field editor starts left-aligned text at the idle cell's origin. On focus,
 `text_input.rs` restores its clip origin after applying a pending selection, preserving a visible caret.
 Styling and alignment share the active editor; selection notifications resolve it once for selection
@@ -752,7 +761,8 @@ The paths below keep their existing behavior:
   typed past the room left became the text). What it commits is clipped: `insertText:replacementRange:`,
   `commit_marked` on blur, and `unmarkText` (a return during a composition), which AppKit performs as removing the
   marked text and inserting it again unmarked.
-- **At the root** (`view.rs` `keyDown:` → `input::key`): the selected text's Cmd+A / Cmd+C / Escape (`text.rs`;
+- **At the root** (`view.rs` `keyDown:` → `input::key`): a hidden text or selectable view, including one under a
+  hidden parent, keeps its selection but does not answer selection commands. The selected text's Cmd+A / Cmd+C / Escape (`text.rs`;
   also the root's `selectAll:` / `copy:` for the menu), Shift with the arrows, Home and End extending a selectable
   view's selection (`text::extend_key` → `selectable_view::extend_by_key`, `NSTextView`'s `…AndModifySelection:`
   bindings; `scroll::reveal_rect` brings the focus's caret into view), going back (`navigation::key_pressed`: Escape, Option+Left,

@@ -264,6 +264,48 @@ fn item_keeps_selection_geometry(item: &MountItem) -> bool {
     )
 }
 
+/// Whether applying `item` itself tells [`crate::sight`] what it moves, shows
+/// or uncovers, so a batch of such items alone needs no pass over the views
+/// put off ([`Surface::revisit_after_batch`]). An item not listed counts as a
+/// move whatever it did: a view left out here would stay blank.
+fn item_tells_sight(item: &MountItem) -> bool {
+    matches!(
+        item,
+        // Placing a view tells its moves (`NshView::place`), and so does an
+        // offset that changes (`crate::scroll::apply_offset`).
+        MountItem::Frame { .. }
+            | MountItem::ScrollContent { .. }
+            | MountItem::ScrollBy { .. }
+            // The mounter tells for these.
+            | MountItem::Insert { .. }
+            | MountItem::Delete { .. }
+            | MountItem::ViewStyle { .. }
+            // What leaves shows nothing by it.
+            | MountItem::Remove { .. }
+            // Read only for frames that wait, which each batch looks at.
+            | MountItem::Overflow { .. }
+            // The rest is not about where views are.
+            | MountItem::Create { .. }
+            | MountItem::FrameFrom { .. }
+            | MountItem::FrameContent { .. }
+            | MountItem::LayoutAnimation(_)
+            | MountItem::Text { .. }
+            | MountItem::Canvas { .. }
+            | MountItem::Image { .. }
+            | MountItem::Shader { .. }
+            | MountItem::ShaderInput { .. }
+            | MountItem::GpuView { .. }
+            | MountItem::InputValue { .. }
+            | MountItem::InputContent { .. }
+            | MountItem::ViewProps { .. }
+            | MountItem::Events { .. }
+            | MountItem::TrackStates { .. }
+            | MountItem::Gestures { .. }
+            | MountItem::Directions(_)
+            | MountItem::AccessibilityLabel { .. }
+    )
+}
+
 /// The deleted views waiting to be freed, and what is left of those that were.
 #[derive(Default)]
 struct Released {
@@ -406,7 +448,7 @@ impl Mounter {
     /// redraw them all on every frame.
     pub(crate) fn draw_when_shown(&self, view: &NshView, damage: Damage) {
         // Already waiting: it was out of sight, and anything that could
-        // show it since (a move, a batch) has the frame revisit it. Charts
+        // show it since (`crate::sight::moved`) has the frame revisit it. Charts
         // below the fold get new values on every frame of their appear.
         // No picture waits for it: one kept would hold its whole atlas
         // until the view shows, if ever.
@@ -463,7 +505,7 @@ impl Mounter {
             Ok(mut sights) => {
                 // Nothing moves while it decides (drawing comes after).
                 sights.clear();
-                let tree = MounterViews(&self.views);
+                let tree = MounterViews::new(&self.views);
                 let decided = drawn
                     .into_iter()
                     .filter(|(view, _)| self.alive(view))
@@ -526,7 +568,7 @@ impl Mounter {
         // Nothing moves while the pass decides (drawing comes after), so
         // what it resolves stays true until it ends.
         sights.clear();
-        let tree = MounterViews(&self.views);
+        let tree = MounterViews::new(&self.views);
         let shown: Vec<NshView> = stale
             .extract_if(.., |v| {
                 let id = v.id();
@@ -587,8 +629,8 @@ impl Mounter {
         };
         sights.clear();
         planned.clear();
-        let tree = MounterViews(&self.views);
-        let planned_tree = MounterPlanned(&self.views);
+        let tree = MounterViews::new(&self.views);
+        let planned_tree = MounterPlanned(MounterViews::new(&self.views));
         let shown: Vec<NshView> = unplaced
             .extract_if(.., |v| {
                 let id = v.id();
@@ -608,6 +650,24 @@ impl Mounter {
                 view.moved();
             }
         }
+    }
+
+    /// Whether frames wait to be placed ([`Mounter::place_shown`]).
+    pub(crate) fn has_unplaced(&self) -> bool {
+        self.unplaced.try_borrow().is_ok_and(|u| !u.is_empty())
+    }
+
+    /// Whether a pass would find something to do, asked of every view put
+    /// off whatever told [`crate::sight`]: tests check with it that a pass
+    /// left out was not needed.
+    #[cfg(test)]
+    pub(crate) fn misses_a_pass(&self) -> bool {
+        let tree = MounterViews::new(&self.views);
+        let mut sights = Sights::default();
+        self.stale.borrow().iter().any(|v| {
+            let id = v.id();
+            self.views.get(&id) != Some(v) || sights.shows(&tree, &id)
+        })
     }
 
     /// Whether `view` is still mounted (not deleted).
@@ -853,6 +913,9 @@ impl Mounter {
         {
             view.ensure_backed();
         }
+        if !item_tells_sight(item) {
+            crate::sight::moved();
+        }
         match item {
             MountItem::Create { id, kind } => {
                 let spare = (*kind == ViewKind::Text)
@@ -929,6 +992,14 @@ impl Mounter {
                     child.unparent();
                 }
                 child.insert_before(parent, before);
+                if child.state().input_count != 0 {
+                    surface.recall_inputs();
+                }
+                // Placed where it was in its last parent, it did not move
+                // for `place`.
+                if child.has_waiting() {
+                    crate::sight::moved();
+                }
                 crate::links::host();
                 bars_moved(surface, child);
                 crate::transition::inserted(surface, child, self.layout_animation.as_ref());
@@ -970,6 +1041,10 @@ impl Mounter {
                     // First: what follows changes its state, which a popup
                     // that measured it would look at again.
                     let measured = view.measured().is_kept() && view.measured().clear();
+                    // The next pass lets go of it.
+                    if view.has_waiting() {
+                        crate::sight::moved();
+                    }
                     if view.kind() == ViewKind::Scroll {
                         surface.moved_bars.borrow_mut().deleted(*id);
                     }
@@ -1155,7 +1230,7 @@ impl Mounter {
                 // Fast path: transform / opacity only on a view with no active
                 // transitions or keyframe animations (e.g. animated cards).
                 if !has_live && transform_or_opacity_only(old, style) {
-                    if old.transform != style.transform && crate::text::can_copy(surface) {
+                    if old.transform != style.transform && crate::text::has_selection(surface) {
                         self.selection_dirty.set(true);
                     }
                     view.apply_transform_opacity();
@@ -1175,6 +1250,11 @@ impl Mounter {
                 if !crate::decor::boxable(&view.state()) {
                     view.ensure_backed();
                 }
+                // Whether it clipped what waits in it: one that stops shows
+                // what lay outside it.
+                let clipped = view
+                    .has_waiting()
+                    .then(|| old.overflow_hidden || view.has_glass_content());
                 if old.hidden != style.hidden {
                     self.selection_dirty.set(true);
                     // The focus inside goes to the root, as when a batch
@@ -1184,7 +1264,7 @@ impl Mounter {
                     }
                     view.sync_hidden();
                 }
-                if old.transform != style.transform && crate::text::can_copy(surface) {
+                if old.transform != style.transform && crate::text::has_selection(surface) {
                     self.selection_dirty.set(true);
                 }
                 crate::input::style_changed(surface, view, old);
@@ -1197,6 +1277,11 @@ impl Mounter {
                 }
                 // A leaf that gets a decoration becomes a view (#2066).
                 view.settle_leaf();
+                if clipped
+                    .is_some_and(|was| was != (style.overflow_hidden || view.has_glass_content()))
+                {
+                    crate::sight::moved();
+                }
                 crate::access::style_changed(view, old);
                 if old.background_color != style.background_color {
                     crate::native::style_changed(surface, view);
@@ -1594,7 +1679,21 @@ impl Mounter {
 /// Visibility tree keyed by [`NodeId`] over [`Mounter::views`] so passes over
 /// deferred views resolve ancestors in Rust without retaining views or loading
 /// weak Objective-C references.
-struct MounterViews<'a>(&'a FxHashMap<NodeId, NshView>);
+struct MounterViews<'a> {
+    views: &'a FxHashMap<NodeId, NshView>,
+    /// Whether any overlay is in a panel of its own, asked once: none opens
+    /// or closes while a pass decides.
+    popups: bool,
+}
+
+impl<'a> MounterViews<'a> {
+    fn new(views: &'a FxHashMap<NodeId, NshView>) -> Self {
+        Self {
+            views,
+            popups: crate::popup::any_open(),
+        }
+    }
+}
 
 impl crate::sight::Tree for MounterViews<'_> {
     type Node = NodeId;
@@ -1604,47 +1703,47 @@ impl crate::sight::Tree for MounterViews<'_> {
     }
 
     fn parent(&self, node: &NodeId) -> Option<NodeId> {
-        let view = self.0.get(node)?;
+        let view = self.views.get(node)?;
         // An overlay in a panel of its own is the top of what shows there.
-        if crate::popup::any_open() && crate::popup::adopted(view) {
+        if self.popups && crate::popup::adopted(view) {
             return None;
         }
         let parent = view.parent_id()?;
-        self.0.contains_key(&parent).then_some(parent)
+        self.views.contains_key(&parent).then_some(parent)
     }
 
     fn hidden(&self, node: &NodeId) -> bool {
-        self.0.get(node).is_none_or(NshView::sight_hidden)
+        self.views.get(node).is_none_or(NshView::sight_hidden)
     }
 
     fn top_shown(&self, node: &NodeId) -> bool {
-        self.0.get(node).is_some_and(NshView::top_shown)
+        self.views.get(node).is_some_and(NshView::top_shown)
     }
 
     fn frame(&self, node: &NodeId) -> crate::sight::Span {
-        self.0
+        self.views
             .get(node)
             .map_or((0.0, 0.0, 0.0, 0.0), NshView::sight_frame)
     }
 
     fn transform(&self, node: &NodeId) -> Option<nsh_core::Matrix> {
-        self.0.get(node)?.state().transform()
+        self.views.get(node)?.state().transform()
     }
 
     fn content(&self, node: &NodeId) -> ((f32, f32), f32, bool) {
-        self.0
+        self.views
             .get(node)
             .map_or(((0.0, 0.0), 1.0, false), NshView::sight_content)
     }
 
     fn overflow(&self, node: &NodeId) -> Option<crate::sight::Span> {
-        self.0.get(node)?.sight_overflow()
+        self.views.get(node)?.sight_overflow()
     }
 }
 
 /// [`MounterViews`] with planned frames (placed or waiting to be placed) for
 /// [`Mounter::place_shown`].
-struct MounterPlanned<'a>(&'a FxHashMap<NodeId, NshView>);
+struct MounterPlanned<'a>(MounterViews<'a>);
 
 impl crate::sight::Tree for MounterPlanned<'_> {
     type Node = NodeId;
@@ -1654,33 +1753,34 @@ impl crate::sight::Tree for MounterPlanned<'_> {
     }
 
     fn parent(&self, node: &NodeId) -> Option<NodeId> {
-        MounterViews(self.0).parent(node)
+        self.0.parent(node)
     }
 
     fn hidden(&self, node: &NodeId) -> bool {
-        MounterViews(self.0).hidden(node)
+        self.0.hidden(node)
     }
 
     fn top_shown(&self, node: &NodeId) -> bool {
-        MounterViews(self.0).top_shown(node)
+        self.0.top_shown(node)
     }
 
     fn frame(&self, node: &NodeId) -> crate::sight::Span {
         self.0
+            .views
             .get(node)
             .map_or((0.0, 0.0, 0.0, 0.0), NshView::planned_span)
     }
 
     fn transform(&self, node: &NodeId) -> Option<nsh_core::Matrix> {
-        MounterViews(self.0).transform(node)
+        self.0.transform(node)
     }
 
     fn content(&self, node: &NodeId) -> ((f32, f32), f32, bool) {
-        MounterViews(self.0).content(node)
+        self.0.content(node)
     }
 
     fn overflow(&self, node: &NodeId) -> Option<crate::sight::Span> {
-        MounterViews(self.0).overflow(node)
+        self.0.overflow(node)
     }
 }
 

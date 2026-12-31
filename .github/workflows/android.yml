@@ -3,6 +3,7 @@ name: Android
 # The Android backend's Java runtime (`javac` against the SDK's android.jar,
 # with the Java tests that run on the plain JDK), then clippy on the Rust
 # backend and nsh-extra's Android modules for `aarch64-linux-android`
+# and a type check for `armv7-linux-androideabi`, whose C types differ
 # (`cargo xtask clippy-android`, with the NDK). Both compile only for Android
 # (the Rust crate is empty elsewhere), so without this job a compile error in
 # them surfaced only in the release's and nightly's builds. The emulator's
@@ -58,7 +59,7 @@ env:
   CARGO_INCREMENTAL: "0"
   CARGO_PROFILE_DEV_DEBUG: "0"
   # The toolchain file's mobile targets are only the release's; this job
-  # adds the one it checks.
+  # adds the ones it checks.
   RUSTUP_TOOLCHAIN: stable
 
 jobs:
@@ -116,8 +117,8 @@ jobs:
           done
 
   # The backend with every feature and as a Rust app's library (no JS), its
-  # tests, then nsh-extra's Android modules (`cargo xtask clippy-android`,
-  # with the NDK; `-D warnings`).
+  # tests, then nsh-extra's Android modules, all with `-D warnings`; then a
+  # type check of both for ARMv7 (`cargo xtask clippy-android`, with the NDK).
   clippy:
     needs: changed
     # Nothing for drafts or a pull request being closed, nor for a scheduled
@@ -147,7 +148,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
-          targets: aarch64-linux-android
+          targets: aarch64-linux-android,armv7-linux-androideabi
           components: clippy
       # huacnlee/cargo, and the dependencies' builds: main's runs save
       # them, pull requests restore them.
@@ -155,5 +156,5 @@ jobs:
         uses: ./.github/actions/cargo
         with:
           cache: android
-      - name: Clippy
+      - name: Clippy and the ARMv7 check
         run: cargo --locked xtask clippy-android

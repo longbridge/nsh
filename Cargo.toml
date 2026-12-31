@@ -40,9 +40,7 @@ unreachable_pub = "deny"
 private_interfaces = "deny"
 
 [workspace.dependencies]
-# At a commit of its `main` that is not published yet: a published crate of
-# nsh takes the version from crates.io.
-nshs = { version = "0.0.1", git = "https://github.com/longbridge/nshs", rev = "5cf893be5c61e5748df6ca1f0def9f1b07aa0ad0" }
+nshs = "0.0.2"
 ratatui-core = { version = "0.1.2", features = ["std", "layout-cache", "underline-color"] }
 ratatui-widgets = { version = "0.3.2", default-features = false, features = ["std"] }
 ratatui-crossterm = "0.1.2"
@@ -61,6 +59,7 @@ nsh-base = { version = "=0.12.0", path = "crates/nsh-base", default-features = f
 nsh-macros = { version = "=0.12.0", path = "crates/nsh-macros" }
 # Without `zlib` and `crypto`: what enables the VM picks them (`nsh-engine`'s `js`, the web runtime).
 nsh-js = { version = "=0.12.0", path = "crates/nsh-js", default-features = false }
+nsh-nshs = { version = "=0.12.0", path = "crates/nsh-nshs" }
 nsh-engine = { version = "=0.12.0", path = "crates/nsh-engine", default-features = false }
 nsh-extra = { version = "=0.12.0", path = "crates/nsh-extra", default-features = false }
 nsh-gpu = { version = "=0.12.0", path = "crates/nsh-gpu" }
@@ -162,6 +161,8 @@ crc32c = "0.6"
 httpdate = "1"
 crc32fast = "1"
 flate2 = "1"
+# The native libraries of an APK, smaller than zlib makes them (`nsh-cli`).
+libdeflater = "1.27"
 # Test payloads for the zlib module, at the versions LLRT's compression uses.
 brotli = { version = "9", default-features = false, features = ["std"] }
 zstd = { version = "0.14", default-features = false }
@@ -750,6 +751,10 @@ opt-level = 3
 [profile.dev.package.png]
 opt-level = 3
 [profile.dev.package.fdeflate]
+opt-level = 3
+# An APK's native libraries, tens of megabytes each: C, built with the
+# package's opt-level.
+[profile.dev.package.libdeflate-sys]
 opt-level = 3
 
 # nshs compiles an app when it starts (`nsh-nshs`): unoptimized, the compiler

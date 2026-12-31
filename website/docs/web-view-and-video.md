@@ -396,7 +396,9 @@ serves several schemes gives them to the web views it shows first. A failed requ
 image's `error` event; `fetch` resolves with a response that is not `ok`), and a page loaded from HTML without a base
 URL can load the scheme's images but cannot `fetch` it or read it with `XMLHttpRequest`, since WebView2 lets no
 request with an `Origin` header through from that page's opaque origin; give such a page a base URL when its scripts
-read the scheme.
+read the scheme. HTML of more than about 1.5 MB without a base URL has an origin of its own there, and storage with it,
+both new each time the app loads the HTML: only the same page finds what it stored, after a reload. That stays on disk
+unless the web view is `incognito`. Shorter HTML has neither, so set a base URL when a page's scripts need them.
 
 ### Pages the app ships
 
