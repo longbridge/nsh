@@ -124,6 +124,23 @@ impl Format {
     pub(crate) fn pads_minute(&self, dates: &Dates) -> bool {
         self.hour.is_some() || (self.second.is_some() && !dates.short_minute)
     }
+
+    /// Whether a day asked for as `"numeric"` has two digits: in a numeric
+    /// date, where the language pads it there (`05/03/2026`). Beside a
+    /// `"2-digit"` month it is written as asked for.
+    pub(crate) fn pads_day(&self, dates: &Dates) -> bool {
+        dates.pad_day
+            && self.month == Some(Month::Num(Num::Numeric))
+            && (self.year.is_some() || !dates.short_day_month)
+    }
+
+    /// Whether a month asked for as `"numeric"` has two digits: as
+    /// [`Self::pads_day`], not alone.
+    pub(crate) fn pads_month(&self, dates: &Dates) -> bool {
+        dates.pad_month
+            && self.day != Some(Num::TwoDigit)
+            && (self.year.is_some() || (self.day.is_some() && !dates.short_day_month))
+    }
 }
 
 /// A day of the proleptic Gregorian calendar and a time of day.
@@ -382,13 +399,18 @@ fn date_parts(
                         Some(narrow) => narrow[c.month as usize - 1].clone(),
                         None => narrow(&names.months_short[c.month as usize - 1]).to_uppercase(),
                     },
+                    Some(Month::Num(_)) if f.pads_month(dates) => numbers.in_digits(pad2(c.month)),
                     Some(Month::Num(style)) => numbers.in_digits(num(c.month, style)),
                     None => String::new(),
                 };
                 field(&mut parts, "month", value);
             }
             Field::Day => {
-                let style = f.day.unwrap_or(Num::Numeric);
+                let style = if f.pads_day(dates) {
+                    Num::TwoDigit
+                } else {
+                    f.day.unwrap_or(Num::Numeric)
+                };
                 field(&mut parts, "day", numbers.in_digits(num(c.day, style)));
             }
         }
@@ -631,6 +653,84 @@ mod tests {
             ..DATE
         };
         assert_eq!(fmt("en-US", two), "10/16/26");
+    }
+
+    /// CLDR's `yMd`, `Md` and `yM` patterns: French `dd/MM/y`, Polish
+    /// `d.MM.y`, German `d.M.y`.
+    #[test]
+    fn numeric_dates_have_the_languages_zeros() {
+        // 2026-03-05 09:04:05 UTC.
+        const T: f64 = 1_772_701_445_000.0;
+        let write = |tag: &str, f: Format| -> String {
+            let locale = resolve(&[tag.to_owned()], "en-US");
+            format(T, 0, Zone::Utc, None, None, &f, &locale)
+                .into_iter()
+                .map(|p| p.value)
+                .collect()
+        };
+        let day_month = Format { year: None, ..DATE };
+        let month_year = Format { day: None, ..DATE };
+        for (tag, date, day, month) in [
+            ("fr-FR", "05/03/2026", "05/03", "03/2026"),
+            ("en-GB", "05/03/2026", "05/03", "03/2026"),
+            ("it-IT", "05/03/2026", "05/03", "03/2026"),
+            ("pt-BR", "05/03/2026", "05/03", "03/2026"),
+            ("ru-RU", "05.03.2026", "05.03", "03.2026"),
+            ("en-CA", "2026-03-05", "03-05", "2026-03"),
+            ("fr-CA", "2026-03-05", "03-05", "2026-03"),
+            ("pl-PL", "5.03.2026", "5.03", "03.2026"),
+            // These write none.
+            ("en-US", "3/5/2026", "3/5", "3/2026"),
+            ("es-ES", "5/3/2026", "5/3", "3/2026"),
+            ("nl-NL", "5-3-2026", "5-3", "3-2026"),
+            ("ja-JP", "2026/3/5", "3/5", "2026/3"),
+        ] {
+            assert_eq!(write(tag, DATE), date, "{tag}");
+            assert_eq!(write(tag, day_month), day, "{tag}");
+            assert_eq!(write(tag, month_year), month, "{tag}");
+        }
+        // Without a year these have none; `sv-SE` is `5/3` in CLDR.
+        for (tag, date, day, month) in [
+            ("en-AU", "05/03/2026", "5/3", "03/2026"),
+            ("en-NZ", "5/03/2026", "5/3", "03/2026"),
+            ("sv-SE", "2026-03-05", "3-5", "2026-03"),
+        ] {
+            assert_eq!(write(tag, DATE), date, "{tag}");
+            assert_eq!(write(tag, day_month), day, "{tag}");
+            assert_eq!(write(tag, month_year), month, "{tag}");
+        }
+        // One field asked for as `"2-digit"` leaves the other as asked for.
+        let two_digit_month = Format {
+            month: Some(Month::Num(Num::TwoDigit)),
+            ..DATE
+        };
+        let two_digit_day = Format {
+            day: Some(Num::TwoDigit),
+            ..DATE
+        };
+        assert_eq!(write("fr-FR", two_digit_month), "5/03/2026");
+        assert_eq!(write("fr-FR", two_digit_day), "05/3/2026");
+        assert_eq!(write("de-DE", DATE), "5.3.2026");
+        assert_eq!(write("en-IE", DATE), "5/3/2026");
+        assert_eq!(write("en-IN", DATE), "5/3/2026");
+        // A field alone, and a day beside a month's name, have none.
+        let month = Format {
+            year: None,
+            day: None,
+            ..DATE
+        };
+        let day = Format {
+            year: None,
+            month: None,
+            ..DATE
+        };
+        let named = Format {
+            month: Some(Month::Text(Text::Long)),
+            ..DATE
+        };
+        assert_eq!(write("fr-FR", month), "3");
+        assert_eq!(write("fr-FR", day), "5");
+        assert_eq!(write("fr-FR", named), "5 mars 2026");
     }
 
     #[test]

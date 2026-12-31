@@ -1540,15 +1540,19 @@ native!(
         }
         if let Some(m) = f.month {
             set("month", text(match m {
+                Month::Num(_) if f.pads_month(&locale.dates) => num_name(Num::TwoDigit),
                 Month::Num(n) => num_name(n),
                 Month::Text(t) => text_name(t),
             })?)?;
         }
         for (key, value) in [("day", f.day), ("hour", f.hour), ("minute", f.minute), ("second", f.second)] {
             if let Some(n) = value {
-                // The two digits a minute or a second is written with,
-                // as browsers report them.
-                let n = if (key == "minute" && f.pads_minute(&locale.dates)) || (key == "second" && f.minute.is_some()) {
+                // The two digits a day, a minute or a second is written
+                // with, as browsers report them.
+                let n = if (key == "day" && f.pads_day(&locale.dates))
+                    || (key == "minute" && f.pads_minute(&locale.dates))
+                    || (key == "second" && f.minute.is_some())
+                {
                     Num::TwoDigit
                 } else {
                     n

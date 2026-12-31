@@ -2608,6 +2608,33 @@ fn multipart_form_data_validates_rfc_2046_delimiter_boundaries() {
 }
 
 #[test]
+fn numeric_dates_have_the_languages_zeros() {
+    let host = Host::new().unwrap();
+    let out = run(
+        &host,
+        r#"
+        const d = new Date(Date.UTC(2026, 2, 5));
+        const digits = (tag, options) => {
+            const o = new Intl.DateTimeFormat(tag, options).resolvedOptions();
+            return [o.month, o.day];
+        };
+        globalThis.out = [
+            d.toLocaleDateString("en-GB", { timeZone: "UTC" }),
+            d.toLocaleDateString("en-CA", { timeZone: "UTC" }),
+            d.toLocaleDateString("en-US", { timeZone: "UTC" }),
+            digits("en-GB"),
+            digits("en-US"),
+            digits("en-GB", { day: "numeric" }),
+        ];
+        "#,
+    );
+    assert_eq!(
+        out,
+        r#"["05/03/2026","2026-03-05","3/5/2026",["2-digit","2-digit"],["numeric","numeric"],[null,"numeric"]]"#
+    );
+}
+
+#[test]
 fn date_to_locale_methods_follow_ecma402_required_defaults_and_styles() {
     let host = Host::new().unwrap();
     let out = run(

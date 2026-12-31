@@ -21,6 +21,7 @@
     "periodSpace": " ",
     "hourSuffix": "",
     "numeric": [["day", "."], ["month", "."], ["year", ""]],
+    "padMonth": true,
     "shortYear2digit": false,
     "text": [["day", " "], ["month", " "], ["year", ""]],
     "textLong": null,

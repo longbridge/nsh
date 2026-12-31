@@ -14,7 +14,7 @@
 //! `percentBefore`, `currencyGroup`, `currencyDecimal`, `currencyMark` and `digits` with `numberingSystem`, which a language
 //! may leave out when they are what English writes: `+`, `NaN`, `E`, no
 //! mark and Latin digits; and in `dates` the `calendar` (Gregorian),
-//! `buddhistEra`, `short`, `shortMinute` and the names' `monthsNarrow`,
+//! `buddhistEra`, `short`, `shortMinute`, `padDay`, `padMonth`, `shortDayMonth` and the names' `monthsNarrow`,
 //! `monthsAlone` and `monthsStanding`, which only some languages have,
 //! as is `compactLongOne` in `numbers`.
 //!
@@ -265,6 +265,16 @@ pub(crate) struct Dates {
     /// (Persian `۴:۰۵`).
     #[serde(default)]
     pub(crate) short_minute: bool,
+    /// A numeric date writes its day in two digits (`05/03/2026`).
+    #[serde(default)]
+    pub(crate) pad_day: bool,
+    /// A numeric date writes its month in two digits (Polish `5.03.2026`).
+    #[serde(default)]
+    pub(crate) pad_month: bool,
+    /// A day and a month without a year have no such zeros (Australian
+    /// `5/3` beside `05/03/2026`).
+    #[serde(default)]
+    pub(crate) short_day_month: bool,
     pub(crate) am: String,
     pub(crate) pm: String,
     /// The day period before the time (`오후 3:04`).
