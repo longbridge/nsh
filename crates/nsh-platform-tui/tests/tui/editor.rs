@@ -12,7 +12,12 @@ use nsh_base::{
     rich_editor::view::{RichEditorChange, rich_editor},
     terminal,
 };
-use nsh_core::{keymap::When, prelude::*};
+use nsh_core::{
+    desktop::MenuRole,
+    element::desktop::{MenuItem, set_application_menu},
+    keymap::When,
+    prelude::*,
+};
 use nsh_platform_tui::{App, AppView, CursorStyle, Handled, Input, Modifiers, Root};
 use ratatui_core::{
     backend::{Backend, TestBackend},
@@ -100,6 +105,17 @@ fn shift(name: &str) -> Input {
         key: name.into(),
         modifiers: Modifiers {
             shift: true,
+            ..Default::default()
+        },
+        release: false,
+    }
+}
+
+fn ctrl(name: &str) -> Input {
+    Input::Key {
+        key: name.into(),
+        modifiers: Modifiers {
+            ctrl: true,
             ..Default::default()
         },
         release: false,
@@ -392,6 +408,56 @@ fn tab_enters_a_rich_editor_and_typing_changes_its_document() {
     assert_eq!(view.handle(key("Q")), Handled::Yes);
     draw_until(&mut view, &mut terminal, &rx, "changes 1");
     draw_until(&mut view, &mut terminal, &rx, "Q");
+}
+
+/// [`RichTyped`] in an app with a menu.
+#[component]
+fn RichWithMenu() -> impl IntoElement {
+    let chosen = signal("none");
+    set_application_menu(vec![MenuItem::submenu(
+        "File",
+        [
+            MenuItem::new("Save")
+                .shortcut("mod+s")
+                .on_select(move || chosen.set("Save")),
+            MenuItem::role(MenuRole::Close).shortcut("mod+g"),
+        ],
+    )]);
+    view()
+        .flex_1()
+        .child(text(move || format!("chose {}", chosen.get())))
+        .child(RichTyped::element(()))
+}
+
+/// The editor binds every key with Control. In a macOS terminal without
+/// Command, as [`surface`]'s, Control stands in for it.
+#[test]
+fn control_is_a_rich_editors_shortcut_or_else_the_application_menus() {
+    let (mut view, rx) = surface();
+    let mut terminal = Terminal::new(TestBackend::new(48, 12)).unwrap();
+    view.load(App::Rust(Root::new::<RichWithMenu>(|| ())))
+        .unwrap();
+    draw_until(&mut view, &mut terminal, &rx, "chose none");
+    tab_until(&mut view, &mut terminal, &rx, "focus yes");
+    assert_eq!(view.handle(key("Q")), Handled::Yes);
+    draw_until(&mut view, &mut terminal, &rx, "changes 1");
+    // Bold, for the selected text.
+    assert_eq!(view.handle(shift("Home")), Handled::Yes);
+    assert_eq!(view.handle(ctrl("b")), Handled::Yes);
+    draw_until(&mut view, &mut terminal, &rx, "changes 2");
+    assert_eq!(view.handle(ctrl("s")), Handled::Yes);
+    draw_until(&mut view, &mut terminal, &rx, "chose Save");
+    draw_until(&mut view, &mut terminal, &rx, "changes 2");
+    // The Close role ends the app.
+    assert_eq!(view.handle(ctrl("g")), Handled::Yes);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !view.exit_requested() {
+        assert!(Instant::now() < deadline, "the app goes on");
+        terminal
+            .draw(|frame| view.render(frame, frame.area()))
+            .unwrap();
+        let _ = rx.recv_timeout(Duration::from_millis(50));
+    }
 }
 
 #[component]

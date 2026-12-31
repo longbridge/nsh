@@ -212,7 +212,7 @@ menu's trigger opens that menu in its place, and the arrow keys move between the
 
 `MenuBar` draws the application menu (`Menu.setApplicationMenu`) as such a bar, for a title bar the app draws itself on
 Windows and Linux. It shows the same items, with the standard menus the platform's own bar adds (an Edit menu, Exit or
-Quit), and follows the menu when the app sets it again; a chosen item runs the app's `onSelect` or its role, as in the
+Quit), and follows the menu when the app sets it again; a chosen item runs its role and the app's `onSelect`, as in the
 platform's bar. On macOS, whose menu bar is the system's, and off the desktops it draws nothing, so one app keeps one
 menu everywhere. It has no look of its own: style its parts with the `…Class` props.
 

@@ -1222,13 +1222,17 @@ pub(crate) fn application_menu_shortcut(
 }
 
 /// Chooses `item` of [`application_menu`], as the platform's menu bar does:
-/// its role ([`perform_menu_role`]) or its handler (the app's `onSelect`,
-/// in Rust or JS).
+/// its role ([`perform_menu_role`]) and its handler (the app's `onSelect`,
+/// in Rust or JS). On macOS an item with a role runs no handler.
 pub fn choose_application_menu_item(item: &desktop::MenuAction) {
-    match item.role {
-        Some(role) => perform_menu_role(role),
-        None if item.id != 0 => super::act(super::task::Action::ChooseMenuItem(item.id)),
-        None => {}
+    if let Some(role) = item.role {
+        perform_menu_role(role);
+        if super::os() == Os::MacOs {
+            return;
+        }
+    }
+    if item.id != 0 {
+        super::act(super::task::Action::ChooseMenuItem(item.id));
     }
 }
 
@@ -1236,7 +1240,8 @@ pub fn choose_application_menu_item(item: &desktop::MenuAction) {
 /// paste and the other edit roles act on the focused view, window roles on
 /// the focused window, `quit` asks as the Quit item does (TS:
 /// `Menu.perform`). For menus the app draws itself (`MenuBar`). Standalone
-/// apps on macOS, Windows and Linux; elsewhere it does nothing.
+/// apps on macOS, Windows and Linux; in a terminal only `quit` and `close`,
+/// which end the app. Elsewhere it does nothing.
 pub fn perform_menu_role(role: crate::desktop::MenuRole) {
     if desktop_os() {
         super::desktop_command(DesktopCommand::PerformMenuRole(role));
@@ -1610,7 +1615,8 @@ impl MenuItem {
     }
 
     /// Runs `f` when it is chosen, by a click or its shortcut, under the
-    /// owner that showed the menu.
+    /// owner that showed the menu. An item with a [`role`](Self::role) runs
+    /// the role first; on macOS it runs only the role.
     pub fn on_select(mut self, f: impl Fn() + 'static) -> Self {
         self.on_select = Some(Rc::new(f));
         self

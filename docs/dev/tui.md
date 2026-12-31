@@ -30,7 +30,8 @@ leaves the mouse to the terminal) and, where the terminal answers its query, the
 apart from Tab, Enter and Esc, repeats and releases are reported, and Super arrives as Cmd
 (`TerminalCapabilities::command_key`). The flags are not pushed in Apple Terminal, VS Code's terminal, VTE
 terminals (`VTE_VERSION`) or tmux before 3.3, whose answers are not to be relied on. Without the protocol on
-macOS, a Ctrl keystroke no app binding matches is matched again as Cmd, so `cmd+` bindings stay reachable.
+macOS, a Ctrl keystroke no app binding matches is matched again as Cmd, so `cmd+` bindings stay reachable;
+the core does the same with one an editor passes on (`pass_key`), for the application menu's shortcuts too.
 There the environment's `ctrl_for_command` is set, and labels show such shortcuts with Ctrl, the key to press
 (`Keystroke::pressed`: `keymap.label`, `Command`'s hints, the menus' right column).
 Every mode is restored on exit, on errors, on a panic and on a stop signal, the kitty flags popped first.

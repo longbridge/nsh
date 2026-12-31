@@ -9725,36 +9725,53 @@ impl<M: TextEngine> Core<M> {
             editing: focused.is_some_and(|(key, _)| self.nodes[key as usize].kind == Kind::Input),
             ..KeyFocus::default()
         };
-        let mut below = binding;
-        loop {
-            let found = keymap.find_below(below, window, keystroke, focus, false);
-            let (KeyMatch::Fire(id) | KeyMatch::Notify(id)) = found else {
-                break;
-            };
-            if id < crate::element::keys::FIRST_ID {
-                self.events.push(JsEvent::Event(
-                    crate::ROOT_ID,
-                    EventKind::KeyCommand,
-                    EventPayload::Value(crate::PayloadValue::Number(f64::from(id))),
-                ));
-            } else {
-                self.run_view_key(id, None);
+        let mut rounds = vec![(keystroke, Some(binding))];
+        // A terminal that cannot report Command sends Ctrl for it: the key
+        // may be one with Command, for any binding.
+        if self.components.environment.ctrl_for_command
+            && keystroke.modifiers.ctrl
+            && !keystroke.modifiers.cmd
+        {
+            let mut command = keystroke;
+            command.modifiers.ctrl = false;
+            command.modifiers.cmd = true;
+            rounds.push((command, None));
+        }
+        for (keystroke, mut below) in rounds {
+            loop {
+                let found = match below {
+                    Some(below) => keymap.find_below(below, window, keystroke, focus, false),
+                    None => keymap.find_with(window, keystroke, focus, false),
+                };
+                let (KeyMatch::Fire(id) | KeyMatch::Notify(id)) = found else {
+                    break;
+                };
+                if id < crate::element::keys::FIRST_ID {
+                    self.events.push(JsEvent::Event(
+                        crate::ROOT_ID,
+                        EventKind::KeyCommand,
+                        EventPayload::Value(crate::PayloadValue::Number(f64::from(id))),
+                    ));
+                } else {
+                    self.run_view_key(id, None);
+                }
+                if matches!(found, KeyMatch::Fire(_)) {
+                    return;
+                }
+                below = Some(id);
             }
-            if matches!(found, KeyMatch::Fire(_)) {
+            // The platform took the key as used, so what it does with one no
+            // binding takes runs from here. First the item with that shortcut
+            // in the application menu, which an app needs `application` to
+            // show.
+            if self.access.allows_application()
+                && let Some(item) =
+                    crate::element::desktop::application_menu_shortcut(keystroke, focus.editing)
+            {
+                crate::element::desktop::choose_application_menu_item(&item);
+                self.apply_actions();
                 return;
             }
-            below = id;
-        }
-        // The platform took the key as used, so what it does with one no
-        // binding takes runs from here. First the item with that shortcut in
-        // the application menu, which an app needs `application` to show.
-        if self.access.allows_application()
-            && let Some(item) =
-                crate::element::desktop::application_menu_shortcut(keystroke, focus.editing)
-        {
-            crate::element::desktop::choose_application_menu_item(&item);
-            self.apply_actions();
-            return;
         }
         // An Escape in a dialog, which closes it unused, goes back, in the
         // dialog's window.
