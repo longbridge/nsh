@@ -543,7 +543,10 @@ impl<M: TextEngine> Core<M> {
         {
             let clamped = list.offset.min(list.end_offset());
             anchor += clamped - list.offset;
-            list.offset = clamped;
+            if list.offset != clamped {
+                list.offset = clamped;
+                self.bump_drag_geo();
+            }
         }
         // A row or section growing along the list's axis under its own
         // layout animation (a reveal) moves the end while its frames slide:

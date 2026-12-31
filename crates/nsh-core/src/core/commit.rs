@@ -355,6 +355,9 @@ impl<M: TextEngine> Core<M> {
         if relayout {
             self.needs_layout = false;
             self.cull_epoch += 1;
+            if self.drag.is_active() {
+                self.bump_drag_membership();
+            }
             let settling = std::mem::take(&mut self.resize_settling);
             if (settling || self.measure_cache.resizing.is_some()) && commit_anchors.is_empty() {
                 *commit_anchors = self.resize_anchors();
@@ -912,6 +915,9 @@ impl<M: TextEngine> Core<M> {
                     scroll.target = Some((scroll.issued, (x.0, y.0)));
                     scroll.landing =
                         ends.then(|| Box::new(parent_viewport::Landing::new(scroll.issued, to)));
+                }
+                if self.drag.is_active() {
+                    self.bump_drag_geo();
                 }
             }
             self.mount.push(MountItem::Command { id, command });

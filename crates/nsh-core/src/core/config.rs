@@ -129,6 +129,8 @@ impl<M: TextEngine> Core<M> {
             followers: Vec::new(),
             shared: shared::SharedElements::default(),
             relators: relations::Relators::default(),
+            scrollers: Vec::new(),
+            scroller_index: Default::default(),
             follow_changed: false,
             sticky_warned: false,
             inset_warned: false,

@@ -1405,6 +1405,9 @@ impl<M: TextEngine> Core<M> {
             state.host = target_id;
             state.placed = None;
             state.platform_placed = None;
+            if self.drag.is_active() {
+                self.bump_drag_membership();
+            }
             if let Some(host) = target_id {
                 self.ensure_created(key);
                 self.mount.push(MountItem::Insert {

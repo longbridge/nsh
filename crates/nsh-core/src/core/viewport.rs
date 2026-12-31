@@ -153,6 +153,7 @@ impl<M: TextEngine> Core<M> {
         let horizontal = node.scroll.as_ref().is_some_and(|s| s.horizontal);
         let mut dependents = false;
         let mut moved = false;
+        let mut geo_changed = false;
         if let Some(scroll) = node.scroll.as_mut() {
             moved = scroll.offset != (x, y);
             // A scroll the core sent is a jump, not the user's motion.
@@ -165,6 +166,7 @@ impl<M: TextEngine> Core<M> {
             if issued {
                 scroll.target = None;
             }
+            geo_changed = moved || issued;
             if let Some(landing) = scroll.landing.as_mut() {
                 landing.applied(applied);
             }
@@ -181,6 +183,9 @@ impl<M: TextEngine> Core<M> {
         }
         if moved {
             self.edge_reported(key, applied);
+        }
+        if geo_changed {
+            self.bump_drag_geo();
         }
         self.cull_moved(key);
         if dependents {
@@ -409,6 +414,7 @@ impl<M: TextEngine> Core<M> {
         let Ok(key) = self.key(id) else { return };
         if let Some(scroll) = self.nodes[key as usize].scroll.as_mut() {
             scroll.zoom = scale;
+            self.bump_drag_geo();
         }
     }
 

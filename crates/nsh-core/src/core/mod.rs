@@ -2511,6 +2511,10 @@ pub struct Core<M: TextEngine> {
     /// Views naming other elements for assistive technologies
     /// ([`Core::sync_relations`]).
     relators: relations::Relators,
+    /// Live `Kind::Scroll | Kind::List` nodes with `scroll.is_some()` for
+    /// O(scrollers) drag auto-scrolling (`drag.rs`).
+    scrollers: Vec<Key>,
+    scroller_index: rustc_hash::FxHashMap<Key, usize>,
     /// What they follow, or frames around them, changed since they were
     /// placed.
     follow_changed: bool,

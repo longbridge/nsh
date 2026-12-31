@@ -322,6 +322,9 @@ impl<M: TextEngine> Core<M> {
 
         // Swap the slot in place in both logical and layout child vectors.
         self.cull_epoch += 1;
+        if self.drag.is_active() {
+            self.bump_drag_membership();
+        }
         self.invalidate_column(parent);
         self.selected_texts_changed(parent);
         self.nodes[parent as usize].children[pos] = new_key;
@@ -440,6 +443,9 @@ impl<M: TextEngine> Core<M> {
             }
         }
         let child = self.key(child_id)?;
+        if self.drag.is_active() {
+            self.bump_drag_membership();
+        }
         let child_kind = self.nodes[child as usize].kind;
         // A page pushed in this commit may grow its heroes out of the page
         // below (`pair_heroes`); its `animation` may come after.
@@ -795,6 +801,9 @@ impl<M: TextEngine> Core<M> {
     /// `emit_remove`.
     pub(super) fn detach_from_view(&mut self, key: Key, emit_remove: bool) {
         let old_parent = self.nodes[key as usize].parent;
+        if self.drag.is_active() {
+            self.bump_drag_membership();
+        }
         self.input_bar_moves(key);
         self.unlink(key, emit_remove);
         if (!self.containers.is_empty() || self.left_containers > 0) && old_parent != NO_KEY {
@@ -1269,6 +1278,10 @@ impl<M: TextEngine> Core<M> {
         }
         if node.kind == Kind::List {
             self.lists.retain(|&k| k != key);
+        }
+        self.remove_scroller(key);
+        if self.drag.is_active() {
+            self.bump_drag_membership();
         }
         if node.rare().sticky.is_some() {
             self.sticky_nodes.retain(|&k| k != key);

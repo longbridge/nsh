@@ -1566,3 +1566,154 @@ fn a_list_row_dragged_out_of_the_window_keeps_its_cell() {
     c.commit();
     assert!(data(&c, source).is_empty());
 }
+
+#[test]
+fn target_cache_invalidates_on_scroll_disable_dynamic_target_and_scrollers_stay_live() {
+    use EventKind::*;
+    use PointerType::Mouse;
+    use StyleValue::Number;
+
+    let mut c = core();
+    add(&mut c, 2, Tag::View, ROOT_ID, &[("height", Number(40.0))]);
+    add(
+        &mut c,
+        4,
+        Tag::Scroll,
+        ROOT_ID,
+        &[("height", Number(200.0))],
+    );
+    add(&mut c, 6, Tag::View, 4, &[]);
+    add(&mut c, 8, Tag::View, 6, &[("height", Number(100.0))]);
+    add(&mut c, 10, Tag::View, 6, &[("height", Number(100.0))]);
+    add(&mut c, 12, Tag::View, 6, &[("height", Number(100.0))]);
+    let mut ops = vec![Op::SetProp {
+        id: 2,
+        prop: Prop::DragValue(Some(DragValue::new("x"))),
+    }];
+    for id in [8, 10] {
+        ops.extend(listen(id, &DESTINATION));
+    }
+    apply(&mut c, ops);
+    c.commit();
+    assert_eq!(c.scrollers.len(), 1);
+    assert_eq!(c.scroller_index.len(), 1);
+
+    // Start dragging over target 8 (y = 40..140).
+    send(&mut c, TouchPhase::Start, Mouse, 10.0);
+    send(&mut c, TouchPhase::Move, Mouse, 80.0);
+    assert_eq!(
+        drag_events(&mut c),
+        [(8, DragEnter, 0.0), (8, DragOver, 40.0)]
+    );
+
+    // Scrolling moves target 10 (y = 140..240) under y = 80.
+    c.set_scroll_offset(4, point(px(0.0), px(100.0)), u32::MAX);
+    let session = c.drag.session().unwrap();
+    c.drag_tick(session);
+    assert_eq!(
+        drag_events(&mut c),
+        [
+            (8, DragLeave, 0.0),
+            (10, DragEnter, 0.0),
+            (10, DragOver, 40.0)
+        ]
+    );
+
+    // Disabling target 10 invalidates the cache immediately.
+    apply(
+        &mut c,
+        vec![Op::SetProp {
+            id: 10,
+            prop: Prop::Native(NativeProp::Disabled(true)),
+        }],
+    );
+    c.commit();
+    c.drag_tick(session);
+    assert_eq!(drag_events(&mut c), [(10, DragLeave, 0.0)]);
+
+    // Adding `onDrop` to target 12 during an active drag asks it via `pending_ask`.
+    c.set_scroll_offset(4, point(px(0.0), px(200.0)), u32::MAX);
+    apply(&mut c, listen(12, &DESTINATION));
+    c.commit();
+    assert_eq!(
+        drag_events(&mut c),
+        [(12, DragEnter, 0.0), (12, DragOver, 40.0)]
+    );
+
+    // Releasing the scroll view keeps `scrollers` and `scroller_index` consistent.
+    send(&mut c, TouchPhase::Cancel, Mouse, 80.0);
+    c.apply(Op::Remove {
+        parent: ROOT_ID,
+        child: 4,
+    })
+    .unwrap();
+    c.apply(Op::Release { id: 4 }).unwrap();
+    c.commit();
+    assert!(c.scrollers.is_empty());
+    assert!(c.scroller_index.is_empty());
+}
+
+/// `cargo test --release -p nsh-core --lib bench_drag_autoscroll_10k_nodes -- --ignored --nocapture --test-threads=1`
+#[test]
+#[ignore]
+fn bench_drag_autoscroll_10k_nodes() {
+    use std::time::Instant;
+
+    use StyleValue::Number;
+
+    let mut c = core();
+    add(&mut c, 2, Tag::View, ROOT_ID, &[("height", Number(40.0))]);
+    add(
+        &mut c,
+        4,
+        Tag::Scroll,
+        ROOT_ID,
+        &[("height", Number(400.0))],
+    );
+    add(&mut c, 6, Tag::View, 4, &[]);
+    let mut ops = vec![Op::SetProp {
+        id: 2,
+        prop: Prop::DragValue(Some(DragValue::new(1_u32))),
+    }];
+    let mut next = 10u32;
+    for i in 0..10_000u32 {
+        let id = next;
+        next += 2;
+        ops.push(Op::Create {
+            id,
+            tag: if i == 0 { Tag::Scroll } else { Tag::View },
+        });
+        ops.push(style_op(id, &[("height", Number(10.0))]));
+        ops.push(Op::Insert {
+            parent: 6,
+            child: id,
+            before: None,
+        });
+        if i % 10 == 0 {
+            ops.extend(listen(id, &DESTINATION));
+        }
+    }
+    apply(&mut c, ops);
+    c.commit();
+
+    send(&mut c, TouchPhase::Start, PointerType::Mouse, 10.0);
+    send(&mut c, TouchPhase::Move, PointerType::Mouse, 100.0);
+    let t0 = Instant::now();
+    for i in 0..300u32 {
+        send(
+            &mut c,
+            TouchPhase::Move,
+            PointerType::Mouse,
+            60.0 + (i % 300) as f32,
+        );
+    }
+    let resolve_us = t0.elapsed().as_secs_f64() * 1e6 / 300.0;
+    let t1 = Instant::now();
+    for _ in 0..300u32 {
+        std::hint::black_box(c.auto_scroll());
+    }
+    let scroll_us = t1.elapsed().as_secs_f64() * 1e6 / 300.0;
+    println!(
+        "drag(10k nodes, 2 scrollers, 1k targets): resolve {resolve_us:.2} us/move | auto_scroll {scroll_us:.2} us/tick"
+    );
+}

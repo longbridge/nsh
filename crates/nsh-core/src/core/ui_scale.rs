@@ -139,6 +139,7 @@ impl<M: TextEngine> Core<M> {
             let animated = false;
             kept.push((n.id, Command::ScrollTo { x, y, animated }));
         }
+        self.bump_drag_geo();
         self.ui_scaled.kept = (turn, kept.len());
         kept.append(&mut self.commands);
         self.commands = kept;

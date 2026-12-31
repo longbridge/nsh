@@ -4,6 +4,22 @@ Performance is the project's first priority; the rules are in `AGENTS.md`. Chang
 after `nsh test --trace` timings and item counts (`nsh trace` before it, in the records below). Current baselines
 (Apple Silicon except where noted):
 
+Drag target geometry cache and live scroll-container tracking (`nsh-core` `core/drag.rs`, `core/nodes.rs`,
+`core/tree.rs`, `core/viewport.rs`, `core/frames.rs`, 2026-12-31, Linux x86-64, release without LTO, against
+`f01b33e8d`):
+`TargetCache` stores accepted destinations sorted by `(shown.origin.y, id)` with prefix `starts`/`max_ends`
+and splits invalidation into `membership_epoch` and `geo_epoch` (skipping `cull_epoch` churn from
+`apply_op(Command::ScrollTo)` and refreshing geometry in place without re-sorting or walking `root_view_of`
+on pure scroll updates); `pending_ask` tracks newly listening targets; and `Core::scrollers` /
+`scroller_index` removes the full `self.nodes` scan from `auto_scroll`. Medians of five alternating pairs:
+
+| Case | Before | After | Speedup |
+|---|---:|---:|---:|
+| `bench_drag_autoscroll_10k_nodes` `resolve` | 15.61 µs/move | 0.12 µs/move | 130× |
+| `bench_drag_autoscroll_10k_nodes` `auto_scroll` | 0.10 µs/tick | 0.02 µs/tick | 5.0× |
+| `per_frame_cost_of_a_drag_on_a_dense_page` `move (resolve)` | 66.8 µs | 38.5 µs | 1.74× |
+| `per_frame_cost_of_a_drag_on_a_dense_page` `tick (auto-scroll + resolve)` | 105.2 µs | 39.4 µs | 2.67× |
+
 DataTable row hashes for custom cells (`nsh-base` `data_table/data.rs`, 2026-12-29, Apple M5, against
 `eb705aec5`). Loading 20,000 objects with a shared `name` and a different field per row into a 580-point
 table with one `renderCell` column took 29.864 ms before and 5.734 ms after indexing the columns once.

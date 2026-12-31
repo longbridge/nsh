@@ -922,6 +922,9 @@ impl<M: TextEngine> Core<M> {
         if !state.dependents.is_empty() {
             self.dependents_dirty(key);
         }
+        if self.drag.is_active() {
+            self.bump_drag_geo();
+        }
     }
 
     /// Warns once of each prop list `key` ignores in its parent's

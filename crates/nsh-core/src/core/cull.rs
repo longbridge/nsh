@@ -348,9 +348,17 @@ impl<M: TextEngine> Core<M> {
                 node.events.contains(EventKind::Layout),
             );
             let moved = (node.frame.top(), node.frame.bottom()) != (frame.top(), frame.bottom());
+            let old_valid = super::measure::valid(&node.frame);
             node.frame = frame;
             if moved {
                 self.selected_texts_changed(key);
+            }
+            if self.drag.is_active() {
+                if old_valid != super::measure::valid(&frame) {
+                    self.bump_drag_membership();
+                } else {
+                    self.bump_drag_geo();
+                }
             }
             self.cull_epoch += 1;
             if parent != NO_KEY {

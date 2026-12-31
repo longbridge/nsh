@@ -74,7 +74,7 @@ use std::time::Duration;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use super::{Core, Key, Kind, NO_KEY, measure::valid, touch::Side};
+use super::{Core, Key, NO_KEY, measure::valid, touch::Side};
 use crate::{
     Command, EventKind, EventPayload, NodeId, Op, PointerType, Prop, ROOT_ID, Tag, TextEngine,
     TouchEvent, TouchPhase, TouchPoint,
@@ -126,12 +126,23 @@ pub(super) struct DragState {
     active: Option<Box<Drag>>,
     /// Drags started, to tell their answers and ticks apart.
     sessions: u64,
+    /// Bumped whenever drop-target membership, enabled state, ancestry, or
+    /// frame validity may have changed while dragging.
+    membership_epoch: u64,
+    /// Bumped whenever target geometry shifts (scroll offset, zoom, frames,
+    /// or membership changes) while dragging.
+    geo_epoch: u64,
 }
 
 impl DragState {
     /// Nothing to drag, nothing dragged.
     pub(super) fn is_idle(&self) -> bool {
         self.sources.is_empty() && self.active.is_none()
+    }
+
+    /// Whether a drag session is active.
+    pub(super) fn is_active(&self) -> bool {
+        self.active.is_some()
     }
 
     /// The drag going on, by its session.
@@ -162,6 +173,7 @@ struct MadePreview {
 
 /// A drop destination, from the last layout.
 struct Destination {
+    #[cfg_attr(not(all(test, debug_assertions)), allow(dead_code))]
     key: Key,
     /// The box it shows as in its root view, whose coordinates the pointer
     /// is in, and the scale the zooms around it show it at.
@@ -196,6 +208,27 @@ struct Pending {
     pointer: PointerType,
 }
 
+#[derive(Default)]
+struct TargetCache {
+    valid: bool,
+    membership_epoch: u64,
+    geo_epoch: u64,
+    root: Key,
+    /// Accepted destinations in `root`, sorted by `(shown.origin.y, id)`.
+    items: Vec<CachedTarget>,
+    starts: Vec<f32>,
+    max_ends: Vec<f32>,
+}
+
+struct CachedTarget {
+    id: NodeId,
+    key: Key,
+    shown: Bounds<Points>,
+    scale: f32,
+    size: Size<Points>,
+    area: f32,
+}
+
 struct Drag {
     session: u64,
     source: NodeId,
@@ -213,12 +246,12 @@ struct Drag {
     /// Each destination asked: the number of the asking, and whether it
     /// takes the value (`None`: its JS function has not answered yet).
     answers: FxHashMap<NodeId, (u32, Option<bool>)>,
+    /// Destinations listening to `onDrop` that have not been asked yet.
+    pending_ask: Vec<NodeId>,
+    /// Cached geometry of accepted destinations, keyed by `(membership_epoch, geo_epoch, root)`.
+    target_cache: Option<TargetCache>,
     /// Askings so far: an answer to one asked again since is dropped.
     asked: u32,
-    /// The scroll views and lists of the tree, and how many nodes the tree
-    /// had when they were listed.
-    scrollers: Vec<NodeId>,
-    listed_at: usize,
     /// Room for the scroll views the pointer is near an edge of: key, id,
     /// step and depth. Empty between ticks.
     near: std::cell::Cell<Vec<(Key, NodeId, f32, u32)>>,
@@ -227,6 +260,17 @@ struct Drag {
 }
 
 impl<M: TextEngine> Core<M> {
+    #[inline]
+    pub(super) fn bump_drag_geo(&mut self) {
+        self.drag.geo_epoch = self.drag.geo_epoch.wrapping_add(1);
+    }
+
+    #[inline]
+    pub(super) fn bump_drag_membership(&mut self) {
+        self.drag.membership_epoch = self.drag.membership_epoch.wrapping_add(1);
+        self.drag.geo_epoch = self.drag.geo_epoch.wrapping_add(1);
+    }
+
     /// A touch event of the surface: a press on a source may become a
     /// drag, and the drag going on follows its finger.
     pub(super) fn drag_touches(&mut self, touch: &TouchEvent) {
@@ -348,9 +392,9 @@ impl<M: TextEngine> Core<M> {
             pointer: at,
             over: None,
             answers: FxHashMap::default(),
+            pending_ask: self.drag.targets.iter().copied().collect(),
+            target_cache: None,
             asked: 0,
-            scrollers: Vec::new(),
-            listed_at: usize::MAX,
             near: Default::default(),
             ticker: None,
         }));
@@ -450,49 +494,188 @@ impl<M: TextEngine> Core<M> {
     /// the destinations not asked yet), and tells the destinations it left
     /// and came to, and where the pointer is in it.
     fn resolve_drag(&mut self) {
-        let Some(drag) = self.drag.active.as_deref() else {
-            return;
+        let pending_ask = {
+            let Some(drag) = self.drag.active.as_deref_mut() else {
+                return;
+            };
+            std::mem::take(&mut drag.pending_ask)
         };
-        let unasked: Vec<NodeId> = self
-            .drag
-            .targets
-            .iter()
-            .copied()
-            .filter(|id| !drag.answers.contains_key(id))
-            .collect();
-        for id in unasked {
-            self.ask_can_drop(id);
+        for id in pending_ask {
+            let should_ask = self.drag.targets.contains(&id)
+                && self
+                    .drag
+                    .active
+                    .as_deref()
+                    .is_some_and(|d| !d.answers.contains_key(&id));
+            if should_ask {
+                self.ask_can_drop(id);
+            }
         }
+        let (at, root, mut cache) = {
+            let Some(drag) = self.drag.active.as_deref_mut() else {
+                return;
+            };
+            (
+                drag.pointer,
+                drag.root,
+                drag.target_cache.take().unwrap_or_default(),
+            )
+        };
+        let mut need_full_rebuild = !cache.valid
+            || cache.root != root
+            || cache.membership_epoch != self.drag.membership_epoch;
+        if !need_full_rebuild && cache.geo_epoch != self.drag.geo_epoch {
+            let mut still_sorted = true;
+            let mut prev: Option<(f32, NodeId)> = None;
+            for item in &mut cache.items {
+                let Some((shown, scale)) = self.shown(item.key) else {
+                    need_full_rebuild = true;
+                    break;
+                };
+                item.shown = shown;
+                item.scale = scale;
+                item.size = self.nodes[item.key as usize].frame.size;
+                item.area = shown.size.width.0 * shown.size.height.0;
+                let key = (shown.origin.y.0, item.id);
+                if let Some(p) = prev
+                    && p.0.total_cmp(&key.0).then_with(|| p.1.cmp(&key.1)).is_gt()
+                {
+                    still_sorted = false;
+                }
+                prev = Some(key);
+            }
+            if !need_full_rebuild {
+                if !still_sorted {
+                    cache.items.sort_unstable_by(|a, b| {
+                        a.shown
+                            .origin
+                            .y
+                            .0
+                            .total_cmp(&b.shown.origin.y.0)
+                            .then_with(|| a.id.cmp(&b.id))
+                    });
+                }
+                cache.starts.clear();
+                cache.max_ends.clear();
+                let mut max_end = f32::NEG_INFINITY;
+                for item in &cache.items {
+                    cache.starts.push(item.shown.origin.y.0);
+                    max_end = max_end.max(item.shown.origin.y.0 + item.shown.size.height.0);
+                    cache.max_ends.push(max_end);
+                }
+                cache.geo_epoch = self.drag.geo_epoch;
+            }
+        }
+        if need_full_rebuild {
+            cache.items.clear();
+            cache.starts.clear();
+            cache.max_ends.clear();
+            let mut last_parent: Option<(Key, bool)> = None;
+            if let Some(drag) = self.drag.active.as_deref() {
+                for (&id, &(_, takes)) in &drag.answers {
+                    if takes != Some(true) {
+                        continue;
+                    }
+                    let Some(key) = self.enabled_view(id) else {
+                        continue;
+                    };
+                    let node = &self.nodes[key as usize];
+                    if !node.events.contains(EventKind::Drop) {
+                        continue;
+                    }
+                    let Some((shown, scale)) = self.shown(key) else {
+                        continue;
+                    };
+                    let in_root = if !self.own_root_view(key)
+                        && !node.is_overlay()
+                        && node.parent != NO_KEY
+                    {
+                        if let Some((p, ok)) = last_parent
+                            && p == node.parent
+                        {
+                            ok
+                        } else {
+                            let ok = self.root_view_of(node.parent) == root;
+                            last_parent = Some((node.parent, ok));
+                            ok
+                        }
+                    } else {
+                        self.root_view_of(key) == root
+                    };
+                    if !in_root {
+                        continue;
+                    }
+                    cache.items.push(CachedTarget {
+                        id,
+                        key,
+                        area: shown.size.width.0 * shown.size.height.0,
+                        shown,
+                        scale,
+                        size: node.frame.size,
+                    });
+                }
+            }
+            cache.items.sort_unstable_by(|a, b| {
+                a.shown
+                    .origin
+                    .y
+                    .0
+                    .total_cmp(&b.shown.origin.y.0)
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+            let mut max_end = f32::NEG_INFINITY;
+            cache.starts.reserve(cache.items.len());
+            cache.max_ends.reserve(cache.items.len());
+            for item in &cache.items {
+                cache.starts.push(item.shown.origin.y.0);
+                max_end = max_end.max(item.shown.origin.y.0 + item.shown.size.height.0);
+                cache.max_ends.push(max_end);
+            }
+            cache.valid = true;
+            cache.membership_epoch = self.drag.membership_epoch;
+            cache.geo_epoch = self.drag.geo_epoch;
+            cache.root = root;
+        }
+
         let Some(drag) = self.drag.active.as_deref() else {
             return;
         };
-        let (at, root) = (drag.pointer, drag.root);
-        let area = |b: &Bounds<Points>| b.size.width.0 * b.size.height.0;
-        let mut best: Option<(NodeId, Destination)> = None;
-        for (&id, &(_, takes)) in &drag.answers {
-            if takes != Some(true) {
+        let y = at.y.0;
+        let lo = cache.max_ends.partition_point(|&end| end < y);
+        let hi = cache.starts.partition_point(|&start| start <= y);
+        let mut best: Option<&CachedTarget> = None;
+        for item in &cache.items[lo..hi] {
+            if !item.shown.contains(&at) {
                 continue;
             }
-            let Some(on) = self.drop_hit(id, root, at) else {
-                continue;
-            };
-            let wins = match &best {
+            let wins = match best {
                 // The innermost wins: one inside the best so far, else the
                 // best so far when this one is around it.
-                Some((_, b)) if self.is_ancestor(b.key, on.key) => true,
-                Some((_, b)) if self.is_ancestor(on.key, b.key) => false,
-                Some((best_id, b)) => (area(&on.shown), id) < (area(&b.shown), *best_id),
+                Some(b) if self.is_ancestor(b.key, item.key) => true,
+                Some(b) if self.is_ancestor(item.key, b.key) => false,
+                Some(b) => (item.area, item.id) < (b.area, b.id),
                 None => true,
             };
             // Asked last, as it walks up the tree: the best so far always
             // shows, so one that loses to it need not be asked.
-            if wins && self.shows_at(on.key, at) {
-                best = Some((id, on));
+            if wins && self.shows_at(item.key, at) {
+                best = Some(item);
             }
         }
-        let now = best.map(|(id, on)| (id, on.position(at), on.size));
+        let now = best.map(|item| {
+            (
+                item.id,
+                in_own_points(at, &item.shown, item.scale),
+                item.size,
+            )
+        });
+        #[cfg(all(test, debug_assertions))]
+        debug_assert_eq!(now, self.debug_reference_drag_hit(at, root));
         let value = drag.value.clone();
         let before = drag.over;
+        if let Some(drag) = self.drag.active.as_deref_mut() {
+            drag.target_cache = Some(cache);
+        }
         if now.map(|n| n.0) != before.map(|b| b.0) {
             if let Some((old, _)) = before {
                 if let Ok(key) = self.key(old) {
@@ -523,11 +706,33 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
-    /// [`Self::destination`] `id`, when `at` is in the box it shows as.
-    /// Whether the views around it show it there is not looked at
-    /// ([`Self::shows_at`]).
-    fn drop_hit(&self, id: NodeId, root: Key, at: Point<Points>) -> Option<Destination> {
-        self.destination_where(id, root, |shown| shown.contains(&at))
+    #[cfg(all(test, debug_assertions))]
+    fn debug_reference_drag_hit(
+        &self,
+        at: Point<Points>,
+        root: Key,
+    ) -> Option<(NodeId, Point<Points>, Size<Points>)> {
+        let drag = self.drag.active.as_deref()?;
+        let area = |b: &Bounds<Points>| b.size.width.0 * b.size.height.0;
+        let mut best: Option<(NodeId, Destination)> = None;
+        for (&id, &(_, takes)) in &drag.answers {
+            if takes != Some(true) {
+                continue;
+            }
+            let Some(on) = self.destination_where(id, root, |shown| shown.contains(&at)) else {
+                continue;
+            };
+            let wins = match &best {
+                Some((_, b)) if self.is_ancestor(b.key, on.key) => true,
+                Some((_, b)) if self.is_ancestor(on.key, b.key) => false,
+                Some((best_id, b)) => (area(&on.shown), id) < (area(&b.shown), *best_id),
+                None => true,
+            };
+            if wins && self.shows_at(on.key, at) {
+                best = Some((id, on));
+            }
+        }
+        best.map(|(id, on)| (id, on.position(at), on.size))
     }
 
     /// Destination `id` of root view `root`, wherever the pointer is, while
@@ -604,6 +809,9 @@ impl<M: TextEngine> Core<M> {
         if let Some(drag) = self.drag.active.as_mut() {
             drag.answers.insert(id, (ask, answer));
         }
+        if answer == Some(true) {
+            self.bump_drag_membership();
+        }
     }
 
     /// A destination's JS `canDrop` answered asking `ask` of drag
@@ -620,6 +828,7 @@ impl<M: TextEngine> Core<M> {
             Some(answer) if answer.0 == ask => answer.1 = Some(takes),
             _ => return,
         }
+        self.bump_drag_membership();
         self.resolve_drag();
     }
 
@@ -642,10 +851,14 @@ impl<M: TextEngine> Core<M> {
         if let Some(drag) = self.drag.active.as_mut() {
             for id in &stale {
                 drag.answers.remove(id);
+                drag.pending_ask.push(*id);
             }
             if over.is_some() {
                 drag.over = None;
             }
+        }
+        if !stale.is_empty() || over.is_some() {
+            self.bump_drag_membership();
         }
         if let Some(over) = over {
             if let Ok(key) = self.key(over) {
@@ -688,31 +901,15 @@ impl<M: TextEngine> Core<M> {
     /// edges.
     pub(super) fn auto_scroll(&mut self) -> Option<(NodeId, Command)> {
         use crate::platform::Os;
-        let count = self.nodes.len();
-        let drag = self.drag.active.as_deref()?;
-        // Listed again only when nodes came or went.
-        if drag.listed_at != count {
-            let scrollers = self
-                .nodes
-                .iter()
-                .filter(|(_, n)| matches!(n.kind, Kind::Scroll | Kind::List) && n.scroll.is_some())
-                .map(|(_, n)| n.id)
-                .collect();
-            let drag = self.drag.active.as_deref_mut()?;
-            drag.scrollers = scrollers;
-            drag.listed_at = count;
-        }
         let drag = self.drag.active.as_deref()?;
         let (at, root) = (drag.pointer, drag.root);
         let inside = |p: Points, start: Points, len: Points| p >= start && p <= start + len;
         // The scroll views under the pointer that it is near an edge of. Most
         // ticks find none.
         let mut near = Vec::new();
-        for &id in &drag.scrollers {
-            let Ok(key) = self.key(id) else {
-                continue;
-            };
+        for &key in &self.scrollers {
             let n = &self.nodes[key as usize];
+            let id = n.id;
             if !valid(&n.frame) || n.list.as_ref().is_some_and(|l| l.inverted) {
                 continue;
             }
@@ -925,12 +1122,18 @@ impl<M: TextEngine> Core<M> {
     pub(super) fn drop_listened(&mut self, id: NodeId, listens: bool) {
         if listens {
             self.drag.targets.insert(id);
+            if let Some(drag) = self.drag.active.as_mut()
+                && !drag.answers.contains_key(&id)
+            {
+                drag.pending_ask.push(id);
+            }
         } else {
             self.drag.targets.remove(&id);
             if let Some(drag) = self.drag.active.as_mut() {
                 drag.answers.remove(&id);
             }
         }
+        self.bump_drag_membership();
         if self.drag.active.is_some() {
             self.resolve_drag();
         }
@@ -958,6 +1161,7 @@ impl<M: TextEngine> Core<M> {
             if drag.over.is_some_and(|(o, _)| o == id) {
                 drag.over = None;
             }
+            self.bump_drag_membership();
         }
     }
 

@@ -986,6 +986,7 @@ impl<M: TextEngine> Core<M> {
             // Its accessibility state says it.
             self.mark(key, dirty::VIEW_PROPS);
             self.states_changed(key);
+            self.bump_drag_membership();
         }
     }
 

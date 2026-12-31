@@ -511,6 +511,13 @@ impl<M: TextEngine> Core<M> {
         self.note_resized(key, resized);
         // What views follow may have moved.
         self.follow_changed |= !self.followers.is_empty();
+        if self.drag.is_active() {
+            if measure::valid(&old) != measure::valid(&frame) {
+                self.bump_drag_membership();
+            } else {
+                self.bump_drag_geo();
+            }
+        }
         let node = &self.nodes[key as usize];
         let (id, kind) = (node.id, node.kind);
         if node.events.contains(EventKind::Layout) {

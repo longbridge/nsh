@@ -39,6 +39,9 @@ impl<M: TextEngine> Core<M> {
             input.reports_selection = true;
         }
         self.insert_key(idx, key);
+        if matches!(kind, Kind::Scroll | Kind::List) {
+            self.sync_scroller(key);
+        }
         // An overlay's explicit anchor may name this id for the first time.
         self.note_explicit_anchor_id(id, false);
         Ok(key)
@@ -418,7 +421,42 @@ impl<M: TextEngine> Core<M> {
             self.web_view_unavailable(self.nodes[key as usize].id);
         }
         self.sync_reclaim_self(key);
+        self.sync_scroller(key);
+        if self.drag.is_active() {
+            self.bump_drag_membership();
+        }
         self.sync_layout_style(key);
+    }
+
+    /// Keeps [`Core::scrollers`] and [`Core::scroller_index`] in sync with
+    /// whether `key` is a live scroll view or list with scroll state.
+    pub(super) fn sync_scroller(&mut self, key: Key) {
+        let node = &self.nodes[key as usize];
+        let is_scroller = matches!(node.kind, Kind::Scroll | Kind::List) && node.scroll.is_some();
+        match (is_scroller, self.scroller_index.get(&key).copied()) {
+            (true, None) => {
+                self.scroller_index.insert(key, self.scrollers.len());
+                self.scrollers.push(key);
+            }
+            (false, Some(i)) => {
+                self.scroller_index.remove(&key);
+                self.scrollers.swap_remove(i);
+                if let Some(&moved) = self.scrollers.get(i) {
+                    self.scroller_index.insert(moved, i);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Removes `key` from [`Core::scrollers`] when released.
+    pub(super) fn remove_scroller(&mut self, key: Key) {
+        if let Some(i) = self.scroller_index.remove(&key) {
+            self.scrollers.swap_remove(i);
+            if let Some(&moved) = self.scrollers.get(i) {
+                self.scroller_index.insert(moved, i);
+            }
+        }
     }
 
     /// Registers a non-overlay layout root (`Screen`, `Modal`, `HeaderItem`,
