@@ -1545,10 +1545,11 @@ mod tests {
              told.push(scrollX, scrollY, body.scrollLeft, body.scrollTop);\
              scroller.scrollTo(0, 0); }\
              return [inline, root.scrollWidth, root.scrollHeight, body.scrollWidth, ...told].join(' '); })()";
-        const STYLES: &str = "[document.documentElement, document.body]\
+        const STYLES: &str = "[document.documentElement, document.body].filter(Boolean)\
              .map((element) => getComputedStyle(element).overflow).join(', ')";
+        // In any order: what the page sets while it is held goes to the end.
         const OWN: &str = "[document.documentElement, document.body]\
-             .map((element) => element.style.cssText).join(', ')";
+             .map((element) => element.style.cssText.split(/; */).sort().join('; ')).join(', ')";
         crate::gtk_test::run(|| {
             if let Err(err) = UserContentManager::new() {
                 eprintln!("{err}: skipped");
@@ -1562,16 +1563,15 @@ mod tests {
                     content.add_script(&script, UserScriptInjectionTime::Start);
                 }
                 let web = WebView::new(&session, &content).unwrap();
-                web.load_html(page, None);
+                if page.starts_with("data:") {
+                    web.load_uri(page);
+                } else {
+                    web.load_html(page, None);
+                }
                 web
             };
-            let open = |scrolls: bool, style: &str| {
-                let page = format!(
-                    "<!doctype html><style>html, body {{ height: 100%; margin: 0 }} {style}</style>\
-                     <div style='width: 3000px; height: 4000px'></div>\
-                     <script>var inline = document.documentElement.scrollWidth</script>"
-                );
-                let web = show(scrolls, &page);
+            let open = |scrolls: bool, page: &str| {
+                let web = show(scrolls, page);
                 let loaded = Rc::new(Cell::new(false));
                 web.connect_load_changed({
                     let loaded = loaded.clone();
@@ -1601,6 +1601,14 @@ mod tests {
             ));
             assert_eq!(ask(&web, STYLES).as_deref(), Some("hidden, visible"));
 
+            // A document without a body.
+            let svg = "data:image/svg+xml,\
+                       <svg xmlns='http://www.w3.org/2000/svg' width='3000' height='4000'/>";
+            let (free, fixed) = (open(true, svg), open(false, svg));
+            assert_eq!(ask(&fixed, STYLES).as_deref(), Some("hidden"));
+            fixed.evaluate_javascript(&webview::scroll_script(true), |_| {});
+            assert_eq!(ask(&fixed, STYLES), ask(&free, STYLES));
+
             for (style, held) in [
                 ("", "hidden, visible"),
                 ("body { overflow: auto }", "hidden, visible"),
@@ -1622,30 +1630,45 @@ mod tests {
                     "</style><html style='--shown: auto; overflow: var(--shown)'>",
                     "hidden, visible",
                 ),
+                (
+                    "html { overflow: hidden }</style><body style='overflow: auto'>",
+                    "hidden, hidden",
+                ),
             ] {
-                let (free, fixed) = (open(true, style), open(false, style));
+                let page = format!(
+                    "<!doctype html><style>html, body {{ height: 100%; margin: 0 }} {style}</style>\
+                     <div style='width: 3000px; height: 4000px'></div>\
+                     <script>var inline = document.documentElement.scrollWidth</script>"
+                );
+                let (free, fixed) = (open(true, &page), open(false, &page));
                 assert_eq!(ask(&fixed, STYLES).as_deref(), Some(held), "{style}");
                 assert_eq!(ask(&fixed, READ), ask(&free, READ), "{style}");
-                // The page can take the sheet away.
-                fixed.evaluate_javascript("document.adoptedStyleSheets = []", |_| {});
-                assert_eq!(ask(&fixed, STYLES).as_deref(), Some(held), "{style}");
-                // Turned back on, the page has its own styles again, and the
-                // one it has set meanwhile.
+                // The page can take the sheet away and set styles of its own.
+                // Turned back on, it has those again.
                 for set in [
                     "",
                     "document.documentElement.style.overflowX = 'clip'",
+                    // A dialog that puts back what it found.
+                    "for (const { style } of [document.documentElement, document.body]) {\
+                     const own = style.overflow; style.overflow = 'hidden'; style.overflow = own; }",
+                    "document.documentElement.style.overflow = 'auto'",
                     "document.documentElement.style.setProperty('overflow-y', 'auto', 'important')",
                 ] {
                     fixed.evaluate_javascript(&webview::scroll_script(false), |_| {});
+                    let held = ask(&fixed, STYLES);
                     for web in [&free, &fixed] {
-                        web.evaluate_javascript(set, |_| {});
+                        let script = format!("document.adoptedStyleSheets = []; {set}");
+                        web.evaluate_javascript(&script, |_| {});
+                    }
+                    if !set.contains("important") {
+                        assert_eq!(ask(&fixed, STYLES), held, "{style}: {set}");
                     }
                     // The script looks at the page more than once.
                     for scrolls in [false, true] {
                         fixed.evaluate_javascript(&webview::scroll_script(scrolls), |_| {});
                     }
-                    assert_eq!(ask(&fixed, STYLES), ask(&free, STYLES), "{style}");
-                    assert_eq!(ask(&fixed, OWN), ask(&free, OWN), "{style}");
+                    assert_eq!(ask(&fixed, STYLES), ask(&free, STYLES), "{style}: {set}");
+                    assert_eq!(ask(&fixed, OWN), ask(&free, OWN), "{style}: {set}");
                 }
             }
         });

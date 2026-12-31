@@ -1177,11 +1177,12 @@ style sheet, which works while the page loads and which no content security poli
 a `<style>` element. They are in a cascade layer, so they go before the `!important` ones in the
 page's own sheets. Once the document is parsed, the `style` attributes of `html` and `body` get the
 same values: these go before a layer of the page's own as well, and stay when the page sets
-`document.adoptedStyleSheets` anew. When the user may scroll again, the attributes get back what the
-page had there, and then what it has set since. The script's values are fallbacks of a variable that
-has none (`var(--nsh-no-scroll, hidden)`): a `hidden` of the page's own is told from them. An
-`overflow` that a script of the page sets there with `!important` once the page has loaded lets the
-user scroll.
+`document.adoptedStyleSheets` anew. There they are `overflow-inline` and `overflow-block`, which
+pages leave alone: what a page reads and writes as `overflow` stays its own, so a dialog that puts
+back what it found does no harm, and the script only takes the two away when the user may scroll
+again. Engines older than Chromium 135 and Safari 26 do not know the two, and only the style sheet
+holds a page there. An `overflow` that a script of the page sets with `!important` once the page has
+loaded lets the user scroll.
 
 Inside an app scroll view, a drag the page does not use is that scroll view's, as WebKit
 leaves it to an enclosing `UIScrollView` on iOS. Android's `WebBox` keeps enclosing scroll

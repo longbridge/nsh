@@ -127,60 +127,51 @@ pub fn reply(id: u64, result: Result<JsonValue, String>) -> EventPayload {
 /// while the page loads, whatever its content security policy. In a layer, its
 /// `!important` comes before those in the page's sheets. The `style`
 /// attributes of both elements come before a layer of the page's own too, and
-/// stay when the page sets `adoptedStyleSheets` anew. They wait for the
-/// parser: it drops an attribute of a late `<html>` or `<body>` tag that the
-/// element has already. An `!important` that a script of the page sets there
-/// after the last look lets the user scroll.
+/// stay when the page sets `adoptedStyleSheets` anew. They get `overflow-inline`
+/// and `overflow-block`, which pages leave alone: what a page reads and writes
+/// there as `overflow` stays its own. Engines older than Chromium 135 and
+/// Safari 26 do not know the two, and have the sheet. The attributes wait for
+/// the parser: it drops one of a late `<html>` or `<body>` tag that the element
+/// has already. An `!important` that a script of the page sets there after the
+/// last look lets the user scroll.
 #[doc(hidden)]
 pub fn scroll_script(scrolls: bool) -> String {
     format!("({SCROLL_SCRIPT})({scrolls});")
 }
 
 const SCROLL_SCRIPT: &str = r"function (scrolls) {
-  const hold = (document.nshNoScroll ??= { sheet: new CSSStyleSheet(), own: new Map() });
+  const hold = (document.nshNoScroll ??= { sheet: new CSSStyleSheet() });
   hold.scrolls = scrolls;
-  // An `overflow` with a variable has no text for its sides, only for the whole.
-  const read = (style) => {
-    const [x, y, whole] = ['overflow-x', 'overflow-y', 'overflow'].map((name) =>
-      [name, style.getPropertyValue(name), style.getPropertyPriority(name)]);
-    return whole[1] && !x[1] ? [x, y, whole] : [x, y];
+  const set = (element, inline, block) => {
+    element?.style?.setProperty('overflow-inline', inline, 'important');
+    element?.style?.setProperty('overflow-block', block, 'important');
   };
   const look = () => {
-    // First the page gets its own back, and then what it has set since.
+    const root = document.documentElement, body = document.body;
+    // First the page as it is without this: an empty value takes a property away.
     const others = document.adoptedStyleSheets.filter((other) => other !== hold.sheet);
     document.adoptedStyleSheets = others;
-    for (const [style, own] of hold.own) {
-      own.push(...read(style).filter(([, value]) => !value.includes('--nsh-no-scroll')));
-      for (const declaration of own) style.setProperty(...declaration);
+    for (const element of [root, body]) set(element, '', '');
+    if (hold.scrolls) return;
+    const styles = [root, body].map((element) => element && getComputedStyle(element));
+    const taken = !body || styles[0].overflow === 'visible'
+      && styles.every(({ contain, containerType, contentVisibility = 'visible' }) =>
+        contain === 'none' && containerType === 'normal' && contentVisibility === 'visible');
+    const [x, y, inline, block] = ['overflowX', 'overflowY', 'overflowInline', 'overflowBlock']
+      .map((side) => taken ? 'visible' : styles[1][side]?.replace(/auto|scroll/, 'hidden'));
+    if (document.readyState !== 'loading') {
+      set(root, 'hidden', 'hidden');
+      set(body, inline, block);
     }
-    if (hold.scrolls) return hold.own.clear();
-    const root = document.documentElement, body = document.body;
-    let kept = ['visible', 'visible'];
-    if (body) {
-      const styles = [root, body].map((element) => getComputedStyle(element));
-      const taken = styles[0].overflow === 'visible'
-        && styles.every(({ contain, containerType, contentVisibility = 'visible' }) =>
-          contain === 'none' && containerType === 'normal' && contentVisibility === 'visible');
-      if (!taken) kept = [styles[1].overflowX, styles[1].overflowY].map((side) =>
-        side.replace(/auto|scroll/, 'hidden'));
-    }
-    if (document.readyState !== 'loading')
-      for (const [element, [x, y]] of [[root, ['hidden', 'hidden']], [body, kept]]) {
-        const style = element?.style;
-        if (!style) continue;
-        if (!hold.own.has(style)) hold.own.set(style, read(style));
-        // The variable, which has no value, tells them from the page's own.
-        style.setProperty('overflow-x', `var(--nsh-no-scroll, ${x})`, 'important');
-        style.setProperty('overflow-y', `var(--nsh-no-scroll, ${y})`, 'important');
-      }
     hold.sheet.replaceSync(`@layer {
       html { overflow: hidden !important; }
-      body { overflow: ${kept.join(' ')} !important; }
+      body { overflow: ${x} ${y} !important; }
     }`);
     document.adoptedStyleSheets = [...others, hold.sheet];
   };
   document.addEventListener('readystatechange', look);
-  if (document.body) return look();
+  // A document of another kind than HTML may have no body.
+  if (document.body || document.readyState !== 'loading') return look();
   new MutationObserver((_, observer) => {
     if (!document.body) return;
     observer.disconnect();
