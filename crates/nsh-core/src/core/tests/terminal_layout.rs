@@ -1677,6 +1677,136 @@ fn a_color_that_moves_nothing_is_not_laid_out() {
     assert_ne!(recolor(&mut c, 320, "#0f172a", "transparent"), 0);
 }
 
+/// A panel that becomes a surface, or a row in it, lays out again what reads
+/// the lines and the surfaces around it: not the labels in its rows.
+#[test]
+fn what_reads_nothing_around_it_is_not_laid_out_again() {
+    const ROWS: NodeId = 40;
+    let panel = |fill| {
+        [
+            ("padding", V::Number(12.0)),
+            ("borderWidth", V::Number(1.0)),
+            ("borderColor", V::Str("#888888")),
+            ("backgroundColor", V::Str(fill)),
+        ]
+    };
+    let row = |fill| {
+        [
+            ("flexDirection", V::Str("row")),
+            ("padding", V::Number(4.0)),
+            ("backgroundColor", V::Str(fill)),
+        ]
+    };
+    let mut c = core();
+    terminal(&mut c, true);
+    let mut ops = view(2, ROOT_ID, &panel("transparent"));
+    for at in 1..=ROWS {
+        let id = at * 10;
+        ops.extend(view(id, 2, &row("transparent")));
+        ops.extend(view(id + 1, id, &[("flexGrow", V::Number(1.0))]));
+        ops.extend(text(id + 2, id + 1, "name"));
+        ops.extend(view(id + 4, id, &[]));
+        ops.extend(text(id + 5, id + 4, "12 KB"));
+    }
+    apply(&mut c, ops);
+    c.commit().unwrap();
+    let mut layouts = |id, style: &[(&str, V<'_>)]| {
+        let before = c.work_counts().layouts;
+        apply(&mut c, vec![style_op(id, style)]);
+        c.commit().expect("a new color");
+        c.work_counts().layouts - before
+    };
+    // Each width the first time.
+    layouts(2, &panel("#334455"));
+    layouts(2, &panel("transparent"));
+    let rows = ROWS as u64;
+    for fill in ["#334455", "transparent"] {
+        let laid_out = layouts(2, &panel(fill));
+        assert!(laid_out < rows * 2, "{fill} panel: {laid_out} layouts");
+    }
+    layouts(200, &row("#2563eb"));
+    layouts(200, &row("transparent"));
+    for fill in ["#2563eb", "transparent"] {
+        let laid_out = layouts(200, &row(fill));
+        assert!(laid_out < rows, "{fill} row: {laid_out} layouts");
+    }
+}
+
+/// What is as wide in a panel with a line as in one that is a surface is laid
+/// out again all the same where it reads which of the two it is in.
+#[test]
+fn what_reads_a_line_around_it_is_laid_out_again() {
+    let panel = |padding, fill| {
+        [
+            ("padding", V::Number(padding)),
+            ("borderWidth", V::Number(1.0)),
+            ("borderColor", V::Str("#888888")),
+            ("backgroundColor", V::Str(fill)),
+        ]
+    };
+    // A band in a bare box reaches the panel's line across its padding.
+    let band = || {
+        let mut ops = view(3, 2, &[]);
+        ops.extend(view(4, 3, &[("backgroundColor", V::Str("#2563eb"))]));
+        ops.extend(view(5, 4, &[("borderWidth", V::Number(1.0))]));
+        ops.extend(text(6, 5, "band"));
+        ops
+    };
+    // A scroll view's bar is on the panel's line.
+    let scroll = || {
+        let mut ops = node(3, Tag::Scroll, 2, &[("height", V::Number(32.0))]);
+        ops.extend(view(4, 3, &[]));
+        for line in 0..4 {
+            ops.extend(text(6 + line * 2, 4, "a line of text"));
+        }
+        ops
+    };
+    // A gap and a margin that are a row in a frame only.
+    let spaced = || {
+        let mut ops = view(3, 2, &[("rowGap", V::Number(12.0))]);
+        ops.extend(text(4, 3, "one"));
+        ops.extend(text(6, 3, "two"));
+        ops
+    };
+    let apart = || {
+        let mut ops = view(3, 2, &[]);
+        ops.extend(view(4, 3, &[("marginTop", V::Number(12.0))]));
+        ops.extend(text(6, 4, "one"));
+        ops
+    };
+    let made = |padding, fill, inner: &dyn Fn() -> Vec<Op>| {
+        let mut c = core();
+        terminal(&mut c, true);
+        // As much room in height whichever the panel is.
+        let mut ops = node(20, Tag::Scroll, ROOT_ID, &[("flexGrow", V::Number(1.0))]);
+        ops.extend(view(2, 20, &panel(padding, fill)));
+        ops.extend(inner());
+        apply(&mut c, ops);
+        c.commit().unwrap();
+        c
+    };
+    let frames = |c: &Core<FakeEngine>| -> Vec<_> {
+        (2..14)
+            .filter_map(|id| Some((id, c.nodes[c.key(id).ok()? as usize].frame)))
+            .collect()
+    };
+    let inners: [(_, _, &dyn Fn() -> Vec<Op>); 4] = [
+        ("band", 12.0, &band),
+        ("scroll", 4.0, &scroll),
+        ("spaced", 12.0, &spaced),
+        ("apart", 12.0, &apart),
+    ];
+    for (what, padding, inner) in inners {
+        let mut c = made(padding, "transparent", inner);
+        for fill in ["#334455", "transparent", "#334455"] {
+            apply(&mut c, vec![style_op(2, &panel(padding, fill))]);
+            c.commit().unwrap();
+            let new = made(padding, fill, inner);
+            assert_eq!(frames(&c), frames(&new), "{what} in {fill}");
+        }
+    }
+}
+
 /// However the colors change, the boxes lie where they would had they been
 /// made in them: a fill is told apart from the opaque one behind it, which
 /// another view's color may change, and a box is laid out by whether those
@@ -1718,9 +1848,13 @@ fn recolored_boxes_lie_where_new_ones_would() {
         let mut ops = Vec::new();
         for (at, (b, &color)) in boxes.iter().zip(colors).enumerate() {
             let style = styled(b, color);
-            ops.extend(match b.press {
-                true => pressable(id(at), b.parent, &style, None),
-                false => view(id(at), b.parent, &style),
+            let has = |prop| b.style.iter().any(|s| s.0 == prop);
+            // One in two of a height, dots apart, scrolls.
+            let scrolls = at % 2 == 0 && has("height") && !has("width");
+            ops.extend(match (b.press, scrolls) {
+                (true, _) => pressable(id(at), b.parent, &style, None),
+                (_, true) => node(id(at), Tag::Scroll, b.parent, &style),
+                _ => view(id(at), b.parent, &style),
             });
         }
         for (at, b) in boxes.iter().enumerate() {
@@ -1762,7 +1896,21 @@ fn recolored_boxes_lie_where_new_ones_would() {
                     ("borderRadius", V::Number(4.0)),
                 ]);
             } else {
-                style.push(("padding", V::Number([0.0, 4.0, 12.0][next(3)])));
+                // Each side reads what is around it by its padding, spacing by
+                // whether it is in a frame.
+                let left = [0.0, 0.0, 4.0, 6.0, 8.0, 12.0, 24.0][next(7)];
+                let right = [left, left, 0.0, 4.0, 8.0, 12.0][next(6)];
+                style.push(("paddingLeft", V::Number(left)));
+                style.push(("paddingRight", V::Number(right)));
+                style.push(("paddingVertical", V::Number([0.0, 4.0, 12.0][next(3)])));
+                for (prop, one_in) in [("rowGap", 3), ("marginTop", 4), ("marginBottom", 5)] {
+                    if next(one_in) == 0 {
+                        style.push((prop, V::Number([12.0, 14.0, 16.0][next(3)])));
+                    }
+                }
+                if next(5) == 0 {
+                    style.push(("height", V::Number([32.0, 48.0, 64.0][next(3)])));
+                }
                 style.push(("borderWidth", V::Number([0.0, 1.0][next(2)])));
                 if next(2) == 0 {
                     style.push(("alignSelf", V::Str("flex-start")));

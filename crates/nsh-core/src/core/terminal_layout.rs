@@ -1415,6 +1415,89 @@ fn rows_reach(tree: &impl Tree, grid: Grid, list: NodeId) -> (i32, i32) {
     (0, 0)
 }
 
+/// What the boxes in a box may read of the boxes around it, by their styles
+/// and roles alone: whether one of them has a border now is only known
+/// once it is laid out. Outside popups and lists' cells, which read more
+/// ([`popup_panel`], [`rows_reach`]).
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Around {
+    /// The box has a line and may have no padding against it
+    /// ([`framing`], [`on_line`]).
+    against_line: bool,
+    /// A band in it may reach a line ([`reach`]).
+    bands_reach: bool,
+    /// A row of controls or bands right in it may reach across its padding
+    /// ([`reach`]: the box is a band that reaches a line itself).
+    rows_reach: bool,
+}
+
+impl Around {
+    /// What the boxes in a box of `role` and `style` may read, itself in
+    /// `self`. `of_bands`: whether all it holds are controls or bands.
+    pub(crate) fn within(self, role: Role, style: &Style, of_bands: impl Fn() -> bool) -> Around {
+        let (least, most) = side_padding(role, style);
+        let lined = lined(style) && !role.control;
+        let padded = most >= 4.0 - EPSILON;
+        Around {
+            against_line: lined && least < 8.0 - EPSILON,
+            // Through a box of no padding a band reaches what is around it.
+            bands_reach: (lined && padded)
+                || (self.bands_reach && least < 8.0 - EPSILON && !role.scroll),
+            rows_reach: padded && self.reaches(role, of_bands),
+        }
+    }
+
+    /// Whether a box of `role` may reach a line around it.
+    fn reaches(self, role: Role, of_bands: impl Fn() -> bool) -> bool {
+        let band = !role.control && shows(role.fill);
+        !role.text
+            && ((band && self.bands_reach)
+                || (self.rows_reach && (row_of_its_own(role) || of_bands())))
+    }
+
+    /// Whether a box of `role` and `style` in `self` may be laid out by what
+    /// is around it.
+    pub(crate) fn read_by(self, role: Role, style: &Style, of_bands: impl Fn() -> bool) -> bool {
+        // Spacing that is a row in a frame only ([`space_between`]).
+        let spaced = |v: CompactLength| {
+            v.tag() == CompactLength::PERCENT_TAG
+                || length(v).is_some_and(|v| (12.0 - EPSILON..16.0).contains(&v))
+        };
+        let against = self.against_line && {
+            let (least, most) = side_padding(role, style);
+            role.indicator == Indicator::Vertical
+                || (most >= 4.0 - EPSILON && least < 8.0 - EPSILON)
+        };
+        against
+            || spaced(style.gap.height.into_raw())
+            || spaced(style.margin.top.into_raw())
+            || spaced(style.margin.bottom.into_raw())
+            || self.reaches(role, of_bands)
+    }
+}
+
+/// The least and the most of the left and right padding of a box, in
+/// points, whatever its percentages are of.
+fn side_padding(role: Role, style: &Style) -> (f32, f32) {
+    let side = |v: LengthPercentage| {
+        let raw = v.into_raw();
+        length(raw).map_or((0.0, f32::INFINITY), |v| (v, v))
+    };
+    let (l, r) = (side(style.padding.left), side(style.padding.right));
+    // A disclosure's mark and a field's caret are padding too.
+    let most = match role.disclosure || role.input {
+        true => f32::INFINITY,
+        false => l.1.max(r.1),
+    };
+    (l.0.min(r.0), most)
+}
+
+/// Whether a box of `role` is a row of its own in one that holds only such
+/// ([`reach`]): a control or, as far as its fill tells, a band.
+pub(crate) fn row_of_its_own(role: Role) -> bool {
+    role.control || (role.scroll && role.sized) || shows(role.fill)
+}
+
 /// The columns a disclosure (a collapsible's or an accordion's trigger,
 /// a tree's row) keeps at least before its content for the painter's `▸`
 /// / `▾` and a space: 2 (its padding counts), none when its first text
@@ -1573,6 +1656,22 @@ pub(crate) fn look(role: Role, style: &Style, backdrop: Color) -> Look {
         surface: surface(role, backdrop).is_some(),
         line: !role.border_color.is_transparent(),
     }
+}
+
+/// Whether every box filled with `fill` looks to the layout over `now` as
+/// it does over `was`, a dot or not.
+pub(crate) fn looks_the_same(fill: Color, was: Color, now: Color) -> bool {
+    let over = |backdrop| {
+        let role = Role {
+            fill,
+            ..Role::default()
+        };
+        (
+            surface(role, backdrop).is_some(),
+            stands_out(fill, backdrop),
+        )
+    };
+    over(was) == over(now)
 }
 
 /// Whether a box of role `role` over `backdrop` is a surface.
@@ -1840,29 +1939,19 @@ fn input(
     }
 }
 
+/// Forgets what `node` keeps of its border and padding while its children
+/// are measured, before that is known: measured by what its last full layout
+/// kept, a layout would depend on the one before it. Returns that, for
+/// [`Tree::set_insets`] after it.
+fn forget_insets(tree: &mut impl Tree, node: NodeId) -> Option<Insets> {
+    let kept = Some(tree.insets(node)).filter(|&kept| kept != Insets::default())?;
+    tree.set_insets(node, Insets::default());
+    Some(kept)
+}
+
 /// Lays `node` out in a terminal within `inputs` (in points, whole Cells
 /// of `grid`): the module's docs.
 pub(crate) fn compute(
-    tree: &mut impl Tree,
-    node: NodeId,
-    inputs: LayoutInput,
-    grid: Grid,
-) -> LayoutOutput {
-    if inputs.run_mode == RunMode::PerformLayout {
-        return compute_box(tree, node, inputs, grid);
-    }
-    // Its children are measured before it is known what it keeps of its
-    // border and padding: not by what its last full layout kept, or a
-    // layout would depend on the one before it.
-    let kept = tree.insets(node);
-    tree.set_insets(node, Insets::default());
-    let output = compute_box(tree, node, inputs, grid);
-    tree.set_insets(node, kept);
-    output
-}
-
-/// [`compute`] itself.
-fn compute_box(
     tree: &mut impl Tree,
     node: NodeId,
     inputs: LayoutInput,
@@ -1934,7 +2023,12 @@ fn compute_box(
                 && ((k.container && w > 0 && w < SMALL_BOX)
                     || (role.control && !k.labelled && !k.empty && !k.measures)) =>
         {
-            Some(w.max(children_words(tree, grid, node) + inset.x()))
+            let kept = forget_insets(tree, node);
+            let words = children_words(tree, grid, node);
+            if let Some(kept) = kept {
+                tree.set_insets(node, kept);
+            }
+            Some(w.max(words + inset.x()))
         }
         ew => ew,
     };
@@ -2079,6 +2173,10 @@ fn compute_box(
     // as a box, whatever little it holds: its border is what it shows.
     let tall = framed_box(tree.style(node), role);
     let perform = inputs.run_mode == RunMode::PerformLayout;
+    let kept = match perform {
+        true => None,
+        false => forget_insets(tree, node),
+    };
     let mut flow = Vec::new();
     let mut absolute = Vec::new();
     let mut gone = Vec::new();
@@ -2365,6 +2463,9 @@ fn compute_box(
                 &flow,
             );
         }
+    }
+    if let Some(kept) = kept {
+        tree.set_insets(node, kept);
     }
     tree.set_framed(outer_framed);
     // From the padding box's origin to the children's ends, as Taffy's: a

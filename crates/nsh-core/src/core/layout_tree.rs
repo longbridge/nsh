@@ -57,12 +57,13 @@
 
 use std::{
     cell::Cell,
+    collections::hash_map::Entry,
     hash::{Hash, Hasher},
     num::NonZeroU8,
     rc::Rc,
 };
 
-use rustc_hash::FxHasher;
+use rustc_hash::{FxHashMap, FxHasher};
 use taffy::{
     AlignItems, AlignSelf, AvailableSpace, BlockContext, BoxGenerationMode, BoxSizing, CacheTree,
     CompactLength, Contain, ContainingBlockClaims, CoreStyle, DetailedGridInfo, DetailedLayoutInfo,
@@ -186,6 +187,14 @@ struct Terminal {
 /// measuring again.
 const MEASURED: usize = 8;
 
+/// From this many boxes in a recolored one, the fills in the tree are looked
+/// at first ([`LayoutTree::fills_change`]).
+const MANY_BOXES: usize = 64;
+
+/// With more fills than this in the tree (a heat map), the boxes in a
+/// recolored one are looked at rather than all fills.
+const MANY_FILLS: usize = 16;
+
 impl<C> LayoutNode<C> {
     fn new(style: Rc<Style>, context: Option<C>) -> Self {
         LayoutNode {
@@ -264,9 +273,10 @@ pub(crate) struct LayoutTree<C> {
     /// How many nodes currently in the tree have `align-items: baseline` or
     /// `align-self: baseline`: when 0, baseline alignment updates are skipped.
     baseline_nodes: usize,
-    /// How many nodes have a fill ([`Role::fill`]): with none in it, a new
-    /// color tells no box apart ([`LayoutTree::set_role`]).
-    filled: usize,
+    /// The fills ([`Role::fill`]) nodes have, each with how many: a new
+    /// color none of them looks otherwise over moves no box
+    /// ([`LayoutTree::set_role`]).
+    fills: FxHashMap<u32, usize>,
     /// Whether a node was ever given an `aspectRatio`: until then no flex
     /// container looks for items with one.
     ratios: bool,
@@ -334,7 +344,7 @@ impl<C> LayoutTree<C> {
             default_style: Rc::new(crate::style::unstyled_layout()),
             replaced: |_| false,
             baseline_nodes: 0,
-            filled: 0,
+            fills: FxHashMap::default(),
             ratios: false,
             computed: 0,
             lookups: 0,
@@ -527,11 +537,17 @@ impl<C> LayoutTree<C> {
         }
         n.role = role;
         let laid_out = n.last.is_some();
-        self.filled += usize::from(!role.fill.is_transparent());
-        self.filled -= usize::from(!old.fill.is_transparent());
+        if old.fill != role.fill {
+            self.add_fill(role.fill);
+            self.drop_fill(old.fill);
+        }
         let Some(grid) = self.grid() else {
             return false;
         };
+        if !laid_out {
+            self.role_changed(node);
+            return true;
+        }
         let behind = self.backdrop(node).unwrap_or(grid.page);
         let recolored = Role {
             fill: role.fill,
@@ -544,7 +560,7 @@ impl<C> LayoutTree<C> {
         if changed {
             self.role_changed(node);
         }
-        if laid_out && looks.shows_in_it(looked) {
+        if looks.shows_in_it(looked) {
             self.around_changed(node);
         }
         // An opaque fill is what the boxes in it are told apart from.
@@ -553,12 +569,29 @@ impl<C> LayoutTree<C> {
             false => behind,
         };
         let (was, now) = (under(old.fill), under(role.fill));
-        // Without a fill but its own there is no box to tell apart.
-        let others = self.filled > usize::from(!role.fill.is_transparent());
-        if laid_out && was != now && others {
+        if was != now {
             changed |= self.backdrop_changed(node, was, now);
         }
         changed
+    }
+
+    /// Counts a node's fill among [`Self::fills`].
+    fn add_fill(&mut self, fill: Color) {
+        if !fill.is_transparent() {
+            *self.fills.entry(fill.0).or_default() += 1;
+        }
+    }
+
+    /// Takes a node's fill out of [`Self::fills`].
+    fn drop_fill(&mut self, fill: Color) {
+        if !fill.is_transparent()
+            && let Entry::Occupied(mut nodes) = self.fills.entry(fill.0)
+        {
+            *nodes.get_mut() -= 1;
+            if *nodes.get() == 0 {
+                nodes.remove();
+            }
+        }
     }
 
     /// `node` is to be laid out again for its role. A role decides its
@@ -570,40 +603,92 @@ impl<C> LayoutTree<C> {
     }
 
     /// `node`, to be laid out again, became a surface or is one no more: so
-    /// are the boxes in it, which are laid out by the surfaces and the lines
-    /// around them (`terminal_layout::Tree::framed`, a band's reach). Only a
-    /// line (a control has none) or a popup's panel around them makes them
+    /// are the boxes in it that are laid out by the surfaces and the lines
+    /// around them ([`terminal_layout::Around`]), and those around these. Only
+    /// a line (a control has none) or a popup's panel around them makes them
     /// read any of it, so with neither there is nothing to do (a page).
     fn around_changed(&mut self, node: NodeId) {
+        let mut above = vec![node];
+        let (mut framed, mut popup) = (false, false);
         let mut at = Some(node);
-        let read = loop {
-            let Some(id) = at else {
-                break false;
-            };
+        while let Some(id) = at {
             let n = &self.nodes[key(id)];
             let role = n.role();
-            let framed = !role.control && terminal_layout::lined(&n.style);
-            if framed || role.overlay || n.host.get().is_some() {
-                break true;
-            }
+            framed |= !role.control && terminal_layout::lined(&n.style);
+            popup |= role.overlay || n.host.get().is_some();
             at = n.parent.get();
-        };
-        if !read {
+            above.extend(at);
+        }
+        if !framed && !popup {
             return;
         }
-        let mut around = vec![node];
-        while let Some(parent) = around.pop() {
+        let mut around = terminal_layout::Around::default();
+        for &id in above.iter().rev() {
+            around = self.around_in(id, around, id == node);
+        }
+        let mut pending = vec![(node, around, popup)];
+        // The box last cleared for a box in it, as those around it are.
+        let mut cleared = node;
+        while let Some((parent, around, popup)) = pending.pop() {
             for at in 0..self.nodes[key(parent)].children.len() {
                 let child = self.nodes[key(parent)].children[at];
                 // One detached waits among them ([`Self::flush_detached`]).
-                if let Some(n) = self.nodes.get_mut(key(child))
-                    && n.parent.get() == Some(parent)
-                {
-                    n.clear_cache();
-                    around.push(child);
+                let Some(n) = self.nodes.get(key(child)) else {
+                    continue;
+                };
+                if n.parent.get() != Some(parent) {
+                    continue;
+                }
+                let role = n.role();
+                // What is in a popup reads all of it.
+                let popup = popup || role.overlay;
+                if popup || around.read_by(role, &n.style, || self.of_bands(child)) {
+                    self.nodes[key(child)].clear_cache();
+                    let mut at = parent;
+                    while at != node && at != cleared {
+                        self.nodes[key(at)].clear_cache();
+                        let Some(above) = self.parent(at) else { break };
+                        at = above;
+                    }
+                    cleared = parent;
+                }
+                if !self.nodes[key(child)].children.is_empty() {
+                    pending.push((child, self.around_in(child, around, false), popup));
                 }
             }
         }
+    }
+
+    /// What the boxes in `node` may read around them, itself in `around`.
+    /// `filled`: it has a fill, or had one the boxes were laid out by.
+    fn around_in(
+        &self,
+        node: NodeId,
+        around: terminal_layout::Around,
+        filled: bool,
+    ) -> terminal_layout::Around {
+        // What is in a holder is laid out in its place.
+        if self.through(node) {
+            return around;
+        }
+        let n = &self.nodes[key(node)];
+        let mut role = n.role();
+        if filled {
+            role.fill = Color::BLACK;
+        }
+        around.within(role, &n.style, || self.of_bands(node))
+    }
+
+    /// Whether `node` may be a row of controls or bands: it holds nothing
+    /// else.
+    fn of_bands(&self, node: NodeId) -> bool {
+        let children = &self.nodes[key(node)].children;
+        !children.is_empty()
+            && children.iter().all(|&child| {
+                self.nodes
+                    .get(key(self.laid_out(child)))
+                    .is_none_or(|n| terminal_layout::row_of_its_own(n.role()))
+            })
     }
 
     /// The boxes in `node` lie over the color `now` instead of `was`, up to
@@ -615,7 +700,15 @@ impl<C> LayoutTree<C> {
         // The rows of a table have few fills: the last answer is most
         // often the next one's too.
         let mut last = None;
+        let mut seen = 0;
         while let Some(parent) = around.pop() {
+            // Many boxes have few fills: none is looked at if none of these
+            // looks otherwise.
+            let few = seen < MANY_BOXES;
+            seen += self.nodes[key(parent)].children.len();
+            if few && seen >= MANY_BOXES && !self.fills_change(was, now) {
+                return false;
+            }
             for &child in &self.nodes[key(parent)].children {
                 // One detached waits among them ([`Self::flush_detached`]).
                 let Some(n) = self.nodes.get(key(child)) else {
@@ -651,6 +744,17 @@ impl<C> LayoutTree<C> {
             }
         }
         !changed.is_empty()
+    }
+
+    /// Whether a box with one of the tree's fills may look otherwise over
+    /// `now` than over `was`: not told of more than [`MANY_FILLS`].
+    fn fills_change(&self, was: Color, now: Color) -> bool {
+        self.fills.len() > MANY_FILLS
+            || (self.fills.iter()).any(|(&fill, &nodes)| {
+                // Alone in its fill, the recolored box lies over none.
+                (fill != now.0 || nodes > 1)
+                    && !terminal_layout::looks_the_same(Color(fill), was, now)
+            })
     }
 
     /// The nearest opaque fill around `node`.
@@ -694,7 +798,7 @@ impl<C> LayoutTree<C> {
         }
         let link = Link::to(node);
         let removed = self.nodes.remove(key(node));
-        self.filled -= usize::from(!removed.role.fill.is_transparent());
+        self.drop_fill(removed.role.fill);
         if has_baseline(&removed.style) {
             self.baseline_nodes -= 1;
         }
@@ -1693,7 +1797,7 @@ impl<C> LayoutTree<C> {
             let context = as_leaf.or_else(|| n.context.as_deref().map(&mut copy));
             let mut c = LayoutNode::new(n.style.clone(), context);
             c.role = n.role;
-            self.filled += usize::from(!n.role.fill.is_transparent());
+            let fill = n.role.fill;
             c.holder = n.holder;
             c.unstyled = n.unstyled;
             c.marks = n.marks;
@@ -1709,6 +1813,7 @@ impl<C> LayoutTree<C> {
                 self.baseline_nodes += 1;
             }
             let children = n.children.len();
+            self.add_fill(fill);
             let id = NodeId::from(self.nodes.insert(c));
             if let Some(parent) = parent {
                 self.nodes[key(id)].parent = Link::to(parent);
