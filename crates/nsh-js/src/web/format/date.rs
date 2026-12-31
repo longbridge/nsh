@@ -332,26 +332,24 @@ fn date_parts(
     // Chinese, Japanese and Korean separators are units (`年`): kept after
     // the last field too.
     let attach = dates.cjk;
-    let fields: Vec<(Field, &str)> = template
-        .iter()
-        .filter(|(field, _)| match field {
-            Field::Year => f.year.is_some(),
-            Field::Month => f.month.is_some(),
-            Field::Day => f.day.is_some(),
-        })
-        .map(|(field, sep)| (*field, sep.as_str()))
-        .collect();
+    let fields = template.iter().filter(|(field, _)| match field {
+        Field::Year => f.year.is_some(),
+        Field::Month => f.month.is_some(),
+        Field::Day => f.day.is_some(),
+    });
+    let count = fields.clone().count();
     // A month alone is written by its stand-alone name where the language
     // has one (Chinese `十月`, its narrow `10`), without the unit after it.
-    let alone_month = match (fields.as_slice(), f.month) {
-        ([(Field::Month, _)], Some(Month::Text(Text::Long))) => names.months_alone.as_ref(),
-        ([(Field::Month, _)], Some(Month::Text(Text::Narrow))) => names.months_narrow.as_ref(),
+    let only = fields.clone().next().filter(|_| count == 1);
+    let alone_month = match (only, f.month) {
+        (Some((Field::Month, _)), Some(Month::Text(Text::Long))) => names.months_alone.as_ref(),
+        (Some((Field::Month, _)), Some(Month::Text(Text::Narrow))) => names.months_narrow.as_ref(),
         _ => None,
     };
     if let Some(alone) = alone_month {
         field(&mut parts, "month", alone[c.month as usize - 1].clone());
     }
-    for (i, (kind, sep)) in fields.iter().enumerate() {
+    for (i, (kind, sep)) in fields.enumerate() {
         if alone_month.is_some() {
             break;
         }
@@ -359,7 +357,7 @@ fn date_parts(
             Field::Year => {
                 // The Buddhist era goes before a year alone and in the
                 // full style (`พ.ศ. 2569`).
-                if buddhist && (fields.len() == 1 || f.date_style == Some("full")) {
+                if buddhist && (count == 1 || f.date_style == Some("full")) {
                     field(&mut parts, "era", dates.buddhist_era.clone());
                     literal(&mut parts, " ");
                 }
@@ -394,7 +392,7 @@ fn date_parts(
                 field(&mut parts, "day", numbers.in_digits(num(c.day, style)));
             }
         }
-        if attach || i + 1 < fields.len() {
+        if attach || i + 1 < count {
             literal(&mut parts, sep);
         }
     }
