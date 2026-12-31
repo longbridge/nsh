@@ -268,7 +268,8 @@ impl<M: TextEngine> Core<M> {
             // of it now.
             let mut cut = false;
             if let Some(LeafContext::Text(cx)) = self.layout.get_node_context(layout) {
-                cut = cx.cut != Cut::Around;
+                // What cuts one that is back is found once the text is laid out.
+                cut = !matches!(cx.cut, Cut::Around | Cut::Back);
                 if cx.content_box != content_box(&l)
                     || cx.whole_again(|| content_box(&unrounded).size.width.0)
                 {

@@ -1358,3 +1358,48 @@ fn a_view_put_back_out_of_sight_is_listed_once() {
     assert_eq!(listed(&c), 1);
     assert_eq!(c.measure(3001).unwrap().frame.size.width, Points(132.0));
 }
+
+/// A view put back beside one that changed while it was out has the width it
+/// would have had if it had stayed. Not yet: it wraps in what the text was wide
+/// without it.
+#[test]
+#[ignore = "known: it is cut beside another view between auto margins in a grid"]
+fn a_view_put_back_beside_one_that_changed_is_not_cut() {
+    let page = |other: &str| {
+        let mut c = Core::new(LongestLine, size_pt(320.0, 480.0));
+        let mut ops = Vec::from(create(1000, Tag::View, "grid w-[60px]"));
+        ops.extend(create(TEXT, Tag::Text, "text-[10px] ml-auto"));
+        ops.extend([raw(3, "ab "), insert(TEXT, 3)]);
+        for (id, label) in [(VIEW, "hello world and more"), (20, other)] {
+            ops.extend(create(id, Tag::View, ""));
+            ops.extend(create(id + 1, Tag::Text, "text-[10px]"));
+            ops.extend([raw(id + 2, label), insert(id + 1, id + 2)]);
+            ops.extend([insert(id, id + 1), insert(TEXT, id)]);
+        }
+        ops.extend([insert(1000, TEXT), insert(ROOT_ID, 1000)]);
+        apply(&mut c, ops);
+        let sent = settled(&mut c);
+        (c, sent)
+    };
+    let (mut c, mut sent) = page("hello");
+    let out = Op::Remove {
+        parent: TEXT,
+        child: VIEW,
+    };
+    let other = Op::SetText {
+        id: 22,
+        text: "hello world".into(),
+    };
+    let back = Op::Insert {
+        parent: TEXT,
+        child: VIEW,
+        before: Some(20),
+    };
+    for ops in [vec![out], vec![other], vec![back]] {
+        apply(&mut c, ops);
+        sent.items.extend(settled(&mut c).items);
+    }
+    let fresh = page("hello world").1;
+    assert_eq!(frame(&sent, VIEW), frame(&fresh, VIEW));
+    assert_eq!(frame(&sent, TEXT), frame(&fresh, TEXT));
+}

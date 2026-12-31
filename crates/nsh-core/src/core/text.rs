@@ -434,8 +434,10 @@ impl<M: TextEngine> Core<M> {
         let mut unplaced = false;
         let updates = !in_line.is_empty() || !node.rare().attached.is_empty();
         if updates {
-            // Most have a run for each child.
-            text.spans.reserve_exact(node.children.len());
+            if !in_line.is_empty() {
+                // Most have a run for each child.
+                text.spans = Vec::with_capacity(node.children.len());
+            }
             unplaced = self.update_attachments(key, &in_line);
             self.stand_in_line(&mut in_line);
         }
@@ -943,11 +945,14 @@ impl<M: TextEngine> Core<M> {
             let baseline = baseline?;
             return Some(Points(top + l.border.top + l.padding.top) + baseline);
         }
-        let children = self.nodes[key as usize].children.clone();
-        children
-            .into_iter()
-            .find_map(|c| self.first_text_baseline(c, false))
-            .map(|inner| Points(top) + inner)
+        let mut i = 0;
+        while let Some(&c) = self.nodes[key as usize].children.get(i) {
+            if let Some(inner) = self.first_text_baseline(c, false) {
+                return Some(Points(top) + inner);
+            }
+            i += 1;
+        }
+        None
     }
 
     /// The attachment that shows view `key` in its own place
@@ -971,7 +976,8 @@ impl<M: TextEngine> Core<M> {
     /// also inside its spans), in text order, not known yet how they stand in it
     /// ([`Self::stand_in_line`]).
     pub(super) fn attachments_of(&self, key: Key, out: &mut Vec<InLine>) {
-        for &c in &self.nodes[key as usize].children {
+        let children = &self.nodes[key as usize].children;
+        for (i, &c) in children.iter().enumerate() {
             let child = &self.nodes[c as usize];
             if child.is_overlay() {
                 continue;
@@ -979,11 +985,17 @@ impl<M: TextEngine> Core<M> {
             match child.kind {
                 Kind::RawText | Kind::Overlay => {}
                 Kind::Text => self.attachments_of(c, out),
-                _ if child.layout.is_some() => out.push(InLine {
-                    key: c,
-                    content: None,
-                    baseline: None,
-                }),
+                _ if child.layout.is_some() => {
+                    if out.is_empty() {
+                        // Most have one view, or a few.
+                        *out = Vec::with_capacity((children.len() - i).min(4));
+                    }
+                    out.push(InLine {
+                        key: c,
+                        content: None,
+                        baseline: None,
+                    });
+                }
                 _ => {}
             }
         }
@@ -1742,15 +1754,24 @@ impl<M: TextEngine> Core<M> {
         // Not after it got less and the text, narrower than that, stayed as it
         // was.
         if cx.cut == Cut::Widens || limit > had && limit > cx.attachment_width {
+            self.set_widens(key, layout, limit);
+        }
+    }
+
+    /// Queues text block `key` to lay out its attachments in `limit`
+    /// ([`Self::queue_if_wider`]).
+    #[inline(never)]
+    fn set_widens(&mut self, key: Key, layout: LayoutId, limit: f32) {
+        let empty = self.nodes[key as usize].rare().attached.is_empty();
+        let cx = self.text_cx(layout);
+        // As wide as they are where nothing cuts them now.
+        cx.attachment_width = if limit.is_finite() { limit } else { f32::NAN };
+        if empty {
+            // One that comes is laid out in that.
+            (cx.cut, cx.attachments_need) = (Cut::Around, 0.0);
+            self.set_cut_by_share(key, false);
+        } else {
             (cx.cut, cx.attachments_need) = (Cut::Widens, limit);
-            // As wide as they are where nothing cuts them now.
-            cx.attachment_width = if limit.is_finite() { limit } else { f32::NAN };
-            if self.nodes[key as usize].rare().attached.is_empty() {
-                // One that comes is laid out in that.
-                let cx = self.text_cx(layout);
-                (cx.cut, cx.attachments_need) = (Cut::Around, 0.0);
-                return self.set_cut_by_share(key, false);
-            }
             self.queue_text(key);
         }
     }

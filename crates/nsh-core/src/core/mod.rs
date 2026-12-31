@@ -1773,16 +1773,16 @@ impl Node {
 enum Cut {
     /// Nothing, or what is around it: it is not looked at again.
     Around,
+    /// Unknown: some came to the text as wide as its width lets them be. Once
+    /// it is laid out they are laid out again if there is more
+    /// ([`Core::find_room`]).
+    Back,
     /// Its own width or maximum: as wide as they came out in that, it does not
     /// get wider by itself once there is more.
     Own,
     /// As `Own`, and there is more now: they are laid out again in that
     /// ([`Core::widen_attachments`]).
     Widens,
-    /// Unknown: some came to the text as wide as its width lets them be. Once
-    /// it is laid out they are laid out again if there is more
-    /// ([`Core::find_room`]).
-    Back,
     /// They were, and the text is not laid out with them yet: they stay as they
     /// are if it has room for the widest of them ([`Core::fit_attachments`]).
     Widened,
