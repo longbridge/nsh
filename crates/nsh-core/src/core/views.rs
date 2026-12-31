@@ -590,6 +590,14 @@ impl<M: TextEngine> Core<M> {
             // One that left in this commit is in its region until that runs
             // again, and no longer in the parent.
             Part::JsChild if inst.is_some_and(|i| !i.js_children.contains(&e.id)) => None,
+            // One back by then too, until that region puts it in.
+            Part::JsChild
+                if !self.components.back_bare.is_empty()
+                    && self.components.back_bare.contains(&e.id)
+                    && self.is_detached(e.id) =>
+            {
+                None
+            }
             // A slot's: placed by the nested view where it places it.
             Part::Fill(_) | Part::Tooltip => None,
             _ => (e.id != 0).then_some(e.id),
