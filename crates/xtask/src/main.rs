@@ -83,7 +83,7 @@ enum Task {
         link_kits: bool,
     },
     /// Run clippy on the Android crate and `nsh-extra`'s modules for
-    /// Android (with the NDK set up).
+    /// Android (with the NDK set up), then type check them for ARMv7.
     ClippyAndroid,
     /// Build only the Android embedding libraries.
     AndroidEmbed(android::EmbedOptions),

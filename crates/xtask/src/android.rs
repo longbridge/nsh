@@ -490,10 +490,14 @@ fn ndk_cargo(sdk: &Sdk, triple: &str, subcommand: &str) -> Command {
     cmd
 }
 
+/// The features of `nsh-extra` that the Android checks compile.
+const EXTRA_FEATURES: &str =
+    "nsh-extra/camera,nsh-extra/location,nsh-extra/photos,nsh-extra/share,nsh-extra/speech";
+
 /// Clippy on the Android crate (it is empty on other targets): with every
 /// feature, and as a Rust app's library (no JS); its tests too, which build
 /// for Android only. Then `nsh-extra`'s modules, whose Android parts build
-/// for Android only too.
+/// for Android only too. Last, [`check_armv7`].
 pub(crate) fn clippy() -> anyhow::Result<()> {
     let sdk = Sdk::find()?;
     for features in ["--all-features", "--no-default-features"] {
@@ -519,7 +523,7 @@ pub(crate) fn clippy() -> anyhow::Result<()> {
             "-p",
             "nsh-extra",
             "--features",
-            "nsh-extra/camera,nsh-extra/location,nsh-extra/photos,nsh-extra/share,nsh-extra/speech",
+            EXTRA_FEATURES,
             "--target",
             "aarch64-linux-android",
             "--all-targets",
@@ -531,6 +535,23 @@ pub(crate) fn clippy() -> anyhow::Result<()> {
     if !status.success() {
         bail!("clippy found problems (nsh-extra)");
     }
+    check_armv7(&sdk)
+}
+
+/// Type checks the libraries for ARMv7, which `nsh package` builds by default
+/// as well: the C types differ there (`st_mode` is wider than `S_IFMT`), so
+/// code that compiles for arm64 may not. One pass with what the release and
+/// the dev runtime have, and no lints: arm64's clippy reports those.
+fn check_armv7(sdk: &Sdk) -> anyhow::Result<()> {
+    let triple = triple("armeabi-v7a")?;
+    let status = ndk_cargo(sdk, triple, "check")
+        .args(["-p", "nsh-platform-android", "-p", "nsh-extra", "--lib"])
+        .args(["--target", triple, "--features"])
+        .arg(format!(
+            "nsh-platform-android/dev,nsh-platform-android/link-gates,{EXTRA_FEATURES}"
+        ))
+        .status()?;
+    ensure!(status.success(), "the ARMv7 check failed ({triple})");
     Ok(())
 }
 
