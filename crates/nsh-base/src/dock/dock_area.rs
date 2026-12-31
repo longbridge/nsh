@@ -652,11 +652,16 @@ pub(crate) fn area_view(a: AreaCx) -> View {
         .when(crate::terminal::is_terminal(), |v| v.flex_grow(1.0))
         .on_layout(move |frame: &Bounds<Points>| a.size.set(frame.size))
         .child(
-            when(
-                move || a.compact.get(),
-                move || super::compact::compact_view(a),
-            )
-            .otherwise(move || regular_view(a)),
+            // One region for the presentation and what the bottom dock spans.
+            // The views of another arrangement have another key, so they are
+            // made anew; the panels move into them by their own keys.
+            dynamic(move || {
+                let span = (!a.compact.get()).then(|| a.props.bottom_dock_span.get());
+                untracked(|| match span {
+                    Some(span) => regular_view(a, span),
+                    None => super::compact::compact_view(a),
+                })
+            }),
         )
         .child(super::tab_group::drop_indicator(a))
         .child(super::tab_group::drop_line(a))
@@ -1041,13 +1046,7 @@ impl AreaCx {
         panel: &PanelId,
         flag: impl FnOnce(&DockPanelOptions) -> Option<bool>,
     ) -> bool {
-        self.props.panels.with(|panels| {
-            panels
-                .iter()
-                .find(|options| options.id == *panel)
-                .and_then(flag)
-                .unwrap_or(true)
-        })
+        panel_flag(self.props.panels, panel, flag)
     }
 
     /// Whether panel `panel` shows (tracked).
@@ -1106,8 +1105,7 @@ impl AreaCx {
     /// Whether the dock at `placement` shows no panel (tracked): it takes
     /// no room and presents nothing (`Area::is_dock_empty`).
     pub(crate) fn is_dock_empty(self, placement: DockPlacement) -> bool {
-        self.area
-            .with(|area| area.is_dock_empty(placement, |p| self.visible(p)))
+        is_dock_empty(self.area, self.props.panels, placement)
     }
 
     pub(crate) fn is_dock_open_untracked(self, placement: DockPlacement) -> bool {
@@ -1271,13 +1269,14 @@ impl AreaCx {
         // Locking or zooming the area cancels any active tab drag. So does
         // another arrangement of its regions, which are made again: the
         // zones the drag measured are gone, and so is the handle of a dock
-        // being resized, which then never says that its drag ended.
+        // being resized, which then never says that its drag ended. The
+        // compact presentation has the same regions whatever the prop says.
         let arranged = Cell::new(self.props.bottom_dock_span.get_untracked());
         effect(move || {
             let locked = self.props.locked.get();
             let zoomed = self.zoomed.get().is_some();
             let span = self.props.bottom_dock_span.get();
-            let rearranged = arranged.replace(span) != span;
+            let rearranged = arranged.replace(span) != span && !self.compact.get_untracked();
             if (locked || zoomed || rearranged) && self.drag.with_untracked(Option::is_some) {
                 untracked(|| self.cancel_drag());
             }
@@ -1288,11 +1287,47 @@ impl AreaCx {
     }
 }
 
+/// [`AreaCx::panel_flag`], from the prop alone.
+fn panel_flag(
+    panels: Prop<Vec<DockPanelOptions>>,
+    panel: &PanelId,
+    flag: impl FnOnce(&DockPanelOptions) -> Option<bool>,
+) -> bool {
+    panels.with(|panels| {
+        panels
+            .iter()
+            .find(|options| options.id == *panel)
+            .and_then(flag)
+            .unwrap_or(true)
+    })
+}
+
+/// [`AreaCx::is_dock_empty`], from the two handles it reads: a closure that
+/// stays for as long as its dock holds these, not a copy of the whole area's.
+fn is_dock_empty(
+    area: Memo<Area>,
+    panels: Prop<Vec<DockPanelOptions>>,
+    placement: DockPlacement,
+) -> bool {
+    area.with(|area| {
+        area.is_dock_empty(placement, |p| {
+            panel_flag(panels, p, |options| options.visible)
+        })
+    })
+}
+
 // --- The full presentation --------------------------------------------------
 
-fn regular_view(a: AreaCx) -> impl IntoElement {
+fn regular_view(a: AreaCx, span: BottomDockSpan) -> AnyElement {
     let zoomed = move || a.zoomed.get();
     view()
+        // Not the default's: it is patched from the compact view as before.
+        .map(|v| match span {
+            BottomDockSpan::Center => v,
+            BottomDockSpan::LeftAndCenter => v.key("leftAndCenter"),
+            BottomDockSpan::CenterAndRight => v.key("centerAndRight"),
+            BottomDockSpan::Full => v.key("full"),
+        })
         .flex_1()
         .flex_row()
         .min_w(px(0.0))
@@ -1301,42 +1336,33 @@ fn regular_view(a: AreaCx) -> impl IntoElement {
             // The layout stays placed while a group is zoomed, so what it
             // shows keeps its state; the zoomed group's own view places
             // that group's panels last, which shows them there.
-            view()
-                .flex_1()
-                .flex_row()
-                .min_w(px(0.0))
-                .min_h(px(0.0))
-                .style_when(move || zoomed().is_some(), |s| s.hidden())
-                .child(dynamic(move || {
-                    let span = a.props.bottom_dock_span.get();
-                    untracked(|| regions(a, span))
-                })),
+            regions(
+                a,
+                span,
+                view()
+                    .flex_1()
+                    .flex_row()
+                    .min_w(px(0.0))
+                    .min_h(px(0.0))
+                    .style_when(move || zoomed().is_some(), |s| s.hidden()),
+            ),
         )
-        // A row keyed by the arrangement as well: a panel shows in its last
-        // place, so the zoomed group's comes again after regions made again.
-        .child(each(
-            move || {
-                let span = a.props.bottom_dock_span.get();
-                Vec::from_iter(zoomed().map(|node| (node, span)))
-            },
-            |zoomed| *zoomed,
-            move |zoomed, _| {
-                let (node, _) = zoomed.get_untracked();
+        .child(dynamic(move || {
+            zoomed().map(|node| {
                 view()
                     .flex_1()
                     .min_w(px(0.0))
                     .min_h(px(0.0))
                     .child(super::tab_group::tab_group(a, node))
-            },
-        ))
+            })
+        }))
+        .into_element()
 }
 
-/// The center and the docks around it, for the row they fill: the bottom
-/// dock is in a column under the regions `span` names, and a side dock out
-/// of that column keeps the row's full height. Another `span` makes the
-/// frames again; the panels are placed by their keys, so they keep what
-/// they show.
-fn regions(a: AreaCx, span: BottomDockSpan) -> Vec<AnyElement> {
+/// The center and the docks around it, in the row `area` they fill: the
+/// bottom dock is in a column under the regions `span` names, and a side
+/// dock out of that column keeps the row's full height.
+fn regions(a: AreaCx, span: BottomDockSpan, area: View) -> View {
     let left = || dock_frame(a, DockPlacement::Left);
     let right = || dock_frame(a, DockPlacement::Right);
     let center = || {
@@ -1345,6 +1371,9 @@ fn regions(a: AreaCx, span: BottomDockSpan) -> Vec<AnyElement> {
             .min_h(px(0.0))
             .child(region(a, DockPlacement::Center))
     };
+    // Beside a dock in a row, the center's content gives it no minimum
+    // width either.
+    let beside = || center().min_w(px(0.0));
     let row = || view().flex_1().flex_row().min_w(px(0.0)).min_h(px(0.0));
     let above_bottom = |above: View| {
         view()
@@ -1354,22 +1383,21 @@ fn regions(a: AreaCx, span: BottomDockSpan) -> Vec<AnyElement> {
             .min_h(px(0.0))
             .child(above)
             .child(dock_frame(a, DockPlacement::Bottom))
-            .into_element()
     };
-    // Beside a dock in a row, the center's content gives it no minimum
-    // width either.
-    let beside = || center().min_w(px(0.0));
     match span {
-        BottomDockSpan::Center => vec![left(), above_bottom(center()), right()],
-        BottomDockSpan::LeftAndCenter => {
-            vec![above_bottom(row().child(left()).child(beside())), right()]
-        }
-        BottomDockSpan::CenterAndRight => {
-            vec![left(), above_bottom(row().child(beside()).child(right()))]
-        }
-        BottomDockSpan::Full => vec![above_bottom(
+        BottomDockSpan::Center => area
+            .child(left())
+            .child(above_bottom(center()))
+            .child(right()),
+        BottomDockSpan::LeftAndCenter => area
+            .child(above_bottom(row().child(left()).child(beside())))
+            .child(right()),
+        BottomDockSpan::CenterAndRight => area
+            .child(left())
+            .child(above_bottom(row().child(beside()).child(right()))),
+        BottomDockSpan::Full => area.child(above_bottom(
             row().child(left()).child(beside()).child(right()),
-        )],
+        )),
     }
 }
 
@@ -1411,6 +1439,19 @@ pub(crate) fn region(a: AreaCx, placement: DockPlacement) -> AnyElement {
 pub(crate) fn node_view(a: AreaCx, node: NodeId) -> AnyElement {
     match untracked(|| a.area.with(|area| area.shape(node))) {
         Some(Shape::Split(_)) => split_view(a, node),
+        // Made while it is zoomed (the regions are arranged another way, or
+        // come back from the compact presentation): a panel shows in its last
+        // place, which would be here, hidden. So it comes as the zoom ends.
+        // A compact drawer shows it: nothing is zoomed there.
+        Some(Shape::Tabs)
+            if a.zoomed.get_untracked() == Some(node) && !a.compact.get_untracked() =>
+        {
+            when(
+                move || a.zoomed.get() != Some(node),
+                move || super::tab_group::tab_group(a, node),
+            )
+            .into_element()
+        }
         Some(Shape::Tabs) => super::tab_group::tab_group(a, node),
         None => view().into_element(),
     }
@@ -1551,7 +1592,7 @@ fn dock_frame(a: AreaCx, placement: DockPlacement) -> AnyElement {
             };
             // A dock whose last panel left it takes no room until one
             // comes back, open or not.
-            let empty = computed(move || a.is_dock_empty(placement));
+            let empty = computed(move || is_dock_empty(a.area, a.props.panels, placement));
             let open = move || info.get().is_some_and(|info| info.open) && !empty.get();
             let terminal = crate::terminal::is_terminal();
             let (axis, edge) = match placement {

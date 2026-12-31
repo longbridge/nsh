@@ -2747,7 +2747,9 @@ fn an_area_that_only_becomes_compact_presents_no_dock() {
 
 /// An area of 800 × 600 with a dock of 150 on each edge (unless the button
 /// `hide-right` closed the right one), whose bottom dock spans what the
-/// buttons `span-<span>` say, from right to left after a press on `rtl`.
+/// buttons `span-<span>` say, from right to left after a press on `rtl`;
+/// `compact`, `zoom-main` (the center's group), `zoom-files` (the left dock's)
+/// and `toggle-left` are switched by a press.
 #[component]
 fn Spanning() -> impl IntoElement {
     let region = |panel: &'static str| {
@@ -2763,6 +2765,7 @@ fn Spanning() -> impl IntoElement {
     );
     let span = signal(BottomDockSpan::default());
     let rtl = signal(false);
+    let compact = signal(false);
     let area = component_ref::<DockArea>();
     let button = |id: String| view().test_id(&id).w(px(20.0)).h(px(20.0));
     view()
@@ -2778,7 +2781,7 @@ fn Spanning() -> impl IntoElement {
                     dock_area()
                         .layout(move || layout.get())
                         .on_layout_change(move |next: &DockAreaLayout| layout.set(next.clone()))
-                        .compact(false)
+                        .compact(move || Some(compact.get()))
                         .bottom_dock_span(move || span.get())
                         .tab_bar_class("flex-row h-6")
                         .render_tab(|tab: &DockTab| {
@@ -2795,6 +2798,7 @@ fn Spanning() -> impl IntoElement {
                                 .test_id(&format!("panel-{id}"))
                                 .flex_1()
                                 .on_press(move || count.update(|n| *n += 1))
+                                .child(tally().id(format!("tally-{id}")))
                                 .child(text(move || format!("Count {id} {}", count.get())))
                         })
                         .component_ref(&area)
@@ -2812,12 +2816,45 @@ fn Spanning() -> impl IntoElement {
                         .collect::<Vec<_>>(),
                 )
                 .child(button("rtl".into()).on_press(move || rtl.set(true)))
+                .child(button("compact".into()).on_press(move || compact.update(|c| *c = !*c)))
+                .child(button("zoom-main".into()).on_press(move || {
+                    if let Some(api) = area.api::<DockAreaApi>() {
+                        api.toggle_zoom(api.group_of("a".into()));
+                    }
+                }))
+                .child(button("zoom-files".into()).on_press(move || {
+                    if let Some(api) = area.api::<DockAreaApi>() {
+                        api.toggle_zoom(api.group_of("files".into()));
+                    }
+                }))
+                .child(button("toggle-left".into()).on_press(move || {
+                    if let Some(api) = area.api::<DockAreaApi>() {
+                        api.toggle_dock(DockPlacement::Left);
+                    }
+                }))
                 .child(button("hide-right".into()).on_press(move || {
                     if let Some(api) = area.api::<DockAreaApi>() {
                         api.set_dock_open(DockPlacement::Right, false);
                     }
                 })),
         )
+}
+
+#[derive(Clone, PartialEq, Props)]
+struct TallyProps {
+    id: Prop<String>,
+}
+
+/// Presses counted by a component within a panel: lost when its view is made
+/// again, unlike what the panel's own render holds.
+#[component]
+fn Tally(props: TallyProps) -> impl IntoElement {
+    let presses = signal(0);
+    view()
+        .test_id(&props.id.get_untracked())
+        .h(px(20.0))
+        .on_press(move || presses.update(|n| *n += 1))
+        .child(text(move || format!("Tally {}", presses.get())))
 }
 
 const SPANS: [BottomDockSpan; 4] = [
@@ -2906,6 +2943,91 @@ fn panels_keep_their_state_as_the_bottom_dock_spans_other_regions() {
             assert!(app.shows(&format!("Count {id} 1")), "{id}, {span:?}");
         }
     }
+}
+
+#[test]
+fn the_bottom_dock_spans_the_same_after_the_compact_presentation() {
+    let mut app = start_spanning();
+    app.press("id:panel-a").unwrap();
+    for (ix, span) in SPANS.into_iter().enumerate() {
+        app.press(&format!("id:span-{span:?}")).unwrap();
+        app.press("id:compact").unwrap();
+        app.settle();
+        assert_eq!(panel_at(&app, "a")[2], 800.0, "{span:?}");
+        app.press("id:compact").unwrap();
+        app.settle();
+        expect_spanning(&app, span, false);
+        // Another one while compact.
+        let next = SPANS[(ix + 2) % SPANS.len()];
+        app.press("id:compact").unwrap();
+        app.press(&format!("id:span-{next:?}")).unwrap();
+        app.press("id:compact").unwrap();
+        app.settle();
+        expect_spanning(&app, next, false);
+    }
+    assert!(app.shows("Count a 1"));
+}
+
+#[test]
+fn a_zoomed_group_stays_as_the_bottom_dock_spans_other_regions() {
+    let mut app = start_spanning();
+    app.press("id:panel-a").unwrap();
+    app.press("id:zoom-main").unwrap();
+    app.settle();
+    for span in SPANS.into_iter().rev() {
+        app.press(&format!("id:span-{span:?}")).unwrap();
+        app.settle();
+        assert_eq!(panel_at(&app, "a"), [0.0, 24.0, 800.0, 576.0], "{span:?}");
+        assert!(app.shows("Count a 1"), "{span:?}");
+    }
+    app.press("id:span-Full").unwrap();
+    app.press("id:zoom-main").unwrap();
+    app.settle();
+    expect_spanning(&app, BottomDockSpan::Full, false);
+    assert!(app.shows("Count a 1"));
+}
+
+#[test]
+fn a_zoomed_group_comes_back_from_the_compact_presentation() {
+    let mut app = start_spanning();
+    app.press("id:panel-a").unwrap();
+    app.press("id:zoom-main").unwrap();
+    app.press("id:compact").unwrap();
+    app.settle();
+    app.press("id:compact").unwrap();
+    app.settle();
+    assert_eq!(panel_at(&app, "a"), [0.0, 24.0, 800.0, 576.0]);
+    assert!(app.shows("Count a 1"));
+}
+
+#[test]
+fn a_zoomed_docks_group_shows_in_its_drawer() {
+    let mut app = start_spanning();
+    app.press("id:panel-files").unwrap();
+    app.press("id:zoom-files").unwrap();
+    app.press("id:compact").unwrap();
+    app.press("id:toggle-left").unwrap();
+    app.settle();
+    // The full presentation alone shows the zoomed group in another place.
+    assert!(app.shows("Tab files"));
+    assert!(app.shows("Count files 1"));
+}
+
+#[test]
+fn another_groups_zoom_leaves_a_group_made_while_it_was_zoomed() {
+    let mut app = start_spanning();
+    app.press("id:zoom-main").unwrap();
+    app.press("id:span-Full").unwrap();
+    app.press("id:zoom-main").unwrap();
+    app.settle();
+    app.press("id:tally-a").unwrap();
+    assert!(app.shows("Tally 1"));
+    app.press("id:zoom-files").unwrap();
+    app.settle();
+    app.press("id:zoom-files").unwrap();
+    app.settle();
+    expect_spanning(&app, BottomDockSpan::Full, false);
+    assert!(app.shows("Tally 1"));
 }
 
 #[test]
@@ -3017,7 +3139,8 @@ fn a_drag_ends_as_the_bottom_dock_spans_other_regions() {
     app.settle();
     let_go(&mut app, to);
     app.settle();
-    assert!(app.shows("Layout h([*a b]) left [*files] open 150 bottom [*terminal] open 150"));
+    // As the app wrote it: neither drag reported a layout.
+    assert!(app.shows("Layout [*a b] left [*files] open 150 bottom [*terminal] open 150"));
     // The next drags work.
     let from = test_bounds(&app, "tab-b").center();
     let to = test_bounds(&app, "panel-terminal").center();
