@@ -530,7 +530,7 @@ pub(crate) fn sync(surface: &Rc<Surface>) {
             .cloned();
         match open_one {
             Some(popup) => {
-                follow(surface, &popup);
+                follow(surface, &popup, false);
             }
             None => {
                 let scale = host.scale(surface);
@@ -594,8 +594,9 @@ impl Preview {
 /// Shows a drag preview that only moved, by whole pixels, where it is now
 /// with the frame shown last, and nothing drawn: the popup shows that frame
 /// shifted. It takes a new place around the preview when that no longer
-/// fits. `false` when the preview has to be drawn.
-fn carry(popup: &Popup, origin: POINT, scale: f32) -> bool {
+/// fits. `false` when the preview has to be drawn. Between frames (not
+/// `painting`) it only answers: what is drawn after all needs no shift.
+fn carry(popup: &Popup, origin: POINT, scale: f32, painting: bool) -> bool {
     // The system's blur is a tree of its own, which a shift leaves behind.
     if popup.composition.has_backdrops() {
         return false;
@@ -613,6 +614,9 @@ fn carry(popup: &Popup, origin: POINT, scale: f32) -> bool {
     if (now.transform, now.content) != (shown.transform, shown.content) || !whole(dx) || !whole(dy)
     {
         return false;
+    }
+    if !painting {
+        return true;
     }
     let needed = needed_rect(&popup.view, origin, scale);
     let rect = if contains(&current, &needed) {
@@ -635,12 +639,12 @@ fn carry(popup: &Popup, origin: POINT, scale: f32) -> bool {
 /// rectangle no longer does (or is much larger than it); it is drawn whole
 /// again then. `true` for a drag preview that only moved: the frame shown
 /// last still does ([`carry`]).
-fn follow(surface: &Surface, popup: &Popup) -> bool {
+fn follow(surface: &Surface, popup: &Popup, painting: bool) -> bool {
     let scale = popup.host.scale(surface);
     let origin = client_origin(popup.host.hwnd);
     let current = popup.rect.get();
     let rescaled = (popup.scale.replace(scale) - scale).abs() > f32::EPSILON;
-    if !rescaled && carry(popup, origin, scale) {
+    if !rescaled && carry(popup, origin, scale, painting) {
         return true;
     }
     let needed = needed_rect(&popup.view, origin, scale);
@@ -733,7 +737,7 @@ pub(crate) fn paint(surface: &Rc<Surface>, origin_hwnd: Option<HWND>) -> bool {
         }
         // A layout animation or a transition moves and sizes the overlay
         // frame by frame, with no batch: the popup follows.
-        let carried = follow(surface, &popup);
+        let carried = follow(surface, &popup, true);
         let live = popup.swap.borrow().as_ref().is_some_and(|s| !s.stale());
         if carried && live && popup.drawn.get().is_some_and(|d| d.whole == whole) {
             popup.drawn.set(Some(stamp));
@@ -1709,13 +1713,15 @@ mod tests {
             });
         }
 
-        /// Moves the preview to (`px`, `py`) client pixels, shows no frame,
+        /// Moves the preview to (`px`, `py`) client pixels, paints without
+        /// waiting for the swap chain,
         /// and returns the popup window's rectangle.
         fn move_to(&self, px: i32, py: i32) -> RECT {
             let surface = self.view.surface();
             Self::put(surface, &self.overlay, px, py);
             self.overlay.moved_translation_only();
             sync(surface);
+            surface.paint();
             self.window()
         }
 
