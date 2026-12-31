@@ -115,15 +115,18 @@ pub fn reply(id: u64, result: Result<JsonValue, String>) -> EventPayload {
 /// The page's own scripts still scroll it.
 ///
 /// It leaves the page the sizes it has in a browser. The viewport takes the
-/// `overflow` of the root element, and the body's when the root has none: then
-/// the body is no box of its own, and must not become one by a rule for the
-/// root. When the root has one, the body is a box already. No style can tell
-/// these pages apart, so the script looks at them as they are, once the
-/// document is parsed and again when its style sheets have loaded.
+/// `overflow` of the root element, or the body's when the root has none and
+/// neither has containment: then the body is no box of its own, and must not
+/// become one by a rule for the root. In every other page the body is a box
+/// already. No style can tell these pages apart, so the script looks at them
+/// as they are, once the document is parsed and again when its style sheets
+/// have loaded. It doesn't follow later changes: each look costs the page two
+/// passes over its styles.
 ///
 /// The sheet is a constructed one, as a page's content security policy can
 /// refuse a `<style>` element. It goes back each time, for the page may have
-/// set the list anew, and in a layer its `!important` comes before the page's.
+/// set the list anew. In a layer its `!important` comes before those in the
+/// page's sheets, but after one in a `style` attribute, which is taken off.
 #[doc(hidden)]
 pub fn scroll_script(scrolls: bool) -> String {
     format!("({SCROLL_SCRIPT})({scrolls});")
@@ -136,12 +139,17 @@ const SCROLL_SCRIPT: &str = r"function (scrolls) {
     const others = document.adoptedStyleSheets.filter((other) => other !== sheet);
     document.adoptedStyleSheets = others;
     if (sheet.scrolls || document.readyState === 'loading') return;
-    const [root, own] = [document.documentElement, document.body].map((element) =>
-      element ? getComputedStyle(element).overflow : 'visible');
-    const body = root === 'visible' ? 'visible' : own.replace(/auto|scroll/g, 'hidden');
+    const root = document.documentElement, body = document.body ?? root;
+    const styles = [root, body].map((element) => getComputedStyle(element));
+    const taken = styles[0].overflow === 'visible'
+      && styles.every(({ contain, containerType }) => contain === 'none' && containerType === 'normal');
+    const kept = taken ? 'visible' : styles[1].overflow.replace(/auto|scroll/g, 'hidden');
+    for (const { style } of [root, body])
+      for (const side of ['overflow-x', 'overflow-y'])
+        if (style?.getPropertyPriority(side)) style.setProperty(side, style.getPropertyValue(side));
     sheet.replaceSync(`@layer {
       html { overflow: hidden !important; }
-      body { overflow: ${body} !important; }
+      body { overflow: ${kept} !important; }
     }`);
     document.adoptedStyleSheets = [...others, sheet];
   };

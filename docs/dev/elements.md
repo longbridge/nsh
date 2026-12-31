@@ -1158,14 +1158,15 @@ trackpad scrolls from the page. Android puts `html { overflow: hidden !important
 document (from `WebBox.java` as the document starts and when the prop changes, never by keeping
 moves from the WebView). Windows and Linux run `nsh_core::webview::scroll_script` in it, which
 adds that rule and one for the body. The viewport takes the `overflow` of `html`, or the body's
-when `html` has none. With `html` hidden, a body whose `overflow` was the viewport's would keep it
-for itself: a box that the user can scroll, or that cuts the page off and hides its size from the
-page's scripts. So it gets `visible`. In a page that gives `html` an `overflow`, the body's makes
-it a box in a browser too, and stays, with `hidden` for what the user could scroll. The script
-looks at the page's own styles once the document is parsed, and again when its style sheets have
-loaded. It adds a constructed style sheet, as a page's content security policy can refuse a
-`<style>` element, with the rules in a cascade layer: they go before the page's own `!important`
-ones.
+when `html` has none and neither has containment. With `html` hidden, a body whose `overflow` was
+the viewport's would keep it for itself: a box that the user can scroll, or that cuts the page off
+and hides its size from the page's scripts. So it gets `visible`. In every other page the body's
+makes it a box in a browser too, and stays, with `hidden` for what the user could scroll. The
+script looks at the page's own styles once the document is parsed, and again when its style sheets
+have loaded. It adds a constructed style sheet, as a page's content security policy can refuse a
+`<style>` element, with the rules in a cascade layer: they go before the `!important` ones in the
+page's own sheets. One in the `style` attribute of `html` or `body` would go before them, so the
+script takes the `!important` off it.
 
 Inside an app scroll view, a drag the page does not use is that scroll view's, as WebKit
 leaves it to an enclosing `UIScrollView` on iOS. Android's `WebBox` keeps enclosing scroll

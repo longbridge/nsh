@@ -1595,6 +1595,12 @@ mod tests {
                 ("html { overflow-y: scroll }", "hidden, visible"),
                 ("html, body { overflow: auto }", "hidden, hidden"),
                 ("html, body { overflow-x: hidden }", "hidden, hidden"),
+                ("body { overflow: auto; contain: layout }", "hidden, hidden"),
+                // Outside the sheet, where no sheet's `!important` reaches.
+                (
+                    "</style><html style='overflow: auto !important'>",
+                    "hidden, visible",
+                ),
             ] {
                 let (free, fixed) = (open(true, style), open(false, style));
                 assert_eq!(ask(&fixed, STYLES).as_deref(), Some(held), "{style}");
