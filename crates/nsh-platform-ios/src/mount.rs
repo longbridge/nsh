@@ -4508,6 +4508,8 @@ impl Mounter {
             s.image_pixels = 0;
             s.image_can_sharpen = false;
             if let Some(key) = s.image_key.take() {
+                // It may be the earlier buffer's load too.
+                s.image_earlier.take_if(|e| e.0 == key);
                 self.images.cancel(id, &key);
             }
             if !self.pending_images.contains(&id) {
@@ -4912,6 +4914,8 @@ impl Mounter {
                 .into_iter()
                 .flatten()
             {
+                // It may be the earlier buffer's load too.
+                s.image_earlier.take_if(|e| e.0 == key);
                 self.images.cancel(id, &key);
             }
             if !self.pending_images.contains(&id) {
@@ -5262,8 +5266,11 @@ impl Mounter {
                 self.shaders.ui_changed(s.native.view());
             }
             let Some(s) = self.slot_mut(id) else { continue };
-            if s.placeholder_key.as_deref() == Some(key) {
-                s.placeholder_key = None;
+            // The source's too, when the app went back to that buffer.
+            let current = s.image_key.as_deref() == Some(key);
+            let earlier = s.image_earlier.as_ref().is_some_and(|e| e.0 == key);
+            // A placeholder may be the image itself, which then shows as that.
+            if s.placeholder_key.take_if(|k| k == key).is_some() && !current && !earlier {
                 let shown = s.image_shown || s.pictured == Pictured::Earlier;
                 if let (Ok(decoded), false) = (&result, shown) {
                     s.pictured = Pictured::Other;
@@ -5275,8 +5282,6 @@ impl Mounter {
                 }
                 continue;
             }
-            // The source's too, when the app went back to that buffer.
-            let current = s.image_key.as_deref() == Some(key);
             if let Some(earlier) = s.image_earlier.take_if(|e| !current && e.0 == key) {
                 // It shows until the source's is ready.
                 if let Ok(decoded) = &result {
@@ -12690,6 +12695,40 @@ mod tests {
         let last = show(m, source(4), &plain);
         end(m, &first, 3);
         assert!(shows(m, 3) && !m.slot(id).unwrap().image_shown);
+        end(m, &last, 4);
+        assert!(shows(m, 4));
+
+        // One that is its own placeholder shows as the source's, and does not
+        // stay the first of those that follow.
+        let itself = ImageOptions {
+            placeholder: Some(buffers[0].0.clone()),
+            ..Default::default()
+        };
+        show(m, None, &plain);
+        let own = show(m, source(0), &itself);
+        end(m, &own, 0);
+        let s = m.slot(id).unwrap();
+        assert!(s.image_shown && s.image_key.is_none() && s.placeholder_key.is_none());
+        assert!(shows(m, 0));
+
+        // Nor does one whose load other filters cancel.
+        let first = show(m, source(1), &plain);
+        show(m, source(2), &plain);
+        assert_eq!(show(m, source(1), &plain), first);
+        assert!(m.slot(id).unwrap().image_earlier.is_some());
+        let mut style = m.slot(id).unwrap().style.clone();
+        style.effects = Some(std::sync::Arc::new(nsh_core::Effects {
+            filters: vec![nsh_core::Filter::Blur(px(2.0))],
+            ..Default::default()
+        }));
+        m.apply(MountBatch {
+            items: vec![MountItem::ViewStyle {
+                id,
+                style: Box::new(style),
+            }],
+        });
+        assert!(m.slot(id).unwrap().image_earlier.is_none());
+        let last = show(m, source(4), &plain);
         end(m, &last, 4);
         assert!(shows(m, 4));
 

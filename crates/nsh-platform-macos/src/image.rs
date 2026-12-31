@@ -3061,27 +3061,35 @@ mod tests {
         view.state_mut().frame.size = size(px(16.0), px(16.0));
 
         // Loads run, but what they call on the main queue never does here:
-        // the test ends them itself.
-        let buffers = std::array::from_fn::<_, 6, _>(|i| {
-            let data = pixel_source(1, 1, Arc::from([i as u8, 0, 0, 255]));
+        // the test ends them itself. They do put what they made into the
+        // cache, so each buffer is set once.
+        let made = std::cell::Cell::new(0u8);
+        let buffer = || {
+            made.set(made.get() + 1);
+            let data = pixel_source(1, 1, Arc::from([made.get(), 0, 0, 255]));
             let picture = from_rgba(&data).unwrap();
             let source = ImageSource {
-                uri: format!("data:image/png;nsh-key={i}").into(),
+                uri: format!("data:image/png;nsh-key=next-{}", made.get()).into(),
                 data: Some(data),
                 ..Default::default()
             };
             (source, picture)
-        });
+        };
         let show = |source: Option<&ImageSource>, options: &ImageOptions| {
             set(&surface, &view, source, ResizeMode::Stretch, options);
             // An app's surface is found by its key, and starts it in `set`.
             start(&surface, &view);
             view.state().image.as_ref().unwrap().generation
         };
+        // Sets a new buffer; its load and its picture.
+        let next = |options: &ImageOptions| {
+            let (source, picture) = buffer();
+            (show(Some(&source), options), picture)
+        };
         let plain = ImageOptions::default();
-        let end = |generation, i: usize| {
-            let result = Ok((buffers[i].1.clone(), DisplayLease::none()));
-            loaded(&surface, &view, generation, result, true);
+        let end = |(generation, picture): &(u64, Picture)| {
+            let result = Ok((picture.clone(), DisplayLease::none()));
+            loaded(&surface, &view, *generation, result, true);
         };
         let fail = |generation| loaded(&surface, &view, generation, Err("failed".into()), true);
         // The picture in the view's layer.
@@ -3090,16 +3098,15 @@ mod tests {
             // SAFETY: a plain getter.
             unsafe { s.decor().unwrap().picture_layer().contents() }
         };
-        let shows = |i: usize| {
-            let object = buffers[i].1.contents_object();
+        let shows = |(_, picture): &(u64, Picture)| {
+            let object = picture.contents_object();
             shown().is_some_and(|c| std::ptr::eq(&*c, &*object))
         };
-        let source = |i: usize| Some(&buffers[i].0);
 
-        let first = show(source(0), &plain);
+        let first = next(&plain);
         assert!(shown().is_none());
-        end(first, 0);
-        assert!(shows(0));
+        end(&first);
+        assert!(shows(&first));
 
         // The last buffer stays while the next one loads, which then takes
         // its place at once.
@@ -3107,10 +3114,10 @@ mod tests {
             fade_ms: Some(10_000.0),
             ..Default::default()
         };
-        let next = show(source(1), &fades);
-        assert!(shows(0));
-        end(next, 1);
-        assert!(shows(1));
+        let second = next(&fades);
+        assert!(shows(&first));
+        end(&second);
+        assert!(shows(&second));
         {
             let s = view.state();
             let layer = s.decor().unwrap().picture_layer();
@@ -3120,28 +3127,26 @@ mod tests {
 
         // Buffers that come faster than they load: the first of them still
         // gets to show, whatever came after it, and the others do not.
-        let first = show(source(2), &plain);
-        let second = show(source(3), &plain);
-        let last = show(source(4), &plain);
-        assert!(shows(1));
-        end(second, 3);
-        assert!(shows(1));
-        end(first, 2);
-        assert!(shows(2));
-        end(last, 4);
-        assert!(shows(4));
-        end(first, 2);
-        assert!(shows(4));
+        let (a, b, last) = (next(&plain), next(&plain), next(&plain));
+        assert!(shows(&second));
+        end(&b);
+        assert!(shows(&second));
+        end(&a);
+        assert!(shows(&a));
+        end(&last);
+        assert!(shows(&last));
+        end(&a);
+        assert!(shows(&last));
 
         // One that fails leaves nothing behind.
-        let failed = show(source(5), &plain);
-        assert!(shows(4));
-        fail(failed);
+        let failed = next(&plain);
+        assert!(shows(&last));
+        fail(failed.0);
         assert!(shown().is_none());
 
         // Its placeholder loads only then.
-        let held = ImageOptions {
-            placeholder: Some(buffers[0].0.clone()),
+        let held = || ImageOptions {
+            placeholder: Some(buffer().0),
             ..Default::default()
         };
         let waits = || {
@@ -3152,12 +3157,12 @@ mod tests {
                 .placeholder_load
                 .is_some()
         };
-        let buffer = show(source(1), &held);
+        let first = next(&held());
         assert!(waits());
-        end(buffer, 1);
-        let failed = show(source(2), &held);
-        assert!(shows(1) && !waits());
-        fail(failed);
+        end(&first);
+        let failed = next(&held());
+        assert!(shows(&first) && !waits());
+        fail(failed.0);
         assert!(shown().is_none() && waits());
 
         // Any other change of source clears the view, as it always did.
@@ -3165,12 +3170,12 @@ mod tests {
             uri: "asset:/missing.png".into(),
             ..Default::default()
         };
-        for next in [Some(&other), None] {
-            let buffer = show(source(0), &plain);
+        for source in [Some(&other), None] {
+            let last = next(&plain);
             assert!(shown().is_none());
-            end(buffer, 0);
-            assert!(shows(0));
-            show(next, &plain);
+            end(&last);
+            assert!(shows(&last));
+            show(source, &plain);
             assert!(shown().is_none());
         }
     }
