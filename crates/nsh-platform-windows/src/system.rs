@@ -5053,38 +5053,47 @@ fn set_clipboard_image(owner: HWND, uri: &str) -> bool {
 /// becomes the clipboard's owner: `EmptyClipboard` takes it from the window
 /// that opened the clipboard, and with none `SetClipboardData` fails.
 fn set_clipboard_formats(owner: HWND, formats: &[(u32, &[u8])]) -> bool {
-    use windows::Win32::{
-        Foundation::{GlobalFree, HANDLE, HGLOBAL},
-        System::{
-            DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData},
-            Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock},
+    use windows::{
+        Win32::{
+            Foundation::HANDLE,
+            System::{
+                DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData},
+                Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock},
+            },
         },
+        core::Owned,
     };
-    // SAFETY: the clipboard is opened and closed here; each format's memory
-    // is the clipboard's once `SetClipboardData` succeeds, freed here
-    // otherwise.
+    // SAFETY: each locked block fits its bytes. Owned frees every block
+    // not transferred to the clipboard by a successful SetClipboardData.
     unsafe {
+        let mut prepared = Vec::with_capacity(formats.len());
+        for &(format, bytes) in formats {
+            if format == 0 {
+                return false;
+            }
+            let Ok(memory) = GlobalAlloc(GMEM_MOVEABLE, bytes.len().max(1)) else {
+                return false;
+            };
+            let memory = Owned::new(memory);
+            let ptr = GlobalLock(*memory).cast::<u8>();
+            if ptr.is_null() {
+                return false;
+            }
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+            let _ = GlobalUnlock(*memory);
+            prepared.push((format, memory));
+        }
         if OpenClipboard(Some(owner)).is_err() {
             return false;
         }
-        let mut ok = EmptyClipboard().is_ok();
-        for &(format, bytes) in formats {
-            if !ok {
-                break;
-            }
-            ok = false;
-            if let Ok(memory) = GlobalAlloc(GMEM_MOVEABLE, bytes.len().max(1)) {
-                let ptr = GlobalLock(memory) as *mut u8;
-                if !ptr.is_null() {
-                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
-                    let _ = GlobalUnlock(memory);
-                    ok = SetClipboardData(format, Some(HANDLE(memory.0))).is_ok();
+        let ok = EmptyClipboard().is_ok()
+            && prepared.into_iter().all(|(format, memory)| {
+                if SetClipboardData(format, Some(HANDLE(memory.0))).is_err() {
+                    return false;
                 }
-                if !ok {
-                    let _ = GlobalFree(Some(HGLOBAL(memory.0)));
-                }
-            }
-        }
+                std::mem::forget(memory);
+                true
+            });
         let _ = CloseClipboard();
         ok
     }
@@ -5702,6 +5711,14 @@ mod tests {
     /// them in turn.
     #[test]
     fn what_a_window_puts_on_the_clipboard_is_owned_by_it() {
+        let (_, _, text) = owner_after(|hwnd| {
+            assert!(set_clipboard_text(hwnd, "previous text"));
+            let unicode = u32::from(windows::Win32::System::Ole::CF_UNICODETEXT.0);
+            let formats: &[(u32, &[u8])] = &[(unicode, b"x\0\0\0"), (0, b"unregistered")];
+            !set_clipboard_formats(hwnd, formats)
+        });
+        assert_eq!(text.as_deref(), Some("previous text"));
+
         let (hwnd, owner, text) = owner_after(|hwnd| set_clipboard_text(hwnd, "owned text"));
         assert_eq!(owner, hwnd, "text");
         assert_eq!(text.as_deref(), Some("owned text"));
