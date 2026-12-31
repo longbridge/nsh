@@ -294,12 +294,23 @@ impl RustApp {
         } else {
             Vec::new()
         };
-        let built = ui::cargo(&mut cmd, what);
+        let dev_dylib = extra.contains(&DEV_DYLIB_FEATURE);
+        let mut output = String::new();
+        let built = if dev_dylib {
+            ui::cargo_read(&mut cmd, what, &mut output)
+        } else {
+            ui::cargo(&mut cmd, what)
+        };
         if let Some(dir) = cache_dir {
             crate::rustc_cache::trim(&dir, crate::rustc_cache::LIMIT);
         }
         if let Err(error) = built {
             put_back(&aside);
+            // Before a session waits for a fix below: the app's code may
+            // have none to make.
+            if dev_dylib && undefined_symbols(&output, package) {
+                return Err(error.context(UndefinedInDevDylib));
+            }
             // An nshm built for another nsh fails on mismatched types deep
             // in its build: say which one instead.
             if let Some(message) = workspace_stale_nsh_core(workspace, triple) {
@@ -522,21 +533,46 @@ impl RustApp {
             if release { "" } else { " (debug)" },
             crate::runtime::other_triple(platform, triple)
         );
-        let mut features = self.rust_runner_args(platform, release);
-        if use_rust_dev_dylib(platform, release, self.shared, triple) {
-            features.push("--features".into());
-            features.push("dev-dylib".into());
+        let package = self.bin(dir);
+        let features = self.rust_runner_args(platform, release);
+        let build = |features: &[String]| {
+            let features: Vec<&str> = features.iter().map(String::as_str).collect();
+            self.build_profiled(
+                &self.workspace,
+                &package,
+                triple,
+                release,
+                release.then_some(RUNNER_PROFILE),
+                &features,
+                &what,
+            )
+        };
+        let link = StaticLink {
+            workspace: &self.workspace,
+            dir,
+            hack: &self.bin("hack"),
+            features: &features,
+        };
+        if !use_rust_dev_dylib(platform, release, self.shared, triple) || link.remembered() {
+            return build(&features);
         }
-        let features: Vec<&str> = features.iter().map(String::as_str).collect();
-        self.build_profiled(
-            &self.workspace,
-            &self.bin(dir),
-            triple,
-            release,
-            release.then_some(RUNNER_PROFILE),
-            &features,
-            &what,
-        )
+        let mut with_dylib = features.clone();
+        with_dylib.extend(["--features".into(), DEV_DYLIB_FEATURE.into()]);
+        match build(&with_dylib) {
+            Err(error) if error.is::<UndefinedInDevDylib>() => {
+                ui::debug(format!("{what}: {error}"));
+                // Undefined here too: a mistake in the app's code, which
+                // this build reports.
+                let path = build(&features)?;
+                link.remember();
+                ui::note(
+                    "linked without NSH's development library, which hides C code this app \
+                     uses: a change to the Rust code takes longer to link",
+                );
+                Ok(path)
+            }
+            built => built,
+        }
     }
 
     /// The features [`Self::rust_runner`] builds with, as cargo arguments.
@@ -2275,6 +2311,95 @@ pub(super) fn use_rust_dev_dylib_with(
         && !opt_out.is_some_and(|v| v == "0")
 }
 
+/// The generated runners' feature that links `<ws>/rust-dev-dylib`.
+const DEV_DYLIB_FEATURE: &str = "dev-dylib";
+
+/// Context of a failed build with [`DEV_DYLIB_FEATURE`]: the runner's link
+/// left symbols undefined ([`undefined_symbols`]).
+///
+/// A crate the dylib contains is not linked into the runner again, nor is the
+/// C library it bundles, and a dylib exports only Rust symbols. An app's crate
+/// that inlined a generic function of the first (`zstd`'s decoder) then calls
+/// C code nothing gives it. Linked without the dylib, it finds it.
+#[derive(Debug)]
+pub(super) struct UndefinedInDevDylib;
+
+impl std::fmt::Display for UndefinedInDevDylib {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("undefined symbols when linked with NSH's development library")
+    }
+}
+
+/// Whether Cargo's `output` says that linking the program of `package` failed
+/// on undefined symbols, in the words of any linker (`Undefined symbols for
+/// architecture`, `undefined reference to`, `undefined symbol: `).
+pub(super) fn undefined_symbols(output: &str, package: &str) -> bool {
+    let output = ui::strip_ansi(output);
+    let words = output.to_lowercase();
+    output.contains(&format!("could not compile `{package}` (bin"))
+        && output.contains("error: linking with ")
+        && (words.contains("undefined symbol") || words.contains("undefined reference to"))
+}
+
+/// An app's runner that links only without `rust-dev-dylib`
+/// ([`UndefinedInDevDylib`]), remembered in `<ws>/.built` so that later builds
+/// do not try the dylib first. It holds for the crates and features it was
+/// found with: any other may link with the dylib again.
+pub(super) struct StaticLink<'a> {
+    pub(super) workspace: &'a Path,
+    /// The runner's directory in the workspace (`rust-macos`).
+    pub(super) dir: &'a str,
+    /// The package of the workspace hack, which the runner does not use.
+    pub(super) hack: &'a str,
+    /// The cargo arguments naming its features.
+    pub(super) features: &'a [String],
+}
+
+impl StaticLink<'_> {
+    fn record(&self) -> PathBuf {
+        let name = format!("{}-static-link", self.dir);
+        self.workspace.join(".built").join(name)
+    }
+
+    /// A digest of what decides which crates the runner and the dylib share.
+    fn crates(&self) -> Option<String> {
+        use sha2::Digest as _;
+        let mut hash = sha2::Sha256::new();
+        let lock = fs::read_to_string(self.workspace.join("Cargo.lock")).ok()?;
+        for entry in lock_without_hack(&lock, self.hack) {
+            hash.update(entry);
+        }
+        for file in [
+            Path::new("rust-dev-dylib/Cargo.toml"),
+            &Path::new(self.dir).join("Cargo.toml"),
+        ] {
+            hash.update(fs::read(self.workspace.join(file)).ok()?);
+            hash.update(b"\0");
+        }
+        for feature in self.features {
+            hash.update(feature.as_bytes());
+            hash.update(b"\0");
+        }
+        Some(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
+    }
+
+    /// Whether this runner was [remembered](Self::remember) with the crates
+    /// it has now.
+    pub(super) fn remembered(&self) -> bool {
+        // Most apps have no record: nothing is hashed for them.
+        fs::read_to_string(self.record()).is_ok_and(|kept| Some(kept) == self.crates())
+    }
+
+    pub(super) fn remember(&self) {
+        // Not written, the next build only tries the dylib again.
+        if let Some(crates) = self.crates()
+            && fs::create_dir_all(self.workspace.join(".built")).is_ok()
+        {
+            let _ = write(&self.record(), &crates);
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct SessionBuildKey {
     workspace: PathBuf,
@@ -2411,16 +2536,17 @@ pub(super) fn fast_linker_config_linux(
             }
         }
     }
-    if let Some(lld) = bundled_lld.filter(|p| p.is_file()) {
-        let escaped = lld
-            .to_string_lossy()
-            .replace('\\', "\\\\")
-            .replace('"', "\\\"");
-        return Some(format!(
-            "target.{host}.rustflags=[\"-C\", \"link-arg=-fuse-ld={escaped}\"]"
-        ));
-    }
-    None
+    // GCC takes only a linker's name in `-fuse-ld` (clang takes a path, too), so
+    // `-B` adds the directory to where both look for it. A rustc that brings its
+    // own `ld.lld` names that directory first, and its linker runs.
+    let dir = bundled_lld.filter(|p| p.is_file())?.parent()?;
+    let dir = dir
+        .to_string_lossy()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
+    Some(format!(
+        "target.{host}.rustflags=[\"-C\", \"link-arg=-B{dir}\", \"-C\", \"link-arg=-fuse-ld=lld\"]"
+    ))
 }
 
 /// Selects `lld-link.exe` on Windows when present on `PATH`.

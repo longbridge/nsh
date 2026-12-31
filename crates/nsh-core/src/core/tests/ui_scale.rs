@@ -385,6 +385,107 @@ fn changing_the_scale_remounts_and_keeps_scroll_offsets() {
     assert_eq!(c.measure(2).unwrap().frame.size, size_pt(100.0, 40.0));
 }
 
+/// A scroll view under a bar of the platform's (an iOS large title) rests
+/// at minus the bar's height. The bar does not grow with the scale, so the
+/// view stays there, through several changes the platform reports nothing
+/// of. The app's own `contentInset` before it does grow.
+#[test]
+fn a_scroll_view_resting_in_the_platforms_inset_stays_there() {
+    for (own, bar) in [(0.0, 168.0), (50.0, 0.0), (50.0, 168.0)] {
+        let mut c = approx();
+        apply(&mut c, scene());
+        c.commit().unwrap();
+        let key = c.key(6).unwrap();
+        let scroll = c.nodes[key as usize].scroll.as_mut().unwrap();
+        scroll.behavior.content_inset.top = Points(own);
+        // In steps shorter than the view: a longer one is a jump to the
+        // start, which the core holds at the inset it knows.
+        for part in [0.25, 0.5, 0.75, 1.0] {
+            let y = px((-own - bar) * part);
+            c.set_scroll_offset(6, point(px(0.0), y), u32::MAX);
+        }
+        c.commit();
+        for scale in [0.875, 1.25, 1.0] {
+            c.set_ui_scale(scale);
+            let batch = c.commit().unwrap();
+            let y = batch.items.iter().find_map(|i| match i {
+                MountItem::Command {
+                    id: 6,
+                    command: Command::ScrollTo { y, .. },
+                } => Some(y.0),
+                _ => None,
+            });
+            let rest = -own * scale - bar;
+            assert!(
+                (y.unwrap() - rest).abs() < 0.01,
+                "{own} {bar} {scale}: {y:?}"
+            );
+        }
+    }
+}
+
+/// Several changes before a commit (a zoom slider) keep the offset once, at
+/// the last scale.
+#[test]
+fn changes_of_one_turn_keep_the_offset_at_the_last_scale() {
+    for (offset, at_rest) in [(-168.0, -168.0), (200.0, 175.0)] {
+        let mut c = approx();
+        apply(&mut c, scene());
+        c.commit().unwrap();
+        for part in [0.25, 0.5, 0.75, 1.0] {
+            c.set_scroll_offset(6, point(px(0.0), px(offset * part)), u32::MAX);
+        }
+        c.commit();
+        for scale in [1.25, 2.0, 0.875] {
+            c.set_ui_scale(scale);
+        }
+        let batch = c.commit().unwrap();
+        let scrolled: Vec<_> = (batch.items.iter())
+            .filter_map(|i| match i {
+                MountItem::Command {
+                    id: 6,
+                    command: Command::ScrollTo { y, .. },
+                } => Some(y.0),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(scrolled.len(), 1, "{scrolled:?}");
+        assert!((scrolled[0] - at_rest).abs() < 0.01, "{scrolled:?}");
+    }
+}
+
+/// A scroll command of the app's in the turn that changes the scale comes
+/// after the one that keeps the offset, so it is where the view ends up.
+#[test]
+fn a_scroll_command_wins_over_keeping_the_offset() {
+    let mut c = approx();
+    apply(&mut c, scene());
+    c.commit().unwrap();
+    c.set_scroll_offset(6, point(px(0.0), px(200.0)), u32::MAX);
+    c.commit();
+    c.apply(Op::Command {
+        id: 6,
+        command: Command::ScrollTo {
+            x: px(0.0),
+            y: px(80.0),
+            animated: false,
+        },
+    })
+    .unwrap();
+    c.set_ui_scale(1.25);
+    let batch = c.commit().unwrap();
+    let scrolled: Vec<_> = (batch.items.iter())
+        .filter_map(|i| match i {
+            MountItem::Command {
+                id: 6,
+                command: Command::ScrollTo { y, .. },
+            } => Some(*y),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(scrolled.last(), Some(&px(100.0)), "{scrolled:?}");
+}
+
 #[test]
 fn animated_lengths_are_bound_through_a_scaled_node() {
     let mut c = core();

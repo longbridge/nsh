@@ -1101,8 +1101,11 @@ fn attach(cx: &Ctx, editor: &Editor, input: &InputState) {
                     t.stop_signal_emission_by_name("paste-clipboard");
                 }
             });
+            // Listen to `notify::text` rather than `GtkEditable::changed`: since GTK 4.24,
+            // `GtkText` also emits `changed` on IM preedit updates (notifying `complete-text`,
+            // not `text`), which would report spurious `ChangeText` edits while composing.
             let c = cx.clone();
-            t.connect_changed(move |_| c.changed());
+            t.connect_notify_local(Some("text"), move |_, _| c.changed());
             let c = cx.clone();
             t.connect_preedit_changed(move |_, text| c.preedit_changed(text));
             let c = cx.clone();
@@ -2325,6 +2328,55 @@ pub(crate) fn pastes_text(view: &NshView) -> bool {
     })
 }
 
+/// Simulates an input method's preedit text in `view`'s focused editor:
+/// non-empty `text` starts or updates a composition; empty `text` ends it
+/// without committing.
+#[cfg(feature = "dev")]
+pub(crate) fn compose(view: &NshView, text: &str) -> Result<(), String> {
+    let input = view
+        .state()
+        .input
+        .clone()
+        .ok_or_else(|| "the focused field is no input's".to_owned())?;
+    if !input.config.borrow().editable {
+        return Err("cannot compose in a read-only input".to_owned());
+    }
+    let text = crate::text::sanitize_nul(text);
+    if text.is_empty() && input.composition.borrow().is_none() {
+        return Ok(());
+    }
+    let widget = input.editor.borrow().widget();
+    composer::compose_widget(&widget, &text)
+}
+
+/// Handles Return with `modifiers` on a focused multiline editor when
+/// `submitBehavior` submits (`Submit` / `BlurAndSubmit`), returning `true`
+/// if it consumed the key (so `press_keys` should not insert a newline).
+#[cfg(feature = "dev")]
+pub(crate) fn submit_on_enter(field: &gtk::Widget, modifiers: gtk::gdk::ModifierType) -> bool {
+    if !field.is::<gtk::TextView>() {
+        return false;
+    }
+    let Some(view) = field
+        .ancestor(NshView::static_type())
+        .and_downcast::<NshView>()
+    else {
+        return false;
+    };
+    let Some(input) = view.state().input.clone() else {
+        return false;
+    };
+    let config = input.config.borrow();
+    if !config.editable || !submits(config.submit(), modifiers) {
+        return false;
+    }
+    drop(config);
+    if let Some(cx) = input.cx.get() {
+        cx.submitted();
+    }
+    true
+}
+
 /// `InputValue`: JS's text, unless the user typed since JS saw `count`.
 /// True when it is dropped as stale: a selection JS set with it is stale
 /// too.
@@ -2451,6 +2503,145 @@ pub(crate) fn native_preedit_for_test(view: &NshView) -> String {
         }
     }
     String::new()
+}
+
+/// Registers an input method on GTK's extension point once per unique `name`
+/// without changing the default context id.
+#[cfg(any(test, feature = "dev"))]
+fn register_test_im(name: &'static str, ty: glib::Type) {
+    use std::sync::Mutex;
+    static REGISTERED: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+    let mut seen = REGISTERED.lock().unwrap();
+    if seen.contains(&name) {
+        return;
+    }
+    let default = gtk::IMMulticontext::new().context_id();
+    gtk::gio::IOExtensionPoint::implement("gtk-im-module", ty, name, -1)
+        .expect("GTK's extension point");
+    assert_eq!(gtk::IMMulticontext::new().context_id(), default);
+    seen.push(name);
+}
+
+/// An input method that composes what tests or `compose` tell it to.
+#[cfg(any(test, feature = "dev"))]
+mod composer {
+    use std::cell::RefCell;
+
+    use gtk4::{glib, prelude::*, subclass::prelude::*};
+
+    thread_local! {
+        static PREEDIT: RefCell<String> = const { RefCell::new(String::new()) };
+    }
+
+    #[derive(Default)]
+    pub(super) struct Imp;
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for Imp {
+        const NAME: &'static str = "NshTestComposerIm";
+        type Type = Im;
+        type ParentType = gtk4::IMContext;
+
+        fn class_init(klass: &mut Self::Class) {
+            // Override `IMContextImpl::class_init`'s trampolines after it runs:
+            // `gtk4-rs`'s `im_context_get_preedit_string` unconditionally writes
+            // `*attrs_ptr` and `*cursor_index_ptr`, whereas `GtkText` can pass NULL.
+            // SAFETY: `ClassStruct` is `#[repr(C)]` over `GtkIMContextClass`.
+            let im_klass =
+                unsafe { &mut *(klass as *mut Self::Class as *mut gtk4::ffi::GtkIMContextClass) };
+            im_klass.get_preedit_string = Some(safe_get_preedit_string);
+            im_klass.reset = Some(safe_reset);
+        }
+    }
+
+    impl ObjectImpl for Imp {}
+
+    impl IMContextImpl for Imp {}
+
+    unsafe extern "C" fn safe_get_preedit_string(
+        _ptr: *mut gtk4::ffi::GtkIMContext,
+        text_ptr: *mut *mut std::ffi::c_char,
+        attrs_ptr: *mut *mut gtk4::pango::ffi::PangoAttrList,
+        cursor_index_ptr: *mut std::ffi::c_int,
+    ) {
+        use gtk4::glib::translate::IntoGlibPtr;
+
+        let text = PREEDIT.with_borrow(|t| t.clone());
+        let cursor_idx = text.chars().count() as std::ffi::c_int;
+        if !text_ptr.is_null() {
+            let gstr = glib::GString::from(text.as_str());
+            // SAFETY: `text_ptr` was checked non-null; GTK takes ownership of the UTF-8 buffer.
+            unsafe { *text_ptr = gstr.into_glib_ptr() };
+        }
+        if !attrs_ptr.is_null() {
+            let attrs = gtk4::pango::AttrList::new();
+            // SAFETY: `attrs_ptr` was checked non-null; GTK takes ownership of the attribute list.
+            unsafe { *attrs_ptr = attrs.into_glib_ptr() };
+        }
+        if !cursor_index_ptr.is_null() {
+            // SAFETY: `cursor_index_ptr` was checked non-null.
+            unsafe { *cursor_index_ptr = cursor_idx };
+        }
+    }
+
+    unsafe extern "C" fn safe_reset(_ptr: *mut gtk4::ffi::GtkIMContext) {
+        PREEDIT.with_borrow_mut(String::clear);
+    }
+
+    glib::wrapper! {
+        pub(super) struct Im(ObjectSubclass<Imp>) @extends gtk4::IMContext;
+    }
+
+    const NAME: &str = "nsh-test-composer";
+
+    /// Makes it the input method of `view`.
+    #[cfg(test)]
+    pub(super) fn attach(view: &gtk4::TextView) -> gtk4::IMContext {
+        super::register_test_im(NAME, Im::static_type());
+        let im = super::im_context(view.upcast_ref()).expect("an input method");
+        im.downcast_ref::<gtk4::IMMulticontext>()
+            .expect("GTK's own context")
+            .set_context_id(Some(NAME));
+        im
+    }
+
+    /// Composes `text`, as an input method does.
+    #[cfg(test)]
+    pub(super) fn compose(im: &gtk4::IMContext, text: &str) {
+        PREEDIT.set(text.to_owned());
+        im.emit_by_name::<()>("preedit-changed", &[]);
+    }
+
+    /// Composes `text` on `widget`'s `IMMulticontext`, saving and restoring
+    /// the widget's prior context id when ending composition.
+    #[cfg(feature = "dev")]
+    pub(super) fn compose_widget(widget: &gtk4::Widget, text: &str) -> Result<(), String> {
+        const PREV_IM: &str = "nsh-composer-prev-im";
+        super::register_test_im(NAME, Im::static_type());
+        let im = super::im_context(widget)
+            .ok_or_else(|| "the focused field has no input method context".to_owned())?;
+        let multi = im.downcast_ref::<gtk4::IMMulticontext>();
+        if let Some(multi) = multi
+            && multi.context_id().as_str() != NAME
+        {
+            let prev = multi.context_id().to_string();
+            let prev = (!prev.is_empty()).then_some(prev);
+            // SAFETY: `PREV_IM` is only ever stored as `Option<String>` here.
+            unsafe { widget.set_data(PREV_IM, prev) };
+            multi.set_context_id(Some(NAME));
+        }
+        PREEDIT.set(text.to_owned());
+        im.emit_by_name::<()>("preedit-changed", &[]);
+        if text.is_empty()
+            && let Some(multi) = multi
+            && multi.context_id().as_str() == NAME
+        {
+            // SAFETY: `PREV_IM` is only ever stored as `Option<String>` above.
+            let prev = unsafe { widget.steal_data::<Option<String>>(PREV_IM) }.flatten();
+            multi.set_context_id(prev.as_deref());
+        }
+        Ok(())
+    }
 }
 
 /// Whether `view`'s input is multiline (false for a view with none).
@@ -3390,65 +3581,6 @@ mod tests {
             window.destroy();
             assert!(close.is_empty(), "{close:#?}");
         });
-    }
-
-    /// A new widget must still get the same input method after registration.
-    fn register_test_im(name: &str, ty: glib::Type) {
-        let default = gtk::IMMulticontext::new().context_id();
-        gtk::gio::IOExtensionPoint::implement("gtk-im-module", ty, name, -1)
-            .expect("GTK's extension point");
-        assert_eq!(gtk::IMMulticontext::new().context_id(), default);
-    }
-
-    /// An input method that composes what the test tells it to.
-    mod composer {
-        use std::cell::RefCell;
-
-        use gtk4::{glib, prelude::*, subclass::prelude::*};
-
-        thread_local! {
-            static PREEDIT: RefCell<String> = const { RefCell::new(String::new()) };
-        }
-
-        #[derive(Default)]
-        pub(super) struct Imp;
-
-        #[glib::object_subclass]
-        impl ObjectSubclass for Imp {
-            const NAME: &'static str = "NshTestComposerIm";
-            type Type = Im;
-            type ParentType = gtk4::IMContext;
-        }
-
-        impl ObjectImpl for Imp {}
-
-        impl IMContextImpl for Imp {
-            fn preedit_string(&self) -> (glib::GString, gtk4::pango::AttrList, i32) {
-                let text = PREEDIT.with_borrow(|text| glib::GString::from(text.as_str()));
-                (text, gtk4::pango::AttrList::new(), 0)
-            }
-        }
-
-        glib::wrapper! {
-            pub(super) struct Im(ObjectSubclass<Imp>) @extends gtk4::IMContext;
-        }
-
-        /// Makes it the input method of `view`.
-        pub(super) fn attach(view: &gtk4::TextView) -> gtk4::IMContext {
-            const NAME: &str = "nsh-test-composer";
-            super::register_test_im(NAME, Im::static_type());
-            let im = super::im_context(view.upcast_ref()).expect("an input method");
-            im.downcast_ref::<gtk4::IMMulticontext>()
-                .expect("GTK's own context")
-                .set_context_id(Some(NAME));
-            im
-        }
-
-        /// Composes `text`, as an input method does.
-        pub(super) fn compose(im: &gtk4::IMContext, text: &str) {
-            PREEDIT.set(text.to_owned());
-            im.emit_by_name::<()>("preedit-changed", &[]);
-        }
     }
 
     /// A composition without a `lineHeight` leaves the wrapped lines it is not

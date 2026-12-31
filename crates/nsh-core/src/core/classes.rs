@@ -440,6 +440,7 @@ impl<M: TextEngine> Core<M> {
         }
         let motion = env.reduce_motion != self.class_env.reduce_motion;
         self.class_env = env;
+        self.share_classes();
         if env.reduce_motion {
             self.clear_pressed_impulses();
         }
@@ -1624,6 +1625,14 @@ impl<M: TextEngine> Core<M> {
         crate::transition::settle_time(&self.nodes[key as usize].view_style)
     }
 
+    /// Gives components what they resolve classes against
+    /// ([`crate::element::class_text_measurer`]).
+    pub(super) fn share_classes(&self) {
+        self.components
+            .runtime
+            .set_class_styles(self.tailwind.weak_theme(), self.class_env);
+    }
+
     /// Replaces the theme: every class is resolved again.
     pub(super) fn set_tailwind_theme(&mut self, json: &str) {
         // A newer NSH's theme: what this one cannot read is left out, the
@@ -1641,6 +1650,7 @@ impl<M: TextEngine> Core<M> {
             }
         };
         self.tailwind.set_theme(theme);
+        self.share_classes();
         self.resolved_styles.clear();
         self.components.merges.clear();
         let keys: Vec<Key> = self
@@ -1663,6 +1673,7 @@ impl<M: TextEngine> Core<M> {
         let Some(changed) = self.tailwind.set_tokens(&tokens) else {
             return;
         };
+        self.share_classes();
         if changed == u16::MAX {
             self.resolved_styles.clear();
             self.components.merges.clear();
@@ -1984,20 +1995,38 @@ impl<M: TextEngine> Core<M> {
         if !group_reader(node) && node.group_inside == 0 {
             return;
         }
+        // The one reader is `key`, by its classes: it looks as it did unless
+        // they read a state that a group is in (a disabled handle's line,
+        // which reads its hover).
+        let alone = match &node.classes {
+            Some(c) if node.group_inside == 0 && node.parts.is_none() => Some(c),
+            _ => None,
+        };
         let mut k = parent;
         loop {
             if k == NO_KEY {
                 return;
             }
             let n = &self.nodes[k as usize];
-            if (n.states | n.projected | u16::from(n.passed) != 0 || !n.rare().data.is_empty())
-                && n.classes.as_ref().is_some_and(|c| !c.groups().is_empty())
+            let data = !n.rare().data.is_empty();
+            if (n.states | n.projected | u16::from(n.passed) != 0 || data)
+                && let Some(groups) = n.classes.as_ref().map(|c| c.groups())
+                && !groups.is_empty()
+                && alone.is_none_or(|c| {
+                    let shown = GroupChange {
+                        names: Some(groups),
+                        states: self.styled_states(k),
+                        data,
+                    };
+                    shown.read_by(c, 0)
+                })
             {
                 break;
             }
             k = n.parent;
         }
         if reads {
+            self.group_work(0, 1);
             self.restyle(key);
         }
         if self.nodes[key as usize]

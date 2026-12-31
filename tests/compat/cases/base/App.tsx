@@ -5,6 +5,7 @@
 import { type JSX, View, mount, signal } from "nsh";
 import { Window } from "nsh/desktop";
 import BaseStatusBar from "./base-status-bar";
+import BaseSystemBars from "./base-system-bars";
 import BaseAccordion from "./base-accordion";
 import BaseAlertDialog from "./base-alert-dialog";
 import BaseAvatar from "./base-avatar";
@@ -26,6 +27,7 @@ import BaseDiff from "./base-diff";
 import BaseDock from "./base-dock";
 import BaseDockTabScroll from "./base-dock-tab-scroll";
 import BaseDockRenderHandle from "./base-dock-render-handle";
+import BaseDockBottomSpan from "./base-dock-bottom-span";
 import BaseDockToolbar from "./base-dock-toolbar";
 import BaseSplitView from "./base-split-view";
 import BaseEditor from "./base-editor";
@@ -69,6 +71,7 @@ import BaseRichEditorComposition from "./base-rich-editor-composition";
 import BaseRichEditorCorrections from "./base-rich-editor-corrections";
 import BaseRichEditorDetails from "./base-rich-editor-details";
 import BaseRichEditorKit from "./base-rich-editor-kit";
+import BaseRichEditorMenuKeys from "./base-rich-editor-menu-keys";
 import BaseRichEditorPasteHooks from "./base-rich-editor-paste-hooks";
 import BaseRichEditorReadonlyInput from "./base-rich-editor-readonly-input";
 import BaseRichEditorDecorationView from "./base-rich-editor-decoration-view";
@@ -133,6 +136,7 @@ import BaseDropdownHeader from "./base-dropdown-header";
 
 const cases: Record<string, () => JSX.Element> = {
   "base-status-bar": BaseStatusBar,
+  "base-system-bars": BaseSystemBars,
   "base-accordion": BaseAccordion,
   "base-alert-dialog": BaseAlertDialog,
   "base-avatar": BaseAvatar,
@@ -150,6 +154,7 @@ const cases: Record<string, () => JSX.Element> = {
   "base-dock": BaseDock,
   "base-dock-tab-scroll": BaseDockTabScroll,
   "base-dock-render-handle": BaseDockRenderHandle,
+  "base-dock-bottom-span": BaseDockBottomSpan,
   "base-dock-toolbar": BaseDockToolbar,
   "base-split-view": BaseSplitView,
   "base-editor": BaseEditor,
@@ -194,6 +199,7 @@ const cases: Record<string, () => JSX.Element> = {
   "base-rich-editor-corrections": BaseRichEditorCorrections,
   "base-rich-editor-details": BaseRichEditorDetails,
   "base-rich-editor-kit": BaseRichEditorKit,
+  "base-rich-editor-menu-keys": BaseRichEditorMenuKeys,
   "base-rich-editor-paste-hooks": BaseRichEditorPasteHooks,
   "base-rich-editor-readonly-input": BaseRichEditorReadonlyInput,
   "base-rich-editor-decoration-view": BaseRichEditorDecorationView,

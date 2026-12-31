@@ -120,11 +120,7 @@ pub fn main() -> std::process::ExitCode {
             options.schemes.join(","),
         ]);
     }
-    if run_app(source, options) == nsh_platform_linux::gtk4::glib::ExitCode::SUCCESS {
-        std::process::ExitCode::SUCCESS
-    } else {
-        std::process::ExitCode::FAILURE
-    }
+    run_app(source, options).into()
 }
 
 /// Not on Linux: says so and exits.

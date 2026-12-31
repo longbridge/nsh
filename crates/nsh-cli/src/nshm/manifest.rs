@@ -88,7 +88,7 @@ impl Manifest {
                 req => req,
             };
             if let Some(Requirement::Version(req)) = req {
-                check_nsh_core(&req, &format!("{what}: Cargo.toml: nsh-core"))?;
+                check_nsh(&req, &format!("{what}: Cargo.toml: nsh-core"))?;
             }
         }
         let Some(config) = config else {
@@ -205,25 +205,14 @@ impl Manifest {
     }
 }
 
-/// Checks this NSH is a version `req` accepts.
+/// Checks this NSH can use an nshm written for the NSH `req` (`what` naming
+/// the requirement in errors): this version or an earlier one, for its TSX
+/// (`"nsh"` in its `nsh.json`) and its Rust (`nsh-core` in its `Cargo.toml`)
+/// alike. A crate for an earlier one is retargeted to this version when it
+/// builds (`rust_app::write_retargeted`), so an nshm keeps working across
+/// NSH releases without a release of its own; only one that needs a later
+/// NSH than this is refused. A nightly counts as its release.
 fn check_nsh(req: &str, what: &str) -> anyhow::Result<()> {
-    let parsed = semver::VersionReq::parse(req)
-        .with_context(|| format!("{what}: {req:?} is not a version requirement"))?;
-    let mut version = semver::Version::parse(env!("CARGO_PKG_VERSION"))?;
-    // A nightly counts as its release, as an app's `"nsh"` does.
-    version.pre = semver::Prerelease::EMPTY;
-    if !parsed.matches(&version) {
-        bail!("{what} requires nsh {req}; this is nsh {version}");
-    }
-    Ok(())
-}
-
-/// Checks this NSH can build an nshm whose crate asks for `nsh-core` `req`:
-/// one written for this version or an earlier one. An earlier one is
-/// retargeted to this version when it builds (`rust_app::write_retargeted`),
-/// so an nshm keeps working across NSH releases without a release of its
-/// own; only one that needs a later NSH than this is refused.
-fn check_nsh_core(req: &str, what: &str) -> anyhow::Result<()> {
     let parsed = semver::VersionReq::parse(req)
         .with_context(|| format!("{what}: {req:?} is not a version requirement"))?;
     let mut version = semver::Version::parse(env!("CARGO_PKG_VERSION"))?;
@@ -231,7 +220,7 @@ fn check_nsh_core(req: &str, what: &str) -> anyhow::Result<()> {
     if parsed.matches(&version) || !needs_later(&parsed, &version) {
         return Ok(());
     }
-    bail!("{what} requires nsh {req}; this is nsh {version}: update nsh")
+    bail!("{what} requires nsh {req}; this is nsh {version}: update nsh (`nsh upgrade`)")
 }
 
 /// Whether every version `req` accepts is later than `version`: its lower
@@ -462,6 +451,16 @@ mod tests {
         .unwrap();
         let err = Manifest::read(&d, "acme-ui").unwrap_err().to_string();
         assert!(err.contains("requires nsh >=99"), "{err}");
+        // Written for an earlier NSH: used as it is, as a Rust nshm is.
+        for earlier in ["^0.1", "0.1.2", ">=0.1, <0.2"] {
+            let text = format!(
+                r#"{{ "name": "acme-ui", "version": "1.4.0", "nsh": "{earlier}",
+                    "exports": {{ "acme-ui": "src/index.tsx" }} }}"#
+            );
+            fs::write(d.join("nsh.json"), text).unwrap();
+            let read = Manifest::read(&d, "acme-ui");
+            assert!(read.is_ok(), "{earlier}: {:?}", read.err());
+        }
         fs::remove_dir_all(&d).unwrap();
         let empty = dir("empty");
         assert!(Manifest::read(&empty, "x").is_err());

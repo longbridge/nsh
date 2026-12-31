@@ -1836,8 +1836,12 @@ impl ListState {
                 }
             }
             if (at - self.offset).abs() > PIN_SLACK {
-                // Not a platform's rounding: the user scrolled.
-                self.moved_by_scroll = true;
+                // Not a platform's rounding: the user scrolled. But for a list
+                // that opens under a `contentInset`: the platform tells that
+                // it is at the start of that room, less than 0. One that was
+                // past its start (it opened at its end) was scrolled there.
+                self.moved_by_scroll |=
+                    self.offset > PIN_SLACK || (at + self.inset.0).abs() > PIN_SLACK;
                 self.kept_item = None;
             }
             self.offset = at;
@@ -2927,7 +2931,11 @@ impl ListState {
             // short of the end. Let the platform finish its drag and bounce
             // instead of sending a competing ScrollBy on every report.
             let settle = bottom && (0.0..=PIN_SLACK).contains(&distance);
-            if !opening && (was.is_nan() || distance > threshold || (end <= was && !settle)) {
+            // The new end and the old one shifted by `kept` round separately.
+            let grew_below = !revealing && distance >= 0.0 && end > was + kept + PIN_SLACK;
+            if !opening
+                && (was.is_nan() || distance > threshold || (end <= was && !settle && !grew_below))
+            {
                 return 0.0;
             }
             // A row growing under its own layout animation: the scroll
@@ -4710,6 +4718,52 @@ mod tests {
     }
 
     #[test]
+    fn a_list_that_opens_under_a_content_inset_does_not_load_at_the_start() {
+        let mut l = list(100, 50.0, 400.0);
+        let mut binds = Vec::new();
+        l.inset = (40.0, 0.0);
+        assert!(!l.update_window(&mut binds).start);
+        // The platform tells where the list opened: no scroll.
+        l.reported(-40.0, 0);
+        assert!(!l.update_window(&mut binds).start);
+        // Nor is one the room before the rows, which grows and goes.
+        l.inset = (60.0, 0.0);
+        l.reported(-60.0, 0);
+        assert!(!l.update_window(&mut binds).start);
+        l.inset = (0.0, 0.0);
+        l.reported(0.0, 0);
+        assert!(!l.update_window(&mut binds).start);
+        // The user scrolls, near the start as it is.
+        l.inset = (40.0, 0.0);
+        l.reported(-40.0, 0);
+        l.reported(-20.0, 0);
+        assert!(l.update_window(&mut binds).start);
+        // Pulled down past the start, too.
+        let mut pulled = list(100, 50.0, 400.0);
+        pulled.inset = (40.0, 0.0);
+        pulled.reported(-40.0, 0);
+        assert!(!pulled.update_window(&mut binds).start);
+        pulled.reported(-70.0, 0);
+        assert!(pulled.update_window(&mut binds).start);
+    }
+
+    #[test]
+    fn a_list_scrolled_from_its_end_to_its_start_at_once_loads_there() {
+        // One report, as from a wheel step or the Home key.
+        for inset in [0.0, 40.0] {
+            let mut l = list(10, 50.0, 400.0);
+            let mut binds = Vec::new();
+            l.inset = (inset, 0.0);
+            l.set_alignment(ListAlignment::Bottom);
+            l.anchor_end(0.0);
+            assert_eq!(l.offset, 100.0);
+            assert!(!l.update_window(&mut binds).start);
+            l.reported(-inset, 0);
+            assert!(l.update_window(&mut binds).start, "inset {inset}");
+        }
+    }
+
+    #[test]
     fn lists_under_a_content_inset_follow_their_end() {
         // Under a bar it scrolls beneath: offsets start at minus the
         // leading inset, where content too short to scroll rests.
@@ -5055,6 +5109,46 @@ mod tests {
         l.anchor_end(0.0);
         l.offset = l.own_end();
         l
+    }
+
+    #[test]
+    fn a_followed_list_stays_at_the_end_as_rows_trade_height() {
+        for revealing in [false, true] {
+            let mut l = followed_list();
+            let kept = l.measured(50, 30.0);
+            l.measured(99, 70.0);
+            l.offset += kept;
+            l.revealing = revealing;
+            let scroll = l.anchor_end(kept);
+            if revealing {
+                assert_eq!(scroll, 0.0);
+            } else {
+                assert_eq!(kept + scroll, 0.0);
+                assert_eq!(l.offset, l.own_end());
+            }
+        }
+    }
+
+    #[test]
+    fn a_followed_log_shows_the_new_row_when_it_drops_the_oldest() {
+        let mut l = followed_list();
+        l.splice(0, 1, 0);
+        l.splice(l.count, 0, 1);
+        lay_out(&mut l, &[]);
+        assert_eq!(l.offset, l.own_end());
+    }
+
+    #[test]
+    fn shrinking_rows_above_does_not_pull_a_reader_to_the_end() {
+        let mut l = list(4000, 47.1, 400.0);
+        l.set_follow_end(Some(50.0), false);
+        l.anchor_end(0.0);
+        for i in 0..3000 {
+            l.offset = l.own_end() - 30.0;
+            let kept = l.measured(i, if i % 2 == 0 { 33.3 } else { 33.4 });
+            l.offset += kept;
+            assert_eq!(l.anchor_end(kept), 0.0, "row {i}");
+        }
     }
 
     /// The last row grows by `by`: `end` moves away by that much.

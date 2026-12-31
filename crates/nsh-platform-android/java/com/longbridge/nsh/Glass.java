@@ -317,7 +317,7 @@ final class Glass implements View.OnAttachStateChangeListener {
     }
 
     /**
-     * The blur radius {@link Backdrop#setBlur} takes for the material
+     * The blur radius {@link Backdrop#setFilters} takes for the material
      * `style` (1 regular, 2 clear): hwui converts a radius to the deviation
      * as 0.57735 r + 0.5 (`Blur::convertRadiusToSigma`).
      */

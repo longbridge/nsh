@@ -158,6 +158,10 @@ the full sample, so a short value at the far edge of the sample cannot set the w
 Settled columns never auto-fit.
 Native cells and column fits fold runs of mandatory line breaks (`TextLineBreak::is_mandatory`) into spaces.
 `copy`, `dump` and `renderCell` read the original text.
+A fit measures a cell in the font its classes give it (`CellFonts`): the `cell` part's, then the column's `cellClass`,
+rise or fall class and the cell's `cellClasses` entry, each set resolved once per fit by the core's
+`class_text_measurer`. A column with none of its own keeps the plain `measure_text`, so a font class on the `cell`
+part alone does not count, nor do a title's classes.
 
 ## Updating columns
 
