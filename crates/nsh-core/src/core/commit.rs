@@ -401,7 +401,7 @@ impl<M: TextEngine> Core<M> {
         self.lap(Phase::Layout);
         // Placeholders sized again are laid out again, in another round,
         // before culling looks at them.
-        let sized = relayout && !self.placeholders.is_empty() && self.size_placeholders();
+        let sized = relayout && self.has_placeholders() && self.size_placeholders();
         if sized {
             self.cull_dirty = true;
         } else if self.cull_dirty || (relayout && !self.culling.is_empty()) {

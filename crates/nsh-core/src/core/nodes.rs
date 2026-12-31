@@ -418,6 +418,9 @@ impl<M: TextEngine> Core<M> {
             self.web_view_unavailable(self.nodes[key as usize].id);
         }
         self.sync_reclaim_self(key);
+        if !self.placeholder_groups.is_empty() {
+            self.sync_placeholder_child(key);
+        }
         self.sync_layout_style(key);
     }
 

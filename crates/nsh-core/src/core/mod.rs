@@ -2410,10 +2410,13 @@ pub struct Core<M: TextEngine> {
     pace: pace::Pace,
     /// Lists' rows under this turn's layout animation (`list_motion.rs`).
     list_motion: list_motion::ListMotion,
-    /// The placeholders of `<Each>` rows ([`Op::Placeholder`]), with their
-    /// ids (a key may be another node's by now) and the size each had
-    /// before it was last sized (`Core::size_placeholders`).
-    placeholders: Vec<(Key, NodeId, Option<taffy::Size<taffy::Dimension>>)>,
+    /// The placeholders of `<Each>` rows ([`Op::Placeholder`]), grouped by
+    /// parent so clean settled groups are skipped and `rendered_size` scans
+    /// only rendered non-placeholder siblings (`Core::size_placeholders`).
+    placeholder_groups: rustc_hash::FxHashMap<Key, cull::PlaceholderGroup>,
+    /// Placeholders currently without a parent (`NO_KEY`), tracked until
+    /// inserted or released.
+    unparented_placeholders: Vec<(Key, NodeId)>,
     /// Commit sequence in which each live `<Each>` placeholder was created,
     /// for O(1) checks when sizing or replacing placeholders.
     placeholder_born: rustc_hash::FxHashMap<NodeId, u64>,

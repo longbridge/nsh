@@ -4061,3 +4061,336 @@ fn a_wrapping_column_in_a_layout_root_wraps_at_its_maximum() {
     assert_eq!(frame_of(&batch, 4), Some(rect(0.0, 0.0, 50.0, 80.0)));
     assert_eq!(frame_of(&batch, 5), Some(rect(50.0, 0.0, 50.0, 80.0)));
 }
+
+#[test]
+fn pure_translation_emits_frame_layout_event_and_skips_subtree_and_falls_back() {
+    let mut c = core();
+    let mut ops = vec![
+        Op::Create {
+            id: 2,
+            tag: Tag::View,
+        },
+        style_op(2, &[("width", StyleValue::Number(200.0))]),
+        Op::Insert {
+            parent: ROOT_ID,
+            child: 2,
+            before: None,
+        },
+    ];
+    let mut id = 10u32;
+    let mut rows = Vec::new();
+    for _ in 0..70 {
+        let r = id;
+        let child = id + 1;
+        id += 2;
+        rows.push((r, child));
+        ops.push(Op::Create {
+            id: r,
+            tag: Tag::View,
+        });
+        ops.push(style_op(r, &[("height", StyleValue::Number(20.0))]));
+        ops.push(Op::Create {
+            id: child,
+            tag: Tag::View,
+        });
+        ops.push(style_op(
+            child,
+            &[
+                ("width", StyleValue::Number(100.0)),
+                ("height", StyleValue::Number(10.0)),
+            ],
+        ));
+        ops.push(Op::Insert {
+            parent: r,
+            child,
+            before: None,
+        });
+        ops.push(Op::Insert {
+            parent: 2,
+            child: r,
+            before: None,
+        });
+    }
+    ops.push(Op::Listen {
+        id: rows[5].0,
+        event: EventKind::Layout,
+        enabled: true,
+    });
+    apply(&mut c, ops);
+    c.commit().unwrap();
+    let _ = js_events(&mut c);
+
+    // Whole-pixel shift: growing row 0 by 10pt translates row 5 cleanly.
+    apply(
+        &mut c,
+        vec![style_op(rows[0].0, &[("height", StyleValue::Number(30.0))])],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(
+        frame_of(&batch, rows[5].0),
+        Some(rect(0.0, 110.0, 200.0, 20.0))
+    );
+    // Child did not change relative position, so no MountItem::Frame was emitted.
+    assert_eq!(frame_of(&batch, rows[5].1), None);
+    let events = js_events(&mut c);
+    assert!(events.iter().any(|(nid, kind, payload)| {
+        *nid == rows[5].0
+            && *kind == EventKind::Layout
+            && matches!(payload, EventPayload::Layout(b) if *b == rect(0.0, 110.0, 200.0, 20.0))
+    }));
+    let r5_layout = c.nodes[c.key(rows[5].0).unwrap() as usize].layout.unwrap();
+    assert!(!c.layout.stale(r5_layout));
+
+    // Fractional shift falls back cleanly and keeps exact rounded frame.
+    apply(
+        &mut c,
+        vec![style_op(rows[0].0, &[("height", StyleValue::Number(30.5))])],
+    );
+    let batch = c.commit().unwrap();
+    let r5_frame = c.nodes[c.key(rows[5].0).unwrap() as usize].frame;
+    assert_eq!(frame_of(&batch, rows[5].0), Some(r5_frame));
+    assert!((r5_frame.origin.y.0 - 110.5).abs() <= 0.5);
+
+    // Focused descendant disables pure-translation skip safely.
+    let (r8, c8) = rows[8];
+    c.focus = Some((c.key(c8).unwrap(), c8));
+    apply(
+        &mut c,
+        vec![style_op(rows[0].0, &[("height", StyleValue::Number(40.0))])],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, r8), Some(rect(0.0, 180.0, 200.0, 20.0)));
+    c.focus = None;
+
+    // `escapes`, RTL parent, and overlay flags must all disable pure-translation skip.
+    let (r9, _) = rows[9];
+    let r9_key = c.key(r9).unwrap();
+    let r9_layout = c.nodes[r9_key as usize].layout.unwrap();
+    let parent_key = c.key(2).unwrap();
+    let (origin, ratio) = c.nodes[r9_key as usize].emitted.unwrap();
+    let unrounded = *c.layout.unrounded_layout(r9_layout);
+    let moved_origin = Origin::of(
+        taffy::Point {
+            x: origin.at.x,
+            y: origin.at.y + 10.0,
+        },
+        unrounded.size,
+        ratio,
+    );
+    c.layout
+        .shift_child_y(r9_layout, unrounded.location.y + 10.0);
+    assert!(
+        c.translation_stands(r9_key, r9_layout, &unrounded, moved_origin, ratio)
+            .is_some()
+    );
+    c.nodes[r9_key as usize].escapes = true;
+    assert!(
+        c.translation_stands(r9_key, r9_layout, &unrounded, moved_origin, ratio)
+            .is_none()
+    );
+    c.nodes[r9_key as usize].escapes = false;
+    c.nodes[parent_key as usize].rtl = true;
+    assert!(
+        c.translation_stands(r9_key, r9_layout, &unrounded, moved_origin, ratio)
+            .is_none()
+    );
+    c.nodes[parent_key as usize].rtl = false;
+    c.nodes[r9_key as usize].fixed_view = true;
+    assert!(
+        c.translation_stands(r9_key, r9_layout, &unrounded, moved_origin, ratio)
+            .is_none()
+    );
+    c.nodes[r9_key as usize].fixed_view = false;
+}
+
+#[test]
+fn column_plan_incremental_layout_matches_fresh_layout() {
+    let build = |heights: &[f32], display_none: Option<usize>, grow: Option<usize>| {
+        let mut c = core();
+        let mut ops = vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::View,
+            },
+            style_op(2, &[("width", StyleValue::Number(300.0))]),
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+        ];
+        let mut row_ids = Vec::with_capacity(heights.len());
+        for (i, &h) in heights.iter().enumerate() {
+            let id = 10 + i as u32 * 2;
+            row_ids.push(id);
+            ops.push(Op::Create { id, tag: Tag::View });
+            let mut props = vec![("height", StyleValue::Number(h))];
+            if display_none == Some(i) {
+                props.push(("display", StyleValue::Str("none")));
+            }
+            if grow == Some(i) {
+                props.push(("flexGrow", StyleValue::Number(1.0)));
+            }
+            ops.push(style_op(id, &props));
+            ops.push(Op::Insert {
+                parent: 2,
+                child: id,
+                before: None,
+            });
+        }
+        apply(&mut c, ops);
+        c.commit().unwrap();
+        (c, row_ids)
+    };
+
+    let mut heights = vec![20.0f32; 80];
+    let (mut inc, ids) = build(&heights, None, None);
+    let inc_col = inc.nodes[inc.key(2).unwrap() as usize].layout.unwrap();
+    assert!(inc.layout.has_column_plan(inc_col));
+
+    // Single-row growth, multi-row growth, and shrink.
+    for edits in [
+        vec![(2, 44.0)],
+        vec![(0, 32.0), (15, 58.0), (79, 26.0)],
+        vec![(2, 16.0), (15, 20.0)],
+    ] {
+        let mut ops = Vec::new();
+        for (idx, h) in edits {
+            heights[idx] = h;
+            ops.push(style_op(ids[idx], &[("height", StyleValue::Number(h))]));
+        }
+        apply(&mut inc, ops);
+        inc.commit().unwrap();
+        assert!(inc.layout.has_column_plan(inc_col));
+        let (fresh, fresh_ids) = build(&heights, None, None);
+        let inc_col = inc.nodes[inc.key(2).unwrap() as usize].layout.unwrap();
+        let fresh_col = fresh.nodes[fresh.key(2).unwrap() as usize].layout.unwrap();
+        assert_eq!(
+            inc.layout.unrounded_layout(inc_col),
+            fresh.layout.unrounded_layout(fresh_col)
+        );
+        for (&iid, &fid) in ids.iter().zip(&fresh_ids) {
+            let il = inc.nodes[inc.key(iid).unwrap() as usize].layout.unwrap();
+            let fl = fresh.nodes[fresh.key(fid).unwrap() as usize]
+                .layout
+                .unwrap();
+            assert_eq!(
+                inc.layout.unrounded_layout(il),
+                fresh.layout.unrounded_layout(fl)
+            );
+            assert_eq!(
+                inc.nodes[inc.key(iid).unwrap() as usize].frame,
+                fresh.nodes[fresh.key(fid).unwrap() as usize].frame
+            );
+        }
+    }
+
+    // Auto-height content-growing row keeps ColumnPlan active and matches fresh layout.
+    let inner_id = 10_000u32;
+    let build_auto = |inner_h: f32| {
+        let mut c = core();
+        let mut ops = vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::View,
+            },
+            style_op(2, &[("width", StyleValue::Number(300.0))]),
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+        ];
+        let mut row_ids = Vec::with_capacity(80);
+        for i in 0..80u32 {
+            let id = 10 + i * 2;
+            row_ids.push(id);
+            ops.push(Op::Create { id, tag: Tag::View });
+            if i != 5 {
+                ops.push(style_op(id, &[("height", StyleValue::Number(20.0))]));
+            }
+            ops.push(Op::Insert {
+                parent: 2,
+                child: id,
+                before: None,
+            });
+            if i == 5 {
+                ops.push(Op::Create {
+                    id: inner_id,
+                    tag: Tag::View,
+                });
+                ops.push(style_op(
+                    inner_id,
+                    &[("height", StyleValue::Number(inner_h))],
+                ));
+                ops.push(Op::Insert {
+                    parent: id,
+                    child: inner_id,
+                    before: None,
+                });
+            }
+        }
+        apply(&mut c, ops);
+        c.commit().unwrap();
+        (c, row_ids)
+    };
+    let (mut auto_inc, auto_ids) = build_auto(12.0);
+    let auto_col = auto_inc.nodes[auto_inc.key(2).unwrap() as usize]
+        .layout
+        .unwrap();
+    assert!(auto_inc.layout.has_column_plan(auto_col));
+    apply(
+        &mut auto_inc,
+        vec![style_op(inner_id, &[("height", StyleValue::Number(36.0))])],
+    );
+    auto_inc.commit().unwrap();
+    assert!(auto_inc.layout.has_column_plan(auto_col));
+    let (auto_fresh, auto_fresh_ids) = build_auto(36.0);
+    let auto_fresh_col = auto_fresh.nodes[auto_fresh.key(2).unwrap() as usize]
+        .layout
+        .unwrap();
+    assert_eq!(
+        auto_inc.layout.unrounded_layout(auto_col),
+        auto_fresh.layout.unrounded_layout(auto_fresh_col)
+    );
+    for (&iid, &fid) in auto_ids.iter().zip(&auto_fresh_ids) {
+        let il = auto_inc.nodes[auto_inc.key(iid).unwrap() as usize]
+            .layout
+            .unwrap();
+        let fl = auto_fresh.nodes[auto_fresh.key(fid).unwrap() as usize]
+            .layout
+            .unwrap();
+        assert_eq!(
+            auto_inc.layout.unrounded_layout(il),
+            auto_fresh.layout.unrounded_layout(fl)
+        );
+        assert_eq!(
+            auto_inc.nodes[auto_inc.key(iid).unwrap() as usize].frame,
+            auto_fresh.nodes[auto_fresh.key(fid).unwrap() as usize].frame
+        );
+    }
+
+    // Fallback when a child becomes display:none.
+    apply(
+        &mut inc,
+        vec![style_op(ids[10], &[("display", StyleValue::Str("none"))])],
+    );
+    inc.commit().unwrap();
+    let (fresh, fresh_ids) = build(&heights, Some(10), None);
+    let inc_col = inc.nodes[inc.key(2).unwrap() as usize].layout.unwrap();
+    let fresh_col = fresh.nodes[fresh.key(2).unwrap() as usize].layout.unwrap();
+    assert_eq!(
+        inc.layout.unrounded_layout(inc_col),
+        fresh.layout.unrounded_layout(fresh_col)
+    );
+    for (&iid, &fid) in ids.iter().zip(&fresh_ids) {
+        let il = inc.nodes[inc.key(iid).unwrap() as usize].layout.unwrap();
+        let fl = fresh.nodes[fresh.key(fid).unwrap() as usize]
+            .layout
+            .unwrap();
+        assert_eq!(
+            inc.layout.unrounded_layout(il),
+            fresh.layout.unrounded_layout(fl)
+        );
+    }
+}

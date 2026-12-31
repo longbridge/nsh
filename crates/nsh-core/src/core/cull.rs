@@ -46,7 +46,12 @@
 use taffy::Position;
 
 use super::{Core, FrameGeometry, Key, Kind, NO_KEY, Origin, centers_content, scroll_extent};
-use crate::{geometry::Bounds, mount::MountItem, ops::EventKind, text::TextEngine};
+use crate::{
+    geometry::Bounds,
+    mount::MountItem,
+    ops::{EventKind, NodeId},
+    text::TextEngine,
+};
 
 /// How far around its viewport a scroll view mounts its content, in
 /// viewports on each side (as lists' overscan).
@@ -134,6 +139,65 @@ enum Rendered {
     Flow(f32, f32),
     /// All placed absolutely.
     Placed,
+}
+
+/// Placeholders and rendered non-placeholder siblings grouped under one parent.
+#[derive(Default)]
+pub(super) struct PlaceholderGroup {
+    pub(super) items: Vec<(Key, NodeId, Option<taffy::Size<taffy::Dimension>>)>,
+    pub(super) item_index: rustc_hash::FxHashMap<Key, usize>,
+    pub(super) rendered_children: Vec<Key>,
+    pub(super) rendered_index: rustc_hash::FxHashMap<Key, usize>,
+    pub(super) dirty: bool,
+    pub(super) unsettled: usize,
+    settled_rendered: Option<Rendered>,
+}
+
+impl PlaceholderGroup {
+    fn add_item(&mut self, key: Key, id: NodeId) {
+        if !self.item_index.contains_key(&key) {
+            self.item_index.insert(key, self.items.len());
+            self.items.push((key, id, None));
+            self.unsettled += 1;
+            self.dirty = true;
+        }
+    }
+
+    fn remove_item_quiet(&mut self, key: Key) {
+        if let Some(i) = self.item_index.remove(&key) {
+            self.items.swap_remove(i);
+            if let Some(&(moved, _, _)) = self.items.get(i) {
+                self.item_index.insert(moved, i);
+            }
+        }
+    }
+
+    fn remove_item(&mut self, key: Key) {
+        if self.item_index.contains_key(&key) {
+            self.remove_item_quiet(key);
+            self.dirty = true;
+        }
+    }
+
+    fn set_rendered(&mut self, child: Key, is_rendered: bool) {
+        match (is_rendered, self.rendered_index.get(&child).copied()) {
+            (true, None) => {
+                self.rendered_index
+                    .insert(child, self.rendered_children.len());
+                self.rendered_children.push(child);
+                self.dirty = true;
+            }
+            (false, Some(i)) => {
+                self.rendered_index.remove(&child);
+                self.rendered_children.swap_remove(i);
+                if let Some(&moved) = self.rendered_children.get(i) {
+                    self.rendered_index.insert(moved, i);
+                }
+                self.dirty = true;
+            }
+            _ => {}
+        }
+    }
 }
 
 impl<M: TextEngine> Core<M> {
@@ -296,6 +360,12 @@ impl<M: TextEngine> Core<M> {
             self.nodes[key as usize].emitted = Some((origin, ratio));
             return;
         }
+        if !hidden
+            && self.layout.is_moved(layout)
+            && self.try_cull_translation(key, layout, origin, ratio)
+        {
+            return;
+        }
         self.framing_culled();
         let unrounded = *self.layout.unrounded_layout(layout);
         // Placed as `emit_frames_in` places it: in a containing block
@@ -355,6 +425,9 @@ impl<M: TextEngine> Core<M> {
             self.cull_epoch += 1;
             if parent != NO_KEY {
                 self.invalidate_column(parent);
+                if resized && !self.placeholder_groups.is_empty() {
+                    self.mark_placeholder_parent_dirty(parent);
+                }
             }
             if has_layout_event {
                 self.events.push(crate::element::JsEvent::Event(
@@ -394,6 +467,49 @@ impl<M: TextEngine> Core<M> {
         // Laid out again when it is shown, and when it is made
         // (`Core::mount_state`).
         node.emitted = (!hidden).then_some((origin, ratio));
+    }
+
+    #[inline(never)]
+    fn try_cull_translation(
+        &mut self,
+        key: Key,
+        layout: super::LayoutId,
+        origin: Origin,
+        ratio: taffy::Size<f32>,
+    ) -> bool {
+        let unrounded = *self.layout.unrounded_layout(layout);
+        let Some(new_frame) = self.translation_stands(key, layout, &unrounded, origin, ratio)
+        else {
+            return false;
+        };
+        let node = &mut self.nodes[key as usize];
+        if node.frame != new_frame {
+            let (parent, id, has_layout_event) = (
+                node.parent,
+                node.id,
+                node.events.contains(EventKind::Layout),
+            );
+            let moved =
+                (node.frame.top(), node.frame.bottom()) != (new_frame.top(), new_frame.bottom());
+            node.frame = new_frame;
+            if moved {
+                self.selected_texts_changed(key);
+            }
+            self.cull_epoch += 1;
+            if parent != NO_KEY {
+                self.invalidate_column(parent);
+            }
+            if has_layout_event {
+                self.events.push(crate::element::JsEvent::Event(
+                    id,
+                    EventKind::Layout,
+                    crate::ops::EventPayload::Layout(new_frame),
+                ));
+            }
+        }
+        self.layout.emitted(layout);
+        self.nodes[key as usize].emitted = Some((origin, ratio));
+        true
     }
 
     /// Scroll view `key` scrolled or was laid out again: what it culls is
@@ -1304,6 +1420,146 @@ impl<M: TextEngine> Core<M> {
         self.tab_places_stale = true;
     }
 
+    #[inline]
+    pub(super) fn has_placeholders(&self) -> bool {
+        !self.placeholder_groups.is_empty() || !self.unparented_placeholders.is_empty()
+    }
+
+    #[inline]
+    fn is_rendered_placeholder_sibling(&self, parent: Key, child: Key) -> bool {
+        let Some(node) = self.nodes.get(child as usize) else {
+            return false;
+        };
+        if node.parent != parent {
+            return false;
+        }
+        let Some(layout) = node.layout else {
+            return false;
+        };
+        !(node.placeholder
+            || node.view_style.hidden
+            || node.is_layout_root()
+            || node.is_overlay()
+            || self.layout.displays_none(layout))
+    }
+
+    fn ensure_placeholder_group(&mut self, parent: Key) {
+        if self.placeholder_groups.contains_key(&parent) {
+            return;
+        }
+        let mut group = PlaceholderGroup {
+            dirty: true,
+            ..PlaceholderGroup::default()
+        };
+        let children = &self.nodes[parent as usize].children;
+        for &child in children {
+            if self.is_rendered_placeholder_sibling(parent, child) {
+                group.set_rendered(child, true);
+            }
+        }
+        self.placeholder_groups.insert(parent, group);
+    }
+
+    pub(super) fn mark_placeholder_parent_dirty(&mut self, parent: Key) {
+        if let Some(group) = self.placeholder_groups.get_mut(&parent) {
+            group.dirty = true;
+        }
+    }
+
+    pub(super) fn sync_placeholder_child(&mut self, child: Key) {
+        if self.placeholder_groups.is_empty() {
+            return;
+        }
+        let Some(node) = self.nodes.get(child as usize) else {
+            return;
+        };
+        let parent = node.parent;
+        if parent == NO_KEY || !self.placeholder_groups.contains_key(&parent) {
+            return;
+        }
+        let is_rendered = self.is_rendered_placeholder_sibling(parent, child);
+        if let Some(group) = self.placeholder_groups.get_mut(&parent) {
+            group.set_rendered(child, is_rendered);
+            group.dirty = true;
+        }
+    }
+
+    pub(super) fn placeholder_child_inserted(&mut self, parent: Key, child: Key) {
+        let (is_placeholder, id) = {
+            let c = &self.nodes[child as usize];
+            (c.placeholder, c.id)
+        };
+        if is_placeholder {
+            self.unparented_placeholders.retain(|&(k, _)| k != child);
+            self.ensure_placeholder_group(parent);
+            if let Some(group) = self.placeholder_groups.get_mut(&parent) {
+                group.add_item(child, id);
+            }
+        } else if self.placeholder_groups.contains_key(&parent) {
+            let is_rendered = self.is_rendered_placeholder_sibling(parent, child);
+            if let Some(group) = self.placeholder_groups.get_mut(&parent) {
+                group.set_rendered(child, is_rendered);
+                group.dirty = true;
+            }
+        }
+    }
+
+    pub(super) fn placeholder_child_removed(&mut self, parent: Key, child: Key) {
+        if parent == NO_KEY || self.placeholder_groups.is_empty() {
+            return;
+        }
+        let remove_group = if let Some(group) = self.placeholder_groups.get_mut(&parent) {
+            let is_placeholder = group.item_index.contains_key(&child);
+            if is_placeholder {
+                group.remove_item(child);
+            } else {
+                group.set_rendered(child, false);
+            }
+            group.items.is_empty()
+        } else {
+            false
+        };
+        if remove_group {
+            self.placeholder_groups.remove(&parent);
+        }
+        if let Some(node) = self.nodes.get(child as usize)
+            && node.placeholder
+        {
+            self.unparented_placeholders.push((child, node.id));
+        }
+    }
+
+    pub(super) fn placeholder_replaced_in_place(
+        &mut self,
+        parent: Key,
+        old_key: Key,
+        new_key: Key,
+    ) {
+        if self.placeholder_groups.is_empty() {
+            return;
+        }
+        let is_rendered = self.is_rendered_placeholder_sibling(parent, new_key);
+        let remove_group = if let Some(group) = self.placeholder_groups.get_mut(&parent) {
+            group.remove_item(old_key);
+            group.set_rendered(old_key, false);
+            group.set_rendered(new_key, is_rendered);
+            group.items.is_empty()
+        } else {
+            false
+        };
+        if remove_group {
+            self.placeholder_groups.remove(&parent);
+        }
+    }
+
+    pub(super) fn placeholder_released(&mut self, key: Key, id: NodeId) {
+        if !self.unparented_placeholders.is_empty() {
+            self.unparented_placeholders
+                .retain(|&(k, nid)| !(k == key && nid == id));
+        }
+        self.placeholder_groups.remove(&key);
+    }
+
     /// View `key` is the placeholder of an `<Each>` row
     /// ([`crate::Op::Placeholder`]).
     pub(super) fn placeholder(&mut self, key: Key) {
@@ -1312,11 +1568,19 @@ impl<M: TextEngine> Core<M> {
             return;
         }
         node.placeholder = true;
-        let id = node.id;
+        let (id, parent, layout) = (node.id, node.parent, node.layout);
         let born = self.measure_cache.commit_seq;
-        self.placeholders.push((key, id, None));
+        if parent == NO_KEY {
+            self.unparented_placeholders.push((key, id));
+        } else {
+            self.ensure_placeholder_group(parent);
+            if let Some(group) = self.placeholder_groups.get_mut(&parent) {
+                group.set_rendered(key, false);
+                group.add_item(key, id);
+            }
+        }
         self.placeholder_born.insert(id, born);
-        if let Some(layout) = node.layout {
+        if let Some(layout) = layout {
             let mut style = self.layout.style(layout).clone();
             style.size.height = taffy::Dimension::length(PLACEHOLDER_HEIGHT);
             self.layout.set_style(layout, style);
@@ -1396,70 +1660,118 @@ impl<M: TextEngine> Core<M> {
     /// layout, and culling, which waits for placeholders to settle
     /// (`Core::commit_round`), would never look.
     pub(super) fn size_placeholders(&mut self) -> bool {
-        let mut sizes: Vec<(Key, Option<Rendered>)> = Vec::new();
+        if !self.unparented_placeholders.is_empty() {
+            let mut i = 0;
+            while i < self.unparented_placeholders.len() {
+                let (key, id) = self.unparented_placeholders[i];
+                if !self
+                    .nodes
+                    .get(key as usize)
+                    .is_some_and(|n| n.id == id && n.placeholder)
+                {
+                    self.rust_rows.remove(&id);
+                    self.placeholder_born.remove(&id);
+                    self.unparented_placeholders.swap_remove(i);
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        if self.placeholder_groups.is_empty() {
+            return false;
+        }
         let mut changed = false;
         let mut settle_anchor = false;
-        let mut i = 0;
-        while i < self.placeholders.len() {
-            let (key, id, before) = self.placeholders[i];
-            // Released (its key may be another node's now).
-            if !self
-                .nodes
-                .get(key as usize)
-                .is_some_and(|n| n.id == id && n.placeholder)
-            {
-                self.rust_rows.remove(&id);
-                self.placeholder_born.remove(&id);
-                self.placeholders.swap_remove(i);
+        let mut empty_parents = Vec::new();
+        let parents: Vec<Key> = self
+            .placeholder_groups
+            .iter()
+            .filter(|(_, g)| g.dirty || g.unsettled > 0)
+            .map(|(&p, _)| p)
+            .collect();
+        for parent in parents {
+            if !self.nodes.contains(parent as usize) {
+                empty_parents.push(parent);
                 continue;
             }
-            i += 1;
-            let node = &self.nodes[key as usize];
-            let (parent, layout) = (node.parent, node.layout);
-            // Its row replaces it soon.
-            let Some(layout) = layout.filter(|_| parent != NO_KEY && !node.row_asked) else {
+            let size = self.rendered_size(parent);
+            let Some(mut group) = self.placeholder_groups.remove(&parent) else {
                 continue;
             };
-            let size = match sizes.iter().find(|(p, _)| *p == parent) {
-                Some(&(_, size)) => size,
-                None => {
-                    let size = self.rendered_size(parent);
-                    sizes.push((parent, size));
-                    size
-                }
-            };
-            let (width, height) = match size {
-                Some(Rendered::Flow(width, height)) => (width, height),
-                Some(Rendered::Placed) => {
-                    self.ask_row(key);
+            group.dirty = false;
+            group.settled_rendered = size;
+            let mut still_unsettled = 0usize;
+            let mut i = 0;
+            while i < group.items.len() {
+                let (key, id, before) = group.items[i];
+                // Released or reparented (its key may be another node's now).
+                if !self
+                    .nodes
+                    .get(key as usize)
+                    .is_some_and(|n| n.id == id && n.placeholder && n.parent == parent)
+                {
+                    let live_elsewhere = self
+                        .nodes
+                        .get(key as usize)
+                        .is_some_and(|n| n.id == id && n.placeholder);
+                    if !live_elsewhere {
+                        self.rust_rows.remove(&id);
+                        self.placeholder_born.remove(&id);
+                    }
+                    group.remove_item_quiet(key);
                     continue;
                 }
-                None => continue,
-            };
-            let style = self.layout.style(layout);
-            let settled = |size: taffy::Size<taffy::Dimension>| {
-                near(size.width, width) && near(size.height, height)
-            };
-            if settled(style.size) {
-                // Settled, it may go back for good later.
-                self.placeholders[i - 1].2 = None;
-                continue;
+                i += 1;
+                let node = &self.nodes[key as usize];
+                let Some(layout) = node.layout.filter(|_| !node.row_asked) else {
+                    continue;
+                };
+                let (width, height) = match size {
+                    Some(Rendered::Flow(width, height)) => (width, height),
+                    Some(Rendered::Placed) => {
+                        self.ask_row(key);
+                        continue;
+                    }
+                    None => {
+                        still_unsettled += 1;
+                        continue;
+                    }
+                };
+                let style = self.layout.style(layout);
+                let settled = |dim: taffy::Size<taffy::Dimension>| {
+                    near(dim.width, width) && near(dim.height, height)
+                };
+                if settled(style.size) {
+                    // Settled, it may go back for good later.
+                    group.items[i - 1].2 = None;
+                    continue;
+                }
+                if before.is_some_and(settled) {
+                    continue;
+                }
+                group.items[i - 1].2 = Some(style.size);
+                let mut style = style.clone();
+                style.size = taffy::Size {
+                    width: taffy::Dimension::length(width),
+                    height: taffy::Dimension::length(height),
+                };
+                self.layout.set_style(layout, style);
+                changed = true;
+                still_unsettled += 1;
+                settle_anchor |= self
+                    .placeholder_born
+                    .get(&id)
+                    .is_none_or(|&born| born < self.measure_cache.commit_seq);
             }
-            if before.is_some_and(settled) {
-                continue;
+            group.unsettled = still_unsettled;
+            if group.items.is_empty() {
+                empty_parents.push(parent);
+            } else {
+                self.placeholder_groups.insert(parent, group);
             }
-            self.placeholders[i - 1].2 = Some(style.size);
-            let mut style = style.clone();
-            style.size = taffy::Size {
-                width: taffy::Dimension::length(width),
-                height: taffy::Dimension::length(height),
-            };
-            self.layout.set_style(layout, style);
-            changed = true;
-            settle_anchor |= self
-                .placeholder_born
-                .get(&id)
-                .is_none_or(|&born| born < self.measure_cache.commit_seq);
+        }
+        for p in empty_parents {
+            self.placeholder_groups.remove(&p);
         }
         if changed {
             self.needs_layout = true;
@@ -1477,21 +1789,25 @@ impl<M: TextEngine> Core<M> {
     /// not placeholders: the average size of those in its flow, or that all
     /// of them are placed absolutely; `None` without any.
     fn rendered_size(&self, parent: Key) -> Option<Rendered> {
+        let group = self.placeholder_groups.get(&parent)?;
+        #[cfg(all(test, debug_assertions))]
+        {
+            let mut expected: Vec<Key> = self.nodes[parent as usize]
+                .children
+                .iter()
+                .copied()
+                .filter(|&c| self.is_rendered_placeholder_sibling(parent, c))
+                .collect();
+            let mut actual = group.rendered_children.clone();
+            expected.sort_unstable();
+            actual.sort_unstable();
+            debug_assert_eq!(actual, expected, "placeholder rendered_children drift");
+        }
         let (mut width, mut height, mut count) = (0.0f32, 0.0f32, 0u32);
         let mut placed = false;
-        for &child in &self.nodes[parent as usize].children {
+        for &child in &group.rendered_children {
             let node = &self.nodes[child as usize];
             let Some(layout) = node.layout else { continue };
-            // An invisible child is no row to take a size from: a windowed
-            // list's spacer stands for all the rows it leaves out.
-            if node.placeholder
-                || node.view_style.hidden
-                || node.is_layout_root()
-                || node.is_overlay()
-                || self.layout.displays_none(layout)
-            {
-                continue;
-            }
             if self.layout.style(layout).position == Position::Absolute {
                 placed = true;
                 continue;

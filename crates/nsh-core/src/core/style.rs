@@ -78,6 +78,9 @@ impl<M: TextEngine> Core<M> {
         if self.layout.set_style(layout, style) {
             self.needs_layout = true;
             self.selected_texts_changed(key);
+            if !self.placeholder_groups.is_empty() {
+                self.sync_placeholder_child(key);
+            }
         }
     }
 
@@ -419,6 +422,9 @@ impl<M: TextEngine> Core<M> {
         node.set_rare(vertical_align, |r| &mut r.vertical_align);
         if hidden_changed {
             self.selected_texts_changed(key);
+            if !self.placeholder_groups.is_empty() {
+                self.sync_placeholder_child(key);
+            }
         }
         if transform_plain_changed {
             self.invalidate_parent_column(key);
@@ -456,6 +462,9 @@ impl<M: TextEngine> Core<M> {
             // A style that only changed what is painted lays nothing out.
             if layout.set_on(&mut self.layout, l) {
                 self.needs_layout = true;
+                if !self.placeholder_groups.is_empty() {
+                    self.sync_placeholder_child(key);
+                }
             }
         } else if node.kind == Kind::Text {
             // A span: kept for when it is a block again. Its padding is

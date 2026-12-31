@@ -453,7 +453,7 @@ impl<M: TextEngine> Core<M> {
     /// rendered. Whether any still waits.
     #[doc(hidden)]
     pub fn ask_area_rows(&mut self, area: NodeId, reach: Reach) -> bool {
-        if self.placeholders.is_empty() {
+        if !self.has_placeholders() {
             return false;
         }
         let Ok(area) = self.key(area) else {

@@ -178,6 +178,14 @@ impl<M: TextEngine> Core<M> {
             self.nodes[key as usize].emitted = Some((origin, ratio));
             return;
         }
+        if self.layout.is_moved(layout)
+            && let Some(new_frame) = self.translation_stands(key, layout, &unrounded, origin, ratio)
+        {
+            self.set_frame(key, new_frame);
+            self.layout.emitted(layout);
+            self.nodes[key as usize].emitted = Some((origin, ratio));
+            return;
+        }
         self.layout.emitted(layout);
         // A scroll view's bar is not mirrored: it sits over the viewport,
         // not in the content.
@@ -439,6 +447,98 @@ impl<M: TextEngine> Core<M> {
             })
     }
 
+    /// Whether `key`, marked `Stale::Moved` with only `location` changed,
+    /// shifted by whole device pixels from its last emitted origin with no
+    /// descendant, focus ring, overlay, RTL mirroring, or escaping layout
+    /// affected. Returns the translated frame when the subtree walk and
+    /// `update_overflow` can be skipped.
+    #[inline(never)]
+    pub(super) fn translation_stands(
+        &self,
+        key: Key,
+        layout: LayoutId,
+        unrounded: &taffy::Layout,
+        origin: Origin,
+        ratio: taffy::Size<f32>,
+    ) -> Option<Bounds<Points>> {
+        let prev_loc = self.layout.moved_from(layout)?;
+        if self.layout.grid().is_some() {
+            return None;
+        }
+        let node = &self.nodes[key as usize];
+        if node.escapes
+            || node.is_overlay()
+            || node.decoration
+            || node.kind == Kind::HeaderItem
+            || node.ring_inside
+            || self.nodes.get(node.parent as usize).is_some_and(|p| p.rtl)
+        {
+            return None;
+        }
+        let pos = self.layout.style(layout).position;
+        if pos == Position::Fixed
+            || (pos == Position::Absolute
+                && !self
+                    .layout
+                    .parent(layout)
+                    .is_some_and(|p| self.layout.style(p).position.is_positioned()))
+        {
+            return None;
+        }
+        let rare = node.rare();
+        if !rare.attached.is_empty()
+            || rare.beside != NO_KEY
+            || rare.follow.is_some()
+            || rare.child_perspective.is_some()
+        {
+            return None;
+        }
+        const FOCUS_STATES: u16 = crate::tailwind::state::FOCUSED
+            | crate::tailwind::state::FOCUS_VISIBLE
+            | crate::tailwind::state::FOCUS_WITHIN;
+        if self.styled_states(key) & FOCUS_STATES != 0 {
+            return None;
+        }
+        if let Some((focused, _)) = self.focus
+            && self.is_within(focused, key)
+        {
+            return None;
+        }
+        let (at, r) = node.emitted?;
+        if r != ratio || at.back != origin.back {
+            return None;
+        }
+        let abs_old = taffy::Point {
+            x: at.at.x + prev_loc.x,
+            y: at.at.y + prev_loc.y,
+        };
+        let abs_new = taffy::Point {
+            x: origin.at.x + unrounded.location.x,
+            y: origin.at.y + unrounded.location.y,
+        };
+        let dx = (abs_new.x - abs_old.x) * ratio.width;
+        let dy = (abs_new.y - abs_old.y) * ratio.height;
+        if dx != dx.round() || dy != dy.round() {
+            return None;
+        }
+        if Origin::of(abs_new, unrounded.size, ratio).back
+            != Origin::of(abs_old, unrounded.size, ratio).back
+        {
+            return None;
+        }
+        let (x0, x1) = edges(abs_new.x, unrounded.size.width, ratio.width);
+        let (y0, y1) = edges(abs_new.y, unrounded.size.height, ratio.height);
+        let lead = origin.lead(ratio);
+        let points = |pixels: f64, ratio: f32| (pixels / f64::from(ratio)) as f32;
+        let frame = rect(
+            points(x0 - lead.x, ratio.width),
+            points(y0 - lead.y, ratio.height),
+            points(x1 - x0, ratio.width),
+            points(y1 - y0, ratio.height),
+        );
+        (frame.size == node.frame.size).then_some(frame)
+    }
+
     /// In a terminal, mounts node `key` without the borders its layout
     /// `l` gives no Cell (`Node::cell_border`) and with whether that layout
     /// shows its label (`Node::cell_label`), again when either changes;
@@ -509,6 +609,12 @@ impl<M: TextEngine> Core<M> {
         self.cull_epoch += 1;
         self.invalidate_parent_column(key);
         self.note_resized(key, resized);
+        if resized && !self.placeholder_groups.is_empty() {
+            let parent = self.nodes[key as usize].parent;
+            if parent != NO_KEY {
+                self.mark_placeholder_parent_dirty(parent);
+            }
+        }
         // What views follow may have moved.
         self.follow_changed |= !self.followers.is_empty();
         let node = &self.nodes[key as usize];

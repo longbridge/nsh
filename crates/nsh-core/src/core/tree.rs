@@ -332,6 +332,7 @@ impl<M: TextEngine> Core<M> {
         // The placeholder's key is freed below: what the parent settled of
         // its children's positions names the row now.
         self.child_replaced_in_place(parent, old_key, new_key);
+        self.placeholder_replaced_in_place(parent, old_key, new_key);
         self.group_readers_linked(new_key, true);
         self.layout
             .replace_child_at_index(parent_layout, layout_pos, old_layout, new_layout);
@@ -650,6 +651,9 @@ impl<M: TextEngine> Core<M> {
         self.raise_heights(child);
         self.key_content_changed(parent);
         self.sync_rank(child, Some(pos));
+        if !self.placeholder_groups.is_empty() || self.nodes[child as usize].placeholder {
+            self.placeholder_child_inserted(parent, child);
+        }
         self.tree_order_changed |= self.track_tree_order;
         self.tab_places_stale = true;
         if self.nodes[child as usize].states & crate::tailwind::state::FOCUS_WITHIN != 0 {
@@ -924,6 +928,9 @@ impl<M: TextEngine> Core<M> {
         }
         let was_inline = self.nodes[key as usize].inline;
         self.group_readers_linked(key, false);
+        if !self.placeholder_groups.is_empty() {
+            self.placeholder_child_removed(parent, key);
+        }
         self.nodes[key as usize].parent = NO_KEY;
         if child_overlays > 0 {
             self.queue_subtree_overlays(key);
@@ -1304,6 +1311,7 @@ impl<M: TextEngine> Core<M> {
         if node.kind == Kind::Text {
             self.attachment_blocks.retain(|&k| k != key);
         }
+        self.placeholder_released(key, id);
         if let Some(slot) = node.root.as_ref().and_then(|r| r.root_slot) {
             self.remove_root_slot(slot, node.kind == Kind::Modal);
         }

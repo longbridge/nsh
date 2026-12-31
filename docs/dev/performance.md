@@ -4,6 +4,30 @@ Performance is the project's first priority; the rules are in `AGENTS.md`. Chang
 after `nsh test --trace` timings and item counts (`nsh trace` before it, in the records below). Current baselines
 (Apple Silicon except where noted):
 
+Incremental column growth, pure-translation skip, and grouped placeholders (`nsh-core`
+`core/{layout_tree,frames,cull,commit,selection_ends,tree,style,nodes}.rs`, 2026-12-31, Linux x86-64, release
+without LTO, against `f01b33e8d`). Replaced `LayoutNode::stale: bool` with a 1-byte `Stale::{Clean, Moved, Dirty}`
+enum plus `moved_origins` so whole-pixel pure translations emit updated frames/`EventKind::Layout` without
+re-walking unchanged subtrees; added `ColumnPlan` incremental layout for large eligible fixed-width LTR
+auto-height columns (re-laying out up to 16 dirty children and shifting trailing siblings in one pass); and
+grouped placeholders with their rendered non-placeholder siblings in `PlaceholderGroup` so unrelated relayouts
+skip clean groups in O(1). Medians of five alternating pairs (`codegen-units = 16`, release without LTO):
+
+| Benchmark | Before | After | Speedup |
+|---|---:|---:|---:|
+| `bench_50k_row_growth_translate_placeholders` (`grow_50k`) | 19,169.2 µs/frame | 8,230.7 µs/frame | 2.33× |
+| `bench_50k_row_growth_translate_placeholders` (`placeholders_5k`) | 44.3 µs/commit | 4.1 µs/commit | 10.8× |
+| `bench_a_row_growing_in_a_long_scroll` (1,000 rows: end / mid / start) | 215.5 / 295.4 / 366.6 µs | 43.8 / 84.6 / 118.4 µs | 4.92× / 3.49× / 3.10× |
+| `bench_a_row_growing_in_a_long_scroll` (10,000 rows: end / mid / start) | 2,267.2 / 3,002.0 / 3,776.7 µs | 388.6 / 794.1 / 1,221.6 µs | 5.83× / 3.78× / 3.09× |
+| `bench_a_row_growing_in_a_long_scroll` (50,000 rows: end / mid / start) | 17,097.1 / 22,998.4 / 28,842.8 µs | 4,105.1 / 8,833.4 / 13,769.5 µs | 4.16× / 2.60× / 2.09× |
+
+On `bench_cull_local_invalidation` (5 alternating pairs, `codegen-units = 1`, release without LTO):
+`unrelated_text_and_scroll_20k` `2,951 → 2,944 ns` (-0.2%), `unrelated_relayout_and_scroll_20k`
+`4,398 → 4,435 ns` (+0.84%), `scroll_only_control_20k` `2,949 → 2,928 ns` (-0.7%), and
+`column_row_resize_control_20k` `4,803.6 → 4,649.3 µs` (1.03×). Under `codegen-units = 16`,
+`unrelated_relayout_and_scroll_20k` showed +3.0% (+152 ns) sensitivity, which settled to +0.84% under
+`codegen-units = 1`.
+
 DataTable row hashes for custom cells (`nsh-base` `data_table/data.rs`, 2026-12-29, Apple M5, against
 `eb705aec5`). Loading 20,000 objects with a shared `name` and a different field per row into a 580-point
 table with one `renderCell` column took 29.864 ms before and 5.734 ms after indexing the columns once.
