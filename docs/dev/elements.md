@@ -1178,8 +1178,10 @@ a `<style>` element. They are in a cascade layer, so they go before the `!import
 page's own sheets. Once the document is parsed, the `style` attributes of `html` and `body` get the
 same values: these go before a layer of the page's own as well, and stay when the page sets
 `document.adoptedStyleSheets` anew. When the user may scroll again, the attributes get back what the
-page had there. An `overflow` that a script of the page sets there with `!important` once the page has
-loaded lets the user scroll.
+page had there, and then what it has set since. The script's values are fallbacks of a variable that
+has none (`var(--nsh-no-scroll, hidden)`): a `hidden` of the page's own is told from them. An
+`overflow` that a script of the page sets there with `!important` once the page has loaded lets the
+user scroll.
 
 Inside an app scroll view, a drag the page does not use is that scroll view's, as WebKit
 leaves it to an enclosing `UIScrollView` on iOS. Android's `WebBox` keeps enclosing scroll
