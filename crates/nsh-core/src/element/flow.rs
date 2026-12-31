@@ -80,21 +80,17 @@ pub(crate) enum Run {
 /// A run of an item's content ([`Region::Item`]).
 pub(crate) struct ItemRun {
     pub(crate) item: u64,
-    /// Whether the content may hold something of the item's own.
-    pub(crate) holds: bool,
-    /// The item and `holds` of the run the core applied last: one that
-    /// another replaced before the commit shows nothing.
-    pub(crate) shown: Rc<Cell<Option<(u64, bool)>>>,
+    /// The item of the run the core applied last: one that another replaced
+    /// before the commit shows nothing.
+    pub(crate) shown: Rc<Cell<Option<u64>>>,
 }
 
 impl ItemRun {
-    /// The core applies the run. When the views shown are another item's,
-    /// whether either content holds something: they are not taken over then.
-    pub(crate) fn show(self) -> Option<bool> {
-        match self.shown.replace(Some((self.item, self.holds))) {
-            Some((item, held)) if item != self.item => Some(held || self.holds),
-            _ => None,
-        }
+    /// The core applies the run: whether the views shown are another item's.
+    pub(crate) fn shows_another(&self) -> bool {
+        self.shown
+            .replace(Some(self.item))
+            .is_some_and(|item| item != self.item)
     }
 }
 

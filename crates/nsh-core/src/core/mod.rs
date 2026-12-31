@@ -247,6 +247,9 @@ mod prop_bit {
     /// The platform was told which way it is laid out
     /// ([`crate::MountItem::Directions`]).
     pub(super) const TOLD_DIRECTION: u8 = 4;
+    /// The core asks whether it is pressed, whatever its classes do
+    /// ([`super::Core::item_held`]).
+    pub(super) const TRACKS_PRESS: u8 = 8;
 }
 
 /// What a node's `pointer-events-*` classes and style say in a bit each

@@ -26,10 +26,10 @@ use rustc_hash::FxHashMap;
 use super::{
     AnyElement, Attrs, CallbackHandle, ElNode, Element, Interactive, IntoElement, JsHost, JsIn,
     JsOwned, JsValue, PropError, SharedString, TsTypes,
-    builder::{BoundAttrs, ElKind},
+    builder::BoundAttrs,
     flow::{ItemRun, Run},
 };
-use crate::{EventKind, NodeId, Prop, Tag};
+use crate::{NodeId, Tag};
 
 /// A function of the app's that renders values of `T` (an
 /// `Option<Renderer<T>>` prop; in TypeScript `(value: T) => JSX.Element`).
@@ -403,11 +403,10 @@ impl<T: JsValue + Clone + PartialEq + 'static> Renderer<T> {
     /// app's own data).
     ///
     /// The number after the key says which item the content is of. A Rust
-    /// closure's content is matched with the last one, so views that only
-    /// show something take the next item's; content that holds something of
-    /// its own (an input's draft, a scroll offset, the focus, a press) is
-    /// made anew for another item, as a component and all of a JS
-    /// function's content are.
+    /// closure's content is matched with the last one, so its views take the
+    /// next item's, but while they hold something of the item's own (an
+    /// input's draft, a scroll offset, the focus, a press): they are made
+    /// anew then, as a component and all of a JS function's content are.
     ///
     /// For a view a component makes many of, a list's or a table's cells:
     /// each is one view fewer than with [`Renderer::render`] placed in it.
@@ -458,10 +457,8 @@ impl<T: JsValue + Clone + PartialEq + 'static> Renderer<T> {
                     _,
                 )) => {
                     let el = (r.f)(value);
-                    let holds = holds_state(&el.0);
                     let run = ItemRun {
                         item: *item,
-                        holds,
                         shown: shown.clone(),
                     };
                     (vec![el], Run::Item(run))
@@ -471,78 +468,6 @@ impl<T: JsValue + Clone + PartialEq + 'static> Renderer<T> {
         });
         el.node().children.push(content.0);
         el
-    }
-}
-
-/// Whether a view of `el`, taking another item's place, might show what is
-/// that item's: what the platform's view holds (a draft, a scroll offset),
-/// selected text, a transition from its look, a gesture begun on it, or a
-/// load a listener was told of. Only views, texts and images known to hold
-/// nothing do not, so a prop or an event not named here makes them anew.
-/// The focus, a press and a touch are the core's to know (`Core::in_use`).
-/// Components and regions are not looked into: they are made anew anyway.
-/// What is bound is read as it is now: one that lets text be selected
-/// later is turned off again by the next item's.
-fn holds_state(el: &ElNode) -> bool {
-    let shows = |prop: &Prop| {
-        matches!(
-            prop,
-            Prop::Focusable(_)
-                | Prop::Accessibility(_)
-                | Prop::TestId(_)
-                | Prop::Image(_)
-                | Prop::HitSlop(_)
-                | Prop::PointerEvents(_)
-                | Prop::SelectionColor(_)
-                | Prop::MinimumFontScale(_)
-                | Prop::AllowFontScaling(_)
-                | Prop::MaxFontSizeMultiplier(_)
-        )
-    };
-    let heard = |kind: EventKind| {
-        matches!(
-            kind,
-            EventKind::Press
-                | EventKind::PressDown
-                | EventKind::PressUp
-                | EventKind::Focus
-                | EventKind::Blur
-                | EventKind::FocusIn
-                | EventKind::FocusOut
-                | EventKind::KeyDown
-                | EventKind::KeyUp
-                | EventKind::Touch
-                | EventKind::MouseEnter
-                | EventKind::MouseLeave
-                | EventKind::MouseMove
-                | EventKind::MouseUp
-                | EventKind::ContextMenu
-                | EventKind::Layout
-                | EventKind::AccessibilityAction
-        )
-    };
-    let holds = |attrs: &Attrs| {
-        attrs.class.is_some()
-            || attrs.inline.is_some()
-            || attrs.rare.as_ref().is_some_and(|r| r.selectable_view)
-            || !attrs.props.iter().all(shows)
-    };
-    match &el.kind {
-        ElKind::Component(_) | ElKind::Region(_) | ElKind::Raw => false,
-        ElKind::Plain => {
-            !matches!(el.tag, Tag::View | Tag::Text | Tag::Image)
-                || !el.handlers.iter().all(|&(kind, _)| heard(kind))
-                || holds(&el.attrs)
-                || !el.bound_attrs.is_empty()
-                    && super::untracked(|| {
-                        let mut now = Attrs::default();
-                        el.bound_attrs.iter().for_each(|part| part.apply(&mut now));
-                        holds(&now)
-                    })
-                || el.style.holds_state()
-                || el.children.iter().any(holds_state)
-        }
-        _ => true,
     }
 }
 
@@ -719,54 +644,5 @@ impl fmt::Debug for RenderAt {
             "RenderAt({} {}:{})",
             self.0.host, self.0.prop, self.0.key
         )
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::holds_state;
-    use crate::{
-        element::{DragValue, PanEvent, input, reactive::Runtime},
-        prelude::*,
-    };
-
-    #[test]
-    fn content_that_holds_state_is_told_from_what_only_shows() {
-        let runtime = Runtime::default();
-        let _entered = runtime.enter();
-        let holds = |el: AnyElement| holds_state(&el.0);
-        // What a row's cell mostly is: updated in place for another row.
-        assert!(!holds(text("AAPL").into_element()));
-        let dot = || view().size(px(8.0)).bg(rgb(0x22c55e));
-        assert!(!holds(
-            view().child(dot()).child(text(|| "AAPL")).into_element()
-        ));
-        assert!(!holds(view().focusable(false).into_element()));
-        assert!(!holds(text("AAPL").test_id("name").into_element()));
-        // The core looks for the focus and a press itself.
-        assert!(!holds(view().child(dot().on_press(|| {})).into_element()));
-        assert!(!holds(view().focusable(true).into_element()));
-        assert!(!holds(view().focusable(|| false).into_element()));
-        assert!(!holds(text("AAPL").label(|| "Apple").into_element()));
-        assert!(!holds(
-            dot().bg(|| rgb(0x22c55e)).disabled(|| true).into_element()
-        ));
-        // What is the row's, static or bound, however deep.
-        assert!(holds(view().child(input()).into_element()));
-        assert!(holds(scroll().into_element()));
-        assert!(holds(view().on_long_press(|| {}).into_element()));
-        assert!(holds(view().on_pan_end(|_: &PanEvent| {}).into_element()));
-        assert!(holds(view().selectable(true).into_element()));
-        assert!(holds(view().selectable(|| true).into_element()));
-        assert!(holds(
-            view().drag_value(DragValue::new("row")).into_element()
-        ));
-        assert!(holds(text("AAPL").select_text().into_element()));
-        assert!(holds(dot().transition_colors().into_element()));
-        assert!(holds(
-            dot()
-                .style_when(|| true, |s| s.transition_colors())
-                .into_element()
-        ));
     }
 }

@@ -13,7 +13,6 @@
 //! is made (a variant) is plain Rust: `.when(cond, …)`.
 
 use std::{
-    cell::Cell,
     fmt,
     hash::{Hash, Hasher},
     rc::Rc,
@@ -966,12 +965,6 @@ impl PartialEq for StyleRefinement {
 
 impl Eq for StyleRefinement {}
 
-crate::pooled_thread_local! {
-    /// What [`StyleRefinement::holds_state`] reads bound parts into, empty
-    /// between two of its calls.
-    static SCRATCH: Cell<StyleRefinement> = Cell::new(StyleRefinement::default());
-}
-
 /// The static declarations (a resolved style, [`StyleRefinement::resolved`],
 /// has no bound parts).
 impl Hash for StyleRefinement {
@@ -1032,40 +1025,6 @@ impl StyleRefinement {
     /// Adds a bound part.
     pub(crate) fn bind(&mut self, part: impl Fn(&mut StyleRefinement) + 'static) {
         self.bound.push(Rc::new(part));
-    }
-
-    /// Whether a view with it holds something of its own: a change or an
-    /// animation it runs, or the text selected in it. Its bound parts are
-    /// read once, untracked.
-    pub(crate) fn holds_state(&self) -> bool {
-        let holds = |style: &Self| {
-            style.entries.as_slice().iter().any(|(_, declaration)| {
-                matches!(
-                    declaration,
-                    Declaration::Transition(_)
-                        | Declaration::Duration(_)
-                        | Declaration::Animate(_)
-                        | Declaration::Animation(..)
-                        | Declaration::Value(
-                            StyleKey::UserSelect,
-                            PropertyValue::OptBool(Some(true))
-                        )
-                )
-            })
-        };
-        holds(self)
-            || !self.bound.is_empty()
-                && super::untracked(|| {
-                    // For each cell of a scrolling table: no list of its own.
-                    let mut now = SCRATCH.take();
-                    self.bound.iter().for_each(|part| part(&mut now));
-                    let holds = holds(&now);
-                    now.entries.vec().clear();
-                    now.names.clear();
-                    now.bound.clear();
-                    SCRATCH.set(now);
-                    holds
-                })
     }
 
     /// Whether it has bound parts.

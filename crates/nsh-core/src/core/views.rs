@@ -20,7 +20,7 @@ use rustc_hash::FxHashMap;
 
 use super::{
     Core, NO_KEY,
-    components::{Classes, Expanded, Instance, NewChild, Part, Placement},
+    components::{Classes, Expanded, InItem, Instance, NewChild, Part, Placement},
 };
 use crate::{
     NodeId, Op, Prop, Tag, TextEngine,
@@ -910,9 +910,9 @@ impl<M: TextEngine> Core<M> {
     /// children, before the region's anchor. `run`: what they are of. Of
     /// another branch of a `when` or a `catch_error` than the one shown is
     /// a flip, across which a view showing with a shared element key is not
-    /// taken over ([`Self::match_child`]). Of another item, none is when
-    /// either content may hold something, or the views shown are in use
-    /// ([`Self::in_use`]).
+    /// taken over ([`Self::match_child`]). Of another item, none is while
+    /// the views shown hold something of theirs ([`Self::item_held`]); else
+    /// they take the item's look at once ([`Self::show_new_items`]).
     fn reconcile_region(&mut self, region: u32, elements: Vec<RegionElement>, run: Run) {
         let Some(state) = self.components.regions.remove(&region) else {
             return;
@@ -941,15 +941,18 @@ impl<M: TextEngine> Core<M> {
             .count();
         let mut children = state.children;
         let (branch, in_item) = match run {
-            Run::Same => (None, false),
-            Run::Branch(branch) => (Some(branch), false),
-            Run::Item(run) => {
-                if run.show().is_some_and(|held| held || self.in_use(parent)) {
+            Run::Same => (None, InItem::No),
+            Run::Branch(branch) => (Some(branch), InItem::No),
+            Run::Item(run) if run.shows_another() => {
+                if self.item_held(parent) {
                     let left = std::mem::take(&mut children);
                     self.match_children(parent, left, Vec::new(), host, &mut inst);
+                } else {
+                    self.components.new_items.push(parent);
                 }
-                (None, true)
+                (None, InItem::New)
             }
+            Run::Item(_) => (None, InItem::Same),
         };
         let in_item = std::mem::replace(&mut self.components.in_item, in_item);
         let (mut out, placeholder) = if stay == children.len() && stay == elements.len() {
