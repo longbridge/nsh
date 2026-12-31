@@ -129,6 +129,8 @@ final class WebBox extends WidgetBox {
     private Bridge openBridge;
     /** Deleted while its page still shows leaving ({@link #freeze}): the still shown in place of the web view. */
     private Frozen frozen;
+    /** The view's opaque background ({@link #setPageBackground}); 0: WebView's own white. */
+    private int pageBackground;
     /** The page's full screen: what covers the window, and how the page hears it end. Null outside it. */
     private android.widget.FrameLayout fullScreen;
     private WebChromeClient.CustomViewCallback fullScreenExit;
@@ -197,6 +199,7 @@ final class WebBox extends WidgetBox {
     private void attach(Page web) {
         web.box = this;
         if (captureLayers > 0) web.setLayerType(View.LAYER_TYPE_HARDWARE, null);
+        if (pageBackground != 0) web.setBackgroundColor(pageBackground);
         web.getSettings().setDomStorageEnabled(true);
         // Match WKWebView and desktop engines: media the page starts from a native message (WebRTC audio)
         // must play without a tap inside the page.
@@ -275,6 +278,24 @@ final class WebBox extends WidgetBox {
             }
             return super.overScrollBy(deltaX, deltaY, scrollX, scrollY, scrollRangeX, scrollRangeY, maxOverScrollX,
                     maxOverScrollY, isTouchEvent);
+        }
+    }
+
+    /** {@code ref.focus()}: hands the page the hardware keyboard, whose keys go to what the page itself focused. */
+    void focusPage() {
+        if (!disposed && !processGone && !web.hasFocus()) web.requestFocus();
+    }
+
+    /**
+     * The view's background is {@code color}: an opaque one shows until the page paints (and behind pages without
+     * one of their own), as on iOS, Windows and Linux.
+     */
+    void setPageBackground(int color) {
+        int opaque = android.graphics.Color.alpha(color) == 0xFF ? color : 0;
+        if (opaque == pageBackground) return;
+        pageBackground = opaque;
+        if (!disposed && !processGone) {
+            web.setBackgroundColor(opaque != 0 ? opaque : android.graphics.Color.WHITE);
         }
     }
 
@@ -853,7 +874,7 @@ final class WebBox extends WidgetBox {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         fullScreen = cover;
         fullScreenExit = callback;
-        HostStatusBar.read(mounter);
+        mounter.beforeWebFullScreen();
         barsBefore = SystemUi.hideBars(root);
         view.requestFocus();
         mounter.webFullScreen(this, true);

@@ -618,6 +618,20 @@ commit 618 µs, first frame 4,685 µs). `rows_content_height_never_measures_widt
 `edited_keeps_widest_cached_unless_widest_row_shrinks_or_turns_eager` pin the zero-measure and exact incremental
 invariants.
 
+Editor subword moves (`nsh-base` `editor/movement.rs`, 2026-12-30, Apple M5, against `7a1b0b2ff`). Starting
+at column zero, run six pairs of `moveSubwordRight` and `moveSubwordLeft`, one more right and a selection
+read in one press. The move scans the rope to the next part without copying the identifier or collecting all
+its boundaries. Median commit times from nine alternating pairs of headless debug `nsh test --trace` runs.
+Each commit kept 14 ops, 28 nodes and the same mount item count. The caret ended at column 3 for `fooBar`
+and 3,072 for the lowercase control.
+
+| Editor text | Before | After | Mount items |
+| --- | ---: | ---: | ---: |
+| `fooBar` | 5.356 ms | 5.045 ms | 6 |
+| `fooBar` × 64 | 235.668 ms | 18.017 ms | 6 |
+| `fooBar` × 512 | 205.541 ms | 4.501 ms | 6 |
+| `foobar` × 512 | 254.009 ms | 148.723 ms | 19 |
+
 Editor fold all after folding level 1 (`nsh-base` `editor/state.rs`, 2026-12-30, Apple M5, against
 `9d81f1660`). On 5,000 copies of the state tests' seven-line fixture (10,000 fold regions), installing all
 folds including the display rebuild took 27.63 ms before and 0.23 ms after checking the ordered candidates
@@ -2228,6 +2242,13 @@ sends 2631 mount items instead of 2885 (no `ViewProps` set and set back in one c
   `Mounter.apply`, medians of 600 batches, four rounds each, alternated; `NshView.toUi`): the first 600 batches
   waited 9.7–12.1 → 0.10–0.19 ms. Later the device's buffer queue backs up (RenderThread's `dequeueBuffer` ~15 ms,
   the UI thread waiting for it in `postAndWait`, in both builds) and batches waited 19.5–20.8 → 12.4–14.2 ms.
+- Android, images that load while a page mounts (packaged release, arm64; a page of 60 packaged icons, SVG and WebP,
+  opened cold; a local probe timing each image from `Images.request` to `finish`; both ways in one build, alternated;
+  `Images.toUi`). An image goes back to the UI thread twice, with its bytes and with its bitmap. Emulator, Android 16,
+  60 Hz, 240 images each: the median waits 14.3 → 0.8 and 10.4 → 0.1 ms, request to shown 37.2 → 6.3 ms (90th
+  percentile 48.8 → 23.5). vivo V2505A, Android 17, 240 and 300 images: 2.3 → 0.9 and 4.4 → 0.0 ms, 16.5 → 11.8 ms (38.5 →
+  32.0); what remains is mostly the queue for the four decode threads. Decoding on from the read, without the first
+  way back, gained nothing more.
 - Android, plain texts at an opacity (vivo V2505A, Android 17, packaged release, arm64; a scroll view of 300 rows,
   each with two texts at `opacity` 0.55 and 0.4, flung up and down for 6 s under `atrace`, three rounds each,
   alternated; `TextBox.hasOverlappingRendering`): HWUI's `alpha caused saveLayer` 62–63k → 0 (~97 a frame), render

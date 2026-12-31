@@ -426,25 +426,32 @@ impl Attrs {
         }
     }
 
+    /// The rare attributes of `self` and of `old`: `empty`, made when it is
+    /// needed, for the one without.
+    #[inline]
+    pub(crate) fn rare_pair<'a>(
+        &'a self,
+        old: &'a Attrs,
+        empty: &'a std::cell::OnceCell<RareAttrs>,
+    ) -> (&'a RareAttrs, &'a RareAttrs) {
+        let of = |attrs: &'a Attrs| match &attrs.rare {
+            Some(rare) => &**rare,
+            None => empty.get_or_init(RareAttrs::default),
+        };
+        (of(self), of(old))
+    }
+
     /// The props of the fields that differ from `old`, in a fixed order.
     pub(crate) fn changes(&self, old: &Attrs, out: &mut Vec<Prop>) {
         use AccessibilityProp as A;
         if self.disabled != old.disabled {
             out.push(Prop::Native(NativeProp::Disabled(self.disabled)));
         }
-        let check_rare = self.rare.is_some() || old.rare.is_some();
-        let default_rare;
-        let (sr, or) = if check_rare {
-            default_rare = RareAttrs::default();
-            (
-                self.rare.as_deref().unwrap_or(&default_rare),
-                old.rare.as_deref().unwrap_or(&default_rare),
-            )
-        } else {
-            default_rare = RareAttrs::default();
-            (&default_rare, &default_rare)
-        };
-        if check_rare && sr.accessible != or.accessible {
+        let empty = std::cell::OnceCell::new();
+        let rare = (self.rare.is_some() || old.rare.is_some()).then(|| self.rare_pair(old, &empty));
+        if let Some((sr, or)) = rare
+            && sr.accessible != or.accessible
+        {
             out.push(Prop::Accessibility(A::Accessible(sr.accessible)));
         }
         if self.label != old.label {
@@ -452,12 +459,16 @@ impl Attrs {
                 self.label.as_ref().map(SharedString::to_arc),
             )));
         }
-        if check_rare && sr.hint != or.hint {
+        if let Some((sr, or)) = rare
+            && sr.hint != or.hint
+        {
             out.push(Prop::Accessibility(A::Hint(
                 sr.hint.as_ref().map(SharedString::to_arc),
             )));
         }
-        if check_rare && sr.description != or.description {
+        if let Some((sr, or)) = rare
+            && sr.description != or.description
+        {
             out.push(Prop::Accessibility(A::Description(
                 sr.description.as_ref().map(SharedString::to_arc),
             )));
@@ -468,13 +479,15 @@ impl Attrs {
         if self.state != old.state {
             out.push(Prop::Accessibility(A::State(self.state)));
         }
-        if check_rare && sr.value != or.value {
+        if let Some((sr, or)) = rare
+            && sr.value != or.value
+        {
             out.push(Prop::Accessibility(A::Value(sr.value.clone())));
         }
         if self.pointer_events != old.pointer_events {
             out.push(Prop::PointerEvents(self.pointer_events));
         }
-        if check_rare {
+        if let Some((sr, or)) = rare {
             if sr.src != or.src {
                 out.push(Prop::Source(sr.src.as_ref().map(|src| ImageSource {
                     uri: src.uri.to_arc(),
@@ -762,8 +775,9 @@ pub(crate) enum ElKind {
     /// children, placed as they are where the nested view places the slot.
     Fill(&'static str),
     /// What a view gives a nested component as its root's tooltip
-    /// ([`ComponentElement::tooltip`]): its one child, an element of that
-    /// view, which the root's node shows as a `tooltip` prop's.
+    /// ([`ComponentElement::tooltip`]), or a slot as its element's: its one
+    /// child, an element of that view, which the root's node (the slot's
+    /// target) shows as a `tooltip` prop's.
     Tooltip,
     /// Where the nested view places what a view filled slot `name` with
     /// (no node of its own).
@@ -2091,9 +2105,9 @@ fn give_host(node: &mut ElNode, set: impl FnOnce(GivenHost) -> GivenHost) {
     *node = set(GivenHost(taken)).0;
 }
 
-/// Gives component element `node` `tooltip` for its root (in place of one
-/// given before): the element as [`Interactive::tooltip`] makes it for a
-/// view, out of the component's content.
+/// Gives component element `node` `tooltip` for its root, or a slot's for
+/// the element in it (in place of one given before): the element as
+/// [`Interactive::tooltip`] makes it for a view, out of the content.
 fn give_tooltip(node: &mut ElNode, tooltip: impl IntoTooltip) {
     let mut given = ElNode::new(Tag::View);
     given.kind = ElKind::Tooltip;
@@ -2785,6 +2799,17 @@ pub trait Interactive: Element {
         self
     }
 
+    /// Where its content gives the view's size along its flex direction, its
+    /// items share it by the largest flex fraction any of them needs (CSS
+    /// Flexbox's intrinsic main size), rather than by what each needs: items
+    /// sharing it equally (`flex_1`) are each as wide as the widest. For
+    /// components whose rows are columns of equal width.
+    #[doc(hidden)]
+    fn intrinsic_flex_fraction(mut self) -> Self {
+        super::host::set(self.node(), Prop::IntrinsicFlexFraction(true));
+        self
+    }
+
     /// The elevation shadow (Android).
     fn elevation(mut self, elevation: impl Into<Points>) -> Self {
         super::host::set(self.node(), Prop::Elevation(elevation.into()));
@@ -3298,7 +3323,14 @@ impl View {
         self
     }
 }
-impl Interactive for SlotElement {}
+impl Interactive for SlotElement {
+    /// Goes to the app's element in the slot, as what else the slot's
+    /// element is given does: the slot's children stay the app's.
+    fn tooltip(mut self, tooltip: impl IntoTooltip) -> Self {
+        give_tooltip(self.node(), tooltip);
+        self
+    }
+}
 impl Interactive for Text {}
 impl Interactive for Image {}
 

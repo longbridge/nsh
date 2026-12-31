@@ -593,7 +593,9 @@ pub(crate) fn layered(state: &ViewState) -> bool {
 /// Draws `view` (at `world`, set on the context) offscreen, then through
 /// its filters and its blend mode.
 pub(crate) fn draw_layered(cx: &mut DrawCx<'_>, view: &NshView, world: Mat4) {
+    let text_reference = cx.text_reference;
     let Some(list) = layer::record(cx, |inner| {
+        inner.text_reference = text_reference;
         inner.set_transform(world);
         // Filters and blend modes draw the subtree as one image: the view
         // paints all of it.

@@ -3699,7 +3699,7 @@ impl<M: TextEngine + 'static> LocalEngine<M> {
     /// `stroke` is the adapter's own canonical shortcut stroke for this
     /// transition (what its existing shortcut matcher uses); capture
     /// matching uses it as is, never the event's `key` or `code`. `None`: a
-    /// key no shortcut names, which only `KeyCapture::All` captures.
+    /// key no shortcut names, which only a rule for every key captures.
     /// `payload` should be [`EventPayload::Key`]; any other payload is
     /// routed unchanged and the answer is false.
     #[doc(hidden)]
@@ -6432,8 +6432,8 @@ impl<M: TextEngine> State<M> {
                 || self.core.wants_frame()
                 || self.core.has_paced_mounts()
                 || self.work_left_over(script)
-                || (script.is_some()
-                    && (self.core.has_paced_list_binds() || !self.binds.is_empty())))
+                || !self.binds.is_empty()
+                || (script.is_some() && self.core.has_paced_list_binds()))
         {
             self.frame_requested = true;
             sink.request_frame();
@@ -6575,8 +6575,8 @@ impl<M: TextEngine> State<M> {
         for _ in 0..MAX_LIST_ROUNDS {
             // Requests from the previous round (or frame) first.
             let js_start = start.is_some().then(Instant::now);
-            // Without JS, lists bind nowhere (Rust components' lists bind in
-            // the core).
+            // Rust components' lists bind in the core: theirs come without
+            // cells, for the commit below to go on with them.
             let binds = self.binds.drain(..);
             if let Some(script) = script {
                 // What JS queued before this round (a timer, a handler) may
@@ -6586,7 +6586,7 @@ impl<M: TextEngine> State<M> {
                 // cell would be bound to an item that is gone.
                 script.take_ops(&mut self.ops, &mut self.op_runs);
                 let unapplied = !self.ops.is_empty();
-                for bind in binds {
+                for bind in binds.filter(|bind| !bind.binds.is_empty()) {
                     script.bind_list(bind.list, &bind.binds);
                 }
                 script.take_ops(&mut self.ops, &mut self.op_runs);
@@ -7246,10 +7246,10 @@ fn to_app_points(message: &mut Message, s: f32, screen: &mut ScreenLengths) {
         Message::PressBeyondRoot(page)
         | Message::PressBeyondRootOf(_, page)
         | Message::PressOnNative(_, page) => point(page),
-        Message::ScreenHeader(_, height) => *height = height.map(|h| h / s),
         // The environment is converted as a whole ([`apply_environment`]);
-        // displays are in the screen's points; animation values are the
-        // app's.
+        // displays are in the screen's points; the core converts a screen's
+        // header itself (`Core::set_screen_header`); animation values are
+        // the app's.
         _ => {}
     }
 }

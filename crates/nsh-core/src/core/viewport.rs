@@ -310,6 +310,7 @@ impl<M: TextEngine> Core<M> {
     pub fn set_scroll_offset(&mut self, id: NodeId, offset: Point<Points>, applied: u32) {
         let (x, y) = (offset.x.0, offset.y.0);
         let Ok(key) = self.key(id) else { return };
+        let coalesce = !self.pace.waiting.is_empty();
         let node = &mut self.nodes[key as usize];
         let horizontal = node.scroll.as_ref().is_some_and(|s| s.horizontal);
         let mut dependents = false;
@@ -337,7 +338,7 @@ impl<M: TextEngine> Core<M> {
             }
         }
         if let Some(list) = node.list.as_mut() {
-            list.reported(if horizontal { x } else { y }, applied);
+            list.reported_scroll(if horizontal { x } else { y }, applied, coalesce);
         }
         if moved {
             self.edge_reported(key, applied);
@@ -607,8 +608,32 @@ impl<M: TextEngine> Core<M> {
     /// what must bind before the frame shows (cells whose item moved, cells
     /// in the viewport and just ahead of it). The rest of the overscan
     /// waits ([`Core::take_paced_list_binds`]).
+    ///
+    /// The core binds the components' own lists itself. What a commit that
+    /// ran out of rounds left of theirs stays queued for the next one, and
+    /// `out` gets the list with no cells to bind, so that the caller commits
+    /// again.
     pub fn take_list_binds(&mut self, out: &mut Vec<ListBind>) {
-        out.append(&mut self.list_binds);
+        if self.list_binds.is_empty() {
+            return;
+        }
+        if !self.components.has_virtual_lists() {
+            out.append(&mut self.list_binds);
+            return;
+        }
+        let components = &self.components;
+        self.list_binds.retain_mut(|bind| {
+            let own = components.is_virtual_list(bind.list);
+            out.push(ListBind {
+                list: bind.list,
+                binds: if own {
+                    Vec::new()
+                } else {
+                    std::mem::take(&mut bind.binds)
+                },
+            });
+            own
+        });
     }
 
     /// Whether lists have overscan cells waiting to bind.

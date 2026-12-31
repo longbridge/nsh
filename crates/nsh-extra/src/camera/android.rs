@@ -7,11 +7,7 @@
 //! picked image (`nsh::picker::prepare_image`) and the file deleted, also
 //! when the photo fails. One photo is taken at a time.
 
-use std::{
-    future::Future,
-    pin::Pin,
-    sync::atomic::{AtomicBool, Ordering},
-};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use nsh::{
     activity::{self, ActivityError, ActivityResult, OutputFile},
@@ -30,8 +26,6 @@ const IMAGE_CAPTURE: &str = "android.media.action.IMAGE_CAPTURE";
 const EXTRA_OUTPUT: &str = "output";
 /// `FLAG_GRANT_READ_URI_PERMISSION | FLAG_GRANT_WRITE_URI_PERMISSION`.
 const GRANT_READ_WRITE: i32 = 0x1 | 0x2;
-
-type Started = Pin<Box<dyn Future<Output = Result<ActivityResult, ActivityError>> + Send>>;
 
 /// A photo is being taken: another would start a second camera app over it.
 static TAKING: AtomicBool = AtomicBool::new(false);
@@ -130,7 +124,15 @@ fn capture_intent<'local>(env: &mut JNIEnv<'local>) -> nsh::jni::errors::Result<
 /// Starts the camera app writing to a new output file: the file, and the
 /// camera app's answer to come; or why it cannot start. The file is deleted
 /// on every way out but the start.
-fn start(env: &mut JNIEnv<'_>) -> Result<(Output, Started), PhotoError> {
+fn start(
+    env: &mut JNIEnv<'_>,
+) -> Result<
+    (
+        Output,
+        impl Future<Output = Result<ActivityResult, ActivityError>> + use<>,
+    ),
+    PhotoError,
+> {
     let failed = |error: nsh::jni::errors::Error| {
         PhotoError::failed(format!("the camera app cannot be started: {error}"))
     };
@@ -175,6 +177,5 @@ fn start(env: &mut JNIEnv<'_>) -> Result<(Output, Started), PhotoError> {
         &[JValue::Int(GRANT_READ_WRITE)],
     )
     .map_err(failed)?;
-    let started: Started = Box::pin(activity::start_for_result(env, &intent));
-    Ok((output, started))
+    Ok((output, activity::start_for_result(env, &intent)))
 }

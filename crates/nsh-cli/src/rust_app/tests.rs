@@ -1956,6 +1956,66 @@ fn a_watch_ignore_takes_its_events_out() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// A file saved while the app builds is a change for the wait after that
+/// build, which starts watching only then: the build may have read the file
+/// before the save.
+#[test]
+fn an_edit_during_a_build_is_seen_after_it() {
+    let dir = std::env::temp_dir().join(format!("nsh-edit-in-build-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("native/src")).unwrap();
+    let lib = dir.join("native/src/lib.rs");
+    std::fs::write(&lib, "fn a() {}").unwrap();
+    let app = app(&dir, &[("app_native", dir.join("native"))], None);
+    let seen = |app: &RustApp| {
+        // Past the events of what was written before the watcher.
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        app.wait_for_change(|| Ok(std::time::Instant::now() > until))
+            .unwrap()
+    };
+    app.before_build();
+    std::fs::write(&lib, "fn b() {}").unwrap();
+    assert!(seen(&app));
+    // Written again as it was, by a `build.rs` say: no edit.
+    app.before_build();
+    std::fs::write(&lib, "fn b() {}").unwrap();
+    assert!(!seen(&app));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A build that writes another content into the sources each time does not
+/// make the session build forever; an edit beside it still counts.
+#[test]
+fn what_every_build_writes_is_no_edit() {
+    use std::collections::HashMap;
+    let files = |generated: u64, lib: u64| {
+        HashMap::from([
+            (PathBuf::from("gen.rs"), generated),
+            (PathBuf::from("lib.rs"), lib),
+        ])
+    };
+    let build = |edits: &mut super::BuildEdits, before, after| {
+        edits.before = Some(before);
+        edits.edited(&after)
+    };
+    let mut edits = super::BuildEdits::default();
+    let writes = u64::from(super::BUILD_WRITES);
+    for n in 1..writes {
+        assert!(build(&mut edits, files(n - 1, 0), files(n, 0)));
+    }
+    for n in writes..writes + 3 {
+        assert!(!build(&mut edits, files(n - 1, 0), files(n, 0)));
+    }
+    assert!(build(&mut edits, files(98, 0), files(99, 1)));
+    // A file made or removed is one too.
+    let mut edits = super::BuildEdits::default();
+    assert!(build(&mut edits, HashMap::new(), files(5, 1)));
+    assert!(build(&mut edits, files(5, 1), HashMap::new()));
+    // Nothing was built.
+    assert!(!edits.edited(&files(9, 9)));
+}
+
 /// The app's Rust code keeps the web view, sound and media features by
 /// the names it spells; what it does not spell leaves them out.
 #[test]
@@ -3486,6 +3546,77 @@ fn a_rust_app_s_web_runtime_gates_a_set_made_of_parts() {
         assert!(!lib.contains("ui_set_parts_on_demand"), "{lib}");
         assert!(!lib.contains("ui_set_part!"), "{lib}");
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What `nsh package`, `nsh build` and `nsh check` build a Rust app in has
+/// no member that depends on the JS engine, so Cargo resolves none of its
+/// crates (#9079). `nsh test` runs TypeScript, and an app with a TSX entry
+/// runs on the JS engine: their workspaces keep every member.
+#[test]
+fn a_rust_apps_package_workspace_has_no_js_members() {
+    let dir = std::env::temp_dir().join(format!("nsh-rust-no-js-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let members = |root: bool, unify: bool| {
+        let dir = dir.join(format!("{root}-{unify}"));
+        let mut app = app(
+            &dir,
+            &[("app-native", dir.join("native"))],
+            root.then(|| super::RootConfig {
+                component: "App".into(),
+                theme: None,
+                appearance: None,
+                app_id: None,
+                status_bar: None,
+                url_schemes: Vec::new(),
+                links: None,
+                window: None,
+                application: None,
+                capabilities: None,
+                translations: None,
+                app_info: "{}".into(),
+            }),
+        );
+        app.unify = unify;
+        app.write_workspace().unwrap();
+        let text = std::fs::read_to_string(app.workspace.join("Cargo.toml")).unwrap();
+        let members: Vec<String> = text
+            .lines()
+            .find_map(|line| line.strip_prefix("members = "))
+            .map(|list| serde_json::from_str(list).unwrap())
+            .unwrap();
+        // Each is written, and nothing else is.
+        for dir in super::JS_MEMBERS {
+            assert_eq!(
+                app.workspace.join(dir).join("Cargo.toml").is_file(),
+                members.iter().any(|m| m == dir),
+                "{dir}"
+            );
+        }
+        members
+    };
+    let has_js = |members: &[String]| super::JS_MEMBERS.map(|js| members.iter().any(|m| m == js));
+    let package = members(true, false);
+    assert_eq!(has_js(&package), [false; 11], "{package:?}");
+    for member in &package {
+        let manifest = dir
+            .join("true-false/.nsh/rust")
+            .join(member)
+            .join("Cargo.toml");
+        let manifest = std::fs::read_to_string(manifest).unwrap();
+        for name in ["nsh-js", "nsh-testing", "nsh-dev"] {
+            assert!(
+                !manifest.contains(name),
+                "{member} names {name}: {manifest}"
+            );
+        }
+    }
+    for member in ["describe", "rust-macos", "rust-android", "rust-web"] {
+        assert!(package.iter().any(|m| m == member), "{package:?}");
+    }
+    assert_eq!(has_js(&members(true, true)), [true; 11]);
+    assert_eq!(has_js(&members(false, false)), [true; 11]);
+    assert_eq!(has_js(&members(false, true)), [true; 11]);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -54,7 +54,7 @@ cargo xtask android [--release] [--dev]                                         
 cargo xtask android --release --link-kits [--abi <abi>]                            # the same with the link kits `nsh package` links an app's library from (minutes per ABI); package with them through `NSH_RUNTIME`, as a checkout's `nsh` builds the runtime again without
 cargo xtask android-embed [--no-dev] [--abi <abi>]                                 # nsh.aar and nsh-dev.aar into dist/nsh/embed/android
 cargo xtask android-embed --runtime <crate>                                        # the same with an embedding app's own UI sets (docs/dev/embedding.md)
-cargo xtask dist                                                                   # the distribution in dist/nsh
+cargo xtask dist [--part cli|desktop|gpui|tui|ios|ios-embed|web|android]...        # the distribution in dist/nsh, or parts of it
 ./target/debug/nsh dev examples/counter --server-only                      # dev server only (for simulators / devices); prints local and LAN URLs
 ./target/debug/nsh build examples/counter --release                        # writes bundle.js / bundle.nshc
 ./target/debug/nsh keygen keys/root && ./target/debug/nsh keygen keys/release      # signing keys (.secret / .pub)
