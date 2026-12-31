@@ -1766,11 +1766,7 @@ impl WebItem {
             else {
                 return Ok(());
             };
-            let none = None::<&ICoreWebView2ExecuteScriptCompletedHandler>;
-            for script in item.scripts_left() {
-                // SAFETY: a WebView2 call on the live web view, on its thread.
-                unsafe { sender.ExecuteScript(&HSTRING::from(script), none)? };
-            }
+            item.run_scripts_left(&sender, false);
             Ok(())
         }));
         let weak = Rc::downgrade(self);
@@ -1790,6 +1786,7 @@ impl WebItem {
                 args.NavigationId(&mut nav_id).ok().map(|()| nav_id)
             };
             if success.as_bool() {
+                item.run_scripts_left(&sender, true);
                 item.on_navigation_completed(nav_id, Ok(navigation(&sender, false)));
             } else {
                 item.on_navigation_completed(nav_id, Err(status.0));
@@ -1962,17 +1959,29 @@ impl WebItem {
         applied.as_ref().is_none_or(|p| p.javascript_enabled)
     }
 
-    /// The document scripts to run again now that the document is parsed.
-    /// Those that wait for it do so with a listener, and in a page without
-    /// scripts Chromium calls none, the app's own included.
-    fn scripts_left(&self) -> Vec<String> {
+    /// The document scripts to run again now that the document is parsed, or
+    /// has `loaded` with its style sheets. Those that wait for it do so with
+    /// a listener, and in a page without scripts Chromium calls none, the
+    /// app's own included.
+    fn scripts_left(&self, loaded: bool) -> Vec<String> {
         let applied = self.applied.borrow();
         let Some(p) = applied.as_ref().filter(|_| !self.page_scripts.get()) else {
             return Vec::new();
         };
         let scroll = (!p.scrollable).then(|| webview::scroll_script(false));
-        let injected = p.injected_js.as_deref().map(after_content);
-        scroll.into_iter().chain(injected).collect()
+        let injected = p.injected_js.as_deref().filter(|_| !loaded);
+        scroll
+            .into_iter()
+            .chain(injected.map(after_content))
+            .collect()
+    }
+
+    fn run_scripts_left(&self, webview: &ICoreWebView2, loaded: bool) {
+        let none = None::<&ICoreWebView2ExecuteScriptCompletedHandler>;
+        for script in self.scripts_left(loaded) {
+            // SAFETY: a WebView2 call on the live web view, on its thread.
+            let _ = unsafe { webview.ExecuteScript(&HSTRING::from(script), none) };
+        }
     }
 
     /// Navigation `id` ended without loading its page: the page shown is
@@ -6371,13 +6380,13 @@ mod tests {
         scripts(true);
         start(1);
         commit(1);
-        assert!(item.scripts_left().is_empty());
+        assert!(item.scripts_left(false).is_empty());
         // The page shown keeps its scripts, and one on its way gets them.
         start(2);
         scripts(false);
-        assert!(item.scripts_left().is_empty());
+        assert!(item.scripts_left(false).is_empty());
         commit(2);
-        assert!(item.scripts_left().is_empty());
+        assert!(item.scripts_left(false).is_empty());
         // The next goes without, unless they are back before a redirect.
         for (redirected, left) in [
             (
@@ -6393,7 +6402,9 @@ mod tests {
                 start(3);
             }
             commit(3);
-            assert_eq!(item.scripts_left(), left);
+            assert_eq!(item.scripts_left(false), left);
+            // The style sheets have loaded too: the page is looked at again.
+            assert_eq!(item.scripts_left(true), left[..left.len().min(1)]);
         }
     }
 

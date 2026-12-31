@@ -1625,10 +1625,17 @@ mod tests {
                 // The page can take the sheet away.
                 fixed.evaluate_javascript("document.adoptedStyleSheets = []", |_| {});
                 assert_eq!(ask(&fixed, STYLES).as_deref(), Some(held), "{style}");
-                // Turned back on, the page has its own styles again.
-                fixed.evaluate_javascript(&webview::scroll_script(true), |_| {});
-                assert_eq!(ask(&fixed, STYLES), ask(&free, STYLES), "{style}");
-                assert_eq!(ask(&fixed, OWN), ask(&free, OWN), "{style}");
+                // Turned back on, the page has its own styles again, and the
+                // one it has set meanwhile.
+                for set in ["", "document.documentElement.style.overflowX = 'clip'"] {
+                    fixed.evaluate_javascript(&webview::scroll_script(false), |_| {});
+                    for web in [&free, &fixed] {
+                        web.evaluate_javascript(set, |_| {});
+                    }
+                    fixed.evaluate_javascript(&webview::scroll_script(true), |_| {});
+                    assert_eq!(ask(&fixed, STYLES), ask(&free, STYLES), "{style}");
+                    assert_eq!(ask(&fixed, OWN), ask(&free, OWN), "{style}");
+                }
             }
         });
     }

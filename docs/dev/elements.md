@@ -1169,8 +1169,8 @@ the viewport's would keep it for itself: a box that the user can scroll, or that
 and hides its size from the page's scripts. So it gets `visible`. In every other page the body's
 makes it a box in a browser too, and stays, with `hidden` for what the user could scroll. The
 script looks at the page's own styles when its body appears, before that is drawn, again once the
-document is parsed, and when its style sheets have loaded. In a page without scripts on Windows it
-looks once, on `DOMContentLoaded`.
+document is parsed, and when its style sheets have loaded. In a page without scripts on Windows
+the host runs it again on `DOMContentLoaded` and once the page has loaded.
 
 The script holds the page in two ways, since the page can undo either. The rules are in a constructed
 style sheet, which works while the page loads and which no content security policy refuses, as it can

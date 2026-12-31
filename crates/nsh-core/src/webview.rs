@@ -143,9 +143,9 @@ const SCROLL_SCRIPT: &str = r"function (scrolls) {
     // First the page gets its own back, unless it has set another since.
     const others = document.adoptedStyleSheets.filter((other) => other !== hold.sheet);
     document.adoptedStyleSheets = others;
-    for (const [style, held, sides] of hold.own)
-      if (style.overflow === held && style.getPropertyPriority('overflow'))
-        for (const side of sides) style.setProperty(...side);
+    for (const [style, held, side, ...own] of hold.own)
+      if (style.getPropertyValue(side) === held && style.getPropertyPriority(side))
+        style.setProperty(side, ...own);
     hold.own = [];
     if (hold.scrolls) return;
     const root = document.documentElement, body = document.body;
@@ -161,10 +161,11 @@ const SCROLL_SCRIPT: &str = r"function (scrolls) {
       for (const [element, overflow] of [[root, 'hidden'], [body, kept]]) {
         const style = element?.style;
         if (!style) continue;
-        const sides = ['overflow-x', 'overflow-y'].map((side) =>
+        const own = ['overflow-x', 'overflow-y'].map((side) =>
           [side, style.getPropertyValue(side), style.getPropertyPriority(side)]);
         style.setProperty('overflow', overflow, 'important');
-        hold.own.push([style, style.overflow, sides]);
+        for (const side of own)
+          hold.own.push([style, style.getPropertyValue(side[0]), ...side]);
       }
     hold.sheet.replaceSync(`@layer {
       html { overflow: hidden !important; }
