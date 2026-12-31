@@ -886,6 +886,9 @@ pub enum MenuItem {
         /// An SF Symbol name beside its label in iOS header menus and macOS
         /// menus; ignored elsewhere.
         symbol: Option<String>,
+        /// A second line under its label on macOS 14.4 and later
+        /// (`NSMenuItem.subtitle`), as an action's ([`MenuAction::subtitle`]).
+        subtitle: Option<String>,
         /// An inline section: on iOS, `UIMenuOptions.displayInline` with
         /// `label` as the section title; on the desktops, its items between
         /// separators, its label not shown ([`Self::with_inline_expanded`]).
@@ -970,6 +973,7 @@ impl MenuItem {
                     items,
                     icon,
                     symbol,
+                    subtitle,
                     inline: false,
                 } => out.push(MenuItem::Submenu {
                     label: label.clone(),
@@ -977,6 +981,7 @@ impl MenuItem {
                     items: Self::with_inline_expanded(items),
                     icon: icon.clone(),
                     symbol: symbol.clone(),
+                    subtitle: subtitle.clone(),
                     inline: false,
                 }),
                 // An explicit separator after an inline section would
@@ -1005,6 +1010,7 @@ impl MenuItem {
                 icon,
                 symbol,
                 inline,
+                subtitle,
                 ..
             } => MenuItem::Submenu {
                 label,
@@ -1012,6 +1018,7 @@ impl MenuItem {
                 items,
                 icon,
                 symbol,
+                subtitle,
                 inline,
             },
             MenuItem::Separator => MenuItem::Separator,
@@ -1149,6 +1156,7 @@ pub fn menu_bar(items: &[MenuItem], mac: bool) -> Vec<MenuItem> {
                     items,
                     icon,
                     symbol,
+                    subtitle,
                     inline,
                 } => out.push(MenuItem::Submenu {
                     label: label.clone(),
@@ -1156,6 +1164,7 @@ pub fn menu_bar(items: &[MenuItem], mac: bool) -> Vec<MenuItem> {
                     items: without(items, roles),
                     icon: icon.clone(),
                     symbol: symbol.clone(),
+                    subtitle: subtitle.clone(),
                     inline: *inline,
                 }),
                 other => out.push(other.clone()),
@@ -1190,6 +1199,7 @@ pub fn menu_bar(items: &[MenuItem], mac: bool) -> Vec<MenuItem> {
             .collect(),
         icon: None,
         symbol: None,
+        subtitle: None,
         inline: false,
     };
     if items.is_empty() {
@@ -1567,6 +1577,7 @@ mod tests {
             ],
             icon: None,
             symbol: None,
+            subtitle: None,
             inline: false,
         }]
     }
@@ -1789,6 +1800,7 @@ mod tests {
             items,
             icon: None,
             symbol: None,
+            subtitle: None,
             inline: false,
         };
         let bar = vec![
@@ -1986,6 +1998,7 @@ mod tests {
             ],
             icon: None,
             symbol: None,
+            subtitle: None,
             inline: false,
         }];
         assert_eq!(MenuItem::find_shortcut(&menu, &new).map(|a| a.id), Some(1));
@@ -2046,6 +2059,7 @@ mod tests {
                 items: vec![action("Delete"), action("Wipe")],
                 icon: None,
                 symbol: None,
+                subtitle: None,
                 inline: true,
             },
             action("Quit"),
@@ -2060,10 +2074,12 @@ mod tests {
                         items: vec![action("Deep")],
                         icon: None,
                         symbol: None,
+                        subtitle: None,
                         inline: true,
                     },
                 ],
                 icon: None,
+                subtitle: None,
                 symbol: None,
                 inline: false,
             },
@@ -2118,6 +2134,7 @@ mod tests {
             items: vec![action("A"), action("B")],
             icon: None,
             symbol: None,
+            subtitle: None,
             inline: true,
         }]);
         assert_eq!(
@@ -2139,6 +2156,7 @@ mod tests {
                 items: vec![action("B")],
                 icon: None,
                 symbol: None,
+                subtitle: None,
                 inline: true,
             },
             MenuItem::Separator,
@@ -2180,6 +2198,7 @@ mod tests {
             items,
             icon: None,
             symbol: None,
+            subtitle: None,
             inline: true,
         };
         let outline = |items: &[MenuItem]| {
@@ -2228,10 +2247,12 @@ mod tests {
                     items: vec![action("C")],
                     icon: None,
                     symbol: None,
+                    subtitle: None,
                     inline: false,
                 },
             ],
             icon: None,
+            subtitle: None,
             symbol: None,
             inline: true,
         };

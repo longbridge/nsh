@@ -582,9 +582,9 @@ order, an appearance) and the app checks one: iOS shows it as a single-selection
 desktops as check marks; without it, checks are independent. The choice is that menu's own actions: a section or
 submenu inside it sets its own. A menu whose items are all one choice puts them in an untitled `inline` section with
 `singleSelection` (`{ id: "", label: "", inline: true, singleSelection: true, items }`). The children, `class` and
-`style` are the trigger, drawn by the app on every platform. An action's `subtitle` is a second line under its label
-in the system's secondary text (a setting's current value, what a command acts on); it shows on Apple platforms only:
-iOS, and macOS 14.4 and later. Android, Windows, Linux and earlier macOS show the label alone, and a submenu's or a
+`style` are the trigger, drawn by the app on every platform. An action's or a submenu's `subtitle` is a second line
+under its label in the system's secondary text (a setting's current value, what a command acts on); it shows on Apple
+platforms only: iOS, and macOS 14.4 and later. Android, Windows, Linux and earlier macOS show the label alone, and a
 section's `subtitle` is not shown.
 
 An action closes the menu when it is chosen. With `closeOnSelect: false` the menu stays open on iOS and Android, so the

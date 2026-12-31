@@ -1416,6 +1416,7 @@ impl MenuValue {
                 // A scene's answer is about what a test can ask of a menu.
                 icon: None,
                 symbol: None,
+                subtitle: None,
                 inline: false,
             },
         }
