@@ -1536,35 +1536,49 @@ fn sizer(
         .child(view().w(move || Length::from(floor.get())))
         .child(
             view()
-                .flex_shrink(0.0)
-                .focusable(false)
-                .app_class(parts.item_class)
-                .inline_style(move || parts.item_style.get())
-                .child(dynamic(move || match custom_item.get() {
-                    true => drawn_item(parts, "sizer", entry),
-                    false => text(move || {
-                        entry.with(|e| e.as_ref().map(|e| e.title.clone()).unwrap_or_default())
-                    })
-                    .into_element(),
-                })),
+                .flex_col()
+                .app_class(parts.list_class)
+                .inline_style(parts.list_style)
+                .child(
+                    view()
+                        .flex_col()
+                        .child(
+                            view()
+                                .flex_shrink(0.0)
+                                .focusable(false)
+                                .app_class(parts.item_class)
+                                .inline_style(move || parts.item_style.get())
+                                .child(dynamic(move || match custom_item.get() {
+                                    true => drawn_item(parts, "sizer", entry),
+                                    false => text(move || {
+                                        entry.with(|e| {
+                                            e.as_ref().map(|e| e.title.clone()).unwrap_or_default()
+                                        })
+                                    })
+                                    .into_element(),
+                                })),
+                        )
+                        .child(when(
+                            move || grouped.get(),
+                            move || {
+                                view()
+                                    .flex_shrink(0.0)
+                                    .focusable(false)
+                                    .app_class(parts.group_class)
+                                    .inline_style(parts.group_style)
+                                    .child(dynamic(move || match custom_group.get() {
+                                        true => drawn_group(parts, "sizer", group),
+                                        false => text(move || {
+                                            group.with(|g| {
+                                                g.as_ref().map(|g| g.0.clone()).unwrap_or_default()
+                                            })
+                                        })
+                                        .into_element(),
+                                    }))
+                            },
+                        )),
+                ),
         )
-        .child(when(
-            move || grouped.get(),
-            move || {
-                view()
-                    .flex_shrink(0.0)
-                    .focusable(false)
-                    .app_class(parts.group_class)
-                    .inline_style(parts.group_style)
-                    .child(dynamic(move || match custom_group.get() {
-                        true => drawn_group(parts, "sizer", group),
-                        false => text(move || {
-                            group.with(|g| g.as_ref().map(|g| g.0.clone()).unwrap_or_default())
-                        })
-                        .into_element(),
-                    }))
-            },
-        ))
         .into_element()
 }
 

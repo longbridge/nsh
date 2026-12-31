@@ -3374,3 +3374,129 @@ fn an_auto_width_list_is_as_wide_as_its_widest_option() {
         );
     }
 }
+
+#[derive(Clone, PartialEq, Props)]
+struct ListPaddingSelectProps {
+    list_class: Option<String>,
+    list_pl: Option<f32>,
+    list_pr: Option<f32>,
+    popup_class: Option<String>,
+}
+
+/// #9328: a select with horizontal padding on the list or popup.
+#[component]
+fn ListPaddingSelect(props: ListPaddingSelectProps) -> impl IntoElement {
+    let mut el = select()
+        .items(|| {
+            vec![
+                SelectItem::new("a", "A fairly long option title"),
+                SelectItem::new("b", "Short"),
+            ]
+        })
+        .value(|| Some(SharedString::from("a")))
+        .default_open(true)
+        .cover(false)
+        .accessibility_label("ListPadding")
+        .render_item(|item: &SelectEntry| {
+            text(item.title.clone())
+                .test_id(&item.value)
+                .whitespace_nowrap()
+        })
+        .trigger(view().w(px(80.0)).h(px(30.0)).child(text("Pick")));
+    if let Some(class) = props.popup_class.clone() {
+        el = el.popup_class(SharedString::from(class));
+    }
+    if let Some(class) = props.list_class.clone() {
+        el = el.list_class(SharedString::from(class));
+    }
+    if let (Some(left), Some(right)) = (props.list_pl, props.list_pr) {
+        el = el.list_style(move |s| s.pl(px(left)).pr(px(right)));
+    }
+    view().p(px(20.0)).child(el)
+}
+
+#[test]
+fn list_horizontal_padding_widens_the_select_popup() {
+    let measure = |os: Os, props: ListPaddingSelectProps| {
+        let mut config = EngineConfig {
+            viewport: Size::new(px(1000.0), px(700.0)),
+            ..EngineConfig::new(nsh_testing::windowed_root_with::<ListPaddingSelect>(
+                move || props.clone(),
+            ))
+        };
+        config.environment.os = os;
+        let mut app = Headless::start(config).expect("the engine starts");
+        app.first_render().unwrap();
+        app.wait_for("id:a").unwrap();
+        app.idle(Duration::from_millis(200)).unwrap();
+        let screen = app.screen();
+        let list = screen.layout("role:listbox").unwrap().unwrap().bounds;
+        let title = screen.layout("id:a").unwrap().unwrap().bounds;
+        (list.size.width.0, title.size.width.0)
+    };
+
+    for os in [Os::Linux, Os::MacOs, Os::Windows] {
+        let (none_list, none_title) = measure(
+            os,
+            ListPaddingSelectProps {
+                list_class: None,
+                list_pl: None,
+                list_pr: None,
+                popup_class: Some("bg-white border border-black".into()),
+            },
+        );
+        let (list_cls_width, list_cls_title) = measure(
+            os,
+            ListPaddingSelectProps {
+                list_class: Some("px-5".into()),
+                list_pl: None,
+                list_pr: None,
+                popup_class: Some("bg-white border border-black".into()),
+            },
+        );
+        let (list_sty_width, list_sty_title) = measure(
+            os,
+            ListPaddingSelectProps {
+                list_class: None,
+                list_pl: Some(12.0),
+                list_pr: Some(28.0),
+                popup_class: Some("bg-white border border-black".into()),
+            },
+        );
+        let (popup_cls_list, popup_cls_title) = measure(
+            os,
+            ListPaddingSelectProps {
+                list_class: None,
+                list_pl: None,
+                list_pr: None,
+                popup_class: Some("bg-white border border-black px-5".into()),
+            },
+        );
+        // Title keeps its full width under listClass="px-5", listStyle pl/pr, and popupClass="px-5".
+        assert!(
+            (list_cls_title - none_title).abs() < 1.0,
+            "{os:?}: list_class title shrunk: list={list_cls_title} none={none_title}"
+        );
+        assert!(
+            (list_sty_title - none_title).abs() < 1.0,
+            "{os:?}: list_style title shrunk: style={list_sty_title} none={none_title}"
+        );
+        assert!(
+            (popup_cls_title - none_title).abs() < 1.0,
+            "{os:?}: popup_class title shrunk: popup={popup_cls_title} none={none_title}"
+        );
+        // Both listClass="px-5" and listStyle(pl=12, pr=28) widen the listbox by 40 pt.
+        assert!(
+            ((list_cls_width - none_list) - 40.0).abs() < 1.0,
+            "{os:?}: list_class width delta expected 40: list={list_cls_width} none={none_list}"
+        );
+        assert!(
+            ((list_sty_width - none_list) - 40.0).abs() < 1.0,
+            "{os:?}: list_style width delta expected 40: style={list_sty_width} none={none_list}"
+        );
+        assert!(
+            (popup_cls_list - none_list).abs() < 1.0,
+            "{os:?}: popup_class leaves listbox width unchanged: popup={popup_cls_list} none={none_list}"
+        );
+    }
+}
