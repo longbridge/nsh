@@ -190,7 +190,7 @@ async function fixture() {
     const dom = createDom(invoke, values, api, () => live, () => {});
     const components = createComponents(invoke, values, api, dom, () => {});
     const close = () => { if (live) { wasm.nsh_browser_dispose(); live = false; values.dispose(); } };
-    return { api, values, invoke, dom, components, get valueCalls() { return valueCalls; }, resetValueCalls() { valueCalls = 0; }, takeOps: () => values.result(wasm.nsh_browser_test_take_ops()), takePumps: () => { const asked = pumps; pumps = 0; return asked; }, hasPendingOps: () => wasm.nsh_browser_test_has_pending_ops() !== 0, edit: (id, text) => values.with([text], ([text]) => wasm.nsh_browser_test_edit(id, text)), typed: host => wasm.nsh_browser_test_typed(host), mouseEvents: () => values.result(wasm.nsh_browser_test_mouse_events()), newSignal: () => values.result(wasm.nsh_browser_test_new_signal()), runPosted: () => wasm.nsh_browser_test_run_posted(), fileDropEvents: () => values.result(wasm.nsh_browser_test_file_drop_events()), touchEvents: () => values.result(wasm.nsh_browser_test_touch_events()), keyEvent: () => values.result(wasm.nsh_browser_test_key_event()), videoLoadEvent: () => values.result(wasm.nsh_browser_test_video_load_event()), live: () => live, modules: () => createModules(invoke, values, () => live, () => {}, components.make), close,
+    return { api, values, invoke, dom, components, get valueCalls() { return valueCalls; }, resetValueCalls() { valueCalls = 0; }, takeOps: () => values.result(wasm.nsh_browser_test_take_ops()), takePumps: () => { const asked = pumps; pumps = 0; return asked; }, hasPendingOps: () => wasm.nsh_browser_test_has_pending_ops() !== 0, edit: (id, text) => values.with([text], ([text]) => wasm.nsh_browser_test_edit(id, text)), typed: host => wasm.nsh_browser_test_typed(host), mouseEvents: () => values.result(wasm.nsh_browser_test_mouse_events()), newSignal: () => values.result(wasm.nsh_browser_test_new_signal()), runPosted: () => wasm.nsh_browser_test_run_posted(), fileDropEvents: () => values.result(wasm.nsh_browser_test_file_drop_events()), touchEvents: () => values.result(wasm.nsh_browser_test_touch_events()), keyEvent: () => values.result(wasm.nsh_browser_test_key_event()), videoLoadEvent: () => values.result(wasm.nsh_browser_test_video_load_event()), memory: () => raw.memory.buffer.byteLength, live: () => live, modules: () => createModules(invoke, values, () => live, () => {}, components.make), close,
       restart() { close(); return start(); } };
   };
   return start();
@@ -706,6 +706,57 @@ test("navigation keeps duplicate route entries and keymaps validate atomically",
   dispose();f.close();
 });
 
+
+test("the action keymap has the defaults, overrides, arguments and errors of native", { skip: !path }, async () => {
+  for (const appleKeyboard of [true, false]) {
+    const f=await fixture();
+    const keymap=createKeymap(f.invoke,f.api,f.dom,{appleKeyboard},()=>{});
+    const mod=appleKeyboard?"cmd":"ctrl",toggle=[appleKeyboard?"shift+cmd+p":"ctrl+shift+p"],seen=[];
+    keymap.load([{bindings:{"mod+k":"demo::Search",f3:["demo::Step",{amount:10}],"mod+w":"demo::Close"}},{context:"Editor",bindings:{"mod+j":"demo::Search"}}]);
+    assert.deepEqual(keymap.keystrokesFor("demo::Search"),[`${mod}+k`]);
+    assert.deepEqual(keymap.keystrokesFor("demo::None"),[]);
+    assert.deepEqual(keymap.keystrokesFor("command::Toggle"),toggle);
+    // Refused whole: `f4` is not kept either.
+    for(const [table,why] of [
+      ["[",/^keymap\.load: the keymap is not valid JSON/],[{},/^keymap\.load: the keymap must be an array of sections/],
+      [[{bindings:{f4:"demo::Search",f5:"nope"}}],/^keymap\.load: "nope" is not an action name/],
+      [[{context:"&&",bindings:{}}],/^keymap\.load: /],
+    ]) assert.throws(()=>keymap.load(table),error=>error instanceof TypeError&&why.test(error.message));
+    assert.deepEqual(keymap.keystrokesFor("demo::Search"),[`${mod}+k`]);
+    assert.throws(()=>keymap.bind("mod+n","nope"),/^TypeError: keymap\.bind: "nope" is not an action name/);
+    assert.throws(()=>keymap.onAction("nope",()=>{}),/^TypeError: keymap\.onAction: "nope" is not an action name/);
+    const offs=["demo::Search","demo::Step","demo::Close"].map(name=>keymap.onAction(name,event=>seen.push(event)));
+    // What the keys of actions in the table run now, by keystroke.
+    const press=()=>{seen.length=0;for(let i=0;i<9;i++)f.dom.event(1,"onKeyCommand",(1<<30)+i);return Object.fromEntries(seen.map(e=>[e.keystroke,[e.action,e.args]]));};
+    assert.deepEqual(press(),{[`${mod}+k`]:["demo::Search",undefined],f3:["demo::Step",{amount:10}],[`${mod}+w`]:["demo::Close",undefined]});
+    // A handler less, and one more: only its keys leave and come back.
+    offs.pop()();
+    assert.deepEqual(Object.keys(press()).sort(),[`${mod}+k`,"f3"].sort());
+    offs.push(keymap.onAction("demo::Close",event=>seen.push(event)));
+    assert.equal(Object.keys(press()).length,3);
+    // Any spelling of a key rebinds it, and null unbinds it. The keys keep
+    // their order: one pressed before the new table is mounted runs its own.
+    const order=Object.keys(press());
+    keymap.bind(appleKeyboard?"command+K":"control+K","demo::Step");
+    assert.deepEqual(press()[`${mod}+k`],["demo::Step",undefined]);
+    assert.deepEqual(Object.keys(press()),order);
+    // In a context only: the root keeps what it runs.
+    keymap.bind("mod+k","demo::Close",{context:"Editor"});
+    assert.deepEqual(press()[`${mod}+k`],["demo::Step",undefined]);
+    keymap.bind("f3",null);
+    assert.deepEqual(Object.keys(press()).sort(),[`${mod}+k`,`${mod}+w`]);
+    keymap.load([{bindings:{f4:"demo::Close",[`${mod}+w`]:null}}]);
+    assert.deepEqual(press(),{[`${mod}+k`]:["demo::Step",undefined],f4:["demo::Close",undefined]});
+    assert.deepEqual(keymap.keystrokesFor("demo::Step"),[`${mod}+k`]);
+    for(const off of offs)off();
+    assert.deepEqual(press(),{});
+    // The next app in the same module starts from the defaults.
+    const next=f.restart(),fresh=createKeymap(next.invoke,next.api,next.dom,{appleKeyboard},()=>{});
+    assert.deepEqual(fresh.keystrokesFor("demo::Step"),[]);
+    assert.deepEqual(fresh.keystrokesFor("command::Toggle"),toggle);
+    next.close();
+  }
+});
 
 test("a pop reads the outgoing page's animation before the route disappears", { skip: !path }, async () => {
   const f = await fixture();
@@ -2720,6 +2771,46 @@ test("call arguments keep their values, missing ones are undefined and text of a
     assert.equal(echo("\ud800"), "\ufffd");
     assert.throws(() => f.invoke(301, [1]), /expected text/);
     assert.throws(() => f.invoke(301, []), /expected text/);
+  } finally { f.close(); }
+});
+
+test("arrays Rust makes hold every item, and none of the handles they were made of stays", { skip: !path }, async () => {
+  const f = await fixture();
+  try {
+    const { countTo } = f.modules().exports.get("test/browser").CallbackBox;
+    const retained = f.values.retained;
+    // Around the sizes Rust hands the items over in.
+    for (const n of [0, 1, 2, 3, 4, 15, 16, 17, 32, 33, 100, 1000]) {
+      assert.deepEqual(countTo(n), Array.from({ length: n }, (_, i) => i));
+      assert.equal(f.values.retained, retained, `${n} items`);
+    }
+  } finally { f.close(); }
+});
+
+test("numbers that read as a missing one or a failure cross as they are", { skip: !path }, async () => {
+  const f = await fixture();
+  try {
+    const { echoNumber } = f.modules().exports.get("test/browser").CallbackBox;
+    for (const n of [0, -0, 1.5, NaN, Infinity, 4294967295]) assert.ok(Object.is(echoNumber(n), n), String(n));
+    for (const value of ["1", {}, null, true]) assert.throws(() => echoNumber(value), TypeError);
+  } finally { f.close(); }
+});
+
+test("a long text prop is in Rust's memory once, while it is read and after", { skip: !path }, async () => {
+  const f = await fixture();
+  try {
+    f.api.root(() => {
+      const grown = (count, text) => {
+        const before = f.memory();
+        for (let i = 0; i < count; i++) f.dom.rt.prop(f.dom.rt.element("input"), "value", text);
+        return (f.memory() - before) / (1 << 20);
+      };
+      const read = grown(1, "a".repeat(8 << 20));
+      assert.ok(read < 12, `8 MiB of text took ${read} MiB`);
+      // One letter outside ASCII makes the buffer three bytes a unit.
+      const kept = grown(8, "a".repeat(4 << 20) + "é");
+      assert.ok(kept < 64, `8 times 4 MiB of text took ${kept} MiB`);
+    });
   } finally { f.close(); }
 });
 

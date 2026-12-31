@@ -363,12 +363,13 @@ fn code_typed_in_before_its_colors_come_ends_with_its_own() {
 }
 
 /// The colors of plain text, of `fn`, a keyword of Rust alone, and `return`, one of Python
-/// too, which stands before functions named after `name`: in `language`, which becomes `then`
-/// once they are highlighted, or right away.
+/// too, which stands before functions named after `name`: in `language`, which becomes the one
+/// of `then` once they are highlighted, or right away. That one is waited for until it shows
+/// the colors given with it.
 fn keywords_after(
     name: &str,
     language: &str,
-    then: Option<&str>,
+    then: Option<(&str, [nsh_core::Color; 3])>,
     highlighted: bool,
 ) -> [nsh_core::Color; 3] {
     let code = format!("return {name}\n{}", functions(name));
@@ -382,29 +383,33 @@ fn keywords_after(
     let session = session(doc);
     let mut app = start_alone(&session);
     let plain = color(&mut app, "ab");
+    let function = format!("fn {name}_0()");
     if highlighted {
         let keyword = settled_color(&mut app, "return", plain, HIGHLIGHTED);
         assert_ne!(keyword, plain);
     }
-    if let Some(then) = then {
+    if let Some((then, colors)) = then {
         let mut tr = session.state().tr();
         // The paragraph takes 4 positions, the first code block 8.
         tr.set_node_attribute(12, "language", json!(then)).unwrap();
         session.dispatch(tr).unwrap();
-        app.idle(Duration::from_millis(1)).unwrap();
+        // Those of the language before may still be shown for a while. Never
+        // these colors is an answer too: the caller checks them.
+        let shown = ["ab", &function, "return"].map(|t| format!("id:editor >> text:{t}"));
+        let _ = app.wait_until(&format!("the colors of {then}"), HIGHLIGHTED, |screen| {
+            shown.iter().zip(colors).all(|(selector, color)| {
+                screen
+                    .span_style(selector)
+                    .is_ok_and(|style| style.color == color)
+            })
+        });
     }
-    // None are shown until the new language's come.
-    settled_color(&mut app, "return", plain, HIGHLIGHTED);
     // What still comes of the language before, in real time.
     for _ in 0..6 {
         std::thread::sleep(Duration::from_millis(50));
         app.idle(Duration::from_millis(10)).unwrap();
     }
-    [
-        plain,
-        color(&mut app, &format!("fn {name}_0()")),
-        color(&mut app, "return"),
-    ]
+    [plain, color(&mut app, &function), color(&mut app, "return")]
 }
 
 /// Long code takes the colors of the language it is given, not those of the
@@ -416,10 +421,10 @@ fn code_given_another_language_takes_its_colors() {
     let [plain, function, back] = keywords_after("two", "rust", None, true);
     assert_ne!(function, plain, "`fn` in Rust");
     assert_ne!(back, plain, "`return` in Rust");
-    let python = keywords_after("one", "python", None, false);
+    let python = keywords_after("one", "python", None, true);
     assert_eq!(python[1], plain, "`fn` in Python");
     assert_ne!(python[2], plain, "`return` in Python");
-    let then = Some("python");
+    let then = Some(("python", python));
     assert_eq!(keywords_after("three", "rust", then, true), python, "after");
     let midway = keywords_after("four", "rust", then, false);
     assert_eq!(midway, python, "midway");

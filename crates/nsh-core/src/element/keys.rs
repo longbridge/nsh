@@ -87,6 +87,16 @@ impl ViewKeys {
         id
     }
 
+    /// Removes the bindings with ids from `first` up to `end`, in one pass
+    /// over the list; returns them so they are dropped outside the borrow.
+    pub(crate) fn remove_range(&mut self, first: u32, end: u32) -> Vec<ViewKey> {
+        // Ids only grow, so the list is in their order.
+        let from = self.list.partition_point(|k| k.binding.id < first);
+        let to = self.list.partition_point(|k| k.binding.id < end);
+        self.changed |= from < to;
+        self.list.drain(from..to).collect()
+    }
+
     /// Updates `pass_through` on binding `id` in place without changing its id.
     pub(crate) fn set_pass_through(&mut self, id: u32, pass_through: bool) {
         if let Some(key) = self.list.iter_mut().find(|k| k.binding.id == id)
@@ -267,6 +277,41 @@ mod tests {
             false,
         );
         assert_ne!(id2, id);
+        owner.dispose();
+    }
+
+    #[test]
+    fn a_range_of_ids_is_removed_and_no_other() {
+        let runtime = crate::element::Runtime::default();
+        let _entered = runtime.enter();
+        let (owner, ()) = crate::element::create_root(|| ());
+        let key = Keystroke::parse_with("f1", false).unwrap();
+        let mut keys = ViewKeys::default();
+        let ids: Vec<u32> = (0..5)
+            .map(|_| {
+                keys.add(
+                    |id| KeyBinding::new(id, key, When::Always, false),
+                    Rc::from("f1"),
+                    Rc::new(|_| {}),
+                    None,
+                    false,
+                    owner,
+                    false,
+                )
+            })
+            .collect();
+        // One of them is gone already.
+        assert!(keys.remove(ids[2]).is_some());
+        keys.changed = false;
+        let removed = keys.remove_range(ids[1], ids[3] + 1);
+        assert_eq!(removed.len(), 2);
+        assert!(keys.changed);
+        let left: Vec<u32> = keys.list.iter().map(|k| k.binding.id).collect();
+        assert_eq!(left, [ids[0], ids[4]]);
+        // Nothing left of it: nothing changes.
+        keys.changed = false;
+        assert!(keys.remove_range(ids[1], ids[3] + 1).is_empty());
+        assert!(!keys.changed);
         owner.dispose();
     }
 

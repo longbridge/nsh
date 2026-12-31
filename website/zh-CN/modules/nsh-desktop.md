@@ -197,7 +197,7 @@ let Some(doc) = open_window(
 | 分组 | 属性 | 说明 |
 |---|---|---|
 | 窗口外框 | `title` | 显示在标题栏、任务栏、窗口切换器中，也提供给辅助技术。浏览器中没有窗口：页面的标题来自 [`Head`](./nsh-web.md#head)，显示在标签页上。 |
-| | `titleBar` | `{ style: "default" \| "hidden"; height?; controlsOffset?; controls?: "system" \| "app" }`：系统标题栏，或应用自己的标题栏（[见下](#自定义标题栏)）。`controls: "app"` 在隐藏的标题栏中不显示系统窗口按钮，供自己绘制按钮的应用使用（[见下](#自定义窗口按钮)）；`"system"`（默认）保留系统按钮。`controlsOffset`（`{ x, y }`）设置隐藏标题栏中 macOS 红绿灯的位置；在 Windows 上把标题按钮从右上角向左移 `x`、向下移 `y`，下方留同样的间距，让 hover 背景留在内缩的标题区里；在 Linux（GTK 按桌面的按钮布局摆放）上不生效。 |
+| | `titleBar` | `{ style: "default" \| "hidden"; height?; controlsOffset?; controls?: "system" \| "app" }`：系统标题栏，或应用自己的标题栏（[见下](#自定义标题栏)）。`controls: "app"` 在隐藏的标题栏中不显示系统窗口按钮，供自己绘制按钮的应用使用（[见下](#自定义窗口按钮)）；`"system"`（默认）保留系统按钮。`controlsOffset`（`{ x, y }`）设置隐藏标题栏中 macOS 红绿灯的位置；在 Windows 上把标题按钮从右上角向左移 `x`、向下移 `y`，下方留同样的间距，让 hover 背景留在内缩的标题区里，按钮高度减到 24 点时 `y` 不再增加；在 Linux（GTK 按桌面的按钮布局摆放）上不生效。 |
 | | `frame` | `"default"`，或 `"none"`：没有标题栏和边框，由应用绘制全部内容。 |
 | 外观 | `colorScheme` | `"light"`、`"dark"` 或 `null`（默认）：窗口自己的配色方案，或跟随应用。它的标题栏和边框、背景材质、从它打开的菜单和弹出框，以及窗口内的 `colorScheme()`、`dark()`、`dark:` 类和主题颜色都跟随它。见[窗口的配色方案](#窗口的配色方案)。 |
 | 尺寸 | `minSize`、`maxSize` | 用户或 `sizeToContent` 能调整到的最小和最大内容尺寸，`{ width, height }`，单位为点；`null` 清除。 |

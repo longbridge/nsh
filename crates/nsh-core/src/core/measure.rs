@@ -6,7 +6,9 @@
 use std::{cell::RefCell, cmp::Reverse, sync::Arc};
 
 use super::{
-    Core, Key, Kind, NO_KEY, list::ListState, pointer_bit, scroll_axis_range, scroll_end_offset,
+    Core, Key, Kind, NO_KEY, Node, ScrollState,
+    list::{ListState, StickyRange},
+    pointer_bit, scroll_axis_range, scroll_end_offset,
 };
 use crate::{
     EventPayload, HeaderSlot, JsonValue, PayloadValue,
@@ -16,6 +18,7 @@ use crate::{
     ops::{Command, NodeId, RevealOptions, ScrollAlignment},
     platform::Os,
     props::EdgeInsets,
+    tailwind::state,
     text::TextEngine,
 };
 
@@ -213,6 +216,23 @@ pub(super) fn valid(r: &Bounds<Points>) -> bool {
         || r.size.height.0.is_nan())
 }
 
+/// Where node `n` is in its parent, zero before it has a frame.
+#[inline(always)]
+fn own_origin(n: &Node) -> (f32, f32) {
+    if n.layout.is_some() && valid(&n.frame) {
+        (n.frame.origin.x.0, n.frame.origin.y.0)
+    } else {
+        unplaced_origin()
+    }
+}
+
+/// Out of the way of the nodes that have a frame.
+#[cold]
+#[inline(never)]
+fn unplaced_origin() -> (f32, f32) {
+    (0.0, 0.0)
+}
+
 /// The core's nodes, with the page origins measured from them.
 ///
 /// [`Core::measure`] walks up a view's ancestors, adding frames and the
@@ -268,6 +288,64 @@ impl Nodes {
     pub(super) fn invalidate_pages(&mut self) {
         self.epoch += 1;
     }
+
+    /// What overlay `key` goes by, to change it: no page origin depends on
+    /// it, so those remembered stay.
+    pub(super) fn overlay_mut(&mut self, key: Key) -> Option<&mut super::overlay::OverlayState> {
+        (self.slab.get_mut(key as usize)?.root.as_mut())
+            .and_then(|root| root.overlay.as_deref_mut())
+    }
+
+    /// Sets the frame of node `key` to another; the one before. Its page
+    /// origin is remembered with that of any node in it, so when it is not, no
+    /// remembered one is stale.
+    pub(super) fn replace_frame(&mut self, key: Key, frame: Bounds<Points>) -> Bounds<Points> {
+        let node = &mut self.slab[key as usize];
+        if (self.pages.get_mut().get(key as usize)).is_some_and(|page| page.epoch == self.epoch) {
+            self.epoch += 1;
+        }
+        std::mem::replace(&mut node.frame, frame)
+    }
+}
+
+/// Which views are around the anchors looked up: one bit for the keys that
+/// share it, as cheap to note as to look for. It may take another view for one
+/// of them, and the overlays then look again for nothing.
+#[derive(Debug, Default)]
+pub(super) struct AnchorPaths([u64; 8]);
+
+impl AnchorPaths {
+    fn bit(key: Key) -> (usize, u64) {
+        (key as usize / 64 % 8, 1 << (key % 64))
+    }
+
+    pub(super) fn insert(&mut self, key: Key) {
+        let (word, bit) = Self::bit(key);
+        self.0[word] |= bit;
+    }
+
+    pub(super) fn contains(&self, key: Key) -> bool {
+        let (word, bit) = Self::bit(key);
+        self.0[word] & bit != 0
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.0 == [0; 8]
+    }
+
+    fn clear(&mut self) {
+        self.0 = [0; 8];
+    }
+}
+
+/// A view styled sticky or list row `key` (node `cell`) that the scroll view
+/// `view` may hold in place: `NO_KEY` while the view has no sticky range
+/// ([`Core::anchor_path`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct Pin {
+    pub(super) key: Key,
+    cell: NodeId,
+    view: Key,
 }
 
 impl std::ops::Deref for Nodes {
@@ -503,27 +581,51 @@ impl<M: TextEngine> Core<M> {
         Some((x, y))
     }
 
-    /// How far the scroll view around sticky view or list row `key` holds it
-    /// from where it is laid out; `None` when an animated value has a say.
-    fn pin_shift(&self, key: Key) -> Option<(f32, f32)> {
+    /// The scroll view and published range that can hold `key` in place.
+    fn pin_range(&self, key: Key) -> Option<(&Node, &ScrollState, &StickyRange)> {
         let node = &self.nodes[key as usize];
-        if node.kind != Kind::Cell && node.rare().sticky.is_none() {
-            return Some((0.0, 0.0));
+        let view = if node.kind == Kind::Cell {
+            // Its list's, or the one the list scrolls with, which may be
+            // outside one that scrolls the other way.
+            let list = self.nodes.get(node.parent as usize)?.list.as_ref()?;
+            match (list.parent, &list.outer) {
+                (false, _) => node.parent,
+                (true, outer) => outer.as_ref().filter(|outer| outer.scrolls)?.view,
+            }
+        } else {
+            node.rare().sticky.as_ref()?;
+            self.sticky_scroller(key)?.0
+        };
+        let view = self.nodes.get(view as usize)?;
+        let scroll = view.scroll.as_deref()?;
+        let range = scroll.page_sticky.iter().find(|r| r.cell == node.id)?;
+        Some((view, scroll, range))
+    }
+
+    /// How far the scroll view around sticky view or list row `key` holds it
+    /// from where it is laid out. An animated inset or a mirrored horizontal
+    /// list makes this shift unknown.
+    fn pin_shift(&self, key: Key) -> Option<(f32, f32)> {
+        match self.pin_range(key) {
+            Some((view, scroll, range)) => self.range_shift(view, scroll, range),
+            None => Some((0.0, 0.0)),
         }
-        let Some((view, horizontal)) = self.sticky_scroller(key) else {
-            return Some((0.0, 0.0));
-        };
-        let view = &self.nodes[view as usize];
-        let pinned = view.scroll.as_deref().and_then(|scroll| {
-            let range = scroll.page_sticky.iter().find(|r| r.cell == node.id)?;
-            Some((range, self.content_offset(view, scroll)))
-        });
-        let Some((range, (x, y))) = pinned else {
-            return Some((0.0, 0.0));
-        };
-        if range.offset.is_some() {
+    }
+
+    /// [`Self::pin_shift`] of the view with sticky range `range` in `view`.
+    #[inline]
+    fn range_shift(
+        &self,
+        view: &Node,
+        scroll: &ScrollState,
+        range: &StickyRange,
+    ) -> Option<(f32, f32)> {
+        let horizontal = scroll.horizontal;
+        if range.offset.is_some() || (horizontal && view.list.as_ref().is_some_and(|l| l.mirrored))
+        {
             return None;
         }
+        let (x, y) = self.content_offset(view, scroll);
         let along = Points(if horizontal { x } else { y });
         let by = crate::scroll::sticky_shift(along, Points(range.start), Points(range.end)).0;
         Some(if horizontal { (by, 0.0) } else { (0.0, by) })
@@ -997,10 +1099,9 @@ impl<M: TextEngine> Core<M> {
                 (left.copied().collect(), entered.copied().collect());
             for node in left {
                 let Ok(key) = self.key(node) else { continue };
-                if !std::mem::take(&mut self.nodes[key as usize].passed_hover) {
+                if !self.pass_state(key, state::HOVERED, false) {
                     continue;
                 }
-                self.states_changed(key);
                 if self.nodes[key as usize]
                     .mounted_events()
                     .contains(EventKind::MouseLeave)
@@ -1022,8 +1123,7 @@ impl<M: TextEngine> Core<M> {
                 else {
                     continue;
                 };
-                self.nodes[key as usize].passed_hover = true;
-                self.states_changed(key);
+                self.pass_state(key, state::HOVERED, true);
                 if self.nodes[key as usize]
                     .mounted_events()
                     .contains(EventKind::MouseEnter)
@@ -1043,6 +1143,60 @@ impl<M: TextEngine> Core<M> {
                 }
             }
         }
+    }
+
+    /// Shows the pointers down that components passed on into their
+    /// elements ([`crate::element::ElementRef::press_down_at`]) with the
+    /// last layout: as on a platform, every view under the pointer that
+    /// reads `active:` is pressed, while the pointer is over it.
+    pub(super) fn pass_presses_down(&mut self) {
+        for (id, page) in std::mem::take(&mut self.components.presses_down) {
+            let Some(page) = page else {
+                for node in self.passed_presses.remove(&id).unwrap_or_default() {
+                    if let Ok(key) = self.key(node) {
+                        self.pass_state(key, state::PRESSED, false);
+                    }
+                }
+                continue;
+            };
+            let mut path = Vec::new();
+            if let Some(origin) = self.measure(id).map(|m| m.page)
+                && let Ok(key) = self.key(id)
+            {
+                let at = point(page.x - origin.x, page.y - origin.y);
+                self.hover_path_in(key, at, Around::Top, &mut path);
+            }
+            let under: Vec<NodeId> = path
+                .into_iter()
+                .map(|(k, _)| &self.nodes[k as usize])
+                .filter(|n| n.tracked & state::PRESSED != 0)
+                .map(|n| n.id)
+                .collect();
+            let down = self
+                .passed_presses
+                .entry(id)
+                .or_insert_with(|| under.clone())
+                .clone();
+            for node in down {
+                if let Ok(key) = self.key(node) {
+                    self.pass_state(key, state::PRESSED, under.contains(&node));
+                }
+            }
+        }
+    }
+
+    /// Sets or clears `bit` (`HOVERED` or `PRESSED`) of the states passed on
+    /// to `key`; whether it changed.
+    fn pass_state(&mut self, key: Key, bit: u16, on: bool) -> bool {
+        let node = &mut self.nodes[key as usize];
+        let passed = u16::from(node.passed);
+        let next = if on { passed | bit } else { passed & !bit } as u8;
+        if next == node.passed {
+            return false;
+        }
+        node.passed = next;
+        self.states_changed(key);
+        true
     }
 
     /// The text of node `id` and the nodes inside it, in tree order
@@ -1117,7 +1271,11 @@ impl<M: TextEngine> Core<M> {
     /// items a native header places. A screen's drawn `header` slot (no
     /// native header, as on desktop) is a view in its screen.
     fn own_root_view(&self, key: Key) -> bool {
-        let n = &self.nodes[key as usize];
+        self.is_own_root_view(&self.nodes[key as usize])
+    }
+
+    /// [`Self::own_root_view`] of node `n`.
+    fn is_own_root_view(&self, n: &Node) -> bool {
         match n.kind {
             Kind::Modal | Kind::InputAccessory => true,
             Kind::HeaderItem => {
@@ -1172,6 +1330,76 @@ impl<M: TextEngine> Core<M> {
     /// laid out at). What is placed against the view goes by this.
     pub(super) fn shown_bounds(&self, id: NodeId) -> Option<Bounds<Points>> {
         self.shown(self.key(id).ok()?).map(|(bounds, _)| bounds)
+    }
+
+    /// Calls `f` with `key` and the views around it up to its root view, and
+    /// the [`Pin`] of one a scroll view may hold in place: views styled
+    /// sticky, and list rows with a sticky range.
+    pub(super) fn anchor_path(&self, mut key: Key, mut f: impl FnMut(Key, Option<Pin>)) {
+        loop {
+            let node = &self.nodes[key as usize];
+            let last = node.parent == NO_KEY || node.is_overlay() || self.own_root_view(key);
+            let row = node.kind == Kind::Cell;
+            let sticky = || (node.rare.as_ref()).is_some_and(|rare| rare.sticky.is_some());
+            let pin = if !last && (row || sticky()) {
+                let view = (self.pin_range(key))
+                    .and_then(|(view, ..)| self.key(view.id).ok())
+                    .unwrap_or(NO_KEY);
+                let cell = node.id;
+                (!row || view != NO_KEY).then_some(Pin { key, cell, view })
+            } else {
+                None
+            };
+            f(key, pin);
+            if last {
+                return;
+            }
+            key = node.parent;
+        }
+    }
+
+    /// Something about `key` changed that says what is around an anchor in it
+    /// or may hold it: its parent, its kind, whether it is styled sticky.
+    /// Overlays look again if it is on the way up from one of their anchors,
+    /// and nothing is kept once none is shown.
+    pub(super) fn anchor_path_changed(&mut self, key: Key) {
+        let paths = self.anchor_paths.get_mut();
+        if !paths.is_empty()
+            && (self.overlay_state.shown_overlays.is_empty() || paths.contains(key))
+        {
+            self.forget_anchor_paths();
+        }
+    }
+
+    /// Overlays look for what may hold their anchors in place again.
+    pub(super) fn forget_anchor_paths(&mut self) {
+        self.anchor_paths_epoch += 1;
+        self.anchor_paths.get_mut().clear();
+    }
+
+    /// How far the scroll views around them hold the rows and views `may_stick`,
+    /// innermost first, from where they are laid out, in their root view;
+    /// `None` when there are none. A shift [`Self::pin_shift`] does not know is
+    /// left out.
+    #[inline]
+    pub(super) fn pinned_shift(&self, may_stick: &[Pin]) -> Option<Point<Points>> {
+        if may_stick.is_empty() {
+            return None;
+        }
+        let mut shift = Point::<Points>::default();
+        for pin in may_stick {
+            if let Some(view) = self.nodes.get(pin.view as usize)
+                && let Some(scroll) = view.scroll.as_deref()
+                && let Some(range) = scroll.page_sticky.iter().find(|r| r.cell == pin.cell)
+                && let Some((x, y)) = self.range_shift(view, scroll, range)
+                && (x, y) != (0.0, 0.0)
+            {
+                let scale = self.page_origin(pin.key).scale;
+                shift.x += Points(x * scale);
+                shift.y += Points(y * scale);
+            }
+        }
+        Some(shift)
     }
 
     /// [`Self::shown_bounds`] of node `key`, with the scale it shows at.
@@ -1236,82 +1464,116 @@ impl<M: TextEngine> Core<M> {
         ))
     }
 
-    /// `key`'s [`PageOrigin`] for the nodes' current epoch, worked out
-    /// for it and the ancestors not remembered yet, from the outermost
-    /// down.
+    /// `key`'s [`PageOrigin`] for the nodes' current epoch.
+    #[inline]
     fn page_origin(&self, key: Key) -> PageOrigin {
-        let epoch = self.nodes.epoch;
-        let mut pages = self.nodes.pages.borrow_mut();
-        if let Some(&page) = pages.get(key as usize)
-            && page.epoch == epoch
-        {
-            return page;
+        let kept = self.nodes.pages.borrow().get(key as usize).copied();
+        match kept {
+            Some(page) if page.epoch == self.nodes.epoch => page,
+            _ => self.find_page_origin(key),
         }
-        let mut walk = self.nodes.walk.borrow_mut();
-        walk.clear();
-        let mut k = key;
-        while k != NO_KEY {
-            if pages.get(k as usize).is_some_and(|p| p.epoch == epoch) {
-                break;
-            }
-            walk.push(k);
-            k = self.nodes[k as usize].parent;
-        }
-        let most = walk.iter().copied().max().unwrap_or(key) as usize;
-        if pages.len() <= most {
-            pages.resize(most + 1, PageOrigin::default());
-        }
-        for &k in walk.iter().rev() {
-            let page = self.page_origin_from_parent(k, &pages);
-            pages[k as usize] = PageOrigin { epoch, ..page };
-        }
-        pages[key as usize]
     }
 
-    /// `key`'s [`PageOrigin`] from its parent's, which `pages` holds
-    /// for this epoch. The step [`Self::measure`] takes up from `key`:
-    /// a root view of its own (a modal, a view UIKit places) starts the
-    /// page; otherwise its frame origin is added (spans and raw text have
-    /// no view; text attachments are placed in their text block), an
-    /// overlay is placed in its root view, and content in a scroll view is
-    /// where it shows with this batch ([`Self::content_offset`]).
-    fn page_origin_from_parent(&self, key: Key, pages: &[PageOrigin]) -> PageOrigin {
-        let n = &self.nodes[key as usize];
-        let parent = n.parent;
-        let in_tree = key == self.root || (parent != NO_KEY && pages[parent as usize].in_tree);
-        let own = PageOrigin {
-            scale: 1.0,
-            in_tree,
-            ..PageOrigin::default()
+    /// [`Self::page_origin`] of a node it is not remembered for, worked out
+    /// for it and the ancestors not remembered yet, from the outermost down.
+    #[inline(never)]
+    fn find_page_origin(&self, key: Key) -> PageOrigin {
+        let epoch = self.nodes.epoch;
+        let (mut pages, mut walk) = (self.nodes.pages.borrow_mut(), self.nodes.walk.borrow_mut());
+        let (pages, walk) = (&mut *pages, &mut *walk);
+        walk.clear();
+        let mut k = key;
+        // Each step hands its node and page origin down to the next.
+        let mut up = loop {
+            if k == NO_KEY {
+                break None;
+            }
+            let node = &self.nodes[k as usize];
+            match pages.get(k as usize) {
+                Some(page) if page.epoch == epoch => break Some((node, *page)),
+                Some(_) => {}
+                None => pages.resize(k as usize + 1, PageOrigin::default()),
+            }
+            walk.push(k);
+            k = node.parent;
         };
-        if self.own_root_view(key) {
-            return own;
-        }
-        let (ox, oy) = if n.layout.is_some() && valid(&n.frame) {
-            (n.frame.origin.x.0, n.frame.origin.y.0)
-        } else {
-            (0.0, 0.0)
-        };
-        if n.is_overlay() || parent == NO_KEY {
-            return PageOrigin {
-                offset: (ox, oy),
-                ..own
+        let pages = pages.as_mut_slice();
+        for &k in walk.iter().rev() {
+            let node = &self.nodes[k as usize];
+            let page = PageOrigin {
+                epoch,
+                ..self.page_origin_in(k, node, up)
             };
+            pages[k as usize] = page;
+            up = Some((node, page));
         }
-        let parent_node = &self.nodes[parent as usize];
-        let (zoom, (sx, sy)) = match parent_node.scroll.as_deref() {
-            Some(scroll) => (scroll.zoom, self.content_offset(parent_node, scroll)),
-            None => (1.0, (0.0, 0.0)),
+        up.map(|(_, page)| page).unwrap_or_default()
+    }
+
+    /// The [`PageOrigin`] of `key`, node `n`, from its parent and that one's
+    /// (`up`, `None` without a parent). The step [`Self::measure`] takes up
+    /// from `key`: a root view of its own (a modal, a view UIKit places)
+    /// starts the page; otherwise its frame origin is added (spans and raw
+    /// text have no view; text attachments are placed in their text block),
+    /// an overlay is placed in its root view, and content in a scroll view is
+    /// where it shows with this batch ([`Self::content_offset`]).
+    #[inline(always)]
+    fn page_origin_in(&self, key: Key, n: &Node, up: Option<(&Node, PageOrigin)>) -> PageOrigin {
+        // Most are plain views in another.
+        let may_start = n.fixed_view
+            || matches!(
+                n.kind,
+                Kind::Modal | Kind::InputAccessory | Kind::HeaderItem | Kind::Overlay
+            );
+        let (parent, up) = match up {
+            Some(up) if !may_start => up,
+            _ => match self.page_start(key, n, up) {
+                Ok(start) => return start,
+                Err(up) => up,
+            },
         };
-        let up = pages[parent as usize];
+        let (ox, oy) = own_origin(n);
+        let in_tree = up.in_tree || key == self.root;
+        let Some(scroll) = parent.scroll.as_deref() else {
+            return PageOrigin {
+                epoch: 0,
+                scale: up.scale,
+                offset: (up.scale * ox + up.offset.0, up.scale * oy + up.offset.1),
+                in_tree,
+            };
+        };
+        let (zoom, (sx, sy)) = (scroll.zoom, self.content_offset(parent, scroll));
         PageOrigin {
+            epoch: 0,
             scale: up.scale * zoom,
             offset: (
                 up.scale * (ox * zoom - sx) + up.offset.0,
                 up.scale * (oy * zoom - sy) + up.offset.1,
             ),
-            ..own
+            in_tree,
         }
+    }
+
+    /// The [`PageOrigin`] of a node that starts its page: a root view of its
+    /// own, an overlay, one without a parent. `up` back for any other.
+    #[inline(never)]
+    fn page_start<'a>(
+        &self,
+        key: Key,
+        n: &Node,
+        up: Option<(&'a Node, PageOrigin)>,
+    ) -> Result<PageOrigin, (&'a Node, PageOrigin)> {
+        let offset = match up {
+            _ if self.is_own_root_view(n) => (0.0, 0.0),
+            Some(up) if !n.is_overlay() => return Err(up),
+            _ => own_origin(n),
+        };
+        Ok(PageOrigin {
+            epoch: 0,
+            scale: 1.0,
+            offset,
+            in_tree: key == self.root || up.is_some_and(|(_, up)| up.in_tree),
+        })
     }
 
     /// Inline attachments get their positions from their text's final layout.
@@ -1417,10 +1679,9 @@ impl<M: TextEngine> Core<M> {
                     let settle = |to: f32, at: f32, (least, most): (f32, f32)| {
                         if to == at { at } else { to.clamp(least, most) }
                     };
-                    // The browser host keeps no room for the insets, and
-                    // Android's offsets count from after the one before.
+                    // The browser host keeps no room for the insets.
                     let clear = match self.components.environment.os {
-                        Os::Web | Os::Android => Default::default(),
+                        Os::Web => Default::default(),
                         _ => inset,
                     };
                     let to = if scroll.horizontal {

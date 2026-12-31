@@ -317,6 +317,7 @@ impl<M: TextEngine> Core<M> {
         self.dirty_overlay_listeners();
         self.rust_rows.remove(&old_id);
         self.group_readers_linked(old_key, false);
+        self.anchor_path_changed(old_key);
         self.nodes[old_key as usize].parent = NO_KEY;
 
         // Swap the slot in place in both logical and layout child vectors.
@@ -328,7 +329,7 @@ impl<M: TextEngine> Core<M> {
         let new = &mut self.nodes[new_key as usize];
         new.parent = parent;
         let marked = new.positional.has(Positional::PLACEMENT);
-        self.note_arrival(parent, new_key, marked);
+        self.note_arrival(parent, marked);
         // The placeholder's key is freed below: what the parent settled of
         // its children's positions names the row now.
         self.child_replaced_in_place(parent, old_key, new_key);
@@ -529,7 +530,7 @@ impl<M: TextEngine> Core<M> {
         self.list_motion.taken_from = None;
         if old_parent != NO_KEY {
             if old_parent != parent {
-                self.unlink_placement(child);
+                self.anchor_path_changed(child);
             }
             self.unlink_inner(
                 child,
@@ -573,9 +574,9 @@ impl<M: TextEngine> Core<M> {
         }
         let node = &mut self.nodes[child as usize];
         node.parent = parent;
-        if from != parent {
+        if from == NO_KEY {
             let marked = node.positional.has(Positional::PLACEMENT);
-            self.note_arrival(parent, child, marked);
+            self.note_arrival(parent, marked);
         }
         self.group_readers_linked(child, true);
         if child_kind == Kind::Overlay {
@@ -838,6 +839,7 @@ impl<M: TextEngine> Core<M> {
         if !self.lists.is_empty() {
             self.note_taken_out(key);
         }
+        self.anchor_path_changed(key);
         self.unlink_inner(key, emit_remove, false, true)
     }
 
@@ -1108,9 +1110,30 @@ impl<M: TextEngine> Core<M> {
             return;
         };
         root.status_bar = setting;
+        self.status_bar_changed(key);
+    }
+
+    /// A page's or dialog's `systemBarsHidden`, in the same entry as its
+    /// `statusBar` ([`Core::set_status_bar`]).
+    pub(super) fn set_system_bars_hidden(&mut self, key: Key, hidden: Option<bool>) {
+        let Some(root) = self.nodes[key as usize].root.as_mut() else {
+            return;
+        };
+        root.system_bars_hidden = hidden;
+        self.status_bar_changed(key);
+    }
+
+    /// The entry of `key`'s `statusBar` and `systemBarsHidden` follows them:
+    /// one while either is set.
+    fn status_bar_changed(&mut self, key: Key) {
+        let Some(root) = self.nodes[key as usize].root.as_mut() else {
+            return;
+        };
+        let (setting, hidden) = (root.status_bar, root.system_bars_hidden);
+        let set = (setting.is_some() || hidden.is_some()).then(|| setting.unwrap_or_default());
         let entry = root.status_bar_entry;
-        match (setting, entry) {
-            (Some(s), Some(e)) => self.components.status_bars.set(e, s),
+        match (set, entry) {
+            (Some(s), Some(e)) => self.components.status_bars.set(e, s, hidden),
             (Some(_), None) => {
                 if !self.status_bar_nodes.contains(&key) {
                     self.status_bar_nodes.push(key);
@@ -1142,9 +1165,15 @@ impl<M: TextEngine> Core<M> {
             let Some(root) = self.nodes[key as usize].root.as_mut() else {
                 continue;
             };
-            match (in_tree, root.status_bar_entry, root.status_bar) {
-                (true, None, Some(setting)) => {
-                    root.status_bar_entry = Some(self.components.status_bars.add(setting));
+            let set = root.status_bar.is_some() || root.system_bars_hidden.is_some();
+            match (in_tree, root.status_bar_entry, set) {
+                (true, None, true) => {
+                    let setting = root.status_bar.unwrap_or_default();
+                    let entry = self
+                        .components
+                        .status_bars
+                        .add(setting, root.system_bars_hidden);
+                    root.status_bar_entry = Some(entry);
                 }
                 (false, Some(entry), _) => {
                     root.status_bar_entry = None;
@@ -1217,7 +1246,8 @@ impl<M: TextEngine> Core<M> {
             self.forget_outer(key);
             self.parent_lists.retain(|&k| k != key);
         }
-        if watched_bits & (overlay::watch::PRESS | overlay::watch::HOST) != 0 {
+        if watched_bits & (overlay::watch::PRESS | overlay::watch::HOST | overlay::watch::BACK) != 0
+        {
             self.dirty_overlay_watch();
         }
         if watched_bits & overlay::watch::HINT != 0 {
@@ -1267,6 +1297,8 @@ impl<M: TextEngine> Core<M> {
             self.release_relator(key);
         }
         if let Some(scroll) = node.scroll.as_ref() {
+            self.pinning_scrolls -=
+                usize::from(super::parent_viewport::holds_any(&scroll.page_sticky));
             if !scroll.dependents.is_empty() {
                 self.outer_released(&scroll.dependents);
             }
@@ -1292,7 +1324,7 @@ impl<M: TextEngine> Core<M> {
             self.overlay_released(key, state);
         }
         if let Some(root) = node.root.as_ref()
-            && root.status_bar.is_some()
+            && (root.status_bar.is_some() || root.system_bars_hidden.is_some())
         {
             if let Some(entry) = root.status_bar_entry {
                 self.components.status_bars.remove(entry);
@@ -1300,29 +1332,32 @@ impl<M: TextEngine> Core<M> {
             self.status_bar_nodes.retain(|&k| k != key);
         }
         self.orientation_pages.retain(|&(k, _)| k != key);
-        let marked = node.positional.has(Positional::PLACEMENT);
-        if marked {
-            self.components.placement_marks.remove(key);
-            if self.components.placement_counts.watches.get() > 0 {
-                // The elements inside live on by themselves, if they do.
-                let watches = self.components.executor.watches.borrow();
-                watches.dirty_contained(id, None);
-            }
+        if node.positional.has(Positional::PLACEMENT)
+            && self.components.placement_counts.watches.get() > 0
+        {
+            // The elements inside live on by themselves, if they do.
+            self.components
+                .executor
+                .watches
+                .borrow()
+                .dirty_contained(id);
         }
         // Children are released by their own ops (the whole subtree became
         // unreachable in JS); orphan them so they never point at a dead key.
+        let mut around_anchor = false;
         for &c in &node.children {
             if let Some(child) = self.nodes.get_mut(c as usize)
                 && child.parent == key
             {
                 child.parent = NO_KEY;
-                if marked && child.positional.has(Positional::PLACEMENT) {
-                    self.components.placement_roots.push(child.id);
-                }
                 if let Some(scheme) = kept_scheme {
                     self.taken_out_schemes.insert(c, scheme);
                 }
+                around_anchor |= self.anchor_paths.get_mut().contains(c);
             }
+        }
+        if around_anchor {
+            self.forget_anchor_paths();
         }
         if node.states & crate::tailwind::state::FOCUS_WITHIN != 0 {
             // The focus went with it, or is inside a child no longer in

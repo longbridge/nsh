@@ -1689,6 +1689,138 @@ fn a_window_replacing_the_first_one_inherits_the_launch_defaults_again() {
     assert_eq!(opened(&mut c), [("main".to_owned(), false)]);
 }
 
+/// The implicit first window opens whatever the app declares, without the
+/// attributes that need a grant it does not have.
+#[test]
+fn the_implicit_window_opens_without_ungranted_attributes() {
+    use crate::{
+        access::{Access, Capabilities},
+        desktop::{MainWindowOptions, WindowLevel, WindowPointerEvents as Pointer},
+    };
+
+    let caps = |json: &str| Capabilities::from_json(&serde_json::from_str(json).unwrap()).unwrap();
+    let narrow = r#"{ "windows": { "levels": ["normal"] } }"#;
+    let overlay = r#"{ "windows": { "overlay": true } }"#;
+    let (floating, normal) = (WindowLevel::Floating, WindowLevel::Normal);
+    // From nsh.json's `window` or from the app's own first render.
+    for launch in [true, false] {
+        for builtin in [false, true] {
+            for (declared, granted, asked, expected, denied) in [
+                // Click-through needs `overlay`; the level the main window
+                // always had does not need `windows`.
+                (
+                    "{}",
+                    None,
+                    (floating, Pointer::None),
+                    (floating, Pointer::Auto),
+                    1,
+                ),
+                (
+                    "{}",
+                    None,
+                    (floating, Pointer::BoxNone),
+                    (floating, Pointer::Auto),
+                    1,
+                ),
+                (
+                    overlay,
+                    None,
+                    (floating, Pointer::None),
+                    (floating, Pointer::None),
+                    0,
+                ),
+                // The host's grant narrows the app's.
+                (
+                    overlay,
+                    Some("{}"),
+                    (floating, Pointer::None),
+                    (floating, Pointer::Auto),
+                    1,
+                ),
+                // A list of levels holds for it too.
+                (
+                    narrow,
+                    None,
+                    (floating, Pointer::Auto),
+                    (normal, Pointer::Auto),
+                    1,
+                ),
+                (
+                    overlay,
+                    Some(narrow),
+                    (floating, Pointer::Auto),
+                    (normal, Pointer::Auto),
+                    1,
+                ),
+            ] {
+                let mut c = core();
+                c.set_access(Arc::new(Access {
+                    declared: caps(declared),
+                    granted: granted.map(caps),
+                }));
+                c.set_environment(crate::element::Environment {
+                    os: crate::platform::Os::MacOs,
+                    ..Default::default()
+                });
+                let attributes = WindowAttributes {
+                    title: Some("Notes".into()),
+                    level: Some(asked.0),
+                    pointer_events: Some(asked.1),
+                    ..Default::default()
+                };
+                let mut open = OpenWindow {
+                    implicit: !builtin,
+                    ..OpenWindow::default()
+                };
+                open.options.builtin = builtin;
+                open.options.id = "main".into();
+                if launch {
+                    c.set_main_window(&MainWindowOptions {
+                        attributes,
+                        ..Default::default()
+                    });
+                } else {
+                    open.options.attributes = attributes;
+                }
+                c.apply(Op::Create {
+                    id: 2,
+                    tag: Tag::Modal,
+                })
+                .unwrap();
+                c.apply(Op::Insert {
+                    parent: crate::ROOT_ID,
+                    child: 2,
+                    before: None,
+                })
+                .unwrap();
+                c.apply(Op::Command {
+                    id: 2,
+                    command: Command::Desktop(Box::new(DesktopCommand::OpenWindow(Box::new(open)))),
+                })
+                .unwrap();
+                let commands = window_commands(&c.commit().unwrap());
+                let opened = commands
+                    .iter()
+                    .find_map(|(_, command)| match command {
+                        DesktopCommand::OpenWindow(window) => Some(&window.options.attributes),
+                        _ => None,
+                    })
+                    .expect("the window opens");
+                let case = format!("{declared} {granted:?} {asked:?} {launch} {builtin}");
+                assert_eq!(opened.title.as_deref(), Some("Notes"), "{case}");
+                assert_eq!(
+                    (opened.level, opened.pointer_events),
+                    (Some(expected.0), Some(expected.1)),
+                    "{case}"
+                );
+                // The host's own record of the launch attributes says its part.
+                let said = c.denied.iter().filter(|m| m.contains("opens without"));
+                assert_eq!(said.count(), denied, "{case}: {:?}", c.denied);
+            }
+        }
+    }
+}
+
 #[test]
 fn the_screen_saver_launch_level_needs_a_grant_even_on_exempt_windows() {
     use crate::{
@@ -3477,4 +3609,42 @@ fn a_rust_windows_shortcuts_and_menus_read_its_scheme() {
         })
         .expect("the menu pops up");
     assert_eq!(run(&mut c, EventKind::Menu, popup).0, ["popup dark"]);
+}
+
+/// Two characters as wide as [`crate::element::class_text_measurer`] says
+/// they are drawn where it is called.
+fn measured() -> String {
+    let measure = crate::element::class_text_measurer("10px sans-serif", "dark:tabular-nums");
+    measure("12").0.to_string()
+}
+
+#[component]
+fn MeasuringWindow() -> impl IntoElement {
+    view()
+        .child(text(move || format!("main {} {}", shade(), measured())))
+        .child(
+            window()
+                .id("viewer")
+                .attributes(WindowAttributes {
+                    color_scheme: Some(Some(crate::platform::ColorScheme::Dark)),
+                    ..Default::default()
+                })
+                .content(|| text(move || format!("viewer {} {}", shade(), measured()))),
+        )
+}
+
+/// Text measured for a view's classes (a `DataTable` column fitted to its
+/// cells) resolves them in the color scheme of its window, as the view does.
+#[test]
+fn text_measured_for_classes_takes_its_windows_scheme() {
+    let mut c = Core::any(SizedEngine, size_pt(800.0, 600.0));
+    c.set_tokens(crate::element::tokens::sample());
+    c.set_environment(crate::element::Environment {
+        os: crate::platform::Os::MacOs,
+        ..Default::default()
+    });
+    c.mount_root(&Root::of::<MeasuringWindow>());
+    let texts = texts_of(&c.commit().unwrap());
+    assert!(texts.iter().any(|t| t == "viewer dark 20"), "{texts:?}");
+    assert!(texts.iter().any(|t| t == "main light 10"), "{texts:?}");
 }

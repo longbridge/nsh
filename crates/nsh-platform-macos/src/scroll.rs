@@ -68,8 +68,8 @@ use nsh_core::{
     input::scroll_target,
     scroll::{
         EdgeFade, MovedBars, ease_out, fading_edges, indicator_alpha, indicator_hold_left,
-        indicator_span_within, projected, rate, reveal_focus_delta, snap_duration, thumb_place,
-        thumb_scroll, visible_bar_shift, visible_edges,
+        indicator_span_within, projected, rate, reveal_delta, reveal_focus_delta, snap_duration,
+        thumb_place, thumb_scroll, visible_bar_shift, visible_edges,
         wheel_glide::{Glide, Notches},
     },
 };
@@ -377,6 +377,11 @@ pub(crate) struct Live {
     ticking: bool,
     /// The offset changed since it was last reported.
     report: bool,
+    /// Where the content ended (the far limits) before a batch changed it
+    /// under the motion in flight, moved along by every `ScrollBy` since
+    /// ([`keep_end`]); `None` once the next frame or input has compared it
+    /// with the limits it finds ([`back_from_lost_end`]).
+    end: Option<Offset>,
     /// When the indicator was last shown (ms).
     shown: f64,
     /// A wake-up for the end of the indicator's hold is on its way
@@ -820,16 +825,17 @@ fn glide_time_to(speed: f32, d: f32) -> f64 {
 /// glide that runs into an edge leaves it as AppKit's glide calculator
 /// does (tabulated): on a view that `bounces` it springs back from the
 /// edge, taking on at the glide's speed there, and on another it stops
-/// there. A glide from past an edge back in runs into the far one only.
+/// there. A glide from past an edge back in runs into the far one only, and
+/// one that is past the edge it moves towards springs back to it.
 fn coast(m: Motion, t: f64, min: f32, max: f32, bounces: bool) -> (f32, Option<Motion>) {
     let max = max.max(min);
     match m {
         Motion::Still(at) => (at, None),
         Motion::Glide { from, speed } => {
             let at = glide_at(from, speed, t);
-            let edge = if speed > 0.0 && at > max && from <= max {
+            let edge = if speed > 0.0 && at > max {
                 Some(max)
-            } else if speed < 0.0 && at < min && from >= min {
+            } else if speed < 0.0 && at < min {
                 Some(min)
             } else {
                 None
@@ -1017,6 +1023,9 @@ fn phase(view: &NshView) -> Phase {
 
 fn set_phase(view: &NshView, phase: Phase) {
     if let Some(s) = view.state_mut().scroll.as_mut() {
+        if phase == Phase::Idle {
+            s.live.end = None;
+        }
         s.live.phase = phase;
     }
 }
@@ -2038,6 +2047,11 @@ enum Indicator {
 fn tick(surface: &Rc<Surface>, view: &NshView, now: f64) -> Tick {
     let sampled = {
         let mut state = view.state_mut();
+        if state.scroll.as_ref().is_some_and(|s| s.live.end.is_some()) {
+            drop(state);
+            take_back(surface, view, now);
+            state = view.state_mut();
+        }
         let Some(s) = state.scroll.as_mut() else {
             return Tick::Done;
         };
@@ -3420,9 +3434,11 @@ pub(crate) fn config(
 pub(crate) fn content(surface: &Rc<Surface>, view: &NshView, size: Size<Points>) {
     let (past, zooms) = {
         let mut state = view.state_mut();
+        let viewport = state.frame.size;
         let Some(s) = state.scroll.as_mut() else {
             return;
         };
+        keep_end(s, viewport);
         s.content = (size.width.0, size.height.0);
         let zooms = s.behavior.zooms();
         (past_end(&state), zooms)
@@ -3455,11 +3471,184 @@ fn past_end(state: &ViewState) -> bool {
 /// shrank does ([`content`]); otherwise the space below the content
 /// shows empty until the next scroll. Waits for the frame, not now: a
 /// `ScrollContent` later in the batch may grow the content with it.
-pub(crate) fn resized(surface: &Rc<Surface>, view: &NshView) {
+pub(crate) fn resized(surface: &Rc<Surface>, view: &NshView, old: Size<Points>) {
+    if let Some(s) = view.state_mut().scroll.as_mut() {
+        keep_end(s, old);
+    }
     if past_end(&view.state()) {
         ensure_ticking(surface, view);
     }
     update_fade(view);
+}
+
+/// Moves what is in flight (a gesture, an animation, the trackpad offsets
+/// still to show) by `d`, for an offset that moves by it.
+fn move_motion(live: &mut Live, d: Offset) {
+    live.phase = match live.phase {
+        // The thumb stays under the pointer: the next move scrolls
+        // to where it points, past the shift.
+        Phase::Wheel {
+            last,
+            total,
+            gesture,
+            raw,
+            glide,
+        } => Phase::Wheel {
+            last,
+            total,
+            gesture,
+            raw: raw + d,
+            glide: glide.shifted(d.into()),
+        },
+        Phase::Animate {
+            from,
+            to,
+            start,
+            duration,
+            momentum,
+            end,
+        } => Phase::Animate {
+            from: from + d,
+            to: to + d,
+            start,
+            duration,
+            momentum,
+            end,
+        },
+        Phase::Coast {
+            start,
+            x,
+            y,
+            momentum,
+        } => Phase::Coast {
+            start,
+            x: x.shifted(d.x),
+            y: y.shifted(d.y),
+            momentum,
+        },
+        other => other,
+    };
+    if let Some(r) = live.resampled.as_mut() {
+        for p in &mut r.points {
+            p.1 = p.1 + d;
+        }
+    }
+}
+
+/// How far (points, 0 or less) an offset of `p` goes back when the end of
+/// its content moved from `end` to `max`: with the end, so a stretch past it
+/// stays, but not to before it. Content that only got shorter below what
+/// shows leaves the offset alone.
+fn back_with_end(p: f32, end: f32, max: f32) -> f32 {
+    -(end - max).min(p - max).max(0.0)
+}
+
+/// Keeps where the content of `s` ends in a `viewport`, before a batch
+/// moves that end under a motion: the frames of a motion under which no
+/// content changes then have nothing to compare.
+fn keep_end(s: &mut ScrollState, viewport: Size<Points>) {
+    if s.live.phase != Phase::Idle && s.live.end.is_none() {
+        s.live.end = Some(range(s, (viewport.width.0, viewport.height.0)).1);
+    }
+}
+
+/// Content that got shorter while `view` moves takes the view back to its
+/// new end, and the motion goes on from there: a glide springs back from the
+/// end at the speed it has, fingers stretch the content from the end, and an
+/// animated scroll or a mouse wheel's glide goes no further than the end.
+/// Otherwise nothing shows until the motion is over. It runs at the next
+/// frame, once the whole batch is applied, or before input that comes
+/// earlier and moves the view within the new limits. Zoomed content is
+/// centered instead, and a view at rest goes back in [`tick`].
+#[inline]
+fn back_from_lost_end(surface: &Rc<Surface>, view: &NshView) {
+    let kept = view
+        .state()
+        .scroll
+        .as_ref()
+        .is_some_and(|s| s.live.end.is_some());
+    if kept {
+        take_back(surface, view, now(surface));
+    }
+}
+
+/// [`back_from_lost_end`] of a view whose content a batch changed
+/// ([`keep_end`]), at `now`: the frame's time, or the one input comes at.
+#[cold]
+fn take_back(surface: &Rc<Surface>, view: &NshView, now: f64) {
+    let to = {
+        let mut state = view.state_mut();
+        let Some(end) = state.scroll.as_mut().and_then(|s| s.live.end.take()) else {
+            return;
+        };
+        let (min, max) = limits(&state);
+        let max = Offset::new(max.x.max(min.x), max.y.max(min.y));
+        let Some(s) = state.scroll.as_mut() else {
+            return;
+        };
+        let lost = end.x > max.x || end.y > max.y;
+        if !lost
+            || s.behavior.zooms()
+            || matches!(
+                s.live.phase,
+                Phase::Idle | Phase::Thumb { .. } | Phase::Zoom { .. }
+            )
+        {
+            return;
+        }
+        let back = |p: Offset| {
+            Offset::new(
+                back_with_end(p.x, end.x, max.x),
+                back_with_end(p.y, end.y, max.y),
+            )
+        };
+        let within = |p| clamp(p, (min, max));
+        match &mut s.live.phase {
+            // It goes where it was asked to, not by how far it had left,
+            // and arrives when it would have: from where it is by now, on
+            // what is left of its curve.
+            Phase::Animate {
+                from,
+                to,
+                start,
+                duration,
+                ..
+            } => {
+                let done = ease_out((now - *start) / *duration);
+                let at = from.lerp(*to, done);
+                let at = at + back(at);
+                *to = within(*to);
+                *from = to.lerp(at, 1.0 / (1.0 - done).max(0.01));
+                at
+            }
+            _ => {
+                let d = back(goal(s));
+                move_motion(&mut s.live, d);
+                if let Phase::Wheel {
+                    gesture: false,
+                    raw,
+                    glide,
+                    ..
+                } = &mut s.live.phase
+                {
+                    let target = within(*raw);
+                    if target != *raw && now < glide.end() {
+                        let here = Offset::from(glide.value((*raw).into(), now));
+                        // At the end by now, it stops there: its speed would
+                        // carry it past.
+                        *glide = if within(here) == here {
+                            glide.retargeted((*raw).into(), target.into(), now)
+                        } else {
+                            Glide::new(within(here).into(), target.into(), now)
+                        };
+                    }
+                    *raw = target;
+                }
+                pos(s) + d
+            }
+        }
+    };
+    moved_to(surface, view, to);
 }
 
 /// `ScrollBy`: the core keeps the visible content in place (items above
@@ -3471,10 +3660,12 @@ pub(crate) fn resized(surface: &Rc<Surface>, view: &NshView) {
 pub(crate) fn scroll_by(surface: &Rc<Surface>, view: &NshView, dx: f32, dy: f32) {
     let (p, d) = {
         let mut state = view.state_mut();
+        let viewport = state.frame.size;
         let Some(s) = state.scroll.as_mut() else {
             return;
         };
         s.applied = s.applied.wrapping_add(1);
+        keep_end(s, viewport);
         // The off axis would only push the content out of the viewport
         // (zoomed content moves along both).
         let d = if s.behavior.zooms() {
@@ -3483,55 +3674,8 @@ pub(crate) fn scroll_by(surface: &Rc<Surface>, view: &NshView, dx: f32, dy: f32)
             Offset::default().with(s.horizontal, if s.horizontal { dx } else { dy })
         };
         // A gesture or animation in flight moves along.
-        s.live.phase = match s.live.phase {
-            // The thumb stays under the pointer: the next move scrolls
-            // to where it points, past the shift.
-            Phase::Wheel {
-                last,
-                total,
-                gesture,
-                raw,
-                glide,
-            } => Phase::Wheel {
-                last,
-                total,
-                gesture,
-                raw: raw + d,
-                glide: glide.shifted(d.into()),
-            },
-            Phase::Animate {
-                from,
-                to,
-                start,
-                duration,
-                momentum,
-                end,
-            } => Phase::Animate {
-                from: from + d,
-                to: to + d,
-                start,
-                duration,
-                momentum,
-                end,
-            },
-            Phase::Coast {
-                start,
-                x,
-                y,
-                momentum,
-            } => Phase::Coast {
-                start,
-                x: x.shifted(d.x),
-                y: y.shifted(d.y),
-                momentum,
-            },
-            other => other,
-        };
-        if let Some(r) = s.live.resampled.as_mut() {
-            for p in &mut r.points {
-                p.1 = p.1 + d;
-            }
-        }
+        move_motion(&mut s.live, d);
+        s.live.end = s.live.end.map(|end| end + d);
         s.live.report = true;
         (pos(s), d)
     };
@@ -3616,6 +3760,7 @@ pub(crate) fn sticky(surface: &Rc<Surface>, view: &NshView, cells: &[StickyCell]
 pub(crate) fn behavior(surface: &Rc<Surface>, view: &NshView, behavior: &ScrollBehavior) {
     let (inset, refresh, held, zoom, stopped) = {
         let mut state = view.state_mut();
+        let viewport = state.frame.size;
         let Some(s) = state.scroll.as_mut() else {
             return;
         };
@@ -3623,6 +3768,9 @@ pub(crate) fn behavior(surface: &Rc<Surface>, view: &NshView, behavior: &ScrollB
             || s.behavior.zooms() != behavior.zooms()
             || s.behavior.center_content != behavior.center_content;
         let refresh = s.behavior.refresh_indicator != behavior.refresh_indicator;
+        if inset {
+            keep_end(s, viewport);
+        }
         s.behavior = behavior.clone();
         // Within the new limits; back to 1 when it zooms no more.
         let zoom = if behavior.zooms() {
@@ -3966,6 +4114,7 @@ fn ancestors(view: &NshView) -> impl Iterator<Item = NshView> {
 /// current visual offset so a mouse press inside it lands on a stationary
 /// control without interrupting programmatic or keyboard scroll animations.
 pub(crate) fn stop_for_press(surface: &Rc<Surface>, view: &NshView) {
+    back_from_lost_end(surface, view);
     let active = match phase(view) {
         Phase::Animate { momentum: true, .. } => true,
         Phase::Wheel {
@@ -4338,6 +4487,7 @@ pub(crate) fn wheel_begin(surface: &Rc<Surface>, view: &NshView) {
     if !enabled(view) {
         return;
     }
+    back_from_lost_end(surface, view);
     interrupt(surface, view);
     let cleared = view.state_mut().scroll.as_mut().is_some_and(|s| {
         let cleared = !s.live.refreshing && std::mem::take(&mut s.live.dismissing);
@@ -4395,6 +4545,7 @@ pub(crate) fn wheel(
     if !enabled(view) {
         return;
     }
+    back_from_lost_end(surface, view);
     let (gesture, total, prev, glide) = match phase(view) {
         Phase::Wheel {
             gesture,
@@ -4511,6 +4662,7 @@ pub(crate) fn wheel(
 /// back from past an edge, snaps, or waits for the system's momentum to
 /// glide ([`momentum_begin`]).
 pub(crate) fn wheel_end(surface: &Rc<Surface>, view: &NshView, speed: Offset, time: f64) {
+    back_from_lost_end(surface, view);
     let Phase::Wheel { gesture, total, .. } = phase(view) else {
         return;
     };
@@ -4571,6 +4723,7 @@ pub(crate) fn wheel_end(surface: &Rc<Surface>, view: &NshView, speed: Offset, ti
 /// springs back or snaps instead does not take it; one gliding back in
 /// from past an edge ([`release`]) does, unchanged.
 pub(crate) fn momentum_begin(surface: &Rc<Surface>, view: &NshView) -> bool {
+    back_from_lost_end(surface, view);
     match phase(view) {
         Phase::AwaitMomentum { lift, speed, .. } => {
             let (from, delay) = {
@@ -4613,6 +4766,7 @@ pub(crate) fn momentum_begin(surface: &Rc<Surface>, view: &NshView) -> bool {
 /// edge it ran into goes on and ends by itself ([`tick`] sends the events
 /// then).
 pub(crate) fn momentum_end(surface: &Rc<Surface>, view: &NshView) {
+    back_from_lost_end(surface, view);
     let Phase::Coast {
         start,
         x,
@@ -4893,11 +5047,32 @@ fn rect_in(target: &NshView, rect: CGRect, scroll: &NshView) -> CGRect {
     )
 }
 
+/// How far a scroll view moves along an axis for the focused span
+/// `[start, end)`, counted from the content inset before it: `clear` is what
+/// the insets leave of the `viewport`. The rule is that of
+/// [`nsh_core::scroll::reveal`], which moves the other desktops' views: a span
+/// longer than `clear`, but not than the viewport, moves by the least that
+/// fills the clear part, and stays while it does.
+fn focus_delta(start: f32, end: f32, clear: f32, viewport: f32) -> f32 {
+    const ROUNDING: f32 = 0.5;
+    let len = end - start;
+    let by = |start: f32, end: f32| reveal_delta(Points(start), Points(end), Points(clear)).0;
+    if clear <= 0.0 || len <= clear + ROUNDING || len > viewport + ROUNDING {
+        reveal_focus_delta(Points(start), Points(end), Points(clear)).0
+    } else if start < 0.0 {
+        // From the other end; only inwards, as a move back for the margin
+        // would hide some of it.
+        -by(clear - end, clear - start).max(0.0)
+    } else {
+        by(start, end).max(0.0)
+    }
+}
+
 /// Scrolls the scroll views around `target` (animated) so that the
 /// rectangle `rect_in` gives in each one's viewport shows.
 fn reveal_with(surface: &Rc<Surface>, target: &NshView, rect_in: impl Fn(&NshView) -> CGRect) {
-    // Content moved by the scroll views inside, which rectangles measured
-    // now do not show yet.
+    // How far the content of the scroll views inside has yet to go, which
+    // rectangles measured now do not show.
     let (mut moved_x, mut moved_y) = (0.0, 0.0);
     let mut current = target.parent_view();
     while let Some(view) = current {
@@ -4906,7 +5081,7 @@ fn reveal_with(surface: &Rc<Surface>, target: &NshView, rect_in: impl Fn(&NshVie
             continue;
         }
         let bounds = rect_in(&view);
-        let (base, p, lims, lead, dims) = {
+        let (base, p, lims, lead, dims, whole, mirrored) = {
             let state = view.state();
             let Some(s) = &state.scroll else { continue };
             let base = match s.live.phase {
@@ -4917,22 +5092,29 @@ fn reveal_with(surface: &Rc<Surface>, target: &NshView, rect_in: impl Fn(&NshVie
             // Between the content insets, where bars may float.
             let inset = s.behavior.content_inset.map(|v| v.0);
             let lead = Offset::new(inset.left, inset.top);
+            let whole = Offset::new(viewport(&state, true), viewport(&state, false));
             let dims = Offset::new(
-                viewport(&state, true) - inset.left - inset.right,
-                viewport(&state, false) - inset.top - inset.bottom,
+                whole.x - inset.left - inset.right,
+                whole.y - inset.top - inset.bottom,
             );
-            (base, pos(s), limits(&state), lead, dims)
+            let mirrored = s.horizontal && s.mirrored;
+            (base, pos(s), limits(&state), lead, dims, whole, mirrored)
         };
         // Along both axes: the limits keep a view where it does not move.
         let reveal = |start: f64, len: f64, moved: f32, horizontal: bool| {
+            let (start, len) = (start as f32 - moved, len as f32);
+            let (dim, whole) = (dims.along(horizontal), whole.along(horizontal));
+            // A mirrored view counts from its right.
+            let start = if horizontal && mirrored {
+                whole - start - len
+            } else {
+                start
+            };
             // Pending animations count from where they are headed.
-            let start = start as f32
-                - moved
-                - (base.along(horizontal) - p.along(horizontal))
-                - lead.along(horizontal);
-            let end = Points(start + len as f32);
-            let dim = Points(dims.along(horizontal));
-            base.along(horizontal) + reveal_focus_delta(Points(start), end, dim).0
+            let start =
+                start - (base.along(horizontal) - p.along(horizontal)) - lead.along(horizontal);
+            let end = start + len;
+            base.along(horizontal) + focus_delta(start, end, dim, whole)
         };
         let (o, size) = (bounds.origin, bounds.size);
         let to = clamp(
@@ -4942,19 +5124,40 @@ fn reveal_with(surface: &Rc<Surface>, target: &NshView, rect_in: impl Fn(&NshVie
             ),
             lims,
         );
-        if base.distance(to) < 0.5 {
-            continue;
-        }
-        moved_x += to.x - base.x;
-        moved_y += to.y - base.y;
-        interrupt(surface, &view);
-        animate_to(surface, &view, to, ANIMATION, false, true);
+        let to = if base.distance(to) < 0.5 {
+            base
+        } else {
+            interrupt(surface, &view);
+            animate_to(surface, &view, to, ANIMATION, false, true);
+            to
+        };
+        // What a scroll that still runs has left, too. A mirrored view's
+        // content follows the offset to the right.
+        moved_x += if mirrored { p.x - to.x } else { to.x - p.x };
+        moved_y += to.y - p.y;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A focused view longer than what the insets leave (456 of 600 points)
+    /// scrolls in unless it covers that; one longer than the viewport stays
+    /// when some of it shows.
+    #[test]
+    fn a_focused_view_longer_than_what_the_insets_leave_scrolls_in() {
+        let by = |start: f32, len: f32| focus_delta(start, start + len, 456.0, 600.0);
+        assert_eq!(by(450.0, 470.0), 434.0);
+        assert_eq!(by(-464.0, 470.0), -434.0);
+        for start in [16.0, 6.0, 0.1, -10.0, -14.1, -20.0, -30.0] {
+            assert_eq!(by(start, 470.0), 0.0, "{start}");
+        }
+        assert_eq!(by(450.0, 600.4), 434.0);
+        assert_eq!(by(450.0, 700.0), 0.0);
+        assert_eq!(by(-694.0, 700.0), 0.0);
+        assert_eq!(by(430.0, 48.0), 38.0);
+    }
 
     /// A view at rest goes back within its limits from past either end:
     /// a `ScrollBy` that left a list 144 pt before its start comes back
@@ -5711,6 +5914,260 @@ mod tests {
             (glide_at(1000.0, -1.0, 700.0), None)
         );
         assert!(coast(free, 300.0, 0.0, 9400.0, true).1.is_some());
+        // The edge moved to before where it started: no glide on past it.
+        let (at, next) = coast(glide, 105.6, 0.0, 9000.0, true);
+        assert!(matches!(next, Some(Motion::Spring { edge: 9000.0, .. })));
+        assert!((9000.0..9100.0).contains(&at), "{at}");
+        assert_eq!(coast(glide, 105.6, 0.0, 9000.0, false), (9000.0, None));
+    }
+
+    /// Content that lost its end under a view that moves takes it back to
+    /// the new end, a stretch past the end and offsets before it stay.
+    #[test]
+    fn a_moving_view_goes_back_with_the_end_of_its_content() {
+        // Within the old end, and past the new one: to the new one.
+        assert_eq!(back_with_end(3200.0, 10578.0, 858.0), 858.0 - 3200.0);
+        // Stretched 12 points past the old end: as far past the new one.
+        assert_eq!(back_with_end(10590.0, 10578.0, 858.0), 858.0 - 10578.0);
+        // Still before the new end, at the same end, or with more content.
+        assert_eq!(back_with_end(800.0, 10578.0, 858.0), 0.0);
+        assert_eq!(back_with_end(870.0, 858.0, 858.0), 0.0);
+        assert_eq!(back_with_end(870.0, 858.0, 900.0), 0.0);
+
+        // A glide goes on from the new end at the speed it has there.
+        let glide = Motion::Glide {
+            from: 3200.0,
+            speed: 6.0,
+        };
+        let (p, _) = coast(glide, 200.0, 0.0, 10578.0, true);
+        let moved = glide.shifted(back_with_end(p, 10578.0, 858.0));
+        let (at, _) = coast(moved, 200.0, 0.0, 858.0, true);
+        assert!((at - 858.0).abs() < 0.01, "{at}");
+        let (at, next) = coast(moved, 216.0, 0.0, 858.0, true);
+        assert!((858.0..958.0).contains(&at), "{at}");
+        assert!(
+            matches!(next, Some(Motion::Spring { since, .. }) if (since - 200.0).abs() < 0.1),
+            "{next:?}"
+        );
+    }
+
+    /// A detached 300 by 200 scroll view at `y` of 8,000 points of content
+    /// moving in `phase`, whose content then got 1,000 points long (it ends
+    /// at 800) without a frame since.
+    fn shortened(y: f32, phase: impl FnOnce(f64) -> Phase) -> (Rc<Surface>, NshView) {
+        use nsh_core::{Bounds, MountBatch, MountItem, Point, ViewKind};
+
+        // SAFETY: a detached hierarchy with no window, application or event
+        // monitor, on this thread.
+        let mtm = unsafe { objc2::MainThreadMarker::new_unchecked() };
+        let surface = Surface::detached_for_tests(mtm, nsh_engine::Environment::default());
+        let batch = MountBatch {
+            items: vec![
+                MountItem::Create {
+                    id: 10,
+                    kind: ViewKind::Scroll,
+                },
+                MountItem::Frame {
+                    id: 10,
+                    frame: Bounds::new(Point::default(), Size::new(Points(300.0), Points(200.0))),
+                },
+                MountItem::ScrollContent {
+                    id: 10,
+                    size: Size::new(Points(300.0), Points(8000.0)),
+                },
+            ],
+        };
+        let view = {
+            let mut mounter = surface.mounter.borrow_mut();
+            mounter.begin_batch(&batch.items);
+            for item in &batch.items {
+                mounter.apply(&surface, item);
+            }
+            mounter.end_batch(&surface);
+            mounter.views.get(&10).cloned().expect("the scroll view")
+        };
+        moved_to(&surface, &view, Offset::new(0.0, y));
+        set_phase(&view, phase(now(&surface)));
+        content(&surface, &view, Size::new(Points(300.0), Points(1000.0)));
+        (surface, view)
+    }
+
+    /// A list that keeps its rows in place while the rows above change size
+    /// (`ScrollBy` and `ScrollContent` in one batch, in either order) stays,
+    /// also stretched past its end; a viewport that grew takes the view back.
+    #[test]
+    fn rows_kept_in_place_stay_while_the_view_moves() {
+        let _appkit = crate::test_appkit::lock();
+        use nsh_core::{Bounds, MountItem, Point};
+
+        let short = Size::new(Points(300.0), Points(900.0));
+        for past in [-10.0, 12.0] {
+            for by_first in [true, false] {
+                // It ends at 800, and at 700 once 100 points above are gone.
+                let (surface, view) = shortened(3200.0, held(3200.0));
+                back_from_lost_end(&surface, &view);
+                set_phase(&view, held(800.0 + past)(now(&surface)));
+                moved_to(&surface, &view, Offset::new(0.0, 800.0 + past));
+                if by_first {
+                    scroll_by(&surface, &view, 0.0, -100.0);
+                }
+                content(&surface, &view, short);
+                if !by_first {
+                    scroll_by(&surface, &view, 0.0, -100.0);
+                }
+                back_from_lost_end(&surface, &view);
+                assert_eq!(current(&view).y, 700.0 + past, "{by_first}");
+            }
+        }
+        let (surface, view) = shortened(3200.0, held(3200.0));
+        back_from_lost_end(&surface, &view);
+        assert_eq!(current(&view).y, 800.0);
+        let size = Size::new(Points(300.0), Points(300.0));
+        let frame = Bounds::new(Point::default(), size);
+        let mut mounter = surface.mounter.borrow_mut();
+        mounter.apply(&surface, &MountItem::Frame { id: 10, frame });
+        drop(mounter);
+        back_from_lost_end(&surface, &view);
+        assert_eq!(current(&view).y, 700.0);
+    }
+
+    fn held(y: f32) -> impl FnOnce(f64) -> Phase {
+        move |now| Phase::Wheel {
+            last: now,
+            total: 0.0,
+            gesture: true,
+            raw: Offset::new(0.0, y),
+            glide: Glide::default(),
+        }
+    }
+
+    /// Fingers that move before the next frame scroll content that got
+    /// shorter from its new end, one to one back in and a twentieth out.
+    #[test]
+    fn fingers_go_on_from_the_end_of_shorter_content() {
+        let _appkit = crate::test_appkit::lock();
+        for (dy, at) in [(-20.0, 780.0), (80.0, 804.0)] {
+            let (surface, view) = shortened(3200.0, held(3200.0));
+            wheel(&surface, &view, 0.0, dy, false, now(&surface));
+            let goal = goal(view.state().scroll.as_deref().unwrap());
+            assert!((goal.y - at).abs() < 0.01, "{dy}: {goal:?}");
+            // The frame after it has nothing left to take back.
+            back_from_lost_end(&surface, &view);
+            wheel(&surface, &view, 0.0, dy, false, now(&surface) + 8.0);
+            let goal = super::goal(view.state().scroll.as_deref().unwrap());
+            assert!((goal.y - (2.0 * at - 800.0)).abs() < 0.01, "{dy}: {goal:?}");
+        }
+    }
+
+    /// Momentum that ends before the next frame springs back to the new
+    /// end, not past the start.
+    #[test]
+    fn momentum_that_ends_rests_at_the_end_of_shorter_content() {
+        let _appkit = crate::test_appkit::lock();
+        let (surface, view) = shortened(3200.0, |now| Phase::Coast {
+            start: now - 20.0,
+            x: Motion::Still(0.0),
+            y: Motion::Glide {
+                from: 3100.0,
+                speed: 6.0,
+            },
+            momentum: true,
+        });
+        momentum_end(&surface, &view);
+        back_from_lost_end(&surface, &view);
+        match phase(&view) {
+            Phase::Coast { y, .. } => assert!((y.target() - 800.0).abs() < 0.01, "{y:?}"),
+            phase => {
+                assert_eq!(phase, Phase::Idle);
+                let y = current(&view).y;
+                assert!((y - 800.0).abs() < 0.5, "{y}");
+            }
+        }
+    }
+
+    /// An animated scroll goes where it was asked to, but no further than
+    /// the new end, from the new end when it was past it; a smooth wheel's
+    /// target stops there too.
+    #[test]
+    fn animated_scrolls_stop_at_the_end_of_shorter_content() {
+        let _appkit = crate::test_appkit::lock();
+        for (from, target, start_at, stop_at) in [
+            (3200.0, 5000.0, 800.0, 800.0),
+            (700.0, 5000.0, 700.0, 800.0),
+            (3200.0, 0.0, 800.0, 0.0),
+        ] {
+            let (surface, view) = shortened(from, |now| Phase::Animate {
+                from: Offset::new(0.0, from),
+                to: Offset::new(0.0, target),
+                start: now,
+                duration: 300.0,
+                momentum: false,
+                end: true,
+            });
+            back_from_lost_end(&surface, &view);
+            let Phase::Animate { from: at, to, .. } = phase(&view) else {
+                panic!("it still moves");
+            };
+            // A few points: what it went since `now`.
+            assert!((at.y - start_at).abs() < 5.0, "{from} to {target}: {at:?}");
+            assert_eq!(to.y, stop_at, "{from} to {target}");
+            assert!((current(&view).y - start_at).abs() < 5.0);
+        }
+
+        // Half way in time it goes on from where it is, without a halt, and
+        // arrives when it would have.
+        let (surface, view) = shortened(0.0, |now| Phase::Animate {
+            from: Offset::default(),
+            to: Offset::new(0.0, 820.0),
+            start: now - 100.0,
+            duration: 300.0,
+            momentum: false,
+            end: true,
+        });
+        let began = now(&surface);
+        let at = |now| match phase(&view) {
+            Phase::Animate {
+                from,
+                to,
+                start,
+                duration,
+                ..
+            } => from.lerp(to, ease_out((now - start) / duration)).y,
+            phase => panic!("{phase:?}"),
+        };
+        let (before, ends) = (at(began + 8.0), at(began + 400.0));
+        take_back(&surface, &view, began + 8.0);
+        assert!((at(began + 8.0) - before).abs() < 0.1);
+        assert!((current(&view).y - before).abs() < 0.1);
+        assert!(at(began + 16.0) > before + 5.0);
+        assert_eq!((ends, at(began + 400.0)), (820.0, 800.0));
+
+        // A smooth wheel goes to the new end at most, however fast it is.
+        for from in [700.0, 3200.0] {
+            let (surface, view) = shortened(from, |now| Phase::Wheel {
+                last: now,
+                total: 5000.0 - from,
+                gesture: false,
+                raw: Offset::new(0.0, 5000.0),
+                glide: Glide::new(
+                    Offset::new(0.0, from - 300.0).into(),
+                    Offset::new(0.0, 5000.0).into(),
+                    now - 60.0,
+                ),
+            });
+            let began = now(&surface);
+            take_back(&surface, &view, began + 8.0);
+            let Phase::Wheel { raw, glide, .. } = phase(&view) else {
+                panic!("it still moves");
+            };
+            assert_eq!(raw.y, 800.0);
+            for ms in 8..600 {
+                let y = Offset::from(glide.value(raw.into(), began + f64::from(ms))).y;
+                assert!(y < 800.5, "{from}: {y} after {ms} ms");
+            }
+            let last = Offset::from(glide.value(raw.into(), glide.end())).y;
+            assert_eq!(last, 800.0);
+        }
     }
 
     /// Let go past an edge, a view moves on as AppKit's glide calculator

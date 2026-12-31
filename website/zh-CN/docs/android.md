@@ -224,6 +224,28 @@ ViewCompat.setOnApplyWindowInsetsListener(webView, (v, insets) -> {
 });
 ```
 
+### 折叠屏
+
+Android 只通过 Jetpack 库 WindowManager（`androidx.window:window`，Java 另需 `androidx.window:window-java`）告知折痕。NSH 不自带这个库：由自带它的宿主把分隔显示屏的折痕传给 `setWindowFold`，应用再用 `reservedRegions()` 避开折痕布局（[保留区域](./device-and-environment.md#保留区域)）。折痕属于整个窗口，应用拿到的是穿过其视图的那一段，所以位于折痕旁边的视图读不到折痕。NSH 单独打包的应用没有宿主来传，在 Android 上读不到折痕。
+
+`FoldingFeature.isSeparating()` 为真时折痕分隔显示屏：显示屏折到一半，或者两块屏幕之间有铰链，即使展平也是如此。它的范围就是折痕本身，不含 UIKit 加上的边距：显示屏无缝折叠时它是一条线。宿主可以传一个更宽的矩形，让应用的内容离折痕远一些。
+
+```java
+WindowInfoTrackerCallbackAdapter tracker =
+        new WindowInfoTrackerCallbackAdapter(WindowInfoTracker.getOrCreate(activity));
+Consumer<WindowLayoutInfo> folds = info -> {
+    Rect fold = null;
+    for (DisplayFeature feature : info.getDisplayFeatures()) {
+        if (feature instanceof FoldingFeature && ((FoldingFeature) feature).isSeparating()) {
+            fold = feature.getBounds(); // 窗口坐标的像素
+        }
+    }
+    nshView.setWindowFold(fold);
+};
+// 在 onStart 中注册；在 onStop 中调用 tracker.removeWindowLayoutInfoListener(folds)。
+tracker.addWindowLayoutInfoListener(activity, ContextCompat.getMainExecutor(activity), folds);
+```
+
 ## `NshView`
 
 | 方法 | 说明 |
@@ -237,6 +259,7 @@ ViewCompat.setOnApplyWindowInsetsListener(webView, (v, insets) -> {
 | `setFontScale(float scale)` | 代替系统字体大小的文字大小（1 为默认）：文字和输入框按它重新排版，`fontScale()` 读到它，立即生效，此后加载的应用也一样；长度保持原样。`0` 跟随系统。 |
 | `setUiScale(float scale)` | 界面缩放（1 为默认，范围 0.5 到 3）：文字、间距、尺寸、边框和图片一起放大，应用在相应缩小的视图中布局，立即生效，此后加载的应用也一样（[界面缩放](./device-and-environment.md#界面缩放)）。 |
 | `setAdditionalSafeAreaInsets(int left, int top, int right, int bottom)` | 宿主为自己悬浮在视图上方的界面（如盖在内容上的底部标签栏）额外加到安全区的像素，类似 UIKit 的 `additionalSafeAreaInsets`：`safeAreaInsets()` 读到的是系统栏覆盖部分加上它，内容可以滚到这些界面下方、末尾仍不被遮挡；修改后已显示的页面也会跟着更新。全部传 `0` 即移除。须在 UI 线程调用。 |
+| `setWindowFold(Rect bounds)` | 分隔显示屏的折痕（`FoldingFeature.isSeparating()`），窗口坐标的像素，来自宿主自带的 Jetpack 库 WindowManager；没有这样的折痕时传 `null`。范围就是折痕本身，不含边距；宿主可以传一个更宽的矩形。折痕穿过视图时，应用会在 `reservedRegions()` 中读到一个 `"division"`，不穿过时没有；视图移动时会跟着更新（[折叠屏](#折叠屏)）。须在 UI 线程调用。 |
 | `setThemeOverrides(String json)` | 把宿主的品牌加在应用的[主题](./tailwind.md#主题-token)之上：格式与 `nsh.json` 的 `"theme"` 相同的主题文件。其中的 token 在浅色和深色模式下都覆盖应用的同名 token，应用的其他 token 保持不变。立即生效，并作用于之后加载的应用；`null` 恢复应用自己的主题。文件无法解析时抛出 `IllegalArgumentException`。 |
 | `registerFont(byte[] data)` | 注册宿主自带的字体文件（TrueType、OpenType、WOFF 或 WOFF2）。应用在 `fontFamily` 里写它的字体族名，不必把文件打进 bundle。加载前注册的字体在该应用的第一帧就可用；应用运行中注册的，从下一次排版开始使用。`data` 不是字体时抛出 `IllegalArgumentException`。同一文件再注册一次不会重复加入。 |
 | `setStorageDirectory(File dir)` | 接下来加载的应用保存其[存储](../modules/nsh.md#storage)的目录；`null`：应用私有目录内的 `files/nsh/<app id>`，按应用自己的 id。 |
