@@ -1195,6 +1195,19 @@ export function Badge(props: { label: string }) {
 
 Its exports are its specifier or start with it (`acme-badge`, `acme-badge/icons`), and its files stay inside it. Apps import it as they import their own modules, and `nsh check` checks their TSX against its source. Publish a version by tagging it (`git tag v0.1.0 && git push --tags`); the tag's version must be the one its `nsh.json` says.
 
+`"exports"` names the nshm's code. It exports its images, sounds, videos and fonts from that code, one line each. They ship with the app, under `asset:/@acme-badge/` when the nshm is installed, and have the types of a direct import: an `ImageAsset` for an image, a string for the others.
+
+```tsx
+// src/index.tsx
+export { default as logo } from "./logo.svg";
+export { default as chime } from "./chime.mp3";
+```
+
+```tsx
+// In an app
+import { chime, logo } from "acme-badge";
+```
+
 `nsh add` reads the `nsh.json` at the root of a Git repository. If your nshm lives in a folder of a larger repository, or one repository holds several, publish each to crates.io from its own folder. Put a `Cargo.toml` and an empty `src/lib.rs` beside its `nsh.json`:
 
 ```toml

@@ -606,7 +606,10 @@ impl DevSession {
                         script
                     }
                 };
-                let built = build::hot_built(&hot, code, source_map, start.elapsed());
+                let built = match build::hot_built(&hot, code, source_map, start.elapsed()) {
+                    Ok(built) => built,
+                    Err(err) => return self.failed(err),
+                };
                 // The compiled `<WebView>` passes the tag `webview` to
                 // `element` (`nsh_bundler::NativeUse::web_view`).
                 self.note_web_view(built.code.contains("webview"));

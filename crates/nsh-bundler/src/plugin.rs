@@ -129,6 +129,8 @@ pub(crate) struct NshPlugin {
     /// `asset_root` in the path spelling Rolldown emits (may strip verbatim
     /// UNC on Windows so symlinked variants like `@2x` keep their own name).
     pub(crate) bundler_asset_root: PathBuf,
+    /// The nshm outside the app's directory, whose files ship too.
+    pub(crate) nshm: Arc<Vec<NshmRoot>>,
     /// The first compile error, already formatted. Rolldown wraps plugin
     /// errors in its own report; the bundler shows this one instead.
     pub(crate) error: Arc<Mutex<Option<String>>>,
@@ -172,6 +174,96 @@ pub(crate) struct NshPlugin {
     pub(crate) incremental_deps: Option<Arc<Mutex<IncrementalDeps>>>,
     /// The sources a checker gave in place of files.
     pub(crate) checked: crate::checked::Shared,
+}
+
+/// The directory of an nshm outside the app's (installed, or a `"path"`
+/// beside the app): its TSX imports files from it, which ship as the files a
+/// Rust nshm ships do, under `@<package>/`.
+#[derive(Debug, Clone)]
+pub(crate) struct NshmRoot {
+    /// Its package name.
+    pub(crate) name: String,
+    /// Canonical.
+    pub(crate) dir: PathBuf,
+    /// `dir` in the path spelling Rolldown emits (`bundler_asset_root`).
+    pub(crate) bundler_dir: PathBuf,
+}
+
+impl NshmRoot {
+    /// `path` relative to it, when inside.
+    fn strip<'a>(&self, path: &'a Path) -> Option<&'a Path> {
+        path.strip_prefix(&self.dir)
+            .or_else(|_| path.strip_prefix(&self.bundler_dir))
+            .ok()
+            .filter(|rel| is_plain(rel))
+    }
+
+    /// The name of its file `rel` among the app's assets.
+    fn asset(&self, rel: &Path) -> PathBuf {
+        Path::new(&format!("@{}", self.name)).join(rel)
+    }
+}
+
+/// Whether `rel` goes down only, as a path in a directory does.
+fn is_plain(rel: &Path) -> bool {
+    rel.components()
+        .all(|c| matches!(c, std::path::Component::Normal(_)))
+}
+
+/// The names ([`crate::Bundle::assets`]) of the shipped files `files`, as
+/// [`NshPlugin::ship`] recorded them: relative to the app's directory `app`,
+/// or under the name of the nshm they are in.
+pub(crate) fn asset_names(files: Vec<PathBuf>, app: &Path, nshm: &[NshmRoot]) -> Vec<PathBuf> {
+    let mut names: Vec<PathBuf> = files
+        .iter()
+        .filter_map(|file| match file.strip_prefix(app) {
+            Ok(rel) => Some(rel.to_path_buf()),
+            Err(_) => nshm
+                .iter()
+                .find_map(|root| Some(root.asset(root.strip(file)?))),
+        })
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// The files `names` ([`Bundle::assets`](crate::Bundle::assets)) of the app in
+/// `app` (its `asset_root`): each name `/`-separated, as its `asset:/` URL has
+/// it, and the file, in the app's directory or, for `@<package>/<path>`, in
+/// that of an nshm outside it.
+pub fn asset_sources(app: &Path, names: &[PathBuf]) -> Vec<(String, PathBuf)> {
+    // Read for the first file of an nshm only: most apps ship none.
+    let nshm = std::cell::LazyCell::new(|| {
+        let packages = crate::nshm::packages(app).unwrap_or_default();
+        crate::nshm::dirs_of(app, &packages)
+    });
+    let of_nshm = |name: &Path| {
+        let mut parts = name.components();
+        let first = parts.next()?.as_os_str().to_str()?;
+        let package = first.strip_prefix('@')?;
+        // A directory of the app's own may be named so.
+        if app.join(name).is_file() {
+            return None;
+        }
+        let (_, dir) = nshm.iter().find(|(name, _)| name == package)?;
+        Some(dir.join(parts.as_path()))
+    };
+    names
+        .iter()
+        .map(|name| {
+            let file = of_nshm(name).unwrap_or_else(|| app.join(name));
+            (slashed(name), file)
+        })
+        .collect()
+}
+
+/// `path` with `/` between its components, on every system.
+fn slashed(path: &Path) -> String {
+    path.components()
+        .map(|c| c.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 /// The `"tailwind"`, `"theme"`, `"appearance"` and `"statusBar"` of the
@@ -610,9 +702,13 @@ impl NshPlugin {
 
     /// Ships the asset `path` with the app and names it (its `asset:/` URL
     /// without the scheme): its path in the app's directory, `/`-separated
-    /// on every system. A file outside it fails the build: the files an app
-    /// imports ship with it, and a package holds only its directory.
+    /// on every system, or `@<package>/` and its path in the nshm it is in.
+    /// A file outside both fails the build: the files an app imports ship
+    /// with it, and a package holds only those of its directory and its nshm.
     fn ship(&self, path: &Path, module_id: &str) -> anyhow::Result<String> {
+        if let Some((root, rel)) = self.in_nshm(path) {
+            return self.ship_of_nshm(root, rel, module_id);
+        }
         // Inside once real, always: a link in the app to a file outside it
         // (a pixel-density variant found beside an image, which the
         // resolver never saw) ships nothing a package could hold, and the
@@ -646,18 +742,54 @@ impl NshPlugin {
             .strip_prefix(&self.asset_root)
             .or_else(|_| path.strip_prefix(&self.bundler_asset_root))
             .ok()
-            .filter(|rel| {
-                rel.components()
-                    .all(|c| matches!(c, std::path::Component::Normal(_)))
-            })
+            .filter(|rel| is_plain(rel))
             .unwrap_or(real_rel);
-        let name = rel
-            .components()
-            .map(|c| c.as_os_str().to_string_lossy())
-            .collect::<Vec<_>>()
-            .join("/");
         // As named: the bundle lists it relative to the root.
-        let file = self.asset_root.join(rel);
+        Ok(self.shipped(rel, self.asset_root.join(rel), module_id))
+    }
+
+    /// The nshm outside the app's directory `path` is in, and its path there.
+    fn in_nshm<'a>(&self, path: &'a Path) -> Option<(&NshmRoot, &'a Path)> {
+        if self.nshm.is_empty()
+            || path.starts_with(&self.asset_root)
+            || path.starts_with(&self.bundler_asset_root)
+        {
+            return None;
+        }
+        self.nshm
+            .iter()
+            .find_map(|root| Some((root, root.strip(path)?)))
+    }
+
+    /// [`NshPlugin::ship`] of the file `rel` of the nshm in `root`. It is
+    /// inside once real too: an nshm ships its own files, not what a link in
+    /// it leads to on this machine.
+    fn ship_of_nshm(&self, root: &NshmRoot, rel: &Path, module_id: &str) -> anyhow::Result<String> {
+        let file = root.dir.join(rel);
+        let shown = rel.to_string_lossy().replace('\\', "/");
+        let real = dunce::canonicalize(&file).unwrap_or_else(|_| file.clone());
+        if !real.starts_with(&root.dir) {
+            return Err(self.refuse(format!(
+                "`{shown}` of the nshm {} links to {}, which is outside the nshm's directory {}: an nshm ships its own files",
+                root.name,
+                real.display(),
+                root.dir.display()
+            )));
+        }
+        let name = root.asset(rel);
+        if self.asset_root.join(&name).is_file() {
+            return Err(self.refuse(format!(
+                "`{shown}` of the nshm {} ships as `{}`, which the app has a file of its own at: rename the app's",
+                root.name,
+                name.to_string_lossy().replace('\\', "/")
+            )));
+        }
+        Ok(self.shipped(&name, file, module_id))
+    }
+
+    /// Records `file`, which ships as `name`, and returns the name
+    /// `/`-separated.
+    fn shipped(&self, name: &Path, file: PathBuf, module_id: &str) -> String {
         if let Some(deps) = &self.incremental_deps {
             deps.lock()
                 .expect("deps lock")
@@ -667,7 +799,7 @@ impl NshPlugin {
                 .push(file.clone());
         }
         self.assets.lock().expect("assets lock").push(file);
-        Ok(name)
+        slashed(name)
     }
 
     /// The `asset:/` URL of the shipped file `name` ([`NshPlugin::ship`]).

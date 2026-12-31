@@ -106,7 +106,8 @@ pub(crate) fn add(
     let generated = generated(&known);
     // (Those are there themselves: nothing stands in for them.)
     let imports = manifest.resolve.without(&generated);
-    // Asset imports, from the app's directory.
+    // Asset imports, from the app's directory and its nshm.
+    let nshm = imports.nshm.clone();
     let root = hot.map_or(&manifest.dir, hot::Sources::root).clone();
     let globals = module_globals();
     let coverage = manifest.coverage.as_ref().map(|root| {
@@ -125,9 +126,9 @@ pub(crate) fn add(
     vm.set_project(Project {
         transforms: Transforms(transforms),
         file_modules: match hot {
-            Some(sources) => sources.files(root),
+            Some(sources) => sources.files(root, nshm),
             None => nshs::FileModules(Some(Arc::new(move |file: &str| {
-                assets::module(&root, "", file)
+                assets::module(&root, &nshm, "", file)
             }))),
         },
         link: hot.map(hot::Sources::linking),

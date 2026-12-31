@@ -6123,6 +6123,7 @@ name = "nsh-nshs"
 version = "0.12.0"
 dependencies = [
  "base64 0.22.1",
+ "dunce",
  "getrandom 0.3.4",
  "imagesize",
  "log",
