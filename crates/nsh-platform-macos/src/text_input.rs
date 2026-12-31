@@ -105,6 +105,7 @@ use objc2_quartz_core::{CALayer, CAShapeLayer};
 use rustc_hash::FxHashMap;
 
 use crate::{
+    links::Stop,
     surface::Surface,
     view::{NshView, ns_rect},
 };
@@ -1378,6 +1379,18 @@ pub(crate) fn sorting_direction(view: &NSView) -> Option<NSUserInterfaceLayoutDi
     })
 }
 
+/// Whether the children of `view` go along a row from the right, as
+/// [`sorting_direction`] has it.
+pub(crate) fn children_from_right(surface: &Surface, view: &NshView) -> bool {
+    let from_left = |view: &NshView| view.try_state().map(|s| s.directions.children_from_left());
+    if from_left(view).unwrap_or(true) {
+        return false;
+    }
+    std::iter::successors(Some(view.clone()), NshView::parent_view)
+        .find_map(|view| view.try_state()?.directions.right_to_left())
+        .unwrap_or_else(|| surface.mounter.try_borrow().is_ok_and(|m| m.rtl))
+}
+
 impl Sorting {
     /// The direction `view` is laid out in: that of the nearest view around
     /// it that says so (`MountItem::Directions`), itself first, else the
@@ -1449,6 +1462,11 @@ impl KeyLoop {
             }
         }
         order
+    }
+
+    /// Whether an overlay's panel comes right after `view`.
+    fn joined(&self, view: &NSView) -> bool {
+        self.links.iter().any(|(prev, _)| &**prev == view)
     }
 
     fn next(&self, at: &NSView, backward: bool) -> Option<Retained<NSView>> {
@@ -1526,8 +1544,6 @@ fn tab_walk(surface: &Surface, from: &NSView, backward: bool, leave: bool) -> bo
     let Some(window) = from.window() else {
         return false;
     };
-    let scope = crate::navigation::focus_scope(surface);
-    let order = KeyLoop::new(surface, &window);
     // An editor whose pad is raised above transformed views (`place_pad`)
     // sits in the loop beside the highest of them, away from its input:
     // the loop is walked from the input's place, and a raised editor is
@@ -1539,16 +1555,90 @@ fn tab_walk(surface: &Surface, from: &NSView, backward: bool, leave: bool) -> bo
         Some(input) => Retained::from(input.ns()),
         None => Retained::from(from),
     };
-    let mut at = start.clone();
+    // A text can have more stops than itself: the links in it.
+    let text = NshView::from_ns(&start).filter(|_| !leave);
+    if let Some(stop) = text
+        .as_ref()
+        .and_then(|t| crate::links::beside(t, backward))
+    {
+        return crate::links::move_to(&window, &start, stop);
+    }
+    let scope = crate::navigation::focus_scope(surface);
+    // Whether the focus can go to a view there.
+    let within = |view: &NSView| {
+        crate::view::is_descendant(view, &scope) && !(leave && view.isDescendantOf(from))
+    };
+    crate::links::settle(surface, &start, None, within);
+    let go = |view: &NSView, stop: Stop| {
+        let direction = if backward {
+            nsh_core::FocusDirection::Backward
+        } else {
+            nsh_core::FocusDirection::Forward
+        };
+        crate::native::moving_focus(direction, || crate::links::move_to(&window, view, stop))
+    };
+    // The next link in the texts of `host` that are only layers, after `from`.
+    let in_leaves = |host: &NshView, from: Option<&NshView>| {
+        within(host.ns())
+            .then(|| crate::links::among_leaves(surface, host, from, backward))
+            .flatten()
+    };
+    // Around all of the window to the text it started in.
+    let around = |text: &NshView| {
+        crate::links::around(text, backward).is_some_and(|stop| go(text.ns(), stop))
+    };
+    let leaf = text.as_ref().filter(|text| text.is_leaf_layer());
+    let home = leaf.and_then(crate::links::drawn_in);
+    let first = match (&home, &text) {
+        (Some(host), _) => in_leaves(host, leaf),
+        (None, Some(view)) if !backward => in_leaves(view, None),
+        _ => None,
+    };
+    if let Some((text, stop)) = first {
+        return go(text.ns(), stop);
+    }
+    let mut order = KeyLoop::new(surface, &window);
+    // From there on past the view its text is drawn in, which has nothing
+    // but leaves: what an overlay comes after ([`KeyLoop`]) is that view.
+    let origin = home.as_ref().map_or(&*start, NshView::ns);
+    let mut at = match &home {
+        Some(home) if backward || order.joined(home.ns()) => Retained::from(home.ns()),
+        _ => start.clone(),
+    };
     // Bounded: a loop always comes back, but a broken one must not hang.
     for _ in 0..1 << 16 {
         let Some(next) = order.next(&at, backward) else {
             return false;
         };
+        let ours = NshView::from_ns(&next);
+        // The view of a text that is only a layer has its place among the
+        // leaves of the view around it, not in this loop.
+        if ours.as_ref().is_some_and(NshView::is_leaf_layer) {
+            at = next;
+            continue;
+        }
+        // Cells there that were only layers are in the loop now, and one of
+        // them can come before `next`.
+        if crate::links::settle(surface, &next, Some(&at), within) {
+            order = KeyLoop::new(surface, &window);
+            continue;
+        }
+        // Tab comes to a view and then to its leaves, Shift+Tab the other
+        // way round. Back where it started, the view was passed already.
+        let back = &*next == origin;
+        if (backward || back && home.is_some())
+            && let Some((text, stop)) = ours.as_ref().and_then(|host| in_leaves(host, None))
+        {
+            return if leaf == Some(&text) {
+                around(&text)
+            } else {
+                go(text.ns(), stop)
+            };
+        }
         // A raised field can come between its input and the end of the
         // panel. Pass over it until we return to the input's own place.
-        if next == start {
-            return false;
+        if back {
+            return home.is_none() && text.as_ref().is_some_and(around);
         }
         if raised_input(&next).is_some() {
             at = next;
@@ -1557,35 +1647,34 @@ fn tab_walk(surface: &Surface, from: &NSView, backward: bool, leave: bool) -> bo
         let (target, stop) = match raised_editor(&next) {
             Some((input, editor)) => {
                 let stop = input.seen_by_keys() && held_stop(&editor);
-                (editor, stop)
+                (editor, stop.then_some(Stop::View))
             }
             None if crate::view::is_ours(&next) => {
                 let stop =
-                    NshView::from_ns(&next).is_some_and(|view| crate::input::is_key_stop(&view));
+                    NshView::from_ns(&next).and_then(|view| crate::links::reached(&view, backward));
                 (next.clone(), stop)
             }
             None => {
                 let stop = held_seen(&next) && held_stop(&next);
-                (next.clone(), stop)
+                (next.clone(), stop.then_some(Stop::View))
             }
         };
-        let stop = stop && target.canBecomeKeyView();
         // A text view's clip view comes right before it in the loop and
-        // gives the focus back to it: skip the views around `from`.
-        if stop
-            && crate::view::is_descendant(&next, &scope)
-            && !from.isDescendantOf(&next)
-            && !start.isDescendantOf(&next)
-            && !(leave && next.isDescendantOf(from))
+        // gives the focus back to it: skip the views around `from`. A link
+        // is around nothing, though its text can be (a view in the text).
+        let takes = |stop: &Stop| {
+            *stop != Stop::View
+                || (target.canBecomeKeyView()
+                    && !from.isDescendantOf(&next)
+                    && !start.isDescendantOf(&next))
+        };
+        if let Some(stop) = stop.filter(takes)
+            && within(&next)
         {
-            let direction = if backward {
-                nsh_core::FocusDirection::Backward
-            } else {
-                nsh_core::FocusDirection::Forward
-            };
-            return crate::native::moving_focus(direction, || {
-                crate::popup::make_first_responder(&window, Some(&target))
-            });
+            return go(&target, stop);
+        }
+        if !backward && let Some((text, stop)) = ours.and_then(|host| in_leaves(&host, None)) {
+            return go(text.ns(), stop);
         }
         at = next;
     }
@@ -7324,8 +7413,8 @@ mod tests {
 
     #[test]
     fn marked_text_uses_the_color_of_a_dark_input() {
-        // SAFETY: detached views with no window, used on this thread only.
-        let mtm = unsafe { objc2::MainThreadMarker::new_unchecked() };
+        let _appkit = crate::test_appkit::lock();
+        let mtm = crate::test_appkit::marker();
         let frame = ns_rect(0.0, 0.0, 200.0, 30.0);
         // SAFETY: NSTextView's initializer, for the app's two editors and the system's own.
         let (area, line, system): (
@@ -7692,8 +7781,8 @@ mod tests {
     #[test]
     fn the_lines_of_a_multiline_input_are_a_line_height_apart() {
         use objc2_app_kit::NSTextElementProvider as _;
-        // SAFETY: a detached view with no window, used on this thread only.
-        let mtm = unsafe { objc2::MainThreadMarker::new_unchecked() };
+        let _appkit = crate::test_appkit::lock();
+        let mtm = crate::test_appkit::marker();
         let frame = ns_rect(0.0, 0.0, 200.0, 30.0);
         let text = NSTextView::initWithFrame(NSTextView::alloc(mtm), frame);
         without_input_context(&text, c"MultilineInputWithoutInputContext");
@@ -7832,21 +7921,20 @@ mod tests {
 
     #[test]
     fn paste_validation_for_listener_accepts_any_type_only_when_listening() {
+        let _appkit = crate::test_appkit::lock();
         let mut paste_events = nsh_core::EventMask::default();
         paste_events.set(EventKind::Paste, true);
 
         let mut other_events = nsh_core::EventMask::default();
         other_events.set(EventKind::ChangeText, true);
 
-        let custom = NSPasteboard::pasteboardWithUniqueName();
-        custom.clearContents();
+        let custom = crate::test_appkit::pasteboard();
         custom.setData_forType(
             Some(&objc2_foundation::NSData::with_bytes(br#"{"text":"hi"}"#)),
             &NSString::from_str("com.example.custom-content"),
         );
 
-        let empty = NSPasteboard::pasteboardWithUniqueName();
-        empty.clearContents();
+        let empty = crate::test_appkit::pasteboard();
 
         assert!(pastes_for_events(paste_events, &custom));
         assert!(!pastes_for_events(paste_events, &empty));
@@ -7863,8 +7951,8 @@ mod tests {
     fn reparenting_input_keeps_in_tree_pad_visible_and_hides_lifted_pad() {
         use nsh_core::MountItem;
         use nsh_engine::Environment;
-        // SAFETY: detached hierarchy with no windows or event monitors, on this thread.
-        let mtm = unsafe { objc2::MainThreadMarker::new_unchecked() };
+        let _appkit = crate::test_appkit::lock();
+        let mtm = crate::test_appkit::marker();
         let surface = crate::surface::Surface::detached_for_tests(mtm, Environment::default());
         let apply = |items: &[MountItem]| {
             let mut mounter = surface.mounter.borrow_mut();

@@ -181,6 +181,19 @@ starts it on a 390×844 viewport and resolves once it rendered and is quiet. Wit
 options as the test gives them: one the target's platform cannot honor makes `open` reject with
 `ERR_NSH_TEST_UNSUPPORTED`, naming it (see [On a real platform](#on-a-real-platform)).
 
+An app stays open until the test that opened it ends, one opened in `beforeAll` until the tests of its block have
+ended. With `--target` on a desktop or `tui`, each open app is a process of its own, so a test that opens many keeps
+them all in memory. To check many pages, give each a test of its own:
+
+```ts
+for (const page of ["home", "settings", "about"]) {
+  test(`shows ${page}`, async () => {
+    const app = await open("./App.tsx", { storage: { page } });
+    await app.waitFor(`id:${page}`);
+  });
+}
+```
+
 Headless, each app gets a data directory of its own in the system's temporary directory, empty at the start and removed
 when the app closes. The app writes and reads real files under `process.dataDir` and `${dataDir}`, an `<Image>` may name
 one that `capabilities.fs.read` grants (headless runs check the grant and load no images), and the programs it runs start
@@ -716,7 +729,7 @@ Jest: `await expect(save()).rejects.toMatchObject({ code: "ERR_ACCESS_DENIED" })
 | Check | Holds when |
 |---|---|
 | `toBe(expected)` | The value is `expected`, as `Object.is` says: the same primitive (`NaN` is `NaN`, `0` is not `-0`) or the same object. |
-| `toEqual(expected)` | The value equals `expected` member by member, as Jest's `toEqual`: objects by their own enumerable properties (a property that is `undefined` counts as missing), arrays item by item, dates by their time, regular expressions by source and flags, maps and sets by their entries in any order, `ArrayBuffer`s and typed arrays by their bytes, errors by name and message; `NaN` equals `NaN`. An instance of a class equals a plain object with its properties. |
+| `toEqual(expected)` | The value equals `expected` member by member, as Jest's `toEqual`: objects by their own enumerable properties (a property that is `undefined` counts as missing), arrays item by item, dates by their time, regular expressions by source and flags, maps and sets by their entries in any order, `ArrayBuffer`s and typed arrays by their bytes, errors by name and message; a `URL` by its `href`; `URLSearchParams`, `Headers` and `FormData` by their entries in order; `NaN` equals `NaN`. An instance of a class equals a plain object with its properties. |
 | `toMatchObject(subset)` | The value has every property of `subset`, each equal as `toEqual` says, and objects in it match in turn; other properties are not looked at, and arrays match item by item, all of them. |
 | `toContain(item)` | An array, a `Set`, a typed array or another iterable holds `item` (`===`), or a string contains it. |
 | `toContainEqual(item)` | An array, a `Set` or another iterable holds an item equal to `item`, as `toEqual` says. |

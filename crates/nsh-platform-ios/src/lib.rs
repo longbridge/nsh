@@ -278,7 +278,10 @@ pub use crate::{
     image::AssetBase,
     scroll_watch::{ScrollHandle, ScrollWatcher, ScrollWatchers},
     surface::{Surface, SurfaceOptions},
-    system::{preferred_status_bar_style, prefers_status_bar_hidden, status_bar_animation},
+    system::{
+        preferred_status_bar_style, prefers_home_indicator_auto_hidden, prefers_status_bar_hidden,
+        status_bar_animation,
+    },
     text::CoreTextEngine,
     view::AppView,
 };

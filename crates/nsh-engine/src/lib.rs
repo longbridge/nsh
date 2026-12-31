@@ -3699,7 +3699,7 @@ impl<M: TextEngine + 'static> LocalEngine<M> {
     /// `stroke` is the adapter's own canonical shortcut stroke for this
     /// transition (what its existing shortcut matcher uses); capture
     /// matching uses it as is, never the event's `key` or `code`. `None`: a
-    /// key no shortcut names, which only `KeyCapture::All` captures.
+    /// key no shortcut names, which only a rule for every key captures.
     /// `payload` should be [`EventPayload::Key`]; any other payload is
     /// routed unchanged and the answer is false.
     #[doc(hidden)]
@@ -7245,10 +7245,10 @@ fn to_app_points(message: &mut Message, s: f32, screen: &mut ScreenLengths) {
         Message::PressBeyondRoot(page)
         | Message::PressBeyondRootOf(_, page)
         | Message::PressOnNative(_, page) => point(page),
-        Message::ScreenHeader(_, height) => *height = height.map(|h| h / s),
         // The environment is converted as a whole ([`apply_environment`]);
-        // displays are in the screen's points; animation values are the
-        // app's.
+        // displays are in the screen's points; the core converts a screen's
+        // header itself (`Core::set_screen_header`); animation values are
+        // the app's.
         _ => {}
     }
 }

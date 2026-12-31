@@ -179,6 +179,23 @@ pub(crate) fn with_leaves(
             out.push(AsRef::<AnyObject>::as_ref(leaf.ns()).retain());
         }
     }
+    // The view of a text that is only a layer is there while its link has the
+    // focus ([`crate::links::host`]): the text is listed as a leaf.
+    let children = if crate::links::any_focused() && view.has_leaves() {
+        children.map(|children| {
+            let is_leaf = |k: &Retained<AnyObject>| {
+                k.downcast_ref::<NSView>()
+                    .map(Message::retain)
+                    .or_else(|| text_spans::owner(k))
+                    .and_then(|v| NshView::from_ns(&v))
+                    .is_some_and(|v| v.is_leaf_layer())
+            };
+            let kept: Vec<_> = children.iter().filter(|k| !is_leaf(k)).collect();
+            NSArray::from_retained_slice(&kept)
+        })
+    } else {
+        children
+    };
     if let Some(all) = view.mixed_children() {
         // In their order: the AppKit children that are views of its
         // children go where those are.
@@ -227,7 +244,7 @@ pub(crate) fn with_leaves(
 
 /// The view in the window hierarchy that `view` is drawn in: itself, or
 /// for a leaf (#2066), the parent whose layer its layer is in.
-fn hosting(view: &NSView) -> Retained<NSView> {
+pub(crate) fn hosting(view: &NSView) -> Retained<NSView> {
     // A leaf's parent may be a leaf too (a cell's text, #2066).
     let mut at = view.retain();
     while let Some(parent) = NshView::from_ns(&at)
@@ -550,7 +567,8 @@ fn gather_name(view: &NSView, out: &mut String) {
     let leaves = leaves
         .iter()
         .map(|l| AsRef::<NSView>::as_ref(l.ns()).retain());
-    for child in view.subviews().iter().chain(leaves) {
+    let is_view = |v: &Retained<NSView>| NshView::from_ns(v).is_none_or(|v| !v.is_leaf_layer());
+    for child in view.subviews().iter().filter(is_view).chain(leaves) {
         if out.len() >= MAX_NAME {
             return;
         }
@@ -781,6 +799,33 @@ impl Spec {
             _ => self.label.as_deref(),
         }
     }
+
+    /// Whether only the value of `self` is another than `old`'s.
+    fn only_value_changed(&self, old: &Spec) -> bool {
+        let Spec {
+            role,
+            label,
+            help,
+            value: _,
+            disabled,
+            selected,
+            expanded,
+            invalid,
+            level,
+            hidden,
+            grouped,
+        } = self;
+        *role == old.role
+            && *label == old.label
+            && *help == old.help
+            && *disabled == old.disabled
+            && *selected == old.selected
+            && *expanded == old.expanded
+            && *invalid == old.invalid
+            && *level == old.level
+            && *hidden == old.hidden
+            && *grouped == old.grouped
+    }
 }
 
 /// Of the batch being applied: the alerts to read once it is in, what was
@@ -818,7 +863,9 @@ thread_local! {
 /// Writing the attributes of a text takes AppKit longer than all else
 /// accessibility does for it, and most apps run with nobody to read them:
 /// until a client first asks, views only note what they are. From then on
-/// each change is written as it comes, as a client that listens expects.
+/// each change is written as it comes, as a client that listens expects,
+/// except that of a value alone: AppKit tells nobody of it, so it waits for
+/// the next question to this view.
 /// A scroll view without props is described only now ([`write_pending`]).
 pub(crate) fn settle(view: &NshView) {
     ASKED.set(true);
@@ -901,7 +948,7 @@ fn write_pending(view: &NshView) {
         (spec, access.ax.clone())
     };
     drop(s);
-    let written = apply(view.ns(), &spec, &was);
+    let written = apply(view.ns(), &spec, was);
     view.state_mut().access_mut().ax = written;
 }
 
@@ -1360,7 +1407,7 @@ pub(crate) fn focus(view: &NshView) {
     } else if crate::input::is_key_stop(view)
         && let Some(window) = view.key_window()
     {
-        crate::popup::make_first_responder(&window, Some(view.ns()));
+        crate::links::move_to(&window, view.ns(), crate::links::Stop::View);
     }
     // An input's element is its editor (`editor_field`).
     let element = crate::text_input::accessibility_element(view);
@@ -1413,7 +1460,7 @@ pub(crate) fn announce(element: &NSView, text: &str, priority: NSAccessibilityPr
 /// Brings what AppKit knows of the view up to date, and announces a new
 /// label in a live region.
 fn update(view: &NshView) {
-    let (id, asked, live, as_text, appeared, renamed) = {
+    let (id, asked, value_only, live, as_text, appeared, renamed) = {
         let mut s = view.state_mut();
         let s = &mut *s;
         let a = &s.props().accessibility;
@@ -1425,6 +1472,21 @@ fn update(view: &NshView) {
             }
         }
         let a = &s.props().accessibility;
+        // A view that stays out of the accessibility tree: nothing reads its
+        // state (a sort chevron's `selected`, which only styles it).
+        if a.accessible == Some(false)
+            && a.role == Role::None
+            && a.label.is_none()
+            && s.kind != ViewKind::Text
+            && s.props().window_control.is_none()
+            && let Some(old) = s.access().and_then(|acc| acc.spec.as_deref())
+            && old.role == Ax::Generic
+            && old.label.is_none()
+            && !old.grouped
+            && old.hidden == (a.hidden || s.style().hidden)
+        {
+            return;
+        }
         let pressable = is_pressable(s.events);
         // Hidden runs are not read.
         let text = s.text.as_ref().map(|t| spoken(&t.text));
@@ -1466,7 +1528,8 @@ fn update(view: &NshView) {
         // One element is read in place of what is in it, as a text is: in a
         // region around it too.
         let as_text = is_text || spec.grouped;
-        let asked = ASKED.get().then(|| spec.clone());
+        let value_only = ASKED.get() && old.is_some_and(|old| spec.only_value_changed(old));
+        let asked = (ASKED.get() && !value_only).then(|| spec.clone());
         access.pending = asked.is_none();
         // Before AppKit's setters: a client they tell of the change reads
         // the new description ([`reached`], [`invalid`]).
@@ -1474,7 +1537,7 @@ fn update(view: &NshView) {
             Some(old) => **old = spec,
             none => *none = Some(Box::new(spec)),
         }
-        (id, asked, live, as_text, appeared, renamed)
+        (id, asked, value_only, live, as_text, appeared, renamed)
     };
     // Release `view`'s state borrow before mutating AppKit accessibility
     // properties: active accessibility clients can query `ViewObj` methods
@@ -1482,9 +1545,9 @@ fn update(view: &NshView) {
     if let Some(spec) = asked {
         // Taken, not copied: nothing else reads it while it is written.
         let previous = std::mem::take(&mut view.state_mut().access_mut().ax);
-        let written = apply(view.ns(), &spec, &previous);
+        let written = apply(view.ns(), &spec, previous);
         view.state_mut().access_mut().ax = written;
-    } else {
+    } else if !value_only {
         table::invalidate();
     }
     if appeared {
@@ -1531,27 +1594,16 @@ fn is_pressable(events: EventMask) -> bool {
 /// its attribute table. A price that changes every frame would otherwise
 /// rewrite all fifteen attributes of its text block per frame — measured at
 /// 182 µs of main-thread time in a 40-row table, half the frame's mount cost.
-fn apply(view: &NSView, spec: &Spec, was: &AxState) -> AxState {
+fn apply(view: &NSView, spec: &Spec, was: AxState) -> AxState {
     let element = spec.role != Ax::Generic && !spec.hidden;
     // A heading with a level answers its label itself ([`content_label`]).
-    let label: Option<String> = spec
-        .label
-        .as_deref()
-        .filter(|_| !spec.leveled())
-        .map(str::to_owned);
-    let help: Option<String> = spec.help.as_deref().map(str::to_owned);
-
-    // The value and its description, as `accessibilityValue` and
-    // `accessibilityValueDescription` take them.
-    let (value, description): (Option<Retained<AnyObject>>, Option<String>) = match &spec.value {
-        Value::None => (None, None),
-        Value::Text(t) => (Some(NSString::from_str(t).into()), None),
-        Value::Checked(c) => (Some(NSNumber::new_i32(*c).into()), None),
-        Value::Level(l) => (Some(NSNumber::new_u32(*l).into()), None),
-        Value::Range { now, text, .. } => (
-            now.map(|v| NSNumber::new_f64(v as f64)).map(Into::into),
-            text.as_deref().map(str::to_owned),
-        ),
+    let label = spec.label.as_deref().filter(|_| !spec.leveled());
+    let help = spec.help.as_deref();
+    // The value goes to `accessibilityValue`, and a range's text to
+    // `accessibilityValueDescription`.
+    let description = match &spec.value {
+        Value::Range { text, .. } => text.as_deref(),
+        _ => None,
     };
     let (min, max) = match &spec.value {
         Value::Range { min, max, .. } => (
@@ -1572,7 +1624,7 @@ fn apply(view: &NSView, spec: &Spec, was: &AxState) -> AxState {
     if was.element != element
         || was.hidden != spec.hidden
         || was.role != Some(spec.role as u8)
-        || was.help != help
+        || was.help.as_deref() != help
     {
         table::invalidate();
         view.setAccessibilityElement(element);
@@ -1580,7 +1632,7 @@ fn apply(view: &NSView, spec: &Spec, was: &AxState) -> AxState {
         let (role_name, subrole) = ax_role(spec.role);
         view.setAccessibilityRole(role_name.as_deref());
         view.setAccessibilitySubrole(subrole.as_deref());
-        view.setAccessibilityHelp(help.as_deref().map(NSString::from_str).as_deref());
+        view.setAccessibilityHelp(help.map(NSString::from_str).as_deref());
     }
     if was.range != (min, max) {
         // SAFETY: the bounds take numbers.
@@ -1597,16 +1649,26 @@ fn apply(view: &NSView, spec: &Spec, was: &AxState) -> AxState {
             );
         }
     }
-    if was.label.as_deref() != label.as_deref() {
-        let text = label.as_deref().map(NSString::from_str);
-        view.setAccessibilityLabel(text.as_deref());
+    if was.label.as_deref() != label {
+        view.setAccessibilityLabel(label.map(NSString::from_str).as_deref());
     }
-    if was.value != (value_kind(&spec.value), description.clone()) {
-        // SAFETY: the value attributes take numbers or strings.
+    let (was_value, was_description) = was.value;
+    let kind = if is_kind(&was_value, &spec.value) {
+        was_value
+    } else {
+        let value: Option<Retained<AnyObject>> = match &spec.value {
+            Value::None => None,
+            Value::Text(t) => Some(NSString::from_str(t).into()),
+            Value::Checked(c) => Some(NSNumber::new_i32(*c).into()),
+            Value::Level(l) => Some(NSNumber::new_u32(*l).into()),
+            Value::Range { now, .. } => now.map(|v| NSNumber::new_f64(v as f64).into()),
+        };
+        // SAFETY: the value attribute takes numbers or strings.
         unsafe { view.setAccessibilityValue(value.as_deref()) };
-        view.setAccessibilityValueDescription(
-            description.as_deref().map(NSString::from_str).as_deref(),
-        );
+        value_kind(&spec.value)
+    };
+    if was_description.as_deref() != description {
+        view.setAccessibilityValueDescription(description.map(NSString::from_str).as_deref());
     }
     if was.enabled != Some(enabled) {
         view.setAccessibilityEnabled(enabled);
@@ -1635,9 +1697,9 @@ fn apply(view: &NSView, spec: &Spec, was: &AxState) -> AxState {
         element,
         hidden: spec.hidden,
         role: Some(spec.role as u8),
-        help,
-        label,
-        value: (value_kind(&spec.value), description),
+        help: kept(was.help, help),
+        label: kept(was.label, label),
+        value: (kind, kept(was_description, description)),
         enabled: Some(enabled),
         selected,
         expanded,
@@ -1831,6 +1893,24 @@ fn value_kind(v: &Value) -> ValueKind {
         Value::Level(l) => ValueKind::Level(*l),
         // The bits, so NaN compares equal to itself.
         Value::Range { now, .. } => ValueKind::Range(now.map(|n| n.to_bits() as u64)),
+    }
+}
+
+/// Whether `kind` is `v`'s ([`value_kind`]).
+fn is_kind(kind: &ValueKind, v: &Value) -> bool {
+    match (kind, v) {
+        (ValueKind::Text(was), Value::Text(now)) => was == now,
+        (ValueKind::Text(_), _) | (_, Value::Text(_)) => false,
+        _ => *kind == value_kind(v),
+    }
+}
+
+/// `now` as a string of its own: `was` if it says the same.
+fn kept(was: Option<String>, now: Option<&str>) -> Option<String> {
+    if was.as_deref() == now {
+        was
+    } else {
+        now.map(str::to_owned)
     }
 }
 
@@ -2290,8 +2370,8 @@ mod tests {
     #[test]
     fn a_scroll_view_without_props_is_a_scroll_area() {
         forget_asked();
-        // SAFETY: detached views, on this thread alone.
-        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let _appkit = crate::test_appkit::lock();
+        let mtm = crate::test_appkit::marker();
         let role = |view: &NshView| view.ns().accessibilityRole().map(|r| r.to_string());
         let list = NshView::mounted(mtm, 1, ViewKind::Scroll);
         assert!(list.state().access().is_none());
@@ -2313,8 +2393,8 @@ mod tests {
     #[test]
     fn a_button_is_named_by_the_scroll_view_in_it() {
         forget_asked();
-        // SAFETY: detached views, on this thread alone.
-        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let _appkit = crate::test_appkit::lock();
+        let mtm = crate::test_appkit::marker();
         let button = NshView::mounted(mtm, 1, ViewKind::View);
         button.state_mut().props_mut().accessibility.role = Role::Button;
         props_changed(&button);
@@ -2561,8 +2641,8 @@ mod tests {
     /// has nothing new to read.
     #[test]
     fn a_heading_changing_level_is_not_announced() {
-        // SAFETY: a detached view, on this thread alone.
-        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let _appkit = crate::test_appkit::lock();
+        let mtm = crate::test_appkit::marker();
         let heading = NshView::mounted(mtm, 1, ViewKind::View);
         for level in [None, Some(2), Some(4), None] {
             {
@@ -2582,8 +2662,7 @@ mod tests {
     /// Has `view` show `text`, as `MountItem::Text` does.
     fn show_text(view: &NshView, text: &str) {
         use nsh_core::{Bounds, Point, ResolvedTextStyle, TextEngine};
-        // SAFETY: a detached surface, on this thread alone.
-        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let mtm = crate::test_appkit::marker();
         let surface = crate::surface::Surface::detached_for_tests(mtm, Default::default());
         let engine = crate::text::CoreTextEngine::default();
         let mut content = AttributedText::default();
@@ -2609,8 +2688,7 @@ mod tests {
 
     /// A text of its own in a polite region, both detached.
     fn text_in_live_region() -> (NshView, NshView) {
-        // SAFETY: detached views, on this thread alone.
-        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let mtm = crate::test_appkit::marker();
         let id = REGIONS.get() * 100;
         let region = NshView::mounted(mtm, id + 1, ViewKind::View);
         let text = NshView::mounted(mtm, id + 2, ViewKind::Text);
@@ -2624,6 +2702,7 @@ mod tests {
     /// level has it as its label. Both are read once as they change.
     #[test]
     fn a_text_changing_in_a_live_region_is_announced() {
+        let _appkit = crate::test_appkit::lock();
         for (role, level) in [
             (Role::None, None),
             (Role::Header, None),
@@ -2650,8 +2729,8 @@ mod tests {
 
     #[test]
     fn a_text_that_is_a_live_region_is_announced() {
-        // SAFETY: a detached view, on this thread alone.
-        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let _appkit = crate::test_appkit::lock();
+        let mtm = crate::test_appkit::marker();
         let text = NshView::mounted(mtm, 1, ViewKind::Text);
         set_accessibility(&text, |a| a.live_region = LiveRegion::Assertive);
         show_text(&text, "1 file");
@@ -2667,6 +2746,7 @@ mod tests {
     /// changes; its own text is not read.
     #[test]
     fn a_labelled_text_in_a_live_region_is_announced_by_its_label() {
+        let _appkit = crate::test_appkit::lock();
         let (_region, text) = text_in_live_region();
         set_accessibility(&text, |a| a.label = Some("1 unread message".into()));
         show_text(&text, "1");
@@ -2678,6 +2758,7 @@ mod tests {
 
     #[test]
     fn a_hidden_text_in_a_live_region_is_not_announced() {
+        let _appkit = crate::test_appkit::lock();
         let (region, text) = text_in_live_region();
         show_text(&text, "Saving");
         set_accessibility(&region, |a| a.hidden = true);
@@ -2692,6 +2773,7 @@ mod tests {
     /// without one it is read as those.
     #[test]
     fn a_labelled_region_of_one_element_is_announced_by_its_label() {
+        let _appkit = crate::test_appkit::lock();
         let (region, text) = text_in_live_region();
         set_accessibility(&region, |a| {
             a.accessible = Some(true);
@@ -2712,8 +2794,8 @@ mod tests {
     /// The region is around the element: its label is still what is read.
     #[test]
     fn one_element_in_a_live_region_is_announced_by_its_label() {
-        // SAFETY: a detached view, on this thread alone.
-        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let _appkit = crate::test_appkit::lock();
+        let mtm = crate::test_appkit::marker();
         let (region, text) = text_in_live_region();
         let one = NshView::mounted(mtm, 3, ViewKind::View);
         one.insert_before(&region, None);
@@ -2733,6 +2815,7 @@ mod tests {
     /// batch that changes it; the texts in it are read in others.
     #[test]
     fn a_labelled_region_is_not_announced_twice_in_a_batch() {
+        let _appkit = crate::test_appkit::lock();
         let (region, text) = text_in_live_region();
         set_accessibility(&region, |a| a.label = Some("1 unread".into()));
         show_text(&text, "1");
@@ -2748,6 +2831,7 @@ mod tests {
     /// after them.
     #[test]
     fn a_labelled_text_is_not_announced_as_it_mounts() {
+        let _appkit = crate::test_appkit::lock();
         for own in [LiveRegion::None, LiveRegion::Polite] {
             let (_region, text) = text_in_live_region();
             update(&text);
@@ -2764,8 +2848,8 @@ mod tests {
 
     #[test]
     fn a_control_is_not_announced_as_it_mounts() {
-        // SAFETY: a detached view, on this thread alone.
-        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let _appkit = crate::test_appkit::lock();
+        let mtm = crate::test_appkit::marker();
         for own in [LiveRegion::None, LiveRegion::Polite] {
             let (region, _text) = text_in_live_region();
             let button = NshView::mounted(mtm, 3, ViewKind::View);
@@ -2785,8 +2869,8 @@ mod tests {
     /// An error that has nothing to say until something fails.
     #[test]
     fn a_label_that_comes_after_its_element_is_announced() {
-        // SAFETY: a detached view, on this thread alone.
-        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let _appkit = crate::test_appkit::lock();
+        let mtm = crate::test_appkit::marker();
         let (region, _text) = text_in_live_region();
         let error = NshView::mounted(mtm, 3, ViewKind::View);
         error.insert_before(&region, None);
@@ -2803,6 +2887,7 @@ mod tests {
     /// Another region's label with the same words is no reason to skip.
     #[test]
     fn regions_with_the_same_words_are_both_announced() {
+        let _appkit = crate::test_appkit::lock();
         let (saved, text) = text_in_live_region();
         let (other, _text) = text_in_live_region();
         label(&saved, &Some("Saved".into()));
@@ -2816,8 +2901,8 @@ mod tests {
     /// A text remembers that no live region is around it, until one could be.
     #[test]
     fn a_text_finds_a_live_region_it_moves_into_or_that_appears_around_it() {
-        // SAFETY: detached views, on this thread alone.
-        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let _appkit = crate::test_appkit::lock();
+        let mtm = crate::test_appkit::marker();
         let (region, _text) = text_in_live_region();
         let root = NshView::mounted(mtm, 10, ViewKind::View);
         root.set_surface(std::rc::Weak::new());
@@ -2863,6 +2948,7 @@ mod tests {
 
     #[test]
     fn a_hidden_region_is_not_announced() {
+        let _appkit = crate::test_appkit::lock();
         let (region, _text) = text_in_live_region();
         set_accessibility(&region, |a| {
             a.hidden = true;
@@ -2876,6 +2962,7 @@ mod tests {
     /// on their own as well.
     #[test]
     fn a_text_changing_in_an_alert_is_left_to_the_alert() {
+        let _appkit = crate::test_appkit::lock();
         let (region, text) = text_in_live_region();
         set_accessibility(&region, |a| a.role = Role::Alert);
         show_text(&text, "Could not save");
@@ -2991,6 +3078,59 @@ mod tests {
         assert_ne!(hidden, shown, "so hidden itself must differ");
     }
 
+    /// The state of a view that is no element is not written, but is there
+    /// once the view becomes one.
+    #[test]
+    fn a_view_that_becomes_an_element_has_the_state_it_got_before() {
+        let _appkit = crate::test_appkit::lock();
+        ASKED.set(true);
+        let mtm = crate::test_appkit::marker();
+        let view = NshView::mounted(mtm, 22, ViewKind::View);
+        let change = |f: &dyn Fn(&mut Accessibility)| {
+            f(&mut view.state_mut().props_mut().accessibility);
+            update(&view);
+        };
+        change(&|a| a.accessible = Some(false));
+        // A label taken away is not kept: a region that gets it again says it
+        // again.
+        let label = || view.state().access()?.spec.as_ref()?.label.clone();
+        change(&|a| a.label = Some("Saved".into()));
+        assert_eq!(label().as_deref(), Some("Saved"));
+        change(&|a| a.label = None);
+        assert_eq!(label(), None);
+        change(&|a| a.state.selected = true);
+        assert!(!view.ns().isAccessibilitySelected());
+        change(&|a| a.role = Role::Tab);
+        assert!(view.ns().isAccessibilityElement());
+        assert!(view.ns().isAccessibilitySelected());
+        // And what it says of a value is what it was last given.
+        for text in [Some("ascending"), Some("descending"), None] {
+            change(&|a| {
+                a.value = text.map(|t| nsh_core::AccessibilityValue {
+                    text: Some(t.into()),
+                    ..Default::default()
+                });
+            });
+            // A value alone waits for the question. This one is AppKit's
+            // answer to a client in another process.
+            assert!(view.state().access().is_some_and(|a| a.pending));
+            let mut error = 0i32;
+            // SAFETY: AppKit's own method on every object that is an element,
+            // which writes at most a status to `error`.
+            let value: Option<Retained<AnyObject>> = unsafe {
+                msg_send![
+                    view.ns(),
+                    _accessibilityValueForAttribute: objc2_app_kit::NSAccessibilityValueAttribute,
+                    clientError: &mut error
+                ]
+            };
+            let value = value.and_then(|v| v.downcast::<NSString>().ok());
+            assert_eq!(value.map(|v| v.to_string()).as_deref(), text);
+            assert!(!view.state().access().is_some_and(|a| a.pending));
+        }
+        ASKED.set(false);
+    }
+
     /// AppKit can query `-[NshView accessibilityColumns]` synchronously while
     /// a caller holds `view.state()` (for example during an accessibility or
     /// style update). `table::columns` must yield `None` instead of panicking
@@ -2999,10 +3139,8 @@ mod tests {
     #[test]
     fn table_columns_do_not_panic_when_state_is_borrowed() {
         let on_main = objc2::MainThreadMarker::new().is_some();
-        // SAFETY: the marker is used only for a detached view hierarchy: this
-        // test opens no window, starts no application or event monitor, and
-        // keeps every view on this thread.
-        let mtm = unsafe { objc2::MainThreadMarker::new_unchecked() };
+        let _appkit = crate::test_appkit::lock();
+        let mtm = crate::test_appkit::marker();
         let table = NshView::mounted(mtm, 10, ViewKind::View);
         let row = NshView::mounted(mtm, 11, ViewKind::View);
         row.insert_before(&table, None);
@@ -3030,8 +3168,8 @@ mod tests {
     #[test]
     fn attributes_are_written_once_a_client_asks() {
         ASKED.set(false);
-        // SAFETY: a detached view, on this thread alone.
-        let mtm = unsafe { objc2::MainThreadMarker::new_unchecked() };
+        let _appkit = crate::test_appkit::lock();
+        let mtm = crate::test_appkit::marker();
         let view = NshView::mounted(mtm, 20, ViewKind::View);
         let relabel = |label: &str| {
             {
@@ -3060,8 +3198,8 @@ mod tests {
     #[test]
     fn text_changed_stays_lazy_until_client_asks() {
         ASKED.set(false);
-        // SAFETY: a detached view, on this thread alone.
-        let mtm = unsafe { objc2::MainThreadMarker::new_unchecked() };
+        let _appkit = crate::test_appkit::lock();
+        let mtm = crate::test_appkit::marker();
         let view = NshView::mounted(mtm, 21, ViewKind::Text);
         let engine = crate::text::CoreTextEngine::default();
         let mut t = nsh_core::AttributedText::default();

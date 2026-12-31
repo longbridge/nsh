@@ -167,6 +167,19 @@ describe("the cart", () => {
 启动它，并在它完成渲染且空闲后 resolve。使用 `--target` 时，应用按测试给出的每个选项运行；目标平台无法满足的选项会让
 `open` 以 `ERR_NSH_TEST_UNSUPPORTED` reject，并在消息中指出该选项（见[在真实平台上运行](#在真实平台上运行)）。
 
+应用会一直开着，直到打开它的测试结束；在 `beforeAll` 中打开的应用，则到所在分组的测试全部结束为止。在桌面平台或
+`tui` 上使用 `--target` 时，每个开着的应用都是单独的进程，所以一个测试打开很多次，它们会同时占用内存。要检查很多页面，
+就给每个页面写一个测试：
+
+```ts
+for (const page of ["home", "settings", "about"]) {
+  test(`shows ${page}`, async () => {
+    const app = await open("./App.tsx", { storage: { page } });
+    await app.waitFor(`id:${page}`);
+  });
+}
+```
+
 headless 运行时，每个应用在系统临时目录中都有自己的数据目录：启动时为空，应用关闭时删除。应用在 `process.dataDir` 和
 `${dataDir}` 下读写的是真实文件；`<Image>` 可以使用其中由 `capabilities.fs.read` 授权的文件（headless 运行只检查授权，
 不加载图片）；应用运行的程序没有指定 `cwd` 时也从这里启动。`platform: "web"` 没有数据目录，与浏览器中一样。
@@ -633,7 +646,7 @@ test("calls reach the page's host", async () => {
 | 检查 | 成立条件 |
 |---|---|
 | `toBe(expected)` | 按 `Object.is` 的规则，值就是 `expected`：相同的原始值（`NaN` 等于 `NaN`，`0` 不等于 `-0`）或同一个对象。 |
-| `toEqual(expected)` | 与 Jest 的 `toEqual` 相同，值逐个成员地等于 `expected`：对象比较自身的可枚举属性（值为 `undefined` 的属性视为不存在），数组逐项比较，日期比较时间，正则表达式比较源码和标志，`Map` 和 `Set` 比较条目（不计顺序），`ArrayBuffer` 和类型化数组比较字节，错误比较名称和消息；`NaN` 等于 `NaN`。类的实例等于具有相同属性的普通对象。 |
+| `toEqual(expected)` | 与 Jest 的 `toEqual` 相同，值逐个成员地等于 `expected`：对象比较自身的可枚举属性（值为 `undefined` 的属性视为不存在），数组逐项比较，日期比较时间，正则表达式比较源码和标志，`Map` 和 `Set` 比较条目（不计顺序），`ArrayBuffer` 和类型化数组比较字节，错误比较名称和消息，`URL` 比较 `href`，`URLSearchParams`、`Headers` 和 `FormData` 按顺序比较条目；`NaN` 等于 `NaN`。类的实例等于具有相同属性的普通对象。 |
 | `toMatchObject(subset)` | 值具有 `subset` 的每个属性，且各自按 `toEqual` 的规则相等，其中的对象也依次匹配；不看其他属性，数组逐项匹配，项数相同。 |
 | `toContain(item)` | 数组、`Set`、类型化数组或其他可迭代对象包含 `item`（`===`），或者字符串包含它。 |
 | `toContainEqual(item)` | 数组、`Set` 或其他可迭代对象包含一项按 `toEqual` 的规则等于 `item`。 |
