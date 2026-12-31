@@ -4643,8 +4643,11 @@ mod tests {
                 let named = |v: &&NshView| v.state().props.test_id.as_deref() == Some("a");
                 mounter.views.values().find(named).cloned()
             };
-            let laid_out = |v: NshView| v.state().frame.size.width.0 > 0.0;
-            assert!(wait_until(|| find().is_some_and(laid_out)));
+            let under = |y| pick(&surface.root, 5.0, y).map(|hit| hit.view);
+            assert!(wait_until(|| {
+                let a = find();
+                a.is_some() && under(5.0) == a && under(45.0).is_some_and(|v| Some(v) != a)
+            }));
             let none = gdk::ModifierType::empty();
             let heard = || {
                 flush(&surface);
