@@ -93,10 +93,16 @@ impl Shape {
     /// The view's bounds, when its corners are continuous: other views use
     /// GSK's cheaper rounded nodes.
     fn of(state: &ViewState) -> Option<Self> {
+        Self::with_room(state, (0.0, 0.0))
+    }
+
+    /// [`Self::of`] with the top edge `above` higher and the bottom one `below`
+    /// lower, their corners moved along.
+    fn with_room(state: &ViewState, (above, below): (f32, f32)) -> Option<Self> {
         let radii = state.radii();
         (state.style.continuous_corners && radii.iter().any(|&r| r > 0.0)).then(|| {
             let (w, h) = (state.frame.size.width.0, state.frame.size.height.0);
-            Self::new((0.0, 0.0, w, h), radii, true)
+            Self::new((0.0, -above, w, h + above + below), radii, true)
         })
     }
 
@@ -197,9 +203,14 @@ impl Shape {
 
 /// The view's continuous-cornered bounds, when it clips to them and can be
 /// clipped piecewise ([`append_clipped`]): drawn only through a
-/// translation, so its cut lines can sit on device pixels.
-pub(crate) fn piecewise_clip(widget: &gtk::Widget, state: &ViewState) -> Option<PiecewiseClip> {
-    let shape = Shape::of(state)?;
+/// translation, so its cut lines can sit on device pixels. `room` is as for
+/// [`push_clip`].
+pub(crate) fn piecewise_clip(
+    widget: &gtk::Widget,
+    state: &ViewState,
+    room: (f32, f32),
+) -> Option<PiecewiseClip> {
+    let shape = Shape::with_room(state, room)?;
     let native = widget.native()?;
     let m = widget.compute_transform(&native)?;
     let translated = m.is_2d()
@@ -245,7 +256,9 @@ pub(crate) fn append_clipped(
     let (ox, oy) = clip.origin;
     let k = clip.scale.max(1.0);
     let snap_x = |x: f32| (((ox + x) * k).round() / k - ox).clamp(0.0, s.w);
-    let snap_y = |y: f32| (((oy + y) * k).round() / k - oy).clamp(0.0, s.h);
+    // The box's top and bottom.
+    let (y0, y1) = (s.y, s.y + s.h);
+    let snap_y = |y: f32| (((oy + y) * k).round() / k - oy).clamp(y0, y1);
     // How far each corner's curve reaches along its edges: up to
     // `(1 + SMOOTHING) * r`, never past its share of the edge.
     let reach = |r: f32, other: f32, len: f32| {
@@ -261,8 +274,8 @@ pub(crate) fn append_clipped(
     // The bands' edges, enclosing every corner's curve.
     let left = snap_x(reach(tl.0, tr.0, s.w).max(reach(bl.0, br.0, s.w)));
     let right = snap_x(s.w - reach(tr.0, tl.0, s.w).max(reach(br.0, bl.0, s.w)));
-    let top = snap_y(reach(tl.1, bl.1, s.h).max(reach(tr.1, br.1, s.h)));
-    let bottom = snap_y(s.h - reach(bl.1, tl.1, s.h).max(reach(br.1, tr.1, s.h)));
+    let top = snap_y(y0 + reach(tl.1, bl.1, s.h).max(reach(tr.1, br.1, s.h)));
+    let bottom = snap_y(y1 - reach(bl.1, tl.1, s.h).max(reach(br.1, tr.1, s.h)));
     let rect = |x0: f32, y0: f32, x1: f32, y1: f32| {
         (x1 > x0 && y1 > y0).then(|| graphene::Rect::new(x0, y0, x1 - x0, y1 - y0))
     };
@@ -286,24 +299,24 @@ pub(crate) fn append_clipped(
     };
     let x0 = inner(0.0, ox, true).clamp(0.0, left);
     let x1 = inner(s.w, ox, false).clamp(right, s.w);
-    let y0 = inner(0.0, oy, true).clamp(0.0, top);
-    let y1 = inner(s.h, oy, false).clamp(bottom, s.h);
+    let band0 = inner(y0, oy, true).clamp(y0, top);
+    let band1 = inner(y1, oy, false).clamp(bottom, y1);
     plain(rect(x0, top, x1, bottom));
-    plain(rect(left, y0, right, top));
-    plain(rect(left, bottom, right, y1));
+    plain(rect(left, band0, right, top));
+    plain(rect(left, bottom, right, band1));
     let path = s.path();
     // The corners' outer sides reach past the box: there the path alone
     // antialiases the edge, not the path and the clip twice over.
     let o = 1.0;
     for r in [
-        rect(-o, -o, left, top),
-        rect(right, -o, s.w + o, top),
-        rect(right, bottom, s.w + o, s.h + o),
-        rect(-o, bottom, left, s.h + o),
+        rect(-o, y0 - o, left, top),
+        rect(right, y0 - o, s.w + o, top),
+        rect(right, bottom, s.w + o, y1 + o),
+        rect(-o, bottom, left, y1 + o),
         rect(-o, top, x0, bottom).filter(|_| x0 > 0.0),
         rect(x1, top, s.w + o, bottom).filter(|_| x1 < s.w),
-        rect(left, -o, right, y0).filter(|_| y0 > 0.0),
-        rect(left, y1, right, s.h + o).filter(|_| y1 < s.h),
+        rect(left, y0 - o, right, band0).filter(|_| band0 > y0),
+        rect(left, band1, right, y1 + o).filter(|_| band1 < y1),
     ]
     .into_iter()
     .flatten()
@@ -316,32 +329,16 @@ pub(crate) fn append_clipped(
     }
 }
 
-/// Whether the view clips its content with a path, not a rounded node.
-pub(crate) fn clips_to_path(state: &ViewState) -> bool {
-    state.clips() && Shape::of(state).is_some()
-}
-
 /// Clips what follows to the view's rounded bounds, until the matching pop.
-pub(crate) fn push_clip(snapshot: &gtk::Snapshot, state: &ViewState) {
-    push_clip_with_room(snapshot, state, (0.0, 0.0));
-}
-
-/// [`push_clip`] with the top edge `above` higher and the bottom one `below`
-/// lower, their corners moved along.
-pub(crate) fn push_clip_with_room(
-    snapshot: &gtk::Snapshot,
-    state: &ViewState,
-    (above, below): (f32, f32),
-) {
-    let (w, h) = (state.frame.size.width.0, state.frame.size.height.0);
-    let (y, h) = (-above, h + above + below);
-    match Shape::of(state) {
-        Some(shape) => {
-            let shape = Shape { y, h, ..shape };
-            snapshot.push_fill(&shape.path(), gsk::FillRule::Winding);
-        }
+/// `room` is how much higher the top edge is and how much lower the bottom one
+/// ([`crate::text::clip_room`]).
+pub(crate) fn push_clip(snapshot: &gtk::Snapshot, state: &ViewState, room: (f32, f32)) {
+    match Shape::with_room(state, room) {
+        Some(shape) => snapshot.push_fill(&shape.path(), gsk::FillRule::Winding),
         None => {
-            let bounds = graphene::Rect::new(0.0, y, w, h);
+            let (above, below) = room;
+            let (w, h) = (state.frame.size.width.0, state.frame.size.height.0);
+            let bounds = graphene::Rect::new(0.0, -above, w, h + above + below);
             snapshot.push_rounded_clip(&rounded(bounds, state.radii()));
         }
     }
@@ -385,8 +382,9 @@ pub(crate) fn push_clip_path(snapshot: &gtk4::Snapshot, clip: &ClipPath, size: S
 }
 
 /// Masks what follows with the view's `maskImage`, until the matching pop;
-/// false if it has none (nothing to pop).
-pub(crate) fn push_mask(snapshot: &gtk::Snapshot, state: &ViewState, children: bool) -> bool {
+/// false if it has none (nothing to pop). `room` is as for [`push_clip`]; what
+/// else the view draws past its box would show in it.
+pub(crate) fn push_mask(snapshot: &gtk::Snapshot, state: &ViewState, room: (f32, f32)) -> bool {
     let Some(mask) = state
         .style
         .effects
@@ -396,18 +394,11 @@ pub(crate) fn push_mask(snapshot: &gtk::Snapshot, state: &ViewState, children: b
         return false;
     };
     let (w, h) = (state.frame.size.width.0, state.frame.size.height.0);
-    // It hides what is past the box, but for the row hinting adds to glyphs,
-    // where nothing else of the view would show.
-    let alone = !children
-        && state
-            .style
-            .effects
-            .as_deref()
-            .is_none_or(|e| e.box_shadows.is_empty())
+    let effects = state.style.effects.as_deref();
+    let alone = effects.is_none_or(|e| e.box_shadows.is_empty())
         && !state.style.outline.is_visible()
         && !state.has_spatial_filter();
-    let room = alone.then(|| crate::text::clip_room(state)).flatten();
-    let (above, below) = room.unwrap_or_default();
+    let (above, below) = if alone { room } else { (0.0, 0.0) };
     snapshot.push_mask(gsk::MaskMode::Alpha);
     if w > 0.0 && h > 0.0 {
         let area = graphene::Rect::new(0.0, -above, w, h + above + below);
@@ -1695,13 +1686,14 @@ mod tests {
                 s.to_node().unwrap()
             };
             for renderer in &renderers {
-                for (scale, origin, radii) in [
-                    (1.0, (0.0, 0.0), [20.0; 4]),
-                    (1.6, (13.3, 7.7), [20.0; 4]),
-                    (2.0, (0.5, 0.25), [24.0, 0.0, 12.0, 60.0]),
-                    (1.6, (0.0, 0.0), [100.0; 4]),
+                for (scale, origin, above, radii) in [
+                    (1.0, (0.0, 0.0), 0.0, [20.0; 4]),
+                    (1.6, (13.3, 7.7), 0.0, [20.0; 4]),
+                    (1.6, (13.3, 7.7), 1.0, [20.0; 4]),
+                    (2.0, (0.5, 0.25), 0.0, [24.0, 0.0, 12.0, 60.0]),
+                    (1.6, (0.0, 0.0), 0.0, [100.0; 4]),
                 ] {
-                    let shape = Shape::new((0.0, 0.0, 300.0, 180.0), radii, true);
+                    let shape = Shape::new((0.0, -above, 300.0, 180.0 + above), radii, true);
                     let render = |draw: &dyn Fn(&gtk::Snapshot)| {
                         let drawing = gtk::Snapshot::new();
                         drawing.scale(scale, scale);

@@ -1113,7 +1113,15 @@ mod imp {
                 snapshot.push_opacity(opacity as f64);
             }
             // Masked after the filters, as CSS does.
-            let masked = crate::decor::push_mask(snapshot, &state, has_children);
+            let clip = state.clips();
+            let hides =
+                clip || (state.style.effects.as_deref()).is_some_and(|e| !e.mask_images.is_empty());
+            let room = if hides && !has_children {
+                crate::text::clip_room(&state).unwrap_or_default()
+            } else {
+                (0.0, 0.0)
+            };
+            let masked = crate::decor::push_mask(snapshot, &state, room);
             // `clipPath`: everything below is drawn inside it, the view's
             // shadows, border and children included.
             let clipped = state.style.clip_path().is_some();
@@ -1144,7 +1152,6 @@ mod imp {
             let (above, below, beside) = crate::text::overflow(&state);
             let (width, height) = (state.frame.size.width.0, state.frame.size.height.0);
             let content = [-beside, -above, width + beside, height + below];
-            let clip = state.clips();
             let shadow = if clip {
                 None
             } else {
@@ -1155,11 +1162,9 @@ mod imp {
             crate::decor::draw_background(snapshot, &state, soft, obj.upcast_ref());
             // A continuous-cornered clip is drawn in pieces from a node of
             // what it clips ([`crate::decor::append_clipped`]), not as a
-            // path mask over all of it. Glyphs with room past it have a clip of
-            // their own: such a text's view is masked whole.
-            let room = clip.then(|| crate::text::clip_room(&state)).flatten();
-            let piecewise = if clip && room.is_none() {
-                crate::decor::piecewise_clip(obj.upcast_ref(), &state)
+            // path mask over all of it.
+            let piecewise = if clip {
+                crate::decor::piecewise_clip(obj.upcast_ref(), &state, room)
             } else {
                 None
             };
@@ -1167,7 +1172,7 @@ mod imp {
             let inner = piecewise.as_ref().map(|_| gtk::Snapshot::new());
             let snapshot = inner.as_ref().unwrap_or(outer);
             if clip && piecewise.is_none() {
-                crate::decor::push_clip(snapshot, &state);
+                crate::decor::push_clip(snapshot, &state, room);
             }
             // A plain container still draws its decoration and children.
             let has_own_content = state.text.is_some()
@@ -1186,20 +1191,8 @@ mod imp {
                 }
                 crate::shader::draw(snapshot, &state);
                 crate::gpu::draw(snapshot, &state);
-                let glyphs = |draw: &dyn Fn()| {
-                    if let Some(room) = room {
-                        snapshot.pop();
-                        crate::decor::push_clip_with_room(snapshot, &state, room);
-                    }
-                    draw();
-                    if room.is_some() {
-                        snapshot.pop();
-                        crate::decor::push_clip(snapshot, &state);
-                    }
-                };
-                glyphs(&|| crate::decor::draw_text_background(snapshot, &state));
-                crate::text::draw_behind(snapshot, &state);
-                glyphs(&|| crate::text::draw(snapshot, &state, shadow.map(|_| content)));
+                crate::decor::draw_text_background(snapshot, &state);
+                crate::text::draw(snapshot, &state, shadow.map(|_| content));
                 // The surface's own scale, fractional ones included.
                 let scale = inherited_scale(&obj, self.resized.borrow().is_some()) as f64;
                 crate::image::draw(snapshot, &state, scale as f32);
