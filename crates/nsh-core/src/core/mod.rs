@@ -257,6 +257,9 @@ mod prop_bit {
     /// a command, or the first two that reported an event: it may show
     /// more than its props ([`super::Core::item_held`]).
     pub(super) const BEYOND_PROPS: u8 = 32;
+    /// Views in it wait to be made while it is out of the tree
+    /// ([`super::Core::wait_apart`]): they wait again once it is put back.
+    pub(super) const WAITS_APART: u8 = 64;
 }
 
 /// What a node's `pointer-events-*` classes and style say in a bit each
