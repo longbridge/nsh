@@ -1409,7 +1409,7 @@ impl RootView {
             _ => (crate::net::network(), None),
         };
         let mounter: SharedMounter = Arc::new(MainThreadBound::new(RefCell::new(None), mtm));
-        crate::system::observe_shaders(&mounter);
+        crate::system::observe_mounter(&mounter);
         self.ivars().appearance_set.set(false);
         #[allow(unused_mut)]
         let mut config = EngineConfig {
@@ -2088,7 +2088,7 @@ fn time_zone() -> nsh_engine::TimeZone {
 
 /// The app's state as UIApplication reports it now, before its
 /// notifications say more.
-fn lifecycle(mtm: MainThreadMarker) -> Lifecycle {
+pub(crate) fn lifecycle(mtm: MainThreadMarker) -> Lifecycle {
     match UIApplication::sharedApplication(mtm).applicationState() {
         UIApplicationState::Active => Lifecycle::Active,
         UIApplicationState::Background => Lifecycle::Background,

@@ -7247,10 +7247,10 @@ fn to_app_points(message: &mut Message, s: f32, screen: &mut ScreenLengths) {
         Message::PressBeyondRoot(page)
         | Message::PressBeyondRootOf(_, page)
         | Message::PressOnNative(_, page) => point(page),
-        Message::ScreenHeader(_, height) => *height = height.map(|h| h / s),
         // The environment is converted as a whole ([`apply_environment`]);
-        // displays are in the screen's points; animation values are the
-        // app's.
+        // displays are in the screen's points; the core converts a screen's
+        // header itself (`Core::set_screen_header`); animation values are
+        // the app's.
         _ => {}
     }
 }
