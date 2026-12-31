@@ -15,6 +15,9 @@
 //! - Buttons ([`Notification::action`]) show where the daemon has the
 //!   `actions` capability. A daemon may leave a notification on the screen
 //!   once its button is pressed (dunst does), so NSH closes it.
+//! - The service has no place for a subtitle ([`Notification::subtitle`]): it
+//!   is the first line of the text, in bold where the daemon has the
+//!   `body-markup` capability.
 //! - The badge is the Unity launcher API's signal
 //!   (`com.canonical.Unity.LauncherEntry`), the one standard docks share
 //!   (Plasma, Ubuntu's and Dash to Dock). No one listening means no badge.
@@ -540,10 +543,16 @@ fn notify_args(
 ) -> glib::Variant {
     // A daemon that reads markup would read the app's text as markup, where
     // `<` and `&` go wrong and tags can load images.
-    let body = if can.markup {
-        glib::markup_escape_text(&notification.body).to_string()
+    let text = if can.markup {
+        let mut marked = notification.clone();
+        marked.body = glib::markup_escape_text(&notification.body).into();
+        if !notification.subtitle.is_empty() {
+            let subtitle = glib::markup_escape_text(&notification.subtitle);
+            marked.subtitle = format!("<b>{subtitle}</b>");
+        }
+        marked.text()
     } else {
-        notification.body.clone()
+        notification.text()
     };
     // The daemon finds the app's name and icon in the `.desktop` file.
     let mut hints = HashMap::from([("desktop-entry", app_id.to_variant())]);
@@ -568,7 +577,7 @@ fn notify_args(
         replaces,
         "",
         notification.title.as_str(),
-        body,
+        text,
         actions,
         hints,
         expire,
@@ -836,6 +845,21 @@ mod tests {
         };
         assert_eq!(body(MARKUP), "x &lt; y &amp; &lt;img src=&quot;u&quot;&gt;");
         assert_eq!(body(NONE), "x < y & <img src=\"u\">");
+    }
+
+    #[test]
+    fn a_subtitle_is_the_first_line_in_bold_where_markup_is_read() {
+        let text = |notification: &Notification, can| {
+            notify_args("id", "App", 0, notification, None, None, can)
+                .child_value(4)
+                .get::<String>()
+                .expect("text")
+        };
+        let both = Notification::new("a", "T", "x < y").subtitle("R&D");
+        assert_eq!(text(&both, MARKUP), "<b>R&amp;D</b>\nx &lt; y");
+        assert_eq!(text(&both, NONE), "R&D\nx < y");
+        let alone = Notification::new("a", "T", "").subtitle("S");
+        assert_eq!(text(&alone, MARKUP), "<b>S</b>");
     }
 
     #[test]

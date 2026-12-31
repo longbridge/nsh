@@ -2614,13 +2614,18 @@ impl Headless {
     }
 
     /// Goes back as a platform does; false when nothing could. The root
-    /// view in front hears it first when it listens: the newest dialog's
-    /// for the overlays in it (`onCancel`), else the app's, for its
-    /// overlays and `BackHandler`. What none takes comes back as the app's
-    /// `Command::Back`, which goes back without asking.
+    /// view in front hears it first when it listens: the newest dialog's or
+    /// the key window's for the overlays in it (`onCancel`), else the
+    /// app's, for its overlays and `BackHandler`. What none takes comes
+    /// back as the app's `Command::Back`, which goes back without asking.
     fn go_back(&mut self) -> bool {
-        let front = self.screen.newest_modal().unwrap_or(ROOT_ID);
-        if self.screen.hears(front, EventKind::BackPress) {
+        let hears = |id: &NodeId| self.screen.hears(*id, EventKind::BackPress);
+        let front = self
+            .screen
+            .newest_modal()
+            .or_else(|| Some(self.screen.key_window()).filter(hears))
+            .unwrap_or(ROOT_ID);
+        if hears(&front) {
             self.engine
                 .control()
                 .dispatch_event(front, EventKind::BackPress, EventPayload::None);

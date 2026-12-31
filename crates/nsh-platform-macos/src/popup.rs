@@ -1745,8 +1745,7 @@ mod tests {
     /// A view `id` at `frame` (`x`, `y`, width, height) in `parent`.
     fn place_in(parent: &NshView, id: NodeId, [x, y, w, h]: [f32; 4]) -> NshView {
         use nsh_core::geometry::{bounds, point, px, size};
-        // SAFETY: detached views, on this thread alone.
-        let mtm = unsafe { objc2::MainThreadMarker::new_unchecked() };
+        let mtm = crate::test_appkit::marker();
         let view = NshView::mounted(mtm, id, nsh_core::ViewKind::View);
         view.state_mut().frame = bounds(point(px(x), px(y)), size(px(w), px(h)));
         view.insert_before(parent, None);
@@ -1755,8 +1754,7 @@ mod tests {
 
     /// An overlay of 200 × 100 with nothing in it.
     fn overlay() -> NshView {
-        // SAFETY: detached views, on this thread alone.
-        let mtm = unsafe { objc2::MainThreadMarker::new_unchecked() };
+        let mtm = crate::test_appkit::marker();
         let root = NshView::mounted(mtm, 1, nsh_core::ViewKind::View);
         place_in(&root, 2, [30.0, 40.0, 200.0, 100.0])
     }
@@ -1765,6 +1763,7 @@ mod tests {
     /// gets room for motion too, and where transforms put them.
     #[test]
     fn a_popups_room_covers_its_shadows_and_what_a_transform_moves() {
+        let _appkit = crate::test_appkit::lock();
         use nsh_core::{Points, TransformKind};
         let overlay = overlay();
         let card = place_in(&overlay, 3, [0.0, 0.0, 200.0, 100.0]);
@@ -1808,8 +1807,7 @@ mod tests {
     /// in a root view, with view 9 beside it: that one, the overlay, the
     /// rows, and the root.
     fn menu(rows: u32) -> (NshView, NshView, Vec<NshView>, NshView) {
-        // SAFETY: detached views, on this thread alone.
-        let mtm = unsafe { objc2::MainThreadMarker::new_unchecked() };
+        let mtm = crate::test_appkit::marker();
         let root = NshView::mounted(mtm, 1, nsh_core::ViewKind::View);
         let beside = place_in(&root, 9, [0.0, 0.0, 20.0, 20.0]);
         let overlay = place_in(&root, 2, [30.0, 40.0, 200.0, 100.0]);
@@ -1828,6 +1826,7 @@ mod tests {
     /// keep theirs.
     #[test]
     fn a_popup_is_measured_again_only_where_it_changed() {
+        let _appkit = crate::test_appkit::lock();
         let (beside, overlay, rows, _root) = menu(10);
         let has = Cell::new([0.0; 4]);
         let looked = || {
@@ -1893,6 +1892,7 @@ mod tests {
     #[test]
     #[ignore = "a benchmark: run in release with --ignored --nocapture"]
     fn bench_batches_beside_and_in_a_long_menu() {
+        let _appkit = crate::test_appkit::lock();
         for count in [20, 200, 1000] {
             let (beside, overlay, rows, _root) = menu(count);
             let row = &rows[rows.len() / 2];

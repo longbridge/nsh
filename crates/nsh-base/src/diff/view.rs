@@ -33,6 +33,9 @@ pub(crate) const ADDED: AdaptiveColor = AdaptiveColor::rgb(0x16a34a, 0x4ade80);
 pub(crate) const DELETED: AdaptiveColor = AdaptiveColor::rgb(0xdc2626, 0xf87171);
 /// The width of a bar indicator.
 const BAR: f32 = 3.0;
+/// On medium lines replacing wraps while scrolling can cost more
+/// than mounting the line once.
+const FULL_WRAPS: usize = 1024;
 /// The room around a gutter's numbers and before a line's text.
 pub(crate) const PAD: f32 = 8.0;
 
@@ -656,14 +659,6 @@ fn line_row(
             }
             let columns = columns.get();
             let wrapped = columns.is_some();
-            let lines = match columns {
-                Some(columns) => {
-                    let joined: String = cell.spans.iter().map(|s| s.text.as_str()).collect();
-                    let starts = geometry::wrap_starts(&joined, columns);
-                    geometry::wrap_spans(cell.spans, &starts)
-                }
-                None => vec![cell.spans],
-            };
             let mut el = parts(
                 view()
                     .absolute()
@@ -692,28 +687,40 @@ fn line_row(
                     line_look,
                 ));
             }
+            let lines = match columns {
+                Some(columns) => {
+                    let joined: String = cell.spans.iter().map(|s| s.text.as_str()).collect();
+                    let starts = geometry::wrap_starts(&joined, columns);
+                    // Only a long line needs a window. The browser selects
+                    // from the DOM itself, without the selection document.
+                    if starts.len() > FULL_WRAPS
+                        && nsh_core::element::os() != nsh_core::platform::Os::Web
+                    {
+                        dv.rev.get();
+                        let document = dv.st.borrow_mut().document(column.side());
+                        if let Some(ids) = document.part_ids(row as u32) {
+                            let count = starts.len();
+                            let wraps =
+                                geometry::Wraps::new(&joined, starts, cell.spans, ids.start);
+                            let visible = visible_wraps(dv.clone(), row, count);
+                            let lh = lh.clone();
+                            return Some(el.child(each(
+                                visible,
+                                |index: &usize| *index,
+                                move |index, _| {
+                                    let index = index.get_untracked();
+                                    let (id, spans) = wraps.part(index);
+                                    code_text(props, tint, id, index, lh.clone(), spans)
+                                },
+                            )));
+                        }
+                    }
+                    geometry::wrap_spans(cell.spans, &starts)
+                }
+                None => vec![cell.spans],
+            };
             for (index, spans) in lines.into_iter().enumerate() {
-                let spans = spans
-                    .into_iter()
-                    .map(|span| span_view(props, span, tint))
-                    .collect::<Vec<_>>();
-                let lh = lh.clone();
-                // The code's lines select across rows in the side's area
-                // ([`content`]); a filler (no line on this side) stays out,
-                // so a copy has no blank line for it.
-                // The platform's own highlight: the line selection's tint is
-                // the theme's selection color, and the two stay apart.
-                let line = text("")
-                    .when(tint != Tint::Filler, |t| {
-                        t.select_text().__document_line(row as u32)
-                    })
-                    // A wrapped line's later parts continue its first:
-                    // a copy gives the line whole.
-                    .when(index > 0, |t| t.continues_text(true))
-                    .absolute()
-                    .top(move || Length::from(lh() * index as f32))
-                    .left(px(PAD))
-                    .children(spans);
+                let line = code_text(props, tint, row as u32, index, lh.clone(), spans);
                 // In a terminal every line, changed or not, ends in `…`
                 // where the side cuts it, as a terminal's diff shows a
                 // line too long for its pane (its side is as wide as its
@@ -733,6 +740,53 @@ fn line_row(
             Some(el)
         }))
         .child(tint_el)
+}
+
+/// Follow a small scroll a wrap at a time instead of mounting a screen
+/// of text at once. The other side and the annotations can be taller,
+/// so intersect the window with this side's text.
+fn visible_wraps(dv: Dv, row: usize, count: usize) -> Memo<Vec<usize>> {
+    let window = crate::window::RowWindow::following(10);
+    computed(move || {
+        let y = dv.content_scroll_y.get() - dv.content_inset().top - dv.row_top(row);
+        let lh = dv.st.borrow().font.line_height.max(px(1.0));
+        let height = dv.viewport.get().height.max(lh);
+        let first = (y.0 / lh.0).floor() as usize;
+        let end = ((y + height).0 / lh.0).ceil() as usize;
+        window
+            .rows(first.min(count)..end.min(count), count)
+            .collect()
+    })
+}
+
+fn code_text(
+    props: DiffViewProps,
+    tint: Tint,
+    id: u32,
+    index: usize,
+    lh: impl Fn() -> Points + 'static,
+    spans: Vec<Span>,
+) -> Text {
+    let spans = spans
+        .into_iter()
+        .map(|span| span_view(props, span, tint))
+        .collect::<Vec<_>>();
+    // The code's lines select across rows in the side's area
+    // ([`content`]); a filler (no line on this side) stays out,
+    // so a copy has no blank line for it.
+    // The platform's own highlight: the line selection's tint is
+    // the theme's selection color, and the two stay apart.
+    text("")
+        .when(tint != Tint::Filler, |t| {
+            t.select_text().__document_line(id)
+        })
+        // A wrapped line's later parts continue its first:
+        // a copy gives the line whole.
+        .when(index > 0, |t| t.continues_text(true))
+        .absolute()
+        .top(move || Length::from(lh() * index as f32))
+        .left(px(PAD))
+        .children(spans)
 }
 
 fn span_view(props: DiffViewProps, span: Span, tint: Tint) -> AnyElement {

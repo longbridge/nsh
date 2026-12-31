@@ -4,9 +4,9 @@
 //! needs against it (`nsh_package::HostProfile::check`), or sends it to the
 //! service it gets packages from.
 
-#[cfg(feature = "js-core")]
+#[cfg(feature = "packages")]
 use nsh_core::element::Registry;
-#[cfg(feature = "js-core")]
+#[cfg(feature = "packages")]
 use nsh_package::{HostProfile, LinkedNshm};
 
 /// Every optional runtime part a host can report: those a package does
@@ -47,7 +47,7 @@ pub const HOST_PARTS: &[&str] = &[
 ///   (`nsh/base`'s editor, diff view, rich editor, charts, terminal and
 ///   emoji picker, and `nsh-extra`'s modules, when this host registers
 ///   them) and the standard modules this runtime has (`zlib`, `crypto`).
-#[cfg(feature = "js-core")]
+#[cfg(feature = "packages")]
 pub fn host_profile(sets: &[Registry]) -> HostProfile {
     let mut profile = HostProfile::new(nsh_package::RUNTIME_VERSION);
     for top in sets {
@@ -73,13 +73,18 @@ pub fn host_profile(sets: &[Registry]) -> HostProfile {
             }
         }
     }
-    for part in nsh_js::standard_parts() {
+    // (nshs's modules are part of every app that imports them.)
+    #[cfg(feature = "js-core")]
+    let standard = nsh_js::standard_parts();
+    #[cfg(not(feature = "js-core"))]
+    let standard = ["zlib", "crypto"];
+    for part in standard {
         profile.parts.insert(part.to_owned());
     }
     profile
 }
 
-#[cfg(all(test, feature = "js-core"))]
+#[cfg(all(test, feature = "packages"))]
 mod tests {
     use nsh_core::element::{Registry, SetCrate};
 
