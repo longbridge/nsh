@@ -108,10 +108,8 @@ pub(super) struct Pace {
     pub(super) waiting: Vec<(Key, crate::NodeId)>,
     /// Views that waited in a made parent when a view around it was taken
     /// out of the tree (a page kept to be shown elsewhere): they wait again
-    /// once it is put back ([`Core::rejoin_paced`]).
+    /// once a made view is put in the tree ([`Pace::rejoin`]).
     apart: Vec<(Key, crate::NodeId)>,
-    /// A made view was put in the tree, maybe with some of `apart` in it.
-    pub(super) put_back: bool,
     /// Content culling left views it would have made for the budget.
     pub(super) culled_waiting: bool,
     /// Monotonic turn counter; lists only widen `Core::sight` on active
@@ -131,7 +129,6 @@ impl Default for Pace {
             holding: false,
             waiting: Vec::new(),
             apart: Vec::new(),
-            put_back: false,
             culled_waiting: false,
             turn: 1,
         }
@@ -139,6 +136,20 @@ impl Default for Pace {
 }
 
 impl Pace {
+    /// Whether views wait in a part of the tree that was taken out.
+    pub(super) fn has_apart(&self) -> bool {
+        !self.apart.is_empty()
+    }
+
+    /// The views kept apart wait again: a made view was put in the tree,
+    /// maybe with some of them in it, and nothing else would make those, as
+    /// their own parents are not made anew. [`Core::sync_paced`] keeps the
+    /// ones still out of the tree apart again.
+    #[cold]
+    pub(super) fn rejoin(&mut self) {
+        self.waiting.append(&mut self.apart);
+    }
+
     /// Whether the turn may make another waiting view out of sight.
     fn left(&self) -> bool {
         self.paced < self.limit_views
@@ -371,27 +382,8 @@ impl<M: TextEngine> Core<M> {
         })
     }
 
-    /// The views that waited when a view around them left the tree wait
-    /// again once it is back in it: nothing else would make them, as their
-    /// own parents were not made anew.
-    pub(super) fn rejoin_paced(&mut self) {
-        if !std::mem::take(&mut self.pace.put_back) || self.pace.apart.is_empty() {
-            return;
-        }
-        for (key, id) in std::mem::take(&mut self.pace.apart) {
-            if !self.waits(key, id) {
-                continue;
-            }
-            if self.in_tree(key) {
-                self.pace.waiting.push((key, id));
-            } else {
-                self.pace.apart.push((key, id));
-            }
-        }
-    }
-
     /// Keeps `key`, which waits in a part of the tree that was taken out,
-    /// for [`Core::rejoin_paced`]. Those gone since leave as the list would
+    /// for [`Pace::rejoin`]. Those gone since leave as the list would
     /// grow.
     fn wait_apart(&mut self, key: Key, id: crate::NodeId) {
         if self.pace.apart.len() == self.pace.apart.capacity() {
