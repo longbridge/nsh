@@ -142,11 +142,12 @@ impl MountSink for MainThreadSink {
         let error = error.clone();
         DispatchQueue::main().exec_async(move || {
             let mtm = MainThreadMarker::new().expect("main queue runs on the main thread");
-            // An app that never shows anything gives back the orientations
-            // the one before it left.
+            // An app that never shows anything gives back what the one
+            // before it left.
             if error.is_fatal()
                 && let Some(mounter) = mounter.get(mtm).borrow_mut().as_mut()
             {
+                mounter.give_back_left();
                 mounter.apply_orientations();
             }
             if let Some(handler) = on_error.get(mtm).borrow().as_ref() {
@@ -355,7 +356,7 @@ define_class!(
             self.ivars().lifecycle.set(self.scene_state());
             self.observe_scene_traits();
             if let Some(window) = self.window() {
-                self.ivars().options.orientations.moved_to(&window);
+                self.ivars().options.asked.moved_to(&window);
             }
             // Keys held through a window move lose their releases.
             if let Some(target) = self.target() {
@@ -372,9 +373,12 @@ define_class!(
                 return;
             };
             // On the next turn: a batch being applied may hold the mounter.
+            let surface = MainThreadBound::new(Weak::from(self), self.mtm());
             DispatchQueue::main().exec_async(move || {
                 let mtm = MainThreadMarker::new().expect("main queue");
+                let surface = surface.get(mtm).load();
                 if let Some(m) = mounter.get(mtm).borrow_mut().as_mut() {
+                    m.suspend(surface.is_some_and(|v| v.in_background()));
                     m.window_changed();
                 }
             });
@@ -427,13 +431,15 @@ define_class!(
 
         /// Hardware keys no responder inside handled: the app's shortcuts
         /// (`nsh/keymap`) take those they bind, then Tab with no focused
-        /// view moves to the first stop ([`crate::keyboard::root_tab`]).
+        /// view moves to the first stop ([`crate::keyboard::root_tab`]) and
+        /// Escape closes a dialog ([`crate::keyboard::root_escape`]).
         #[unsafe(method(pressesBegan:withEvent:))]
         fn presses_began(&self, presses: &NSSet<UIPress>, event: Option<&UIPressesEvent>) {
             let consumed = self.target().is_some_and(|target| {
                 crate::keymap::root_began(&target, presses)
                     || crate::keyboard::root_raw(self, &target, presses, true)
                     || crate::keyboard::root_tab(self, &target, presses)
+                    || crate::keyboard::root_escape(self, presses)
             });
             if !consumed {
                 // SAFETY: calling the superclass implementation.
@@ -976,6 +982,7 @@ impl RootView {
                     crate::native_view::cancel_ime_composition_in(&view);
                 }
                 view.publish_environment();
+                view.follow_background_state();
                 // Nothing of the surface shows until it comes back: its
                 // decoded images no view holds only add to what the
                 // system weighs when it ends background apps. The app's
@@ -1025,6 +1032,41 @@ impl RootView {
     /// The scene of the window the surface is in, if any.
     fn scene(&self) -> Option<Retained<UIWindowScene>> {
         self.window()?.windowScene()
+    }
+
+    /// Whether the surface's scene (the application without one) is in the
+    /// background now, as against a scene not attached yet, whose first
+    /// frames are about to show.
+    fn in_background(&self) -> bool {
+        match self.scene() {
+            Some(scene) => scene.activationState() == UISceneActivationState::Background,
+            None => lifecycle(self.mtm()) == Lifecycle::Background,
+        }
+    }
+
+    /// The surface's display links rest while [`Self::lifecycle`] is the
+    /// background ([`Mounter::suspend`]).
+    fn follow_background_state(&self) {
+        let running = self.ivars().running.borrow();
+        let Some(running) = running.as_ref() else {
+            return;
+        };
+        let mtm = self.mtm();
+        if let Ok(mut mounter) = running.mounter.get(mtm).try_borrow_mut() {
+            if let Some(m) = mounter.as_mut() {
+                m.suspend(self.ivars().lifecycle.get() == Lifecycle::Background);
+            }
+            return;
+        }
+        // The mounter is at work (a run loop inside it delivers the
+        // notification): on a later turn, or the links would rest for good.
+        let view = MainThreadBound::new(Weak::from(self), mtm);
+        DispatchQueue::main().exec_async(move || {
+            let mtm = MainThreadMarker::new().expect("main queue");
+            if let Some(view) = view.get(mtm).load() {
+                view.follow_background_state();
+            }
+        });
     }
 
     /// The state of the surface's scene now, before its notifications say
@@ -1408,7 +1450,7 @@ impl RootView {
             _ => (crate::net::network(), None),
         };
         let mounter: SharedMounter = Arc::new(MainThreadBound::new(RefCell::new(None), mtm));
-        crate::system::observe_shaders(&mounter);
+        crate::system::observe_mounter(&mounter);
         self.ivars().appearance_set.set(false);
         #[allow(unused_mut)]
         let mut config = EngineConfig {
@@ -1523,11 +1565,12 @@ impl RootView {
         if self.ivars().options.handoff {
             installed.hand_off();
         }
-        installed.ask_orientations(self.ivars().options.orientations.clone());
+        installed.ask_as(self.ivars().options.asked.clone());
         *self.ivars().images.borrow_mut() = Some(installed.image_caches());
         if self.ivars().options.fps || nsh_engine::perf::enabled_by_env() {
             installed.measure();
         }
+        installed.suspend(self.in_background());
         *mounter.get(mtm).borrow_mut() = Some(installed);
         *self.ivars().running.borrow_mut() = Some(Running {
             header: ReleaseHeader(header),
@@ -1723,9 +1766,9 @@ pub struct SurfaceOptions {
     /// Its apps are the one this process runs ([`crate::run_app`]), not
     /// embedded in another: they share the process's cookies and HTTP cache.
     pub(crate) own_app: bool,
-    /// The orientations its apps ask for, one after the other, on every
-    /// surface of the view.
-    pub(crate) orientations: crate::system::AskedOrientations,
+    /// What its apps ask of the controllers around the view, one after the
+    /// other, on every surface of the view.
+    pub(crate) asked: crate::system::Asked,
 }
 
 impl Default for SurfaceOptions {
@@ -1746,7 +1789,7 @@ impl Default for SurfaceOptions {
             handoff: false,
             content_culling: true,
             own_app: false,
-            orientations: Default::default(),
+            asked: Default::default(),
         }
     }
 }
@@ -1792,12 +1835,12 @@ impl Surface {
         mut options: SurfaceOptions,
     ) -> io::Result<Surface> {
         // Its own, also with options cloned for several surfaces.
-        options.orientations = Default::default();
+        options.asked = Default::default();
         Surface::in_view(mtm, app.into(), frame, options)
     }
 
-    /// [`Surface::new`] for an [`crate::AppView`], whose surfaces ask for
-    /// orientations as one.
+    /// [`Surface::new`] for an [`crate::AppView`], whose surfaces ask the
+    /// controllers around them as one.
     pub(crate) fn in_view(
         mtm: MainThreadMarker,
         app: App,
@@ -2087,7 +2130,7 @@ fn time_zone() -> nsh_engine::TimeZone {
 
 /// The app's state as UIApplication reports it now, before its
 /// notifications say more.
-fn lifecycle(mtm: MainThreadMarker) -> Lifecycle {
+pub(crate) fn lifecycle(mtm: MainThreadMarker) -> Lifecycle {
     match UIApplication::sharedApplication(mtm).applicationState() {
         UIApplicationState::Active => Lifecycle::Active,
         UIApplicationState::Background => Lifecycle::Background,

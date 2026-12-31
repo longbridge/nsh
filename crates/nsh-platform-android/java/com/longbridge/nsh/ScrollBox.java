@@ -266,7 +266,7 @@ final class ScrollBox extends FrameLayout implements Node {
         }
         // The new one has no edge effect yet, and a zoomed one never.
         stretching = false;
-        deferredScroll = false;
+        stepped = -1;
         scroller = zooms ? new ZScroll(getContext()) : horizontal ? new HScroll(getContext()) : new VScroll(getContext());
         scroller.setOverScrollMode(bounces ? OVER_SCROLL_IF_CONTENT_SCROLLS : OVER_SCROLL_NEVER);
         scroller.setPadding(insetLeft, insetTop, insetRight, insetBottom + keyboardPadding);
@@ -587,33 +587,57 @@ final class ScrollBox extends FrameLayout implements Node {
     /**
      * Whether a backdrop is recording the window ({@link Backdrop#recording}). A recording draws this view
      * before the frame's own draw; stepping {@code computeScroll()} during it would advance a fling once per
-     * backdrop layer in the same frame and mutate scroll offsets mid-pre-draw.
+     * backdrop layer in the same frame and mutate scroll offsets mid-pre-draw. It runs once after
+     * them ({@link #step}).
      */
     private static boolean recordingBackdrop() {
         // Backdrop needs API 31; checking first keeps older systems from loading it.
         return Build.VERSION.SDK_INT >= 31 && Backdrop.recording;
     }
 
-    /** {@code computeScroll()} was skipped for a backdrop recording and must run on the frame's own draw. */
-    private boolean deferredScroll;
+    /** While {@link #step} runs {@code computeScroll()}. */
+    private boolean stepping;
+    /** Whether the scroller asked for the next frame meanwhile, as it does for as long as something moves it. */
+    private boolean moving;
+    /** The frame whose {@code computeScroll()} already ran ({@link #step}), or -1. Its draw may be cancelled. */
+    private long stepped = -1;
+
+    /** Whether {@code computeScroll()} must do nothing now: a backdrop records, or it already ran for this frame. */
+    private boolean skipsScroll() {
+        if (recordingBackdrop()) return true;
+        if (stepped == -1) return false;
+        boolean ran = stepped == android.view.animation.AnimationUtils.currentAnimationTimeMillis();
+        stepped = -1;
+        return ran;
+    }
 
     /**
-     * Skips {@code computeScroll()} while a backdrop is recording ({@link #recordingBackdrop}), deferring
-     * an active scroll or dirty view to the frame's own draw ({@link #flushDeferredScroll}).
+     * Runs the {@code computeScroll()} that the backdrops recording the scroller skipped. Whether the frame must draw
+     * the scroller again: it moved, or goes on moving.
      */
-    private boolean deferBackdropScroll(View view, boolean active) {
-        if (!recordingBackdrop()) return false;
-        if (active || view.isDirty()) deferredScroll = true;
+    boolean step() {
+        int x = scroller.getScrollX(), y = scroller.getScrollY();
+        stepped = -1;
+        moving = false;
+        stepping = true;
+        try {
+            scroller.computeScroll();
+        } finally {
+            stepping = false;
+        }
+        if (!moving && x == scroller.getScrollX() && y == scroller.getScrollY()) return false;
+        stepped = android.view.animation.AnimationUtils.currentAnimationTimeMillis();
         return true;
     }
 
-    /** Only recording a render node consumes the invalidation needed for the frame's own draw. */
-    private void flushDeferredScroll(View view, Canvas canvas) {
-        if (!deferredScroll) return;
-        deferredScroll = false;
-        // A software picture leaves PFLAG_INVALIDATED set. Invalidating again when only a
-        // descendant changed (which also sets isDirty) would schedule a second traversal.
-        if (canvas.isHardwareAccelerated()) view.invalidate();
+    /**
+     * The scroller was drawn on `canvas`. Recording its render node for a backdrop took the invalidation that the
+     * frame's own draw needs to run the skipped {@code computeScroll()} ({@link Backdrop#owe}), whatever
+     * {@code isDirty()} says, which an earlier backdrop's recording may have cleared (#9262). A software picture
+     * leaves the invalidation, and is drawn when only a descendant changed too.
+     */
+    private void drawn(Canvas canvas) {
+        if (recordingBackdrop() && canvas.isHardwareAccelerated()) Backdrop.owe(this);
     }
 
     /**
@@ -1059,7 +1083,7 @@ final class ScrollBox extends FrameLayout implements Node {
 
         @Override
         public void computeScroll() {
-            if (deferBackdropScroll(this, glide.running())) return;
+            if (skipsScroll()) return;
             super.computeScroll();
             int y = glide.step(getScrollY());
             if (y != Integer.MIN_VALUE) {
@@ -1099,13 +1123,14 @@ final class ScrollBox extends FrameLayout implements Node {
                 super.draw(canvas);
                 drawing = false;
             }
-            flushDeferredScroll(this, canvas);
+            drawn(canvas);
             frames++;
         }
 
         @Override
         public void postInvalidateOnAnimation() {
             if (drawing) stretching = true;
+            if (stepping) moving = true;
             super.postInvalidateOnAnimation();
         }
 
@@ -1197,7 +1222,7 @@ final class ScrollBox extends FrameLayout implements Node {
 
         @Override
         public void computeScroll() {
-            if (deferBackdropScroll(this, glide.running())) return;
+            if (skipsScroll()) return;
             super.computeScroll();
             int x = glide.step(getScrollX());
             if (x != Integer.MIN_VALUE) {
@@ -1234,13 +1259,14 @@ final class ScrollBox extends FrameLayout implements Node {
                 super.draw(canvas);
                 drawing = false;
             }
-            flushDeferredScroll(this, canvas);
+            drawn(canvas);
             frames++;
         }
 
         @Override
         public void postInvalidateOnAnimation() {
             if (drawing) stretching = true;
+            if (stepping) moving = true;
             super.postInvalidateOnAnimation();
         }
 
@@ -2112,7 +2138,7 @@ final class ScrollBox extends FrameLayout implements Node {
         @Override
         protected void dispatchDraw(Canvas canvas) {
             drawFaded(this, canvas, horizontal ? maxX() : maxY(), () -> super.dispatchDraw(canvas));
-            flushDeferredScroll(this, canvas);
+            drawn(canvas);
         }
 
         @Override
@@ -2441,10 +2467,11 @@ final class ScrollBox extends FrameLayout implements Node {
 
         @Override
         public void computeScroll() {
-            if (deferBackdropScroll(this, !glide.isFinished())) return;
+            if (skipsScroll()) return;
             if (glide.computeScrollOffset()) {
                 scrollTo(glide.getCurrX(), glide.getCurrY());
                 postInvalidateOnAnimation();
+                if (stepping) moving = true;
             }
         }
 
@@ -2528,7 +2555,7 @@ final class ScrollBox extends FrameLayout implements Node {
         // above took never comes here, and leaves the time of an older one.
         if (action == MotionEvent.ACTION_DOWN) downTime = handled ? e.getDownTime() : -1;
         forwardPress(e, handled, gliding);
-        if (action == MotionEvent.ACTION_UP && tapMode == 2 && !dragging && !tapMoved
+        if (action == MotionEvent.ACTION_UP && tapMode == 2 && !dragging && !tapMoved && !mounter.longPressed()
                 && !handlesTap(this, e.getDownTime(), e.getX(), e.getY())) {
             hideKeyboard();
         }
@@ -2723,12 +2750,21 @@ final class ScrollBox extends FrameLayout implements Node {
             } else if (lx < 0 || ly < 0 || lx >= c.getWidth() || ly >= c.getHeight()) {
                 continue;
             }
-            if (c.isClickable() || c.isLongClickable() || c instanceof InputBox || c instanceof android.widget.SeekBar) {
-                return true;
-            }
+            if (takesTap(c, lx, ly)) return true;
             return c instanceof ViewGroup && handlesTap((ViewGroup) c, downTime, lx, ly);
         }
         return false;
+    }
+
+    /**
+     * Whether {@code c} itself handles a tap at ({@code x}, {@code y}) of it. NSH's views do where they listen to
+     * taps: a long press alone leaves the tap to the views around, though it makes a text or an image clickable.
+     */
+    private static boolean takesTap(View c, float x, float y) {
+        if (c instanceof Box) return ((Box) c).mounter.handlesTap(((Box) c).id);
+        if (c instanceof ImageBox) return ((ImageBox) c).mounter.handlesTap(((ImageBox) c).id);
+        if (c instanceof TextBox) return ((TextBox) c).takesTap(x, y);
+        return c.isClickable() || c instanceof InputBox || c instanceof android.widget.SeekBar;
     }
 
     private static float localX(ViewGroup group, View child, float x) {

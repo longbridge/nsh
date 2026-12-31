@@ -92,6 +92,8 @@ final class TouchTracker {
                     tracked.clear();
                     endGate();
                     mounter.touchDown(e.getRawX(), e.getRawY(), e.getDownTime());
+                    View focus = root.findFocus();
+                    if (focus instanceof Box) ((Box) focus).customTouchDown();
                 } else {
                     // Two fingers may zoom or scroll what is under them: nothing waits for an edge pan then.
                     if (tracked.isEmpty() && gateState == 0) endGate();
@@ -101,7 +103,7 @@ final class TouchTracker {
                 Tracked t = mounter.touchListeners == 0 ? null : hit(e.getX(i), e.getY(i));
                 if (t == null) {
                     if (action == MotionEvent.ACTION_DOWN && mounter.hasPanActivations()) {
-                        findGate(deepest(root, e.getX(), e.getY()), false, e);
+                        findGate(target(root, e.getX(), e.getY()), false, e);
                     }
                     return observing;
                 }
@@ -166,8 +168,7 @@ final class TouchTracker {
         int action = e.getActionMasked();
         if (action == MotionEvent.ACTION_DOWN) {
             cancelFeedback();
-            View target = deepest(root, e.getX(), e.getY());
-            for (View v = target; v != null; ) {
+            for (View v = target(root, e.getX(), e.getY()); v != null; ) {
                 if (v instanceof Node) {
                     int id = ((Node) v).nodeId();
                     // The first real handler owns its feedback, as a text's
@@ -294,6 +295,14 @@ final class TouchTracker {
         report(3, all, false, -1, android.os.SystemClock.uptimeMillis());
         tracked.clear();
         endGate();
+    }
+
+    /** {@code page} is on its way out: the touches end if a finger went down in it. */
+    void cancelIn(View page) {
+        endFeedback(page);
+        boolean in = gate != null && Mounter.within(gate, page);
+        for (int i = 0; i < tracked.size() && !in; i++) in = Mounter.within(tracked.get(i).view, page);
+        if (in) cancelAll();
     }
 
     /**
@@ -649,11 +658,9 @@ final class TouchTracker {
 
     /** The node view under ({@code x}, {@code y}) of the root and the nodes around it listening to touches. */
     private Tracked hit(float x, float y) {
-        View target = deepest(root, x, y);
-        if (target == null) return null;
         ArrayList<Integer> path = new ArrayList<>();
         View node = null;
-        for (View v = target; v != null; ) {
+        for (View v = target(root, x, y); v != null; ) {
             if (v instanceof Node) {
                 int id = ((Node) v).nodeId();
                 if (node == null) node = v;
@@ -680,7 +687,17 @@ final class TouchTracker {
         if (v instanceof InputBox) return ((InputBox) v).pointerEvents;
         if (v instanceof ScrollBox) return ((ScrollBox) v).retired ? 1 : 0;
         if (v instanceof StackBox) return ((StackBox) v).retired ? 1 : 0;
+        if (v instanceof StackBox.ScreenBox) return ((StackBox.ScreenBox) v).leaves ? 3 : 0;
         return 0;
+    }
+
+    /**
+     * The innermost node view that hears of what the user does at ({@code x}, {@code y}) of {@code root}, the ones
+     * around it after it. None on a page on its way out: that takes it ({@link #deepest}) and tells no one.
+     */
+    static View target(View root, float x, float y) {
+        View v = deepest(root, x, y);
+        return v instanceof StackBox.ScreenBox && ((StackBox.ScreenBox) v).leaves ? null : v;
     }
 
     /** The innermost node view that can take a touch at ({@code x}, {@code y}) of {@code v}. */
@@ -716,6 +733,8 @@ final class TouchTracker {
         if (pointerEvents == 2) return null;
         // Reached through its overflow area: only its descendants count.
         if (x < 0 || y < 0 || x >= v.getWidth() || y >= v.getHeight()) return null;
+        View out = v instanceof StackBox ? ((StackBox) v).shadedOut() : null;
+        if (out != null) return out;
         return v instanceof Node ? v : null;
     }
 }

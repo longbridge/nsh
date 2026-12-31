@@ -17,7 +17,7 @@ use crate::{
     element::JsEvent,
     geometry::{Corners, Points, Size},
     mount::MountItem,
-    ops::{Command, EventKind, EventPayload, NodeId, ResizeMode},
+    ops::{Command, EventKind, EventPayload, NodeId},
     platform::{Appearance, ColorScheme, InputModality},
     props::PointerEvents,
     style::{Color, PaintStyle, Style, StylePatch, TextStyle, VerticalAlign, ViewStyle},
@@ -118,12 +118,17 @@ pub(super) struct ResolvedClassStyle {
     /// address, names no other list while the entry is cached.
     pub(super) classes: std::rc::Rc<ClassList>,
     pub(super) layout: std::rc::Rc<taffy::Style>,
+    /// The classes' view style without the explicit-visible marker, shared by
+    /// every node that does not use `overflow_visible_view`.
     pub(super) view: Option<std::rc::Rc<ViewStyle>>,
+    /// The view style with the explicit `overflow: "visible"` marker, shared
+    /// by native components; `None` unless the classes set `overflow-visible`.
+    pub(super) overflow_visible_view: Option<std::rc::Rc<ViewStyle>>,
     pub(super) text: Option<std::rc::Rc<TextStyle>>,
     pub(super) paint: Option<std::rc::Rc<PaintStyle>>,
     pub(super) props: Option<std::rc::Rc<ClassProps>>,
     pub(super) sticky: Option<taffy::Rect<taffy::LengthPercentageAuto>>,
-    pub(super) object_fit: Option<ResizeMode>,
+    pub(super) image_fit: crate::style::ImageFit,
     pub(super) perspective: Option<Points>,
     pub(super) z_index: i32,
     pub(super) vertical_align: VerticalAlign,
@@ -435,6 +440,7 @@ impl<M: TextEngine> Core<M> {
         }
         let motion = env.reduce_motion != self.class_env.reduce_motion;
         self.class_env = env;
+        self.share_classes();
         if env.reduce_motion {
             self.clear_pressed_impulses();
         }
@@ -777,15 +783,14 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// The states `key` is styled by: its own, those it shows as a part
-    /// of a control and a hover a component passes on to it, with
+    /// of a control and what a component's hit layer passes on to it, with
     /// `FOCUS_VISIBLE` on a part projected focused while the focus shows.
     /// Virtual focus is projected while its control has the focus, so on
     /// its rows `focus:` is the cursor and `focus-visible:` the cursor the
     /// keyboard is on.
     pub(super) fn styled_states(&self, key: Key) -> u16 {
         let node = &self.nodes[key as usize];
-        let passed = if node.passed_hover { state::HOVERED } else { 0 };
-        let mut states = node.states | node.projected | passed;
+        let mut states = node.states | node.projected | u16::from(node.passed);
         if let Some(group) = node.parts.as_ref().and_then(|p| p.active_group) {
             states |= self.group_states(key, group) & state::PRESSED;
         }
@@ -1620,6 +1625,14 @@ impl<M: TextEngine> Core<M> {
         crate::transition::settle_time(&self.nodes[key as usize].view_style)
     }
 
+    /// Gives components what they resolve classes against
+    /// ([`crate::element::class_text_measurer`]).
+    pub(super) fn share_classes(&self) {
+        self.components
+            .runtime
+            .set_class_styles(self.tailwind.weak_theme(), self.class_env);
+    }
+
     /// Replaces the theme: every class is resolved again.
     pub(super) fn set_tailwind_theme(&mut self, json: &str) {
         // A newer NSH's theme: what this one cannot read is left out, the
@@ -1637,6 +1650,7 @@ impl<M: TextEngine> Core<M> {
             }
         };
         self.tailwind.set_theme(theme);
+        self.share_classes();
         self.resolved_styles.clear();
         self.components.merges.clear();
         let keys: Vec<Key> = self
@@ -1659,6 +1673,7 @@ impl<M: TextEngine> Core<M> {
         let Some(changed) = self.tailwind.set_tokens(&tokens) else {
             return;
         };
+        self.share_classes();
         if changed == u16::MAX {
             self.resolved_styles.clear();
             self.components.merges.clear();
@@ -1980,20 +1995,38 @@ impl<M: TextEngine> Core<M> {
         if !group_reader(node) && node.group_inside == 0 {
             return;
         }
+        // The one reader is `key`, by its classes: it looks as it did unless
+        // they read a state that a group is in (a disabled handle's line,
+        // which reads its hover).
+        let alone = match &node.classes {
+            Some(c) if node.group_inside == 0 && node.parts.is_none() => Some(c),
+            _ => None,
+        };
         let mut k = parent;
         loop {
             if k == NO_KEY {
                 return;
             }
             let n = &self.nodes[k as usize];
-            if (n.states | n.projected != 0 || n.passed_hover || !n.rare().data.is_empty())
-                && n.classes.as_ref().is_some_and(|c| !c.groups().is_empty())
+            let data = !n.rare().data.is_empty();
+            if (n.states | n.projected | u16::from(n.passed) != 0 || data)
+                && let Some(groups) = n.classes.as_ref().map(|c| c.groups())
+                && !groups.is_empty()
+                && alone.is_none_or(|c| {
+                    let shown = GroupChange {
+                        names: Some(groups),
+                        states: self.styled_states(k),
+                        data,
+                    };
+                    shown.read_by(c, 0)
+                })
             {
                 break;
             }
             k = n.parent;
         }
         if reads {
+            self.group_work(0, 1);
             self.restyle(key);
         }
         if self.nodes[key as usize]
@@ -2834,6 +2867,12 @@ impl<M: TextEngine> Core<M> {
             // An input clips whatever it sets; inputs never reach here.
             super::clip_overflow(&mut layout, view.overflow_hidden);
             let layout = self.layout.share(layout);
+            let overflow_visible = std::mem::take(&mut view.overflow_visible);
+            let overflow_visible_view = overflow_visible.then(|| {
+                let mut marked = view.clone();
+                marked.overflow_visible = true;
+                std::rc::Rc::new(marked)
+            });
             let view = (view != ViewStyle::DEFAULT).then(|| std::rc::Rc::new(view));
             let text = (text != TextStyle::DEFAULT).then(|| std::rc::Rc::new(text));
             let paint = (paint != PaintStyle::default()).then(|| std::rc::Rc::new(paint));
@@ -2842,11 +2881,12 @@ impl<M: TextEngine> Core<M> {
                 classes,
                 layout,
                 view,
+                overflow_visible_view,
                 text,
                 paint,
                 props,
                 sticky,
-                object_fit: pending.object_fit,
+                image_fit: pending.image_fit,
                 perspective,
                 z_index,
                 vertical_align,

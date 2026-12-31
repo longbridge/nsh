@@ -2320,7 +2320,7 @@ fn placeholder_and_props() {
         Some(crate::props::PointerEvents::None)
     );
     assert_eq!(
-        style.pending.object_fit,
+        style.pending.image_fit.object_fit,
         Some(crate::ops::ResizeMode::Contain)
     );
     assert_eq!(props.selectable, Some(false));
@@ -2329,6 +2329,7 @@ fn placeholder_and_props() {
         styled_with(c, ClassEnvironment::default(), (390.0, 844.0), 0)
             .0
             .pending
+            .image_fit
             .object_fit
     };
     assert_eq!(resize("object-none"), Some(crate::ops::ResizeMode::Center));
@@ -3052,7 +3053,7 @@ fn object_positions() {
         0,
     );
     assert_eq!(
-        style.pending.object_fit,
+        style.pending.image_fit.object_fit,
         Some(crate::ops::ResizeMode::Cover)
     );
     assert_eq!(style.view.object_position, at("object-top"));

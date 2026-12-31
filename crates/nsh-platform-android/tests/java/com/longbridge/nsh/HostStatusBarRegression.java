@@ -27,8 +27,9 @@ import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * The status bar an embedded app asked for goes with the app: the host has its own back once the view is destroyed, or
- * another app that asks for none runs in it, and an app loaded again shows no other bar in between. Runs above and
- * below API 30, where the bars are set in different ways.
+ * another app that asks for none runs in it, and an app loaded again shows no other bar in between. The navigation bar
+ * an app hides ({@code systemBarsHidden}) is hidden while any app hides it, and comes back as the host has it then. Runs
+ * above and below API 30, where the bars are set in different ways.
  *
  * <pre>
  * python3 crates/nsh-platform-android/tests/host-status-bar/run.py
@@ -147,6 +148,47 @@ public final class HostStatusBarRegression extends Instrumentation {
                 onMain(host.second::destroy);
                 expect(SHOWN);
             });
+            // The first command of the app hides the navigation bar before the status bar: what a swipe does is the
+            // host's again once the app is gone (`check`).
+            check("an app that fills the screen", SHOWN, () -> {
+                run(host.app, "player", SHOWN);
+                bars(host.app, "hide");
+                expectNavigation(true);
+                bars(host.app, "show");
+                expectNavigation(false);
+                onMain(host.app::destroy);
+                expect(SHOWN);
+            });
+            check("a host that hides its navigation bar after the app gave it back", SHOWN, () -> {
+                run(host.app, "player", SHOWN);
+                bars(host.app, "hide");
+                bars(host.app, "show");
+                expectNavigation(false);
+                onMain(() -> ownNavigation(host.getWindow(), true));
+                expectNavigation(true);
+                bars(host.app, "hide");
+                bars(host.app, "show");
+                expectNavigation(true);
+                onMain(host.app::destroy);
+                expectNavigation(true);
+                onMain(() -> ownNavigation(host.getWindow(), false));
+            });
+            check("two views that hide the navigation bar", SHOWN, () -> {
+                run(host.app, "player", SHOWN);
+                run(host.second, "player", SHOWN);
+                bars(host.app, "hide");
+                bars(host.second, "hide");
+                expectNavigation(true);
+                bars(host.app, "show");
+                expectNavigation(true);
+                // As an appearance change has it apply its bars again.
+                onMain(host.second.mounter()::applySystemBars);
+                bars(host.second, "show");
+                expectNavigation(false);
+                onMain(host.app::destroy);
+                onMain(host.second::destroy);
+                expect(SHOWN);
+            });
             require(failures.length() == 0, failures.toString());
             result.putString("stream", "HostStatusBarRegression: PASS\n");
         } catch (Throwable error) {
@@ -228,6 +270,42 @@ public final class HostStatusBarRegression extends Instrumentation {
         steps.run();
         runOnMainSync(() -> Choreographer.getInstance().removeFrameCallback(each[0]));
         return seen;
+    }
+
+    /** {@code view}'s app, on its {@code player} page, hides the bars, or shows them ({@code systemBarsHidden}). */
+    private void bars(NshView view, String bars) {
+        onMain(() -> view.send("bars", bars));
+    }
+
+    /** Once it has settled, the window's navigation bar is {@code hidden}, or shown. */
+    private void expectNavigation(boolean hidden) {
+        SystemClock.sleep(600);
+        boolean[] now = new boolean[1];
+        runOnMainSync(() -> now[0] = navigationHidden(host.getWindow().getDecorView()));
+        require(now[0] == hidden, "the navigation bar is " + (now[0] ? "hidden" : "shown"));
+    }
+
+    @SuppressWarnings("deprecation")
+    private static boolean navigationHidden(View decor) {
+        if (Build.VERSION.SDK_INT < 30) {
+            return (decor.getWindowSystemUiVisibility() & View.SYSTEM_UI_FLAG_HIDE_NAVIGATION) != 0;
+        }
+        return !decor.getRootWindowInsets().isVisible(WindowInsets.Type.navigationBars());
+    }
+
+    /** The host hides its own navigation bar, or shows it. */
+    @SuppressWarnings("deprecation")
+    private static void ownNavigation(Window window, boolean hidden) {
+        if (Build.VERSION.SDK_INT < 30) {
+            View decor = window.getDecorView();
+            int flag = View.SYSTEM_UI_FLAG_HIDE_NAVIGATION;
+            int flags = decor.getSystemUiVisibility();
+            decor.setSystemUiVisibility(hidden ? flags | flag : flags & ~flag);
+            return;
+        }
+        WindowInsetsController bars = window.getInsetsController();
+        if (hidden) bars.hide(WindowInsets.Type.navigationBars());
+        else bars.show(WindowInsets.Type.navigationBars());
     }
 
     /** Once it has settled, the window's status bar is {@code bar}. */

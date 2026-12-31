@@ -30,7 +30,7 @@ import java.util.List;
 final class HeroFlight {
     /** The page popped, and the one it uncovers. */
     final StackBox.ScreenBox page, lower;
-    /** The pop is the stack's own: when the flight ends, the core hears the heroes are back, then the dismissal. */
+    /** The pop is the stack's own: when the flight ends, the core hears the heroes are back. */
     boolean returning;
     private final StackBox stack;
     private final Mounter mounter;
