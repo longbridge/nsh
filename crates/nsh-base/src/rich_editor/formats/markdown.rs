@@ -29,6 +29,7 @@
 //! Adjacent lists of the same type use alternating markers so they
 //! read back as separate lists with their own starting numbers.
 //! A list item's first block can start just below its marker.
+//! An item of nothing but an unescaped `[ ]` or `[x]` is a task without text.
 //!
 //! Tables (the schema's types with table roles, `tables::table_role`)
 //! read from GFM pipe tables, the first row as header cells, and from
@@ -887,9 +888,12 @@ impl Reader<'_> {
                     let mut run: Option<bool> = None;
                     let mut items = Vec::new();
                     for item in &l.children {
-                        let checked = match item {
-                            mdast::Node::ListItem(i) if tasks => i.checked,
-                            _ => None,
+                        let (checked, empty) = match item {
+                            mdast::Node::ListItem(i) if tasks => match i.checked {
+                                None => (empty_task(i), true),
+                                checked => (checked, false),
+                            },
+                            _ => (None, false),
                         };
                         if run.is_some_and(|task| task != checked.is_some()) {
                             let list = if run == Some(true) {
@@ -901,7 +905,13 @@ impl Reader<'_> {
                         }
                         run = Some(checked.is_some());
                         let children = item.children().map(Vec::as_slice).unwrap_or(&[]);
-                        let inner = self.blocks(children)?;
+                        let inner = if empty && checked.is_some() {
+                            let mut inner = vec![self.paragraph(Vec::new())?];
+                            inner.extend(self.blocks(&children[1..])?);
+                            inner
+                        } else {
+                            self.blocks(children)?
+                        };
                         // List and task items may start with a non-paragraph block or be
                         // empty while schemas like the starter require `paragraph block*`.
                         let (item_name, item_attrs) = match checked {
@@ -1168,6 +1178,29 @@ impl Reader<'_> {
             Err(_) => out.extend(self.text(alt, marks.to_vec())),
         }
     }
+}
+
+/// Whether the task without text that `item` is is done, `None` when it is
+/// none. Markdown wants text after `- [ ]` and else reads the brackets as
+/// the item's text. The writer escapes brackets that are text, so those are
+/// longer in the source.
+fn empty_task(item: &mdast::ListItem) -> Option<bool> {
+    let Some(mdast::Node::Paragraph(first)) = item.children.first() else {
+        return None;
+    };
+    let [mdast::Node::Text(text)] = first.children.as_slice() else {
+        return None;
+    };
+    let done = match text.value.as_str() {
+        "[ ]" => false,
+        "[x]" | "[X]" => true,
+        _ => return None,
+    };
+    let (start, end) = (
+        &first.position.as_ref()?.start,
+        &text.position.as_ref()?.end,
+    );
+    (end.offset - start.offset == text.value.len()).then_some(done)
 }
 
 // The paragraph attribute a table column's alignment reads and writes.
@@ -2984,6 +3017,39 @@ mod tests {
             Some(&Value::Bool(false))
         );
         assert!(out.ends_with("- [x] done\n- [ ] todo\n"), "{out:?}");
+    }
+
+    #[test]
+    fn tasks_without_text_stay_tasks() {
+        let checked = |list: &Node| -> Vec<bool> {
+            (0..list.child_count())
+                .map(|i| list.child(i).attrs().get("checked") == Some(&Value::Bool(true)))
+                .collect()
+        };
+        let md = "- [x] done\n- [ ] \n- [x] \n- [ ] todo\n";
+        let (doc, out) = round_trip(md);
+        assert_eq!(out, md);
+        assert_eq!(doc.child_count(), 1);
+        assert_eq!(doc.child(0).ty().name(), "taskList");
+        assert_eq!(checked(doc.child(0)), [true, false, true, false]);
+        assert_eq!(doc.text_content(), "donetodo");
+
+        // With blocks under it, and without the space at the line's end.
+        let (doc, _) = round_trip("- [ ]\n  - nested\n- [ ] \n\n  text\n");
+        let tasks = doc.child(0);
+        assert_eq!(tasks.ty().name(), "taskList");
+        for (i, kind) in ["bulletList", "paragraph"].into_iter().enumerate() {
+            assert_eq!(tasks.child(i).child_count(), 2);
+            assert_eq!(tasks.child(i).child(0).child_count(), 0);
+            assert_eq!(tasks.child(i).child(1).ty().name(), kind);
+        }
+
+        // Brackets that are the text of a bullet are no task.
+        let (doc, out) = round_trip("- \\[ \\]\n- \\[x\\]\n");
+        assert_eq!(out, "- \\[ \\]\n- \\[x\\]\n");
+        assert_eq!(doc.child(0).ty().name(), "bulletList");
+        assert_eq!(round_trip("- \\[ ]\n").1, "- \\[ \\]\n");
+        assert_eq!(round_trip("- [x] [ ]\n").1, "- [x] \\[ \\]\n");
     }
 
     #[test]
