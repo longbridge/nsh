@@ -785,10 +785,10 @@ pub(crate) struct ImageState {
     /// The source's load running (a first one, or a larger size).
     load: Option<Load>,
     /// The pixel buffer shown before this one, until this one is ready.
-    previous: Option<Previous>,
+    previous: Option<Box<Previous>>,
     /// The first load of an earlier pixel buffer, and its generation: when
     /// buffers come faster than they load, it still gets to its end.
-    earlier: Option<(u64, ImageSource, Load)>,
+    earlier: Option<Box<(u64, ImageSource, Load)>>,
     /// Background stat check refreshing a cached unbundled file.
     refresh: Option<Refresh>,
     /// The placeholder's picture, until the image shows.
@@ -826,15 +826,15 @@ impl ImageState {
             source.data = None;
         }
         if let Some(picture) = self.image.take() {
-            self.previous = Some(Previous {
+            self.previous = Some(Box::new(Previous {
                 picture,
                 _lease: std::mem::take(&mut self.lease),
                 source: self.source.take(),
-            });
+            }));
         } else if self.earlier.is_none()
             && let (Some(source), Some(load)) = (self.source.take(), self.load.take())
         {
-            self.earlier = Some((self.generation, source, load));
+            self.earlier = Some(Box::new((self.generation, source, load)));
         }
     }
 
@@ -845,17 +845,17 @@ impl ImageState {
         generation: u64,
         result: Result<(Picture, Lease), String>,
     ) -> bool {
-        let Some((_, source, _)) = self.earlier.take_if(|(g, ..)| *g == generation) else {
+        let Some(earlier) = self.earlier.take_if(|e| e.0 == generation) else {
             return false;
         };
         let Ok((picture, lease)) = result else {
             return false;
         };
-        self.previous = Some(Previous {
+        self.previous = Some(Box::new(Previous {
             picture,
             _lease: lease,
-            source: Some(source),
-        });
+            source: Some(earlier.1),
+        }));
         true
     }
 }
