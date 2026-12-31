@@ -279,11 +279,11 @@ pub(crate) fn append_clipped(
     let rect = |x0: f32, y0: f32, x1: f32, y1: f32| {
         (x1 > x0 && y1 > y0).then(|| graphene::Rect::new(x0, y0, x1 - x0, y1 - y0))
     };
+    // Pieces without any of the node need no clip.
+    let drawn = node.bounds();
     let plain = |r: Option<graphene::Rect>| {
-        if let Some(r) = r {
-            snapshot.push_clip(&r);
-            snapshot.append_node(node);
-            snapshot.pop();
+        if let Some(r) = r.filter(|r| r.intersection(&drawn).is_some()) {
+            snapshot.append_node(gsk::ClipNode::new(node, &r));
         }
     };
     let (bottom, right) = (bottom.max(top), right.max(left));
@@ -320,6 +320,7 @@ pub(crate) fn append_clipped(
     ]
     .into_iter()
     .flatten()
+    .filter(|r| r.intersection(&drawn).is_some())
     {
         snapshot.push_clip(&r);
         snapshot.push_fill(&path, gsk::FillRule::Winding);

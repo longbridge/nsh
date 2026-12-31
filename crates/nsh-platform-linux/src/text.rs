@@ -3100,12 +3100,13 @@ pub(crate) fn draw_clipped_background(
         build(&text, layout, drawn.content, true)
     });
     if let Some(mask) = mask {
-        // The mask first, then what it masks.
-        snapshot.push_mask(gsk::MaskMode::Alpha);
-        snapshot.append_node(mask);
-        snapshot.pop();
-        paint(snapshot);
-        snapshot.pop();
+        // Not `push_mask`, which takes the mask apart and makes another container
+        // on every draw.
+        let painted = gtk::Snapshot::new();
+        paint(&painted);
+        if let Some(painted) = painted.to_node() {
+            snapshot.append_node(gsk::MaskNode::new(painted, mask, gsk::MaskMode::Alpha));
+        }
     }
 }
 
@@ -3265,10 +3266,6 @@ fn append(
     node: &gsk::RenderNode,
     roomy: Option<&OnceCell<gsk::RenderNode>>,
 ) {
-    let append_roomy = |snapshot: &gtk::Snapshot| match roomy {
-        Some(roomy) => snapshot.append_node(roomy.get_or_init(|| with_room(node))),
-        None => snapshot.append_node(node),
-    };
     // An animated color (`AnimationProp::Color`) or a transition of the
     // text's color recolors the cached glyphs, keeping their coverage,
     // rather than building them again on every frame.
@@ -3279,32 +3276,34 @@ fn append(
     {
         Some(c) => {
             let c = crate::decor::rgba(c);
-            snapshot.push_color_matrix(
-                &graphene::Matrix::from_float([
-                    0.0,
-                    0.0,
-                    0.0,
-                    0.0, //
-                    0.0,
-                    0.0,
-                    0.0,
-                    0.0, //
-                    0.0,
-                    0.0,
-                    0.0,
-                    0.0, //
-                    0.0,
-                    0.0,
-                    0.0,
-                    c.alpha(),
-                ]),
-                &graphene::Vec4::new(c.red(), c.green(), c.blue(), 0.0),
-            );
-            append_roomy(snapshot);
-            snapshot.pop();
+            let matrix = graphene::Matrix::from_float([
+                0.0,
+                0.0,
+                0.0,
+                0.0, //
+                0.0,
+                0.0,
+                0.0,
+                0.0, //
+                0.0,
+                0.0,
+                0.0,
+                0.0, //
+                0.0,
+                0.0,
+                0.0,
+                c.alpha(),
+            ]);
+            let offset = graphene::Vec4::new(c.red(), c.green(), c.blue(), 0.0);
+            // A node of its own rather than `push_color_matrix`, which takes a
+            // container apart and makes another on every frame.
+            let node = roomy.map_or(node, |roomy| roomy.get_or_init(|| with_room(node)));
+            snapshot.append_node(gsk::ColorMatrixNode::new(node, &matrix, &offset));
         }
         // Masked with a path, whole or at the corners.
-        None if state.clips() && state.style.continuous_corners => append_roomy(snapshot),
+        None if state.clips() && state.style.continuous_corners => {
+            snapshot.append_node(roomy.map_or(node, |roomy| roomy.get_or_init(|| with_room(node))));
+        }
         None => snapshot.append_node(node),
     }
 }
@@ -3359,7 +3358,9 @@ fn build(
             }
             let glyphs = &run.glyphs[i..j];
             let style = text.spans.get(span).map_or(&default, |s| &s.style);
-            if style.hidden {
+            // Transparent glyphs, usual over `backgroundClip: "text"`, need no node.
+            let unseen = style.color.is_transparent() && style.decoration.is_none();
+            if style.hidden || unseen {
                 // Nothing of a hidden run is drawn: not its color emoji,
                 // which keep their own colors, nor its shadow.
                 x += from_pango(glyphs.iter().map(|g| g.width).sum::<i32>());
